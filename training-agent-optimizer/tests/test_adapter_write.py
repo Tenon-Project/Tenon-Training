@@ -7,6 +7,17 @@ import pytest
 from backend.adapters.training_write import execute_write_operation, execute_approved_operation
 
 
+def _approval(approval_id: str, status: str = "pending", reason: str = ""):
+    """构造审批 SDK 决策，避免测试依赖旧字典契约。"""
+    from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
+
+    return BusinessApprovalDecision(
+        approval_id=approval_id,
+        status=status,
+        reason=reason,
+    )
+
+
 @pytest.fixture
 def mock_plugin():
     plugin = MagicMock()
@@ -130,8 +141,8 @@ class TestSubmitJobAutoApprove:
     def test_no_gpu_hours_but_has_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
         """有阈值但未提供 estimated_gpu_hours 时走审批。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"}
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "appr-no-hours", "decision": "pending"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-no-hours"))
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "experiment_id": "exp-1"},
@@ -144,8 +155,8 @@ class TestSubmitJobAutoApprove:
 
     def test_no_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10"}
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "appr-1", "decision": "pending"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-1"))
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 3.0,
@@ -202,9 +213,9 @@ class TestSubmitJobAutoApprove:
 class TestSubmitJobApprovalGate:
     def test_beyond_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
-        import src.plugin_sdk.services.approval as approval_service
+        import src.plugin_sdk.services.business_approval as approval_service
         calls = []
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: calls.append(kwargs) or {"approval_id": "appr-123", "decision": "pending"})
+        monkeypatch.setattr(approval_service, 'request', lambda request: calls.append(request) or _approval("appr-123"))
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
@@ -215,13 +226,13 @@ class TestSubmitJobApprovalGate:
         assert result["success"] is False
         assert result["status"] == "pending_approval"
         assert result["approval_id"] == "appr-123"
-        assert calls[0]["operation"] == "training.submit_job"
-        assert calls[0]["resource_id"] == "proj-10"
+        assert calls[0].operation == "training.submit_job"
+        assert calls[0].resource_id == "proj-10"
 
     def test_approval_service_error(self, mock_plugin, actor, monkeypatch):
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: (_ for _ in ()).throw(RuntimeError("approval service down")))
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: (_ for _ in ()).throw(RuntimeError("approval service down")))
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
@@ -235,8 +246,8 @@ class TestSubmitJobApprovalGate:
     def test_approval_unavailable_returns_error(self, mock_plugin, actor, monkeypatch):
         """审批服务不可用时返回错误而非 success。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "", "decision": "unavailable", "reason": "service down"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("", "unavailable", "service down"))
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
@@ -250,12 +261,12 @@ class TestSubmitJobApprovalGate:
     def test_pending_context_preserved_for_callback(self, mock_plugin, actor, monkeypatch):
         """审批请求应保存 pending_context 以便回调重放。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
-        import src.plugin_sdk.services.approval as approval_service
+        import src.plugin_sdk.services.business_approval as approval_service
         captured = {}
-        def _capture(**kwargs):
-            captured.update(kwargs)
-            return {"approval_id": "appr-ctx", "decision": "pending"}
-        monkeypatch.setattr(approval_service, 'request_decision', _capture)
+        def _capture(request):
+            captured.update(request.pending_context)
+            return _approval("appr-ctx")
+        monkeypatch.setattr(approval_service, 'request', _capture)
         execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
@@ -263,10 +274,9 @@ class TestSubmitJobApprovalGate:
             actor,
             mock_plugin,
         )
-        assert "pending_context" in captured
-        assert captured["pending_context"]["operation"] == "training.submit_job"
-        assert captured["pending_context"]["args"]["name"] == "test"
-        assert captured["pending_context"]["actor_context"]["user_id"] == 1
+        assert captured["operation"] == "training.submit_job"
+        assert captured["args"]["name"] == "test"
+        assert captured["actor_context"]["user_id"] == 1
 
 
 class TestKillJobAutoApprove:
@@ -311,8 +321,8 @@ class TestKillJobAutoApprove:
             {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 99, "project_id": "proj-10"},
             {"id": "proj-10", "name": "test-proj"},  # project access check passes
         ]
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "appr-456", "decision": "pending"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-456"))
         result = execute_write_operation(
             "training.kill_job",
             {"job_id": "job-42"},
@@ -327,8 +337,8 @@ class TestKillJobAutoApprove:
             {"id": "job-42", "submitted_via": "manual", "submitted_by_user_id": 1, "project_id": "proj-10"},
             {"id": "proj-10", "name": "test-proj"},  # project access check passes
         ]
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "appr-789", "decision": "pending"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-789"))
         result = execute_write_operation(
             "training.kill_job",
             {"job_id": "job-42"},
@@ -379,8 +389,8 @@ class TestKillJobAutoApprove:
         mock_plugin.call_plugin_api.side_effect = [
             {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 1, "project_id": None},
         ]
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "appr-np", "decision": "pending"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-np"))
         result = execute_write_operation(
             "training.kill_job",
             {"job_id": "job-42"},
@@ -582,8 +592,8 @@ class TestActorContextAsNonDict:
     def test_non_dict_actor_handled(self, mock_plugin, monkeypatch):
         """非 dict actor_context 在提交超阈值时走审批，不应崩溃。"""
         mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"}
-        import src.plugin_sdk.services.approval as approval_service
-        monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {"approval_id": "appr-000", "decision": "pending"})
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-000"))
         result = execute_write_operation(
             "training.submit_job",
             {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 10.0,

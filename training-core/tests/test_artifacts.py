@@ -442,7 +442,8 @@ def test_runner_artifact_inputs_resolves_venv_code_snapshot_as_service_actor(mon
     experiment = F.make_experiment(project_id=project.id, created_by_id=7301)
     env_version = F.make_env_preset_version(
         project_id=project.id, created_by_id=7301, kind='venv',
-        spec={'python_version': '3.11', 'requirements_text': 'six==1.16.0'},
+        spec={'python_version': '3.11', 'requirements_text': 'six==1.16.0',
+              'venv_archive_url': 'https://example.test/venv.tar.gz'},
     )
     CodeSnapshot = F.get_model('CodeSnapshot')
     snapshot = CodeSnapshot.objects.create(

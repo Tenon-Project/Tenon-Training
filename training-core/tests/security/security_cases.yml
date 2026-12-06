@@ -198,10 +198,11 @@ mappings:
   - test_id: plugins.training-core.tests.test_dataset_approval_callback
     surfaces: [plugin, worker, database, audit]
     entrypoints:
+      - plugins/training-core/backend/guard_handlers.py
       - plugins/training-core/backend/services/approval_callback.py
       - plugins/training-core/backend/services/dataset.py
     attack_types: [replay, idor, authorization, validation, recovery]
-    matrix_refs: [training_delete.approval_callback]
+    matrix_refs: [training_delete.guard_executor]
   - test_id: plugins.training-core.tests.test_submission_api
     surfaces: [plugin, api, runtime, database]
     entrypoints:
@@ -869,9 +870,10 @@ mappings:
   - test_id: plugins.training-core.tests.security.test_envpreset_approval_callback_security.test_callback_rejects_subject_context_mismatch_before_delete
     surfaces: [plugin, api, frontend]
     entrypoints:
+      - plugins/training-core/backend/guard_handlers.py
       - plugins/training-core/backend/services/approval_callback.py
     attack_types: [idor, validation]
-    matrix_refs: [training_envpreset.approval_callback]
+    matrix_refs: [training_envpreset.guard_executor]
   - test_id: plugins.training-core.tests.security.test_dataset_consumption.test_register_rejects_spoofed_provider_plugin_id
     surfaces: [plugin, api]
     entrypoints:

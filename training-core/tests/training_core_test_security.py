@@ -17,10 +17,10 @@ from django.test import Client
 
 from src.apps.auth.service import invalidate as invalidate_user_permissions
 from src.apps.permission_manager.models import (
+    GroupPermissionNode,
     PermissionCode,
-    Role,
-    RolePermissionAssignment,
-    UserRoleAssignment,
+    PermissionGroup,
+    UserGroupMembership,
 )
 from src.apps.user_manager.models import User
 from src.util.jwtUtils import generate_access_token
@@ -34,7 +34,7 @@ def grant_permissions(
 ) -> None:
     """为安全测试用户授予指定插件权限并清理权限缓存。"""
     resolved_role_key = role_key or f'training-security-role-{user.id}'
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key=resolved_role_key,
         defaults={
             'name': resolved_role_key,
@@ -50,11 +50,12 @@ def grant_permissions(
             code=code,
             defaults={'module_id': 'training-core', 'risk_level': 'normal'},
         )
-        RolePermissionAssignment.objects.get_or_create(
-            role=role,
-            permission_code=permission,
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=permission.code,
+            defaults={'value': True},
         )
-    UserRoleAssignment.objects.get_or_create(user=user, role=role)
+    UserGroupMembership.objects.get_or_create(user=user, group=role)
     # 沙箱环境无 Redis 时缓存后端不可用；权限缓存失效在此环境下本身无效
     # （缓存不可能持有数据），按 best-effort 处理，不阻断测试 bootstrap。
     try:
@@ -88,10 +89,10 @@ def bootstrap_super_admin(username: str):
     校验拒绝（安全测试与 DRF 流程测试依赖此角色能通过任意 plugin 权限）。
     """
     from src.apps.permission_manager.models import (
+        GroupPermissionNode,
         PermissionCode,
-        Role,
-        RolePermissionAssignment,
-        UserRoleAssignment,
+        PermissionGroup,
+        UserGroupMembership,
     )
 
     # 确保 'all' 权限码存在（生产由启动同步 / permission_seed_service 注入，
@@ -101,7 +102,7 @@ def bootstrap_super_admin(username: str):
         defaults={'module_id': 'core', 'risk_level': 'critical'},
     )
 
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key='super_admin',
         defaults={'name': 'super_admin', 'builtin': True, 'disable': False},
     )
@@ -110,10 +111,14 @@ def bootstrap_super_admin(username: str):
         role.save(update_fields=['disable'])
 
     # 绑定 'all' 权限到 super_admin 角色（幂等）。
-    RolePermissionAssignment.objects.get_or_create(role=role, permission_code=all_perm)
+    GroupPermissionNode.objects.get_or_create(
+        group=role,
+        node=all_perm.code,
+        defaults={'value': True},
+    )
 
     user = _create_user(username)
-    UserRoleAssignment.objects.get_or_create(user=user, role=role)
+    UserGroupMembership.objects.get_or_create(user=user, group=role)
 
     # 清除该用户的权限缓存，确保上面对角色的改动被后续 authz 读取到。
     try:

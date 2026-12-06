@@ -31,17 +31,18 @@ if sys.argv[1] == 'reader':
     django.setup()
     from django.db import transaction
     from src.apps.user_manager.models import User
-    from src.apps.permission_manager.models import Role, PermissionCode, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, PermissionCode, GroupPermissionNode, UserGroupMembership
     from src.util.passwordUtils import encrypt_password
     assert not STATE.exists()
     with transaction.atomic():
-        role = Role.objects.create(key='uiux-p15-reader-1014',name='UI验收 P15只读 1014')
+        role = PermissionGroup.objects.create(key='uiux-p15-reader-1014',name='UI验收 P15只读 1014')
         for code in ('plugin.training-core.project.read','plugin.training-core.hpo.read'):
-            RolePermissionAssignment.objects.create(role=role,permission_code=PermissionCode.objects.get(code=code))
+            permission = PermissionCode.objects.get(code=code)
+            GroupPermissionNode.objects.create(group=role,node=permission.code)
         password = secrets.token_urlsafe(24)+'Aa1!'
         hashed, salt = encrypt_password(password)
         user = User.objects.create(userName='uiux_p15_reader_1014',realName='UI验收 P15只读 1014',password=hashed,passwordSalt=salt,isNewUser=False)
-        UserRoleAssignment.objects.create(user=user,role=role)
+        UserGroupMembership.objects.create(user=user,group=role)
     state = {'username':user.userName,'password':password,'id':user.id,'role_id':role.id}
     STATE.write_text(json.dumps(state)); STATE.chmod(0o600)
     status, data = request(f'/api/plugins/training-core/projects/{PROJECT}/members/add',login(accounts['admin']),{'user_id':user.id,'role':'viewer'})

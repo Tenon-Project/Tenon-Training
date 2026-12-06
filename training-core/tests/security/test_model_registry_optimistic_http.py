@@ -140,11 +140,11 @@ def test_model_registry_child_routes_resolve_project_scope() -> None:
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize('action', ['approve', 'reject'])
-def test_model_promotion_review_uses_actual_http_reviewer(action: str) -> None:
+def test_model_promotion_review_uses_actual_http_reviewer(action: str, monkeypatch) -> None:
     """真实 HTTP 请求必须由独立审批人完成，拒绝请求者借用他人身份。"""
-    import json
-    from src.apps.core.approval.models import ApprovalRequest
-    from src.plugin_sdk.system.approval_review import APPROVAL_OWNER_CONTEXT_KEY
+    monkeypatch.setattr('src.apps.core.guard.services.policy.get_preset', lambda: 'standard')
+    monkeypatch.setattr('src.apps.core.guard.services.routing.get_preset', lambda: 'standard')
+    from src.apps.core.guard.models import GuardRequest, GuardVote
 
     suffix = uuid.uuid4().hex[:8]
     requester, requester_token = bootstrap_plain_user(username='model-owner-' + suffix)
@@ -173,11 +173,10 @@ def test_model_promotion_review_uses_actual_http_reviewer(action: str) -> None:
         assert response.status_code == 200, response.content
         submitted = response.json()['data']
     assert submitted['state'] == 'pending'
-    host = ApprovalRequest.objects.get(execution_task_uuid=key)
-    context = json.loads(host.pending_context)
-    assert context[APPROVAL_OWNER_CONTEXT_KEY] == 'training-core'
-    assert context['project_id'] == str(project.id)
-    assert reviewer.id in host.reviewers.values_list('reviewer_id', flat=True)
+    host = GuardRequest.objects.get(id=submitted['approval_id'])
+    assert host.payload['owner_plugin_id'] == 'training-core'
+    assert host.payload['context']['project_id'] == str(project.id)
+    assert host.payload['context']['version_id'] == version['id']
     path = f"/api/plugins/training-core/promotion-requests/{submitted['id']}/{action}"
     body = {'expected_updated_at': submitted['updated_at']}
     if action == 'reject':
@@ -192,5 +191,10 @@ def test_model_promotion_review_uses_actual_http_reviewer(action: str) -> None:
     assert result.json()['data']['state'] == state
     assert result.json()['data']['approved_by_user_id'] == reviewer.id
     host.refresh_from_db()
-    assert host.status == state and host.resolved_by_id == reviewer.id
+    assert host.status == state
+    assert GuardVote.objects.filter(
+        stage__request=host,
+        user_id=reviewer.id,
+        decision='approve' if action == 'approve' else 'reject',
+    ).exists()
     assert detail()['stage'] == ('prod' if action == 'approve' else 'staging')

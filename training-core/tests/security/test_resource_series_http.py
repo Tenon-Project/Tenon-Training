@@ -27,13 +27,13 @@ RESOURCE_PATH = '/api/plugins/training-core/jobs/{job_id}/resource-series'
 def _grant_job_read(user) -> None:
     """给用户授予任务只读权限，把失败点隔离到归属校验。"""
     from src.apps.permission_manager.models import (
+        GroupPermissionNode,
         PermissionCode,
-        Role,
-        RolePermissionAssignment,
-        UserRoleAssignment,
+        PermissionGroup,
+        UserGroupMembership,
     )
 
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key='training_resource_reader',
         defaults={
             'name': 'training_resource_reader',
@@ -45,8 +45,12 @@ def _grant_job_read(user) -> None:
         code='plugin.training-core.job.read',
         defaults={'module_id': 'training-core', 'risk_level': 'normal'},
     )
-    RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=user, role=role)
+    GroupPermissionNode.objects.get_or_create(
+        group=role,
+        node=perm.code,
+        defaults={'value': True},
+    )
+    UserGroupMembership.objects.get_or_create(user=user, group=role)
 
 
 def _submit_job(owner) -> str:

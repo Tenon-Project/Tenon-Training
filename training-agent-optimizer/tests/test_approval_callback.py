@@ -1,95 +1,93 @@
-"""Tests for approval callback replay of gated agent writes."""
+"""Guard 执行器重放已批准 Agent 写操作的正向与反向测试。"""
 
 from unittest.mock import MagicMock
 
 
-def test_approval_callback_replays_approved_submit(monkeypatch):
-    from backend.services import approval_callback as cb
+def _context(operation: str, *, args: dict | None = None, actor: dict | None = None):
+    from src.plugin_sdk import guard
 
-    plugin = MagicMock()
-    requests = (
-        {
-            "approval_id": "appr-1",
-            "subject_type": "training.submit_job",
-            "pending_context": {
-                "operation": "training.submit_job",
-                "args": {"project_id": "proj-1", "name": "job"},
-                "actor_context": {"user_id": 1},
+    return guard.ExecuteContext(
+        guard_id="guard-1",
+        revision=1,
+        kind_id=f"plugin:training-agent-optimizer/{operation}",
+        payload={
+            "operation": f"training.{operation}",
+            "resource_id": "proj-1",
+            "context": {
+                "operation": f"training.{operation}",
+                "args": args or {},
+                "actor_context": actor or {"user_id": 1},
             },
         },
+        payload_hash="a" * 64,
+        actor_user_id=1,
+        approved_by=(1,),
+        idempotency_key="guard-1:1",
     )
+
+
+def _handlers():
+    from src.apps.plugin.core.sandbox import enter_plugin_context, exit_plugin_context
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[1])
+    token = enter_plugin_context("training-agent-optimizer", [], root, True)
+    try:
+        from backend import guard_handlers
+    finally:
+        exit_plugin_context(token)
+    return guard_handlers
+
+
+def test_submit_job_executor_replays_approved_submit(monkeypatch):
+    handlers = _handlers()
+    plugin = MagicMock()
     calls = []
 
-    monkeypatch.setattr(cb, "get_plugin", lambda plugin_id: plugin)
-    monkeypatch.setattr(cb.approval_service, "list_approved_unresumed", lambda **kwargs: requests)
-    monkeypatch.setattr(cb.approval_service, "mark_resumed", lambda approval_id: calls.append(approval_id) or True)
-    monkeypatch.setattr(cb, "execute_approved_operation", lambda *args: {"success": True, "job": {"id": "job-1"}})
+    monkeypatch.setattr(handlers, "get_plugin", lambda plugin_id: plugin)
+    monkeypatch.setattr(
+        handlers,
+        "execute_approved_operation",
+        lambda *args: calls.append(args) or {"success": True, "job": {"id": "job-1"}},
+    )
 
-    result = cb.approval_callback_handler({"limit": 5})
+    result = handlers._execute_submit_job(
+        _context("submit_job", args={"project_id": "proj-1", "name": "job"})
+    )
 
-    assert result["success"] is True
-    assert result["processed"] == 1
-    assert result["replayed"] == 1
-    assert calls == ["appr-1"]
-
-
-def test_approval_callback_does_not_mark_failed_replay(monkeypatch):
-    from backend.services import approval_callback as cb
-
-    request = {
-        "approval_id": "appr-2",
-        "subject_type": "training.kill_job",
-        "pending_context": {
-            "operation": "training.kill_job",
-            "args": {"job_id": "job-missing"},
-            "actor_context": {"user_id": 1},
-        },
-    }
-
-    monkeypatch.setattr(cb, "get_plugin", lambda plugin_id: MagicMock())
-    monkeypatch.setattr(cb.approval_service, "list_approved_unresumed", lambda **kwargs: (request,))
-    monkeypatch.setattr(cb.approval_service, "mark_resumed", lambda approval_id: (_ for _ in ()).throw(AssertionError("must not mark")))
-    monkeypatch.setattr(cb, "execute_approved_operation", lambda *args: {"success": False, "error": "job_not_found"})
-
-    result = cb.approval_callback_handler({})
-
-    assert result["success"] is False
-    assert result["failed"] == 1
-    assert result["details"][0]["error"] == "job_not_found"
+    assert result.ok is True
+    assert result.status == "succeeded"
+    assert result.detail["result"]["job"]["id"] == "job-1"
+    assert calls and calls[0][1] == "training.submit_job"
 
 
-def test_approval_callback_skips_already_resumed_race(monkeypatch):
-    from backend.services import approval_callback as cb
+def test_kill_job_executor_surfaces_business_failure(monkeypatch):
+    handlers = _handlers()
 
-    request = {
-        "approval_id": "appr-3",
-        "subject_type": "training.submit_job",
-        "pending_context": {
-            "operation": "training.submit_job",
-            "args": {"project_id": "proj-1", "name": "job"},
-            "actor_context": {"user_id": 1},
-        },
-    }
+    monkeypatch.setattr(handlers, "get_plugin", lambda plugin_id: MagicMock())
+    monkeypatch.setattr(
+        handlers,
+        "execute_approved_operation",
+        lambda *args: {"success": False, "error": "job_not_found"},
+    )
 
-    monkeypatch.setattr(cb, "get_plugin", lambda plugin_id: MagicMock())
-    monkeypatch.setattr(cb.approval_service, "list_approved_unresumed", lambda **kwargs: (request,))
-    monkeypatch.setattr(cb.approval_service, "mark_resumed", lambda approval_id: False)
-    monkeypatch.setattr(cb, "execute_approved_operation", lambda *args: {"success": True})
+    result = handlers._execute_kill_job(_context("kill_job", args={"job_id": "job-missing"}))
 
-    result = cb.approval_callback_handler({})
-
-    assert result["success"] is True
-    assert result["replayed"] == 0
-    assert result["skipped"] == 1
-    assert result["details"][0]["error"] == "already_resumed_or_unavailable"
+    assert result.ok is False
+    assert result.status == "failed"
+    assert result.detail["error"] == "job_not_found"
 
 
-def test_approval_callback_returns_plugin_unavailable(monkeypatch):
-    from backend.services import approval_callback as cb
+def test_executor_fails_closed_when_plugin_unavailable(monkeypatch):
+    handlers = _handlers()
 
-    monkeypatch.setattr(cb, "get_plugin", lambda plugin_id: (_ for _ in ()).throw(RuntimeError("missing")))
+    monkeypatch.setattr(
+        handlers,
+        "get_plugin",
+        lambda plugin_id: (_ for _ in ()).throw(RuntimeError("missing")),
+    )
 
-    result = cb.approval_callback_handler({})
+    result = handlers._execute_submit_job(_context("submit_job"))
 
-    assert result["success"] is False
-    assert result["error"] == "plugin_unavailable"
+    assert result.ok is False
+    assert result.detail["error"] == "approved_operation_failed"

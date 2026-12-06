@@ -1,4 +1,4 @@
-"""数据集删除审批回调的闭环、幂等与 IDOR 回归。"""
+"""数据集删除的执行器重放闭环、幂等与 IDOR 回归。"""
 from __future__ import annotations
 
 import uuid
@@ -31,32 +31,21 @@ def _request(*, operation: str, subject_id, requester_id: int, project_id, datas
     }
 
 
-def _wire_approved_callback(monkeypatch, requests, mark_results=(True,)):
-    import src.plugin_sdk.services.approval as approval_service
-
-    resumed: list[str] = []
-
-    def mark_resumed(approval_id):
-        index = len(resumed)
-        resumed.append(str(approval_id))
-        return mark_results[min(index, len(mark_results) - 1)]
+def _wire_approved(monkeypatch) -> None:
+    from backend.services import approval_gate
 
     monkeypatch.setattr(
-        approval_service,
-        "list_approved_unresumed",
-        lambda **kwargs: requests,
-    )
-    monkeypatch.setattr(
-        approval_service,
+        approval_gate,
         "get_decision",
-        lambda approval_id: {"approval_id": approval_id, "decision": "approved", "status": "approved"},
+        lambda approval_id: approval_gate.DecisionResult(
+            status=approval_gate.STATUS_APPROVED,
+            approval_id=str(approval_id),
+        ),
     )
-    monkeypatch.setattr(approval_service, "mark_resumed", mark_resumed)
-    return resumed
 
 
 @pytest.mark.django_db(transaction=True)
-def test_approved_dataset_delete_callback_physically_deletes_and_recovers_after_mark_failure(monkeypatch):
+def test_approved_dataset_delete_replay_physically_deletes_and_is_idempotent(monkeypatch):
     project = F.make_project(owner_user_id=2001)
     version = F.make_dataset_version(project_id=project.id, created_by_id=2001)
     request = _request(
@@ -66,20 +55,19 @@ def test_approved_dataset_delete_callback_physically_deletes_and_recovers_after_
         project_id=project.id,
         dataset_id=version.dataset_id,
     )
-    resumed = _wire_approved_callback(monkeypatch, [request], mark_results=(False, True))
+    _wire_approved(monkeypatch)
 
-    from backend.services.approval_callback import approval_callback_handler
+    from backend.services.approval_callback import replay_approved_dataset_delete
 
-    first = approval_callback_handler({"limit": 50})
-    second = approval_callback_handler({"limit": 50})
+    first = replay_approved_dataset_delete(request)
+    second = replay_approved_dataset_delete(request)
 
     Dataset = F.get_model("Dataset")
     DatasetVersion = F.get_model("DatasetVersion")
     JobOutboxEvent = F.get_model("JobOutboxEvent")
     assert first["success"] is True
-    assert first["skipped"] == 1
     assert second["success"] is True
-    assert second["replayed"] == 1
+    assert second["state"] == "already_deleted"
     assert not Dataset.objects.filter(id=version.dataset_id).exists()
     assert not DatasetVersion.objects.filter(id=version.id).exists()
     events = JobOutboxEvent.objects.filter(
@@ -87,11 +75,10 @@ def test_approved_dataset_delete_callback_physically_deletes_and_recovers_after_
         event_type="training.dataset.deleted",
     )
     assert events.count() == 1
-    assert resumed == [request["approval_id"], request["approval_id"]]
 
 
 @pytest.mark.django_db(transaction=True)
-def test_approved_dataset_version_callback_rejects_non_member_and_accepts_matching_owner(monkeypatch):
+def test_approved_dataset_version_replay_rejects_non_member_and_accepts_matching_owner(monkeypatch):
     project = F.make_project(owner_user_id=2002)
     version = F.make_dataset_version(project_id=project.id, created_by_id=2002)
     request = _request(
@@ -102,21 +89,19 @@ def test_approved_dataset_version_callback_rejects_non_member_and_accepts_matchi
         dataset_id=version.dataset_id,
         version_id=version.id,
     )
-    _wire_approved_callback(monkeypatch, [request])
+    _wire_approved(monkeypatch)
 
-    from backend.services.approval_callback import approval_callback_handler
+    from backend.exceptions import IDORError
+    from backend.services.approval_callback import replay_approved_dataset_delete
 
-    denied = approval_callback_handler()
+    with pytest.raises(IDORError):
+        replay_approved_dataset_delete(request)
     DatasetVersion = F.get_model("DatasetVersion")
-    assert denied["success"] is False
-    assert denied["failed"] == 1
-    assert denied["details"][0]["error"] == "resource_state_or_permission_changed"
     assert DatasetVersion.objects.filter(id=version.id).exists()
 
     request["requester_id"] = 2002
-    accepted = approval_callback_handler()
+    accepted = replay_approved_dataset_delete(request)
     assert accepted["success"] is True
-    assert accepted["replayed"] == 1
     assert not DatasetVersion.objects.filter(id=version.id).exists()
 
 

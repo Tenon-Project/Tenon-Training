@@ -170,7 +170,7 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
     ] == "plugin.training-workspace.workspace.write"
     assert routes[
         ("projects/<uuid:project_id>/runtime-templates", ("GET",))
-    ] == "managePlugins"
+    ] == "plugin.manage"
     assert routes[("runtime-template-releases", ("GET",))] == (
         "plugin.training-workspace.workspace.template.manage"
     )
@@ -186,21 +186,21 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
     assert routes[
         ("runtime-template-releases/<uuid:template_id>/transition", ("POST",))
     ] == "plugin.training-workspace.workspace.template.manage"
-    assert routes[(base, ("GET",))] == "managePlugins"
-    assert routes[(base, ("POST",))] == "managePlugins"
+    assert routes[(base, ("GET",))] == "plugin.manage"
+    assert routes[(base, ("POST",))] == "plugin.manage"
     assert routes[
         (f"{base}/<uuid:workspace_id>/start", ("POST",))
-    ] == "managePlugins"
+    ] == "plugin.manage"
     assert routes[
         (f"{base}/<uuid:workspace_id>/resize", ("POST",))
-    ] == "managePlugins"
+    ] == "plugin.manage"
     assert not any(
         str(item.get("path", "")).startswith("inference/broker/")
         for item in manifest.get("api_routes") or []
     )
     assert routes[
         (f"{base}/<uuid:workspace_id>/delete", ("POST",))
-    ] == "managePlugins"
+    ] == "plugin.manage"
     assert routes[
         (f"{base}/<uuid:workspace_id>/activity", ("POST",))
     ] == "plugin.training-workspace.workspace.write"
@@ -209,7 +209,7 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
     ] == "plugin.training-workspace.workspace.write"
     assert routes[
         (f"{base}/<uuid:workspace_id>/traffic", ("GET",))
-    ] == "managePlugins"
+    ] == "plugin.manage"
     assert routes[("inference/providers", ("GET",))] == (
         "plugin.training-workspace.workspace.inference.use"
     )
@@ -276,7 +276,7 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
         "/plugins/training-workspace/sessions"
     )
     assert pages["WorkspaceManager"]["required_permission"] == (
-        "managePlugins"
+        "plugin.manage"
     )
     # 编辑会话运行管理是系统级管理员页面（跨项目会话总览），
     # 挂在训练中心的 Workspace 运行时分组下。

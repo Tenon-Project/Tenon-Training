@@ -10,7 +10,7 @@
       "path": "pools/quota-catalog",
       "methods": ["GET"],
       "handler": "_r_pool_quota_catalog",
-      "required_permission": "managePlugins",
+      "required_permission": "plugin.manage",
       "description_i18n": {
         "zh-CN": "列出管理员可查看的活动用户与未归档项目范围。",
         "en": "Lists active user and non-archived project scopes visible to an administrator."
@@ -38,7 +38,7 @@
       "path": "pools/quota-overview",
       "methods": ["GET"],
       "handler": "_r_pool_quota_overview",
-      "required_permission": "managePlugins",
+      "required_permission": "plugin.manage",
       "description_i18n": {
         "zh-CN": "读取指定用户在指定项目范围内的额度策略、训练作业、GPU 库存、Runtime 与持久化存储事实。",
         "en": "Reads quota policy, training-job, GPU-inventory, Runtime, and persistent-storage facts for a selected user and project."

@@ -244,13 +244,3 @@ def _audit_training_agent_curve_analyzed():
 )
 def _audit_training_agent_hpo_proposed():
     return None
-
-
-@scheduler_job(
-    schedule={"interval_seconds": 30},
-    id="approval-callback",
-    task_type="training_agent_optimizer.approval_callback",
-    payload={},
-)
-def _scheduler_job_approval_callback():
-    return None

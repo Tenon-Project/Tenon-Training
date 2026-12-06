@@ -6,7 +6,7 @@ import uuid
 
 from src.plugin_sdk.errors import PluginConflictError, PluginPermissionError, PluginUnavailableError, PluginNotFoundError
 from src.plugin_sdk.runtime import get_actor_user_id
-from src.plugin_sdk.system.approval_review import ApprovalReviewDecision, ApprovalReviewRequest, ApprovalReviewScope
+from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
 
 from ..dtos import ActorContext
 from ..exceptions import Conflict, IDORError, NotFound, ValidationError, UpstreamUnavailable
@@ -33,38 +33,69 @@ def repo() -> ModelRegistryRepository:
 
 def _review_promotion_approval(
     promotion: ModelPromotionRecord, *, decision: str, actor_user_id: int, reason: str = '', submit_pending: bool = True,
-) -> ApprovalReviewDecision:
-    """通过宿主公共能力处理真实审批，禁止继承或替换其他审批人身份。"""
+) -> BusinessApprovalDecision:
+    """通过 Guard 业务审批处理模型晋级，禁止继承或替换其他审批人身份。"""
     if decision not in {'approved', 'rejected'} or get_actor_user_id(default=None) != actor_user_id:
         raise IDORError()
     if not promotion.approval_id:
         raise UpstreamUnavailable(code='training.model.approval_unavailable')
     try:
-        scope = ApprovalReviewScope(
-            promotion.approval_id, f'training.model.promote:{promotion.from_stage}->{promotion.to_stage}',
-            promotion.version_id, promotion.project_id, promotion.requested_by_user_id,
-        )
-        client = facade._get_plugin().ctx.approval_review
-        result = client.get_decision(scope)
-        if type(result) is not ApprovalReviewDecision or result.approval_id != promotion.approval_id:
+        client = facade._get_plugin().ctx.business_approval
+        result = client.status(promotion.approval_id, any_requester=True)
+        if result.approval_id != promotion.approval_id:
             raise TypeError('approval decision receipt is invalid')
+        expected_operation = (
+            f'training.model.promote:{promotion.from_stage}->{promotion.to_stage}'
+        )
+        context = result.pending_context
+        if (
+            result.operation != expected_operation
+            or result.resource_id != promotion.version_id
+            or result.requester_user_id != promotion.requested_by_user_id
+            or str(context.get('project_id') or promotion.project_id) != promotion.project_id
+            or str(context.get('version_id') or promotion.version_id) != promotion.version_id
+        ):
+            raise PluginPermissionError('审批绑定与晋级对象不一致')
         if not submit_pending:
-            return result
-        if result.status == 'pending':
-            result = client.decide(ApprovalReviewRequest(scope, decision == 'approved', reason))
+            return _promotion_decision(result, actor_user_id)
+        if result.pending:
+            result = client.decide(
+                promotion.approval_id,
+                approved=decision == 'approved',
+                note=reason,
+            )
     except PluginPermissionError as error:
         raise IDORError() from error
     except PluginConflictError as error:
         raise Conflict(code='training.model.approval_conflict') from error
     except (PluginUnavailableError, PluginNotFoundError, ValueError, TypeError, RuntimeError) as error:
         raise UpstreamUnavailable(code='training.model.approval_unavailable') from error
-    if type(result) is not ApprovalReviewDecision or result.approval_id != promotion.approval_id:
+    if result.unavailable:
         raise UpstreamUnavailable(code='training.model.approval_unavailable')
-    if result.status == 'pending':
+    mapped = _promotion_decision(result, actor_user_id)
+    if mapped.status == 'pending':
         raise Conflict(code='training.model.approval_pending')
-    if result.status != decision:
+    if mapped.status != decision:
         raise Conflict(code='training.model.approval_conflict')
-    return result
+    return mapped
+
+
+def _promotion_decision(
+    result: BusinessApprovalDecision,
+    actor_user_id: int,
+) -> BusinessApprovalDecision:
+    """把 Guard 公共状态映射为模型晋级审批状态。"""
+    status = 'pending'
+    if result.approved:
+        status = 'approved'
+    elif result.denied:
+        status = 'rejected'
+    return BusinessApprovalDecision(
+        approval_id=result.approval_id,
+        status=status,
+        resolution_note=result.resolution_note or result.reason,
+        resolved_by_user_id=result.resolved_by_user_id or (actor_user_id if status != 'pending' else 0),
+    )
 
 
 def visible_model(actor: ActorContext, project_id: str, model_id: str):
@@ -443,7 +474,15 @@ def high_risk_transition(actor, version, to_stage, reason, approval_token):
         resource_id=version.id, requester_user_id=actor.user_id,
         reason=reason or f'模型版本 {version.id} 从 {version.stage} 晋级到 {to_stage}',
         urgency='high', idempotency_token=key,
-        pending_context={'project_id': version.project_id, 'version_id': version.id, 'from_stage': version.stage, 'to_stage': to_stage},
+        pending_context={
+            'project_id': version.project_id,
+            'version_id': version.id,
+            'from_stage': version.stage,
+            'to_stage': to_stage,
+            'idempotency_key': key,
+            'reason': reason,
+            'actor_is_superuser': bool(actor.is_superuser),
+        },
     )
     state = decision.status
     if decision.denied:

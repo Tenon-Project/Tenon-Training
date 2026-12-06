@@ -46,7 +46,6 @@ F1_REMAINING_EXPECTATIONS = {
     "training-agent-optimizer": {
         "events": 3,
         "audit_actions": 6,
-        "scheduler_jobs": 1,
         "plugin_hooks": 1,
     },
     "training-scheduler": {
@@ -111,6 +110,8 @@ def test_f1_remaining_plugins_keep_effective_business_definitions(plugin_id, exp
             assert raw.get(key), f"{plugin_id}:{key} must remain a load-time declaration"
             continue
         assert key not in raw
+    if plugin_id == "training-agent-optimizer":
+        assert not effective.get("scheduler_jobs")
         assert len(hook_manifest.get(key) or []) == expected[key]
 
     for route in effective.get("api_routes") or []:

@@ -55,7 +55,6 @@ class WorkerHandlerRegistrationTests(TestCase):
         "AUTO_RETRY_TASK_TYPE": "training_core.scan_auto_retries",
         "BUDGET_ALERT_SCAN_TASK_TYPE": "training_core.scan_budget_alerts",
         "JOB_STALL_ALERT_SCAN_TASK_TYPE": "training_core.scan_job_stall_alerts",
-        "APPROVAL_CALLBACK_TASK_TYPE": "training_core.approval_callback",
         "WEBHOOK_TASK_TYPE": "training_core.deliver_webhook",
         "RETRY_EXHAUSTION_ALERT_SCAN_TASK_TYPE": "training_core.scan_retry_exhaustion_alerts",
         "DATASET_INDEX_TASK_TYPE": "training_core.dataset_index",

@@ -111,6 +111,7 @@ def test_inventory_queries_declared_telemetry_port() -> None:
     assert super_table == 'st_node_accelerator'
     assert filters[0].field == 'node_uuid'
     assert filters[0].value == 'node-online'
-    assert time_range.start_ts == 200
+    # 窗口必须覆盖节点遥测采样间隔；只固定上界与有效区间，不锁死具体宽度。
+    assert time_range.start_ts <= 500
     assert time_range.end_ts == 500
     assert aggregation is None

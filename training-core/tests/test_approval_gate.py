@@ -1,14 +1,26 @@
-"""Approval gate tests for core approval SDK integration."""
+"""Approval gate tests for the Guard business approval SDK bridge."""
 from __future__ import annotations
 
 import time
 
+from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
+
 from backend.services import approval_gate as G
 
 
+def _decision(status: str, approval_id: str = "A1", note: str = "", reason: str = "") -> BusinessApprovalDecision:
+    """构造审批门控测试使用的 Guard 决策。"""
+    return BusinessApprovalDecision(
+        approval_id=approval_id,
+        status=status,
+        resolution_note=note,
+        reason=reason,
+    )
+
+
 def test_unavailable_when_call_raises(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
-    monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: (_ for _ in ()).throw(RuntimeError('boom')))
+    import src.plugin_sdk.services.business_approval as approval_service
+    monkeypatch.setattr(approval_service, 'request', lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom')))
 
     result = G.request_approval(
         operation='training.delete.project',
@@ -22,8 +34,12 @@ def test_unavailable_when_call_raises(monkeypatch):
 
 
 def test_terminal_approved_returned_immediately(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
-    monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {'approval_id': 'A1', 'decision': 'approved', 'resolution_note': 'ok'})
+    import src.plugin_sdk.services.business_approval as approval_service
+    monkeypatch.setattr(
+        approval_service,
+        'request',
+        lambda *_a, **_kw: _decision('approved', 'A1', note='ok'),
+    )
 
     result = G.request_approval(
         operation='training.delete.experiment',
@@ -37,8 +53,12 @@ def test_terminal_approved_returned_immediately(monkeypatch):
 
 
 def test_denied_propagated(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
-    monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {'approval_id': 'A2', 'decision': 'denied', 'resolution_note': 'no'})
+    import src.plugin_sdk.services.business_approval as approval_service
+    monkeypatch.setattr(
+        approval_service,
+        'request',
+        lambda *_a, **_kw: _decision('denied', 'A2', note='no'),
+    )
 
     result = G.request_approval(
         operation='training.delete.dataset',
@@ -52,8 +72,12 @@ def test_denied_propagated(monkeypatch):
 
 
 def test_pending_returns_approval_id_for_polling(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
-    monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: {'approval_id': 'A3', 'decision': 'pending'})
+    import src.plugin_sdk.services.business_approval as approval_service
+    monkeypatch.setattr(
+        approval_service,
+        'request',
+        lambda *_a, **_kw: _decision('pending', 'A3'),
+    )
 
     result = G.request_approval(
         operation='training.delete.envpreset',
@@ -67,9 +91,14 @@ def test_pending_returns_approval_id_for_polling(monkeypatch):
 
 
 def test_idempotency_token_forwarded(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
+    import src.plugin_sdk.services.business_approval as approval_service
     captured = {}
-    monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: captured.update(kwargs) or {'approval_id': 'A4', 'decision': 'approved'})
+
+    def _request(request):
+        captured['request'] = request
+        return _decision('approved', 'A4')
+
+    monkeypatch.setattr(approval_service, 'request', _request)
 
     G.request_approval(
         operation='training.delete.dataset_version',
@@ -79,24 +108,24 @@ def test_idempotency_token_forwarded(monkeypatch):
         timeout_seconds=0,
     )
 
-    assert captured.get('idempotency_token') == 'tok-xyz'
+    assert captured['request'].idempotency_token == 'tok-xyz'
 
 
 def test_pending_then_approved_via_polling(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
+    import src.plugin_sdk.services.business_approval as approval_service
     state = {'n': 0}
 
-    def _request(**kwargs):
-        return {'approval_id': 'POLL-1', 'decision': 'pending'}
+    def _request(_request):
+        return _decision('pending', 'POLL-1')
 
-    def _get(approval_id):
+    def _get(approval_id, **_kwargs):
         state['n'] += 1
         if state['n'] >= 2:
-            return {'approval_id': approval_id, 'decision': 'approved'}
-        return {'approval_id': approval_id, 'decision': 'pending'}
+            return _decision('approved', approval_id)
+        return _decision('pending', approval_id)
 
-    monkeypatch.setattr(approval_service, 'request_decision', _request)
-    monkeypatch.setattr(approval_service, 'get_decision', _get)
+    monkeypatch.setattr(approval_service, 'request', _request)
+    monkeypatch.setattr(approval_service, 'status', _get)
 
     result = G.request_approval(
         operation='training.delete.project',
@@ -111,8 +140,8 @@ def test_pending_then_approved_via_polling(monkeypatch):
 
 
 def test_get_decision_returns_unavailable_on_exception(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
-    monkeypatch.setattr(approval_service, 'get_decision', lambda approval_id: (_ for _ in ()).throw(RuntimeError('boom')))
+    import src.plugin_sdk.services.business_approval as approval_service
+    monkeypatch.setattr(approval_service, 'status', lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError('boom')))
 
     result = G.get_decision('any-id')
 
@@ -120,9 +149,14 @@ def test_get_decision_returns_unavailable_on_exception(monkeypatch):
 
 
 def test_request_approval_default_does_not_block_on_pending(monkeypatch):
-    import src.plugin_sdk.services.approval as approval_service
+    import src.plugin_sdk.services.business_approval as approval_service
     calls = []
-    monkeypatch.setattr(approval_service, 'request_decision', lambda **kwargs: calls.append(kwargs) or {'approval_id': 'a-1', 'decision': 'pending'})
+
+    def _request(request):
+        calls.append(request)
+        return _decision('pending', 'a-1')
+
+    monkeypatch.setattr(approval_service, 'request', _request)
 
     t0 = time.monotonic()
     result = G.request_approval(

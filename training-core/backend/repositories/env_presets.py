@@ -460,12 +460,12 @@ class EnvPresetRepository:
         approval_id: str,
         project_id: str,
     ) -> bool:
-        """确认一次已提交的删除事务，供审批回调崩溃恢复使用。
+        """确认一次已提交的删除事务，供 Guard 执行器重放恢复使用。
 
-        物理删除和删除 outbox 必须在同一个插件事务中提交。回调在提交后、
-        ``mark_resumed`` 前崩溃时，下一次重放看不到主体，但可以用同一审批
-        ID 的 outbox 记录证明删除已经完成，从而安全地完成审批标记；没有这
-        个证明时不能把任意缺失资源当成成功，避免 IDOR/错误请求被吞掉。
+        物理删除和删除 outbox 必须在同一个插件事务中提交。执行器在审批
+        派发后重放时可能看不到主体，但可以用同一审批 ID 的 outbox 记录证明
+        删除已经完成，从而安全地按幂等成功收敛；没有这个证明时不能把任意
+        缺失资源当成成功，避免 IDOR/错误请求被吞掉。
         """
         if not aggregate_id or not event_type or not approval_id or not project_id:
             return False

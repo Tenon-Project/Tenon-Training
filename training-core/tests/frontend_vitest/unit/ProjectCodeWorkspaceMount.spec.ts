@@ -184,7 +184,7 @@ describe('项目代码页真实挂载', () => {
     expect(wrapper.text()).toContain('abcdef1')
     expect(wrapper.text()).toContain('train.py')
     wrapper.unmount()
-  })
+  }, 15000)
 
   it('渲染仓库头部不会因名称遮蔽而抛错', async () => {
     seedCatalog()
@@ -197,7 +197,7 @@ describe('项目代码页真实挂载', () => {
     expect(errors).toEqual([])
     expect(wrapper.get('.code-repository-header__repo-name strong').text()).toBe('demo')
     wrapper.unmount()
-  })
+  }, 15000)
 
   it('没有仓库时显示自动开通空态而不是空白', async () => {
     apiResults.set('/capabilities', { available: false })

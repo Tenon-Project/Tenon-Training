@@ -38,15 +38,20 @@ def confirmed_host_decision(monkeypatch: pytest.MonkeyPatch) -> None:
     """为纯领域用例提供已由宿主确认的终态，身份边界由 HTTP 与宿主用例验证。"""
     from backend.services import approval_gate, model_registry_operations
     from backend.repositories.model_registry import ModelPromotionRecord
-    from src.plugin_sdk.system.approval_review import ApprovalReviewDecision
+    from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
 
     def pending(**_kwargs: object) -> approval_gate.DecisionResult:
         """给领域状态机提供规范且独立的待审批标识。"""
         return approval_gate.DecisionResult(status='pending', approval_id=str(uuid.uuid4()))
 
-    def confirmed(promotion: ModelPromotionRecord, *, decision: str, actor_user_id: int, reason: str = '', submit_pending: bool = True) -> ApprovalReviewDecision:
+    def confirmed(promotion: ModelPromotionRecord, *, decision: str, actor_user_id: int, reason: str = '', submit_pending: bool = True) -> BusinessApprovalDecision:
         """表示其他真实审批人已处理的决定，不模拟宿主审批投票。"""
-        return ApprovalReviewDecision(promotion.approval_id or str(uuid.uuid4()), decision if submit_pending else 'pending', 1002 if submit_pending else 0, reason)
+        return BusinessApprovalDecision(
+            approval_id=promotion.approval_id or str(uuid.uuid4()),
+            status=decision if submit_pending else 'pending',
+            resolution_note=reason,
+            resolved_by_user_id=1002 if submit_pending else 0,
+        )
 
     monkeypatch.setattr(approval_gate, 'request_approval', pending)
     monkeypatch.setattr(model_registry_operations, '_review_promotion_approval', confirmed)
@@ -1043,12 +1048,21 @@ class TestPromotionRequest:
 
 @pytest.mark.django_db(transaction=True)
 class TestHostApprovalSync:
-    """通过实际宿主公共服务验证模型晋级，不替换审批人身份。"""
+    """通过 Guard 业务审批验证模型晋级，不替换审批人身份。"""
 
     def _case(self, monkeypatch: pytest.MonkeyPatch, *, missing_host: bool = False):
         """创建真实账号、独立审批人和绑定当前模型的待审批请求。"""
-        from src.apps.core.approval.models import ApprovalRequest, ApprovalReviewer
-        from src.plugin_sdk.system.approval_review import APPROVAL_OWNER_CONTEXT_KEY
+        import hashlib
+        monkeypatch.setattr('src.apps.core.guard.services.policy.get_preset', lambda: 'standard')
+        monkeypatch.setattr('src.apps.core.guard.services.routing.get_preset', lambda: 'standard')
+        from src.apps.core.guard.canonical import payload_hash as compute_payload_hash
+        from src.apps.core.guard.models import (
+            GuardAssignment,
+            GuardRequest,
+            GuardStage,
+            GuardVote,
+        )
+        from src.plugin_sdk.system.approval_execution import canonical_hook_payload
         from training_core_test_security import bootstrap_plain_user, grant_permissions
         from backend.services import approval_gate
         from training_core_approval_fixtures import promotion_invocation
@@ -1064,22 +1078,52 @@ class TestHostApprovalSync:
         version = svc.create_model_version(F.actor(owner.id), str(project.id), model['id'])
         svc.transition_stage(F.actor(owner.id), str(project.id), version['id'], to_stage='dev')
         svc.transition_stage(F.actor(owner.id), str(project.id), version['id'], to_stage='staging')
-        hosts = {}
+        hosts: dict[str, str] = {}
 
         def gate(**values):
-            """每个确认意图创建独立、由真实宿主审批人处理的审批记录。"""
+            """每个确认意图创建独立、由真实审批人处理的 Guard 审批。"""
             if missing_host:
                 return approval_gate.DecisionResult(status='pending', approval_id='')
             key = values['idempotency_token']
             if key not in hosts:
-                host = ApprovalRequest.objects.create(
-                    subject_type=values['operation'], subject_id=values['resource_id'],
-                    requester_id=values['requester_user_id'],
-                    execution_task_uuid=key,
-                    pending_context=json.dumps({**values['pending_context'], APPROVAL_OWNER_CONTEXT_KEY: 'training-core'}),
+                context = dict(values.get('pending_context') or {})
+                canonical = canonical_hook_payload(context)
+                payload = {
+                    'operation': values['operation'],
+                    'resource_id': values['resource_id'],
+                    'owner_plugin_id': 'training-core',
+                    'requester_user_id': values['requester_user_id'],
+                    'idempotency_token': values['idempotency_token'],
+                    'payload_digest': hashlib.sha256(canonical.encode('utf-8')).hexdigest(),
+                    'context': json.loads(canonical),
+                }
+                approved_ids = [reviewer.id]
+                host = GuardRequest.objects.create(
+                    kind_id='plugin:training-core/model_promotion',
+                    requester_kind='user',
+                    requester_user_id=values['requester_user_id'],
+                    scope_kind='system',
+                    scope_id='plugin',
+                    risk=3,
+                    payload=payload,
+                    payload_hash=compute_payload_hash(payload),
+                    policy_snapshot={'outcome': 'approval', 'stages': [], 'allow_self_approval': False},
+                    status='pending',
+                    idempotency_key='plugin-approval:' + key,
+                    summary='模型晋级审批',
                 )
-                ApprovalReviewer.objects.create(request=host, reviewer_id=reviewer.id)
-                hosts[key] = str(host.uuid)
+                stage = GuardStage.objects.create(
+                    request=host, revision=1, index=0, quorum='n', required=1,
+                    sources=[], status='active',
+                )
+                for reviewer_id in approved_ids:
+                    GuardAssignment.objects.create(stage=stage, user_id=reviewer_id, kind='dynamic')
+                hosts[key] = str(host.id)
+            host = GuardRequest.objects.get(id=hosts[key])
+            if host.status == 'approved':
+                return approval_gate.DecisionResult(status='approved', approval_id=hosts[key])
+            if host.status in {'rejected', 'withdrawn', 'invalidated', 'cancelled', 'errored'}:
+                return approval_gate.DecisionResult(status='denied', approval_id=hosts[key])
             return approval_gate.DecisionResult(status='pending', approval_id=hosts[key])
 
         monkeypatch.setattr(approval_gate, 'request_approval', gate)
@@ -1092,23 +1136,29 @@ class TestHostApprovalSync:
     @pytest.mark.parametrize('decision', ['approved', 'rejected'])
     def test_actual_reviewer_resolves_host_and_local_state(self, monkeypatch, decision):
         """真实审批人完成决定，模型状态与处理人均取宿主事实。"""
-        from src.apps.core.approval.models import ApprovalRequest
+        from src.apps.core.guard.models import GuardRequest
         from training_core_approval_fixtures import promotion_invocation
         svc, owner, reviewer, project, version, submitted, hosts, key = self._case(monkeypatch)
+        host = GuardRequest.objects.get(id=hosts[key])
+        stage = host.stages.get(revision=host.revision)
+        assert stage.assignments.filter(user_id=reviewer.id, active=True).exists()
+        host.refresh_from_db()
+        assert host.status == 'pending', host.status
         with promotion_invocation(reviewer.id, project):
             if decision == 'approved':
                 result = svc.approve_promotion_request(F.actor(reviewer.id), project, submitted['id'])
             else:
                 result = svc.reject_promotion_request(F.actor(reviewer.id), project, submitted['id'], reason='质量不达标')
-        host = ApprovalRequest.objects.get(uuid=hosts[key])
-        assert host.status == result['state'] == decision
-        assert host.resolved_by_id == result['approved_by_user_id'] == reviewer.id
+        host = GuardRequest.objects.get(id=hosts[key])
+        assert host.status == ('approved' if decision == 'approved' else 'rejected')
+        assert result['state'] == ('approved' if decision == 'approved' else 'rejected')
+        assert result['approved_by_user_id'] == reviewer.id
         assert svc.get_model_version(F.actor(owner.id), project, version)['stage'] == ('prod' if decision == 'approved' else 'staging')
 
     @pytest.mark.parametrize('decision', ['approved', 'rejected'])
     def test_requester_cannot_borrow_the_assigned_reviewers_identity(self, monkeypatch, decision):
         """请求者即使有审批权限，也不能借用待审批人的身份批准或驳回。"""
-        from src.apps.core.approval.models import ApprovalRequest
+        from src.apps.core.guard.models import GuardRequest
         from training_core_approval_fixtures import promotion_invocation
         svc, owner, _reviewer, project, version, submitted, hosts, key = self._case(monkeypatch)
         with promotion_invocation(owner.id, project), pytest.raises(_exc().IDORError):
@@ -1116,13 +1166,13 @@ class TestHostApprovalSync:
                 svc.approve_promotion_request(F.actor(owner.id), project, submitted['id'])
             else:
                 svc.reject_promotion_request(F.actor(owner.id), project, submitted['id'])
-        assert ApprovalRequest.objects.get(uuid=hosts[key]).status == 'pending'
+        assert GuardRequest.objects.get(id=hosts[key]).status == 'pending'
         assert svc.get_promotion_request(F.actor(owner.id), project, submitted['id'])['state'] == 'pending'
         assert svc.get_model_version(F.actor(owner.id), project, version)['stage'] == 'staging'
 
     def test_rejected_request_requires_a_new_host_approval_for_resubmission(self, monkeypatch):
-        """重提使用新的宿主审批，不把已驳回记录重新解释为可批准。"""
-        from src.apps.core.approval.models import ApprovalRequest
+        """重提使用新的 Guard 审批，不把已驳回记录重新解释为可批准。"""
+        from src.apps.core.guard.models import GuardRequest
         from training_core_approval_fixtures import promotion_invocation
         svc, owner, reviewer, project, version, submitted, hosts, key = self._case(monkeypatch)
         with promotion_invocation(reviewer.id, project):
@@ -1132,22 +1182,24 @@ class TestHostApprovalSync:
                 svc.transition_stage(F.actor(owner.id), project, version, to_stage='prod', approval_token=key)
             next_key = 'promotion-' + uuid.uuid4().hex
             resubmitted = svc.transition_stage(F.actor(owner.id), project, version, to_stage='prod', approval_token=next_key)
-        assert hosts[key] != hosts[next_key] and ApprovalRequest.objects.get(uuid=hosts[key]).status == 'rejected'
+        assert hosts[key] != hosts[next_key]
+        assert GuardRequest.objects.get(id=hosts[key]).status == 'rejected'
         with promotion_invocation(reviewer.id, project):
             result = svc.approve_promotion_request(F.actor(reviewer.id), project, resubmitted['id'])
         assert result['state'] == 'approved'
 
     def test_approve_replay_does_not_duplicate_host_review_or_stage_transition(self, monkeypatch):
         """重复决定不增加审批投票，领域冲突不会漂移已确认的宿主终态。"""
-        from src.apps.core.approval.models import ApprovalRequest, ApprovalReviewer
+        from src.apps.core.guard.models import GuardRequest, GuardStage, GuardVote
         from training_core_approval_fixtures import promotion_invocation
         svc, _owner, reviewer, project, _version, submitted, hosts, key = self._case(monkeypatch)
         with promotion_invocation(reviewer.id, project):
             svc.approve_promotion_request(F.actor(reviewer.id), project, submitted['id'])
             with pytest.raises(_exc().Conflict):
                 svc.approve_promotion_request(F.actor(reviewer.id), project, submitted['id'])
-        host = ApprovalRequest.objects.get(uuid=hosts[key])
-        assert host.status == 'approved' and ApprovalReviewer.objects.filter(request=host, approved=True).count() == 1
+        host = GuardRequest.objects.get(id=hosts[key])
+        assert host.status == 'approved'
+        assert GuardVote.objects.filter(stage__request=host, decision='approve').count() == 1
 
     def test_missing_host_approval_never_becomes_plugin_local_approval(self, monkeypatch):
         """审批服务不可用时不得仅凭插件管理员权限改变模型阶段。"""
@@ -1159,18 +1211,24 @@ class TestHostApprovalSync:
 
     def test_subject_mismatch_is_rejected_before_both_decisions(self, monkeypatch):
         """宿主审批对象被替换时，宿主与模型状态均保持待处理。"""
-        from src.apps.core.approval.models import ApprovalRequest
+        from src.apps.core.guard.canonical import payload_hash as compute_payload_hash
+        from src.apps.core.guard.models import GuardRequest
         from training_core_approval_fixtures import promotion_invocation
         svc, owner, reviewer, project, version, submitted, hosts, key = self._case(monkeypatch)
-        ApprovalRequest.objects.filter(uuid=hosts[key]).update(subject_id=str(uuid.uuid4()))
+        host = GuardRequest.objects.get(id=hosts[key])
+        payload = dict(host.payload)
+        payload['resource_id'] = str(uuid.uuid4())
+        host.payload = payload
+        host.payload_hash = compute_payload_hash(payload)
+        host.save(update_fields=['payload', 'payload_hash', 'updated_at'])
         with promotion_invocation(reviewer.id, project), pytest.raises(_exc().IDORError):
             svc.approve_promotion_request(F.actor(reviewer.id), project, submitted['id'])
-        assert ApprovalRequest.objects.get(uuid=hosts[key]).status == 'pending'
+        assert GuardRequest.objects.get(id=hosts[key]).status == 'pending'
         assert svc.get_model_version(F.actor(owner.id), project, version)['stage'] == 'staging'
 
     def test_approved_token_cannot_authorize_a_different_transition(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """晋级批准不能重用于生产归档，不追加阶段事件或宿主投票。"""
-        from src.apps.core.approval.models import ApprovalReviewer
+        from src.apps.core.guard.models import GuardVote
         from training_core_approval_fixtures import promotion_invocation
 
         svc, owner, reviewer, project, version, submitted, hosts, key = self._case(monkeypatch)
@@ -1182,7 +1240,7 @@ class TestHostApprovalSync:
         assert error.value.code == 'training.model.approval_conflict'
         assert svc.get_model_version(F.actor(owner.id), project, version)['stage'] == 'prod'
         assert F.get_model('JobOutboxEvent').objects.filter(aggregate_id=version).count() == events
-        assert ApprovalReviewer.objects.filter(request__uuid=hosts[key], approved=True).count() == 1
+        assert GuardVote.objects.filter(stage__request_id=hosts[key], decision='approve').count() == 1
 
     def test_consumed_approval_cannot_be_reused_after_demotion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """完成晋级后再降级必须重新申请，不能再次消费旧批准。"""
@@ -1199,18 +1257,18 @@ class TestHostApprovalSync:
 
     def test_immediate_host_approval_recovers_local_failure_with_original_write_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """已批准宿主事实在本地失败后由原写请求恢复，不再投票或冒用身份。"""
-        from src.apps.core.approval.models import ApprovalReviewer
-        from src.apps.core.approval.services.approval_service import ApprovalService
-        from src.apps.permission_manager.models import UserRoleAssignment
+        from src.apps.core.guard.approval.service import vote
+        from src.apps.core.guard.models import GuardVote
+        from src.apps.permission_manager.models import UserGroupMembership
         from backend.services import approval_gate
         from backend.repositories.model_registry import ModelRegistryRepository
         from src.plugin_sdk.errors import PluginConflictError
         from training_core_approval_fixtures import promotion_invocation
 
         svc, owner, reviewer, project, version, submitted, hosts, key = self._case(monkeypatch)
-        ApprovalService().approve(hosts[key], reviewer_id=reviewer.id, note='confirmed upstream')
+        vote(hosts[key], user_id=reviewer.id, decision='approve', note='confirmed upstream')
         F.get_model('ModelPromotionRequest').objects.filter(id=submitted['id']).delete()
-        UserRoleAssignment.objects.filter(user=owner).delete()
+        UserGroupMembership.objects.filter(user=owner).delete()
         monkeypatch.setattr(approval_gate, 'request_approval', lambda **_kwargs: approval_gate.DecisionResult(status='approved', approval_id=hosts[key]))
         resolve = ModelRegistryRepository.resolve_promotion
         attempts: list[str] = []
@@ -1232,4 +1290,4 @@ class TestHostApprovalSync:
         pending.refresh_from_db()
         assert result['stage'] == 'prod' and pending.state == 'approved'
         assert pending.approved_by_user_id == reviewer.id and len(attempts) == 2
-        assert ApprovalReviewer.objects.filter(request__uuid=hosts[key], approved=True).count() == 1
+        assert GuardVote.objects.filter(stage__request_id=hosts[key], decision='approve').count() == 1

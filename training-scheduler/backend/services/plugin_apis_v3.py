@@ -807,6 +807,7 @@ class SchedulerPluginApiV3:
         actor_context: Mapping[str, Any] | None,
         *,
         project_pool_slug: str | None = None,
+        project_scoped: bool = False,
     ) -> ClusterCapacityDTO:
         """返回保留 capacity-read 权限边界的集群容量。"""
 
@@ -815,13 +816,19 @@ class SchedulerPluginApiV3:
         # 空串表示项目未配置默认资源池，此时必须回落到全局容量：按空 slug
         # 过滤会把所有节点都排除，表单会显示「可用 GPU 0/0 / 可用 CPU 节点 0」，
         # 普通用户因此无法提交任何任务。
-        if project_pool_slug:
-            return self._project_capacity(snapshot, project_pool_slug)
+        if project_pool_slug or project_scoped:
+            return self._project_capacity(snapshot, project_pool_slug or "")
         node_names = {}
+        visible_keys: set[str] | None = None
         if self._list_visible_nodes is not None:
             raw_nodes = self._list_visible_nodes()
             if type(raw_nodes) not in {tuple, list}:
                 raise TypeError("节点目录必须返回 list 或 tuple")
+            visible_keys = {
+                _node_lookup_key(node.node_id)
+                for node in raw_nodes
+                if _node_lookup_key(node.node_id)
+            }
             node_names = {
                 _node_lookup_key(node.node_id): str(node.name or "").strip()
                 for node in raw_nodes
@@ -847,6 +854,7 @@ class SchedulerPluginApiV3:
                     ),
                 )
                 for item in snapshot.by_node
+                if visible_keys is None or _node_lookup_key(item.node_uuid) in visible_keys
             ),
             cpu_nodes=self._online_node_count(()),
         )
@@ -1829,8 +1837,12 @@ def api_alloc_list(actor_context=None, *, node_uuid=None, limit=200, offset=0):
     )
 
 
-def api_cluster_capacity(actor_context=None, *, project_pool_slug=None):
-    return _live_service().cluster_capacity(actor_context, project_pool_slug=project_pool_slug)
+def api_cluster_capacity(actor_context=None, *, project_pool_slug=None, project_scoped=False):
+    return _live_service().cluster_capacity(
+        actor_context,
+        project_pool_slug=project_pool_slug,
+        project_scoped=project_scoped,
+    )
 
 
 def api_gpu_inventory(actor_context: Mapping[str, object] | None = None) -> GpuInventoryDTO:

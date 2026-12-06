@@ -31,20 +31,20 @@ with c:
         for kind, account in state.items():
             user_id, role_id = account['id'], account['role_id']
             assert c.execute('SELECT userName FROM users WHERE id=?', (user_id,)).fetchone() == (account['username'],)
-            assert c.execute('SELECT key FROM role WHERE id=?', (role_id,)).fetchone() == (f'uiux-p15-resource-{kind}-1014',)
+            assert c.execute('SELECT key FROM perm_group WHERE id=?', (role_id,)).fetchone() == (f'uiux-p15-resource-{kind}-1014',)
             assert c.execute('SELECT COUNT(*) FROM plugin_training_core_hpo_study WHERE created_by_user_id=?', (user_id,)).fetchone()[0] == 0
             c.execute('DELETE FROM plugin_training_core_project_member WHERE project_id=? AND user_id=?', ('bc9254f3f73e48909676833aaf23539c', user_id))
             c.execute('DELETE FROM plugin_training_core_job_outbox_event WHERE project_id=? AND event_type=? AND json_extract(payload_json,\'$.user_id\')=?', ('bc9254f3f73e48909676833aaf23539c', 'training.project.member.added', user_id))
             c.execute('DELETE FROM audit_extension WHERE audit_id IN (SELECT id FROM audit WHERE user_id=?) OR related_user_id=?', (user_id, user_id))
-            for table, column in (('user_session_log', 'user'), ('user_login_devices', 'user_id'), ('auth_user_session_revocation_event', 'user_id'), ('dashboard_config', 'user_id'), ('audit', 'user_id'), ('access_log', 'user_id'), ('user_role_assignment', 'user_id')):
+            for table, column in (('user_session_log', 'user'), ('user_login_devices', 'user_id'), ('auth_user_session_revocation_event', 'user_id'), ('dashboard_config', 'user_id'), ('audit', 'user_id'), ('access_log', 'user_id'), ('perm_user_group', 'user_id')):
                 c.execute('DELETE FROM ' + table + ' WHERE ' + column + '=?', (user_id,))
-            c.execute('DELETE FROM role_permission_assignment WHERE role_id=?', (role_id,))
-            counts[kind + '-role'] = c.execute('DELETE FROM role WHERE id=?', (role_id,)).rowcount
+            c.execute('DELETE FROM perm_group_node WHERE group_id=?', (role_id,))
+            counts[kind + '-role'] = c.execute('DELETE FROM perm_group WHERE id=?', (role_id,)).rowcount
             counts[kind + '-user'] = c.execute('DELETE FROM users WHERE id=?', (user_id,)).rowcount
     elif sys.argv[1] == 'residue':
         for kind, account in state.items():
             assert c.execute('SELECT COUNT(*) FROM users WHERE id=?', (account['id'],)).fetchone()[0] == 0
-            assert c.execute('SELECT COUNT(*) FROM role WHERE id=?', (account['role_id'],)).fetchone()[0] == 0
+            assert c.execute('SELECT COUNT(*) FROM perm_group WHERE id=?', (account['role_id'],)).fetchone()[0] == 0
             counts[kind + '-access-log'] = c.execute('DELETE FROM access_log WHERE user_id=?', (account['id'],)).rowcount
 dump = '\n'.join(c.iterdump())
 assert all(identifier not in dump for identifier in removed_ids)

@@ -110,9 +110,9 @@ class _WheelhouseStoragePlugin:
 
 def _grant_plugin_permissions(user: User, *, role_key: str, permissions: tuple[str, ...]) -> None:
     """为真实插件路由安全测试用户授予最小权限集合。"""
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
 
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key=role_key,
         defaults={'name': role_key, 'builtin': False, 'disable': False},
     )
@@ -124,8 +124,12 @@ def _grant_plugin_permissions(user: User, *, role_key: str, permissions: tuple[s
             code=code,
             defaults={'module_id': 'training-core', 'risk_level': 'normal'},
         )
-        RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=user, role=role)
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=perm.code,
+            defaults={'value': True},
+        )
+    UserGroupMembership.objects.get_or_create(user=user, group=role)
 
 
 # Layer 1: framework permission middleware (plain users without plugin perms).
@@ -475,15 +479,19 @@ def test_artifact_register_rejects_path_traversal():
 def test_artifact_routes_enforce_project_membership_idor():
     owner, token = bootstrap_super_admin(username='sb-artifact-owner')
     outsider, outsider_token = bootstrap_plain_user(username='sb-artifact-outsider')
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
-    role, _ = Role.objects.get_or_create(
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
+    role, _ = PermissionGroup.objects.get_or_create(
         key='training_artifact_test_reader',
         defaults={'name': 'training_artifact_test_reader', 'builtin': False, 'disable': False},
     )
     for code in ('plugin.training-core.artifact.read', 'plugin.training-core.artifact.delete'):
         perm, _ = PermissionCode.objects.get_or_create(code=code, defaults={'module_id': 'training-core', 'risk_level': 'normal'})
-        RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=outsider, role=role)
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=perm.code,
+            defaults={'value': True},
+        )
+    UserGroupMembership.objects.get_or_create(user=outsider, group=role)
     F.make_user_pool(user_id=owner.id, total=None)
     F.make_user_pool(user_id=outsider.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
@@ -637,9 +645,9 @@ def test_notification_preferences_unknown_field_rejected_with_400():
 def test_webhook_routes_enforce_project_admin_idor():
     owner, _ = bootstrap_super_admin(username='sb-webhook-owner')
     outsider, outsider_token = bootstrap_plain_user(username='sb-webhook-outsider')
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
 
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key='training_webhook_admin_global_only',
         defaults={'name': 'training_webhook_admin_global_only', 'builtin': False, 'disable': False},
     )
@@ -648,8 +656,12 @@ def test_webhook_routes_enforce_project_admin_idor():
             code=code,
             defaults={'module_id': 'training-core', 'risk_level': 'high'},
         )
-        RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=outsider, role=role)
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=perm.code,
+            defaults={'value': True},
+        )
+    UserGroupMembership.objects.get_or_create(user=outsider, group=role)
 
     F.make_user_pool(user_id=owner.id, total=None)
     F.make_user_pool(user_id=outsider.id, total=None)
@@ -694,9 +706,9 @@ def test_secret_routes_unknown_field_rejected_with_400():
 def test_secret_routes_enforce_project_admin_idor():
     owner, _ = bootstrap_super_admin(username='sb-secret-owner')
     outsider, outsider_token = bootstrap_plain_user(username='sb-secret-outsider')
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
 
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key='training_secret_admin_global_only',
         defaults={'name': 'training_secret_admin_global_only', 'builtin': False, 'disable': False},
     )
@@ -705,8 +717,12 @@ def test_secret_routes_enforce_project_admin_idor():
             code=code,
             defaults={'module_id': 'training-core', 'risk_level': 'high'},
         )
-        RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=outsider, role=role)
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=perm.code,
+            defaults={'value': True},
+        )
+    UserGroupMembership.objects.get_or_create(user=outsider, group=role)
 
     F.make_user_pool(user_id=owner.id, total=None)
     F.make_user_pool(user_id=outsider.id, total=None)
@@ -792,8 +808,8 @@ def test_experiment_analysis_unknown_field_rejected_with_400():
 def test_experiment_analysis_enforces_project_membership_idor():
     owner, _ = bootstrap_super_admin(username='sb-exp-analysis-owner')
     outsider, outsider_token = bootstrap_plain_user(username='sb-exp-analysis-outsider')
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
-    role, _ = Role.objects.get_or_create(
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
+    role, _ = PermissionGroup.objects.get_or_create(
         key='training_experiment_analysis_reader',
         defaults={'name': 'training_experiment_analysis_reader', 'builtin': False, 'disable': False},
     )
@@ -801,8 +817,12 @@ def test_experiment_analysis_enforces_project_membership_idor():
         code='plugin.training-core.experiment.read',
         defaults={'module_id': 'training-core', 'risk_level': 'normal'},
     )
-    RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=outsider, role=role)
+    GroupPermissionNode.objects.get_or_create(
+        group=role,
+        node=perm.code,
+        defaults={'value': True},
+    )
+    UserGroupMembership.objects.get_or_create(user=outsider, group=role)
     F.make_user_pool(user_id=owner.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
     exp = F.make_experiment(project_id=project.id, created_by_id=owner.id)
@@ -822,8 +842,8 @@ def test_experiment_analysis_enforces_project_membership_idor():
 def test_job_timeline_enforces_project_membership_idor():
     owner, _ = bootstrap_super_admin(username='sb-job-timeline-owner')
     outsider, outsider_token = bootstrap_plain_user(username='sb-job-timeline-outsider')
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
-    role, _ = Role.objects.get_or_create(
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
+    role, _ = PermissionGroup.objects.get_or_create(
         key='training_job_timeline_reader',
         defaults={'name': 'training_job_timeline_reader', 'builtin': False, 'disable': False},
     )
@@ -831,8 +851,12 @@ def test_job_timeline_enforces_project_membership_idor():
         code='plugin.training-core.job.read',
         defaults={'module_id': 'training-core', 'risk_level': 'normal'},
     )
-    RolePermissionAssignment.objects.get_or_create(role=role, permission_code=perm)
-    UserRoleAssignment.objects.get_or_create(user=outsider, role=role)
+    GroupPermissionNode.objects.get_or_create(
+        group=role,
+        node=perm.code,
+        defaults={'value': True},
+    )
+    UserGroupMembership.objects.get_or_create(user=outsider, group=role)
     F.make_user_pool(user_id=owner.id, total=None)
     F.make_user_pool(user_id=outsider.id, total=None)
     project = F.make_project(owner_user_id=owner.id, pool_total='100')
@@ -993,7 +1017,8 @@ def test_job_cleanup_replay_http_success_and_idempotent(monkeypatch):
             self.calls.append((target_plugin_id, api_name, dict(payload)))
             return {'replayed': True, 'event': 'runner.cleanup.completed', 'errors': []}
 
-    from src.plugin_sdk.services import approval as sdk_approval
+    from src.plugin_sdk.services import business_approval as sdk_approval
+    from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
     from src.apps.plugin.core.registry import PluginRegistry
 
     fake = FakeRunnerCall()
@@ -1009,8 +1034,11 @@ def test_job_cleanup_replay_http_success_and_idempotent(monkeypatch):
     monkeypatch.setattr(PluginRegistry, 'call_plugin_api', fake_call_plugin_api)
     monkeypatch.setattr(
         sdk_approval,
-        'request_decision',
-        lambda **kwargs: {'decision': 'approved', 'approval_id': 'approval-http-1'},
+        'request',
+        lambda *_a, **_kw: BusinessApprovalDecision(
+            approval_id='approval-http-1',
+            status='approved',
+        ),
     )
 
     path = f'/api/plugins/training-core/jobs/{job.id}/diagnostics/runner_cleanup_failed/cleanup-replay'

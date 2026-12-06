@@ -5,7 +5,7 @@ when the approval service is unavailable or raises, the gate returns a
 DecisionResult with status='unavailable' so callers can persist a
 pending_approval_unavailable state instead of crashing the request.
 
-Uses src.plugin_sdk.services.approval stable SDK interface.
+Uses the Guard-backed ``business_approval`` SDK bridge.
 """
 from __future__ import annotations
 
@@ -22,6 +22,30 @@ STATUS_UNAVAILABLE = 'unavailable'
 
 _TERMINAL_STATUSES = frozenset({STATUS_APPROVED, STATUS_DENIED, STATUS_EXPIRED})
 
+_KIND_BY_OPERATION = {
+    'training.modify.envpreset': 'envpreset_modify',
+    'training.delete.envpreset': 'envpreset_delete',
+    'training.delete.envpreset_version': 'envpreset_delete',
+    'training.delete.dataset': 'dataset_delete',
+    'training.delete.dataset_version': 'dataset_delete',
+    'training.delete.project': 'project_delete',
+    'training.delete.experiment': 'experiment_delete',
+    'training.transfer_budget_source': 'project_budget_transfer',
+    'training.runner.cleanup.replay': 'runner_cleanup_replay',
+    'training.hpo.study.start': 'hpo_study_start',
+}
+
+
+def _kind_for_operation(operation: str) -> str:
+    """把业务操作映射到插件声明的 Guard 短名。"""
+    normalized = str(operation or '').strip()
+    if normalized.startswith('training.model.promote:'):
+        return 'model_promotion'
+    kind = _KIND_BY_OPERATION.get(normalized)
+    if not kind:
+        raise ValueError(f'未声明 Guard 类型的业务操作: {normalized}')
+    return kind
+
 
 def _log():
     from src.plugin_sdk.logger import Log
@@ -33,7 +57,7 @@ class DecisionResult:
     status: str
     approval_id: str
     reason: str = ''
-    raw: Optional[dict] = None
+    raw: Optional[object] = None
 
     @property
     def approved(self) -> bool:
@@ -62,7 +86,17 @@ def _normalize_status(value: str) -> str:
         return STATUS_DENIED
     if v == 'expired':
         return STATUS_EXPIRED
+    if v == 'unavailable':
+        return STATUS_UNAVAILABLE
     return STATUS_PENDING
+
+
+def _risk_for_urgency(urgency: str) -> str:
+    """把历史 urgency 参数映射为 Guard 风险等级。"""
+    normalized = str(urgency or '').strip().lower()
+    if normalized in {'critical', 'high'}:
+        return normalized
+    return 'medium'
 
 
 def request_approval(
@@ -77,32 +111,34 @@ def request_approval(
     idempotency_token: str = '',
     pending_context: Optional[dict] = None,
 ) -> DecisionResult:
-    """Request an approval decision via core approval service with a circuit breaker."""
+    """通过 Guard 业务审批桥请求决定，并保留不可用熔断。"""
     Log = _log()
     try:
-        from src.plugin_sdk.services.approval import request_decision
-        raw = request_decision(
-            operation=operation,
-            resource_id=resource_id,
-            requester_user_id=int(requester_user_id),
-            reason=reason or operation,
-            urgency=urgency,
-            idempotency_token=idempotency_token or '',
-            pending_context=pending_context or {},
+        from src.plugin_sdk.services.business_approval import (
+            BusinessApprovalRequest,
+            request as request_business_approval,
+        )
+        raw = request_business_approval(
+            BusinessApprovalRequest(
+                kind=_kind_for_operation(operation),
+                operation=operation,
+                resource_id=resource_id,
+                requester_user_id=int(requester_user_id),
+                reason=reason or operation,
+                idempotency_token=idempotency_token or '',
+                pending_context=pending_context or {},
+                risk=_risk_for_urgency(urgency),
+            )
         )
     except Exception as exc:
-        Log.warning(f'[training-core] approval_gate: request_decision raised: {exc}')
+        Log.warning(f'[training-core] approval_gate: request raised: {exc}')
         return DecisionResult(status=STATUS_UNAVAILABLE, approval_id='', reason=str(exc))
 
-    if not isinstance(raw, dict):
-        Log.warning(f'[training-core] approval_gate: malformed response: {raw!r}')
-        return DecisionResult(status=STATUS_UNAVAILABLE, approval_id='', reason='malformed response')
-
-    approval_id = str(raw.get('approval_id') or '')
-    status = _normalize_status(raw.get('decision') or raw.get('status') or '')
+    approval_id = str(raw.approval_id or '')
+    status = _normalize_status(raw.status)
 
     if status in _TERMINAL_STATUSES:
-        return DecisionResult(status=status, approval_id=approval_id, reason=raw.get('resolution_note') or '', raw=raw)
+        return DecisionResult(status=status, approval_id=approval_id, reason=raw.resolution_note or raw.reason, raw=None)
 
     if timeout_seconds <= 0 or not approval_id:
         return DecisionResult(status=status, approval_id=approval_id, raw=raw)
@@ -126,17 +162,16 @@ def request_approval(
 
 
 def get_decision(approval_id: str) -> DecisionResult:
+    """查询 Guard 业务审批状态。"""
     if not approval_id:
         return DecisionResult(status=STATUS_UNAVAILABLE, approval_id='', reason='approval_id required')
     try:
-        from src.plugin_sdk.services.approval import get_decision as _get
-        raw = _get(str(approval_id))
+        from src.plugin_sdk.services.business_approval import status as approval_status
+        raw = approval_status(str(approval_id))
     except Exception as exc:
         return DecisionResult(status=STATUS_UNAVAILABLE, approval_id=str(approval_id), reason=str(exc))
-    if not isinstance(raw, dict):
-        return DecisionResult(status=STATUS_UNAVAILABLE, approval_id=str(approval_id), reason='malformed response')
-    status = _normalize_status(raw.get('decision') or raw.get('status') or '')
-    return DecisionResult(status=status, approval_id=str(approval_id), reason=raw.get('resolution_note') or '', raw=raw)
+    status = _normalize_status(raw.status)
+    return DecisionResult(status=status, approval_id=str(approval_id), reason=raw.resolution_note or raw.reason, raw=raw)
 
 
 __all__ = (

@@ -331,7 +331,9 @@ def test_scheduler_jobs_declared(normalized_manifest):
     assert 'auto-retry-scan' in ids
     assert 'tensorboard-event-scan' in ids
     assert 'tensorboard-event-parse' in ids
-    assert 'approval-callback' in ids
+    assert 'approval-callback' not in ids
+    guard_kinds = {item['id'] for item in (normalized_manifest.get('guard') or {}).get('kinds', [])}
+    assert {'envpreset_delete', 'dataset_delete', 'project_delete', 'model_promotion'} <= guard_kinds
     for job in jobs:
         sched = job['schedule']
         # 目前只使用按间隔触发的任务，尚未启用 cron 表达式
@@ -417,7 +419,7 @@ def test_frontend_menu_sections_match_training_center(manifest):
     assert frontend['TrainingQueueView'].get('menu_title_key') == 'navigation.training.queue'
     assert frontend['TrainingAlerts'].get('menu_title_key') == 'navigation.training.alerts'
     assert frontend['TrainingUserPools'].get('menu_title_key') == 'navigation.training.userQuota'
-    assert frontend['TrainingUserPools'].get('required_permission') == 'managePlugins'
+    assert frontend['TrainingUserPools'].get('required_permission') == 'plugin.manage'
     assert 'TrainingGpuResourcePools' not in frontend
 
 

@@ -14,7 +14,7 @@ def declared_data_gateway(monkeypatch):
     F.bind_declared_worker_plugin(monkeypatch)
 
 
-def _request(operation: str, subject_id, requester_id: int, context: dict) -> dict:
+def _request(operation: str, subject_id, requester_id: int, context: dict):
     return {
         "approval_id": str(uuid.uuid4()),
         "subject_type": operation,
@@ -25,33 +25,19 @@ def _request(operation: str, subject_id, requester_id: int, context: dict) -> di
     }
 
 
-def _wire_approval(monkeypatch, request: dict, *, mark_results=(True,)):
-    import src.plugin_sdk.services.approval as approval_service
+def _wire_approval(monkeypatch, request):
+    from backend.services import approval_gate
 
-    resumed: list[str] = []
-
-    def mark_resumed(approval_id):
-        index = len(resumed)
-        resumed.append(str(approval_id))
-        return mark_results[min(index, len(mark_results) - 1)]
-
-    monkeypatch.setattr(approval_service, "list_approved_unresumed", lambda **kwargs: [request])
-    monkeypatch.setattr(
-        approval_service,
-        "get_decision",
-        lambda approval_id: {"approval_id": approval_id, "decision": "approved", "status": "approved"},
+    approved = approval_gate.DecisionResult(
+        status=approval_gate.STATUS_APPROVED,
+        approval_id=request["approval_id"],
     )
-    monkeypatch.setattr(
-        approval_service,
-        "request_decision",
-        lambda **kwargs: {"approval_id": request["approval_id"], "decision": "approved", "status": "approved"},
-    )
-    monkeypatch.setattr(approval_service, "mark_resumed", mark_resumed)
-    return resumed
+    monkeypatch.setattr(approval_gate, "get_decision", lambda _id: approved)
+    monkeypatch.setattr(approval_gate, "request_approval", lambda **_kwargs: approved)
 
 
 @pytest.mark.django_db(transaction=True)
-def test_project_delete_callback_recovers_after_mark_failure(monkeypatch):
+def test_project_delete_replay_physically_deletes_and_is_idempotent(monkeypatch):
     project = F.make_project(owner_user_id=3101)
     request = _request(
         "training.delete.project",
@@ -63,27 +49,26 @@ def test_project_delete_callback_recovers_after_mark_failure(monkeypatch):
             "actor_is_superuser": False,
         },
     )
-    resumed = _wire_approval(monkeypatch, request, mark_results=(False, True))
+    _wire_approval(monkeypatch, request)
 
-    from backend.services.approval_callback import approval_callback_handler
+    from backend.services.approval_callback import replay_approved_project_delete
 
-    first = approval_callback_handler()
-    second = approval_callback_handler()
+    first = replay_approved_project_delete(request)
+    second = replay_approved_project_delete(request)
 
     Project = F.get_model("Project")
     JobOutboxEvent = F.get_model("JobOutboxEvent")
-    assert first["success"] is True and first["skipped"] == 1
-    assert second["success"] is True and second["replayed"] == 1
+    assert first["success"] is True
+    assert second["success"] is True and second["state"] == "already_deleted"
     assert not Project.objects.filter(id=project.id).exists()
     assert JobOutboxEvent.objects.filter(
         aggregate_id=project.id,
         event_type="training.project.deleted",
     ).count() == 1
-    assert resumed == [request["approval_id"], request["approval_id"]]
 
 
 @pytest.mark.django_db(transaction=True)
-def test_experiment_delete_callback_rechecks_project_admin(monkeypatch):
+def test_experiment_delete_replay_rechecks_project_admin(monkeypatch):
     project = F.make_project(owner_user_id=3102)
     experiment = F.make_experiment(project_id=project.id)
     request = _request(
@@ -98,22 +83,22 @@ def test_experiment_delete_callback_rechecks_project_admin(monkeypatch):
     )
     _wire_approval(monkeypatch, request)
 
-    from backend.services.approval_callback import approval_callback_handler
+    from backend.exceptions import IDORError
+    from backend.services.approval_callback import replay_approved_experiment_delete
 
-    denied = approval_callback_handler()
+    with pytest.raises(IDORError):
+        replay_approved_experiment_delete(request)
     Experiment = F.get_model("Experiment")
-    assert denied["success"] is False
-    assert denied["details"][0]["error"] == "resource_state_or_permission_changed"
     assert Experiment.objects.filter(id=experiment.id).exists()
 
     request["requester_id"] = 3102
-    accepted = approval_callback_handler()
+    accepted = replay_approved_experiment_delete(request)
     assert accepted["success"] is True
     assert not Experiment.objects.filter(id=experiment.id).exists()
 
 
 @pytest.mark.django_db(transaction=True)
-def test_envpreset_modify_callback_creates_one_immutable_version(monkeypatch):
+def test_envpreset_modify_replay_creates_one_immutable_version(monkeypatch):
     project = F.make_project(owner_user_id=3104)
     current = F.make_env_preset_version(project_id=project.id)
     request = _request(
@@ -129,17 +114,17 @@ def test_envpreset_modify_callback_creates_one_immutable_version(monkeypatch):
             "actor_is_superuser": False,
         },
     )
-    _wire_approval(monkeypatch, request, mark_results=(False, True))
+    _wire_approval(monkeypatch, request)
 
-    from backend.services.approval_callback import approval_callback_handler
+    from backend.services.approval_callback import replay_approved_envpreset_modify
 
-    first = approval_callback_handler()
-    second = approval_callback_handler()
+    first = replay_approved_envpreset_modify(request)
+    second = replay_approved_envpreset_modify(request)
 
     EnvPresetVersion = F.get_model("EnvPresetVersion")
     versions = EnvPresetVersion.objects.filter(preset_id=current.preset_id)
-    assert first["success"] is True and first["skipped"] == 1
-    assert second["success"] is True and second["replayed"] == 1
+    assert first["success"] is True, first
+    assert second["success"] is True, second
     assert versions.count() == 2
     assert versions.get(version=2).spec_json["framework"] == "pytorch"
 

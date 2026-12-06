@@ -1346,7 +1346,7 @@ def test_project_detail_uses_role_scoped_workspace_entry():
     overview = (FRONTEND_DIR / 'components' / 'ProjectOverview.vue').read_text(encoding='utf-8')
 
     assert "hasPermission('plugin.training-workspace.workspace.write')" not in detail
-    assert "const canOpenWorkspace = computed(() => canManageProject.value && hasPermission('managePlugins'))" in detail
+    assert "const canOpenWorkspace = computed(() => canManageProject.value && hasPermission('plugin.manage'))" in detail
     assert "hasPermission('plugin.training-core.project.admin')" in detail
     assert 'if (!canOpenWorkspace.value || !projectId.value) return' in detail
     assert "componentName: 'WorkspacePrivateEditorEntry'" not in detail

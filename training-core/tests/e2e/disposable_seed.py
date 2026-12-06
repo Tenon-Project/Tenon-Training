@@ -80,7 +80,7 @@ def prepare_http_accounts() -> None:
         raise RuntimeError('HTTP 身份只能建立在独立验收数据库')
     from django.db import transaction
     from src.apps.install.services.seed import seed_admin_user
-    from src.apps.permission_manager.models import PermissionCode, Role, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionCode, PermissionGroup, GroupPermissionNode, UserGroupMembership
     from src.apps.user_manager.models import User
     from src.util.passwordUtils import verify_password
     directory = Path(os.environ['TRAINING_E2E_STATE_DIRECTORY'])
@@ -120,11 +120,15 @@ def prepare_http_accounts() -> None:
             real_name='HTTP独立验收管理员', email=admin['username'] + '@example.test',
             is_new_user=False, sync_permissions=True).user
         member = User.objects.get(pk=base['member']['id'], userName=base['member']['username'])
-        role, _created = Role.objects.get_or_create(key=state['owner'] + '-http-read',
+        role, _created = PermissionGroup.objects.get_or_create(key=state['owner'] + '-http-read',
             defaults={'name': state['owner'] + '-HTTP只读', 'disable': False})
         permission = PermissionCode.objects.get(code='plugin.training-core.project.read', active=True)
-        RolePermissionAssignment.objects.get_or_create(role=role, permission_code=permission)
-        UserRoleAssignment.objects.get_or_create(user=member, role=role)
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=permission.code,
+            defaults={'value': True},
+        )
+        UserGroupMembership.objects.get_or_create(user=member, group=role)
     accounts['apiadmin'] = {**admin, 'id': user.id}
     finish_http_accounts(directory, accounts)
     pending.unlink()

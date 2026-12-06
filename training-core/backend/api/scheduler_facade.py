@@ -350,8 +350,8 @@ def _project_capacity(request: HttpRequest, project_id: str | None):
         from ._helpers import require_actor
 
         project = get_project_for_user(require_actor(request), project_id)
-        # 只有项目真正配置了默认资源池才下发过滤条件；空串必须保持为「未指定」，
-        # 否则调度器会按空池过滤成零容量。
+        # 项目维度必须按调用者可见节点过滤；默认资源池只额外收窄节点集合。
+        options["project_scoped"] = True
         pool_slug = str(project.default_resource_pool_slug or "").strip()
         if pool_slug:
             options["project_pool_slug"] = pool_slug

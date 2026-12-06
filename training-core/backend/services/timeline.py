@@ -810,6 +810,8 @@ def replay_runner_cleanup_for_diagnosis(
             'project_id': str(job.project_id),
             'diagnosis_code': safe_code,
             'cleanup_event_id': str(cleanup_event.id),
+            'reason': str(reason or '')[:1000],
+            'actor_is_superuser': bool(actor.is_superuser),
         },
     )
     if decision.unavailable:

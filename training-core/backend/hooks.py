@@ -2123,20 +2123,6 @@ def _pipeline_reconcile(*args, **kwargs):
     return pipeline_reconcile_handler(*args, **kwargs)
 
 
-@scheduler_job(
-    schedule={"interval_seconds": 60},
-    id="approval-callback",
-    task_type="training_core.approval_callback",
-    payload={"limit": 50},
-    single_instance=True,
-)
-def _approval_callback(*args, **kwargs):
-    """恢复已批准的删除 — 每 60 秒。"""
-    from .services.approval_callback import approval_callback_handler
-    payload = args[0] if args else kwargs
-    return approval_callback_handler(payload)
-
-
 @plugin_api(name="training.project.get")
 def _api_project_get(*args, **kwargs):
     from .services.job_query import api_project_get

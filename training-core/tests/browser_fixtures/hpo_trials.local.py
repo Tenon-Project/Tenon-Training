@@ -46,7 +46,7 @@ django.setup()
 from django.conf import settings
 from django.db import connection, transaction
 from src.apps.user_manager.models import User
-from src.apps.permission_manager.models import Role, PermissionCode, RolePermissionAssignment, UserRoleAssignment
+from src.apps.permission_manager.models import PermissionGroup, PermissionCode, GroupPermissionNode, UserGroupMembership
 from src.util.passwordUtils import encrypt_password
 assert settings.DEBUG and connection.vendor == 'sqlite'
 assert Path(connection.settings_dict['NAME']).resolve() == ROOT / 'db.sqlite3'
@@ -55,9 +55,10 @@ if sys.argv[1] == 'setup':
     assert not STATE.exists()
     state = {'accounts': {}, 'tokens': {}, 'empty_verified': False}
     with transaction.atomic():
-        role = Role.objects.create(key='uiux-p15-trials-reader-1014', name='UI验收 P15 Trial只读')
+        role = PermissionGroup.objects.create(key='uiux-p15-trials-reader-1014', name='UI验收 P15 Trial只读')
         for code in ('plugin.training-core.project.read', 'plugin.training-core.hpo.read'):
-            RolePermissionAssignment.objects.create(role=role, permission_code=PermissionCode.objects.get(code=code))
+            permission = PermissionCode.objects.get(code=code)
+            GroupPermissionNode.objects.create(group=role, node=permission.code)
         state['reader_role_id'] = role.id
         for kind in ('admin', 'reader', 'noperm'):
             username = f'uiux_p15_trials_{kind}_1014'
@@ -65,7 +66,7 @@ if sys.argv[1] == 'setup':
             password = secrets.token_urlsafe(24) + 'Aa1!'; hashed, salt = encrypt_password(password)
             user = User.objects.create(userName=username, realName=f'UI验收 P15 Trial {kind}', password=hashed, passwordSalt=salt, isNewUser=False)
             if kind != 'noperm':
-                UserRoleAssignment.objects.create(user=user, role=Role.objects.get(key='super_admin') if kind == 'admin' else role)
+                UserGroupMembership.objects.create(user=user, group=PermissionGroup.objects.get(key='super_admin') if kind == 'admin' else role)
             state['accounts'][kind] = {'id': user.id, 'username': username, 'password': password}
     save(state)
     status, data = request(f'/api/plugins/training-core/projects/{PROJECT}/members/add', token_for(state, 'admin'), {'user_id': state['accounts']['reader']['id'], 'role': 'viewer'})
@@ -136,13 +137,13 @@ elif sys.argv[1] == 'cleanup':
             c.execute('DELETE FROM plugin_training_core_job_outbox_event WHERE project_id=? AND event_type=? AND json_extract(payload_json,\'$.user_id\')=?', (PROJECT.replace('-', ''), 'training.project.member.added', user_id))
             c.execute('DELETE FROM plugin_training_core_project_member WHERE project_id=? AND user_id=?', (PROJECT.replace('-', ''), user_id))
             c.execute('DELETE FROM audit_extension WHERE audit_id IN (SELECT id FROM audit WHERE user_id=?) OR related_user_id=?', (user_id, user_id))
-            for table, column in (('audit', 'user_id'), ('access_log', 'user_id'), ('user_session_log', 'user'), ('user_login_devices', 'user_id'), ('auth_user_session_revocation_event', 'user_id'), ('dashboard_config', 'user_id'), ('user_role_assignment', 'user_id')):
+            for table, column in (('audit', 'user_id'), ('access_log', 'user_id'), ('user_session_log', 'user'), ('user_login_devices', 'user_id'), ('auth_user_session_revocation_event', 'user_id'), ('dashboard_config', 'user_id'), ('perm_user_group', 'user_id')):
                 c.execute('DELETE FROM ' + table + ' WHERE ' + column + '=?', (user_id,))
             counts[kind + '-user'] = c.execute('DELETE FROM users WHERE id=?', (user_id,)).rowcount
         role_id = state['reader_role_id']
-        assert c.execute('SELECT key FROM role WHERE id=?', (role_id,)).fetchone() == ('uiux-p15-trials-reader-1014',)
-        c.execute('DELETE FROM role_permission_assignment WHERE role_id=?', (role_id,))
-        counts['reader-role'] = c.execute('DELETE FROM role WHERE id=?', (role_id,)).rowcount
+        assert c.execute('SELECT key FROM perm_group WHERE id=?', (role_id,)).fetchone() == ('uiux-p15-trials-reader-1014',)
+        c.execute('DELETE FROM perm_group_node WHERE group_id=?', (role_id,))
+        counts['reader-role'] = c.execute('DELETE FROM perm_group WHERE id=?', (role_id,)).rowcount
     dump = '\n'.join(c.iterdump())
     assert raw not in dump and state['study_id'] not in dump and TITLE not in dump
     assert all(account['username'] not in dump for account in state['accounts'].values())

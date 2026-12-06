@@ -69,13 +69,16 @@ class _StoragePlugin:
         return SimpleNamespace(url=f'/api/plugins/training-core/streams/{stream_id}/sse', expires_at=2 ** 31)
 
     def host_build_pip_wheelhouse(
-        self, *, requirements_path, wheel_dir, python_version, timeout_seconds, on_output=None,
+        self, *, requirements_path, wheel_dir, python_version, timeout_seconds,
+        on_output=None, target_platform='', target_architecture='',
     ):
         payload = {
             'requirements_path': requirements_path,
             'wheel_dir': wheel_dir,
             'python_version': python_version,
             'timeout_seconds': timeout_seconds,
+            'target_platform': target_platform,
+            'target_architecture': target_architecture,
         }
         self.wheelhouse_builds.append(payload)
         if self.build_wheelhouse_hook is not None:

@@ -260,7 +260,8 @@ def test_submission_rejects_runner_kind_outside_user_pool_limit(monkeypatch):
         project_id=project.id,
         created_by_id=217,
         kind='venv',
-        spec={'kind': 'venv', 'image_digest': 'sha256:abcd' + '0' * 60},
+        spec={'kind': 'venv', 'image_digest': 'sha256:abcd' + '0' * 60,
+              'venv_archive_url': 'https://example.test/venv.tar.gz'},
     )
 
     from backend.exceptions import ValidationError

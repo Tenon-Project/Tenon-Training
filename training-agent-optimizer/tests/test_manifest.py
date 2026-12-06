@@ -40,7 +40,7 @@ class TestManifestLoads:
         assert "permissions" in manifest
         assert "permission_items" in manifest
         assert manifest["api_version"] == 2
-        assert manifest["sdk_version"] == "^3.0"
+        assert manifest["sdk_version"] == "^4.0"
 
 
 class TestManifestDependencies:
@@ -103,6 +103,7 @@ class TestManifestPermissions:
             "plugin.scheduler.manage",
             "worker.handler",
             "worker.enqueue",
+            "plugin.guard.kind",
         }
         assert permission_names == expected
 

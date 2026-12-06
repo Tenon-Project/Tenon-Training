@@ -1,8 +1,8 @@
-"""恢复已批准的训练资源修改与删除操作。
+"""训练资源删除/修改的审批重放函数。
 
-删除请求的 HTTP 调用只负责创建审批，不在请求线程中等待审批人。审批通过
-后由本插件拥有的周期任务读取公开 SDK 提供的待恢复请求，并在重新校验
-项目归属、请求者权限和资源关系后执行同一插件事务中的物理删除。
+历史实现由周期任务轮询已批准记录后重放；现在改由插件自有 Guard 类型的
+``@guard.executor`` 在审批通过后直接调用这里的函数，不再存在轮询入口。
+重放前仍重新校验项目归属、请求者权限与资源关系。
 """
 from __future__ import annotations
 
@@ -10,16 +10,12 @@ import uuid
 from dataclasses import dataclass
 from typing import Mapping
 
-from src.plugin_sdk import Log
-from src.plugin_sdk.services import approval as approval_service
-
 from ..dtos import ActorContext
-from ..exceptions import Conflict, IDORError, NotFound
+from ..exceptions import IDORError
 from ..repositories.env_presets import EnvPresetRepository
 from . import envpreset
 
 
-APPROVAL_CALLBACK_TASK_TYPE = "training_core.approval_callback"
 _ENVPRESET_DELETE_OPERATIONS = frozenset({
     "training.delete.envpreset",
     "training.delete.envpreset_version",
@@ -31,13 +27,6 @@ _DATASET_DELETE_OPERATIONS = frozenset({
 _PROJECT_DELETE_OPERATIONS = frozenset({"training.delete.project"})
 _EXPERIMENT_DELETE_OPERATIONS = frozenset({"training.delete.experiment"})
 _ENVPRESET_MODIFY_OPERATIONS = frozenset({"training.modify.envpreset"})
-_DELETE_OPERATIONS = _ENVPRESET_DELETE_OPERATIONS | _DATASET_DELETE_OPERATIONS
-_CALLBACK_OPERATIONS = (
-    _DELETE_OPERATIONS
-    | _PROJECT_DELETE_OPERATIONS
-    | _EXPERIMENT_DELETE_OPERATIONS
-    | _ENVPRESET_MODIFY_OPERATIONS
-)
 _MAX_REQUEST_CONTEXT_LENGTH = 64
 
 
@@ -551,86 +540,7 @@ def replay_approved_envpreset_modify(request: Mapping[str, object]) -> dict[str,
     }
 
 
-def _limit_from_payload(payload: object) -> int:
-    if not isinstance(payload, Mapping):
-        return 50
-    value = payload.get("limit", 50)
-    if isinstance(value, bool):
-        return 50
-    try:
-        return min(max(int(value), 1), 100)
-    except (TypeError, ValueError):
-        return 50
-
-
-def approval_callback_handler(payload: Mapping[str, object] | None = None) -> dict[str, object]:
-    """周期性恢复已批准的训练资源写入，并保留失败请求以便重试。"""
-    try:
-        requests = approval_service.list_approved_unresumed(
-            subject_types=tuple(sorted(_CALLBACK_OPERATIONS)),
-            limit=_limit_from_payload(payload),
-        )
-    except Exception as exc:
-        Log.warning(f"[training-core] delete approval callback list failed: {type(exc).__name__}")
-        return {"success": False, "processed": 0, "replayed": 0, "failed": 1, "skipped": 0}
-
-    processed = replayed = failed = skipped = 0
-    details: list[dict[str, object]] = []
-    for request in requests:
-        processed += 1
-        approval_id = str(request.get("approval_id") or request.get("uuid") or "") if isinstance(request, Mapping) else ""
-        try:
-            operation = request.get("subject_type") if isinstance(request, Mapping) else None
-            if operation in _DATASET_DELETE_OPERATIONS:
-                result = replay_approved_dataset_delete(request)
-            elif operation in _ENVPRESET_DELETE_OPERATIONS:
-                result = replay_approved_envpreset_delete(request)
-            elif operation in _PROJECT_DELETE_OPERATIONS:
-                result = replay_approved_project_delete(request)
-            elif operation in _EXPERIMENT_DELETE_OPERATIONS:
-                result = replay_approved_experiment_delete(request)
-            elif operation in _ENVPRESET_MODIFY_OPERATIONS:
-                result = replay_approved_envpreset_modify(request)
-            else:
-                raise ValueError("审批操作不受支持")
-        except (Conflict, IDORError, NotFound):
-            result = {"success": False, "error": "resource_state_or_permission_changed"}
-        except (TypeError, ValueError):
-            result = {"success": False, "error": "invalid_approval_request"}
-        except Exception as exc:
-            Log.warning(
-                f"[training-core] delete approval callback failed: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            result = {"success": False, "error": "replay_failed"}
-
-        if result.get("success") is True:
-            resolved_id = str(result.get("approval_id") or approval_id)
-            if approval_service.mark_resumed(resolved_id):
-                replayed += 1
-                details.append({"approval_id": resolved_id, "status": "replayed", "state": result.get("state")})
-            else:
-                skipped += 1
-                details.append({"approval_id": resolved_id, "status": "skipped", "error": "already_resumed_or_unavailable"})
-            continue
-
-        error = str(result.get("error") or "replay_failed")
-        failed += 1
-        details.append({"approval_id": approval_id, "status": "failed", "error": error})
-
-    return {
-        "success": failed == 0,
-        "processed": processed,
-        "replayed": replayed,
-        "failed": failed,
-        "skipped": skipped,
-        "details": details,
-    }
-
-
 __all__ = (
-    "APPROVAL_CALLBACK_TASK_TYPE",
-    "approval_callback_handler",
     "replay_approved_dataset_delete",
     "replay_approved_envpreset_modify",
     "replay_approved_envpreset_delete",

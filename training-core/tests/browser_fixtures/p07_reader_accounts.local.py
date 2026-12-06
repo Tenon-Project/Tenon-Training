@@ -19,7 +19,7 @@ def setup():
     django.setup()
     from django.db import transaction
     from src.apps.user_manager.models import User
-    from src.apps.permission_manager.models import Role, PermissionCode, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, PermissionCode, GroupPermissionNode, UserGroupMembership
     from src.util.passwordUtils import encrypt_password
     if STATE.exists():
         state = json.loads(STATE.read_text())
@@ -28,13 +28,14 @@ def setup():
         return
     with transaction.atomic():
         assert not User.objects.filter(userName='uiux_p07_reader_1013').exists()
-        role = Role.objects.create(key='uiux-p07-reader-1013', name='UI验收 P07 只读 1013')
+        role = PermissionGroup.objects.create(key='uiux-p07-reader-1013', name='UI验收 P07 只读 1013')
         for code in ['plugin.training-core.project.read', 'plugin.training-core.env.read']:
-            RolePermissionAssignment.objects.create(role=role, permission_code=PermissionCode.objects.get(code=code))
+            permission = PermissionCode.objects.get(code=code)
+            GroupPermissionNode.objects.create(group=role, node=permission.code)
         password = secrets.token_urlsafe(24) + 'Aa1!'
         hashed, salt = encrypt_password(password)
         user = User.objects.create(userName='uiux_p07_reader_1013', realName='UI验收 P07 只读 1013', password=hashed, passwordSalt=salt, isNewUser=False)
-        UserRoleAssignment.objects.create(user=user, role=role)
+        UserGroupMembership.objects.create(user=user, group=role)
     STATE.write_text(json.dumps({'id': user.id, 'username': user.userName, 'password': password, 'role_id': role.id}))
     STATE.chmod(0o600)
     print(json.dumps({'reader_id': user.id, 'role_id': role.id}))

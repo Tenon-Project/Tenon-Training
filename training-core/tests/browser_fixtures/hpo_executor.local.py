@@ -33,7 +33,7 @@ django.setup()
 from django.conf import settings
 from django.db import connection, transaction
 from src.apps.user_manager.models import User
-from src.apps.permission_manager.models import Role, UserRoleAssignment
+from src.apps.permission_manager.models import PermissionGroup, UserGroupMembership
 from src.util.passwordUtils import encrypt_password
 assert settings.DEBUG and connection.vendor == 'sqlite' and Path(connection.settings_dict['NAME']).resolve() == ROOT/'db.sqlite3'
 
@@ -42,7 +42,7 @@ if sys.argv[1] == 'setup':
     password = secrets.token_urlsafe(24)+'Aa1!'; hashed, salt = encrypt_password(password)
     with transaction.atomic():
         user = User.objects.create(userName='uiux_hpo_executor_1014', realName='UI验收 HPO执行身份', password=hashed, passwordSalt=salt, isNewUser=False)
-        UserRoleAssignment.objects.create(user=user, role=Role.objects.get(key='super_admin'))
+        UserGroupMembership.objects.create(user=user, group=PermissionGroup.objects.get(key='super_admin'))
     state = {'username': user.userName, 'password': password, 'user_id': user.id}
     save(state)
     status, data = call('/api/auth/login', body={'username':state['username'], 'password':password, 'device_name':'HPO执行身份API验收'})
@@ -75,7 +75,7 @@ elif sys.argv[1] == 'cleanup':
             assert c.execute('SELECT COUNT(*) FROM '+table+' WHERE study_id=?',(raw,)).fetchone()[0] == 0
         deleted = c.execute('DELETE FROM plugin_training_core_hpo_study WHERE id=?',(raw,)).rowcount
         c.execute('DELETE FROM audit_extension WHERE audit_id IN (SELECT id FROM audit WHERE user_id=?) OR related_user_id=?',(user_id,user_id))
-        for table,column in (('audit','user_id'),('access_log','user_id'),('user_session_log','user'),('user_login_devices','user_id'),('auth_user_session_revocation_event','user_id'),('dashboard_config','user_id'),('user_role_assignment','user_id')):
+        for table,column in (('audit','user_id'),('access_log','user_id'),('user_session_log','user'),('user_login_devices','user_id'),('auth_user_session_revocation_event','user_id'),('dashboard_config','user_id'),('perm_user_group','user_id')):
             c.execute('DELETE FROM '+table+' WHERE '+column+'=?',(user_id,))
         assert c.execute('SELECT userName FROM users WHERE id=?',(user_id,)).fetchone() == (state['username'],)
         users = c.execute('DELETE FROM users WHERE id=?',(user_id,)).rowcount

@@ -8,7 +8,7 @@ c=sqlite3.connect(root/'db.sqlite3')
 counts={}
 with c:
     assert c.execute('SELECT userName FROM users WHERE id=?',(state['id'],)).fetchone()==(state['username'],)
-    assert c.execute('SELECT key FROM role WHERE id=?',(state['role_id'],)).fetchone()==('uiux-p15-reader-1014',)
+    assert c.execute('SELECT key FROM perm_group WHERE id=?',(state['role_id'],)).fetchone()==('uiux-p15-reader-1014',)
     if 'study_id' in state:
         raw=state['study_id'].replace('-','')
         row=c.execute('SELECT name,state FROM plugin_training_core_hpo_study WHERE id=?',(raw,)).fetchone()
@@ -19,10 +19,10 @@ with c:
         counts['study_audit']=c.execute('DELETE FROM audit WHERE content LIKE ? OR content LIKE ?',('%'+raw+'%','%'+state['study_id']+'%')).rowcount
     counts['members']=c.execute('DELETE FROM plugin_training_core_project_member WHERE user_id=?',(state['id'],)).rowcount
     counts['member_events']=c.execute('DELETE FROM plugin_training_core_job_outbox_event WHERE payload_json LIKE ? OR payload_json LIKE ?',('%"user_id": '+str(state['id'])+'%','%"user_id":'+str(state['id'])+'%')).rowcount
-    for table,column in (('user_session_log','user'),('audit','user_id'),('user_role_assignment','user_id')):
+    for table,column in (('user_session_log','user'),('audit','user_id'),('perm_user_group','user_id')):
         counts[table]=c.execute('DELETE FROM '+table+' WHERE '+column+'=?',(state['id'],)).rowcount
-    counts['permissions']=c.execute('DELETE FROM role_permission_assignment WHERE role_id=?',(state['role_id'],)).rowcount
-    counts['role']=c.execute('DELETE FROM role WHERE id=?',(state['role_id'],)).rowcount
+    counts['permissions']=c.execute('DELETE FROM perm_group_node WHERE group_id=?',(state['role_id'],)).rowcount
+    counts['role']=c.execute('DELETE FROM perm_group WHERE id=?',(state['role_id'],)).rowcount
     counts['user']=c.execute('DELETE FROM users WHERE id=?',(state['id'],)).rowcount
 dump='\n'.join(c.iterdump())
 assert state['username'] not in dump and 'uiux-p15-reader-1014' not in dump

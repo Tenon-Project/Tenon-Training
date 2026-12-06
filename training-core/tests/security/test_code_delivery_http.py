@@ -13,10 +13,10 @@ from django.test import Client
 
 from src.apps.auth.service import invalidate as invalidate_user_permissions
 from src.apps.permission_manager.models import (
+    GroupPermissionNode,
     PermissionCode,
-    Role,
-    RolePermissionAssignment,
-    UserRoleAssignment,
+    PermissionGroup,
+    UserGroupMembership,
 )
 from src.apps.user_manager.models import User
 
@@ -70,7 +70,7 @@ class _CodeDeliveryStoragePlugin:
 def _grant_permissions(user: User, permissions: tuple[str, ...]) -> None:
     """为真实插件路由测试用户授予最小训练核心权限。"""
     role_key = f'code-delivery-http-{user.id}'
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key=role_key,
         defaults={'name': role_key, 'builtin': False, 'disable': False},
     )
@@ -82,8 +82,12 @@ def _grant_permissions(user: User, permissions: tuple[str, ...]) -> None:
             code=code,
             defaults={'module_id': 'training-core', 'risk_level': 'normal'},
         )
-        RolePermissionAssignment.objects.get_or_create(role=role, permission_code=permission)
-    UserRoleAssignment.objects.get_or_create(user=user, role=role)
+        GroupPermissionNode.objects.get_or_create(
+            group=role,
+            node=permission.code,
+            defaults={'value': True},
+        )
+    UserGroupMembership.objects.get_or_create(user=user, group=role)
     invalidate_user_permissions(user.id)
     cache.delete(f'user_permissions:{user.id}')
 

@@ -164,7 +164,7 @@ def test_project_capacity_and_pinned_submission_respect_node_and_project_visibil
     from src.apps.plugin.core.database import PluginModelRegistry
 
     required = ('plugin.training-core.training.scheduler.capacity.read', 'plugin.training-core.job.submit',
-                'plugin.training-core.job.read')
+                'plugin.training-core.job.read', 'node.view')
     member_token = _token_with_permissions('placement-member', required)
     outsider_token = _token_with_permissions('placement-outsider', required)
     denied_token = _token_with_permissions('placement-denied', ())
@@ -189,6 +189,16 @@ def test_project_capacity_and_pinned_submission_respect_node_and_project_visibil
     visible, hidden = nodes
     NodeGroupMembership.objects.create(node=visible, group=group)
     GroupAccessPolicy.objects.create(user=member, group=group)
+    from src.apps.permission_manager.models import ResourceGrant
+
+    ResourceGrant.objects.create(
+        principal_type='user',
+        principal_id=member.id,
+        scope_type='node_group',
+        scope_id=str(group.id),
+        effect='allow',
+        permission_codes=['node.view'],
+    )
 
     def core_model(name):
         return PluginModelRegistry.get('training-core', name)

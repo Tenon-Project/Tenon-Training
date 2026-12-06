@@ -14,7 +14,7 @@ def test_optimizer_declares_only_a_typed_tensorboard_scan_namespace() -> None:
     manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
     assert manifest["api_version"] == 2
-    assert manifest["sdk_version"] == "^3.0"
+    assert manifest["sdk_version"] == "^4.0"
     assert "cache_keys" not in manifest
     assert not {
         "cache.read",

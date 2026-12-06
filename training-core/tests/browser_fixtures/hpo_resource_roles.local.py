@@ -35,22 +35,23 @@ if sys.argv[1] == 'setup':
     django.setup()
     from django.db import transaction
     from src.apps.user_manager.models import User
-    from src.apps.permission_manager.models import Role, PermissionCode, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, PermissionCode, GroupPermissionNode, UserGroupMembership
     from src.util.passwordUtils import encrypt_password
     assert not STATE.exists()
     state = {}
     with transaction.atomic():
         for kind in ('writer', 'noenv'):
-            role = Role.objects.create(key=f'uiux-p15-resource-{kind}-1014', name=f'UI验收 P15配置 {kind} 1014')
+            role = PermissionGroup.objects.create(key=f'uiux-p15-resource-{kind}-1014', name=f'UI验收 P15配置 {kind} 1014')
             codes = ['plugin.training-core.project.read', 'plugin.training-core.experiment.read', 'plugin.training-core.hpo.read', 'plugin.training-core.hpo.write']
             if kind == 'writer':
                 codes.append('plugin.training-core.env.read')
             for code in codes:
-                RolePermissionAssignment.objects.create(role=role, permission_code=PermissionCode.objects.get(code=code))
+                permission = PermissionCode.objects.get(code=code)
+                GroupPermissionNode.objects.create(group=role, node=permission.code)
             password = secrets.token_urlsafe(24) + 'Aa1!'
             hashed, salt = encrypt_password(password)
             user = User.objects.create(userName=f'uiux_p15_resource_{kind}_1014', realName=f'UI验收 P15配置 {kind}', password=hashed, passwordSalt=salt, isNewUser=False)
-            UserRoleAssignment.objects.create(user=user, role=role)
+            UserGroupMembership.objects.create(user=user, group=role)
             state[kind] = {'id': user.id, 'username': user.userName, 'password': password, 'role_id': role.id, 'permission_codes': codes}
     STATE.write_text(json.dumps(state)); STATE.chmod(0o600)
     token = login(accounts['admin'])
@@ -61,12 +62,17 @@ if sys.argv[1] == 'setup':
 elif sys.argv[1] == 'members':
     import django
     django.setup()
-    from src.apps.permission_manager.models import PermissionCode, RolePermissionAssignment
+    from src.apps.permission_manager.models import PermissionCode, GroupPermissionNode
     state = json.loads(STATE.read_text())
     for account in state.values():
         code = 'plugin.training-core.experiment.read'
         if code not in account['permission_codes']:
-            RolePermissionAssignment.objects.get_or_create(role_id=account['role_id'], permission_code=PermissionCode.objects.get(code=code))
+            permission = PermissionCode.objects.get(code=code)
+            GroupPermissionNode.objects.get_or_create(
+                group_id=account['role_id'],
+                node=permission.code,
+                defaults={'value': True},
+            )
             account['permission_codes'].append(code)
     STATE.write_text(json.dumps(state)); STATE.chmod(0o600)
     token = login(accounts['admin'])

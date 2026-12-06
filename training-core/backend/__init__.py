@@ -17,9 +17,14 @@ from src.plugin_sdk import PluginService
 from src.plugin_sdk import Log
 from src.plugin_sdk.errors import PluginError
 
-# 导入 Hook 声明模块，确保装饰器在模块加载时执行
+# 导入 Hook 与 Guard 执行器声明模块，确保装饰器在模块加载时执行
 # HookRegistry.collect() 会扫描子模块发现所有声明
 from . import hooks  # noqa: F401
+
+if str(__package__ or "").startswith("plugins."):
+    # Guard 装饰器依赖插件加载器注入的插件身份；测试把 backend 作为顶层包
+    # 直接导入时不注册，避免把测试模块误判为独立的 Guard 归属。
+    from . import guard_handlers  # noqa: F401
 
 
 # 全局插件实例引用 — service 层通过此引用调用 ctx.object_storage / ctx.temp_storage 等需要插件凭证的 SDK API。
@@ -275,10 +280,6 @@ class TrainingCore(PluginService):
                 scan_budget_alerts_handler,
                 scan_retry_exhaustion_alerts_handler,
             )
-            from .services.approval_callback import (
-                APPROVAL_CALLBACK_TASK_TYPE,
-                approval_callback_handler,
-            )
 
             try:
                 self.host_register_worker_handler(
@@ -433,10 +434,6 @@ class TrainingCore(PluginService):
                 self.host_register_worker_handler(
                     'training_core.auto_reset_user_pools',
                     auto_reset_expired_user_pools,
-                )
-                self.host_register_worker_handler(
-                    APPROVAL_CALLBACK_TASK_TYPE,
-                    approval_callback_handler,
                 )
             except PermissionError as exc:
                 Log.warning(f"[{self.plugin_id}] worker handler 注册被拒：{exc}")

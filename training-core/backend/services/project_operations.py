@@ -318,6 +318,11 @@ def transfer_budget_source(
         reason=(
             f'转移预算源用户从 {project.budget_source_user_id} 到 {int(new_user_id)}'
         ), urgency='high', idempotency_token=approval_token,
+        pending_context={
+            'project_id': str(project_id),
+            'new_user_id': int(new_user_id),
+            'actor_is_superuser': bool(actor.is_superuser),
+        },
     )
     if decision.unavailable:
         raise ValidationError('审批服务不可用，请稍后重试')

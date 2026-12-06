@@ -147,6 +147,7 @@ def _request_study_start_approval(
             'project_id': str(study_row.project_id),
             'study_id': str(study_row.id),
             'max_total_gpu_hours': str(study_row.max_total_gpu_hours),
+            'actor_is_superuser': bool(actor.is_superuser),
         },
     )
     if decision.denied:

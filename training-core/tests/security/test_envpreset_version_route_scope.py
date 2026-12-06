@@ -13,6 +13,8 @@ pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
 def declared_plugin(monkeypatch: pytest.MonkeyPatch, settings) -> None:
     """绑定插件声明的数据与权限端口。"""
     settings.CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache', 'LOCATION': 'env-preset-scope'}}
+    from django.core.cache import cache
+    cache.clear()
     F.bind_declared_worker_plugin(monkeypatch)
 
 @pytest.mark.parametrize('empty', [True, False])
@@ -20,6 +22,7 @@ def declared_plugin(monkeypatch: pytest.MonkeyPatch, settings) -> None:
 def test_wrong_project_rejected_for_empty_or_out_of_range_page(empty: bool, page: int) -> None:
     """管理员的空集合和越界页均不能跳过资源路由绑定。"""
     owner, token = bootstrap_super_admin(username=f'p07-route-{empty}-{page}')
+    grant_permissions(owner, ('plugin.training-core.env.read',))
     F.make_user_pool(user_id=owner.id, total=None)
     first = F.make_project(owner_user_id=owner.id, pool_total='100')
     second = F.make_project(owner_user_id=owner.id, pool_total='100')
@@ -34,7 +37,7 @@ def test_wrong_project_rejected_for_empty_or_out_of_range_page(empty: bool, page
     with pytest.raises(ValidationError, match='不属于指定项目'):
         service.list_preset_versions(F.actor(owner.id), preset_id, project_id=str(second.id), page=page)
     response = get_with_token(Client(), f'/api/plugins/training-core/projects/{second.id}/env-presets/{preset_id}/versions?page={page}', token=token)
-    assert response.status_code == 400
+    assert response.status_code == 400, response.content
     assert response.json()['status'] == 0
     assert response.json()['code'] == 'training.validation_error'
     data = response.json().get('data')

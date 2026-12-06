@@ -395,6 +395,20 @@ def _modify_envpreset(plugin: Any, args: dict, actor: dict) -> dict:
     return _domain_write_result("training.modify_envpreset", result, "modified")
 
 
+_APPROVAL_KIND_BY_OPERATION = {
+    "training.submit_job": "submit_job",
+    "training.kill_job": "kill_job",
+}
+
+
+def _approval_kind(operation: str) -> str:
+    """把 Agent 写操作映射到插件声明的 Guard 短名。"""
+    kind = _APPROVAL_KIND_BY_OPERATION.get(str(operation or ""))
+    if not kind:
+        raise ValueError(f"未声明 Guard 类型的写操作: {operation}")
+    return kind
+
+
 def _request_approval(
     plugin: Any,
     args: dict,
@@ -409,8 +423,7 @@ def _request_approval(
     审批状态。token 中加入：调用方 user_id、参数体 SHA256、agent_session_id
     （若有），以及 args 提供的显式 idempotency_key（最高优先级）。
 
-    pending_context 保存原始 args 和 actor，审批通过后由
-    approval_callback_handler 重放操作。
+    pending_context 保存原始 args 和 actor，审批通过后由 Guard 执行器重放操作。
     """
     explicit_token = ''
     if isinstance(args, dict):
@@ -436,42 +449,40 @@ def _request_approval(
         token = f"{MODULE_ID}:{operation}:{resource_id}:{actor_uid}:{session_id}:{digest}"
 
     try:
-        from src.plugin_sdk.services.approval import request_decision
-        result = request_decision(
-            operation=operation,
-            resource_id=resource_id,
-            requester_user_id=actor.get("user_id"),
-            reason=f"{operation} requested by agent",
-            urgency="normal",
-            idempotency_token=token,
-            pending_context={"args": args, "actor_context": actor, "operation": operation},
+        from src.plugin_sdk.services.business_approval import (
+            BusinessApprovalRequest,
+            request as request_business_approval,
+        )
+        result = request_business_approval(
+            BusinessApprovalRequest(
+                kind=_approval_kind(operation),
+                operation=operation,
+                resource_id=resource_id,
+                requester_user_id=int(actor.get("user_id") or 0),
+                reason=f"{operation} requested by agent",
+                idempotency_token=token,
+                pending_context={"args": args, "actor_context": actor, "operation": operation},
+                risk="high",
+            )
         )
     except Exception as exc:
         return _approval_error(operation, exc)
 
-    if not isinstance(result, dict):
-        return {
-            "success": False,
-            "error": "approval_service_error",
-            "detail": "审批服务返回异常",
-        }
-
-    decision = result.get("decision") or result.get("status") or ""
-    if decision == "unavailable":
+    if result.unavailable:
         return {
             "success": False,
             "error": "approval_unavailable",
-            "detail": result.get("reason", "审批服务不可用"),
+            "detail": result.reason or "审批服务不可用",
         }
 
-    approval_id = result.get("approval_id")
+    approval_id = result.approval_id
     # pending_approval 是中间状态，success=False 以便 agent 区分"已完成"和"待审批"
     return {
         "success": False,
         "status": "pending_approval",
         "approval_id": approval_id,
         "operation": operation,
-        "decision": decision,
+        "decision": result.status,
     }
 
 
@@ -542,8 +553,7 @@ def execute_approved_operation(
 ) -> dict:
     """审批通过后重放操作。
 
-    由 approval_callback_handler（周期任务轮询已审批的请求）调用。
-    不再走审批门控，直接执行。
+    由插件自有 Guard 类型的执行器调用，不再走审批门控，直接执行。
 
     审批重放也必须执行预算预检，防止审批期间预算已耗尽。
     """

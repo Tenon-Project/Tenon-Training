@@ -10,7 +10,12 @@ from pathlib import Path
 import pytest
 from django.test import Client
 
-from src.apps.permission_manager.models import Role, UserRoleAssignment
+from src.apps.permission_manager.models import (
+    GroupPermissionNode,
+    PermissionCode,
+    PermissionGroup,
+    UserGroupMembership,
+)
 from src.apps.user_manager.models import User
 from src.util.jwtUtils import generate_access_token
 
@@ -174,18 +179,29 @@ def _load_training_core_plugin(django_db_blocker):
 
 
 def _bootstrap_super_admin(username: str):
-    role, _ = Role.objects.get_or_create(
+    role, _ = PermissionGroup.objects.get_or_create(
         key='super_admin',
         defaults={'name': 'super_admin', 'builtin': True, 'disable': False},
     )
     if role.disable:
         role.disable = False
         role.save(update_fields=['disable'])
+    # super_admin 的判定依据是权限集合包含 'all'，与 training_core_test_security
+    # 的 bootstrap_super_admin 保持一致，否则普通插件权限校验会失败。
+    all_perm, _ = PermissionCode.objects.get_or_create(
+        code='all',
+        defaults={'module_id': 'core', 'risk_level': 'critical'},
+    )
+    GroupPermissionNode.objects.get_or_create(
+        group=role,
+        node=all_perm.code,
+        defaults={'value': True},
+    )
     user, _ = User.objects.get_or_create(
         userName=username,
         defaults={'password': 'x', 'passwordSalt': secrets.token_hex(16)},
     )
-    UserRoleAssignment.objects.get_or_create(user_id=user.id, role=role)
+    UserGroupMembership.objects.get_or_create(user_id=user.id, group=role)
     return user, generate_access_token(user.id, user.userName)
 
 
@@ -304,12 +320,14 @@ def test_reserve_dataset_unknown_field_rejected_real_pipeline():
 def test_large_directory_upload_is_accepted_and_scoped_real_pipeline(monkeypatch):
     from src.apps.workers.task_queue import TaskQueue
     from uuid import uuid4
+    # 权限组成员关系保存会触发 Guard 待办重算入队；bootstrap 必须先完成，
+    # 下面的计数只统计上传请求本身产生的任务。
+    _, token = _bootstrap_super_admin('dataset-operation-http')
     enqueued = []
     def enqueue(*args, **kwargs):
         enqueued.append((args, kwargs))
         return str(uuid4())
     monkeypatch.setattr(TaskQueue, 'enqueue', enqueue)
-    _, token = _bootstrap_super_admin('dataset-operation-http')
     client = Client()
     created = _post_json(client, '/api/plugins/training-core/projects/create',
         {'name': 'operation-http-project', 'pool_total_gpu_hours': 2.0}, token=token)

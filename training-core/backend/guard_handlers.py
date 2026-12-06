@@ -1,0 +1,262 @@
+"""training-core 业务审批的 Guard 执行器。
+
+插件在 ``plugin.yaml`` 声明业务审批类型；审批通过后由 Guard outbox 直接
+调用本模块。删除/修改类操作复用已在同一插件事务内做幂等收敛的重放函数，
+其余操作按原幂等令牌重新进入业务入口。
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from src.plugin_sdk import guard
+
+
+def _context(ctx: guard.ExecuteContext) -> dict[str, object]:
+    """读取业务上下文。"""
+    value = ctx.payload.get("context")
+    return dict(value) if isinstance(value, Mapping) else {}
+
+
+def _actor(ctx: guard.ExecuteContext):
+    """按执行上下文恢复最终用户身份。"""
+    from ..dtos import ActorContext
+
+    context = _context(ctx)
+    user_id = ctx.actor_user_id
+    if user_id is None:
+        user_id = context.get("requester_user_id")
+    return ActorContext(
+        user_id=int(user_id or 0),
+        is_superuser=bool(context.get("actor_is_superuser", False)),
+    )
+
+
+def _token(ctx: guard.ExecuteContext) -> str:
+    """返回发起审批时使用的原始幂等令牌。"""
+    return str(ctx.payload.get("idempotency_token") or "")
+
+
+def _replay_request(ctx: guard.ExecuteContext) -> dict[str, object]:
+    """把 Guard 执行上下文还原为审批重放函数使用的公开结构。"""
+    context = _context(ctx)
+    return {
+        "approval_id": ctx.guard_id,
+        "subject_type": str(ctx.payload.get("operation") or ""),
+        "subject_id": str(ctx.payload.get("resource_id") or ""),
+        "requester_id": int(
+            ctx.actor_user_id or context.get("requester_user_id") or 0
+        ),
+        "decision": "approved",
+        "pending_context": context,
+    }
+
+
+def _result(ok: bool, detail: Mapping[str, object] | None = None) -> guard.ExecuteResult:
+    """构造执行结果。"""
+    return guard.ExecuteResult(
+        ok=ok,
+        status="succeeded" if ok else "failed",
+        detail=dict(detail or {}),
+    )
+
+
+def _failed(error: str, exc: Exception | None = None) -> guard.ExecuteResult:
+    """构造失败结果；异常消息截断后进入 Guard 结果。"""
+    detail: dict[str, object] = {"error": error}
+    if exc is not None:
+        detail["message"] = str(exc)[:500]
+    return _result(False, detail)
+
+
+@guard.summary("envpreset_delete")
+def _summary_envpreset_delete(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"删除环境预设：{payload.get('resource_id')}"
+
+
+@guard.executor("envpreset_delete")
+def _execute_envpreset_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行环境预设或版本删除。"""
+    try:
+        from .services.approval_callback import replay_approved_envpreset_delete
+
+        result = replay_approved_envpreset_delete(_replay_request(ctx))
+    except Exception as exc:
+        return _failed("envpreset_delete_failed", exc)
+    return _result(result.get("success") is True, result)
+
+
+@guard.summary("envpreset_modify")
+def _summary_envpreset_modify(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"修改环境预设：{payload.get('resource_id')}"
+
+
+@guard.executor("envpreset_modify")
+def _execute_envpreset_modify(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行环境预设修改。"""
+    try:
+        from .services.approval_callback import replay_approved_envpreset_modify
+
+        result = replay_approved_envpreset_modify(_replay_request(ctx))
+    except Exception as exc:
+        return _failed("envpreset_modify_failed", exc)
+    return _result(result.get("success") is True, result)
+
+
+@guard.summary("dataset_delete")
+def _summary_dataset_delete(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"删除数据集：{payload.get('resource_id')}"
+
+
+@guard.executor("dataset_delete")
+def _execute_dataset_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行数据集或版本删除。"""
+    try:
+        from .services.approval_callback import replay_approved_dataset_delete
+
+        result = replay_approved_dataset_delete(_replay_request(ctx))
+    except Exception as exc:
+        return _failed("dataset_delete_failed", exc)
+    return _result(result.get("success") is True, result)
+
+
+@guard.summary("project_delete")
+def _summary_project_delete(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"删除训练项目：{payload.get('resource_id')}"
+
+
+@guard.executor("project_delete")
+def _execute_project_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行项目删除。"""
+    try:
+        from .services.approval_callback import replay_approved_project_delete
+
+        result = replay_approved_project_delete(_replay_request(ctx))
+    except Exception as exc:
+        return _failed("project_delete_failed", exc)
+    return _result(result.get("success") is True, result)
+
+
+@guard.summary("experiment_delete")
+def _summary_experiment_delete(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"删除实验：{payload.get('resource_id')}"
+
+
+@guard.executor("experiment_delete")
+def _execute_experiment_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行实验删除。"""
+    try:
+        from .services.approval_callback import replay_approved_experiment_delete
+
+        result = replay_approved_experiment_delete(_replay_request(ctx))
+    except Exception as exc:
+        return _failed("experiment_delete_failed", exc)
+    return _result(result.get("success") is True, result)
+
+
+@guard.summary("model_promotion")
+def _summary_model_promotion(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"模型版本晋级：{payload.get('resource_id')}"
+
+
+@guard.executor("model_promotion")
+def _execute_model_promotion(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行模型版本晋级；已由审批端点完成时按成功收敛。"""
+    try:
+        from .services import model_registry_operations
+
+        context = _context(ctx)
+        version_id = str(context.get("version_id") or ctx.payload.get("resource_id") or "")
+        key = str(context.get("idempotency_key") or _token(ctx))
+        promotion = model_registry_operations.repo().promotion_by_token(version_id, key)
+        if promotion is not None and promotion.state == "approved":
+            return _result(True, {"state": "approved", "version_id": version_id})
+        result = model_registry_operations.transition_stage(
+            _actor(ctx),
+            str(context.get("project_id") or ""),
+            version_id,
+            to_stage=str(context.get("to_stage") or ""),
+            reason=str(context.get("reason") or ""),
+            approval_token=key,
+        )
+    except Exception as exc:
+        return _failed("model_promotion_failed", exc)
+    return _result(True, {"state": "approved", "result": result})
+
+
+@guard.summary("project_budget_transfer")
+def _summary_project_budget_transfer(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"转移项目预算源：{payload.get('resource_id')}"
+
+
+@guard.executor("project_budget_transfer")
+def _execute_project_budget_transfer(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行项目预算源转移。"""
+    try:
+        from .services import project_operations
+
+        context = _context(ctx)
+        result = project_operations.transfer_budget_source(
+            _actor(ctx),
+            str(ctx.payload.get("resource_id") or ""),
+            new_user_id=int(context.get("new_user_id") or 0),
+            approval_token=_token(ctx),
+        )
+    except Exception as exc:
+        return _failed("project_budget_transfer_failed", exc)
+    return _result(True, {"state": "transferred", "project": result})
+
+
+@guard.summary("runner_cleanup_replay")
+def _summary_runner_cleanup_replay(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"重放 Runner 清理：{payload.get('resource_id')}"
+
+
+@guard.executor("runner_cleanup_replay")
+def _execute_runner_cleanup_replay(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行 Runner 清理重放。"""
+    try:
+        from .services import timeline
+
+        context = _context(ctx)
+        result = timeline.replay_runner_cleanup_for_diagnosis(
+            _actor(ctx),
+            str(context.get("job_id") or ctx.payload.get("resource_id") or ""),
+            str(context.get("diagnosis_code") or ""),
+            reason=str(context.get("reason") or ""),
+            idempotency_key=_token(ctx),
+        )
+    except Exception as exc:
+        return _failed("runner_cleanup_replay_failed", exc)
+    return _result(result.get("replayed") is True, result)
+
+
+@guard.summary("hpo_study_start")
+def _summary_hpo_study_start(payload: Mapping[str, object]) -> str:
+    """摘要。"""
+    return f"启动 HPO Study：{payload.get('resource_id')}"
+
+
+@guard.executor("hpo_study_start")
+def _execute_hpo_study_start(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    """执行 HPO Study 启动。"""
+    try:
+        from .services import hpo
+
+        context = _context(ctx)
+        result = hpo.start_study(
+            _actor(ctx),
+            str(context.get("project_id") or ""),
+            str(context.get("study_id") or ctx.payload.get("resource_id") or ""),
+            approval_token=_token(ctx),
+        )
+    except Exception as exc:
+        return _failed("hpo_study_start_failed", exc)
+    return _result(True, {"state": "running", "study": result})

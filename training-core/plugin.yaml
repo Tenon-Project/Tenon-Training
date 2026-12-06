@@ -4,7 +4,7 @@ name: Training Core
 version: 0.1.0
 author: Tenon
 api_version: 2
-sdk_version: ^3.0
+sdk_version: ^4.0
 description: 训练任务核心：项目、实验、任务、数据集（版本化）、环境预设（版本化）、归档、两层资源池
 auto_enable: false
 test_placement: plugin_only
@@ -19,6 +19,62 @@ i18n:
   en:
     name: Training Core
     description: Projects, experiments, jobs, datasets, env presets, archives
+guard:
+  kinds:
+  - id: envpreset_delete
+    label: { zh-CN: 删除环境预设, en: Delete environment preset }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: envpreset_modify
+    label: { zh-CN: 修改环境预设, en: Modify environment preset }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: medium
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: dataset_delete
+    label: { zh-CN: 删除数据集, en: Delete dataset }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: project_delete
+    label: { zh-CN: 删除训练项目, en: Delete training project }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: experiment_delete
+    label: { zh-CN: 删除实验, en: Delete experiment }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: model_promotion
+    label: { zh-CN: 模型版本晋级, en: Promote model version }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: project_budget_transfer
+    label: { zh-CN: 转移项目预算源, en: Transfer project budget source }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: runner_cleanup_replay
+    label: { zh-CN: 重放 Runner 清理, en: Replay runner cleanup }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
+  - id: hpo_study_start
+    label: { zh-CN: 启动 HPO Study, en: Start HPO study }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: medium
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
 management_commands:
 - name: migrate_model_versions_to_registry
   module: backend.management.commands.migrate_model_versions_to_registry
@@ -26,15 +82,6 @@ management_commands:
     zh-CN: 将旧 ModelVersion 幂等迁移到完整 Model Registry
     en-US: Idempotently migrate legacy ModelVersion rows into the full Model Registry
 system_services:
-  approval_review:
-  - operation: decision.read
-    purpose:
-      zh-CN: 读取与当前模型版本及项目绑定的真实审批结果
-      en: Read the approval result bound to the current model version and project
-  - operation: decision.submit
-    purpose:
-      zh-CN: 以真实最终用户身份提交模型晋级审批并保留宿主策略
-      en: Submit model promotion reviews as the actual final user under host approval policies
   users:
   - operation: account_status.read
     purpose:
@@ -64,6 +111,13 @@ system_services:
       datasets: null
       and training parameters: null
 permissions:
+- permission: plugin.guard.kind
+  purpose:
+    zh-CN: 声明训练删除、修改、晋级与 HPO 启动等业务审批类型
+    en: Declare Guard kinds for training delete, modify, promotion, and HPO start approvals
+  effect:
+    zh-CN: 类型名由宿主补全为 plugin:training-core/<kind>，执行器经插件沙箱调用
+    en: Host prefixes kinds as plugin:training-core/<kind>; executors run inside the plugin sandbox
 - permission: plugin.invocation.delegate
   purpose:
     zh-CN: 为已确认的训练派发和仓库请求签发短期最终用户调用委托
@@ -2165,16 +2219,16 @@ security_matrix:
   - 重复和目录外query不生成假预选
   - 关闭保留筛选并支持前进后退
   - 分页单值正整数校验
-- id: training_envpreset.approval_callback
+- id: training_envpreset.guard_executor
   area: training_envpreset
-  surface: approval callback subject and context binding before destructive version deletion
+  surface: guard executor subject and context binding before destructive version deletion
   required_permissions:
   - plugin.training-core.env.write
   must_cover:
-  - 回调主体与审批请求绑定一致
+  - 执行器主体与审批 payload 绑定一致
   - 拒绝主体或上下文不匹配的删除
   - 不匹配时不删除版本且不写审计
-  - 重复回调幂等
+  - 重复派发幂等
   - 跨项目审批请求拒绝
   - 审批终态与版本状态一致
 - id: training_pipeline.editor_resource_read
@@ -2470,9 +2524,9 @@ security_matrix:
   - lineage 不跨项目泄漏
   - 模型版本来源 Run/任务/制品/旧模型版本必须存在且属于当前项目
   - 来源引用之间不匹配时拒绝写入
-- id: training_delete.approval_callback
+- id: training_delete.guard_executor
   area: training_approval
-  surface: dataset and environment preset delete approval callback and physical deletion recovery
+  surface: dataset and environment preset delete guard executor and physical deletion recovery
   required_permissions:
   - plugin.training-core.dataset.write
   - plugin.training-core.env.write
@@ -2483,9 +2537,9 @@ security_matrix:
   - 上下文未知字段拒绝
   - requester/project/dataset/version/preset 归属再次校验
   - 任务引用仍禁止物理删除
-  - 删除提交后 mark_resumed 失败可由同一 outbox 证明幂等恢复
-  - 非成员或跨项目请求不得标记 resumed
-  - 审批或数据服务异常保留待重试
+  - 重复派发由 Guard 执行幂等与资源状态收敛
+  - 非成员或跨项目请求不得执行删除
+  - 审批或数据服务异常保留失败结果供排查
 - id: training_code.snapshot_commit_binding
   area: training_code
   surface: 训练任务代码镜像与提交的绑定关系

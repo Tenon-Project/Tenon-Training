@@ -20,7 +20,7 @@ def setup():
     django.setup()
     from django.db import transaction
     from src.apps.user_manager.models import User
-    from src.apps.permission_manager.models import Role, PermissionCode, RolePermissionAssignment, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, PermissionCode, GroupPermissionNode, UserGroupMembership
     from src.util.passwordUtils import encrypt_password
     if STATE.exists():
         state = json.loads(STATE.read_text())
@@ -29,9 +29,10 @@ def setup():
         return
     accounts = {}
     with transaction.atomic():
-        reader_role = Role.objects.create(key='uiux-p14-actions-1012', name='UI验收 P14 只读 1012')
+        reader_role = PermissionGroup.objects.create(key='uiux-p14-actions-1012', name='UI验收 P14 只读 1012')
         for code in ['plugin.training-core.model.read', 'plugin.training-core.project.read']:
-            RolePermissionAssignment.objects.create(role=reader_role, permission_code=PermissionCode.objects.get(code=code))
+            permission = PermissionCode.objects.get(code=code)
+            GroupPermissionNode.objects.create(group=reader_role, node=permission.code)
         for kind in ['admin', 'reader', 'noperm']:
             username = f'uiux_p14_{kind}_1012'
             assert not User.objects.filter(userName=username).exists()
@@ -39,7 +40,7 @@ def setup():
             hashed, salt = encrypt_password(password)
             user = User.objects.create(userName=username, realName=f'UI验收 P14 {kind} 1012', password=hashed, passwordSalt=salt, isNewUser=False)
             if kind != 'noperm':
-                UserRoleAssignment.objects.create(user=user, role=Role.objects.get(key='super_admin') if kind == 'admin' else reader_role)
+                UserGroupMembership.objects.create(user=user, group=PermissionGroup.objects.get(key='super_admin') if kind == 'admin' else reader_role)
             accounts[kind] = {'id': user.id, 'username': username, 'password': password}
     STATE.write_text(json.dumps({'accounts': accounts, 'reader_role': reader_role.id, 'project': PROJECT}, ensure_ascii=False))
     STATE.chmod(0o600)
