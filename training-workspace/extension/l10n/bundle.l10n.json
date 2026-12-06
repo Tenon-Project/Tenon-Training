@@ -1,0 +1,23 @@
+{
+  "Workspace stop countdown": "Workspace stop countdown",
+  "Workspace stops in {0}s": "Workspace stops in {0}s",
+  "Continue running": "Continue running",
+  "Workspace will stop in {0} seconds ({1}).": "Workspace will stop in {0} seconds ({1}).",
+  "Open workspace controls": "Open workspace controls",
+  "Open the workspace stop confirmation": "Open the workspace stop confirmation",
+  "End workspace from the status bar": "End workspace from the status bar",
+  "End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.": "End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.",
+  "End workspace": "End workspace",
+  "Submit training": "Submit training",
+  "Choose training experiment": "Choose training experiment",
+  "Choose an experiment in the training project before submitting code": "Choose an experiment in the training project before submitting code",
+  "Open training project": "Open training project",
+  "Enter experiment ID": "Enter experiment ID",
+  "Choose a training experiment before submitting workspace code.": "Choose a training experiment before submitting workspace code.",
+  "Submit workspace code for training": "Submit workspace code for training",
+  "Training experiment UUID": "Training experiment UUID",
+  "Enter a valid experiment UUID": "Enter a valid experiment UUID",
+  "Workspace dashboard": "Workspace dashboard",
+  "Open dashboard": "Open dashboard",
+  "Training submission accepted. Operation ID: {0}": "Training submission accepted. Operation ID: {0}"
+}

@@ -1,0 +1,151 @@
+{
+  "config": {
+    "argv": [
+      "/Users/fengshangji/.nvm/versions/node/v24.22.1/bin/node",
+      "/Volumes/Projects/Tenon/web_develop/node_modules/.bin/playwright",
+      "test",
+      "--config",
+      "../plugins/training-core/tests/frontend_playwright/logs-live.config.ts",
+      "--output=../.codex-artifacts/training-audit-20261030/terminal-log-before",
+      "--grep",
+      "1440px light",
+      "--reporter=list,json"
+    ],
+    "configFile": "/Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright/logs-live.config.ts",
+    "rootDir": "/Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright",
+    "failOnFlakyTests": false,
+    "forbidOnly": false,
+    "fullyParallel": false,
+    "globalSetup": null,
+    "globalTeardown": null,
+    "globalTimeout": 0,
+    "grep": {},
+    "grepInvert": null,
+    "maxFailures": 0,
+    "metadata": {
+      "actualWorkers": 1
+    },
+    "preserveOutput": "always",
+    "projects": [
+      {
+        "outputDir": "/Volumes/Projects/Tenon/.codex-artifacts/training-audit-20261030/terminal-log-before",
+        "repeatEach": 1,
+        "retries": 0,
+        "metadata": {
+          "actualWorkers": 1
+        },
+        "id": "",
+        "name": "",
+        "testDir": "/Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright",
+        "testIgnore": [],
+        "testMatch": [
+          "training-job-logs-live.spec.ts"
+        ],
+        "timeout": 60000
+      }
+    ],
+    "quiet": false,
+    "reporter": [
+      [
+        "list"
+      ],
+      [
+        "json"
+      ]
+    ],
+    "reportSlowTests": {
+      "max": 5,
+      "threshold": 300000
+    },
+    "shard": null,
+    "tags": [],
+    "updateSnapshots": "missing",
+    "updateSourceMethod": "patch",
+    "version": "1.61.1",
+    "workers": 1,
+    "webServer": null
+  },
+  "suites": [
+    {
+      "title": "training-job-logs-live.spec.ts",
+      "file": "training-job-logs-live.spec.ts",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "真实 stderr、导出、清空、刷新与布局 1440px light",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 60000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 15859,
+                  "error": {
+                    "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoEqual\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // deep equality\u001b[22m\n\n\u001b[32m- Expected  - 1\u001b[39m\n\u001b[31m+ Received  + 3\u001b[39m\n\n\u001b[32m- Array []\u001b[39m\n\u001b[31m+ Array [\u001b[39m\n\u001b[31m+   \"ticket\",\u001b[39m\n\u001b[31m+ ]\u001b[39m",
+                    "stack": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoEqual\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // deep equality\u001b[22m\n\n\u001b[32m- Expected  - 1\u001b[39m\n\u001b[31m+ Received  + 3\u001b[39m\n\n\u001b[32m- Array []\u001b[39m\n\u001b[31m+ Array [\u001b[39m\n\u001b[31m+   \"ticket\",\u001b[39m\n\u001b[31m+ ]\u001b[39m\n    at /Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright/training-job-logs-live.spec.ts:47:27",
+                    "location": {
+                      "file": "/Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright/training-job-logs-live.spec.ts",
+                      "column": 27,
+                      "line": 47
+                    },
+                    "snippet": "  45 |       const output = logs.locator('pre')\n  46 |       await expect(output).toContainText(needle)\n> 47 |       expect(liveTickets).toEqual([])\n     |                           ^\n  48 |       expect(await output.textContent()).not.toContain(String.fromCharCode(27))\n  49 |       expect(await logs.getAttribute('class')).not.toContain('v-card')\n  50 |       const bounds = await logs.boundingBox()"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright/training-job-logs-live.spec.ts",
+                        "column": 27,
+                        "line": 47
+                      },
+                      "message": "Error: \u001b[2mexpect(\u001b[22m\u001b[31mreceived\u001b[39m\u001b[2m).\u001b[22mtoEqual\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m) // deep equality\u001b[22m\n\n\u001b[32m- Expected  - 1\u001b[39m\n\u001b[31m+ Received  + 3\u001b[39m\n\n\u001b[32m- Array []\u001b[39m\n\u001b[31m+ Array [\u001b[39m\n\u001b[31m+   \"ticket\",\u001b[39m\n\u001b[31m+ ]\u001b[39m\n\n  45 |       const output = logs.locator('pre')\n  46 |       await expect(output).toContainText(needle)\n> 47 |       expect(liveTickets).toEqual([])\n     |                           ^\n  48 |       expect(await output.textContent()).not.toContain(String.fromCharCode(27))\n  49 |       expect(await logs.getAttribute('class')).not.toContain('v-card')\n  50 |       const bounds = await logs.boundingBox()\n    at /Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright/training-job-logs-live.spec.ts:47:27"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-10-29T23:06:04.477Z",
+                  "annotations": [],
+                  "attachments": [
+                    {
+                      "name": "error-context",
+                      "contentType": "text/markdown",
+                      "path": "/Volumes/Projects/Tenon/.codex-artifacts/training-audit-20261030/terminal-log-before/training-job-logs-live-真实-stderr、导出、清空、刷新与布局-1440px-light/error-context.md"
+                    }
+                  ],
+                  "errorLocation": {
+                    "file": "/Volumes/Projects/Tenon/plugins/training-core/tests/frontend_playwright/training-job-logs-live.spec.ts",
+                    "column": 27,
+                    "line": 47
+                  }
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "d9fd18984bb46cb21d3a-86970f13e13de30ea6d6",
+          "file": "training-job-logs-live.spec.ts",
+          "line": 32,
+          "column": 9
+        }
+      ]
+    }
+  ],
+  "errors": [],
+  "stats": {
+    "startTime": "2026-10-29T23:06:04.225Z",
+    "duration": 16373.938,
+    "expected": 0,
+    "skipped": 0,
+    "unexpected": 1,
+    "flaky": 0
+  }
+}

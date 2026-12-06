@@ -1,0 +1,14 @@
+ARG TRAINING_BASE=tenon/ultralytics-e2e:8.3.0-readable
+FROM ${TRAINING_BASE}
+USER root
+COPY ca.pem /usr/local/share/ca-certificates/training-acceptance.crt
+RUN update-ca-certificates
+COPY sitecustomize.py gpu_smoke_training.py /opt/acceptance/
+RUN python -c "import matplotlib, pathlib, shutil; shutil.copyfile(pathlib.Path(matplotlib.get_data_path()) / 'fonts/ttf/DejaVuSans.ttf', '/opt/acceptance/Arial.ttf')"
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    PYTHONPATH=/opt/acceptance \
+    YOLO_CONFIG_DIR=/tmp/yolo \
+    NO_ALBUMENTATIONS_UPDATE=1 \
+    OMP_NUM_THREADS=2
+USER 1000:1000

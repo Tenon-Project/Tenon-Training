@@ -1,0 +1,533 @@
+from __future__ import annotations
+
+import hashlib
+import tarfile
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+import training_core_test_factories as F
+
+
+class _StoragePlugin:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+        self.enqueued = []
+        self.wheelhouse_builds = []
+        self.build_wheelhouse_hook = None
+        self.realtime_streams: dict[str, dict] = {}
+        self.realtime_events: list[tuple[str, str, dict, int]] = []
+        self.closed_streams: list[str] = []
+        self.realtime_ticket_calls: list[tuple[str, dict]] = []
+
+    def host_storage_write(self, key, data, *, content_type):
+        self.objects[str(key)] = bytes(data)
+        return SimpleNamespace(key=str(key), size_bytes=len(data), content_type=content_type)
+
+    def host_storage_read(self, key, *, max_bytes=None):
+        data = self.objects[str(key)]
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError('too large')
+        return data
+
+    def host_storage_presigned_get(self, key, *, expires_seconds, absolute=False):
+        return f'https://s3.test/{key}?exp={expires_seconds}'
+
+    def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+        task_id = f'task-{len(self.enqueued) + 1}'
+        self.enqueued.append((queue, task_type, dict(payload), idempotency_key))
+        return task_id
+
+    def host_open_realtime_stream(
+        self, stream_id, owner_actor_context, transport='ws', metadata=None, shared=False,
+    ):
+        if stream_id in self.realtime_streams:
+            raise ValueError(f'流已存在: {stream_id}')
+        self.realtime_streams[stream_id] = {
+            'owner': dict(owner_actor_context),
+            'transport': transport,
+            'metadata': dict(metadata or {}),
+            'shared': shared,
+        }
+        return SimpleNamespace(stream_id=stream_id, opened_at=1)
+
+    def host_push_realtime_event(self, stream_id, event_type, data, seq=0, ts_ms=None):
+        if stream_id not in self.realtime_streams:
+            raise ValueError(f'流不存在: {stream_id}')
+        self.realtime_events.append((stream_id, event_type, dict(data), int(seq)))
+        return None
+
+    def host_close_realtime_stream(self, stream_id):
+        self.realtime_streams.pop(stream_id, None)
+        self.closed_streams.append(stream_id)
+
+    def host_issue_stream_subscription_ticket(self, stream_id, requester):
+        self.realtime_ticket_calls.append((stream_id, dict(requester)))
+        return SimpleNamespace(url=f'/api/plugins/training-core/streams/{stream_id}/sse', expires_at=2 ** 31)
+
+    def host_build_pip_wheelhouse(
+        self, *, requirements_path, wheel_dir, python_version, timeout_seconds, on_output=None,
+    ):
+        payload = {
+            'requirements_path': requirements_path,
+            'wheel_dir': wheel_dir,
+            'python_version': python_version,
+            'timeout_seconds': timeout_seconds,
+        }
+        self.wheelhouse_builds.append(payload)
+        if self.build_wheelhouse_hook is not None:
+            return self.build_wheelhouse_hook(payload, on_output)
+        return {'ok': False, 'stderr': 'missing test wheelhouse hook', 'stdout': ''}
+
+
+def _declared_storage_plugin(monkeypatch):
+    import backend
+
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
+    monkeypatch.setattr(backend, '_get_plugin', lambda: plugin)
+    return plugin
+
+
+@pytest.mark.django_db(transaction=True)
+def test_create_venv_env_preset_writes_requirements_and_enqueues_wheelhouse(monkeypatch):
+    from backend.services import wheelhouse as W
+    from backend.services.envpreset import create_env_preset
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=701)
+    actor = F.actor(701)
+
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        dto = create_env_preset(
+            actor,
+            project_id=str(project.id),
+            name='py311',
+            kind='venv',
+            spec_json={
+                'python_version': '3.11',
+                'platform': 'linux',
+                'architecture': 'x86_64',
+                'requirements_text': 'numpy==1.26.4\n',
+            },
+            idempotency_key=str(uuid.uuid4()),
+        )
+
+    EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
+    build = EnvWheelhouseBuild.objects.get(env_preset_version_id=dto.id)
+    assert build.status == W.WHEELHOUSE_STATUS_PENDING
+    assert build.requirements_sha256 == hashlib.sha256(b'numpy==1.26.4\n').hexdigest()
+    assert build.requirements_object_key in plugin.objects
+    assert plugin.enqueued
+    assert plugin.enqueued[0][1] == W.WHEELHOUSE_TASK_TYPE
+
+
+@pytest.mark.django_db(transaction=True)
+def test_force_rebuild_uses_a_new_worker_idempotency_generation(monkeypatch):
+    from backend.services import wheelhouse as W
+    from backend.services.envpreset import create_env_preset
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=706)
+    actor = F.actor(706)
+
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        dto = create_env_preset(
+            actor,
+            project_id=str(project.id),
+            name='py311-force-rebuild',
+            kind='venv',
+            spec_json={
+                'python_version': '3.11',
+                'platform': 'linux',
+                'architecture': 'x86_64',
+                'requirements_text': 'numpy==1.26.4\n',
+            },
+            idempotency_key=str(uuid.uuid4()),
+        )
+        first_idempotency_key = plugin.enqueued[-1][3]
+        W.ensure_wheelhouse_build(
+            actor,
+            env_preset_version_id=str(dto.id),
+            force=True,
+        )
+
+    second_idempotency_key = plugin.enqueued[-1][3]
+    assert len(plugin.enqueued) == 2
+    assert first_idempotency_key != second_idempotency_key
+
+
+@pytest.mark.django_db(transaction=True)
+def test_requirements_text_hash_is_computed_server_side(monkeypatch):
+    from backend.services import wheelhouse as W
+    from backend.services.envpreset import create_env_preset
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=704)
+    actor = F.actor(704)
+
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        dto = create_env_preset(
+            actor,
+            project_id=str(project.id),
+            name='py311-server-hash',
+            kind='venv',
+            spec_json={
+                'python_version': '3.11',
+                'requirements_text': 'torch==2.2.2\n',
+                'requirements_sha256': '0' * 64,
+            },
+            idempotency_key=str(uuid.uuid4()),
+        )
+
+    EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
+    build = EnvWheelhouseBuild.objects.get(env_preset_version_id=dto.id)
+    assert build.requirements_sha256 == hashlib.sha256(b'torch==2.2.2\n').hexdigest()
+    assert build.requirements_object_key in plugin.objects
+    assert plugin.objects[build.requirements_object_key] == b'torch==2.2.2\n'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_requirements_url_is_not_auto_enqueued_for_wheelhouse_cache(monkeypatch):
+    from backend.exceptions import ValidationError
+    from backend.services import wheelhouse as W
+    from backend.services.envpreset import create_env_preset
+
+    project = F.make_project(owner_user_id=703)
+    actor = F.actor(703)
+    _declared_storage_plugin(monkeypatch)
+    dto = create_env_preset(
+        actor,
+        project_id=str(project.id),
+        name='py311-url-only',
+        kind='venv',
+        spec_json={
+            'python_version': '3.11',
+            'requirements_url': 'https://example.invalid/requirements.txt',
+        },
+        idempotency_key=str(uuid.uuid4()),
+    )
+
+    EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
+    assert not EnvWheelhouseBuild.objects.filter(env_preset_version_id=dto.id).exists()
+    with pytest.raises(ValidationError, match='requirements_url'):
+        W.ensure_wheelhouse_build(actor, env_preset_version_id=str(dto.id))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_run_wheelhouse_build_packs_wheels_and_marks_ready(tmp_path, monkeypatch):
+    from backend.services import wheelhouse as W
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=702)
+    env = F.make_env_preset_version(
+        project_id=project.id,
+        created_by_id=702,
+        kind='venv',
+        spec={'python_version': '3.11', 'requirements_text': 'numpy==1.26.4\n'},
+    )
+    req_body = b'numpy==1.26.4\n'
+    req_sha = hashlib.sha256(req_body).hexdigest()
+    req_key = f'env-requirements/{env.id}/{req_sha}.txt'
+    plugin.objects[req_key] = req_body
+    EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
+    build = EnvWheelhouseBuild.objects.create(
+        id=uuid.uuid4(),
+        env_preset_version_id=env.id,
+        preset_id=env.preset_id,
+        project_id=project.id,
+        status=W.WHEELHOUSE_STATUS_PENDING,
+        cache_key=W.build_cache_key(
+            requirements_sha=req_sha,
+            python_version='3.11',
+            platform='linux',
+            architecture='x86_64',
+            cuda_version='',
+        ),
+        python_version='3.11',
+        platform='linux',
+        architecture='x86_64',
+        cuda_version='',
+        requirements_object_key=req_key,
+        requirements_sha256=req_sha,
+        created_by_id=702,
+    )
+
+    def fake_build(payload, on_output=None):
+        if on_output is not None:
+            on_output('stdout', 'Collecting numpy==1.26.4\n')
+            on_output('stdout', 'Saved numpy-1.26.4-py3-none-any.whl\n')
+        wheel_dir = Path(payload['wheel_dir'])
+        wheel_dir.mkdir(parents=True, exist_ok=True)
+        (wheel_dir / 'numpy-1.26.4-py3-none-any.whl').write_bytes(b'wheel')
+        return {'ok': True, 'stdout': '', 'stderr': ''}
+
+    plugin.build_wheelhouse_hook = fake_build
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        result = W.run_wheelhouse_build(str(build.id))
+
+    build.refresh_from_db()
+    assert build.status == W.WHEELHOUSE_STATUS_READY
+    assert build.wheelhouse_object_key in plugin.objects
+    assert result['wheel_count'] == 1
+    assert plugin.wheelhouse_builds[0]['python_version'] == '3.11'
+    with tarfile.open(fileobj=__import__('io').BytesIO(plugin.objects[build.wheelhouse_object_key]), mode='r:gz') as archive:
+        assert archive.getnames() == ['wheelhouse/numpy-1.26.4-py3-none-any.whl']
+
+    # 构建日志：增量推送到实时流，终态事件随后发出，流最终关闭。
+    stream_id = f'wheelhouse/{build.id}'
+    assert stream_id in plugin.closed_streams
+    log_events = [
+        data for (sid, event_type, data, _seq) in plugin.realtime_events
+        if sid == stream_id and event_type == 'training.wheelhouse.log'
+    ]
+    assert log_events, 'expected incremental log events'
+    joined = ''.join(str(event.get('text') or '') for event in log_events)
+    assert 'Collecting numpy==1.26.4' in joined
+    status_events = [
+        data for (sid, event_type, data, _seq) in plugin.realtime_events
+        if sid == stream_id and event_type == 'training.wheelhouse.status'
+    ]
+    assert status_events and status_events[-1]['status'] == 'ready'
+    # 快照落盘：刷新页面后仍能回看完整日志。
+    snapshot = plugin.objects[f'env-wheelhouse-logs/{build.project_id}/{build.id}.json']
+    assert b'Collecting numpy==1.26.4' in snapshot
+
+
+@pytest.mark.django_db(transaction=True)
+def test_run_wheelhouse_build_does_not_reclaim_active_worker(monkeypatch):
+    from backend.services import wheelhouse as W
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=707)
+    env = F.make_env_preset_version(
+        project_id=project.id, created_by_id=707, kind='venv',
+        spec={'python_version': '3.11', 'requirements_text': 'numpy==1.26.4\n'},
+    )
+    build = F.get_model('EnvWheelhouseBuild').objects.create(
+        id=uuid.uuid4(), env_preset_version_id=env.id, preset_id=env.preset_id,
+        project_id=project.id, status=W.WHEELHOUSE_STATUS_BUILDING,
+        cache_key='wheelhouse-active', python_version='3.11', platform='linux',
+        architecture='x86_64', cuda_version='', requirements_object_key='requirements.txt',
+        requirements_sha256='a' * 64, created_by_id=707,
+    )
+
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        result = W.run_wheelhouse_build(str(build.id))
+
+    assert result == {
+        'built': False, 'reason': 'build_busy', 'build_id': str(build.id),
+    }
+    assert plugin.wheelhouse_builds == []
+    assert not F.get_model('JobOutboxEvent').objects.filter(
+        aggregate_id=build.id, event_type='training.env.wheelhouse.ready',
+    ).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_enrich_spec_for_runner_presigns_requirements_when_wheelhouse_failed(monkeypatch):
+    from backend.services import wheelhouse as W
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=705)
+    env = F.make_env_preset_version(
+        project_id=project.id,
+        created_by_id=705,
+        kind='venv',
+        spec={
+            'python_version': '3',
+            'requirements_text': '# smoke\n',
+            'platform': 'linux',
+            'architecture': 'x86_64',
+        },
+    )
+    req_body = b'# smoke\n'
+    req_sha = hashlib.sha256(req_body).hexdigest()
+    req_key = f'env-requirements/{env.id}/{req_sha}.txt'
+    plugin.objects[req_key] = req_body
+    EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
+    EnvWheelhouseBuild.objects.create(
+        id=uuid.uuid4(),
+        env_preset_version_id=env.id,
+        preset_id=env.preset_id,
+        project_id=project.id,
+        status=W.WHEELHOUSE_STATUS_FAILED,
+        cache_key=W.build_cache_key(
+            requirements_sha=req_sha,
+            python_version='3',
+            platform='linux',
+            architecture='x86_64',
+            cuda_version='',
+        ),
+        python_version='3',
+        platform='linux',
+        architecture='x86_64',
+        cuda_version='',
+        requirements_object_key=req_key,
+        requirements_sha256=req_sha,
+        error_message='pip wheel failed',
+        created_by_id=705,
+    )
+
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        enriched = W.enrich_spec_for_runner(env, env.spec_json)
+
+    assert enriched['requirements_object_key'] == req_key
+    assert enriched['requirements_sha256'] == req_sha
+    assert enriched['requirements_url'].startswith(f'https://s3.test/{req_key}')
+    assert enriched.get('wheelhouse_url', '') == ''
+
+
+def test_wheelhouse_log_sink_truncates_beyond_limit(monkeypatch):
+    """超过上限的输出必须被截断并置 truncated，而不是无限增长撑爆内存。"""
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-1', env_preset_version_id='ver-1', preset_id='preset-1',
+        project_id='project-1', status='building', created_by_id=9,
+    )
+    plugin = _StoragePlugin()
+    sink = L.WheelhouseBuildLogSink(plugin, build)
+    monkeypatch.setattr(L, 'MAX_LOG_CHARS', 32)
+
+    sink.feed('stdout', 'a' * 40)
+    sink.feed('stdout', 'b' * 40)
+
+    assert sink.truncated is True
+    # 尾部窗口：保留最新内容，丢弃最旧的头部。
+    assert sink.text == 'b' * 32
+    assert len(sink.text) == 32
+
+
+def test_wheelhouse_log_sink_keeps_trailing_error_lines(monkeypatch):
+    """超限后必须保留末尾的失败原因，而不是把它截掉。"""
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-1b', env_preset_version_id='ver-1b', preset_id='preset-1b',
+        project_id='project-1b', status='building', created_by_id=9,
+    )
+    plugin = _StoragePlugin()
+    sink = L.WheelhouseBuildLogSink(plugin, build)
+    monkeypatch.setattr(L, 'MAX_LOG_CHARS', 64)
+
+    sink.feed('stdout', 'collecting many packages...\n' * 5)
+    sink.feed('stderr', 'ERROR: No matching distribution found for torch==99.0\n')
+
+    assert sink.truncated is True
+    assert 'ERROR: No matching distribution found' in sink.text
+
+
+def test_wheelhouse_log_sink_writes_snapshot_on_finish():
+    """finish 必须落最终快照并推送终态事件，随后关闭流。"""
+    import json
+
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-2', env_preset_version_id='ver-2', preset_id='preset-2',
+        project_id='project-2', status='ready', created_by_id=9,
+    )
+    plugin = _StoragePlugin()
+    sink = L.WheelhouseBuildLogSink(plugin, build)
+    sink.feed('stdout', 'Saved numpy.whl\n')
+    sink.finish(status='ready')
+
+    snapshot = json.loads(plugin.objects[L.log_object_key(build)].decode('utf-8'))
+    assert snapshot['build_id'] == 'build-2'
+    assert snapshot['status'] == 'ready'
+    assert 'Saved numpy.whl' in snapshot['text']
+    assert plugin.closed_streams == ['wheelhouse/build-2']
+    status_events = [
+        data for (_sid, event_type, data, _seq) in plugin.realtime_events
+        if event_type == L.WHEELHOUSE_STATUS_EVENT
+    ]
+    assert status_events and status_events[-1]['status'] == 'ready'
+
+
+def test_wheelhouse_log_sink_failure_keeps_error_message():
+    """失败终态必须把失败原因带进终态事件，前端才能就地提示。"""
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-3', env_preset_version_id='ver-3', preset_id='preset-3',
+        project_id='project-3', status='failed', created_by_id=9,
+    )
+    plugin = _StoragePlugin()
+    sink = L.WheelhouseBuildLogSink(plugin, build)
+    sink.finish(status='failed', error_message='pip wheel failed: no matching distribution')
+
+    status_events = [
+        data for (_sid, event_type, data, _seq) in plugin.realtime_events
+        if event_type == L.WHEELHOUSE_STATUS_EVENT
+    ]
+    assert status_events[-1]['status'] == 'failed'
+    assert 'no matching distribution' in status_events[-1]['error_message']
+
+
+def test_read_build_log_returns_empty_when_snapshot_missing():
+    """没有快照时必须返回空日志，而不是抛异常打断页面。"""
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-4', env_preset_version_id='ver-4', preset_id='preset-4',
+        project_id='project-4', status='pending', created_by_id=9, error_message='',
+    )
+    plugin = _StoragePlugin()
+    result = L.read_build_log(plugin, build)
+    assert result['build_id'] == 'build-4'
+    assert result['text'] == ''
+    assert result['truncated'] is False
+
+
+def test_read_build_log_ignores_corrupt_snapshot():
+    """快照损坏（非法 JSON）时降级为空日志，不得抛出解析异常。"""
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-5', env_preset_version_id='ver-5', preset_id='preset-5',
+        project_id='project-5', status='ready', created_by_id=9, error_message='',
+    )
+    plugin = _StoragePlugin()
+    plugin.objects[L.log_object_key(build)] = b'{not json'
+    result = L.read_build_log(plugin, build)
+    assert result['text'] == ''
+
+
+def test_issue_log_stream_ticket_rejects_finished_build():
+    """构建已结束时不签发票据：不会有进程再推送，空转订阅必须被拒绝。"""
+    from backend.exceptions import NotFound
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-6', env_preset_version_id='ver-6', preset_id='preset-6',
+        project_id='project-6', status='ready', created_by_id=9,
+    )
+    plugin = _StoragePlugin()
+    actor = SimpleNamespace(user_id=7, is_superuser=False)
+    with pytest.raises(NotFound):
+        L.issue_log_stream_ticket(plugin, actor, build)
+    assert plugin.realtime_ticket_calls == []
+
+
+def test_issue_log_stream_ticket_for_building_build():
+    """构建中必须签发票据，并带上项目归属元数据供订阅前复核。"""
+    from backend.services import wheelhouse_log as L
+
+    build = SimpleNamespace(
+        id='build-7', env_preset_version_id='ver-7', preset_id='preset-7',
+        project_id='project-7', status='building', created_by_id=9,
+    )
+    plugin = _StoragePlugin()
+    actor = SimpleNamespace(user_id=7, is_superuser=False)
+    ticket = L.issue_log_stream_ticket(plugin, actor, build)
+
+    assert ticket['stream_id'] == 'wheelhouse/build-7'
+    assert ticket['url'].endswith('/sse')
+    stream = plugin.realtime_streams['wheelhouse/build-7']
+    assert stream['transport'] == 'sse'
+    assert stream['shared'] is True
+    assert stream['metadata']['project_id'] == 'project-7'
+    assert plugin.realtime_ticket_calls[-1][1]['user_id'] == 7

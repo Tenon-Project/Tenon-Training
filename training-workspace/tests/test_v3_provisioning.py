@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+from uuid import uuid4
+from types import SimpleNamespace
+
+import pytest
+from src.plugin_sdk.testing import FakeHost
+
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize(
+    ("clone_url", "accepted"),
+    (
+        ("https://git.example.test/team/repo.git", True),
+        ("http://localhost/team/repo.git", True),
+        ("http://127.0.0.1/team/repo.git", True),
+        ("http://workspace-0123456789ab.localhost/team/repo.git", True),
+        ("http://localhost:18000/team/repo.git", False),
+        ("http://git.example.test/team/repo.git", False),
+        ("http://localhost.evil.test/team/repo.git", False),
+        ("http://workspace-0123456789ab.localhost.evil.test/team/repo.git", False),
+        ("https://user:secret@git.example.test/team/repo.git", False),
+    ),
+)
+def test_v3_provisioning_allows_http_only_for_exact_loopback_hosts(
+    clone_url,
+    accepted,
+) -> None:
+    from backend.services.provisioning import _valid_clone_urls
+
+    assert _valid_clone_urls(
+        clone_url,
+        "ssh://git@git.example.test/team/repo.git",
+    ) is accepted
+
+
+def _host() -> FakeHost:
+    host = FakeHost(plugin_id="training-workspace")
+    host.declare_model(
+        "Workspace",
+        fields={"id": "uuid", "project_id": "uuid", "owner_user_id": "int", "name": "str", "version": "int"},
+        operations=("get",), readable_fields=("id", "project_id", "owner_user_id", "name", "version"),
+        writable_fields=(), filters={}, ordering=(),
+    )
+    host.declare_model(
+        "WorkspaceOperation",
+        fields={"id": "uuid", "version": "int", "workspace_id": "uuid", "kind": "str", "state": "str", "request_json": "json", "expected_workspace_version": "int"},
+        operations=("get", "update"), readable_fields=("id", "version", "workspace_id", "kind", "state", "request_json", "expected_workspace_version"),
+        writable_fields=("request_json",), filters={}, ordering=(),
+    )
+    fields = {
+        "id": "uuid", "workspace_id": "uuid", "project_id": "uuid", "code_repository_id": "uuid",
+        "https_clone_url": "str", "ssh_clone_url": "str", "default_branch": "str",
+        "interactive_private_key_secret_ref": "str", "interactive_public_key": "str",
+        "interactive_key_fingerprint": "str", "interactive_grant_id": "uuid",
+        "snapshot_private_key_secret_ref": "str", "snapshot_public_key": "str",
+        "snapshot_key_fingerprint": "str", "snapshot_grant_id": "uuid",
+        "ssh_known_hosts_secret_ref": "str", "deploy_key_state": "str",
+        "checkout_ref": "str", "initial_commit": "str", "last_push_commit": "str",
+        "state": "str", "repository_version": "int",
+    }
+    return host.declare_model(
+        "WorkspaceGitBinding", fields=fields, operations=("list", "update"),
+        readable_fields=tuple(fields),
+        writable_fields=(
+            "https_clone_url", "ssh_clone_url", "default_branch", "checkout_ref",
+            "initial_commit", "last_push_commit", "state",
+            "interactive_private_key_secret_ref", "interactive_public_key",
+            "interactive_key_fingerprint", "interactive_grant_id",
+            "snapshot_private_key_secret_ref", "snapshot_public_key",
+            "snapshot_key_fingerprint", "snapshot_grant_id",
+            "ssh_known_hosts_secret_ref", "deploy_key_state",
+        ),
+        filters={"workspace_id": ("eq",), "project_id": ("eq",)}, ordering=("id",), version_field="repository_version",
+    )
+
+
+def _key_store(*, generate=None):
+    from backend.services.provisioning_key_material import WorkspaceProvisioningKeyStore
+    from backend.services.deploy_key_material import generate_workspace_deploy_key_pair
+    from src.plugin_sdk.errors import PluginConflictError
+
+    rows = {}
+
+    def claim(namespace, key, value, token, *, metadata, allow_reclaim=True):
+        identity = (namespace, key)
+        if identity in rows:
+            if rows[identity].get('revoked'):
+                if not allow_reclaim:
+                    raise PluginConflictError('claim cannot be reactivated')
+                del rows[identity]
+                return claim(namespace, key, value, token, metadata=metadata, allow_reclaim=allow_reclaim)
+            if rows[identity]['resolved'].value != value or rows[identity]['metadata'] != metadata:
+                raise PluginConflictError('claim already exists')
+            return None
+        rows[identity] = {'metadata': metadata, 'resolved': SimpleNamespace(plugin_id='training-workspace',
+            namespace=namespace, key=key, value=value, claim_token=token, claim_id=str(uuid4()), claim_generation=1)}
+
+    def describe(namespace, key):
+        return {'plugin_id': 'training-workspace', 'namespace': namespace, 'key': key,
+            'revoked': rows[(namespace, key)].get('revoked', False), 'expires_at': None, 'metadata': rows[(namespace, key)]['metadata']}
+
+    def resolve(namespace, key):
+        if rows[(namespace, key)].get('revoked'):
+            raise KeyError(key)
+        return rows[(namespace, key)]['resolved']
+
+    def retire(namespace, key):
+        rows[(namespace, key)]['revoked'] = True
+        return True
+
+    store = WorkspaceProvisioningKeyStore(claim=claim, describe=describe,
+        resolve=resolve, generate=generate or generate_workspace_deploy_key_pair, retire=retire)
+    return store, rows
+
+
+def _missing_native_key(_payload):
+    from src.plugin_sdk.errors import PluginNotFoundError
+    raise PluginNotFoundError('not created', code='scm.deploy_key_not_found')
+
+
+@pytest.mark.parametrize("operation_state", ("pending", "succeeded"))
+@pytest.mark.parametrize('repository_source', ('new', 'project'))
+def test_v3_provisioning_activates_binding_with_cas_after_external_registration(
+    operation_state: str,
+    repository_source: str,
+) -> None:
+    from backend.repositories import WorkspaceProvisioningRepository
+    from backend.services.provisioning import WorkspaceProvisioningService
+    from backend.services.deploy_key_material import WorkspaceDeployKeyPair
+
+    host = _host()
+    workspace_id, operation_id, project_id, repository_id, binding_id = (str(uuid4()) for _ in range(5))
+    host.gateway.declared_v3_models["Workspace"].rows.append({
+        "id": workspace_id, "project_id": project_id, "owner_user_id": 7,
+        "name": "workspace", "version": 2,
+    })
+    host.gateway.declared_v3_models["WorkspaceOperation"].rows.append({
+        "id": operation_id, "version": 1, "workspace_id": workspace_id, "kind": "create", "state": operation_state,
+        "request_json": {"repository_name": "repo", "repository_source": repository_source}, "expected_workspace_version": 2,
+    })
+    host.gateway.declared_v3_models["WorkspaceGitBinding"].rows.append({
+        "id": binding_id, "workspace_id": workspace_id, "code_repository_id": repository_id,
+        "https_clone_url": "", "ssh_clone_url": "", "default_branch": "main",
+        "checkout_ref": "main", "initial_commit": "", "last_push_commit": "",
+        "state": "provisioning", "repository_version": 1, "deploy_key_state": "pending",
+    })
+    remote = {
+        "owner_plugin_id": 'training-workspace' if repository_source == 'project' else "test-scm-provider", "project_id": project_id,
+        "code_repository_id": repository_id,
+        "organization_name": "team", "repository_name": "repo", "default_branch": "main",
+        "https_clone_url": "https://git.example.test/team/repo.git",
+        "ssh_clone_url": "ssh://git@git.example.test/team/repo.git", "state": "active",
+        "last_commit": "a" * 40, "webhook_ready": True,
+    }
+    grant_ids = {
+        "interactive_git": str(uuid4()),
+        "training_snapshot": str(uuid4()),
+    }
+    from backend.services.deploy_key_material import generate_workspace_deploy_key_pair
+    pairs = (generate_workspace_deploy_key_pair(comment='interactive'), generate_workspace_deploy_key_pair(comment='snapshot'))
+    fingerprints = {'interactive_git': pairs[0].fingerprint, 'training_snapshot': pairs[1].fingerprint}
+    generated = iter(pairs)
+    key_store, _ = _key_store(generate=lambda **_kwargs: next(generated))
+    begun: list[dict[str, object]] = []
+    completed: list[dict[str, object]] = []
+
+    def complete_create(**kwargs):
+        completed.append(kwargs)
+        return {"completed": kwargs["operation_id"]}
+
+    from backend.services.editor_repository import EditorRepository
+    selected = EditorRepository.parse({'project_id': project_id, 'repository_id': repository_id, 'user_id': 7,
+        'membership_version': 1, 'name': 'repo', 'url': remote['ssh_clone_url'],
+        'web_url': remote['https_clone_url'].removesuffix('.git'), 'default_branch': 'main'}, project_id=project_id, user_id=7)
+
+    service = WorkspaceProvisioningService(
+        WorkspaceProvisioningRepository(host.context().data),
+        create_remote_repository=lambda _payload: remote if repository_source == 'new' else pytest.fail('project repository must not be created again'),
+        get_remote_repository=lambda _payload: remote,
+        resolve_editor_repository=lambda _project, _user, _repository: selected,
+        register_code_repository=lambda _payload: {
+            "id": repository_id, "project_id": project_id, "url": remote["ssh_clone_url"],
+            "credential_ref": "", "default_branch": "main", "status": "active",
+            "web_url": remote['https_clone_url'].removesuffix('.git'),
+        } if repository_source == 'new' else pytest.fail('project repository must not be registered again'),
+        ensure_deploy_key=lambda payload: {
+            "grant_id": grant_ids[payload["purpose"]],
+            "code_repository_id": repository_id,
+            "consumer_resource_id": workspace_id,
+            "purpose": payload["purpose"],
+            "access": payload["access"],
+            "fingerprint": fingerprints[payload["purpose"]],
+            "state": "active",
+            "ssh_known_hosts": "git.example.test ssh-ed25519 AAAAHOST\n",
+        },
+        revoke_deploy_key=lambda _payload: pytest.fail("success must not revoke"),
+        enqueue_membership=lambda _project, _actor, _repository: None,
+        require_code_access=lambda _project, _user: 1,
+        key_store=key_store,
+        get_deploy_key_policy=lambda _payload: {'project_id': project_id, 'code_repository_id': repository_id,
+            'ssh_clone_url': remote['ssh_clone_url'], 'ssh_known_hosts': 'git.example.test ssh-ed25519 AAAAHOST\n'},
+        get_deploy_key_status=_missing_native_key,
+        begin_operation=lambda **kwargs: begun.append(kwargs),
+        complete_create=complete_create,
+    )
+
+    result = service.process({
+        "operation_id": operation_id, "workspace_id": workspace_id,
+        "kind": "create", "workspace_version": 2,
+    })
+
+    if operation_state == "pending":
+        assert result == {"completed": operation_id}
+        assert len(begun) == len(completed) == 1
+    else:
+        assert result == {
+            "workspace": {"id": workspace_id, "version": 2},
+            "operation": {"id": operation_id, "state": "succeeded"},
+            "deploy_key_migrated": True,
+        }
+        assert begun == []
+        assert completed == []
+    binding = host.gateway.declared_v3_models["WorkspaceGitBinding"].rows[0]
+    assert binding["state"] == "active"
+    assert binding["repository_version"] == 5
+    assert binding["https_clone_url"] == remote["https_clone_url"]
+    assert binding["deploy_key_state"] == "active"
+
+
+def test_v3_provisioning_rejects_provider_internal_fields_before_registration() -> None:
+    from backend.exceptions import WorkspaceProtocolError
+    from backend.repositories import WorkspaceProvisioningRepository
+    from backend.services.provisioning import WorkspaceProvisioningService
+    from backend.services.deploy_key_material import WorkspaceDeployKeyPair
+
+    host = _host()
+    workspace_id, operation_id, project_id, repository_id, binding_id = (
+        str(uuid4()) for _ in range(5)
+    )
+    host.gateway.declared_v3_models["Workspace"].rows.append({
+        "id": workspace_id, "project_id": project_id, "owner_user_id": 7,
+        "name": "workspace", "version": 1,
+    })
+    host.gateway.declared_v3_models["WorkspaceOperation"].rows.append({
+        "id": operation_id, "version": 1, "workspace_id": workspace_id, "kind": "create",
+        "state": "pending", "request_json": {"repository_name": "repo"},
+        "expected_workspace_version": 1,
+    })
+    host.gateway.declared_v3_models["WorkspaceGitBinding"].rows.append({
+        "id": binding_id, "workspace_id": workspace_id,
+        "code_repository_id": repository_id, "https_clone_url": "",
+        "ssh_clone_url": "", "default_branch": "main", "checkout_ref": "main",
+        "initial_commit": "", "last_push_commit": "", "state": "provisioning",
+        "repository_version": 1, "deploy_key_state": "pending",
+    })
+    remote = {
+        "owner_plugin_id": "test-scm-provider", "project_id": project_id,
+        "code_repository_id": repository_id,
+        "organization_name": "team", "repository_name": "repo",
+        "default_branch": "main",
+        "https_clone_url": "https://git.example.test/team/repo.git",
+        "ssh_clone_url": "ssh://git@git.example.test/team/repo.git",
+        "state": "active", "last_commit": "a" * 40, "webhook_ready": True,
+        "database_id": 99,
+    }
+    registered: list[object] = []
+    service = WorkspaceProvisioningService(
+        WorkspaceProvisioningRepository(host.context().data),
+        create_remote_repository=lambda _payload: remote,
+        register_code_repository=registered.append,
+        ensure_deploy_key=lambda _payload: pytest.fail("invalid remote must fail first"),
+        revoke_deploy_key=lambda _payload: pytest.fail("invalid remote must fail first"),
+        key_store=_key_store()[0],
+        get_deploy_key_policy=lambda _payload: pytest.fail('invalid remote must fail first'),
+        get_deploy_key_status=lambda _payload: pytest.fail('invalid remote must fail first'),
+        begin_operation=lambda **_kwargs: None,
+        complete_create=lambda **_kwargs: pytest.fail("invalid response must not complete"),
+        enqueue_membership=lambda *_args: pytest.fail("invalid response must not enqueue members"),
+        require_code_access=lambda _project, _user: 1,
+    )
+
+    with pytest.raises(WorkspaceProtocolError, match="fields"):
+        service.process({
+            "operation_id": operation_id, "workspace_id": workspace_id,
+            "kind": "create", "workspace_version": 1,
+        })
+
+    assert registered == []
+    binding = host.gateway.declared_v3_models["WorkspaceGitBinding"].rows[0]
+    assert binding["state"] == "provisioning"
+    assert binding["repository_version"] == 1

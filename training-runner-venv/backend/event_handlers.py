@@ -1,0 +1,1046 @@
+"""event_handlers — scheduler event subscribers for the venv runner."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+from time import time
+import uuid
+from typing import Any, Callable, Mapping
+
+from src.plugin_sdk import Log
+
+
+ACTIVE_RECOVERY_PAGE_SIZE = 500
+ACTIVE_RECOVERY_MAX_PAGES = 100
+CLEANUP_TASK_TYPE = "training_runner_venv.cleanup"
+
+
+def _default_build_lifecycle_deps(plugin, actor_context: dict):
+    from .services.lifecycle import LifecycleDeps
+
+    return LifecycleDeps(
+        actor_context=dict(actor_context or {}),
+        execute_command_on_node=plugin.host_execute_command_on_node,
+        get_node_operation_result=plugin.host_get_node_operation_result,
+        publish_event=plugin.publish_event,
+        dispatch_node_action=plugin.host_dispatch_node_action,
+        presign_requirements=_build_requirements_presigner(plugin),
+        open_realtime_stream=_build_sse_stream_opener(plugin),
+        close_realtime_stream=plugin.host_close_realtime_stream,
+        # 采样是增强能力；缺失配置时由策略层判定为不可用。
+        enable_gpu_sampling=plugin.host_enable_per_process_gpu,
+        disable_gpu_sampling=plugin.host_disable_per_process_gpu,
+        read_gpu_sampling=plugin.host_get_per_process_gpu_config,
+    )
+
+
+def _build_sse_stream_opener(plugin) -> Callable[[str, object], object] | None:
+    """把宿主实时流能力固定为浏览器日志使用的 SSE transport。"""
+    opener = plugin.host_open_realtime_stream
+    if not callable(opener):
+        return None
+
+    def open_stream(stream_id: str, owner_actor: object) -> object:
+        """打开路径绑定、可跨进程签票的 SSE 日志流。"""
+        return opener(stream_id, owner_actor, transport="sse")
+
+    return open_stream
+
+
+_build_lifecycle_deps = _default_build_lifecycle_deps
+_on_exec_launched = None
+
+
+def configure_event_handlers(build_lifecycle_deps=None) -> None:
+    global _build_lifecycle_deps
+    if build_lifecycle_deps is not None:
+        _build_lifecycle_deps = build_lifecycle_deps
+
+
+def reset_event_handlers() -> None:
+    global _build_lifecycle_deps
+    _build_lifecycle_deps = _default_build_lifecycle_deps
+
+
+def configure_start_monitor(start_monitor=None) -> None:
+    global _on_exec_launched
+    _on_exec_launched = start_monitor
+
+
+def reset_start_monitor() -> None:
+    global _on_exec_launched
+    _on_exec_launched = None
+
+
+def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
+    data = _coerce_payload(event_payload)
+    runner_kind = str(data.get("runner_kind") or "").strip().lower()
+    if runner_kind != "venv":
+        return
+    runner_plugin_id = str(data.get("runner_plugin_id") or "").strip()
+    if runner_plugin_id and runner_plugin_id != plugin.plugin_id:
+        Log.debug(f"[{plugin.plugin_id}] dispatched event 指向 plugin_id={runner_plugin_id!r}; 跳过")
+        return
+
+    job_spec_payload = data.get("job_spec") or {}
+    alloc_payload = data.get("allocation") or {}
+    actor = data.get("actor_context") or {}
+    if not isinstance(job_spec_payload, Mapping) or not isinstance(alloc_payload, Mapping):
+        Log.warning(f"[{plugin.plugin_id}] dispatched event payload 字段缺失/非 mapping; 忽略")
+        return
+    try:
+        job_spec_payload, secret_redactions = _inject_secret_env_vars(plugin, job_spec_payload)
+        job_spec_payload, tracking_redactions = _inject_tracking_env_vars(
+            plugin,
+            job_spec_payload,
+            runner_kind="venv",
+        )
+        redaction_values = tuple(secret_redactions) + tuple(tracking_redactions)
+        job_spec, allocation = _coerce_dtos(job_spec_payload, alloc_payload)
+    except Exception as exc:
+        Log.error(f"[{plugin.plugin_id}] dispatched event DTO 校验失败 error={type(exc).__name__}")
+        _publish_failure(plugin, job_spec_payload.get("job_id") or "", str(exc))
+        return
+
+    deps = _build_lifecycle_deps(plugin, actor)
+    prepared_log_handles = []
+
+    def persist_log_context(handle):
+        prepared_log_handles.append(handle)
+        _persist_secret_redactions(plugin, handle, redaction_values)
+
+    try:
+        from .services.lifecycle import VenvDispatchUncertainError, do_launch, do_prepare
+        prep = do_prepare(job_spec, allocation, deps)
+        exec_handle = do_launch(prep.handle_id, deps,
+            before_launch=persist_log_context)
+    except Exception as exc:
+        if not isinstance(exc, VenvDispatchUncertainError):
+            for handle in prepared_log_handles:
+                try:
+                    _delete_secret_redactions(plugin, handle)
+                except Exception:
+                    plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                        {"exec_handle_id": handle, "retain_artifacts": False},
+                        idempotency_key="venv-cleanup-" + handle)
+        Log.error(f"[{plugin.plugin_id}] launch failed job_id={job_spec.job_id} error={type(exc).__name__}")
+        _publish_failure(plugin, job_spec.job_id, "任务启动失败")
+        return
+
+    if _on_exec_launched is not None:
+        try:
+            _on_exec_launched(plugin, exec_handle, job_spec.job_id, actor)
+        except Exception as exc:
+            Log.warning(f"[{plugin.plugin_id}] exec-launched callback failed: {exc}")
+
+
+def handle_scheduler_job_cancel_requested(plugin, event_payload: Any) -> None:
+    data = _coerce_payload(event_payload)
+    runner_kind = str(data.get("runner_kind") or "").strip().lower()
+    if runner_kind and runner_kind != "venv":
+        return
+    job_id = str(data.get("job_id") or "").strip()
+    exec_handle_id = str(data.get("exec_handle") or "").strip()
+    if not job_id and not exec_handle_id:
+        Log.warning(f"[{plugin.plugin_id}] cancel_requested 缺少 job_id/exec_handle; 忽略")
+        return
+    target_handle = exec_handle_id or _lookup_exec_handle_by_job_id(job_id)
+    if not target_handle:
+        Log.warning(f"[{plugin.plugin_id}] cancel_requested 无法定位 exec_handle for job_id={job_id}")
+        return
+    deps = _build_lifecycle_deps(plugin, data.get("actor_context") or {})
+    try:
+        from .services.lifecycle import do_signal
+        do_signal(target_handle, "TERM", deps)
+    except Exception as exc:
+        Log.exception(f"[{plugin.plugin_id}] cancel signal failed for job_id={job_id}: {exc}")
+
+
+def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> dict:
+    from .services import state_cache
+    from .services.lifecycle import LifecycleDeps, NODE_VENV_PROBE, _dispatch_and_wait, _pid_value
+    from .services.log_buffer_registry import get_or_create as get_buf, close_and_drop as drop_bufs
+    from .services.monitor import (
+        MonitorContext,
+        MonitorDeps,
+        TERMINAL_STATES,
+        poll_once,
+        remove_active_exec,
+    )
+
+    recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="venv")
+    stats = {
+        "scanned": len(handles), "polled": 0, "terminated": 0,
+        "errors": 0, "recovered": recovered,
+    }
+    for handle_id in handles:
+        exec_state = state_cache.load_exec_state(handle_id)
+        if exec_state is None:
+            from .services.log_buffer_registry import drop as discard_bufs
+            _drop_secret_redactions(handle_id)
+            discard_bufs(handle_id)
+            remove_active_exec(handle_id)
+            continue
+        job_id = str(exec_state.get("job_id") or "")
+        node_uuid = str(exec_state.get("node_uuid") or "")
+        process_id = str(exec_state.get("process_id") or "")
+        actor = dict(exec_state.get("actor_context") or {})
+        missing_memory_context = handle_id not in _SECRET_REDACTIONS
+        if missing_memory_context or exec_state.get("recovered_without_log_context") is True:
+            _LOG_RESUME_PENDING.add(handle_id)
+        recovered_without_log_context = not _restore_secret_redactions(plugin, handle_id)
+        if recovered_without_log_context:
+            stats["errors"] += 1
+            continue
+        if not recovered_without_log_context and handle_id in _LOG_RESUME_PENDING:
+            try:
+                offsets = plugin.call_plugin_api("training-core", "training.logs.resume_offsets",
+                    job_id, exec_handle_id=handle_id)
+                if (type(offsets) is not dict or set(offsets) != {"stdout", "stderr"}
+                        or any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in offsets.values())):
+                    raise ValueError("日志恢复位置非法")
+                from .services.log_buffer_registry import drop as discard_bufs
+                discard_bufs(handle_id)
+                for stream, offset in offsets.items():
+                    state_cache.save_log_offset(handle_id, stream, offset)
+                state_cache.update_exec_state(handle_id, recovered_without_log_context=False)
+                _LOG_RESUME_PENDING.discard(handle_id)
+            except Exception as exc:
+                Log.warning(f"[{plugin.plugin_id}] log resume failed handle={handle_id} error={type(exc).__name__}")
+                stats["errors"] += 1
+                continue
+        if not (job_id and node_uuid and process_id):
+            from .services.log_buffer_registry import drop as discard_bufs
+            _drop_secret_redactions(handle_id)
+            discard_bufs(handle_id)
+            remove_active_exec(handle_id)
+            continue
+
+        deps_local = LifecycleDeps(
+            actor_context=actor,
+            execute_command_on_node=plugin.host_execute_command_on_node,
+            get_node_operation_result=plugin.host_get_node_operation_result,
+            publish_event=plugin.publish_event,
+            dispatch_node_action=plugin.host_dispatch_node_action,
+        )
+
+        def probe_call(node_uuid_arg, process_id_arg, _deps=deps_local, _actor=actor):
+            return _dispatch_and_wait(
+                _deps,
+                _actor,
+                node_uuid_arg,
+                NODE_VENV_PROBE,
+                {
+                    "request_id": str(uuid.uuid4()),
+                    "job_id": job_id,
+                    "pid": _pid_value(process_id_arg),
+                },
+            ) or {}
+
+        def logs_call(node_uuid_arg, process_id_arg, off_out, off_err):
+            del node_uuid_arg, process_id_arg
+            redactor = _LOG_REDACTORS[handle_id]
+            start_out, start_err = max(0, off_out - redactor.overlap), max(0, off_err - redactor.overlap)
+            return {
+                "stdout": redactor.redact(state_cache.read_node_output(handle_id, "stdout", start_out), skip=off_out - start_out),
+                "stderr": redactor.redact(state_cache.read_node_output(handle_id, "stderr", start_err), skip=off_err - start_err),
+            }
+
+        # B6 修复：buffer 跨 tick 复用，让 LogBuffer 内置的 10s 时间阈值生效。
+        # 之前每 tick 新建 buffer，_last_flush_ts 每 5s 重置，时间阈值永不满足，
+        # 低速日志运行期间永不刷盘。现在 buffer 持久化到 registry，第 3 个 tick
+        # (10s 后) 自然命中时间阈值 → 运行时刷盘。
+        stdout_buf = get_buf(
+            handle_id, job_id, "stdout",
+            flush_fn=lambda s, off, data, _job=job_id, _handle=handle_id: _flush_log_to_s3(plugin, _job, s, off, data, exec_handle_id=_handle),
+            initial_offset=state_cache.load_log_offset(handle_id, "stdout"),
+        )
+        stderr_buf = get_buf(
+            handle_id, job_id, "stderr",
+            flush_fn=lambda s, off, data, _job=job_id, _handle=handle_id: _flush_log_to_s3(plugin, _job, s, off, data, exec_handle_id=_handle),
+            initial_offset=state_cache.load_log_offset(handle_id, "stderr"),
+        )
+
+        def flush_buffers(_handle=handle_id):
+            results = []
+            for buf in (stdout_buf, stderr_buf):
+                while buf.should_flush():
+                    try:
+                        result = buf.maybe_flush()
+                    except Exception as exc:
+                        Log.warning(f"[{plugin.plugin_id}] log flush failed error={type(exc).__name__}")
+                        break
+                    if not result:
+                        break
+                    state_cache.save_log_offset(_handle, result["stream"], result["new_offset"])
+                    results.append(result)
+            return results
+
+        def flush_terminal_buffers(_handle=handle_id):
+            results = []
+            for buf in (stdout_buf, stderr_buf):
+                while buf.pending_bytes:
+                    result = buf.force_flush()
+                    if result:
+                        state_cache.save_log_offset(_handle, result["stream"], result["new_offset"])
+                        results.append(result)
+            return results
+
+        ctx = MonitorContext(
+            job_id=job_id,
+            handle_id=handle_id,
+            node_uuid=node_uuid,
+            process_id=process_id,
+            started_at_ms=int(exec_state.get("started_at_ms") or 0),
+            last_state=str(exec_state.get("last_known_state") or "preparing"),
+            stdout_offset_local=stdout_buf.offset + stdout_buf.pending_bytes,
+            stderr_offset_local=stderr_buf.offset + stderr_buf.pending_bytes,
+        )
+        def publish_monitored_event(name, data, _handle=handle_id):
+            if name == "runner.exec.state_changed" and data.get("state") in TERMINAL_STATES:
+                state_cache.update_exec_state(_handle, terminal_delivery_pending=True)
+            return plugin.publish_event_strict(name, data)
+
+        deps_mon = MonitorDeps(
+            venv_probe=probe_call,
+            venv_logs=logs_call,
+            publish_event=publish_monitored_event,
+            flush_stdout=lambda data, _handle=handle_id, _buf=stdout_buf: _buf.append(
+                data
+            ),
+            flush_stderr=lambda data, _handle=handle_id, _buf=stderr_buf: _buf.append(
+                data
+            ),
+            maybe_flush_buffers=flush_buffers,
+            flush_terminal_buffers=flush_terminal_buffers,
+            save_state=lambda s, ec, _handle=handle_id: state_cache.update_exec_state(_handle, last_known_state=s, exit_code=ec),
+        )
+        try:
+            outcome = poll_once(ctx, deps_mon)
+            stats["polled"] += 1
+            if outcome.get("terminal_committed") is True:
+                stats["terminated"] += 1
+                # A1 修复：进程进入终态时强制刷出缓冲区里的尾部日志。
+                # B6 修复：buffer 现在跨 tick 持久化，低速日志运行期间已能刷盘，
+                # 终态时仍需 force_flush 残余尾部，并从 registry 移除避免残留。
+                for buf in (stdout_buf, stderr_buf):
+                    try:
+                        r = buf.force_flush()
+                    except Exception as exc:
+                        Log.warning(
+                            f"[training-runner-venv] terminal force_flush failed "
+                            f"handle={handle_id}: {exc}"
+                        )
+                        continue
+                    if r:
+                        state_cache.save_log_offset(handle_id, r["stream"], r["new_offset"])
+                _drop_secret_redactions(handle_id)
+                drop_bufs(handle_id)
+                plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                    {"exec_handle_id": handle_id, "retain_artifacts": False},
+                    idempotency_key="venv-cleanup-" + handle_id)
+                remove_active_exec(handle_id)
+        except Exception as exc:
+            Log.error(f"[training-runner-venv] poll error handle={handle_id} error={type(exc).__name__}")
+            stats["errors"] += 1
+    return stats
+
+
+def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int, list[str]]:
+    """从 training-core 持久投影重建 Redis 活动索引。"""
+
+    page_size = ACTIVE_RECOVERY_PAGE_SIZE
+    page = 1
+    expected_total: int | None = None
+    max_page = 1
+    items: list[dict[str, object]] = []
+    required = {
+        "job_id", "project_id", "exec_handle_id", "resource_id", "node_uuid",
+        "runner_kind", "runner_plugin_id", "started_at_ms", "actor_context",
+    }
+    while True:
+        try:
+            response = plugin.call_plugin_api(
+                "training-core", "training.runner.execution.list_active",
+                page=page, page_size=page_size,
+            )
+        except Exception as exc:
+            Log.warning(
+                f"[{plugin.plugin_id}] active execution recovery failed: {type(exc).__name__}"
+            )
+            return 0, state_cache.list_active_execs()
+        if type(response) is not dict or set(response) != {"items", "total", "next_page"}:
+            Log.warning(f"[{plugin.plugin_id}] active execution recovery response invalid")
+            return 0, state_cache.list_active_execs()
+        page_items = response["items"]
+        total = response["total"]
+        next_page = response["next_page"]
+        if (
+            type(page_items) is not list
+            or type(total) is not int
+            or total < 0
+            or len(page_items) > page_size
+        ):
+            Log.warning(f"[{plugin.plugin_id}] active execution recovery page invalid")
+            return 0, state_cache.list_active_execs()
+        if expected_total is None:
+            expected_total = total
+            max_page = max(1, (total + page_size - 1) // page_size)
+            if max_page > ACTIVE_RECOVERY_MAX_PAGES:
+                Log.warning(f"[{plugin.plugin_id}] active execution recovery budget exceeded")
+                return 0, state_cache.list_active_execs()
+        expected_next_page = page + 1 if page < max_page else None
+        if total != expected_total or next_page != expected_next_page:
+            Log.warning(f"[{plugin.plugin_id}] active execution recovery pagination invalid")
+            return 0, state_cache.list_active_execs()
+        if any(type(item) is not dict or set(item) - {"collect_artifacts"} != required for item in page_items):
+            Log.warning(f"[{plugin.plugin_id}] active execution recovery item invalid")
+            return 0, state_cache.list_active_execs()
+        items.extend(page_items)
+        if next_page is None:
+            if len(items) > total:
+                Log.warning(f"[{plugin.plugin_id}] active execution recovery total invalid")
+                return 0, state_cache.list_active_execs()
+            break
+        page = next_page
+
+    recovered = 0
+    handles: list[str] = []
+    try:
+        for item in items:
+            if item["runner_kind"] != runner_kind or item["runner_plugin_id"] != plugin.plugin_id:
+                continue
+            handle_id = item["exec_handle_id"]
+            if type(handle_id) is not str:
+                continue
+            handles.append(handle_id)
+            if state_cache.load_exec_state(handle_id) is None:
+                state_cache.save_exec_state(handle_id, {
+                    "handle_id": handle_id,
+                    "process_id": item["resource_id"],
+                    "node_uuid": item["node_uuid"],
+                    "job_id": item["job_id"],
+                    "project_id": item["project_id"],
+                    "started_at_ms": item["started_at_ms"],
+                    "actor_context": item["actor_context"],
+                    **({"collect_artifacts": True} if item.get("collect_artifacts") is True else {}),
+                    "last_known_state": "running",
+                    "exit_code": None,
+                    "recovered_without_log_context": True,
+                })
+            recovered += 1
+        for pending_handle in state_cache.list_active_execs():
+            if pending_handle not in handles:
+                pending_state = state_cache.load_exec_state(pending_handle)
+                if (pending_state is not None and pending_state.get("handle_id") == pending_handle
+                        and pending_state.get("terminal_delivery_pending") is True):
+                    handles.append(pending_handle)
+        state_cache.replace_active_execs(handles)
+    except Exception as exc:
+        Log.warning(
+            f"[{plugin.plugin_id}] active execution cache rebuild failed: {type(exc).__name__}"
+        )
+        return 0, state_cache.list_active_execs()
+    return recovered, handles
+
+
+def _coerce_payload(event_payload) -> dict:
+    if isinstance(event_payload, Mapping):
+        return dict(event_payload)
+    data = event_payload.data
+    if isinstance(data, Mapping):
+        return dict(data)
+    return {}
+
+
+def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, object]:
+    data = dict(payload or {})
+    if set(data) - {"exec_handle_id", "retain_artifacts", "redactions_only", "collection_attempt",
+                    "collection_request_id", "collection_transfer_id"}:
+        raise ValueError("cleanup payload 包含未知字段")
+    handle = data.get("exec_handle_id")
+    retain = data.get("retain_artifacts", False)
+    if type(handle) is not str or not handle.strip() or type(retain) is not bool:
+        raise ValueError("cleanup payload 非法")
+    redactions_only = data.get("redactions_only", False)
+    if type(redactions_only) is not bool:
+        raise ValueError("cleanup payload.redactions_only 必须是 bool")
+    if redactions_only:
+        _delete_secret_redactions(plugin, handle)
+        return {"cleaned": True, "exec_handle_id": handle}
+    from .services.lifecycle import NODE_VENV_COLLECT, do_cleanup
+    from .services.venv_spec import _safe_working_dir
+    from .services import state_cache
+
+    deps = _build_lifecycle_deps(plugin, {})
+    execution = state_cache.load_exec_state(handle)
+    if execution and execution.get("collect_artifacts") is True and execution.get("last_known_state") == "completed":
+        attempt = data.get("collection_attempt", 0)
+        if type(attempt) is not int or not 0 <= attempt <= 60:
+            raise ValueError("collection_attempt 无效")
+        binding = {"job_id": execution["job_id"], "exec_handle_id": handle, "node_uuid": execution["node_uuid"]}
+        request_id = data.get("collection_request_id")
+        transfer_id = data.get("collection_transfer_id")
+        pending = False
+        try:
+            if request_id:
+                receipt = deps.get_node_operation_result(execution["actor_context"], request_id)
+                if receipt["status"] in {"pending", "running"}:
+                    pending = True
+                elif receipt["status"] == "completed":
+                    plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
+                        transfer_id=transfer_id, receipts=receipt["result"]["receipts"])
+                else:
+                    raise RuntimeError("节点产物上传失败")
+            else:
+                plan = plugin.call_plugin_api("training-core", "training.artifacts.prepare", **binding)
+                pending = plan.get("pending") is True
+                if plan["files"]:
+                    directory = _safe_working_dir(execution["job_id"], plan["working_dir"]) + "/outputs"
+                    dispatched = deps.dispatch_node_action(execution["actor_context"], execution["node_uuid"],
+                        NODE_VENV_COLLECT, {"job_id": execution["job_id"], "directory": directory, "files": plan["files"]})
+                    request_id, transfer_id = dispatched["request_id"], plan["transfer_id"]
+                    pending = True
+        except Exception as exc:
+            Log.warning(f"[training-runner-venv] 产物收集未完成 handle={handle} error={type(exc).__name__}")
+            pending = True
+            request_id, transfer_id = None, None
+        if pending and attempt < 60:
+            plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                {**data, "collection_attempt": attempt + 1,
+                 "collection_request_id": request_id, "collection_transfer_id": transfer_id}, delay_seconds=10,
+                idempotency_key=f"runner-venv-collect:{handle}:{attempt + 1}")
+            return {"cleaned": False, "exec_handle_id": handle}
+    cleaned = do_cleanup(handle, retain, deps)
+    if cleaned and not retain and execution and execution.get("collect_artifacts") is True:
+        plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done",
+            job_id=execution["job_id"], exec_handle_id=handle, node_uuid=execution["node_uuid"])
+    _delete_secret_redactions(plugin, handle)
+    return {"cleaned": cleaned, "exec_handle_id": handle}
+
+
+def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
+    if payload:
+        raise ValueError("产物清理恢复参数无效")
+    from .services import state_cache
+
+    result = plugin.call_plugin_api("training-core", "training.artifacts.recover")
+    count = 0
+    for item in result["items"]:
+        handle = item["exec_handle_id"]
+        if state_cache.load_exec_state(handle) is not None:
+            continue
+        state_cache.save_exec_state(handle, {
+            "handle_id": handle, "job_id": item["job_id"], "project_id": item["project_id"],
+            "node_uuid": item["node_uuid"], "process_id": item["resource_id"],
+            "last_known_state": item["state"], "actor_context": item["actor_context"], "collect_artifacts": True,
+        })
+        try:
+            plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                {"exec_handle_id": handle, "retain_artifacts": False},
+                idempotency_key=f"runner-venv-artifact-recovery:{handle}:{int(time()) // 30}")
+        except Exception:
+            state_cache.delete_exec_state(handle)
+            raise
+        count += 1
+    return {"recovered": count}
+
+
+_SECRET_REDACTIONS: dict[str, tuple[bytes, ...]] = {}
+_LOG_REDACTORS: dict[str, object] = {}
+_LOG_RESUME_PENDING: set[str] = set()
+
+
+def _inject_secret_env_vars(plugin, job_spec_payload: Mapping) -> tuple[dict, tuple[str, ...]]:
+    payload = dict(job_spec_payload or {})
+    refs = payload.get("secret_refs") or ()
+    bindings = payload.get("secret_bindings") or ()
+    if not refs and not bindings:
+        return payload, ()
+    job_id = str(payload.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("secret_refs 需要 job_id")
+    result = plugin.call_plugin_api(
+        "training-core",
+        "training.secrets.resolve_for_job",
+        job_id,
+    )
+    items = result.get("items") if isinstance(result, Mapping) else None
+    if not isinstance(items, list):
+        raise ValueError("Secret 解析结果格式错误")
+
+    env_vars_raw = payload.get("env_vars") or ()
+    env_vars = [
+        (str(kv[0]), str(kv[1]))
+        for kv in env_vars_raw
+        if isinstance(kv, (list, tuple)) and len(kv) == 2
+    ]
+    existing_keys = {key for key, _value in env_vars}
+    redaction_values = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError("Secret 解析项格式错误")
+        name = str(item.get("env_name") or item.get("name") or "").strip()
+        value = item.get("value")
+        if not name or not isinstance(value, str):
+            raise ValueError("Secret 解析项缺少 name/value")
+        if name in existing_keys:
+            raise ValueError(f"Secret 环境变量与 env_vars 冲突: {name}")
+        env_vars.append((name, value))
+        existing_keys.add(name)
+        redaction_values.append(value)
+    payload["env_vars"] = tuple(env_vars)
+    return payload, tuple(redaction_values)
+
+
+def _register_secret_redactions(handle_id: str, values) -> None:
+    needles = tuple(
+        str(value).encode("utf-8")
+        for value in (values or ())
+        if isinstance(value, str) and value
+    )
+    if handle_id:
+        from .services.log_redactor import LogRedactor
+        _SECRET_REDACTIONS[str(handle_id)] = needles
+        _LOG_REDACTORS[str(handle_id)] = LogRedactor(needles)
+
+
+def _inject_tracking_env_vars(
+    plugin,
+    job_spec_payload: Mapping,
+    *,
+    runner_kind: str,
+) -> tuple[dict, tuple[str, ...]]:
+    """为训练进程注入 Tracking Run 环境变量。"""
+    from .services.venv_spec import (
+        ENV_ATTEMPT_ID_KEY,
+        ENV_RUN_ID_KEY,
+        ENV_TRACKING_TOKEN_KEY,
+        ENV_TRACKING_URI_KEY,
+        INTERNAL_SYSTEM_ENV_VARS_KEY,
+    )
+
+    payload = dict(job_spec_payload or {})
+    job_id = str(payload.get("job_id") or "").strip()
+    if not job_id:
+        raise ValueError("tracking run 需要 job_id")
+
+    result = plugin.call_plugin_api(
+        "training-core",
+        "training.tracking.start_run_for_job",
+        job_id,
+        runner_kind=runner_kind,
+        framework=_tracking_framework(payload),
+        name=f"{runner_kind}:{job_id}",
+        issue_token=True,
+    )
+    if not isinstance(result, Mapping):
+        raise ValueError("TrackingRun 创建结果格式错误")
+
+    run_id = str(result.get("id") or "").strip()
+    attempt = result.get("attempt") if isinstance(result.get("attempt"), Mapping) else {}
+    attempt_id = str(attempt.get("id") or "").strip()
+    token_payload = result.get("tracking_token") if isinstance(result.get("tracking_token"), Mapping) else {}
+    token = str(token_payload.get("token") or "").strip()
+    if not run_id or not attempt_id or not token:
+        raise ValueError("TrackingRun 创建结果缺少 run/attempt/token")
+
+    system_env = []
+    tracking_uri = _resolve_tracking_uri(plugin)
+    if tracking_uri:
+        system_env.append((ENV_TRACKING_URI_KEY, tracking_uri))
+    else:
+        Log.warning(
+            f"[{plugin.plugin_id}] tracking_uri 未配置；训练进程需自行提供 SM_TRACKING_URI"
+        )
+    system_env.extend((
+        (ENV_RUN_ID_KEY, run_id),
+        (ENV_ATTEMPT_ID_KEY, attempt_id),
+        (ENV_TRACKING_TOKEN_KEY, token),
+    ))
+
+    env_spec = dict(payload.get("env_preset_version_spec") or {})
+    env_spec[INTERNAL_SYSTEM_ENV_VARS_KEY] = tuple(system_env)
+    payload["env_preset_version_spec"] = env_spec
+    return payload, (token,)
+
+
+def _tracking_framework(job_spec_payload: Mapping) -> str:
+    """从任务规约中提取训练框架名称。"""
+    env_spec = job_spec_payload.get("env_preset_version_spec") or {}
+    if isinstance(env_spec, Mapping):
+        for key in ("training_framework", "framework", "kind"):
+            value = str(env_spec.get(key) or "").strip()
+            if value:
+                return value[:64]
+    repro = job_spec_payload.get("repro_bundle") or {}
+    if isinstance(repro, Mapping):
+        value = str(repro.get("framework") or "").strip()
+        if value:
+            return value[:64]
+    return ""
+
+
+def _resolve_tracking_uri(plugin) -> str:
+    """读取训练 SDK 可访问的 tracking 根地址。"""
+    getter = plugin.get_setting
+    if not callable(getter):
+        return ""
+    for key in ("tracking_uri", "panel_base_url", "public_base_url"):
+        try:
+            raw = getter(key, "")
+        except Exception as exc:
+            Log.warning(f"[{plugin.plugin_id}] 读取 {key} 设置失败: {exc}")
+            continue
+        value = str(raw or "").strip().rstrip("/")
+        if not value:
+            continue
+        if not (value.startswith("http://") or value.startswith("https://")):
+            Log.warning(f"[{plugin.plugin_id}] tracking_uri 不是 HTTP(S) URL，已忽略")
+            continue
+        return value
+    return ""
+
+
+def _persist_secret_redactions(plugin, handle_id: str, values) -> None:
+    from .services.log_redaction_context import store
+    normalized = store(plugin, handle_id, values)
+    _register_secret_redactions(handle_id, normalized)
+
+
+def _restore_secret_redactions(plugin, handle_id: str) -> bool:
+    if handle_id in _SECRET_REDACTIONS:
+        return True
+    from .services.log_redaction_context import restore
+    try:
+        _register_secret_redactions(handle_id, restore(plugin, handle_id))
+    except Exception as exc:
+        from src.plugin_sdk.errors import PluginError
+        if isinstance(exc, PluginError) and exc.retryable:
+            raise
+        Log.warning(f"[{plugin.plugin_id}] log redaction context unavailable handle={handle_id} error={type(exc).__name__}")
+        return False
+    return True
+
+
+def _delete_secret_redactions(plugin, handle_id: str) -> None:
+    from .services.log_redaction_context import delete
+    try:
+        delete(plugin, handle_id)
+    except Exception:
+        from src.plugin_sdk.errors import PluginUnavailableError
+        raise PluginUnavailableError('日志脱敏上下文清理暂不可用', retry_after=10) from None
+    _drop_secret_redactions(handle_id)
+
+
+def _cleanup_compensated_redactions(plugin, handle_id: str) -> None:
+    """资源已补偿时独立重试脱敏上下文清理。"""
+    try:
+        _delete_secret_redactions(plugin, handle_id)
+    except Exception:
+        try:
+            plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
+                {"exec_handle_id": handle_id, "redactions_only": True},
+                idempotency_key="redaction-cleanup:" + handle_id)
+        except Exception:
+            Log.error(f"[{plugin.plugin_id}] redaction cleanup deferred until expiry handle={handle_id}")
+    finally:
+        _drop_secret_redactions(handle_id)
+
+
+def _drop_secret_redactions(handle_id: str) -> None:
+    if handle_id:
+        _SECRET_REDACTIONS.pop(str(handle_id), None)
+        _LOG_REDACTORS.pop(str(handle_id), None)
+        _LOG_RESUME_PENDING.discard(str(handle_id))
+
+
+def _redact_for_handle(handle_id: str, data: bytes) -> bytes:
+    return _LOG_REDACTORS[str(handle_id)].redact(_as_bytes(data))
+
+
+def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
+    from src.plugin_sdk.workload import (
+        GpuAllocationForRunner,
+        JobSpecForRunner,
+        NodeGpuAssignment,
+        ServiceEndpointForRunner,
+        SecretEnvBindingForRunner,
+    )
+
+    assignments = []
+    for item in alloc_payload.get("assignments") or ():
+        if not isinstance(item, Mapping):
+            raise ValueError("allocation.assignments 元素必须是 mapping")
+        assignments.append(NodeGpuAssignment(
+            node_uuid=str(item.get("node_uuid") or ""),
+            gpu_indices=tuple(int(i) for i in (item.get("gpu_indices") or ())),
+            rendezvous=None,
+        ))
+    allocation = GpuAllocationForRunner(job_id=str(alloc_payload.get("job_id") or ""), assignments=tuple(assignments))
+    env_vars = tuple(
+        (str(kv[0]), str(kv[1]))
+        for kv in (job_spec_payload.get("env_vars") or ())
+        if isinstance(kv, (list, tuple)) and len(kv) == 2
+    )
+    job_spec = JobSpecForRunner(
+        job_id=str(job_spec_payload.get("job_id") or ""),
+        project_id=str(job_spec_payload.get("project_id") or ""),
+        env_preset_version_spec=dict(job_spec_payload.get("env_preset_version_spec") or {}),
+        entrypoint=str(job_spec_payload.get("entrypoint") or "python"),
+        args=tuple(str(a) for a in (job_spec_payload.get("args") or ())),
+        env_vars=env_vars,
+        working_dir=str(job_spec_payload.get("working_dir") or "/"),
+        timeout_seconds=int(
+            job_spec_payload.get("timeout_seconds")
+            if job_spec_payload.get("timeout_seconds") is not None
+            else 3600
+        ),
+        repro_bundle=dict(job_spec_payload.get("repro_bundle") or {}),
+        dataset_version_refs=tuple(dict(ref) for ref in (job_spec_payload.get("dataset_version_refs") or ())),
+        secret_refs=tuple(str(ref) for ref in (job_spec_payload.get("secret_refs") or ())),
+        secret_bindings=tuple(
+            SecretEnvBindingForRunner(
+                env_name=str(binding.get('env_name') or ''),
+                secret_ref=str(binding.get('secret_ref') or ''),
+            )
+            for binding in (job_spec_payload.get('secret_bindings') or ())
+            if isinstance(binding, Mapping)
+        ),
+        code_repo_ref={
+            str(key): str(value)
+            for key, value in dict(job_spec_payload.get('code_repo_ref') or {}).items()
+        },
+        service_endpoints=tuple(
+            ServiceEndpointForRunner(
+                name=str(endpoint.get('name') or ''),
+                protocol=str(endpoint.get('protocol') or ''),
+                container_port=int(endpoint.get('container_port') or 0),
+                base_path=str(endpoint.get('base_path') or '/'),
+            )
+            for endpoint in (job_spec_payload.get('service_endpoints') or ())
+            if isinstance(endpoint, Mapping)
+        ),
+        # 旧调度器不带该字段（0）：Runner 回退按任务隔离，不建平台用户。
+        submitted_by_user_id=int(job_spec_payload.get("submitted_by_user_id") or 0),
+    )
+    return job_spec, allocation
+
+
+def _build_requirements_presigner(plugin):
+    def presign(job):
+        env_spec = job.env_preset_version_spec or {}
+        existing = str(env_spec.get("requirements_url") or env_spec.get("requirements_presigned_url") or "").strip()
+        if existing:
+            return existing
+        key = str(env_spec.get("requirements_object_key") or env_spec.get("requirements_key") or "").strip()
+        if not key:
+            text = str(env_spec.get("requirements_text") or "").strip()
+            if not text:
+                return ""
+            data = text.encode("utf-8")
+            digest = hashlib.sha256(data).hexdigest()
+            key = (
+                f"training-runner-venv/requirements/{job.project_id}/"
+                f"{job.job_id}/{digest}.txt"
+            )
+            try:
+                plugin.host_storage_write(key, data, content_type="text/plain")
+            except Exception as exc:
+                Log.warning(
+                    f"[training-runner-venv] requirements_text materialize failed "
+                    f"job={job.job_id}: {exc}"
+                )
+                return ""
+        return plugin.host_storage_presigned_get(key, expires_seconds=3600, absolute=True)
+    return presign
+
+
+def _lookup_exec_handle_by_job_id(job_id: str) -> str:
+    if not job_id:
+        return ""
+    from .services import state_cache
+    from .services.monitor import list_active_execs
+    for handle_id in list_active_execs():
+        exec_state = state_cache.load_exec_state(handle_id)
+        if exec_state and str(exec_state.get("job_id") or "") == job_id:
+            return handle_id
+    return ""
+
+
+def _publish_failure(plugin, job_id: str, reason: str) -> None:
+    try:
+        plugin.publish_event("runner.exec.state_changed", {
+            "handle_id": "",
+            "job_id": job_id,
+            "runner_kind": "venv",
+            "state": "failed",
+            "exit_code": -1,
+            "error": reason[:500],
+            "failure_type": "infrastructure",
+            "failure_reason": reason[:500],
+            "ts": _now_ms(),
+        })
+    except Exception as exc:
+        Log.warning(
+            f"[training-runner-venv] failed to publish failure state "
+            f"job={job_id}: {exc}"
+        )
+
+
+def _flush_log_to_s3(plugin, job_id: str, stream: str, offset: int, data: bytes, *, exec_handle_id: str) -> str:
+    """经 training-core API 持久化日志分块，并发布 log_chunk 事件。"""
+    digest = hashlib.sha256(data).hexdigest()
+    object_key = f"jobs/{job_id}/executions/{exec_handle_id}/logs/{stream}/{digest}/{offset:020d}.bin"
+    result = plugin.call_plugin_api(
+        "training-core",
+        "training.logs.store_chunk",
+        job_id,
+        stream=stream,
+        offset=offset,
+        data_base64=base64.b64encode(bytes(data)).decode("ascii"),
+        exec_handle_id=exec_handle_id,
+    )
+    stored_key = str(result.get("object_key") or "") if isinstance(result, Mapping) else ""
+    if stored_key != object_key:
+        raise RuntimeError("training.logs.store_chunk 返回了不匹配的 object_key")
+    realtime_pusher = plugin.host_push_realtime_event
+    if callable(realtime_pusher):
+        try:
+            realtime_pusher(
+                f"jobs/{job_id}/{stream}",
+                "log",
+                {"text": bytes(data).decode("utf-8", errors="replace"), "offset": offset},
+                seq=offset,
+            )
+        except Exception as exc:
+            Log.warning(f"[training-runner-venv] realtime log push failed: {exc}")
+    try:
+        plugin.publish_event("runner.exec.log_chunk", {
+            "job_id": job_id,
+            "stream": stream,
+            "offset": offset,
+            "byte_size": len(data),
+            "lines_count": _line_count(data),
+            "metrics": _extract_json_metrics(data) if stream == "stdout" else [],
+            "s3_key": object_key,
+            "runner_plugin_id": str(plugin.plugin_id or ""),
+            "ts": _now_ms(),
+        })
+    except Exception as exc:
+        Log.warning(f"[training-runner-venv] log_chunk publish failed: {exc}")
+    return object_key
+
+
+_RESERVED_METRIC_KEYS = frozenset({
+    "step",
+    "global_step",
+    "iteration",
+    "iter",
+    "i",
+    "epoch",
+    "e",
+    "timestamp",
+    "time",
+    "ts",
+    "wall_time",
+    "metrics",
+    "metric",
+    "value",
+    "event",
+})
+_METRIC_EVENT_TYPES = frozenset({"step", "metric", "metrics", "train_step", "eval_step"})
+
+
+def _line_count(data: bytes) -> int:
+    payload = bytes(data or b"")
+    if not payload:
+        return 0
+    return payload.count(b"\n") + (0 if payload.endswith(b"\n") else 1)
+
+
+def _metric_step(record: Mapping) -> int:
+    for key in ("step", "global_step", "iteration", "iter", "i", "epoch"):
+        try:
+            return max(int(record[key]), 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return 0
+
+
+def _scalar_metric_value(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def _metric_items(record: Mapping):
+    metrics = record.get("metrics")
+    if isinstance(metrics, Mapping):
+        return metrics.items()
+    if record.get("metric") not in (None, "") and "value" in record:
+        return ((record.get("metric"), record.get("value")),)
+    event_type = str(record.get("e") or record.get("event") or "").strip().lower()
+    if event_type and event_type not in _METRIC_EVENT_TYPES:
+        return ()
+    return (
+        (key, value)
+        for key, value in record.items()
+        if str(key) not in _RESERVED_METRIC_KEYS
+    )
+
+
+def _extract_json_metrics(data: bytes) -> list[dict]:
+    payload = bytes(data or b"")
+    if not payload:
+        return []
+    rows: list[dict] = []
+    for line in payload.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, Mapping):
+            continue
+        step = _metric_step(record)
+        for raw_name, raw_value in _metric_items(record):
+            value = _scalar_metric_value(raw_value)
+            name = str(raw_name or "").strip()[:100]
+            if name and value is not None:
+                rows.append({"step": step, "name": name, "value": value})
+    return rows
+
+
+def _as_bytes(value) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return b""
+
+
+def _now_ms() -> int:
+    import time as _t
+    return int(_t.time() * 1000)
+
+
+__all__ = [
+    "handle_scheduler_job_dispatched",
+    "handle_scheduler_job_cancel_requested",
+    "monitor_tick_handler",
+    "configure_event_handlers",
+    "reset_event_handlers",
+    "configure_start_monitor",
+    "reset_start_monitor",
+]

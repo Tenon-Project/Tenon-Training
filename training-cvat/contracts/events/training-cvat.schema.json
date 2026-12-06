@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training CVAT lifecycle event contracts",
+  "operations": [
+    "training.cvat.import.queued",
+    "training.cvat.import.progressed",
+    "training.cvat.import.completed",
+    "training.cvat.import.failed",
+    "training.cvat.import.cancelled"
+  ],
+  "events": [
+    {
+      "name": "training.cvat.import.queued",
+      "direction": "producer",
+      "payload_schema": { "$ref": "#/$defs/import_event" }
+    },
+    {
+      "name": "training.cvat.import.progressed",
+      "direction": "producer",
+      "payload_schema": { "$ref": "#/$defs/import_event" }
+    },
+    {
+      "name": "training.cvat.import.completed",
+      "direction": "producer",
+      "payload_schema": { "$ref": "#/$defs/import_event" }
+    },
+    {
+      "name": "training.cvat.import.failed",
+      "direction": "producer",
+      "payload_schema": { "$ref": "#/$defs/import_event" }
+    },
+    {
+      "name": "training.cvat.import.cancelled",
+      "direction": "producer",
+      "payload_schema": { "$ref": "#/$defs/import_event" }
+    }
+  ],
+  "$defs": {
+    "import_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["import_run_id", "project_id", "connection_id", "source_kind", "source_id", "template_id", "dataset_version_id", "consumption_profile_id", "status", "progress", "error_code"],
+      "properties": {
+        "import_run_id": { "type": "string", "format": "uuid" },
+        "project_id": { "type": "string", "format": "uuid" },
+        "connection_id": { "type": "string", "format": "uuid" },
+        "source_kind": { "enum": ["project", "task"] },
+        "source_id": { "type": "integer", "minimum": 1 },
+        "template_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "status": { "enum": ["queued", "exporting", "waiting_cvat", "importing", "validating", "completed", "failed", "cancelled"] },
+        "progress": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "dataset_version_id": { "type": ["string", "null"], "format": "uuid" },
+        "consumption_profile_id": { "type": ["string", "null"], "format": "uuid" },
+        "error_code": { "type": "string", "maxLength": 100 }
+      }
+    },
+    "audit_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "import_run_id": { "type": "string", "format": "uuid" },
+        "project_id": { "type": "string", "format": "uuid" },
+        "connection_id": { "type": "string", "format": "uuid" },
+        "source_kind": { "enum": ["project", "task"] },
+        "source_id": { "type": "integer", "minimum": 1 },
+        "template_id": { "type": "string", "maxLength": 100 },
+        "dataset_version_id": { "type": ["string", "null"] },
+        "consumption_profile_id": { "type": ["string", "null"] },
+        "status": { "type": "string" },
+        "progress": { "type": "integer" },
+        "error_code": { "type": "string", "maxLength": 100 }
+      }
+    }
+  }
+}

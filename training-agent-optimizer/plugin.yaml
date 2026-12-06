@@ -1,0 +1,304 @@
+id: training-agent-optimizer
+group: training
+name: Training Agent Optimizer
+version: 0.1.0
+api_version: 2
+sdk_version: ^3.0
+auto_enable: false
+test_placement: plugin_only
+icon:
+  type: mdi
+  value: mdi-robot
+  background: '#9C27B0'
+i18n:
+  zh-CN:
+    name: 训练 Agent 优化器
+    description: Agent 训练任务监控、只读 HPO 建议与有界写入
+  en:
+    name: Training Agent Optimizer
+    description: Agent training observability, read-only HPO suggestions, and bounded writes
+dependencies:
+- id: training-core
+  version: '>=0.1.0'
+system_services:
+  agent_tools:
+  - operation: module.register
+    purpose:
+      zh-CN: 向宿主 Agent 注册训练观察与审批门控写入工具
+      en: Register training observation and approval-gated write tools with host Agent
+  - operation: module.unregister
+    purpose:
+      zh-CN: 从宿主 Agent 注销本插件的工具模块
+      en: Unregister this plugin's tool module from host Agent
+permissions:
+- permission: plugin.telemetry.read
+  purpose:
+    zh-CN: 查询训练 GPU 时序
+    en: Query training GPU timeseries
+  effect:
+    zh-CN: 可读 st_node_accelerator/_process
+    en: Can read accelerator super tables
+- permission: worker.handler
+  purpose:
+    zh-CN: 注册 training_agent_optimizer.tensorboard_scan worker handler
+    en: Register training_agent_optimizer.tensorboard_scan worker handler
+  effect:
+    zh-CN: 可通过 host_register_worker_handler 注册任务处理器
+    en: Can register task handlers via host_register_worker_handler
+- permission: worker.enqueue
+  purpose:
+    zh-CN: 由 approval-callback 调度任务入队已批准的训练 Agent 操作
+    en: Enqueue approved training Agent operations from approval-callback scheduler job
+  effect:
+    zh-CN: 可将审批通过后的训练提交/终止操作投递到后台 worker 执行
+    en: Can enqueue approved training submit/cancel operations for background execution
+- permission: plugin.api
+  purpose:
+    zh-CN: 调用 training-core 的 plugin API
+    en: Call training-core plugin APIs
+  effect:
+    zh-CN: 可调用训练读写与审批 plugin_api
+    en: Can call training write/read and approval plugin APIs
+- permission: plugin.api:training-core.training.project.list
+  purpose:
+    zh-CN: Agent 读取项目清单用于建议与诊断
+    en: Agent reads project list for suggestions & diagnostics
+  effect:
+    zh-CN: 调用 training.project.list（按成员资格过滤）
+    en: Calls training.project.list (membership-filtered)
+- permission: plugin.api:training-core.training.project.get
+  purpose:
+    zh-CN: Agent 读取项目详情（含 auto_approve_threshold）
+    en: Agent reads project detail (including auto_approve_threshold)
+  effect:
+    zh-CN: 调用 training.project.get 获取项目配置
+    en: Calls training.project.get for project config
+- permission: plugin.api:training-core.training.project.delete
+  purpose:
+    zh-CN: Agent 删除训练项目（审批门控）
+    en: Agent deletes training projects (approval-gated)
+  effect:
+    zh-CN: 调用 training.project.delete，由 training-core 校验管理员权限并创建审批
+    en: Calls training.project.delete; training-core enforces admin access and approval
+- permission: plugin.api:training-core.training.experiment.list
+  purpose:
+    zh-CN: Agent 读取实验清单
+    en: Agent reads experiment list
+  effect:
+    zh-CN: 调用 training.experiment.list（按项目成员过滤）
+    en: Calls training.experiment.list (project-membership filtered)
+- permission: plugin.api:training-core.training.experiment.delete
+  purpose:
+    zh-CN: Agent 删除实验（审批门控）
+    en: Agent deletes experiments (approval-gated)
+  effect:
+    zh-CN: 调用 training.experiment.delete，由 training-core 校验权限并创建审批
+    en: Calls training.experiment.delete; training-core enforces access and approval
+- permission: plugin.api:training-core.training.job.list
+  purpose:
+    zh-CN: Agent 列举训练任务用于趋势分析
+    en: Agent lists training jobs for trend analysis
+  effect:
+    zh-CN: 调用 training.job.list
+    en: Calls training.job.list
+- permission: plugin.api:training-core.training.job.get
+  purpose:
+    zh-CN: Agent 读取单个训练任务详情
+    en: Agent reads a single training job detail
+  effect:
+    zh-CN: 调用 training.job.get
+    en: Calls training.job.get
+- permission: plugin.api:training-core.training.job.submit
+  purpose:
+    zh-CN: Agent 提交训练任务（有界写入）
+    en: Agent submits training jobs (bounded write)
+  effect:
+    zh-CN: 调用 training.job.submit 创建训练任务
+    en: Calls training.job.submit to create training jobs
+- permission: plugin.api:training-core.training.job.cancel
+  purpose:
+    zh-CN: Agent 终止训练任务（有界写入）
+    en: Agent kills training jobs (bounded write)
+  effect:
+    zh-CN: 调用 training.job.cancel 取消训练任务
+    en: Calls training.job.cancel to cancel training jobs
+- permission: plugin.api:training-core.training.dataset.delete
+  purpose:
+    zh-CN: Agent 删除数据集（审批门控）
+    en: Agent deletes datasets (approval-gated)
+  effect:
+    zh-CN: 调用 training.dataset.delete，由 training-core 校验引用和权限并创建审批
+    en: Calls training.dataset.delete; training-core checks references and permission
+- permission: plugin.api:training-core.training.envpreset.modify
+  purpose:
+    zh-CN: Agent 创建环境预设新版本（审批门控）
+    en: Agent creates a new environment preset version (approval-gated)
+  effect:
+    zh-CN: 调用 training.envpreset.modify 创建不可变新版本
+    en: Calls training.envpreset.modify to create an immutable version
+- permission: plugin.api:training-core.training.envpreset.delete
+  purpose:
+    zh-CN: Agent 删除环境预设（审批门控）
+    en: Agent deletes environment presets (approval-gated)
+  effect:
+    zh-CN: 调用 training.envpreset.delete，由 training-core 校验权限并创建审批
+    en: Calls training.envpreset.delete; training-core enforces access and approval
+- permission: plugin.api:training-core.training.job.metrics
+  purpose:
+    zh-CN: Agent 读取训练任务指标序列
+    en: Agent reads training job metrics series
+  effect:
+    zh-CN: 调用 training.job.metrics
+    en: Calls training.job.metrics
+- permission: plugin.api:training-core.training.job.gpu_series
+  purpose:
+    zh-CN: Agent 读取训练任务 GPU 使用时序
+    en: Agent reads training job GPU usage series
+  effect:
+    zh-CN: 调用 training.job.gpu_series
+    en: Calls training.job.gpu_series
+- permission: plugin.api:training-core.training.budget.snapshot
+  purpose:
+    zh-CN: Agent 读取项目预算快照用于提交前预算门禁
+    en: Agent reads project budget snapshot for pre-submit budget gate
+  effect:
+    zh-CN: 调用 training.budget.snapshot 校验预算是否充足
+    en: Calls training.budget.snapshot to verify budget availability
+- permission: plugin.hook
+  purpose:
+    zh-CN: 声明 invoke_operation Hook 接收宿主 Agent 调度
+    en: Declare invoke_operation hook to receive host Agent dispatch
+  effect:
+    zh-CN: 可被宿主 Agent 通过 invoke_operation hook 调度
+    en: Host Agent can dispatch via invoke_operation
+- permission: audit.define
+  purpose:
+    zh-CN: 定义 Agent 操作审计
+    en: Define agent operation audits
+  effect:
+    zh-CN: 可声明 training.agent.* audit
+    en: Can declare training.agent.* audits
+- permission: audit.write
+  purpose:
+    zh-CN: 写入 Agent 操作审计
+    en: Write agent audits
+  effect:
+    zh-CN: Agent 调用/越权/预算告警触发审计
+    en: Emit on agent invoke/unauthorized/budget alerts
+- permission: permission.define
+  purpose:
+    zh-CN: 声明 training.agent.* 用户权限
+    en: Declare training.agent.* user permissions
+  effect:
+    zh-CN: 可定义 permission_items 中的训练 Agent 权限
+    en: Can define permission_items for training agent
+- permission: event.subscribe
+  purpose:
+    zh-CN: 订阅训练 Agent 相关事件
+    en: Subscribe to training agent events
+  effect:
+    zh-CN: 可接收 training.agent.* 事件通知
+    en: Can receive training.agent.* event notifications
+- permission: command.execute_node
+  purpose:
+    zh-CN: 在训练节点上执行 Shell 命令（TensorBoard 事件文件发现）
+    en: Execute shell commands on training nodes (TensorBoard event discovery)
+  effect:
+    zh-CN: 可通过 NodeCommandBus 在节点上执行 find 命令
+    en: Can execute find commands on nodes via NodeCommandBus
+- permission: plugin.artifact.upload
+  purpose:
+    zh-CN: 请求节点将 TensorBoard 事件文件上传到 S3存储
+    en: Request node to upload TensorBoard event files to S3 storage
+  effect:
+    zh-CN: 可通过 NodeArtifactUploadPort 将节点本地文件流式上传到插件命名空间
+    en: Can stream-upload node-local files to plugin namespace via NodeArtifactUploadPort
+- permission: plugin.scheduler.register
+  purpose:
+    zh-CN: 注册 TensorBoard 扫描定时任务
+    en: Register TensorBoard scan scheduler job
+  effect:
+    zh-CN: 可向调度器注册周期扫描任务
+    en: Can register periodic scan job with scheduler
+- permission: plugin.scheduler.manage
+  purpose:
+    zh-CN: 管理 TensorBoard 扫描定时任务
+    en: Manage TensorBoard scan scheduler job
+  effect:
+    zh-CN: 可启停扫描定时任务
+    en: Can start/stop scan scheduler job
+permission_items:
+- permission: training.agent.observe
+  translate: Agent 观察训练数据
+  risk_level: read
+  label:
+    zh-CN: Agent 观察训练数据
+    en: Agent Observe Training Data
+    ja: エージェント訓練データ観察
+    zh-TW: Agent 觀察訓練資料
+  description:
+    zh-CN: Agent 观察训练数据
+    en: Agent Observe Training Data
+    ja: エージェント訓練データ観察
+    zh-TW: Agent 觀察訓練資料
+- permission: training.agent.suggest
+  translate: Agent 提议训练参数(走审批)
+  risk_level: write
+  label:
+    zh-CN: Agent 提议训练参数(走审批)
+    en: Agent Suggest Parameters
+    ja: エージェント訓練パラメータ提案
+    zh-TW: Agent 提議訓練參數
+  description:
+    zh-CN: Agent 提议训练参数(走审批)
+    en: Agent Suggest Parameters
+    ja: エージェント訓練パラメータ提案
+    zh-TW: Agent 提議訓練參數
+- permission: training.agent.iterate
+  translate: Agent 有界 HPO、环境修改与资源删除(走审批)
+  risk_level: danger
+  label:
+    zh-CN: Agent 有界 HPO、环境修改与资源删除(走审批)
+    en: Agent Bounded HPO & Iteration
+    ja: エージェント HPO・反復操作
+    zh-TW: Agent 有界 HPO 與迭代操作
+  description:
+    zh-CN: Agent 有界 HPO、环境修改与资源删除(走审批)
+    en: Agent Bounded HPO & Iteration
+    ja: エージェント HPO・反復操作
+    zh-TW: Agent 有界 HPO 與迭代操作
+cache_namespaces:
+- name: tensorboard_scan
+  operations:
+  - get
+  - set
+  key_fields:
+  - name: job_id
+    type: str
+    max_length: 128
+  - name: node_uuid
+    type: str
+    max_length: 128
+  default_ttl_seconds: 86400
+  max_ttl_seconds: 86400
+  max_value_bytes: 128
+  loss_tolerance: acceptable
+  recovery: rescan_from_start
+  sensitive: false
+security_matrix:
+- id: training_agent.approval_gated_resource_writes
+  area: training_agent
+  surface: training Agent project, experiment, dataset and environment writes
+  required_permissions:
+  - plugin.api
+  - plugin.hook
+  - audit.write
+  must_cover:
+  - 所有写工具注册为需要审批且复用 training.agent.iterate
+  - 最终用户身份由宿主核对且不继承管理员权限
+  - 项目资源写入重新校验成员或管理员范围
+  - 跨项目资源 ID 和伪造 actor 被拒绝
+  - 删除与修改请求先持久化审批再执行
+  - 审批回调重复执行不产生重复版本事件或删除副作用
+  - 资源已删除时可安全收敛
+  - 审批不可用时失败关闭且不执行写入

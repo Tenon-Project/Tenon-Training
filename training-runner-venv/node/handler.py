@@ -1,0 +1,937 @@
+"""Venv Runner 由 Panel 插件交付的节点运行时实现。"""
+from __future__ import annotations
+
+import hashlib
+import re
+import shlex
+import time
+from collections.abc import Mapping
+
+from utils.plugin_manager import NodePluginBase
+
+
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_PYTHON_VERSION_RE = re.compile(r"^3(?:\.\d{1,2}){0,2}$")
+_SHA256_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PREPARE_FIELDS = frozenset({
+    "request_id",
+    "job_id",
+    "python_version",
+    "requirements_url",
+    "requirements_sha256",
+    "wheelhouse_url",
+    "wheelhouse_sha256",
+    "venv_archive_url",
+    "venv_archive_sha256",
+    "cache_key",
+    "code_repo_ref",
+    "dataset_version_refs",
+    "input_file_refs",
+})
+_LAUNCH_FIELDS = frozenset({
+    "request_id",
+    "job_id",
+    "entrypoint",
+    "args",
+    "env",
+    "working_dir",
+    "gpu_indices",
+    "timeout_seconds",
+    "isolation",
+    "collect_artifacts",
+    "user_identity",
+})
+_ISOLATION_FIELDS = frozenset({
+    "mode",
+    "run_as_user",
+    "cpu_limit_percent",
+    "memory_limit_mb",
+    "pids_limit",
+    "disk_limit_mb",
+    "env_allowlist",
+    "cleanup_policy",
+    "job_id",
+    "allow_insecure_fallback",
+    # 平台用户私有组名：任务用户加入该组以写持久 home（节点侧校验归属）。
+    "platform_group",
+})
+_SIGNAL_FIELDS = frozenset({"request_id", "handle_id", "job_id", "pid", "process_id", "signal"})
+_PROBE_FIELDS = frozenset({
+    "request_id",
+    "handle_id",
+    "job_id",
+    "pid",
+    "process_id",
+    "include_logs",
+    "stdout_offset",
+    "stderr_offset",
+})
+_CLEANUP_FIELDS = frozenset({"request_id", "handle_id", "job_id", "retain_artifacts"})
+_CODE_REF_FIELDS = frozenset({"snapshot_id", "presigned_url", "content_hash", "archive_format", "object_key"})
+_DATASET_REF_FIELDS = frozenset({"version_id", "content_hash", "files"})
+_DATASET_FILE_FIELDS = frozenset({"path", "sha256", "size_bytes", "presigned_url"})
+_ALLOWED_SIGNALS = frozenset({"TERM", "KILL", "PAUSE", "RESUME"})
+_MAX_DATASET_VERSIONS = 16
+_MAX_DATASET_FILES = 2048
+_MAX_DATASET_BYTES = 100 * 1024 * 1024 * 1024
+_WORKSPACE_ROOT_PLACEHOLDER = "${SM_WORKSPACE_ROOT}"
+_USER_REFERENCE_FILE = "user-reference.json"
+
+
+def _object(payload: object, label: str) -> dict[str, object]:
+    """把 payload 转换为字符串键对象。"""
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"{label} payload must be an object")
+    return {str(key): value for key, value in payload.items()}
+
+
+def _reject_unknown(data: Mapping[str, object], allowed: frozenset[str], label: str) -> None:
+    """拒绝未声明字段。"""
+    unknown = set(data) - allowed
+    if unknown:
+        raise ValueError(f"unknown {label} fields: {', '.join(sorted(unknown))}")
+
+
+def _required_text(data: Mapping[str, object], key: str) -> str:
+    """读取必填文本。"""
+    value = str(data.get(key) or "").strip()
+    if not value or "\x00" in value:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _token(data: Mapping[str, object], key: str) -> str:
+    """读取安全 token。"""
+    value = _required_text(data, key)
+    if not _TOKEN_RE.fullmatch(value) or value in {".", ".."} or ".." in value:
+        raise ValueError(f"{key} is invalid")
+    return value
+
+
+def _optional_url(data: Mapping[str, object], key: str) -> str:
+    """读取可选 HTTP(S) URL。"""
+    value = str(data.get(key) or "").strip()
+    if value and not (value.startswith("https://") or value.startswith("http://")):
+        raise ValueError(f"{key} must be HTTP(S)")
+    return value
+
+
+def _optional_hash(data: Mapping[str, object], key: str, *, required: bool = False) -> str:
+    """读取可选 SHA256。"""
+    value = str(data.get(key) or "").strip().lower()
+    if required and not value:
+        raise ValueError(f"{key} is required")
+    if value and not _SHA256_RE.fullmatch(value):
+        raise ValueError(f"{key} is invalid")
+    return value
+
+
+def _relative_path(value: object, field: str) -> str:
+    """校验插件业务相对路径。"""
+    text = str(value or "").strip()
+    parts = text.split("/") if text else []
+    if not text or "\x00" in text or "\\" in text or text.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"{field} must be a safe relative path")
+    return text
+
+
+def _parse_code_ref(value: object) -> dict[str, str]:
+    """解析可选代码快照引用。"""
+    if value in (None, {}):
+        return {}
+    data = _object(value, "code_repo_ref")
+    _reject_unknown(data, _CODE_REF_FIELDS, "code_repo_ref")
+    archive_format = str(data.get("archive_format") or "tar.gz").strip().lower()
+    if archive_format not in {"tar", "tar.gz", "tgz", "zip"}:
+        raise ValueError("code_repo_ref.archive_format is invalid")
+    return {
+        "snapshot_id": _token(data, "snapshot_id"),
+        "presigned_url": _optional_url(data, "presigned_url"),
+        "content_hash": _optional_hash(data, "content_hash", required=True),
+        "archive_format": archive_format,
+        "object_key": str(data.get("object_key") or "").strip(),
+    }
+
+
+def _parse_dataset_refs(value: object) -> tuple[dict[str, object], ...]:
+    if value in (None, []):
+        return ()
+    if not isinstance(value, list) or len(value) > _MAX_DATASET_VERSIONS:
+        raise ValueError("dataset_version_refs must be a bounded array")
+    refs = []
+    seen_versions = set()
+    total_files = 0
+    total_bytes = 0
+    for raw_ref in value:
+        ref = _object(raw_ref, "dataset ref")
+        _reject_unknown(ref, _DATASET_REF_FIELDS, "dataset ref")
+        version_id = _token(ref, "version_id")
+        if version_id in seen_versions:
+            raise ValueError("dataset version_id must be unique")
+        seen_versions.add(version_id)
+        content_hash = _optional_hash(ref, "content_hash", required=True)
+        raw_files = ref.get("files")
+        if not isinstance(raw_files, list):
+            raise ValueError("dataset files must be an array")
+        files = []
+        seen_paths = set()
+        for raw_file in raw_files:
+            total_files += 1
+            if total_files > _MAX_DATASET_FILES:
+                raise ValueError("dataset file count exceeds limit")
+            item = _object(raw_file, "dataset file")
+            _reject_unknown(item, _DATASET_FILE_FIELDS, "dataset file")
+            path = _relative_path(item.get("path"), "dataset file path")
+            if path in seen_paths:
+                raise ValueError("dataset file paths must be unique")
+            seen_paths.add(path)
+            size_bytes = item.get("size_bytes")
+            if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes < 0:
+                raise ValueError("dataset file size_bytes is invalid")
+            total_bytes += size_bytes
+            if total_bytes > _MAX_DATASET_BYTES:
+                raise ValueError("dataset total size exceeds limit")
+            files.append({
+                "path": path,
+                "sha256": _optional_hash(item, "sha256", required=True),
+                "size_bytes": size_bytes,
+                "presigned_url": _optional_url(item, "presigned_url"),
+            })
+            if not files[-1]["presigned_url"]:
+                raise ValueError("dataset file presigned_url is required")
+        refs.append({
+            "version_id": version_id,
+            "content_hash": content_hash,
+            "files": tuple(files),
+        })
+    return tuple(refs)
+
+
+def parse_prepare_payload(payload: object) -> dict[str, object]:
+    """严格解析 prepare payload。"""
+    data = _object(payload, "prepare")
+    _reject_unknown(data, _PREPARE_FIELDS, "prepare")
+    python_version = _required_text(data, "python_version")
+    if not _PYTHON_VERSION_RE.fullmatch(python_version):
+        raise ValueError("python_version is invalid")
+    requirements_url = _optional_url(data, "requirements_url")
+    wheelhouse_url = _optional_url(data, "wheelhouse_url")
+    archive_url = _optional_url(data, "venv_archive_url")
+    requirements_hash = _optional_hash(data, "requirements_sha256", required=bool(requirements_url))
+    wheelhouse_hash = _optional_hash(data, "wheelhouse_sha256", required=bool(wheelhouse_url))
+    archive_hash = _optional_hash(data, "venv_archive_sha256", required=bool(archive_url))
+    if requirements_url and not wheelhouse_url and not archive_url:
+        raise ValueError("direct network package installation is not allowed; wheelhouse or archive is required")
+    return {
+        "request_id": _token(data, "request_id"),
+        "job_id": _token(data, "job_id"),
+        "python_version": python_version,
+        "requirements_url": requirements_url,
+        "requirements_sha256": requirements_hash,
+        "wheelhouse_url": wheelhouse_url,
+        "wheelhouse_sha256": wheelhouse_hash,
+        "venv_archive_url": archive_url,
+        "venv_archive_sha256": archive_hash,
+        "cache_key": _token(data, "cache_key"),
+        "code_repo_ref": _parse_code_ref(data.get("code_repo_ref")),
+        "dataset_version_refs": _parse_dataset_refs(data.get("dataset_version_refs")),
+        "input_file_refs": data.get("input_file_refs", []),
+    }
+
+
+def parse_launch_payload(payload: object) -> dict[str, object]:
+    """严格解析 launch payload。"""
+    data = _object(payload, "launch")
+    _reject_unknown(data, _LAUNCH_FIELDS, "launch")
+    raw_args = data.get("args") or []
+    if not isinstance(raw_args, list) or any(not isinstance(item, str) or "\x00" in item for item in raw_args):
+        raise ValueError("args must be a string array")
+    raw_env = data.get("env") or []
+    if not isinstance(raw_env, list):
+        raise ValueError("env must be an array")
+    environment: dict[str, str] = {}
+    for item in raw_env:
+        env_item = _object(item, "env item")
+        _reject_unknown(env_item, frozenset({"key", "value"}), "env item")
+        key = _required_text(env_item, "key")
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise ValueError("env key is invalid")
+        environment[key] = str(env_item.get("value") or "")
+    raw_gpu_indices = data.get("gpu_indices") or []
+    if not isinstance(raw_gpu_indices, list) or any(isinstance(item, bool) or not isinstance(item, int) or item < 0 for item in raw_gpu_indices):
+        raise ValueError("gpu_indices must be non-negative integers")
+    isolation = _object(data.get("isolation"), "isolation")
+    _reject_unknown(isolation, _ISOLATION_FIELDS, "isolation")
+    if str(isolation.get("mode") or "") != "restricted":
+        raise ValueError("isolation.mode must be restricted")
+    timeout_seconds = data.get("timeout_seconds")
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 1:
+        raise ValueError("timeout_seconds must be a positive integer")
+    collect_artifacts = data.get("collect_artifacts", False)
+    # 节点插件沙箱的受限 builtins 不暴露 type()，这里用 isinstance 做等价严格校验。
+    if not isinstance(collect_artifacts, bool):
+        raise ValueError("collect_artifacts must be a boolean")
+    user_identity = str(data.get("user_identity") or "")
+    if user_identity:
+        # 只用作目录名与用户派生输入：与 _token 同等严格，杜绝路径片段。
+        if not _TOKEN_RE.fullmatch(user_identity) or user_identity in {".", ".."} or ".." in user_identity:
+            raise ValueError("user_identity is invalid")
+    return {
+        "request_id": _token(data, "request_id"),
+        "job_id": _token(data, "job_id"),
+        "entrypoint": _relative_path(data.get("entrypoint"), "entrypoint"),
+        "args": tuple(raw_args),
+        "env": environment,
+        "working_dir": _relative_path(data.get("working_dir"), "working_dir"),
+        "gpu_indices": tuple(raw_gpu_indices),
+        "timeout_seconds": timeout_seconds,
+        "isolation": isolation,
+        "collect_artifacts": collect_artifacts,
+        "user_identity": user_identity,
+    }
+
+
+def _parse_pid(value: object) -> int:
+    """解析 pid 或 pid:<number>。"""
+    text = str(value or "").strip()
+    if text.startswith("pid:"):
+        text = text[4:]
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError("pid is invalid")
+    return int(text)
+
+
+def _expand_workspace_args(args, workspace_root: str) -> tuple[str, ...]:
+    """只展开本插件定义的 workspace 占位符，不读取任意宿主环境变量。"""
+    root = str(workspace_root or "").strip().rstrip("/\\")
+    absolute = root.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", root)) or root.startswith("\\\\")
+    if not root or "\x00" in root or not absolute:
+        raise ValueError("workspace root must be an absolute runtime path")
+    return tuple(
+        str(arg).replace(_WORKSPACE_ROOT_PLACEHOLDER, root)
+        for arg in args
+    )
+
+
+class TrainingRunnerVenvNodePlugin(NodePluginBase):
+    """通过通用运行时 Port 实现 Venv Runner 节点动作。"""
+
+    async def handle_prepare(self, payload: dict[str, object]) -> None:
+        """准备代码工作区和 Python 环境。"""
+        try:
+            data = parse_prepare_payload(payload)
+        except Exception as exc:
+            # 解析失败也必须回送 failed：否则宿主只能等 request 超时，
+            # 把确定性拒绝误判成「状态不确定」，任务被永久禁止重放。
+            await self._send_parse_failure(payload, "prepare", exc)
+            return
+        request_id = str(data["request_id"])
+        job_id = str(data["job_id"])
+        try:
+            await self._send_state(request_id, job_id, "preparing", "prepare")
+            self.runtime.ensure_directory("workload", job_id, "workspace")
+            await self._prepare_code(job_id, data["code_repo_ref"])
+            await self._prepare_datasets(job_id, data["dataset_version_refs"])
+            if data["input_file_refs"]:
+                await self.runtime.download_files(workload_id=job_id, directory="workspace/inputs",
+                                                  files=data["input_file_refs"])
+            cache_id = self._cache_id(data)
+            if self._cache_ready(cache_id):
+                self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
+                await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=True)
+                return
+            await self._build_environment(request_id, job_id, cache_id, data)
+            self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
+            await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=False)
+        except Exception as exc:
+            await self._send_state(request_id, job_id, "failed", "prepare", error=str(exc))
+
+    async def handle_launch(self, payload: dict[str, object]) -> None:
+        """启动训练进程。"""
+        try:
+            data = parse_launch_payload(payload)
+        except Exception as exc:
+            await self._send_parse_failure(payload, "launch", exc)
+            return
+        request_id = str(data["request_id"])
+        job_id = str(data["job_id"])
+        user_identity = str(data.get("user_identity") or "")
+        platform_user: dict[str, object] | None = None
+        try:
+            metadata = self.runtime.read_json("workload", job_id, "runtime.json")
+            metadata["working_dir"] = str(data["working_dir"])
+            self.runtime.write_json("workload", job_id, "runtime.json", metadata)
+            cache_id = str(metadata.get("cache_id") or "")
+            working_dir = str(data["working_dir"])
+            entrypoint = str(data["entrypoint"])
+            launch_argv = self._resolve_launch_argv(job_id, cache_id, working_dir, entrypoint)
+            workspace_root = self.runtime.resolve_path("workload", job_id, "workspace")
+            launch_args = _expand_workspace_args(data["args"], workspace_root)
+            environment = dict(data["env"])
+            # 平台用户（temp:platform）：同一提交人的任务共享持久 home，
+            # pip/HF 缓存跨任务复用。ensure 失败按任务失败处理——venv 场景下
+            # 「隔离降级为共享」绝不能静默发生。
+            if user_identity:
+                self.runtime.write_json("retained", job_id, _USER_REFERENCE_FILE, {
+                    "user_identity": user_identity,
+                })
+                platform_user = await self.runtime.ensure_temporary_user(
+                    user_identity,
+                    acquire_ref=job_id,
+                    quota_bytes=int(data["isolation"].get("disk_limit_mb") or 0) * 1024 * 1024,
+                )
+                metadata["user_identity"] = user_identity
+                self.runtime.write_json("workload", job_id, "runtime.json", metadata)
+                environment["HOME"] = str(platform_user["home_path"])
+                environment["XDG_CACHE_HOME"] = str(platform_user["home_path"]) + "/.cache"
+                environment["PIP_CACHE_DIR"] = str(platform_user["home_path"]) + "/.cache/pip"
+                environment["HF_HOME"] = str(platform_user["home_path"]) + "/.cache/huggingface"
+                # 双层隔离的桥：本任务以独立任务用户（temp:job）降权运行，而
+                # 持久 home 归平台用户（temp:platform）所有。把平台用户的私有组
+                # 传给节点隔离层，由 Runtime Port 在创建任务用户时把任务用户
+                # 加入该组——插件侧只传名字，节点侧校验组归属（防伪造提权）。
+                # isolation 在下方 dict(data["isolation"]) 初始化后再写入。
+                platform_group = str(platform_user["group_name"])
+            else:
+                # 降权工作负载没有可写的系统 HOME，且不能共享宿主 /tmp。把通用
+                # 用户配置与临时文件根固定在当前 Job 的 Runtime Port 工作区；
+                # 即使调用方提交同名变量也不得越过 owner 隔离目录。
+                environment["HOME"] = workspace_root
+            environment["TMPDIR"] = workspace_root
+            # 与 docker runner 保持同一契约：训练脚本用 SM_WORKSPACE_ROOT 定位
+            # 可写工作区（数据集、产出、checkpoint）。venv 侧此前只注入
+            # HOME/TMPDIR，缺少该变量会让按契约编写的入口退回容器内并不存在的
+            # 绝对路径而失败。
+            environment["SM_WORKSPACE_ROOT"] = workspace_root
+            environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(index) for index in data["gpu_indices"])
+            environment["SM_WORKLOAD_ID"] = job_id
+            isolation = dict(data["isolation"])
+            artifact_env = {"SM_WORKSPACE_ROOT": workspace_root}
+            writable = ()
+            if self.runtime.exists("workload", job_id, "workspace/inputs"):
+                artifact_env["SM_INPUT_DIR"] = workspace_root + "/inputs"
+            if data["collect_artifacts"]:
+                artifact_env["SM_OUTPUT_DIR"] = self.runtime.resolve_path("workload", job_id, working_dir) + "/outputs"
+                writable = ("outputs",)
+            if artifact_env:
+                isolation["env_allowlist"] = [
+                    *isolation.get("env_allowlist", ()),
+                    *artifact_env.keys(),
+                ]
+                environment.update(artifact_env)
+            if platform_user is not None:
+                # 平台用户的环境变量也要进白名单，否则 _restricted_env 会把
+                # HOME/XDG_CACHE_HOME 等全部过滤掉，持久目录等于没生效。
+                isolation["env_allowlist"] = [
+                    *isolation.get("env_allowlist", ()),
+                    "HOME", "XDG_CACHE_HOME", "PIP_CACHE_DIR", "HF_HOME",
+                ]
+                isolation["platform_group"] = platform_group
+            # output 必须归属「执行句柄」而非本次 launch 的 operation id：
+            # Panel 侧 monitor 按 exec_handle 读取 stdout/stderr 缓冲区，若这里
+            # 用带 -launch 后缀的 operation id，日志会写进另一个键，monitor
+            # 永远读不到，任务完成后日志为空。
+            output_request_id = (
+                request_id[: -len("-launch")]
+                if request_id.endswith("-launch")
+                else request_id
+            )
+            result = await self.runtime.start_process(
+                workload_id=job_id,
+                argv=(*launch_argv, *launch_args),
+                cwd=working_dir,
+                env=environment,
+                timeout_seconds=int(data["timeout_seconds"]),
+                output_action="output",
+                state_action="state_changed",
+                event_context={
+                    "request_id": output_request_id,
+                    "job_id": job_id,
+                    "phase": "launch",
+                },
+                isolation=isolation,
+                **({"writable_directories": writable} if writable else {}),
+            )
+            await self._send_state(request_id, job_id, "running", "launch", pid=result["pid"])
+        except Exception as exc:
+            # launch 失败必须释放刚挂的引用，否则引用计数悬空会让 GC 永远
+            # 等不到 idle；重复 release 幂等，成功路径的释放不会受影响。
+            failure = exc
+            if platform_user is not None:
+                try:
+                    await self._release_platform_user(user_identity, job_id)
+                except Exception as cleanup_error:
+                    failure = cleanup_error
+            await self._send_state(request_id, job_id, "failed", "launch", error=str(failure))
+
+    async def _release_platform_user(self, user_identity: str, job_id: str) -> None:
+        """幂等释放平台用户引用，成功后移除恢复记录。"""
+        await self.runtime.release_temporary_user(user_identity, ref=job_id)
+        self.runtime.remove("retained", job_id, _USER_REFERENCE_FILE)
+
+    async def handle_signal(self, payload: dict[str, object]) -> None:
+        """向插件拥有的训练进程发送信号。"""
+        data = _object(payload, "signal")
+        _reject_unknown(data, _SIGNAL_FIELDS, "signal")
+        request_id = _token(data, "request_id")
+        job_id = _token(data, "job_id")
+        signal_name = _required_text(data, "signal").upper()
+        if signal_name not in _ALLOWED_SIGNALS:
+            raise ValueError("signal is invalid")
+        pid = _parse_pid(data.get("pid") or data.get("process_id"))
+        try:
+            await self.runtime.signal_process(job_id, pid, signal_name)
+            await self._send_state(request_id, job_id, "signalled", "signal", pid=pid, signal=signal_name)
+        except Exception as exc:
+            await self._send_state(request_id, job_id, "failed", "signal", pid=pid, error=str(exc))
+
+    async def handle_probe(self, payload: dict[str, object]) -> None:
+        """探测插件拥有的训练进程。"""
+        data = _object(payload, "probe")
+        _reject_unknown(data, _PROBE_FIELDS, "probe")
+        request_id = _token(data, "request_id")
+        job_id = _token(data, "job_id")
+        pid = _parse_pid(data.get("pid") or data.get("process_id"))
+        try:
+            result = await self.runtime.probe_process(job_id, pid)
+            await self._send_state(
+                request_id,
+                job_id,
+                str(result["status"]),
+                "probe",
+                pid=pid,
+                exit_code=result.get("exit_code"),
+                finished_at=result.get("finished_at"),
+                # 资源用量为可选增强信息，宿主端口不可用时为空值。
+                cpu_usage_pct=result.get("cpu_usage_pct"),
+                memory_used_bytes=result.get("memory_used_bytes"),
+                memory_limit_bytes=result.get("memory_limit_bytes"),
+            )
+        except Exception as exc:
+            await self._send_state(request_id, job_id, "failed", "probe", pid=pid, error=str(exc))
+
+    async def handle_cleanup(self, payload: dict[str, object]) -> None:
+        """清理插件工作负载。"""
+        data = _object(payload, "cleanup")
+        _reject_unknown(data, _CLEANUP_FIELDS, "cleanup")
+        request_id = _token(data, "request_id")
+        job_id = _token(data, "job_id")
+        retain_artifacts = data.get("retain_artifacts", False)
+        if not isinstance(retain_artifacts, bool):
+            raise ValueError("retain_artifacts must be bool")
+        try:
+            user_identity = self._stored_user_identity(job_id)
+            if user_identity:
+                self.runtime.write_json("retained", job_id, _USER_REFERENCE_FILE, {
+                    "user_identity": user_identity,
+                })
+            retain_paths = ()
+            if retain_artifacts:
+                metadata = self.runtime.read_json("workload", job_id, "runtime.json") if self.runtime.exists("workload", job_id, "runtime.json") else {}
+                working_dir = _relative_path(metadata.get("working_dir") or "workspace", "working_dir")
+                retain_paths = ("checkpoints", "artifacts", *(f"{working_dir}/{name}" for name in ("checkpoints", "artifacts", "outputs")))
+            await self.runtime.cleanup_workload(job_id, retain_paths)
+            if user_identity:
+                await self._release_platform_user(user_identity, job_id)
+            await self._send_state(
+                request_id,
+                job_id,
+                "cleaned",
+                "cleanup",
+                retain_artifacts=retain_artifacts,
+            )
+        except Exception as exc:
+            await self._send_state(request_id, job_id, "failed", "cleanup", error=str(exc))
+
+    def _stored_user_identity(self, job_id: str) -> str:
+        """优先从清理恢复记录读取本任务的平台用户身份。"""
+        for scope, filename in (("retained", _USER_REFERENCE_FILE), ("workload", "runtime.json")):
+            if not self.runtime.exists(scope, job_id, filename):
+                continue
+            metadata = self.runtime.read_json(scope, job_id, filename)
+            identity = str(metadata.get("user_identity") or "")
+            if identity and (not _TOKEN_RE.fullmatch(identity) or ".." in identity):
+                raise ValueError("stored user_identity is invalid")
+            if identity:
+                return identity
+        return ""
+
+    async def handle_collect(self, payload: dict[str, object]) -> None:
+        data = _object(payload, "collect")
+        _reject_unknown(data, frozenset({"request_id", "job_id", "directory", "files"}), "collect")
+        request_id, job_id = _token(data, "request_id"), _token(data, "job_id")
+        try:
+            directory = _relative_path(data.get("directory"), "directory")
+            receipts = await self.runtime.upload_files(workload_id=job_id, directory=directory, files=data["files"])
+            await self._send_state(request_id, job_id, "completed", "collect", receipts=receipts)
+        except Exception:
+            await self._send_state(request_id, job_id, "failed", "collect", error="工作负载产物上传失败")
+
+    async def _prepare_code(self, job_id: str, raw_code_ref: object) -> None:
+        """把可选代码快照交付到插件工作区。"""
+        code_ref = dict(raw_code_ref) if isinstance(raw_code_ref, Mapping) else {}
+        if not code_ref:
+            return
+        await self.runtime.download(
+            scope="workload",
+            resource_id=job_id,
+            relative_path="code.archive",
+            url=str(code_ref["presigned_url"]),
+            sha256=str(code_ref["content_hash"]),
+        )
+        extract = self.runtime.extract_zip if code_ref["archive_format"] == "zip" else self.runtime.extract_tar
+        extract(
+            source_scope="workload",
+            source_id=job_id,
+            source_relative="code.archive",
+            target_scope="workload",
+            target_id=job_id,
+            target_relative="workspace",
+        )
+        self.runtime.remove("workload", job_id, "code.archive")
+
+    async def _prepare_datasets(self, job_id: str, refs) -> None:
+        """把短期预签名文件物化到插件拥有的任务工作区。"""
+        for ref in refs or ():
+            version_id = str(ref["version_id"])
+            root = f"workspace/datasets/{version_id}"
+            self.runtime.ensure_directory("workload", job_id, root)
+            for item in ref["files"]:
+                await self.runtime.download(
+                    scope="workload",
+                    resource_id=job_id,
+                    relative_path=f"{root}/{item['path']}",
+                    url=str(item["presigned_url"]),
+                    sha256=str(item["sha256"]),
+                )
+
+    def _resolve_launch_argv(
+        self,
+        job_id: str,
+        cache_id: str,
+        working_dir: str,
+        entrypoint: str,
+    ) -> tuple[str, ...]:
+        """把入口命令解析为可执行 argv 前缀。
+
+        与 docker runner 保持同一契约：``entrypoint`` 既可以是完整启动命令
+        （``python train.py --epochs 1``），也可以是工作区脚本，或 venv 内的
+        console script 名。命令首项之后的部分作为前置参数保留，调用方的
+        ``args`` 追加在其后。
+        """
+        try:
+            command = tuple(shlex.split(str(entrypoint or "")))
+        except ValueError as exc:
+            raise ValueError(f"entrypoint 无法解析: {exc}") from exc
+        if not command:
+            raise ValueError("entrypoint 不能为空")
+        executable, *command_args = command
+        prefix = self._resolve_executable_argv(job_id, cache_id, working_dir, executable)
+        return (*prefix, *self._absolutize_script_args(job_id, working_dir, command_args))
+
+    def _absolutize_script_args(
+        self,
+        job_id: str,
+        working_dir: str,
+        command_args: list[str],
+    ) -> list[str]:
+        """把紧跟解释器的相对脚本路径换成 Runtime Port 解析出的绝对路径。
+
+        进程的工作目录由 Runtime Port 决定，不能假设它等于工作区根；先把
+        脚本钉成绝对路径，``python train.py`` 与 ``python sub/train.py`` 都
+        不依赖 cwd 具体取值。
+        """
+        if not command_args:
+            return command_args
+        candidate = command_args[0]
+        if not candidate or candidate.startswith("-") or candidate.startswith("/"):
+            return command_args
+        relative = (
+            candidate
+            if candidate.startswith(f"{working_dir}/")
+            else f"{working_dir}/{candidate}"
+        )
+        if not self.runtime.exists("workload", job_id, relative):
+            return command_args
+        return [self.runtime.resolve_path("workload", job_id, relative), *command_args[1:]]
+
+    def _resolve_executable_argv(
+        self,
+        job_id: str,
+        cache_id: str,
+        working_dir: str,
+        executable: str,
+    ) -> tuple[str, ...]:
+        """解析入口命令首项，返回其自身的 argv。"""
+        if "/" in executable or "\\" in executable:
+            # 显式路径：只允许工作区内的相对路径，交由工作区存在性校验。
+            entrypoint_relative = (
+                executable
+                if executable.startswith(f"{working_dir}/")
+                else f"{working_dir}/{executable}"
+            )
+            if not self.runtime.exists("workload", job_id, entrypoint_relative):
+                raise FileNotFoundError(entrypoint_relative)
+            return (
+                self._environment_python(cache_id),
+                self.runtime.resolve_path("workload", job_id, entrypoint_relative),
+            )
+        if not _TOKEN_RE.fullmatch(executable):
+            raise FileNotFoundError(f"{working_dir}/{executable}")
+        # 裸名优先按工作区脚本解析，与用户「python train.py」式写法一致。
+        script_relative = f"{working_dir}/{executable}"
+        if self.runtime.exists("workload", job_id, script_relative):
+            return (
+                self._environment_python(cache_id),
+                self.runtime.resolve_path("workload", job_id, script_relative),
+            )
+        if executable in {"python", "python3"} or executable.startswith("python3."):
+            return (self._environment_python(cache_id),)
+        for candidate in (f"bin/{executable}", f"Scripts/{executable}.exe"):
+            if self.runtime.exists("cache", cache_id, candidate):
+                return (
+                    self._environment_python(cache_id),
+                    self.runtime.resolve_path("cache", cache_id, candidate),
+                )
+        raise FileNotFoundError(f"{working_dir}/{executable}")
+
+    def _cache_id(self, data: Mapping[str, object]) -> str:
+        """生成插件环境缓存 ID。"""
+        source_hash = str(
+            data.get("wheelhouse_sha256")
+            or data.get("venv_archive_sha256")
+            or data.get("requirements_sha256")
+            or hashlib.sha256(b"empty-environment").hexdigest()
+        )
+        return hashlib.sha256(f"{data['python_version']}:{source_hash}".encode("utf-8")).hexdigest()
+
+    def _cache_ready(self, cache_id: str) -> bool:
+        """校验插件环境缓存是否完整。"""
+        try:
+            return (
+                self.runtime.exists("cache", cache_id, "runtime.json")
+                and (
+                    self.runtime.exists("cache", cache_id, "bin/python")
+                    or self.runtime.exists("cache", cache_id, "Scripts/python.exe")
+                )
+            )
+        except (OSError, PermissionError, RuntimeError, ValueError):
+            return False
+
+    async def _build_environment(
+        self,
+        request_id: str,
+        job_id: str,
+        cache_id: str,
+        data: Mapping[str, object],
+    ) -> None:
+        """构建或解包插件环境缓存。"""
+        # 临时缓存目录名必须落在 Runtime Port 的资源 ID 长度上限内（128）。
+        # 直接拼接完整 request_id 会超限（dispatch-<64hex>-prepare 已占 80 字符），
+        # 因此只取 request_id 的摘要前缀作为区分，既保持唯一又受控。
+        request_suffix = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:16]
+        temporary_id = f"{cache_id[:48]}-{request_suffix}"
+        # 同一 request_id 会重放（v3 下 prepare 的 operation id 是稳定的
+        # ``dispatch-<hex>-prepare``）。若每次先删后建，重放会抹掉正在使用的
+        # 目录：面板超时重试时节点侧 pip 可能仍在写。改为「已存在即复用」。
+        if not self.runtime.exists("cache", temporary_id):
+            self.runtime.ensure_directory("cache", temporary_id)
+        try:
+            await self._populate_environment(
+                request_id, job_id, cache_id, temporary_id, data
+            )
+        except Exception:
+            # 失败时清掉半成品，避免占用空间并让下一次重放从干净目录开始。
+            if self.runtime.exists("cache", temporary_id):
+                self.runtime.remove("cache", temporary_id)
+            raise
+
+    async def _populate_environment(
+        self,
+        request_id: str,
+        job_id: str,
+        cache_id: str,
+        temporary_id: str,
+        data: Mapping[str, object],
+    ) -> None:
+        """把环境内容填充到 *temporary_id* 并原子替换为正式缓存。"""
+        archive_url = str(data.get("venv_archive_url") or "")
+        if archive_url:
+            await self.runtime.download(
+                scope="workload",
+                resource_id=job_id,
+                relative_path="environment.archive",
+                url=archive_url,
+                sha256=str(data["venv_archive_sha256"]),
+            )
+            self.runtime.extract_tar(
+                source_scope="workload",
+                source_id=job_id,
+                source_relative="environment.archive",
+                target_scope="cache",
+                target_id=temporary_id,
+                target_relative="",
+                allow_links=True,
+            )
+            candidates = self.runtime.find_directories_containing(
+                "cache",
+                temporary_id,
+                "",
+                ("bin/python", "Scripts/python.exe"),
+            )
+            if not candidates:
+                raise ValueError("environment archive missing python executable")
+            source_relative = candidates[0]
+        else:
+            source_relative = ""
+            interpreter = self.runtime.host_executable("python")
+            temporary_path = self.runtime.resolve_path("cache", temporary_id)
+            create_result = await self.runtime.run_process(
+                workload_id=job_id,
+                argv=(interpreter, "-m", "venv", "--copies", temporary_path),
+                cwd="workspace",
+                env={},
+                timeout_seconds=600,
+                output_action="output",
+                output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
+            )
+            if create_result["exit_code"] != 0:
+                raise RuntimeError(f"environment create failed: {create_result['exit_code']}")
+            await self._install_requirements(request_id, job_id, temporary_id, data)
+        if self.runtime.exists("cache", cache_id):
+            self.runtime.remove("cache", cache_id)
+        self.runtime.move("cache", temporary_id, source_relative, "cache", cache_id, "")
+        self.runtime.write_json("cache", cache_id, "runtime.json", {
+            "python_version": str(data["python_version"]),
+            "cache_key": str(data["cache_key"]),
+            "created_at": time.time(),
+        })
+
+    async def _install_requirements(
+        self,
+        request_id: str,
+        job_id: str,
+        temporary_id: str,
+        data: Mapping[str, object],
+    ) -> None:
+        """仅从签名 wheelhouse 安装 requirements。"""
+        requirements_url = str(data.get("requirements_url") or "")
+        if not requirements_url:
+            return
+        await self.runtime.download(
+            scope="workload",
+            resource_id=job_id,
+            relative_path="requirements.txt",
+            url=requirements_url,
+            sha256=str(data["requirements_sha256"]),
+        )
+        await self.runtime.download(
+            scope="workload",
+            resource_id=job_id,
+            relative_path="wheelhouse.tar",
+            url=str(data["wheelhouse_url"]),
+            sha256=str(data["wheelhouse_sha256"]),
+        )
+        self.runtime.extract_tar(
+            source_scope="workload",
+            source_id=job_id,
+            source_relative="wheelhouse.tar",
+            target_scope="workload",
+            target_id=job_id,
+            target_relative="wheelhouse",
+        )
+        wheel_directories = self.runtime.find_file_parent_directories(
+            "workload", job_id, "wheelhouse", ".whl",
+        )
+        if not wheel_directories:
+            raise ValueError("wheelhouse archive contains no wheel files")
+        pip_path = self._environment_executable(temporary_id, "pip")
+        requirements_path = self.runtime.resolve_path("workload", job_id, "requirements.txt")
+        argv = [pip_path, "install", "--only-binary", ":all:"]
+        for directory in wheel_directories:
+            argv.extend(("--find-links", directory))
+        argv.extend(("--no-index", "-r", requirements_path))
+        result = await self.runtime.run_process(
+            workload_id=job_id,
+            argv=tuple(argv),
+            cwd="workspace",
+            env={},
+            timeout_seconds=1800,
+            output_action="output",
+            output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
+        )
+        if result["exit_code"] != 0:
+            raise RuntimeError(f"package install failed: {result['exit_code']}")
+
+    def _environment_executable(self, cache_id: str, name: str) -> str:
+        """解析插件环境中的可执行文件。"""
+        posix_relative = f"bin/{name}"
+        windows_relative = f"Scripts/{name}.exe"
+        if self.runtime.exists("cache", cache_id, posix_relative):
+            return self.runtime.resolve_path("cache", cache_id, posix_relative)
+        if self.runtime.exists("cache", cache_id, windows_relative):
+            return self.runtime.resolve_path("cache", cache_id, windows_relative)
+        raise FileNotFoundError(name)
+
+    def _environment_python(self, cache_id: str) -> str:
+        """解析插件环境 Python。"""
+        return self._environment_executable(cache_id, "python")
+
+    def _write_workload_metadata(
+        self,
+        job_id: str,
+        cache_id: str,
+        cache_key: str,
+        user_identity: str = "",
+    ) -> None:
+        """记录工作负载与环境缓存绑定。
+
+        ``user_identity`` 供 cleanup 时取回并释放平台用户引用（cleanup
+        payload 不携带身份，避免扩协议字段）。
+        """
+        self.runtime.write_json("workload", job_id, "runtime.json", {
+            "cache_id": cache_id,
+            "cache_key": cache_key,
+            **({"user_identity": user_identity} if user_identity else {}),
+            "updated_at": time.time(),
+        })
+
+    async def _send_state(
+        self,
+        request_id: str,
+        job_id: str,
+        status: str,
+        phase: str,
+        **extra: object,
+    ) -> None:
+        """通过插件声明的 action 回传状态。"""
+        data: dict[str, object] = {
+            "request_id": request_id,
+            "job_id": job_id,
+            "status": status,
+            "phase": phase,
+            "timestamp": time.time(),
+        }
+        data.update(extra)
+        await self.send_to_server("state_changed", data)
+
+    async def _send_parse_failure(
+        self,
+        payload: object,
+        phase: str,
+        exc: Exception,
+    ) -> None:
+        """payload 解析失败时回送 failed 状态。
+
+        解析阶段拿不到可信的 job_id，只能从原始 payload 里尽力取 request_id；
+        缺失时仍回送（宿主按 request_id 关联），避免宿主等超时后误判为不确定。
+        """
+        raw = payload if isinstance(payload, dict) else {}
+        await self._send_state(
+            str(raw.get("request_id") or ""),
+            str(raw.get("job_id") or ""),
+            "failed",
+            phase,
+            error=f"payload 解析失败: {exc}",
+        )

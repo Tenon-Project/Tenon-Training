@@ -1,0 +1,1161 @@
+from __future__ import annotations
+
+import re
+import uuid
+import json
+from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote
+
+from src.plugin_sdk.errors import PluginError
+from src.plugin_sdk.time import ensure_aware_datetime
+
+from ..exceptions import WorkspaceConflictError, WorkspaceProtocolError
+from ..repositories import WorkspaceRuntimeOperationRepository
+from ..repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository, RuntimeStartCancellation
+from .capability import (
+    workspace_capability_secret_ref,
+    workspace_inference_capability_secret_ref,
+)
+from .image_rollout import WorkspaceImageRolloutService
+from .lifecycle import WorkspaceLifecycleService
+from .runtime_defaults import validate_runtime_defaults
+from .storage_accounting import WorkspaceStorageAccountingService
+
+
+_TASK_FIELDS = frozenset({"operation_id", "workspace_id", "kind", "workspace_version"})
+_RENEWAL_TASK_FIELDS = frozenset({"workspace_id", "lease_id", "placement_version", "binding_version"})
+_POOL_FIELDS = frozenset({
+    "id", "name", "target_kind", "storage_mode", "architectures", "health", "draining", "available",
+})
+_BINDING_FIELDS = frozenset({
+    "workspace_id", "placement_id", "lease_id", "fencing_epoch", "placement_version", "state", "expires_at",
+})
+_STOPPED_BINDING_FIELDS = _BINDING_FIELDS | {"forced_with_unsaved_risk"}
+_LEASE_FIELDS = frozenset({
+    "workspace_id", "lease_id", "fencing_epoch", "placement_version", "active", "expires_at",
+})
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_EXTENSION_OBJECT_PREFIX = "minio-object://training-workspace/"
+_EXTENSION_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\.[a-z0-9][a-z0-9-]{0,63}$")
+_EXTENSION_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_EXTENSION_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_EXTENSION_POLICY_MODES = frozenset({"default", "allow", "deny"})
+# This plugin-owned manifest remains within Runtime Control's generic opaque
+# environment-value envelope.  Do not import the host contract from a sandboxed
+# backend service: the runtime parser is the cross-boundary enforcement point.
+_EXTENSION_MANIFEST_MAX_BYTES = 60_000
+
+
+def _extension_policy_descriptors(policy: Mapping[str, object]) -> tuple[tuple[dict[str, object], str], ...]:
+    """Normalize the persisted policy while keeping legacy list policies valid.
+
+    New policy writers may persist either a list of descriptors carrying a
+    ``mode``/``policy`` field or a mapping with ``default``, ``allow`` and
+    ``deny`` lists.  The repository deliberately returns the JSON value
+    untouched, so this boundary is also where unknown modes and malformed
+    descriptors are rejected before they can reach a Runtime.
+    """
+    raw = policy.get("extensions_json")
+    grouped: list[tuple[object, object]] = []
+    if isinstance(raw, list):
+        grouped = [(item, None) for item in raw]
+    elif isinstance(raw, Mapping):
+        for mode in ("default", "allow", "deny"):
+            values = raw.get(mode, [])
+            if not isinstance(values, list):
+                raise WorkspaceProtocolError("workspace extension policy is invalid")
+            grouped.extend((item, mode) for item in values)
+    else:
+        raise WorkspaceProtocolError("workspace extension policy is invalid")
+    if len(grouped) > 96:
+        raise WorkspaceProtocolError("workspace extension policy is too large")
+
+    normalized: dict[str, tuple[dict[str, object], str]] = {}
+    priority = {"default": 1, "allow": 2, "deny": 3}
+    for value, grouped_mode in grouped:
+        if not isinstance(value, Mapping):
+            raise WorkspaceProtocolError("workspace extension policy is invalid")
+        descriptor = dict(value)
+        explicit_mode = descriptor.get("mode", descriptor.get("policy", grouped_mode or "default"))
+        if type(explicit_mode) is not str or explicit_mode not in _EXTENSION_POLICY_MODES:
+            raise WorkspaceProtocolError("workspace extension policy mode is invalid")
+        extension_id = descriptor.get("extension_id")
+        version = descriptor.get("version")
+        digest = descriptor.get("sha256")
+        capabilities = descriptor.get("capabilities")
+        if (
+            type(extension_id) is not str or _EXTENSION_ID.fullmatch(extension_id) is None
+            or type(version) is not str or _EXTENSION_VERSION.fullmatch(version) is None
+            or type(digest) is not str or _EXTENSION_SHA256.fullmatch(digest) is None
+            or not isinstance(capabilities, list) or not capabilities
+            or any(type(item) is not str for item in capabilities)
+            or type(descriptor.get("artifact_ref")) is not str
+            or type(descriptor.get("signature_ref")) is not str
+        ):
+            raise WorkspaceProtocolError("workspace extension policy is invalid")
+        descriptor.pop("mode", None)
+        descriptor.pop("policy", None)
+        previous = normalized.get(extension_id)
+        current = (descriptor, explicit_mode)
+        if previous is None:
+            normalized[extension_id] = current
+            continue
+        old_descriptor, old_mode = previous
+        identity = ("version", "sha256", "artifact_ref", "signature_ref")
+        if any(old_descriptor.get(key) != descriptor.get(key) for key in identity):
+            raise WorkspaceConflictError("workspace extension policy conflicts with itself")
+        if priority[explicit_mode] > priority[old_mode]:
+            normalized[extension_id] = current
+    return tuple(normalized[key] for key in sorted(normalized))
+
+
+def _inference_models(
+    values: object,
+    *,
+    workspace_id: str,
+) -> dict[str, str] | None:
+    if not isinstance(values, tuple):
+        raise WorkspaceProtocolError("workspace inference provider catalog is invalid")
+    if not _UUID.fullmatch(workspace_id):
+        raise WorkspaceProtocolError("workspace inference workspace id is invalid")
+    # 运行时永远连接同网络的 Broker sidecar；管理员配置的 endpoint 是控制
+    # 面启用开关，绝不能把外部 provider 地址或凭据注入 code-server。
+    scoped_endpoint = f"http://sm-inference-broker:8181/v1/workspaces/{workspace_id}"
+    models: list[dict[str, object]] = []
+    egress_hosts: set[str] = set()
+    api_type = {
+        "openai_chat": ("chat-completions", "chat/completions"),
+        "openai_responses": ("responses", "responses"),
+        "anthropic_messages": ("messages", "messages"),
+    }
+    for provider in values:
+        if not isinstance(provider, Mapping):
+            raise WorkspaceProtocolError("workspace inference provider catalog is invalid")
+        protocol = provider.get("protocol")
+        configured_models = provider.get("models_json")
+        base_url = provider.get("base_url")
+        parsed = urlsplit(base_url) if isinstance(base_url, str) else None
+        if (
+            protocol not in api_type
+            or not isinstance(configured_models, list)
+            or parsed is None
+            or parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.port not in {None, 443}
+        ):
+            raise WorkspaceProtocolError("workspace inference provider catalog is invalid")
+        egress_hosts.add(parsed.hostname.lower())
+        protocol_type, endpoint_suffix = api_type[protocol]
+        for model in configured_models:
+            if type(model) is not str or not model or len(model) > 128:
+                raise WorkspaceProtocolError("workspace inference model catalog is invalid")
+            # VS Code's Custom Endpoint provider keeps models without explicit
+            # capacity metadata out of the Chat picker.  These conservative
+            # bounds are transport metadata only; provider-side request and
+            # response limits remain the authoritative enforcement point.
+            models.append({
+                "id": model, "name": model,
+                "url": f"{scoped_endpoint}/{endpoint_suffix}",
+                # This catalog is consumed only by the immutable managed
+                # extension. It deliberately does not advertise Custom
+                # Endpoint streaming/tool support that the extension does not
+                # implement.
+                "apiType": protocol_type,
+                "maxInputTokens": 32768, "maxOutputTokens": 8192,
+            })
+    if not models:
+        return None
+    if len(models) > 64 or len({str(item["id"]) for item in models}) != len(models):
+        raise WorkspaceProtocolError("workspace inference model catalog is invalid")
+    encoded = json.dumps(models, separators=(",", ":"), sort_keys=True)
+    if len(encoded) > 1800:
+        raise WorkspaceProtocolError("workspace inference model catalog is too large")
+    return {
+        "SM_WORKSPACE_INFERENCE_ENDPOINT": scoped_endpoint,
+        "SM_WORKSPACE_INFERENCE_MODELS_JSON": encoded,
+        "SM_WORKSPACE_INFERENCE_EGRESS_HOSTS": ",".join(sorted(egress_hosts)),
+    }
+
+
+def _runtime_panel_origin(value: object) -> str:
+    """Return only a normalized Panel origin for Runtime environment injection.
+
+    ``validate_runtime_defaults`` performs the policy/allowlist validation at
+    template admission time.  Keep this helper defensive as well because its
+    result crosses the Panel-to-Runtime trust boundary and is injected into a
+    container environment.
+    """
+    raw = str(value or "").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise WorkspaceProtocolError("Workspace Runtime template Panel URL is invalid")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise WorkspaceProtocolError("Workspace Runtime template Panel URL is invalid") from exc
+    if parsed.scheme != "http" or port is not None:
+        return raw
+    hostname = parsed.hostname
+    if not hostname:
+        raise WorkspaceProtocolError("Workspace Runtime template Panel URL is invalid")
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return urlunsplit((parsed.scheme, f"{host}:80", parsed.path, parsed.query, parsed.fragment)).rstrip("/")
+
+
+class WorkspaceRuntimeOperationService:
+    def __init__(
+        self,
+        repository: WorkspaceRuntimeOperationRepository,
+        *,
+        lifecycle: WorkspaceLifecycleService,
+        image_rollout: WorkspaceImageRolloutService,
+        list_runtime_pools: Callable[[dict[str, object]], object],
+        resolve_runtime_lease: Callable[[str], object],
+        resolve_runtime_absence: Callable[[str], object],
+        prepare_runtime: Callable[[dict[str, object]], object],
+        start_runtime: Callable[[dict[str, object]], object],
+        stop_runtime: Callable[[dict[str, object]], object],
+        cancel_runtime_start: Callable[[dict[str, object]], object],
+        capability_service,
+        start_cleanup_repository: WorkspaceRuntimeStartCleanupRepository,
+        delete_volume: Callable[[dict[str, object]], object] | None = None,
+        revoke_deploy_key: Callable[[dict[str, object]], object] | None = None,
+        revoke_legacy_credential: Callable[[dict[str, object]], object] | None = None,
+        delete_secret: Callable[[str, str], object] | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        storage_accounting: WorkspaceStorageAccountingService | None = None,
+        presign_extension_artifact: Callable[[str], object] | None = None,
+        extension_artifact_is_verified: Callable[[str], bool] | None = None,
+        require_code_access: Callable[[str, int], int] | None = None,
+        require_code_policy: Callable[[str, int], None] | None = None,
+    ) -> None:
+        if type(repository) is not WorkspaceRuntimeOperationRepository:
+            raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
+        if type(lifecycle) is not WorkspaceLifecycleService:
+            raise TypeError("lifecycle must be WorkspaceLifecycleService")
+        if type(image_rollout) is not WorkspaceImageRolloutService:
+            raise TypeError("image_rollout must be WorkspaceImageRolloutService")
+        callbacks = (list_runtime_pools, resolve_runtime_lease, resolve_runtime_absence, prepare_runtime, start_runtime, stop_runtime, cancel_runtime_start, now)
+        if any(not callable(callback) for callback in callbacks):
+            raise TypeError("workspace runtime operation callback is invalid")
+        self._repository = repository
+        self._lifecycle = lifecycle
+        self._image_rollout = image_rollout
+        self._list_pools = list_runtime_pools
+        self._resolve_lease = resolve_runtime_lease
+        self._resolve_absence = resolve_runtime_absence
+        self._prepare_runtime = prepare_runtime
+        self._start_runtime = start_runtime
+        self._stop_runtime = stop_runtime
+        self._cancel_runtime_start = cancel_runtime_start
+        self._delete_volume = delete_volume
+        self._revoke_deploy_key = revoke_deploy_key
+        self._revoke_legacy_credential = revoke_legacy_credential
+        self._delete_secret = delete_secret
+        self._capabilities = capability_service
+        if type(start_cleanup_repository) is not WorkspaceRuntimeStartCleanupRepository:
+            raise TypeError('runtime start cleanup repository is invalid')
+        self._start_cleanup = start_cleanup_repository
+        self._now = now
+        if (
+            storage_accounting is not None
+            and type(storage_accounting) is not WorkspaceStorageAccountingService
+        ):
+            raise TypeError(
+                "storage_accounting must be WorkspaceStorageAccountingService"
+            )
+        self._storage_accounting = storage_accounting
+        if presign_extension_artifact is not None and not callable(presign_extension_artifact):
+            raise TypeError("workspace extension presign callback is invalid")
+        self._presign_extension_artifact = presign_extension_artifact
+        self._extension_artifact_is_verified = extension_artifact_is_verified
+        if require_code_access is not None and not callable(require_code_access):
+            raise TypeError('project code access resolver is invalid')
+        self._require_code_access = require_code_access
+        self._require_code_policy = require_code_policy
+
+    def _clock(self) -> datetime:
+        value = self._now()
+        if not isinstance(value, datetime):
+            raise WorkspaceProtocolError("workspace runtime clock invalid")
+        return ensure_aware_datetime(value).astimezone(timezone.utc)
+
+    def process(self, payload: object) -> dict[str, object]:
+        data = _task(payload)
+        return {"start": self._start, "stop": self._stop, "delete": self._delete}[data["kind"]](data)
+
+    def _facts(self, data: Mapping[str, object]):
+        try:
+            return self._repository.facts(
+                workspace_id=data["workspace_id"], operation_id=data["operation_id"], kind=data["kind"]
+            )
+        except TypeError as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        except (LookupError, PluginError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+
+    def _start(self, data: dict[str, object]) -> dict[str, object]:
+        workspace, operation = self._facts(data)
+        if operation["state"] == "succeeded":
+            return {"workspace": workspace, "operation": operation}
+        if operation['state'] not in {'pending', 'running'}:
+            raise WorkspaceConflictError('workspace start operation is no longer active')
+        if self._require_code_access is None:
+            raise WorkspaceConflictError('project code access is unavailable')
+        access_version = self._require_code_access(workspace['project_id'], workspace['owner_user_id'])
+        if self._require_code_policy is None:
+            raise WorkspaceConflictError('workspace code access policy is unavailable')
+        self._require_code_policy(workspace['id'], access_version)
+        if self._storage_accounting is not None:
+            facts = self._storage_accounting.volume_facts(
+                workspace_id=workspace["id"],
+                project_id=workspace["project_id"],
+            )
+            if facts is None or facts.owner_user_id != workspace["owner_user_id"]:
+                raise WorkspaceConflictError(
+                    "workspace storage accounting facts are unavailable"
+                )
+            actor_user_id = operation.get("actor_user_id")
+            if type(actor_user_id) is not int or actor_user_id < 1:
+                raise WorkspaceConflictError(
+                    "workspace operation actor is unavailable"
+                )
+            self._storage_accounting.assert_writable(
+                facts,
+                actor={
+                    "user_id": actor_user_id,
+                    "username": f"user-{actor_user_id}",
+                    "is_superuser": False,
+                },
+                allow_pristine=True,
+                allow_stale_volume_recheck=True,
+            )
+        self._lifecycle.begin_operation(
+            operation_id=data["operation_id"], workspace_id=data["workspace_id"],
+            expected_version=data["workspace_version"],
+        )
+        workspace, operation = self._facts(data)
+        if workspace["state"] != "starting" or workspace["version"] < data["workspace_version"] + 1:
+            raise WorkspaceConflictError("workspace start state differs")
+        self._image_rollout.resolve_for_start(workspace["id"])
+        workspace, operation = self._facts(data)
+        pool = self._pool(
+            workspace,
+            require_available=not self._repository.has_resumable_start_binding(
+                workspace=workspace, operation=operation
+            ),
+        )
+        spec = self._runtime_spec(workspace, pool, operation_id=operation['id'])
+        request = {
+            "pool_id": workspace["runtime_pool_id"],
+            "request_id": operation["id"],
+            "idempotency_key": f"workspace-runtime-start:{operation['id']}",
+            "spec": spec,
+        }
+        self._start_cleanup.reserve(operation_id=operation['id'], workspace_id=workspace['id'])
+        prepared = _binding_summary(
+            self._prepare_runtime(dict(request)), workspace_id=workspace["id"], states={"acquiring", "active"}
+        )
+        self._assert_current_start(data, prepared)
+        self._repository.sync_binding(
+            workspace=workspace, operation=operation, pool=pool, summary=prepared, now=self._clock()
+        )
+        self._assert_current_start(data, prepared)
+        capability = self._capabilities.issue(
+            project_id=workspace["project_id"], workspace_id=workspace["id"],
+            user_id=workspace["owner_user_id"],
+            operation_id=operation['id'],
+            scopes=("git:read", "git:write", "workspace:activity", "training:submit"),
+        )
+        if (
+            not isinstance(capability, Mapping)
+            or capability.get("secret_ref") != workspace_capability_secret_ref(workspace["id"], operation['id'])
+            or capability.get("lease_id") != prepared["lease_id"]
+            or capability.get("fencing_epoch") != prepared["fencing_epoch"]
+        ):
+            raise WorkspaceProtocolError("workspace capability binding differs")
+        inference_capability = self._capabilities.issue(
+            project_id=workspace["project_id"], workspace_id=workspace["id"],
+            user_id=workspace["owner_user_id"], scopes=("inference:use",),
+            audience="inference",
+            operation_id=operation['id'],
+        )
+        if (
+            not isinstance(inference_capability, Mapping)
+            or inference_capability.get("secret_ref")
+            != workspace_inference_capability_secret_ref(workspace["id"], operation['id'])
+            or inference_capability.get("lease_id") != prepared["lease_id"]
+            or inference_capability.get("fencing_epoch") != prepared["fencing_epoch"]
+        ):
+            raise WorkspaceProtocolError("workspace inference capability binding differs")
+        started = _binding_summary(
+            self._start_runtime(dict(request)), workspace_id=workspace["id"], states={"active"}
+        )
+        if any(started[field] != prepared[field] for field in (
+            "lease_id", "fencing_epoch", "placement_id", "placement_version"
+        )):
+            raise WorkspaceProtocolError("started Runtime binding differs from preparation")
+        self._repository.sync_binding(
+            workspace=workspace, operation=operation, pool=pool, summary=started, now=self._clock()
+        )
+        self._assert_current_start(data, started)
+        self._finalize_deploy_key_migration(workspace, operation)
+        workspace, operation = self._facts(data)
+        return self._lifecycle.complete_start(
+            operation_id=operation["id"], workspace_id=workspace["id"],
+            expected_version=workspace["version"], result={"runtime_ready": True},
+        )
+
+    def _assert_current_start(self, data: dict[str, object], runtime: dict[str, object]) -> None:
+        try:
+            workspace, operation = self._facts(data)
+            version = self._require_code_access(workspace['project_id'], workspace['owner_user_id'])
+            self._require_code_policy(workspace['id'], version)
+            if operation['state'] == 'succeeded' and workspace['state'] in {'running', 'idle'} and workspace['desired_state'] == 'running':
+                return
+            if operation['state'] != 'running' or workspace['state'] != 'starting' or workspace['desired_state'] != 'running':
+                raise WorkspaceConflictError('workspace start was superseded')
+        except Exception:
+            try:
+                self._capabilities.revoke_workspace(str(data['workspace_id']), reason='workspace_start_superseded', lease_id=runtime['lease_id'])
+            finally:
+                cancelled = RuntimeStartCancellation.parse(self._cancel_runtime_start({
+                    'workspace_id': data['workspace_id'], 'request_id': data['operation_id'],
+                    'idempotency_key': f"workspace-runtime-start:{data['operation_id']}",
+                }), workspace_id=str(data['workspace_id']), operation_id=str(data['operation_id']))
+                if cancelled.lease_id is not None and (cancelled.lease_id != runtime['lease_id'] or cancelled.fencing_epoch != runtime['fencing_epoch']):
+                    raise WorkspaceProtocolError('superseded Runtime cleanup identity differs')
+            raise
+
+    def _stop(self, data: dict[str, object]) -> dict[str, object]:
+        workspace, operation = self._facts(data)
+        if operation["state"] == "succeeded":
+            return {"workspace": workspace, "operation": operation}
+        self._lifecycle.begin_operation(
+            operation_id=data["operation_id"], workspace_id=data["workspace_id"],
+            expected_version=data["workspace_version"],
+        )
+        workspace, operation = self._facts(data)
+        binding = self._repository.binding(workspace["id"])
+        lease = _lease_resolution(self._resolve_lease(workspace['id']), workspace['id'])
+        if lease['active'] and binding is not None and binding.get('lease_id') is not None and lease['lease_id'] != binding['lease_id']:
+            raise WorkspaceConflictError('workspace Runtime lease differs')
+        if binding is None or binding.get('lease_id') is None or binding.get('runtime_state') != 'active' or not lease['active']:
+            target = self._repository.start_target(workspace['id'], binding)
+            if target is None:
+                if lease['active'] or workspace.get('last_started_at') is not None:
+                    raise WorkspaceConflictError('workspace Runtime start history is unavailable')
+                self._assert_runtime_absent(workspace['id'])
+                risk = False
+            else:
+                cancelled = RuntimeStartCancellation.parse(self._cancel_runtime_start({
+                    'workspace_id': workspace['id'], 'request_id': target,
+                    'idempotency_key': f'workspace-runtime-start:{target}',
+                }), workspace_id=workspace['id'], operation_id=target)
+                if binding is not None and binding.get('lease_id') is not None and cancelled.lease_id != binding['lease_id']:
+                    raise WorkspaceProtocolError('cancelled Runtime identity differs')
+                if cancelled.lease_id is not None:
+                    self._capabilities.revoke_workspace(workspace['id'], reason='workspace_stopped', lease_id=cancelled.lease_id)
+                if cancelled.state != 'cancelled':
+                    raise WorkspaceConflictError('workspace Runtime cleanup is pending')
+                remaining = _lease_resolution(self._resolve_lease(workspace['id']), workspace['id'])
+                if remaining['active']:
+                    raise WorkspaceConflictError('workspace Runtime still has an active lease')
+                self._assert_runtime_absent(workspace['id'])
+                risk = cancelled.forced_with_unsaved_risk
+            workspace, operation = self._facts(data)
+            return self._lifecycle.complete_stop(
+                operation_id=operation['id'], workspace_id=workspace['id'], expected_version=workspace['version'],
+                result={'runtime_absent': True, 'forced_with_unsaved_risk': risk},
+            )
+        checkpoint = self._checkpoint_stop_binding(workspace, operation, binding)
+        reason = str((operation.get("request_json") or {}).get("reason") or "user_requested")
+        if reason == 'membership_changed':
+            reason = 'security_update'
+        stopped = _stopped_binding_summary(
+            self._stop_runtime({
+                "request_id": operation["id"],
+                "idempotency_key": f"workspace-runtime-stop:{operation['id']}",
+                "workspace_id": workspace["id"],
+                "lease_id": checkpoint["lease_id"],
+                "fencing_epoch": checkpoint["fencing_epoch"],
+                "placement_version": checkpoint["placement_version"],
+                "grace_seconds": 30,
+                "reason": reason,
+            }),
+            workspace_id=workspace["id"], states={"stopped"},
+        )
+        if any(stopped[field] != checkpoint[field] for field in (
+            "lease_id", "fencing_epoch", "placement_version"
+        )):
+            raise WorkspaceProtocolError("stopped Runtime binding differs")
+        self._assert_runtime_absent(workspace['id'])
+        self._capabilities.revoke_workspace(workspace["id"], reason="workspace_stopped")
+        workspace, operation = self._facts(data)
+        return self._lifecycle.complete_stop(
+            operation_id=operation["id"], workspace_id=workspace["id"],
+            expected_version=workspace["version"],
+            result={
+                "runtime_absent": True,
+                "forced_with_unsaved_risk": stopped["forced_with_unsaved_risk"],
+            },
+        )
+
+    def _delete(self, data: dict[str, object]) -> dict[str, object]:
+        workspace, operation = self._facts(data)
+        if operation["state"] == "succeeded":
+            return {"workspace": workspace, "operation": operation}
+        self._lifecycle.begin_operation(
+            operation_id=data["operation_id"], workspace_id=data["workspace_id"],
+            expected_version=data["workspace_version"],
+        )
+        workspace, operation = self._facts(data)
+        if workspace["state"] != "deleting" or workspace["desired_state"] != "deleted":
+            raise WorkspaceConflictError("workspace delete state differs")
+        if self._delete_volume is None:
+            raise WorkspaceProtocolError("workspace volume deletion is unavailable")
+        if self._revoke_deploy_key is None or self._delete_secret is None:
+            raise WorkspaceProtocolError("workspace deploy key cleanup is unavailable")
+        self._assert_runtime_absent(workspace['id'])
+        deleted = self._delete_volume({
+            "schema_version": 1, "workspace_id": workspace["id"],
+            "volume_ref": workspace["volume_ref"],
+            "idempotency_key": f"workspace-runtime-delete:{operation['id']}",
+        })
+        if (
+            not isinstance(deleted, Mapping)
+            or set(deleted) != {"workspace_id", "volume_ref", "deleted"}
+            or deleted["workspace_id"] != workspace["id"]
+            or deleted["volume_ref"] != workspace["volume_ref"]
+            or deleted["deleted"] is not True
+        ):
+            raise WorkspaceProtocolError("workspace volume deletion result is invalid")
+        self._delete_deploy_keys(workspace, operation)
+        return self._lifecycle.complete_delete(
+            operation_id=operation["id"], workspace_id=workspace["id"],
+            expected_version=workspace["version"], result={"volume_deleted": True},
+        )
+
+    def _delete_deploy_keys(self, workspace, operation) -> None:
+        """撤销已创建或创建中的 Git 密钥并确认回收完成。"""
+        try:
+            git = self._repository.begin_git_key_cleanup(workspace)
+        except (LookupError, PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+        if git.get('deploy_key_state') not in {'pending', 'active', 'verified', 'revoking', 'revoked'}:
+            raise WorkspaceProtocolError('workspace key state is invalid')
+        pending = False
+        failure = None
+        for purpose in ('interactive_git', 'training_snapshot'):
+            try:
+                response = self._revoke_deploy_key({
+                    'actor': {'user_id': operation['actor_user_id']}, 'project_id': workspace['project_id'],
+                    'code_repository_id': git['code_repository_id'], 'consumer_resource_id': workspace['id'],
+                    'purpose': purpose, 'reason': 'workspace deleted',
+                    'access': 'write' if purpose == 'interactive_git' else 'read',
+                    'public_key': str(git.get('interactive_public_key' if purpose == 'interactive_git' else 'snapshot_public_key') or ''),
+                    'idempotency_key': f"workspace-deploy-key-delete:{operation['id']}:{purpose}",
+                })
+                fields = {'grant_id', 'code_repository_id', 'consumer_resource_id', 'purpose',
+                    'access', 'fingerprint', 'state', 'ssh_known_hosts'}
+                if type(response) is not dict or set(response) != fields or (
+                    response['code_repository_id'], response['consumer_resource_id'], response['purpose'], response['access'],
+                ) != (git['code_repository_id'], workspace['id'], purpose, 'write' if purpose == 'interactive_git' else 'read') or response['state'] not in {'revoking', 'revoked'}:
+                    raise WorkspaceProtocolError('SCM deploy key revoke response is invalid')
+                if type(response['grant_id']) is not str or str(uuid.UUID(response['grant_id'])) != response['grant_id']:
+                    raise WorkspaceProtocolError('SCM deploy key revoke identity is invalid')
+                pending = pending or response['state'] == 'revoking'
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        for secret_ref, suffix in (
+            (git.get('interactive_private_key_secret_ref'), 'interactive'),
+            (git.get('snapshot_private_key_secret_ref'), 'snapshot'),
+            (git.get('ssh_known_hosts_secret_ref'), 'known-hosts'),
+        ):
+            try:
+                if not secret_ref and git.get('deploy_key_state') == 'pending':
+                    epoch = git.get('repository_version')
+                    if type(epoch) is not int or epoch < 1:
+                        raise WorkspaceProtocolError('workspace key material version is invalid')
+                    secret_ref = f"plugin-secret://training-workspace/workspace-git/{workspace['id']}-{epoch}-{suffix}"
+                parsed = urlsplit(str(secret_ref or ''))
+                parts = tuple(unquote(part) for part in parsed.path.split('/') if part)
+                if parsed.scheme != 'plugin-secret' or parsed.netloc != 'training-workspace' or parsed.query or parsed.fragment or len(parts) != 2 or parts[0] != 'workspace-git' or re.fullmatch(
+                    re.escape(workspace['id']) + r'(?:-[1-9][0-9]*)?-' + re.escape(suffix), parts[1],
+                ) is None:
+                    raise WorkspaceProtocolError('workspace deploy key SecretRef is invalid')
+                if self._delete_secret(parts[0], parts[1]) is not True:
+                    raise WorkspaceProtocolError('workspace deploy key Secret is still active')
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+        if pending:
+            raise WorkspaceConflictError('workspace deploy key revocation is pending')
+
+    def _finalize_deploy_key_migration(self, workspace, operation) -> None:
+        try:
+            migration = self._repository.deploy_key_migration_facts(
+                workspace_id=workspace["id"],
+                project_id=workspace["project_id"],
+            )
+        except (LookupError, PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+        if migration["deploy_key_state"] == "verified":
+            return
+        if migration["deploy_key_state"] != "active":
+            raise WorkspaceConflictError("Workspace deploy key is not active")
+        grants = migration["legacy_grants"]
+        if grants and self._revoke_legacy_credential is None:
+            raise WorkspaceProtocolError(
+                "legacy Workspace OAuth revoke service is unavailable"
+            )
+        for grant in grants:
+            response = self._revoke_legacy_credential({
+                "actor": {"user_id": operation["actor_user_id"]},
+                "project_id": workspace["project_id"],
+                "workspace_id": workspace["id"],
+                "grant_id": grant["provider_grant_id"],
+                "fencing_epoch": grant["fencing_epoch"],
+                "reason": "workspace migrated to SSH deploy keys",
+            })
+            if (
+                not isinstance(response, Mapping)
+                or response.get("grant_id") != grant["provider_grant_id"]
+                or response.get("revoked") is not True
+            ):
+                raise WorkspaceProtocolError(
+                    "legacy Workspace OAuth revoke response is invalid"
+                )
+            self._repository.mark_legacy_credential_revoked(
+                grant_id=grant["id"],
+                expected_version=grant["version"],
+                now=self._clock(),
+            )
+        self._repository.mark_deploy_key_verified(
+            binding_id=migration["binding_id"],
+            workspace_id=workspace["id"],
+            expected_version=migration["binding_version"],
+        )
+
+    def _assert_runtime_absent(self, workspace_id: str) -> None:
+        result = self._resolve_absence(workspace_id)
+        if type(result) is not dict or set(result) != {'workspace_id', 'absent'} or result['workspace_id'] != workspace_id or type(result['absent']) is not bool:
+            raise WorkspaceProtocolError('Runtime absence response is invalid')
+        if result['absent'] is not True:
+            raise WorkspaceConflictError('workspace Runtime absence is not confirmed')
+
+    def _checkpoint_stop_binding(self, workspace, operation, binding) -> dict[str, object]:
+        result = operation.get("result_json")
+        checkpoint = dict(result).get("runtime_stop_binding") if isinstance(result, Mapping) else None
+        if checkpoint is not None:
+            return _stop_binding(checkpoint, workspace["id"], binding["lease_id"])
+        lease = _lease_summary(self._resolve_lease(workspace["id"]), workspace["id"])
+        if (
+            lease["active"] is not True
+            or lease["lease_id"] != binding["lease_id"]
+            or lease["placement_version"] != binding["placement_version"]
+        ):
+            raise WorkspaceConflictError("workspace Runtime lease differs")
+        checkpoint = {
+            "lease_id": lease["lease_id"], "fencing_epoch": lease["fencing_epoch"],
+            "placement_version": lease["placement_version"],
+        }
+        stored = self._repository.checkpoint_stop_binding(
+            operation_id=operation["id"], checkpoint=checkpoint
+        )
+        return _stop_binding(stored, workspace["id"], binding["lease_id"])
+
+    def _pool(self, workspace, *, require_available: bool = True) -> dict[str, object]:
+        raw = self._list_pools({
+            "user_id": workspace["owner_user_id"],
+            "username": f"user-{workspace['owner_user_id']}",
+            "is_superuser": False,
+        })
+        if not isinstance(raw, (tuple, list)):
+            raise WorkspaceProtocolError("Runtime Pool catalog must be a list")
+        matches = [dict(value) for value in raw if (
+            isinstance(value, Mapping) and set(value) == _POOL_FIELDS and value["id"] == workspace["runtime_pool_id"]
+        )]
+        if len(matches) != 1:
+            raise WorkspaceConflictError("Workspace Runtime Pool is unavailable")
+        pool = matches[0]
+        if require_available and (pool["available"] is not True or pool["draining"] is not False):
+            raise WorkspaceConflictError("Workspace Runtime Pool is unavailable")
+        return pool
+
+    def _runtime_spec(self, workspace, pool: Mapping[str, object], *, operation_id: str) -> dict[str, object]:
+        try:
+            facts = self._repository.runtime_spec_facts(workspace)
+        except (LookupError, PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+        template, reservation, git = facts["template"], facts["reservation"], facts["git"]
+        if (
+            reservation.get("released_at") is not None
+            or not str(git.get("ssh_clone_url") or "")
+            or not str(git.get("default_branch") or "")
+            or git.get("deploy_key_state") not in {"active", "verified"}
+            or not str(git.get("interactive_private_key_secret_ref") or "")
+            or not str(git.get("ssh_known_hosts_secret_ref") or "")
+        ):
+            raise WorkspaceConflictError("Workspace Runtime template, reservation or Git binding is unavailable")
+        _template(template, pool)
+        defaults = dict(template["runtime_defaults_json"])
+        memory_max = reservation["memory_bytes"]
+        disk_max = reservation["disk_bytes"]
+        inode_max = reservation["disk_inodes"]
+        capability_ref = workspace_capability_secret_ref(workspace["id"], operation_id)
+        inference_capability_ref = workspace_inference_capability_secret_ref(workspace["id"], operation_id)
+        secret_files = [{
+            "secret_ref": capability_ref, "mount_path": "/run/secrets/workspace-capability", "mode": 0o400,
+        }, {
+            "secret_ref": inference_capability_ref, "mount_path": "/run/secrets/workspace-inference-capability", "mode": 0o400,
+        }, {
+            "secret_ref": git["interactive_private_key_secret_ref"],
+            "mount_path": "/run/secrets/workspace-git/id_ed25519",
+            "mode": 0o400,
+        }, {
+            "secret_ref": git["ssh_known_hosts_secret_ref"],
+            "mount_path": "/run/secrets/workspace-git/known_hosts",
+            "mode": 0o400,
+        }]
+        panel_ca = str(defaults.get("panel_ca_secret_ref") or "")
+        if panel_ca:
+            secret_files.append({
+                "secret_ref": panel_ca, "mount_path": "/run/secrets/panel-public-ca.pem", "mode": 0o400,
+            })
+        panel_url = _runtime_panel_origin(defaults["panel_public_url"])
+        checkout_commit = str(
+            git.get("last_push_commit") or git.get("initial_commit") or ""
+        )
+        plugin_environment = {
+            "SM_WORKSPACE_GIT_REPOSITORY_ID": str(git["code_repository_id"]),
+            "SM_WORKSPACE_GIT_DEFAULT_BRANCH": git["default_branch"],
+            "SM_WORKSPACE_GIT_REMOTE_URL": git["ssh_clone_url"],
+            "SM_WORKSPACE_GIT_AUTHOR_NAME": (
+                f"Tenon User {workspace['owner_user_id']}"
+            ),
+            "SM_WORKSPACE_GIT_AUTHOR_EMAIL": (
+                f"user-{workspace['owner_user_id']}@users.noreply.localhost"
+            ),
+        }
+        if checkout_commit:
+            if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", checkout_commit, flags=re.IGNORECASE) is None:
+                raise WorkspaceConflictError("Workspace Git checkout commit is invalid")
+            plugin_environment["SM_WORKSPACE_GIT_CHECKOUT_COMMIT"] = checkout_commit.lower()
+        inference_models = _inference_models(
+            facts["inference_providers"],
+            workspace_id=workspace["id"],
+        )
+        if inference_models is not None:
+            plugin_environment.update(inference_models)
+        # 仅向 code-server 扩展提供项目 UUID，以便它把用户带回受同源
+        # 权限保护的工作区控制页；不携带用户令牌或任何可直接停止 Runtime 的
+        # 凭证。最终停止仍须由 Panel 的正常权限与确认流程处理。
+        # Workspace project_id is the validated training-core Project primary
+        # key: creation/access use training.project.list and
+        # training.project.access before this immutable runtime spec is built.
+        # The code-server extension may therefore open the same project's
+        # training UI, but this identifier never grants runtime control.
+        plugin_environment["SM_WORKSPACE_PROJECT_ID"] = str(workspace["project_id"])
+        if self._presign_extension_artifact is not None:
+            extension_environment, extension_secrets = self._extension_environment(
+                workspace=workspace,
+                allowed_hosts=tuple(defaults["network"]["allowed_hosts"]),
+                allowed_ports=tuple(defaults["network"]["allowed_ports"]),
+            )
+            plugin_environment.update(extension_environment)
+            secret_files.extend(extension_secrets)
+        return {
+            "schema_version": 2,
+            "workspace_id": workspace["id"], "owner_user_id": workspace["owner_user_id"],
+            "project_id": workspace["project_id"], "image_digest": template["image_digest"],
+            "resources": {
+                "cpu_millicores": reservation["cpu_millicores"], "cpu_weight": defaults["cpu_weight"],
+                "memory_high_bytes": memory_max * defaults["memory_high_percent"] // 100,
+                "memory_max_bytes": memory_max, "memory_swap_max_bytes": defaults["memory_swap_max_bytes"],
+                "pids_max": defaults["pids_max"], "nofile_max": defaults["nofile_max"],
+                "max_runtime_seconds": workspace["max_runtime_seconds"],
+            },
+            "volume": {
+                "volume_ref": workspace["volume_ref"], "storage_mode": pool["storage_mode"],
+                "bytes_logical_limit": disk_max,
+                "inodes_logical_limit": inode_max,
+                "single_file_bytes": defaults["single_file_bytes"], "tmpfs_bytes": defaults["tmpfs_bytes"],
+                "uid": defaults["uid"], "gid": defaults["gid"],
+            },
+            "io": dict(defaults["io"]), "network": dict(defaults["network"]),
+            "secret_files": secret_files,
+            "environment": {
+                "SM_PANEL_PUBLIC_URL": panel_url,
+                "SM_RUNTIME_IDLE_TIMEOUT_SECONDS": str(workspace["idle_timeout_seconds"]),
+            },
+            "plugin_environment": plugin_environment,
+            "container_port": defaults["container_port"],
+            "base_path": "/",
+            "image_pull_policy": defaults["image_pull_policy"],
+        }
+
+    def _extension_environment(
+        self,
+        *,
+        workspace: Mapping[str, object],
+        allowed_hosts: tuple[object, ...],
+        allowed_ports: tuple[object, ...],
+    ) -> tuple[dict[str, str], list[dict[str, object]]]:
+        facts = self._repository.extension_runtime_facts(workspace)
+        project_id = workspace["project_id"]
+        policy = next((item for item in facts["policies"] if item.get("project_id") == project_id), None)
+        policy = policy or next((item for item in facts["policies"] if item.get("project_id") is None), None)
+        policy_entries = _extension_policy_descriptors(policy) if policy is not None else ()
+        desired_states = {"desired", "requested", "pending_restart", "applied"}
+        requested = [
+            item for item in facts["installations"]
+            if isinstance(item, Mapping) and item.get("state") in desired_states
+        ]
+        by_id = {descriptor["extension_id"]: (descriptor, mode) for descriptor, mode in policy_entries}
+        installation_by_id: dict[str, Mapping[str, object]] = {}
+        for installation in requested:
+            extension_id = installation.get("extension_id")
+            if type(extension_id) is not str or extension_id in installation_by_id:
+                raise WorkspaceConflictError("workspace extension installation is invalid")
+            installation_by_id[extension_id] = installation
+
+        identity_keys = ("extension_id", "version", "sha256", "artifact_ref", "signature_ref")
+        selected: list[tuple[dict[str, object], Mapping[str, object] | None]] = []
+        for extension_id, (descriptor, mode) in by_id.items():
+            if mode == "deny":
+                continue
+            installation = installation_by_id.get(extension_id)
+            if mode == "allow":
+                # An allow entry is not an installation request.  A stale
+                # desired row is intentionally omitted so a later atomic
+                # target-set switch deterministically removes its old VSIX.
+                if installation is None or any(
+                    installation.get(key) != descriptor.get(key) for key in identity_keys
+                ):
+                    continue
+                selected.append((descriptor, installation))
+            else:
+                selected.append((descriptor, None))
+
+        if len(selected) > 32:
+            raise WorkspaceProtocolError("workspace extension manifest is invalid")
+        sources = tuple(facts["sources"])
+        entries: list[dict[str, str]] = []
+        secret_files: list[dict[str, object]] = []
+        mounted_sources: set[str] = set()
+        for descriptor, installation in selected:
+            source = self._extension_source(sources, descriptor)
+            source_name = str(source["name"])
+            if source_name not in mounted_sources:
+                if len(mounted_sources) >= 8:
+                    raise WorkspaceProtocolError("workspace extension source count is too large")
+                secret_ref = source.get("public_key_ref")
+                if type(secret_ref) is not str or not secret_ref.startswith("plugin-secret://training-workspace/"):
+                    raise WorkspaceProtocolError("workspace extension public key reference is invalid")
+                secret_files.append({
+                    "secret_ref": secret_ref,
+                    "mount_path": f"/run/secrets/workspace-extension-keys/{source_name}.pem",
+                    "mode": 0o400,
+                })
+                mounted_sources.add(source_name)
+            if self._extension_artifact_is_verified is None:
+                raise WorkspaceProtocolError("workspace extension verifier is unavailable")
+            sha256 = descriptor.get("sha256")
+            version = descriptor.get("version")
+            if type(sha256) is not str or _EXTENSION_SHA256.fullmatch(sha256) is None or type(version) is not str:
+                raise WorkspaceProtocolError("workspace extension manifest is invalid")
+            artifact_key = f"managed-extensions/{source_name}/{sha256}.vsix"
+            signature_key = f"managed-extensions/{source_name}/{sha256}.sig"
+            if not (
+                self._extension_artifact_is_verified(artifact_key)
+                and self._extension_artifact_is_verified(signature_key)
+            ):
+                raise WorkspaceConflictError("workspace extension has not been verified")
+            artifact_url = self._presigned_extension_url(artifact_key, allowed_hosts, allowed_ports)
+            signature_url = self._presigned_extension_url(signature_key, allowed_hosts, allowed_ports)
+            entries.append({
+                "extension_id": str(descriptor["extension_id"]), "version": version,
+                "sha256": sha256, "artifact_url": artifact_url, "signature_url": signature_url,
+                "public_key_path": f"/run/secrets/workspace-extension-keys/{source_name}.pem",
+            })
+            if installation is not None:
+                entries[-1]["installation_id"] = str(installation["id"])
+        revision = 0 if policy is None else policy.get("revision", 0)
+        if type(revision) is not int or revision < 0:
+            raise WorkspaceProtocolError("workspace extension policy revision is invalid")
+        # The revision is carried only by opt-in installation entries.  The
+        # runtime contract intentionally has no second extension-specific env
+        # field; an empty/default-only target needs no row-state settlement.
+        if revision:
+            for entry in entries:
+                if "installation_id" in entry:
+                    entry["manifest_revision"] = str(revision)
+        encoded = json.dumps(entries, separators=(",", ":"), sort_keys=True)
+        if len(encoded.encode("utf-8")) > _EXTENSION_MANIFEST_MAX_BYTES:
+            raise WorkspaceProtocolError("workspace extension manifest is too large")
+        return {"SM_WORKSPACE_EXTENSION_MANIFEST_JSON": encoded}, secret_files
+
+    @staticmethod
+    def _extension_source(sources: tuple[dict[str, object], ...], descriptor: Mapping[str, object]) -> dict[str, object]:
+        artifact_ref = descriptor.get("artifact_ref")
+        signature_ref = descriptor.get("signature_ref")
+        if type(artifact_ref) is not str or type(signature_ref) is not str:
+            raise WorkspaceProtocolError("workspace extension reference is invalid")
+        matches = [
+            source for source in sources
+            if (
+                type(source.get("artifact_prefix")) is str
+                and artifact_ref.startswith(f"{source['artifact_prefix']}/")
+                and signature_ref.startswith(f"{source['artifact_prefix']}/")
+            )
+        ]
+        if len(matches) != 1:
+            raise WorkspaceConflictError("workspace extension source is unavailable")
+        return matches[0]
+
+    @staticmethod
+    def _extension_object_key(reference: object) -> str:
+        if type(reference) is not str or not reference.startswith(_EXTENSION_OBJECT_PREFIX):
+            raise WorkspaceProtocolError("workspace extension object reference is invalid")
+        key = reference[len(_EXTENSION_OBJECT_PREFIX):]
+        if not key or key.startswith("/") or any(part in {"", ".", ".."} for part in key.split("/")):
+            raise WorkspaceProtocolError("workspace extension object reference is invalid")
+        return key
+
+    def _presigned_extension_url(self, key: str, allowed_hosts: tuple[object, ...], allowed_ports: tuple[object, ...]) -> str:
+        value = self._presign_extension_artifact(key)
+        if type(value) is not str:
+            raise WorkspaceProtocolError("workspace extension download URL is invalid")
+        parsed = urlsplit(value)
+        try:
+            port = parsed.port
+        except ValueError as error:
+            raise WorkspaceProtocolError("workspace extension download URL is invalid") from error
+        effective_port = port or 443
+        if (
+            parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
+            or parsed.fragment or parsed.hostname.lower() not in allowed_hosts
+            or effective_port not in allowed_ports
+        ):
+            raise WorkspaceProtocolError("workspace extension download URL is outside egress policy")
+        return value
+
+
+class WorkspaceRuntimeRenewalService:
+    def __init__(
+        self,
+        repository: WorkspaceRuntimeOperationRepository,
+        *,
+        resolve_runtime_lease: Callable[[str], object],
+        renew_runtime: Callable[[dict[str, object]], object],
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        if type(repository) is not WorkspaceRuntimeOperationRepository:
+            raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
+        self._repository = repository
+        self._resolve_lease = resolve_runtime_lease
+        self._renew_runtime = renew_runtime
+        self._now = now
+
+    def process(self, payload: object) -> dict[str, object]:
+        data = _renewal_task(payload)
+        try:
+            workspace, binding = self._repository.renewal_facts(workspace_id=data["workspace_id"])
+        except (LookupError, PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+        if (
+            workspace["state"] not in {"running", "idle"}
+            or workspace["desired_state"] != "running"
+            or binding["runtime_state"] != "active"
+            or binding["lease_id"] != data["lease_id"]
+            or binding["placement_version"] != data["placement_version"]
+        ):
+            raise WorkspaceConflictError("workspace Runtime renewal binding is unavailable")
+        lease = _lease_summary(self._resolve_lease(data["workspace_id"]), data["workspace_id"])
+        if lease["lease_id"] != data["lease_id"] or lease["placement_version"] != data["placement_version"]:
+            raise WorkspaceConflictError("workspace Runtime renewal lease differs")
+        if binding["sync_version"] > data["binding_version"]:
+            return self._result(data, lease["expires_at"], state="already_renewed")
+        if binding["sync_version"] != data["binding_version"]:
+            raise WorkspaceConflictError("workspace Runtime renewal version differs")
+        renewed = _binding_summary(
+            self._renew_runtime({
+                "workspace_id": data["workspace_id"], "lease_id": data["lease_id"],
+                "fencing_epoch": lease["fencing_epoch"], "placement_version": data["placement_version"],
+            }),
+            workspace_id=data["workspace_id"], states={"active"},
+        )
+        if (
+            renewed["lease_id"] != data["lease_id"]
+            or renewed["fencing_epoch"] != lease["fencing_epoch"]
+            or renewed["placement_version"] != data["placement_version"]
+            or binding["placement_id"] != renewed["placement_id"]
+        ):
+            raise WorkspaceProtocolError("renewed Runtime binding differs")
+        now = self._now()
+        if not isinstance(now, datetime):
+            raise WorkspaceProtocolError("runtime renewal clock invalid")
+        changed = self._repository.complete_renewal(
+            workspace_id=data["workspace_id"], lease_id=data["lease_id"],
+            placement_version=data["placement_version"], expected_version=data["binding_version"],
+            now=ensure_aware_datetime(now).astimezone(timezone.utc),
+        )
+        return self._result(data, renewed["expires_at"], state="renewed" if changed else "already_renewed")
+
+    @staticmethod
+    def _result(data, expires_at, *, state):
+        if type(expires_at) is not str or not expires_at:
+            raise WorkspaceProtocolError("Runtime renewal expiry is invalid")
+        return {"workspace_id": data["workspace_id"], "lease_id": data["lease_id"], "state": state, "expires_at": expires_at}
+
+
+class WorkspaceRuntimeRenewalDispatchService:
+    def __init__(self, repository: WorkspaceRuntimeOperationRepository, *, dispatch_renewal):
+        if type(repository) is not WorkspaceRuntimeOperationRepository:
+            raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
+        if not callable(dispatch_renewal):
+            raise TypeError("dispatch_renewal must be callable")
+        self._repository = repository
+        self._dispatch = dispatch_renewal
+
+    def run(self, *, limit: int = 1000) -> int:
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("renewal dispatch limit must be between 1 and 1000")
+        rows = self._repository.renewal_tasks(limit=limit)
+        for row in rows:
+            self._dispatch(dict(row))
+        return len(rows)
+
+
+def _task(value: object) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _TASK_FIELDS:
+        raise WorkspaceProtocolError("runtime task fields are invalid")
+    result = dict(value)
+    result["operation_id"] = _uuid(result["operation_id"], "operation_id")
+    result["workspace_id"] = _uuid(result["workspace_id"], "workspace_id")
+    if result["kind"] not in {"start", "stop", "delete"}:
+        raise WorkspaceProtocolError("runtime operation kind is invalid")
+    if type(result["workspace_version"]) is not int or result["workspace_version"] < 1:
+        raise WorkspaceProtocolError("runtime workspace version is invalid")
+    return result
+
+
+def _renewal_task(value: object) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _RENEWAL_TASK_FIELDS:
+        raise WorkspaceProtocolError("runtime renewal task fields are invalid")
+    result = dict(value)
+    result["workspace_id"] = _uuid(result["workspace_id"], "workspace_id")
+    result["lease_id"] = _uuid(result["lease_id"], "lease_id")
+    for field in ("placement_version", "binding_version"):
+        if type(result[field]) is not int or result[field] < 1:
+            raise WorkspaceProtocolError(f"runtime renewal {field} is invalid")
+    return result
+
+
+def _template(template: Mapping[str, object], pool: Mapping[str, object]) -> None:
+    if template.get("rollout_state") not in {"canary", "active", "deprecated"}:
+        raise WorkspaceConflictError("Workspace Runtime template is not startable")
+    if template.get("vulnerability_state") != "clean":
+        raise WorkspaceConflictError("Workspace Runtime template vulnerability state rejects start")
+    if not _DIGEST.fullmatch(str(template.get("image_digest"))) or not _DIGEST.fullmatch(str(template.get("extension_digest"))):
+        raise WorkspaceProtocolError("Workspace Runtime template digest is invalid")
+    if not str(template.get("sbom_ref") or "") or not str(template.get("signature_ref") or ""):
+        raise WorkspaceProtocolError("Workspace Runtime template provenance is incomplete")
+    architectures = template.get("architectures_json")
+    if type(architectures) is not list or not architectures or not set(architectures).intersection(pool["architectures"]):
+        raise WorkspaceConflictError("Workspace Runtime template architecture is unavailable")
+    validate_runtime_defaults(template.get("runtime_defaults_json"))
+
+
+def _binding_summary(value: object, *, workspace_id: str, states: set[str]) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _BINDING_FIELDS:
+        raise WorkspaceProtocolError("Runtime binding response fields are invalid")
+    result = dict(value)
+    if result["workspace_id"] != workspace_id or result["state"] not in states:
+        raise WorkspaceProtocolError("Runtime binding response identity is invalid")
+    for field in ("placement_id", "lease_id"):
+        result[field] = _uuid(result[field], field)
+    for field in ("fencing_epoch", "placement_version"):
+        if type(result[field]) is not int or result[field] < 1:
+            raise WorkspaceProtocolError("Runtime binding response version is invalid")
+    if type(result["expires_at"]) is not str or not result["expires_at"]:
+        raise WorkspaceProtocolError("Runtime binding response expiry is invalid")
+    return result
+
+
+def _stopped_binding_summary(value: object, *, workspace_id: str, states: set[str]) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _STOPPED_BINDING_FIELDS:
+        raise WorkspaceProtocolError("Runtime stop response fields are invalid")
+    result = dict(value)
+    risk = result.pop("forced_with_unsaved_risk")
+    if type(risk) is not bool:
+        raise WorkspaceProtocolError("Runtime stop risk status is invalid")
+    normalized = _binding_summary(result, workspace_id=workspace_id, states=states)
+    normalized["forced_with_unsaved_risk"] = risk
+    return normalized
+
+
+def _lease_summary(value: object, workspace_id: str) -> dict[str, object]:
+    result = _lease_resolution(value, workspace_id)
+    if result['active'] is not True:
+        raise WorkspaceConflictError("Workspace Runtime lease is inactive")
+    return result
+
+
+def _lease_resolution(value: object, workspace_id: str) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _LEASE_FIELDS:
+        raise WorkspaceProtocolError("Runtime lease response fields are invalid")
+    result = dict(value)
+    if result['workspace_id'] != workspace_id or type(result['active']) is not bool:
+        raise WorkspaceProtocolError('Runtime lease identity is invalid')
+    if result['active'] is False:
+        if result['lease_id'] is not None or type(result['fencing_epoch']) is not int or result['fencing_epoch'] != 0 or type(result['placement_version']) is not int or result['placement_version'] != 0 or result['expires_at'] is not None:
+            raise WorkspaceProtocolError('inactive Runtime lease state is invalid')
+        return result
+    result["lease_id"] = _uuid(result["lease_id"], "lease_id")
+    for field in ("fencing_epoch", "placement_version"):
+        if type(result[field]) is not int or result[field] < 1:
+            raise WorkspaceProtocolError("Runtime lease version is invalid")
+    return result
+
+
+def _stop_binding(value: object, workspace_id: str, lease_id: str) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != {"lease_id", "fencing_epoch", "placement_version"}:
+        raise WorkspaceProtocolError("Runtime stop checkpoint is invalid")
+    result = dict(value)
+    if _uuid(result["lease_id"], "lease_id") != lease_id:
+        raise WorkspaceConflictError("Runtime stop checkpoint lease differs")
+    for field in ("fencing_epoch", "placement_version"):
+        if type(result[field]) is not int or result[field] < 1:
+            raise WorkspaceProtocolError("Runtime stop checkpoint version is invalid")
+    return result
+
+
+def _uuid(value: object, field: str) -> str:
+    try:
+        normalized = str(uuid.UUID(str(value)))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise WorkspaceProtocolError(f"{field} must be a UUID") from exc
+    if normalized != value:
+        raise WorkspaceProtocolError(f"{field} must be canonical")
+    return normalized
+
+
+__all__ = [
+    "WorkspaceRuntimeOperationService", "WorkspaceRuntimeRenewalDispatchService", "WorkspaceRuntimeRenewalService",
+]

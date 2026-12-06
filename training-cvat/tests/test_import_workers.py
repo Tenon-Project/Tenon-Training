@@ -1,0 +1,259 @@
+from __future__ import annotations
+
+import base64
+import training_cvat_test_factories as F
+from import_fakes import FakeCvatClient, FakeImportPlugin
+from test_import_runs import _command, _connection
+
+
+def test_abort_keeps_verified_receipt_when_template_is_unavailable(monkeypatch):
+    from types import SimpleNamespace
+    from backend.services import import_workers
+    calls = []
+    monkeypatch.setattr(import_workers, '_resolved_template', lambda _: (_ for _ in ()).throw(RuntimeError('disabled template')))
+    monkeypatch.setattr(import_workers, 'call_import_core', lambda *_args: calls.append(_args))
+    imported = SimpleNamespace(receipt='verified-receipt', entries=(SimpleNamespace(path='image.jpg',
+        sha256='a' * 64, size_bytes=4, object_key='plugin/training-core/cas/aa/' + 'a' * 64),))
+    import_workers._abort_core(object(), SimpleNamespace(), 'lease-1', ('a' * 64,), imported)
+    assert len(calls) == 1
+    payload = calls[0][-1]
+    assert payload['receipt'] == imported.receipt
+    assert payload['original_entries'][0]['sha256'] == 'a' * 64
+
+
+def test_finished_cvat_request_imports_once_and_finalizes_core_profile():
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(81,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000081'
+    connection = _connection(plugin, 81, project_id)
+    run = create_import_run(F.actor(81), _command(project_id, connection.id), plugin_service=plugin)
+
+    export_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: client,
+    )
+    client.finish()
+    result = poll_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: client,
+    )
+
+    completed = get_import_run(F.actor(81), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    assert result['status'] == 'completed', completed.error_summary
+    assert completed.status == 'completed'
+    assert completed.dataset_version_id == '00000000-0000-0000-0000-000000000701'
+    assert plugin.core_calls == [
+        'training.dataset.external_tree_import.start',
+        'training.dataset.external_tree_import.finalize',
+        'training.dataset.consumption.register',
+    ]
+    finalize_payload = plugin.core_payloads[1][1]
+    assert 'content_hash' not in finalize_payload
+    assert finalize_payload['total_size_bytes'] == (
+        72
+        - len(b'path: .\n')
+        + len(b'\nval: train.txt\n')
+        - len(b'data/images/')
+        + len(b'./images/')
+    )
+    data_entry = next(item for item in finalize_payload['entries'] if item['path'] == 'data.yaml')
+    assert data_entry['source_sha256'] == 'a' * 64
+    assert data_entry['text_replacements'] == [{
+        'old_text_base64': base64.b64encode(b'path: .\n').decode('ascii'),
+        'new_text_base64': base64.b64encode(b'').decode('ascii'),
+    }]
+    assert base64.b64decode(data_entry['append_text_base64'], validate=True) == b'\nval: train.txt\n'
+    train_entry = next(item for item in finalize_payload['entries'] if item['path'] == 'train.txt')
+    assert train_entry['text_replacements'] == [{
+        'old_text_base64': base64.b64encode(b'data/images/').decode('ascii'),
+        'new_text_base64': base64.b64encode(b'./images/').decode('ascii'),
+        'expected_count': 1,
+    }]
+    profile_payload = plugin.core_payloads[-1][1]
+    assert profile_payload['args'] == [
+        'detect',
+        'train',
+        f"data=${{SM_WORKSPACE_ROOT}}/datasets/{completed.dataset_version_id}/data.yaml",
+    ]
+    assert 'signature=transient' not in repr(completed)
+
+    replay = poll_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: client,
+    )
+    assert replay['status'] == 'completed'
+    assert len(plugin.core_calls) == 3
+
+
+def test_profile_registration_failure_resumes_without_refinalizing_dataset():
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler
+
+    class FlakyProfilePlugin(FakeImportPlugin):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.profile_attempts = 0
+
+        def call_plugin_api(self, target_plugin_id, api_name, *args):
+            if api_name == 'training.dataset.consumption.register':
+                self.core_calls.append(api_name)
+                self.profile_attempts += 1
+                if self.profile_attempts == 1:
+                    raise RuntimeError('temporary profile registry failure')
+                return {'id': '00000000-0000-0000-0000-000000000703'}
+            return super().call_plugin_api(target_plugin_id, api_name, *args)
+
+    plugin = FlakyProfilePlugin(member_user_ids=(86,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000086'
+    connection = _connection(plugin, 86, project_id)
+    run = create_import_run(F.actor(86), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    client.finish()
+
+    first = poll_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: client,
+    )
+
+    pending = get_import_run(F.actor(86), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    assert first['status'] == 'validating', pending.error_summary
+    assert pending.dataset_version_id == '00000000-0000-0000-0000-000000000701'
+    assert plugin.core_calls == [
+        'training.dataset.external_tree_import.start',
+        'training.dataset.external_tree_import.finalize',
+        'training.dataset.consumption.register',
+    ]
+    assert plugin.enqueued[-1][1] == 'training_cvat.import'
+    assert plugin.enqueued[-1][4] == {'delay_seconds': 5}
+
+    completed = import_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: (_ for _ in ()).throw(AssertionError('must not call CVAT again')),
+    )
+
+    assert completed['status'] == 'completed'
+    assert plugin.core_calls == [
+        'training.dataset.external_tree_import.start',
+        'training.dataset.external_tree_import.finalize',
+        'training.dataset.consumption.register',
+        'training.dataset.consumption.register',
+    ]
+    secret_namespace, secret_key = next(iter(plugin.secrets))
+    assert plugin.archive_imports == [(
+        'signed-lease-token',
+        'https://cvat.example/export.zip?signature=transient',
+        f'plugin-secret://training-cvat/{secret_namespace}/{secret_key}',
+        'Token',
+    )]
+
+
+def test_waiting_request_requeues_with_uuid_only_payload():
+    from backend.services.import_runs import create_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(82,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000082'
+    connection = _connection(plugin, 82, project_id)
+    run = create_import_run(F.actor(82), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+
+    result = poll_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+
+    assert result['status'] == 'waiting_cvat'
+    assert plugin.enqueued[-1][1] == 'training_cvat.poll'
+    assert plugin.enqueued[-1][2] == {'import_run_id': run.id}
+    assert set(plugin.enqueued[-1][2]) == {'import_run_id'}
+    assert plugin.enqueued[-1][4] == {'delay_seconds': 5}
+
+
+def test_cancelled_run_cannot_finalize_after_worker_redelivery():
+    from backend.services.import_runs import cancel_import_run, create_import_run
+    from backend.services.import_workers import import_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(83,))
+    project_id = '00000000-0000-0000-0000-000000000083'
+    connection = _connection(plugin, 83, project_id)
+    run = create_import_run(F.actor(83), _command(project_id, connection.id), plugin_service=plugin)
+    cancel_import_run(F.actor(83), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+
+    result = import_worker_handler({'import_run_id': run.id}, plugin_service=plugin)
+
+    assert result['status'] == 'cancelled'
+    assert plugin.core_calls == []
+    assert plugin.archive_imports == []
+
+
+def test_poll_timeout_fails_without_calling_cvat_again():
+    from backend.repositories import CvatDataRepository
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(84,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000084'
+    connection = _connection(plugin, 84, project_id)
+    run = create_import_run(F.actor(84), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    repository = CvatDataRepository()
+    row = repository.get_import_run(run.id)
+    assert row is not None
+    repository.update_import_run(row, {'poll_count': 180})
+
+    result = poll_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: (_ for _ in ()).throw(AssertionError('must not call CVAT')),
+    )
+
+    failed = get_import_run(F.actor(84), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    assert result['error_code'] == 'cvat_export_timeout'
+    assert failed.status == 'failed'
+
+
+def test_template_validation_failure_aborts_core_lease():
+    from types import SimpleNamespace
+    from backend.services.import_runs import create_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    class InvalidArchivePlugin(FakeImportPlugin):
+        def host_import_external_archive(self, *, lease_token, download_url, **kwargs):
+            digest = 'a' * 64
+            return SimpleNamespace(
+                lease_id='lease-1',
+                content_hash='b' * 64,
+                total_size_bytes=10,
+                entries=(SimpleNamespace(
+                    path='images/train/a.jpg',
+                    sha256=digest,
+                    size_bytes=10,
+                    object_key=f'plugin/training-core/cas/{digest[:2]}/{digest}',
+                ),),
+                created_blob_hashes=(digest,),
+                receipt='signed-invalid-archive-receipt',
+            )
+
+    plugin = InvalidArchivePlugin(member_user_ids=(85,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000085'
+    connection = _connection(plugin, 85, project_id)
+    run = create_import_run(F.actor(85), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    client.finish()
+
+    result = poll_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+
+    assert result['status'] == 'failed'
+    assert plugin.core_calls == [
+        'training.dataset.external_tree_import.start',
+        'training.dataset.external_tree_import.abort',
+    ]

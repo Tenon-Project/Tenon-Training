@@ -1,0 +1,14 @@
+{
+  "bind_host": "127.0.0.1",
+  "container_host": "host.docker.internal",
+  "panel_port": 18328,
+  "database_port": 18329,
+  "redis_port": 18330,
+  "storage_port": 18331,
+  "telemetry_port": 18333,
+  "node_tls_port": 18444,
+  "storage_tls_port": 18445,
+  "cvat_tls_port": 18446,
+  "cvat_port": 18480,
+  "trusted_proxy_cidrs": ["127.0.0.1/32", "192.168.65.0/24"]
+}

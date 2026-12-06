@@ -1,0 +1,336 @@
+"""Tests for training-runner-venv manifest validation."""
+
+import importlib
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import pytest
+import yaml
+
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MANIFEST_PATH = os.path.join(PLUGIN_DIR, "plugin.yaml")
+_BACKEND_PACKAGE_NAME = "training_runner_venv_manifest_test_backend"
+
+
+@pytest.fixture(scope="module")
+def raw_manifest():
+    with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+@pytest.fixture(scope="module")
+def backend_module():
+    """Load this plugin's backend under a unique package name.
+
+    Both Runner test directories contain a top-level ``backend`` package.  A
+    session-wide ``import backend`` therefore makes the effective manifest
+    depend on collection order and can combine declarations from two plugins.
+    """
+    package_dir = Path(PLUGIN_DIR) / "backend"
+    spec = importlib.util.spec_from_file_location(
+        _BACKEND_PACKAGE_NAME,
+        package_dir / "__init__.py",
+        submodule_search_locations=[str(package_dir)],
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法加载 Venv Runner backend 测试包")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[_BACKEND_PACKAGE_NAME] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(_BACKEND_PACKAGE_NAME, None)
+        raise
+    return module
+
+
+@pytest.fixture(scope="module")
+def manifest(raw_manifest, backend_module):
+    from src.plugin_sdk.hook_registry import HookRegistry
+
+    hook_defs = HookRegistry.collect(backend_module)
+    return HookRegistry.merge_with_yaml(hook_defs, raw_manifest, raw_manifest["id"])
+
+
+def test_manifest_id(manifest):
+    assert manifest["id"] == "training-runner-venv"
+
+
+def test_manifest_name(manifest):
+    assert "Venv" in manifest["name"]
+
+
+def test_manifest_version(manifest):
+    parts = manifest["version"].split(".")
+    assert len(parts) == 3
+    assert all(part.isdigit() for part in parts)
+
+
+def test_api_version(manifest):
+    assert manifest.get("api_version") == 2
+    assert manifest.get("sdk_version") == "^3.0"
+
+
+def test_auto_enable_false(manifest):
+    assert manifest.get("auto_enable") is False
+
+
+def test_runtime_profile(manifest):
+    runtime = manifest.get("runtime", {})
+    assert runtime.get("profile") != "trusted_builtin"
+
+
+def test_provides_runner_kinds_contains_venv(manifest):
+    kinds = manifest.get("provides_runner_kinds", [])
+    assert "venv" in kinds, "provides_runner_kinds must include 'venv'"
+
+
+def test_provides_runner_kinds_only_venv(manifest):
+    kinds = manifest.get("provides_runner_kinds", [])
+    assert kinds == ["venv"], f"Expected exactly ['venv'], got {kinds}"
+
+
+def test_dependencies_include_training_core(manifest):
+    deps = manifest.get("dependencies", [])
+    dep_ids = [d["id"] if isinstance(d, dict) else d for d in deps]
+    assert "training-core" in dep_ids
+
+
+def test_dependencies_include_training_scheduler(manifest):
+    deps = manifest.get("dependencies", [])
+    dep_ids = [d["id"] if isinstance(d, dict) else d for d in deps]
+    assert "training-scheduler" in dep_ids
+
+
+def test_permissions_declared(manifest):
+    perm_names = {p["permission"] for p in manifest.get("permissions", [])}
+    required = {
+        "command.execute_node",
+        "node.command",
+        "node.action",
+        "node.action.critical",
+        "plugin.realtime.publish",
+        "plugin.artifact.upload",
+        "worker.handler",
+        "plugin.api",
+        "plugin.api:training-core.training.secrets.resolve_for_job",
+        "plugin.api:training-core.training.tracking.start_run_for_job",
+        "plugin.api:training-core.training.logs.store_chunk",
+        "setting.define",
+        "setting.read",
+        "audit.define",
+        "audit.write",
+    }
+    missing = required - perm_names
+    assert not missing, f"Missing permissions: {missing}"
+    assert not {"cache.read", "cache.write"} & perm_names
+
+
+def test_runner_discovery_does_not_request_obsolete_registration_api(manifest):
+    """Runner 由 KIND/manifest 自动发现，不得保留不存在的主动注册权限。"""
+    perm_names = {p["permission"] for p in manifest.get("permissions", [])}
+    assert "plugin.api:training-scheduler.training.runner.register" not in perm_names
+    assert "plugin.api:training-scheduler.training.runner.unregister" not in perm_names
+
+
+def test_audit_actions_declared(manifest):
+    actions = {a["action"] for a in manifest.get("audit_actions", [])}
+    expected = {
+        "runner.venv.prepare",
+        "runner.venv.launch",
+        "runner.venv.signal",
+        "runner.venv.cleanup",
+    }
+    missing = expected - actions
+    assert not missing, f"Missing audit actions: {missing}"
+
+
+def test_migrated_business_sections_not_kept_in_yaml(raw_manifest, manifest):
+    for key in ("events", "audit_actions", "scheduler_jobs"):
+        assert key not in raw_manifest
+        assert manifest.get(key)
+
+
+def test_events_subscribe_to_scheduler(manifest):
+    events = manifest.get("events", [])
+    names = {e["name"] for e in events if isinstance(e, dict)}
+    assert "scheduler.job.dispatched" in names
+    assert "scheduler.job.cancel_requested" in names
+
+
+def test_plugin_apis_declared(manifest):
+    apis = {item["name"] for item in manifest.get("plugin_apis", [])}
+    assert "training.runner.cleanup.replay" in apis
+    assert "training.runner.dispatch.v3" in apis
+
+
+def test_v3_dispatch_hook_is_registered_to_local_handler(manifest, backend_module):
+    api = next(
+        item
+        for item in manifest["plugin_apis"]
+        if item["name"] == "training.runner.dispatch.v3"
+    )
+    assert callable(api["handler"])
+    assert api["handler"].__name__ == "dispatch_runner_v3"
+    assert api["handler"].__module__ == f"{backend_module.__name__}.hooks"
+
+
+def test_v3_dispatch_cache_namespace_contract_is_exact(raw_manifest):
+    namespace = next(
+        item
+        for item in raw_manifest["cache_namespaces"]
+        if item["name"] == "dispatch_state"
+    )
+    assert namespace == {
+        "name": "dispatch_state",
+        "operations": ["get", "set", "add", "delete"],
+        "key_fields": [
+            {"name": "dispatch_id", "type": "str", "max_length": 64},
+        ],
+        "default_ttl_seconds": 604800,
+        "max_ttl_seconds": 604800,
+        "max_value_bytes": 16384,
+        "loss_tolerance": "recoverable",
+        "recovery": "reprobe_from_node",
+        "sensitive": False,
+    }
+
+
+def test_v3_dispatch_uses_sdk_sandbox_boundaries_only(raw_manifest):
+    assert raw_manifest.get("disable_sandbox", False) is False
+    for relative_path in (
+        "backend/services/dispatch_v3.py",
+        "backend/services/state_cache.py",
+    ):
+        source = (Path(PLUGIN_DIR) / relative_path).read_text(encoding="utf-8")
+        assert "import redis" not in source
+        assert "from redis" not in source
+        assert "from apps." not in source
+        assert "from plugins." not in source
+
+
+def test_node_actions_are_plugin_owned_and_directional(manifest):
+    """Venv 节点动作必须完整注册在插件命名空间契约中。"""
+    actions = {item["name"]: item for item in manifest.get("node_actions", [])}
+    assert set(actions) == {
+        "prepare",
+        "launch",
+        "signal",
+        "probe",
+        "cleanup",
+        "collect",
+        "state_changed",
+        "output",
+    }
+    for name in ("prepare", "launch", "signal", "probe", "cleanup", "collect"):
+        assert actions[name]["direction"] == "panel_to_node"
+        assert not actions[name].get("handler")
+        assert actions[name]["needs_signature"] is True
+    for name in ("state_changed", "output"):
+        assert actions[name]["direction"] == "node_to_panel"
+        assert callable(actions[name]["handler"])
+        assert actions[name]["needs_signature"] is True
+
+
+def test_manifest_owns_panel_delivered_node_bundle(raw_manifest):
+    """节点实现源码必须随 Panel 插件交付，不能来自节点客户端仓。"""
+    assert raw_manifest["node_bundle"]["path"] == "node"
+    assert set(raw_manifest["node_bundle"]["permissions"]) == {
+        "node.action",
+        "node.action.critical",
+        "runtime.workspace",
+        "runtime.process",
+        "runtime.artifact.download",
+        "runtime.artifact.upload",
+        "runtime.user.managed",
+    }
+    assert set(raw_manifest["node_bundle"]["runtime_capabilities"]) == {
+        "workspace",
+        "artifact.download",
+        "artifact.upload",
+        "archive.extract",
+        "process.exec",
+        "process.managed",
+        "process.isolation",
+        "user.managed",
+    }
+    node_root = os.path.join(PLUGIN_DIR, "node")
+    assert os.path.isfile(os.path.join(node_root, "plugin.json"))
+    assert os.path.isfile(os.path.join(node_root, "handler.py"))
+
+
+def test_node_bundle_version_matches_panel_manifest(raw_manifest):
+    """节点 bundle 版本必须与 Panel 清单一致，否则 bundle 发布会被宿主拒绝。
+
+    宿主 `NodePluginBundleService.publish` 校验 ``node/plugin.json`` 的
+    ``version`` 与 ``plugin.yaml`` 的 ``version`` 完全相等；只提升一侧会让
+    节点运行时永远同步不到最新 bundle，表现为周期任务反复报
+    “Panel 插件与节点 bundle version 不一致”并进入死信队列。
+    """
+    import json
+
+    with open(os.path.join(PLUGIN_DIR, "node", "plugin.json"), "r", encoding="utf-8") as f:
+        node_manifest = json.load(f)
+    assert node_manifest["version"] == raw_manifest["version"]
+
+
+def test_cleanup_replay_payload_rejects_unknown_fields(backend_module):
+    hooks = importlib.import_module(f"{backend_module.__name__}.hooks")
+
+    with pytest.raises(ValueError, match="unknown cleanup replay fields"):
+        hooks._parse_cleanup_replay_payload({
+            "job_id": "job-1",
+            "node_uuid": "node-1",
+            "process_id": "pid:1",
+            "surprise": True,
+        })
+
+
+def test_event_handlers_match_runner_class_methods(manifest):
+    events = manifest.get("events", [])
+    handlers = {
+        e["handler"].__name__ if callable(e.get("handler")) else e.get("handler")
+        for e in events
+        if isinstance(e, dict)
+    }
+    assert "on_scheduler_job_dispatched" in handlers
+    assert "on_scheduler_job_cancel_requested" in handlers
+
+
+def test_scheduler_job_declared(manifest):
+    jobs = manifest.get("scheduler_jobs", [])
+    assert jobs == [{
+        "id": "runner-venv-monitor-tick",
+        "schedule": {"interval_seconds": 5},
+        "task_type": "training_runner_venv.monitor_tick",
+        "payload": {},
+    }, {
+        "id": "runner-venv-artifact-recovery",
+        "schedule": {"interval_seconds": 30},
+        "task_type": "training_runner_venv.recover_artifact_cleanup",
+        "payload": {},
+        "single_instance": True,
+    }]
+
+
+def test_icon_is_python(manifest):
+    icon = manifest.get("icon", {})
+    assert icon.get("value") == "mdi-language-python"
+
+
+def test_icon_background(manifest):
+    icon = manifest.get("icon", {})
+    assert icon.get("background") == "#FFD43B"
+
+
+def test_i18n_zh_cn(manifest):
+    i18n = manifest.get("i18n", {})
+    zh = i18n.get("zh-CN", {})
+    assert "Venv" in zh.get("name", "")
+
+
+def test_i18n_en(manifest):
+    i18n = manifest.get("i18n", {})
+    en = i18n.get("en", {})
+    assert "Venv" in en.get("name", "")

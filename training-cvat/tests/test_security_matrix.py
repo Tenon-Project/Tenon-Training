@@ -1,0 +1,42 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_training_cvat_security_matrix_covers_release_blockers():
+    from scripts.generate_security_matrix import security_matrix
+
+    entries = [item for item in security_matrix(PLUGIN_ROOT.parents[3]) if str(item['id']).startswith('training_cvat.')]
+    assert entries
+    coverage = ' '.join(str(value) for item in entries for value in item['must_cover'])
+    for requirement in ('IDOR', 'SSRF', 'Secret', '归档', '幂等', '取消', '模板'):
+        assert requirement.lower() in coverage.lower()
+
+
+def test_docsify_help_is_local_markdown_only():
+    import yaml
+
+    manifest = yaml.safe_load((PLUGIN_ROOT / 'plugin.yaml').read_text(encoding='utf-8'))
+    assert manifest['docs']['directory'] == 'docs/help'
+    for locale in ('zh-CN', 'en-US'):
+        directory = PLUGIN_ROOT / 'docs' / 'help' / locale
+        readme = (directory / 'README.md').read_text(encoding='utf-8')
+        sidebar = (directory / '_sidebar.md').read_text(encoding='utf-8')
+        combined = readme + '\n' + sidebar
+        assert not re.search(r'https?://|<script|<style|javascript:', combined, re.IGNORECASE)
+        assert '![' not in combined
+        assert '../' not in sidebar and '](/' not in sidebar
+        assert '(README.md)' in sidebar
+
+
+def test_security_matrix_script_emits_training_cvat_json(capsys):
+    from scripts.generate_security_matrix import main
+
+    assert main() == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert any(str(item['id']).startswith('training_cvat.') for item in payload['matrix'])

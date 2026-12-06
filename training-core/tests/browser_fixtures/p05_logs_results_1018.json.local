@@ -1,0 +1,73 @@
+{
+  "password": "TrainingUiux!d-fHl9Bq_gC1ZAHVfLCbBeBN",
+  "project_id": "bc9254f3f73e48909676833aaf23539c",
+  "users": {
+    "admin": {
+      "id": 191032,
+      "username": "codex_uiux_p05_1018_admin"
+    },
+    "reader": {
+      "id": 191033,
+      "username": "codex_uiux_p05_1018_reader"
+    },
+    "noperm": {
+      "id": 191034,
+      "username": "codex_uiux_p05_1018_noperm"
+    }
+  },
+  "role": {
+    "id": 918046,
+    "key": "uiux-p05-reader-1018",
+    "permissions": [
+      "plugin.training-core.project.read",
+      "plugin.training-core.experiment.read",
+      "plugin.training-core.job.read",
+      "plugin.training-core.artifact.read",
+      "plugin.training-core.model.read",
+      "plugin.training-core.dataset.read",
+      "plugin.training-core.env.read",
+      "plugin.training-core.tracking.read",
+      "plugin.training-core.report.read",
+      "plugin.training-core.training.scheduler.read",
+      "plugin.training-core.training.scheduler.capacity.read"
+    ]
+  },
+  "membership_created": true,
+  "fixtures": {
+    "artifacts": {
+      "metrics": {
+        "id": "de01b5ff-0134-47de-b3de-c53776b995f5",
+        "object_key": "artifacts/p05-1018/eval-metrics.json",
+        "name": "eval-metrics.json"
+      },
+      "checkpoint": {
+        "id": "375d429b-740a-4913-926a-f9e66a658fb6",
+        "object_key": "checkpoints/p05-1018/epoch-100.pt",
+        "name": "epoch-100.pt"
+      },
+      "model": {
+        "id": "66d8eb54-a242-4c15-a80c-a655a232a52f",
+        "object_key": "models/p05-1018/model.bin",
+        "name": "p05-1018-model.bin"
+      }
+    },
+    "model_version": {
+      "id": "869c085d-e57e-476c-8b0a-d6a9c5f17a8f",
+      "version_name": "v1.0.0"
+    },
+    "logs": [
+      {
+        "seq": 1,
+        "object_key": "jobs/08dae1688f985ca687a7799cecc92ecb/logs/stdout/00000000000000000000.bin",
+        "byte_size": 443,
+        "offset": 0
+      },
+      {
+        "seq": 2,
+        "object_key": "jobs/08dae1688f985ca687a7799cecc92ecb/logs/stdout/00000000000000001280.bin",
+        "byte_size": 447,
+        "offset": 1280
+      }
+    ]
+  }
+}

@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training tracking event contracts",
+  "description_i18n": {
+    "zh-CN": "训练 Tracking outbox 生命周期事件契约。",
+    "en": "Training tracking outbox lifecycle event contracts."
+  },
+  "events": [
+    {
+      "name": "training.tracking.run.started",
+      "direction": "producer",
+      "description_i18n": {
+        "zh-CN": "TrackingRun 创建或恢复后写入 outbox。",
+        "en": "Outbox event emitted after a TrackingRun is created or resumed."
+      },
+      "payload_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "project_id",
+          "experiment_id",
+          "job_id",
+          "attempt_id",
+          "source",
+          "framework",
+          "params_created",
+          "tags_changed",
+          "input_datasets_created"
+        ],
+        "properties": {
+          "run_id": { "$ref": "#/$defs/uuid" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "experiment_id": { "$ref": "#/$defs/uuid" },
+          "job_id": { "type": "string" },
+          "attempt_id": { "type": "string" },
+          "source": { "$ref": "#/$defs/run_source" },
+          "framework": { "type": "string" },
+          "params_created": { "type": "integer", "minimum": 0 },
+          "tags_changed": { "type": "integer", "minimum": 0 },
+          "input_datasets_created": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    {
+      "name": "training.tracking.batch.ingested",
+      "direction": "producer",
+      "description_i18n": {
+        "zh-CN": "Tracking 批量写入成功后写入 outbox。",
+        "en": "Outbox event emitted after a tracking batch is ingested."
+      },
+      "payload_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "project_id",
+          "batch_id",
+          "params_created",
+          "tags_changed",
+          "metrics_created",
+          "input_datasets_created",
+          "artifact_refs_created",
+          "end_status"
+        ],
+        "properties": {
+          "run_id": { "$ref": "#/$defs/uuid" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "batch_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "params_created": { "type": "integer", "minimum": 0 },
+          "tags_changed": { "type": "integer", "minimum": 0 },
+          "metrics_created": { "type": "integer", "minimum": 0 },
+          "input_datasets_created": { "type": "integer", "minimum": 0 },
+          "artifact_refs_created": { "type": "integer", "minimum": 0 },
+          "end_status": { "$ref": "#/$defs/run_status_or_blank" }
+        }
+      }
+    },
+    {
+      "name": "training.tracking.artifact.uploaded",
+      "direction": "producer",
+      "description_i18n": {
+        "zh-CN": "SDK artifact 完成上传并登记引用后写入 outbox。",
+        "en": "Outbox event emitted after an SDK artifact upload is completed and linked."
+      },
+      "payload_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "run_id",
+          "project_id",
+          "job_id",
+          "artifact_id",
+          "artifact_type",
+          "object_key"
+        ],
+        "properties": {
+          "run_id": { "$ref": "#/$defs/uuid" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "job_id": { "type": "string" },
+          "artifact_id": { "$ref": "#/$defs/uuid" },
+          "artifact_type": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "object_key": { "type": "string", "minLength": 1, "maxLength": 1024 }
+        }
+      }
+    },
+    {
+      "name": "training.tracking.run.ended",
+      "direction": "producer",
+      "description_i18n": {
+        "zh-CN": "TrackingRun 进入终态后写入 outbox。",
+        "en": "Outbox event emitted after a TrackingRun reaches a terminal state."
+      },
+      "payload_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_id", "project_id", "status"],
+        "properties": {
+          "run_id": { "$ref": "#/$defs/uuid" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "status": { "$ref": "#/$defs/terminal_run_status" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "run_source": {
+      "type": "string",
+      "enum": [
+        "sdk",
+        "runner",
+        "manual",
+        "framework",
+        "framework_epoch",
+        "framework_eval",
+        "framework_final",
+        "tensorboard",
+        "log_parser"
+      ]
+    },
+    "run_status_or_blank": {
+      "type": "string",
+      "enum": ["", "running", "finished", "failed", "cancelled", "killed"]
+    },
+    "terminal_run_status": {
+      "type": "string",
+      "enum": ["finished", "failed", "cancelled", "killed"]
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

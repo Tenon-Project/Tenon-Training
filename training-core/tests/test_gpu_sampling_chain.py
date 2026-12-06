@@ -1,0 +1,165 @@
+"""按进程加速器采样链路的集成回归测试。
+
+覆盖审查发现的四类真实缺陷，任何一项回归都会让训练任务级加速器曲线失效：
+
+1. 事件订阅：heartbeat 必须注册为事件订阅，否则资源样本永不落库。
+2. 网关返回：``gpu_process.read`` 必须返回普通映射，且 ``enabled=False``
+   能被策略层正确识别（否则关闭后无法重新开启）。
+3. 下发载荷：节点动作必须携带 ``node_uuid``，否则节点端直接丢弃。
+4. actor 形态：调度器信封里的 ``service_caller_plugin_id`` 不得导致拒绝。
+"""
+from __future__ import annotations
+
+import pytest
+
+from src.apps.plugin.core.sdk_adapter import _coerce_gpu_process_actor
+
+
+NODE_UUID = "11111111-2222-3333-4444-555555555555"
+
+
+def test_heartbeat_is_registered_as_event_subscription():
+    """heartbeat 必须在合并后的 manifest 中以事件形式声明。
+
+    `@plugin_hook` 只能被显式触发，收不到事件总线上的心跳；一旦误改回
+    hook，任务级资源曲线会永久为空。
+    """
+    import sys
+    from pathlib import Path
+
+    tests_dir = Path(__file__).resolve().parent
+    plugin_root = tests_dir.parent
+    for path in (str(plugin_root), str(tests_dir)):
+        if path not in sys.path:
+            sys.path.insert(0, path)
+
+    from training_core_manifest_utils import effective_manifest
+
+    events = {
+        item.get('name')
+        for item in (effective_manifest().get('events') or [])
+        if isinstance(item, dict)
+    }
+    assert 'runner.exec.heartbeat' in events
+
+
+def test_heartbeat_handler_accepts_plugin_event():
+    """事件总线传 PluginEvent，处理器必须能从 data 中取出心跳字段。"""
+    from src.plugin_sdk.events import PluginEvent
+
+    from backend.services.scheduler_hooks import _heartbeat_payload
+
+    event = PluginEvent(
+        name='runner.exec.heartbeat',
+        data={'job_id': 'job-1', 'handle_id': 'h-1', 'ts': 1_700_000_000_000},
+        source_plugin='training-runner-docker',
+    )
+
+    payload = _heartbeat_payload((event,), {})
+
+    assert payload == {
+        'job_id': 'job-1', 'handle_id': 'h-1', 'ts': 1_700_000_000_000,
+    }
+
+
+def test_heartbeat_handler_accepts_plain_mapping():
+    """直接调用（单元测试与 hook 触发）仍需支持映射入参。"""
+    from backend.services.scheduler_hooks import _heartbeat_payload
+
+    mapping = {'job_id': 'job-1'}
+    assert _heartbeat_payload((mapping,), {}) is mapping
+    assert _heartbeat_payload((), {'job_id': 'job-2'}) == {'job_id': 'job-2'}
+
+
+def test_gateway_serializes_config_to_mapping():
+    """网关必须把配置对象序列化为映射，避免插件依赖宿主内部类型。"""
+    import inspect
+
+    from src.apps.plugin.core.sdk_adapter import PluginCapabilityGateway
+
+    source = inspect.getsource(PluginCapabilityGateway._gpu_process_read)
+    assert '"enabled": bool(config.enabled)' in source
+    assert 'return config' not in source
+
+
+def test_dispatch_payload_carries_node_uuid():
+    """节点端 per-proc GPU 动作要求 node_uuid，缺失会被静默丢弃。"""
+    import inspect
+
+    from src.apps.plugin.core.port_adapters import PerProcessGpuPortAdapter
+
+    source = inspect.getsource(PerProcessGpuPortAdapter._dispatch)
+    assert '"node_uuid": node_uuid' in source
+
+
+def test_dispatch_sends_signed_command():
+    """采样控制动作必须要求签名，防止被伪造下发。"""
+    from src.apps.plugin.core import port_adapters
+
+    class _Bus:
+        def __init__(self) -> None:
+            self.messages: list = []
+
+        def send_channel_message_sync(self, message) -> None:
+            self.messages.append(message)
+
+    bus = _Bus()
+    adapter = port_adapters.PerProcessGpuPortAdapter(
+        node_command_bus=bus, cache_backend=_FakeCache(),
+    )
+    from src.apps.plugin.ports.command import ActorContext
+
+    adapter.enable(ActorContext(user_id=1, allowed_nodes=(NODE_UUID,)), NODE_UUID)
+
+    payload = bus.messages[0].payload
+    assert payload['node_uuid'] == NODE_UUID
+    assert dict(bus.messages[0].extra)['__node_command__']['requires_signature'] is True
+
+
+class _FakeCache:
+    """最小缓存替身。"""
+
+    def __init__(self) -> None:
+        self.data: dict = {}
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value, timeout=None):
+        self.data[key] = value
+
+
+def test_scheduler_actor_envelope_is_accepted():
+    """调度器信封带 service_caller_plugin_id，必须被接受。
+
+    信封本身不带节点授权，由 Runner 在调用采样端口前补上单节点范围。
+    """
+    actor = _coerce_gpu_process_actor({
+        'user_id': 7,
+        'is_superuser': False,
+        'service_caller_plugin_id': 'training-scheduler',
+        'allowed_nodes': [NODE_UUID],
+    })
+
+    assert actor.user_id == 7
+    assert actor.allowed_nodes == (NODE_UUID,)
+    assert actor.is_superuser is False
+
+
+def test_sampling_actor_rejects_non_admin_without_node():
+    """没有 user_id 的 actor 不能借采样扩大权限。"""
+    with pytest.raises(ValueError):
+        _coerce_gpu_process_actor({
+            'user_id': 0,
+            'allowed_nodes': [NODE_UUID],
+        })
+
+
+def test_unknown_actor_field_is_still_rejected():
+    """放宽 service_caller_plugin_id 不得放行其他未知字段。"""
+    with pytest.raises(ValueError):
+        _coerce_gpu_process_actor({
+            'user_id': 7,
+            'allowed_nodes': [NODE_UUID],
+            'unexpected_field': 'x',
+        })

@@ -1,0 +1,332 @@
+"""心跳资源样本入队与 Worker 落库测试。"""
+from __future__ import annotations
+
+import math
+import uuid
+from types import SimpleNamespace
+
+import pytest
+
+from backend.services.resource_samples_worker import (
+    RESOURCE_SAMPLE_TASK_TYPE,
+    ResourceSamplePayloadError,
+    write_resource_samples,
+)
+from backend.services.scheduler_hooks import _enqueue_resource_sample, on_runner_heartbeat
+
+
+JOB_ID = "33333333-3333-3333-3333-333333333333"
+PROJECT_ID = "44444444-4444-4444-4444-444444444444"
+HANDLE = "handle-abcd"
+TS_MS = 1_700_000_030_000
+
+
+class _EnqueuePlugin:
+    """记录 worker 入队调用的替身。"""
+
+    def __init__(self, *, fail: bool = False, writes: list | None = None):
+        self.enqueues: list[dict] = []
+        self.writes = writes if writes is not None else []
+        self.fail = fail
+        self.ctx = SimpleNamespace(data=object())
+
+    def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key=None):
+        if self.fail:
+            raise RuntimeError("queue unavailable")
+        self.enqueues.append({
+            "queue": queue,
+            "task_type": task_type,
+            "payload": payload,
+            "idempotency_key": idempotency_key,
+        })
+        return str(uuid.uuid4())
+
+    def host_write_telemetry_metrics(self, project_id, stream, samples):
+        self.writes.append((project_id, stream, samples))
+        return len(samples)
+
+
+def _heartbeat(**overrides):
+    payload = {
+        "handle_id": HANDLE,
+        "job_id": JOB_ID,
+        "ts": TS_MS,
+        "resource": {
+            "cpu_usage_pct": 33.5,
+            "memory_used_bytes": 1_048_576.0,
+            "memory_limit_bytes": 4_194_304.0,
+            "source": "docker",
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_heartbeat_without_resource_does_not_enqueue(monkeypatch) -> None:
+    """无资源样本的心跳保持原有语义，不产生任何入队。"""
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    result = on_runner_heartbeat(_heartbeat(resource=None))
+
+    assert result == {"observed": True, "resource_enqueued": False}
+    assert plugin.enqueues == []
+
+
+def test_heartbeat_enqueues_resource_task(monkeypatch) -> None:
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    result = on_runner_heartbeat(_heartbeat())
+
+    assert result["resource_enqueued"] is True
+    assert len(plugin.enqueues) == 1
+    entry = plugin.enqueues[0]
+    assert entry["task_type"] == RESOURCE_SAMPLE_TASK_TYPE
+    assert entry["payload"]["job_id"] == JOB_ID
+    assert entry["payload"]["exec_handle_id"] == HANDLE
+    assert entry["payload"]["source"] == "docker"
+    assert entry["payload"]["ts_ms"] == TS_MS
+    assert entry["payload"]["samples"] == {
+        "cpu_usage_pct": 33.5,
+        "memory_used_bytes": 1_048_576.0,
+        "memory_limit_bytes": 4_194_304.0,
+    }
+
+
+def test_heartbeat_idempotency_key_buckets_by_30s(monkeypatch) -> None:
+    """同一 handle 在 30s 窗口内重复投递必须得到相同幂等键。"""
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    _enqueue_resource_sample(_heartbeat(ts=TS_MS))
+    _enqueue_resource_sample(_heartbeat(ts=TS_MS + 1_000))
+    _enqueue_resource_sample(_heartbeat(ts=TS_MS + 30_000))
+
+    keys = [entry["idempotency_key"] for entry in plugin.enqueues]
+    assert keys[0] == keys[1]
+    assert keys[0] != keys[2]
+    assert keys[0] == f"job-resource:{JOB_ID}:{HANDLE}:{TS_MS // 30_000}"
+
+
+@pytest.mark.parametrize(
+    "bad_resource",
+    [
+        {"cpu_usage_pct": 10, "source": "unknown-runner"},
+        {"cpu_usage_pct": 10},
+        {"cpu_usage_pct": 10, "source": "docker", "unexpected": 1},
+        {"cpu_usage_pct": float("nan"), "source": "docker"},
+        {"cpu_usage_pct": -5, "source": "docker"},
+        {"source": "docker"},
+    ],
+)
+def test_invalid_resource_payload_is_not_enqueued(monkeypatch, bad_resource) -> None:
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    assert _enqueue_resource_sample(_heartbeat(resource=bad_resource)) is False
+    assert plugin.enqueues == []
+
+
+@pytest.mark.parametrize("bad_ts", [None, 0, -1, "abc", True])
+def test_invalid_timestamp_is_not_enqueued(monkeypatch, bad_ts) -> None:
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    assert _enqueue_resource_sample(_heartbeat(ts=bad_ts)) is False
+    assert plugin.enqueues == []
+
+
+def test_missing_job_or_handle_is_not_enqueued(monkeypatch) -> None:
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    assert _enqueue_resource_sample(_heartbeat(job_id="")) is False
+    assert _enqueue_resource_sample(_heartbeat(handle_id="")) is False
+    assert plugin.enqueues == []
+
+
+def test_enqueue_failure_is_swallowed(monkeypatch) -> None:
+    """入队失败只记 warning，不能让心跳事件投递失败。"""
+    import backend
+    plugin = _EnqueuePlugin(fail=True)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    result = on_runner_heartbeat(_heartbeat())
+
+    assert result["resource_enqueued"] is False
+
+
+def test_enqueue_without_plugin_returns_false(monkeypatch) -> None:
+    import backend
+    monkeypatch.setattr(backend, "_get_plugin", lambda: None)
+
+    assert _enqueue_resource_sample(_heartbeat()) is False
+
+
+def _install_worker(monkeypatch, plugin, *, job=None):
+    """把 worker 的插件查找与任务仓库替换为可控替身。"""
+    import backend
+    from backend.repositories import job_queries
+
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+    resolved = job if job is not None else SimpleNamespace(
+        id=JOB_ID, project_id=PROJECT_ID,
+    )
+    monkeypatch.setattr(
+        job_queries.JobQueryRepository,
+        "get",
+        lambda self, job_id, **kwargs: resolved,
+    )
+
+
+def _payload(**overrides):
+    payload = {
+        "job_id": JOB_ID,
+        "exec_handle_id": HANDLE,
+        "source": "docker",
+        "ts_ms": TS_MS,
+        "samples": {
+            "cpu_usage_pct": 12.5,
+            "memory_used_bytes": 2048.0,
+            "memory_limit_bytes": 4096.0,
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_worker_writes_three_metrics(monkeypatch) -> None:
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    result = write_resource_samples(_payload())
+
+    assert result["written"] == 3
+    project_id, stream, samples = plugin.writes[0]
+    assert project_id == PROJECT_ID
+    assert stream == "resource"
+    assert {sample.metric_name for sample in samples} == {
+        "cpu_usage_pct", "memory_used_bytes", "memory_total_bytes",
+    }
+    for sample in samples:
+        assert sample.entity_id == JOB_ID
+        assert sample.source == "docker"
+        assert sample.partition == 0
+        # 时间戳落在同一心跳的偏移窗口内
+        assert sample.timestamp_ms in {TS_MS, TS_MS + 1, TS_MS + 2}
+        assert sample.sequence == sample.timestamp_ms
+
+
+def test_worker_uses_distinct_timestamps_per_metric(monkeypatch) -> None:
+    """同一心跳的三个指标必须写入不同时间戳。
+
+    TDengine 以时间戳为主键；若三点共用同一时间戳，后写会覆盖前写，
+    最终只剩最后一条指标。
+    """
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    write_resource_samples(_payload())
+
+    samples = plugin.writes[0][2]
+    timestamps = [sample.timestamp_ms for sample in samples]
+    sequences = [sample.sequence for sample in samples]
+    assert len(set(timestamps)) == len(timestamps) == 3, timestamps
+    assert len(set(sequences)) == len(sequences) == 3, sequences
+    assert min(timestamps) == TS_MS
+    assert max(timestamps) == TS_MS + 2
+
+
+def test_worker_maps_memory_limit_to_memory_total(monkeypatch) -> None:
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    write_resource_samples(_payload())
+
+    samples = plugin.writes[0][2]
+    total = next(s for s in samples if s.metric_name == "memory_total_bytes")
+    assert total.numeric_value == 4096.0
+
+
+def test_worker_skips_nonexistent_job(monkeypatch) -> None:
+    """心跳伪造不存在的 job_id 时必须丢弃，不写旁路数据。"""
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+    from backend.repositories import job_queries
+    monkeypatch.setattr(job_queries.JobQueryRepository, "get", lambda self, job_id, **kw: None)
+
+    result = write_resource_samples(_payload())
+
+    assert result == {"written": 0, "skipped_reason": "job_not_found"}
+    assert plugin.writes == []
+
+
+def test_worker_skips_when_all_values_invalid(monkeypatch) -> None:
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    result = write_resource_samples(_payload(samples={
+        "cpu_usage_pct": float("nan"),
+        "memory_used_bytes": -1,
+    }))
+
+    assert result == {"written": 0, "skipped_reason": "no_valid_samples"}
+    assert plugin.writes == []
+
+
+def test_worker_accepts_partial_samples(monkeypatch) -> None:
+    """只有部分指标时仍写入可用部分。"""
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    result = write_resource_samples(_payload(samples={"cpu_usage_pct": 5.0}))
+
+    assert result["written"] == 1
+    assert plugin.writes[0][2][0].metric_name == "cpu_usage_pct"
+
+
+def test_worker_accepts_venv_source(monkeypatch) -> None:
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    write_resource_samples(_payload(source="venv"))
+
+    assert plugin.writes[0][2][0].source == "venv"
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        "not-a-dict",
+        {"job_id": JOB_ID},
+        {**_payload(), "unexpected": 1},
+        _payload(source="runner-x"),
+        _payload(ts_ms=0),
+        _payload(ts_ms="abc"),
+        _payload(job_id=""),
+        _payload(samples="not-a-dict"),
+        _payload(samples={"cpu_usage_pct": 1.0, "extra": 2.0}),
+    ],
+)
+def test_worker_rejects_invalid_payload(monkeypatch, bad_payload) -> None:
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin)
+
+    with pytest.raises(ResourceSamplePayloadError):
+        write_resource_samples(bad_payload)
+    assert plugin.writes == []
+
+
+def test_worker_requires_plugin(monkeypatch) -> None:
+    import backend
+    monkeypatch.setattr(backend, "_get_plugin", lambda: None)
+
+    with pytest.raises(RuntimeError):
+        write_resource_samples(_payload())

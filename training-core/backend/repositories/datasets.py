@@ -1,0 +1,291 @@
+"""Declared persistence for dataset versions, files, branches, and tags."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Mapping
+
+from src.plugin_sdk.data import (
+    CreateRecord, DataFilter, DataQuery, DataSort, RecordKey, UpdateRecord,
+)
+
+
+FIELDS = {
+    "Dataset": (
+        "project_id", "name", "archived", "created_at", "version", "idempotency_key",
+    ),
+    "DatasetVersion": (
+        "dataset_id", "project_id", "version", "content_hash", "manifest_object_key",
+        "total_size_bytes", "source_uri", "branch_id", "parent_version_id",
+        "created_by_id", "created_at", "row_version", "idempotency_key",
+    ),
+    "DatasetFile": (
+        "version_id", "path", "blob_hash", "size_bytes", "mime_type", "is_symlink",
+        "link_target", "created_at", "idempotency_key",
+    ),
+    "DatasetBlobReference": (
+        "blob_hash", "size_bytes", "ref_count", "last_referenced_at", "version",
+        "idempotency_key",
+    ),
+    "DatasetBranch": (
+        "dataset_id", "name", "parent_version_id", "head_version_id", "is_locked",
+        "created_by_id", "created_at", "version", "idempotency_key",
+    ),
+    "DatasetTag": (
+        "dataset_id", "version_id", "name", "message", "is_locked", "created_by_id",
+        "created_at", "version", "idempotency_key",
+    ),
+}
+
+VERSIONED = frozenset({"Dataset", "DatasetVersion", "DatasetBlobReference", "DatasetBranch", "DatasetTag"})
+
+
+def stable_key(prefix: str, *values: object) -> str:
+    digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
+    return f"{prefix}:{digest}"
+
+
+def _time(value: object) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetRecord:
+    model: str
+    id: str
+    project_id: str = ""
+    dataset_id: str = ""
+    version_id: str = ""
+    name: str = ""
+    archived: bool = False
+    version_name: str = ""
+    content_hash: str = ""
+    manifest_object_key: str = ""
+    total_size_bytes: int = 0
+    source_uri: str | None = None
+    branch_id: str = ""
+    parent_version_id: str = ""
+    head_version_id: str = ""
+    path: str = ""
+    blob_hash: str = ""
+    size_bytes: int = 0
+    mime_type: str = ""
+    is_symlink: bool = False
+    link_target: str = ""
+    ref_count: int = 0
+    is_locked: bool = False
+    message: str = ""
+    created_by_id: int = 0
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    concurrency_version: int = 0
+    idempotency_key: str = ""
+    created: bool = False
+
+    @property
+    def version(self):
+        return self.version_name if self.model == "DatasetVersion" else self.concurrency_version
+
+    @classmethod
+    def from_dto(cls, model: str, value) -> "DatasetRecord":
+        fields = value.fields
+        if set(fields) != set(FIELDS[model]):
+            raise ValueError(f"{model} Host 返回字段无效")
+        version_field = "row_version" if model == "DatasetVersion" else "version"
+        concurrency_version = int(fields.get(version_field) or 0)
+        if model in VERSIONED and (
+            type(value.version) is not int or value.version != concurrency_version
+        ):
+            raise ValueError(f"{model} Host 并发版本无效")
+        return cls(
+            model=model, id=str(value.key.id), project_id=str(fields.get("project_id") or ""),
+            dataset_id=str(fields.get("dataset_id") or ""),
+            version_id=str(fields.get("version_id") or ""), name=str(fields.get("name") or ""),
+            archived=bool(fields.get("archived")),
+            version_name=str(fields.get("version") or "") if model == "DatasetVersion" else "",
+            content_hash=str(fields.get("content_hash") or ""),
+            manifest_object_key=str(fields.get("manifest_object_key") or ""),
+            total_size_bytes=int(fields.get("total_size_bytes") or 0),
+            source_uri=(
+                None if fields.get("source_uri") in (None, "")
+                else str(fields["source_uri"])
+            ),
+            branch_id=str(fields.get("branch_id") or ""),
+            parent_version_id=str(fields.get("parent_version_id") or ""),
+            head_version_id=str(fields.get("head_version_id") or ""),
+            path=str(fields.get("path") or ""), blob_hash=str(fields.get("blob_hash") or ""),
+            size_bytes=int(fields.get("size_bytes") or 0),
+            mime_type=str(fields.get("mime_type") or ""),
+            is_symlink=bool(fields.get("is_symlink")),
+            link_target=str(fields.get("link_target") or ""),
+            ref_count=int(fields.get("ref_count") or 0), is_locked=bool(fields.get("is_locked")),
+            message=str(fields.get("message") or ""),
+            created_by_id=int(fields.get("created_by_id") or 0),
+            created_at=_time(fields.get("created_at")),
+            updated_at=_time(fields.get("updated_at")),
+            concurrency_version=concurrency_version,
+            idempotency_key=str(fields.get("idempotency_key") or ""),
+            created=bool(value.created),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetJobReference:
+    id: str
+    state: str
+    dataset_version_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetRecordPage:
+    records: tuple[DatasetRecord, ...]
+    total: int
+
+
+class DatasetRepository:
+    __slots__ = ("data",)
+
+    def __init__(self, data) -> None:
+        self.data = data
+
+    def first(self, model: str, filters=(), *, ordering=()) -> DatasetRecord | None:
+        page = self.data.repository(model).list(DataQuery(
+            filters=tuple(filters), ordering=tuple(ordering), page_size=1,
+            select=FIELDS[model],
+        ))
+        return DatasetRecord.from_dto(model, page.records[0]) if page.records else None
+
+    def get(self, model: str, record_id: str) -> DatasetRecord | None:
+        return self.first(model, (DataFilter("id", "eq", record_id),))
+
+    def count(self, model: str, filters=()) -> int:
+        """精确计数：只执行一条 point 查询读取 total（page_size=1，不拉取全量行）。"""
+        page = self.data.repository(model).list(DataQuery(
+            filters=tuple(filters), page=1, page_size=1, select=("id",),
+        ))
+        return int(page.total or 0)
+
+    def version_page(self, dataset_id: str, *, page: int, page_size: int) -> DatasetRecordPage:
+        result = self.data.repository('DatasetVersion').list(DataQuery(
+            filters=(DataFilter('dataset_id', 'eq', dataset_id),),
+            ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+            page=page, page_size=page_size, select=FIELDS['DatasetVersion'],
+        ))
+        return DatasetRecordPage(
+            tuple(DatasetRecord.from_dto('DatasetVersion', row) for row in result.records),
+            int(result.total or 0),
+        )
+
+    def all(self, model: str, filters=(), *, ordering=(), maximum=10_000):
+        records = []
+        page_number = 1
+        while True:
+            page_size = min(500, maximum - len(records))
+            if page_size <= 0:
+                raise ValueError(f"{model} 声明查询超过 {maximum} 条上限")
+            page = self.data.repository(model).list(DataQuery(
+                filters=tuple(filters), ordering=tuple(ordering), page=page_number,
+                page_size=page_size, select=FIELDS[model],
+            ))
+            records.extend(DatasetRecord.from_dto(model, value) for value in page.records)
+            if len(records) >= page.total:
+                return tuple(records)
+            if len(records) >= maximum:
+                raise ValueError(f"{model} 声明查询超过 {maximum} 条上限")
+            page_number += 1
+
+    def create(self, model: str, values: Mapping[str, object], *, write_key: str):
+        value = self.data.repository(model).create(
+            CreateRecord(dict(values)), idempotency_key=write_key, select=FIELDS[model],
+        )
+        return DatasetRecord.from_dto(model, value)
+
+    def update(self, current: DatasetRecord, changes: Mapping[str, object]):
+        if current.model not in VERSIONED:
+            raise ValueError(f"{current.model} 不支持更新")
+        value = self.data.repository(current.model).update(
+            RecordKey(current.id), UpdateRecord(dict(changes)),
+            expected_version=current.concurrency_version, select=FIELDS[current.model],
+        )
+        return DatasetRecord.from_dto(current.model, value)
+
+    def delete(self, current: DatasetRecord) -> None:
+        expected = current.concurrency_version if current.model in VERSIONED else None
+        self.data.repository(current.model).delete(
+            RecordKey(current.id), expected_version=expected,
+        )
+
+    def emit_event(
+        self, *, event_type: str, aggregate_id: str, project_id: str,
+        payload: Mapping[str, object], generation: object,
+    ) -> None:
+        self.data.repository("JobOutboxEvent").create(
+            CreateRecord({
+                "aggregate_id": aggregate_id, "project_id": project_id,
+                "event_type": event_type, "payload_json": dict(payload), "published": False,
+            }), idempotency_key=stable_key(event_type, aggregate_id, generation),
+            select=("event_type",),
+        )
+
+    def has_deletion_event(
+        self,
+        aggregate_id: str,
+        *,
+        event_type: str,
+        approval_id: str,
+        project_id: str,
+    ) -> bool:
+        if not aggregate_id or not event_type or not approval_id or not project_id:
+            return False
+        result = self.data.repository("JobOutboxEvent").list(DataQuery(
+            filters=(
+                DataFilter("aggregate_id", "eq", aggregate_id),
+                DataFilter("project_id", "eq", project_id),
+                DataFilter("event_type", "eq", event_type),
+            ),
+            ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+            page=1,
+            page_size=20,
+            select=("project_id", "payload_json"),
+        ))
+        for value in result.records:
+            payload = value.fields.get("payload_json")
+            if isinstance(payload, dict) and str(payload.get("approval_id") or "") == approval_id:
+                return True
+        return False
+
+    def jobs_for_project(self, project_id: str, *, maximum=10_000):
+        records = []
+        page_number = 1
+        while True:
+            page_size = min(500, maximum - len(records))
+            if page_size <= 0:
+                raise ValueError("TrainingJob 声明查询超过上限")
+            page = self.data.repository("TrainingJob").list(DataQuery(
+                filters=(DataFilter("project_id", "eq", project_id),),
+                ordering=(DataSort("submitted_at"), DataSort("id")),
+                page=page_number, page_size=page_size,
+                select=("state", "dataset_version_ids_json"),
+            ))
+            for value in page.records:
+                raw_ids = value.fields["dataset_version_ids_json"]
+                if not isinstance(raw_ids, (list, tuple)):
+                    raise ValueError("TrainingJob dataset_version_ids_json 无效")
+                records.append(DatasetJobReference(
+                    id=str(value.key.id), state=str(value.fields["state"]),
+                    dataset_version_ids=tuple(str(item) for item in raw_ids),
+                ))
+            if len(records) >= page.total:
+                return tuple(records)
+            if len(records) >= maximum:
+                raise ValueError("TrainingJob 声明查询超过上限")
+            page_number += 1
+
+
+__all__ = ("DatasetJobReference", "DatasetRecord", "DatasetRepository", "stable_key")

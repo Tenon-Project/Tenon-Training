@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training external tree import plugin API contracts",
+  "operations": [
+    "training.dataset.external_tree_import.start",
+    "training.dataset.external_tree_import.finalize",
+    "training.dataset.external_tree_import.abort"
+  ],
+  "plugin_api": [
+    {
+      "name": "training.dataset.external_tree_import.start",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "payload"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "payload": { "$ref": "#/$defs/start_payload" }
+        }
+      },
+      "response_schema": { "$ref": "#/$defs/start_response" }
+    },
+    {
+      "name": "training.dataset.external_tree_import.finalize",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "payload"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "payload": { "$ref": "#/$defs/finalize_payload" }
+        }
+      },
+      "response_schema": { "$ref": "#/$defs/version_response" }
+    },
+    {
+      "name": "training.dataset.external_tree_import.abort",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "payload"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "payload": { "$ref": "#/$defs/abort_payload" }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lease_id", "status"],
+        "properties": {
+          "lease_id": { "$ref": "#/$defs/uuid" },
+          "status": { "const": "aborted" }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": { "type": "string", "format": "uuid" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user_id"],
+      "properties": {
+        "user_id": { "type": "integer", "minimum": 1 },
+        "username": { "type": "string", "maxLength": 150 },
+        "is_superuser": { "type": "boolean" }
+      }
+    },
+    "start_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_id", "dataset_name", "version", "caller_plugin_id", "actor_user_id", "source_uri"],
+      "properties": {
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "dataset_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "caller_plugin_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" },
+        "actor_user_id": { "type": "integer", "minimum": 1 },
+        "source_uri": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "egress": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" }
+      }
+    },
+    "start_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lease_id", "lease", "expires_at"],
+      "properties": {
+        "lease_id": { "$ref": "#/$defs/uuid" },
+        "lease": { "type": "string", "minLength": 1 },
+        "expires_at": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "oneOf": [
+        { "required": ["sha256", "size_bytes", "object_key"] },
+        {
+          "required": ["source_sha256", "source_object_key"],
+          "anyOf": [
+            { "required": ["append_text_base64"] },
+            { "required": ["text_replacements"] }
+          ]
+        }
+      ],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "object_key": { "type": "string", "pattern": "^plugin/training-core/cas/[0-9a-f]{2}/[0-9a-f]{64}$" },
+        "source_sha256": { "$ref": "#/$defs/sha256" },
+        "source_object_key": { "type": "string", "pattern": "^plugin/training-core/cas/[0-9a-f]{2}/[0-9a-f]{64}$" },
+        "append_text_base64": { "type": "string", "minLength": 1, "maxLength": 90000, "contentEncoding": "base64" },
+        "text_replacements": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/text_replacement" }
+        },
+        "mime_type": { "type": "string", "maxLength": 100 }
+      }
+    },
+    "text_replacement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["old_text_base64", "new_text_base64"],
+      "properties": {
+        "old_text_base64": { "type": "string", "minLength": 1, "maxLength": 90000, "contentEncoding": "base64" },
+        "new_text_base64": { "type": "string", "maxLength": 90000, "contentEncoding": "base64" },
+        "expected_count": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 1 }
+      }
+    },
+    "finalize_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lease_id", "total_size_bytes", "entries", "original_entries", "receipt"],
+      "properties": {
+        "lease_id": { "$ref": "#/$defs/uuid" },
+        "content_hash": { "$ref": "#/$defs/sha256" },
+        "total_size_bytes": { "type": "integer", "minimum": 0 },
+        "entries": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/entry" } },
+        "original_entries": { "type": "array", "minItems": 1, "maxItems": 100000, "items": { "$ref": "#/$defs/entry" } },
+        "receipt": { "type": "string", "minLength": 1, "maxLength": 8192 },
+        "created_blob_hashes": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/sha256" } }
+      }
+    },
+    "abort_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lease_id"],
+      "properties": {
+        "lease_id": { "$ref": "#/$defs/uuid" },
+        "original_entries": { "type": "array", "minItems": 1, "maxItems": 100000, "items": { "$ref": "#/$defs/entry" } },
+        "receipt": { "type": "string", "minLength": 1, "maxLength": 8192 },
+        "created_blob_hashes": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/sha256" } }
+      }
+    },
+    "version_response": {
+      "type": "object",
+      "required": ["id", "dataset_id", "project_id", "version", "content_hash"]
+    }
+  }
+}

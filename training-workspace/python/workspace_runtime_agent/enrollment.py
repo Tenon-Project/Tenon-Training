@@ -1,0 +1,553 @@
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import platform
+import re
+import shutil
+import ssl
+import subprocess
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+from workspace_runtime_contracts import (
+    parse_runtime_host_capability,
+)
+
+
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+_CHECK_FIELDS = frozenset(
+    {
+        "container",
+        "non_root",
+        "cgroup_v2",
+        "disk_hard_quota",
+        "inode_quota",
+        "io_limit",
+        "network_namespace",
+        "reverse_proxy",
+        "reverse_tunnel",
+    }
+)
+_ARCHITECTURE_ALIASES = {
+    "amd64": "x86_64",
+    "x86_64": "x86_64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "loong64": "loongarch64",
+    "loongarch64": "loongarch64",
+}
+
+
+def _canonical_uuid(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} is invalid")
+    try:
+        canonical = str(uuid.UUID(value))
+    except ValueError as error:
+        raise ValueError(f"{field} is invalid") from error
+    if canonical != value:
+        raise ValueError(f"{field} is invalid")
+    return value
+
+
+def build_enrollment_csr(
+    host_id: str,
+    host_instance_id: str,
+) -> tuple[Ed25519PrivateKey, bytes]:
+    host = _canonical_uuid(host_id, "host_id")
+    instance = _canonical_uuid(host_instance_id, "host_instance_id")
+    key = Ed25519PrivateKey.generate()
+    uri = (
+        "spiffe://tenon/runtime/host/"
+        f"{host}/instance/{instance}"
+    )
+    csr = (
+        x509.CertificateSigningRequestBuilder()
+        .subject_name(
+            x509.Name(
+                [
+                    x509.NameAttribute(
+                        NameOID.COMMON_NAME,
+                        f"runtime-agent-{host}",
+                    )
+                ]
+            )
+        )
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.UniformResourceIdentifier(uri)]
+            ),
+            critical=False,
+        )
+        .sign(key, algorithm=None)
+    )
+    return key, csr.public_bytes(serialization.Encoding.PEM)
+
+
+def capability_report(
+    *,
+    host_id: str,
+    host_instance_id: str,
+    agent_version: str,
+    agent_digest: str,
+    architecture: str,
+    challenge: str,
+    storage_modes: tuple[str, ...],
+    reported_at: int,
+    checks: dict[str, bool],
+) -> dict[str, object]:
+    if set(checks) != _CHECK_FIELDS or any(
+        not isinstance(value, bool) for value in checks.values()
+    ):
+        raise ValueError("Runtime Host probe checks are invalid")
+    value = {
+        "schema_version": 1,
+        "contract": "runtime.v1",
+        "host_id": host_id,
+        "host_instance_id": host_instance_id,
+        "agent_version": agent_version,
+        "agent_digest": agent_digest,
+        "architecture": architecture,
+        "challenge": challenge,
+        "reported_at": reported_at,
+        **checks,
+        "storage_modes": list(storage_modes),
+    }
+    return parse_runtime_host_capability(value).to_dict()
+
+
+def probe_system(*, data_root: Path) -> dict[str, bool]:
+    if not data_root.is_absolute():
+        raise ValueError("Runtime data root must be absolute")
+    docker_ready = _command_succeeds(
+        ("docker", "info", "--format", "{{.ServerVersion}}")
+    )
+    controllers = _read_text(Path("/sys/fs/cgroup/cgroup.controllers"))
+    cgroup_v2 = bool(controllers)
+    return {
+        "container": docker_ready,
+        # The immutable, allowlisted Agent compiler always supplies a numeric
+        # non-root UID/GID to Workspace containers.
+        "non_root": docker_ready,
+        "cgroup_v2": cgroup_v2,
+        # Docker named volumes deliberately support every local Linux filesystem.
+        # They do not provide filesystem-level per-volume ENOSPC isolation.
+        "disk_hard_quota": False,
+        "inode_quota": False,
+        "io_limit": cgroup_v2 and "io" in controllers.split(),
+        "network_namespace": docker_ready and Path("/proc/self/ns/net").exists(),
+        "reverse_proxy": True,
+        "reverse_tunnel": True,
+    }
+
+
+def require_security_capabilities(
+    security_mode: str,
+    checks: dict[str, bool],
+) -> None:
+    if security_mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
+        raise ValueError("Runtime Host security mode is invalid")
+    if set(checks) != _CHECK_FIELDS or any(
+        not isinstance(value, bool) for value in checks.values()
+    ):
+        raise ValueError("Runtime Host security capability set is invalid")
+    base_required = {"container", "non_root", "cgroup_v2", "reverse_proxy"}
+    if any(not checks[field] for field in base_required):
+        raise ValueError("Runtime Host base capability check failed")
+    required = _CHECK_FIELDS - {"reverse_tunnel"}
+    if security_mode == "hostile_multi_tenant" and any(
+        not checks[field] for field in required
+    ):
+        raise ValueError("Runtime Host hard isolation capability check failed")
+
+
+def create_panel_ssl_context(
+    ca_file: str | Path | None = None,
+) -> ssl.SSLContext:
+    if ca_file is None:
+        return ssl.create_default_context()
+    path = Path(ca_file).expanduser()
+    if (
+        not path.is_absolute()
+        or path.is_symlink()
+        or not path.is_file()
+        or not 1 <= path.stat().st_size <= 1024 * 1024
+    ):
+        raise ValueError("Panel CA must be an absolute regular file")
+    try:
+        context = ssl.create_default_context(cafile=str(path))
+    except (OSError, ssl.SSLError) as error:
+        raise ValueError("Panel CA is invalid") from error
+    if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+        raise ValueError("Panel TLS verification is not enforced")
+    return context
+
+
+def enroll_runtime_host(
+    *,
+    panel_url: str,
+    enrollment: dict[str, object],
+    agent_version: str,
+    agent_digest: str,
+    output_dir: str | Path,
+    data_root: str | Path = "/srv/tenon/workspace-runtime",
+    panel_ca_file: str | Path | None = None,
+    exchange=None,
+    checks: dict[str, bool] | None = None,
+    clock=lambda: dt.datetime.now(dt.UTC),
+) -> dict[str, str]:
+    endpoint = _enrollment_endpoint(panel_url)
+    fields = {
+        "host_id",
+        "host_instance_id",
+        "architecture",
+        "storage_modes",
+        "token",
+        "challenge",
+        "expires_at",
+    }
+    if not isinstance(enrollment, dict) or set(enrollment) != fields:
+        raise ValueError("Runtime Host enrollment document is invalid")
+    host_id = _canonical_uuid(enrollment["host_id"], "host_id")
+    instance_id = _canonical_uuid(
+        enrollment["host_instance_id"], "host_instance_id"
+    )
+    if not isinstance(agent_digest, str) or not _DIGEST.fullmatch(agent_digest):
+        raise ValueError("Runtime Agent digest is invalid")
+    now = clock()
+    if not isinstance(now, dt.datetime) or now.tzinfo is None:
+        raise ValueError("Runtime enrollment clock must be timezone-aware")
+    try:
+        expires_at = dt.datetime.fromisoformat(enrollment["expires_at"])
+    except (TypeError, ValueError) as error:
+        raise ValueError("Runtime Host enrollment expiry is invalid") from error
+    if expires_at.tzinfo is None or expires_at <= now:
+        raise ValueError("Runtime Host enrollment is expired")
+    architecture = enrollment["architecture"]
+    if checks is None:
+        actual_architecture = _ARCHITECTURE_ALIASES.get(platform.machine().lower())
+        expected_architecture = _ARCHITECTURE_ALIASES.get(str(architecture).lower())
+        if actual_architecture is None or actual_architecture != expected_architecture:
+            raise ValueError("Runtime Host architecture differs from enrollment")
+        checks = probe_system(data_root=Path(data_root))
+    target, created = _prepare_output(Path(output_dir))
+    private_key, csr_pem = build_enrollment_csr(host_id, instance_id)
+    capability = capability_report(
+        host_id=host_id,
+        host_instance_id=instance_id,
+        agent_version=agent_version,
+        agent_digest=agent_digest,
+        architecture=architecture,
+        challenge=enrollment["challenge"],
+        storage_modes=tuple(enrollment["storage_modes"]),
+        reported_at=int(now.timestamp()),
+        checks=checks,
+    )
+    payload = {
+        "token": enrollment["token"],
+        "csr_pem": csr_pem.decode("ascii"),
+        "capability": capability,
+    }
+    try:
+        if exchange is None:
+            response = _https_exchange(
+                endpoint,
+                payload,
+                ssl_context=create_panel_ssl_context(panel_ca_file),
+            )
+        else:
+            response = exchange(endpoint, payload)
+        data = _validate_exchange_response(
+            response,
+            host_id=host_id,
+            host_instance_id=instance_id,
+            private_key=private_key,
+            now=now,
+        )
+        result = {
+            "WORKSPACE_RUNTIME_HOST_ID": host_id,
+            "WORKSPACE_RUNTIME_HOST_INSTANCE_ID": instance_id,
+            "WORKSPACE_RUNTIME_AGENT_DIGEST": agent_digest,
+            "WORKSPACE_GATEWAY_SERVER_NAME": data["gateway_server_name"],
+            "WORKSPACE_GATEWAY_HOST": data["gateway_control_host"],
+            "WORKSPACE_GATEWAY_CERTIFICATE_SHA256": data[
+                "gateway_certificate_sha256"
+            ],
+            "WORKSPACE_GATEWAY_CONTROL_PORT": str(data["gateway_control_port"]),
+            "WORKSPACE_RUNTIME_CA_FILE": str((target / "ca.pem").resolve()),
+            "WORKSPACE_AGENT_CERTIFICATE_FILE": str(
+                (target / "agent.pem").resolve()
+            ),
+            "WORKSPACE_AGENT_PRIVATE_KEY_FILE": str(
+                (target / "agent.key").resolve()
+            ),
+        }
+        files = {
+            "ca.pem": (data["ca_certificate_pem"].encode("ascii"), 0o644),
+            "agent.pem": (data["certificate_pem"].encode("ascii"), 0o644),
+            "agent.key": (
+                private_key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                ),
+                0o600,
+            ),
+            "workspace-runtime.env": (
+                ("\n".join(f"{key}={value}" for key, value in sorted(result.items())) + "\n").encode(),
+                0o600,
+            ),
+        }
+        for name, (content, mode) in files.items():
+            _exclusive_write(target / name, content, mode)
+        return result
+    except BaseException:
+        if created:
+            for child in target.iterdir():
+                child.unlink()
+            target.rmdir()
+        raise
+
+
+def _validate_exchange_response(
+    response,
+    *,
+    host_id,
+    host_instance_id,
+    private_key,
+    now,
+):
+    fields = {
+        "host_id",
+        "host_instance_id",
+        "certificate_pem",
+        "ca_certificate_pem",
+        "certificate_expires_at",
+        "gateway_server_name",
+        "gateway_control_host",
+        "gateway_certificate_sha256",
+        "gateway_control_port",
+    }
+    if (
+        not isinstance(response, dict)
+        or set(response) != {"data"}
+        or not isinstance(response["data"], dict)
+        or set(response["data"]) != fields
+    ):
+        raise ValueError("Runtime enrollment response fields are invalid")
+    data = response["data"]
+    if data["host_id"] != host_id or data["host_instance_id"] != host_instance_id:
+        raise ValueError("Runtime enrollment response identity differs")
+    if (
+        not isinstance(data["gateway_certificate_sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", data["gateway_certificate_sha256"])
+        or isinstance(data["gateway_control_port"], bool)
+        or not isinstance(data["gateway_control_port"], int)
+        or not 1 <= data["gateway_control_port"] <= 65535
+        or not isinstance(data["gateway_control_host"], str)
+        or not 1 <= len(data["gateway_control_host"]) <= 253
+        or any(character in data["gateway_control_host"] for character in "/?#@ \r\n")
+    ):
+        raise ValueError("Runtime Gateway identity is invalid")
+    certificate = x509.load_pem_x509_certificate(data["certificate_pem"].encode())
+    ca_certificate = x509.load_pem_x509_certificate(
+        data["ca_certificate_pem"].encode()
+    )
+    if not isinstance(certificate.public_key(), Ed25519PublicKey):
+        raise ValueError("Runtime Agent certificate key type is invalid")
+    if certificate.public_key().public_bytes_raw() != private_key.public_key().public_bytes_raw():
+        raise ValueError("Runtime Agent certificate key differs")
+    if certificate.issuer != ca_certificate.subject:
+        raise ValueError("Runtime Agent certificate issuer differs")
+    try:
+        ca_certificate.public_key().verify(
+            certificate.signature,
+            certificate.tbs_certificate_bytes,
+        )
+    except Exception as error:
+        raise ValueError("Runtime Agent certificate signature is invalid") from error
+    eku = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    if eku != x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]):
+        raise ValueError("Runtime Agent certificate usage is invalid")
+    expected_uri = (
+        "spiffe://tenon/runtime/host/"
+        f"{host_id}/instance/{host_instance_id}"
+    )
+    san = certificate.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName
+    ).value
+    if san.get_values_for_type(x509.UniformResourceIdentifier) != [expected_uri]:
+        raise ValueError("Runtime Agent certificate identity differs")
+    if certificate.not_valid_after_utc <= now:
+        raise ValueError("Runtime Agent certificate is expired")
+    return data
+
+
+def _enrollment_endpoint(panel_url: str) -> str:
+    parsed = urlsplit(str(panel_url or ""))
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Runtime Host enrollment requires a trusted HTTPS origin")
+    return panel_url.rstrip("/") + "/api/runtime/enroll"
+
+
+def _https_exchange(
+    url: str,
+    payload: dict[str, object],
+    *,
+    ssl_context: ssl.SSLContext,
+) -> dict[str, object]:
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=15,
+            context=ssl_context,
+        ) as response:
+            encoded = response.read(128 * 1024 + 1)
+            if response.status != 200 or len(encoded) > 128 * 1024:
+                raise RuntimeError("Runtime enrollment server response is invalid")
+    except (OSError, urllib.error.HTTPError) as error:
+        raise RuntimeError("Runtime enrollment request failed") from error
+    try:
+        value = json.loads(encoded)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("Runtime enrollment response is invalid") from error
+    if not isinstance(value, dict):
+        raise RuntimeError("Runtime enrollment response is invalid")
+    return value
+
+
+def _prepare_output(target: Path) -> tuple[Path, bool]:
+    target = target.expanduser()
+    if target.is_symlink():
+        raise ValueError("output_dir cannot be a symbolic link")
+    created = False
+    try:
+        target.mkdir(parents=True, mode=0o700)
+        created = True
+    except FileExistsError:
+        pass
+    if not target.is_dir() or target.is_symlink():
+        raise ValueError("output_dir must be a regular directory")
+    os.chmod(target, 0o700)
+    if any(target.iterdir()):
+        raise FileExistsError("refusing to overwrite Runtime Agent enrollment output")
+    return target, created
+
+
+def _exclusive_write(path: Path, value: bytes, mode: int) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(path, mode)
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        path.unlink(missing_ok=True)
+        raise
+
+
+def _command_succeeds(arguments: tuple[str, ...]) -> bool:
+    if shutil.which(arguments[0]) is None:
+        return False
+    try:
+        return subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+
+def _read_text(path: Path) -> str:
+    try:
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 64 * 1024:
+            return ""
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Enroll a Workspace Runtime Host")
+    parser.add_argument("--panel-url", required=True)
+    parser.add_argument("--enrollment-file", required=True, type=Path)
+    parser.add_argument("--agent-digest", required=True)
+    parser.add_argument("--agent-version", default="1.0.0")
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument(
+        "--data-root",
+        default=Path("/srv/tenon/workspace-runtime"),
+        type=Path,
+    )
+    parser.add_argument("--panel-ca-file", type=Path)
+    arguments = parser.parse_args()
+    if (
+        not arguments.enrollment_file.is_file()
+        or arguments.enrollment_file.is_symlink()
+        or arguments.enrollment_file.stat().st_size > 16 * 1024
+    ):
+        raise SystemExit("enrollment file is invalid")
+    enrollment = json.loads(arguments.enrollment_file.read_text(encoding="utf-8"))
+    enroll_runtime_host(
+        panel_url=arguments.panel_url,
+        enrollment=enrollment,
+        agent_version=arguments.agent_version,
+        agent_digest=arguments.agent_digest,
+        output_dir=arguments.output_dir,
+        data_root=arguments.data_root,
+        panel_ca_file=arguments.panel_ca_file,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = [
+    "build_enrollment_csr",
+    "capability_report",
+    "create_panel_ssl_context",
+    "enroll_runtime_host",
+    "probe_system",
+    "require_security_capabilities",
+]

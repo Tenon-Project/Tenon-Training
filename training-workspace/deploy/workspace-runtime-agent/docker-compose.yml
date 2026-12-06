@@ -1,0 +1,52 @@
+services:
+  workspace_runtime_agent:
+    image: ${WORKSPACE_RUNTIME_AGENT_IMAGE:?WORKSPACE_RUNTIME_AGENT_IMAGE must use an immutable sha256 digest}
+    restart: unless-stopped
+    command: ["python", "-m", "workspace_runtime_agent.main"]
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    # Runtime containers publish their IDE port to this host's 127.0.0.1.
+    # Sharing the host network keeps that port private while making it
+    # reachable by the reverse-tunnel Agent.
+    network_mode: host
+    pid: host
+    cgroup: host
+    env_file:
+      - ${WORKSPACE_RUNTIME_ENROLLMENT_DIR:?WORKSPACE_RUNTIME_ENROLLMENT_DIR is required}/workspace-runtime.env
+    environment:
+      WORKSPACE_RUNTIME_SECURITY_MODE: ${WORKSPACE_RUNTIME_SECURITY_MODE:-trusted_single_tenant}
+      WORKSPACE_RUNTIME_AGENT_VERSION: ${WORKSPACE_RUNTIME_AGENT_VERSION:-1.0.0}
+      WORKSPACE_RUNTIME_AGENT_IMAGE: ${WORKSPACE_RUNTIME_AGENT_IMAGE:?WORKSPACE_RUNTIME_AGENT_IMAGE must use an immutable sha256 digest}
+      WORKSPACE_RUNTIME_UPSTREAM_HOST: ${WORKSPACE_RUNTIME_UPSTREAM_HOST:-127.0.0.1}
+      WORKSPACE_RUNTIME_LOCAL_GIT_HOST_GATEWAY_HOST: ${WORKSPACE_RUNTIME_LOCAL_GIT_HOST_GATEWAY_HOST:-}
+      WORKSPACE_RUNTIME_DATA_ROOT: ${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH is required}
+      WORKSPACE_RUNTIME_IPC_VOLUME_NAME: ${WORKSPACE_RUNTIME_IPC_VOLUME_NAME:?WORKSPACE_RUNTIME_IPC_VOLUME_NAME is required}
+      WORKSPACE_RUNTIME_RECOVERY_MAX_BYTES: ${WORKSPACE_RUNTIME_RECOVERY_MAX_BYTES:-107374182400}
+      WORKSPACE_RUNTIME_IMAGE_CATALOG_FILE: /run/secrets/workspace_runtime_image_catalog
+      WORKSPACE_RUNTIME_CA_FILE: /run/secrets/workspace_runtime_ca
+      WORKSPACE_AGENT_CERTIFICATE_FILE: /run/secrets/workspace_agent_certificate
+      WORKSPACE_AGENT_PRIVATE_KEY_FILE: /run/secrets/workspace_agent_private_key
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - ${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH is required}:${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH is required}
+      - ${WORKSPACE_RUNTIME_ENROLLMENT_DIR:?WORKSPACE_RUNTIME_ENROLLMENT_DIR is required}/ca.pem:/run/secrets/workspace_runtime_ca:ro
+      - ${WORKSPACE_RUNTIME_ENROLLMENT_DIR:?WORKSPACE_RUNTIME_ENROLLMENT_DIR is required}/agent.pem:/run/secrets/workspace_agent_certificate:ro
+      - ${WORKSPACE_RUNTIME_ENROLLMENT_DIR:?WORKSPACE_RUNTIME_ENROLLMENT_DIR is required}/agent.key:/run/secrets/workspace_agent_private_key:ro
+      - ${WORKSPACE_RUNTIME_IMAGE_CATALOG_FILE:?WORKSPACE_RUNTIME_IMAGE_CATALOG_FILE is required}:/run/secrets/workspace_runtime_image_catalog:ro
+      - WorkspaceRuntime_ipc:/run/workspace-runtime-agent/ipc
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /run/workspace-runtime-agent:rw,noexec,nosuid,nodev,size=16m,mode=0700
+
+volumes:
+  WorkspaceRuntime_ipc:
+    name: ${WORKSPACE_RUNTIME_IPC_VOLUME_NAME:?WORKSPACE_RUNTIME_IPC_VOLUME_NAME is required}

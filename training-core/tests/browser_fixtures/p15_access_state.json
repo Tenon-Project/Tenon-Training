@@ -1,0 +1,18 @@
+{
+  "project": "dde1cda7-428b-42fc-94c3-e3d3c2e3b5e9",
+  "study": "9f740683-472b-4ad1-80d7-c7b0e55373db",
+  "role": 918025,
+  "member_id": 190983,
+  "membership_existed": false,
+  "before_permissions": [
+    "plugin.training-core.archive.read",
+    "plugin.training-core.experiment.read",
+    "plugin.training-core.project.read",
+    "plugin.training-core.report.read",
+    "plugin.training-core.tracking.read"
+  ],
+  "temporary_permission": "plugin.training-core.hpo.read",
+  "restore_pending": false,
+  "role_restored": true,
+  "membership_restored": true
+}

@@ -1,0 +1,49 @@
+"""训练核心切换 API v2 前的写模型 schema 门禁。"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Set
+
+
+_WRITE_CONCURRENCY_FIELDS: Mapping[str, frozenset[str]] = {
+    "ExperimentReport": frozenset({"version", "idempotency_key"}),
+    "RunSavedView": frozenset({"version", "idempotency_key"}),
+    "RunComparisonSet": frozenset({"version", "idempotency_key"}),
+    "TrainingJobAttempt": frozenset({"version"}),
+    "JobOutboxEvent": frozenset({"version", "idempotency_key"}),
+}
+
+
+def _assert_required_fields(
+    *,
+    source: Mapping[str, Set[str]],
+    source_name: str,
+) -> None:
+    for model_name, required_fields in _WRITE_CONCURRENCY_FIELDS.items():
+        actual_fields = source.get(model_name)
+        if actual_fields is None:
+            raise ValueError(f"{model_name} 缺少 V2 {source_name}定义")
+        missing = required_fields - frozenset(str(field) for field in actual_fields)
+        if missing:
+            raise ValueError(
+                f"{model_name} 的 V2 {source_name}缺少字段: {', '.join(sorted(missing))}",
+            )
+
+
+def assert_v2_write_schema(
+    *,
+    api_version: object,
+    models: Mapping[str, Set[str]],
+    migration_models: Mapping[str, Set[str]] | None = None,
+) -> None:
+    """拒绝缺少乐观并发和幂等字段的训练核心 API v2 切换。"""
+
+    if int(api_version) != 2:
+        return
+    _assert_required_fields(source=models, source_name="写模型")
+    if migration_models is None:
+        raise ValueError("V2 切换缺少写模型迁移快照")
+    _assert_required_fields(source=migration_models, source_name="迁移快照")
+
+
+__all__ = ("assert_v2_write_schema",)

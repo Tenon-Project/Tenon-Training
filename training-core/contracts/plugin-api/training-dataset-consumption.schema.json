@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training dataset consumption profile plugin API contracts",
+  "operations": [
+    "training.dataset.consumption.register",
+    "training.dataset.consumption.list"
+  ],
+  "plugin_api": [
+    {
+      "name": "training.dataset.consumption.register",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "payload"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "payload": { "$ref": "#/$defs/register_payload" }
+        }
+      },
+      "response_schema": { "$ref": "#/$defs/profile" }
+    },
+    {
+      "name": "training.dataset.consumption.list",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "dataset_version_id"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "dataset_version_id": { "$ref": "#/$defs/uuid" }
+        }
+      },
+      "response_schema": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/profile" }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": { "type": "string", "format": "uuid" },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user_id"],
+      "properties": {
+        "user_id": { "type": "integer", "minimum": 1 },
+        "username": { "type": "string", "maxLength": 150 },
+        "is_superuser": { "type": "boolean" }
+      }
+    },
+    "register_payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dataset_version_id",
+        "provider_plugin_id",
+        "template_id",
+        "display_name",
+        "data_entry_path",
+        "entrypoint",
+        "args"
+      ],
+      "properties": {
+        "dataset_version_id": { "$ref": "#/$defs/uuid" },
+        "provider_plugin_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" },
+        "template_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "data_entry_path": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "entrypoint": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "args": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "type": "string", "maxLength": 500 }
+        },
+        "environment_requirement": { "type": "string", "maxLength": 200 },
+        "validation_summary": { "type": "object" }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "dataset_version_id",
+        "provider_plugin_id",
+        "template_id",
+        "display_name",
+        "data_entry_path",
+        "entrypoint",
+        "args",
+        "environment_requirement",
+        "validation_summary"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "dataset_version_id": { "$ref": "#/$defs/uuid" },
+        "provider_plugin_id": { "type": "string", "maxLength": 80 },
+        "template_id": { "type": "string", "maxLength": 100 },
+        "display_name": { "type": "string", "maxLength": 160 },
+        "data_entry_path": { "type": "string", "maxLength": 500 },
+        "entrypoint": { "type": "string", "maxLength": 500 },
+        "args": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "type": "string", "maxLength": 500 }
+        },
+        "environment_requirement": { "type": "string", "maxLength": 200 },
+        "validation_summary": { "type": "object" }
+      }
+    }
+  }
+}

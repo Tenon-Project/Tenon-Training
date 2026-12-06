@@ -1,0 +1,139 @@
+"""Venv Runner 插件节点回传 action 测试。"""
+from __future__ import annotations
+
+import base64
+
+import pytest
+
+from backend.node_actions import handle_output, handle_state_changed
+from backend.services import state_cache
+
+
+class _Cache:
+    """插件测试用的声明式缓存命名空间工厂。"""
+
+    def __init__(self) -> None:
+        self.data: dict[tuple[str, tuple[tuple[str, object], ...]], object] = {}
+
+    @staticmethod
+    def _key(key):
+        return tuple(sorted(dict(key.fields).items()))
+
+    def namespace(self, name: str):
+        outer = self
+
+        class _Namespace:
+            def get(self, *, key, default=None):
+                return outer.data.get((name, outer._key(key)), default)
+
+            def set(self, *, key, value, ttl_seconds):
+                del ttl_seconds
+                outer.data[(name, outer._key(key))] = value
+
+            def delete(self, *, key):
+                outer.data.pop((name, outer._key(key)), None)
+
+        return _Namespace()
+
+
+class _Plugin:
+    """记录通用 operation 完成调用。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
+
+    def host_complete_node_operation(
+        self,
+        actor_context: dict,
+        request_id: str,
+        status: str,
+        result: dict,
+        error: str,
+    ) -> dict[str, object]:
+        """记录 completion。"""
+        self.calls.append((actor_context, request_id, status, result, error))
+        return {"updated": True, "status": status}
+
+
+@pytest.fixture(autouse=True)
+def isolated_cache():
+    """隔离节点输出缓存。"""
+    cache = _Cache()
+    state_cache.configure_cache_namespace(cache.namespace)
+    try:
+        yield cache
+    finally:
+        state_cache.reset_cache_namespace()
+
+
+def test_state_changed_completes_prepare_operation() -> None:
+    """ready 状态应完成 prepare operation。"""
+    plugin = _Plugin()
+    result = handle_state_changed(plugin, {
+        "request_id": "request-1",
+        "job_id": "job-1",
+        "phase": "prepare",
+        "status": "ready",
+        "timestamp": 10.5,
+    })
+
+    assert result["updated"] is True
+    assert plugin.calls[0][2] == "completed"
+    assert plugin.calls[0][3]["state"] == "ready"
+    assert plugin.calls[0][3]["last_heartbeat_ms"] == 10500
+
+
+def test_failed_probe_completes_operation_with_failed_workload_result() -> None:
+    """探针成功返回失败进程时 operation 应完成，由 monitor 解释进程终态。"""
+    plugin = _Plugin()
+
+    handle_state_changed(plugin, {
+        "request_id": "request-probe-failed",
+        "job_id": "job-1",
+        "phase": "probe",
+        "status": "failed",
+        "exit_code": 1,
+    })
+
+    assert plugin.calls[0][2] == "completed"
+    assert plugin.calls[0][3]["state"] == "failed"
+    assert plugin.calls[0][3]["exit_code"] == 1
+    assert plugin.calls[0][3]["ok"] is False
+
+
+def test_state_changed_rejects_unknown_fields() -> None:
+    """节点回传未知字段必须拒绝。"""
+    with pytest.raises(ValueError, match="unknown state_changed fields"):
+        handle_state_changed(_Plugin(), {
+            "request_id": "request-1",
+            "phase": "probe",
+            "status": "running",
+            "unexpected": True,
+        })
+
+
+def test_output_is_owned_by_plugin_cache() -> None:
+    """节点输出应写入插件缓存，而不是宿主公共缓存键。"""
+    raw = b"line-1\n"
+    result = handle_output(_Plugin(), {
+        "request_id": "request-1",
+        "job_id": "job-1",
+        "phase": "launch",
+        "stream": "stdout",
+        "seq": 0,
+        "bytes_b64": base64.b64encode(raw).decode("ascii"),
+    })
+
+    assert result["size_bytes"] == len(raw)
+    assert state_cache.read_node_output("request-1", "stdout") == raw
+
+
+def test_output_rejects_invalid_base64() -> None:
+    """非法输出编码必须拒绝。"""
+    with pytest.raises(ValueError, match="bytes_b64 is invalid"):
+        handle_output(_Plugin(), {
+            "request_id": "request-1",
+            "stream": "stdout",
+            "seq": 0,
+            "bytes_b64": "not-base64",
+        })

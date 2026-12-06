@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Managed snapshot source intent",
+  "name": "training.code_snapshot.source_spec",
+  "operation": "training.code_snapshot.source_spec",
+  "caller": "training-workspace",
+  "request_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "snapshot_id",
+      "snapshot_version",
+      "cleanup"
+    ],
+    "properties": {
+      "snapshot_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "snapshot_version": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "cleanup": {
+        "type": "boolean"
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "cleanup": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "snapshot_version": {
+              "const": 0
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "snapshot_version": {
+              "minimum": 1
+            }
+          }
+        }
+      }
+    ]
+  },
+  "response_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "snapshot_id",
+      "snapshot_version",
+      "cleanup",
+      "project_id",
+      "repository_id",
+      "actor_user_id",
+      "expires_at",
+      "namespace",
+      "key",
+      "repository_url"
+    ],
+    "properties": {
+      "snapshot_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "snapshot_version": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "cleanup": {
+        "type": "boolean"
+      },
+      "project_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "repository_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "actor_user_id": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "expires_at": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "namespace": {
+        "type": "string",
+        "pattern": "^project-"
+      },
+      "key": {
+        "type": "string",
+        "pattern": "^managed-snapshot-"
+      },
+      "repository_url": {
+        "type": "string"
+      }
+    }
+  },
+  "security": {
+    "setup": "Current trusted user/project scope, active account, project read permission, actual write/admin membership, non-archived project and current running snapshot version.",
+    "cleanup": "Only persisted cleanup/completed intents; does not require an active original user.",
+    "secrets": "No key material or claim identities in the response.",
+    "audit": "Source transitions and audit Outbox are committed in the same SDK transaction.",
+    "replay": "An identical accepted receipt does not change state, revision or audit; completed cleanup cannot be reopened.",
+    "cleanup_guard": "Worker cleanup checks and fences the snapshot revision in the same SDK transaction as its cleanup intent.",
+    "cleanup_failure": "Local target revocation and remote cleanup are both attempted; one failure must not skip the other. A deletion receipt must contain exactly one true boolean result and must not be stale."
+  }
+}

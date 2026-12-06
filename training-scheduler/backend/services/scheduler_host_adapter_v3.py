@@ -1,0 +1,554 @@
+"""Host-facing callbacks for the SDK V3 scheduler cycle."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+
+from src.plugin_sdk.workload import (
+    JobSpecForRunner,
+)
+
+from ..compute_resources import ComputePlacement, ComputeResources
+from ..repositories import SchedulerDataRepository
+from .fair_share_v3 import JobFairShareIdentity
+from .scheduler_ordering_v3 import CandidateFairShareIdentity
+from .scheduler_runner_envelope_v3 import (
+    RunnerGpuIndexBinding,
+    build_single_entry_runner_envelope,
+)
+from .scheduler_tick_v3 import (
+    AuthoritativeSingleNodeJob,
+    RetryableDispatchResolutionError,
+    RunnerSelection,
+    SingleEntryDispatchIntent,
+)
+
+
+def _text(
+    value: object,
+    *,
+    field_name: str,
+    maximum: int,
+    allow_empty: bool = False,
+) -> str:
+    if (
+        type(value) is not str
+        or value != value.strip()
+        or (not allow_empty and not value)
+        or len(value) > maximum
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+    ):
+        raise ValueError(f"{field_name} 无效")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{field_name} 必须是有效 UTF-8") from exc
+    return value
+
+
+def _exact_int(value: object, *, field_name: str, minimum: int, maximum: int) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{field_name} 无效")
+    return value
+
+
+def gpu_min_memory_bytes(gpu_request: Mapping[str, object]) -> int:
+    """Convert the training-core public GiB constraint to scheduler bytes."""
+    minimum_gib = _exact_int(
+        gpu_request.get("min_memory_gb", 0),
+        field_name="minimum gpu memory",
+        minimum=0,
+        maximum=1_000_000,
+    )
+    return minimum_gib * 1024**3
+
+
+def _string_tuple(value: object, *, field_name: str, maximum: int = 256) -> tuple[str, ...]:
+    if type(value) not in {list, tuple} or len(value) > maximum:
+        raise TypeError(f"{field_name} 必须是有界字符串数组")
+    return tuple(
+        _text(item, field_name=f"{field_name}[]", maximum=500, allow_empty=True)
+        for item in value
+    )
+
+
+class SchedulerHostAdapterV3:
+    """Translate stable Host ports into strict scheduler-cycle callbacks."""
+
+    __slots__ = (
+        "_plugin", "_repository", "_call_training_core", "_jobs", "_gpu_indices_by_node",
+    )
+
+    def __init__(
+        self,
+        plugin: object,
+        repository: SchedulerDataRepository,
+        *,
+        call_training_core: Callable[..., object],
+    ) -> None:
+        if type(repository) is not SchedulerDataRepository:
+            raise TypeError("repository 必须是精确 SchedulerDataRepository")
+        if not callable(call_training_core):
+            raise TypeError("call_training_core 必须可调用")
+        self._plugin = plugin
+        self._repository = repository
+        self._call_training_core = call_training_core
+        self._jobs: dict[str, dict[str, object]] = {}
+        self._gpu_indices_by_node: dict[str, dict[str, int]] = {}
+
+    def _job_payload(self, job_id: str) -> dict[str, object] | None:
+        job_text = _text(job_id, field_name="job_id", maximum=64)
+        if job_text in self._jobs:
+            return dict(self._jobs[job_text])
+        value = self._call_training_core("training.job.get", job_id=job_text)
+        if value is None:
+            return None
+        if type(value) is not dict:
+            raise TypeError("training.job.get 必须返回精确 dict")
+        payload = dict(value)
+        if payload.get("id") != job_text:
+            raise ValueError("training.job.get 任务身份不匹配")
+        if payload.get("code_snapshot_pending") is True:
+            # 代码镜像仍在物化：本轮无法派发，也不能当作任务消失或失败。
+            # 镜像就绪后 training-core 会重投队列，届时可正常解析。
+            return None
+        self._jobs[job_text] = payload
+        return dict(payload)
+
+    def _online_nodes(self) -> tuple[str, ...]:
+        return tuple(sorted(self._online_catalog()))
+
+    def _online_catalog(self) -> dict:
+        raw_nodes = self._plugin.get_inventory_nodes()
+        if type(raw_nodes) not in {tuple, list}:
+            raise TypeError("Host node catalog 必须返回 list 或 tuple")
+        return {
+            _text(node.node_id, field_name="online node uuid", maximum=64): node
+            for node in raw_nodes
+            if node.status == "online"
+        }
+
+    def _env_spec(self, payload: Mapping[str, object]) -> dict[str, object]:
+        raw = payload.get("env_preset_version_spec")
+        if type(raw) is dict and raw:
+            result = dict(raw)
+        else:
+            env_id = _text(
+                payload.get("env_preset_version_id"),
+                field_name="env_preset_version_id",
+                maximum=64,
+            )
+            resolved = self._call_training_core(
+                "training.env.resolve",
+                env_preset_version_id=env_id,
+            )
+            if type(resolved) is not dict:
+                raise TypeError("training.env.resolve 必须返回精确 dict")
+            spec_json = resolved.get("spec_json", {})
+            if type(spec_json) is not dict:
+                raise TypeError("training.env.resolve spec_json 必须是精确 dict")
+            result = {"kind": resolved.get("kind"), **dict(spec_json)}
+        _text(result.get("kind"), field_name="environment kind", maximum=32)
+        return result
+
+    @staticmethod
+    def _gpu_request(payload: Mapping[str, object]) -> dict[str, object]:
+        value = payload.get("gpu_request_json", payload.get("gpu_request"))
+        if type(value) is not dict:
+            raise TypeError("gpu_request 必须是精确 dict")
+        return dict(value)
+
+    @staticmethod
+    def _working_dir(payload: Mapping[str, object]) -> str:
+        value = payload.get("working_dir", "")
+        if value == "":
+            return "/"
+        return _text(value, field_name="working_dir", maximum=500)
+
+    @staticmethod
+    def _node_constraint(payload: Mapping[str, object]) -> tuple[str, ...]:
+        value = payload.get("node_constraint_json", payload.get("node_constraint", {}))
+        if type(value) is not dict:
+            raise TypeError("node_constraint 必须是精确 dict")
+        nodes = value.get("node_uuids", [])
+        if type(nodes) is not list:
+            raise TypeError("node_constraint.node_uuids 必须是精确 list")
+        normalized = tuple(sorted(
+            _text(node, field_name="node_constraint node", maximum=64)
+            for node in nodes
+        ))
+        if len(normalized) != len(set(normalized)):
+            raise ValueError("node_constraint.node_uuids 重复")
+        return normalized
+
+    def _project_online_nodes(
+        self,
+        payload: Mapping[str, object],
+        constrained_nodes: tuple[str, ...],
+        catalog: dict | None = None,
+    ) -> tuple[str, ...]:
+        online_nodes = self._online_nodes() if catalog is None else tuple(sorted(catalog))
+        pool_slug = _text(
+            payload.get("default_resource_pool_slug", ""),
+            field_name="default_resource_pool_slug",
+            maximum=64,
+            allow_empty=True,
+        )
+        if pool_slug:
+            pool = self._repository.get_resource_pool_by_slug(pool_slug)
+            if pool is None or not pool.enabled:
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+
+                raise JobNotDispatchableError("项目默认资源池不可用")
+            pool_nodes = frozenset(
+                node_uuid
+                for node_uuid, _note in self._repository.list_resource_pool_nodes(pool.id)
+            )
+            online_nodes = tuple(
+                node_uuid for node_uuid in online_nodes if node_uuid in pool_nodes
+            )
+            if not online_nodes:
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+
+                raise JobNotDispatchableError("项目默认资源池没有在线节点")
+            if set(constrained_nodes) - pool_nodes:
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+
+                raise JobNotDispatchableError("节点约束不属于项目默认资源池")
+        return online_nodes
+
+    @staticmethod
+    def _require_constrained_online(
+        constrained: tuple[str, ...], online: tuple[str, ...]
+    ) -> None:
+        """任务被钉在离线节点上时给出可恢复的跳过语义。
+
+        ``AuthoritativeSingleNodeJob.__post_init__`` 对「约束节点不在在线集合」
+        抛裸 ``ValueError``，会被派发准备的通用 except 打成失败并累计 attempts
+        （每个 tick 一次），最终只是把「重试中（第 N 次）」刷到一个无意义的大数。
+        与零在线节点、型号过滤为空一样，这里属于「等待节点上线」而非数据非法。
+        """
+        missing = set(constrained) - set(online)
+        if not missing:
+            return
+        from .scheduler_preparation_v3 import JobNotDispatchableError
+
+        raise JobNotDispatchableError(
+            f"任务指定的节点当前不在线: {','.join(sorted(missing))}"
+        )
+
+    @staticmethod
+    def _compute_request(payload: Mapping[str, object]) -> tuple[ComputeResources, str] | None:
+        constraint = payload.get("node_constraint_json", payload.get("node_constraint", {}))
+        if type(constraint) is not dict:
+            raise TypeError("node_constraint 必须是精确 dict")
+        if "compute" not in constraint:
+            return None
+        compute = constraint["compute"]
+        if type(compute) is not dict or set(compute) - {"cpu_cores", "memory_gib", "cpu_model"}:
+            raise TypeError("compute 资源规格无效")
+        return (
+            ComputeResources(
+                _exact_int(compute.get("cpu_cores"), field_name="cpu_cores", minimum=1, maximum=65536),
+                _exact_int(compute.get("memory_gib"), field_name="memory_gib", minimum=1, maximum=1048576) * 1024**3,
+            ),
+            _text(compute.get("cpu_model", ""), field_name="cpu_model", maximum=256, allow_empty=True),
+        )
+
+    def _placement(
+        self, payload: Mapping[str, object], constrained: tuple[str, ...],
+    ) -> tuple[tuple[str, ...], ComputePlacement | None]:
+        compute = self._compute_request(payload)
+        if compute is None:
+            online = self._project_online_nodes(payload, constrained)
+            if not online:
+                # 没有任何在线节点时同样属于可恢复的等待状态（节点上线后即可派发），
+                # 不能让空 tuple 变成后续 dataclass 校验的 TypeError。
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+
+                raise JobNotDispatchableError("当前没有在线节点可供派发")
+            self._require_constrained_online(constrained, online)
+            return online, None
+        request, model = compute
+        catalog = self._online_catalog()
+        online = self._project_online_nodes(payload, constrained, catalog)
+        self._require_constrained_online(constrained, online)
+        limits = tuple(
+            (node_id, ComputeResources(catalog[node_id].cpu_count, catalog[node_id].memory_bytes))
+            for node_id in online
+            if (not model or catalog[node_id].cpu_model.casefold() == model.casefold())
+            and (not constrained or node_id in constrained)
+        )
+        if not limits:
+            # compute 型号/节点约束过滤后没有可放置节点：这是「暂时无容量」而不是
+            # 数据非法。必须在这里给出可恢复的跳过语义，否则空 tuple 会一路传到
+            # AuthoritativeSingleNodeJob 变成 TypeError，被打成通用失败累计
+            # attempts 后永久静默（不再进入候选、也不再记日志）。
+            from .scheduler_preparation_v3 import JobNotDispatchableError
+
+            raise JobNotDispatchableError("没有满足 CPU 型号与节点约束的在线节点")
+        return online, ComputePlacement(request, limits)
+
+    def resolve_job(self, job_id: str) -> AuthoritativeSingleNodeJob | None:
+        payload = self._job_payload(job_id)
+        if payload is None:
+            return None
+        gpu = self._gpu_request(payload)
+        resolved_job_id = _text(payload.get("id"), field_name="job id", maximum=64)
+        project_id = _text(payload.get("project_id"), field_name="project id", maximum=64)
+        job_version = _exact_int(
+            payload.get("version"),
+            field_name="job version",
+            minimum=0,
+            maximum=2**63 - 1,
+        )
+        state = payload.get("state")
+        if type(state) is not str or state not in {"queued", "allocating"}:
+            from .scheduler_preparation_v3 import JobNotDispatchableError
+
+            # blocked_no_runner 等挂起态是 core 对账器的合法中间态：
+            # Runner 上线后会被转回 queued。用专用异常让调用方跳过本 tick
+            # 并降级日志，而不是按通用失败重试刷屏。
+            raise JobNotDispatchableError(
+                f"job state {state} 不可派发（等待 core 对账器恢复）"
+            )        # Core ensure 会先把 queued/vN 原子推进为 allocating/vN+1，Runner
+        # 不确定或进程重启后本地 QueueEntry 仍处于 allocating。重放必须重建
+        # ensure 前的逻辑快照，后续 Core ensure 会再次校验完整派发绑定。
+        if state == "allocating":
+            if job_version < 1:
+                raise ValueError("allocating job version 无效")
+            job_version -= 1
+        gpu_count = _exact_int(
+            gpu.get("count"),
+            field_name="gpu count",
+            minimum=1,
+            maximum=500,
+        )
+        gpu_vendor = _text(
+            gpu.get("vendor"),
+            field_name="gpu vendor",
+            maximum=32,
+        )
+        minimum_memory = gpu_min_memory_bytes(gpu)
+        constrained_nodes = self._node_constraint(payload)
+        if len(constrained_nodes) > 1:
+            raise RetryableDispatchResolutionError(
+                "多节点任务必须由 gang 调度协调器处理",
+            )
+        mig_profile = _text(
+            gpu.get("mig_profile", ""),
+            field_name="mig profile",
+            maximum=32,
+            allow_empty=True,
+        )
+        gpu_request_kind = gpu.get("kind") or "gpu"
+        if gpu_request_kind not in ("gpu", "cpu"):
+            raise RetryableDispatchResolutionError(
+                "任务资源请求 kind 只支持 gpu 或 cpu",
+            )
+        if gpu_request_kind == "cpu":
+            if gpu_count != 1 or gpu_vendor != "cpu" or minimum_memory != 0 or mig_profile:
+                raise RetryableDispatchResolutionError(
+                    "CPU 任务资源请求形态无效",
+                )
+        env = self._env_spec(payload)
+        runner_kind = payload.get("runner_kind") or env["kind"]
+        online_nodes, compute = self._placement(payload, constrained_nodes)
+        return AuthoritativeSingleNodeJob(
+            job_id=resolved_job_id,
+            project_id=project_id,
+            job_version=job_version,
+            state="queued",
+            runner_kind=runner_kind,
+            gpu_count=gpu_count,
+            gpu_vendor=gpu_vendor,
+            min_gpu_memory_bytes=minimum_memory,
+            online_node_uuids=online_nodes,
+            node_uuids=constrained_nodes,
+            mig_profile=mig_profile,
+            gpu_request_kind=gpu_request_kind,
+            gpu_model=_text(gpu.get("model", ""), field_name="GPU 型号", maximum=256, allow_empty=True),
+            compute=compute,
+        )
+
+    def resolve_runner(self, job: AuthoritativeSingleNodeJob) -> RunnerSelection | None:
+        if type(job) is not AuthoritativeSingleNodeJob:
+            raise TypeError("job 必须是精确 AuthoritativeSingleNodeJob")
+        plugin_id = self._plugin.host_resolve_runner(job.runner_kind)
+        if not plugin_id:
+            return None
+        return RunnerSelection(
+            job_id=job.job_id,
+            runner_kind=job.runner_kind,
+            runner_plugin_id=_text(plugin_id, field_name="runner plugin id", maximum=128),
+        )
+
+    def resolve_fair_share_identity(self, job_id: str) -> JobFairShareIdentity | None:
+        payload = self._job_payload(job_id)
+        if payload is None:
+            return None
+        return JobFairShareIdentity(
+            job_id=job_id,
+            submitted_by_user_id=_exact_int(
+                payload.get("submitted_by_user_id"),
+                field_name="submitted_by_user_id",
+                minimum=1,
+                maximum=2**63 - 1,
+            ),
+            project_id=_text(payload.get("project_id"), field_name="project_id", maximum=64),
+        )
+
+    def resolve_candidate_identity(self, job_id: str) -> CandidateFairShareIdentity | None:
+        identity = self.resolve_fair_share_identity(job_id)
+        if identity is None:
+            return None
+        return CandidateFairShareIdentity(
+            job_id=identity.job_id,
+            submitted_by_user_id=identity.submitted_by_user_id,
+            project_id=identity.project_id,
+        )
+
+    @staticmethod
+    def _gpu_index(accelerator_id: str) -> int:
+        raw = _text(accelerator_id, field_name="accelerator_id", maximum=128)
+        suffix = raw[4:] if raw.lower().startswith("gpu-") else raw
+        if not suffix.isdecimal():
+            raise ValueError("whole GPU accelerator_id 不能映射为 GPU index")
+        return _exact_int(int(suffix), field_name="gpu index", minimum=0, maximum=65_535)
+
+    def _physical_gpu_index(self, node_uuid: str, accelerator_id: str) -> int:
+        try:
+            return self._gpu_index(accelerator_id)
+        except ValueError:
+            pass
+        if node_uuid not in self._gpu_indices_by_node:
+            from .. import _query_node_accelerator_telemetry
+            from .inventory_live_v3 import telemetry_rows_to_gpu_indices
+
+            rows = _query_node_accelerator_telemetry(self._plugin, node_uuid)
+            self._gpu_indices_by_node[node_uuid] = telemetry_rows_to_gpu_indices(rows)
+        try:
+            return self._gpu_indices_by_node[node_uuid][accelerator_id]
+        except KeyError as exc:
+            raise ValueError("whole GPU accelerator_id 缺少可信物理 GPU index") from exc
+
+    def build_envelope(self, intent: SingleEntryDispatchIntent):
+        if type(intent) is not SingleEntryDispatchIntent:
+            raise TypeError("intent 必须是精确 SingleEntryDispatchIntent")
+        payload = self._job_payload(intent.job_id)
+        if payload is None:
+            raise LookupError("构建 Runner 信封时任务不存在")
+        env_spec = self._env_spec(payload)
+        compute = self._compute_request(payload)
+        if compute is not None:
+            resources, _ = compute
+            if intent.runner_kind == "docker":
+                env_spec["cpu_limit_cores"] = resources.cpu_count
+                env_spec["memory_limit_bytes"] = resources.memory_bytes
+            elif intent.runner_kind == "venv":
+                # CPU 限额只覆写资源上限字段；allow_insecure_fallback 及其审批
+                # 凭据属于预设层的安全授权，必须原样保留。若这里硬编码 False，
+                # 用户在预设里显式开启并完成审批后仍会被覆盖，节点缺少
+                # systemd-run 时会永久拒绝启动（表现为任务卡在 allocating）。
+                env_spec["isolation"] = {
+                    **dict(env_spec.get("isolation") or {}),
+                    "mode": "restricted",
+                    "cpu_limit_percent": resources.cpu_count * 100,
+                    "memory_limit_mb": resources.memory_bytes // 1024**2,
+                }
+            else:
+                raise ValueError("当前 Runner 不支持 CPU 和内存限额")
+        env_vars = payload.get("env_vars", {})
+        if type(env_vars) is not dict:
+            raise TypeError("env_vars 必须是精确 dict")
+        dataset_refs = payload.get("dataset_version_refs", [])
+        if type(dataset_refs) is not list or any(type(item) is not dict for item in dataset_refs):
+            raise TypeError("dataset_version_refs 必须是 dict list")
+        secret_bindings = payload.get("secret_bindings", [])
+        service_endpoints = payload.get("service_endpoints", [])
+        if type(secret_bindings) is not list or any(type(item) is not dict for item in secret_bindings):
+            raise TypeError("secret_bindings 必须是 dict list")
+        if type(service_endpoints) is not list or any(type(item) is not dict for item in service_endpoints):
+            raise TypeError("service_endpoints 必须是 dict list")
+        timeout_seconds = _exact_int(
+            payload.get("timeout_seconds", 0),
+            field_name="timeout_seconds",
+            minimum=0,
+            maximum=7 * 24 * 3600,
+        )
+        max_runtime_seconds = _exact_int(
+            payload.get("max_runtime_seconds", 0),
+            field_name="max_runtime_seconds",
+            minimum=0,
+            maximum=7 * 24 * 3600,
+        )
+        effective_timeout = timeout_seconds or max_runtime_seconds or 7 * 24 * 3600
+        # 提交人既进 job_spec（Runner 据此派生节点侧持久用户），也进信封的
+        # actor_context（宿主侧授权）。只解析一次，保证两处同源。
+        actor_user_id = _exact_int(
+            payload.get("submitted_by_user_id"),
+            field_name="submitted_by_user_id",
+            minimum=1,
+            maximum=2**63 - 1,
+        )
+        job_spec = JobSpecForRunner(
+            job_id=intent.job_id,
+            project_id=intent.project_id,
+            env_preset_version_spec=env_spec,
+            entrypoint=_text(payload.get("entrypoint"), field_name="entrypoint", maximum=500),
+            args=_string_tuple(payload.get("args", []), field_name="args"),
+            env_vars=tuple(sorted(
+                (
+                    _text(key, field_name="env key", maximum=128),
+                    _text(value, field_name="env value", maximum=4096, allow_empty=True),
+                )
+                for key, value in env_vars.items()
+            )),
+            working_dir=self._working_dir(payload),
+            timeout_seconds=effective_timeout,
+            repro_bundle=dict(payload.get("repro_bundle") or {}),
+            dataset_version_refs=tuple(dict(item) for item in dataset_refs),
+            secret_refs=_string_tuple(payload.get("secret_refs", []), field_name="secret_refs"),
+            secret_bindings=tuple(dict(item) for item in secret_bindings),
+            code_repo_ref=dict(payload.get("code_repo_ref") or {}),
+            service_endpoints=tuple(dict(item) for item in service_endpoints),
+            submitted_by_user_id=actor_user_id,
+        )
+        bindings: list[RunnerGpuIndexBinding] = []
+        for allocation in intent.allocations:
+            device = self._repository.get_gpu_device(allocation.gpu_device_id)
+            if device is None or device.node_uuid != intent.node_uuid:
+                raise ValueError("Runner 信封 GPU 设备不存在或节点不匹配")
+            bindings.append(RunnerGpuIndexBinding(
+                allocation.allocation_id,
+                allocation.gpu_device_id,
+                allocation.mig_slice_id,
+                intent.node_uuid,
+                self._physical_gpu_index(device.node_uuid, device.accelerator_id),
+            ))
+        return build_single_entry_runner_envelope(
+            intent,
+            job_spec,
+            tuple(bindings),
+            actor_user_id,
+        )
+
+    def deliver_core(self, api_name: str, payload: dict[str, object]) -> object:
+        return self._plugin.call_plugin_api("training-core", api_name, dict(payload))
+
+    def deliver_runner(
+        self,
+        plugin_id: str,
+        api_name: str,
+        delegation_reference: str,
+        payload: dict[str, object],
+    ) -> object:
+        return self._plugin.call_plugin_api_delegated(
+            plugin_id,
+            api_name,
+            delegation_reference,
+            f"training-dispatch:{payload.get('dispatch_id', '')}",
+            dict(payload),
+        )
+
+
+__all__ = ("SchedulerHostAdapterV3",)

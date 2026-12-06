@@ -1,0 +1,22 @@
+"""training-scheduler V3 沙箱边界回归。"""
+
+from pathlib import Path
+
+import yaml
+
+from src.apps.plugin.core.sandbox import PluginSandbox
+from src.apps.plugin.permissions import get_manifest_permission_names
+
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_v3_scheduler_backend_passes_sandbox_scan():
+    manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+
+    warnings = PluginSandbox().validate_plugin_code(
+        str(PLUGIN_ROOT),
+        get_manifest_permission_names(manifest),
+    )
+
+    assert warnings == []

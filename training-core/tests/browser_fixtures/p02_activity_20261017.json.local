@@ -1,0 +1,25 @@
+{
+  "id": 191029,
+  "username": "uiux_p02_activity_reader_1017",
+  "password": "qRqeVGTw5KP7BXHOArR7tNCXDEmAFid5Aa1!",
+  "role_id": 918044,
+  "projects": [
+    "35115a88-f8ec-4ec5-a185-7ff6699625c5",
+    "bc9254f3-f73e-4890-9676-833aaf23539c"
+  ],
+  "experiment_ids": [
+    "9086589e-e410-4967-90be-58e9ebf66847",
+    "b8305c2e-0f95-41ce-9a48-e60d4f116b68",
+    "57127473-4bcf-4d9a-a74a-2d290dbbad2f",
+    "9a489e12-a41d-483d-b695-c448367fbae3",
+    "0403dc4e-d992-40e4-9a1c-9ab9508ba42e",
+    "37ed0eb6-4997-42c3-97ff-722206a7f33c",
+    "ac99e26a-d869-4766-889f-7012aa91deca",
+    "54f2ea81-3023-4d52-a930-2e73ae1271d2",
+    "7a7f4803-40ef-4893-ba9d-dbb48e791af2",
+    "bb55a022-b008-4ecb-99fb-5bcffef26fce",
+    "b3624ba4-95a2-4401-9e31-06a63a96cf65",
+    "0516080e-44ae-4c73-bdf5-20453f32268b"
+  ],
+  "project_id": "35115a88-f8ec-4ec5-a185-7ff6699625c5"
+}

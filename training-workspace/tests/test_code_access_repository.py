@@ -1,0 +1,74 @@
+from pathlib import Path
+
+import pytest
+import yaml
+
+from src.plugin_sdk.data import CreateRecord, RecordKey
+from src.plugin_sdk.testing import FakeHost
+
+
+PROJECT = '123e4567-e89b-12d3-a456-426614174000'
+REPOSITORY = '22222222-2222-4222-8222-222222222222'
+
+
+def environment():
+    from backend.repositories.code_access import WorkspaceCodeAccessRepository
+    host = FakeHost(plugin_id='training-workspace')
+    models = yaml.safe_load((Path(__file__).resolve().parents[1] / 'plugin.yaml').read_text())['database_models']
+    for model in models:
+        if model['name'] not in {'Workspace', 'WorkspaceGitBinding', 'WorkspaceCodeAccessPolicy'}:
+            continue
+        access = model['access']
+        host.declare_model(model['name'], fields={key: value['type'] for key, value in model['fields'].items()},
+            operations=tuple(access['operations']), readable_fields=tuple(access['readable_fields']), writable_fields=tuple(access['writable_fields']),
+            filters={key: tuple(value) for key, value in access['filters'].items()}, ordering=tuple(access['ordering']),
+            version_field=access['concurrency']['version_field'], idempotency_field=access['concurrency']['idempotency_field'])
+    data = host.context().data
+    workspace = data.repository('Workspace').create(CreateRecord({'project_id': PROJECT, 'owner_user_id': 42, 'state': 'running', 'deleted_at': None}), idempotency_key='workspace')
+    data.repository('WorkspaceGitBinding').create(CreateRecord({'workspace_id': str(workspace.key.id), 'project_id': PROJECT,
+        'code_repository_id': REPOSITORY, 'deploy_key_state': 'active'}), idempotency_key='binding')
+    return data, WorkspaceCodeAccessRepository(data), str(workspace.key.id)
+
+
+def test_policy_updates_do_not_change_the_runtime_workspace_version():
+    data, repository, workspace = environment()
+    before = data.repository('Workspace').get(key=RecordKey(workspace)).version
+    fact = repository.workspaces(PROJECT, user_id=42)[0]
+    assert fact.access_version == 0
+    current = repository.begin(fact, role='read', version=1)
+    repository.complete(current, role='read', version=1, key_state='revoking')
+    assert data.repository('Workspace').get(key=RecordKey(workspace)).version == before
+    assert repository.workspaces(PROJECT, user_id=42)[0].applied_version == 1
+
+
+def test_old_revocation_cannot_complete_over_a_newer_write_policy():
+    _, repository, _ = environment()
+    original = repository.workspaces(PROJECT, user_id=42)[0]
+    old = repository.begin(original, role='read', version=1)
+    latest = repository.begin(old, role='write', version=2)
+    repository.complete(latest, role='write', version=2, key_state='pending')
+    repository.complete(old, role='read', version=1, key_state='revoking')
+    current = repository.workspaces(PROJECT, user_id=42)[0]
+    assert current.access_role == 'write'
+    assert current.applied_version == 2
+    assert repository.binding(current.workspace_id, PROJECT).fields['deploy_key_state'] == 'pending'
+
+
+def test_write_gate_requires_completed_matching_policy():
+    from backend.exceptions import WorkspaceConflictError
+    _, repository, workspace = environment()
+    with pytest.raises(WorkspaceConflictError):
+        repository.assert_writable(workspace, 1)
+    pending = repository.begin(repository.workspaces(PROJECT)[0], role='write', version=1)
+    with pytest.raises(WorkspaceConflictError):
+        repository.assert_writable(workspace, 1)
+    repository.complete(pending, role='write', version=1, key_state='active')
+    repository.assert_writable(workspace, 1)
+
+
+def test_unfinished_workspace_policy_is_requeued_even_when_scm_is_current():
+    _, repository, _ = environment()
+    current = repository.begin(repository.workspaces(PROJECT)[0], role='read', version=2)
+    assert repository.pending_users(PROJECT, 2) == {42}
+    repository.complete(current, role='read', version=2, key_state='revoking')
+    assert repository.pending_users(PROJECT, 2) == set()

@@ -1,0 +1,170 @@
+import { mount } from '@vue/test-utils'
+import { describe, expect, it } from 'vitest'
+import JobResourceSelector from '../../../frontend/components/JobResourceSelector.vue'
+
+const stubs = {
+  VAlert: { template: '<aside><slot /></aside>' },
+  VBtnToggle: {
+    inheritAttrs: false,
+    props: ['modelValue', 'mandatory', 'disabled', 'color'],
+    template: '<div><slot /></div>',
+  },
+  VCol: { template: '<div><slot /></div>' },
+  VBtn: {
+    inheritAttrs: false,
+    props: ['disabled', 'value'],
+    emits: ['click'],
+    template: '<button v-bind="$attrs" type="button" :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
+  },
+  VTable: { template: '<table><slot /></table>' },
+  VChip: { template: '<span><slot /></span>' },
+  VIcon: { template: '<i />' },
+  VRow: { template: '<div><slot /></div>' },
+  VSelect: {
+    inheritAttrs: false,
+    props: ['modelValue', 'disabled'],
+    template: '<select v-bind="$attrs" :disabled="disabled"><slot /></select>',
+  },
+  VTextField: { template: '<input />' },
+}
+
+describe('JobResourceSelector', () => {
+  it('disables GPU selection when the scheduler has no available inventory', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'gpu', gpuCount: 1, vendor: '', minMemoryGb: 0 },
+        capacity: {
+          total_gpus_by_vendor: {},
+          free_gpus_by_vendor: {},
+          total_gpus: 0,
+          free_gpus_total: 0,
+          by_node: [],
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('当前没有可调度的 GPU')
+    expect(wrapper.get('[data-test="gpu-count-select"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('renders model inventory without exposing the scheduler node name', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'gpu', gpuCount: 1, vendor: 'nvidia', minMemoryGb: 0 },
+        capacity: {
+          total_gpus_by_vendor: { nvidia: 1 },
+          free_gpus_by_vendor: { nvidia: 1 },
+          total_gpus: 1,
+          free_gpus_total: 1,
+          by_node: [{
+            devices: [{
+              vendor: 'nvidia',
+              model: 'H100',
+              memory_gb: 80,
+              busy: false,
+            }],
+          }],
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('H100')
+    expect(wrapper.text()).toContain('80 GB')
+    expect(wrapper.text()).toContain('容量摘要')
+    expect(wrapper.text()).not.toContain('node-a')
+  })
+
+  it('retains aggregate inventory when node details are unavailable', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'gpu', gpuCount: 1, vendor: 'nvidia', minMemoryGb: 0 },
+        capacity: {
+          total_gpus_by_vendor: { nvidia: 4 },
+          free_gpus_by_vendor: { nvidia: 4 },
+          total_gpus: 4,
+          free_gpus_total: 4,
+          by_node: [
+            { devices: [] },
+            { devices: [] },
+          ],
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('可用 GPU')
+    expect(wrapper.find('[data-test="node-checkbox"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="topology-mode"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('GPU-A')
+    expect(wrapper.text()).not.toContain('GPU-B')
+  })
+
+  it('changes the card count independently on each pinned node', async () => {
+    const device = { vendor: 'nvidia', model: 'H100', memory_gb: 80, busy: false }
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: {
+          kind: 'gpu', gpuCount: 1, vendor: 'nvidia', gpuModel: 'H100', minMemoryGb: 80, manualNodes: true,
+          nodes: [{ nodeId: 'node-a', gpuCount: 1 }, { nodeId: 'node-b', gpuCount: 1 }],
+        },
+        capacity: {
+          total_gpus_by_vendor: { nvidia: 3 }, free_gpus_by_vendor: { nvidia: 3 },
+          total_gpus: 3, free_gpus_total: 3,
+          by_node: [
+            { node_uuid: 'node-a', node_name: '节点甲', devices: [device] },
+            { node_uuid: 'node-b', node_name: '节点乙', devices: [device, device] },
+          ],
+        },
+      },
+      global: { stubs: { ...stubs, VSwitch: true } },
+    })
+
+    await wrapper.get('select[aria-label="节点乙 的 GPU 卡数"]').setValue('2')
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toMatchObject({
+      nodes: [{ nodeId: 'node-a', gpuCount: 1 }, { nodeId: 'node-b', gpuCount: 2 }],
+    })
+  })
+
+  it('renders CPU slot selection with hidden GPU fields and available node count', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'cpu', gpuCount: 1, vendor: '', minMemoryGb: 0 },
+        capacity: {
+          total_gpus_by_vendor: {},
+          free_gpus_by_vendor: {},
+          total_gpus: 0,
+          free_gpus_total: 0,
+          cpu_nodes: 2,
+          by_node: [],
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('CPU 任务 · 单节点执行槽')
+    expect(wrapper.text()).toContain('可用 CPU 节点')
+    expect(wrapper.find('[data-test="gpu-count-select"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('当前没有可调度的 GPU')
+  })
+
+  it('warns when no online node can schedule CPU jobs', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'cpu', gpuCount: 1, vendor: '', minMemoryGb: 0 },
+        capacity: {
+          total_gpus_by_vendor: {},
+          free_gpus_by_vendor: {},
+          total_gpus: 0,
+          free_gpus_total: 0,
+          cpu_nodes: 0,
+          by_node: [],
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('没有可调度 CPU 任务的在线节点')
+  })
+})

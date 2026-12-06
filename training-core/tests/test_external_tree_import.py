@@ -1,0 +1,535 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import base64
+import uuid
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from backend.dtos import ExternalTreeImportStart
+from backend.services import external_tree_import as service
+from backend.services.external_tree_import import normalize_import_entries
+from training_core_manifest_utils import effective_manifest
+
+import training_core_test_factories as F
+
+
+@pytest.fixture(autouse=True)
+def _declared_plugin(monkeypatch):
+    from src.apps.plugin.ports.external_archive_import import ExternalArchiveResultVerification
+    plugin = F.bind_declared_worker_plugin(monkeypatch)
+    monkeypatch.setattr(plugin, 'host_verify_external_archive_result',
+        lambda **kwargs: _proof_adapter().verify_result(ExternalArchiveResultVerification(
+            target_plugin_id='training-core', **kwargs)), raising=False)
+    return plugin
+
+
+def _proof_adapter():
+    from src.apps.plugin.core.external_archive_import_adapter import ExternalArchiveImportPortAdapter
+    return ExternalArchiveImportPortAdapter(downloader=None, storage=None,
+        signing_key=b'external-import-test-proof-key', clock=time.time)
+
+
+def _attest(payload):
+    lease = F.get_model('DatasetExternalImportLease').objects.get(id=payload['lease_id'])
+    originals = normalize_import_entries(payload['entries'])
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    proof = {'purpose': 'external-archive-result-v1', 'lease_id': str(lease.id),
+        'caller_plugin_id': lease.caller_plugin_id, 'target_plugin_id': 'training-core',
+        'project_id': str(lease.project_id), 'expires_at': int(lease.expires_at.timestamp()),
+        'entries_digest': digest([[item.path, item.blob_hash, item.size_bytes, item.object_key] for item in originals]),
+        'created_hashes_digest': digest(sorted(set(payload.get('created_blob_hashes') or ())))}
+    return {**payload, 'original_entries': payload['entries'],
+        'receipt': _proof_adapter()._result_codec.encode(proof)}
+
+
+def test_external_tree_import_models_are_declared():
+    models = {
+        item["name"]: item
+        for item in effective_manifest().get("database_models") or []
+    }
+
+    assert "DatasetExternalImportLease" in models
+    assert "DatasetBlobReference" in models
+    assert models["DatasetExternalImportLease"]["fields"]["lease_token_hash"]["unique"] is True
+    assert models["DatasetBlobReference"]["fields"]["blob_hash"]["primary_key"] is True
+
+
+def test_external_tree_import_plugin_apis_and_contract_are_declared():
+    manifest = effective_manifest()
+    api_names = {item["name"] for item in manifest.get("plugin_apis") or []}
+    assert {
+        "training.dataset.external_tree_import.start",
+        "training.dataset.external_tree_import.finalize",
+        "training.dataset.external_tree_import.abort",
+    }.issubset(api_names)
+    contract_path = (
+        Path(__file__).resolve().parents[1]
+        / "contracts/plugin-api/training-external-tree-import.schema.json"
+    )
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    assert contract["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert set(contract["operations"]) == {
+        "training.dataset.external_tree_import.start",
+        "training.dataset.external_tree_import.finalize",
+        "training.dataset.external_tree_import.abort",
+    }
+
+
+def test_external_tree_import_start_is_strict_and_frozen():
+    request = ExternalTreeImportStart(
+        project_id="11111111-1111-1111-1111-111111111111",
+        dataset_name="external-cars",
+        version="v1",
+        caller_plugin_id="sample-connector",
+        actor_user_id=801,
+        source_uri="external://connection/1/task/2",
+    )
+
+    with pytest.raises(Exception):
+        request.dataset_name = "mutated"
+
+
+def test_normalize_import_entries_rejects_duplicate_and_unsafe_paths():
+    valid = {
+        "path": "labels/train/a.txt",
+        "sha256": "a" * 64,
+        "size_bytes": 10,
+        "object_key": "plugin/training-core/cas/aa/" + "a" * 64,
+    }
+
+    with pytest.raises(ValueError, match="duplicate_import_path"):
+        normalize_import_entries((valid, dict(valid)))
+
+    with pytest.raises(ValueError, match="unsafe_import_path"):
+        normalize_import_entries((dict(valid, path="../escape.txt"),))
+
+
+def test_materialize_derived_text_entry_appends_inside_training_core_cas():
+    source = b"path: ./\ntrain: train.txt\nnames:\n  0: road-sign\n"
+    source_hash = hashlib.sha256(source).hexdigest()
+
+    class _StoragePlugin:
+        def __init__(self):
+            self.writes = []
+
+        def host_storage_read(self, key, **_kwargs):
+            assert key == f"cas/{source_hash[:2]}/{source_hash}"
+            return source
+
+        def host_storage_head(self, _key):
+            return None
+
+        def host_storage_write(self, key, data, **kwargs):
+            self.writes.append((key, bytes(data), kwargs))
+
+    plugin = _StoragePlugin()
+    entries, created = service.materialize_derived_import_entries(({
+        "path": "data.yaml",
+        "source_sha256": source_hash,
+        "source_object_key": f"plugin/training-core/cas/{source_hash[:2]}/{source_hash}",
+        "append_text_base64": base64.b64encode(b"val: train.txt\n").decode("ascii"),
+        "mime_type": "text/yaml",
+    },), plugin=plugin)
+
+    expected = source + b"val: train.txt\n"
+    expected_hash = hashlib.sha256(expected).hexdigest()
+    assert entries == ({
+        "path": "data.yaml",
+        "sha256": expected_hash,
+        "size_bytes": len(expected),
+        "object_key": f"plugin/training-core/cas/{expected_hash[:2]}/{expected_hash}",
+        "mime_type": "text/yaml",
+    },)
+    assert created == (expected_hash,)
+    assert plugin.writes == [(
+        f"cas/{expected_hash[:2]}/{expected_hash}",
+        expected,
+        {"content_type": "text/yaml"},
+    )]
+
+
+def test_materialize_derived_text_entry_applies_exact_replacements_before_append():
+    source = b"names:\n  0: road-sign\npath: .\ntrain: train.txt\n"
+    source_hash = hashlib.sha256(source).hexdigest()
+
+    class _StoragePlugin:
+        def __init__(self):
+            self.writes = []
+
+        def host_storage_read(self, key, **_kwargs):
+            assert key == f"cas/{source_hash[:2]}/{source_hash}"
+            return source
+
+        def host_storage_head(self, _key):
+            return None
+
+        def host_storage_write(self, key, data, **kwargs):
+            self.writes.append((key, bytes(data), kwargs))
+
+    plugin = _StoragePlugin()
+    entries, _created = service.materialize_derived_import_entries(({
+        "path": "data.yaml",
+        "source_sha256": source_hash,
+        "source_object_key": f"plugin/training-core/cas/{source_hash[:2]}/{source_hash}",
+        "text_replacements": [{
+            "old_text_base64": base64.b64encode(b"path: .\n").decode("ascii"),
+            "new_text_base64": base64.b64encode(b"").decode("ascii"),
+        }],
+        "append_text_base64": base64.b64encode(b"val: train.txt\n").decode("ascii"),
+        "mime_type": "text/yaml",
+    },), plugin=plugin)
+
+    expected = b"names:\n  0: road-sign\ntrain: train.txt\nval: train.txt\n"
+    expected_hash = hashlib.sha256(expected).hexdigest()
+    assert entries[0]["sha256"] == expected_hash
+    assert plugin.writes[0][1] == expected
+
+
+def test_materialize_derived_text_entry_replaces_exact_declared_count():
+    source = b"data/images/train/a.jpg\ndata/images/train/b.jpg\n"
+    source_hash = hashlib.sha256(source).hexdigest()
+
+    class _StoragePlugin:
+        def __init__(self):
+            self.writes = []
+
+        def host_storage_read(self, _key, **_kwargs):
+            return source
+
+        def host_storage_head(self, _key):
+            return None
+
+        def host_storage_write(self, key, data, **kwargs):
+            self.writes.append((key, bytes(data), kwargs))
+
+    plugin = _StoragePlugin()
+    entries, _created = service.materialize_derived_import_entries(({
+        "path": "train.txt",
+        "source_sha256": source_hash,
+        "source_object_key": f"plugin/training-core/cas/{source_hash[:2]}/{source_hash}",
+        "text_replacements": [{
+            "old_text_base64": base64.b64encode(b"data/images/").decode("ascii"),
+            "new_text_base64": base64.b64encode(b"./images/").decode("ascii"),
+            "expected_count": 2,
+        }],
+        "mime_type": "text/plain",
+    },), plugin=plugin)
+
+    expected = b"./images/train/a.jpg\n./images/train/b.jpg\n"
+    assert entries[0]["sha256"] == hashlib.sha256(expected).hexdigest()
+    assert plugin.writes[0][1] == expected
+
+
+def _entry(path: str, blob_hash: str = "a" * 64, size_bytes: int = 10):
+    return {
+        "path": path,
+        "sha256": blob_hash,
+        "size_bytes": size_bytes,
+        "object_key": f"plugin/training-core/cas/{blob_hash[:2]}/{blob_hash}",
+        "mime_type": "text/plain",
+    }
+
+
+def _content_hash(entries) -> str:
+    digest = hashlib.sha256()
+    for item in sorted(entries, key=lambda row: row["path"]):
+        digest.update(item["path"].encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(item["sha256"].encode("ascii"))
+        digest.update(b"\0")
+        digest.update(str(item["size_bytes"]).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_finalize_creates_one_version_and_deduplicated_blob_refs(monkeypatch):
+    project = F.make_project(owner_user_id=801, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": "signed-lease-token",
+        "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"],
+        "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"],
+        "expires_at": kwargs["expires_at"],
+    })
+    monkeypatch.setattr(
+        service,
+        "_write_import_manifest",
+        lambda **kwargs: f"manifests/external/{kwargs['content_hash']}.json",
+    )
+    started = service.start_external_tree_import(
+        F.actor(801),
+        ExternalTreeImportStart(
+            project_id=str(project.id),
+            dataset_name="external-cars",
+            version="v1",
+            caller_plugin_id="sample-connector",
+            actor_user_id=801,
+            source_uri="external://connection/1/task/2",
+        ),
+    )
+    entries = (_entry("data/a.txt"), _entry("data/b.txt"))
+    payload = {
+        "lease_id": started["lease_id"],
+        "content_hash": _content_hash(entries),
+        "total_size_bytes": 20,
+        "entries": entries,
+        "created_blob_hashes": ["a" * 64],
+    }
+
+    payload = _attest(payload)
+    foreign = _entry('private.txt', 'b' * 64)
+    for malicious in (
+        {**payload, 'entries': (foreign,), 'total_size_bytes': 10, 'content_hash': _content_hash((foreign,))},
+        {**payload, 'original_entries': (foreign,)},
+        {**payload, 'receipt': started['lease']},
+        {**payload, 'entries': ({'path': 'derived.txt', 'source_sha256': 'b' * 64,
+            'source_object_key': foreign['object_key'], 'append_text_base64': 'eA=='},)},
+    ):
+        with pytest.raises((PermissionError, ValueError, service.ValidationError)):
+            service.finalize_external_tree_import(F.actor(801), malicious)
+        assert not F.get_model('DatasetVersion').objects.filter(project_id=project.id).exists()
+        assert not F.get_model('DatasetFile').objects.exists()
+    with pytest.raises((PermissionError, ValueError, service.ValidationError)):
+        service.abort_external_tree_import(F.actor(801), started['lease_id'],
+            created_blob_hashes=('b' * 64,), original_entries=payload['original_entries'], receipt=payload['receipt'])
+    assert F.get_model('DatasetExternalImportLease').objects.get(id=started['lease_id']).status == 'issued'
+    first = service.finalize_external_tree_import(F.actor(801), payload)
+    second = service.finalize_external_tree_import(F.actor(801), payload)
+
+    DatasetFile = F.get_model("DatasetFile")
+    DatasetBlobReference = F.get_model("DatasetBlobReference")
+    DatasetVersion = F.get_model("DatasetVersion")
+    assert first.id == second.id
+    assert DatasetVersion.objects.filter(id=first.id).count() == 1
+    assert DatasetFile.objects.filter(version_id=first.id).count() == 2
+    assert DatasetBlobReference.objects.get(blob_hash="a" * 64).ref_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_finalize_rejects_wrong_actor_and_content_hash(monkeypatch):
+    project = F.make_project(owner_user_id=802, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": "signed-lease-token",
+        "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"],
+        "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"],
+        "expires_at": kwargs["expires_at"],
+    })
+    started = service.start_external_tree_import(
+        F.actor(802),
+        ExternalTreeImportStart(
+            project_id=str(project.id),
+            dataset_name="external-cars",
+            version="v1",
+            caller_plugin_id="sample-connector",
+            actor_user_id=802,
+            source_uri="external://connection/1/task/2",
+        ),
+    )
+    payload = {
+        "lease_id": started["lease_id"],
+        "content_hash": "f" * 64,
+        "total_size_bytes": 10,
+        "entries": (_entry("data/a.txt"),),
+        "created_blob_hashes": ["a" * 64],
+    }
+
+    payload = _attest(payload)
+    with pytest.raises(Exception, match="导入发起用户"):
+        service.finalize_external_tree_import(F.actor(803), payload)
+    with pytest.raises(Exception, match="content_hash"):
+        service.finalize_external_tree_import(F.actor(802), payload)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delete_version_decrements_blob_refs_and_removes_file_rows(monkeypatch):
+    project = F.make_project(owner_user_id=805, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": f"signed-{kwargs['lease_id']}",
+        "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"],
+        "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"],
+        "expires_at": kwargs["expires_at"],
+    })
+    monkeypatch.setattr(
+        service,
+        "_write_import_manifest",
+        lambda **kwargs: f"manifests/external/{kwargs['content_hash']}.json",
+    )
+    started = service.start_external_tree_import(
+        F.actor(805),
+        ExternalTreeImportStart(
+            project_id=str(project.id),
+            dataset_name="external-delete",
+            version="v1",
+            caller_plugin_id="sample-connector",
+            actor_user_id=805,
+            source_uri="external://connection/1/task/3",
+        ),
+    )
+    entries = (_entry("data/a.txt"),)
+    version = service.finalize_external_tree_import(F.actor(805), _attest({
+        "lease_id": started["lease_id"],
+        "content_hash": _content_hash(entries),
+        "total_size_bytes": 10,
+        "entries": entries,
+        "created_blob_hashes": ["a" * 64],
+    }))
+    from backend.services import dataset as dataset_service
+    monkeypatch.setattr(
+        dataset_service,
+        "_gate_decision",
+        lambda **kwargs: ("approved", SimpleNamespace(approval_id="approval-1")),
+    )
+    monkeypatch.setattr(dataset_service, "_enqueue_external_import_gc", lambda hashes: None)
+
+    dataset_service.delete_dataset_version(F.actor(805), version.id)
+
+    DatasetFile = F.get_model("DatasetFile")
+    DatasetBlobReference = F.get_model("DatasetBlobReference")
+    assert DatasetFile.objects.filter(version_id=version.id).count() == 0
+    assert DatasetBlobReference.objects.get(blob_hash="a" * 64).ref_count == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_finalize_rolls_back_rows_and_retains_gc_candidates_on_file_conflict(monkeypatch):
+    project = F.make_project(owner_user_id=806, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": f"signed-{kwargs['lease_id']}",
+        "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"],
+        "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"],
+        "expires_at": kwargs["expires_at"],
+    })
+    monkeypatch.setattr(service, "_write_import_manifest", lambda **kwargs: "manifests/external/test.json")
+    enqueued = []
+    monkeypatch.setattr(service, "_enqueue_gc", enqueued.append)
+    started = service.start_external_tree_import(
+        F.actor(806),
+        ExternalTreeImportStart(
+            project_id=str(project.id),
+            dataset_name="external-rollback",
+            version="v1",
+            caller_plugin_id="sample-connector",
+            actor_user_id=806,
+            source_uri="external://connection/1/task/4",
+        ),
+    )
+    from src.apps.plugin.core.data_repository import PluginDataRepository
+
+    original_create = PluginDataRepository._create
+
+    def fail_dataset_file_create(repository, grant, request):
+        if grant.name == "DatasetFile":
+            raise RuntimeError("file conflict")
+        return original_create(repository, grant, request)
+
+    monkeypatch.setattr(PluginDataRepository, "_create", fail_dataset_file_create)
+    entries = (_entry("data/a.txt"),)
+
+    with pytest.raises(RuntimeError, match="file conflict"):
+        service.finalize_external_tree_import(F.actor(806), _attest({
+            "lease_id": started["lease_id"],
+            "content_hash": _content_hash(entries),
+            "total_size_bytes": 10,
+            "entries": entries,
+            "created_blob_hashes": ["a" * 64],
+        }))
+
+    DatasetVersion = F.get_model("DatasetVersion")
+    DatasetBlobReference = F.get_model("DatasetBlobReference")
+    Lease = F.get_model("DatasetExternalImportLease")
+    lease = Lease.objects.get(id=started["lease_id"])
+    assert DatasetVersion.objects.filter(project_id=project.id).count() == 0
+    assert DatasetBlobReference.objects.count() == 0
+    assert lease.status == "aborted"
+    assert lease.candidate_blob_hashes_json == ["a" * 64]
+    assert enqueued == [started["lease_id"]]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_gc_never_deletes_blob_still_referenced_by_dataset_file(monkeypatch, _declared_plugin):
+    DatasetFile = F.get_model("DatasetFile")
+    DatasetFile.objects.create(
+        id=uuid.uuid4(),
+        version_id=uuid.uuid4(),
+        path="data/a.txt",
+        blob_hash="a" * 64,
+        size_bytes=10,
+        mime_type="text/plain",
+        is_symlink=False,
+        link_target="",
+    )
+    deleted = []
+    monkeypatch.setattr(
+        _declared_plugin, "host_storage_delete", deleted.append, raising=False,
+    )
+
+    result = service.dataset_external_import_gc_handler({"blob_hashes": ["a" * 64]})
+
+    assert result == {"deleted": 0, "retained": 1}
+    assert deleted == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_gc_deletes_unreferenced_aborted_lease_candidates(monkeypatch, _declared_plugin):
+    project = F.make_project(owner_user_id=807, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": f"signed-{kwargs['lease_id']}",
+        "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"],
+        "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"],
+        "expires_at": kwargs["expires_at"],
+    })
+    monkeypatch.setattr(service, "_enqueue_gc", lambda _lease_id: None)
+    started = service.start_external_tree_import(
+        F.actor(807),
+        ExternalTreeImportStart(
+            project_id=str(project.id),
+            dataset_name="external-gc",
+            version="v1",
+            caller_plugin_id="sample-connector",
+            actor_user_id=807,
+            source_uri="external://connection/1/task/5",
+        ),
+    )
+    blob_hash = "b" * 64
+    from datetime import timedelta
+    F.get_model('DatasetExternalImportLease').objects.filter(id=started['lease_id']).update(
+        expires_at=service._utcnow() - timedelta(seconds=1))
+    proof = _attest({'lease_id': started['lease_id'], 'entries': (_entry('data/b.txt', blob_hash),),
+        'created_blob_hashes': [blob_hash]})
+    with pytest.raises(service.Conflict, match='已过期'):
+        service.finalize_external_tree_import(F.actor(807), {**proof,
+            'total_size_bytes': 10, 'content_hash': _content_hash(proof['entries'])})
+    service.abort_external_tree_import(
+        F.actor(807),
+        started["lease_id"],
+        caller_plugin_id="sample-connector",
+        created_blob_hashes=(blob_hash,),
+        original_entries=proof['original_entries'], receipt=proof['receipt'],
+    )
+    deleted = []
+    monkeypatch.setattr(
+        _declared_plugin, "host_storage_delete", deleted.append, raising=False,
+    )
+
+    result = service.dataset_external_import_gc_handler({"lease_id": started["lease_id"]})
+
+    Lease = F.get_model("DatasetExternalImportLease")
+    lease = Lease.objects.get(id=started["lease_id"])
+    assert result == {"deleted": 1, "retained": 0}
+    assert deleted == [f"cas/{blob_hash[:2]}/{blob_hash}"]
+    assert lease.candidate_blob_hashes_json == []

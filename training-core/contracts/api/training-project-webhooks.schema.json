@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training project webhook requests",
+  "type": "object",
+  "$defs": {
+    "create": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "url"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "url": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "Validated by the host outbound webhook policy; private destinations and embedded credentials are rejected." },
+        "events": { "type": "array", "maxItems": 32, "items": { "type": "string", "maxLength": 80, "description": "An existing Training alert type." } },
+        "enabled": { "type": "boolean", "default": true }
+      }
+    },
+    "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._:-]+$" },
+    "webhook": {
+      "type": "object",
+      "required": ["id", "project_id", "name", "url", "events", "enabled"],
+      "properties": {
+        "id": { "type": "string", "format": "uuid" },
+        "project_id": { "type": "string", "format": "uuid" },
+        "name": { "$ref": "#/$defs/create/properties/name" },
+        "url": { "$ref": "#/$defs/create/properties/url" },
+        "events": { "$ref": "#/$defs/create/properties/events" },
+        "enabled": { "type": "boolean" }
+      }
+    }
+  },
+  "routes": [
+    {
+      "path": "projects/<uuid:project_id>/notifications/webhooks/create",
+      "methods": ["POST"],
+      "handler": "_r_notif_wh_create",
+      "request_schema": { "$ref": "#/$defs/create" },
+      "response_schema": { "$ref": "#/$defs/webhook" },
+      "optionalHeader": { "Idempotency-Key": "#/$defs/idempotencyKey" },
+      "required_permission": "plugin.training-core.project.admin",
+      "resourceCheck": "Final actor must manage the requested project.",
+      "idempotency": "The host SDK durable unique key is scoped by project and actor. The same key and payload returns the same resource with 201; a different payload returns 409. An absent header creates a new operation.",
+      "validation": "Unknown body fields and malformed values return 400 before repository writes."
+    },
+    {
+      "path": "projects/<uuid:project_id>/notifications/webhooks/<uuid:webhook_id>/update",
+      "methods": ["POST"],
+      "handler": "_r_notif_wh_update",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "$ref": "#/$defs/create/properties/name" },
+          "url": { "$ref": "#/$defs/create/properties/url" },
+          "events": { "$ref": "#/$defs/create/properties/events" },
+          "enabled": { "type": "boolean" }
+        }
+      },
+      "response_schema": { "$ref": "#/$defs/webhook" },
+      "required_permission": "plugin.training-core.project.admin",
+      "resourceCheck": "Project management and webhook ownership are both checked.",
+      "concurrency": "The existing repository update uses an expected version; conflicts return 409."
+    },
+    {
+      "path": "projects/<uuid:project_id>/notifications/webhooks/<uuid:webhook_id>/delete",
+      "methods": ["POST"],
+      "handler": "_r_notif_wh_delete",
+      "request_schema": { "type": "object", "additionalProperties": false },
+      "response_schema": {
+        "type": "object",
+        "required": ["deleted", "webhook_id"],
+        "properties": { "deleted": { "type": "boolean" }, "webhook_id": { "type": "string", "format": "uuid" } }
+      },
+      "required_permission": "plugin.training-core.project.admin",
+      "resourceCheck": "Project management and webhook ownership are both checked.",
+      "response": "deleted boolean and the requested webhook_id; an already absent resource returns deleted=false."
+    }
+  ]
+}

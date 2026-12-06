@@ -1,0 +1,1002 @@
+"""lifecycle — venv prepare/launch/signal/probe/log/cleanup orchestration."""
+from __future__ import annotations
+
+import json
+import shlex
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Callable, Mapping, Optional
+
+from src.plugin_sdk import Log
+
+
+NODE_VENV_PREPARE = "plugin:training-runner-venv:prepare"
+NODE_VENV_LAUNCH = "plugin:training-runner-venv:launch"
+NODE_VENV_SIGNAL = "plugin:training-runner-venv:signal"
+NODE_VENV_PROBE = "plugin:training-runner-venv:probe"
+NODE_VENV_CLEANUP = "plugin:training-runner-venv:cleanup"
+NODE_VENV_COLLECT = "plugin:training-runner-venv:collect"
+
+SIGNAL_TO_NODE_SIGNAL = {
+    "TERM": "TERM",
+    "KILL": "KILL",
+    "PAUSE": "PAUSE",
+    "RESUME": "RESUME",
+}
+
+DEFAULT_DISPATCH_TIMEOUT_SECONDS = 30
+DEFAULT_DISPATCH_POLL_INTERVAL_SECONDS = 0.5
+# 节点侧的 prepare 允许 `venv -m venv` 与 pip install 分别跑到 600s / 1800s；
+# Panel 侧统一用 30s 等待会让首次（无缓存）prepare 几乎必然超时，进而补偿成
+# 可重试失败、下一轮重建 venv —— 甚至与仍在节点上运行的 pip 争抢同一临时目录。
+# launch 只需等容器/进程创建，保持短超时以便尽早发现「未启动」。
+_DISPATCH_TIMEOUT_BY_ACTION = {
+    NODE_VENV_PREPARE: 1900,
+    NODE_VENV_LAUNCH: DEFAULT_DISPATCH_TIMEOUT_SECONDS,
+}
+SECRET_REDACTED_VALUE = "[REDACTED_SECRET]"
+_RUNTIME_LAUNCH_SPECS: dict[str, dict] = {}
+
+
+@dataclass
+class LifecycleDeps:
+    actor_context: dict
+    execute_command_on_node: Callable[..., object]
+    get_node_operation_result: Callable[[dict, str], dict]
+    publish_event: Callable[[str, dict], None]
+    dispatch_node_action: Optional[Callable[[dict, str, str, dict], dict]] = None
+    presign_requirements: Optional[Callable[[object], str]] = None
+    open_realtime_stream: Optional[Callable[[str, object], object]] = None
+    close_realtime_stream: Optional[Callable[[str], None]] = None
+    # —— 可选的按进程加速器采样控制（节点级，增强能力） ——
+    enable_gpu_sampling: Optional[Callable[..., None]] = None
+    """host_enable_per_process_gpu(actor, node_uuid, **kwargs)"""
+
+    disable_gpu_sampling: Optional[Callable[[dict, str], None]] = None
+    """host_disable_per_process_gpu(actor, node_uuid)"""
+
+    read_gpu_sampling: Optional[Callable[[dict, str], object]] = None
+    """host_get_per_process_gpu_config(actor, node_uuid)"""
+
+    dispatch_timeout_seconds: int = DEFAULT_DISPATCH_TIMEOUT_SECONDS
+    dispatch_poll_interval_seconds: float = DEFAULT_DISPATCH_POLL_INTERVAL_SECONDS
+    sleep: Callable[[float], None] = time.sleep
+    clock: Callable[[], float] = time.monotonic
+
+
+class VenvDispatchError(RuntimeError):
+    """Node venv action dispatch failed or timed out."""
+
+
+class VenvDispatchUncertainError(VenvDispatchError):
+    """外部进程可能仍存在，调用方不得自动重放 dispatch。"""
+
+
+class _VenvDispatchRejectedError(VenvDispatchError):
+    """节点明确拒绝请求，且确认未创建目标资源。"""
+
+
+@dataclass(frozen=True)
+class PrepHandleData:
+    handle_id: str
+    node_uuid: str
+
+
+@dataclass(frozen=True)
+class ExecHandleData:
+    handle_id: str
+    process_id: str
+    node_uuid: str
+    job_id: str
+    started_at_ms: int
+
+
+def do_prepare(
+    job,
+    allocation,
+    deps: LifecycleDeps,
+    *,
+    handle_id: str | None = None,
+    dispatch_id: str = "",
+    request_digest: str = "",
+) -> PrepHandleData:
+    from .venv_spec import build_venv_run_spec
+    from . import state_cache
+
+    req_url = deps.presign_requirements(job) if deps.presign_requirements is not None else None
+    spec = build_venv_run_spec(job, allocation, requirements_url=req_url)
+    handle_id = str(handle_id or uuid.uuid4())
+    spec_payload = spec.to_node_payload()
+    # prepare / launch 各自使用独立的 operation request_id，避免 v3 dispatch 下
+    # 两者共用 dispatch-<id> 造成 operation 结果互相串台。
+    # 后缀是跨端契约：节点 bundle 的 output 事件会剥离 `-launch` 还原 exec_handle
+    # （见 node/handler.py），两侧必须同步修改。
+    spec_payload["request_id"] = f"{handle_id}-prepare" if dispatch_id else handle_id
+    secret_env_keys = _secret_env_keys(job)
+    _store_runtime_launch_spec(handle_id, spec_payload, secret_env_keys)
+    state = {
+        "job_id": job.job_id,
+        "project_id": job.project_id,
+        "node_uuid": spec.node_uuid,
+        "spec": _redact_spec_env(spec_payload, secret_env_keys),
+        "secret_env_keys": list(secret_env_keys),
+        "collect_artifacts": spec_payload.get("collect_artifacts") is True,
+        "actor_context": dict(deps.actor_context or {}),
+        "created_at_ms": _now_ms(),
+    }
+    if dispatch_id:
+        state["dispatch_id"] = str(dispatch_id)
+        state["request_digest"] = str(request_digest)
+    try:
+        state_cache.save_prep_state(handle_id, state)
+    except Exception:
+        if dispatch_id:
+            _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
+        raise
+    # B1 修复：先 publish "preparing" 事件再 dispatch 节点命令。
+    # 订阅者收到 preparing 时表示"正在准备中"，而非"已准备完成"。
+    event_payload = {
+        "handle_id": handle_id,
+        "job_id": job.job_id,
+        "runner_kind": "venv",
+        "state": "preparing",
+        "ts": _now_ms(),
+    }
+    if not dispatch_id:
+        deps.publish_event("runner.exec.state_changed", event_payload)
+    else:
+        try:
+            deps.publish_event("runner.exec.state_changed", event_payload)
+        except Exception:
+            _pop_runtime_launch_spec(handle_id, secret_env_keys)
+            state_cache.delete_prep_state(handle_id)
+            raise
+    try:
+        _dispatch_and_wait(deps, state["actor_context"], spec.node_uuid, NODE_VENV_PREPARE, _prepare_payload(spec_payload))
+    except Exception:
+        # A4 修复：prepare 失败时清理 prep state，避免孤儿状态残留（TTL 1h）。
+        if dispatch_id:
+            try:
+                _pop_runtime_launch_spec(handle_id, secret_env_keys)
+            except Exception:
+                pass
+        try:
+            state_cache.delete_prep_state(handle_id)
+        except Exception as cleanup_exc:
+            Log.warning(
+                f"[training-runner-venv] prep state cleanup failed "
+                f"handle={handle_id}: {cleanup_exc}"
+            )
+        raise
+    return PrepHandleData(handle_id=handle_id, node_uuid=spec.node_uuid)
+
+
+def do_launch(
+    prep_handle_id: str,
+    deps: LifecycleDeps,
+    *,
+    exec_handle_id: str | None = None,
+    before_launch: Callable[[str], None] | None = None,
+) -> ExecHandleData:
+    from . import state_cache
+    from .monitor import add_active_exec
+
+    prep = state_cache.load_prep_state(prep_handle_id)
+    if prep is None:
+        raise VenvDispatchError(f"prep handle not found: {prep_handle_id}")
+
+    node_uuid = str(prep["node_uuid"])
+    job_id = str(prep["job_id"])
+    project_id = str(prep["project_id"])
+    secret_env_keys = tuple(str(k) for k in (prep.get("secret_env_keys") or ()))
+    actor = dict(prep.get("actor_context") or deps.actor_context or {})
+    dispatch_id = str(prep.get("dispatch_id") or "")
+    request_digest = str(prep.get("request_digest") or "")
+    is_v3_dispatch = exec_handle_id is not None
+    chosen_exec_handle_id = str(exec_handle_id or uuid.uuid4())
+    if exec_handle_id:
+        existing = state_cache.load_exec_state(chosen_exec_handle_id)
+        if existing is not None:
+            _validate_deterministic_exec_state(
+                existing,
+                exec_handle_id=chosen_exec_handle_id,
+                job_id=job_id,
+                node_uuid=node_uuid,
+                dispatch_id=dispatch_id,
+                request_digest=request_digest,
+            )
+            return ExecHandleData(
+                chosen_exec_handle_id,
+                existing["process_id"],
+                node_uuid,
+                job_id,
+                existing["started_at_ms"],
+            )
+
+    if before_launch is not None:
+        before_launch(chosen_exec_handle_id)
+    spec_payload = _pop_runtime_launch_spec(
+        prep_handle_id,
+        secret_env_keys,
+    ) or dict(prep.get("spec") or {})
+    exec_handle_id = chosen_exec_handle_id
+    # prepare 与 launch 必须使用不同的节点 operation request_id：两者共用
+    # 同一个 id 时，launch 轮询会读到 prepare 遗留的 completed/ready 结果
+    # （没有 pid），从而误判「process identity 不确定」并把该 dispatch 写成
+    # uncertain 永久禁止重放。exec_handle 本身仍保持 dispatch-<id> 作为执行身份。
+    spec_payload["request_id"] = (
+        f"{exec_handle_id}-launch" if is_v3_dispatch else exec_handle_id
+    )
+    try:
+        launch_result = _dispatch_and_wait(
+            deps,
+            actor,
+            node_uuid,
+            NODE_VENV_LAUNCH,
+            _launch_payload(spec_payload),
+            uncertain_after_dispatch_attempt=is_v3_dispatch or before_launch is not None,
+        )
+    except Exception:
+        if is_v3_dispatch:
+            try:
+                state_cache.delete_prep_state(prep_handle_id)
+            except Exception:
+                pass
+        raise
+    process_id = (
+        _extract_v3_process_id(launch_result)
+        if is_v3_dispatch
+        else _extract_process_id(launch_result)
+    )
+    if not process_id:
+        if is_v3_dispatch or before_launch is not None:
+            raise VenvDispatchUncertainError(
+                "Venv launch 已接受但 process identity 不确定"
+            )
+        raise VenvDispatchError(f"venv launch returned no process_id: {launch_result!r}")
+
+    started_at_ms = _now_ms()
+    exec_state = {
+        "handle_id": exec_handle_id,
+        "process_id": process_id,
+        "node_uuid": node_uuid,
+        "job_id": job_id,
+        "project_id": project_id,
+        "started_at_ms": started_at_ms,
+        "actor_context": actor,
+        "last_known_state": "running",
+        "collect_artifacts": spec_payload.get("collect_artifacts") is True,
+        "exit_code": None,
+        "spec": _redact_spec_env(spec_payload, secret_env_keys),
+        "secret_env_keys": list(secret_env_keys),
+    }
+    if dispatch_id:
+        exec_state["dispatch_id"] = dispatch_id
+        exec_state["request_digest"] = request_digest
+    try:
+        state_cache.save_exec_state(exec_handle_id, exec_state)
+    except Exception as state_exc:
+        if not is_v3_dispatch:
+            raise
+        try:
+            _dispatch_and_wait(
+                deps,
+                actor,
+                node_uuid,
+                NODE_VENV_CLEANUP,
+                {
+                    "request_id": exec_handle_id,
+                    "job_id": job_id,
+                    "retain_artifacts": False,
+                },
+            )
+        except Exception as cleanup_exc:
+            raise VenvDispatchUncertainError(
+                "Venv 已启动但 exec state 与清理结果不确定"
+            ) from cleanup_exc
+        try:
+            state_cache.delete_prep_state(prep_handle_id)
+        except Exception:
+            pass
+        raise VenvDispatchError(
+            "Venv exec state 写入失败，进程已清理"
+        ) from state_exc
+    if not is_v3_dispatch:
+        state_cache.delete_prep_state(prep_handle_id)
+        add_active_exec(exec_handle_id)
+    else:
+        try:
+            state_cache.delete_prep_state(prep_handle_id)
+        except Exception as exc:
+            Log.warning(
+                f"[training-runner-venv] delete prep state failed "
+                f"handle={prep_handle_id}: {exc}"
+            )
+        try:
+            add_active_exec(exec_handle_id)
+        except Exception as exc:
+            Log.warning(
+                f"[training-runner-venv] active exec registry update failed "
+                f"handle={exec_handle_id}: {exc}"
+            )
+
+    if deps.open_realtime_stream is not None:
+        for stream in ("stdout", "stderr"):
+            try:
+                deps.open_realtime_stream(f"jobs/{job_id}/{stream}", actor)
+            except Exception as exc:
+                Log.warning(
+                    f"[training-runner-venv] realtime stream open failed "
+                    f"job={job_id} stream={stream}: {exc}"
+                )
+
+    _enable_gpu_sampling_if_available(deps, actor, node_uuid, job_id)
+
+    event_payload = {
+        "handle_id": exec_handle_id,
+        "job_id": job_id,
+        "runner_kind": "venv",
+        "state": "running",
+        "started_at": started_at_ms // 1000,
+        "ts": started_at_ms,
+    }
+    if not is_v3_dispatch:
+        deps.publish_event("runner.exec.state_changed", event_payload)
+    else:
+        try:
+            deps.publish_event("runner.exec.state_changed", event_payload)
+        except Exception as exc:
+            Log.warning(
+                f"[training-runner-venv] running event publish failed "
+                f"handle={exec_handle_id}: {exc}"
+            )
+    return ExecHandleData(exec_handle_id, process_id, node_uuid, job_id, started_at_ms)
+
+
+def _validate_deterministic_exec_state(
+    state: object,
+    *,
+    exec_handle_id: str,
+    job_id: str,
+    node_uuid: str,
+    dispatch_id: str,
+    request_digest: str,
+) -> None:
+    valid_states = {"running", "paused", "completed", "failed", "killed"}
+    if (
+        type(state) is not dict
+        or type(state.get("handle_id")) is not str
+        or state["handle_id"] != exec_handle_id
+        or type(state.get("process_id")) is not str
+        or not state["process_id"].strip()
+        or type(state.get("job_id")) is not str
+        or state["job_id"] != job_id
+        or type(state.get("node_uuid")) is not str
+        or state["node_uuid"] != node_uuid
+        or type(state.get("started_at_ms")) is not int
+        or state["started_at_ms"] <= 0
+        or type(state.get("last_known_state")) is not str
+        or state["last_known_state"] not in valid_states
+        or type(state.get("dispatch_id")) is not str
+        or state["dispatch_id"] != dispatch_id
+        or type(state.get("request_digest")) is not str
+        or state["request_digest"] != request_digest
+    ):
+        raise VenvDispatchUncertainError(
+            "deterministic exec state 无法证明既有执行身份"
+        )
+
+
+def _secret_env_keys(job) -> tuple[str, ...]:
+    keys = [
+        str(ref)
+        for ref in (job.secret_refs or ())
+        if str(ref).strip()
+    ]
+    for binding in (job.secret_bindings or ()):
+        env_name = str(binding.env_name or '').strip()
+        if env_name and env_name not in keys:
+            keys.append(env_name)
+    if "SM_TRACKING_TOKEN" not in keys:
+        keys.append("SM_TRACKING_TOKEN")
+    return tuple(keys)
+
+
+def _store_runtime_launch_spec(handle_id: str, spec_payload: dict, secret_env_keys: tuple[str, ...]) -> None:
+    if secret_env_keys:
+        _RUNTIME_LAUNCH_SPECS[str(handle_id)] = dict(spec_payload or {})
+
+
+def _pop_runtime_launch_spec(handle_id: str, secret_env_keys: tuple[str, ...]) -> Optional[dict]:
+    payload = _RUNTIME_LAUNCH_SPECS.pop(str(handle_id), None)
+    if payload is None and secret_env_keys:
+        raise VenvDispatchError("runtime Secret payload missing; refusing to launch with redacted env")
+    return dict(payload) if isinstance(payload, dict) else None
+
+
+def _redact_spec_env(spec_payload: dict, secret_env_keys: tuple[str, ...]) -> dict:
+    redacted = dict(spec_payload or {})
+    if "input_file_refs" in redacted:
+        redacted["input_file_refs"] = [
+            {**item, "presigned_url": SECRET_REDACTED_VALUE} for item in redacted["input_file_refs"]
+        ]
+    if redacted.get("code_repo_ref"):
+        redacted["code_repo_ref"] = {**redacted["code_repo_ref"], "presigned_url": SECRET_REDACTED_VALUE}
+    if not secret_env_keys:
+        return redacted
+    key_set = set(secret_env_keys)
+    env = []
+    for item in redacted.get("env") or ():
+        if not isinstance(item, dict):
+            continue
+        copied = dict(item)
+        if str(copied.get("key") or "") in key_set:
+            copied["value"] = SECRET_REDACTED_VALUE
+        env.append(copied)
+    redacted["env"] = env
+    return redacted
+
+
+def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
+    from src.plugin_sdk.workload import ALLOWED_SIGNALS
+    from . import state_cache
+
+    if signal not in ALLOWED_SIGNALS:
+        raise ValueError(f"signal 非法: {signal!r}")
+    exec_state = state_cache.load_exec_state(exec_handle_id)
+    if exec_state is None:
+        return
+    last_state = str(exec_state.get("last_known_state") or "")
+    if last_state in ("completed", "failed", "killed") and signal in ("TERM", "KILL"):
+        return
+
+    actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
+    payload = {
+        "request_id": exec_handle_id,
+        "job_id": str(exec_state.get("job_id") or ""),
+        "pid": _pid_value(str(exec_state.get("process_id") or "")),
+        "signal": SIGNAL_TO_NODE_SIGNAL[signal],
+    }
+    try:
+        _dispatch_and_wait(deps, actor, str(exec_state["node_uuid"]), NODE_VENV_SIGNAL, payload)
+    except VenvDispatchError as exc:
+        msg = str(exc).lower()
+        if any(s in msg for s in ("no such process", "not running", "already exited")):
+            return
+        raise
+    if signal == "PAUSE":
+        state_cache.update_exec_state(exec_handle_id, last_known_state="paused")
+    if signal == "RESUME":
+        state_cache.update_exec_state(exec_handle_id, last_known_state="running")
+
+
+def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
+    from .monitor import _parse_probe_state
+    from . import state_cache
+
+    exec_state = state_cache.load_exec_state(exec_handle_id)
+    if exec_state is None:
+        return {"state": "killed", "exit_code": 137, "last_heartbeat": None}
+    last_state = str(exec_state.get("last_known_state") or "running")
+    if last_state in ("completed", "failed", "killed"):
+        return {
+            "state": last_state,
+            "exit_code": exec_state.get("exit_code"),
+            "last_heartbeat": exec_state.get("last_heartbeat_ms"),
+        }
+
+    actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
+    payload = {
+        "request_id": exec_handle_id,
+        "job_id": str(exec_state.get("job_id") or ""),
+        "pid": _pid_value(str(exec_state.get("process_id") or "")),
+    }
+    try:
+        probe = _dispatch_and_wait(deps, actor, str(exec_state["node_uuid"]), NODE_VENV_PROBE, payload)
+    except VenvDispatchError:
+        return {"state": last_state, "exit_code": None, "last_heartbeat": None}
+    state, exit_code = _parse_probe_state(probe or {})
+    state_cache.update_exec_state(
+        exec_handle_id,
+        last_known_state=state,
+        exit_code=exit_code,
+        last_heartbeat_ms=probe.get("last_heartbeat_ms") if isinstance(probe, dict) else None,
+    )
+    return {"state": state, "exit_code": exit_code, "last_heartbeat": probe.get("last_heartbeat_ms")}
+
+
+def do_collect_logs(exec_handle_id: str, since_offset: int, deps: LifecycleDeps, *, stream: str = "stdout") -> dict:
+    """从插件自有节点输出缓存读取日志。"""
+    from . import state_cache
+
+    if since_offset < 0:
+        raise ValueError("since_offset 必须 >= 0")
+    if stream not in ("stdout", "stderr"):
+        raise ValueError(f"stream 必须是 stdout/stderr: {stream!r}")
+    exec_state = state_cache.load_exec_state(exec_handle_id)
+    if exec_state is None:
+        return {"stream": stream, "offset": since_offset, "data": b""}
+    job_id = str(exec_state.get("job_id") or "")
+    if not job_id:
+        raise VenvDispatchError("exec state missing job_id")
+
+    del deps
+    data = state_cache.read_node_output(exec_handle_id, stream, since_offset)
+    if data:
+        state_cache.save_log_offset(exec_handle_id, stream, since_offset + len(data))
+    return {"stream": stream, "offset": since_offset, "data": data}
+
+
+def _enable_gpu_sampling_if_available(
+    deps: LifecycleDeps,
+    actor: dict,
+    node_uuid: str,
+    job_id: str,
+) -> None:
+    """训练进程启动成功后确保节点按进程加速器采样已开启（尽力而为）。"""
+    if deps.enable_gpu_sampling is None or deps.read_gpu_sampling is None:
+        return
+    from .gpu_sampling import ensure_sampling_enabled, node_has_other_active_job
+
+    ensure_sampling_enabled(
+        actor_context=actor,
+        node_uuid=node_uuid,
+        job_id=job_id,
+        enable=deps.enable_gpu_sampling,
+        read_config=deps.read_gpu_sampling,
+        is_node_busy=node_has_other_active_job,
+    )
+
+
+def _release_gpu_sampling_if_available(
+    deps: LifecycleDeps,
+    actor: dict,
+    node_uuid: str,
+    job_id: str,
+) -> None:
+    """任务清理后在节点空闲时关闭采样（尽力而为）。"""
+    if deps.disable_gpu_sampling is None or not node_uuid:
+        return
+    from .gpu_sampling import node_has_other_active_job, release_sampling
+
+    release_sampling(
+        actor_context=actor,
+        node_uuid=node_uuid,
+        job_id=job_id,
+        disable=deps.disable_gpu_sampling,
+        is_node_busy=node_has_other_active_job,
+    )
+
+
+def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps) -> bool:
+    from . import state_cache
+    from .monitor import remove_active_exec
+
+    exec_state = state_cache.load_exec_state(exec_handle_id)
+    if exec_state is None:
+        return True
+    cleanup_errors: list[str] = []
+    try:
+        remove_active_exec(exec_handle_id)
+    except Exception as exc:
+        Log.warning(
+            f"[training-runner-venv] remove_active_exec failed "
+            f"handle={exec_handle_id}: {exc}"
+        )
+        cleanup_errors.append(f"remove_active_exec_failed: {exc}")
+
+    job_id = str(exec_state.get("job_id") or "")
+    actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
+    if deps.close_realtime_stream is not None and job_id:
+        for stream in ("stdout", "stderr"):
+            try:
+                deps.close_realtime_stream(f"jobs/{job_id}/{stream}")
+            except Exception as exc:
+                Log.warning(
+                    f"[training-runner-venv] realtime stream close failed "
+                    f"job={job_id} stream={stream}: {exc}"
+                )
+
+    payload = {
+        "request_id": exec_handle_id,
+        "job_id": str(exec_state.get("job_id") or ""),
+        "retain_artifacts": bool(retain_artifacts),
+    }
+    try:
+        _dispatch_and_wait(deps, actor, str(exec_state.get("node_uuid") or ""), NODE_VENV_CLEANUP, payload)
+    except VenvDispatchError as exc:
+        Log.error(
+            f"[training-runner-venv] cleanup dispatch failed "
+            f"handle={exec_handle_id}: {exc}"
+        )
+        cleanup_errors.append(f"node_cleanup_failed: {exc}")
+    state_cache.delete_exec_state(exec_handle_id)
+    state_cache.delete_log_offsets(exec_handle_id)
+
+    # 进程已清理，若节点上再无其它任务则关闭按进程加速器采样。
+    _release_gpu_sampling_if_available(
+        deps, actor, str(exec_state.get("node_uuid") or ""), job_id,
+    )
+
+    event_payload = _cleanup_event_payload(
+        exec_state,
+        exec_handle_id=exec_handle_id,
+        retain_artifacts=retain_artifacts,
+    )
+    if cleanup_errors:
+        event_payload.update({
+            "error_code": "runner.cleanup_failed",
+            "error_summary": "; ".join(cleanup_errors),
+        })
+        _publish_cleanup_event(deps, "runner.cleanup.failed", event_payload)
+    else:
+        _publish_cleanup_event(deps, "runner.cleanup.completed", event_payload)
+    return not cleanup_errors
+
+
+def do_replay_cleanup(
+    payload: Mapping[str, object],
+    deps: LifecycleDeps,
+) -> dict[str, object]:
+    """按 cleanup failed 事件载荷重放 Venv 清理动作。
+
+    Venv cleanup 失败后 exec state 可能已经被删除，重放动作必须使用
+    失败事件中的 job/node/process 标识重新请求节点清理，而不是依赖缓存。
+    """
+    from . import state_cache
+    from .monitor import remove_active_exec
+
+    exec_handle_id = _payload_text(payload, "exec_handle_id") or _payload_text(payload, "handle_id")
+    job_id = _payload_text(payload, "job_id")
+    project_id = _payload_text(payload, "project_id")
+    node_uuid = _payload_text(payload, "node_uuid")
+    process_id = _payload_text(payload, "process_id")
+    retain_artifacts = _payload_bool(payload, "retain_artifacts")
+    actor = {"user_id": int(payload.get("actor_user_id") or 0)}
+    cleanup_errors: list[str] = []
+
+    if not job_id or not node_uuid:
+        raise VenvDispatchError("cleanup replay requires job_id and node_uuid")
+
+    if exec_handle_id:
+        try:
+            remove_active_exec(exec_handle_id)
+        except Exception as exc:
+            Log.warning(
+                f"[training-runner-venv] replay remove_active_exec failed "
+                f"handle={exec_handle_id}: {exc}"
+            )
+            cleanup_errors.append(f"remove_active_exec_failed: {exc}")
+
+    if deps.close_realtime_stream is not None:
+        for stream in ("stdout", "stderr"):
+            try:
+                deps.close_realtime_stream(f"jobs/{job_id}/{stream}")
+            except Exception as exc:
+                Log.warning(
+                    f"[training-runner-venv] replay close realtime stream failed "
+                    f"job={job_id} stream={stream}: {exc}"
+                )
+
+    cleanup_payload = {
+        "request_id": exec_handle_id or f"cleanup-replay:{job_id}",
+        "job_id": job_id,
+        "retain_artifacts": retain_artifacts,
+    }
+    try:
+        _dispatch_and_wait(deps, actor, node_uuid, NODE_VENV_CLEANUP, cleanup_payload)
+    except VenvDispatchError as exc:
+        Log.error(
+            f"[training-runner-venv] replay cleanup dispatch failed "
+            f"handle={exec_handle_id}: {exc}"
+        )
+        cleanup_errors.append(f"node_cleanup_failed: {exc}")
+
+    if exec_handle_id:
+        state_cache.delete_exec_state(exec_handle_id)
+        state_cache.delete_log_offsets(exec_handle_id)
+
+    event_payload = _cleanup_event_payload(
+        {
+            "job_id": job_id,
+            "project_id": project_id,
+            "node_uuid": node_uuid,
+            "process_id": process_id,
+        },
+        exec_handle_id=exec_handle_id or f"cleanup-replay:{job_id}",
+        retain_artifacts=retain_artifacts,
+    )
+    event_payload.update({
+        "replayed": True,
+        "replay_of_event_id": _payload_text(payload, "cleanup_event_id"),
+        "approval_id": _payload_text(payload, "approval_id"),
+        "requested_by_user_id": int(payload.get("actor_user_id") or 0),
+        "idempotency_key": _payload_text(payload, "idempotency_key"),
+    })
+    if cleanup_errors:
+        event_payload.update({
+            "error_code": "runner.cleanup_failed",
+            "error_summary": "; ".join(cleanup_errors),
+        })
+        _publish_cleanup_event(deps, "runner.cleanup.failed", event_payload)
+        return {"replayed": False, "event": "runner.cleanup.failed", "errors": list(cleanup_errors)}
+
+    _publish_cleanup_event(deps, "runner.cleanup.completed", event_payload)
+    return {"replayed": True, "event": "runner.cleanup.completed", "errors": []}
+
+
+def _payload_text(payload: Mapping[str, object], key: str) -> str:
+    """从 cleanup replay payload 中读取短文本字段。"""
+    return str(payload.get(key) or "").strip()
+
+
+def _payload_bool(payload: Mapping[str, object], key: str) -> bool:
+    """从 cleanup replay payload 中读取布尔字段。"""
+    value = payload.get(key)
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _dispatch_and_wait(
+    deps: LifecycleDeps,
+    actor: dict,
+    node_uuid: str,
+    action: str,
+    payload: dict,
+    *,
+    uncertain_after_dispatch_attempt: bool = False,
+) -> dict:
+    try:
+        if deps.dispatch_node_action is not None:
+            dispatched = deps.dispatch_node_action(
+                actor,
+                node_uuid,
+                action,
+                payload or {},
+            )
+        else:
+            command = _node_action_command(action, payload or {})
+            dispatched = deps.execute_command_on_node(
+                node_uuid=node_uuid,
+                shell=command,
+                base_path="/",
+                timeout_seconds=_DISPATCH_TIMEOUT_BY_ACTION.get(
+                    action, deps.dispatch_timeout_seconds
+                ),
+                capture_stdout=True,
+                actor_context=actor,
+            )
+    except Exception as exc:
+        if uncertain_after_dispatch_attempt:
+            raise VenvDispatchUncertainError(
+                f"{action} dispatch 结果不确定"
+            ) from exc
+        raise
+    immediate = _coerce_mapping(dispatched)
+    request_id = str(immediate.get("request_id") or immediate.get("handle_id") or "").strip()
+    if not request_id:
+        return immediate
+    wait_seconds = _DISPATCH_TIMEOUT_BY_ACTION.get(
+        action, deps.dispatch_timeout_seconds
+    )
+    deadline = deps.clock() + max(1, int(wait_seconds))
+    try:
+        while True:
+            result = deps.get_node_operation_result(actor, request_id) or {}
+            status = str(result.get("status") or "").lower()
+            if status == "completed":
+                payload_result = (
+                    result.get("result")
+                    or immediate.get("result")
+                    or {}
+                )
+                if (
+                    action != NODE_VENV_PROBE
+                    and isinstance(payload_result, dict)
+                    and payload_result.get("ok") is False
+                ):
+                    raise _VenvDispatchRejectedError(
+                        f"{action} failed: "
+                        f"{payload_result.get('message') or payload_result}"
+                    )
+                return payload_result if isinstance(payload_result, dict) else {}
+            if status == "failed":
+                raise _VenvDispatchRejectedError(
+                    f"{action} failed: {result.get('error') or result}"
+                )
+            if status not in ("pending", "running", ""):
+                raise VenvDispatchError(
+                    f"{action} unexpected status: {status!r}"
+                )
+            if deps.clock() >= deadline:
+                raise VenvDispatchError(
+                    f"{action} timeout after {wait_seconds}s "
+                    f"(request_id={request_id})"
+                )
+            deps.sleep(deps.dispatch_poll_interval_seconds)
+    except _VenvDispatchRejectedError:
+        raise
+    except VenvDispatchUncertainError:
+        raise
+    except Exception as exc:
+        if uncertain_after_dispatch_attempt:
+            raise VenvDispatchUncertainError(
+                f"{action} request 结果不确定"
+            ) from exc
+        raise
+
+
+def _cleanup_event_payload(
+    exec_state: dict[str, object],
+    *,
+    exec_handle_id: str,
+    retain_artifacts: bool,
+) -> dict[str, object]:
+    """构造 Venv cleanup 事件载荷，避免把完整运行 spec 写入事件流。"""
+    return {
+        "runner_kind": "venv",
+        "source_plugin": "training-runner-venv",
+        "exec_handle_id": str(exec_handle_id),
+        "handle_id": str(exec_handle_id),
+        "job_id": str(exec_state.get("job_id") or ""),
+        "project_id": str(exec_state.get("project_id") or ""),
+        "node_uuid": str(exec_state.get("node_uuid") or ""),
+        "process_id": str(exec_state.get("process_id") or ""),
+        "retain_artifacts": bool(retain_artifacts),
+        "ts": _now_ms(),
+    }
+
+
+def _publish_cleanup_event(
+    deps: LifecycleDeps,
+    event_name: str,
+    payload: dict[str, object],
+) -> None:
+    """发布 cleanup 事件；发布失败只记日志，不影响资源清理结束。"""
+    try:
+        deps.publish_event(event_name, payload)
+    except Exception as exc:
+        Log.warning(
+            f"[training-runner-venv] cleanup event publish failed "
+            f"event={event_name}: {exc}"
+        )
+
+
+def _node_action_command(action: str, payload: dict) -> str:
+    body = json.dumps({"action": action, "payload": payload}, ensure_ascii=False, sort_keys=True)
+    return f"tenon-node-action {shlex.quote(body)}"
+
+
+def _prepare_payload(spec_payload: dict) -> dict:
+    fields = (
+        "request_id",
+        "job_id",
+        "python_version",
+        "requirements_url",
+        "requirements_sha256",
+        "wheelhouse_url",
+        "wheelhouse_sha256",
+        "venv_archive_url",
+        "venv_archive_sha256",
+        "cache_key",
+        "dataset_version_refs",
+    )
+    return {
+        **({"input_file_refs": spec_payload["input_file_refs"]} if spec_payload.get("input_file_refs") else {}),
+        **({"code_repo_ref": spec_payload["code_repo_ref"]} if spec_payload.get("code_repo_ref") else {}),
+        **{field: spec_payload.get(field, [] if field == "dataset_version_refs" else "") for field in fields},
+    }
+
+
+def _launch_payload(spec_payload: dict) -> dict:
+    fields = (
+        "request_id",
+        "job_id",
+        "entrypoint",
+        "args",
+        "env",
+        "working_dir",
+        "gpu_indices",
+        "timeout_seconds",
+        "isolation",
+        "user_identity",
+    )
+    return {
+        **({"collect_artifacts": True} if spec_payload.get("collect_artifacts") is True else {}),
+        # user_identity 缺省是 ""（旧 spec / 关闭持久 home）：空串同样下发，
+        # 节点侧把它当「回退旧行为」处理。
+        **{field: spec_payload.get(field, [] if field in ("args", "env", "gpu_indices") else "") for field in fields},
+    }
+
+
+def _coerce_mapping(value) -> dict:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, Mapping):
+        return dict(value)
+    return {}
+
+
+def _extract_process_id(result) -> str:
+    if not isinstance(result, dict):
+        return ""
+    for key in ("process_id", "pid", "process", "id"):
+        value = result.get(key)
+        if isinstance(value, int) and value > 0:
+            return f"pid:{value}"
+        if isinstance(value, str) and value.strip():
+            return value.strip() if value.startswith("pid:") else f"pid:{value.strip()}"
+    return ""
+
+
+def _extract_v3_process_id(result) -> str:
+    """把 V3 process identity 规范化为 ``pid:<positive decimal>``。"""
+
+    def normalize(value: object) -> str:
+        if type(value) is int:
+            return f"pid:{value}" if value > 0 else ""
+        if type(value) is not str or not value or value != value.strip():
+            return ""
+        decimal = value[4:] if value.startswith("pid:") else value
+        if not decimal or any(character not in "0123456789" for character in decimal):
+            return ""
+        try:
+            pid = int(decimal)
+        except ValueError:
+            return ""
+        return f"pid:{pid}" if pid > 0 else ""
+
+    if type(result) is not dict:
+        return ""
+    for key in ("process_id", "pid", "process", "id"):
+        process_id = normalize(result.get(key))
+        if process_id:
+            return process_id
+    return ""
+
+
+def _pid_value(process_id: str) -> int:
+    value = str(process_id or '').strip()
+    if value.startswith('pid:'):
+        value = value[4:]
+    try:
+        pid = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(pid, 0)
+
+
+def _as_bytes(value) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace")
+    return b""
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+__all__ = [
+    "LifecycleDeps",
+    "VenvDispatchError",
+    "PrepHandleData",
+    "ExecHandleData",
+    "do_prepare",
+    "do_launch",
+    "do_signal",
+    "do_probe",
+    "do_collect_logs",
+    "do_cleanup",
+    "do_replay_cleanup",
+    "NODE_VENV_PREPARE",
+    "NODE_VENV_LAUNCH",
+    "NODE_VENV_SIGNAL",
+    "NODE_VENV_PROBE",
+    "NODE_VENV_CLEANUP",
+]

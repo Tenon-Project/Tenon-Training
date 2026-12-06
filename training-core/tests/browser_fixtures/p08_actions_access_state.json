@@ -1,0 +1,17 @@
+{
+  "project": "66c00f28-53c0-4988-80e7-5b362f73feb7",
+  "role": 918025,
+  "member_id": 190983,
+  "membership_existed": false,
+  "before_permissions": [
+    "plugin.training-core.archive.read",
+    "plugin.training-core.experiment.read",
+    "plugin.training-core.project.read",
+    "plugin.training-core.report.read",
+    "plugin.training-core.tracking.read"
+  ],
+  "temporary_permission": "plugin.training-core.dataset.read",
+  "restore_pending": false,
+  "role_restored": true,
+  "membership_restored": true
+}

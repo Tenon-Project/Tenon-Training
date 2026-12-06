@@ -1,0 +1,100 @@
+{
+  "id": "training-runner-venv",
+  "name": "Training Runner Venv Node Runtime",
+  "version": "0.1.10",
+  "description": "由 Panel 插件打包下发的 Venv Runner 节点运行时。",
+  "permissions": [
+    "node.action",
+    "node.action.critical",
+    "runtime.workspace",
+    "runtime.process",
+    "runtime.artifact.download",
+    "runtime.artifact.upload",
+    "runtime.user.managed"
+  ],
+  "runtime_capabilities": [
+    "workspace",
+    "artifact.download",
+    "artifact.upload",
+    "archive.extract",
+    "process.exec",
+    "process.managed",
+    "process.isolation",
+    "user.managed"
+  ],
+  "node_actions": [
+    {
+      "name": "prepare",
+      "handler": "handle_prepare",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 3600
+    },
+    {
+      "name": "launch",
+      "handler": "handle_launch",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 12,
+      "channel": "command",
+      "timeout_seconds": 60
+    },
+    {
+      "name": "signal",
+      "handler": "handle_signal",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 6,
+      "channel": "command"
+    },
+    {
+      "name": "probe",
+      "handler": "handle_probe",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 6,
+      "channel": "command"
+    },
+    {
+      "name": "cleanup",
+      "handler": "handle_cleanup",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 6,
+      "channel": "command"
+    },
+    {
+      "name": "collect",
+      "handler": "handle_collect",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 600
+    },
+    {
+      "name": "state_changed",
+      "direction": "node_to_panel",
+      "critical": true,
+      "protocol_version": 7,
+      "channel": "command"
+    },
+    {
+      "name": "output",
+      "direction": "node_to_panel",
+      "critical": true,
+      "protocol_version": 6,
+      "channel": "command"
+    }
+  ],
+  "boundary_tokens": [
+    "node:venv_",
+    "panel:venv_",
+    "venv_runner",
+    "allow_venv_",
+    "VenvRunnerService",
+    "parse_venv_"
+  ]
+}

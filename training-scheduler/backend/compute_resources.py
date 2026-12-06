@@ -1,0 +1,131 @@
+from dataclasses import dataclass
+
+from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, DataSort, UpdateRecord
+from src.plugin_sdk.errors import PluginConflictError
+
+
+@dataclass(frozen=True)
+class ComputeResources:
+    cpu_count: int
+    memory_bytes: int
+
+    def fits(self, available: "ComputeResources") -> bool:
+        return self.cpu_count <= available.cpu_count and self.memory_bytes <= available.memory_bytes
+
+    def after(self, used: "ComputeResources") -> "ComputeResources":
+        return ComputeResources(self.cpu_count - used.cpu_count, self.memory_bytes - used.memory_bytes)
+
+
+@dataclass(frozen=True)
+class ComputePlacement:
+    request: ComputeResources
+    nodes: tuple[tuple[str, ComputeResources], ...]
+
+    def for_nodes(self, node_ids: tuple[str, ...]) -> "ComputePlacement":
+        limits = dict(self.nodes)
+        if any(node_id not in limits for node_id in node_ids):
+            raise ComputeCapacityUnavailable("指定节点不满足 CPU 或内存规格")
+        return ComputePlacement(self.request, tuple((node_id, limits[node_id]) for node_id in node_ids))
+
+    def available_nodes(self, usage: dict[str, ComputeResources]) -> frozenset[str]:
+        return frozenset(
+            node_id
+            for node_id, capacity in self.nodes
+            if self.request.fits(capacity.after(usage.get(node_id, ComputeResources(0, 0))))
+        )
+
+
+class ComputeCapacityUnavailable(ValueError):
+    pass
+
+
+def active_reservations(data, *filters):
+    repository = data.repository("NodeComputeReservation")
+    page_number = 1
+    while True:
+        page = repository.list(DataQuery(
+            filters=(DataFilter("active", "eq", True), *filters),
+            ordering=(DataSort("id"),),
+            page=page_number,
+            page_size=500,
+        ))
+        yield from page.records
+        if page_number * 500 >= page.total or not page.records:
+            return
+        page_number += 1
+
+
+def compute_usage(data, *filters) -> dict[str, ComputeResources]:
+    usage: dict[str, ComputeResources] = {}
+    for row in active_reservations(data, *filters):
+        fields = row.fields
+        node_id = str(fields["node_uuid"])
+        used = usage.get(node_id, ComputeResources(0, 0))
+        usage[node_id] = ComputeResources(
+            used.cpu_count + int(fields["cpu_count"]),
+            used.memory_bytes + int(fields["memory_bytes"]),
+        )
+    return usage
+
+
+def _lock_node(transaction, node_id: str) -> None:
+    guards = transaction.repository("NodeComputeGuard")
+    for attempt in range(3):
+        row = guards.list(DataQuery(
+            filters=(DataFilter("node_uuid", "eq", node_id),), page_size=1,
+        )).records
+        try:
+            guard = row[0] if row else guards.create(
+                CreateRecord({"node_uuid": node_id}), idempotency_key=f"node-compute:{node_id}",
+            )
+            guards.update(guard.key, UpdateRecord({"node_uuid": node_id}), expected_version=guard.version)
+            return
+        except PluginConflictError as exc:
+            if attempt == 2:
+                raise ComputeCapacityUnavailable("节点资源预留发生并发冲突") from exc
+
+
+def reserve_compute(
+    transaction,
+    job_id: str,
+    placement: ComputePlacement,
+    *,
+    replay: bool,
+) -> None:
+    reservations = transaction.repository("NodeComputeReservation")
+    requested = placement.request
+    for node_id, capacity in sorted(placement.nodes):
+        existing = reservations.list(DataQuery(
+            filters=(DataFilter("job_id", "eq", job_id), DataFilter("node_uuid", "eq", node_id)),
+            page_size=1,
+        )).records
+        if replay:
+            if not existing or (
+                not existing[0].fields["active"]
+                or existing[0].fields["cpu_count"] != requested.cpu_count
+                or existing[0].fields["memory_bytes"] != requested.memory_bytes
+            ):
+                raise ComputeCapacityUnavailable("任务的节点资源预留与重放请求不匹配")
+            continue
+        _lock_node(transaction, node_id)
+        usage = compute_usage(transaction, DataFilter("node_uuid", "eq", node_id))
+        used = usage.get(node_id, ComputeResources(0, 0))
+        if not requested.fits(capacity.after(used)):
+            raise ComputeCapacityUnavailable("节点没有足够的 CPU 或内存")
+        values = {"cpu_count": requested.cpu_count, "memory_bytes": requested.memory_bytes, "active": True}
+        if existing:
+            reservations.update(existing[0].key, UpdateRecord(values), expected_version=existing[0].version)
+        else:
+            reservations.create(
+                CreateRecord({"job_id": job_id, "node_uuid": node_id, **values}),
+                idempotency_key=f"compute-reservation:{job_id}:{node_id}",
+            )
+
+
+def release_compute(transaction, job_id: str) -> int:
+    records = tuple(active_reservations(transaction, DataFilter("job_id", "eq", job_id)))
+    repository = transaction.repository("NodeComputeReservation")
+    for row in sorted(records, key=lambda row: row.fields["node_uuid"]):
+        _lock_node(transaction, str(row.fields["node_uuid"]))
+        repository.update(row.key, UpdateRecord({"active": False}), expected_version=row.version)
+    return len(records)

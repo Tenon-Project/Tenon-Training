@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training central storage accounting plugin APIs",
+  "description_i18n": {
+    "zh-CN": "工作区卷的事务型存储额度及账本契约。",
+    "en": "Transactional storage quota and ledger contracts for workspace volumes."
+  },
+  "plugin_api": [
+    {
+      "name": "training.storage.reserve",
+      "request_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/identity" },
+          {
+            "type": "object",
+            "required": ["logical_bytes", "inodes", "idempotency_key"],
+            "properties": {
+              "delegated_by_user_id": { "$ref": "#/$defs/positive_int" },
+              "logical_bytes": { "$ref": "#/$defs/positive_int" },
+              "inodes": { "$ref": "#/$defs/non_negative_int" },
+              "idempotency_key": { "$ref": "#/$defs/idempotency_key" }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "response_schema": { "$ref": "#/$defs/reservation_response" }
+    },
+    {
+      "name": "training.storage.commit",
+      "request_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/identity" },
+          {
+            "type": "object",
+            "required": ["reservation_id", "logical_bytes", "inodes", "idempotency_key"],
+            "properties": {
+              "delegated_by_user_id": { "$ref": "#/$defs/positive_int" },
+              "reservation_id": { "$ref": "#/$defs/uuid" },
+              "logical_bytes": { "$ref": "#/$defs/positive_int" },
+              "inodes": { "$ref": "#/$defs/non_negative_int" },
+              "idempotency_key": { "$ref": "#/$defs/idempotency_key" }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "response_schema": { "$ref": "#/$defs/allocation_response" }
+    },
+    {
+      "name": "training.storage.release",
+      "request_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/identity" },
+          {
+            "type": "object",
+            "required": ["reservation_id", "idempotency_key"],
+            "properties": {
+              "delegated_by_user_id": { "$ref": "#/$defs/positive_int" },
+              "reservation_id": { "$ref": "#/$defs/uuid" },
+              "idempotency_key": { "$ref": "#/$defs/idempotency_key" }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "response_schema": { "$ref": "#/$defs/release_response" }
+    },
+    {
+      "name": "training.storage.publish",
+      "request_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/identity" },
+          {
+            "type": "object",
+            "required": [
+              "generation", "logical_bytes", "physical_bytes", "inodes",
+              "accounting_complete", "measured_at", "idempotency_key"
+            ],
+            "properties": {
+              "delegated_by_user_id": { "$ref": "#/$defs/positive_int" },
+              "allocation_id": { "oneOf": [{ "$ref": "#/$defs/uuid" }, { "type": "null" }] },
+              "generation": { "$ref": "#/$defs/positive_int" },
+              "logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+              "physical_bytes": { "$ref": "#/$defs/non_negative_int" },
+              "inodes": { "$ref": "#/$defs/non_negative_int" },
+              "accounting_complete": { "type": "boolean" },
+              "measured_at": { "$ref": "#/$defs/date_time" },
+              "idempotency_key": { "$ref": "#/$defs/idempotency_key" }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "response_schema": { "$ref": "#/$defs/publish_response" }
+    },
+    {
+      "name": "training.storage.summary",
+      "request_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/identity" },
+          {
+            "type": "object",
+            "properties": {
+              "delegated_by_user_id": { "$ref": "#/$defs/positive_int" }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "response_schema": { "$ref": "#/$defs/summary_response" }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "positive_int": { "type": "integer", "minimum": 1 },
+    "non_negative_int": { "type": "integer", "minimum": 0 },
+    "date_time": { "type": "string", "format": "date-time" },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 96,
+      "pattern": "^[!-~]+$"
+    },
+    "resource_kind": {
+      "type": "string",
+      "const": "workspace_volume"
+    },
+    "identity": {
+      "type": "object",
+      "required": ["owner_plugin_id", "project_id", "user_id", "workspace_id", "resource_kind"],
+      "properties": {
+        "owner_plugin_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "user_id": { "$ref": "#/$defs/positive_int" },
+        "workspace_id": { "$ref": "#/$defs/uuid" },
+        "resource_kind": { "$ref": "#/$defs/resource_kind" }
+      }
+    },
+    "reservation_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reservation_id", "expires_at", "state", "replayed"],
+      "properties": {
+        "reservation_id": { "$ref": "#/$defs/uuid" },
+        "expires_at": { "$ref": "#/$defs/date_time" },
+        "state": { "type": "string", "enum": ["active", "committed", "released"] },
+        "replayed": { "type": "boolean" }
+      }
+    },
+    "allocation_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allocation_id", "state", "replayed"],
+      "properties": {
+        "allocation_id": { "$ref": "#/$defs/uuid" },
+        "state": { "const": "active" },
+        "replayed": { "type": "boolean" }
+      }
+    },
+    "release_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reservation_id", "allocation_id", "state", "released_at", "replayed"],
+      "properties": {
+        "reservation_id": { "$ref": "#/$defs/uuid" },
+        "allocation_id": { "oneOf": [{ "$ref": "#/$defs/uuid" }, { "type": "null" }] },
+        "state": { "const": "released" },
+        "released_at": { "$ref": "#/$defs/date_time" },
+        "replayed": { "type": "boolean" }
+      }
+    },
+    "publish_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accepted", "stale", "generation", "quota_state", "replayed"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "stale": { "type": "boolean" },
+        "generation": { "$ref": "#/$defs/positive_int" },
+        "quota_state": { "$ref": "#/$defs/quota_state" },
+        "replayed": { "type": "boolean" }
+      }
+    },
+    "quota_state": {
+      "type": "string",
+      "enum": ["within_limit", "over_limit", "accounting_incomplete"]
+    },
+    "scope_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scope_key", "logical_bytes_limit", "reserved_logical_bytes",
+        "allocated_logical_bytes", "unallocated_logical_bytes", "used_logical_bytes",
+        "billable_logical_bytes", "remaining_logical_bytes", "reserved_inodes",
+        "allocated_inodes", "unallocated_inodes", "used_inodes", "physical_bytes",
+        "quota_state", "accounting_complete", "version"
+      ],
+      "properties": {
+        "scope_key": { "type": "string" },
+        "logical_bytes_limit": { "$ref": "#/$defs/non_negative_int" },
+        "reserved_logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "allocated_logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "unallocated_logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "used_logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "billable_logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "remaining_logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "reserved_inodes": { "$ref": "#/$defs/non_negative_int" },
+        "allocated_inodes": { "$ref": "#/$defs/non_negative_int" },
+        "unallocated_inodes": { "$ref": "#/$defs/non_negative_int" },
+        "used_inodes": { "$ref": "#/$defs/non_negative_int" },
+        "physical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "quota_state": { "$ref": "#/$defs/quota_state" },
+        "accounting_complete": { "type": "boolean" },
+        "version": { "$ref": "#/$defs/non_negative_int" }
+      }
+    },
+    "current_usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workspace_id", "resource_kind", "allocation_id", "generation", "logical_bytes",
+        "physical_bytes", "inodes", "accounting_complete", "measured_at"
+      ],
+      "properties": {
+        "workspace_id": { "$ref": "#/$defs/uuid" },
+        "resource_kind": { "$ref": "#/$defs/resource_kind" },
+        "allocation_id": { "oneOf": [{ "$ref": "#/$defs/uuid" }, { "type": "null" }] },
+        "generation": { "$ref": "#/$defs/positive_int" },
+        "logical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "physical_bytes": { "$ref": "#/$defs/non_negative_int" },
+        "inodes": { "$ref": "#/$defs/non_negative_int" },
+        "accounting_complete": { "type": "boolean" },
+        "measured_at": { "$ref": "#/$defs/date_time" }
+      }
+    },
+    "freshness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "measured_at", "age_seconds", "max_age_seconds"],
+      "properties": {
+        "state": { "type": "string", "enum": ["fresh", "stale", "incomplete", "unknown"] },
+        "measured_at": { "oneOf": [{ "$ref": "#/$defs/date_time" }, { "type": "null" }] },
+        "age_seconds": { "oneOf": [{ "$ref": "#/$defs/non_negative_int" }, { "type": "null" }] },
+        "max_age_seconds": { "$ref": "#/$defs/positive_int" }
+      }
+    },
+    "summary_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consistency", "freshness", "user_scope", "project_scope", "current_usage"],
+      "properties": {
+        "consistency": { "const": "transactional" },
+        "freshness": { "$ref": "#/$defs/freshness" },
+        "user_scope": { "oneOf": [{ "$ref": "#/$defs/scope_summary" }, { "type": "null" }] },
+        "project_scope": { "oneOf": [{ "$ref": "#/$defs/scope_summary" }, { "type": "null" }] },
+        "current_usage": { "oneOf": [{ "$ref": "#/$defs/current_usage" }, { "type": "null" }] }
+      }
+    }
+  }
+}

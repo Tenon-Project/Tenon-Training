@@ -1,0 +1,50 @@
+version: 1
+mappings:
+  - test_id: plugins.training-scheduler.tests.test_v3_cpu_dispatch
+    surfaces: [plugin, worker]
+    entrypoints: [plugins/training-scheduler/backend/repositories.py]
+    attack_types: [validation, integrity, replay]
+    matrix_refs: [node_docker.managed_code_execution]
+  - test_id: plugins.training-scheduler.tests.security.test_runner_event_identity
+    surfaces: [plugin, event, worker]
+    entrypoints: [plugins/training-scheduler/backend/services/terminal_events_v3.py]
+    attack_types: [validation, authorization, replay, recovery]
+    matrix_refs: [training_scheduler.runner_event_identity]
+  - test_id: plugins.training-scheduler.tests.test_v3_terminal_live_events
+    surfaces: [plugin, event, worker]
+    entrypoints: [plugins/training-scheduler/backend/services/terminal_events_v3.py]
+    attack_types: [validation, recovery, replay]
+    matrix_refs: [training_scheduler.runner_event_identity]
+  - test_id: plugins.training-scheduler.tests.test_v3_plugin_api_facade.test_v3_api_gpu_inventory_drops_heartbeat_from_another_node
+    surfaces: [plugin, http]
+    entrypoints:
+      - plugins/training-scheduler/backend/services/plugin_apis_v3.py:gpu_inventory
+    attack_types: [idor, validation]
+    matrix_refs: [training_scheduler.inventory_presentation]
+  - test_id: plugins/training-scheduler/tests/security/gpu-inventory-node-detail.spec.ts
+    surfaces: [plugin, frontend, authorization]
+    entrypoints:
+      - plugins/training-scheduler/frontend/components/GpuInventoryNodeDetail.vue
+    attack_types: [validation, privilege_escalation]
+    matrix_refs: [training_scheduler.inventory_presentation]
+  - test_id: plugins/training-scheduler/tests/frontend_vitest/unit/SchedulerGpuPools.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-scheduler/frontend/SchedulerGpuPools.vue
+    attack_types: [validation]
+    matrix_refs: [training_scheduler.inventory_presentation]
+  - test_id: plugins/training-scheduler/tests/frontend_vitest/unit/GpuInventoryPresentation.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-scheduler/frontend/composables/useGpuInventoryPresentation.ts
+    attack_types: [validation]
+    matrix_refs: [training_scheduler.inventory_presentation]
+  - test_id: plugins.training-scheduler.tests.test_v3_gang_live
+    surfaces: [plugin, worker, node, network]
+    entrypoints:
+      - plugins/training-scheduler/backend/services/gang_live_v3.py
+      - plugins/training-scheduler/backend/services/gang_dispatch_v3.py
+      - plugins/training-core/backend/services/gang_executions.py
+      - plugins/training-runner-docker/backend/services/gang_network.py
+    attack_types: [authorization, race, recovery, isolation]
+    matrix_refs: [training_scheduler.gang_dispatch]

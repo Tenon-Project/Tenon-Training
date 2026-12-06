@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training tracking plugin API contracts",
+  "description_i18n": {
+    "zh-CN": "训练 Tracking SDK 与 Runner 使用的跨插件 API 契约。",
+    "en": "Cross-plugin API contracts used by the training tracking SDK and runners."
+  },
+  "plugin_api": [
+    {
+      "name": "training.tracking.start_run",
+      "description_i18n": {
+        "zh-CN": "用户态调用，创建或恢复一个 TrackingRun。",
+        "en": "User-context call that creates or resumes a TrackingRun."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "project_id", "experiment_id"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "experiment_id": { "$ref": "#/$defs/uuid" },
+          "job_id": { "$ref": "#/$defs/optional_uuid" },
+          "attempt_id": { "$ref": "#/$defs/optional_uuid" },
+          "name": { "type": "string", "maxLength": 200 },
+          "source": { "$ref": "#/$defs/run_source" },
+          "framework": { "type": "string", "maxLength": 64 },
+          "tags": { "$ref": "#/$defs/key_value_map" },
+          "params": { "$ref": "#/$defs/key_value_map" },
+          "input_datasets": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/input_dataset" }
+          },
+          "offline_resume_key": { "type": ["string", "null"], "maxLength": 160 },
+          "issue_token": { "type": "boolean" },
+          "token_expires_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/run_response"
+      }
+    },
+    {
+      "name": "training.tracking.start_run_for_job",
+      "description_i18n": {
+        "zh-CN": "Runner 专用调用，为 TrainingJob 创建 attempt 并启动绑定的 TrackingRun。",
+        "en": "Runner-only call that creates a job attempt and starts the bound TrackingRun."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id"],
+        "properties": {
+          "job_id": { "$ref": "#/$defs/uuid" },
+          "attempt_no": { "type": ["integer", "null"], "minimum": 1 },
+          "runner_exec_handle": { "type": "string", "maxLength": 200 },
+          "runner_kind": { "type": "string", "maxLength": 40 },
+          "framework": { "type": "string", "maxLength": 64 },
+          "name": { "type": "string", "maxLength": 200 },
+          "issue_token": { "type": "boolean" }
+        }
+      },
+      "response_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/run_response" },
+          {
+            "type": "object",
+            "required": ["attempt"],
+            "properties": {
+              "attempt": { "$ref": "#/$defs/attempt_response" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "training.tracking.update_attempt",
+      "description_i18n": {
+        "zh-CN": "Scheduler 专用调用，回写 TrainingJobAttempt 的运行、终态和分配信息。",
+        "en": "Scheduler-only call that writes TrainingJobAttempt lifecycle and allocation metadata."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["job_id", "state"],
+        "properties": {
+          "actor_context": { "$ref": "#/$defs/actor" },
+          "job_id": { "$ref": "#/$defs/uuid" },
+          "attempt_id": { "$ref": "#/$defs/optional_uuid" },
+          "attempt_no": { "type": ["integer", "null"], "minimum": 1 },
+          "state": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "started_at_ts": { "type": "integer", "minimum": 0 },
+          "finished_at_ts": { "type": "integer", "minimum": 0 },
+          "exit_code": { "type": ["integer", "null"] },
+          "failure_type": { "type": "string", "maxLength": 40 },
+          "failure_reason": { "type": "string", "maxLength": 2000 },
+          "assigned_node_uuids": {
+            "type": "array",
+            "items": { "type": "string", "maxLength": 64 }
+          },
+          "assigned_gpu_alloc_ids": {
+            "type": "array",
+            "items": { "type": "string", "maxLength": 64 }
+          }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/attempt_response"
+      }
+    },
+    {
+      "name": "training.tracking.flush",
+      "description_i18n": {
+        "zh-CN": "用户态调用，向已有 TrackingRun 写入一个幂等批次。",
+        "en": "User-context call that writes an idempotent batch to an existing TrackingRun."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "run_id", "batch_id"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "run_id": { "$ref": "#/$defs/uuid" },
+          "batch_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "params": { "$ref": "#/$defs/key_value_map" },
+          "tags": { "$ref": "#/$defs/key_value_map" },
+          "metrics": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": { "$ref": "#/$defs/metric_sample" }
+          },
+          "input_datasets": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/input_dataset" }
+          },
+          "artifact_refs": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/artifact_ref" }
+          },
+          "end_status": { "$ref": "#/$defs/run_status_or_null" }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/flush_response"
+      }
+    },
+    {
+      "name": "training.tracking.issue_token",
+      "description_i18n": {
+        "zh-CN": "用户态调用，为已有 TrackingRun 签发短期最小权限 token。",
+        "en": "User-context call that issues a short-lived least-privilege token for a TrackingRun."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "run_id"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "run_id": { "$ref": "#/$defs/uuid" },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["tracking:read", "tracking:write", "artifact:write", "tracking:admin"]
+            },
+            "uniqueItems": true
+          },
+          "expires_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/token_response"
+      }
+    },
+    {
+      "name": "training.tracking.ingest",
+      "description_i18n": {
+        "zh-CN": "SDK token 调用，使用短期 token 向绑定的 TrackingRun 写入一个幂等批次。",
+        "en": "SDK-token call that writes an idempotent batch to the token-bound TrackingRun."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "batch_id"],
+        "properties": {
+          "token": { "type": "string", "minLength": 16, "maxLength": 512 },
+          "run_id": { "$ref": "#/$defs/optional_uuid" },
+          "batch_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "params": { "$ref": "#/$defs/key_value_map" },
+          "tags": { "$ref": "#/$defs/key_value_map" },
+          "metrics": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": { "$ref": "#/$defs/metric_sample" }
+          },
+          "input_datasets": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/input_dataset" }
+          },
+          "artifact_refs": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/artifact_ref" }
+          },
+          "end_status": { "$ref": "#/$defs/run_status_or_null" }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/flush_response"
+      }
+    }
+  ],
+  "$defs": {
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["user_id"],
+      "properties": {
+        "user_id": { "type": "integer", "minimum": 0 },
+        "username": { "type": "string", "maxLength": 150 },
+        "is_superuser": { "type": "boolean" },
+        "service_caller_plugin_id": { "type": "string", "maxLength": 120 }
+      }
+    },
+    "attempt_response": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["id", "job_id", "project_id", "experiment_id", "state"],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "job_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "attempt_no": { "type": "integer", "minimum": 1 },
+        "runner_exec_handle": { "type": "string" },
+        "runner_kind": { "type": "string" },
+        "state": { "type": "string" },
+        "created": { "type": "boolean" }
+      }
+    },
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id"],
+      "properties": {
+        "artifact_id": { "$ref": "#/$defs/uuid" },
+        "kind": { "type": "string", "maxLength": 32 },
+        "logical_path": { "type": "string", "maxLength": 500 },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "flush_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run",
+        "batch_id",
+        "idempotency_replay",
+        "params_created",
+        "tags_changed",
+        "metrics_created",
+        "input_datasets_created",
+        "artifact_refs_created"
+      ],
+      "properties": {
+        "run": { "$ref": "#/$defs/run_response" },
+        "batch_id": { "type": "string" },
+        "idempotency_replay": { "type": "boolean" },
+        "params_created": { "type": "integer", "minimum": 0 },
+        "tags_changed": { "type": "integer", "minimum": 0 },
+        "metrics_created": { "type": "integer", "minimum": 0 },
+        "input_datasets_created": { "type": "integer", "minimum": 0 },
+        "artifact_refs_created": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "input_dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dataset_version_id"],
+      "properties": {
+        "dataset_version_id": { "$ref": "#/$defs/uuid" },
+        "role": { "type": "string", "maxLength": 40 },
+        "schema_hash": { "type": "string", "maxLength": 64 },
+        "slice_ref": { "type": "string", "maxLength": 160 }
+      }
+    },
+    "key_value_map": {
+      "type": "object",
+      "maxProperties": 1000,
+      "additionalProperties": {
+        "type": ["string", "number", "integer", "boolean", "object", "array", "null"]
+      }
+    },
+    "metric_sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "metric": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "value": { "type": ["number", "integer", "string"] },
+        "step": { "type": "integer", "minimum": 0 },
+        "wall_time": { "type": ["string", "null"], "format": "date-time" },
+        "source": { "$ref": "#/$defs/run_source" },
+        "rank": { "type": "integer", "minimum": 0 },
+        "node_uuid": { "type": "string", "maxLength": 64 },
+        "series_key": { "type": "string", "maxLength": 220 },
+        "idempotency_key": { "type": "string", "maxLength": 160 }
+      }
+    },
+    "optional_uuid": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "run_response": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "project_id",
+        "experiment_id",
+        "job_id",
+        "attempt_id",
+        "status",
+        "source",
+        "framework",
+        "idempotency_replay"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "job_id": { "type": "string" },
+        "attempt_id": { "type": "string" },
+        "name": { "type": "string" },
+        "status": { "$ref": "#/$defs/run_status" },
+        "source": { "$ref": "#/$defs/run_source" },
+        "framework": { "type": "string" },
+        "created_by_user_id": { "type": "integer" },
+        "tags": { "$ref": "#/$defs/key_value_map" },
+        "params_hash": { "type": "string" },
+        "offline_resume_key": { "type": "string" },
+        "started_at": { "type": ["string", "null"], "format": "date-time" },
+        "ended_at": { "type": ["string", "null"], "format": "date-time" },
+        "created_at": { "type": ["string", "null"], "format": "date-time" },
+        "updated_at": { "type": ["string", "null"], "format": "date-time" },
+        "idempotency_replay": { "type": "boolean" },
+        "tracking_token": { "$ref": "#/$defs/token_response" }
+      }
+    },
+    "run_source": {
+      "type": "string",
+      "enum": [
+        "sdk",
+        "runner",
+        "manual",
+        "framework",
+        "framework_epoch",
+        "framework_eval",
+        "framework_final",
+        "tensorboard",
+        "log_parser"
+      ]
+    },
+    "run_status": {
+      "type": "string",
+      "enum": ["running", "finished", "failed", "cancelled", "killed"]
+    },
+    "run_status_or_null": {
+      "type": ["string", "null"],
+      "enum": ["running", "finished", "failed", "cancelled", "killed", null]
+    },
+    "token_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token", "project_id", "run_id", "scopes", "expires_at"],
+      "properties": {
+        "token": { "type": "string", "minLength": 16 },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "type": "string" },
+        "job_id": { "type": "string" },
+        "attempt_id": { "type": "string" },
+        "run_id": { "$ref": "#/$defs/uuid" },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["tracking:read", "tracking:write", "artifact:write", "tracking:admin"]
+          }
+        },
+        "expires_at": { "type": ["string", "null"], "format": "date-time" }
+      }
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

@@ -1,0 +1,57 @@
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+
+def _environment(revoke):
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+    workspace_id, project_id, repository_id, operation_id = (str(uuid4()) for _ in range(4))
+    git = {'code_repository_id': repository_id, 'deploy_key_state': 'pending', 'repository_version': 1,
+        'interactive_public_key': 'ssh-ed25519 interactive', 'snapshot_public_key': 'ssh-ed25519 snapshot'}
+    deleted, requests = [], []
+
+    def call(value):
+        requests.append(value)
+        return revoke(value)
+
+    instance = SimpleNamespace(_repository=SimpleNamespace(begin_git_key_cleanup=lambda _workspace: git),
+        _revoke_deploy_key=call, _delete_secret=lambda namespace, key: deleted.append((namespace, key)) or True)
+    workspace = {'id': workspace_id, 'project_id': project_id}
+    operation = {'id': operation_id, 'actor_user_id': 7}
+    return lambda: WorkspaceRuntimeOperationService._delete_deploy_keys(instance, workspace, operation), git, deleted, requests
+
+
+def _receipt(request, state='revoked'):
+    return {'grant_id': str(uuid4()), 'code_repository_id': request['code_repository_id'],
+        'consumer_resource_id': request['consumer_resource_id'], 'purpose': request['purpose'],
+        'access': request['access'], 'fingerprint': 'SHA256:public', 'state': state, 'ssh_known_hosts': 'pinned-host-key'}
+
+
+def test_pending_partial_creation_sends_saved_public_identity_and_deletes_all_material():
+    run, git, deleted, requests = _environment(_receipt)
+    run()
+    assert len(deleted) == 3
+    assert [request['public_key'] for request in requests] == [git['interactive_public_key'], git['snapshot_public_key']]
+    assert [request['access'] for request in requests] == ['write', 'read']
+
+
+def test_local_not_found_is_not_a_native_absence_proof():
+    from src.plugin_sdk.errors import PluginNotFoundError
+
+    def missing(_request):
+        raise PluginNotFoundError('no local row', code='scm.deploy_key_not_found')
+
+    run, _, deleted, requests = _environment(missing)
+    with pytest.raises(PluginNotFoundError):
+        run()
+    assert len(requests) == 2 and len(deleted) == 3
+
+
+def test_native_recovery_pending_is_not_reported_as_completed():
+    from backend.exceptions import WorkspaceConflictError
+
+    run, _, deleted, requests = _environment(lambda request: _receipt(request, 'revoking'))
+    with pytest.raises(WorkspaceConflictError):
+        run()
+    assert len(requests) == 2 and len(deleted) == 3

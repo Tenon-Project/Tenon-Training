@@ -1,0 +1,229 @@
+"""Atomic declared-data cancellation workflow for TrainingJob."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+
+from src.plugin_sdk.data import (
+    CreateRecord,
+    DataClient,
+    DataFilter,
+    DataQuery,
+    PageDTO,
+    RecordDTO,
+    RecordKey,
+    UpdateRecord,
+)
+from src.plugin_sdk.errors import PluginConflictError
+
+from ..exceptions import IDORError, NotFound, ValidationError
+from ..models import JobState
+from .project_authorization import ProjectAuthorizationRepository
+
+
+_JOB_FIELDS = frozenset({
+    "project_id", "submitted_by_user_id", "state", "reserved_gpu_hours", "version",
+    "runner_kind", "runner_exec_handle", "finished_at", "actual_gpu_hours",
+})
+_PROJECT_FIELDS = frozenset({
+    "budget_source_user_id", "pool_reserved_gpu_hours", "version",
+})
+_POOL_FIELDS = frozenset({"user_id", "reserved_this_cycle", "version"})
+_ACTIVE = frozenset({JobState.ALLOCATING, JobState.DISPATCHING, JobState.RUNNING})
+
+
+def _one(page: object, *, label: str) -> RecordDTO | None:
+    if type(page) is not PageDTO or page.total not in {0, 1} or len(page.records) != page.total:
+        raise ValueError(f"{label} Host 响应无效")
+    return page.records[0] if page.records else None
+
+
+def _decimal(value: object, *, field: str) -> Decimal:
+    try:
+        result = Decimal(str(value))
+    except Exception as exc:
+        raise ValueError(f"{field} 无效") from exc
+    if not result.is_finite() or result < 0:
+        raise ValueError(f"{field} 无效")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class CancellationResult:
+    job_id: str
+    project_id: str
+    state: str
+    version: int
+    event_type: str
+    event_id: str | None
+    replayed: bool
+
+
+class CancellationUnitOfWork:
+    __slots__ = ("__data",)
+
+    def __init__(self, data: DataClient) -> None:
+        if type(data) is not DataClient:
+            raise TypeError("data 必须是精确 DataClient")
+        self.__data = data
+
+    def _job(self, repository, job_id: str) -> RecordDTO:
+        record = repository.get(key=RecordKey(job_id), select=tuple(sorted(_JOB_FIELDS)))
+        if record is None:
+            raise NotFound("训练任务不存在")
+        if set(record.fields) != _JOB_FIELDS or record.relations:
+            raise ValueError("TrainingJob cancel Host 返回字段无效")
+        if type(record.version) is not int or record.fields["version"] != record.version:
+            raise ValueError("TrainingJob cancel 版本无效")
+        return record
+
+    def inspect(self, job_id: str) -> RecordDTO:
+        return self._job(self.__data.repository("TrainingJob"), job_id)
+
+    def cancel(self, job_id: str, *, actor_user_id: int, now: datetime) -> CancellationResult:
+        if type(actor_user_id) is not int or actor_user_id < 0:
+            raise ValidationError("取消用户无效")
+        if type(now) is not datetime or now.tzinfo is None:
+            raise ValidationError("取消时间必须包含时区")
+        try:
+            return self._cancel_once(job_id, actor_user_id=actor_user_id, now=now)
+        except PluginConflictError:
+            replay = self.inspect(job_id)
+            if str(replay.fields["state"]) in JobState.TERMINAL:
+                return CancellationResult(
+                    job_id=str(replay.key.id), project_id=str(replay.fields["project_id"]),
+                    state=str(replay.fields["state"]), version=replay.version,
+                    event_type="", event_id=None, replayed=True,
+                )
+            raise
+
+    def _cancel_once(
+        self, job_id: str, *, actor_user_id: int, now: datetime,
+    ) -> CancellationResult:
+        with self.__data.transaction() as transaction:
+            jobs = transaction.repository("TrainingJob")
+            job = self._job(jobs, job_id)
+            fields = job.fields
+            project_id = str(fields["project_id"])
+            state = str(fields["state"])
+            if state in JobState.TERMINAL:
+                return CancellationResult(
+                    job_id=job_id, project_id=project_id, state=state, version=job.version,
+                    event_type="", event_id=None, replayed=True,
+                )
+            payload = {
+                "job_id": job_id,
+                "project_id": project_id,
+                "state": state,
+                "cancelled_by_user_id": actor_user_id,
+                "runner_kind": str(fields["runner_kind"] or ""),
+                "runner_exec_handle": str(fields["runner_exec_handle"] or ""),
+                "exec_handle": str(fields["runner_exec_handle"] or ""),
+            }
+            outboxes = transaction.repository("JobOutboxEvent")
+            if state in _ACTIVE:
+                event_type = "training.job.cancel_requested"
+                event = outboxes.create(CreateRecord({
+                    "aggregate_id": job_id, "project_id": project_id,
+                    "event_type": event_type, "payload_json": payload, "published": False,
+                }), idempotency_key=f"cancel-request:{job_id}", select=("event_type",))
+                return CancellationResult(
+                    job_id=job_id, project_id=project_id, state=state, version=job.version,
+                    event_type=event_type, event_id=str(event.key.id), replayed=not event.created,
+                )
+
+            reserved = _decimal(fields["reserved_gpu_hours"], field="reserved_gpu_hours")
+            projects = transaction.repository("Project")
+            project = _one(projects.list(DataQuery(
+                filters=(DataFilter("id", "eq", project_id),), page_size=1,
+                select=tuple(sorted(_PROJECT_FIELDS)),
+            )), label="Project")
+            if project is None or set(project.fields) != _PROJECT_FIELDS:
+                raise NotFound("项目不存在")
+            project_reserved = _decimal(
+                project.fields["pool_reserved_gpu_hours"], field="pool_reserved_gpu_hours",
+            )
+            if reserved > project_reserved:
+                raise ValueError("项目预留额度小于任务退款额度")
+            projects.update(
+                RecordKey(project_id),
+                UpdateRecord({"pool_reserved_gpu_hours": project_reserved - reserved}),
+                expected_version=project.version,
+                select=("pool_reserved_gpu_hours", "version"),
+            )
+            pools = transaction.repository("UserResourcePool")
+            pool = _one(pools.list(DataQuery(
+                filters=(DataFilter(
+                    "user_id", "eq", project.fields["budget_source_user_id"],
+                ),),
+                page_size=1,
+                select=tuple(sorted(_POOL_FIELDS)),
+            )), label="UserResourcePool")
+            if pool is not None:
+                if set(pool.fields) != _POOL_FIELDS:
+                    raise ValueError("UserResourcePool cancel Host 返回字段无效")
+                pool_reserved = _decimal(
+                    pool.fields["reserved_this_cycle"], field="reserved_this_cycle",
+                )
+                if reserved > pool_reserved:
+                    raise ValueError("用户预留额度小于任务退款额度")
+                pools.update(
+                    RecordKey(pool.key.id),
+                    UpdateRecord({"reserved_this_cycle": pool_reserved - reserved}),
+                    expected_version=pool.version,
+                    select=("reserved_this_cycle", "version"),
+                )
+            cancelled = jobs.update(
+                RecordKey(job_id),
+                UpdateRecord({
+                    "state": JobState.CANCELLED, "finished_at": now,
+                    "actual_gpu_hours": Decimal("0"),
+                }),
+                expected_version=job.version,
+                select=tuple(sorted(_JOB_FIELDS)),
+            )
+            event_type = "training.job.cancelled"
+            payload["state"] = JobState.CANCELLED
+            event = outboxes.create(CreateRecord({
+                "aggregate_id": job_id, "project_id": project_id,
+                "event_type": event_type, "payload_json": payload, "published": False,
+            }), idempotency_key=f"cancelled:{job_id}", select=("event_type",))
+            return CancellationResult(
+                job_id=job_id, project_id=project_id, state=JobState.CANCELLED,
+                version=int(cancelled.version), event_type=event_type,
+                event_id=str(event.key.id), replayed=False,
+            )
+
+
+class CancellationV3Service:
+    __slots__ = ("__data", "__publish", "__uow")
+
+    def __init__(self, data: DataClient, publish) -> None:
+        if type(data) is not DataClient or not callable(publish):
+            raise TypeError("CancellationV3Service 依赖无效")
+        self.__data = data
+        self.__publish = publish
+        self.__uow = CancellationUnitOfWork(data)
+
+    def cancel(self, actor, job_id: str, *, now: datetime) -> CancellationResult:
+        if actor.is_anonymous:
+            raise IDORError("未授权的取消操作")
+        inspected = self.__uow.inspect(job_id)
+        fields = inspected.fields
+        is_submitter = int(fields["submitted_by_user_id"]) == actor.user_id
+        is_admin = actor.is_superuser or actor._is_service
+        if not is_admin:
+            is_admin = ProjectAuthorizationRepository(self.__data).is_admin(
+                fields["project_id"], user_id=actor.user_id,
+            )
+        if not (is_submitter or is_admin):
+            raise IDORError("无权取消该任务")
+        result = self.__uow.cancel(job_id, actor_user_id=actor.user_id, now=now)
+        if result.event_id is not None and not result.replayed:
+            self.__publish(result.event_id)
+        return result
+
+
+__all__ = ("CancellationResult", "CancellationUnitOfWork", "CancellationV3Service")

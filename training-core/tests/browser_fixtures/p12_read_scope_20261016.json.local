@@ -1,0 +1,16 @@
+{
+  "project_id": "a932d74e-9376-4aba-8e59-7d6eccf14f89",
+  "experiment_id": "b2f79506-1dac-47cf-8f89-faa8c0824f5f",
+  "reader": {
+    "id": 191027,
+    "username": "uiux_p12_reader_1016_0be9f7",
+    "password": "4ZgZ3n-luIpYCNJ7dUrGShez3kN1itgLAa1!"
+  },
+  "noperm": {
+    "id": 191028,
+    "username": "uiux_p12_noperm_1016_0be9f7",
+    "password": "O0E_P2eSaZEQOtvMh-z94TCWfQPEsYuxAa1!"
+  },
+  "role_id": 918043,
+  "members_added": true
+}

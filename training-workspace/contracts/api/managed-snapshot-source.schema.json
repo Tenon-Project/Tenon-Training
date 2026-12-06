@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Managed snapshot source bridge",
+  "caller": "training-core",
+  "operations": [
+    "workspace.code_snapshot.source_prepare",
+    "workspace.code_snapshot.source_cleanup"
+  ],
+  "request": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "snapshot_id",
+      "snapshot_version",
+      "cleanup"
+    ],
+    "properties": {
+      "snapshot_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "snapshot_version": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "cleanup": {
+        "type": "boolean"
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "cleanup": {
+              "const": true
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "snapshot_version": {
+              "const": 0
+            }
+          }
+        },
+        "else": {
+          "properties": {
+            "snapshot_version": {
+              "minimum": 1
+            }
+          }
+        }
+      }
+    ]
+  },
+  "prepare_response": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "snapshot_id",
+      "project_id",
+      "repository_id",
+      "expires_at",
+      "grant_id",
+      "fingerprint",
+      "delegation"
+    ],
+    "properties": {
+      "snapshot_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "project_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "repository_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "expires_at": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "grant_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "fingerprint": {
+        "type": "string",
+        "pattern": "^SHA256:"
+      },
+      "delegation": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 8192
+      }
+    }
+  },
+  "cleanup_response": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "snapshot_id",
+      "revoked"
+    ],
+    "properties": {
+      "snapshot_id": {
+        "type": "string",
+        "format": "uuid"
+      },
+      "revoked": {
+        "type": "boolean"
+      }
+    }
+  },
+  "security": {
+    "setup": "Host-verified invocation delegation and live Core source intent; no Workspace or Runtime creation.",
+    "cleanup": "Core verifies the persisted cleanup state; native queued revocation is not completed revocation.",
+    "credentials": "Reuse the same operation-owned Secret/key and fixed five-minute deadline. Plaintext never crosses plugin boundaries.",
+    "missing_native_binding": "SCM status reads the expiry Outbox; a truly absent binding and expiry intent means no native creation was registered. Key creation requires an expiry intent first.",
+    "cleanup_receipts": "Secret deletion is accepted only for exactly one true boolean result, with stale false; native status and revocation receipts must preserve grant and resource identity.",
+    "cleanup_failures": "Source Secret deletion and native key revocation are attempted independently; no completed response is returned when either fails."
+  }
+}

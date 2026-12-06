@@ -1,0 +1,295 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training HPO HTTP API contracts",
+  "description_i18n": {
+    "zh-CN": "训练 HPO Study 生命周期与 Trial 查询 HTTP API 契约。",
+    "en": "Training HPO Study lifecycle and Trial query HTTP API contracts."
+  },
+  "routes": [
+    {
+      "path": "projects/<uuid:project_id>/hpo-studies/create",
+      "methods": ["POST"],
+      "handler": "_r_hpo_studies_create",
+      "required_permission": "plugin.training-core.hpo.write",
+      "description_i18n": {
+        "zh-CN": "创建 HPO Study，并声明搜索空间、trial 并发和 job 模板。",
+        "en": "Creates an HPO Study with search space, trial concurrency, and job template."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["experiment_id", "name", "search_space", "job_template"],
+        "properties": {
+          "experiment_id": { "$ref": "#/$defs/uuid" },
+          "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "strategy": { "$ref": "#/$defs/hpo_strategy" },
+          "objective_metric": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "direction": { "$ref": "#/$defs/hpo_direction" },
+          "max_trials": { "type": "integer", "minimum": 1, "maximum": 500 },
+          "max_concurrent_trials": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "max_total_gpu_hours": {
+            "type": ["string", "number", "integer"]
+          },
+          "search_space": { "$ref": "#/$defs/search_space" },
+          "job_template": { "$ref": "#/$defs/job_template" },
+          "asha_num_rungs": { "type": "integer", "minimum": 1 },
+          "asha_divisor": { "type": "integer", "minimum": 2 },
+          "asha_rung_interval": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/study_response"
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/hpo-studies/<uuid:study_id>/start",
+      "methods": ["POST"],
+      "handler": "_r_hpo_studies_start",
+      "required_permission": "plugin.training-core.hpo.write",
+      "description_i18n": {
+        "zh-CN": "启动 draft 或 paused 状态的 HPO Study。Trial 按创建者项目成员身份提交；缺少成员身份时返回 403 training.hpo.executor_not_member，状态不变。",
+        "en": "Starts an HPO Study in draft or paused state. Trials use the creator's project membership; missing membership returns 403 training.hpo.executor_not_member without changing state."
+      },
+      "request_schema": {
+        "$ref": "#/$defs/empty_request"
+      },
+      "response_schema": {
+        "$ref": "#/$defs/study_response"
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/hpo-studies/<uuid:study_id>/pause",
+      "methods": ["POST"],
+      "handler": "_r_hpo_studies_pause",
+      "required_permission": "plugin.training-core.hpo.write",
+      "description_i18n": {
+        "zh-CN": "暂停 running 状态的 HPO Study。",
+        "en": "Pauses a running HPO Study."
+      },
+      "request_schema": {
+        "$ref": "#/$defs/empty_request"
+      },
+      "response_schema": {
+        "$ref": "#/$defs/study_response"
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/hpo-studies/<uuid:study_id>/cancel",
+      "methods": ["POST"],
+      "handler": "_r_hpo_studies_cancel",
+      "required_permission": "plugin.training-core.hpo.write",
+      "description_i18n": {
+        "zh-CN": "取消 HPO Study，并通过正常训练任务取消链路处理活跃 trial。",
+        "en": "Cancels an HPO Study and routes active trials through the normal training job cancellation path."
+      },
+      "request_schema": {
+        "$ref": "#/$defs/empty_request"
+      },
+      "response_schema": {
+        "$ref": "#/$defs/study_response"
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/hpo-studies/<uuid:study_id>/trials",
+      "methods": ["GET"],
+      "handler": "_r_hpo_trials_list",
+      "required_permission": "plugin.training-core.hpo.read",
+      "description_i18n": {
+        "zh-CN": "列出 Study 下 Trial 及其 TrainingJob 关联。",
+        "en": "Lists trials for a Study including their TrainingJob linkage."
+      },
+      "request_schema": {
+        "$ref": "#/$defs/empty_request"
+      },
+      "response_schema": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/trial_response" }
+      }
+    }
+  ],
+  "$defs": {
+    "empty_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "hparam_spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["const", "int", "double", "log", "categorical"]
+        },
+        "minval": { "type": ["number", "integer"] },
+        "maxval": { "type": ["number", "integer"] },
+        "base": { "type": ["number", "integer"] },
+        "count": { "type": "integer", "minimum": 0 },
+        "vals": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": ["string", "number", "integer", "boolean", "object", "array", "null"]
+          }
+        },
+        "val": {
+          "type": ["string", "number", "integer", "boolean", "object", "array", "null"]
+        }
+      }
+    },
+    "hpo_direction": {
+      "type": "string",
+      "enum": ["minimize", "maximize"]
+    },
+    "hpo_strategy": {
+      "type": "string",
+      "enum": ["random", "grid", "asha"]
+    },
+    "job_template": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "env_preset_version_id": { "$ref": "#/$defs/uuid" },
+        "code_snapshot_id": { "$ref": "#/$defs/uuid" },
+        "dataset_version_ids": {
+          "type": "array",
+          "maxItems": 500,
+          "items": { "$ref": "#/$defs/uuid" }
+        },
+        "entrypoint": { "type": "string", "maxLength": 500 },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "env_vars": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "secret_refs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "working_dir": { "type": "string", "maxLength": 500 },
+        "gpu_request": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "count": { "type": "integer", "minimum": 1, "maximum": 4096 },
+            "kind": { "type": "string", "maxLength": 32 },
+            "vendor": { "type": "string", "maxLength": 32 },
+            "min_memory_gb": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+            "mig_profile": { "type": "string", "maxLength": 64 }
+          }
+        },
+        "node_constraint": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "node_uuids": { "type": "array", "items": { "$ref": "#/$defs/uuid" }, "maxItems": 1024, "uniqueItems": true } }
+        },
+        "priority": { "type": "integer" },
+        "timeout_seconds": { "type": "integer", "minimum": 0 },
+        "max_runtime_seconds": { "type": "integer", "minimum": 1 },
+        "repro_bundle_input": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "nullable_datetime": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "optional_uuid": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "search_space": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 50,
+      "additionalProperties": { "$ref": "#/$defs/hparam_spec" }
+    },
+    "study_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "project_id",
+        "experiment_id",
+        "name",
+        "strategy",
+        "objective_metric",
+        "direction",
+        "max_trials",
+        "max_concurrent_trials",
+        "max_total_gpu_hours",
+        "state",
+        "search_space",
+        "job_template"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "name": { "type": "string" },
+        "strategy": { "$ref": "#/$defs/hpo_strategy" },
+        "objective_metric": { "type": "string" },
+        "direction": { "$ref": "#/$defs/hpo_direction" },
+        "max_trials": { "type": "integer", "minimum": 1, "maximum": 500 },
+        "max_concurrent_trials": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "max_total_gpu_hours": { "type": "string" },
+        "state": { "$ref": "#/$defs/study_state" },
+        "search_space": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "job_template": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "asha_num_rungs": { "type": "integer", "minimum": 1 },
+        "asha_divisor": { "type": "integer", "minimum": 1 },
+        "asha_rung_interval": { "type": "integer", "minimum": 1 },
+        "created_by_user_id": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "study_state": {
+      "type": "string",
+      "enum": ["draft", "pending_approval", "running", "paused", "completed", "failed", "cancelled"]
+    },
+    "trial_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "study_id", "project_id", "trial_no", "params", "state", "job_id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "study_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "trial_no": { "type": "integer", "minimum": 0 },
+        "params": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "state": { "$ref": "#/$defs/trial_state" },
+        "job_id": { "type": "string" },
+        "objective_value": { "type": ["string", "null"] },
+        "rung": { "type": "integer", "minimum": 0 },
+        "pruned": { "type": "boolean" },
+        "failure_type": { "type": "string" },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "trial_state": {
+      "type": "string",
+      "enum": ["pending", "submitted", "running", "completed", "pruned", "failed", "cancelled"]
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

@@ -1,0 +1,485 @@
+"""Declared persistence for public TrainingJob query and state APIs."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Mapping
+
+from src.plugin_sdk.data import (
+    CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, RecordKey, UpdateRecord,
+)
+
+from ..dtos import BudgetSnapshotDTO, ProjectDTO, TrainingJobDTO, UserPoolDTO
+from ..exceptions import NotFound, OptimisticLockConflict
+from ..repro_bundle import public_repro_bundle
+
+
+_JOB_FIELDS = (
+    "name", "name_source",
+    "experiment_id", "project_id", "submitted_by_user_id", "submitted_via",
+    "agent_session_id", "source_workspace_id", "parent_job_id", "derived_from_job_id",
+    "clone_source_job_id", "retry_attempt", "lineage_kind", "auto_retry_enabled",
+    "auto_retry_max_attempts", "auto_retry_backoff_seconds", "auto_retry_failure_types_json",
+    "auto_retry_exhausted_at", "failure_type", "failure_reason", "resume_checkpoint_id",
+    "state", "priority", "version", "gpu_request_json", "node_constraint_json",
+    "estimated_gpu_hours", "reserved_gpu_hours", "actual_gpu_hours", "max_runtime_seconds",
+    "env_preset_version_id", "code_snapshot_id", "dataset_version_ids_json", "entrypoint",
+    "args_json", "env_vars_json", "secret_refs_json", "secret_bindings_json",
+    "service_endpoints_json", "working_dir", "timeout_seconds", "repro_bundle_json",
+    "assigned_node_uuids_json", "assigned_gpu_alloc_ids_json", "runner_exec_handle",
+    "runner_kind", "submitted_at", "started_at", "finished_at", "exit_code",
+    "archived_at", "archived_by_user_id", "idempotency_key",
+)
+
+_PROJECT_FIELDS = (
+    "name", "slug", "description", "owner_user_id", "group_id",
+    "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
+    "pool_reserved_gpu_hours", "agent_auto_approve_threshold_gpu_hours",
+    "archived", "over_committed", "default_image", "created_by_id",
+    "created_at", "updated_at",
+)
+
+
+def _datetime(value: object) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _mapping(value: object, field: str) -> dict:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"TrainingJob {field} 无效")
+    return dict(value)
+
+
+def _tuple(value: object, field: str) -> tuple:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"TrainingJob {field} 无效")
+    return tuple(value)
+
+
+def _optional(value: object) -> str | None:
+    return None if value in (None, "") else str(value)
+
+
+def _record_key_candidates(value: object) -> tuple[str, ...]:
+    """Return the accepted UUID spellings for declared-data primary-key lookup.
+
+    Django stores UUID columns as hex on SQLite, whereas route converters pass
+    the canonical hyphenated form.  The plugin data gateway intentionally does
+    not guess between the two, so repository callers must make the conversion
+    at this boundary instead of treating a visible resource as missing.
+    """
+    raw = str(value).strip()
+    if not raw:
+        return ()
+    try:
+        parsed = uuid.UUID(raw)
+    except (TypeError, ValueError, AttributeError):
+        return (raw,)
+    return tuple(dict.fromkeys((raw, str(parsed), parsed.hex)))
+
+
+def _canonical_record_id(value: object) -> str:
+    raw = str(value).strip()
+    try:
+        return str(uuid.UUID(raw))
+    except (TypeError, ValueError, AttributeError):
+        return raw
+
+
+def job_dto(value) -> TrainingJobDTO:
+    fields = value.fields
+    if type(value.version) is not int or int(fields["version"]) != value.version:
+        raise ValueError("TrainingJob Host 并发版本无效")
+    secret_bindings = _tuple(fields.get("secret_bindings_json") or [], "secret_bindings_json")
+    service_endpoints = _tuple(fields.get("service_endpoints_json") or [], "service_endpoints_json")
+    if any(not isinstance(item, Mapping) for item in (*secret_bindings, *service_endpoints)):
+        raise ValueError("TrainingJob 绑定 JSON 无效")
+    submitted_at = _datetime(fields.get("submitted_at"))
+    if submitted_at is None:
+        raise ValueError("TrainingJob submitted_at 无效")
+    actual = fields.get("actual_gpu_hours")
+    return TrainingJobDTO(
+        id=str(value.key.id), experiment_id=str(fields["experiment_id"]),
+        project_id=str(fields["project_id"]),
+        name=str(fields.get("name") or ""),
+        name_source=str(fields.get("name_source") or "auto"),
+        submitted_by_user_id=int(fields["submitted_by_user_id"]),
+        submitted_via=str(fields.get("submitted_via") or "human"),
+        agent_session_id=_optional(fields.get("agent_session_id")),
+        source_workspace_id=_optional(fields.get("source_workspace_id")),
+        parent_job_id=_optional(fields.get("parent_job_id")),
+        derived_from_job_id=_optional(fields.get("derived_from_job_id")),
+        clone_source_job_id=_optional(fields.get("clone_source_job_id")),
+        retry_attempt=int(fields.get("retry_attempt") or 0),
+        lineage_kind=str(fields.get("lineage_kind") or "original"),
+        auto_retry_enabled=bool(fields.get("auto_retry_enabled")),
+        auto_retry_max_attempts=int(fields.get("auto_retry_max_attempts") or 0),
+        auto_retry_backoff_seconds=int(fields.get("auto_retry_backoff_seconds") or 0),
+        auto_retry_failure_types=tuple(str(item) for item in _tuple(
+            fields.get("auto_retry_failure_types_json") or [], "auto_retry_failure_types_json",
+        )),
+        auto_retry_exhausted_at=_datetime(fields.get("auto_retry_exhausted_at")),
+        failure_type=str(fields.get("failure_type") or ""),
+        failure_reason=str(fields.get("failure_reason") or ""),
+        resume_checkpoint_id=_optional(fields.get("resume_checkpoint_id")),
+        state=str(fields["state"]), priority=int(fields.get("priority") or 0),
+        version=value.version, gpu_request_json=_mapping(fields.get("gpu_request_json"), "gpu_request_json"),
+        node_constraint_json=_mapping(fields.get("node_constraint_json"), "node_constraint_json"),
+        estimated_gpu_hours=Decimal(str(fields.get("estimated_gpu_hours") or 0)),
+        reserved_gpu_hours=Decimal(str(fields.get("reserved_gpu_hours") or 0)),
+        actual_gpu_hours=None if actual is None else Decimal(str(actual)),
+        max_runtime_seconds=int(fields.get("max_runtime_seconds") or 0),
+        env_preset_version_id=str(fields["env_preset_version_id"]),
+        code_snapshot_id=_optional(fields.get("code_snapshot_id")),
+        dataset_version_ids=tuple(str(item) for item in _tuple(
+            fields.get("dataset_version_ids_json") or [], "dataset_version_ids_json",
+        )),
+        entrypoint=str(fields.get("entrypoint") or ""),
+        args=tuple(str(item) for item in _tuple(fields.get("args_json") or [], "args_json")),
+        env_vars=_mapping(fields.get("env_vars_json"), "env_vars_json"),
+        secret_refs=tuple(str(item) for item in _tuple(
+            fields.get("secret_refs_json") or [], "secret_refs_json",
+        )),
+        secret_bindings=tuple(dict(item) for item in secret_bindings),
+        service_endpoints=tuple(dict(item) for item in service_endpoints),
+        working_dir=str(fields.get("working_dir") or ""),
+        timeout_seconds=int(fields.get("timeout_seconds") or 0),
+        repro_bundle=public_repro_bundle(_mapping(fields.get("repro_bundle_json"), "repro_bundle_json")),
+        assigned_node_uuids=tuple(str(item) for item in _tuple(
+            fields.get("assigned_node_uuids_json") or [], "assigned_node_uuids_json",
+        )),
+        assigned_gpu_alloc_ids=tuple(str(item) for item in _tuple(
+            fields.get("assigned_gpu_alloc_ids_json") or [], "assigned_gpu_alloc_ids_json",
+        )),
+        runner_exec_handle=_optional(fields.get("runner_exec_handle")),
+        runner_kind=_optional(fields.get("runner_kind")), submitted_at=submitted_at,
+        started_at=_datetime(fields.get("started_at")), finished_at=_datetime(fields.get("finished_at")),
+        exit_code=None if fields.get("exit_code") is None else int(fields["exit_code"]),
+        archived_at=_datetime(fields.get("archived_at")),
+        archived_by_user_id=(
+            None if fields.get("archived_by_user_id") is None else int(fields["archived_by_user_id"])
+        ),
+        idempotency_key=_optional(fields.get("idempotency_key")),
+    )
+
+
+def project_dto(value) -> ProjectDTO:
+    fields = value.fields
+    created_at = _datetime(fields.get("created_at"))
+    updated_at = _datetime(fields.get("updated_at"))
+    if created_at is None or updated_at is None:
+        raise ValueError("Project 时间字段无效")
+    threshold = fields.get("agent_auto_approve_threshold_gpu_hours")
+    return ProjectDTO(
+        id=str(value.key.id), name=str(fields["name"]),
+        slug=str(fields.get("slug") or ""),
+        description=str(fields.get("description") or ""),
+        owner_user_id=int(fields["owner_user_id"]),
+        group_id=None if fields.get("group_id") is None else int(fields["group_id"]),
+        budget_source_user_id=int(fields["budget_source_user_id"]),
+        pool_total_gpu_hours=Decimal(str(fields.get("pool_total_gpu_hours") or 0)),
+        pool_used_gpu_hours=Decimal(str(fields.get("pool_used_gpu_hours") or 0)),
+        pool_reserved_gpu_hours=Decimal(str(fields.get("pool_reserved_gpu_hours") or 0)),
+        agent_auto_approve_threshold_gpu_hours=(
+            None if threshold is None else Decimal(str(threshold))
+        ),
+        archived=bool(fields.get("archived")),
+        over_committed=bool(fields.get("over_committed")),
+        default_image=str(fields.get("default_image") or ""),
+        default_resource_pool_slug=str(fields.get("default_resource_pool_slug") or ""),
+        default_resource_pool_name=str(fields.get("default_resource_pool_name") or ""),
+        created_by_id=int(fields["created_by_id"]),
+        created_at=created_at, updated_at=updated_at,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class JobPage:
+    records: tuple[TrainingJobDTO, ...]
+    total: int
+
+
+class JobQueryRepository:
+    __slots__ = ("__data",)
+
+    def __init__(self, data) -> None:
+        self.__data = data
+
+    def get(self, job_id: str, *, repository=None) -> TrainingJobDTO | None:
+        target = repository or self.__data.repository("TrainingJob")
+        for candidate in _record_key_candidates(job_id):
+            value = target.get(key=RecordKey(candidate), select=_JOB_FIELDS)
+            if value is not None:
+                return job_dto(value)
+        return None
+
+    def get_many(self, job_ids: tuple[str, ...]) -> dict[str, TrainingJobDTO]:
+        normalized = tuple(dict.fromkeys(str(item) for item in job_ids if str(item)))
+        if not normalized:
+            return {}
+        if len(normalized) > 500:
+            raise ValueError("TrainingJob 批量读取不得超过 500 条")
+        lookup_ids = tuple(dict.fromkeys(
+            candidate
+            for item in normalized
+            for candidate in _record_key_candidates(item)
+        ))
+        result = self.__data.repository("TrainingJob").list(DataQuery(
+            filters=(DataFilter("id", "in", lookup_ids),),
+            page_size=len(normalized),
+            select=_JOB_FIELDS,
+        ))
+        return {
+            _canonical_record_id(value.key.id): job_dto(value)
+            for value in result.records
+        }
+
+    def member_project_ids(self, user_id: int) -> tuple[str, ...]:
+        repository = self.__data.repository("ProjectMember")
+        output: list[str] = []
+        page = 1
+        while True:
+            result = repository.list(DataQuery(
+                filters=(DataFilter("user_id", "eq", user_id),), page=page, page_size=500,
+                select=("project_id",),
+            ))
+            output.extend(str(item.fields["project_id"]) for item in result.records)
+            if page * result.page_size >= result.total:
+                return tuple(output)
+            page += 1
+
+    def projects_for_user(self, *, user_id: int, is_superuser: bool) -> tuple[ProjectDTO, ...]:
+        project_ids = () if is_superuser else self.member_project_ids(user_id)
+        if not is_superuser and not project_ids:
+            return ()
+        output: list[ProjectDTO] = []
+        repository = self.__data.repository("Project")
+        chunks = ((),) if is_superuser else tuple(
+            project_ids[offset:offset + 500] for offset in range(0, len(project_ids), 500)
+        )
+        for chunk in chunks:
+            page = 1
+            while True:
+                filters = (DataFilter("id", "in", chunk),) if chunk else ()
+                result = repository.list(DataQuery(
+                    filters=filters,
+                    ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                    page=page, page_size=500, select=_PROJECT_FIELDS,
+                ))
+                output.extend(project_dto(item) for item in result.records)
+                if page * result.page_size >= result.total:
+                    break
+                page += 1
+        output.sort(key=lambda item: (item.created_at, item.id), reverse=True)
+        return tuple(output)
+
+    def list(
+        self, *, project_ids: tuple[str, ...] = (), project_id: str | None = None,
+        experiment_id: str | None = None, submitted_by_user_id: int | None = None,
+        state: str | None = None,
+        active_terminal_states: tuple[str, ...] = (), include_archived: bool = False,
+        page: int = 1, page_size: int = 50, scan_cap: int | None = None,
+        sort_by: str = 'submitted_at', descending: bool = True,
+    ) -> JobPage:
+        filters = []
+        if project_ids:
+            filters.append(DataFilter("project_id", "in", project_ids))
+        if project_id:
+            filters.append(DataFilter("project_id", "eq", project_id))
+        if experiment_id:
+            filters.append(DataFilter("experiment_id", "eq", experiment_id))
+        if submitted_by_user_id is not None:
+            filters.append(DataFilter("submitted_by_user_id", "eq", submitted_by_user_id))
+        if state:
+            filters.append(DataFilter("state", "eq", state))
+        if not include_archived:
+            filters.append(DataFilter("archived_at", "is_null", True))
+        predicate = None
+        if active_terminal_states:
+            predicate = DataPredicate.negate(DataFilter("state", "in", active_terminal_states))
+        repository = self.__data.repository("TrainingJob")
+        if scan_cap is None:
+            result = repository.list(DataQuery(
+                filters=tuple(filters), predicate=predicate,
+                ordering=(DataSort(sort_by, 'desc' if descending else 'asc'), DataSort("id", "desc")),
+                page=page, page_size=page_size, select=_JOB_FIELDS,
+            ))
+            return JobPage(tuple(job_dto(item) for item in result.records), result.total)
+
+        output: list[TrainingJobDTO] = []
+        request_page = 1
+        total = 0
+        while len(output) < scan_cap:
+            request_page_size = min(500, scan_cap - len(output))
+            result = repository.list(DataQuery(
+                filters=tuple(filters), predicate=predicate,
+                ordering=(DataSort(sort_by, 'desc' if descending else 'asc'), DataSort("id", "desc")),
+                page=request_page, page_size=request_page_size, select=_JOB_FIELDS,
+            ))
+            total = result.total
+            output.extend(job_dto(item) for item in result.records)
+            if request_page * result.page_size >= result.total:
+                break
+            request_page += 1
+        return JobPage(tuple(output[:scan_cap]), total)
+
+    def archive(self, current: TrainingJobDTO, *, actor_user_id: int, now: datetime) -> TrainingJobDTO:
+        with self.__data.transaction() as transaction:
+            jobs = transaction.repository("TrainingJob")
+            locked = self.get(current.id, repository=jobs)
+            if locked is None:
+                raise NotFound("训练任务不存在")
+            if locked.version != current.version:
+                raise OptimisticLockConflict(expected=current.version, actual=locked.version)
+            if locked.archived_at is not None:
+                return locked
+            value = jobs.update(
+                RecordKey(locked.id), UpdateRecord({
+                    "archived_at": now, "archived_by_user_id": actor_user_id,
+                }), expected_version=locked.version, select=_JOB_FIELDS,
+            )
+            updated = job_dto(value)
+            transaction.repository("JobOutboxEvent").create(CreateRecord({
+                "aggregate_id": updated.id, "project_id": updated.project_id,
+                "event_type": "training.job.archived",
+                "payload_json": {
+                    "job_id": updated.id, "project_id": updated.project_id,
+                    "experiment_id": updated.experiment_id,
+                    "archived_by_user_id": actor_user_id, "state": updated.state,
+                }, "published": False,
+            }), idempotency_key=f"job-archived:{updated.id}:{locked.version}")
+            return updated
+
+    def transition(
+        self, current: TrainingJobDTO, *, changes: Mapping[str, object],
+        attempt_changes: Mapping[str, object], event_payload: Mapping[str, object],
+    ) -> TrainingJobDTO:
+        with self.__data.transaction() as transaction:
+            jobs = transaction.repository("TrainingJob")
+            locked = self.get(current.id, repository=jobs)
+            if locked is None:
+                raise NotFound("训练任务不存在")
+            if locked.version != current.version:
+                raise OptimisticLockConflict(expected=current.version, actual=locked.version)
+            value = jobs.update(
+                RecordKey(locked.id), UpdateRecord(dict(changes)),
+                expected_version=locked.version, select=_JOB_FIELDS,
+            )
+            updated = job_dto(value)
+            attempts = transaction.repository("TrainingJobAttempt")
+            attempt_page = attempts.list(DataQuery(
+                filters=(DataFilter("job_id", "eq", locked.id),),
+                ordering=(DataSort("attempt_no", "desc"),), page_size=1,
+                select=(
+                    "job_id", "attempt_no", "state", "failure_type", "failure_reason",
+                    "exit_code", "started_at", "finished_at", "assigned_node_uuids_json",
+                    "assigned_gpu_alloc_ids_json", "version",
+                ),
+            ))
+            if attempt_page.records and attempt_changes:
+                attempt = attempt_page.records[0]
+                attempts.update(
+                    RecordKey(attempt.key.id), UpdateRecord(dict(attempt_changes)),
+                    expected_version=attempt.version,
+                )
+            transaction.repository("JobOutboxEvent").create(CreateRecord({
+                "aggregate_id": updated.id, "project_id": updated.project_id,
+                "event_type": "training.job.state_changed",
+                "payload_json": dict(event_payload), "published": False,
+            }), idempotency_key=(
+                f"job-state:{updated.id}:{locked.version}:{updated.state}"
+            ))
+            return updated
+
+    def visible_existing(self, job_ids: tuple[str, ...]) -> tuple[TrainingJobDTO, ...]:
+        if not job_ids:
+            return ()
+        output: list[TrainingJobDTO] = []
+        repository = self.__data.repository("TrainingJob")
+        unique_ids = tuple(dict.fromkeys(job_ids))
+        for offset in range(0, len(unique_ids), 500):
+            chunk = unique_ids[offset:offset + 500]
+            lookup_ids = tuple(dict.fromkeys(
+                candidate
+                for item in chunk
+                for candidate in _record_key_candidates(item)
+            ))
+            result = repository.list(DataQuery(
+                filters=(DataFilter("id", "in", lookup_ids),), page_size=len(chunk),
+                select=_JOB_FIELDS,
+            ))
+            output.extend(job_dto(item) for item in result.records)
+        return tuple(output)
+
+    def metrics(self, job_id: str, *, name: str | None = None) -> tuple[dict[str, object], ...]:
+        filters = [DataFilter("job_id", "eq", job_id)]
+        if name:
+            filters.append(DataFilter("name", "eq", name))
+        output = []
+        page = 1
+        while True:
+            result = self.__data.repository("TrainingJobMetric").list(DataQuery(
+                filters=tuple(filters), ordering=(DataSort("recorded_at"), DataSort("id")),
+                page=page, page_size=500,
+            ))
+            output.extend({
+                "step": int(item.fields.get("step") or 0), "name": str(item.fields["name"]),
+                "value": str(item.fields["value"]),
+                "recorded_at": (
+                    _datetime(item.fields.get("recorded_at")).isoformat()
+                    if item.fields.get("recorded_at") else None
+                ),
+            } for item in result.records)
+            if page * result.page_size >= result.total:
+                return tuple(output)
+            page += 1
+
+    def budget_snapshot(self, project_id: str) -> BudgetSnapshotDTO | None:
+        project_page = self.__data.repository("Project").list(DataQuery(
+            filters=(DataFilter("id", "eq", project_id),), page_size=1,
+            select=(
+                "budget_source_user_id", "pool_total_gpu_hours", "pool_used_gpu_hours",
+                "pool_reserved_gpu_hours", "over_committed",
+                "agent_auto_approve_threshold_gpu_hours",
+            ),
+        ))
+        if not project_page.records:
+            return None
+        fields = project_page.records[0].fields
+        pool_page = self.__data.repository("UserResourcePool").list(DataQuery(
+            filters=(DataFilter("user_id", "eq", int(fields["budget_source_user_id"])),),
+            page_size=1,
+        ))
+        total = Decimal(str(fields.get("pool_total_gpu_hours") or 0))
+        used = Decimal(str(fields.get("pool_used_gpu_hours") or 0))
+        reserved = Decimal(str(fields.get("pool_reserved_gpu_hours") or 0))
+        user_pool = None
+        if pool_page.records:
+            pool = pool_page.records[0].fields
+            limit = pool.get("total_gpu_hours_per_month")
+            user_pool = UserPoolDTO(
+                user_id=int(pool["user_id"]),
+                total_gpu_hours_per_month=None if limit is None else Decimal(str(limit)),
+                last_reset_at=_datetime(pool.get("last_reset_at")),
+                used_this_cycle=Decimal(str(pool.get("used_this_cycle") or 0)),
+                reserved_this_cycle=Decimal(str(pool.get("reserved_this_cycle") or 0)),
+            )
+        threshold = fields.get("agent_auto_approve_threshold_gpu_hours")
+        return BudgetSnapshotDTO(
+            project_id=project_id, pool_total_gpu_hours=total, pool_used_gpu_hours=used,
+            pool_reserved_gpu_hours=reserved, pool_remaining_gpu_hours=total - used - reserved,
+            over_committed=bool(fields.get("over_committed")),
+            agent_auto_approve_threshold_gpu_hours=(
+                None if threshold is None else Decimal(str(threshold))
+            ), user_pool=user_pool,
+        )
+
+
+__all__ = ("JobPage", "JobQueryRepository", "job_dto", "project_dto")

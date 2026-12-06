@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Mapping
+
+from src.plugin_sdk import Log
+from src.plugin_sdk.data import DataClient, DataFilter, DataQuery, DataSort, PageDTO, RecordDTO
+
+
+def _uuid(value: object, field: str) -> str:
+    """校验值是合法 UUID 并原样返回。
+
+    宿主节点与任务 id 的存储惯例是 32 位无连字符 hex，而 API 形态可能是
+    带连字符的规范形；两者都是合法 UUID，这里只校验可解析，不强制改写
+    （返回值直接用于节点派发，必须保留宿主侧的原生存储形态）。
+    """
+    if type(value) is not str:
+        raise ValueError(f"{field} must be a UUID")
+    try:
+        uuid.UUID(value)
+    except ValueError as error:
+        raise ValueError(f"{field} must be a UUID") from error
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class TensorBoardScanJob:
+    id: str
+    submitted_by_user_id: int
+    assigned_node_uuids: tuple[str, ...]
+
+    @classmethod
+    def from_dto(cls, value: RecordDTO) -> "TensorBoardScanJob":
+        if type(value) is not RecordDTO or value.relations:
+            raise ValueError("TensorBoard scan job response is invalid")
+        fields: Mapping[str, object] = value.fields
+        if set(fields) != {
+            "state", "submitted_by_user_id", "assigned_node_uuids_json",
+        } or fields["state"] != "running":
+            raise ValueError("TensorBoard scan job fields are invalid")
+        user_id = fields["submitted_by_user_id"]
+        if type(user_id) is not int or user_id < 1:
+            raise ValueError("TensorBoard scan submitter is invalid")
+        nodes = fields["assigned_node_uuids_json"]
+        if type(nodes) is not list or len(nodes) > 256:
+            raise ValueError("TensorBoard scan nodes are invalid")
+        normalized_nodes = tuple(_uuid(item, "node_uuid") for item in nodes)
+        if len(set(normalized_nodes)) != len(normalized_nodes):
+            raise ValueError("TensorBoard scan nodes contain duplicates")
+        return cls(
+            id=_uuid(str(value.key.id), "job_id"),
+            submitted_by_user_id=user_id,
+            assigned_node_uuids=normalized_nodes,
+        )
+
+
+class TensorBoardScanRepository:
+    __slots__ = ("__data",)
+
+    def __init__(self, data: DataClient) -> None:
+        if type(data) is not DataClient:
+            raise TypeError("data must be exact DataClient")
+        self.__data = data
+
+    def list_running(self, *, limit: int = 500) -> tuple[TensorBoardScanJob, ...]:
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("TensorBoard scan limit must be between 1 and 500")
+        page = self.__data.repository("TrainingJob").list(DataQuery(
+            filters=(DataFilter("state", "eq", "running"),),
+            ordering=(DataSort("id"),),
+            page=1,
+            page_size=limit,
+            select=("state", "submitted_by_user_id", "assigned_node_uuids_json"),
+        ))
+        if type(page) is not PageDTO or page.total != len(page.records) or page.total > limit:
+            raise ValueError("TensorBoard running job scan exceeds hard limit")
+        # 单条脏数据（如历史行里非规范 node_uuid）只跳过该任务并告警，
+        # 不让整个周期扫描永久失败——否则任务反复入队/进死信，无法自愈。
+        jobs: list[TensorBoardScanJob] = []
+        for item in page.records:
+            try:
+                jobs.append(TensorBoardScanJob.from_dto(item))
+            except (TypeError, ValueError) as error:
+                Log.warning(
+                    "[training-core/tb-scan] skip malformed running job "
+                    f"id={item.key.id}: {error}"
+                )
+        return tuple(jobs)
+
+
+__all__ = ["TensorBoardScanJob", "TensorBoardScanRepository"]

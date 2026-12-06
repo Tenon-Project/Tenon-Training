@@ -1,0 +1,1396 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import fields
+import json
+from threading import Barrier, Event, Thread
+
+import pytest
+
+from src.plugin_sdk.workload import RunnerDispatchReceipt
+
+
+DISPATCH_ID = "b" * 64
+PLUGIN_ID = "training-runner-venv"
+RUNNER_KIND = "venv"
+
+
+from src.tests.runner_secret_store import SecretStore
+
+
+class _Plugin(SecretStore):
+    plugin_id = PLUGIN_ID
+
+    def call_plugin_api(self, _plugin_id, callable_name, *_args, **kwargs):
+        if callable_name == "training.runner.execution.register":
+            return {"runner_resource_id": kwargs["resource_id"]}
+        raise AssertionError(f"unexpected plugin API: {callable_name}")
+
+
+class _DefaultExecutorPlugin(_Plugin):
+    def __init__(
+        self,
+        *,
+        fail_mode: str = "",
+        process_identity: object = 123,
+    ) -> None:
+        self.fail_mode = fail_mode
+        self.process_identity = process_identity
+        self.dispatch_calls: list[str] = []
+        self.artifact_input_calls: list[dict[str, object]] = []
+        self._request_actions: dict[str, str] = {}
+        self.published: list[tuple[str, dict[str, object]]] = []
+        self.host_open_realtime_stream = None
+        self.host_close_realtime_stream = None
+        # 采样是可选能力：桩插件按"宿主未提供"模拟。
+        self.host_enable_per_process_gpu = None
+        self.host_disable_per_process_gpu = None
+        self.host_get_per_process_gpu_config = None
+
+    def call_plugin_api(self, _plugin_id, callable_name, *_args, **_kwargs):
+        if callable_name == "training.secrets.resolve_for_job":
+            return {
+                "items": [
+                    {"env_name": "HF_TOKEN", "value": "plaintext-secret"}
+                ]
+            }
+        if callable_name == "training.artifacts.inputs":
+            self.artifact_input_calls.append(dict(_kwargs))
+            return {
+                "files": [],
+                "code_repo_ref": {
+                    "snapshot_id": "snapshot-1",
+                    "object_key": "code-snapshots/snapshot-1.tar.gz",
+                    "content_hash": "a" * 64,
+                    "archive_format": "tar.gz",
+                    "presigned_url": "http://storage.local/code-snapshots/snapshot-1.tar.gz",
+                },
+            }
+        if callable_name == "training.tracking.start_run_for_job":
+            return {
+                "id": "run-1",
+                "attempt": {"id": "attempt-1"},
+                "tracking_token": {"token": "tracking-secret"},
+            }
+        if callable_name == "training.runner.execution.register":
+            if self.fail_mode in {"registration_failure", "registration_response_lost"}:
+                raise RuntimeError("training-core unavailable")
+            return {"runner_resource_id": _kwargs["resource_id"]}
+        if callable_name == "training.runner.execution.get":
+            if self.fail_mode == "registration_failure":
+                return None
+            if self.fail_mode == "registration_response_lost":
+                return {
+                    "job_id": "job-1", "exec_handle_id": f"dispatch-{DISPATCH_ID}",
+                    "resource_id": "pid:123", "node_uuid": "node-1",
+                    "runner_kind": RUNNER_KIND, "runner_plugin_id": PLUGIN_ID,
+                }
+        raise AssertionError(f"unexpected plugin API: {callable_name}")
+
+    def get_setting(self, _key, default=""):
+        return default
+
+    def host_dispatch_node_action(
+        self,
+        _actor,
+        _node_uuid,
+        action,
+        _payload,
+    ):
+        self.dispatch_calls.append(action)
+        if (
+            self.fail_mode == "launch_dispatch_rejected"
+            and action.endswith(":launch")
+        ):
+            raise RuntimeError("launch Port rejected")
+        request_id = f"request-{len(self.dispatch_calls)}"
+        self._request_actions[request_id] = action
+        return {"request_id": request_id}
+
+    def host_get_node_operation_result(self, _actor, request_id):
+        action = self._request_actions[request_id]
+        if (
+            self.fail_mode == "launch_result_failure_after_accept"
+            and action.endswith(":launch")
+        ):
+            raise RuntimeError("launch result unavailable")
+        if (
+            self.fail_mode == "launch_negative_ack"
+            and action.endswith(":launch")
+        ):
+            return {
+                "status": "completed",
+                "result": {"ok": False, "message": "launch rejected"},
+            }
+        if (
+            self.fail_mode == "launch_failed_status"
+            and action.endswith(":launch")
+        ):
+            return {"status": "failed", "error": "launch rejected"}
+        if action.endswith(":launch"):
+            result = (
+                {}
+                if self.fail_mode == "missing_process_identity"
+                else {"process_id": self.process_identity}
+            )
+        else:
+            result = {"ok": True}
+        return {"status": "completed", "result": result}
+
+    def host_execute_command_on_node(self, **_kwargs):
+        raise AssertionError("V3 dispatch 应使用 host_dispatch_node_action")
+
+    def publish_event(self, event_name, payload):
+        if self.fail_mode == "prestart_event_failure":
+            raise RuntimeError("event port unavailable")
+        self.published.append((event_name, dict(payload)))
+
+
+def _payload() -> dict[str, object]:
+    return {
+        "dispatch_id": DISPATCH_ID,
+        "queue_entry_id": "entry-1",
+        "queue_entry_version": 7,
+        "job_id": "job-1",
+        "runner_kind": RUNNER_KIND,
+        "runner_plugin_id": PLUGIN_ID,
+        "job_spec": {
+            "job_id": "job-1",
+            "project_id": "project-1",
+            "env_preset_version_spec": {
+                "kind": RUNNER_KIND,
+                "python_version": "3.12",
+            },
+            "entrypoint": "python",
+            "args": ["-m", "train"],
+            "env_vars": [["EPOCHS", "10"]],
+            "working_dir": "/workspace",
+            "timeout_seconds": 3600,
+            "repro_bundle": {"seed": 7},
+            "dataset_version_refs": [{"dataset_id": "dataset-1", "version": 3}],
+            "secret_refs": ["secret-ref-1"],
+            "secret_bindings": [
+                {"env_name": "HF_TOKEN", "secret_ref": "secret-ref-1"},
+            ],
+            "code_repo_ref": {"snapshot_id": "snapshot-1"},
+            "service_endpoints": [
+                {
+                    "name": "tensorboard",
+                    "protocol": "http",
+                    "container_port": 6006,
+                    "base_path": "/tensorboard/",
+                },
+            ],
+        },
+        "allocation": {
+            "job_id": "job-1",
+            "assignments": [
+                {
+                    "node_uuid": "node-1",
+                    "gpu_indices": [0],
+                    "rendezvous": None,
+                },
+            ],
+        },
+        "actor_context": {
+            "user_id": 42,
+            "is_superuser": False,
+            "service_caller_plugin_id": "training-scheduler",
+        },
+    }
+
+
+def _default_executor_payload() -> dict[str, object]:
+    payload = _payload()
+    payload["job_spec"]["working_dir"] = "workspace"
+    return payload
+
+
+def _receipt(*, dispatch_id: str = DISPATCH_ID) -> RunnerDispatchReceipt:
+    return RunnerDispatchReceipt(
+        dispatch_id=dispatch_id,
+        job_id="job-1",
+        runner_kind=RUNNER_KIND,
+        runner_plugin_id=PLUGIN_ID,
+        exec_handle_id=f"dispatch-{dispatch_id}",
+        node_uuid="node-1",
+        resource_id="pid:123",
+    )
+
+
+def test_v3_dispatch_claims_once_and_replays_same_exact_receipt(in_memory_cache) -> None:
+    from backend.services.dispatch_v3 import (
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    calls: list[object] = []
+
+    def executor(**kwargs):
+        calls.append(kwargs)
+        return _receipt()
+
+    configure_dispatch_executor(executor)
+    first = dispatch_runner_envelope_v3(_Plugin(), _payload())
+    second = dispatch_runner_envelope_v3(_Plugin(), deepcopy(_payload()))
+
+    assert type(first) is RunnerDispatchReceipt
+    assert second == first
+    assert len(calls) == 1
+    assert first.to_payload() == {
+        "dispatch_id": DISPATCH_ID,
+        "job_id": "job-1",
+        "runner_kind": RUNNER_KIND,
+        "runner_plugin_id": PLUGIN_ID,
+        "exec_handle_id": f"dispatch-{DISPATCH_ID}",
+        "node_uuid": "node-1",
+        "resource_id": "pid:123",
+    }
+    assert "plaintext-secret" not in repr(in_memory_cache.store)
+
+
+@pytest.mark.parametrize(
+    ("caller_plugin_id", "actor_user_id"),
+    (
+        ("malicious-plugin", 42),
+        ("training-scheduler", 7),
+    ),
+)
+def test_v3_hook_rejects_forged_invocation_identity_before_claim(
+    in_memory_cache,
+    caller_plugin_id,
+    actor_user_id,
+) -> None:
+    from src.apps.plugin.core.invocation import (
+        InvocationContextManager,
+        create_invocation_context,
+    )
+    from backend.hooks import dispatch_runner_v3
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin()
+    invocation = create_invocation_context(
+        caller_plugin_id=caller_plugin_id,
+        target_plugin_id=PLUGIN_ID,
+        capability="plugin.api",
+        callable_name="training.runner.dispatch.v3",
+        actor_user_id=actor_user_id,
+    )
+    with InvocationContextManager(invocation), bind_plugin(plugin):
+        with pytest.raises(ValueError, match="caller|user|Scheduler|调用|身份"):
+            dispatch_runner_v3(_payload())
+
+    assert in_memory_cache.store == {}
+    assert plugin.dispatch_calls == []
+
+
+def test_v3_hook_default_executor_happy_path_replays_without_second_process(
+    in_memory_cache,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin()
+    with bind_plugin(plugin):
+        first = dispatch_runner_v3(_default_executor_payload())
+        second = dispatch_runner_v3(deepcopy(_default_executor_payload()))
+
+    assert second == first == _receipt().to_payload()
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+
+
+def test_dispatch_fetches_code_delivery_without_artifact_declarations(
+    in_memory_cache,
+) -> None:
+    """只绑定代码镜像、未声明任何制品时，仍必须取回代码归档。
+
+    否则节点工作区里没有源码，而 launch 已按 ``workspace/train.py`` 解析出
+    可执行路径，任务会以 FileNotFoundError 失败。
+    """
+    from backend.hooks import dispatch_runner_v3
+    from src.plugin_sdk.runtime import bind_plugin
+
+    payload = _default_executor_payload()
+    assert payload["job_spec"]["code_repo_ref"] == {"snapshot_id": "snapshot-1"}
+    assert "artifact_inputs" not in payload["job_spec"]["repro_bundle"]
+    assert "artifact_outputs" not in payload["job_spec"]["repro_bundle"]
+
+    plugin = _DefaultExecutorPlugin()
+    with bind_plugin(plugin):
+        dispatch_runner_v3(payload)
+
+    assert len(plugin.artifact_input_calls) == 1
+    assert plugin.artifact_input_calls[0]["job_id"] == "job-1"
+    assert plugin.artifact_input_calls[0]["node_uuid"] == "node-1"
+
+
+def test_dispatch_skips_code_delivery_for_jobs_without_snapshot(in_memory_cache) -> None:
+    """未绑定代码镜像且无制品声明的任务不产生多余的宿主调用。"""
+    from backend.hooks import dispatch_runner_v3
+    from src.plugin_sdk.runtime import bind_plugin
+
+    payload = _default_executor_payload()
+    payload["job_spec"]["code_repo_ref"] = {}
+
+    plugin = _DefaultExecutorPlugin()
+    with bind_plugin(plugin):
+        dispatch_runner_v3(payload)
+
+    assert plugin.artifact_input_calls == []
+
+
+def test_registration_failure_cleans_process_and_releases_dispatch_claim(
+    in_memory_cache,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services import state_cache
+    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode="registration_failure")
+    with bind_plugin(plugin), pytest.raises(RunnerDispatchCompensatedError, match="补偿清理"):
+        dispatch_runner_v3(_default_executor_payload())
+
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+        "plugin:training-runner-venv:cleanup",
+    ]
+    assert state_cache.load_exec_state(f"dispatch-{DISPATCH_ID}") is None
+    assert state_cache.load_dispatch_state(DISPATCH_ID) is None
+    assert state_cache.list_active_execs() == []
+
+
+def test_registration_response_loss_keeps_committed_process(in_memory_cache) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services import state_cache
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode="registration_response_lost")
+    with bind_plugin(plugin):
+        result = dispatch_runner_v3(_default_executor_payload())
+
+    assert result == _receipt().to_payload()
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+    assert state_cache.load_exec_state(f"dispatch-{DISPATCH_ID}") is not None
+
+
+def test_v3_hook_default_executor_unknown_process_is_sticky_uncertain_and_keeps_redactions(
+    in_memory_cache,
+) -> None:
+    from backend import event_handlers
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode="missing_process_identity")
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(_default_executor_payload())
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+    # 代码镜像的预签名 URL 同样属于下发凭据，必须与密钥、追踪令牌一起登记脱敏。
+    assert event_handlers._SECRET_REDACTIONS[f"dispatch-{DISPATCH_ID}"] == (
+        b"plaintext-secret",
+        b"tracking-secret",
+        b"http://storage.local/code-snapshots/snapshot-1.tar.gz",
+    )
+
+
+@pytest.mark.parametrize(
+    "process_identity",
+    (
+        True,
+        0,
+        -1,
+        "0",
+        "-1",
+        "abc",
+        "pid:abc",
+        " 123",
+        "123 ",
+        "12 3",
+        "pid:123 ",
+    ),
+)
+def test_v3_hook_malformed_process_identity_is_sticky_uncertain(
+    in_memory_cache,
+    process_identity,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(process_identity=process_identity)
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(_default_executor_payload())
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+
+
+@pytest.mark.parametrize("process_identity", (123, "123", "pid:123"))
+def test_v3_hook_process_identity_forms_are_canonicalized(
+    in_memory_cache,
+    process_identity,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services import state_cache
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(process_identity=process_identity)
+    with bind_plugin(plugin):
+        receipt = dispatch_runner_v3(_default_executor_payload())
+
+    exec_state = state_cache.load_exec_state(receipt["exec_handle_id"])
+    assert exec_state["process_id"] == "pid:123"
+
+
+def test_v3_hook_launch_result_failure_after_accept_is_sticky_uncertain(
+    in_memory_cache,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(
+        fail_mode="launch_result_failure_after_accept"
+    )
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(_default_executor_payload())
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+
+
+@pytest.mark.parametrize(
+    "fail_mode",
+    ("launch_negative_ack", "launch_failed_status"),
+)
+def test_v3_hook_launch_negative_ack_is_compensated_and_retryable(
+    in_memory_cache,
+    fail_mode,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode=fail_mode)
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchCompensatedError):
+            dispatch_runner_v3(_default_executor_payload())
+        with pytest.raises(RunnerDispatchCompensatedError):
+            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+
+
+def test_v3_hook_launch_port_exception_is_sticky_uncertain(
+    in_memory_cache,
+) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode="launch_dispatch_rejected")
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(_default_executor_payload())
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+
+
+def test_v3_default_executor_redaction_registration_failure_is_prelaunch_compensated(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from backend import event_handlers
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin()
+    monkeypatch.setattr(
+        event_handlers,
+        "_register_secret_redactions",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("registry unavailable")),
+    )
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchCompensatedError):
+            dispatch_runner_v3(_default_executor_payload())
+
+    assert plugin.dispatch_calls == []
+
+
+def test_v3_hook_default_executor_prestart_port_failure_drops_secret_material(
+    in_memory_cache,
+) -> None:
+    from backend import event_handlers
+    from backend.hooks import dispatch_runner_v3
+    from backend.services import lifecycle
+    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    handle_id = f"dispatch-{DISPATCH_ID}"
+    plugin = _DefaultExecutorPlugin(fail_mode="prestart_event_failure")
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchCompensatedError):
+            dispatch_runner_v3(_default_executor_payload())
+
+    assert plugin.dispatch_calls == []
+    assert handle_id not in event_handlers._SECRET_REDACTIONS
+    assert handle_id not in lifecycle._RUNTIME_LAUNCH_SPECS
+
+
+def test_runner_dispatch_receipt_is_exact_immutable_and_builds_fresh_payload() -> None:
+    assert [field.name for field in fields(RunnerDispatchReceipt)] == [
+        "dispatch_id",
+        "job_id",
+        "runner_kind",
+        "runner_plugin_id",
+        "exec_handle_id",
+        "node_uuid",
+        "resource_id",
+    ]
+    receipt = _receipt()
+    first = receipt.to_payload()
+    second = receipt.to_payload()
+    assert first == second
+    assert first is not second
+    first["job_id"] = "changed"
+    assert receipt.job_id == "job-1"
+
+    with pytest.raises((TypeError, ValueError)):
+        RunnerDispatchReceipt(
+            dispatch_id=True,
+            job_id="job-1",
+            runner_kind=RUNNER_KIND,
+            runner_plugin_id=PLUGIN_ID,
+            exec_handle_id="exec-1",
+            node_uuid="node-1",
+            resource_id="pid:123",
+        )
+    with pytest.raises(ValueError, match="runner_kind"):
+        RunnerDispatchReceipt(
+            dispatch_id=DISPATCH_ID,
+            job_id="job-1",
+            runner_kind="unknown",
+            runner_plugin_id=PLUGIN_ID,
+            exec_handle_id="exec-1",
+            node_uuid="node-1",
+            resource_id="pid:123",
+        )
+
+    class _ReceiptSubclass(RunnerDispatchReceipt):
+        pass
+
+    with pytest.raises(TypeError, match="子类"):
+        _ReceiptSubclass(**_receipt().to_payload())
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    (
+        lambda payload: payload.update({"unknown": True}),
+        lambda payload: payload.pop("queue_entry_id"),
+        lambda payload: payload.update({"queue_entry_version": True}),
+        lambda payload: payload["job_spec"].update({"timeout_seconds": True}),
+        lambda payload: payload["job_spec"].update({"args": ("not", "json")}),
+        lambda payload: payload["job_spec"]["repro_bundle"].update({"loss": float("nan")}),
+        lambda payload: payload["job_spec"]["service_endpoints"][0].update(
+            {"container_port": True}
+        ),
+        lambda payload: payload["allocation"]["assignments"][0].update(
+            {"gpu_indices": [True]}
+        ),
+        lambda payload: payload.update({"runner_kind": "docker"}),
+        lambda payload: payload["job_spec"].update({"job_id": "other-job"}),
+        lambda payload: payload["allocation"].update({"job_id": "other-job"}),
+    ),
+)
+def test_v3_dispatch_rejects_non_exact_envelope_before_claim(
+    in_memory_cache,
+    mutate,
+) -> None:
+    from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
+
+    payload = _payload()
+    mutate(payload)
+
+    with pytest.raises((TypeError, ValueError)):
+        dispatch_runner_envelope_v3(_Plugin(), payload)
+    assert in_memory_cache.store == {}
+
+
+def test_v3_dispatch_rejects_dict_subclass_envelope_before_claim(
+    in_memory_cache,
+) -> None:
+    from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
+
+    class _Envelope(dict):
+        pass
+
+    with pytest.raises(TypeError, match="精确 dict"):
+        dispatch_runner_envelope_v3(_Plugin(), _Envelope(_payload()))
+    assert in_memory_cache.store == {}
+
+
+def test_v3_dispatch_rejects_malformed_public_dtos_before_claim(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from backend import event_handlers
+    from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
+
+    monkeypatch.setattr(
+        event_handlers,
+        "_coerce_dtos",
+        lambda *_: (object(), object()),
+    )
+
+    with pytest.raises(TypeError, match="DTO"):
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+    assert in_memory_cache.store == {}
+
+
+def test_v3_dispatch_atomic_claim_reports_in_progress_without_second_execution(
+    in_memory_cache,
+) -> None:
+    from backend.services.dispatch_v3 import (
+        RunnerDispatchInProgressError,
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    start = Barrier(3)
+    executor_entered = Event()
+    in_progress_observed = Event()
+    release = Event()
+    results: list[RunnerDispatchReceipt] = []
+    errors: list[Exception] = []
+    executor_calls = 0
+
+    def executor(**_):
+        nonlocal executor_calls
+        executor_calls += 1
+        executor_entered.set()
+        assert release.wait(timeout=2)
+        return _receipt()
+
+    def worker() -> None:
+        start.wait(timeout=2)
+        try:
+            results.append(
+                dispatch_runner_envelope_v3(
+                    _Plugin(),
+                    _payload(),
+                    trusted_caller_plugin_id="training-scheduler",
+                    invocation_actor_user_id=42,
+                )
+            )
+        except RunnerDispatchInProgressError as exc:
+            errors.append(exc)
+            in_progress_observed.set()
+
+    configure_dispatch_executor(executor)
+    threads = [Thread(target=worker), Thread(target=worker)]
+    for thread in threads:
+        thread.start()
+    start.wait(timeout=2)
+    assert executor_entered.wait(timeout=2)
+    assert in_progress_observed.wait(timeout=2)
+    release.set()
+    for thread in threads:
+        thread.join(timeout=2)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert executor_calls == 1
+    assert results == [_receipt()]
+    assert len(errors) == 1
+    assert "处理中" in str(errors[0])
+
+
+def test_v3_dispatch_rejects_same_id_with_changed_payload(in_memory_cache) -> None:
+    from backend.services.dispatch_v3 import (
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    configure_dispatch_executor(lambda **_: _receipt())
+    dispatch_runner_envelope_v3(_Plugin(), _payload())
+    changed = _payload()
+    changed["job_spec"]["args"] = ["-m", "other"]
+
+    with pytest.raises(ValueError, match="dispatch|digest|载荷|重用"):
+        dispatch_runner_envelope_v3(_Plugin(), changed)
+
+
+@pytest.mark.parametrize(
+    "actor",
+    (
+        {"user_id": 42, "is_superuser": True, "service_caller_plugin_id": "training-scheduler"},
+        {"user_id": True, "is_superuser": False, "service_caller_plugin_id": "training-scheduler"},
+        {"user_id": 42, "is_superuser": False, "service_caller_plugin_id": "other"},
+        {"user_id": 42, "is_superuser": False},
+    ),
+)
+def test_v3_dispatch_rejects_untrusted_actor_before_claim(
+    in_memory_cache,
+    actor: dict[str, object],
+) -> None:
+    from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
+
+    payload = _payload()
+    payload["actor_context"] = actor
+    with pytest.raises((TypeError, ValueError), match="actor|user|superuser|caller|字段"):
+        dispatch_runner_envelope_v3(_Plugin(), payload)
+    assert in_memory_cache.store == {}
+
+
+def test_v3_dispatch_compensated_failure_releases_claim_for_retry(in_memory_cache) -> None:
+    from backend.services.dispatch_v3 import (
+        RunnerDispatchCompensatedError,
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    attempts = 0
+
+    def executor(**_):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RunnerDispatchCompensatedError("prepare_failed")
+        return _receipt()
+
+    configure_dispatch_executor(executor)
+    with pytest.raises(RunnerDispatchCompensatedError, match="prepare_failed"):
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+    assert dispatch_runner_envelope_v3(_Plugin(), _payload()) == _receipt()
+    assert attempts == 2
+
+
+def test_v3_dispatch_uncertain_failure_never_launches_again(in_memory_cache) -> None:
+    from backend.services.dispatch_v3 import (
+        RunnerDispatchUncertainError,
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    calls = 0
+
+    def executor(**_):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("post_start_state_unknown")
+
+    configure_dispatch_executor(executor)
+    with pytest.raises(RunnerDispatchUncertainError, match="uncertain|不确定"):
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+    with pytest.raises(RunnerDispatchUncertainError, match="uncertain|不确定"):
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+    assert calls == 1
+
+
+def test_v3_dispatch_rejects_malformed_executor_receipt_as_uncertain(in_memory_cache) -> None:
+    from backend.services.dispatch_v3 import (
+        RunnerDispatchUncertainError,
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    configure_dispatch_executor(lambda **_: _receipt(dispatch_id="a" * 64))
+    with pytest.raises(RunnerDispatchUncertainError, match="receipt|回执|uncertain|不确定"):
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+
+
+def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_marker_write_interrupt(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from backend.services import state_cache
+    from backend.services.dispatch_v3 import (
+        configure_dispatch_executor,
+        dispatch_runner_envelope_v3,
+    )
+
+    calls = 0
+
+    def executor(**_):
+        nonlocal calls
+        calls += 1
+        state_cache.save_exec_state(
+            f"dispatch-{DISPATCH_ID}",
+            {
+                "handle_id": f"dispatch-{DISPATCH_ID}",
+                "process_id": "pid:123",
+                "node_uuid": "node-1",
+                "job_id": "job-1",
+                "project_id": "project-1",
+                "started_at_ms": 1_700_000_000_000,
+                "actor_context": {
+                    "user_id": 42,
+                    "is_superuser": False,
+                    "service_caller_plugin_id": "training-scheduler",
+                },
+                "last_known_state": "running",
+                "exit_code": None,
+                "spec": {},
+                "secret_env_keys": [],
+                "dispatch_id": DISPATCH_ID,
+                "request_digest": next(
+                    value
+                    for (namespace, _), raw in in_memory_cache.store.items()
+                    if namespace == "dispatch_state"
+                    for key, value in json.loads(raw).items()
+                    if key == "request_digest"
+                ),
+            },
+        )
+        return _receipt()
+
+    original_save = state_cache.save_dispatch_state
+    interrupted = True
+
+    def save_with_interrupt(dispatch_id, state):
+        nonlocal interrupted
+        if interrupted and state.get("status") == "completed":
+            interrupted = False
+            raise RuntimeError("completion marker interrupted")
+        return original_save(dispatch_id, state)
+
+    configure_dispatch_executor(executor)
+    monkeypatch.setattr(state_cache, "save_dispatch_state", save_with_interrupt)
+
+    with pytest.raises(RuntimeError, match="completion marker interrupted"):
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+
+    assert dispatch_runner_envelope_v3(_Plugin(), _payload()) == _receipt()
+    assert calls == 1
+
+
+def test_v3_deterministic_lifecycle_replay_rejects_malformed_exec_state(
+    in_memory_cache,
+) -> None:
+    from backend.services import state_cache
+    from backend.services.lifecycle import (
+        LifecycleDeps,
+        VenvDispatchUncertainError,
+        do_launch,
+    )
+
+    exec_handle_id = f"dispatch-{DISPATCH_ID}"
+    state_cache.save_prep_state(
+        exec_handle_id,
+        {
+            "job_id": "job-1",
+            "project_id": "project-1",
+            "node_uuid": "node-1",
+            "spec": {},
+            "secret_env_keys": [],
+            "actor_context": {},
+            "created_at_ms": 1,
+            "dispatch_id": DISPATCH_ID,
+            "request_digest": "c" * 64,
+        },
+    )
+    state_cache.save_exec_state(
+        exec_handle_id,
+        {
+            "handle_id": exec_handle_id,
+            "process_id": "",
+            "node_uuid": "node-1",
+            "job_id": "job-1",
+            "started_at_ms": True,
+            "last_known_state": "unknown",
+            "dispatch_id": DISPATCH_ID,
+            "request_digest": "c" * 64,
+        },
+    )
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("不得重新派发 Venv"),
+        get_node_operation_result=lambda *_: pytest.fail("不得轮询节点"),
+        publish_event=lambda *_: None,
+    )
+
+    with pytest.raises(VenvDispatchUncertainError, match="exec state|执行身份|不一致"):
+        do_launch(exec_handle_id, deps, exec_handle_id=exec_handle_id)
+
+
+def test_v3_secret_resolution_failure_is_compensated_and_secret_free(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from backend import event_handlers
+    from backend.services.dispatch_v3 import (
+        RunnerDispatchCompensatedError,
+        dispatch_runner_envelope_v3,
+    )
+
+    def fail_before_prepare(*_args, **_kwargs):
+        raise RuntimeError("plaintext-secret")
+
+    monkeypatch.setattr(event_handlers, "_inject_secret_env_vars", fail_before_prepare)
+
+    with pytest.raises(RunnerDispatchCompensatedError) as exc_info:
+        dispatch_runner_envelope_v3(_Plugin(), _payload())
+
+    assert "plaintext-secret" not in str(exc_info.value)
+    assert "plaintext-secret" not in repr(in_memory_cache.store)
+    assert not any(
+        namespace == "dispatch_state"
+        for namespace, _ in in_memory_cache.store
+    )
+
+
+def test_v3_prepare_failure_drops_runtime_secret_launch_spec(
+    in_memory_cache,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import lifecycle, state_cache
+    from backend.services.lifecycle import LifecycleDeps, do_prepare
+
+    handle_id = f"dispatch-{DISPATCH_ID}"
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("应使用 node action Port"),
+        get_node_operation_result=lambda *_: {},
+        publish_event=lambda *_: None,
+        dispatch_node_action=lambda *_: (_ for _ in ()).throw(
+            RuntimeError("prepare failed")
+        ),
+    )
+    job = make_job_spec(
+        env_vars=(("HF_TOKEN", "plaintext-secret"),),
+        secret_refs=("HF_TOKEN",),
+    )
+
+    with pytest.raises(RuntimeError, match="prepare failed"):
+        do_prepare(
+            job,
+            make_allocation(),
+            deps,
+            handle_id=handle_id,
+            dispatch_id=DISPATCH_ID,
+            request_digest="c" * 64,
+        )
+
+    assert handle_id not in lifecycle._RUNTIME_LAUNCH_SPECS
+    assert state_cache.load_prep_state(handle_id) is None
+    assert "plaintext-secret" not in repr(in_memory_cache.store)
+
+
+def test_v3_prepare_cache_write_failure_drops_raw_runtime_secret_spec(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import lifecycle, state_cache
+    from backend.services.lifecycle import LifecycleDeps, do_prepare
+
+    handle_id = f"dispatch-{DISPATCH_ID}"
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("不得调用节点"),
+        get_node_operation_result=lambda *_: pytest.fail("不得轮询节点"),
+        publish_event=lambda *_: None,
+        dispatch_node_action=lambda *_: pytest.fail("不得调用节点"),
+    )
+    monkeypatch.setattr(
+        state_cache,
+        "save_prep_state",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("prep cache unavailable")),
+    )
+    job = make_job_spec(
+        env_vars=(("HF_TOKEN", "plaintext-secret"),),
+        secret_refs=("HF_TOKEN",),
+    )
+
+    with pytest.raises(RuntimeError, match="prep cache unavailable"):
+        do_prepare(
+            job,
+            make_allocation(),
+            deps,
+            handle_id=handle_id,
+            dispatch_id=DISPATCH_ID,
+            request_digest="c" * 64,
+        )
+
+    assert handle_id not in lifecycle._RUNTIME_LAUNCH_SPECS
+    assert "plaintext-secret" not in repr(in_memory_cache.store)
+
+
+def test_v3_durable_exec_state_survives_active_registry_failure(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import monitor, state_cache
+    from backend.services.lifecycle import LifecycleDeps, do_launch, do_prepare
+
+    actions = []
+
+    def dispatch_node_action(_actor, _node_uuid, action, _payload):
+        actions.append(action)
+        if action.endswith(":launch"):
+            return {"process_id": "pid:123"}
+        return {}
+
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("应使用 node action Port"),
+        get_node_operation_result=lambda *_: {},
+        publish_event=lambda *_: None,
+        dispatch_node_action=dispatch_node_action,
+    )
+    prep = do_prepare(
+        make_job_spec(),
+        make_allocation(),
+        deps,
+        handle_id=f"dispatch-{DISPATCH_ID}",
+        dispatch_id=DISPATCH_ID,
+        request_digest="c" * 64,
+    )
+    monkeypatch.setattr(
+        monitor,
+        "add_active_exec",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("registry unavailable")),
+    )
+
+    execution = do_launch(
+        prep.handle_id,
+        deps,
+        exec_handle_id=f"dispatch-{DISPATCH_ID}",
+    )
+
+    assert execution.process_id == "pid:123"
+    assert state_cache.load_exec_state(execution.handle_id)["process_id"] == "pid:123"
+    assert len([action for action in actions if action.endswith(":launch")]) == 1
+
+
+def _started_venv_lifecycle(*, cleanup_succeeds: bool):
+    from backend.services.lifecycle import LifecycleDeps
+
+    actions = []
+
+    def dispatch(_actor, _node_uuid, action, payload):
+        actions.append(action)
+        if action.endswith(":launch"):
+            return {"process_id": "pid:123"}
+        if action.endswith(":cleanup"):
+            assert set(payload) == {
+                "request_id",
+                "job_id",
+                "retain_artifacts",
+            }
+            if not cleanup_succeeds:
+                raise RuntimeError("cleanup unavailable")
+        return {}
+
+    return (
+        LifecycleDeps(
+            actor_context={},
+            execute_command_on_node=lambda **_: pytest.fail("应使用 node action Port"),
+            get_node_operation_result=lambda *_: {},
+            publish_event=lambda *_: None,
+            dispatch_node_action=dispatch,
+        ),
+        actions,
+    )
+
+
+def test_v3_venv_state_save_failure_cleans_started_process_and_is_retryable(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import state_cache
+    from backend.services.lifecycle import VenvDispatchError, do_launch, do_prepare
+
+    deps, actions = _started_venv_lifecycle(cleanup_succeeds=True)
+    prep = do_prepare(
+        make_job_spec(),
+        make_allocation(),
+        deps,
+        handle_id=f"dispatch-{DISPATCH_ID}",
+        dispatch_id=DISPATCH_ID,
+        request_digest="c" * 64,
+    )
+    monkeypatch.setattr(
+        state_cache,
+        "save_exec_state",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("state unavailable")),
+    )
+
+    with pytest.raises(VenvDispatchError, match="已清理"):
+        do_launch(
+            prep.handle_id,
+            deps,
+            exec_handle_id=f"dispatch-{DISPATCH_ID}",
+        )
+
+    assert actions[-1].endswith(":cleanup")
+    assert state_cache.load_prep_state(prep.handle_id) is None
+
+
+def test_v3_venv_state_save_and_cleanup_failure_is_uncertain(
+    in_memory_cache,
+    monkeypatch,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import state_cache
+    from backend.services.lifecycle import (
+        VenvDispatchUncertainError,
+        do_launch,
+        do_prepare,
+    )
+
+    deps, actions = _started_venv_lifecycle(cleanup_succeeds=False)
+    prep = do_prepare(
+        make_job_spec(),
+        make_allocation(),
+        deps,
+        handle_id=f"dispatch-{DISPATCH_ID}",
+        dispatch_id=DISPATCH_ID,
+        request_digest="c" * 64,
+    )
+    monkeypatch.setattr(
+        state_cache,
+        "save_exec_state",
+        lambda *_: (_ for _ in ()).throw(RuntimeError("state unavailable")),
+    )
+
+    with pytest.raises(VenvDispatchUncertainError, match="不确定"):
+        do_launch(
+            prep.handle_id,
+            deps,
+            exec_handle_id=f"dispatch-{DISPATCH_ID}",
+        )
+
+    assert actions[-1].endswith(":cleanup")
+
+
+def test_v3_venv_launch_port_exception_removes_prep_state_and_is_uncertain(
+    in_memory_cache,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import state_cache
+    from backend.services.lifecycle import (
+        LifecycleDeps,
+        VenvDispatchUncertainError,
+        do_launch,
+        do_prepare,
+    )
+
+    calls = 0
+
+    def dispatch(_actor, _node_uuid, action, _payload):
+        nonlocal calls
+        calls += 1
+        if action.endswith(":launch"):
+            raise RuntimeError("launch dispatch rejected")
+        return {}
+
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("应使用 node action Port"),
+        get_node_operation_result=lambda *_: {},
+        publish_event=lambda *_: None,
+        dispatch_node_action=dispatch,
+    )
+    prep = do_prepare(
+        make_job_spec(),
+        make_allocation(),
+        deps,
+        handle_id=f"dispatch-{DISPATCH_ID}",
+        dispatch_id=DISPATCH_ID,
+        request_digest="c" * 64,
+    )
+
+    with pytest.raises(VenvDispatchUncertainError, match="不确定"):
+        do_launch(
+            prep.handle_id,
+            deps,
+            exec_handle_id=f"dispatch-{DISPATCH_ID}",
+        )
+
+    assert calls == 2
+    assert state_cache.load_prep_state(prep.handle_id) is None
+
+
+def test_v3_venv_launch_without_resource_identity_is_uncertain(
+    in_memory_cache,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services.lifecycle import (
+        LifecycleDeps,
+        VenvDispatchUncertainError,
+        do_launch,
+        do_prepare,
+    )
+
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("应使用 node action Port"),
+        get_node_operation_result=lambda *_: {},
+        publish_event=lambda *_: None,
+        dispatch_node_action=lambda *_: {},
+    )
+    prep = do_prepare(
+        make_job_spec(),
+        make_allocation(),
+        deps,
+        handle_id=f"dispatch-{DISPATCH_ID}",
+        dispatch_id=DISPATCH_ID,
+        request_digest="c" * 64,
+    )
+
+    with pytest.raises(VenvDispatchUncertainError, match="identity|身份|不确定"):
+        do_launch(
+            prep.handle_id,
+            deps,
+            exec_handle_id=f"dispatch-{DISPATCH_ID}",
+        )
+
+
+def test_v3_venv_launch_timeout_after_request_id_is_uncertain(
+    in_memory_cache,
+) -> None:
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services.lifecycle import (
+        LifecycleDeps,
+        VenvDispatchUncertainError,
+        do_launch,
+        do_prepare,
+    )
+
+    now = [0.0]
+
+    def dispatch(_actor, _node_uuid, action, _payload):
+        if action.endswith(":prepare"):
+            return {}
+        return {"request_id": "req-launch"}
+
+    deps = LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("应使用 node action Port"),
+        get_node_operation_result=lambda *_: {"status": "pending"},
+        publish_event=lambda *_: None,
+        dispatch_node_action=dispatch,
+        dispatch_timeout_seconds=1,
+        dispatch_poll_interval_seconds=0.5,
+        clock=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    prep = do_prepare(
+        make_job_spec(),
+        make_allocation(),
+        deps,
+        handle_id=f"dispatch-{DISPATCH_ID}",
+        dispatch_id=DISPATCH_ID,
+        request_digest="c" * 64,
+    )
+
+    with pytest.raises(VenvDispatchUncertainError, match="不确定|uncertain"):
+        do_launch(
+            prep.handle_id,
+            deps,
+            exec_handle_id=f"dispatch-{DISPATCH_ID}",
+        )
+
+
+def test_v3_dispatch_cache_uses_atomic_declared_namespace_and_seven_day_ttl(
+    in_memory_cache,
+) -> None:
+    from backend.services import state_cache
+
+    claimed = {
+        "status": "claimed",
+        "request_digest": "c" * 64,
+        "job_id": "job-1",
+        "runner_kind": RUNNER_KIND,
+        "runner_plugin_id": PLUGIN_ID,
+    }
+    assert state_cache.claim_dispatch_state(DISPATCH_ID, claimed) is True
+    assert state_cache.claim_dispatch_state(DISPATCH_ID, claimed) is False
+    assert state_cache.load_dispatch_state(DISPATCH_ID) == claimed
+    state_cache.save_dispatch_state(
+        DISPATCH_ID,
+        {
+            **claimed,
+            "status": "completed",
+            "receipt": _receipt().to_payload(),
+        },
+    )
+    assert state_cache.load_dispatch_state(DISPATCH_ID)["status"] == "completed"
+    state_cache.delete_dispatch_state(DISPATCH_ID)
+    assert state_cache.load_dispatch_state(DISPATCH_ID) is None
+    assert all(
+        namespace == "dispatch_state"
+        and key == (("dispatch_id", DISPATCH_ID),)
+        and ttl == 7 * 24 * 60 * 60
+        for namespace, key, _value, ttl in in_memory_cache.set_calls
+    )
+
+
+def test_v3_dispatch_cache_rejects_unbounded_or_non_json_state(
+    in_memory_cache,
+) -> None:
+    from backend.services import state_cache
+
+    with pytest.raises((TypeError, ValueError)):
+        state_cache.claim_dispatch_state(
+            DISPATCH_ID,
+            {
+                "status": "claimed",
+                "request_digest": "c" * 64,
+                "job_id": "job-1",
+                "runner_kind": RUNNER_KIND,
+                "runner_plugin_id": PLUGIN_ID,
+                "unsafe": object(),
+            },
+        )
+    with pytest.raises(ValueError, match="过大|bounded|size"):
+        state_cache.save_dispatch_state(
+            DISPATCH_ID,
+            {
+                "status": "claimed",
+                "request_digest": "c" * 64,
+                "job_id": "x" * 20_000,
+                "runner_kind": RUNNER_KIND,
+                "runner_plugin_id": PLUGIN_ID,
+            },
+        )
+    assert in_memory_cache.store == {}

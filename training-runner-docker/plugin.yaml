@@ -1,0 +1,382 @@
+id: training-runner-docker
+group: training
+name: Training Runner — Docker
+version: 0.1.0
+api_version: 2
+sdk_version: "^3.0"
+author: Tenon
+description: Docker 容器训练任务启动器（单节点容器生命周期）。
+auto_enable: false
+test_placement: plugin_only
+icon:
+  type: mdi
+  value: mdi-docker
+  background: "#2496ED"
+i18n:
+  zh-CN:
+    name: 训练 Runner — Docker
+    description: Docker 容器训练任务启动器
+  en:
+    name: Training Runner — Docker
+    description: Docker container training job launcher
+
+dependencies:
+  - id: training-core
+    version: ">=0.1.0"
+  - id: training-scheduler
+    version: ">=0.1.0"
+
+# RunnerPort 跨插件契约：声明本插件能承接的 runner kind。manifest 是稳定声明
+# （UI 据此呈现可选 runner 列表）；运行时实际能力由 capabilities() 返回。
+provides_runner_kinds:
+  - docker
+
+permissions:
+  - permission: plugin.api:training-core.training.logs.resume_offsets
+    purpose: { zh-CN: 恢复日志字节读取位置, en: Recover persisted log byte offsets }
+    effect: { zh-CN: 仅查询本 Runner 绑定执行句柄的已存储日志位置, en: Reads offsets only for execution handles bound to this runner }
+  - permission: plugin.secret.write
+    purpose: { zh-CN: 保存和清理执行期日志脱敏上下文, en: Store and remove execution log redaction context }
+    effect: { zh-CN: 上下文由宿主加密并限期保存, en: Context is encrypted by the host with an expiry }
+  - permission: plugin.secret.read
+    purpose: { zh-CN: Worker 恢复后读取本插件的日志脱敏上下文, en: Restore this runner's log redaction context after worker recovery }
+    effect: { zh-CN: 仅恢复本插件执行句柄的脱敏值, en: Restores redaction values for this runner's execution handle }
+  - permission: node.command
+    purpose:
+      zh-CN: 派发节点容器管理动作
+      en: Dispatch node container management actions
+    effect:
+      zh-CN: 可经 NodeCommandBus 调用节点进程控制
+      en: Can call process control via NodeCommandBus
+  - permission: plugin.gpu_process.enable
+    purpose:
+      zh-CN: 在训练容器运行期间启用节点按进程加速器采样
+      en: Enable node per-process accelerator sampling while the training container runs
+    effect:
+      zh-CN: 仅能在本 Runner 已派发任务的节点上按宿主上限启停采样，并在清理时关闭
+      en: Can only start and stop sampling on nodes running this runner's jobs, within host limits, and disables it on cleanup
+  - permission: plugin.gpu_process.read
+    purpose:
+      zh-CN: 读取节点按进程加速器采样状态以判断是否已有其他任务在采样
+      en: Read node per-process accelerator sampling state to detect jobs already sampling
+    effect:
+      zh-CN: 仅返回采样开关与间隔等配置，不含进程环境或命令行
+      en: Returns only sampling settings such as enabled flag and intervals, never process environment or command lines
+  - permission: plugin.realtime.publish
+    purpose:
+      zh-CN: 推送训练日志流到浏览器
+      en: Push training log stream to browser
+    effect:
+      zh-CN: 可在 plugin/training-runner-docker/* 命名空间下推送实时流
+      en: Can push events on plugin/training-runner-docker/* streams
+  - permission: plugin.artifact.upload
+    purpose:
+      zh-CN: 归档训练产物到 S3存储
+      en: Upload training artifacts to S3 storage
+    effect:
+      zh-CN: 可请求节点把 checkpoint/metrics 上传到本插件 S3存储 命名空间
+      en: Can request node to upload checkpoints / metrics to plugin namespace
+  - permission: worker.handler
+    purpose:
+      zh-CN: 处理 runner 后台任务（容器监控、日志收集、清理等）
+      en: Handle runner background tasks (container monitoring, log collection, cleanup)
+    effect:
+      zh-CN: 可在 worker 队列注册 training_runner_docker.* 任务处理器
+      en: Can register training_runner_docker.* handlers in worker queue
+  - permission: worker.enqueue
+    purpose:
+      zh-CN: 派发 runner 后台任务（监控轮询、清理）
+      en: Enqueue runner background tasks (monitor polling, cleanup)
+    effect:
+      zh-CN: 可向 worker 队列入队 training_runner_docker.* 任务
+      en: Can enqueue training_runner_docker.* tasks
+  - permission: plugin.scheduler.register
+    purpose:
+      zh-CN: 注册周期 monitor tick（5s 间隔）
+      en: Register periodic monitor tick (5s interval)
+    effect:
+      zh-CN: 可声明 manifest scheduler_jobs 周期任务
+      en: Can declare manifest scheduler_jobs periodic tasks
+  - permission: plugin.scheduler.manage
+    purpose:
+      zh-CN: 管理本插件已注册的 monitor tick
+      en: Manage own registered monitor tick
+    effect:
+      zh-CN: 可注销/暂停本插件的周期任务
+      en: Can unregister/pause own periodic jobs
+  - permission: plugin.api
+    purpose:
+      zh-CN: 调用调度/核心 API，并暴露受控 runner cleanup 重放 API
+      en: Call scheduler/core APIs and expose the controlled runner cleanup replay API
+    effect:
+      zh-CN: 启用时注册 docker kind runner、查询 job 上下文，并允许 training-core 审批后请求 cleanup 重放
+      en: Registers itself as docker-kind runner, queries job context, and allows training-core approved cleanup replay
+  - permission: plugin.api:training-core.training.job.get
+    purpose:
+      zh-CN: 运行任务前读取 training-core 的训练任务规约
+      en: Read training-core job spec before launching container
+    effect:
+      zh-CN: 调用 training.job.get 取出 entrypoint / args / env
+      en: Calls training.job.get to fetch entrypoint / args / env
+  - permission: plugin.api:training-core.training.secrets.resolve_for_job
+    purpose:
+      zh-CN: 容器启动前解析当前任务引用的项目 Secret
+      en: Resolve project Secrets referenced by the current job before container launch
+    effect:
+      zh-CN: 仅在启动当前任务时取得临时环境变量值，并用于日志脱敏
+      en: Receives temporary environment variable values only for the current launch and log redaction
+  - permission: plugin.api:training-core.training.tracking.start_run_for_job
+    purpose:
+      zh-CN: 容器启动前为当前训练任务创建 Tracking Run 与短期写入 token
+      en: Create a Tracking Run and short-lived write token for the current job before container launch
+    effect:
+      zh-CN: 仅返回当前 job 绑定的 run、attempt 与一次性明文 tracking token
+      en: Returns only the run, attempt, and one-time plaintext tracking token bound to the current job
+  - permission: plugin.api:training-core.training.logs.store_chunk
+    purpose:
+      zh-CN: 把当前任务日志分块交付到 training-core 自有对象命名空间
+      en: Deliver current-job log chunks into the training-core object namespace
+    effect:
+      zh-CN: 仅允许写入已存在任务的 stdout/stderr 分块，并同步登记日志元数据
+      en: Can only store stdout/stderr chunks for an existing job and register their metadata
+  - permission: plugin.api:training-core.training.code_snapshot.resolve_for_runner
+    purpose:
+      zh-CN: 在容器任务派发后获取代码快照的短期下载地址
+      en: Get a short-lived code snapshot download URL after container dispatch
+    effect:
+      zh-CN: 仅可解析当前任务携带的不可变代码快照
+      en: Can only resolve immutable code snapshots carried by the current job
+  - permission: plugin.api:training-core.training.job.update_state
+    purpose:
+      zh-CN: 容器启动 / 终态时推进任务状态
+      en: Advance job state on container start / terminal
+    effect:
+      zh-CN: 调用 training.job.update_state 写入 dispatching / running / completed
+      en: Calls training.job.update_state to commit dispatching / running / completed
+  - permission: plugin.api:training-core.training.artifacts.inputs
+    purpose:
+      zh-CN: 下载当前任务的输入产物
+      en: Download input artifacts for the current execution
+    effect:
+      zh-CN: 只读取当前执行已绑定的同项目工件
+      en: Read only same-project artifacts bound to the execution
+  - permission: plugin.api:training-core.training.artifacts.prepare
+    purpose:
+      zh-CN: 为当前执行签发产物上传地址
+      en: Prepare artifact uploads for the current execution
+    effect:
+      zh-CN: 为当前执行声明的输出签发限时上传地址
+      en: Issue scoped upload URLs for declared outputs
+  - permission: plugin.api:training-core.training.artifacts.finish
+    purpose:
+      zh-CN: 提交当前执行的产物上传回执
+      en: Submit artifact upload receipts for the current execution
+    effect:
+      zh-CN: 核验对象后登记产物并更新交付状态
+      en: Verify uploaded objects and record delivery results
+  - permission: plugin.api:training-core.training.artifacts.recover
+    purpose:
+      zh-CN: 恢复尚未完成产物清理的执行
+      en: Recover executions with pending artifact cleanup
+    effect:
+      zh-CN: 只恢复本 Runner 当前执行的持久记录
+      en: Recover only current executions owned by this runner
+  - permission: plugin.api:training-core.training.artifacts.cleanup_done
+    purpose:
+      zh-CN: 确认节点已清理当前执行的工作目录
+      en: Acknowledge workspace cleanup for the current execution
+    effect:
+      zh-CN: 结束本次执行的产物清理恢复流程
+      en: Close artifact cleanup recovery for this execution
+  - permission: plugin.api:training-core.training.runner.execution.register
+    purpose:
+      zh-CN: 持久登记当前容器执行身份
+      en: Persist the current container execution identity
+    effect:
+      zh-CN: 仅登记与当前派发绑定匹配的容器、节点和执行句柄
+      en: Registers only the container, node, and handle bound to the current dispatch
+  - permission: plugin.api:training-core.training.runner.execution.list_active
+    purpose:
+      zh-CN: Redis 丢失后恢复本 Runner 的活动容器索引
+      en: Recover this runner's active container index after Redis loss
+    effect:
+      zh-CN: 仅返回 docker kind 且仍处于活动状态的执行
+      en: Returns only active executions owned by the docker runner kind
+  - permission: plugin.api:training-core.training.runner.gang.member.terminal
+    purpose:
+      zh-CN: 记录分布式成员执行终态
+      en: Record a distributed execution member's terminal state
+    effect:
+      zh-CN: 限定已登记的执行句柄与容器
+      en: Restricted to the registered execution handle and container
+  - permission: plugin.api:training-core.training.runner.gang.network.members
+    purpose:
+      zh-CN: 确认网络预检仅覆盖当前任务成员
+      en: Verify the preflight is limited to the current job's members
+    effect:
+      zh-CN: 只读取持有本次任务委托的成员范围
+      en: Reads member scope only under the current job delegation
+  - permission: plugin.api:training-core.training.runner.execution.get
+    purpose:
+      zh-CN: 确认容器执行登记是否已持久提交
+      en: Confirm whether container execution registration was durably committed
+    effect:
+      zh-CN: 仅读取当前 Docker Runner 自身的精确任务和执行句柄
+      en: Reads only the exact job and handle owned by this Docker runner
+  - permission: plugin.api:training-core.training.env.resolve
+    purpose:
+      zh-CN: 解析 EnvPreset 版本快照取镜像与运行配置
+      en: Resolve EnvPreset version for image & runtime config
+    effect:
+      zh-CN: 调用 training.env.resolve 取镜像 digest 等
+      en: Calls training.env.resolve for image digest etc.
+  - permission: plugin.api:training-core.training.dataset.resolve
+    purpose:
+      zh-CN: 解析 Dataset 版本快照取本地缓存配置
+      en: Resolve dataset version for local cache config
+    effect:
+      zh-CN: 调用 training.dataset.resolve 取 content_hash 与 manifest
+      en: Calls training.dataset.resolve for content_hash & manifest
+  - permission: event.subscribe
+    purpose:
+      zh-CN: 订阅调度器派发与取消请求事件
+      en: Subscribe to scheduler dispatch / cancel request events
+    effect:
+      zh-CN: 可订阅 scheduler.job.dispatched / scheduler.job.cancel_requested
+      en: Can subscribe to scheduler.job.dispatched / scheduler.job.cancel_requested
+  - permission: event.publish
+    purpose:
+      zh-CN: 发布 runner 执行状态、心跳、清理结果、产出物、日志分块事件
+      en: Publish runner exec state, heartbeat, cleanup result, artifact-ready, log-chunk events
+    effect:
+      zh-CN: 可发布 runner.exec.* 与 runner.cleanup.* 事件
+      en: Can publish runner.exec.* and runner.cleanup.* events
+  - permission: audit.define
+    purpose:
+      zh-CN: 定义 runner 审计事件
+      en: Define runner audit events
+    effect:
+      zh-CN: 可在系统审计目录登记 runner.docker.* 动作
+      en: Can declare runner.docker.* actions in the audit catalog
+  - permission: audit.write
+    purpose:
+      zh-CN: 写入 runner 审计日志
+      en: Write runner audit logs
+    effect:
+      zh-CN: Docker 生命周期事件触发审计记录
+      en: Emits audit entries on Docker lifecycle events
+  - permission: setting.define
+    purpose:
+      zh-CN: 声明 Docker Runner 的 tracking 接入配置
+      en: Define tracking integration settings for the Docker runner
+    effect:
+      zh-CN: 可注册 plugin.training-runner-docker.tracking_uri 设置项
+      en: Can register the plugin.training-runner-docker.tracking_uri setting
+  - permission: setting.read
+    purpose:
+      zh-CN: 读取 Docker Runner 自身的 tracking 接入地址
+      en: Read this Docker runner's tracking endpoint setting
+    effect:
+      zh-CN: 仅读取本插件命名空间内的 tracking_uri，用于注入 SM_TRACKING_URI
+      en: Reads only this plugin namespace's tracking_uri to inject SM_TRACKING_URI
+
+# 发布的事件（仅文档；事件总线不要求声明发布者）
+# runner.exec.state_changed   — 容器状态转换 (preparing → running → completed/failed/killed)
+# runner.exec.heartbeat       — 运行中每 30s 一次活性心跳
+# runner.cleanup.completed    — 容器和本地工作目录清理完成
+# runner.cleanup.failed       — 容器或本地工作目录清理失败（需对账/重放）
+# runner.exec.artifact_ready  — 日志/checkpoint 刷盘到 S3存储 时
+# runner.exec.log_chunk       — 实时日志分块（与 RealtimeStreamPort 互补）
+
+# 业务声明（事件订阅、审计动作、monitor tick、plugin_api）位于 backend/hooks.py。
+settings:
+  - key: tracking_uri
+    label: 训练 Tracking 地址
+    description: 容器访问的外部地址，如 https://panel.example.com
+    type: str
+    default: ""
+    ui:
+      component: text
+      order: 10
+
+cache_namespaces:
+  - name: dispatch_state
+    operations: [get, set, add, delete]
+    key_fields:
+      - name: dispatch_id
+        type: str
+        max_length: 64
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 16384
+    loss_tolerance: recoverable
+    recovery: reprobe_from_node
+    sensitive: false
+  - name: prep_state
+    operations: [get, set, delete]
+    key_fields:
+      - name: handle_id
+        type: str
+        max_length: 128
+    default_ttl_seconds: 3600
+    max_ttl_seconds: 3600
+    max_value_bytes: 262144
+    loss_tolerance: recoverable
+    recovery: recompute_on_dispatch
+    sensitive: false
+  - name: exec_state
+    operations: [get, set, delete]
+    key_fields:
+      - name: handle_id
+        type: str
+        max_length: 128
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 262144
+    loss_tolerance: recoverable
+    recovery: reprobe_from_node
+    sensitive: false
+  - name: log_offset
+    operations: [get, set, delete]
+    key_fields:
+      - name: handle_id
+        type: str
+        max_length: 128
+      - name: stream
+        type: enum
+        enum_values: [stdout, stderr]
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 64
+    loss_tolerance: acceptable
+    recovery: rescan_from_start
+    sensitive: false
+  - name: active_execs
+    operations: [get, set, delete]
+    key_fields:
+      - name: scope
+        type: enum
+        enum_values: [active]
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 262144
+    loss_tolerance: recoverable
+    recovery: rebuild_from_exec_keys
+    sensitive: false
+
+security_matrix:
+  - id: training_runner_docker.image_reference
+    area: training_runner_docker
+    surface: Docker image references passed to the node
+    required_permissions: []
+    must_cover: [支持显式仓库端口及镜像标签或摘要, 拒绝 shell 元字符和非法摘要]
+  - id: training_runner_docker.log_redaction_recovery
+    area: training
+    surface: encrypted execution log redaction context
+    required_permissions: [plugin.secret.read, plugin.secret.write]
+    must_cover: [Worker重启后凭据继续脱敏, Redis丢失后恢复, 分片完整性和owner校验, 合法64KiB凭据与64项引用, 上下文异常时拒绝读取原始日志, 终态清理]
+  - id: training_runner_docker.execution_events
+    area: training_runner_docker
+    surface: persistent runner identity and terminal timestamps
+    required_permissions: [event.publish]
+    must_cover: [准备运行失败及终态事件保留执行类型, 监控恢复使用实际容器退出时间, 非法或未来退出时间不进入结算, 连续监控与终态资源回收]

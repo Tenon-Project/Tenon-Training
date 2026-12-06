@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+
+from src.plugin_sdk.errors import PluginError
+
+from ..exceptions import WorkspaceProtocolError
+from ..repositories.code_access import WorkspaceCodeAccess, WorkspaceCodeAccessRepository
+
+
+_PURPOSES = (('interactive_git', 'write'), ('training_snapshot', 'read'))
+_KEY_FIELDS = {'grant_id', 'code_repository_id', 'consumer_resource_id', 'purpose', 'access', 'fingerprint', 'state', 'ssh_known_hosts'}
+
+
+class WorkspaceCodeAccessEnforcer:
+    """按成员版本独立执行编辑票据、会话与原生密钥的权限处置。"""
+
+    def __init__(self, repository: WorkspaceCodeAccessRepository, *,
+                 revoke_capabilities: Callable[[str, int], object],
+                 stop_workspace: Callable[[WorkspaceCodeAccess, int], object],
+                 scm: Callable[[str, dict[str, object]], object]) -> None:
+        """绑定权限账本、会话处置与受权 SCM 调用入口。"""
+        self._repository = repository
+        self._revoke_capabilities = revoke_capabilities
+        self._stop_workspace = stop_workspace
+        self._scm = scm
+
+    @staticmethod
+    def _key(value: object, workspace: WorkspaceCodeAccess, repository_id: str, purpose: str, access: str) -> dict[str, object]:
+        """校验原生密钥回执的资源归属、用途与状态。"""
+        if (type(value) is not dict or set(value) != _KEY_FIELDS or value['code_repository_id'] != repository_id
+                or value['consumer_resource_id'] != workspace.workspace_id or value['purpose'] != purpose or value['access'] != access
+                or value['state'] not in {'active', 'revoking', 'revoked'} or type(value['fingerprint']) is not str
+                or not value['fingerprint'].startswith('SHA256:') or type(value['ssh_known_hosts']) is not str):
+            raise WorkspaceProtocolError('workspace deploy key state is invalid')
+        if type(value['grant_id']) is not str or str(uuid.UUID(value['grant_id'])) != value['grant_id']:
+            raise WorkspaceProtocolError('workspace deploy key identity is invalid')
+        return value
+
+    def apply(self, *, project_id: str, user_id: int, actor_user_id: int, role: str, version: int) -> int:
+        """处理用户的全部会话，保留失败项以便幂等重试。"""
+        if role not in {'read', 'removed', 'write', 'admin'} or type(version) is not int or version < 1:
+            raise WorkspaceProtocolError('workspace access policy is invalid')
+        count = 0
+        failure: Exception | None = None
+        for original in self._repository.workspaces(project_id, user_id=user_id):
+            try:
+                count += self._apply_workspace(original, actor_user_id=actor_user_id, user_id=user_id,
+                                               role=role, version=version)
+            except Exception as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+        return count
+
+    def _apply_workspace(self, original: WorkspaceCodeAccess, *, actor_user_id: int,
+                         user_id: int, role: str, version: int) -> int:
+        """执行单会话处置，任一边界失败均不提前完成账本。"""
+        current = self._repository.begin(original, role=role, version=version)
+        if current is None:
+            return 0
+        denied = role in {'read', 'removed'}
+        failure: Exception | None = None
+        if denied:
+            try:
+                self._revoke_capabilities(current.workspace_id, version)
+            except Exception as error:
+                failure = error
+            if current.state in {'queued', 'starting', 'running', 'idle', 'failed'}:
+                try:
+                    self._stop_workspace(current, version)
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+        binding = self._repository.binding(current.workspace_id, current.project_id)
+        if binding is None:
+            raise WorkspaceProtocolError('workspace Git binding is unavailable') from failure
+        repository_id = binding.fields['code_repository_id']
+        key_state = binding.fields['deploy_key_state']
+        rotate = not denied and (original.access_role in {'read', 'removed'} or key_state in {'revoked', 'revoking'})
+        if rotate:
+            try:
+                self._revoke_capabilities(current.workspace_id, version)
+            except Exception as error:
+                failure = error
+            if current.state in {'queued', 'starting', 'running', 'idle', 'failed'}:
+                try:
+                    self._stop_workspace(current, version)
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+        if denied or rotate:
+            for purpose, access in _PURPOSES:
+                identity = {'actor': {'user_id': actor_user_id}, 'project_id': current.project_id, 'code_repository_id': repository_id,
+                            'consumer_resource_id': current.workspace_id, 'purpose': purpose}
+                try:
+                    try:
+                        value = self._scm('credential.deploy_key.status', identity)
+                    except PluginError as error:
+                        if error.code != 'scm.deploy_key_not_found':
+                            raise
+                        continue
+                    key = self._key(value, current, repository_id, purpose, access)
+                    if not denied and key['state'] == 'revoked':
+                        continue
+                    request = {**identity, 'reason': 'project membership changed',
+                               'idempotency_key': f"member-{'revoke' if denied else 'rotate'}:{current.workspace_id}:{version}:{purpose}"}
+                    request.update({'membership_user_id': user_id, 'membership_version': version, 'membership_action': 'revoke' if denied else 'rotate'})
+                    response = self._key(self._scm('credential.deploy_key.revoke', request), current, repository_id, purpose, access)
+                    if response['state'] not in {'revoking', 'revoked'}:
+                        raise WorkspaceProtocolError('workspace deploy key revocation is not queued')
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+            key_state = 'revoking' if denied else 'pending'
+        if failure is not None:
+            raise failure
+        self._repository.complete(current, role=role, version=version, key_state=key_state)
+        return 1

@@ -1,0 +1,17 @@
+{
+  "extension.displayName": "Tenon Workspace Control",
+  "extension.description": "Workspace save, activity, Git summary and training controls for Tenon code-server runtimes.",
+  "configuration.title": "Tenon Workspace",
+  "config.trainingDefaults.description": "Per-user defaults merged into workspace training submissions.",
+  "config.stopNotice.enabled.description": "Show workspace stop countdown warnings.",
+  "command.prepareStop.title": "Workspace: Prepare Stop",
+  "command.endWorkspace.title": "Workspace: End Workspace",
+  "command.openWorkspaceDashboard.title": "Workspace: Open Workspace Dashboard",
+  "command.openTrainingProject.title": "Workspace: Choose Training Experiment",
+  "command.submitTraining.title": "Workspace: Submit Training",
+  "command.openTrainingJob.title": "Workspace: Open Training Job",
+  "command.reportActivity.title": "Workspace: Report Activity",
+  "command.getDirtySummary.title": "Workspace: Get Dirty Summary",
+  "viewContainer.workspace.title": "Tenon Workspace",
+  "view.workspaceControl.name": "Training and Runtime Control"
+}

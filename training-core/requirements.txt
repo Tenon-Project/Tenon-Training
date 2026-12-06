@@ -1,0 +1,6 @@
+optuna>=4.0,<5
+pydantic>=2.10,<3
+tensorboard>=2.20,<3
+pillow>=13.0,<14
+werkzeug>=3.1.9
+mako>=1.4.2

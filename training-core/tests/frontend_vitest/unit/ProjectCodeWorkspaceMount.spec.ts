@@ -1,0 +1,403 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h } from 'vue'
+
+
+interface ApiErrorShape { code: string }
+
+function isApiError(value: unknown): value is ApiErrorShape {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && typeof (value as ApiErrorShape).code === 'string'
+    && Object.keys(value as object).length === 1
+}
+
+function apiError(code: string): Error {
+  // 与真实 useTrainingApi 的提取路径一致：code 位于 response.data.code。
+  const error = new Error(code)
+  Object.defineProperty(error, 'response', { value: { data: { code } }, enumerable: true })
+  return error
+}
+
+const apiCalls: string[] = []
+const shownErrors: string[] = []
+const apiResults = new Map<string, unknown>()
+
+function matchResult(url: string): unknown {
+  for (const [suffix, value] of apiResults) {
+    if (url.includes(suffix)) return value
+  }
+  return null
+}
+
+vi.mock('../../../frontend/composables/useTrainingApi.ts', () => {
+  const apiCall = async (
+    run: (client: { get: (url: string, options?: unknown) => Promise<unknown> }) => Promise<unknown>,
+  ) => {
+    const client = {
+      get: async (url: string) => {
+        apiCalls.push(url)
+        const value = matchResult(url)
+        if (value instanceof Error) throw value
+        if (isApiError(value)) throw apiError(value.code)
+        return value
+      },
+      post: async (url: string) => {
+        apiCalls.push(url)
+        const value = matchResult(url)
+        if (value instanceof Error) throw value
+        if (isApiError(value)) throw apiError(value.code)
+        return value
+      },
+    }
+    return run(client)
+  }
+  const trainingApiErrorCode = (err: unknown): string | null => {
+    const response = (err as { response?: { data?: { code?: unknown } } } | null)?.response
+    const code = response?.data?.code
+    return typeof code === 'string' ? code : null
+  }
+  return {
+    trainingApiErrorCode,
+    useTrainingApi: () => ({
+      apiCall,
+      httpClient: null,
+      showSuccess: () => undefined,
+      showError: (message: string) => { shownErrors.push(message) },
+      hasPermission: () => true,
+    }),
+  }
+})
+
+vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+  useTrainingI18n: () => ({ t: (key: string, fallback?: string) => fallback ?? key }),
+}))
+
+vi.mock('../../../frontend/composables/useTrainingPermissions.ts', () => ({
+  useTrainingPermissions: () => ({ hasPermission: () => true }),
+}))
+
+vi.mock('../../../frontend/composables/useTrainingPluginNavigation.ts', () => ({
+  useTrainingPluginNavigation: () => ({
+    navigateToPluginPage: async () => true,
+    resolvePluginPage: async () => ({ name: 'gitea' }),
+  }),
+}))
+
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: async () => undefined }) }))
+
+const Repository = {
+  id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+  project_id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+  url: 'https://gitea.test/project/demo.git',
+  default_branch: 'main',
+  status: 'active',
+  credential_ref: '',
+  created_at: null,
+  updated_at: null,
+}
+
+function seedCatalog(): void {
+  apiResults.set('/capabilities', { available: true })
+  apiResults.set('/code-repositories?', { list: [Repository] })
+  apiResults.set('/branches', {
+    list: [{ name: 'main' }], page: 1, limit: 50, has_more: false, default_branch: 'main',
+  })
+  apiResults.set('/commits', {
+    list: [{
+      sha: 'abcdef1234567890abcdef1234567890abcdef12',
+      short_sha: 'abcdef1',
+      subject: '初始训练脚本',
+      message: '初始训练脚本',
+      author_name: 'Alice',
+      committed_at: '2026-08-16T09:00:00Z',
+    }],
+    ref: 'main',
+    page: 1,
+    limit: 30,
+    has_more: false,
+  })
+  apiResults.set('/tree', {
+    commit: 'abcdef1234567890abcdef1234567890abcdef12',
+    path: '',
+    entries: [
+      { name: 'src', path: 'src', kind: 'directory', size_bytes: 0 },
+      { name: 'train.py', path: 'train.py', kind: 'file', size_bytes: 128 },
+    ],
+  })
+}
+
+const stubs = {
+  VAlert: { template: '<div class="alert"><slot /><slot name="append" /></div>' },
+  VBtn: { template: '<button type="button" @click="$emit(\'click\')"><slot /></button>' },
+  VCard: { template: '<section><slot /></section>' },
+  VCardActions: { template: '<footer><slot /></footer>' },
+  VCardText: { template: '<div><slot /></div>' },
+  VCardTitle: { template: '<header><slot /></header>' },
+  VChip: { template: '<span class="chip"><slot /></span>' },
+  VDialog: { template: '<div v-if="modelValue"><slot /></div>', props: ['modelValue'] },
+  VIcon: { template: '<i aria-hidden="true" />' },
+  VProgressLinear: { template: '<div class="progress" />' },
+  VSelect: {
+    props: ['modelValue', 'items'],
+    emits: ['update:modelValue'],
+    template: '<select class="select"><option v-for="item in (items || [])" :key="item.value ?? item" :value="item.value ?? item">{{ item.title ?? item }}</option></select>',
+  },
+  VAutocomplete: {
+    props: ['modelValue', 'items'],
+    emits: ['update:modelValue'],
+    template: '<input class="autocomplete" />',
+  },
+  VTextField: { template: '<input />' },
+  VTextarea: { template: '<textarea />' },
+  VSpacer: { template: '<span />' },
+  VTable: { template: '<table><slot /></table>' },
+  VProgressCircular: { template: '<span />' },
+  VSkeletonLoader: { template: '<div />' },
+}
+
+async function mountWorkspace() {
+  const ProjectCodeWorkspace = (await import('../../../frontend/components/ProjectCodeWorkspace.vue')).default
+  return mount(ProjectCodeWorkspace, {
+    props: { projectId: Repository.project_id, active: true },
+    global: { stubs },
+  })
+}
+
+describe('项目代码页真实挂载', () => {
+  beforeEach(() => {
+    apiCalls.length = 0
+    shownErrors.length = 0
+    apiResults.clear()
+  })
+
+  it('首次挂载即加载仓库、分支、提交与文件树', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    expect(apiCalls.some(url => url.includes('/code-repositories?'))).toBe(true)
+    expect(apiCalls.some(url => url.includes('/branches'))).toBe(true)
+    expect(apiCalls.some(url => url.includes('/commits'))).toBe(true)
+    expect(apiCalls.some(url => url.includes('/tree'))).toBe(true)
+    expect(wrapper.text()).toContain('demo')
+    expect(wrapper.text()).toContain('abcdef1')
+    expect(wrapper.text()).toContain('train.py')
+    wrapper.unmount()
+  })
+
+  it('渲染仓库头部不会因名称遮蔽而抛错', async () => {
+    seedCatalog()
+    const errors: unknown[] = []
+    const wrapper = await mountWorkspace()
+    wrapper.vm.$.appContext.config.errorHandler = error => { errors.push(error) }
+    await flushPromises()
+    await flushPromises()
+
+    expect(errors).toEqual([])
+    expect(wrapper.get('.code-repository-header__repo-name strong').text()).toBe('demo')
+    wrapper.unmount()
+  })
+
+  it('没有仓库时显示自动开通空态而不是空白', async () => {
+    apiResults.set('/capabilities', { available: false })
+    apiResults.set('/code-repositories?', { list: [] })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
+    // 仓库由系统自动开通，页面不得再出现手动建仓入口
+    expect(wrapper.findAll('button').map(button => button.text()))
+      .not.toContain('training_core.codeWorkspace.actions.createRepository')
+    wrapper.unmount()
+  })
+
+  it('仓库接口失败时显示可重试错误态', async () => {
+    apiResults.set('/capabilities', { available: true })
+    apiResults.set('/code-repositories?', new Error('boom'))
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('training_core.codeWorkspace.errors.loadFailed')
+    wrapper.unmount()
+  })
+
+  it('切走再切回 Tab 后重新加载浏览数据', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+    const before = apiCalls.filter(url => url.includes('/branches')).length
+    expect(before).toBeGreaterThan(0)
+
+    await wrapper.setProps({ active: false })
+    await flushPromises()
+    await wrapper.setProps({ active: true })
+    await flushPromises()
+    await flushPromises()
+
+    expect(apiCalls.filter(url => url.includes('/branches')).length).toBeGreaterThan(before)
+    wrapper.unmount()
+  })
+
+
+  it('发布代码镜像失败时显示错误而不是静默', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    apiResults.set('/snapshot', new Error('publish-failed'))
+    const publishButton = wrapper.findAll('button').find(button => button.text().includes('training_core.codeWorkspace.actions.publishVersion'))
+    expect(publishButton).toBeTruthy()
+    await publishButton!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('training_core.codeWorkspace.errors.versionCreateFailed')
+    wrapper.unmount()
+  })
+
+  it('仓库创建中时显示创建中而不是空态', async () => {
+    apiResults.set('/capabilities', { available: true })
+    apiResults.set('/code-repositories?', { list: [{ ...Repository, status: 'provisioning' }] })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('training_core.codeWorkspace.status.provisioning')
+    expect(text).not.toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
+    wrapper.unmount()
+  })
+
+  it('没有仓库记录时仍显示开通失败状态', async () => {
+    apiResults.set('/capabilities', { available: true })
+    apiResults.set('/code-repositories?', { list: [], provisioning_failed: true })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('training_core.codeWorkspace.operations.errors.provisioning_failed')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
+    wrapper.unmount()
+  })
+
+  it('发布代码镜像成功后只触发一次完整重载', async () => {
+    seedCatalog()
+    apiResults.set('/snapshot', { id: 'cccccccc-cccc-cccc-cccc-cccccccccccc' })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+    const catalogBefore = apiCalls.filter(url => url.includes('/code-repositories?')).length
+
+    const publishButton = wrapper.findAll('button').find(button => button.text().includes('training_core.codeWorkspace.actions.publishVersion'))
+    expect(publishButton).toBeTruthy()
+    await publishButton!.trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    const catalogAfter = apiCalls.filter(url => url.includes('/code-repositories?')).length
+    expect(catalogAfter - catalogBefore).toBe(1)
+    expect(apiCalls.some(url => url.includes('/snapshot'))).toBe(true)
+    wrapper.unmount()
+  })
+
+
+  it('空态下管理员始终能看到创建记录入口（覆盖 provision 之前失败）', async () => {
+    apiResults.set('/capabilities', { available: true })
+    apiResults.set('/code-repositories?', { list: [] })
+    // 模拟存在失败创建记录（没有 CodeRepository 行）
+    apiResults.set('/code-repository-operations', {
+      project_id: Repository.project_id,
+      page: 1,
+      page_size: 20,
+      total: 1,
+      list: [{
+        id: 'dddddddd-dddd-dddd-dddd-dddddddddddd',
+        project_id: Repository.project_id,
+        repository_id: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee',
+        name: 'failed-repo',
+        state: 'failed',
+        error_code: 'provider_unavailable',
+        version: 1,
+      }],
+    })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    const buttons = wrapper.findAll('button').map(button => button.text())
+    expect(buttons.some(label => label.includes('training_core.codeWorkspace.actions.viewOperations'))).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('建仓是系统行为，前端不提供手动创建入口', async () => {
+    apiResults.set('/capabilities', { available: true })
+    apiResults.set('/code-repositories?', { list: [] })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    const setupState = (wrapper.vm as unknown as {
+      $?: { setupState: Record<string, unknown> }
+    }).$?.setupState ?? {}
+    const actions = setupState.actions as Record<string, unknown>
+    expect(actions.createRepository).toBeUndefined()
+
+    // 页面任何按钮都不应触发 /managed-code-repositories POST
+    for (const button of wrapper.findAll('button')) await button.trigger('click')
+    await flushPromises()
+    expect(apiCalls.some(url => url.endsWith('/managed-code-repositories'))).toBe(false)
+    wrapper.unmount()
+  })
+
+
+  it('创建记录重试复位按操作 id 判定，不受列表刷新序列号影响', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { resolve } = await import('node:path')
+    const { cwd } = await import('node:process')
+    const source = readFileSync(
+      resolve(cwd(), '../src/plugins/training/training-core/frontend/components/code/CodeRepositoryOperationsDialog.vue'),
+      'utf8',
+    )
+    // 这是第五轮审查抓到的 P1：retry 的复位若依赖 serial，会被 load() 内部推进导致永不复位。
+    expect(source).toContain("if (retrying.value === operation.id) retrying.value = ''")
+    expect(source).not.toMatch(/if \(current\(\)\) retrying\.value = ''/)
+  })
+
+  it('自动开通进行中显示创建中而不是空态或原仓库态', async () => {
+    apiResults.set('/capabilities', { available: true })
+    // 系统自动开通：项目创建后由后台写入 provisioning 行，前端只读
+    apiResults.set('/code-repositories?', { list: [{ ...Repository, status: 'provisioning' }] })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('training_core.codeWorkspace.status.provisioning')
+    expect(text).not.toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
+    expect(apiCalls.some(url => url.includes('/branches'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('进入子目录会请求对应路径的树', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    await flushPromises()
+
+    apiResults.set('/tree', {
+      commit: 'abcdef1234567890abcdef1234567890abcdef12',
+      path: 'src',
+      entries: [{ name: 'main.py', path: 'src/main.py', kind: 'file', size_bytes: 64 }],
+    })
+    const directoryButton = wrapper.findAll('button').find(button => button.text().includes('src'))
+    expect(directoryButton).toBeTruthy()
+    await directoryButton!.trigger('click')
+    await flushPromises()
+
+    expect(apiCalls.some(url => url.includes('/tree') && url.includes('path=src'))).toBe(true)
+    wrapper.unmount()
+  })
+})

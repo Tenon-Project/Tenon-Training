@@ -1,0 +1,49 @@
+version: 1
+mappings:
+  - test_id: plugins.training-runner-docker.tests.test_dispatch_v3
+    surfaces: [plugin, worker, container]
+    entrypoints: [src/plugin_sdk/runner_dispatch.py]
+    attack_types: [validation, authorization, replay]
+    matrix_refs: [node_docker.managed_code_execution]
+  - test_id: plugins.training-runner-docker.tests.security.test_log_stream_boundaries
+    surfaces: [plugin, log, worker]
+    entrypoints: [plugins/training-runner-docker/backend/services/log_redactor.py]
+    attack_types: [information_disclosure, validation, integrity]
+    matrix_refs: [training_runner_docker.log_redaction_recovery]
+  - test_id: plugins.training-runner-docker.tests.node.test_log_drain
+    surfaces: [plugin, node, log, worker]
+    entrypoints: [plugins/training-runner-docker/backend/event_handlers.py]
+    attack_types: [recovery, integrity, information_disclosure]
+    matrix_refs: [training_runner_docker.execution_events, training_runner_docker.log_redaction_recovery]
+  - test_id: plugins.training-runner-docker.tests.security.test_log_upload_retry
+    surfaces: [plugin, log, worker, secret]
+    entrypoints: [plugins/training-runner-docker/backend/services/log_buffer.py, plugins/training-runner-docker/backend/services/dispatch_v3.py]
+    attack_types: [replay, recovery, information_disclosure]
+    matrix_refs: [training_runner_docker.log_redaction_recovery]
+  - test_id: plugins.training-runner-docker.tests.security.test_terminal_log_recovery
+    surfaces: [plugin, event, log, worker]
+    entrypoints: [plugins/training-runner-docker/backend/services/monitor.py]
+    attack_types: [replay, recovery, integrity]
+    matrix_refs: [training_runner_docker.execution_events]
+  - test_id: plugins.training-runner-docker.tests.security.test_log_redaction_recovery
+    surfaces: [plugin, secret, log, worker]
+    entrypoints: [plugins/training-runner-docker/backend/event_handlers.py, plugins/training-runner-docker/backend/services/log_redaction_context.py]
+    attack_types: [information_disclosure, recovery, validation, idor]
+    matrix_refs: [training_runner_docker.log_redaction_recovery]
+  - test_id: plugins.training-runner-docker.tests.test_monitor
+    surfaces: [plugin, event, container, worker]
+    entrypoints: [plugins/training-runner-docker/backend/services/monitor.py, plugins/training-runner-docker/backend/services/lifecycle.py]
+    attack_types: [validation, replay, recovery]
+    matrix_refs: [training_runner_docker.execution_events]
+  - test_id: plugins.training-runner-docker.tests.test_docker_spec.test_build_spec_mounts_verified_code_snapshot_and_forwards_reference
+    surfaces: [plugin, node, container]
+    entrypoints:
+      - plugins/training-runner-docker/backend/services/docker_spec.py:build_spec
+    attack_types: [path_traversal, validation]
+    matrix_refs: [node_docker.managed_code_execution]
+  - test_id: plugins.training-runner-docker.tests.security.test_runner_security
+    surfaces: [plugin, node]
+    entrypoints:
+      - plugins/training-runner-docker/backend/services/docker_spec.py
+    attack_types: [validation, process]
+    matrix_refs: [training_runner_docker.image_reference]

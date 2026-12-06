@@ -1,0 +1,166 @@
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Optional
+
+
+class TrainingCoreError(Exception):
+    code: str = 'training.error'
+    http_status: int = 400
+
+    def __init__(self, message: str = '', *, code: str = '', http_status: int = 0):
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+        if http_status:
+            self.http_status = http_status
+
+    def to_envelope(self) -> dict:
+        return {
+            'code': self.code,
+            'message': self.message or self.code,
+        }
+
+
+class NotFound(TrainingCoreError):
+    code = 'training.not_found'
+    http_status = 404
+
+
+class Forbidden(TrainingCoreError):
+    code = 'training.forbidden'
+    http_status = 403
+
+
+class Conflict(TrainingCoreError):
+    code = 'training.conflict'
+    http_status = 409
+
+
+class ValidationError(TrainingCoreError):
+    code = 'training.validation_error'
+    http_status = 400
+
+
+class UpstreamUnavailable(TrainingCoreError):
+    code = 'training.upstream_unavailable'
+    http_status = 503
+
+
+class ImportCancelled(TrainingCoreError):
+    """导入被用户取消；不是失败，作业终态记为 cancelled。"""
+
+    code = 'training.import_cancelled'
+    http_status = 409
+
+
+class UnknownFieldError(ValidationError):
+    code = 'training.unknown_fields'
+
+    def __init__(self, fields):
+        self.fields = sorted(fields)
+        super().__init__(f'未知字段: {", ".join(self.fields)}')
+
+
+class MissingFieldError(ValidationError):
+    code = 'training.missing_fields'
+
+    def __init__(self, fields):
+        self.fields = sorted(fields)
+        super().__init__(f'缺少必填字段: {", ".join(self.fields)}')
+
+
+class InsufficientProjectQuota(Conflict):
+    code = 'training.insufficient_project_quota'
+
+    def __init__(self, *, requested: Decimal, remaining: Decimal):
+        self.requested = Decimal(requested)
+        self.remaining = Decimal(remaining)
+        super().__init__(f'项目池余额不足：请求 {self.requested}，剩余 {self.remaining}')
+
+
+class InsufficientUserQuota(Conflict):
+    code = 'training.insufficient_user_quota'
+
+    def __init__(self, *, requested: Decimal, remaining: Decimal):
+        self.requested = Decimal(requested)
+        self.remaining = Decimal(remaining)
+        super().__init__(f'用户池余额不足：请求 {self.requested}，剩余 {self.remaining}')
+
+
+class OverCommittedError(Conflict):
+    code = 'training.over_committed'
+
+    def __init__(self, project_id: str = ''):
+        self.project_id = str(project_id or '')
+        super().__init__('项目已超额提交，新任务被拒绝，请等待在飞任务结算')
+
+
+class IdempotencyConflict(Conflict):
+    code = 'training.idempotency_conflict'
+
+
+class OptimisticLockConflict(Conflict):
+    code = 'training.version_conflict'
+
+    def __init__(self, *, expected: int, actual: int):
+        self.expected = int(expected)
+        self.actual = int(actual)
+        super().__init__(f'乐观锁冲突：期望 version={expected}，实际 version={actual}')
+
+
+class InvalidStateTransition(Conflict):
+    code = 'training.invalid_state_transition'
+
+    def __init__(self, *, current: str, requested: str):
+        self.current = str(current)
+        self.requested = str(requested)
+        super().__init__(f'非法状态迁移：{current} → {requested}')
+
+
+class CrossPluginAuthzError(Forbidden):
+    code = 'training.cross_plugin_authz'
+
+    def __init__(self, *, caller_plugin_id: str, required: str):
+        self.caller_plugin_id = str(caller_plugin_id or '')
+        self.required = str(required or '')
+        super().__init__(f'插件 {self.caller_plugin_id} 无权调用，需 {self.required}')
+
+
+class UnauthenticatedError(TrainingCoreError):
+    code = 'training.unauthenticated'
+    http_status = 401
+
+
+class IDORError(Forbidden):
+    code = 'training.idor'
+
+    def __init__(self, message: Optional[str] = None):
+        super().__init__(message or '无权访问该资源')
+
+
+class HpoExecutorNotMember(IDORError):
+    code = 'training.hpo.executor_not_member'
+
+
+__all__ = (
+    'TrainingCoreError',
+    'NotFound',
+    'Forbidden',
+    'Conflict',
+    'ValidationError',
+    'UpstreamUnavailable',
+    'UnknownFieldError',
+    'MissingFieldError',
+    'InsufficientProjectQuota',
+    'InsufficientUserQuota',
+    'OverCommittedError',
+    'IdempotencyConflict',
+    'OptimisticLockConflict',
+    'InvalidStateTransition',
+    'CrossPluginAuthzError',
+    'UnauthenticatedError',
+    'IDORError',
+    'HpoExecutorNotMember',
+)

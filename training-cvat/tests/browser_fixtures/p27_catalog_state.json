@@ -1,0 +1,23 @@
+{
+  "project": "99b663df-c977-4f4f-b828-744dbfd2824c",
+  "slug": "uiux-p27-catalog-20261008",
+  "connection": "35ef7458-83b4-46e8-9cf3-576b5457789b",
+  "run_count": 35,
+  "statuses": {"cancelled": 35},
+  "progress_counts": {"0": 34, "5": 1},
+  "role": 918025,
+  "member_id": 190983,
+  "noperm_id": 190984,
+  "before_permissions": [
+    "plugin.training-core.archive.read",
+    "plugin.training-core.experiment.read",
+    "plugin.training-core.project.read",
+    "plugin.training-core.report.read",
+    "plugin.training-core.tracking.read"
+  ],
+  "temporary_permissions": ["plugin.training-cvat.connection.read", "plugin.training-cvat.import.read"],
+  "role_restore_pending": false,
+  "membership_remove_pending": false,
+  "role_restored": true,
+  "membership_removed": true
+}

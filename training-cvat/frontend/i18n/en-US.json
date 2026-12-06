@@ -1,0 +1,498 @@
+{
+  "training_cvat": {
+    "sheet": {
+      "close": "Drag down or click to close",
+      "expandTitle": "Expand full title",
+      "collapseTitle": "Collapse title"
+    },
+    "menu": {
+      "connections": "CVAT Data Sources",
+      "importRuns": "CVAT Import Runs"
+    },
+    "title": "CVAT Dataset Import",
+    "errors": {
+      "httpClientUnavailable": "HTTP client is unavailable",
+      "requestFailed": "The operation failed. Please try again."
+    },
+    "common": {
+      "eyebrow": "Training Data · CVAT",
+      "project": "CVAT Project",
+      "task": "CVAT Task",
+      "resourceFallback": "Unnamed resource",
+      "notAvailable": "—",
+      "notSelected": "Not selected",
+      "notProvided": "Not provided",
+      "actions": {
+        "refresh": "Refresh",
+        "refreshStatus": "Refresh status",
+        "cancel": "Cancel",
+        "viewRecords": "View import records",
+        "backToRecords": "Back to import records"
+      }
+    },
+    "connections": {
+      "title": "CVAT Sources",
+      "subtitle": "Manage CVAT connections in this project.",
+      "tokenNote": "Tokens are only used to read and export CVAT data.",
+      "listAria": "CVAT connection list",
+      "metrics": {
+        "aria": "Connection summary",
+        "total": "Total",
+        "connected": "Connected",
+        "failed": "Verification failed",
+        "disabled": "Disabled"
+      },
+      "filters": {
+        "all": "All",
+        "enabled": "Enabled",
+        "disabled": "Disabled",
+        "attention": "Needs attention",
+        "search": "Search connection name or URL",
+        "status": "Status",
+        "clear": "Reset",
+        "emptyTitle": "No connections match",
+        "emptyDescription": "Adjust the search or status filter and try again."
+      },
+      "detail": {
+        "aria": "CVAT connection details",
+        "close": "Close connection details",
+        "credential": "Credential status",
+        "secretRef": "Token configured",
+        "organization": "Organization",
+        "verification": "Last verification",
+        "lastTestedAt": "Verified at",
+        "updated": "Last updated",
+        "notAvailable": "Not available",
+        "secretNote": "Shows status only; token values are hidden."
+      },
+      "organization": "Organization: {value}",
+      "verifiedSummary": "Verified · CVAT {version} · {count} templates",
+      "testFailed": "Connection test failed. Check the URL or credential.",
+      "mobile": {
+        "notTested": "Not tested yet"
+      },
+      "tokenConfigured": "Token configured",
+      "tokenMissing": "Token missing",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "validation": {
+        "required": "This field is required"
+      },
+      "headers": {
+        "connection": "Connection",
+        "url": "URL",
+        "credential": "Credential",
+        "status": "Enabled",
+        "verification": "Verification",
+        "actions": "Actions"
+      },
+      "verification": {
+        "never": "Not verified",
+        "connected": "Connected",
+        "failed": "Verification failed"
+      },
+      "actions": {
+        "startImport": "Start import",
+        "add": "Add connection",
+        "test": "Test connection",
+        "details": "View details",
+        "importFromConnection": "Import from this connection",
+        "rotateToken": "Rotate token",
+        "delete": "Delete connection",
+        "deleteAria": "Delete connection {name}",
+        "save": "Save connection",
+        "saveToken": "Save new token",
+        "more": "More actions",
+        "viewRuns": "Import runs"
+      },
+      "onboarding": {
+        "title": "First time here? Complete these 3 steps",
+        "addFirst": "Add your first CVAT connection",
+        "readOnly": "You can view data sources but cannot add a connection. Contact a project administrator.",
+        "connect": {
+          "title": "Add a connection",
+          "copy": "Enter a CVAT URL and Personal Access Token."
+        },
+        "test": {
+          "title": "Test the connection",
+          "copy": "Confirm the URL, credential, and available export formats."
+        },
+        "import": {
+          "title": "Import data",
+          "copy": "Choose a Project or Task, then choose a training template."
+        }
+      },
+      "dialog": {
+        "createTitle": "Add CVAT connection",
+        "createSubtitle": "Enter the CVAT URL and access token.",
+        "rotateTitle": "Rotate the token for {name}",
+        "rotateSubtitle": "Enter a new access token.",
+        "name": "Connection name",
+        "nameHint": "e.g. Research CVAT",
+        "url": "CVAT URL",
+        "urlPlaceholder": "https://cvat.example.com",
+        "urlHint": "Root URL used to access CVAT",
+        "organization": "Organization slug (optional)",
+        "organizationHint": "Only needed when using CVAT Organizations",
+        "token": "CVAT Personal Access Token",
+        "tokenHint": "Create in CVAT personal settings",
+        "tokenHelp": "Requires permission to view tasks and export datasets."
+      },
+      "deleteDialog": {
+        "title": "Delete connection",
+        "body": "Delete connection “{name}”? It can no longer start new imports."
+      },
+      "loadError": {
+        "title": "CVAT connections are unavailable",
+        "description": "Failed to load. Please try again later.",
+        "retry": "Reload connections"
+      },
+      "messages": {
+        "tokenRotated": "Token rotated. You can test the connection again.",
+        "created": "CVAT connection created. Test it next.",
+        "tested": "Connection succeeded: CVAT {version}, {count} templates available",
+        "deleted": "CVAT connection deleted"
+      }
+    },
+    "wizard": {
+      "title": "Import training data from CVAT",
+      "subtitle": "Select annotated data and a template to create a dataset version.",
+      "note": "The dataset is exported and created in the background after submission.",
+      "resourceKind": {
+        "project": "Whole Project",
+        "task": "Single Task"
+      },
+      "steps": {
+        "connection": {
+          "title": "Verify connection",
+          "description": "Choose a CVAT connection for this project"
+        },
+        "resource": {
+          "title": "Choose data",
+          "description": "Choose an entire Project or a single Task"
+        },
+        "template": {
+          "title": "Training template",
+          "description": "Choose the data layout and training entry point"
+        },
+        "review": {
+          "title": "Confirm import",
+          "description": "Name the dataset version"
+        }
+      },
+      "summary": {
+        "title": "Import summary",
+        "subtitle": "Summary of selected resources.",
+        "fields": {
+          "connection": "CVAT connection",
+          "source": "Data source",
+          "template": "Training template",
+          "target": "Target dataset"
+        },
+        "checkTitle": "Pre-submit checks",
+        "checks": {
+          "connection": "Connection verified",
+          "resource": "Data source selected",
+          "template": "Training template selected"
+        },
+        "connectionVersion": "CVAT {version} verified"
+      }
+    },
+    "connectionStep": {
+      "title": "Choose and verify a CVAT connection",
+      "subtitle": "Verify the connection to load accessible Projects and Tasks.",
+      "selectLabel": "CVAT connection",
+      "selectHint": "Select a connection in this project",
+      "tokenConfigured": "Token configured",
+      "urlProtected": "URL saved",
+      "validated": "Connection verified",
+      "validationError": "Connection verification failed. Check the URL, token, and network.",
+      "versionDetected": "Version detected",
+      "validationSummary": "CVAT {version} · {count} available training templates",
+      "noTemplates": "No matching export format found. Check CVAT configuration.",
+      "empty": {
+        "title": "No CVAT connection is available",
+        "description": "Configure a CVAT URL and token to select training data.",
+        "action": "Configure a CVAT connection"
+      },
+      "loadError": {
+        "title": "Could not load CVAT connections",
+        "description": "Failed to load. Please try again later.",
+        "retry": "Reload connection list"
+      },
+      "actions": {
+        "manage": "Manage connections",
+        "validate": "Verify and load resources",
+        "revalidate": "Verify again",
+        "next": "Next: choose data"
+      }
+    },
+    "resourceStep": {
+      "title": "Choose training data",
+      "subtitle": "Import a whole Project or a single Task.",
+      "projectOption": {
+        "title": "Import the whole Project",
+        "description": "Suitable for full training sets."
+      },
+      "taskOption": {
+        "title": "Import one Task",
+        "description": "Suitable for small batches or incremental data."
+      },
+      "projectLabel": "CVAT Project",
+      "projectHint": "Search by name",
+      "projectEmpty": "No Project is available on this connection",
+      "taskLabel": "CVAT Task",
+      "taskHint": "Choose a Project first, then choose one of its Tasks",
+      "taskEmpty": "No Task is available in the selected Project",
+      "selected": "Selected: {name}",
+      "updatedAt": "Last updated in CVAT: {time}",
+      "tasksError": {
+        "title": "Could not load Tasks for this Project",
+        "description": "Failed to load Tasks. Please try again.",
+        "retry": "Reload Tasks"
+      },
+      "actions": {
+        "back": "Back to connection",
+        "next": "Next: choose training template"
+      }
+    },
+    "templateStep": {
+      "title": "Choose a training template",
+      "subtitle": "Determines the directory layout and training entry point.",
+      "imagesAndAnnotations": "Includes images and annotations",
+      "annotationsOnly": "Annotations only",
+      "environmentRequired": "Requires {requirement}",
+      "actions": {
+        "back": "Back to data selection",
+        "next": "Next: confirm import"
+      }
+    },
+    "reviewStep": {
+      "title": "Name the dataset and start import",
+      "subtitle": "Creates a reproducible dataset version.",
+      "datasetName": "Dataset name",
+      "datasetNameHint": "e.g. Road defect detection",
+      "version": "Version label",
+      "versionHint": "For example: v1 or 2026-07-13",
+      "summaryTitle": "Review import contents",
+      "fields": {
+        "connection": "CVAT connection",
+        "source": "Data source",
+        "template": "Training template",
+        "version": "Version to create"
+      },
+      "backgroundHint": "Data is exported and validated in the background after submission.",
+      "progressHint": "View progress in import records after submitting",
+      "actions": {
+        "back": "Back to template selection",
+        "submit": "Confirm and start import"
+      }
+    },
+    "progress": {
+      "title": "Import progress",
+      "subtitle": "The import continues in the background.",
+      "stepsAria": "CVAT dataset import steps",
+      "stepSummary": "Step {currentStep} of {total}"
+    },
+    "lifecycle": {
+      "ariaLabel": "Import lifecycle",
+      "queued": {
+        "title": "Waiting to start",
+        "description": "Waiting for background processing"
+      },
+      "exporting": {
+        "title": "Requesting export",
+        "description": "Requesting data export from CVAT"
+      },
+      "waiting_cvat": {
+        "title": "Waiting for CVAT files",
+        "description": "CVAT is packaging images and annotations"
+      },
+      "importing": {
+        "title": "Saving data",
+        "description": "Extracting and writing dataset storage"
+      },
+      "validating": {
+        "title": "Validating data",
+        "description": "Checking the directory structure and training entry point"
+      },
+      "cancelled": "The import was cancelled.",
+      "failed": "The import stopped; see error details below."
+    },
+    "runs": {
+      "title": "CVAT import records",
+      "subtitle": "View import progress and dataset versions.",
+      "version": "Version {version}",
+      "headers": {
+        "dataset": "Dataset",
+        "source": "CVAT source",
+        "template": "Training template",
+        "status": "Status",
+        "progress": "Progress",
+        "createdAt": "Created"
+      },
+      "actions": {
+        "newImport": "New import",
+        "handleFailure": "Review and handle",
+        "viewResult": "View result",
+        "viewProgress": "View progress"
+      },
+      "empty": {
+        "title": "No import records yet",
+        "description": "Select a CVAT Project or Task to create a dataset version.",
+        "action": "Import your first CVAT dataset",
+        "readOnly": "You can view import records, but you cannot start a new import. Contact a project administrator."
+      },
+      "loadError": {
+        "title": "Import records are unavailable",
+        "description": "Failed to load. Please try again later.",
+        "retry": "Reload records"
+      },
+      "filters": {
+        "allStatuses": "All statuses",
+        "search": "Search dataset, source, or template",
+        "searchHint": "Filter by name, source, or template",
+        "status": "Status",
+        "noMatch": "No import records match"
+      },
+      "metrics": {
+        "active": "In progress",
+        "queued": "Queued",
+        "completed": "Completed",
+        "failed": "Failed"
+      },
+      "detail": {
+        "title": "Import record details",
+        "eyebrow": "Import record details",
+        "close": "Close details",
+        "progressAria": "Import progress {progress}%",
+        "completed": "Completed",
+        "openDetail": "Open full details"
+      }
+    },
+    "detail": {
+      "loadError": {
+        "title": "Could not load import run",
+        "description": "Import record not found or inaccessible.",
+        "retry": "Load again"
+      },
+      "refreshError": {
+        "title": "The latest status is temporarily unavailable",
+        "description": "Failed to refresh status. Please try again.",
+        "retry": "Load latest status"
+      },
+      "actionError": {
+        "title": "The operation did not complete",
+        "cancelDescription": "The cancellation request did not complete. Refresh the status or try again.",
+        "retryDescription": "The retry request did not complete. Refresh the status or try again.",
+        "retryCancel": "Try cancellation again",
+        "retryImport": "Try retry again"
+      },
+      "eyebrow": "CVAT import details",
+      "loadingTitle": "Loading import run",
+      "loadingStatus": "Loading latest status…",
+      "progressAria": "Import progress {progress}%",
+      "backgroundRefreshHint": "Import continues in the background; you can leave this page.",
+      "fields": {
+        "source": "Data source",
+        "template": "Training template",
+        "version": "Target version",
+        "format": "Data format",
+        "images": "Content scope",
+        "createdAt": "Created",
+        "updatedAt": "Updated",
+        "completedAt": "Completed"
+      },
+      "values": {
+        "annotationsOnly": "Annotations only",
+        "imagesAndAnnotations": "Images and annotations"
+      },
+      "sidebar": {
+        "factsTitle": "Imported content",
+        "factsSubtitle": "Import configuration and source details",
+        "resultTitle": "Dataset result",
+        "versionReady": "Dataset version created.",
+        "versionPending": "A dataset version will be created after the import completes.",
+        "closeAria": "Close import contents"
+      },
+      "actions": {
+        "cancelImport": "Cancel import",
+        "confirmCancel": "Confirm cancellation",
+        "checkConnection": "Check CVAT connection",
+        "retryImport": "Retry import",
+        "copyDatasetVersion": "Copy dataset version ID",
+        "viewImportContents": "View import contents"
+      },
+      "messages": {
+        "cancelled": "Import cancelled; no dataset version was created",
+        "retryCreated": "A new import run was created",
+        "versionCopied": "Dataset version ID copied",
+        "copyFailed": "Could not copy the dataset version ID. Choose the version from the dataset page."
+      },
+      "cancelDialog": {
+        "title": "Cancel import",
+        "body": "Cancel this import? Temporary content will be cleaned up and no dataset version will be created."
+      },
+      "failed": {
+        "title": "Import failed",
+        "cleanup": "Temporary files were cleaned up.",
+        "whatHappened": "What happened",
+        "defaultError": "Background processing failed. Please try again.",
+        "errorCode": "Error reference: {code}",
+        "nextSteps": "Next steps",
+        "nextStepsHint": "Check the CVAT connection and source data, then try again."
+      },
+      "completed": {
+        "title": "Dataset is ready",
+        "description": "Dataset version and training configuration created.",
+        "trainingHint": "Select this dataset version when submitting a training job, or copy the version ID."
+      }
+    },
+    "status": {
+      "queued": {
+        "label": "Waiting to start",
+        "description": "Waiting for background processing"
+      },
+      "exporting": {
+        "label": "Requesting export",
+        "description": "Requesting data export from CVAT"
+      },
+      "waiting_cvat": {
+        "label": "Waiting for CVAT files",
+        "description": "CVAT is packaging images and annotations"
+      },
+      "importing": {
+        "label": "Saving data",
+        "description": "Extracting and writing dataset storage"
+      },
+      "validating": {
+        "label": "Validating data",
+        "description": "Checking the directory structure and training entry point"
+      },
+      "completed": {
+        "label": "Import complete",
+        "description": "The dataset version is ready for training"
+      },
+      "failed": {
+        "label": "Import failed",
+        "description": "No usable dataset version was created"
+      },
+      "cancelled": {
+        "label": "Cancelled",
+        "description": "The import stopped and did not create a dataset version"
+      },
+      "unknown": {
+        "label": "Processing",
+        "description": "The system is processing this import run"
+      }
+    },
+    "templates": {
+      "ultralytics-yolo-detect": "Ultralytics YOLO detection",
+      "ultralytics-yolo-segment": "Ultralytics YOLO segmentation",
+      "ultralytics-yolo-pose": "Ultralytics YOLO pose",
+      "ultralytics-yolo-obb": "Ultralytics YOLO oriented bounding boxes",
+      "coco-detection": "COCO detection",
+      "unknown": "Unknown template"
+    }
+  }
+}

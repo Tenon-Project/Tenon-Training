@@ -1,0 +1,11 @@
+{
+  "installed_packages": [
+    "optuna",
+    "pydantic",
+    "tensorboard",
+    "pillow",
+    "werkzeug",
+    "mako"
+  ],
+  "requirements_hash": "e5d2d935f5840741d8680b45270f3f2d9e453ec0a52fbb7e1fb866a303a5e80c"
+}

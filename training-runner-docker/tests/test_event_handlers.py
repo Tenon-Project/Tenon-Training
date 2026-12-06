@@ -1,0 +1,946 @@
+"""Tests for backend.event_handlers — scheduler event subscribers."""
+from __future__ import annotations
+
+import base64
+import hashlib
+from dataclasses import asdict
+
+from _docker_helpers import make_allocation, make_job_spec
+
+
+def _dispatched_event_payload(*, runner_kind="docker", **overrides):
+    job_spec = make_job_spec()
+    alloc = make_allocation(job_id=job_spec.job_id)
+    payload = {
+        "job_id": job_spec.job_id,
+        "runner_kind": runner_kind,
+        "runner_plugin_id": "training-runner-docker",
+        "job_spec": asdict(job_spec),
+        "allocation": asdict(alloc),
+        "actor_context": {"user_id": 99, "is_superuser": True},
+    }
+    payload.update(overrides)
+    return payload
+
+
+from src.tests.runner_secret_store import SecretStore
+
+
+class _StubPlugin(SecretStore):
+    plugin_id = "training-runner-docker"
+
+    def __init__(self):
+        self.published = []
+        self.realtime_events = []
+        self.host_calls = []
+        self.enqueued_tasks = []
+        self.storage_writes = []
+        self.plugin_api_calls = []
+        self.secret_items = [{"name": "HF_TOKEN", "value": "hf_runtime_token"}]
+
+    def publish_event(self, name, data):
+        self.published.append((name, dict(data)))
+
+    def publish_event_strict(self, name, data):
+        return self.publish_event(name, data)
+
+    def host_push_realtime_event(self, stream_id, event_type, data, **kwargs):
+        """记录 Runner 推送到宿主实时流的日志事件。"""
+        self.realtime_events.append((stream_id, event_type, dict(data), dict(kwargs)))
+
+    # Below host_* methods feed LifecycleDeps via _default_build_lifecycle_deps
+    def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+        self.host_calls.append(("dispatch", resource, operation, dict(payload)))
+        if (resource, operation) == ("container", "create"):
+            return {"request_id": "req-c", "status": "dispatched"}
+        if (resource, operation) == ("container", "start"):
+            return {"request_id": "req-s", "status": "dispatched"}
+        if (resource, operation) == ("container", "stop"):
+            return {"request_id": "req-stop", "status": "dispatched"}
+        return {"request_id": "req-x", "status": "dispatched"}
+
+    def host_get_node_operation_result(self, actor, request_id):
+        if request_id == "req-c":
+            return {"status": "completed", "result": {"container_id": "c-1"}}
+        return {"status": "completed", "result": {}}
+
+    def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+        """记录 Runner 自己派发的后台任务。"""
+        item = {
+            "queue": queue,
+            "task_type": task_type,
+            "payload": dict(payload),
+            "idempotency_key": idempotency_key,
+        }
+        self.enqueued_tasks.append(item)
+        return {"task_id": f"task-{len(self.enqueued_tasks)}"}
+
+    def host_storage_write(self, key, data, **kwargs):
+        self.storage_writes.append((key, bytes(data), dict(kwargs)))
+
+    def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+        if (target_plugin_id, api_name) == ("training-core", "training.logs.resume_offsets"):
+            return {"stdout": 0, "stderr": 0}
+        self.plugin_api_calls.append((target_plugin_id, api_name, args, kwargs))
+        if (target_plugin_id, api_name) == (
+            "training-core", "training.runner.execution.list_active",
+        ):
+            return []
+        if (target_plugin_id, api_name) == ("training-core", "training.secrets.resolve_for_job"):
+            return {"items": list(self.secret_items)}
+        if (target_plugin_id, api_name) == ("training-core", "training.tracking.start_run_for_job"):
+            return {
+                "id": "run-abc-001",
+                "attempt": {"id": "attempt-abc-001"},
+                "tracking_token": {"token": "smt_runtime_token"},
+            }
+        if (target_plugin_id, api_name) == ("training-core", "training.logs.store_chunk"):
+            job_id, = args
+            stream = str(kwargs["stream"])
+            offset = int(kwargs["offset"])
+            data = base64.b64decode(str(kwargs["data_base64"]), validate=True)
+            return {
+                "object_key": f"jobs/{job_id}/executions/{kwargs['exec_handle_id']}/logs/{stream}/{hashlib.sha256(data).hexdigest()}/{offset:020d}.bin",
+                "byte_size": len(data),
+            }
+        raise AssertionError(f"unexpected plugin api {target_plugin_id}.{api_name}")
+
+    def get_setting(self, key, default=None):
+        if key == "tracking_uri":
+            return "https://panel.example.test"
+        return default
+
+    host_open_realtime_stream = None
+    host_close_realtime_stream = None
+    # 按进程加速器采样是可选能力：桩插件按"宿主未提供"模拟，覆盖降级路径。
+    host_enable_per_process_gpu = None
+    host_disable_per_process_gpu = None
+    host_get_per_process_gpu_config = None
+
+
+def test_lifecycle_host_callbacks_rebind_runner_sdk_context() -> None:
+    from types import SimpleNamespace
+
+    from backend.event_handlers import _default_build_lifecycle_deps
+    from src.plugin_sdk.runtime import bind_context, get_context
+
+    runner_context = SimpleNamespace(plugin_id="training-runner-docker")
+    foreign_context = SimpleNamespace(plugin_id="training-scheduler")
+    seen: list[str] = []
+
+    class ContextAwarePlugin:
+        ctx = runner_context
+        host_open_realtime_stream = None
+        host_close_realtime_stream = None
+        host_enable_per_process_gpu = None
+        host_disable_per_process_gpu = None
+        host_get_per_process_gpu_config = None
+
+        @staticmethod
+        def host_dispatch_docker_action(*_args, **_kwargs):
+            seen.append(get_context().plugin_id)
+            return {"request_id": "request-1"}
+
+        @staticmethod
+        def host_get_node_operation_result(*_args, **_kwargs):
+            seen.append(get_context().plugin_id)
+            return {"status": "completed", "result": {}}
+
+        @staticmethod
+        def publish_event(*_args, **_kwargs):
+            seen.append(get_context().plugin_id)
+
+    with bind_context(runner_context):
+        deps = _default_build_lifecycle_deps(ContextAwarePlugin(), {"user_id": 7})
+    with bind_context(foreign_context):
+        deps.dispatch_docker_action({}, "node-1", "image", "inspect", {})
+        deps.get_node_operation_result({}, "request-1")
+        deps.publish_event("runner.exec.state_changed", {})
+        assert get_context() is foreign_context
+
+    assert seen == ["training-runner-docker"] * 3
+
+
+def test_handler_rejects_non_docker_runner_kind(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    handle_scheduler_job_dispatched(plugin, _dispatched_event_payload(runner_kind="venv"))
+    # No host dispatch, no published events for non-docker
+    assert plugin.host_calls == []
+    assert plugin.published == []
+
+
+def test_handler_rejects_other_runner_plugin_id(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    handle_scheduler_job_dispatched(
+        plugin,
+        _dispatched_event_payload(runner_plugin_id="training-runner-venv"),
+    )
+    assert plugin.host_calls == []
+
+
+def test_handler_full_launch_flow(in_memory_cache):
+    from backend.event_handlers import (
+        configure_start_monitor,
+        handle_scheduler_job_dispatched,
+    )
+    from backend.services import state_cache
+
+    plugin = _StubPlugin()
+    monitor_calls = []
+
+    def fake_start_monitor(plugin, exec_handle, job_id, actor):
+        monitor_calls.append({
+            "handle_id": exec_handle.handle_id,
+            "container_id": exec_handle.container_id,
+            "job_id": job_id,
+        })
+        return object()
+
+    configure_start_monitor(fake_start_monitor)
+    handle_scheduler_job_dispatched(plugin, _dispatched_event_payload())
+
+    # prepare + launch happened: create + start dispatched
+    ops = [(c[1], c[2]) for c in plugin.host_calls]
+    assert ("container", "create") in ops
+    assert ("container", "start") in ops
+
+    assert len(monitor_calls) == 1
+    assert monitor_calls[0]["job_id"] == "job-abc-001"
+
+    exec_id = monitor_calls[0]["handle_id"]
+    state = state_cache.load_exec_state(exec_id)
+    assert state is not None
+    assert state["container_id"] == "c-1"
+
+
+def test_handler_injects_tracking_env_into_container(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    handle_scheduler_job_dispatched(plugin, _dispatched_event_payload())
+
+    assert (
+        "training-core",
+        "training.tracking.start_run_for_job",
+        ("job-abc-001",),
+        {
+            "runner_kind": "docker",
+            "framework": "docker",
+            "name": "docker:job-abc-001",
+            "issue_token": True,
+        },
+    ) in plugin.plugin_api_calls
+    create_payloads = [
+        call[3] for call in plugin.host_calls
+        if call[1:3] == ("container", "create")
+    ]
+    assert create_payloads
+    env = {item["key"]: item["value"] for item in create_payloads[0]["env"]}
+    assert env["SM_JOB_ID"] == "job-abc-001"
+    assert env["SM_PROJECT_ID"] == "proj-xyz"
+    assert env["SM_TRACKING_URI"] == "https://panel.example.test"
+    assert env["SM_RUN_ID"] == "run-abc-001"
+    assert env["SM_ATTEMPT_ID"] == "attempt-abc-001"
+    assert env["SM_TRACKING_TOKEN"] == "smt_runtime_token"
+
+    from backend.services import state_cache
+    from backend.services.monitor import list_active_execs
+
+    active = list_active_execs()
+    assert active
+    cached = state_cache.load_exec_state(active[0])
+    assert "smt_runtime_token" not in str(cached)
+    assert "[REDACTED_SECRET]" in str(cached)
+
+
+def test_handler_injects_job_secret_refs_into_container_env(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    payload = _dispatched_event_payload()
+    payload["job_spec"]["secret_refs"] = ["HF_TOKEN"]
+
+    handle_scheduler_job_dispatched(plugin, payload)
+
+    assert (
+        "training-core",
+        "training.secrets.resolve_for_job",
+        ("job-abc-001",),
+        {},
+    ) in plugin.plugin_api_calls
+    create_payloads = [
+        call[3] for call in plugin.host_calls
+        if call[1:3] == ("container", "create")
+    ]
+    assert create_payloads
+    env = {item["key"]: item["value"] for item in create_payloads[0]["env"]}
+    assert env["HF_TOKEN"] == "hf_runtime_token"
+
+    from backend.services import state_cache
+    from backend.services.monitor import list_active_execs
+
+    active = list_active_execs()
+    assert active
+    cached = state_cache.load_exec_state(active[0])
+    cached_env = {item["key"]: item["value"] for item in cached["spec"]["env"]}
+    assert cached_env["HF_TOKEN"] == "[REDACTED_SECRET]"
+    assert "hf_runtime_token" not in str(cached)
+
+
+def test_handler_injects_bound_secret_into_requested_env_name(in_memory_cache):
+    """Runner 必须使用解析结果的 env_name，而不是暴露内部 Secret 名称。"""
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    plugin.secret_items = [{
+        "name": "workspace-secret-1",
+        "env_name": "PASSWORD",
+        "value": "workspace_runtime_password",
+    }]
+    payload = _dispatched_event_payload()
+    payload["job_spec"]["secret_bindings"] = [{
+        "env_name": "PASSWORD",
+        "secret_ref": "workspace-secret-1",
+    }]
+
+    handle_scheduler_job_dispatched(plugin, payload)
+
+    create_payloads = [
+        call[3] for call in plugin.host_calls
+        if call[1:3] == ("container", "create")
+    ]
+    assert create_payloads
+    env = {item["key"]: item["value"] for item in create_payloads[0]["env"]}
+    assert env["PASSWORD"] == "workspace_runtime_password"
+    assert "workspace-secret-1" not in env
+
+    from backend.services import state_cache
+    from backend.services.monitor import list_active_execs
+
+    cached = state_cache.load_exec_state(list_active_execs()[0])
+    cached_env = {item["key"]: item["value"] for item in cached["spec"]["env"]}
+    assert cached_env["PASSWORD"] == "[REDACTED_SECRET]"
+
+
+def test_secret_redactor_masks_runtime_values():
+    from backend.event_handlers import (
+        _drop_secret_redactions,
+        _redact_for_handle,
+        _register_secret_redactions,
+    )
+
+    _register_secret_redactions("exec-1", ("hf_runtime_token",))
+    assert _redact_for_handle("exec-1", b"token=hf_runtime_token\n") == b"token=****************\n"
+    _drop_secret_redactions("exec-1")
+
+
+def test_handler_publishes_failed_on_dto_error(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    bad_payload = {
+        "runner_kind": "docker",
+        "job_spec": {"job_id": "j-1"},  # missing required fields
+        "allocation": {"job_id": "j-1", "assignments": ()},
+    }
+    handle_scheduler_job_dispatched(plugin, bad_payload)
+    # Should publish a failed state_changed for visibility
+    names = [n for n, _ in plugin.published]
+    assert any(n == "runner.exec.state_changed" for n in names)
+    failed = [d for n, d in plugin.published if n == "runner.exec.state_changed"]
+    assert any(d.get("state") == "failed" for d in failed)
+
+
+def test_handler_ignores_missing_fields(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_dispatched
+
+    plugin = _StubPlugin()
+    handle_scheduler_job_dispatched(plugin, {"runner_kind": "docker"})
+    # No host calls, no exception
+    assert plugin.host_calls == []
+
+
+def test_cancel_handler_signals_term(in_memory_cache):
+    from backend.event_handlers import (
+        configure_start_monitor,
+        handle_scheduler_job_cancel_requested,
+        handle_scheduler_job_dispatched,
+    )
+
+    plugin = _StubPlugin()
+    # do_launch automatically adds to active set, so cancel can find it by job_id
+    configure_start_monitor(lambda *a, **k: None)
+    handle_scheduler_job_dispatched(plugin, _dispatched_event_payload())
+    plugin.host_calls.clear()
+
+    handle_scheduler_job_cancel_requested(plugin, {
+        "job_id": "job-abc-001",
+        "runner_kind": "docker",
+    })
+    ops = [(c[1], c[2]) for c in plugin.host_calls]
+    assert ("container", "stop") in ops
+
+
+def test_cancel_handler_ignores_unknown_runner_kind(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_cancel_requested
+
+    plugin = _StubPlugin()
+    handle_scheduler_job_cancel_requested(plugin, {
+        "job_id": "job-abc-001",
+        "runner_kind": "venv",
+    })
+    assert plugin.host_calls == []
+
+
+def test_cancel_handler_ignores_missing_job_id(in_memory_cache):
+    from backend.event_handlers import handle_scheduler_job_cancel_requested
+
+    plugin = _StubPlugin()
+    handle_scheduler_job_cancel_requested(plugin, {})
+    assert plugin.host_calls == []
+
+
+def test_handler_handles_event_object_with_data_attr(in_memory_cache):
+    from backend.event_handlers import (
+        configure_start_monitor,
+        handle_scheduler_job_dispatched,
+    )
+
+    class _EventObj:
+        def __init__(self, data):
+            self.data = data
+
+    plugin = _StubPlugin()
+    configure_start_monitor(lambda *a, **k: None)
+    handle_scheduler_job_dispatched(plugin, _EventObj(_dispatched_event_payload()))
+    ops = [(c[1], c[2]) for c in plugin.host_calls]
+    assert ("container", "create") in ops
+
+
+def test_flush_log_uses_training_core_storage_api_before_event():
+    from backend.event_handlers import _flush_log_to_s3
+
+    plugin = _StubPlugin()
+    payload = b'{"e": "step", "i": 3, "loss": 0.25, "accuracy": 0.75}\nplain\n{"e":"done","n":3}\n'
+    key = _flush_log_to_s3(plugin, "job-1", "stdout", 1024, payload, exec_handle_id="execution-1")
+
+    assert key == f"jobs/job-1/executions/execution-1/logs/stdout/{hashlib.sha256(payload).hexdigest()}/00000000000000001024.bin"
+    assert plugin.storage_writes == []
+    target, api_name, args, kwargs = plugin.plugin_api_calls[-1]
+    assert (target, api_name, args) == (
+        "training-core", "training.logs.store_chunk", ("job-1",),
+    )
+    assert kwargs["stream"] == "stdout"
+    assert kwargs["offset"] == 1024
+    assert base64.b64decode(kwargs["data_base64"], validate=True) == payload
+    assert plugin.realtime_events == [(
+        "jobs/job-1/stdout",
+        "log",
+        {"text": payload.decode("utf-8"), "offset": 1024},
+        {"seq": 1024},
+    )]
+    assert plugin.published[0][0] == "runner.exec.log_chunk"
+    event = plugin.published[0][1]
+    assert event["lines_count"] == 3
+    assert event["metrics"] == [
+        {"step": 3, "name": "loss", "value": 0.25},
+        {"step": 3, "name": "accuracy", "value": 0.75},
+    ]
+
+
+def test_monitor_tick_unwraps_node_docker_result_shapes(in_memory_cache):
+    from backend.event_handlers import monitor_tick_handler
+    from backend.services import state_cache
+    from backend.services.monitor import add_active_exec, list_active_execs
+
+    class _MonitorPlugin(_StubPlugin):
+        def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            if (resource, operation) == ("container", "inspect"):
+                return {"request_id": "req-inspect"}
+            if (resource, operation) == ("container", "logs"):
+                return {"request_id": "req-logs"}
+            raise AssertionError((resource, operation))
+
+        def host_get_node_operation_result(self, actor, request_id):
+            if request_id == "req-inspect":
+                return {
+                    "status": "completed",
+                    "result": {
+                        "ok": True,
+                        "data": {
+                            "State": {
+                                "Status": "exited",
+                                "ExitCode": 0,
+                                "OOMKilled": False,
+                            },
+                        },
+                    },
+                }
+            if request_id == "req-logs":
+                return {
+                    "status": "completed",
+                    "result": {"ok": True, "data": {"stdout_base64": base64.b64encode(b"metric=1\n").decode(), "stderr_base64": "", "stdout_has_more": False, "stderr_has_more": False}},
+                }
+            return {"status": "pending"}
+
+    handle_id = "exec-node-result"
+    state_cache.save_exec_state(handle_id, {
+        "job_id": "job-1",
+        "node_uuid": "node-1",
+        "container_id": "container-1",
+        "actor_context": {"user_id": 99, "is_superuser": True},
+        "started_at_ms": 1000,
+        "last_known_state": "running",
+    })
+    add_active_exec(handle_id)
+
+    plugin = _MonitorPlugin()
+    from backend.event_handlers import _persist_secret_redactions
+    _persist_secret_redactions(plugin, handle_id, ())
+    stats = monitor_tick_handler(plugin, {})
+
+    assert stats["terminated"] == 1
+    assert handle_id not in list_active_execs()
+    completed = [
+        data for name, data in plugin.published
+        if name == "runner.exec.state_changed" and data.get("state") == "completed"
+    ]
+    assert completed and completed[0]["exit_code"] == 0
+    assert any(
+        target == "training-core" and api_name == "training.logs.store_chunk"
+        for target, api_name, _args, _kwargs in plugin.plugin_api_calls
+    ), "terminal log tail should be delivered through training-core API"
+    assert plugin.enqueued_tasks == [{
+        "queue": "default",
+        "task_type": "training_runner_docker.cleanup",
+        "payload": {"exec_handle_id": handle_id, "retain_artifacts": False},
+        "idempotency_key": f"runner-docker-cleanup:{handle_id}",
+    }]
+
+
+def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache):
+    """Redis 全失后重建索引，脱敏材料缺失时不得推进执行终态。"""
+    from backend.event_handlers import monitor_tick_handler
+    from backend.services import state_cache
+    from backend.services.monitor import list_active_execs
+
+    class _RecoveryPlugin(_StubPlugin):
+        def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            if (target_plugin_id, api_name) == (
+                "training-core", "training.runner.execution.list_active",
+            ):
+                return {"items": [{
+                    "job_id": "job-recovered",
+                    "project_id": "project-recovered",
+                    "exec_handle_id": "exec-recovered",
+                    "resource_id": "container-recovered",
+                    "node_uuid": "node-recovered",
+                    "runner_kind": "docker",
+                    "runner_plugin_id": self.plugin_id,
+                    "started_at_ms": 1234,
+                    "actor_context": {"user_id": 7},
+                }], "total": 1, "next_page": None}
+            return super().call_plugin_api(target_plugin_id, api_name, *args, **kwargs)
+
+        def host_dispatch_docker_action(
+            self, actor, node_uuid, resource, operation, payload,
+        ):
+            self.host_calls.append(("dispatch", resource, operation, dict(payload)))
+            assert actor == {"user_id": 7}
+            assert node_uuid == "node-recovered"
+            assert (resource, operation) == ("container", "inspect")
+            return {"request_id": "req-recovered-inspect"}
+
+        def host_get_node_operation_result(self, actor, request_id):
+            assert actor == {"user_id": 7}
+            assert request_id == "req-recovered-inspect"
+            return {
+                "status": "completed",
+                "result": {"State": {"Status": "running"}},
+            }
+
+    plugin = _RecoveryPlugin()
+    state_cache.add_active_exec("stale-overwritten-handle")
+    stats = monitor_tick_handler(plugin, {})
+
+    assert stats == {
+        "scanned": 1, "polled": 0, "terminated": 0,
+        "errors": 1, "recovered": 1,
+    }
+    assert list_active_execs() == ["exec-recovered"]
+    assert state_cache.load_exec_state("exec-recovered") == {
+        "handle_id": "exec-recovered",
+        "container_id": "container-recovered",
+        "node_uuid": "node-recovered",
+        "job_id": "job-recovered",
+        "project_id": "project-recovered",
+        "started_at_ms": 1234,
+        "actor_context": {"user_id": 7},
+        "last_known_state": "running",
+        "exit_code": None,
+        "recovered_without_log_context": True,
+    }
+    assert not plugin.host_calls and not plugin.published and not plugin.enqueued_tasks
+
+
+def test_active_recovery_paginates_beyond_500_and_rebuilds_partial_index(
+    in_memory_cache,
+):
+    from backend.event_handlers import _recover_active_execs
+    from backend.services import state_cache
+
+    class _PagedPlugin(_StubPlugin):
+        def __init__(self):
+            super().__init__()
+            self.pages = []
+
+        def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            assert (target_plugin_id, api_name) == (
+                "training-core", "training.runner.execution.list_active",
+            )
+            if kwargs.get("gang"):
+                return {"items": [], "total": 0, "next_page": None}
+            page = kwargs["page"]
+            self.pages.append(page)
+            start = (page - 1) * 500
+            count = 500 if page == 1 else 1
+            return {
+                "items": [{
+                    "job_id": f"job-{index}",
+                    "project_id": "project-recovered",
+                    "exec_handle_id": f"exec-{index}",
+                    "resource_id": f"container-{index}",
+                    "node_uuid": "node-recovered",
+                    "runner_kind": "docker",
+                    "runner_plugin_id": self.plugin_id,
+                    "started_at_ms": index,
+                    "actor_context": {"user_id": 7},
+                } for index in range(start, start + count)],
+                "total": 501,
+                "next_page": 2 if page == 1 else None,
+            }
+
+    state_cache.save_exec_state("exec-0", {"already": "present"})
+    plugin = _PagedPlugin()
+    recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="docker")
+    assert recovered == 501
+    assert len(handles) == 501
+    assert plugin.pages == [1, 2]
+    assert len(state_cache.list_active_execs()) == 501
+    assert state_cache.load_exec_state("exec-0") == {"already": "present"}
+
+
+def test_active_recovery_rejects_non_terminating_pagination(in_memory_cache):
+    from backend.event_handlers import _recover_active_execs
+    from backend.services import state_cache
+
+    class _NonTerminatingPlugin(_StubPlugin):
+        def __init__(self):
+            super().__init__()
+            self.pages = []
+
+        def call_plugin_api(self, *_args, **kwargs):
+            page = kwargs["page"]
+            self.pages.append(page)
+            return {"items": [], "total": 0, "next_page": page + 1}
+
+    state_cache.add_active_exec("cached-handle")
+    plugin = _NonTerminatingPlugin()
+
+    assert _recover_active_execs(plugin, state_cache, runner_kind="docker") == (
+        0, ["cached-handle"],
+    )
+    assert plugin.pages == [1]
+    assert state_cache.list_active_execs() == ["cached-handle"]
+
+
+def _assert_invalid_pagination_falls_back_to_cache(responses, *, expected_pages):
+    from backend.event_handlers import _recover_active_execs
+    from backend.services import state_cache
+
+    class _InvalidPaginationPlugin(_StubPlugin):
+        def __init__(self):
+            super().__init__()
+            self.pages = []
+
+        def call_plugin_api(self, *_args, **kwargs):
+            self.pages.append(kwargs["page"])
+            return responses[len(self.pages) - 1]
+
+    state_cache.add_active_exec("cached-handle")
+    plugin = _InvalidPaginationPlugin()
+    assert _recover_active_execs(plugin, state_cache, runner_kind="docker") == (
+        0, ["cached-handle"],
+    )
+    assert plugin.pages == expected_pages
+    assert state_cache.list_active_execs() == ["cached-handle"]
+
+
+def test_active_recovery_rejects_total_beyond_fixed_page_budget(in_memory_cache):
+    from backend.event_handlers import ACTIVE_RECOVERY_MAX_PAGES, ACTIVE_RECOVERY_PAGE_SIZE
+
+    total = ACTIVE_RECOVERY_MAX_PAGES * ACTIVE_RECOVERY_PAGE_SIZE + 1
+    _assert_invalid_pagination_falls_back_to_cache(
+        [{"items": [], "total": total, "next_page": 2}], expected_pages=[1],
+    )
+
+
+def test_active_recovery_rejects_total_change_across_pages(in_memory_cache):
+    _assert_invalid_pagination_falls_back_to_cache([
+        {"items": [], "total": 501, "next_page": 2},
+        {"items": [], "total": 502, "next_page": None},
+    ], expected_pages=[1, 2])
+
+
+def test_active_recovery_rejects_early_pagination_termination(in_memory_cache):
+    _assert_invalid_pagination_falls_back_to_cache(
+        [{"items": [], "total": 501, "next_page": None}], expected_pages=[1],
+    )
+
+
+def test_active_recovery_rejects_next_page_after_terminal_page(in_memory_cache):
+    _assert_invalid_pagination_falls_back_to_cache(
+        [{"items": [], "total": 500, "next_page": 2}], expected_pages=[1],
+    )
+
+
+def test_monitor_tick_uses_persistent_handles_on_every_tick(in_memory_cache):
+    from backend.event_handlers import monitor_tick_handler
+    from backend.services import state_cache
+
+    class _HealthyPlugin(_StubPlugin):
+        calls = 0
+
+        def call_plugin_api(self, *args, **kwargs):
+            self.calls += 1
+            return {"items": [], "total": 0, "next_page": None}
+
+    plugin = _HealthyPlugin()
+    assert monitor_tick_handler(plugin, {})["recovered"] == 0
+    assert plugin.calls == 2
+    assert monitor_tick_handler(plugin, {})["recovered"] == 0
+    assert plugin.calls == 4
+
+
+def test_active_recovery_write_failure_retries_without_complete_marker(
+    in_memory_cache, monkeypatch,
+):
+    from backend.event_handlers import _recover_active_execs
+    from backend.services import state_cache
+
+    class _PluginWithTwo(_StubPlugin):
+        def call_plugin_api(self, *_args, **_kwargs):
+            return {
+                "items": [{
+                    "job_id": f"job-{index}", "project_id": "project-1",
+                    "exec_handle_id": f"exec-{index}",
+                    "resource_id": f"container-{index}", "node_uuid": "node-1",
+                    "runner_kind": "docker", "runner_plugin_id": self.plugin_id,
+                    "started_at_ms": index + 1, "actor_context": {"user_id": 7},
+                } for index in range(2)],
+                "total": 2, "next_page": None,
+            }
+
+    original = state_cache.save_exec_state
+    calls = 0
+
+    def _fail_second(handle_id, value):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("redis interrupted")
+        return original(handle_id, value)
+
+    monkeypatch.setattr(state_cache, "save_exec_state", _fail_second)
+    plugin = _PluginWithTwo()
+    assert _recover_active_execs(plugin, state_cache, runner_kind="docker") == (0, [])
+
+    monkeypatch.setattr(state_cache, "save_exec_state", original)
+    assert _recover_active_execs(plugin, state_cache, runner_kind="docker") == (
+        2, ["exec-0", "exec-1"],
+    )
+    assert state_cache.list_active_execs() == ["exec-0", "exec-1"]
+
+
+def test_monitor_tick_keeps_terminal_handle_when_cleanup_enqueue_fails(in_memory_cache) -> None:
+    """清理任务入队失败时保留 active handle，供下一次 tick 重试。"""
+    from backend.event_handlers import monitor_tick_handler
+    from backend.services import state_cache
+    from backend.services.monitor import add_active_exec, list_active_execs
+
+    class _EnqueueFailurePlugin(_StubPlugin):
+        """模拟宿主队列暂时不可用。"""
+
+        def host_dispatch_docker_action(
+            self,
+            actor: dict[str, object],
+            node_uuid: str,
+            resource: str,
+            operation: str,
+            payload: dict[str, object],
+        ) -> dict[str, str]:
+            """返回 inspect/logs 请求编号。"""
+            del actor, node_uuid, payload
+            if (resource, operation) == ("container", "inspect"):
+                return {"request_id": "req-inspect"}
+            if (resource, operation) == ("container", "logs"):
+                return {"request_id": "req-logs"}
+            raise AssertionError((resource, operation))
+
+        def host_get_node_operation_result(
+            self,
+            actor: dict[str, object],
+            request_id: str,
+        ) -> dict[str, object]:
+            """返回已成功退出的容器状态。"""
+            del actor
+            if request_id == "req-inspect":
+                return {
+                    "status": "completed",
+                    "result": {
+                        "ok": True,
+                        "data": {"State": {"Status": "exited", "ExitCode": 0}},
+                    },
+                }
+            if request_id == "req-logs":
+                return {
+                    "status": "completed",
+                    "result": {"ok": True, "data": {"stdout_base64": "", "stderr_base64": "", "stdout_has_more": False, "stderr_has_more": False}},
+                }
+            return {"status": "pending"}
+
+        def host_enqueue_task(
+            self,
+            queue: str,
+            task_type: str,
+            payload: dict[str, object],
+            idempotency_key: str | None = None,
+        ) -> dict[str, str]:
+            """模拟 Redis/Worker 队列暂时不可用。"""
+            del queue, task_type, payload, idempotency_key
+            raise RuntimeError("queue unavailable")
+
+    handle_id = "exec-cleanup-retry"
+    state_cache.save_exec_state(handle_id, {
+        "job_id": "job-cleanup-retry",
+        "node_uuid": "node-1",
+        "container_id": "container-1",
+        "actor_context": {"user_id": 99, "is_superuser": True},
+        "started_at_ms": 1000,
+        "last_known_state": "running",
+    })
+    add_active_exec(handle_id)
+
+    monitor_tick_handler(_EnqueueFailurePlugin(), {})
+
+    assert handle_id in list_active_execs()
+
+
+def test_cleanup_task_handler_removes_container_workspace_and_state(in_memory_cache) -> None:
+    """独立 cleanup Worker 必须执行容器、目录和缓存清理。"""
+    from backend.event_handlers import cleanup_task_handler
+    from backend.services import state_cache
+    from backend.services.monitor import add_active_exec, list_active_execs
+
+    handle_id = "exec-cleanup-task"
+    state_cache.save_exec_state(handle_id, {
+        "job_id": "11111111-1111-1111-1111-111111111111",
+        "project_id": "22222222-2222-2222-2222-222222222222",
+        "node_uuid": "node-1",
+        "container_id": "container-1",
+        "actor_context": {"user_id": 99, "is_superuser": True},
+    })
+    add_active_exec(handle_id)
+    plugin = _StubPlugin()
+
+    result = cleanup_task_handler(plugin, {
+        "exec_handle_id": handle_id,
+        "retain_artifacts": False,
+    })
+
+    assert result == {"cleaned": True, "exec_handle_id": handle_id}
+    assert any(call[1:3] == ("container", "remove") for call in plugin.host_calls)
+    assert state_cache.load_exec_state(handle_id) is None
+    assert handle_id not in list_active_execs()
+
+
+def test_monitor_tick_advances_read_offset_for_unflushed_buffer(in_memory_cache) -> None:
+    """跨 tick 拉取必须跳过已进入内存缓冲但尚未落盘的日志字节。"""
+    from backend.event_handlers import monitor_tick_handler
+    from backend.services import state_cache
+    from backend.services.monitor import add_active_exec
+
+    class _PendingLogPlugin(_StubPlugin):
+        """持续返回运行态并记录每次 Docker 日志读取偏移。"""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.log_reads: list[dict[str, object]] = []
+
+        def host_dispatch_docker_action(
+            self,
+            actor: dict[str, object],
+            node_uuid: str,
+            resource: str,
+            operation: str,
+            payload: dict[str, object],
+        ) -> dict[str, str]:
+            """记录日志请求并返回可查询的节点操作编号。"""
+            del actor, node_uuid
+            if (resource, operation) == ("container", "inspect"):
+                return {"request_id": "req-inspect"}
+            if (resource, operation) == ("container", "logs"):
+                self.log_reads.append(dict(payload))
+                return {"request_id": f"req-logs-{len(self.log_reads)}"}
+            raise AssertionError((resource, operation))
+
+        def host_get_node_operation_result(
+            self,
+            actor: dict[str, object],
+            request_id: str,
+        ) -> dict[str, object]:
+            """按请求编号返回运行态或本轮新增日志。"""
+            del actor
+            if request_id == "req-inspect":
+                return {
+                    "status": "completed",
+                    "result": {
+                        "ok": True,
+                        "data": {"State": {"Status": "running", "ExitCode": 0}},
+                    },
+                }
+            if request_id == "req-logs-1":
+                return {
+                    "status": "completed",
+                    "result": {"ok": True, "data": {"stdout_base64": base64.b64encode(b"first\n").decode(), "stderr_base64": "", "stdout_has_more": False, "stderr_has_more": False}},
+                }
+            if request_id == "req-logs-2":
+                return {
+                    "status": "completed",
+                    "result": {"ok": True, "data": {"stdout_base64": base64.b64encode(b"second\n").decode(), "stderr_base64": "", "stdout_has_more": False, "stderr_has_more": False}},
+                }
+            return {"status": "pending"}
+
+    handle_id = "exec-pending-log"
+    state_cache.save_exec_state(handle_id, {
+        "job_id": "job-pending-log",
+        "node_uuid": "node-1",
+        "container_id": "container-1",
+        "actor_context": {"user_id": 99, "is_superuser": True},
+        "started_at_ms": 1000,
+        "last_known_state": "running",
+    })
+    add_active_exec(handle_id)
+    plugin = _PendingLogPlugin()
+    from backend.event_handlers import _persist_secret_redactions
+    _persist_secret_redactions(plugin, handle_id, ())
+
+    monitor_tick_handler(plugin, {})
+    monitor_tick_handler(plugin, {})
+
+    assert [read["stdout_offset"] for read in plugin.log_reads] == [0, len(b"first\n")]
+    assert [read["stderr_offset"] for read in plugin.log_reads] == [0, 0]

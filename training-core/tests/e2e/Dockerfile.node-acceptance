@@ -1,0 +1,11 @@
+ARG NODE_BASE=sm-node-uiux:gpu
+FROM ${NODE_BASE}
+WORKDIR /app
+COPY requirements.txt /tmp/acceptance-requirements.txt
+RUN python -m pip install --no-cache-dir -r /tmp/acceptance-requirements.txt
+RUN python -c "import pathlib,shutil; shutil.rmtree('/app'); pathlib.Path('/app').mkdir()"
+COPY node_agent /app/node_agent
+COPY utils /app/utils
+ENV PYTHONPATH=/app
+ENTRYPOINT []
+CMD ["python", "-m", "node_agent"]

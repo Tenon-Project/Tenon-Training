@@ -1,0 +1,359 @@
+"""Declared persistence for job timeline and failure diagnosis read models."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Mapping
+
+from src.plugin_sdk.data import (
+    CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, NamedQueryRequest, PageDTO, RecordKey, UpdateRecord,
+)
+
+from ..exceptions import NotFound
+
+
+_JOB_FIELDS = (
+    "experiment_id", "project_id", "submitted_by_user_id", "state", "submitted_at",
+    "started_at", "state_changed_at", "finished_at", "actual_gpu_hours", "exit_code",
+    "max_runtime_seconds", "runner_kind", "runner_exec_handle", "assigned_node_uuids_json",
+)
+_EVENT_FIELDS = ("event_type", "payload_json", "created_at")
+_LOG_FIELDS = ("job_id", "seq", "level", "object_key", "byte_size", "lines_count", "created_at")
+_TIMELINE_FIELDS = (
+    "job_id", "project_id", "experiment_id", "phase", "label", "status", "started_at",
+    "ended_at", "duration_seconds", "actor", "error_code", "error_summary",
+    "audit_event_id", "event_type", "source", "source_key", "created_at", "updated_at",
+    "version",
+)
+_DIAG_FIELDS = (
+    "job_id", "project_id", "code", "title", "severity", "summary", "suggestion",
+    "requires_approval", "source", "first_detected_at", "last_detected_at", "resolved_at",
+    "version", "idempotency_key",
+)
+
+@dataclass(frozen=True, slots=True)
+class DiagnosisCount:
+    job_id: str
+    project_id: str
+    severity: str
+    count: int
+
+
+def _time(value):
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineJob:
+    id: str
+    experiment_id: str | None
+    project_id: str
+    submitted_by_user_id: int
+    state: str
+    submitted_at: datetime
+    started_at: datetime | None
+    state_changed_at: datetime | None
+    finished_at: datetime | None
+    actual_gpu_hours: object
+    exit_code: int | None
+    max_runtime_seconds: int
+    runner_kind: str
+    runner_exec_handle: str
+    assigned_node_uuids_json: tuple[str, ...]
+
+    @classmethod
+    def from_dto(cls, value):
+        fields = value.fields
+        return cls(
+            id=str(value.key.id),
+            experiment_id=None if fields["experiment_id"] in (None, "") else str(fields["experiment_id"]),
+            project_id=str(fields["project_id"]),
+            submitted_by_user_id=int(fields["submitted_by_user_id"]), state=str(fields["state"]),
+            submitted_at=_time(fields["submitted_at"]), started_at=_time(fields["started_at"]),
+            state_changed_at=_time(fields["state_changed_at"]), finished_at=_time(fields["finished_at"]),
+            actual_gpu_hours=fields["actual_gpu_hours"],
+            exit_code=None if fields["exit_code"] is None else int(fields["exit_code"]),
+            max_runtime_seconds=int(fields["max_runtime_seconds"] or 0),
+            runner_kind=str(fields["runner_kind"] or ""),
+            runner_exec_handle=str(fields["runner_exec_handle"] or ""),
+            assigned_node_uuids_json=tuple(str(item) for item in fields["assigned_node_uuids_json"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineOutboxEvent:
+    id: str
+    event_type: str
+    payload_json: Mapping[str, object]
+    created_at: datetime
+
+    @classmethod
+    def from_dto(cls, value):
+        return cls(
+            id=str(value.key.id), event_type=str(value.fields["event_type"]),
+            payload_json=dict(value.fields["payload_json"]),
+            created_at=_time(value.fields["created_at"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineLogChunk:
+    id: str
+    job_id: str
+    seq: int
+    level: str
+    object_key: str
+    byte_size: int
+    lines_count: int
+    created_at: datetime
+
+    @classmethod
+    def from_dto(cls, value):
+        fields = value.fields
+        return cls(
+            id=str(value.key.id), job_id=str(fields["job_id"]), seq=int(fields["seq"]),
+            level=str(fields["level"]), object_key=str(fields["object_key"]),
+            byte_size=int(fields["byte_size"] or 0), lines_count=int(fields["lines_count"] or 0),
+            created_at=_time(fields["created_at"]),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosisRecord:
+    id: str
+    job_id: str
+    project_id: str
+    code: str
+    title: str
+    severity: str
+    summary: str
+    suggestion: str
+    requires_approval: bool
+    source: str
+    first_detected_at: datetime
+    last_detected_at: datetime
+    resolved_at: datetime | None
+    version: int
+
+    @classmethod
+    def from_dto(cls, value):
+        fields = value.fields
+        return cls(
+            id=str(value.key.id), job_id=str(fields["job_id"]), project_id=str(fields["project_id"]),
+            code=str(fields["code"]), title=str(fields["title"]), severity=str(fields["severity"]),
+            summary=str(fields["summary"]), suggestion=str(fields["suggestion"]),
+            requires_approval=bool(fields["requires_approval"]), source=str(fields["source"]),
+            first_detected_at=_time(fields["first_detected_at"]),
+            last_detected_at=_time(fields["last_detected_at"]),
+            resolved_at=_time(fields["resolved_at"]), version=value.version,
+        )
+
+
+class JobObservabilityRepository:
+    __slots__ = ("__data",)
+
+    def __init__(self, data) -> None:
+        self.__data = data
+
+    def job(self, job_id: str) -> TimelineJob | None:
+        value = self.__data.repository("TrainingJob").get(key=RecordKey(job_id), select=_JOB_FIELDS)
+        return None if value is None else TimelineJob.from_dto(value)
+
+    def events(self, job_id: str, *, event_type: str | None = None, limit: int = 500):
+        filters = [DataFilter("aggregate_id", "eq", job_id)]
+        predicate = None
+        if event_type:
+            filters.append(DataFilter("event_type", "eq", event_type))
+        else:
+            predicate = DataPredicate.negate(DataFilter(
+                "event_type", "in", (
+                    "training.job.timeline.recorded", "training.job.diagnosis.updated",
+                ),
+            ))
+        ordering = (
+            (DataSort("created_at", "desc"), DataSort("id", "desc"))
+            if event_type
+            else (DataSort("created_at"), DataSort("id"))
+        )
+        page = self.__data.repository("JobOutboxEvent").list(DataQuery(
+            filters=tuple(filters), predicate=predicate,
+            ordering=ordering,
+            page_size=limit, select=_EVENT_FIELDS,
+        ))
+        return tuple(TimelineOutboxEvent.from_dto(item) for item in page.records)
+
+    def logs(self, job_id: str):
+        page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
+            filters=(DataFilter("job_id", "eq", job_id),),
+            ordering=(DataSort("created_at"), DataSort("seq")), page_size=500,
+            select=_LOG_FIELDS,
+        ))
+        return tuple(TimelineLogChunk.from_dto(item) for item in page.records)
+
+    @staticmethod
+    def _one(repository, filters, fields):
+        page = repository.list(DataQuery(filters=tuple(filters), page_size=1, select=fields))
+        return page.records[0] if page.records else None
+
+    def persist_timeline(self, job: TimelineJob, items: tuple[dict[str, object], ...]):
+        created = updated = 0
+        repository = self.__data.repository("TrainingJobTimelineEvent")
+        for values in items:
+            source_key = str(values.pop("source_key"))
+            current = self._one(repository, (DataFilter("source_key", "eq", source_key),), _TIMELINE_FIELDS)
+            if current is None:
+                result = repository.create(
+                    CreateRecord(values), idempotency_key=source_key, select=_TIMELINE_FIELDS,
+                )
+                created += int(bool(result.created))
+                continue
+            changes = {
+                key: value for key, value in values.items()
+                if current.fields.get(key) != value
+            }
+            if changes:
+                repository.update(
+                    RecordKey(current.key.id), UpdateRecord(changes),
+                    expected_version=current.version, select=_TIMELINE_FIELDS,
+                )
+                updated += 1
+        return {"created": created, "updated": updated}
+
+    def persist_diagnostics(self, job: TimelineJob, items: tuple[dict[str, object], ...], *, now: datetime):
+        created = updated = resolved = 0
+        codes = []
+        with self.__data.transaction() as transaction:
+            repository = transaction.repository("TrainingFailureDiagnosis")
+            for values in items:
+                code = str(values["code"])
+                codes.append(code)
+                current = self._one(repository, (
+                    DataFilter("job_id", "eq", job.id), DataFilter("code", "eq", code),
+                ), _DIAG_FIELDS)
+                if current is None:
+                    result = repository.create(
+                        CreateRecord(values), idempotency_key=f"diagnosis:{job.id}:{code}",
+                        select=_DIAG_FIELDS,
+                    )
+                    created += int(bool(result.created))
+                    continue
+                changes = {
+                    key: value for key, value in values.items()
+                    if current.fields.get(key) != value
+                }
+                if changes:
+                    repository.update(
+                        RecordKey(current.key.id), UpdateRecord(changes),
+                        expected_version=current.version, select=_DIAG_FIELDS,
+                    )
+                    updated += 1
+            active = repository.list(DataQuery(
+                filters=(DataFilter("job_id", "eq", job.id), DataFilter("resolved_at", "is_null", True)),
+                page_size=500, select=_DIAG_FIELDS,
+            ))
+            for value in active.records:
+                if str(value.fields["code"]) in codes:
+                    continue
+                repository.update(
+                    RecordKey(value.key.id), UpdateRecord({"resolved_at": now}),
+                    expected_version=value.version, select=_DIAG_FIELDS,
+                )
+                resolved += 1
+        return {"created": created, "updated": updated, "resolved": resolved, "codes": codes}
+
+    def diagnosis_counts(self, job_ids: tuple[str, ...]) -> tuple[DiagnosisCount, ...]:
+        if not job_ids:
+            return ()
+        page = self.__data.repository("TrainingFailureDiagnosis").query_named(NamedQueryRequest(
+            name="job_diagnosis_count_by_scope",
+            filters=DataPredicate.all_of(
+                DataFilter("job_id", "in", job_ids),
+                DataFilter("resolved_at", "is_null", True),
+            ),
+        ))
+        if not isinstance(page, PageDTO):
+            raise ValueError("Invalid diagnosis count response")
+        groups = []
+        for record in page.records:
+            count = record.fields["value"]
+            if type(count) is not int or count < 0:
+                raise ValueError("Invalid diagnosis count")
+            groups.append(DiagnosisCount(
+                job_id=str(record.fields["job_id"]), project_id=str(record.fields["project_id"]),
+                severity=str(record.fields["severity"]), count=count,
+            ))
+        return tuple(groups)
+
+    def diagnoses(
+        self,
+        job_id: str,
+        *,
+        code: str | None = None,
+        include_resolved: bool = False,
+    ):
+        filters = [DataFilter("job_id", "eq", job_id)]
+        if not include_resolved:
+            filters.append(DataFilter("resolved_at", "is_null", True))
+        if code:
+            filters.append(DataFilter("code", "eq", code))
+        page = self.__data.repository("TrainingFailureDiagnosis").list(DataQuery(
+            filters=tuple(filters), ordering=(DataSort("severity", "desc"), DataSort("code")),
+            page_size=500, select=_DIAG_FIELDS,
+        ))
+        return tuple(DiagnosisRecord.from_dto(item) for item in page.records)
+
+    def diagnosis(self, job_id: str, code: str) -> DiagnosisRecord | None:
+        value = self._one(self.__data.repository("TrainingFailureDiagnosis"), (
+            DataFilter("job_id", "eq", job_id), DataFilter("code", "eq", code),
+        ), _DIAG_FIELDS)
+        return None if value is None else DiagnosisRecord.from_dto(value)
+
+    def resolve(self, job: TimelineJob, code: str, *, now: datetime, payload: dict[str, object]):
+        with self.__data.transaction() as transaction:
+            diagnoses = transaction.repository("TrainingFailureDiagnosis")
+            value = self._one(diagnoses, (
+                DataFilter("job_id", "eq", job.id), DataFilter("project_id", "eq", job.project_id),
+                DataFilter("code", "eq", code),
+            ), _DIAG_FIELDS)
+            if value is None:
+                raise NotFound("诊断不存在")
+            current = DiagnosisRecord.from_dto(value)
+            if current.resolved_at is not None:
+                return current, False
+            updated = diagnoses.update(
+                RecordKey(current.id), UpdateRecord({"resolved_at": now}),
+                expected_version=current.version, select=_DIAG_FIELDS,
+            )
+            result = DiagnosisRecord.from_dto(updated)
+            self._create_outbox(transaction, job, "training.job.diagnosis.resolved", payload)
+            return result, True
+
+    @staticmethod
+    def _create_outbox(data, job: TimelineJob, event_type: str, payload: dict[str, object]):
+        return data.repository("JobOutboxEvent").create(CreateRecord({
+            "aggregate_id": job.id, "project_id": job.project_id,
+            "event_type": event_type, "payload_json": payload, "published": False,
+        }), idempotency_key=(
+            "observability:" + hashlib.sha256(
+                (
+                    f"{job.id}:{event_type}:"
+                    + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+                ).encode(),
+            ).hexdigest()
+        ))
+
+    def create_outbox(self, job: TimelineJob, event_type: str, payload: dict[str, object]):
+        return self._create_outbox(self.__data, job, event_type, payload)
+
+
+__all__ = (
+    "DiagnosisRecord", "JobObservabilityRepository", "TimelineJob", "TimelineLogChunk",
+    "TimelineOutboxEvent",
+)

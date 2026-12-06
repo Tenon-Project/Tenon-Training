@@ -1,0 +1,800 @@
+id: training-cvat
+group: training
+name: Training CVAT Connector
+version: 0.1.0
+api_version: 2
+sdk_version: ^3.0
+author: Tenon
+description: CVAT 连接、资源浏览与训练数据集快照导入。
+auto_enable: false
+test_placement: plugin_only
+icon:
+  type: mdi
+  value: mdi-vector-polygon
+  background: '#5C6BC0'
+dependencies:
+- id: training-core
+  version: '>=0.1.0'
+permissions:
+- permission: plugin.invocation.delegate
+  purpose:
+    zh-CN: 按持久化导入任务签发用户与项目绑定的短期调用委托
+    en: Issue short-lived user and project delegations bound to persisted import runs
+  effect:
+    zh-CN: 仅供本插件导入 Worker 调用训练核心项目与数据集接口
+    en: Allows import workers to call project and dataset APIs in Training Core
+- permission: api.route
+  purpose:
+    zh-CN: 注册 CVAT 连接与导入 API
+    en: Register CVAT connection and import APIs
+  effect:
+    zh-CN: 训练项目成员可按权限使用 CVAT 数据源
+    en: Project members can use CVAT sources according to permissions
+- permission: frontend.page
+  purpose:
+    zh-CN: 注册 CVAT 数据源和导入流程页面
+    en: Register CVAT source and import workflow pages
+  effect:
+    zh-CN: 页面仅位于 training-cvat 插件路由下
+    en: Pages stay under training-cvat plugin routes
+- permission: network.access
+  purpose:
+    zh-CN: 访问用户配置的 CVAT API
+    en: Access user-configured CVAT APIs
+  effect:
+    zh-CN: 所有请求经过命名出口和 SSRF 策略
+    en: All requests pass named-egress and SSRF policy
+- permission: plugin.secret.write
+  purpose:
+    zh-CN: 保存、轮换和吊销 CVAT Token
+    en: Store
+    rotate: null
+    and revoke CVAT tokens: null
+  effect:
+    zh-CN: Token 仅以本插件 Secret 引用保存
+    en: Tokens are stored only as this plugin's secret references
+- permission: plugin.authenticated_http.request
+  purpose:
+    zh-CN: 通过宿主注入 CVAT 认证头
+    en: Let the host inject CVAT authentication headers
+  effect:
+    zh-CN: 插件代码不读取 Token 明文
+    en: Plugin code never reads plaintext tokens
+- permission: plugin.external_archive.import
+  purpose:
+    zh-CN: 受控下载并展开 CVAT 导出包
+    en: Safely download and unpack CVAT exports
+  effect:
+    zh-CN: 目标命名空间和配额由 training-core lease 固定
+    en: Target namespace and quotas are bound by a training-core lease
+- permission: worker.enqueue
+  purpose:
+    zh-CN: 投递 CVAT 异步导入阶段
+    en: Enqueue CVAT asynchronous import stages
+  effect:
+    zh-CN: 仅投递 training_cvat.* 任务
+    en: Enqueues only training_cvat.* tasks
+- permission: worker.handler
+  purpose:
+    zh-CN: 注册 CVAT 异步导入处理器
+    en: Register CVAT asynchronous import handlers
+  effect:
+    zh-CN: 仅注册 training_cvat.* handler
+    en: Registers only training_cvat.* handlers
+- permission: plugin.api
+  purpose:
+    zh-CN: 调用 training-core 精确数据集 API
+    en: Call exact training-core dataset APIs
+  effect:
+    zh-CN: 不允许通配调用其他插件能力
+    en: Does not permit wildcard calls to other plugin capabilities
+- permission: plugin.api:training-core.training.project.get
+  purpose:
+    zh-CN: 校验最终用户的训练项目成员资格
+    en: Verify the final user's training project membership
+  effect:
+    zh-CN: 仅读取调用用户有权访问的项目摘要
+    en: Reads only project summaries visible to the calling user
+- permission: plugin.api:training-core.training.dataset.external_tree_import.start
+  purpose:
+    zh-CN: 申请外部数据树导入 lease
+    en: Request an external tree import lease
+  effect:
+    zh-CN: 由 training-core 绑定项目、调用方和配额
+    en: training-core binds project
+    caller: null
+    and quotas: null
+- permission: plugin.api:training-core.training.dataset.external_tree_import.finalize
+  purpose:
+    zh-CN: 原子提交导入后的 DatasetVersion
+    en: Atomically finalize the imported DatasetVersion
+  effect:
+    zh-CN: 不能直接写 training-core 模型
+    en: Cannot write training-core models directly
+- permission: plugin.api:training-core.training.dataset.external_tree_import.abort
+  purpose:
+    zh-CN: 中止失败导入并清理 lease
+    en: Abort failed imports and clean up leases
+  effect:
+    zh-CN: 仅影响当前导入 lease
+    en: Affects only the current import lease
+- permission: plugin.api:training-core.training.dataset.consumption.register
+  purpose:
+    zh-CN: 注册训练消费模板
+    en: Register a training consumption profile
+  effect:
+    zh-CN: profile 绑定已完成的数据集版本
+    en: Profiles are bound to finalized dataset versions
+- permission: plugin.api:training-core.training.dataset.consumption.list
+  purpose:
+    zh-CN: 查询已注册训练消费模板
+    en: List registered training consumption profiles
+  effect:
+    zh-CN: 仅返回最终用户可见项目数据
+    en: Returns only final-user-visible project data
+- permission: event.publish
+  purpose:
+    zh-CN: 发布 CVAT 导入生命周期事件
+    en: Publish CVAT import lifecycle events
+  effect:
+    zh-CN: 仅发布 training.cvat.* 事件
+    en: Publishes only training.cvat.* events
+- permission: audit.define
+  purpose:
+    zh-CN: 声明 CVAT 审计动作
+    en: Define CVAT audit actions
+  effect:
+    zh-CN: 动作均位于 training.cvat.* 命名空间
+    en: Actions stay under the training.cvat.* namespace
+- permission: audit.write
+  purpose:
+    zh-CN: 记录连接和导入审计
+    en: Record connection and import audits
+  effect:
+    zh-CN: 审计不包含 Token 或结果 URL
+    en: Audits exclude tokens and result URLs
+- permission: permission.define
+  purpose:
+    zh-CN: 定义 CVAT 用户权限
+    en: Define CVAT user permissions
+  effect:
+    zh-CN: 权限限定连接和导入流程
+    en: Permissions are limited to connection and import workflows
+network:
+  egress:
+  - name: cvat_api
+    schemes:
+    - http
+    - https
+    hosts:
+    - '*'
+    methods:
+    - GET
+    - POST
+    timeout_seconds: 30
+    max_response_bytes: 1048576
+    allow_private_network: true
+    purpose:
+      zh-CN: 访问用户配置的内网或公网 CVAT
+      en: Access user-configured private or public CVAT instances
+permission_items:
+- permission: connection.read
+  translate: 查看 CVAT 连接
+  description:
+    zh-CN: 查看当前训练项目的 CVAT 连接和健康状态
+    en: View CVAT Connections
+    ja: CVAT 接続の閲覧
+    zh-TW: 檢視 CVAT 連線
+  risk_level: read
+  label:
+    zh-CN: 查看 CVAT 连接
+    en: View CVAT Connections
+    ja: CVAT 接続の閲覧
+    zh-TW: 檢視 CVAT 連線
+- permission: connection.write
+  translate: 管理 CVAT 连接
+  description:
+    zh-CN: 创建和编辑当前训练项目的 CVAT 连接
+    en: Manage CVAT Connections
+    ja: CVAT 接続の管理
+    zh-TW: 管理 CVAT 連線
+  risk_level: write
+  label:
+    zh-CN: 管理 CVAT 连接
+    en: Manage CVAT Connections
+    ja: CVAT 接続の管理
+    zh-TW: 管理 CVAT 連線
+- permission: connection.admin
+  translate: 管理 CVAT 凭据
+  description:
+    zh-CN: 轮换或吊销 CVAT Token、删除连接和调整敏感配置
+    en: Manage CVAT Credentials
+    ja: CVAT 認証情報の管理
+    zh-TW: 管理 CVAT 憑證
+  risk_level: admin
+  label:
+    zh-CN: 管理 CVAT 凭据
+    en: Manage CVAT Credentials
+    ja: CVAT 認証情報の管理
+    zh-TW: 管理 CVAT 憑證
+- permission: import.read
+  translate: 查看 CVAT 导入
+  description:
+    zh-CN: 查看当前训练项目的 CVAT 导入记录
+    en: View CVAT Imports
+    ja: CVAT インポートの閲覧
+    zh-TW: 檢視 CVAT 匯入
+  risk_level: read
+  label:
+    zh-CN: 查看 CVAT 导入
+    en: View CVAT Imports
+    ja: CVAT インポートの閲覧
+    zh-TW: 檢視 CVAT 匯入
+- permission: import.write
+  translate: 启动 CVAT 导入
+  description:
+    zh-CN: 从当前项目可见的 CVAT Project 或 Task 创建数据集快照
+    en: Start CVAT Imports
+    ja: CVAT インポートの開始
+    zh-TW: 啟動 CVAT 匯入
+  risk_level: write
+  label:
+    zh-CN: 启动 CVAT 导入
+    en: Start CVAT Imports
+    ja: CVAT インポートの開始
+    zh-TW: 啟動 CVAT 匯入
+- permission: import.cancel
+  translate: 取消 CVAT 导入
+  description:
+    zh-CN: 取消当前训练项目内尚未完成的 CVAT 导入
+    en: Cancel CVAT Imports
+    ja: CVAT インポートのキャンセル
+    zh-TW: 取消 CVAT 匯入
+  risk_level: write
+  label:
+    zh-CN: 取消 CVAT 导入
+    en: Cancel CVAT Imports
+    ja: CVAT インポートのキャンセル
+    zh-TW: 取消 CVAT 匯入
+database_models:
+- name: CvatConnection
+  table: cvat_connection
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    project_id:
+      type: uuid
+      index: true
+    name:
+      type: str
+      max_length: 160
+    base_url:
+      type: str
+      max_length: 500
+    token_secret_ref:
+      type: str
+      max_length: 500
+    organization_slug:
+      type: str
+      max_length: 160
+      default: ''
+    enabled:
+      type: bool
+      default: true
+      index: true
+    created_by_user_id:
+      type: int
+      index: true
+    last_test_status:
+      type: str
+      max_length: 16
+      default: never
+      index: true
+    last_tested_at:
+      type: datetime
+      'null': true
+      index: true
+    last_test_version:
+      type: str
+      max_length: 80
+      default: ''
+    last_test_template_count:
+      type: int
+      default: 0
+    last_test_error_code:
+      type: str
+      max_length: 100
+      default: ''
+    version:
+      type: int
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 128
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+      index: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  unique_together:
+  - - project_id
+    - name
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    - delete
+    readable_fields:
+    - id
+    - project_id
+    - name
+    - base_url
+    - token_secret_ref
+    - organization_slug
+    - enabled
+    - created_by_user_id
+    - last_test_status
+    - last_tested_at
+    - last_test_version
+    - last_test_template_count
+    - last_test_error_code
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - project_id
+    - name
+    - base_url
+    - token_secret_ref
+    - organization_slug
+    - enabled
+    - created_by_user_id
+    - last_test_status
+    - last_tested_at
+    - last_test_version
+    - last_test_template_count
+    - last_test_error_code
+    filters:
+      project_id:
+      - eq
+      name:
+      - eq
+    ordering:
+    - id
+    - name
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+  relations:
+  - name: import_runs
+    target: CvatImportRun
+    direction: reverse
+    local_field: id
+    remote_field: connection_id
+    cardinality: many
+    operations:
+    - read
+    filters:
+      status:
+      - in
+    ordering:
+    - id
+    max_page_size: 100
+- name: CvatImportRun
+  table: cvat_import_run
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    project_id:
+      type: uuid
+      index: true
+    connection_id:
+      type: uuid
+      index: true
+    source_kind:
+      type: str
+      max_length: 16
+      index: true
+    source_id:
+      type: bigint
+      index: true
+    source_name_snapshot:
+      type: str
+      max_length: 200
+    dataset_name:
+      type: str
+      max_length: 200
+    template_id:
+      type: str
+      max_length: 100
+      index: true
+    format_name_snapshot:
+      type: str
+      max_length: 200
+      blank: true
+    include_images:
+      type: bool
+      default: true
+    requested_version:
+      type: str
+      max_length: 100
+    cvat_request_id:
+      type: str
+      max_length: 120
+      default: ''
+      index: true
+    external_lease_id:
+      type: str
+      max_length: 64
+      default: ''
+      index: true
+    created_blob_hashes_json:
+      type: json
+      default: '[]'
+    status:
+      type: str
+      max_length: 24
+      default: queued
+      index: true
+    progress:
+      type: int
+      default: 0
+    poll_count:
+      type: int
+      default: 0
+    cancel_requested:
+      type: bool
+      default: false
+      index: true
+    dataset_id:
+      type: uuid
+      'null': true
+      index: true
+    dataset_version_id:
+      type: uuid
+      'null': true
+      index: true
+    consumption_profile_id:
+      type: uuid
+      'null': true
+      index: true
+    content_hash:
+      type: str
+      max_length: 64
+      default: ''
+      index: true
+    data_entry_path:
+      type: str
+      max_length: 500
+      default: ''
+    validation_summary_json:
+      type: json
+      default: '{}'
+    idempotency_key:
+      type: str
+      max_length: 64
+      unique: true
+    error_code:
+      type: str
+      max_length: 100
+      default: ''
+      index: true
+    error_summary:
+      type: str
+      max_length: 500
+      default: ''
+    created_by_user_id:
+      type: int
+      index: true
+    version:
+      type: int
+      default: 1
+    created_at:
+      type: datetime
+      auto_now_add: true
+      index: true
+    updated_at:
+      type: datetime
+      auto_now: true
+    completed_at:
+      type: datetime
+      'null': true
+      index: true
+  indexes:
+  - fields:
+    - project_id
+    - status
+    - created_at
+    name: cvat_import_project_status_idx
+  - fields:
+    - connection_id
+    - source_kind
+    - source_id
+    name: cvat_import_source_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - project_id
+    - connection_id
+    - source_kind
+    - source_id
+    - source_name_snapshot
+    - dataset_name
+    - template_id
+    - format_name_snapshot
+    - include_images
+    - requested_version
+    - cvat_request_id
+    - external_lease_id
+    - created_blob_hashes_json
+    - status
+    - progress
+    - poll_count
+    - cancel_requested
+    - dataset_id
+    - dataset_version_id
+    - consumption_profile_id
+    - content_hash
+    - data_entry_path
+    - validation_summary_json
+    - idempotency_key
+    - error_code
+    - error_summary
+    - created_by_user_id
+    - created_at
+    - updated_at
+    - completed_at
+    writable_fields:
+    - project_id
+    - connection_id
+    - source_kind
+    - source_id
+    - source_name_snapshot
+    - dataset_name
+    - template_id
+    - format_name_snapshot
+    - include_images
+    - requested_version
+    - cvat_request_id
+    - external_lease_id
+    - created_blob_hashes_json
+    - status
+    - progress
+    - poll_count
+    - cancel_requested
+    - dataset_id
+    - dataset_version_id
+    - consumption_profile_id
+    - content_hash
+    - data_entry_path
+    - validation_summary_json
+    - error_code
+    - error_summary
+    - created_by_user_id
+    - completed_at
+    filters:
+      project_id:
+      - eq
+      connection_id:
+      - eq
+      idempotency_key:
+      - eq
+      status:
+      - eq
+      - in
+    ordering:
+    - id
+    - created_at
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+  relations:
+  - name: connection
+    target: CvatConnection
+    direction: forward
+    local_field: connection_id
+    remote_field: id
+    cardinality: one
+    operations:
+    - read
+    filters: {}
+    ordering: []
+    max_page_size: 1
+  - name: audit_snapshots
+    target: CvatImportAuditSnapshot
+    direction: reverse
+    local_field: id
+    remote_field: import_run_id
+    cardinality: many
+    operations:
+    - read
+    filters: {}
+    ordering:
+    - id
+    max_page_size: 100
+- name: CvatImportAuditSnapshot
+  table: cvat_import_audit_snapshot
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    import_run_id:
+      type: uuid
+      index: true
+    resource_revision:
+      type: str
+      max_length: 200
+    label_schema_hash:
+      type: str
+      max_length: 64
+      default: ''
+    exported_at:
+      type: datetime
+      'null': true
+    summary_json:
+      type: json
+      default: '{}'
+    version:
+      type: int
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 128
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+  unique_together:
+  - - import_run_id
+    - resource_revision
+  access:
+    operations:
+    - list
+    - create
+    readable_fields:
+    - id
+    - import_run_id
+    - resource_revision
+    - label_schema_hash
+    - exported_at
+    - summary_json
+    - idempotency_key
+    - created_at
+    writable_fields:
+    - import_run_id
+    - resource_revision
+    - label_schema_hash
+    - exported_at
+    - summary_json
+    filters:
+      import_run_id:
+      - eq
+      resource_revision:
+      - eq
+    ordering:
+    - id
+    max_page_size: 100
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+  relations:
+  - name: import_run
+    target: CvatImportRun
+    direction: forward
+    local_field: import_run_id
+    remote_field: id
+    cardinality: one
+    operations:
+    - read
+    filters: {}
+    ordering: []
+    max_page_size: 1
+cache_namespaces:
+- name: catalog_page
+  operations:
+  - get
+  - set
+  key_fields:
+  - name: kind
+    type: enum
+    enum_values:
+    - projects
+    - tasks
+  - name: project_id
+    type: uuid
+  - name: connection_id
+    type: uuid
+  - name: resource_id
+    type: int
+  - name: page
+    type: int
+  - name: page_size
+    type: int
+  default_ttl_seconds: 60
+  max_ttl_seconds: 60
+  max_value_bytes: 524288
+  loss_tolerance: acceptable
+  recovery: refetch_from_cvat
+  sensitive: false
+docs:
+  directory: docs/help
+  group:
+    id: training-platform
+    title:
+      zh-CN: 训练平台
+      en-US: Training Platform
+      en: Training Platform
+    icon: mdi-school-outline
+    order: 125
+  required_permissions:
+  - plugin.training-cvat.connection.read
+security_matrix:
+- id: training_cvat.import_delegation
+  area: training_cvat
+  surface: persisted import final-user continuation
+  required_permissions:
+  - plugin.invocation.delegate
+  - plugin.api
+  must_cover:
+  - 无最终用户不得自报项目所有者
+  - 委托绑定持久任务用户项目API和五分钟期限
+  - 篡改用户项目资源或API拒绝
+  - 签发后版本变更不得调用
+  - 正常导入和消费档案保持可用
+  - Core同一所有者其它项目也不得越界
+- id: training_cvat.connector_boundary
+  area: training_cvat
+  surface: CVAT connector ownership, scoped plugin APIs, authenticated network and worker handlers
+  required_permissions:
+  - plugin.authenticated_http.request
+  - plugin.external_archive.import
+  - plugin.api
+  must_cover:
+  - 插件后端不导入 apps/django/requests/其他插件内部
+  - 只声明精确 training-core plugin API
+  - Token 不进入模型日志事件或响应
+  - worker 名称全部位于 training_cvat.*
+  - Node 仓不包含 CVAT 领域源码
+  - 验证回执绑定配置版本且删除轮换后不可显示旧成功
+- id: training_cvat.import_boundary
+  area: training_cvat
+  surface: project-scoped CVAT connection, catalog, asynchronous export and immutable dataset import
+  required_permissions:
+  - plugin.training-cvat.connection.read
+  - plugin.training-cvat.import.write
+  - plugin.external_archive.import
+  must_cover:
+  - 项目和连接 IDOR 拒绝
+  - CVAT 地址经过 SSRF 与私网出口策略
+  - Secret 和 Authorization 全链路脱敏
+  - 归档路径穿越与压缩炸弹拒绝
+  - 幂等创建和 worker 重放
+  - 取消清理 lease 与 CAS 候选
+  - 未启用模板和格式拒绝
+  - 详情响应作用域和失效请求拒绝
+  - 前端取消重试方法权限与重复提交保护
+  - 列表跨项目与重复资源拒绝及卸载读取失效
+  - 连接表读取写入管理权限独立且停用连接禁止测试导入
+  - 连接目录字段敏感信息及项目校验和重复刷新去重写后失效

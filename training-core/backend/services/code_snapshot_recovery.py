@@ -1,0 +1,42 @@
+from src.plugin_sdk.errors import PluginConflictError
+from src.plugin_sdk.logger import Log
+from src.plugin_sdk.time import system_now
+
+from .. import _get_plugin
+from ..exceptions import ValidationError
+from ..repositories.code_delivery import CodeDeliveryRepository
+from .code_snapshot_worker_v3 import CODE_SNAPSHOT_CLAIM_TIMEOUT, CODE_SNAPSHOT_MATERIALIZE_TASK_TYPE
+
+CODE_SNAPSHOT_RECOVERY_TASK_TYPE = 'training_core.recover_code_snapshots'
+
+
+def reconcile_code_snapshots(payload: dict[str, object] | None = None) -> dict[str, int]:
+    """恢复超过领取时限的代码快照物化任务。"""
+    value = {} if payload is None else payload
+    if type(value) is not dict or set(value) - {'limit'}:
+        raise ValidationError('代码镜像恢复参数无效')
+    limit = value.get('limit', 100)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValidationError('代码镜像恢复 limit 必须在 1 到 100 之间')
+    plugin = _get_plugin()
+    repository = CodeDeliveryRepository(plugin.ctx.data)
+    cutoff = system_now() - CODE_SNAPSHOT_CLAIM_TIMEOUT
+    result = {'claimed': 0, 'enqueued': 0, 'failed': 0}
+    for candidate in repository.stale_snapshot_candidates(cutoff=cutoff, limit=limit):
+        try:
+            current = repository.claim_snapshot_recovery(candidate, cutoff=cutoff)
+        except PluginConflictError:
+            continue
+        if current is None:
+            continue
+        result['claimed'] += 1
+        try:
+            plugin.host_enqueue_task('default', CODE_SNAPSHOT_MATERIALIZE_TASK_TYPE,
+                {'snapshot_id': current.id},
+                idempotency_key=f'code-snapshot-recovery:{current.id}:{current.version}')
+        except Exception as exc:
+            result['failed'] += 1
+            Log.warning(f'[training-core/code-snapshot] 恢复任务入队失败：{type(exc).__name__}')
+        else:
+            result['enqueued'] += 1
+    return result

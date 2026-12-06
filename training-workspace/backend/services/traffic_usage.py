@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from datetime import datetime, timezone
+
+from ..repositories import WorkspaceTrafficUsageRepository
+
+
+_EVENT_FIELDS = frozenset(
+    {
+        "workspace_id",
+        "lease_id",
+        "fencing_epoch",
+        "placement_version",
+        "event_type",
+        "nonce",
+        "deadline",
+        "payload",
+    }
+)
+_PAYLOAD_FIELDS = frozenset(
+    {
+        "protocol",
+        "window_started_at_ms",
+        "window_ended_at_ms",
+        "ingress_bytes",
+        "egress_bytes",
+        "peak_connections",
+        "rate_limit_events",
+        "backpressure_milliseconds",
+        "abnormal_disconnects",
+        "http_429_count",
+        "http_503_count",
+        "websocket_close_1009_count",
+        "websocket_close_1013_count",
+        "aborted_uploads",
+    }
+)
+_PROTOCOLS = frozenset({"http", "websocket", "tunnel"})
+_BIG_COUNTER_FIELDS = frozenset(
+    {"ingress_bytes", "egress_bytes", "backpressure_milliseconds"}
+)
+_SMALL_COUNTER_FIELDS = frozenset(
+    {
+        "rate_limit_events",
+        "abnormal_disconnects",
+        "http_429_count",
+        "http_503_count",
+        "websocket_close_1009_count",
+        "websocket_close_1013_count",
+        "aborted_uploads",
+    }
+)
+_MAX_BIGINT = 2**63 - 1
+_MAX_SMALLINT_COUNTER = 2**31 - 1
+
+
+def _uuid(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"traffic {field} must be a UUID")
+    try:
+        normalized = str(uuid.UUID(value))
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError(f"traffic {field} must be a UUID") from error
+    if normalized != value:
+        raise ValueError(f"traffic {field} must be canonical")
+    return value
+
+
+def _integer(
+    value: object,
+    field: str,
+    *,
+    minimum: int = 0,
+    maximum: int = _MAX_BIGINT,
+) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not minimum <= value <= maximum
+    ):
+        raise ValueError(f"traffic {field} is invalid")
+    return value
+
+
+def parse_traffic_usage_event(value: object) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _EVENT_FIELDS:
+        raise ValueError("traffic event fields are invalid")
+    event = dict(value)
+    event["workspace_id"] = _uuid(event["workspace_id"], "workspace_id")
+    event["lease_id"] = _uuid(event["lease_id"], "lease_id")
+    event["nonce"] = _uuid(event["nonce"], "usage_id")
+    event["fencing_epoch"] = _integer(
+        event["fencing_epoch"], "fencing_epoch", minimum=1
+    )
+    event["placement_version"] = _integer(
+        event["placement_version"], "placement_version", minimum=1
+    )
+    event["deadline"] = _integer(event["deadline"], "deadline", minimum=1)
+    if event["event_type"] != "traffic_usage":
+        raise ValueError("traffic event type is invalid")
+    payload = event["payload"]
+    if not isinstance(payload, Mapping) or set(payload) != _PAYLOAD_FIELDS:
+        raise ValueError("traffic payload fields are invalid")
+    payload = dict(payload)
+    if payload["protocol"] not in _PROTOCOLS:
+        raise ValueError("traffic protocol is invalid")
+    start = _integer(payload["window_started_at_ms"], "window start", minimum=1)
+    end = _integer(payload["window_ended_at_ms"], "window end", minimum=1)
+    if end < start or end - start > 24 * 60 * 60 * 1000:
+        raise ValueError("traffic window is invalid")
+    _integer(
+        payload["peak_connections"],
+        "peak connections",
+        minimum=1,
+        maximum=_MAX_SMALLINT_COUNTER,
+    )
+    for field in _BIG_COUNTER_FIELDS:
+        _integer(payload[field], field.replace("_", " "))
+    for field in _SMALL_COUNTER_FIELDS:
+        _integer(
+            payload[field],
+            field.replace("_", " "),
+            maximum=_MAX_SMALLINT_COUNTER,
+        )
+    event["payload"] = payload
+    return event
+
+
+class WorkspaceTrafficUsageService:
+    def __init__(
+        self,
+        repository: WorkspaceTrafficUsageRepository,
+        *,
+        ingress_gib_cost_microunits: int = 0,
+        egress_gib_cost_microunits: int = 0,
+    ) -> None:
+        if type(repository) is not WorkspaceTrafficUsageRepository:
+            raise TypeError("repository must be WorkspaceTrafficUsageRepository")
+        self._repository = repository
+        self._ingress_cost = _integer(
+            ingress_gib_cost_microunits,
+            "ingress cost",
+        )
+        self._egress_cost = _integer(
+            egress_gib_cost_microunits,
+            "egress cost",
+        )
+
+    def ingest(self, value: object) -> dict[str, object]:
+        event = parse_traffic_usage_event(value)
+        payload = event["payload"]
+        started_at = datetime.fromtimestamp(
+            payload["window_started_at_ms"] / 1000,
+            tz=timezone.utc,
+        )
+        ended_at = datetime.fromtimestamp(
+            payload["window_ended_at_ms"] / 1000,
+            tz=timezone.utc,
+        )
+        estimated_cost = (
+            int(payload["ingress_bytes"]) * self._ingress_cost
+            + int(payload["egress_bytes"]) * self._egress_cost
+        ) // 1024**3
+        _integer(estimated_cost, "estimated cost")
+        workspace, _usage = self._repository.ingest(
+            workspace_id=event["workspace_id"],
+            nonce=event["nonce"],
+            values={
+                "lease_id": event["lease_id"],
+                "fencing_epoch": event["fencing_epoch"],
+                "placement_version": event["placement_version"],
+                "protocol": payload["protocol"],
+                # 插件数据网关会将 DateTimeField 读模型序列化为 ISO 8601
+                # 字符串。这里在写入前采用同一规范，确保首次写入和重放时的
+                # 幂等载荷比较不会把等价的 datetime/str 当成不同值。
+                "window_started_at": started_at.isoformat(),
+                "window_ended_at": ended_at.isoformat(),
+                "ingress_bytes": payload["ingress_bytes"],
+                "egress_bytes": payload["egress_bytes"],
+                "peak_connections": payload["peak_connections"],
+                "active_milliseconds": (
+                    payload["window_ended_at_ms"]
+                    - payload["window_started_at_ms"]
+                ),
+                "rate_limit_events": payload["rate_limit_events"],
+                "backpressure_milliseconds": payload[
+                    "backpressure_milliseconds"
+                ],
+                "abnormal_disconnects": payload["abnormal_disconnects"],
+                "http_429_count": payload["http_429_count"],
+                "http_503_count": payload["http_503_count"],
+                "websocket_close_1009_count": payload[
+                    "websocket_close_1009_count"
+                ],
+                "websocket_close_1013_count": payload[
+                    "websocket_close_1013_count"
+                ],
+                "aborted_uploads": payload["aborted_uploads"],
+                "estimated_cost_microunits": estimated_cost,
+            },
+        )
+        alert = any(
+            int(payload[field]) > 0
+            for field in (
+                "rate_limit_events",
+                "abnormal_disconnects",
+                "aborted_uploads",
+                "http_429_count",
+                "http_503_count",
+                "websocket_close_1009_count",
+                "websocket_close_1013_count",
+            )
+        )
+        return {
+            "accepted": True,
+            "usage_id": event["nonce"],
+            "workspace_id": event["workspace_id"],
+            "project_id": workspace.project_id,
+            "owner_user_id": workspace.owner_user_id,
+            "alert": alert,
+        }
+
+
+__all__ = ["WorkspaceTrafficUsageService", "parse_traffic_usage_event"]

@@ -1,0 +1,105 @@
+from types import SimpleNamespace
+
+import pytest
+
+from src.plugin_sdk.data import CreateRecord, DataQuery, RecordKey
+from src.plugin_sdk.testing import FakeHost
+
+
+def host():
+    common = {'id': 'uuid', 'version': 'int', 'idempotency_key': 'str', 'created_at': 'datetime', 'updated_at': 'datetime'}
+    result = FakeHost(plugin_id='training-core')
+    result.declare_model('Project', fields={**common, 'owner_user_id': 'int', 'membership_version': 'bigint'}, operations=('get', 'list', 'create', 'update'),
+                         readable_fields=tuple(common) + ('owner_user_id', 'membership_version'), writable_fields=('owner_user_id', 'membership_version'), filters={}, ordering=('id',))
+    result.declare_model('ProjectMember', fields={**common, 'project_id': 'uuid', 'user_id': 'int', 'role': 'str'}, operations=('get', 'list', 'create', 'update', 'delete'),
+                         readable_fields=tuple(common) + ('project_id', 'user_id', 'role'), writable_fields=('project_id', 'user_id', 'role'),
+                         filters={'project_id': ('eq',), 'user_id': ('eq',)}, ordering=('id',),
+                         defaults={'idempotency_key': None})
+    result.declare_model('CodeRepository', fields={**common, 'project_id': 'uuid', 'external_id': 'uuid'},
+                         operations=('list', 'create'), readable_fields=tuple(common) + ('project_id', 'external_id'),
+                         writable_fields=('project_id', 'external_id'), filters={'project_id': ('eq',), 'external_id': ('is_null',)}, ordering=('id',))
+    result.declare_model('JobOutboxEvent', fields={**common, 'aggregate_id': 'uuid', 'project_id': 'uuid', 'event_type': 'str', 'payload_json': 'json', 'published': 'bool'},
+                         operations=('create', 'list'), readable_fields=tuple(common) + ('aggregate_id', 'project_id', 'event_type', 'payload_json', 'published'),
+                         writable_fields=('aggregate_id', 'project_id', 'event_type', 'payload_json', 'published'), filters={}, ordering=('id',))
+    return result
+
+
+@pytest.fixture
+def source(monkeypatch):
+    from backend.services import _auth, scm_membership
+    client = host().context().data
+    row = client.repository('Project').create(CreateRecord({'owner_user_id': 7, 'membership_version': 1}), idempotency_key='project')
+    client.repository('CodeRepository').create(CreateRecord({'project_id': str(row.key.id), 'external_id': '11111111-1111-4111-8111-111111111111'}), idempotency_key='managed-repo')
+    monkeypatch.setattr(scm_membership, '_get_plugin', lambda: SimpleNamespace(ctx=SimpleNamespace(data=client)))
+    monkeypatch.setattr(_auth, '_current_caller_plugin_id', lambda: 'training-workspace')
+    return scm_membership, client, str(row.key.id)
+
+
+@pytest.mark.parametrize('role,expected', [('viewer', 'read'), ('developer', 'write'), ('admin', 'admin')])
+def test_snapshot_uses_real_project_role_without_granting_admin_by_default(source, role, expected):
+    module, client, project = source
+    client.repository('ProjectMember').create(CreateRecord({'project_id': project, 'user_id': 42, 'role': role}), idempotency_key='member')
+    assert module.scm_membership_snapshot({'project_id': project, 'user_id': 42}) == {'project_id': project, 'user_id': 42, 'desired_role': expected, 'membership_version': 1}
+    assert module.scm_membership_snapshot({'project_id': project, 'user_id': 7})['desired_role'] == 'admin'
+    assert module.scm_membership_snapshot({'project_id': project, 'user_id': 99})['desired_role'] == 'removed'
+
+
+def test_snapshot_does_not_read_or_modify_another_project_membership(source):
+    module, client, project = source
+    other = client.repository('Project').create(CreateRecord({'owner_user_id': 99, 'membership_version': 1}), idempotency_key='other')
+    client.repository('ProjectMember').create(CreateRecord({'project_id': str(other.key.id), 'user_id': 42, 'role': 'admin'}), idempotency_key='other-member')
+    assert module.scm_membership_snapshot({'project_id': project, 'user_id': 42})['desired_role'] == 'removed'
+
+
+def test_snapshot_requires_the_trusted_adapter_caller(source, monkeypatch):
+    module, _, project = source
+    from backend.services import _auth
+    from backend.exceptions import CrossPluginAuthzError
+    monkeypatch.setattr(_auth, '_current_caller_plugin_id', lambda: 'other-plugin')
+    with pytest.raises(CrossPluginAuthzError):
+        module.scm_membership_snapshot({'project_id': project, 'user_id': 42})
+
+
+def test_snapshot_rejects_projects_without_a_managed_repository(source):
+    from backend.exceptions import NotFound
+    module, client, _ = source
+    other = client.repository('Project').create(CreateRecord({'owner_user_id': 99, 'membership_version': 1}), idempotency_key='unmanaged')
+    with pytest.raises(NotFound):
+        module.scm_membership_snapshot({'project_id': str(other.key.id), 'user_id': 99})
+
+
+def test_editor_access_is_available_before_repository_provisioning_and_respects_roles(source):
+    module, client, _ = source
+    project = client.repository('Project').create(CreateRecord({'owner_user_id': 99, 'membership_version': 1}), idempotency_key='new-code-project')
+    project_id = str(project.key.id)
+    client.repository('ProjectMember').create(CreateRecord({'project_id': project_id, 'user_id': 42, 'role': 'viewer'}), idempotency_key='reader')
+    assert module.project_code_access({'project_id': project_id, 'user_id': 99})['can_edit'] is True
+    assert module.project_code_access({'project_id': project_id, 'user_id': 42})['can_edit'] is False
+    assert module.project_code_access({'project_id': project_id, 'user_id': 7})['can_edit'] is False
+
+
+def test_member_mutations_advance_one_project_version_with_their_outbox(source):
+    _, client, project = source
+    from backend.repositories.project_management import ProjectManagementRepository
+    repository = ProjectManagementRepository(client)
+    first, created, _ = repository.set_member(project_id=project, user_id=42, role='developer', actor_user_id=7)
+    assert created is True
+    assert client.repository('Project').get(key=RecordKey(project)).fields['membership_version'] == 2
+    repository.set_member(project_id=project, user_id=42, role='developer', actor_user_id=7)
+    assert client.repository('Project').get(key=RecordKey(project)).fields['membership_version'] == 2
+    changed, _, _ = repository.set_member(project_id=project, user_id=42, role='viewer', actor_user_id=7)
+    repository.remove_member(changed, actor_user_id=7)
+    assert client.repository('Project').get(key=RecordKey(project)).fields['membership_version'] == 4
+    assert client.repository('JobOutboxEvent').list(DataQuery()).total == 3
+
+
+def test_membership_change_rolls_back_when_project_fencing_fails(source, monkeypatch):
+    _, client, project = source
+    from backend.repositories.project_management import ProjectManagementRepository
+    def failure(*_args):
+        raise RuntimeError('injected project version conflict')
+    monkeypatch.setattr(ProjectManagementRepository, '_advance_membership_version', staticmethod(failure))
+    with pytest.raises(RuntimeError):
+        ProjectManagementRepository(client).set_member(project_id=project, user_id=42, role='developer', actor_user_id=7)
+    assert client.repository('ProjectMember').list(DataQuery()).total == 0
+    assert client.repository('JobOutboxEvent').list(DataQuery()).total == 0

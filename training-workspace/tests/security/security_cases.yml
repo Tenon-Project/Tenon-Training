@@ -1,0 +1,271 @@
+version: 1
+mappings:
+  - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_host_close_waits_for_local_stream_cleanup
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_egress_proxy.test_ingress_relay_propagates_upstream_eof_before_client_closes
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_agent/egress_proxy.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_agent_limits_concurrent_runtime_port_checks_without_blocking_ping
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_agent/tunnel.py, plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_agent_rejects_stream_if_binding_changes_during_connect
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_agent/tunnel.py, plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py]
+    attack_types: [cross_session_leakage, replay, recovery]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_closing_host_during_pending_remote_stream_close_releases_open_worker
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_slow_stream_open_does_not_block_host_control
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_tunnel_bridge_cleanup.test_cancelled_host_close_caller_can_retry_until_peer_disconnects
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/upstreams.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_tunnel_bridge_cleanup.test_connection_close_finishes_cancelled_keepalive_mux_cleanup
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py, plugins/training-workspace/python/workspace_runtime_gateway/upstreams.py]
+    attack_types: [recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.runtime.test_tunnel_bridge_cleanup.test_active_bridge_cleanup_preserves_other_workspace
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/upstreams.py]
+    attack_types: [cross_session_leakage, replay, recovery, resource_exhaustion]
+    matrix_refs: [training_workspace.tunnel_bridge_cleanup]
+  - test_id: plugins.training-workspace.tests.security.test_provisioning_revocation_recovery
+    surfaces: [plugin, worker, secret, scm]
+    entrypoints: [plugins/training-workspace/backend/services/provisioning.py, plugins/training-workspace/backend/repositories/provisioning.py, plugins/training-workspace/backend/repositories/maintenance.py]
+    attack_types: [validation, recovery, replay, privilege_escalation]
+    matrix_refs: [training_workspace.member_revocation_recovery]
+  - test_id: plugins.training-workspace.tests.security.test_legacy_git_material_recovery
+    surfaces: [plugin, worker, secret, scm]
+    entrypoints: [plugins/training-workspace/backend/services/provisioning.py, plugins/training-workspace/backend/services/provisioning_key_material.py]
+    attack_types: [validation, recovery, replay, privilege_escalation]
+    matrix_refs: [training_workspace.member_revocation_recovery]
+  - test_id: plugins.training-workspace.tests.security.test_project_membership_recovery
+    surfaces: [plugin, worker, scm]
+    entrypoints: [plugins/training-workspace/backend/services/scm_membership.py]
+    attack_types: [validation, replay, recovery, privilege_escalation]
+    matrix_refs: [training_workspace.project_membership_recovery]
+  - test_id: plugins.training-workspace.tests.test_http_api.test_private_editor_ticket_rejects_denied_or_unapplied_code_access
+    surfaces: [plugin, api, runtime]
+    entrypoints: [plugins/training-workspace/backend/api/workspaces.py, plugins/training-workspace/backend/repositories/code_access.py, plugins/training-workspace/backend/services/code_access.py]
+    attack_types: [idor, privilege_escalation, validation]
+    matrix_refs: [training_workspace.private_editor_repository]
+  - test_id: plugins.training-workspace.tests.test_provisioning_cleanup_recovery
+    surfaces: [plugin, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/runtime_operations.py, plugins/training-workspace/backend/repositories/runtime_operations.py, plugins/training-workspace/backend/services/provisioning_key_material.py]
+    attack_types: [validation, idor, replay, recovery, privilege_escalation]
+    matrix_refs: [training_workspace.training_continuation]
+  - test_id: plugins.training-workspace.tests.test_provisioning_key_material
+    surfaces: [plugin, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/provisioning.py, plugins/training-workspace/backend/repositories/provisioning.py, plugins/training-workspace/backend/services/provisioning_key_material.py]
+    attack_types: [validation, idor, replay, rollback, recovery]
+    matrix_refs: [training_workspace.training_continuation]
+  - test_id: plugins.training-workspace.tests.test_managed_snapshot_sources
+    surfaces: [plugin, api, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/managed_snapshot_sources.py, plugins/training-workspace/backend/hooks.py]
+    attack_types: [validation, idor, spoofing, replay, recovery, privilege_escalation]
+    matrix_refs: [training_workspace.training_continuation]
+  - test_id: plugins.training-workspace.tests.test_training_continuation
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-workspace/backend/services/training_continuation.py, plugins/training-workspace/backend/repositories/training_submission.py, plugins/training-workspace/backend/services/training_submission.py, plugins/training-workspace/backend/__init__.py]
+    attack_types: [validation, idor, replay, privilege_escalation]
+    matrix_refs: [training_workspace.training_continuation]
+  - test_id: plugins.training-workspace.tests.test_v3_snapshot_credentials
+    surfaces: [plugin, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/snapshot_credentials.py, plugins/training-workspace/backend/repositories/git_bindings.py, plugins/training-workspace/backend/__init__.py]
+    attack_types: [validation, idor, replay, privilege_escalation, information_disclosure]
+    matrix_refs: [training_workspace.snapshot_credential_delegation]
+  - test_id: plugins.training-workspace.tests.test_editor_repository
+    surfaces: [plugin, api, worker, scm]
+    entrypoints: [plugins/training-workspace/backend/services/editor_repository.py, plugins/training-workspace/backend/services/access.py, plugins/training-workspace/backend/repositories/access.py, plugins/training-workspace/backend/repositories/lifecycle.py]
+    attack_types: [validation, idor, replay, privilege_escalation]
+    matrix_refs: [training_workspace.private_editor_repository]
+  - test_id: plugins.training-workspace.tests.test_v3_provisioning
+    surfaces: [plugin, worker, scm, secret]
+    entrypoints: [plugins/training-workspace/backend/services/provisioning.py, plugins/training-workspace/backend/__init__.py]
+    attack_types: [validation, replay, privilege_escalation]
+    matrix_refs: [training_workspace.private_editor_repository]
+  - test_id: plugins/training-workspace/tests/frontend_vitest/WorkspacePrivateEditorEntry.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-workspace/frontend/WorkspacePrivateEditorEntry.vue, plugins/training-workspace/frontend/composables/workspaceEndpoints.ts]
+    attack_types: [validation, idor, cross_session_leakage]
+    matrix_refs: [training_workspace.private_editor_repository]
+  - test_id: plugins.training-workspace.tests.test_project_repository_bridge
+    surfaces: [plugin, api, scm, worker]
+    entrypoints: [plugins/training-workspace/backend/services/project_repository_bridge.py, plugins/training-workspace/backend/hooks.py]
+    attack_types: [validation, spoofing, idor, replay, privilege_escalation]
+    matrix_refs: [training_workspace.project_repository_bridge]
+  - test_id: plugins.training-workspace.tests.test_runtime_start_fact_convergence
+    surfaces: [plugin, worker, runtime, api]
+    entrypoints: [plugins/training-workspace/backend/repositories/runtime_start_facts.py, plugins/training-workspace/backend/repositories/lifecycle.py, plugins/training-workspace/backend/repositories/runtime_start_cleanup.py, plugins/training-workspace/backend/services/quota.py]
+    attack_types: [validation, idor, replay, rollback, privilege_escalation]
+    matrix_refs: [training_workspace.runtime_start_cleanup]
+  - test_id: plugins.training-workspace.tests.test_runtime_start_cleanup
+    surfaces: [plugin, worker, runtime]
+    entrypoints: [plugins/training-workspace/backend/repositories/runtime_start_cleanup.py, plugins/training-workspace/backend/services/runtime_start_cleanup.py, plugins/training-workspace/backend/runtime_host.py]
+    attack_types: [validation, idor, replay, rollback]
+    matrix_refs: [training_workspace.runtime_start_cleanup]
+  - test_id: plugins.training-workspace.tests.test_runtime_start_binding_guards
+    surfaces: [plugin, worker, runtime]
+    entrypoints: [plugins/training-workspace/backend/repositories/runtime_operations.py]
+    attack_types: [validation, replay, rollback, privilege_escalation]
+    matrix_refs: [training_workspace.capability_secret_claims]
+  - test_id: plugins.training-workspace.tests.test_capability_secret_claims
+    surfaces: [plugin, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/capability_contracts.py, plugins/training-workspace/backend/services/capability_secrets.py]
+    attack_types: [validation, idor, replay, information_disclosure, recovery]
+    matrix_refs: [training_workspace.capability_secret_claims]
+  - test_id: plugins.training-workspace.tests.test_capability_secret_recovery
+    surfaces: [plugin, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/capability.py, plugins/training-workspace/backend/repositories/capability.py, plugins/training-workspace/backend/__init__.py]
+    attack_types: [validation, replay, rollback, privilege_escalation]
+    matrix_refs: [training_workspace.capability_secret_claims]
+  - test_id: plugins.training-workspace.tests.security.test_member_revocation_failures
+    surfaces: [plugin, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/code_access_enforcement.py, plugins/training-workspace/backend/services/scm_membership.py]
+    attack_types: [privilege_escalation, replay, rollback]
+    matrix_refs: [training_workspace.scm_membership_sync, training_workspace.member_revocation_recovery]
+  - test_id: plugins.training-workspace.tests.test_code_access_enforcement
+    surfaces: [plugin, api, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/code_access_enforcement.py, plugins/training-workspace/backend/services/scm_membership.py]
+    attack_types: [validation, idor, replay, privilege_escalation]
+    matrix_refs: [training_workspace.scm_membership_sync]
+  - test_id: plugins.training-workspace.tests.test_code_access_repository
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-workspace/backend/repositories/code_access.py, plugins/training-workspace/backend/model_definitions.py]
+    attack_types: [validation, replay, rollback, privilege_escalation]
+    matrix_refs: [training_workspace.scm_membership_sync]
+  - test_id: plugins.training-workspace.tests.test_code_access_policy
+    surfaces: [plugin, api, worker, secret]
+    entrypoints: [plugins/training-workspace/backend/services/code_access.py, plugins/training-workspace/backend/services/access.py, plugins/training-workspace/backend/services/provisioning.py, plugins/training-workspace/backend/services/runtime_operations.py]
+    attack_types: [validation, idor, privilege_escalation]
+    matrix_refs: [training_workspace.scm_membership_sync]
+  - test_id: plugins.training-workspace.tests.test_scm_membership
+    surfaces: [plugin, api, event, worker]
+    entrypoints: [plugins/training-workspace/backend/services/scm_membership.py, plugins/training-workspace/backend/hooks.py]
+    attack_types: [validation, spoofing, replay, privilege_escalation, idor]
+    matrix_refs: [training_workspace.scm_membership_sync]
+  - test_id: plugins/training-workspace/tests/frontend_vitest/RuntimeTemplateReleaseManager.spec.ts
+    surfaces: [plugin, frontend, http]
+    entrypoints:
+      - plugins/training-workspace/frontend/RuntimeTemplateReleaseManager.vue:registerRelease
+    attack_types: [validation, replay, information_disclosure]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins/training-workspace/tests/security/runtime-release-detail.spec.ts
+    surfaces: [plugin, frontend, http]
+    entrypoints:
+      - plugins/training-workspace/frontend/composables/useRuntimeReleaseDetail.ts
+    attack_types: [validation, cross_session_leakage]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins/training-workspace/tests/frontend_vitest/WorkspaceDrawerRouting.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-workspace/frontend/components/WorkspaceSessionDetailDrawer.vue
+    attack_types: [validation, cross_session_leakage]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.frontend_vitest.WorkspaceManager.spec
+    surfaces: [plugin, frontend, authorization]
+    entrypoints:
+      - plugins/training-workspace/frontend/components/WorkspaceSessionTable.vue
+      - plugins/training-workspace/frontend/WorkspaceManager.vue:handleSessionAction
+    attack_types: [privilege_escalation, validation]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.workspace-manager-navigation.spec
+    surfaces: [plugin, frontend, route]
+    entrypoints:
+      - plugins/training-workspace/frontend/composables/useWorkspaceManagerNavigation.ts
+    attack_types: [validation, privilege_escalation]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.workspace-session-detail-parsers.spec
+    surfaces: [plugin, frontend, http]
+    entrypoints:
+      - plugins/training-workspace/frontend/composables/workspaceSessionDetailParsers.ts
+    attack_types: [validation, cross_session_leakage]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.test_workspace_policy_query.test_policy_unknown_queries_are_rejected_before_service
+    surfaces: [plugin, http, validation]
+    entrypoints:
+      - plugins/training-workspace/backend/api/workspaces.py:update_workspace_policy
+    attack_types: [validation, parameter_injection]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.runtime.test_agent_runtime.test_docker_plan_uses_immutable_image_and_hardened_explicit_argv
+    surfaces: [plugin, runtime, container]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_agent/runtime.py:RuntimeAgent
+    attack_types: [privilege_escalation, validation]
+    matrix_refs: [runtime_control.agent_lifecycle_fencing]
+  - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_control_handshake_challenge_nonce_replay_survives_gateway_restart
+    surfaces: [plugin, runtime, websocket]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/control.py:ControlTunnel
+    attack_types: [replay, authentication_bypass]
+    matrix_refs: [runtime_control.control_tunnel_identity]
+  - test_id: plugins.training-workspace.tests.runtime.test_gateway_proxy.test_gateway_http_websocket_proxy_is_declared_in_security_matrix
+    surfaces: [plugin, runtime, http, websocket]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/proxy.py
+    attack_types: [ssrf, cross_session_leakage]
+    matrix_refs: [runtime_control.gateway_http_websocket_proxy]
+  - test_id: plugins.training-workspace.tests.runtime.test_gateway_metrics.test_gateway_observability_and_usage_are_release_gated_by_security_matrix
+    surfaces: [plugin, runtime, metrics]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/metrics.py
+    attack_types: [information_disclosure, validation]
+    matrix_refs: [runtime_control.gateway_observability_traffic]
+  - test_id: plugins.training-workspace.tests.runtime.test_gateway_limits.test_request_frame_and_chunk_sizes_are_checked_before_buffering
+    surfaces: [plugin, runtime, websocket]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/limits.py
+    attack_types: [resource_exhaustion, validation]
+    matrix_refs: [runtime_control.gateway_resource_limits]
+  - test_id: plugins.training-workspace.tests.runtime.test_route_registry.test_publish_transaction_failure_restores_old_active_route
+    surfaces: [plugin, runtime, database]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/routes.py
+    attack_types: [race, rollback]
+    matrix_refs: [runtime_control.gateway_route_registry]
+  - test_id: plugins.training-workspace.tests.runtime.test_gateway_security.test_concurrent_exchange_has_exactly_one_winner
+    surfaces: [plugin, runtime, http]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/sessions.py
+    attack_types: [replay, race]
+    matrix_refs: [runtime_control.gateway_ticket_session]
+  - test_id: plugins.training-workspace.tests.runtime.test_gateway_management.test_security_matrix_covers_signed_management_and_live_lease_renewal
+    surfaces: [plugin, runtime, websocket]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/management.py
+    attack_types: [replay, authorization]
+    matrix_refs: [runtime_control.management_control_lease_renewal]
+  - test_id: plugins.training-workspace.tests.security.test_code_snapshot_upload_security.test_v3_dirty_snapshot_upload_rejects_external_http_presigned_url
+    surfaces: [plugin, storage, api]
+    entrypoints:
+      - plugins/training-workspace/backend/services/runtime_events.py:WorkspaceRuntimeEventService
+    attack_types: [ssrf, validation]
+    matrix_refs: [training_workspace.code_snapshot_upload]
+  - test_id: plugins.training-workspace.tests.test_v3_lifecycle.test_v3_lifecycle_rejects_cross_project_stale_version_and_storage_overage
+    surfaces: [plugin, runtime, api]
+    entrypoints:
+      - plugins/training-workspace/backend/services/lifecycle.py:WorkspaceLifecycleService
+    attack_types: [idor, race, validation]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.runtime.test_gateway_traffic.test_gateway_traffic_outbox_survives_failure_and_process_recreation
+    surfaces: [plugin, runtime, worker]
+    entrypoints:
+      - plugins/training-workspace/workspace_runtime_gateway/traffic.py:GatewayTrafficReporter
+    attack_types: [availability, replay]
+    matrix_refs: [training_workspace.traffic_observability]

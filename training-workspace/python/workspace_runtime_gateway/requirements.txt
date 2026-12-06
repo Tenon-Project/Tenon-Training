@@ -1,0 +1,6 @@
+# 运行在训练工作区内的网关；aiohttp 3.14.4 修复 3.14.x 的
+# HTTP 解析与分块传输缺陷，cryptography 50.0.0 修复 CVE-2026-69247/69248。
+aiohttp>=3.14.4
+cryptography>=50.0.0
+# 传递依赖下限：idna 3.15 修复 CVE-2026-45409 的不完整修复（GHSA-65pc-fj4g-8rjx）。
+idna>=3.15

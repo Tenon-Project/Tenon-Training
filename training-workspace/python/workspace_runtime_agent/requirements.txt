@@ -1,0 +1,4 @@
+# 运行在训练工作区内的最小客户端；cryptography 50.0.0 修复
+# PKCS#7 Bleichenbacher oracle（CVE-2026-69247）与证书链通配符约束绕过（CVE-2026-69248）。
+# 本模块只用 x509 + Ed25519，API 在 48→50 之间无破坏性变更。
+cryptography>=50.0.0

@@ -1,0 +1,529 @@
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import uuid
+
+import pytest
+
+
+WORKSPACE_ID = "123e4567-e89b-12d3-a456-426614174001"
+OTHER_WORKSPACE_ID = "123e4567-e89b-12d3-a456-426614174002"
+HOST_ID = "123e4567-e89b-12d3-a456-426614174004"
+
+
+class MutableClock:
+    def __init__(self, value: float = 100.0) -> None:
+        self.value = value
+
+    def __call__(self) -> float:
+        return self.value
+
+
+def limit_policy():
+    from workspace_runtime_gateway.limits import GatewayLimitPolicy, PlaneLimitPolicy
+
+    return GatewayLimitPolicy(
+        data=PlaneLimitPolicy(
+            workspace_connections=2,
+            user_connections=2,
+            host_connections=3,
+            new_connections=2,
+            new_connection_window_seconds=10,
+            connection_retry_seconds=3,
+            connection_pending_bytes=8,
+            workspace_pending_bytes=12,
+            workspace_waiters=4,
+            ingress_bytes_per_second=8,
+            egress_bytes_per_second=4,
+            bandwidth_burst_bytes=8,
+        ),
+        control=PlaneLimitPolicy(
+            workspace_connections=1,
+            user_connections=1,
+            host_connections=2,
+            new_connections=4,
+            new_connection_window_seconds=10,
+            connection_retry_seconds=1,
+            connection_pending_bytes=4,
+            workspace_pending_bytes=8,
+            workspace_waiters=2,
+            ingress_bytes_per_second=4,
+            egress_bytes_per_second=4,
+            bandwidth_burst_bytes=4,
+        ),
+        http_request_bytes=16,
+        http_response_header_bytes=1024,
+        websocket_frame_bytes=8,
+        stream_chunk_bytes=4,
+    )
+
+
+def identity(
+    *,
+    stream_id: str,
+    user_id: int = 42,
+    workspace_id: str = WORKSPACE_ID,
+    host_id: str = HOST_ID,
+):
+    from workspace_runtime_gateway.limits import ConnectionIdentity
+
+    return ConnectionIdentity(
+        workspace_id=workspace_id,
+        user_id=user_id,
+        host_id=host_id,
+        stream_id=stream_id,
+    )
+
+
+def test_limit_policy_rejects_invalid_relationships():
+    from workspace_runtime_gateway.limits import GatewayLimitPolicy, PlaneLimitPolicy
+
+    with pytest.raises(ValueError, match="workspace_pending_bytes"):
+        PlaneLimitPolicy(
+            workspace_connections=2,
+            user_connections=1,
+            host_connections=3,
+            new_connections=2,
+            new_connection_window_seconds=10,
+            connection_retry_seconds=1,
+            connection_pending_bytes=16,
+            workspace_pending_bytes=8,
+            workspace_waiters=2,
+            ingress_bytes_per_second=8,
+            egress_bytes_per_second=8,
+            bandwidth_burst_bytes=8,
+        )
+    with pytest.raises(ValueError, match="stream_chunk_bytes"):
+        GatewayLimitPolicy(
+            data=limit_policy().data,
+            control=limit_policy().control,
+            http_request_bytes=16,
+            http_response_header_bytes=1024,
+            websocket_frame_bytes=8,
+            stream_chunk_bytes=32,
+        )
+
+
+@pytest.mark.asyncio
+async def test_connection_admission_enforces_workspace_user_host_and_releases():
+    from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
+
+    clock = MutableClock()
+    controller = GatewayAdmissionController(limit_policy(), clock=clock)
+    first = await controller.acquire(identity(stream_id="stream-a"), plane="data")
+    second = await controller.acquire(identity(stream_id="stream-b"), plane="data")
+
+    with pytest.raises(AdmissionRejected) as rejected:
+        await controller.acquire(identity(stream_id="stream-c"), plane="data")
+    assert rejected.value.code == "workspace_connection_limit"
+    assert rejected.value.retry_after == 3
+
+    await first.release()
+    clock.value += 10.1
+    replacement = await controller.acquire(identity(stream_id="stream-c"), plane="data")
+    await replacement.release()
+    await replacement.release()
+    await second.release()
+    assert controller.snapshot().active_connections == 0
+
+
+@pytest.mark.asyncio
+async def test_connection_rate_window_is_per_plane_and_expires_deterministically():
+    from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
+
+    clock = MutableClock()
+    controller = GatewayAdmissionController(limit_policy(), clock=clock)
+    first = await controller.acquire(identity(stream_id="stream-a"), plane="data")
+    second = await controller.acquire(
+        identity(stream_id="stream-b", workspace_id=OTHER_WORKSPACE_ID), plane="data"
+    )
+    await first.release()
+    await second.release()
+
+    with pytest.raises(AdmissionRejected) as rejected:
+        await controller.acquire(identity(stream_id="stream-c"), plane="data")
+    assert rejected.value.code == "new_connection_rate_limit"
+    assert rejected.value.retry_after == 10
+
+    control = await controller.acquire(identity(stream_id="control-a"), plane="control")
+    await control.release()
+    clock.value += 10.1
+    admitted = await controller.acquire(identity(stream_id="stream-d"), plane="data")
+    await admitted.release()
+
+
+@pytest.mark.asyncio
+async def test_data_saturation_does_not_consume_reserved_control_capacity():
+    from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
+
+    controller = GatewayAdmissionController(limit_policy(), clock=MutableClock())
+    data_a = await controller.acquire(identity(stream_id="data-a"), plane="data")
+    data_b = await controller.acquire(identity(stream_id="data-b"), plane="data")
+    control = await controller.acquire(identity(stream_id="control-a"), plane="control")
+
+    with pytest.raises(AdmissionRejected):
+        await controller.acquire(identity(stream_id="control-b"), plane="control")
+    snapshot = controller.snapshot()
+    assert snapshot.by_plane == {"control": 1, "data": 2}
+
+    await control.release()
+    await data_a.release()
+    await data_b.release()
+
+
+@pytest.mark.asyncio
+async def test_user_and_host_connection_limits_are_independent_dimensions():
+    from workspace_runtime_gateway.limits import (
+        AdmissionRejected,
+        GatewayAdmissionController,
+        GatewayLimitPolicy,
+    )
+
+    clock = MutableClock()
+    controller = GatewayAdmissionController(limit_policy(), clock=clock)
+    first = await controller.acquire(identity(stream_id="user-a"), plane="data")
+    second = await controller.acquire(
+        identity(stream_id="user-b", workspace_id=OTHER_WORKSPACE_ID), plane="data"
+    )
+    with pytest.raises(AdmissionRejected) as user_rejected:
+        await controller.acquire(
+            identity(stream_id="user-c", workspace_id=str(uuid.uuid4())), plane="data"
+        )
+    assert user_rejected.value.code == "user_connection_limit"
+    await first.release()
+    await second.release()
+
+    policy = limit_policy()
+    host_policy = GatewayLimitPolicy(
+        data=dataclasses.replace(
+            policy.data,
+            workspace_connections=1,
+            user_connections=1,
+            host_connections=2,
+            new_connections=10,
+        ),
+        control=policy.control,
+        http_request_bytes=policy.http_request_bytes,
+        http_response_header_bytes=policy.http_response_header_bytes,
+        websocket_frame_bytes=policy.websocket_frame_bytes,
+        stream_chunk_bytes=policy.stream_chunk_bytes,
+    )
+    controller = GatewayAdmissionController(host_policy, clock=clock)
+    host_a = await controller.acquire(identity(stream_id="host-a"), plane="data")
+    host_b = await controller.acquire(
+        identity(
+            stream_id="host-b", user_id=43, workspace_id=OTHER_WORKSPACE_ID
+        ),
+        plane="data",
+    )
+    with pytest.raises(AdmissionRejected) as host_rejected:
+        await controller.acquire(
+            identity(
+                stream_id="host-c", user_id=44, workspace_id=str(uuid.uuid4())
+            ),
+            plane="data",
+        )
+    assert host_rejected.value.code == "host_connection_limit"
+    await host_a.release()
+    await host_b.release()
+
+
+def test_request_frame_and_chunk_sizes_are_checked_before_buffering():
+    from workspace_runtime_gateway.limits import PayloadLimitExceeded
+
+    policy = limit_policy()
+    policy.check_http_request_size(16)
+    policy.check_websocket_frame_size(8)
+    policy.check_stream_chunk_size(4)
+
+    with pytest.raises(PayloadLimitExceeded, match="HTTP request"):
+        policy.check_http_request_size(17)
+    with pytest.raises(PayloadLimitExceeded, match="WebSocket frame"):
+        policy.check_websocket_frame_size(9)
+    with pytest.raises(PayloadLimitExceeded, match="stream chunk"):
+        policy.check_stream_chunk_size(5)
+    with pytest.raises(PayloadLimitExceeded, match="negative"):
+        policy.check_http_request_size(-1)
+
+
+@pytest.mark.asyncio
+async def test_pending_byte_budget_blocks_then_releases_without_leak():
+    from workspace_runtime_gateway.limits import FairPendingByteLimiter
+
+    limiter = FairPendingByteLimiter(limit_policy())
+    owner = await limiter.acquire(identity(stream_id="stream-a"), 8, plane="data")
+    waiting = asyncio.create_task(
+        limiter.acquire(identity(stream_id="stream-b"), 8, plane="data")
+    )
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert limiter.snapshot().pending_bytes == 8
+    assert limiter.snapshot().waiting_reservations == 1
+
+    await owner.release()
+    acquired = await asyncio.wait_for(waiting, timeout=1)
+    assert limiter.snapshot().pending_bytes == 8
+    await acquired.release()
+    await acquired.release()
+    assert limiter.snapshot().pending_bytes == 0
+    assert limiter.snapshot().waiting_reservations == 0
+
+
+@pytest.mark.asyncio
+async def test_pending_queue_is_bounded_and_cancellation_cleans_waiter():
+    from workspace_runtime_gateway.limits import FairPendingByteLimiter, PendingQueueFull
+
+    limiter = FairPendingByteLimiter(limit_policy())
+    owner = await limiter.acquire(identity(stream_id="owner"), 8, plane="data")
+    waiters = [
+        asyncio.create_task(
+            limiter.acquire(identity(stream_id=f"stream-{index}"), 8, plane="data")
+        )
+        for index in range(4)
+    ]
+    await asyncio.sleep(0)
+    with pytest.raises(PendingQueueFull) as rejected:
+        await limiter.acquire(identity(stream_id="overflow"), 8, plane="data")
+    assert rejected.value.retry_after == 3
+
+    waiters[1].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiters[1]
+    assert limiter.snapshot().waiting_reservations == 3
+
+    for waiter in waiters:
+        if not waiter.done():
+            waiter.cancel()
+    await asyncio.gather(*waiters, return_exceptions=True)
+    await owner.release()
+    assert limiter.snapshot().pending_bytes == 0
+    assert limiter.snapshot().waiting_reservations == 0
+
+
+@pytest.mark.asyncio
+async def test_pending_waiters_rotate_fairly_across_streams():
+    from workspace_runtime_gateway.limits import FairPendingByteLimiter
+
+    limiter = FairPendingByteLimiter(limit_policy())
+    owner = await limiter.acquire(identity(stream_id="owner"), 8, plane="data")
+    order: list[str] = []
+
+    async def reserve(stream_id: str) -> None:
+        reservation = await limiter.acquire(identity(stream_id=stream_id), 8, plane="data")
+        order.append(stream_id)
+        await asyncio.sleep(0)
+        await reservation.release()
+
+    tasks = [
+        asyncio.create_task(reserve("stream-a")),
+        asyncio.create_task(reserve("stream-a")),
+        asyncio.create_task(reserve("stream-b")),
+    ]
+    await asyncio.sleep(0)
+    await owner.release()
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
+
+    assert order == ["stream-a", "stream-b", "stream-a"]
+    assert limiter.snapshot().pending_bytes == 0
+
+
+@pytest.mark.asyncio
+async def test_pending_control_budget_is_independent_from_data_budget():
+    from workspace_runtime_gateway.limits import FairPendingByteLimiter
+
+    limiter = FairPendingByteLimiter(limit_policy())
+    data = await limiter.acquire(identity(stream_id="data"), 8, plane="data")
+    control = await limiter.acquire(identity(stream_id="control"), 4, plane="control")
+
+    snapshot = limiter.snapshot()
+    assert snapshot.by_plane == {"control": 4, "data": 8}
+    await control.release()
+    await data.release()
+
+
+@pytest.mark.asyncio
+async def test_pending_connection_and_workspace_keys_are_isolated():
+    from workspace_runtime_gateway.limits import FairPendingByteLimiter
+
+    limiter = FairPendingByteLimiter(limit_policy())
+    first = await limiter.acquire(identity(stream_id="same-stream"), 8, plane="data")
+    same_connection = asyncio.create_task(
+        limiter.acquire(identity(stream_id="same-stream"), 1, plane="data")
+    )
+    other_workspace = await limiter.acquire(
+        identity(stream_id="same-stream", workspace_id=OTHER_WORKSPACE_ID),
+        8,
+        plane="data",
+    )
+    await asyncio.sleep(0)
+    assert not same_connection.done()
+    assert limiter.snapshot().pending_bytes == 16
+
+    await first.release()
+    admitted = await asyncio.wait_for(same_connection, timeout=1)
+    await admitted.release()
+    await other_workspace.release()
+    assert limiter.snapshot().pending_bytes == 0
+
+
+def test_gateway_resource_limits_are_declared_in_security_matrix():
+    from scripts.generate_security_matrix import security_matrix
+
+    entry = next(
+        item
+        for item in security_matrix()
+        if item["id"] == "runtime_control.gateway_resource_limits"
+    )
+    coverage = " ".join(entry["must_cover"])
+    assert "resource, user and host" in coverage
+    assert "control capacity" in coverage
+    assert "fair" in coverage
+    assert "ingress and egress BPS" in coverage
+
+
+@pytest.mark.asyncio
+async def test_hierarchical_bandwidth_limiter_applies_host_bps_and_burst():
+    from workspace_runtime_gateway.limits import HierarchicalBandwidthLimiter
+
+    clock = MutableClock()
+    sleeps: list[float] = []
+
+    async def advance(delay: float) -> None:
+        sleeps.append(delay)
+        clock.value += delay
+        await asyncio.sleep(0)
+
+    limiter = HierarchicalBandwidthLimiter(
+        limit_policy(), clock=clock, sleeper=advance
+    )
+    await limiter.acquire(identity(stream_id="stream-a"), 8, plane="data", direction="ingress")
+    await limiter.acquire(
+        identity(stream_id="stream-b", user_id=43, workspace_id=OTHER_WORKSPACE_ID),
+        4,
+        plane="data",
+        direction="ingress",
+    )
+
+    assert sleeps == [pytest.approx(0.5)]
+    snapshot = limiter.snapshot()
+    assert snapshot.ingress_bytes == 12
+    assert snapshot.egress_bytes == 0
+    assert snapshot.throttled_seconds == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_bandwidth_directions_and_control_plane_have_separate_buckets():
+    from workspace_runtime_gateway.limits import HierarchicalBandwidthLimiter
+
+    clock = MutableClock()
+    sleeps: list[float] = []
+
+    async def advance(delay: float) -> None:
+        sleeps.append(delay)
+        clock.value += delay
+
+    limiter = HierarchicalBandwidthLimiter(
+        limit_policy(), clock=clock, sleeper=advance
+    )
+    item = identity(stream_id="stream-a")
+    await limiter.acquire(item, 8, plane="data", direction="ingress")
+    await limiter.acquire(item, 4, plane="data", direction="egress")
+    await limiter.acquire(item, 4, plane="control", direction="ingress")
+
+    assert sleeps == []
+    snapshot = limiter.snapshot()
+    assert snapshot.by_plane == {"control": 4, "data": 12}
+
+
+@pytest.mark.asyncio
+async def test_bandwidth_chunk_cannot_exceed_burst():
+    from workspace_runtime_gateway.limits import (
+        HierarchicalBandwidthLimiter,
+        PayloadLimitExceeded,
+    )
+
+    limiter = HierarchicalBandwidthLimiter(
+        limit_policy(), clock=MutableClock(), sleeper=asyncio.sleep
+    )
+    with pytest.raises(PayloadLimitExceeded, match="burst"):
+        await limiter.acquire(
+            identity(stream_id="stream-a"),
+            9,
+            plane="data",
+            direction="ingress",
+        )
+
+
+@pytest.mark.asyncio
+async def test_idle_admission_rate_keys_are_pruned_after_window():
+    from workspace_runtime_gateway.limits import GatewayAdmissionController
+
+    clock = MutableClock()
+    controller = GatewayAdmissionController(limit_policy(), clock=clock)
+    for index in range(5):
+        lease = await controller.acquire(
+            identity(
+                stream_id=f"old-{index}",
+                user_id=100 + index,
+                workspace_id=str(uuid.uuid4()),
+                host_id=str(uuid.uuid4()),
+            ),
+            plane="data",
+        )
+        await lease.release()
+    assert controller.snapshot().tracked_rate_keys == 5
+
+    clock.value += 61
+    current = await controller.acquire(
+        identity(
+            stream_id="current",
+            user_id=999,
+            workspace_id=str(uuid.uuid4()),
+            host_id=str(uuid.uuid4()),
+        ),
+        plane="data",
+    )
+    assert controller.snapshot().tracked_rate_keys == 1
+    await current.release()
+
+
+@pytest.mark.asyncio
+async def test_fully_refilled_bandwidth_buckets_are_pruned():
+    from workspace_runtime_gateway.limits import HierarchicalBandwidthLimiter
+
+    clock = MutableClock()
+
+    async def advance(delay: float) -> None:
+        clock.value += delay
+
+    limiter = HierarchicalBandwidthLimiter(
+        limit_policy(), clock=clock, sleeper=advance
+    )
+    for index in range(5):
+        await limiter.acquire(
+            identity(
+                stream_id=f"old-{index}",
+                user_id=100 + index,
+                workspace_id=str(uuid.uuid4()),
+                host_id=str(uuid.uuid4()),
+            ),
+            1,
+            plane="data",
+            direction="ingress",
+        )
+    assert limiter.snapshot().tracked_buckets == 15
+
+    clock.value += 61
+    await limiter.acquire(
+        identity(
+            stream_id="current",
+            user_id=999,
+            workspace_id=str(uuid.uuid4()),
+            host_id=str(uuid.uuid4()),
+        ),
+        1,
+        plane="data",
+        direction="ingress",
+    )
+    assert limiter.snapshot().tracked_buckets == 3

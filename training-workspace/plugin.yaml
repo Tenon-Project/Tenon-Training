@@ -1,0 +1,4440 @@
+id: training-workspace
+group: training
+name: Training Workspace
+version: 0.1.0
+author: Tenon
+api_version: 2
+sdk_version: ^3.0
+auto_enable: false
+test_placement: plugin_only
+description: 管理持久训练代码工作区、Runtime 放置、Git 绑定和短期凭据。
+i18n:
+  zh-CN:
+    name: 训练工作区
+    description: 管理持久代码、在线 IDE Runtime、Git 仓库和训练提交入口。
+  en:
+    name: Training Workspace
+    description: Manages persistent code, online IDE runtimes, Git repositories, and training submission entrypoints.
+dependencies:
+- id: training-core
+  version: '>=0.1.0'
+  optional: false
+test_dependencies:
+- id: scm-gitea
+  reason: 组合 E2E 使用 Gitea 插件拥有的部署夹具验证 Workspace SCM 数据面
+system_services:
+  users:
+  - operation: summaries.read
+    purpose:
+      zh-CN: 为管理员编辑会话运行管理展示会话属主的最小身份摘要
+      en: Show minimal owner summaries in administrator editing-session runtime management
+  llm_relay:
+  - operation: ticket.issue
+    purpose:
+      zh-CN: 为推理 Broker 签发宿主 LLM 中转会话票据（上游凭据不出宿主）
+      en: Issue a host LLM relay session ticket for the inference Broker (upstream credentials never leave the host)
+scheduler_jobs:
+- id: training-workspace-runtime-start-cleanup
+  schedule:
+    interval_seconds: 60
+  task_type: training_workspace.runtime_start_cleanup
+  payload: {}
+  single_instance: true
+- id: training-workspace-capability-cleanup
+  schedule:
+    interval_seconds: 60
+  task_type: training_workspace.capability_cleanup
+  payload: {}
+  single_instance: true
+- id: training-workspace-capability-orphans
+  schedule:
+    interval_seconds: 60
+  task_type: training_workspace.capability_orphan_cleanup
+  payload: {}
+  single_instance: true
+- id: training-workspace-scm-membership
+  schedule:
+    interval_seconds: 60
+  task_type: training_workspace.scm_membership_reconcile
+  payload:
+    page: 1
+  single_instance: true
+- id: training-workspace-maintenance
+  schedule:
+    interval_seconds: 60
+  task_type: training_workspace.maintenance
+  payload: {}
+  single_instance: true
+- id: training-workspace-runtime-renewals
+  schedule:
+    interval_seconds: 30
+  task_type: training_workspace.runtime_renewal_dispatch
+  payload: {}
+  single_instance: true
+- id: training-workspace-storage-governance
+  schedule:
+    interval_seconds: 60
+  task_type: training_workspace.storage_governance
+  payload: {}
+  single_instance: true
+- id: training-workspace-storage-accounting
+  schedule:
+    interval_seconds: 15
+  task_type: training_workspace.storage_accounting
+  payload: {}
+  single_instance: true
+database_models:
+- name: WorkspaceCodeAccessPolicy
+  table: workspace_code_access_policy
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      unique: true
+    project_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    source_version:
+      type: bigint
+      default: 0
+    role:
+      type: str
+      max_length: 24
+      default: unverified
+    applied_version:
+      type: bigint
+      default: 0
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - project_id
+    - owner_user_id
+    name: ws_code_policy_scope_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - source_version
+    - role
+    - applied_version
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - source_version
+    - role
+    - applied_version
+    filters:
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+      owner_user_id:
+      - eq
+    ordering:
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: Workspace
+  table: workspace
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    project_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    name:
+      type: str
+      max_length: 120
+    state:
+      type: str
+      max_length: 24
+      default: pending
+      index: true
+    desired_state:
+      type: str
+      max_length: 24
+      default: stopped
+      index: true
+    runtime_pool_id:
+      type: uuid
+      index: true
+    runtime_template_version_id:
+      type: uuid
+      index: true
+    resource_class:
+      type: str
+      max_length: 64
+    idle_timeout_seconds:
+      type: int
+      default: 1800
+    max_runtime_seconds:
+      type: int
+      default: 43200
+    volume_ref:
+      type: str
+      max_length: 500
+      unique: true
+    version:
+      type: bigint
+      default: 1
+    last_activity_at:
+      type: datetime
+      'null': true
+      index: true
+    last_started_at:
+      type: datetime
+      'null': true
+    idle_deadline:
+      type: datetime
+      'null': true
+      index: true
+    max_run_deadline:
+      type: datetime
+      'null': true
+      index: true
+    stop_notice_sent_at:
+      type: datetime
+      'null': true
+      index: true
+    stopped_at:
+      type: datetime
+      'null': true
+    dormant_at:
+      type: datetime
+      'null': true
+      index: true
+    expires_at:
+      type: datetime
+      'null': true
+      index: true
+    deleted_at:
+      type: datetime
+      'null': true
+      index: true
+    storage_logical_bytes:
+      type: bigint
+      default: 0
+      db_column: storage_bytes
+    storage_physical_bytes:
+      type: bigint
+      default: 0
+    storage_inodes:
+      type: bigint
+      default: 0
+    storage_usage_generation:
+      type: bigint
+      default: 0
+    storage_measured_at:
+      type: datetime
+      'null': true
+      index: true
+    storage_status:
+      type: str
+      max_length: 24
+      default: unknown
+      index: true
+    storage_over_limit_since:
+      type: datetime
+      'null': true
+      index: true
+    dirty_state:
+      type: str
+      max_length: 16
+      default: unknown
+    unsaved_file_count:
+      type: int
+      default: 0
+    git_change_count:
+      type: int
+      default: 0
+    active_terminal_count:
+      type: int
+      default: 0
+    active_task_count:
+      type: int
+      default: 0
+    debug_active:
+      type: bool
+      default: false
+    runtime_status_at:
+      type: datetime
+      'null': true
+    config_version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  unique_together:
+  - - project_id
+    - name
+  indexes:
+  - fields:
+    - project_id
+    - owner_user_id
+    - state
+    name: ws_project_owner_state_idx
+  - fields:
+    - state
+    - last_activity_at
+    name: ws_state_activity_idx
+  access:
+    operations:
+    - get
+    - list
+    - count
+    - create
+    - update
+    readable_fields:
+    - id
+    - project_id
+    - owner_user_id
+    - name
+    - state
+    - desired_state
+    - runtime_pool_id
+    - runtime_template_version_id
+    - resource_class
+    - volume_ref
+    - storage_logical_bytes
+    - storage_physical_bytes
+    - storage_inodes
+    - storage_usage_generation
+    - storage_measured_at
+    - storage_status
+    - storage_over_limit_since
+    - idle_timeout_seconds
+    - max_runtime_seconds
+    - deleted_at
+    - last_activity_at
+    - last_started_at
+    - idle_deadline
+    - max_run_deadline
+    - stop_notice_sent_at
+    - stopped_at
+    - dormant_at
+    - expires_at
+    - dirty_state
+    - unsaved_file_count
+    - git_change_count
+    - active_terminal_count
+    - active_task_count
+    - debug_active
+    - runtime_status_at
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - project_id
+    - owner_user_id
+    - name
+    - state
+    - desired_state
+    - runtime_pool_id
+    - runtime_template_version_id
+    - resource_class
+    - volume_ref
+    - storage_logical_bytes
+    - storage_physical_bytes
+    - storage_inodes
+    - storage_usage_generation
+    - storage_measured_at
+    - storage_status
+    - storage_over_limit_since
+    - last_activity_at
+    - last_started_at
+    - idle_timeout_seconds
+    - max_runtime_seconds
+    - idle_deadline
+    - max_run_deadline
+    - stop_notice_sent_at
+    - stopped_at
+    - dormant_at
+    - expires_at
+    - deleted_at
+    - dirty_state
+    - unsaved_file_count
+    - git_change_count
+    - active_terminal_count
+    - active_task_count
+    - debug_active
+    - runtime_status_at
+    filters:
+      id:
+      - eq
+      project_id:
+      - eq
+      owner_user_id:
+      - eq
+      state:
+      - eq
+      - in
+      desired_state:
+      - eq
+      runtime_template_version_id:
+      - eq
+      - in
+      storage_status:
+      - eq
+      - in
+      deleted_at:
+      - is_null
+      idle_deadline:
+      - is_null
+      - lte
+      max_run_deadline:
+      - is_null
+      - lte
+      stop_notice_sent_at:
+      - is_null
+      stopped_at:
+      - is_null
+      - lte
+    ordering:
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceRuntimeBinding
+  table: workspace_runtime_binding
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      unique: true
+    pool_id:
+      type: uuid
+      index: true
+    placement_id:
+      type: uuid
+      'null': true
+      index: true
+    lease_id:
+      type: uuid
+      'null': true
+      index: true
+    runtime_operation_id:
+      type: uuid
+      'null': true
+      index: true
+    pool_name:
+      type: str
+      max_length: 120
+    pool_target_kind:
+      type: str
+      max_length: 24
+    pool_storage_mode:
+      type: str
+      max_length: 24
+    placement_version:
+      type: bigint
+      default: 0
+    runtime_state:
+      type: str
+      max_length: 24
+      default: unbound
+      index: true
+    sync_version:
+      type: bigint
+      default: 1
+    synced_at:
+      type: datetime
+      'null': true
+      index: true
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - pool_id
+    - runtime_state
+    name: ws_bind_pool_state_idx
+  access:
+    operations:
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - pool_id
+    - placement_id
+    - lease_id
+    - runtime_operation_id
+    - pool_name
+    - pool_target_kind
+    - pool_storage_mode
+    - placement_version
+    - runtime_state
+    - sync_version
+    - synced_at
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - pool_id
+    - placement_id
+    - lease_id
+    - runtime_operation_id
+    - pool_name
+    - pool_target_kind
+    - pool_storage_mode
+    - placement_version
+    - runtime_state
+    - synced_at
+    filters:
+      workspace_id:
+      - eq
+      - in
+      pool_id:
+      - eq
+      runtime_operation_id:
+      - eq
+      runtime_state:
+      - eq
+      - in
+      lease_id:
+      - is_null
+      placement_id:
+      - is_null
+      placement_version:
+      - gte
+    ordering:
+    - synced_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: sync_version
+      idempotency_field: idempotency_key
+- name: WorkspaceRuntimeTemplateVersion
+  table: workspace_runtime_template_version
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    name:
+      type: str
+      max_length: 120
+    version:
+      type: int
+    repository_version:
+      type: bigint
+      default: 1
+    image_digest:
+      type: str
+      max_length: 71
+      index: true
+    extension_digest:
+      type: str
+      max_length: 71
+      default: ''
+    architectures_json:
+      type: json
+      default: '[]'
+    runtime_defaults_json:
+      type: json
+      default: '{}'
+    template_definition_json:
+      type: json
+      default: '{}'
+    config_schema_version:
+      type: int
+      default: 1
+    volume_schema_version:
+      type: int
+      default: 1
+    min_gateway_version:
+      type: str
+      max_length: 32
+      default: 1.0.0
+    min_agent_version:
+      type: str
+      max_length: 32
+      default: 1.0.0
+    min_protocol_version:
+      type: int
+      default: 1
+    sbom_ref:
+      type: str
+      max_length: 500
+      default: ''
+    signature_ref:
+      type: str
+      max_length: 500
+      default: ''
+    release_key_id:
+      type: str
+      max_length: 128
+      default: ''
+      index: true
+    attestation_hash:
+      type: str
+      max_length: 64
+      'null': true
+      unique: true
+    verified_at:
+      type: datetime
+      'null': true
+      index: true
+    vulnerability_state:
+      type: str
+      max_length: 24
+      default: pending
+      index: true
+    rollout_state:
+      type: str
+      max_length: 24
+      default: draft
+      index: true
+    canary_percent:
+      type: int
+      default: 0
+    rollback_target_id:
+      type: uuid
+      'null': true
+      index: true
+    block_reason:
+      type: str
+      max_length: 500
+      default: ''
+    blocked_at:
+      type: datetime
+      'null': true
+      index: true
+    published_at:
+      type: datetime
+      'null': true
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  unique_together:
+  - - name
+    - version
+  indexes:
+  - fields:
+    - rollout_state
+    - vulnerability_state
+    name: ws_tpl_rollout_vuln_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - name
+    - version
+    - repository_version
+    - image_digest
+    - extension_digest
+    - architectures_json
+    - runtime_defaults_json
+    - template_definition_json
+    - config_schema_version
+    - volume_schema_version
+    - min_gateway_version
+    - min_agent_version
+    - min_protocol_version
+    - sbom_ref
+    - signature_ref
+    - release_key_id
+    - attestation_hash
+    - verified_at
+    - vulnerability_state
+    - rollout_state
+    - canary_percent
+    - rollback_target_id
+    - block_reason
+    - blocked_at
+    - published_at
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - name
+    - version
+    - image_digest
+    - extension_digest
+    - architectures_json
+    - runtime_defaults_json
+    - template_definition_json
+    - config_schema_version
+    - volume_schema_version
+    - min_gateway_version
+    - min_agent_version
+    - min_protocol_version
+    - sbom_ref
+    - signature_ref
+    - release_key_id
+    - attestation_hash
+    - verified_at
+    - vulnerability_state
+    - rollout_state
+    - canary_percent
+    - rollback_target_id
+    - block_reason
+    - blocked_at
+    - published_at
+    filters:
+      name:
+      - eq
+      version:
+      - eq
+      - lt
+      attestation_hash:
+      - eq
+      - is_null
+      vulnerability_state:
+      - eq
+      rollout_state:
+      - eq
+      - in
+      verified_at:
+      - is_null
+    ordering:
+    - name
+    - version
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: repository_version
+      idempotency_field: idempotency_key
+- name: WorkspaceImageBinding
+  table: workspace_image_binding
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      unique: true
+    current_template_id:
+      type: uuid
+      index: true
+    target_template_id:
+      type: uuid
+      'null': true
+      index: true
+    state:
+      type: str
+      max_length: 24
+      default: current
+      index: true
+    current_config_schema_version:
+      type: int
+      default: 1
+    current_volume_schema_version:
+      type: int
+      default: 1
+    target_assigned_at:
+      type: datetime
+      'null': true
+      index: true
+    upgrade_deadline:
+      type: datetime
+      'null': true
+      index: true
+    last_error_code:
+      type: str
+      max_length: 64
+      default: ''
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - state
+    - target_assigned_at
+    name: ws_image_binding_state_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - current_template_id
+    - target_template_id
+    - state
+    - current_config_schema_version
+    - current_volume_schema_version
+    - target_assigned_at
+    - upgrade_deadline
+    - last_error_code
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - current_template_id
+    - target_template_id
+    - state
+    - current_config_schema_version
+    - current_volume_schema_version
+    - target_assigned_at
+    - upgrade_deadline
+    - last_error_code
+    filters:
+      workspace_id:
+      - eq
+      - in
+      current_template_id:
+      - eq
+      - in
+      target_template_id:
+      - is_null
+      state:
+      - eq
+      - in
+    ordering:
+    - updated_at
+    - workspace_id
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceRecoveryPoint
+  table: workspace_recovery_point
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    version:
+      type: bigint
+      default: 1
+    workspace_id:
+      type: uuid
+      index: true
+    source_template_id:
+      type: uuid
+      index: true
+    target_template_id:
+      type: uuid
+      index: true
+    source_image_digest:
+      type: str
+      max_length: 71
+    source_extension_digest:
+      type: str
+      max_length: 71
+      default: ''
+    source_config_schema_version:
+      type: int
+    source_volume_schema_version:
+      type: int
+    volume_ref:
+      type: str
+      max_length: 500
+    recovery_ref:
+      type: str
+      max_length: 500
+      'null': true
+      unique: true
+    git_head:
+      type: str
+      max_length: 64
+      default: ''
+    dirty_hash:
+      type: str
+      max_length: 71
+      default: ''
+    extensions_json:
+      type: json
+      default: '[]'
+    state:
+      type: str
+      max_length: 24
+      default: creating
+      index: true
+    idempotency_key:
+      type: str
+      max_length: 128
+      unique: true
+    migration_attempts:
+      type: int
+      default: 0
+    cleanup_attempts:
+      type: int
+      default: 0
+    error_code:
+      type: str
+      max_length: 64
+      default: ''
+    error_message:
+      type: str
+      max_length: 500
+      default: ''
+    ready_at:
+      type: datetime
+      'null': true
+    applied_at:
+      type: datetime
+      'null': true
+    restored_at:
+      type: datetime
+      'null': true
+    deleted_at:
+      type: datetime
+      'null': true
+      index: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - workspace_id
+    - state
+    name: ws_recovery_workspace_state_idx
+  - fields:
+    - source_template_id
+    - target_template_id
+    name: ws_recovery_template_pair_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - version
+    - workspace_id
+    - source_template_id
+    - target_template_id
+    - source_image_digest
+    - source_extension_digest
+    - source_config_schema_version
+    - source_volume_schema_version
+    - volume_ref
+    - recovery_ref
+    - git_head
+    - dirty_hash
+    - extensions_json
+    - state
+    - idempotency_key
+    - migration_attempts
+    - cleanup_attempts
+    - error_code
+    - error_message
+    - ready_at
+    - applied_at
+    - restored_at
+    - deleted_at
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - source_template_id
+    - target_template_id
+    - source_image_digest
+    - source_extension_digest
+    - source_config_schema_version
+    - source_volume_schema_version
+    - volume_ref
+    - recovery_ref
+    - git_head
+    - dirty_hash
+    - extensions_json
+    - state
+    - migration_attempts
+    - cleanup_attempts
+    - error_code
+    - error_message
+    - ready_at
+    - applied_at
+    - restored_at
+    - deleted_at
+    filters:
+      workspace_id:
+      - eq
+      state:
+      - eq
+      target_template_id:
+      - eq
+      idempotency_key:
+      - eq
+      deleted_at:
+      - is_null
+      recovery_ref:
+      - is_null
+      applied_at:
+      - is_null
+      - lte
+    ordering:
+    - updated_at
+    - workspace_id
+    - applied_at
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceOperation
+  table: workspace_operation
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    actor_user_id:
+      type: int
+      index: true
+    kind:
+      type: str
+      max_length: 24
+      index: true
+    idempotency_key:
+      type: str
+      max_length: 128
+      unique: true
+    state:
+      type: str
+      max_length: 24
+      default: pending
+      index: true
+    expected_workspace_version:
+      type: bigint
+    request_json:
+      type: json
+      default: '{}'
+    result_json:
+      type: json
+      default: '{}'
+    capability_cleanup_state:
+      type: str
+      max_length: 16
+      default: none
+      index: true
+    runtime_start_cleanup_state:
+      type: str
+      max_length: 16
+      default: none
+      index: true
+    error_code:
+      type: str
+      max_length: 64
+      default: ''
+    error_message:
+      type: str
+      max_length: 500
+      default: ''
+    attempts:
+      type: int
+      default: 0
+    version:
+      type: bigint
+      default: 1
+    started_at:
+      type: datetime
+      'null': true
+    completed_at:
+      type: datetime
+      'null': true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - workspace_id
+    - state
+    name: ws_op_workspace_state_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - actor_user_id
+    - kind
+    - idempotency_key
+    - state
+    - expected_workspace_version
+    - request_json
+    - result_json
+    - capability_cleanup_state
+    - runtime_start_cleanup_state
+    - error_code
+    - error_message
+    - attempts
+    - version
+    - started_at
+    - completed_at
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - actor_user_id
+    - kind
+    - state
+    - expected_workspace_version
+    - request_json
+    - result_json
+    - capability_cleanup_state
+    - runtime_start_cleanup_state
+    - error_code
+    - error_message
+    - attempts
+    - started_at
+    - completed_at
+    filters:
+      id:
+      - gt
+      capability_cleanup_state:
+      - eq
+      - in
+      runtime_start_cleanup_state:
+      - eq
+      workspace_id:
+      - eq
+      - in
+      expected_workspace_version:
+      - gt
+      kind:
+      - eq
+      - in
+      state:
+      - eq
+      - in
+      idempotency_key:
+      - eq
+      attempts:
+      - lt
+      updated_at:
+      - lte
+    ordering:
+    - updated_at
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceReservation
+  table: workspace_reservation
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      unique: true
+    pool_id:
+      type: uuid
+      index: true
+    operation_id:
+      type: uuid
+      unique: true
+    state:
+      type: str
+      max_length: 24
+      default: reserved
+      index: true
+    cpu_millicores:
+      type: int
+    memory_bytes:
+      type: bigint
+    disk_bytes:
+      type: bigint
+    disk_inodes:
+      type: bigint
+      default: 100000
+    storage_reservation_id:
+      type: uuid
+      'null': true
+      unique: true
+    storage_allocation_id:
+      type: uuid
+      'null': true
+      unique: true
+    expires_at:
+      type: datetime
+      index: true
+    released_at:
+      type: datetime
+      'null': true
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - pool_id
+    - state
+    name: ws_res_pool_state_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - pool_id
+    - operation_id
+    - state
+    - cpu_millicores
+    - memory_bytes
+    - disk_bytes
+    - disk_inodes
+    - storage_reservation_id
+    - storage_allocation_id
+    - expires_at
+    - released_at
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - pool_id
+    - operation_id
+    - state
+    - cpu_millicores
+    - memory_bytes
+    - disk_bytes
+    - disk_inodes
+    - storage_reservation_id
+    - storage_allocation_id
+    - expires_at
+    - released_at
+    filters:
+      workspace_id:
+      - eq
+      - in
+      pool_id:
+      - eq
+      state:
+      - eq
+    ordering:
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceStorageUsage
+  table: workspace_storage_usage
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    generation:
+      type: bigint
+    logical_bytes:
+      type: bigint
+    physical_bytes:
+      type: bigint
+    inodes:
+      type: bigint
+    measured_at:
+      type: datetime
+      index: true
+    source:
+      type: str
+      max_length: 32
+      default: runtime_agent
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+  unique_together:
+  - - workspace_id
+    - generation
+  indexes:
+  - fields:
+    - workspace_id
+    - generation
+    name: ws_usage_workspace_gen_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    readable_fields:
+    - id
+    - workspace_id
+    - generation
+    - logical_bytes
+    - physical_bytes
+    - inodes
+    - measured_at
+    - source
+    - idempotency_key
+    - created_at
+    writable_fields:
+    - workspace_id
+    - generation
+    - logical_bytes
+    - physical_bytes
+    - inodes
+    - measured_at
+    - source
+    filters:
+      workspace_id:
+      - eq
+      generation:
+      - eq
+      - lt
+      - lte
+      - gte
+      measured_at:
+      - lte
+      - gte
+      idempotency_key:
+      - eq
+    ordering:
+    - generation
+    - measured_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      idempotency_field: idempotency_key
+- name: WorkspaceStorageAccountingOutbox
+  table: workspace_storage_accounting_outbox
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    event_kind:
+      type: str
+      max_length: 24
+      index: true
+    generation:
+      type: bigint
+      default: 0
+    payload_json:
+      type: json
+      default: '{}'
+    state:
+      type: str
+      max_length: 24
+      default: pending
+      index: true
+    attempts:
+      type: int
+      default: 0
+    available_at:
+      type: datetime
+      index: true
+    lease_expires_at:
+      type: datetime
+      'null': true
+      index: true
+    delivered_at:
+      type: datetime
+      'null': true
+    last_error:
+      type: str
+      max_length: 500
+      default: ''
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - state
+    - available_at
+    name: ws_storage_outbox_ready_idx
+  - fields:
+    - workspace_id
+    - event_kind
+    - generation
+    name: ws_storage_outbox_resource_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - event_kind
+    - generation
+    - payload_json
+    - state
+    - attempts
+    - available_at
+    - lease_expires_at
+    - delivered_at
+    - last_error
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - event_kind
+    - generation
+    - payload_json
+    - state
+    - attempts
+    - available_at
+    - lease_expires_at
+    - delivered_at
+    - last_error
+    filters:
+      workspace_id:
+      - eq
+      event_kind:
+      - eq
+      generation:
+      - eq
+      - lte
+      state:
+      - eq
+      - in
+      available_at:
+      - lte
+      idempotency_key:
+      - eq
+    ordering:
+    - available_at
+    - created_at
+    - id
+    max_page_size: 100
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceStorageGovernanceTask
+  table: workspace_storage_governance_task
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    observed_generation:
+      type: bigint
+    state:
+      type: str
+      max_length: 24
+      default: pending
+      index: true
+    reason_dimensions_json:
+      type: json
+      default: '[]'
+    attempts:
+      type: int
+      default: 0
+    available_at:
+      type: datetime
+      index: true
+    notification_sent_at:
+      type: datetime
+      'null': true
+    stop_requested_at:
+      type: datetime
+      'null': true
+    resolved_at:
+      type: datetime
+      'null': true
+    last_error:
+      type: str
+      max_length: 500
+      default: ''
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - state
+    - available_at
+    name: ws_governance_ready_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - owner_user_id
+    - observed_generation
+    - state
+    - reason_dimensions_json
+    - attempts
+    - available_at
+    - notification_sent_at
+    - stop_requested_at
+    - resolved_at
+    - last_error
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - owner_user_id
+    - observed_generation
+    - state
+    - reason_dimensions_json
+    - attempts
+    - available_at
+    - notification_sent_at
+    - stop_requested_at
+    - resolved_at
+    - last_error
+    filters:
+      workspace_id:
+      - eq
+      state:
+      - eq
+      - in
+      available_at:
+      - lte
+      idempotency_key:
+      - eq
+    ordering:
+    - available_at
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceUserAdmission
+  table: workspace_user_admission
+  fields:
+    owner_user_id:
+      type: int
+      primary_key: true
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  access:
+    operations:
+    - get
+    readable_fields:
+    - owner_user_id
+    - created_at
+    - updated_at
+    writable_fields: []
+    filters: {}
+    ordering: []
+    max_page_size: 1
+    scope:
+      kind: plugin
+- name: WorkspaceQuotaLock
+  table: workspace_quota_lock
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    owner_user_id:
+      type: int
+      unique: true
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  access:
+    operations:
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - owner_user_id
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - owner_user_id
+    filters:
+      owner_user_id:
+      - eq
+    ordering:
+    - id
+    max_page_size: 1
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceGitBinding
+  table: workspace_git_binding
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      unique: true
+    project_id:
+      type: uuid
+      index: true
+    code_repository_id:
+      type: uuid
+      index: true
+    provider_kind:
+      type: str
+      max_length: 32
+      default: git
+    https_clone_url:
+      type: str
+      max_length: 500
+      default: ''
+    ssh_clone_url:
+      type: str
+      max_length: 500
+      default: ''
+    interactive_private_key_secret_ref:
+      type: str
+      max_length: 500
+      default: ''
+    interactive_public_key:
+      type: text
+      default: ''
+    interactive_key_fingerprint:
+      type: str
+      max_length: 128
+      default: ''
+    interactive_grant_id:
+      type: uuid
+      'null': true
+      index: true
+    snapshot_private_key_secret_ref:
+      type: str
+      max_length: 500
+      default: ''
+    snapshot_public_key:
+      type: text
+      default: ''
+    snapshot_key_fingerprint:
+      type: str
+      max_length: 128
+      default: ''
+    snapshot_grant_id:
+      type: uuid
+      'null': true
+      index: true
+    ssh_known_hosts_secret_ref:
+      type: str
+      max_length: 500
+      default: ''
+    deploy_key_state:
+      type: str
+      max_length: 24
+      default: pending
+      index: true
+    default_branch:
+      type: str
+      max_length: 255
+      default: main
+    checkout_ref:
+      type: str
+      max_length: 255
+      default: main
+    initial_commit:
+      type: str
+      max_length: 64
+      default: ''
+    last_push_commit:
+      type: str
+      max_length: 64
+      default: ''
+    repository_version:
+      type: bigint
+      default: 1
+    state:
+      type: str
+      max_length: 24
+      default: provisioning
+      index: true
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - project_id
+    - code_repository_id
+    name: ws_git_project_repo_idx
+  access:
+    operations:
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - project_id
+    - code_repository_id
+    - https_clone_url
+    - ssh_clone_url
+    - default_branch
+    - checkout_ref
+    - interactive_private_key_secret_ref
+    - interactive_public_key
+    - interactive_key_fingerprint
+    - interactive_grant_id
+    - snapshot_private_key_secret_ref
+    - snapshot_public_key
+    - snapshot_key_fingerprint
+    - snapshot_grant_id
+    - ssh_known_hosts_secret_ref
+    - deploy_key_state
+    - initial_commit
+    - last_push_commit
+    - repository_version
+    - state
+    - idempotency_key
+    writable_fields:
+    - workspace_id
+    - project_id
+    - code_repository_id
+    - provider_kind
+    - https_clone_url
+    - ssh_clone_url
+    - default_branch
+    - checkout_ref
+    - interactive_private_key_secret_ref
+    - interactive_public_key
+    - interactive_key_fingerprint
+    - interactive_grant_id
+    - snapshot_private_key_secret_ref
+    - snapshot_public_key
+    - snapshot_key_fingerprint
+    - snapshot_grant_id
+    - ssh_known_hosts_secret_ref
+    - deploy_key_state
+    - initial_commit
+    - last_push_commit
+    - state
+    filters:
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+      code_repository_id:
+      - eq
+      state:
+      - eq
+      deploy_key_state:
+      - eq
+      - in
+    ordering:
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: repository_version
+      idempotency_field: idempotency_key
+- name: WorkspaceCredentialGrant
+  table: workspace_credential_grant
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    version:
+      type: bigint
+      default: 1
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    user_id:
+      type: int
+      index: true
+    code_repository_id:
+      type: uuid
+      index: true
+    provider_grant_id:
+      type: uuid
+      'null': true
+      index: true
+    grant_kind:
+      type: str
+      max_length: 24
+    scope:
+      type: str
+      max_length: 64
+    token_hash:
+      type: str
+      max_length: 64
+      unique: true
+    token_hash_prefix:
+      type: str
+      max_length: 16
+    refresh_secret_ref:
+      type: str
+      max_length: 500
+      default: ''
+    lease_id:
+      type: uuid
+    fencing_epoch:
+      type: bigint
+    expires_at:
+      type: datetime
+      index: true
+    residual_until:
+      type: datetime
+      'null': true
+      index: true
+    revoked_at:
+      type: datetime
+      'null': true
+      index: true
+    revoke_reason:
+      type: str
+      max_length: 120
+      default: ''
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - workspace_id
+    - revoked_at
+    name: ws_grant_workspace_idx
+  - fields:
+    - project_id
+    - user_id
+    name: ws_grant_project_user_idx
+  access:
+    operations:
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - version
+    - workspace_id
+    - project_id
+    - user_id
+    - code_repository_id
+    - provider_grant_id
+    - grant_kind
+    - scope
+    - token_hash
+    - token_hash_prefix
+    - refresh_secret_ref
+    - lease_id
+    - fencing_epoch
+    - expires_at
+    - residual_until
+    - revoked_at
+    - revoke_reason
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - project_id
+    - user_id
+    - code_repository_id
+    - provider_grant_id
+    - grant_kind
+    - scope
+    - token_hash
+    - token_hash_prefix
+    - refresh_secret_ref
+    - lease_id
+    - fencing_epoch
+    - expires_at
+    - residual_until
+    - revoked_at
+    - revoke_reason
+    filters:
+      workspace_id:
+      - eq
+      lease_id:
+      - eq
+      token_hash:
+      - eq
+      idempotency_key:
+      - eq
+      revoked_at:
+      - is_null
+    ordering:
+    - id
+    max_page_size: 100
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceCapabilityGrant
+  table: workspace_capability_grant
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    version:
+      type: bigint
+      default: 0
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    user_id:
+      type: int
+      index: true
+    scopes_json:
+      type: json
+      default: '[]'
+    token_hash:
+      type: str
+      max_length: 64
+      unique: true
+    token_hash_prefix:
+      type: str
+      max_length: 16
+    secret_ref:
+      type: str
+      max_length: 500
+    secret_claim_id:
+      type: uuid
+      'null': true
+    secret_claim_generation:
+      type: bigint
+      default: 0
+    secret_deleted_at:
+      type: datetime
+      'null': true
+      index: true
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    lease_id:
+      type: uuid
+      index: true
+    fencing_epoch:
+      type: bigint
+    expires_at:
+      type: datetime
+      index: true
+    revoked_at:
+      type: datetime
+      'null': true
+      index: true
+    revoke_reason:
+      type: str
+      max_length: 120
+      default: ''
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - workspace_id
+    - revoked_at
+    name: ws_cap_workspace_active_idx
+  - fields:
+    - lease_id
+    - fencing_epoch
+    name: ws_cap_lease_epoch_idx
+  access:
+    operations:
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - version
+    - workspace_id
+    - project_id
+    - user_id
+    - scopes_json
+    - token_hash
+    - token_hash_prefix
+    - secret_ref
+    - secret_claim_id
+    - secret_claim_generation
+    - secret_deleted_at
+    - idempotency_key
+    - lease_id
+    - fencing_epoch
+    - expires_at
+    - revoked_at
+    - revoke_reason
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - project_id
+    - user_id
+    - scopes_json
+    - token_hash
+    - token_hash_prefix
+    - secret_ref
+    - lease_id
+    - secret_claim_id
+    - secret_claim_generation
+    - secret_deleted_at
+    - fencing_epoch
+    - expires_at
+    - revoked_at
+    - revoke_reason
+    filters:
+      id:
+      - gt
+      workspace_id:
+      - eq
+      token_hash:
+      - eq
+      secret_ref:
+      - eq
+      secret_claim_generation:
+      - gt
+      secret_deleted_at:
+      - is_null
+      expires_at:
+      - lte
+      idempotency_key:
+      - eq
+      lease_id:
+      - eq
+      fencing_epoch:
+      - eq
+      revoked_at:
+      - is_null
+    ordering:
+    - id
+    max_page_size: 100
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceTrafficUsage
+  table: workspace_traffic_usage
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    pool_id:
+      type: uuid
+      index: true
+    lease_id:
+      type: uuid
+      index: true
+    fencing_epoch:
+      type: bigint
+    placement_version:
+      type: bigint
+    protocol:
+      type: str
+      max_length: 16
+      index: true
+    window_started_at:
+      type: datetime
+      index: true
+    window_ended_at:
+      type: datetime
+      index: true
+    ingress_bytes:
+      type: bigint
+      default: 0
+    egress_bytes:
+      type: bigint
+      default: 0
+    peak_connections:
+      type: int
+      default: 1
+    active_milliseconds:
+      type: bigint
+      default: 0
+    rate_limit_events:
+      type: int
+      default: 0
+    backpressure_milliseconds:
+      type: bigint
+      default: 0
+    abnormal_disconnects:
+      type: int
+      default: 0
+    http_429_count:
+      type: int
+      default: 0
+    http_503_count:
+      type: int
+      default: 0
+    websocket_close_1009_count:
+      type: int
+      default: 0
+    websocket_close_1013_count:
+      type: int
+      default: 0
+    aborted_uploads:
+      type: int
+      default: 0
+    estimated_cost_microunits:
+      type: bigint
+      default: 0
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+  indexes:
+  - fields:
+    - workspace_id
+    - window_started_at
+    name: ws_traffic_workspace_at_idx
+  - fields:
+    - project_id
+    - window_started_at
+    name: ws_traffic_project_at_idx
+  - fields:
+    - pool_id
+    - window_started_at
+    name: ws_traffic_pool_at_idx
+  access:
+    operations:
+    - list
+    - create
+    readable_fields:
+    - id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - pool_id
+    - lease_id
+    - fencing_epoch
+    - placement_version
+    - protocol
+    - window_started_at
+    - window_ended_at
+    - ingress_bytes
+    - egress_bytes
+    - peak_connections
+    - active_milliseconds
+    - rate_limit_events
+    - backpressure_milliseconds
+    - abnormal_disconnects
+    - http_429_count
+    - http_503_count
+    - websocket_close_1009_count
+    - websocket_close_1013_count
+    - aborted_uploads
+    - estimated_cost_microunits
+    - idempotency_key
+    - created_at
+    writable_fields:
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - pool_id
+    - lease_id
+    - fencing_epoch
+    - placement_version
+    - protocol
+    - window_started_at
+    - window_ended_at
+    - ingress_bytes
+    - egress_bytes
+    - peak_connections
+    - active_milliseconds
+    - rate_limit_events
+    - backpressure_milliseconds
+    - abnormal_disconnects
+    - http_429_count
+    - http_503_count
+    - websocket_close_1009_count
+    - websocket_close_1013_count
+    - aborted_uploads
+    - estimated_cost_microunits
+    filters:
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+      idempotency_key:
+      - eq
+    ordering:
+    - window_started_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      idempotency_field: idempotency_key
+- name: WorkspaceInferenceProvider
+  table: workspace_inference_provider
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    name:
+      type: str
+      max_length: 64
+      unique: true
+    protocol:
+      type: str
+      max_length: 32
+    base_url:
+      type: str
+      max_length: 500
+    egress_policy:
+      type: str
+      max_length: 64
+    state:
+      type: str
+      max_length: 24
+      default: disabled
+      index: true
+    timeout_seconds:
+      type: int
+    max_concurrency:
+      type: int
+    max_request_bytes:
+      type: int
+    max_response_bytes:
+      type: int
+    max_stream_seconds:
+      type: int
+    models_json:
+      type: json
+      default: '[]'
+    pricing_json:
+      type: json
+      default: '{}'
+    config_revision:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - state
+    - name
+    name: ws_infer_provider_state_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - name
+    - protocol
+    - base_url
+    - egress_policy
+    - state
+    - timeout_seconds
+    - max_concurrency
+    - max_request_bytes
+    - max_response_bytes
+    - max_stream_seconds
+    - models_json
+    - pricing_json
+    - config_revision
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - name
+    - protocol
+    - base_url
+    - egress_policy
+    - state
+    - timeout_seconds
+    - max_concurrency
+    - max_request_bytes
+    - max_response_bytes
+    - max_stream_seconds
+    - models_json
+    - pricing_json
+    - config_revision
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      name:
+      - eq
+    ordering:
+    - name
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: config_revision
+      idempotency_field: idempotency_key
+- name: WorkspaceInferenceCredential
+  table: workspace_inference_credential
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    provider_id:
+      type: uuid
+      index: true
+    owner_kind:
+      type: str
+      max_length: 16
+      index: true
+    owner_user_id:
+      type: int
+      'null': true
+      index: true
+    secret_ref:
+      type: str
+      max_length: 500
+    state:
+      type: str
+      max_length: 24
+      default: active
+      index: true
+    key_version:
+      type: int
+      default: 0
+    expires_at:
+      type: datetime
+      'null': true
+      index: true
+    revoked_at:
+      type: datetime
+      'null': true
+      index: true
+    last_used_at:
+      type: datetime
+      'null': true
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - provider_id
+    - owner_user_id
+    - state
+    name: ws_infer_credential_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - provider_id
+    - owner_kind
+    - owner_user_id
+    - state
+    - key_version
+    - expires_at
+    - revoked_at
+    - last_used_at
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - provider_id
+    - owner_kind
+    - owner_user_id
+    - secret_ref
+    - state
+    - key_version
+    - expires_at
+    - revoked_at
+    - last_used_at
+    - version
+    filters:
+      provider_id:
+      - eq
+      owner_kind:
+      - eq
+      owner_user_id:
+      - eq
+      - is_null
+      state:
+      - eq
+      - in
+      idempotency_key:
+      - eq
+    ordering:
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceInferencePoolMember
+  table: workspace_inference_pool_member
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    provider_id:
+      type: uuid
+      index: true
+    credential_id:
+      type: uuid
+      unique: true
+    priority:
+      type: int
+      default: 100
+    max_concurrency:
+      type: int
+    rpm_limit:
+      type: int
+      default: 0
+    tpm_limit:
+      type: int
+      default: 0
+    state:
+      type: str
+      max_length: 24
+      default: active
+      index: true
+    cooldown_until:
+      type: datetime
+      'null': true
+      index: true
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - provider_id
+    - state
+    - priority
+    name: ws_infer_pool_select_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - provider_id
+    - credential_id
+    - priority
+    - max_concurrency
+    - rpm_limit
+    - tpm_limit
+    - state
+    - cooldown_until
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - provider_id
+    - credential_id
+    - priority
+    - max_concurrency
+    - rpm_limit
+    - tpm_limit
+    - state
+    - cooldown_until
+    - version
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      provider_id:
+      - eq
+      credential_id:
+      - eq
+    ordering:
+    - priority
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceInferenceSession
+  table: workspace_inference_session
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    provider_id:
+      type: uuid
+      index: true
+    credential_id:
+      type: uuid
+      index: true
+    credential_source:
+      type: str
+      max_length: 16
+    model_id:
+      type: str
+      max_length: 128
+    state:
+      type: str
+      max_length: 24
+      default: active
+      index: true
+    last_activity_at:
+      type: datetime
+      'null': true
+      index: true
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - workspace_id
+    - owner_user_id
+    - last_activity_at
+    name: ws_infer_session_lookup_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - provider_id
+    - credential_id
+    - credential_source
+    - model_id
+    - state
+    - last_activity_at
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - provider_id
+    - credential_id
+    - credential_source
+    - model_id
+    - state
+    - last_activity_at
+    - version
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+      owner_user_id:
+      - eq
+    ordering:
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceInferenceRun
+  table: workspace_inference_run
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    session_id:
+      type: uuid
+      index: true
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    provider_id:
+      type: uuid
+      index: true
+    credential_id:
+      type: uuid
+      index: true
+    pool_member_id:
+      type: uuid
+      'null': true
+      index: true
+    model_id:
+      type: str
+      max_length: 128
+    state:
+      type: str
+      max_length: 24
+      default: queued
+      index: true
+    request_hash:
+      type: str
+      max_length: 64
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    attempt:
+      type: int
+      default: 1
+    started_at:
+      type: datetime
+      'null': true
+    completed_at:
+      type: datetime
+      'null': true
+    error_code:
+      type: str
+      max_length: 64
+      default: ''
+    version:
+      type: bigint
+      default: 1
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - workspace_id
+    - state
+    - created_at
+    name: ws_infer_run_queue_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - session_id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - provider_id
+    - credential_id
+    - pool_member_id
+    - model_id
+    - state
+    - request_hash
+    - idempotency_key
+    - attempt
+    - started_at
+    - completed_at
+    - error_code
+    - version
+    - created_at
+    - updated_at
+    writable_fields:
+    - session_id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - provider_id
+    - credential_id
+    - pool_member_id
+    - model_id
+    - state
+    - request_hash
+    - attempt
+    - started_at
+    - completed_at
+    - error_code
+    - version
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      session_id:
+      - eq
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+    ordering:
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceInferenceReservation
+  table: workspace_inference_reservation
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    run_id:
+      type: uuid
+      unique: true
+    provider_id:
+      type: uuid
+      index: true
+    pool_member_id:
+      type: uuid
+      'null': true
+      index: true
+    credential_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    state:
+      type: str
+      max_length: 24
+      default: reserved
+      index: true
+    expires_at:
+      type: datetime
+      index: true
+    released_at:
+      type: datetime
+      'null': true
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - provider_id
+    - state
+    - expires_at
+    name: ws_infer_reservation_provider_idx
+  - fields:
+    - pool_member_id
+    - state
+    - expires_at
+    name: ws_infer_reservation_pool_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - run_id
+    - provider_id
+    - pool_member_id
+    - credential_id
+    - owner_user_id
+    - state
+    - expires_at
+    - released_at
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - run_id
+    - provider_id
+    - pool_member_id
+    - credential_id
+    - owner_user_id
+    - state
+    - expires_at
+    - released_at
+    - version
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      run_id:
+      - eq
+      provider_id:
+      - eq
+      pool_member_id:
+      - eq
+      - is_null
+      credential_id:
+      - eq
+      expires_at:
+      - lte
+    ordering:
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceInferenceUsage
+  table: workspace_inference_usage
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    run_id:
+      type: uuid
+      index: true
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    owner_user_id:
+      type: int
+      index: true
+    provider_id:
+      type: uuid
+      index: true
+    input_tokens:
+      type: bigint
+      default: 0
+    output_tokens:
+      type: bigint
+      default: 0
+    total_tokens:
+      type: bigint
+      default: 0
+    cost_microunits:
+      type: bigint
+      default: 0
+    provider_usage_id:
+      type: str
+      max_length: 160
+      default: ''
+    attempt:
+      type: int
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+  unique_together:
+  - - run_id
+    - attempt
+  indexes:
+  - fields:
+    - workspace_id
+    - created_at
+    name: ws_infer_usage_workspace_idx
+  access:
+    operations:
+    - list
+    - create
+    readable_fields:
+    - id
+    - run_id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - provider_id
+    - input_tokens
+    - output_tokens
+    - total_tokens
+    - cost_microunits
+    - provider_usage_id
+    - attempt
+    - idempotency_key
+    - created_at
+    writable_fields:
+    - run_id
+    - workspace_id
+    - project_id
+    - owner_user_id
+    - provider_id
+    - input_tokens
+    - output_tokens
+    - total_tokens
+    - cost_microunits
+    - provider_usage_id
+    - attempt
+    filters:
+      run_id:
+      - eq
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+      owner_user_id:
+      - eq
+      idempotency_key:
+      - eq
+    ordering:
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      idempotency_field: idempotency_key
+- name: WorkspaceExtensionSource
+  table: workspace_extension_source
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    name:
+      type: str
+      max_length: 64
+      unique: true
+    state:
+      type: str
+      max_length: 24
+      default: disabled
+      index: true
+    artifact_prefix:
+      type: str
+      max_length: 500
+    public_key_ref:
+      type: str
+      max_length: 500
+    version:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - state
+    - name
+    name: ws_extension_source_state_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - name
+    - state
+    - artifact_prefix
+    - public_key_ref
+    - version
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - name
+    - state
+    - artifact_prefix
+    - public_key_ref
+    - version
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      name:
+      - eq
+    ordering:
+    - name
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version
+      idempotency_field: idempotency_key
+- name: WorkspaceExtensionPolicy
+  table: workspace_extension_policy
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    project_id:
+      type: uuid
+      'null': true
+      unique: true
+    revision:
+      type: bigint
+      default: 1
+    state:
+      type: str
+      max_length: 24
+      default: active
+      index: true
+    extensions_json:
+      type: json
+      default: '[]'
+    idempotency_key:
+      type: str
+      max_length: 160
+      'null': true
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  indexes:
+  - fields:
+    - state
+    - project_id
+    name: ws_extension_policy_scope_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - project_id
+    - revision
+    - state
+    - extensions_json
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - project_id
+    - revision
+    - state
+    - extensions_json
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      project_id:
+      - eq
+      - is_null
+    ordering:
+    - project_id
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: revision
+      idempotency_field: idempotency_key
+- name: WorkspaceExtensionInstallation
+  table: workspace_extension_installation
+  fields:
+    id:
+      type: uuid
+      primary_key: true
+    workspace_id:
+      type: uuid
+      index: true
+    project_id:
+      type: uuid
+      index: true
+    requested_by_user_id:
+      type: int
+      index: true
+    extension_id:
+      type: str
+      max_length: 128
+    version:
+      type: str
+      max_length: 64
+    sha256:
+      type: str
+      max_length: 64
+    artifact_ref:
+      type: str
+      max_length: 500
+    signature_ref:
+      type: str
+      max_length: 500
+    policy_revision:
+      type: bigint
+    state:
+      type: str
+      max_length: 24
+      default: requested
+      index: true
+    error_code:
+      type: str
+      max_length: 64
+      default: ''
+    applied_at:
+      type: datetime
+      'null': true
+    version_lock:
+      type: bigint
+      default: 1
+    idempotency_key:
+      type: str
+      max_length: 160
+      unique: true
+    created_at:
+      type: datetime
+      auto_now_add: true
+    updated_at:
+      type: datetime
+      auto_now: true
+  unique_together:
+  - - workspace_id
+    - extension_id
+  indexes:
+  - fields:
+    - workspace_id
+    - state
+    name: ws_extension_install_state_idx
+  access:
+    operations:
+    - get
+    - list
+    - create
+    - update
+    readable_fields:
+    - id
+    - workspace_id
+    - project_id
+    - requested_by_user_id
+    - extension_id
+    - version
+    - sha256
+    - artifact_ref
+    - signature_ref
+    - policy_revision
+    - state
+    - error_code
+    - applied_at
+    - version_lock
+    - idempotency_key
+    - created_at
+    - updated_at
+    writable_fields:
+    - workspace_id
+    - project_id
+    - requested_by_user_id
+    - extension_id
+    - version
+    - sha256
+    - artifact_ref
+    - signature_ref
+    - policy_revision
+    - state
+    - error_code
+    - applied_at
+    - version_lock
+    filters:
+      idempotency_key:
+      - eq
+      state:
+      - eq
+      - in
+      workspace_id:
+      - eq
+      project_id:
+      - eq
+      extension_id:
+      - eq
+    ordering:
+    - extension_id
+    - created_at
+    - id
+    max_page_size: 500
+    scope:
+      kind: plugin
+    concurrency:
+      version_field: version_lock
+      idempotency_field: idempotency_key
+permissions:
+- permission: plugin.api:training-core.training.code_repository.editor_binding
+  purpose:
+    zh-CN: 为私有编辑读取当前受权的项目仓库绑定
+    en: Read the currently authorized project repository binding for private editing
+  effect:
+    zh-CN: 仅当前写成员及原项目范围可选择已就绪托管仓库，不自动创建占位仓库
+    en: Only current writing members within the original project scope can select a ready managed repository without creating
+      a placeholder repository
+- permission: plugin.api:training-core.training.code_repository.provisioning_spec
+  purpose:
+    zh-CN: 读取Core已授权仓库请求的当前执行规格
+    en: Read the current execution specification of a Core-authorized repository request
+  effect:
+    zh-CN: 由可信用户和项目委托绑定原操作版本，不接受自报管理员身份
+    en: Bind the original operation revision to a trusted user and project delegation without claimed administrator status
+- permission: plugin.api:training-core.training.project.code_access
+  purpose:
+    zh-CN: 在创建和打开编辑会话前核对当前代码写权限
+    en: Verify current code editing access before creating or opening editor sessions
+  effect:
+    zh-CN: 只读取目标用户的项目代码写权限和版本，不继承系统管理员角色
+    en: Read only the target user's project code editing permission and version without inheriting system administrator roles
+- permission: event.subscribe
+  purpose:
+    zh-CN: 接收项目成员变更以同步代码仓库权限
+    en: Receive project membership changes to synchronize repository access
+  effect:
+    zh-CN: 仅接受 training-core 发布的项目成员事件并派发本插件 Worker
+    en: Accept only project membership events from training-core and enqueue this plugin's worker
+- permission: plugin.api:training-core.training.project.scm_membership
+  purpose:
+    zh-CN: 为代码仓库同步读取最新项目成员角色
+    en: Read the latest project role for repository membership synchronization
+  effect:
+    zh-CN: 仅返回目标项目和用户的角色及单调成员版本，不继承管理员权限
+    en: Return only the target project and user role with a monotonic membership version without inheriting administrator
+      privileges
+- permission: plugin.api:training-core.training.project.scm_members
+  purpose:
+    zh-CN: 初始化与恢复代码仓库成员同步目录
+    en: Initialize and recover the repository membership directory
+  effect:
+    zh-CN: 仅读取项目成员ID和版本以派发本插件Worker，不回显用户资料
+    en: Read only project member IDs and version to enqueue this plugin's workers without exposing user profiles
+- permission: plugin.storage.read
+  purpose:
+    zh-CN: 为已签名的工作区扩展签发受限下载 URL
+    en: Issue bounded download URLs for signed Workspace extensions
+  effect:
+    zh-CN: 只读取本插件对象存储命名空间
+    en: Reads only this plugin object-storage namespace
+- permission: plugin.storage.write
+  purpose:
+    zh-CN: 把 Worker 已验签的 VSIX 制品写入插件私有暂存区
+    en: Write worker-verified VSIX artifacts to the plugin-private staging area
+  effect:
+    zh-CN: 仅允许内容寻址的受管扩展暂存对象；不能写入 Workspace 卷或其他插件存储
+    en: Only content-addressed managed extension staging objects may be written; Workspace volumes and other plugin storage
+      remain inaccessible
+- permission: database.read
+  purpose:
+    zh-CN: 读取插件自有 Workspace 控制面事实
+    en: Read plugin-owned Workspace control-plane facts
+  effect:
+    zh-CN: 可读取本插件数据表
+    en: Can read this plugin's database tables
+- permission: database.write
+  purpose:
+    zh-CN: 写入 Workspace 状态、操作和短期授权元数据
+    en: Write Workspace state
+    operations: null
+    and temporary grant metadata: null
+  effect:
+    zh-CN: 可写入本插件数据表
+    en: Can write this plugin's database tables
+- permission: plugin.api
+  purpose:
+    zh-CN: 调用受权的 Git Provider 与训练公共插件 API
+    en: Call authorized Git provider and training plugin APIs
+  effect:
+    zh-CN: 仅能调用 manifest 声明的跨插件操作
+    en: Can only call cross-plugin operations declared by the manifest
+- permission: plugin.invocation.delegate
+  purpose:
+    zh-CN: 为后台存储核算、仓库读取和训练提交接续签发短期用户委托
+    en: Issue short-lived user delegations for storage accounting
+    repository reads and training submission continuations: null
+  effect:
+    zh-CN: 绑定本插件持久操作的用户项目与固定Core API，训练接续仅允许快照创建读取和任务提交，最长五分钟且不继承管理员身份
+    en: Bind the persisted operation's user and project to fixed Core APIs; training continuations permit only snapshot creation
+    snapshot reads and job submission for at most five minutes without inheriting administrator identity: null
+- permission: api.route
+  purpose:
+    zh-CN: 注册 Workspace 管理路由和由能力令牌自认证的 Git 凭据路由
+    en: Register Workspace management routes and the capability-authenticated Git credential route
+  effect:
+    zh-CN: 公开路由仍必须在插件内校验 Workspace capability token
+    en: Public routes must still validate a Workspace capability token inside the plugin
+- permission: frontend.page
+  purpose:
+    zh-CN: 注册训练代码工作区页面
+    en: Register the training code workspace page
+  effect:
+    zh-CN: 页面仅通过宿主注入的 HTTP 客户端访问插件管理 API，并通过 Gateway 兑换 IDE 会话
+    en: The page uses the host-injected HTTP client for management APIs and exchanges IDE sessions through the Gateway
+- permission: frontend.widget
+  purpose:
+    zh-CN: 在训练项目概览中注册按权限收敛的工作区摘要
+    en: Register the permission-aware Workspace summary in the training project overview
+  effect:
+    zh-CN: 组件只展示当前最终用户有权看到的工作区状态，不暴露其他用户的私有会话
+    en: The component only shows Workspace state visible to the final user and never exposes another user's private session
+- permission: plugin.secret.write
+  purpose:
+    zh-CN: 为 Runtime 创建和撤销只读 Workspace capability Secret 文件引用
+    en: Create and revoke read-only Workspace capability Secret file references for runtimes
+  effect:
+    zh-CN: 明文只在签发调用内存在，数据库仅保存 hash 和 SecretRef
+    en: Plaintext exists only during issuance while the database stores only a hash and SecretRef
+- permission: plugin.secret.read
+  purpose:
+    zh-CN: 在受控 Worker 中验证扩展签名并复用同次启动已认领的会话凭据
+    en: Verify extension signatures and recover the claimed credential for the same runtime start in bounded workers
+  effect:
+    zh-CN: 仅读取本插件受控命名空间，凭据明文不返回用户或插件 API、不写入日志
+    en: Resolves only plugin-owned namespaces and never returns credential plaintext to users or plugin APIs or logs
+- permission: plugin.secret.delegate
+  purpose:
+    zh-CN: 把单次训练提交的短期只读 Git Secret 定向委托给 training-core
+    en: Delegate a short-lived read-only Git Secret for one submission to training-core
+  effect:
+    zh-CN: 快照仅复制最多五分钟的只读副本并保留本人的长期密钥，期限持久化且重试不续期；插件间不传递明文
+    en: Snapshot delegation copies a read-only credential for at most five minutes while preserving the owner's long-lived
+      key; persisted expiry is not extended by retries and no plaintext crosses plugins
+- permission: plugin.api:training-core.training.project.access
+  purpose:
+    zh-CN: 解析最终用户在训练项目中的成员角色
+    en: Resolve the final user's training project role
+  effect:
+    zh-CN: 仅返回项目 ID 和 member/admin/owner 角色
+    en: Returns only the project ID and member/admin/owner role
+- permission: plugin.api:training-core.training.project.list
+  purpose:
+    zh-CN: 列出最终用户可见的训练项目以选择工作区上下文
+    en: List training projects visible to the final user for workspace context selection
+  effect:
+    zh-CN: 仅返回当前用户已获授权项目的公开摘要，不读取成员或资源池明细
+    en: Returns only public summaries for projects authorized to the current user without member or pool details
+- permission: plugin.api:training-core.training.code_repository.register_managed
+  purpose:
+    zh-CN: 把 Workspace 托管仓库外部 clone URL 登记到训练代码目录
+    en: Register the managed Workspace clone URL in the training code catalog
+  effect:
+    zh-CN: 仅能幂等登记调用方选择的仓库 UUID
+    en: Can only idempotently register the caller-selected repository UUID
+- permission: plugin.api:training-core.training.code_snapshot.source_spec
+  purpose:
+    zh-CN: 核对Core快照的受权只读凭据意图
+    en: Read the authorized Core snapshot source intent
+  effect:
+    zh-CN: 准备阶段核对当前用户权限，回收阶段只读取持久清理意图，不读取凭据明文
+    en: Recheck user access for setup and persisted cleanup intent for cleanup without exposing credential plaintext
+- permission: plugin.api:training-core.training.code_snapshot.create
+  purpose:
+    zh-CN: 按工作区已推送的完整 commit 创建不可变代码版本归档
+    en: Create an immutable code version archive from the workspace's pushed commit
+  effect:
+    zh-CN: 只能以最终用户身份为本项目托管仓库创建快照
+    en: Can only create snapshots for the managed project repository as the final user
+- permission: plugin.api:training-core.training.code_snapshot.get
+  purpose:
+    zh-CN: 查询本次训练提交对应代码版本的物化状态
+    en: Read materialization state for the code version used by this submission
+  effect:
+    zh-CN: 仅返回最终用户有权项目的版本元数据
+    en: Returns version metadata only for projects visible to the final user
+- permission: plugin.api:training-core.training.code_upload.prepare
+  purpose:
+    zh-CN: 为已保存的 dirty 工作树签发目标受限的 S3存储 直传地址
+    en: Issue a target-limited direct S3 storage upload URL for a saved dirty working tree
+  effect:
+    zh-CN: 仅能以最终用户身份在当前项目预留内容哈希和大小固定的上传包
+    en: Can only reserve a content-hash and size-bound upload package in the current project as the final user
+- permission: plugin.api:training-core.training.code_upload.complete
+  purpose:
+    zh-CN: 确认当前项目 dirty 代码包直传完成并创建上传版本
+    en: Confirm the current project's dirty code upload and create an upload version
+  effect:
+    zh-CN: training-core 重新校验项目归属、对象大小和 SHA-256
+    en: training-core revalidates project ownership
+    object size: null
+    and SHA-256: null
+- permission: plugin.api:training-core.training.job.submit
+  purpose:
+    zh-CN: 用已就绪的不可变代码版本提交训练任务
+    en: Submit a training job with a ready immutable code version
+  effect:
+    zh-CN: training-core 继续校验项目角色、实验、环境、预算、幂等键和版本归属
+    en: training-core still validates project role
+    experiment: null
+    environment: null
+    budget: null
+    idempotency: null
+    and version ownership: null
+- permission: plugin.api:training-core.training.storage.reserve
+  purpose:
+    zh-CN: 为 Workspace 卷原子预留用户和项目存储额度
+    en: Atomically reserve user and project storage quota for workspace volumes
+  effect:
+    zh-CN: 仅能预留 training-workspace 拥有的 Workspace 卷
+    en: Can reserve only training-workspace-owned workspace volumes
+- permission: plugin.api:training-core.training.storage.commit
+  purpose:
+    zh-CN: 把 Workspace 卷预留提交为活动分配
+    en: Commit workspace volume reservations as active allocations
+  effect:
+    zh-CN: 仅能提交同一 Workspace 身份的有效预留
+    en: Can commit only a valid reservation for the same workspace identity
+- permission: plugin.api:training-core.training.storage.release
+  purpose:
+    zh-CN: 删除或回滚 Workspace 时释放中心存储分配
+    en: Release central storage allocations when workspaces are deleted or rolled back
+  effect:
+    zh-CN: 仅能释放同一 Workspace 身份绑定的预留
+    en: Can release only reservations bound to the same workspace identity
+- permission: plugin.api:training-core.training.storage.publish
+  purpose:
+    zh-CN: 发布 Agent 实测的 Workspace 卷用量
+    en: Publish agent-measured workspace volume usage
+  effect:
+    zh-CN: 必须绑定 allocation、单调 generation 和完整物理/逻辑事实
+    en: Requires an allocation
+    monotonic generation: null
+    and complete physical/logical facts: null
+- permission: plugin.api:training-core.training.storage.summary
+  purpose:
+    zh-CN: 在启动、上传和快照前读取事务一致的存储汇总
+    en: Read transactionally consistent storage summaries before start
+    upload: null
+    and snapshot: null
+  effect:
+    zh-CN: 仅返回当前 Workspace、用户和项目的额度摘要
+    en: Returns quota summaries only for the current workspace
+    user: null
+    and project: null
+- permission: scm.provider.use
+  purpose:
+    zh-CN: 通过宿主中性 SCM Provider 创建仓库并签发短期凭据
+    en: Create repositories and issue short-lived credentials through the neutral host SCM provider
+  effect:
+    zh-CN: 宿主注入可信调用插件身份，不暴露 provider 实现
+    en: The host injects the trusted caller identity without exposing the provider implementation
+- permission: worker.enqueue
+  purpose:
+    zh-CN: 在数据库事务提交后投递 Workspace 生命周期操作
+    en: Enqueue Workspace lifecycle operations after commit
+  effect:
+    zh-CN: 仅投递 training_workspace.* 任务
+    en: Enqueues only training_workspace.* tasks
+- permission: worker.handler
+  purpose:
+    zh-CN: 注册有界的 Workspace maintenance、镜像迁移、Runtime 租约续期与流量聚合 worker
+    en: Register bounded Workspace maintenance
+    image-migration: null
+    Runtime lease-renewal: null
+    and traffic aggregation workers: null
+  effect:
+    zh-CN: 仅处理生命周期推进、停止卷迁移、当前活动绑定续期和幂等流量窗口入库
+    en: Handles only lifecycle progression
+    stopped-volume migration: null
+    current-binding renewal: null
+    and idempotent traffic-window persistence: null
+- permission: plugin.scheduler.register
+  purpose:
+    zh-CN: 分别按 60 秒和 30 秒投递单实例维护与续期扫描
+    en: Enqueue single-instance maintenance and renewal scans every 60 and 30 seconds
+  effect:
+    zh-CN: 调度器只入队短任务，不执行 Runtime IO
+    en: The scheduler only enqueues bounded work and performs no Runtime IO
+- permission: plugin.scheduler.manage
+  purpose:
+    zh-CN: 插件禁用时注销维护调度
+    en: Unregister maintenance scheduling when the plugin is disabled
+  effect:
+    zh-CN: 仅管理本插件维护任务
+    en: Manages only this plugin's maintenance job
+- permission: setting.define
+  purpose:
+    zh-CN: 声明 Workspace 数量限制、RecoveryPoint 保留策略与流量价格
+    en: Define Workspace limits
+    RecoveryPoint retention policy: null
+    and traffic pricing: null
+  effect:
+    zh-CN: 管理员可调整 admission、清理和流量估价策略，普通用户不能覆盖
+    en: Administrators can adjust admission
+    cleanup: null
+    and traffic-estimation policy while ordinary users cannot override it: null
+- permission: setting.read
+  purpose:
+    zh-CN: 读取本插件声明的 Workspace admission 与维护策略
+    en: Read this plugin's declared Workspace admission and maintenance policies
+  effect:
+    zh-CN: 仅读取 training-workspace 自有设置，不访问其他插件设置
+    en: Reads only training-workspace settings and cannot access settings owned by other plugins
+- permission: runtime.read
+  purpose:
+    zh-CN: 读取管理员允许使用的脱敏 Runtime Pool 目录
+    en: Read the sanitized Runtime Pool catalog allowed by administrators
+  effect:
+    zh-CN: 不返回 Host、节点、endpoint 或 fencing 权威事实
+    en: Does not return Host
+    node: null
+    endpoint: null
+    or authoritative fencing facts: null
+- permission: runtime.lease.read
+  purpose:
+    zh-CN: 签发 Git 凭据前读取活动 Runtime lease 与 fencing epoch 摘要
+    en: Read the active Runtime lease and fencing epoch summary before issuing Git credentials
+  effect:
+    zh-CN: 仅返回 lease ID、epoch、placement version 和过期时间
+    en: Returns only lease ID
+    epoch: null
+    placement version: null
+    and expiry: null
+- permission: runtime.control
+  purpose:
+    zh-CN: 通过宿主中性 Runtime Port 准备、启动、续期和停止工作区
+    en: Prepare
+    start: null
+    renew: null
+    and stop workspaces through the neutral host Runtime Port: null
+  effect:
+    zh-CN: 插件不能指定物理 Host、节点、endpoint 或读取 Secret 明文
+    en: The plugin cannot select physical hosts
+    nodes: null
+    endpoints: null
+    or read Secret plaintext: null
+- permission: runtime.release.verify
+  purpose:
+    zh-CN: 由宿主验证 code-server Runtime 镜像发布签名、SBOM 和漏洞扫描证明
+    en: Ask the host to verify code-server Runtime image signatures
+    SBOMs: null
+    and vulnerability attestations: null
+  effect:
+    zh-CN: 插件不能自行标记发布为可信，仅能保存宿主返回的验签结果
+    en: The plugin cannot mark a release trusted and may only store host-verified provenance
+- permission: runtime.volume.migrate
+  purpose:
+    zh-CN: 在当前 Runtime Placement 上创建 RecoveryPoint、执行版本化卷迁移、失败恢复和受保留策略约束的清理
+    en: Create RecoveryPoints
+    run versioned volume migrations: null
+    restore failures: null
+    and perform retention-governed cleanup on the current Runtime Placement: null
+  effect:
+    zh-CN: 插件只提交逻辑 Workspace、schema 和既有 RecoveryPoint 引用，宿主隐藏并校验物理 Host、路径和控制隧道
+    en: The plugin submits only logical Workspace
+    schema: null
+    and an existing RecoveryPoint reference while the host hides and validates physical hosts: null
+    paths: null
+    and control tunnels: null
+- permission: runtime.volume.delete
+  purpose:
+    zh-CN: 在工作区已停止且无活动租约后删除其受管持久卷
+    en: Delete a managed persistent volume only after its workspace is stopped and has no active lease
+  effect:
+    zh-CN: 插件只能指定自身工作区的逻辑卷引用；宿主校验归属、Placement 与控制隧道，插件不能访问物理路径或 Docker 卷名
+    en: The plugin may only provide its workspace logical volume reference; the host verifies ownership
+    placement: null
+    and control tunnel while hiding physical paths and Docker volume names: null
+- permission: runtime.ticket.issue
+  purpose:
+    zh-CN: 为已授权用户签发最长 60 秒的一次性 IDE 会话票据
+    en: Issue a one-time IDE session ticket lasting at most 60 seconds for an authorized user
+  effect:
+    zh-CN: 宿主从当前活动 lease 构造票据，插件不能指定 epoch、Placement、Host 或路由
+    en: The host builds the ticket from the active lease; the plugin cannot choose epoch
+    Placement: null
+    Host: null
+    or route: null
+- permission: llm.relay.ticket
+  purpose:
+    zh-CN: 为推理 Broker 签发绑定供应商与工作区的宿主中转会话票据
+    en: Issue a host LLM relay session ticket bound to provider and workspace for the inference Broker
+  effect:
+    zh-CN: 上游 API 密钥明文不出宿主；票据绑定供应商、最终用户与工作区且短期有效
+    en: The upstream API key never leaves the host; the ticket is bound to provider
+    final user and workspace and is short-lived: null
+- permission: runtime.event.consume
+  purpose:
+    zh-CN: 消费本插件拥有的工作区 Runtime 活动、训练提交与流量窗口事件
+    en: Consume Runtime activity
+    training submission: null
+    and traffic-window events for workspaces owned by this plugin: null
+  effect:
+    zh-CN: 宿主按 Placement 归属路由并校验 lease、fencing 与流量时间窗，插件不能订阅其他所有者
+    en: The host routes by Placement ownership and validates lease
+    fencing: null
+    and traffic windows; the plugin cannot subscribe to another owner: null
+- permission: audit.define
+  purpose:
+    zh-CN: 声明 Workspace 生命周期和凭据审计动作
+    en: Declare Workspace lifecycle and credential audit actions
+  effect:
+    zh-CN: 审计目录可识别本插件动作
+    en: The audit catalog can identify this plugin's actions
+- permission: audit.write
+  purpose:
+    zh-CN: 记录 Workspace 敏感操作结果
+    en: Record sensitive Workspace operation results
+  effect:
+    zh-CN: 记录最终用户、项目、资源和脱敏结果
+    en: Records final user
+    project: null
+    resource: null
+    and redacted results: null
+- permission: notification.send
+  purpose:
+    zh-CN: 向工作区所有者发送限流与异常流量通知
+    en: Notify the Workspace owner about rate limiting and anomalous traffic
+  effect:
+    zh-CN: 只发送工作区异常摘要，不包含 Host、路径、Token 或流量正文
+    en: Sends only a Workspace anomaly summary without Host details
+    paths: null
+    tokens: null
+    or payload content: null
+- permission: permission.define
+  purpose:
+    zh-CN: 声明 Workspace 用户权限
+    en: Define Workspace user permissions
+  effect:
+    zh-CN: 权限覆盖 Workspace 读取、操作以及系统管理员的 Runtime 模板发布
+    en: Permissions cover Workspace access and system-admin Runtime template publishing
+permission_items:
+- permission: workspace.read
+  translate: 查看训练工作区
+  description:
+    zh-CN: 查看有权项目中的 Runtime Pool 和本人 Workspace
+    en: View Training Workspaces
+    ja: 訓練ワークスペースの閲覧
+    zh-TW: 檢視訓練工作區
+  risk_level: read
+  label:
+    zh-CN: 查看训练工作区
+    en: View Training Workspaces
+    ja: 訓練ワークスペースの閲覧
+    zh-TW: 檢視訓練工作區
+- permission: workspace.write
+  translate: 操作训练工作区
+  description:
+    zh-CN: 创建、启动和停止本人 Workspace
+    en: Operate Training Workspaces
+    ja: 訓練ワークスペースの操作
+    zh-TW: 操作訓練工作區
+  risk_level: write
+  label:
+    zh-CN: 操作训练工作区
+    en: Operate Training Workspaces
+    ja: 訓練ワークスペースの操作
+    zh-TW: 操作訓練工作區
+- permission: workspace.template.manage
+  translate: 管理工作区 Runtime 模板
+  description:
+    zh-CN: 登记、灰度、发布、阻断和回滚受签名保护的 code-server Runtime 模板
+    en: Manage Runtime Templates
+    ja: ワークスペーステンプレート管理
+    zh-TW: 管理工作區 Runtime 範本
+  risk_level: admin
+  label:
+    zh-CN: 管理工作区 Runtime 模板
+    en: Manage Runtime Templates
+    ja: ワークスペーステンプレート管理
+    zh-TW: 管理工作區 Runtime 範本
+- permission: workspace.inference.use
+  translate: 使用工作区受管 AI 模型
+  description:
+    zh-CN: 在有权 Workspace 中使用管理员模型池或本人 BYOK 模型。
+    en: Use Managed AI Models
+    ja: 管理 AI モデルの利用
+    zh-TW: 使用工作區受管 AI 模型
+  risk_level: read
+  label:
+    zh-CN: 使用工作区受管 AI 模型
+    en: Use Managed AI Models
+    ja: 管理 AI モデルの利用
+    zh-TW: 使用工作區受管 AI 模型
+- permission: workspace.inference.usage.read
+  translate: 查看工作区 AI 用量
+  description:
+    zh-CN: 查看本人 Workspace 的会话与令牌用量摘要；管理员可查看有权项目汇总。
+    en: View Workspace AI Usage
+    ja: ワークスペース AI 利用量閲覧
+    zh-TW: 檢視工作區 AI 用量
+  risk_level: read
+  label:
+    zh-CN: 查看工作区 AI 用量
+    en: View Workspace AI Usage
+    ja: ワークスペース AI 利用量閲覧
+    zh-TW: 檢視工作區 AI 用量
+- permission: workspace.inference.manage
+  translate: 管理工作区 AI 模型池
+  description:
+    zh-CN: 管理 Provider、模型策略、平台密钥池、并发限制和用量治理。
+    en: Manage Workspace AI Pools
+    ja: ワークスペース AI モデルプール管理
+    zh-TW: 管理工作區 AI 模型池
+  risk_level: admin
+  label:
+    zh-CN: 管理工作区 AI 模型池
+    en: Manage Workspace AI Pools
+    ja: ワークスペース AI モデルプール管理
+    zh-TW: 管理工作區 AI 模型池
+- permission: workspace.extension.install
+  translate: 安装允许的工作区扩展
+  description:
+    zh-CN: 仅能请求当前策略允许的扩展，不能提交任意 VSIX 或扩展 URL。
+    en: Install Workspace Extensions
+    ja: ワークスペース拡張のインストール
+    zh-TW: 安裝工作區擴充功能
+  risk_level: write
+  label:
+    zh-CN: 安装允许的工作区扩展
+    en: Install Workspace Extensions
+    ja: ワークスペース拡張のインストール
+    zh-TW: 安裝工作區擴充功能
+- permission: workspace.extension.manage
+  translate: 管理工作区扩展策略
+  description:
+    zh-CN: 管理受信扩展源、默认扩展、允许列表、禁止项与策略修订。
+    en: Manage Extension Policies
+    ja: ワークスペース拡張ポリシー管理
+    zh-TW: 管理工作區擴充策略
+  risk_level: admin
+  label:
+    zh-CN: 管理工作区扩展策略
+    en: Manage Extension Policies
+    ja: ワークスペース拡張ポリシー管理
+    zh-TW: 管理工作區擴充策略
+settings:
+- key: max_workspaces_per_user
+  label: 每用户最多保留 Workspace 数
+  description: 未删除 Workspace 总数上限
+  type: int
+  default: 10
+  ui:
+    component: number
+    component_props:
+      min: 1
+      max: 1000
+      step: 1
+    required: true
+    order: 1
+- key: max_running_workspaces_per_user
+  label: 每用户最多同时运行 Workspace 数
+  description: 包含排队、启动及停止中的运行槽位上限
+  type: int
+  default: 1
+  ui:
+    component: number
+    component_props:
+      min: 1
+      max: 1000
+      step: 1
+    required: true
+    order: 2
+- key: allowed_runtime_target_kinds
+  label: Workspace 允许的运行位置
+  description: 至少选择一项 Pool 类型
+  type: list
+  default:
+  - dedicated_hosts
+  ui:
+    component: select
+    required: true
+    component_props:
+      multiple: true
+      chips: true
+      closable-chips: true
+    validation_source:
+      plugin_id: training-workspace
+      api: workspace.settings.runtime_pool_policy.validate
+    options:
+    - title: 面板本机
+      value: panel_local
+    - title: 独立 Runtime Host
+      value: dedicated_hosts
+    - title: 指定节点
+      value: fixed_node
+    - title: 节点集群
+      value: node_group
+    order: 3
+- key: default_runtime_pool_id
+  label: Workspace 默认 Runtime Pool
+  description: 须属于允许类型且可用的 Pool UUID
+  type: str
+  default: ''
+  verify: ^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})?$
+  use_verify: true
+  ui:
+    component: text
+    order: 4
+    validation_source:
+      plugin_id: training-workspace
+      api: workspace.settings.runtime_pool_policy.validate
+- key: allow_project_pool_selection
+  label: 允许项目管理员选择 Runtime Pool
+  description: 未开启时所有成员统一使用默认 Pool
+  type: bool
+  default: false
+  ui:
+    component: switch
+    order: 5
+    validation_source:
+      plugin_id: training-workspace
+      api: workspace.settings.runtime_pool_policy.validate
+- key: workspace_public_origin
+  label: Workspace 公共访问 Origin
+  description: IDE 访问基础 Origin，请勿填写随机端口
+  type: str
+  default: https://panel.example.test
+  ui:
+    component: text
+    required: true
+    order: 10
+- key: workspace_public_url_style
+  label: Workspace 公共 URL 风格
+  description: ''
+  type: str
+  default: base_path
+  ui:
+    component: select
+    required: true
+    options:
+    - title: 独立子域名
+      value: subdomain
+    - title: Panel Base URL 路径
+      value: base_path
+    order: 11
+- key: workspace_public_base_path
+  label: Workspace Base URL 路径
+  description: 仅 base_path 风格生效，需与 Gateway/Nginx 部署路径一致
+  type: str
+  default: /panel/plugins/training
+  ui:
+    component: text
+    order: 12
+- key: recovery_retention_days
+  label: RecoveryPoint 最短保留天数
+  description: 已迁移旧恢复点超出该天数后允许清理
+  type: int
+  default: 30
+  ui:
+    component: number
+    component_props:
+      min: 1
+      max: 3650
+      step: 1
+    order: 10
+- key: recovery_keep_versions
+  label: 每工作区保留 RecoveryPoint 数
+  description: 至少保留的最近成功恢复点数量
+  type: int
+  default: 3
+  ui:
+    component: number
+    component_props:
+      min: 1
+      max: 100
+      step: 1
+    order: 20
+- key: traffic_ingress_gib_cost_microunits
+  label: 入站流量每 GiB 计费微单位
+  description: 仅用于用量估算，0 表示不计费
+  type: int
+  default: 0
+  ui:
+    component: number
+    component_props:
+      min: 0
+      max: 1000000000000
+      step: 1
+    order: 30
+- key: traffic_egress_gib_cost_microunits
+  label: 出站流量每 GiB 计费微单位
+  description: 仅用于用量估算，0 表示不计费
+  type: int
+  default: 0
+  ui:
+    component: number
+    component_props:
+      min: 0
+      max: 1000000000000
+      step: 1
+    order: 40
+- key: allow_portable_e2e_http
+  label: 本机集成测试允许 HTTP Git
+  description: 仅用于本机 Docker 集成测试，生产环境请关闭
+  type: bool
+  default: false
+  ui:
+    component: switch
+    order: 999
+docs:
+  directory: docs/help
+  group:
+    id: training-platform
+    title:
+      zh-CN: 训练平台
+      en-US: Training Platform
+      en: Training Platform
+    icon: mdi-school-outline
+    order: 123
+  required_permissions:
+  - plugin.training-workspace.workspace.read
+security_matrix:
+- id: training_workspace.tunnel_bridge_cleanup
+  area: training_workspace
+  surface: workspace-scoped stream admission, bounded port refresh, half-close and cancellation-safe cleanup
+  required_permissions:
+  - runtime.connect
+  must_cover:
+  - 活跃TCP客户端不会阻塞监听器关闭
+  - 单工作区移除或替换不会中断其他工作区
+  - 旧fencing移除拒绝且保持当前连接
+  - 锁内重新校验绑定和关闭状态
+  - 取消转发任务有界释放writer及stream
+  - 并发关闭共享清理任务且取消调用者或远端EOF不遗留连接
+  - 慢OPEN不阻断同Host控制消息及保活
+  - 端口检查受Host并发预算和超时限制且超时归还配额
+  - 旧端口仍有监听时不误连且建连后换代或注销拒绝旧数据
+  - 本地拒绝及数据失败与远端关闭均由Host等待同次清理且通知恰好一次
+  - 入口双向EOF传递且客户端半关闭后保留上游响应
+- id: training_workspace.training_continuation
+  area: training_workspace
+  surface: owner-bound persisted training operation and delegated three-step Core continuation
+  required_permissions:
+  - plugin.api
+  - plugin.invocation.delegate
+  - database.read
+  must_cover:
+  - 持久操作必须running且属于本人会话和原项目
+  - 每次调用重读本地事实不信任请求体用户与管理员标志
+  - 固定快照创建读取和任务提交三个API及五分钟项目用户作用域
+  - 委托签发后取消或版本变化不继续调用
+  - 仓库提交快照和训练配置不得替换原意图
+  - 永久快照拒绝转失败且临时依赖故障保留重试
+  - 不回显委托引用或凭据明文
+- id: training_workspace.snapshot_credential_delegation
+  area: training_workspace
+  surface: read-only source credential delegation with retained original and persisted fixed lifetime
+  required_permissions:
+  - plugin.secret.delegate
+  - database.read
+  - database.write
+  - plugin.api
+  must_cover:
+  - 委托只读快照密钥而非交互写密钥
+  - 保留长期源密钥不因归档被消耗
+  - 本人会话与训练操作项目仓库提交同意图校验
+  - 当前代码写权限复查且不接受管理员自报
+  - 首次期限在外部副作用前持久化且重试不延长
+  - 委托回执目标用途期限与类型严格匹配
+  - 错误及公开结果不含明文密钥或委托令牌
+- id: training_workspace.private_editor_repository
+  area: training_workspace
+  surface: project repository selection, private session binding and existing-code preservation
+  required_permissions:
+  - plugin.api
+  - plugin.invocation.delegate
+  - scm.provider.use
+  - database.read
+  - database.write
+  must_cover:
+  - 仓库选择只从Core当前受权事实读取
+  - 当前项目写成员而非系统管理员继承获得编辑权
+  - 多仓库不任意选择最新项
+  - 已有私有会话不静默换仓库或卷
+  - 新私有会话复用项目仓库而非创建占位仓库
+  - 仓库ID与来源及分支写入持久意图且幂等重放不能改绑
+  - Worker重新校验当前权限及SCM实际归属URL和分支
+  - 读取准备和票据使用同一选择且未知重复参数拒绝
+  - 路由及项目或权限变化使旧响应失效
+  - Secret和委托引用不回显或写前端存储
+- id: training_workspace.project_repository_bridge
+  area: training_workspace
+  surface: caller-authorized stateless project repository provisioning and applied membership progress
+  required_permissions:
+  - plugin.api
+  - scm.provider.use
+  - worker.enqueue
+  must_cover:
+  - 只接受Core与可信最终用户及明确项目范围
+  - 根据Core当前claim版本读取意图而非请求自报仓库属性
+  - 创建不产生私有会话与Runtime及卷
+  - 原生回执核对调用插件项目仓库与分支
+  - 同步读取已应用权限而非只看目标版本
+  - 旧成员移除也需完成同步
+  - 同步期间成员版本变化不得提前就绪
+  - 错误只返回安全代码不暴露远端凭据
+- id: training_workspace.runtime_start_cleanup
+  area: training_workspace
+  surface: durable start-request checkpoint, cancellation proof, owner quota and operation-scoped local fact convergence
+  required_permissions:
+  - database.read
+  - database.write
+  - runtime.control
+  - runtime.lease.read
+  - plugin.secret.write
+  - worker.handler
+  - plugin.scheduler.register
+  must_cover:
+  - prepare前先持久化真实操作请求
+  - 只处理本插件持久化失败或取消的start
+  - 按原request与幂等键取消而不是按最新lease盲停
+  - pending不标成回收完成
+  - 严格校验Resource和Request及租约字段
+  - 迟到响应和重复处置可重试
+  - 仅撤销响应对应旧lease的capability
+  - 后台分页续批且未知载荷拒绝
+  - 本地reservation及绑定按原操作释放
+  - 旧失败回调不得改写新操作会话状态
+  - 未完成回收的失败会话继续计入并发且禁止重启覆盖
+  - 过期有效租约查询不冒充缺席确认
+  - 待停止操作不由维护任务伪造成功及风险标志
+  - quota快照与准入使用相同占用事实
+- id: training_workspace.capability_secret_claims
+  area: training_workspace
+  surface: operation-scoped runtime capability intent checkpoint, claim, binding and grant fencing and durable cleanup
+  required_permissions:
+  - database.read
+  - database.write
+  - plugin.secret.read
+  - plugin.secret.write
+  - worker.handler
+  - plugin.scheduler.register
+  must_cover:
+  - 同次启动并发复用认领的令牌与期限
+  - 认领元数据绑定项目用户操作租约和用途
+  - 写入失败不删除并发成功方的Secret
+  - 认领冲突后材料补读缺失保留原可重试错误而非永久失败
+  - 启动操作及本地权限账本事务内校验
+  - 旧租约清理不影响其他租约
+  - Secret删除失败与成功后回执失败可恢复
+  - 条件删除拒绝旧认领版本
+  - Runtime与Inference及不同启动凭据隔离
+  - 过期授权先撤销后清理
+  - 历史未认领凭据不得猜测删除
+  - 清理Worker拒绝未知载荷字段
+  - 分批清理不因前批失败饿死后续记录
+  - Secret认领前先持久化无明文意图
+  - 失败或取消的孤立认领持续补偿到原期限
+  - 重放不延长原期限且清理不创建新凭据
+  - 认领检查点及grant提交同事务标记
+- id: training_workspace.scm_membership_sync
+  area: training_workspace
+  surface: project membership event intake and owner-scoped SCM synchronization workers
+  required_permissions:
+  - event.subscribe
+  - worker.enqueue
+  - worker.handler
+  - scm.provider.use
+  must_cover:
+  - 项目成员事件来源与载荷严格校验
+  - Worker重读Core最新角色不采用历史角色授权
+  - 初始同步及分页补偿已移除成员
+  - 未变化成员版本不重复入队
+  - 上游异常不伪装未绑定
+  - Provider响应作用域与版本校验
+  - 普通用户不能调用后台同步Worker
+  - 私有编辑与创建和Runtime启动需核对独立代码写权限
+  - 缺失权限Provider失败闭合且只读成员不能沿通用member角色重新启动编辑
+  - 独立会话权限账本防止旧任务覆盖恢复
+  - Runtime与IDE票据要求完成当前权限处置
+  - 密钥撤销携带成员版本和撤销或轮换动作
+  - 恢复不自动启动且保留代码与卷
+- id: training_workspace.member_revocation_recovery
+  area: training_workspace
+  surface: independent IDE, session and Git credential revocation after membership synchronization failures
+  required_permissions:
+  - worker.handler
+  - scm.provider.use
+  - database.read
+  - database.write
+  must_cover:
+  - SCM异常或畸形回执后重读当前成员版本再处置会话
+  - 新版原生权限回执不应用旧版撤权
+  - IDE票据撤销失败不跳过停止和密钥撤销
+  - 任一Git密钥失败仍尝试另一用途
+  - 单会话失败不跳过其他会话
+  - 任一步失败权限账本保持待完成并可幂等重试
+  - 历史无代次材料必须先完成两类原生撤销再替换
+  - 旧材料撤销失败保留原位置并使用稳定幂等键重试
+  - 创建末次授权或仓库绑定变化先持久化回收再逐用途撤销
+  - 失败取消或创建中操作由原迁移任务接续回收且不要求恢复编辑权
+  - 回收版本围栏不能清空新绑定
+  - 不删除仓库代码或用户卷
+- id: training_workspace.project_membership_recovery
+  area: training_workspace
+  surface: periodic membership reconciliation for native repositories and private editing sessions
+  required_permissions:
+  - worker.handler
+  - worker.enqueue
+  - scm.provider.use
+  - database.read
+  must_cover:
+  - 无私有编辑会话的项目仍进入成员补偿
+  - 本地绑定与原生目录去重
+  - 公开目录严格校验页码总量长度规范ID与未知字段
+  - 重复调度保持相同幂等键
+  - 原生目录跨页继续派发
+  - 目录异常不伪造已同步
+  - 删除事件仅接受Core且只派发身份不采用事件角色
+  - 删除事件丢失可从原生项目目录重新同步
+  - 原生仓库和代码不被删除
+- id: training_workspace.control_plane
+  area: training_workspace
+  surface: Workspace lifecycle, placement, Git binding, credentials and training submission
+  required_permissions:
+  - database.read
+  - database.write
+  - plugin.api
+  - plugin.invocation.delegate
+  - api.route
+  - plugin.secret.write
+  - plugin.secret.read
+  - plugin.storage.read
+  - plugin.storage.write
+  - runtime.read
+  - runtime.lease.read
+  - runtime.control
+  - runtime.release.verify
+  - runtime.volume.migrate
+  - runtime.volume.delete
+  - runtime.ticket.issue
+  - llm.relay.ticket
+  - runtime.event.consume
+  - worker.enqueue
+  - worker.handler
+  - plugin.scheduler.register
+  - setting.define
+  - setting.read
+  - audit.write
+  must_cover:
+  - 普通用户、项目角色和跨项目 Workspace IDOR
+  - 状态机、幂等键、乐观版本和并发操作
+  - 管理员运行策略表单与父页必须拒绝在途重复提交事件，普通用户不得获得策略写入口
+  - 会话表格拆分后父页必须重新校验写权限，伪造子组件写事件不能触发请求或确认流程
+  - 运行策略写接口拒绝全部查询参数，版本冲突与服务错误不得在界面回显原始内部消息
+  - 管理员会话URL仅恢复有效筛选与受权目录内的详情目标；畸形或重复参数不得触发写操作
+  - 会话目录和详情响应校验资源归属，关闭或切换资源后丢弃旧响应，读取失败不得伪装为空数据
+  - 每用户保留数和运行数必须在插件数据库事务内通过唯一 admission 锁串行化，幂等重放不能被配额误拒绝
+  - Runtime Pool 可见性以及 host/node/lease 信息隐藏
+  - Runtime 镜像发布必须经受信 Ed25519 密钥验签，覆盖篡改、未知密钥、密钥轮换、漏洞阻断和回滚目标
+  - Runtime 模板详情必须拒绝资源或历史归属不匹配的响应，忽略切换与卸载后的迟到响应，详情读取失败时禁止从缓存推进发布
+  - Runtime 签名包登记必须抑制在途重复提交，失败保留文件且仅显示本地化错误，不回显内部验签异常
+  - RecoveryPoint、卷迁移和恢复只允许 stopped/dormant 且无活动 Runtime lease 的 Workspace，插件请求不得指定 host、node 或物理路径
+  - 卷迁移失败必须保留 RecoveryPoint、原子恢复旧卷并记录脱敏审计；重复 worker 必须按 binding version 和幂等键收敛
+  - 仅自动清理超过管理员保留期限且不属于最近保留版本的 applied RecoveryPoint；creating、ready、failed、restored 和 deleting 状态必须保护或幂等重试
+  - RecoveryPoint 物理删除必须经过宿主中性 Port 和当前 Placement 校验；Agent 或审计失败时插件保留 deleting 状态，重试不得重复副作用
+  - Git 凭据只存 hash 和 SecretRef，停止、移权和过期后撤销
+  - allowAny Git 凭据路由拒绝用户 JWT，必须验证 capability scope、lease ID 和 fencing epoch
+  - 跨插件调用使用宿主可信 caller 和最终用户权限上下文
+  - 后台存储 reserve/summary 委托必须从持久化 Workspace/Operation 事实绑定真实 actor、单一项目、固定 API、purpose 和最长 300 秒 TTL；错 owner/project/API 或重放到其他资源必须拒绝
+  - 后台 storage commit/release/publish 不得注入最终用户，publish 缺少 allocation_id 时必须继续拒绝
+  - 编辑器活动状态只允许脱敏后的 dirty 枚举、未保存/Git/终端/任务计数和调试布尔值，拒绝文件名、终端内容、命令、未知字段、负数和超大计数
+  - 活动状态必须绑定当前 Workspace、lease、fencing epoch 和 placement version；旧扩展可省略状态但不能绕过活动身份校验
+- id: training_workspace.code_snapshot_upload
+  area: training_workspace
+  surface: dirty working tree deterministic archive, direct object upload and immutable CodeSnapshot submission
+  required_permissions:
+  - runtime.event.consume
+  - plugin.api
+  - worker.enqueue
+  - worker.handler
+  must_cover:
+  - 只允许当前 Workspace、当前 lease、当前 fencing epoch 和当前项目发起上传
+  - 预签名 PUT 必须使用无凭据、无 fragment 的 HTTPS URL 且字节流不经过 Django
+  - 扩展保存全部文档并拒绝未保存 buffer、符号链接、特殊文件和 Workspace 卷外仓库
+  - 归档采用确定性双遍 SHA-256 和大小校验，任一遍发生变化立即终止
+  - Agent 按 Workspace epoch 限制 action 速率，training-core 限制用户和项目在途上传数量
+  - 实际对象大小或 SHA-256 不符时先删除对象，再释放在途占用
+  - 过期、失败和中断上传由注册 Worker 周期清理，删除失败继续占用并重试
+  - Docker 与 venv Runner 下载时必须再次校验 CodeSnapshot SHA-256
+- id: training_workspace.traffic_observability
+  area: training_workspace
+  surface: Workspace traffic event ingestion, owner-scoped aggregation, anomaly audit and notification
+  required_permissions:
+  - runtime.event.consume
+  - worker.enqueue
+  - worker.handler
+  - database.read
+  - database.write
+  - audit.write
+  - notification.send
+  must_cover:
+  - Gateway 事件必须绑定当前或最近终止的精确 Workspace、lease、fencing epoch、Placement version 与最长 24 小时时间窗
+  - 未知字段、非法协议、负数、数据库 int/bigint 溢出和费用乘法溢出必须在入库前拒绝
+  - usage nonce 幂等重放只接受完全相同 payload，任何差异均失败且不产生第二条记录
+  - 普通用户仅查看本人 Workspace，项目管理员与系统管理员按既有角色查看，跨项目和同项目其他成员 IDOR 返回不存在
+  - 429、503、WebSocket 1009/1013、异常断连、上传中断和背压进入聚合；异常只发送脱敏审计与所有者通知
+  - Prometheus 标签不得包含 workspace、user、repository 等无界身份，插件流量事实不得包含 Host、物理路径、Token 或正文
+  - Django 仅校验并路由控制面事件及返回聚合摘要，不代理 IDE、Git、上传下载或 WebSocket 数据流

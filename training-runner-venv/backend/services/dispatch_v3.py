@@ -1,0 +1,316 @@
+"""Venv Runner 的 Scheduler V3 dispatch 适配器。"""
+
+from __future__ import annotations
+
+from src.plugin_sdk import Log
+from src.plugin_sdk.runner_dispatch import (
+    DispatchExecutor,
+    RunnerDispatchCompensatedError,
+    RunnerDispatchInProgressError,
+    RunnerDispatchUncertainError,
+    dispatch_runner_envelope_v3 as dispatch_exact_envelope,
+)
+from src.plugin_sdk.workload import RunnerDispatchReceipt
+
+from . import state_cache
+
+
+RUNNER_KIND = "venv"
+RUNNER_PLUGIN_ID = "training-runner-venv"
+
+
+def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
+    plugin = kwargs["plugin"]
+    request = kwargs["request"]
+    dispatch_id = kwargs["dispatch_id"]
+    request_digest = kwargs["request_digest"]
+    job_payload = request["job_spec"]
+    allocation_payload = request["allocation"]
+    actor = request["actor_context"]
+
+    from ..event_handlers import (
+        _build_lifecycle_deps,
+        _coerce_dtos,
+        _cleanup_compensated_redactions,
+        _inject_secret_env_vars,
+        _inject_tracking_env_vars,
+        _persist_secret_redactions,
+    )
+    from .lifecycle import (
+        VenvDispatchError,
+        VenvDispatchUncertainError,
+        do_launch,
+        do_prepare,
+    )
+
+    deterministic_handle = f"dispatch-{dispatch_id}"
+    try:
+        job_payload, secret_redactions = _inject_secret_env_vars(
+            plugin,
+            job_payload,
+        )
+        job_payload, tracking_redactions = _inject_tracking_env_vars(
+            plugin,
+            job_payload,
+            runner_kind=RUNNER_KIND,
+        )
+        repro = job_payload.get("repro_bundle") or {}
+        artifact_redactions = ()
+        # 代码镜像与制品输入是两条独立诉求：只绑定了代码镜像（没有声明任何
+        # 制品）的任务同样必须拿到 code_repo_ref，否则节点工作区里没有源码，
+        # 但 launch 已经按 ``workspace/train.py`` 解析出可执行路径，任务会以
+        # FileNotFoundError 失败。因此这里以「是否需要交付」为准，而不是只看
+        # 制品声明。
+        needs_code_delivery = bool(
+            (job_payload.get("code_repo_ref") or {}).get("snapshot_id")
+        )
+        if repro.get("artifact_inputs") or repro.get("artifact_outputs") or needs_code_delivery:
+            response = plugin.call_plugin_api("training-core", "training.artifacts.inputs",
+                job_id=job_payload["job_id"], exec_handle_id=deterministic_handle,
+                node_uuid=allocation_payload["assignments"][0]["node_uuid"])
+            files = response["files"]
+            job_payload = {**job_payload, "repro_bundle": {**repro, "input_file_refs": files}}
+            artifact_redactions = tuple(item["presigned_url"] for item in files)
+            if response.get("code_repo_ref"):
+                job_payload["code_repo_ref"] = response["code_repo_ref"]
+                artifact_redactions += (response["code_repo_ref"]["presigned_url"],)
+        job, allocation = _coerce_dtos(job_payload, allocation_payload)
+        deps = _build_lifecycle_deps(plugin, actor)
+        redactions = tuple(secret_redactions) + tuple(tracking_redactions) + artifact_redactions
+        _persist_secret_redactions(plugin, deterministic_handle, redactions)
+        prep = do_prepare(
+            job,
+            allocation,
+            deps,
+            handle_id=deterministic_handle,
+            dispatch_id=dispatch_id,
+            request_digest=request_digest,
+        )
+    except Exception as exc:
+        # prepare 失败发生在任何外部执行资源创建之前，按可补偿处理；但必须记录
+        # 并保留 cause，否则只剩「Venv dispatch 已补偿失败」而无法定位。
+        # 此处不能用局部 job（可能尚未构造），job_id 直接取自请求载荷。
+        # 与同文件的 launch 未预期异常同用 error：两者都会让本次派发被补偿、
+        # 任务回 waiting 并累计 attempts，属于需要运维介入的失败。
+        Log.error(
+            f"[training-runner-venv] prepare 失败 job={job_payload.get('job_id')} "
+            f"handle={deterministic_handle}: {type(exc).__name__}: {exc}"
+        )
+        _cleanup_compensated_redactions(plugin, deterministic_handle)
+        raise RunnerDispatchCompensatedError("Venv dispatch 已补偿失败") from exc
+
+    try:
+        execution = do_launch(
+            prep.handle_id,
+            deps,
+            exec_handle_id=deterministic_handle,
+        )
+    except VenvDispatchUncertainError as exc:
+        Log.warning(
+            f"[training-runner-venv] launch 结果不确定 job={job.job_id} "
+            f"handle={deterministic_handle}: {exc}"
+        )
+        raise RunnerDispatchUncertainError("Venv dispatch 不确定") from exc
+    except VenvDispatchError as exc:
+        Log.warning(
+            f"[training-runner-venv] launch 明确失败 job={job.job_id} "
+            f"handle={deterministic_handle}: {exc}"
+        )
+        _cleanup_compensated_redactions(plugin, deterministic_handle)
+        raise RunnerDispatchCompensatedError("Venv dispatch 已补偿失败") from exc
+    except Exception as exc:
+        # 未预期异常同样可能留下已启动的进程，仍按「不确定」处理；但必须记录
+        # 并保留原始异常，否则真实故障（路径解析、Runtime Port 拒绝等）会被
+        # 完全吞掉，只剩一句无法定位的「Venv dispatch 不确定」。
+        Log.error(
+            f"[training-runner-venv] launch 未预期异常 job={job.job_id} "
+            f"handle={deterministic_handle}: {type(exc).__name__}: {exc}"
+        )
+        raise RunnerDispatchUncertainError("Venv dispatch 不确定") from exc
+    return RunnerDispatchReceipt(
+        dispatch_id=dispatch_id,
+        job_id=job.job_id,
+        runner_kind=RUNNER_KIND,
+        runner_plugin_id=RUNNER_PLUGIN_ID,
+        exec_handle_id=execution.handle_id,
+        node_uuid=execution.node_uuid,
+        resource_id=execution.process_id,
+    )
+
+
+_dispatch_executor: DispatchExecutor = _default_dispatch_executor
+
+
+def configure_dispatch_executor(executor: DispatchExecutor | None) -> None:
+    global _dispatch_executor
+    _dispatch_executor = _default_dispatch_executor if executor is None else executor
+
+
+def reset_dispatch_executor() -> None:
+    configure_dispatch_executor(None)
+
+
+def _recover_receipt_from_exec_state(
+    *,
+    request: dict,
+    dispatch_id: str,
+    request_digest: str,
+) -> RunnerDispatchReceipt | None:
+    exec_handle_id = f"dispatch-{dispatch_id}"
+    state = state_cache.load_exec_state(exec_handle_id)
+    if state is None:
+        return None
+    valid_states = {"running", "paused", "completed", "failed", "killed"}
+    if (
+        type(state) is not dict
+        or type(state.get("handle_id")) is not str
+        or state["handle_id"] != exec_handle_id
+        or type(state.get("process_id")) is not str
+        or not state["process_id"].strip()
+        or type(state.get("node_uuid")) is not str
+        or state["node_uuid"] != request["allocation"]["assignments"][0]["node_uuid"]
+        or type(state.get("job_id")) is not str
+        or state["job_id"] != request["job_id"]
+        or type(state.get("started_at_ms")) is not int
+        or state["started_at_ms"] <= 0
+        or type(state.get("last_known_state")) is not str
+        or state["last_known_state"] not in valid_states
+        or state.get("dispatch_id") != dispatch_id
+        or state.get("request_digest") != request_digest
+        or state.get("actor_context") != request["actor_context"]
+    ):
+        raise RunnerDispatchUncertainError(
+            "Venv deterministic exec state 无法证明既有执行身份"
+        )
+    return RunnerDispatchReceipt(
+        dispatch_id=dispatch_id,
+        job_id=request["job_id"],
+        runner_kind=RUNNER_KIND,
+        runner_plugin_id=RUNNER_PLUGIN_ID,
+        exec_handle_id=exec_handle_id,
+        node_uuid=state["node_uuid"],
+        resource_id=state["process_id"],
+    )
+
+
+def _compensate_unregistered_execution(plugin, payload, receipt: RunnerDispatchReceipt) -> bool:
+    from ..event_handlers import _build_lifecycle_deps, _cleanup_compensated_redactions
+    from .lifecycle import NODE_VENV_CLEANUP, _dispatch_and_wait
+
+    actor = dict(payload.get("actor_context") or {})
+    try:
+        deps = _build_lifecycle_deps(plugin, actor)
+        _dispatch_and_wait(
+            deps, actor, receipt.node_uuid, NODE_VENV_CLEANUP,
+            {
+                "request_id": receipt.exec_handle_id,
+                "job_id": receipt.job_id,
+                "retain_artifacts": False,
+            },
+        )
+        state_cache.remove_active_exec(receipt.exec_handle_id)
+        state_cache.delete_exec_state(receipt.exec_handle_id)
+        state_cache.delete_log_offsets(receipt.exec_handle_id)
+        state_cache.delete_dispatch_state(receipt.dispatch_id)
+        _cleanup_compensated_redactions(plugin, receipt.exec_handle_id)
+    except Exception:
+        return False
+    return True
+
+
+def _confirm_registered_execution(plugin, receipt: RunnerDispatchReceipt) -> bool | None:
+    try:
+        persisted = plugin.call_plugin_api(
+            "training-core", "training.runner.execution.get",
+            job_id=receipt.job_id,
+            exec_handle_id=receipt.exec_handle_id,
+        )
+    except Exception:
+        return None
+    if persisted is None:
+        return False
+    if type(persisted) is not dict:
+        return None
+    return (
+        persisted.get("job_id") == receipt.job_id
+        and persisted.get("exec_handle_id") == receipt.exec_handle_id
+        and persisted.get("resource_id") == receipt.resource_id
+        and persisted.get("node_uuid") == receipt.node_uuid
+        and persisted.get("runner_kind") == RUNNER_KIND
+        and persisted.get("runner_plugin_id") == RUNNER_PLUGIN_ID
+    ) or None
+
+
+def dispatch_runner_envelope_v3(
+    plugin: object,
+    payload: object,
+    *,
+    trusted_caller_plugin_id: object | None = None,
+    invocation_actor_user_id: object | None = None,
+) -> RunnerDispatchReceipt:
+    from ..event_handlers import _coerce_dtos
+    from src.plugin_sdk.runtime import (
+        get_actor_user_id,
+        get_caller_plugin_id,
+    )
+
+    if trusted_caller_plugin_id is None:
+        trusted_caller_plugin_id = get_caller_plugin_id()
+    if invocation_actor_user_id is None:
+        invocation_actor_user_id = get_actor_user_id(default=None)
+
+    receipt = dispatch_exact_envelope(
+        plugin,
+        payload,
+        runner_kind=RUNNER_KIND,
+        runner_plugin_id=RUNNER_PLUGIN_ID,
+        expected_caller_plugin_id="training-scheduler",
+        trusted_caller_plugin_id=trusted_caller_plugin_id,
+        invocation_actor_user_id=invocation_actor_user_id,
+        coerce_dtos=_coerce_dtos,
+        claim_state=state_cache.claim_dispatch_state,
+        load_state=state_cache.load_dispatch_state,
+        save_state=state_cache.save_dispatch_state,
+        delete_state=state_cache.delete_dispatch_state,
+        executor=_dispatch_executor,
+        recover_receipt=_recover_receipt_from_exec_state,
+    )
+    try:
+        registered = plugin.call_plugin_api(
+            "training-core",
+            "training.runner.execution.register",
+            job_id=receipt.job_id,
+            exec_handle_id=receipt.exec_handle_id,
+            resource_id=receipt.resource_id,
+            node_uuid=receipt.node_uuid,
+            runner_kind=RUNNER_KIND,
+        )
+    except Exception:
+        confirmed = _confirm_registered_execution(plugin, receipt)
+        if confirmed is True:
+            return receipt
+        if confirmed is False and _compensate_unregistered_execution(plugin, payload, receipt):
+            raise RunnerDispatchCompensatedError(
+                "Venv execution 登记失败，进程已补偿清理"
+            ) from None
+        raise RunnerDispatchUncertainError("Venv execution 登记与补偿状态不确定") from None
+    if type(registered) is not dict or registered.get("runner_resource_id") != receipt.resource_id:
+        confirmed = _confirm_registered_execution(plugin, receipt)
+        if confirmed is True:
+            return receipt
+        if confirmed is False and _compensate_unregistered_execution(plugin, payload, receipt):
+            raise RunnerDispatchCompensatedError(
+                "Venv execution 登记响应无效，进程已补偿清理"
+            )
+        raise RunnerDispatchUncertainError("Venv execution 登记响应与补偿状态不确定")
+    return receipt
+
+
+__all__ = (
+    "RunnerDispatchCompensatedError",
+    "RunnerDispatchInProgressError",
+    "RunnerDispatchUncertainError",
+    "configure_dispatch_executor",
+    "dispatch_runner_envelope_v3",
+    "reset_dispatch_executor",
+)

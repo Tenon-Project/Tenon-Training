@@ -1,0 +1,648 @@
+"""Declared-data operations for the model registry service facade."""
+
+from __future__ import annotations
+
+import uuid
+
+from src.plugin_sdk.errors import PluginConflictError, PluginPermissionError, PluginUnavailableError, PluginNotFoundError
+from src.plugin_sdk.runtime import get_actor_user_id
+from src.plugin_sdk.system.approval_review import ApprovalReviewDecision, ApprovalReviewRequest, ApprovalReviewScope
+
+from ..dtos import ActorContext
+from ..exceptions import Conflict, IDORError, NotFound, ValidationError, UpstreamUnavailable
+from ..repositories.artifacts import ArtifactRepository
+from ..repositories.job_queries import JobQueryRepository
+from ..repositories.model_registry import ModelRegistryRepository, ModelPromotionRecord
+from ..repositories.model_registry_context import (
+    build_model_version_context,
+    build_model_version_list_summary,
+)
+from ..repositories.tracking_run_reads import TrackingRunReadRepository
+from .identity import user_summary_map
+from . import model_registry as facade
+
+_PROMOTION_TERMINAL_CONFLICT_MESSAGES = {
+    'rejected': '该转换的既有晋级请求已被拒绝，请确认后重新提交',
+    'expired': '该转换的既有晋级请求已过期，请确认后重新提交',
+}
+
+
+def repo() -> ModelRegistryRepository:
+    return ModelRegistryRepository(facade._get_plugin().ctx.data)
+
+
+def _review_promotion_approval(
+    promotion: ModelPromotionRecord, *, decision: str, actor_user_id: int, reason: str = '', submit_pending: bool = True,
+) -> ApprovalReviewDecision:
+    """通过宿主公共能力处理真实审批，禁止继承或替换其他审批人身份。"""
+    if decision not in {'approved', 'rejected'} or get_actor_user_id(default=None) != actor_user_id:
+        raise IDORError()
+    if not promotion.approval_id:
+        raise UpstreamUnavailable(code='training.model.approval_unavailable')
+    try:
+        scope = ApprovalReviewScope(
+            promotion.approval_id, f'training.model.promote:{promotion.from_stage}->{promotion.to_stage}',
+            promotion.version_id, promotion.project_id, promotion.requested_by_user_id,
+        )
+        client = facade._get_plugin().ctx.approval_review
+        result = client.get_decision(scope)
+        if type(result) is not ApprovalReviewDecision or result.approval_id != promotion.approval_id:
+            raise TypeError('approval decision receipt is invalid')
+        if not submit_pending:
+            return result
+        if result.status == 'pending':
+            result = client.decide(ApprovalReviewRequest(scope, decision == 'approved', reason))
+    except PluginPermissionError as error:
+        raise IDORError() from error
+    except PluginConflictError as error:
+        raise Conflict(code='training.model.approval_conflict') from error
+    except (PluginUnavailableError, PluginNotFoundError, ValueError, TypeError, RuntimeError) as error:
+        raise UpstreamUnavailable(code='training.model.approval_unavailable') from error
+    if type(result) is not ApprovalReviewDecision or result.approval_id != promotion.approval_id:
+        raise UpstreamUnavailable(code='training.model.approval_unavailable')
+    if result.status == 'pending':
+        raise Conflict(code='training.model.approval_pending')
+    if result.status != decision:
+        raise Conflict(code='training.model.approval_conflict')
+    return result
+
+
+def visible_model(actor: ActorContext, project_id: str, model_id: str):
+    facade._authorize_project(actor, project_id)
+    value = repo().model(model_id, project_id)
+    if value is None:
+        raise NotFound('注册模型不存在')
+    return value
+
+
+def visible_version(actor: ActorContext, project_id: str, version_id: str):
+    facade._authorize_project(actor, project_id)
+    value = repo().version(version_id, project_id)
+    if value is None:
+        raise NotFound('模型版本不存在')
+    return value
+
+
+def resolve_model_project_id(actor: ActorContext, model_id: str) -> str:
+    value = repo().model(model_id)
+    if value is None:
+        raise NotFound('注册模型不存在')
+    facade._authorize_project(actor, value.project_id)
+    return value.project_id
+
+
+def resolve_version_project_id(actor: ActorContext, version_id: str) -> str:
+    value = repo().version(version_id)
+    if value is None:
+        raise NotFound('模型版本不存在')
+    facade._authorize_project(actor, value.project_id)
+    return value.project_id
+
+
+def resolve_promotion_project_id(actor: ActorContext, request_id: str) -> str:
+    value = repo().promotion(request_id)
+    if value is None:
+        raise NotFound('晋级请求不存在')
+    facade._authorize_project(actor, value.project_id)
+    return value.project_id
+
+
+def create_registered_model(
+    actor: ActorContext, project_id: str, *, name: str, description: str = '',
+    visibility: str = 'project',
+):
+    facade._authorize_project(actor, project_id)
+    name_clean = facade._validate_name(name)
+    if len(description) > facade.MAX_DESCRIPTION_LENGTH:
+        raise ValidationError(f'description 长度不能超过 {facade.MAX_DESCRIPTION_LENGTH}')
+    if visibility not in {'private', 'project', 'public'}:
+        raise ValidationError('visibility 非法')
+    try:
+        row = repo().create_model({
+            'project_id': project_id, 'name': name_clean, 'description': description,
+            'owner_user_id': actor.user_id, 'visibility': visibility, 'archived': False,
+        })
+    except (ValueError, PluginConflictError) as exc:
+        raise ValidationError(str(exc)) from exc
+    facade._emit_registry_audit(
+        'training.model.registered', actor,
+        f'model_id={row.id} project_id={project_id} name={name_clean}',
+    )
+    return facade._registered_model_to_response(row)
+
+
+def list_registered_models(
+    actor: ActorContext, project_id: str, *, include_archived: bool = False,
+):
+    facade._authorize_project(actor, project_id)
+    repository = repo()
+    models = repository.models(project_id, include_archived=include_archived)
+    latest_by_model = {}
+    for version in repository.versions_for_project(project_id):
+        current = latest_by_model.get(version.registered_model_id)
+        if current is None or (version.version, version.id) > (current.version, current.id):
+            latest_by_model[version.registered_model_id] = version
+    data = facade._get_plugin().ctx.data
+    owner_summaries = user_summary_map(row.owner_user_id for row in models)
+    result = []
+    for row in models:
+        payload = facade._registered_model_to_response(row)
+        owner_summary = owner_summaries.get(int(row.owner_user_id or 0), {})
+        payload['owner_display_name'] = str(owner_summary.get('display_name') or '')
+        latest = latest_by_model.get(row.id)
+        payload["latest_version"] = (
+            build_model_version_list_summary(latest, data) if latest is not None else None
+        )
+        result.append(payload)
+    return result
+
+
+def get_registered_model(actor: ActorContext, project_id: str, model_id: str):
+    return facade._registered_model_to_response(visible_model(actor, project_id, model_id))
+
+
+def update_registered_model(
+    actor: ActorContext, project_id: str, model_id: str, *, description: str | None = None,
+    visibility: str | None = None, archived: bool | None = None,
+    expected_updated_at: str | None = None,
+):
+    row = visible_model(actor, project_id, model_id)
+    facade._assert_expected_updated_at(row, expected_updated_at)
+    changes = {}
+    if description is not None:
+        if len(description) > facade.MAX_DESCRIPTION_LENGTH:
+            raise ValidationError(f'description 长度不能超过 {facade.MAX_DESCRIPTION_LENGTH}')
+        changes['description'] = description
+    if visibility is not None:
+        if visibility not in {'private', 'project', 'public'}:
+            raise ValidationError('visibility 非法')
+        changes['visibility'] = visibility
+    if archived is not None:
+        if type(archived) is not bool:
+            raise ValidationError('archived 必须是布尔值')
+        changes['archived'] = archived
+    if changes:
+        try:
+            row = repo().update_model(row, **changes)
+        except PluginConflictError as exc:
+            raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+    facade._emit_registry_audit(
+        'training.model.updated', actor, f'model_id={model_id} project_id={project_id}',
+    )
+    return facade._registered_model_to_response(row)
+
+
+def delete_registered_model(
+    actor: ActorContext, project_id: str, model_id: str,
+    *, expected_updated_at: str | None = None,
+) -> None:
+    row = visible_model(actor, project_id, model_id)
+    facade._assert_expected_updated_at(row, expected_updated_at)
+    try:
+        repo().delete_model_tree(row)
+    except PluginConflictError as exc:
+        raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+    facade._emit_registry_audit(
+        'training.model.deleted', actor, f'model_id={model_id} project_id={project_id}',
+    )
+
+
+def _source_identifier(value: object, field: str) -> str | None:
+    """严格规范模型版本来源引用，避免把任意字符串持久化为 UUID 关系。"""
+    if value in (None, ''):
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f'{field} 必须是 UUID 字符串')
+    try:
+        return str(uuid.UUID(value.strip()))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValidationError(f'{field} 必须是有效 UUID') from exc
+
+
+def _same_reference(left: object, right: object) -> bool:
+    try:
+        return uuid.UUID(str(left)) == uuid.UUID(str(right))
+    except (AttributeError, TypeError, ValueError):
+        return str(left) == str(right)
+
+
+def _validate_source_references(
+    project_id: str,
+    *,
+    source_run_id: object,
+    source_job_id: object,
+    source_artifact_id: object,
+    source_model_version_id: object,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """在注册版本写入前校验所有血缘引用的存在性和项目归属。"""
+    run_id = _source_identifier(source_run_id, 'source_run_id')
+    job_id = _source_identifier(source_job_id, 'source_job_id')
+    artifact_id = _source_identifier(source_artifact_id, 'source_artifact_id')
+    legacy_version_id = _source_identifier(source_model_version_id, 'source_model_version_id')
+    data = facade._get_plugin().ctx.data
+    jobs = JobQueryRepository(data)
+    tracking = TrackingRunReadRepository(data)
+    artifacts = ArtifactRepository(data)
+
+    job = jobs.get(job_id) if job_id else None
+    if job_id and (job is None or not _same_reference(job.project_id, project_id)):
+        raise IDORError('来源任务不存在或不属于当前项目')
+
+    run = tracking.get_for_project(project_id, run_id) if run_id else None
+    if run_id and run is None:
+        raise IDORError('来源 Run 不存在或不属于当前项目')
+    if run is not None and run.job_id:
+        run_job = jobs.get(run.job_id)
+        if run_job is None or not _same_reference(run_job.project_id, project_id):
+            raise IDORError('来源 Run 关联的任务不存在或不属于当前项目')
+        if job_id and not _same_reference(run.job_id, job_id):
+            raise ValidationError('source_run_id 与 source_job_id 不匹配')
+        if job is None:
+            job_id = str(run.job_id)
+
+    artifact = artifacts.artifact(artifact_id) if artifact_id else None
+    if artifact_id and (artifact is None or not _same_reference(artifact.project_id, project_id)):
+        raise IDORError('来源制品不存在或不属于当前项目')
+    if artifact is not None:
+        artifact_job = jobs.get(artifact.job_id)
+        if artifact_job is None or not _same_reference(artifact_job.project_id, project_id):
+            raise IDORError('来源制品关联的任务不存在或不属于当前项目')
+        if job_id and not _same_reference(artifact.job_id, job_id):
+            raise ValidationError('source_artifact_id 与 source_job_id 不匹配')
+        if job_id is None:
+            job_id = str(artifact.job_id)
+
+    legacy_version = artifacts.model_version(legacy_version_id) if legacy_version_id else None
+    if legacy_version_id and (
+        legacy_version is None
+        or not _same_reference(legacy_version.project_id, project_id)
+    ):
+        raise IDORError('来源模型版本不存在或不属于当前项目')
+    if legacy_version is not None:
+        legacy_job = jobs.get(legacy_version.job_id)
+        legacy_artifact = artifacts.artifact(legacy_version.artifact_id)
+        if (
+            legacy_job is None
+            or not _same_reference(legacy_job.project_id, project_id)
+            or legacy_artifact is None
+            or not _same_reference(legacy_artifact.project_id, project_id)
+        ):
+            raise IDORError('来源模型版本关联资源不存在或不属于当前项目')
+        if job_id and not _same_reference(legacy_version.job_id, job_id):
+            raise ValidationError('source_model_version_id 与 source_job_id 不匹配')
+        if artifact_id and not _same_reference(legacy_version.artifact_id, artifact_id):
+            raise ValidationError('source_model_version_id 与 source_artifact_id 不匹配')
+        if job_id is None:
+            job_id = str(legacy_version.job_id)
+        if artifact_id is None:
+            artifact_id = str(legacy_version.artifact_id)
+
+    return run_id, job_id, artifact_id, legacy_version_id
+
+
+def create_model_version(
+    actor: ActorContext, project_id: str, model_id: str, *, source_run_id=None,
+    source_job_id=None, source_artifact_id=None, source_model_version_id=None,
+    status='draft', stage='none', description='', object_key='', lineage=None,
+):
+    facade._authorize_project(actor, project_id)
+    facade._validate_status(status)
+    facade._validate_stage(stage)
+    if len(description) > facade.MAX_DESCRIPTION_LENGTH:
+        raise ValidationError(f'description 长度不能超过 {facade.MAX_DESCRIPTION_LENGTH}')
+    source_run_id, source_job_id, source_artifact_id, source_model_version_id = (
+        _validate_source_references(
+            project_id,
+            source_run_id=source_run_id,
+            source_job_id=source_job_id,
+            source_artifact_id=source_artifact_id,
+            source_model_version_id=source_model_version_id,
+        )
+    )
+    try:
+        row, replay = repo().create_version(model_id, project_id, {
+            'source_run_id': source_run_id or None, 'source_job_id': source_job_id or None,
+            'source_artifact_id': source_artifact_id or None,
+            'source_model_version_id': source_model_version_id or None,
+            'status': status, 'stage': stage, 'description': description,
+            'object_key': object_key, 'lineage_json': dict(lineage or {}),
+            'created_by_user_id': actor.user_id,
+        })
+    except (ValueError, PluginConflictError) as exc:
+        raise Conflict(str(exc)) from exc
+    if row is None:
+        raise NotFound('注册模型不存在或已归档')
+    if not replay:
+        facade._emit_registry_audit(
+            'training.model.version.created', actor,
+            f'version_id={row.id} model_id={model_id} project_id={project_id}',
+        )
+    return facade._version_to_response(row)
+
+
+def list_model_versions(actor, project_id, model_id, *, stage=None, status=None):
+    visible_model(actor, project_id, model_id)
+    if stage is not None:
+        facade._validate_stage(stage)
+    if status is not None:
+        facade._validate_status(status)
+    return [facade._version_to_response(row) for row in repo().versions(
+        model_id, project_id, stage=stage, status=status,
+    )]
+
+
+def get_model_version(actor, project_id, version_id):
+    row = visible_version(actor, project_id, version_id)
+    return {
+        **facade._version_to_response(row),
+        'context': build_model_version_context(row, facade._get_plugin().ctx.data),
+    }
+
+
+def get_model_version_download_url(actor, project_id, version_id, *, expires_seconds=900):
+    row = visible_version(actor, project_id, version_id)
+    from .artifacts import _artifact_storage, _validate_download_expires, _validate_object_key
+    expires = _validate_download_expires(expires_seconds)
+    safe_key = _validate_object_key(row.object_key)
+    if not safe_key:
+        raise NotFound('模型版本未绑定可下载对象')
+    return {
+        **facade._version_to_response(row),
+        'download_url': _artifact_storage().presigned_get(safe_key, expires_seconds=expires),
+        'expires_seconds': expires,
+    }
+
+
+def transition_stage(
+    actor, project_id, version_id, *, to_stage, reason='', approval_token='',
+    expected_updated_at=None,
+):
+    row = visible_version(actor, project_id, version_id)
+    facade._assert_expected_updated_at(row, expected_updated_at)
+    target = facade._validate_stage(to_stage)
+    if row.stage == target:
+        return facade._version_to_response(row)
+    transition = (row.stage, target)
+    if transition in facade.HIGH_RISK_TRANSITIONS:
+        return high_risk_transition(actor, row, target, reason, approval_token)
+    try:
+        row = repo().transition_and_emit(row, to_stage=target, actor_user_id=actor.user_id)
+    except PluginConflictError as exc:
+        raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+    facade._emit_registry_audit(
+        'training.model.version.stage_transitioned', actor,
+        f'version_id={version_id} project_id={project_id} {transition[0]}->{target}',
+    )
+    return facade._version_to_response(row)
+
+
+def _promotion_values(actor, version, from_stage, to_stage, key, state, reason, approval_id):
+    return {
+        'version_id': version.id, 'registered_model_id': version.registered_model_id,
+        'project_id': version.project_id, 'from_stage': from_stage, 'to_stage': to_stage,
+        'state': state, 'reason': reason, 'requested_by_user_id': actor.user_id,
+        'approved_by_user_id': actor.user_id if state == 'approved' else 0,
+        'approval_id': approval_id, 'idempotency_key': key, 'resolved_at': None,
+    }
+
+
+def high_risk_transition(actor, version, to_stage, reason, approval_token):
+    from .approval_gate import STATUS_PENDING, request_approval
+    key = approval_token or f'promotion:{version.id}:{version.stage}->{to_stage}'
+    existing = repo().promotion_by_token(version.id, key)
+    if existing is not None:
+        if (existing.project_id, existing.version_id, existing.from_stage, existing.to_stage) != (
+            version.project_id, version.id, version.stage, to_stage,
+        ):
+            raise Conflict(code='training.model.approval_conflict')
+        if existing.state == 'approved':
+            raise Conflict(code='training.model.approval_conflict')
+        if existing.state == 'pending':
+            reviewed = _review_promotion_approval(existing, decision='approved', actor_user_id=actor.user_id, submit_pending=False)
+            if reviewed.status == 'pending':
+                return facade._promotion_request_to_response(existing)
+            if reviewed.status not in {'approved', 'rejected', 'expired'}:
+                raise Conflict(code='training.model.approval_conflict')
+            try:
+                result = repo().resolve_promotion(existing, state=reviewed.status,
+                    actor_user_id=reviewed.resolved_by_user_id, reason=reviewed.resolution_note or existing.reason,
+                    promote=reviewed.status == 'approved')
+            except PluginConflictError as error:
+                raise Conflict(code='training.model.approval_conflict') from error
+            if result is None:
+                raise NotFound('模型版本不存在')
+            resolved, updated = result
+            return facade._version_to_response(updated) if reviewed.status == 'approved' else facade._promotion_request_to_response(resolved)
+        # 既有请求已终态（rejected/expired）且未携带新的 approval_token：
+        # 同一幂等键不能静默复用陈旧请求（UI 会把 200 误报为提交成功），
+        # 也无需再走宿主审批（重放语义无意义）。返回 409 冲突，
+        # UI 引导用户确认重提并携带新的 approval_token。
+        raise Conflict(_PROMOTION_TERMINAL_CONFLICT_MESSAGES.get(existing.state, '该转换的既有晋级请求已结束，请确认后重新提交'))
+    decision = request_approval(
+        operation=f'training.model.promote:{version.stage}->{to_stage}',
+        resource_id=version.id, requester_user_id=actor.user_id,
+        reason=reason or f'模型版本 {version.id} 从 {version.stage} 晋级到 {to_stage}',
+        urgency='high', idempotency_token=key,
+        pending_context={'project_id': version.project_id, 'version_id': version.id, 'from_stage': version.stage, 'to_stage': to_stage},
+    )
+    state = decision.status
+    if decision.denied:
+        state = 'rejected'
+    elif decision.approved:
+        state = 'pending'
+    elif decision.status == STATUS_PENDING:
+        state = 'pending'
+    promo, _ = repo().create_promotion(_promotion_values(
+        actor, version, version.stage, to_stage, key, state,
+        str(decision.reason or reason or ''), decision.approval_id or '',
+    ))
+    if decision.denied:
+        raise IDORError(decision.reason or '晋级请求被审批拒绝')
+    if decision.approved:
+        reviewed = _review_promotion_approval(promo, decision='approved', actor_user_id=actor.user_id)
+        try:
+            result = repo().resolve_promotion(promo, state='approved', actor_user_id=reviewed.resolved_by_user_id, promote=True)
+        except PluginConflictError as error:
+            raise Conflict(code='training.model.approval_conflict') from error
+        if result is None:
+            raise NotFound('模型版本不存在')
+        _promotion, updated = result
+        return facade._version_to_response(updated)
+    return facade._promotion_request_to_response(promo)
+
+
+def list_aliases(actor, project_id, model_id):
+    visible_model(actor, project_id, model_id)
+    return [facade._alias_to_response(row) for row in repo().aliases(model_id, project_id)]
+
+
+def set_alias(
+    actor, project_id, model_id, *, alias, version_id, expected_updated_at=None,
+):
+    facade._authorize_project(actor, project_id)
+    alias_clean = facade._validate_alias(alias)
+    current = repo().alias(model_id, project_id, alias_clean)
+    if current is not None:
+        facade._assert_expected_updated_at(current, expected_updated_at)
+    try:
+        row = repo().set_alias(
+            model_id=model_id, project_id=project_id, alias=alias_clean,
+            version_id=version_id, actor_user_id=actor.user_id,
+            expected_version=current.version if current is not None else None,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+    if row is None:
+        raise NotFound('模型版本不存在')
+    facade._emit_registry_audit(
+        'training.model.alias.set', actor,
+        f'model_id={model_id} project_id={project_id} alias={alias_clean} version_id={version_id}',
+    )
+    return facade._alias_to_response(row)
+
+
+def delete_alias(actor, project_id, model_id, alias, *, expected_updated_at=None):
+    facade._authorize_project(actor, project_id)
+    row = repo().alias(model_id, project_id, alias)
+    if row is None:
+        raise NotFound('别名不存在')
+    facade._assert_expected_updated_at(row, expected_updated_at)
+    try:
+        repo().delete_alias(row)
+    except PluginConflictError as exc:
+        raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+
+
+def get_signature(actor, project_id, version_id):
+    facade._authorize_project(actor, project_id)
+    row = repo().signature(version_id, project_id)
+    return None if row is None else facade._signature_to_response(row)
+
+
+def set_signature(
+    actor, project_id, version_id, *, inputs=None, outputs=None, params=None,
+    examples_artifact_id=None, expected_updated_at=None,
+):
+    facade._authorize_project(actor, project_id)
+    visible_version(actor, project_id, version_id)
+    validated_inputs, validated_outputs, validated_params = facade._validate_signature_fields(
+        inputs, outputs, params,
+    )
+    current = repo().signature(version_id, project_id)
+    if current is not None:
+        facade._assert_expected_updated_at(current, expected_updated_at)
+    try:
+        row = repo().set_signature(current, {
+            'version_id': version_id, 'project_id': project_id,
+            'inputs_json': validated_inputs, 'outputs_json': validated_outputs,
+            'params_json': validated_params,
+            'examples_artifact_id': examples_artifact_id or None,
+            'created_by_user_id': current.created_by_user_id if current else actor.user_id,
+            'updated_by_user_id': actor.user_id,
+        })
+    except PluginConflictError as exc:
+        raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+    facade._emit_registry_audit(
+        'training.model.signature.set', actor,
+        f'version_id={version_id} project_id={project_id}',
+    )
+    return facade._signature_to_response(row)
+
+
+def get_model_card(actor, project_id, version_id):
+    facade._authorize_project(actor, project_id)
+    row = repo().card(version_id, project_id)
+    return None if row is None else facade._card_to_response(row)
+
+
+def set_model_card(
+    actor, project_id, version_id, *, body_md='', risks=None, intended_use=None,
+    limitations=None, expected_updated_at=None,
+):
+    facade._authorize_project(actor, project_id)
+    visible_version(actor, project_id, version_id)
+    if len(body_md) > facade.MAX_BODY_MD_LENGTH:
+        raise ValidationError(f'body_md 长度不能超过 {facade.MAX_BODY_MD_LENGTH}')
+    current = repo().card(version_id, project_id)
+    if current is not None:
+        facade._assert_expected_updated_at(current, expected_updated_at)
+    try:
+        row = repo().set_card(current, {
+            'version_id': version_id, 'project_id': project_id, 'body_md': body_md,
+            'risks_json': list(risks or []), 'intended_use_json': dict(intended_use or {}),
+            'limitations_json': list(limitations or []), 'updated_by_user_id': actor.user_id,
+        })
+    except PluginConflictError as exc:
+        raise Conflict('资源已被其他请求修改，请刷新后重试') from exc
+    facade._emit_registry_audit(
+        'training.model.card.set', actor, f'version_id={version_id} project_id={project_id}',
+    )
+    return facade._card_to_response(row)
+
+
+def list_promotion_requests(actor, project_id, *, version_id=None, state=None):
+    facade._authorize_project(actor, project_id)
+    if state is not None and state not in facade.PROMOTION_STATES:
+        raise ValidationError(f'illegal state: {state!r}')
+    return [facade._promotion_request_to_response(row) for row in repo().promotions(
+        project_id, version_id=version_id, state=state,
+    )]
+
+
+def get_promotion_request(actor, project_id, request_id):
+    facade._authorize_project(actor, project_id)
+    row = repo().promotion(request_id, project_id)
+    if row is None:
+        raise NotFound('晋级请求不存在')
+    return facade._promotion_request_to_response(row)
+
+
+def approve_promotion_request(
+    actor, project_id, request_id, *, expected_updated_at=None,
+):
+    facade._authorize_project(actor, project_id)
+    row = repo().promotion(request_id, project_id)
+    if row is None:
+        raise NotFound('晋级请求不存在')
+    facade._assert_expected_updated_at(row, expected_updated_at)
+    decision = _review_promotion_approval(row, decision='approved', actor_user_id=actor.user_id)
+    try:
+        result = repo().resolve_promotion(
+            row, state='approved', actor_user_id=decision.resolved_by_user_id, promote=True,
+        )
+    except PluginConflictError as exc:
+        raise Conflict(str(exc)) from exc
+    if result is None:
+        raise NotFound('模型版本不存在')
+    updated, _version = result
+    facade._emit_registry_audit(
+        'training.model.promotion.approved', actor,
+        f'request_id={request_id} version_id={row.version_id} project_id={project_id}',
+    )
+    return facade._promotion_request_to_response(updated)
+
+
+def reject_promotion_request(
+    actor, project_id, request_id, *, reason='', expected_updated_at=None,
+):
+    facade._authorize_project(actor, project_id)
+    row = repo().promotion(request_id, project_id)
+    if row is None:
+        raise NotFound('晋级请求不存在')
+    facade._assert_expected_updated_at(row, expected_updated_at)
+    decision = _review_promotion_approval(row, decision='rejected', actor_user_id=actor.user_id, reason=reason)
+    try:
+        result = repo().resolve_promotion(
+            row, state='rejected', actor_user_id=decision.resolved_by_user_id,
+            reason=decision.resolution_note or row.reason, promote=False,
+        )
+    except PluginConflictError as exc:
+        raise Conflict(str(exc)) from exc
+    if result is None:
+        raise NotFound('模型版本不存在')
+    updated, _version = result
+    facade._emit_registry_audit(
+        'training.model.promotion.rejected', actor,
+        f'request_id={request_id} version_id={row.version_id} project_id={project_id}',
+    )
+    return facade._promotion_request_to_response(updated)

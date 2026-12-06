@@ -1,0 +1,23 @@
+# CVAT integration profile for this plugin's end-to-end suite.
+#
+# Clone the pinned upstream source before starting:
+#   git clone --depth 1 --branch v2.69.0 https://github.com/cvat-ai/cvat.git /private/tmp/cvat-e2e-v2.69.0
+# Override CVAT_E2E_SOURCE_DIR when using another isolated checkout.
+# Docker Desktop with less than 6 GiB should start the suite with:
+#   docker compose -f plugins/training-cvat/tests/e2e/docker-compose.yml up -d \
+#     --scale cvat_worker_consensus=0 --scale cvat_worker_quality_reports=0 \
+#     --scale cvat_worker_webhooks=0 --scale cvat_grafana=0 --scale cvat_vector=0
+name: training-cvat-e2e
+
+include:
+  - path: ${CVAT_E2E_SOURCE_DIR:-/private/tmp/cvat-e2e-v2.69.0}/docker-compose.yml
+
+services:
+  cvat_server:
+    environment:
+      CVAT_HOST: cvat-e2e
+      CVAT_BASE_URL: http://cvat-e2e:8080
+    networks:
+      cvat:
+        aliases:
+          - cvat-e2e

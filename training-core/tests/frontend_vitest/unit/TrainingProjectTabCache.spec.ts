@@ -1,0 +1,68 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { createVuetify } from 'vuetify'
+import { describe, expect, it, vi } from 'vitest'
+import TrainingProjectDetail from '../../../frontend/TrainingProjectDetail.vue'
+
+const first = 'a0050000-0000-4000-8000-000000000001'
+const second = 'a0050000-0000-4000-8000-000000000002'
+
+async function render() {
+  const counts = { dataset: 0, environment: 0, removed: 0 }
+  const allowed = ref(true)
+  const Dataset = defineComponent({ name: 'TrainingDatasetList', setup() {
+    const draft = ref('')
+    onMounted(() => { counts.dataset++ })
+    onUnmounted(() => { counts.removed++ })
+    return () => h('input', { 'data-test': 'cached-dataset-filter', value: draft.value, onInput: (event: Event) => { draft.value = (event.target as HTMLInputElement).value } })
+  } })
+  const Environment = defineComponent({ name: 'TrainingEnvPresetList', setup() {
+    onMounted(() => { counts.environment++ })
+    return () => h('section', { 'data-test': 'cached-environment' })
+  } })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/plugins/training-core/projects/:projectId', component: TrainingProjectDetail }] })
+  await router.push(`/plugins/training-core/projects/${first}?tab=datasets`)
+  await router.isReady()
+  const get = vi.fn(async (url: string) => {
+    const projectId = url.includes(second) ? second : first
+    if (url.endsWith(`/projects/${projectId}`)) return { status: 1, data: { id: projectId, name: projectId } }
+    return { status: 1, data: { list: [], total: 0, currentPage: 1, maxPage: 0, pageSize: 200 } }
+  })
+  const wrapper = mount(TrainingProjectDetail, { global: {
+    plugins: [router, createVuetify()],
+    provide: { httpClient: { get }, pluginFrontendHost: { hasPermission: (permission: string) =>
+      permission === 'plugin.training-core.project.read' || permission === 'plugin.training-core.env.read' || (allowed.value && permission === 'plugin.training-core.dataset.read') } },
+    stubs: { ProjectDetailHero: true, ProjectOverview: true, ProjectToolsMenu: true, ProjectActivityTable: true,
+      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: true, ProjectMembers: true, ProjectCodeWorkspace: true },
+  } })
+  await flushPromises()
+  return { wrapper, router, counts, allowed }
+}
+
+describe('项目 Tab 缓存与作用域', () => {
+  it('首次访问再挂载，往返不销毁列表或丢弃筛选输入', async () => {
+    const { wrapper, router, counts } = await render()
+    expect(counts).toEqual({ dataset: 1, environment: 0, removed: 0 })
+    await wrapper.get('[data-test="cached-dataset-filter"]').setValue('已选择的筛选')
+    await router.push({ query: { tab: 'env-presets' } }); await flushPromises()
+    expect(counts).toEqual({ dataset: 1, environment: 1, removed: 0 })
+    expect(wrapper.get('[data-test="cached-dataset-filter"]').element.closest('.v-window-item')?.getAttribute('style')).toContain('display: none')
+    await router.push({ query: { tab: 'datasets' } }); await flushPromises()
+    expect(counts).toEqual({ dataset: 1, environment: 1, removed: 0 })
+    expect((wrapper.get('[data-test="cached-dataset-filter"]').element as HTMLInputElement).value).toBe('已选择的筛选')
+    wrapper.unmount()
+  })
+
+  it('切换项目丢弃旧面板，撤销权限移除缓存内容', async () => {
+    const { wrapper, router, counts, allowed } = await render()
+    await wrapper.get('[data-test="cached-dataset-filter"]').setValue('旧项目筛选')
+    await router.push(`/plugins/training-core/projects/${second}?tab=datasets`); await flushPromises()
+    expect(counts.dataset).toBe(2)
+    expect(counts.removed).toBe(1)
+    expect((wrapper.get('[data-test="cached-dataset-filter"]').element as HTMLInputElement).value).toBe('')
+    allowed.value = false; await flushPromises()
+    expect(wrapper.find('[data-test="cached-dataset-filter"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})

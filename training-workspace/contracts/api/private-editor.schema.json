@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private project editor repository selection",
+  "routes": [
+    {
+      "path": "projects/<uuid:project_id>/editor",
+      "methods": [
+        "GET"
+      ],
+      "handler": "_r_private_editor_get",
+      "required_permission": "plugin.training-workspace.workspace.write",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "repository_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workspace"
+        ],
+        "properties": {
+          "workspace": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "name",
+                  "state",
+                  "version",
+                  "last_activity_at"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9223372036854775807
+                  },
+                  "last_activity_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/editor",
+      "methods": [
+        "POST"
+      ],
+      "handler": "_r_private_editor_ensure",
+      "required_permission": "plugin.training-workspace.workspace.write",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "repository_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "workspace",
+          "created"
+        ],
+        "properties": {
+          "workspace": {
+            "type": "object"
+          },
+          "created": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/editor/ide-ticket",
+      "methods": [
+        "POST"
+      ],
+      "handler": "_r_private_editor_ide_ticket",
+      "required_permission": "plugin.training-workspace.workspace.write",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "repository_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "ticket",
+          "expires_at",
+          "session_exchange_url",
+          "ide_url"
+        ],
+        "properties": {
+          "workspace_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9223372036854775807
+          },
+          "session_exchange_url": {
+            "type": "string"
+          },
+          "ide_url": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,347 @@
+"""Projects HTTP views."""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from src.plugin_sdk.http import HttpRequest, JsonResponse
+
+from ..exceptions import TrainingCoreError, ValidationError
+from ..serializers import (
+    enforce_field_shape,
+    parse_decimal,
+    parse_int,
+    parse_optional_decimal,
+    parse_optional_str,
+    parse_str,
+)
+from ..services import project as project_service
+from ..services.identity import user_summary, user_summary_map
+from . import _helpers as H
+
+
+def _project_dto_to_response(dto, *, actor=None, identities: dict[int, dict[str, object]] | None = None):
+    created_by = user_summary(dto.created_by_id) if identities is None else identities[dto.created_by_id]
+    budget_source = user_summary(dto.budget_source_user_id) if identities is None else identities[dto.budget_source_user_id]
+    default_resource_pool = None
+    if dto.default_resource_pool_slug:
+        default_resource_pool = {
+            'slug': dto.default_resource_pool_slug,
+            'name': dto.default_resource_pool_name or dto.default_resource_pool_slug,
+        }
+    response = {
+        'id': dto.id,
+        'name': dto.name,
+        'slug': dto.slug,
+        'description': dto.description,
+        'owner_user_id': dto.owner_user_id,
+        'group_id': dto.group_id,
+        'budget_source_user_id': dto.budget_source_user_id,
+        'budget_source': budget_source,
+        'budget_source_username': str(budget_source.get('display_name') or ''),
+        'pool_total_gpu_hours': str(dto.pool_total_gpu_hours),
+        'pool_used_gpu_hours': str(dto.pool_used_gpu_hours),
+        'pool_reserved_gpu_hours': str(dto.pool_reserved_gpu_hours),
+        'pool_remaining_gpu_hours': str(dto.pool_remaining_gpu_hours),
+        'agent_auto_approve_threshold_gpu_hours': (
+            str(dto.agent_auto_approve_threshold_gpu_hours)
+            if dto.agent_auto_approve_threshold_gpu_hours is not None
+            else None
+        ),
+        'archived': dto.archived,
+        'over_committed': dto.over_committed,
+        'default_image': dto.default_image,
+        'default_resource_pool_slug': dto.default_resource_pool_slug,
+        'default_resource_pool_name': dto.default_resource_pool_name,
+        'default_resource_pool': default_resource_pool,
+        'created_by_id': dto.created_by_id,
+        'created_by': created_by,
+        'created_at': dto.created_at.isoformat() if dto.created_at else None,
+        'updated_at': dto.updated_at.isoformat() if dto.updated_at else None,
+    }
+    if actor is not None:
+        response.update(project_service.project_access_summary(actor, dto.id))
+    return response
+
+
+def list_projects(request: HttpRequest) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        page, page_size = H.parse_pagination(request)
+        rows, total = project_service.list_projects_page(
+            actor, page=page, page_size=page_size,
+        )
+        summaries = project_service.project_list_summaries(actor, rows)
+        identities = user_summary_map(user_id for row in rows for user_id in (row.created_by_id, row.budget_source_user_id))
+        items = []
+        for row in rows:
+            data = _project_dto_to_response(row, identities=identities)
+            data.update(summaries.get(str(row.id), {}))
+            items.append(data)
+        return H.paginated_response(
+            items, total=total, page=page, page_size=page_size,
+        )
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def create_project(request: HttpRequest) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'name', 'slug', 'description', 'pool_total_gpu_hours', 'agent_auto_approve_threshold_gpu_hours', 'default_image', 'group_id'},
+            required={'name', 'pool_total_gpu_hours'},
+        )
+        name = parse_str(body['name'], 'name', max_length=200)
+        pool_total = parse_decimal(body['pool_total_gpu_hours'], 'pool_total_gpu_hours', minimum=Decimal('0'))
+        threshold = parse_optional_decimal(body, 'agent_auto_approve_threshold_gpu_hours', minimum=Decimal('0'))
+        slug = parse_optional_str(body, 'slug', max_length=200) or ''
+        description = parse_optional_str(body, 'description', max_length=4096) or ''
+        default_image = parse_optional_str(body, 'default_image', max_length=500) or ''
+        group_id = None
+        if 'group_id' in body and body['group_id'] is not None:
+            group_id = parse_int(body['group_id'], 'group_id', minimum=1)
+        dto = project_service.create_project(
+            actor,
+            name=name,
+            slug=slug,
+            description=description,
+            pool_total_gpu_hours=pool_total,
+            agent_auto_approve_threshold_gpu_hours=threshold,
+            default_image=default_image,
+            group_id=group_id,
+            idempotency_key=str(request.headers.get('Idempotency-Key') or '').strip(),
+        )
+        return H.json_response(_project_dto_to_response(dto), status=201)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def get_project(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        enforce_field_shape(dict(request.GET), allowed=set())
+        dto = project_service.get_project_for_user(actor, str(project_id))
+        response = _project_dto_to_response(dto, actor=actor)
+        response['job_status_counts'] = None
+        if request.context.principal.has_permission('plugin.training-core.job.read'):
+            response['job_status_counts'] = project_service.project_list_summaries(actor, (dto,))[str(dto.id)]['job_status_counts']
+        return H.json_response(response)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def update_project(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'name', 'description', 'default_image'},
+        )
+        name = parse_optional_str(body, 'name', max_length=200)
+        description = parse_optional_str(body, 'description', max_length=4096)
+        default_image = parse_optional_str(body, 'default_image', max_length=500)
+        dto = project_service.update_project_meta(
+            actor,
+            str(project_id),
+            name=name,
+            description=description,
+            default_image=default_image,
+        )
+        return H.json_response(_project_dto_to_response(dto, actor=actor))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def update_pool(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'pool_total_gpu_hours'},
+            required={'pool_total_gpu_hours'},
+        )
+        new_total = parse_decimal(body['pool_total_gpu_hours'], 'pool_total_gpu_hours', minimum=Decimal('0'))
+        dto = project_service.update_project_pool(actor, str(project_id), new_pool_total_gpu_hours=new_total)
+        return H.json_response(_project_dto_to_response(dto))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def list_resource_pool_options(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        options = project_service.project_resource_pool_options(actor, str(project_id))
+        return H.json_response({'list': options})
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def update_resource_pool(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'slug'},
+        )
+        if 'slug' not in body:
+            raise ValidationError('缺少资源池标识')
+        slug = parse_optional_str(body, 'slug', max_length=64)
+        if slug == '':
+            raise ValidationError('资源池标识不能为空')
+        dto = project_service.update_project_resource_pool(
+            actor,
+            str(project_id),
+            resource_pool_slug=slug,
+        )
+        return H.json_response(_project_dto_to_response(dto, actor=actor))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def preview_pool_update(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'pool_total_gpu_hours'},
+            required={'pool_total_gpu_hours'},
+        )
+        new_total = parse_decimal(body['pool_total_gpu_hours'], 'pool_total_gpu_hours', minimum=Decimal('0'))
+        result = project_service.preview_project_pool_update(
+            actor,
+            str(project_id),
+            new_pool_total_gpu_hours=new_total,
+        )
+        return H.json_response(result)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def transfer_budget_source(request: HttpRequest, project_id) -> JsonResponse:
+    """将项目预算源用户转移到另一个项目成员。"""
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'new_user_id', 'approval_token'},
+            required={'new_user_id'},
+        )
+        new_user_id = parse_int(body['new_user_id'], 'new_user_id', minimum=1)
+        approval_token = parse_optional_str(body, 'approval_token', max_length=200) or ''
+        dto = project_service.transfer_budget_source(
+            actor, str(project_id), new_user_id=new_user_id, approval_token=approval_token,
+        )
+        return H.json_response(_project_dto_to_response(dto))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def list_members(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目成员。"""
+    try:
+        actor = H.require_actor(request)
+        items = project_service.list_members(actor, str(project_id))
+        return H.paginated_response(items)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def list_member_candidates(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        unknown = set(request.GET.keys()) - {'search', 'limit'}
+        if unknown:
+            from ..exceptions import UnknownFieldError
+
+            raise UnknownFieldError(unknown)
+        search = parse_str(
+            request.GET.get('search', ''),
+            'search',
+            max_length=100,
+            allow_blank=True,
+        )
+        limit = parse_int(request.GET.get('limit', 20), 'limit', minimum=1, maximum=50)
+        items = project_service.list_member_candidates(
+            actor,
+            str(project_id),
+            search=search,
+            limit=limit,
+        )
+        return H.json_response({'list': items})
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def update_member_role(request: HttpRequest, project_id, member_user_id) -> JsonResponse:
+    """更新项目成员角色。"""
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(request, allowed={'role'}, required={'role'})
+        role = parse_str(body['role'], 'role', max_length=20)
+        result = project_service.update_member_role(
+            actor, str(project_id), user_id=int(member_user_id), new_role=role,
+        )
+        return H.json_response(result)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def add_member(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'user_id', 'role'},
+            required={'user_id'},
+        )
+        user_id = parse_int(body['user_id'], 'user_id', minimum=1)
+        role = parse_optional_str(body, 'role', max_length=20) or 'developer'
+        result = project_service.add_member(actor, str(project_id), user_id=user_id, role=role)
+        return H.json_response(result, status=201)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def remove_member(request: HttpRequest, project_id, member_user_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        deleted = project_service.remove_member(actor, str(project_id), user_id=int(member_user_id))
+        return H.json_response({'removed': deleted})
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def delete_project(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = {}
+        if H.has_request_body(request):
+            try:
+                body = H.parse_request_body(request, allowed={'approval_token'})
+            except TrainingCoreError as exc:
+                return H.from_exception(exc)
+        token = str(body.get('approval_token') or '') if isinstance(body, dict) else ''
+        result = project_service.delete_project(actor, str(project_id), approval_token=token)
+        status_code = 200 if result.get('deleted') else 202
+        return H.json_response(result, status=status_code)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+__all__ = (
+    'list_projects',
+    'create_project',
+    'get_project',
+    'update_project',
+    'update_pool',
+    'preview_pool_update',
+    'list_resource_pool_options',
+    'update_resource_pool',
+    'list_members',
+    'list_member_candidates',
+    'add_member',
+    'remove_member',
+    'update_member_role',
+    'delete_project',
+)

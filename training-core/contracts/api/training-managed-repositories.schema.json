@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Project managed repository creation",
+  "routes": [
+    {
+      "path": "projects/<uuid:project_id>/managed-code-repositories/capabilities",
+      "methods": [
+        "GET"
+      ],
+      "handler": "_r_managed_repository_capabilities",
+      "required_permission": "plugin.training-core.project.read",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id",
+          "available"
+        ],
+        "properties": {
+          "project_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "available": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/code-repository-operations",
+      "methods": [
+        "GET"
+      ],
+      "handler": "_r_managed_repository_operations",
+      "required_permission": "plugin.training-core.project.read",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "default": 1
+          }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "project_id",
+          "page",
+          "page_size",
+          "total",
+          "list"
+        ],
+        "properties": {
+          "project_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000
+          },
+          "page_size": {
+            "const": 20
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "list": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "$ref": "#/$defs/operation"
+            }
+          }
+        }
+      },
+      "states": [
+        "queued",
+        "running",
+        "syncing",
+        "failed"
+      ]
+    },
+    {
+      "path": "projects/<uuid:project_id>/code-repository-operations/<uuid:operation_id>",
+      "methods": [
+        "GET"
+      ],
+      "handler": "_r_managed_repository_detail",
+      "required_permission": "plugin.training-core.project.read",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [],
+        "properties": {}
+      },
+      "response_schema": {
+        "$ref": "#/$defs/operation"
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/code-repository-operations/<uuid:operation_id>/retry",
+      "methods": [
+        "POST"
+      ],
+      "handler": "_r_managed_repository_retry",
+      "required_permission": "plugin.training-core.project.admin",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expected_version"
+        ],
+        "properties": {
+          "expected_version": {
+            "$ref": "#/$defs/positive_int"
+          }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/operation"
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "positive_int": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    },
+    "operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "project_id",
+        "repository_id",
+        "name",
+        "state",
+        "error_code",
+        "version"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "project_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "repository_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "syncing",
+            "completed",
+            "failed"
+          ]
+        },
+        "error_code": {
+          "enum": [
+            "",
+            "permission_denied",
+            "provider_unavailable",
+            "provisioning_failed",
+            "retry_exhausted",
+            "project_unavailable",
+            "storage_limit"
+          ]
+        },
+        "version": {
+          "$ref": "#/$defs/positive_int"
+        }
+      }
+    }
+  }
+}

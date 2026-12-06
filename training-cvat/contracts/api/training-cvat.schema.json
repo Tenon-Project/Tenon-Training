@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training CVAT HTTP API contracts",
+  "operations": [
+    "training-cvat.connections.list",
+    "training-cvat.connections.create",
+    "training-cvat.connections.test",
+    "training-cvat.connections.rotate-token",
+    "training-cvat.connections.delete",
+    "training-cvat.catalog.projects",
+    "training-cvat.catalog.tasks",
+    "training-cvat.imports.list",
+    "training-cvat.imports.create",
+    "training-cvat.imports.detail",
+    "training-cvat.imports.cancel",
+    "training-cvat.imports.retry"
+  ],
+  "routes": [
+    {
+      "path": "projects/<uuid:project_id>/connections",
+      "methods": ["GET"],
+      "handler": "_r_connections_get",
+      "required_permission": "plugin.training-cvat.connection.read",
+      "request_schema": { "$ref": "#/$defs/empty_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/connections",
+      "methods": ["POST"],
+      "handler": "_r_connections_post",
+      "required_permission": "plugin.training-cvat.connection.write",
+      "request_schema": { "$ref": "#/$defs/connection_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/connections/<uuid:connection_id>/test",
+      "methods": ["POST"],
+      "handler": "_r_connection_test",
+      "required_permission": "plugin.training-cvat.connection.write",
+      "request_schema": { "$ref": "#/$defs/empty_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/connections/<uuid:connection_id>/rotate-token",
+      "methods": ["POST"],
+      "handler": "_r_connection_rotate",
+      "required_permission": "plugin.training-cvat.connection.admin",
+      "request_schema": { "$ref": "#/$defs/token_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/connections/<uuid:connection_id>/delete",
+      "methods": ["POST"],
+      "handler": "_r_connection_delete",
+      "required_permission": "plugin.training-cvat.connection.admin",
+      "request_schema": { "$ref": "#/$defs/empty_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/connections/<uuid:connection_id>/projects",
+      "methods": ["GET"],
+      "handler": "_r_catalog_projects",
+      "required_permission": "plugin.training-cvat.connection.read",
+      "request_schema": { "$ref": "#/$defs/page_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/connections/<uuid:connection_id>/projects/<int:cvat_project_id>/tasks",
+      "methods": ["GET"],
+      "handler": "_r_catalog_tasks",
+      "required_permission": "plugin.training-cvat.connection.read",
+      "request_schema": { "$ref": "#/$defs/page_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/cvat-imports",
+      "methods": ["GET"],
+      "handler": "_r_import_list",
+      "required_permission": "plugin.training-cvat.import.read",
+      "request_schema": { "$ref": "#/$defs/page_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/cvat-imports",
+      "methods": ["POST"],
+      "handler": "_r_import_create",
+      "required_permission": "plugin.training-cvat.import.write",
+      "request_schema": { "$ref": "#/$defs/import_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/cvat-imports/<uuid:import_run_id>",
+      "methods": ["GET"],
+      "handler": "_r_import_detail",
+      "required_permission": "plugin.training-cvat.import.read",
+      "request_schema": { "$ref": "#/$defs/empty_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/cvat-imports/<uuid:import_run_id>/cancel",
+      "methods": ["POST"],
+      "handler": "_r_import_cancel",
+      "required_permission": "plugin.training-cvat.import.cancel",
+      "request_schema": { "$ref": "#/$defs/empty_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    },
+    {
+      "path": "projects/<uuid:project_id>/cvat-imports/<uuid:import_run_id>/retry",
+      "methods": ["POST"],
+      "handler": "_r_import_retry",
+      "required_permission": "plugin.training-cvat.import.write",
+      "request_schema": { "$ref": "#/$defs/empty_request" },
+      "response_schema": { "$ref": "#/$defs/object_response" }
+    }
+  ],
+  "$defs": {
+    "empty_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "page_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "page": { "type": "integer", "minimum": 1 },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 200 }
+      }
+    },
+    "connection_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "base_url", "token"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "base_url": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "token": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "organization_slug": { "type": "string", "maxLength": 160 },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "token_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token"],
+      "properties": {
+        "token": { "type": "string", "minLength": 1, "maxLength": 4096 }
+      }
+    },
+    "import_request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connection_id", "source_kind", "source_id", "template_id", "dataset_name", "version"],
+      "properties": {
+        "connection_id": { "type": "string", "format": "uuid" },
+        "source_kind": { "enum": ["project", "task"] },
+        "source_id": { "type": "integer", "minimum": 1 },
+        "template_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "dataset_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 100 }
+      }
+    },
+    "object_response": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}

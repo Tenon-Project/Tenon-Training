@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope='module')
+def raw_manifest() -> dict:
+    path = PLUGIN_ROOT / 'plugin.yaml'
+    assert path.is_file(), 'training-cvat/plugin.yaml 尚未创建'
+    return yaml.safe_load(path.read_text(encoding='utf-8')) or {}
+
+
+@pytest.fixture(scope='module')
+def manifest() -> dict:
+    from training_cvat_manifest_utils import effective_manifest
+
+    return effective_manifest()
+
+
+def test_manifest_declares_only_scoped_training_core_apis(raw_manifest):
+    permissions = {item['permission'] for item in raw_manifest['permissions']}
+    expected = {
+        'plugin.api:training-core.training.project.get',
+        'plugin.api:training-core.training.dataset.external_tree_import.start',
+        'plugin.api:training-core.training.dataset.external_tree_import.finalize',
+        'plugin.api:training-core.training.dataset.external_tree_import.abort',
+        'plugin.api:training-core.training.dataset.consumption.register',
+        'plugin.api:training-core.training.dataset.consumption.list',
+    }
+    assert expected <= permissions
+    assert not {
+        permission for permission in permissions
+        if permission.startswith('plugin.api:training-core.') and permission not in expected
+    }
+    assert raw_manifest['test_placement'] == 'plugin_only'
+    assert raw_manifest['auto_enable'] is False
+
+
+def test_manifest_declares_private_cvat_egress(raw_manifest):
+    egress = {item['name']: item for item in raw_manifest['network']['egress']}
+    cvat = egress['cvat_api']
+    assert cvat['schemes'] == ['http', 'https']
+    assert cvat['hosts'] == ['*']
+    assert cvat['methods'] == ['GET', 'POST']
+    assert cvat['allow_private_network'] is True
+
+
+def test_manifest_declares_sanitized_catalog_cache_namespace(raw_manifest):
+    grants = {item['name']: item for item in raw_manifest.get('cache_namespaces') or []}
+    catalog = grants['catalog_page']
+    assert set(catalog['operations']) == {'get', 'set'}
+    assert catalog['default_ttl_seconds'] == 60
+    assert catalog['max_ttl_seconds'] == 60
+    assert catalog['loss_tolerance'] == 'acceptable'
+    assert catalog['recovery'] == 'refetch_from_cvat'
+    assert catalog['sensitive'] is False
+    assert [item['name'] for item in catalog['key_fields']] == [
+        'kind', 'project_id', 'connection_id', 'resource_id', 'page', 'page_size',
+    ]
+
+
+def test_effective_manifest_declares_cvat_models(manifest):
+    models = {item['name']: item for item in manifest.get('database_models') or []}
+    assert {'CvatConnection', 'CvatImportRun', 'CvatImportAuditSnapshot'} <= set(models)
+    assert ['project_id', 'name'] in models['CvatConnection']['unique_together']
+    assert models['CvatConnection']['fields']['version']['default'] == 1
+    assert models['CvatConnection']['fields']['last_test_status']['default'] == 'never'
+    assert models['CvatConnection']['fields']['last_tested_at']['null'] is True
+    assert models['CvatConnection']['access']['concurrency'] == {
+        'version_field': 'version', 'idempotency_field': 'idempotency_key',
+    }
+    assert models['CvatImportRun']['fields']['idempotency_key']['unique'] is True
+    assert models['CvatImportRun']['fields']['format_name_snapshot']['blank'] is True
+    assert ['import_run_id', 'resource_revision'] in models['CvatImportAuditSnapshot']['unique_together']
+    assert models['CvatConnection']['relations'][0]['direction'] == 'reverse'
+    assert models['CvatImportRun']['relations'][0]['direction'] == 'forward'
+
+
+def test_connection_routes_split_read_and_write_permissions(manifest):
+    routes = {
+        (item['path'], tuple(item['methods'])): item
+        for item in manifest.get('api_routes') or []
+    }
+    path = 'projects/<uuid:project_id>/connections'
+    assert routes[(path, ('GET',))]['required_permission'] == 'plugin.training-cvat.connection.read'
+    assert routes[(path, ('POST',))]['required_permission'] == 'plugin.training-cvat.connection.write'
+
+
+def test_project_context_exposes_connection_menu_entry_only(manifest):
+    """CVAT 在侧边栏只占「数据源」一项。
+
+    导入记录是数据源页内的入口：把它也挂成菜单项会让同一插件在主导航里
+    占两格，而它本质是数据源页的下级视图。页面路由保留，从数据源页的
+    「导入记录」按钮进入。
+    """
+    components = {
+        item['name']: item
+        for item in manifest.get('frontend') or []
+    }
+    assert components['CvatConnections']['menu_title'] == 'CVAT 数据源'
+    assert components['CvatConnections']['menu_parent'] == 'training-core'
+    assert 'menu_title' not in components['CvatImportRuns']
+    assert components['CvatImportRuns']['route'] == '/plugins/training-cvat/projects/:projectId/imports'
+
+
+def test_plugin_registers_only_training_cvat_worker_names(manifest):
+    from backend import TrainingCvat
+
+    plugin = TrainingCvat()
+    worker_names = []
+    plugin.host_register_worker_handler = lambda task_type, _handler: worker_names.append(task_type)
+    plugin.on_load()
+    assert worker_names == [
+        'training_cvat.export',
+        'training_cvat.poll',
+        'training_cvat.import',
+    ]
+
+
+def test_contract_documents_are_valid_json_and_domain_scoped():
+    api_contract = json.loads(
+        (PLUGIN_ROOT / 'contracts' / 'api' / 'training-cvat.schema.json').read_text(encoding='utf-8')
+    )
+    event_contract = json.loads(
+        (PLUGIN_ROOT / 'contracts' / 'events' / 'training-cvat.schema.json').read_text(encoding='utf-8')
+    )
+    assert all(str(item).startswith('training-cvat.') for item in api_contract['operations'])
+    assert all(str(item).startswith('training.cvat.') for item in event_contract['operations'])
+
+
+def test_contract_validator_reports_no_errors():
+    from src.plugin_sdk.tools.devtools import validate_contracts
+
+    report = validate_contracts(PLUGIN_ROOT)
+    errors = [
+        (issue.code, issue.message, issue.path)
+        for issue in report.issues
+        if issue.severity == 'error'
+    ]
+    assert errors == []
+
+
+def test_plugin_service_declares_training_cvat_identity(manifest):
+    from backend import TrainingCvat
+
+    plugin = TrainingCvat()
+    assert plugin.plugin_id == 'training-cvat'
+
+
+def test_manifest_compiles_declared_data_contract(raw_manifest):
+    from src.apps.plugin.core.manifest_v2 import normalize_api_v2_data_contract
+
+    contract = normalize_api_v2_data_contract(raw_manifest)
+    assert {model.name for model in contract.plugin_models} == {
+        'CvatConnection', 'CvatImportRun', 'CvatImportAuditSnapshot',
+    }
+    assert contract.cache_namespaces[0].name == 'catalog_page'

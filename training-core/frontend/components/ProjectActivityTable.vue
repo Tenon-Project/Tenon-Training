@@ -1,0 +1,199 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { useDisplay } from 'vuetify'
+import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
+import UserIdentity, { type UserIdentitySnapshot } from './UserIdentity.vue'
+import JobStateBadge from './JobStateBadge.vue'
+
+export interface ProjectActivityItem {
+  id: string
+  name?: string | null
+  entrypoint?: string | null
+  description?: string | null
+  state?: string
+  created_by_id?: number | string | null
+  created_by?: UserIdentitySnapshot | null
+  created_at?: string | null
+  submitted_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+const props = defineProps<{
+  kind: 'experiments' | 'jobs'
+  items: ProjectActivityItem[]
+  readState: 'available' | 'forbidden' | 'error'
+  loading: boolean
+  time: (value: string | null | undefined) => string
+  total: number | null
+  page: number
+  pageSize: number
+  sortBy: string
+  descending: boolean
+}>()
+const emit = defineEmits<{ details: [id: string]; retry: []; change: [value: { page: number; pageSize: number; sortBy: string; descending: boolean }] }>()
+const { t } = useTrainingI18n(), { xs } = useDisplay()
+const ready = computed(() => !props.loading && props.readState === 'available' && props.total !== null)
+const headers = computed(() => [
+  { title: t(`training_core.projectDetail.${props.kind}.headers.name`), key: 'name' },
+  ...(props.kind === 'experiments' ? [
+    { title: t('training_core.projectDetail.experiments.headers.description'), key: 'description' },
+    { title: t('training_core.projectDetail.experiments.headers.createdBy'), key: 'created_by_id' },
+  ] : [{ title: t('training_core.projectDetail.jobs.headers.state'), key: 'state' }]),
+  { title: t(`training_core.projectDetail.${props.kind}.headers.createdAt`), key: props.kind === 'jobs' ? 'submitted_at' : 'created_at' },
+  ...(props.kind === 'jobs' ? [{ title: t('training_core.projectDetail.jobs.headers.updatedAt'), key: 'updated_at', sortable: false }] : []),
+  { title: t('training_core.projectDetail.common.actions'), key: 'actions', sortable: false, width: 64 },
+])
+const notice = computed(() => t(`training_core.projectDetail.overview.${props.kind === 'experiments' ? 'latestExperiment' : 'latestJob'}.${props.readState === 'forbidden' ? 'noPermission' : 'loadFailed'}`))
+const detailLabel = computed(() => t(`training_core.projectDetail.overview.${props.kind === 'experiments' ? 'latestExperiment' : 'latestJob'}.open`))
+function name(item: ProjectActivityItem): string {
+  return item.name?.trim() || item.entrypoint?.trim() || t(props.kind === 'jobs' ? 'training_core.projectDetail.jobs.fallbackName' : 'training_core.common.empty')
+}
+function createdAt(item: ProjectActivityItem): string { return props.time(props.kind === 'jobs' ? item.submitted_at : item.created_at) }
+function updatedAt(item: ProjectActivityItem): string { return props.time(item.finished_at || item.started_at || item.submitted_at) }
+function open(id: string): void { if (ready.value && props.items.some(item => item.id === id)) emit('details', id) }
+function onRowClick(_event: Event, row: { item: ProjectActivityItem }): void { open(row.item.id) }
+function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ key: string; order: 'asc' | 'desc' }> }): void {
+  if (!ready.value) return
+  const sortBy = value.sortBy[0]?.key || '', descending = value.sortBy[0]?.order === 'desc'
+  if (value.page !== props.page || value.itemsPerPage !== props.pageSize || sortBy !== props.sortBy || descending !== props.descending) {
+    emit('change', { page: value.page, pageSize: value.itemsPerPage, sortBy, descending })
+  }
+}
+</script>
+
+<template>
+  <div v-if="loading" class="pa-3">
+    <v-skeleton-loader type="table" :aria-label="t('training_core.common.loading')" />
+  </div>
+  <div v-else-if="readState !== 'available' || total === null" class="pa-4">
+    <v-alert :type="readState === 'forbidden' ? 'info' : 'error'" variant="tonal" density="compact">
+      {{ notice }}
+      <template v-if="readState !== 'forbidden'" #append>
+        <v-btn variant="text" size="small" @click="emit('retry')">{{ t('training_core.common.actions.retry') }}</v-btn>
+      </template>
+    </v-alert>
+  </div>
+  <div v-else-if="items.length === 0" class="project-activity-table__empty">
+    <v-icon :icon="kind === 'experiments' ? 'mdi-flask-outline' : 'mdi-play-circle-outline'" size="36" />
+    <p>{{ t(`training_core.projectDetail.${kind}.empty`) }}</p>
+    <slot name="empty-action" />
+  </div>
+  <v-data-table-server v-else class="project-activity-table sm-list-table sm-list-table--pinned-actions" :items="items" :items-length="total" :page="page" :items-per-page="pageSize" :items-per-page-options="[5,10,25,50,100,200]" :sort-by="sortBy ? [{ key: sortBy, order: descending ? 'desc' : 'asc' }] : []" :headers="headers" density="compact" item-value="id" :mobile="false" @click:row="onRowClick" @update:options="onOptions">
+    <template v-if="xs" #item="{ item }">
+      <tr class="project-activity-table__mobile-row"><td :colspan="headers.length">
+        <article class="project-activity-table__item">
+          <header class="project-activity-table__heading">
+            <button type="button" class="project-activity-table__name" :title="name(item)" @click="open(item.id)">{{ name(item) }}</button>
+            <JobStateBadge v-if="kind === 'jobs'" :state="item.state || ''" />
+            <div class="sm-row-actions">
+              <v-btn icon="mdi-information-outline" color="default" variant="text" size="small" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click.stop="open(item.id)" />
+            </div>
+          </header>
+          <p v-if="kind === 'experiments'" class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</p>
+          <div v-if="kind === 'experiments'" class="project-activity-table__byline">
+            <UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" :size="20" />
+            <time class="project-activity-table__time">{{ createdAt(item) }}</time>
+          </div>
+          <dl v-else class="project-activity-table__times">
+            <div><dt>{{ t('training_core.projectDetail.jobs.headers.createdAt') }}</dt><dd class="project-activity-table__time">{{ createdAt(item) }}</dd></div>
+            <div><dt>{{ t('training_core.projectDetail.jobs.headers.updatedAt') }}</dt><dd class="project-activity-table__time">{{ updatedAt(item) }}</dd></div>
+          </dl>
+        </article>
+      </td></tr>
+    </template>
+    <template #[`item.name`]="{ item }">
+      <button class="project-activity-table__name" :class="{ 'project-activity-table__name--mono': kind === 'jobs' }" type="button" :title="name(item)" @click.stop="open(item.id)">{{ name(item) }}</button>
+    </template>
+    <template #[`item.description`]="{ item }"><span class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</span></template>
+    <template #[`item.created_by_id`]="{ item }"><UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" /></template>
+    <template #[`item.state`]="{ item }"><JobStateBadge :state="item.state || ''" /></template>
+    <template #[`item.created_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
+    <template #[`item.submitted_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
+    <template #[`item.updated_at`]="{ item }"><time class="project-activity-table__time">{{ updatedAt(item) }}</time></template>
+    <template #[`item.actions`]="{ item }"><div class="sm-row-actions" @click.stop><v-btn icon="mdi-information-outline" color="default" size="small" variant="text" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click="open(item.id)" /></div></template>
+  </v-data-table-server>
+</template>
+
+<style scoped>
+.project-activity-table :deep(thead th) {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
+  border-bottom: 1px solid rgba(var(--v-border-color), 0.16);
+}
+.project-activity-table :deep(tbody tr) {
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.project-activity-table :deep(tbody tr:hover) {
+  background: rgba(var(--v-theme-primary), 0.045);
+}
+.project-activity-table :deep(td) {
+  height: 44px;
+}
+.project-activity-table__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 44px 16px;
+  text-align: center;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+.project-activity-table__empty p { margin: 4px 0 0; font-size: 13.5px; }
+.project-activity-table__name {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgb(var(--v-theme-primary));
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-activity-table__name:hover { text-decoration: underline; text-underline-offset: 2px; }
+.project-activity-table__name--mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+}
+.project-activity-table__description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: rgba(var(--v-theme-on-surface), 0.64);
+  font-size: 13px;
+}
+.project-activity-table__time {
+  color: rgba(var(--v-theme-on-surface), 0.66);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.project-activity-table__item { display: grid; gap: 4px; padding: 8px 0; }
+.project-activity-table__item > :deep(.v-chip) { justify-self: start; max-width: 100%; }
+.project-activity-table__heading { display: flex; gap: 8px; align-items: center; }
+.project-activity-table__heading > .project-activity-table__name { flex: 1; }
+.project-activity-table__byline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; font-size: 0.75rem; }
+.project-activity-table__times dt { color: rgba(var(--v-theme-on-surface), 0.56); }
+.project-activity-table__times { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; font-size: 0.75rem; }
+.project-activity-table__times dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+@media (max-width: 599px) {
+  .project-activity-table :deep(thead) { display: none; }
+  .project-activity-table :deep(table) { width: 100%; table-layout: fixed; }
+  .project-activity-table .project-activity-table__mobile-row > td { height: auto; padding: 0 12px; white-space: normal; }
+  .project-activity-table__heading > .project-activity-table__name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+  .project-activity-table__times { margin: 0; }
+}
+</style>

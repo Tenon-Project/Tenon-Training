@@ -1,0 +1,633 @@
+from __future__ import annotations
+
+from pathlib import Path
+import ast
+import warnings
+
+import pytest
+import yaml
+
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _migration_assignment(path: Path, name: str):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if any(isinstance(target, ast.Name) and target.id == name for target in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{path.name} 缺少 {name}")
+
+
+def _effective_manifest() -> dict:
+    from src.apps.plugin.core.loader import PluginLoader
+    from src.plugin_sdk.hook_registry import HookDefinitions, HookRegistry
+
+    loader = PluginLoader()
+    manifest = loader.load_manifest(str(PLUGIN_ROOT))
+    plugin_class = loader._find_plugin_class(
+        manifest["id"],
+        str(PLUGIN_ROOT / "backend"),
+        manifest,
+        sandbox_disabled=False,
+        permissions=None,
+    )
+    try:
+        definitions = plugin_class._hook_definitions
+    except AttributeError:
+        definitions = HookDefinitions()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return HookRegistry.merge_with_yaml(definitions, manifest, manifest["id"])
+
+
+def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
+    manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+
+    assert manifest["id"] == "training-workspace"
+    assert manifest["api_version"] == 2
+    assert manifest["sdk_version"] == "^3.0"
+    assert manifest["test_placement"] == "plugin_only"
+    permissions = {item["permission"] for item in manifest["permissions"]}
+    assert {
+        "database.read",
+        "database.write",
+        "plugin.api",
+        "plugin.secret.write",
+        "api.route",
+        "audit.write",
+        "notification.send",
+        "setting.define",
+        "setting.read",
+    } <= permissions
+    assert manifest["dependencies"] == [
+        {"id": "training-core", "version": ">=0.1.0", "optional": False},
+    ]
+    assert "frontend.page" in permissions
+    assert manifest["system_services"]["users"] == [
+        {
+            "operation": "summaries.read",
+            "purpose": {
+                "zh-CN": "为管理员编辑会话运行管理展示会话属主的最小身份摘要",
+                "en": "Show minimal owner summaries in administrator editing-session runtime management",
+            },
+        }
+    ]
+    assert manifest["scheduler_jobs"] == [
+        {
+            'id': 'training-workspace-runtime-start-cleanup', 'schedule': {'interval_seconds': 60},
+            'task_type': 'training_workspace.runtime_start_cleanup', 'payload': {}, 'single_instance': True,
+        },
+        {
+            'id': 'training-workspace-capability-cleanup', 'schedule': {'interval_seconds': 60},
+            'task_type': 'training_workspace.capability_cleanup', 'payload': {}, 'single_instance': True,
+        },
+        {
+            'id': 'training-workspace-capability-orphans', 'schedule': {'interval_seconds': 60},
+            'task_type': 'training_workspace.capability_orphan_cleanup', 'payload': {}, 'single_instance': True,
+        },
+        {
+            'id': 'training-workspace-scm-membership', 'schedule': {'interval_seconds': 60},
+            'task_type': 'training_workspace.scm_membership_reconcile', 'payload': {'page': 1}, 'single_instance': True,
+        },
+        {
+            "id": "training-workspace-maintenance",
+            "schedule": {"interval_seconds": 60},
+            "task_type": "training_workspace.maintenance",
+            "payload": {},
+            "single_instance": True,
+        },
+        {
+            "id": "training-workspace-runtime-renewals",
+            "schedule": {"interval_seconds": 30},
+            "task_type": "training_workspace.runtime_renewal_dispatch",
+            "payload": {},
+            "single_instance": True,
+        },
+        {
+            "id": "training-workspace-storage-governance",
+            "schedule": {"interval_seconds": 60},
+            "task_type": "training_workspace.storage_governance",
+            "payload": {},
+            "single_instance": True,
+        },
+        {
+            "id": "training-workspace-storage-accounting",
+            "schedule": {"interval_seconds": 15},
+            "task_type": "training_workspace.storage_accounting",
+            "payload": {},
+            "single_instance": True,
+        },
+    ]
+
+    from backend.model_definitions import DATABASE_MODELS
+
+    assert manifest["database_models"] == DATABASE_MODELS
+
+    settings = {
+        item["key"]: item for item in manifest.get("settings") or []
+    }
+    assert settings["max_workspaces_per_user"]["default"] == 10
+    assert settings["max_running_workspaces_per_user"]["default"] == 1
+    assert settings["allow_portable_e2e_http"]["default"] is False
+
+    matrix = {
+        item["id"]: item for item in manifest.get("security_matrix") or []
+    }
+    traffic = matrix["training_workspace.traffic_observability"]
+    assert {
+        "runtime.event.consume",
+        "worker.enqueue",
+        "worker.handler",
+        "database.read",
+        "database.write",
+        "audit.write",
+        "notification.send",
+    } <= set(traffic["required_permissions"])
+    coverage = " ".join(traffic["must_cover"])
+    assert "IDOR" in coverage
+    assert "lease" in coverage
+    assert "Django" in coverage
+    assert "429" in coverage
+
+
+def test_routes_use_narrow_permissions_and_models_are_hook_owned():
+    manifest = _effective_manifest()
+    routes = {
+        (item["path"], tuple(item["methods"])): item["required_permission"]
+        for item in manifest.get("api_routes") or []
+        if item.get("authentication", "user") == "user"
+    }
+    base = "projects/<uuid:project_id>/workspaces"
+    assert routes[("projects", ("GET",))] == "plugin.training-workspace.workspace.write"
+    assert routes[
+        ("projects/<uuid:project_id>/editor", ("GET",))
+    ] == "plugin.training-workspace.workspace.write"
+    assert routes[
+        ("projects/<uuid:project_id>/editor", ("POST",))
+    ] == "plugin.training-workspace.workspace.write"
+    assert routes[
+        ("projects/<uuid:project_id>/runtime-templates", ("GET",))
+    ] == "managePlugins"
+    assert routes[("runtime-template-releases", ("GET",))] == (
+        "plugin.training-workspace.workspace.template.manage"
+    )
+    assert routes[("runtime-template-releases/catalog", ("GET",))] == (
+        "plugin.training-workspace.workspace.template.manage"
+    )
+    assert routes[("runtime-template-releases/<uuid:template_id>", ("GET",))] == (
+        "plugin.training-workspace.workspace.template.manage"
+    )
+    assert routes[("runtime-template-releases", ("POST",))] == (
+        "plugin.training-workspace.workspace.template.manage"
+    )
+    assert routes[
+        ("runtime-template-releases/<uuid:template_id>/transition", ("POST",))
+    ] == "plugin.training-workspace.workspace.template.manage"
+    assert routes[(base, ("GET",))] == "managePlugins"
+    assert routes[(base, ("POST",))] == "managePlugins"
+    assert routes[
+        (f"{base}/<uuid:workspace_id>/start", ("POST",))
+    ] == "managePlugins"
+    assert routes[
+        (f"{base}/<uuid:workspace_id>/resize", ("POST",))
+    ] == "managePlugins"
+    assert not any(
+        str(item.get("path", "")).startswith("inference/broker/")
+        for item in manifest.get("api_routes") or []
+    )
+    assert routes[
+        (f"{base}/<uuid:workspace_id>/delete", ("POST",))
+    ] == "managePlugins"
+    assert routes[
+        (f"{base}/<uuid:workspace_id>/activity", ("POST",))
+    ] == "plugin.training-workspace.workspace.write"
+    assert routes[
+        ("projects/<uuid:project_id>/editor/ide-ticket", ("POST",))
+    ] == "plugin.training-workspace.workspace.write"
+    assert routes[
+        (f"{base}/<uuid:workspace_id>/traffic", ("GET",))
+    ] == "managePlugins"
+    assert routes[("inference/providers", ("GET",))] == (
+        "plugin.training-workspace.workspace.inference.use"
+    )
+    assert routes[("inference/providers", ("POST",))] == (
+        "plugin.training-workspace.workspace.inference.manage"
+    )
+    assert routes[("inference/credentials", ("POST",))] == (
+        "plugin.training-workspace.workspace.inference.use"
+    )
+    assert routes[("extensions/policies", ("POST",))] == (
+        "plugin.training-workspace.workspace.extension.manage"
+    )
+    assert routes[("extensions/sources", ("GET",))] == (
+        "plugin.training-workspace.workspace.extension.manage"
+    )
+    assert ("extensions/sources", ("POST",)) not in routes
+    assert routes[(f"{base}/<uuid:workspace_id>/extensions", ("POST",))] == (
+        "plugin.training-workspace.workspace.extension.install"
+    )
+    assert not any(path.endswith("/git-credentials") for path, _methods in routes)
+    assert {
+        item["name"] for item in manifest.get("database_models") or []
+    } == {
+        "WorkspaceCodeAccessPolicy",
+            "Workspace",
+            "WorkspaceCapabilityGrant",
+            "WorkspaceCredentialGrant",
+        "WorkspaceGitBinding",
+        "WorkspaceOperation",
+        "WorkspaceReservation",
+        "WorkspaceStorageUsage",
+        "WorkspaceStorageAccountingOutbox",
+        "WorkspaceStorageGovernanceTask",
+        "WorkspaceUserAdmission",
+        "WorkspaceQuotaLock",
+        "WorkspaceRuntimeBinding",
+        "WorkspaceImageBinding",
+        "WorkspaceRecoveryPoint",
+        "WorkspaceRuntimeTemplateVersion",
+        "WorkspaceTrafficUsage",
+        "WorkspaceInferenceProvider",
+        "WorkspaceInferenceCredential",
+        "WorkspaceInferencePoolMember",
+        "WorkspaceInferenceSession",
+        "WorkspaceInferenceRun",
+        "WorkspaceInferenceReservation",
+        "WorkspaceInferenceUsage",
+        "WorkspaceExtensionSource",
+        "WorkspaceExtensionPolicy",
+        "WorkspaceExtensionInstallation",
+    }
+    pages = {
+        item["name"]: item
+        for item in manifest.get("frontend") or []
+        if item["type"] == "page"
+    }
+    assert pages["WorkspaceProjectSelector"]["entry"] == "WorkspaceProjectSelector.vue"
+    assert pages["WorkspaceProjectSelector"]["route"] == "/plugins/training-workspace"
+    assert pages["WorkspaceProjectSelector"]["required_permission"] == (
+        "plugin.training-workspace.workspace.write"
+    )
+    assert pages["WorkspaceManager"]["entry"] == "WorkspaceManager.vue"
+    assert pages["WorkspaceManager"]["route"] == (
+        "/plugins/training-workspace/sessions"
+    )
+    assert pages["WorkspaceManager"]["required_permission"] == (
+        "managePlugins"
+    )
+    # 编辑会话运行管理是系统级管理员页面（跨项目会话总览），
+    # 挂在训练中心的 Workspace 运行时分组下。
+    assert pages["WorkspaceManager"]["menu_title"] == "编辑会话运行管理"
+    assert pages["WorkspaceManager"]["menu_section"] == "training"
+    assert pages["WorkspaceManager"]["menu_parent"] == "workspace-runtime"
+    # 入口页面的子组件使用 vue-i18n。运行时加载器只暴露清单中声明的
+    # 宿主依赖，遗漏会让裸模块名被解析成插件静态资源并在真实浏览器中 404。
+    assert pages["WorkspaceManager"]["frontend_dependencies"] == [
+        "vue-i18n",
+        "vue-router",
+    ]
+    assert pages["WorkspaceAiGovernance"]["entry"] == "WorkspaceAiGovernance.vue"
+    assert pages["WorkspaceAiGovernance"]["route"] == (
+        "/plugins/training-workspace/ai-governance"
+    )
+    assert pages["WorkspaceAiGovernance"]["required_permission"] == (
+        "plugin.training-workspace.workspace.inference.use"
+    )
+    assert pages["WorkspacePrivateEditorEntry"]["entry"] == "WorkspacePrivateEditorEntry.vue"
+    assert pages["WorkspacePrivateEditorEntry"]["route"] == (
+        "/plugins/training-workspace/projects/:projectId/editor"
+    )
+    assert pages["WorkspacePrivateEditorEntry"]["required_permission"] == (
+        "plugin.training-workspace.workspace.write"
+    )
+
+
+def test_model_definitions_cover_workspace_control_facts_and_constraints():
+    from backend.model_definitions import DATABASE_MODELS_BY_NAME
+
+    assert set(DATABASE_MODELS_BY_NAME) == {
+        "WorkspaceCodeAccessPolicy",
+        "Workspace",
+        "WorkspaceRuntimeBinding",
+        "WorkspaceImageBinding",
+        "WorkspaceRecoveryPoint",
+        "WorkspaceOperation",
+            "WorkspaceReservation",
+            "WorkspaceStorageUsage",
+            "WorkspaceStorageAccountingOutbox",
+            "WorkspaceStorageGovernanceTask",
+            "WorkspaceUserAdmission",
+            "WorkspaceQuotaLock",
+            "WorkspaceGitBinding",
+            "WorkspaceCredentialGrant",
+            "WorkspaceCapabilityGrant",
+            "WorkspaceRuntimeTemplateVersion",
+            "WorkspaceTrafficUsage",
+            "WorkspaceInferenceProvider",
+            "WorkspaceInferenceCredential",
+            "WorkspaceInferencePoolMember",
+            "WorkspaceInferenceSession",
+            "WorkspaceInferenceRun",
+            "WorkspaceInferenceReservation",
+            "WorkspaceInferenceUsage",
+            "WorkspaceExtensionSource",
+            "WorkspaceExtensionPolicy",
+            "WorkspaceExtensionInstallation",
+        }
+    workspace = DATABASE_MODELS_BY_NAME["Workspace"]
+    assert workspace["fields"]["version"]["type"] == "bigint"
+    assert {"fields": ["project_id", "owner_user_id", "state"], "name": "ws_project_owner_state_idx"} in workspace["indexes"]
+    assert "suspended" not in workspace["fields"]["state"].get("choices", [])
+    assert {
+        "last_activity_at",
+        "last_started_at",
+        "idle_deadline",
+        "max_run_deadline",
+        "stop_notice_sent_at",
+        "dormant_at",
+        "storage_logical_bytes",
+        "storage_physical_bytes",
+        "storage_inodes",
+        "storage_usage_generation",
+        "storage_measured_at",
+        "storage_status",
+        "storage_over_limit_since",
+        "dirty_state",
+        "unsaved_file_count",
+        "git_change_count",
+        "active_terminal_count",
+        "active_task_count",
+        "debug_active",
+        "runtime_status_at",
+        "config_version",
+    } <= set(workspace["fields"])
+
+    binding = DATABASE_MODELS_BY_NAME["WorkspaceRuntimeBinding"]
+    assert binding["fields"]["workspace_id"]["unique"] is True
+    assert {"placement_id", "lease_id", "runtime_operation_id", "sync_version"} <= set(binding["fields"])
+    assert "host_id" not in binding["fields"]
+    assert "node_uuid" not in binding["fields"]
+    assert "fencing_epoch" not in binding["fields"]
+    assert "proxy_endpoint" not in binding["fields"]
+
+    template = DATABASE_MODELS_BY_NAME["WorkspaceRuntimeTemplateVersion"]
+    assert template["fields"]["image_digest"]["max_length"] == 71
+    assert template["fields"]["runtime_defaults_json"]["type"] == "json"
+    assert template["fields"]["template_definition_json"]["type"] == "json"
+    assert template["fields"]["rollout_state"]["index"] is True
+    assert ["name", "version"] in template["unique_together"]
+
+    operation = DATABASE_MODELS_BY_NAME["WorkspaceOperation"]
+    assert operation["fields"]["idempotency_key"]["unique"] is True
+    reservation = DATABASE_MODELS_BY_NAME["WorkspaceReservation"]
+    assert reservation["fields"]["workspace_id"]["unique"] is True
+    assert reservation["fields"]["disk_inodes"]["type"] == "bigint"
+    usage = DATABASE_MODELS_BY_NAME["WorkspaceStorageUsage"]
+    assert ["workspace_id", "generation"] in usage["unique_together"]
+    governance = DATABASE_MODELS_BY_NAME["WorkspaceStorageGovernanceTask"]
+    assert governance["fields"]["idempotency_key"]["unique"] is True
+    accounting_outbox = DATABASE_MODELS_BY_NAME["WorkspaceStorageAccountingOutbox"]
+    assert accounting_outbox["fields"]["idempotency_key"]["unique"] is True
+    assert accounting_outbox["fields"]["version"] == {
+        "type": "bigint",
+        "default": 1,
+    }
+    admission = DATABASE_MODELS_BY_NAME["WorkspaceUserAdmission"]
+    assert admission["fields"]["owner_user_id"]["primary_key"] is True
+    quota_lock = DATABASE_MODELS_BY_NAME["WorkspaceQuotaLock"]
+    assert quota_lock["fields"]["id"] == {"type": "uuid", "primary_key": True}
+    assert quota_lock["fields"]["owner_user_id"]["unique"] is True
+    git_binding = DATABASE_MODELS_BY_NAME["WorkspaceGitBinding"]
+    assert git_binding["fields"]["workspace_id"]["unique"] is True
+    assert git_binding["fields"]["provider_kind"]["default"] == "git"
+
+    grant = DATABASE_MODELS_BY_NAME["WorkspaceCredentialGrant"]
+    assert grant["fields"]["token_hash"]["unique"] is True
+    assert "token" not in grant["fields"]
+    assert "access_token" not in grant["fields"]
+    assert grant["fields"]["refresh_secret_ref"]["max_length"] == 500
+
+    capability = DATABASE_MODELS_BY_NAME["WorkspaceCapabilityGrant"]
+    assert capability["fields"]["token_hash"]["unique"] is True
+    assert capability["fields"]["secret_ref"]["max_length"] == 500
+    assert capability["fields"]["version"] == {
+        "type": "bigint",
+        "default": 0,
+    }
+    assert capability["fields"]["idempotency_key"] == {
+        "type": "str",
+        "max_length": 160,
+        "null": True,
+        "unique": True,
+    }
+    assert "default" not in capability["fields"]["idempotency_key"]
+    assert "token" not in capability["fields"]
+
+    traffic = DATABASE_MODELS_BY_NAME["WorkspaceTrafficUsage"]
+    assert traffic["fields"]["workspace_id"]["index"] is True
+    assert traffic["fields"]["owner_user_id"]["index"] is True
+    assert traffic["fields"]["window_started_at"]["index"] is True
+    assert "host_id" not in traffic["fields"]
+    assert "user_id" not in traffic["fields"]
+
+    credential = DATABASE_MODELS_BY_NAME["WorkspaceInferenceCredential"]
+    assert credential["fields"]["secret_ref"]["max_length"] == 500
+    assert "secret_ref" not in credential["access"]["readable_fields"]
+    provider = DATABASE_MODELS_BY_NAME["WorkspaceInferenceProvider"]
+    assert provider["access"]["concurrency"]["version_field"] == "config_revision"
+    assert provider["fields"]["models_json"] == {"type": "json", "default": "[]"}
+    assert provider["fields"]["pricing_json"] == {"type": "json", "default": "{}"}
+    usage = DATABASE_MODELS_BY_NAME["WorkspaceInferenceUsage"]
+    assert ["run_id", "attempt"] in usage["unique_together"]
+    inference_reservation = DATABASE_MODELS_BY_NAME["WorkspaceInferenceReservation"]
+    assert inference_reservation["fields"]["run_id"]["unique"] is True
+    assert inference_reservation["access"]["concurrency"]["version_field"] == "version"
+    installation = DATABASE_MODELS_BY_NAME["WorkspaceExtensionInstallation"]
+    assert ["workspace_id", "extension_id"] in installation["unique_together"]
+    assert installation["fields"]["signature_ref"]["max_length"] == 500
+    assert installation["access"]["concurrency"]["version_field"] == "version_lock"
+
+
+def test_workspace_migration_chain_never_switches_to_scm_models_or_drops_workspace_tables():
+    from backend.model_definitions import DATABASE_MODELS_BY_NAME
+
+    migration_dir = PLUGIN_ROOT / "backend" / "plugin_migrations"
+    workspace_models = {
+        item["name"]
+        for item in _migration_assignment(
+            migration_dir / "0012_auto_20260715_090611.py",
+            "PLUGIN_MODEL_STATE",
+        )
+    }
+    current_models = set(DATABASE_MODELS_BY_NAME)
+    assert workspace_models < current_models
+    assert current_models - workspace_models == {
+        "WorkspaceCodeAccessPolicy",
+        "WorkspaceQuotaLock",
+        "WorkspaceStorageUsage",
+        "WorkspaceStorageGovernanceTask",
+        "WorkspaceStorageAccountingOutbox",
+        "WorkspaceInferenceProvider",
+        "WorkspaceInferenceCredential",
+        "WorkspaceInferencePoolMember",
+        "WorkspaceInferenceSession",
+        "WorkspaceInferenceRun",
+        "WorkspaceInferenceReservation",
+        "WorkspaceInferenceUsage",
+        "WorkspaceExtensionSource",
+        "WorkspaceExtensionPolicy",
+        "WorkspaceExtensionInstallation",
+    }
+
+    for migration_path in sorted(migration_dir.glob("00*.py")):
+        if migration_path.name < "0013_":
+            continue
+        state = _migration_assignment(migration_path, "PLUGIN_MODEL_STATE")
+        names = {item["name"] for item in state}
+        assert workspace_models <= names <= current_models, migration_path.name
+        operations = _migration_assignment(migration_path, "OPERATIONS")
+        assert not {
+            item["operation"] for item in operations
+        }.intersection({"delete_model"}), migration_path.name
+        assert {
+            item["model"]
+            for item in operations
+            if item["operation"] == "create_model"
+        } <= {
+            "WorkspaceCodeAccessPolicy",
+            "WorkspaceQuotaLock",
+            "WorkspaceStorageUsage",
+            "WorkspaceStorageGovernanceTask",
+            "WorkspaceStorageAccountingOutbox",
+            "WorkspaceInferenceProvider",
+            "WorkspaceInferenceCredential",
+            "WorkspaceInferencePoolMember",
+            "WorkspaceInferenceSession",
+            "WorkspaceInferenceRun",
+            "WorkspaceInferenceReservation",
+            "WorkspaceInferenceUsage",
+            "WorkspaceExtensionSource",
+            "WorkspaceExtensionPolicy",
+            "WorkspaceExtensionInstallation",
+        }
+
+
+def test_workspace_and_operation_state_machines_reject_skips_and_terminal_revival():
+    from backend.state import (
+        InvalidStateTransition,
+        transition_operation,
+        transition_workspace,
+    )
+
+    assert transition_workspace("pending", "provisioning") == "provisioning"
+    assert transition_workspace("provisioning", "stopped") == "stopped"
+    assert transition_workspace("stopped", "queued") == "queued"
+    assert transition_workspace("queued", "starting") == "starting"
+    assert transition_workspace("starting", "running") == "running"
+    assert transition_workspace("running", "idle") == "idle"
+    assert transition_workspace("idle", "running") == "running"
+    assert transition_workspace("idle", "stopping") == "stopping"
+    assert transition_workspace("running", "stopping") == "stopping"
+    assert transition_workspace("stopping", "stopped") == "stopped"
+    assert transition_workspace("stopped", "dormant") == "dormant"
+    assert transition_workspace("dormant", "queued") == "queued"
+
+    with pytest.raises(InvalidStateTransition):
+        transition_workspace("stopped", "starting")
+    with pytest.raises(InvalidStateTransition):
+        transition_workspace("deleted", "starting")
+    with pytest.raises(InvalidStateTransition):
+        transition_workspace("running", "suspended")
+
+    assert transition_operation("pending", "running") == "running"
+    assert transition_operation("running", "succeeded") == "succeeded"
+    with pytest.raises(InvalidStateTransition):
+        transition_operation("succeeded", "running")
+
+
+def test_workspace_state_export_matches_every_persisted_transition_state():
+    from backend.state import WORKSPACE_STATES
+
+    assert WORKSPACE_STATES == frozenset({
+        "pending",
+        "provisioning",
+        "stopped",
+        "queued",
+        "starting",
+        "running",
+        "idle",
+        "stopping",
+        "dormant",
+        "failed",
+        "expired",
+        "deleting",
+        "deleted",
+    })
+
+
+@pytest.mark.django_db(transaction=True)
+def test_registered_models_enforce_workspace_operation_and_reservation_uniqueness(
+    workspace_database,
+):
+    import uuid
+    from datetime import datetime, timedelta
+
+    from django.db import IntegrityError
+
+    Workspace = workspace_database["Workspace"]
+    Operation = workspace_database["WorkspaceOperation"]
+    Reservation = workspace_database["WorkspaceReservation"]
+    workspace_id = uuid.uuid4()
+    project_id = uuid.uuid4()
+    pool_id = uuid.uuid4()
+    template_id = uuid.uuid4()
+    Workspace.objects.create(
+        id=workspace_id,
+        project_id=project_id,
+        owner_user_id=42,
+        name="primary",
+        runtime_pool_id=pool_id,
+        runtime_template_version_id=template_id,
+        resource_class="standard-2c4g",
+        volume_ref=f"workspace-volume://{workspace_id}",
+    )
+    operation = Operation.objects.create(
+        workspace_id=workspace_id,
+        actor_user_id=42,
+        kind="start",
+        idempotency_key="workspace-start-test-0001",
+        expected_workspace_version=1,
+    )
+    Reservation.objects.create(
+        workspace_id=workspace_id,
+        pool_id=pool_id,
+        operation_id=operation.id,
+        cpu_millicores=2000,
+        memory_bytes=4 * 1024**3,
+        disk_bytes=20 * 1024**3,
+        disk_inodes=200_000,
+        expires_at=datetime.now() + timedelta(minutes=5),
+    )
+
+    with pytest.raises(IntegrityError):
+        Operation.objects.create(
+            workspace_id=workspace_id,
+            actor_user_id=42,
+            kind="start",
+            idempotency_key="workspace-start-test-0001",
+            expected_workspace_version=1,
+        )
+    with pytest.raises(IntegrityError):
+        Reservation.objects.create(
+            workspace_id=workspace_id,
+            pool_id=pool_id,
+            operation_id=uuid.uuid4(),
+            cpu_millicores=1000,
+            memory_bytes=2 * 1024**3,
+            disk_bytes=10 * 1024**3,
+            disk_inodes=100_000,
+            expires_at=datetime.now() + timedelta(minutes=5),
+        )

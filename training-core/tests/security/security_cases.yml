@@ -1,0 +1,1110 @@
+version: 1
+mappings:
+  - test_id: plugins.training-core.tests.security.test_actor_identity_binding
+    surfaces: [plugin, api, database]
+    entrypoints: [plugins/training-core/backend/services/_auth.py]
+    attack_types: [authorization, idor, privilege_escalation, validation]
+    matrix_refs: [training_core.actor_identity]
+  - test_id: plugins.training-core.tests.security.test_background_identity_cross_plugin
+    surfaces: [plugin, api, database]
+    entrypoints: [plugins/training-core/backend/services/_auth.py, plugins/training-core/backend/invocation_scope.py, plugins/training-core/backend/services/dataset_consumption.py]
+    attack_types: [authorization, idor, privilege_escalation, validation]
+    matrix_refs: [training_core.actor_identity]
+  - test_id: plugins.training-core.tests.security.test_code_snapshot_recovery
+    surfaces: [plugin, worker, database, scheduler]
+    entrypoints: [plugins/training-core/backend/services/code_snapshot_recovery.py, plugins/training-core/backend/repositories/code_delivery.py, plugins/training-core/backend/hooks.py]
+    attack_types: [validation, replay, race, recovery, resource_exhaustion, information_disclosure]
+    matrix_refs: [training_code.snapshot_recovery]
+  - test_id: plugins.training-core.tests.test_v3_code_snapshot_materialization
+    surfaces: [plugin, worker, database, file]
+    entrypoints: [plugins/training-core/backend/services/code_snapshot_worker_v3.py, plugins/training-core/backend/repositories/code_snapshot_materialization.py]
+    attack_types: [replay, race, recovery, integrity]
+    matrix_refs: [training_code.snapshot_recovery]
+  - test_id: plugins.training-core.tests.e2e.test_disposable_code_recovery
+    surfaces: [plugin, api, worker, database, scheduler, file, network]
+    entrypoints: [plugins/training-core/backend/services/code_snapshot_recovery.py, plugins/training-core/tests/e2e/test_disposable_code_recovery.py]
+    attack_types: [recovery, integrity, replay, isolation]
+    matrix_refs: [training_code.snapshot_recovery, training_core.disposable_runtime_acceptance]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TrainingPipelineFrontendWiring.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-core/frontend/composables/pipelineParsers.ts, plugins/training-core/frontend/types/pipeline.ts]
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_pipeline.run_definition]
+  - test_id: plugins.training-core.tests.security.test_drf_pipeline_run_http
+    surfaces: [plugin, api, database]
+    entrypoints: [plugins/training-core/backend/api/pipelines.py, plugins/training-core/backend/services/pipeline_operations.py]
+    attack_types: [authorization, idor, validation, information_disclosure]
+    matrix_refs: [training_pipeline.run_definition]
+  - test_id: plugins.training-core.tests.security.test_pipeline_conditional_recovery
+    surfaces: [plugin, event, worker, database, api]
+    entrypoints: [plugins/training-core/backend/services/pipeline_operations.py, plugins/training-core/backend/repositories/pipeline_definitions.py]
+    attack_types: [idor, validation, replay, recovery, rollback, race]
+    matrix_refs: [training_pipeline.run_definition]
+  - test_id: plugins.training-core.tests.security.test_pipeline_run_snapshot_migration
+    surfaces: [plugin, database, migration]
+    entrypoints: [plugins/training-core/backend/plugin_migrations/0057_auto_pipeline_run_definition.py]
+    attack_types: [recovery, validation]
+    matrix_refs: [training_pipeline.run_definition]
+  - test_id: plugins.training-core.tests.security.test_pipeline_terminal_events
+    surfaces: [plugin, event, worker, api]
+    entrypoints: [plugins/training-core/backend/hooks.py, plugins/training-core/backend/services/scheduler_hooks.py]
+    attack_types: [authorization, idor, replay, validation]
+    matrix_refs: [training_pipeline.terminal_event_delivery]
+  - test_id: plugins.training-core.tests.test_pipeline_conditional
+    surfaces: [plugin, event, worker, database]
+    entrypoints: [plugins/training-core/backend/services/pipeline_operations.py]
+    attack_types: [rollback, replay, recovery, integrity]
+    matrix_refs: [training_pipeline.terminal_event_delivery]
+  - test_id: plugins.training-core.tests.security.test_runner_code_projection
+    surfaces: [plugin, api, file]
+    entrypoints: [plugins/training-core/backend/services/job_query.py]
+    attack_types: [idor, authorization, validation, information_disclosure]
+    matrix_refs: [training_code.scheduler_projection]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/PipelineRunLogs.spec.ts
+    surfaces: [plugin, frontend, route, log]
+    entrypoints: [plugins/training-core/frontend/TrainingPipelineRunDetail.vue]
+    attack_types: [validation, recovery, resource_exhaustion]
+    matrix_refs: [training_job.log_surface, training_pipeline.list_detail_navigation, training_pipeline.run_definition]
+  - test_id: plugins/training-core/tests/frontend_playwright/training-job-logs-live.spec.ts
+    surfaces: [plugin, frontend, route, log]
+    entrypoints: [plugins/training-core/frontend/components/LogTail.vue, plugins/training-core/frontend/TrainingPipelineRunDetail.vue]
+    attack_types: [authorization, idor, information_disclosure]
+    matrix_refs: [training_job.log_surface, training_pipeline.terminal_event_delivery, training_pipeline.run_definition]
+  - test_id: plugins.training-core.tests.e2e.test_live_job_logs
+    surfaces: [plugin, api, log]
+    entrypoints: [plugins/training-core/backend/api/jobs.py, plugins/training-core/backend/services/log_ingest_v3.py]
+    attack_types: [authorization, idor, validation, integrity]
+    matrix_refs: [training_job.log_surface]
+  - test_id: plugins.training-core.tests.security.test_job_log_history_http
+    surfaces: [plugin, api, log, file]
+    entrypoints: [plugins/training-core/backend/services/log_ingest_v3.py, plugins/training-core/backend/repositories/log_ingest.py]
+    attack_types: [authorization, idor, validation, information_disclosure]
+    matrix_refs: [training_job.log_surface]
+  - test_id: plugins.training-core.tests.security.test_job_log_ticket_http
+    surfaces: [plugin, api, log]
+    entrypoints: [plugins/training-core/backend/api/jobs.py]
+    attack_types: [authorization, idor, validation]
+    matrix_refs: [training_job.log_surface]
+  - test_id: plugins/training-core/tests/security/useJobLogs.spec.ts
+    surfaces: [plugin, frontend, log]
+    entrypoints: [plugins/training-core/frontend/composables/useJobLogs.ts, plugins/training-core/frontend/composables/jobLogBuffer.ts]
+    attack_types: [authorization, idor, replay, validation]
+    matrix_refs: [training_job.log_surface]
+  - test_id: plugins.training-core.tests.e2e.test_real_training_scenario
+    surfaces: [plugin, api, container]
+    entrypoints: [plugins/training-core/tests/e2e/test_real_training_scenario.py]
+    attack_types: [authorization, validation, integrity]
+    matrix_refs: [training_core.disposable_runtime_acceptance]
+  - test_id: plugins.training-core.tests.e2e.test_disposable_gpu_job
+    surfaces: [plugin, api, worker, node, log]
+    entrypoints: [plugins/training-core/tests/e2e/test_disposable_gpu_job.py]
+    attack_types: [recovery, information_disclosure, replay, integrity]
+    matrix_refs: [training_core.disposable_runtime_acceptance, training_pipeline.run_definition]
+  - test_id: plugins.training-core.tests.security.test_disposable_acceptance
+    surfaces: [plugin, container, file, network]
+    entrypoints: [plugins/training-core/tests/e2e/disposable_stack.py, plugins/training-core/tests/e2e/disposable_worker.py, plugins/training-core/tests/e2e/disposable_node.py, plugins/training-core/tests/e2e/disposable_seed.py]
+    attack_types: [validation, isolation, information_disclosure, recovery]
+    matrix_refs: [training_core.disposable_runtime_acceptance]
+  - test_id: plugins.training-core.tests.security.test_execution_event_fence
+    surfaces: [plugin, event, worker]
+    entrypoints: [plugins/training-core/backend/services/job_query.py]
+    attack_types: [replay, idor, integrity]
+    matrix_refs: [training_job.execution_identity]
+  - test_id: plugins.training-core.tests.security.test_log_resume_offsets
+    surfaces: [plugin, log, api, database]
+    entrypoints: [plugins/training-core/backend/services/log_ingest.py:api_runner_log_resume_offsets]
+    attack_types: [idor, validation, recovery]
+    matrix_refs: [training_core.log_resume_binding]
+  - test_id: plugins.training-core.tests.security.test_submission_intent_replay
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/repositories/submission.py]
+    attack_types: [idor, replay, authorization, rollback]
+    matrix_refs: [training_job.submission_intent]
+  - test_id: plugins.training-core.tests.test_v3_submission_uow
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/repositories/submission.py]
+    attack_types: [validation, replay, rollback]
+    matrix_refs: [training_job.submission_intent]
+  - test_id: plugins.training-core.tests.test_v3_archival_materialization
+    surfaces: [plugin, file]
+    entrypoints: [plugins/training-core/backend/services/archival_v3.py]
+    attack_types: [information_disclosure, validation]
+    matrix_refs: [training_job.submission_intent]
+  - test_id: plugins.training-core.tests.test_v3_experiments
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/repositories/experiments.py]
+    attack_types: [information_disclosure, validation]
+    matrix_refs: [training_job.submission_intent]
+  - test_id: plugins/training-core/tests/security/artifact-url-characters.spec.ts
+    surfaces: [plugin, frontend, file]
+    entrypoints: [plugins/training-core/frontend/composables/jobArtifactParsers.ts, plugins/training-core/frontend/composables/repositoryPresentation.ts, plugins/training-core/frontend/composables/useJobLogs.ts]
+    attack_types: [validation, parameter_injection]
+    matrix_refs: [training_job.artifact_actions, training_job.log_surface, training_code.browser_read_model]
+  - test_id: plugins.training-core.tests.security.test_project_list_identity_batching
+    surfaces: [plugin, api, frontend]
+    entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/services/identity.py]
+    attack_types: [idor, authorization, resource_exhaustion, credential_leakage]
+    matrix_refs: [training_core.project_catalog_lifecycle]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TrainingProjectsList.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-core/frontend/TrainingProjectsList.vue]
+    attack_types: [authorization, replay, resource_exhaustion, recovery]
+    matrix_refs: [training_core.project_catalog_lifecycle]
+  - test_id: plugins/training-core/tests/frontend_playwright/training-projects-live.spec.ts
+    surfaces: [plugin, frontend, route, api]
+    entrypoints: [plugins/training-core/frontend/TrainingProjectsList.vue, plugins/training-core/frontend/composables/projectListPages.ts]
+    attack_types: [authorization, replay, validation]
+    matrix_refs: [training_core.project_catalog_lifecycle]
+  - test_id: plugins.training-core.tests.e2e.test_live_http_contract
+    surfaces: [plugin, api, http]
+    entrypoints: [plugins/training-core/tests/e2e/live_http.py]
+    attack_types: [credential_leakage, validation, redirect]
+    matrix_refs: [training_core.external_http_acceptance]
+  - test_id: plugins.training-core.tests.e2e.test_training_platform_comprehensive
+    surfaces: [plugin, api, http, approval]
+    entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/api/envpresets.py, plugins/training-core/backend/api/pipelines.py]
+    attack_types: [idor, authorization, replay, validation]
+    matrix_refs: [training_core.external_http_acceptance, training_core.project_creation_intent]
+  - test_id: plugins.training-core.tests.test_code_snapshot_worker
+    surfaces: [plugin, worker, database]
+    entrypoints:
+      - plugins/training-core/backend/services/code_snapshot_worker_v3.py
+      - plugins/training-core/backend/repositories/code_snapshot_materialization.py
+      - apps/plugin/core/source_archive_adapter.py
+    attack_types: [validation, information_disclosure, authorization, idor]
+    matrix_refs: [training_code.commit_summary]
+  - test_id: plugins.training-core.tests.security.test_dataset_upload_security
+    surfaces: [plugin, api, file, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/datasets.py
+      - plugins/training-core/backend/services/dataset.py
+      - plugins/training-core/frontend/composables/datasetUploadPipeline.ts
+    attack_types: [validation, idor, authorization, resource_exhaustion]
+    matrix_refs: [training_dataset.batched_chunk_credentials, training_dataset.upload_availability_and_retry]
+  - test_id: plugins.training-core.tests.security.test_dataset_blob_authorization
+    surfaces: [plugin, database, file]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset.py
+      - plugins/training-core/backend/services/dataset_consumption.py
+    attack_types: [idor, authorization, validation, information_disclosure]
+    matrix_refs: [training_dataset.blob_reference_authorization]
+  - test_id: plugins.training-core.tests.security.test_dataset_upload_operations
+    surfaces: [plugin, worker, file, frontend]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset_upload_operations.py
+      - plugins/training-core/frontend/composables/datasetUploadPipeline.ts
+    attack_types: [recovery, rollback, race, validation]
+    matrix_refs: [training_dataset.interrupted_upload_integrity, training_dataset.upload_batch_operations]
+  - test_id: plugins.training-core.tests.test_dataset_approval_callback
+    surfaces: [plugin, worker, database, audit]
+    entrypoints:
+      - plugins/training-core/backend/services/approval_callback.py
+      - plugins/training-core/backend/services/dataset.py
+    attack_types: [replay, idor, authorization, validation, recovery]
+    matrix_refs: [training_delete.approval_callback]
+  - test_id: plugins.training-core.tests.test_submission_api
+    surfaces: [plugin, api, runtime, database]
+    entrypoints:
+      - plugins/training-core/backend/services/submission_v3.py
+      - plugins/training-core/backend/services/submission.py
+      - plugins/training-scheduler/backend/compute_resources.py
+    attack_types: [idor, authorization, validation, race]
+    matrix_refs: [training_job.compute_placement]
+  - test_id: plugins/training-core/tests/security/jobDetailHeader.spec.ts
+    surfaces: [frontend, plugin]
+    entrypoints:
+      - plugins/training-core/frontend/components/JobDetailHeader.vue
+    attack_types: [forbidden, race, validation]
+    matrix_refs: [training_job.detail_header]
+  - test_id: plugins.training-core.tests.security.test_job_lifecycle_actions_http
+    surfaces: [plugin, api, frontend, database]
+    entrypoints:
+      - plugins/training-core/backend/api/jobs.py
+      - plugins/training-core/backend/services/resubmission_v3.py
+      - plugins/training-core/frontend/components/JobDetailHeader.vue
+    attack_types: [idor, authorization, replay, validation]
+    matrix_refs: [training_job.lifecycle_actions]
+  - test_id: plugins/training-core/tests/security/jobResultsPage.spec.ts
+    surfaces: [frontend, plugin]
+    entrypoints:
+      - plugins/training-core/frontend/TrainingJobDetail.vue
+    attack_types: [forbidden, information_disclosure, race, recovery]
+    matrix_refs: [training_job.result_lists, training_job.timeline_read_state]
+  - test_id: plugins.training-core.tests.security.test_pipeline_validation_http
+    surfaces: [plugin, api, file, worker]
+    entrypoints:
+      - plugins/training-core/backend/services/pipeline_operations.py
+    attack_types: [validation, path_traversal, idor, authorization]
+    matrix_refs: [training_pipeline.artifact_bindings]
+  - test_id: plugins/training-core/tests/security/project-panel-placeholder.spec.ts
+    surfaces: [frontend, plugin]
+    entrypoints:
+      - plugins/training-core/frontend/components/ProjectPanelPlaceholder.vue
+      - plugins/training-core/frontend/TrainingProjectActivity.vue
+    attack_types: [information_disclosure, validation]
+    matrix_refs: [training_project.async_panel_loading]
+  - test_id: plugins/training-core/tests/security/project-members-responsive.spec.ts
+    surfaces: [frontend, plugin]
+    entrypoints:
+      - plugins/training-core/frontend/components/ProjectMembers.vue
+    attack_types: [forbidden, cross_session_leakage, race]
+    matrix_refs: [training_project.member_responsive]
+  - test_id: plugins.training-core.tests.security.test_project_creation_intent_recovery
+    surfaces: [plugin, api, http]
+    entrypoints: [plugins/training-core/backend/repositories/project_management.py, plugins/training-core/backend/services/project_operations.py]
+    attack_types: [replay, rollback, idor]
+    matrix_refs: [training_core.project_creation_intent]
+  - test_id: plugins.training-core.tests.test_project_creation_intent
+    surfaces: [plugin, api, http]
+    entrypoints: [plugins/training-core/backend/repositories/project_management.py]
+    attack_types: [replay, rollback, idor]
+    matrix_refs: [training_core.project_creation_intent]
+  - test_id: plugins/training-core/tests/browser_fixtures/functional_boundaries_http.py
+    surfaces: [plugin, api, http]
+    entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/api/jobs.py]
+    attack_types: [validation, replay, parameter_injection]
+    matrix_refs: [training_core.live_input_boundaries]
+  - test_id: plugins/training-core/tests/browser_fixtures/project_feature_roles_http.py
+    surfaces: [plugin, api, http]
+    entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/api/model_registry.py]
+    attack_types: [idor, authorization, privilege_escalation]
+    matrix_refs: [training_project.feature_navigation]
+  - test_id: plugins/training-core/tests/security/project-tools-navigation.spec.ts
+    surfaces: [plugin, frontend, route]
+    entrypoints: [plugins/training-core/frontend/components/ProjectToolsMenu.vue, plugins/training-core/frontend/TrainingProjectDetail.vue]
+    attack_types: [validation, idor, cross_session_leakage, authorization]
+    matrix_refs: [training_project.feature_navigation]
+  - test_id: plugins.training-core.tests.test_model_registry.TestHostApprovalSync
+    surfaces: [plugin, api, approval]
+    entrypoints: [plugins/training-core/backend/services/model_registry_operations.py, plugins/training-core/backend/repositories/model_registry.py]
+    attack_types: [idor, replay, rollback, privilege_escalation, recovery]
+    matrix_refs: [training_model_registry.versions_aliases_promotion]
+  - test_id: plugins.training-core.tests.security.test_model_registry_optimistic_http.test_model_promotion_review_uses_actual_http_reviewer
+    surfaces: [plugin, api, approval]
+    entrypoints: [plugins/training-core/backend/api/model_registry.py, plugins/training-core/backend/services/model_registry_operations.py]
+    attack_types: [idor, validation, privilege_escalation]
+    matrix_refs: [training_model_registry.versions_aliases_promotion]
+  - test_id: plugins.training-core.tests.security.test_deleted_project_code_access
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/services/scm_membership.py, plugins/training-core/backend/repositories/project_management.py]
+    attack_types: [validation, idor, replay, privilege_escalation, recovery]
+    matrix_refs: [training_code.deleted_project_access]
+  - test_id: plugins.training-core.tests.test_managed_snapshot_sources
+    surfaces: [plugin, api, worker, secret, storage]
+    entrypoints: [plugins/training-core/backend/services/managed_snapshot_sources.py, plugins/training-core/backend/repositories/managed_snapshot_sources.py, plugins/training-core/backend/services/code_snapshot_worker_v3.py, plugins/training-core/backend/services/workers_live_v3.py]
+    attack_types: [validation, idor, spoofing, replay, recovery, privilege_escalation]
+    matrix_refs: [training_core.workspace_continuation]
+  - test_id: plugins.training-core.tests.test_code_source_policy
+    surfaces: [plugin, worker, network]
+    entrypoints: [plugins/training-core/backend/services/code_source_policy.py, plugins/training-core/backend/services/code_snapshot_worker_v3.py, plugins/training-core/backend/git_urls.py, plugins/training-core/plugin.yaml]
+    attack_types: [validation, ssrf, privilege_escalation]
+    matrix_refs: [training_code.managed_source_egress]
+  - test_id: plugins.training-core.tests.security.test_security_boundaries.test_project_repositories_cannot_be_created_via_http
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/hooks.py, plugins/training-core/backend/api/code_delivery.py, plugins/training-core/backend/api/managed_repositories.py]
+    attack_types: [privilege_escalation]
+    matrix_refs: [training_code.automatic_repository]
+  - test_id: plugins.training-core.tests.test_auto_repository
+    surfaces: [plugin, worker]
+    entrypoints: [plugins/training-core/backend/services/auto_repository.py, plugins/training-core/backend/services/managed_repositories.py]
+    attack_types: [spoofing, replay, recovery]
+    matrix_refs: [training_code.automatic_repository]
+  - test_id: plugins.training-core.tests.test_v3_code_snapshot_materialization.test_v3_snapshot_managed_source_fact_is_loaded_from_repository_not_task_payload
+    surfaces: [plugin, worker, storage, network]
+    entrypoints: [plugins/training-core/backend/repositories/code_snapshot_materialization.py]
+    attack_types: [validation, idor, privilege_escalation]
+    matrix_refs: [training_code.managed_source_egress]
+  - test_id: plugins.training-core.tests.test_workspace_training_continuation
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/services/workspace_continuation.py, plugins/training-core/backend/services/code_delivery.py, plugins/training-core/backend/services/job_query.py]
+    attack_types: [validation, idor, replay, privilege_escalation]
+    matrix_refs: [training_core.workspace_continuation]
+  - test_id: plugins.training-core.tests.test_code_delivery.test_managed_snapshot_accepts_target_bound_secret_delegation_before_queue
+    surfaces: [plugin, api, worker, secret]
+    entrypoints: [plugins/training-core/backend/services/code_delivery.py, plugins/training-core/backend/repositories/code_delivery.py, plugins/training-core/backend/services/workers_live_v3.py]
+    attack_types: [validation, idor, replay, information_disclosure]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.test_editor_repository
+    surfaces: [plugin, api, scm]
+    entrypoints: [plugins/training-core/backend/services/editor_repository.py, plugins/training-core/backend/hooks.py, plugins/training-core/backend/repositories/project_access.py]
+    attack_types: [validation, idor, spoofing, privilege_escalation]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.test_managed_repository_api
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/api/managed_repositories.py, plugins/training-core/backend/services/managed_repositories.py]
+    attack_types: [validation, idor, replay, privilege_escalation]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.test_managed_repository_execution
+    surfaces: [plugin, worker, audit]
+    entrypoints: [plugins/training-core/backend/services/managed_repositories.py, plugins/training-core/backend/__init__.py, plugins/training-core/backend/hooks.py]
+    attack_types: [validation, idor, replay, recovery]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.test_managed_repository_access
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/services/managed_repository_access.py]
+    attack_types: [validation, spoofing, privilege_escalation, idor]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.test_managed_repository_spec
+    surfaces: [plugin, api, worker]
+    entrypoints: [plugins/training-core/backend/services/managed_repository_spec.py, plugins/training-core/backend/services/scm_membership.py]
+    attack_types: [validation, spoofing, privilege_escalation, idor, replay]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectCodeWorkspaceMount.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-core/frontend/components/ProjectCodeWorkspace.vue, plugins/training-core/frontend/composables/useCodeRepositoryActions.ts]
+    attack_types: [validation, replay, cross_session_leakage, privilege_escalation]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ManagedRepositoryParsers.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-core/frontend/composables/managedRepositoryParsers.ts]
+    attack_types: [validation, idor, information_disclosure]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.test_managed_repository_requests
+    surfaces: [plugin, worker, storage]
+    entrypoints: [plugins/training-core/backend/managed_repository_contracts.py, plugins/training-core/backend/repositories/managed_repositories.py]
+    attack_types: [validation, replay, rollback, idor]
+    matrix_refs: [training_core.managed_repository_requests]
+  - test_id: plugins.training-core.tests.security.test_scm_membership
+    surfaces: [plugin, api, event, worker]
+    entrypoints: [plugins/training-core/backend/services/scm_membership.py, plugins/training-core/backend/repositories/project_management.py]
+    attack_types: [validation, idor, replay, privilege_escalation, rollback]
+    matrix_refs: [training_code.scm_membership_source]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectCodeWorkspaceMount.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/code/CodeRepositoryHeader.vue
+      - plugins/training-core/frontend/composables/repositoryPresentation.ts
+    attack_types: [validation, cross_session_leakage]
+    matrix_refs: [training_code.platform_neutral_git_access]
+  - test_id: plugins/training-core/tests/security/code-upload-preparation.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/codeDeliveryParsers.ts]
+    attack_types: [validation, idor]
+    matrix_refs: [plugin_ui.presigned_object_upload, training_code.upload_completion]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectCodeWorkspaceMount.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/ProjectCodeWorkspace.vue
+      - plugins/training-core/frontend/composables/useCodeWorkspace.ts
+      - plugins/training-core/frontend/composables/codeDeliveryParsers.ts
+    attack_types: [validation, idor, cross_session_leakage]
+    matrix_refs: [training_project.tab_retention, plugin_ui.presigned_object_upload, training_code.upload_completion, training_code.platform_neutral_git_access]
+  - test_id: plugins/training-core/tests/test_code_refs.py
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/code_refs.py
+      - plugins/training-core/backend/services/code_refs.py
+    attack_types: [validation, idor, forbidden, information_disclosure, resource_exhaustion]
+    matrix_refs: [training_code.browser_read_model]
+  - test_id: plugins/training-core/tests/security/test_code_snapshot_browser_cache.py
+    surfaces: [plugin, api, worker, frontend]
+    entrypoints:
+      - plugins/training-core/backend/services/code_snapshot_browser_cache.py
+      - plugins/training-core/backend/services/code_snapshot_browser.py
+      - plugins/training-core/backend/services/workers_live_v3.py
+      - plugins/training-core/backend/api/code_delivery.py
+    attack_types: [validation, forbidden, cross_session_leakage, idor, resource_exhaustion]
+    matrix_refs: [training_code.browser_read_model]
+  - test_id: plugins/training-core/tests/security/projectWriteUncertainty.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/useProjectWriteUncertainty.ts]
+    attack_types: [validation, cross_session_leakage]
+    matrix_refs: [training_project.tab_retention]
+  - test_id: plugins/training-core/tests/security/experimentJobListQuery.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useExperimentJobListQuery.ts
+      - plugins/training-core/frontend/components/ExperimentJobTable.vue
+      - plugins/training-core/frontend/TrainingExperimentDetail.vue
+    attack_types: [validation, cross_session_leakage]
+  - test_id: plugins.training-core.tests.test_job_query_service_contract
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/jobs.py
+      - plugins/training-core/backend/services/job_query.py
+      - plugins/training-core/backend/repositories/job_observability.py
+      - plugins/training-core/backend/model_definitions.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/experimentJobResourceLabels.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/experimentJobLabels.ts
+      - plugins/training-core/frontend/TrainingExperimentDetail.vue
+    attack_types: [information_disclosure, validation]
+  - test_id: plugins.training-core.tests.security.test_project_status_summary_http
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/api/projects.py]
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/projectActivityQuery.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/projectActivityQuery.ts]
+    attack_types: [validation]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TrainingProjectActivity.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-core/frontend/TrainingProjectDetail.vue]
+    attack_types: [forbidden, validation, cross_session_leakage, authorization, replay, recovery, idor]
+    matrix_refs: [training_project.tab_retention, training_core.project_catalog_lifecycle]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TensorBoardSessionsPanel.spec.ts
+    surfaces: [plugin, frontend, api]
+    entrypoints: [plugins/training-core/frontend/TensorBoardSessionsPanel.vue]
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_tensorboard.proxy_session_isolation]
+  - test_id: plugins/training-core/tests/security/test_hpo_executor_membership.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/services/hpo.py]
+    attack_types: [privilege_escalation, forbidden]
+    matrix_refs: [training_hpo.executor_membership, training_hpo.job_template_contract]
+  - test_id: plugins/training-core/tests/security/test_hpo_template_contract.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/schemas/hpo.py, plugins/training-core/backend/api/hpo.py]
+    attack_types: [validation, mass_assignment]
+    matrix_refs: [training_hpo.job_template_contract]
+  - test_id: plugins/training-core/tests/security/test_hpo_resource_references.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/services/hpo.py]
+    attack_types: [idor, validation, information_disclosure]
+    matrix_refs: [training_hpo.job_template_contract]
+  - test_id: plugins/training-core/tests/security/test_hpo_http.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/api/hpo.py]
+    attack_types: [forbidden, idor, validation]
+    matrix_refs: [training_hpo.job_template_contract, training_hpo.detail_surface]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/HpoStudyDetailPanel.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/components/HpoStudyDetailPanel.vue]
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_hpo.detail_surface]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/useHpoStudyDetails.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/useHpoStudyDetails.ts]
+    attack_types: [idor, cross_session_leakage, validation]
+    matrix_refs: [training_hpo.detail_surface]
+  - test_id: plugins/training-core/tests/security/TrainingHpoNavigation.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/TrainingHpoStudyList.vue]
+    attack_types: [idor, cross_session_leakage]
+    matrix_refs: [training_hpo.detail_surface]
+  - test_id: plugins/training-core/tests/security/env-preset-navigation.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/useEnvPresetNavigation.ts]
+    attack_types: [idor, validation]
+    matrix_refs: [training_envpreset.detail_navigation]
+  - test_id: plugins/training-core/tests/security/test_envpreset_version_route_scope.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/api/envpresets.py]
+    attack_types: [idor, forbidden]
+    matrix_refs: [training_envpreset.detail_navigation]
+  - test_id: plugins/training-core/tests/security/pipeline-editor-resource.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/usePipelineEditorResource.ts]
+    attack_types: [idor, validation, cross_session_leakage]
+    matrix_refs: [training_pipeline.editor_resource_read]
+  - test_id: plugins/training-core/tests/security/pipeline-navigation.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/usePipelineListNavigation.ts]
+    attack_types: [idor, validation]
+    matrix_refs: [training_pipeline.list_detail_navigation]
+  - test_id: plugins/training-core/tests/security/pipeline-list-details.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints: [plugins/training-core/frontend/composables/usePipelineListDetails.ts]
+    attack_types: [idor, validation, cross_session_leakage]
+    matrix_refs: [training_pipeline.list_detail_navigation]
+  - test_id: plugins/training-core/tests/security/test_pipeline_validation_http.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/api/pipelines.py]
+    attack_types: [idor, forbidden, validation]
+    matrix_refs: [training_pipeline.list_detail_navigation]
+  - test_id: plugins/training-core/tests/test_outbox.py::test_webhook_audit_outbox_retries_audit_failure_without_losing_event
+    surfaces: [plugin, api, audit]
+    entrypoints:
+      - plugins/training-core/backend/repositories/notifications.py
+      - plugins/training-core/backend/services/webhook_audit_event.py
+      - plugins/training-core/backend/services/outbox_publisher_v3.py
+      - plugins/training-core/backend/services/workers_live_v3.py
+    attack_types: [validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/projectWorkspaceEntry.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/TrainingProjectDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectSettingsPanel.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/ProjectSettingsPanel.vue
+      - plugins/training-core/frontend/TrainingProjectDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins.training-core.tests.security.test_project_secret_queries_http
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/secrets.py
+      - plugins/training-core/backend/schemas/project_secret_queries.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useProjectSecrets.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useProjectSecrets.ts
+      - plugins/training-core/frontend/composables/projectSecrets.ts
+      - plugins/training-core/frontend/components/ProjectSecretSettings.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_project.tab_retention]
+  - test_id: plugins.training-core.tests.security.test_project_webhook_idempotency_http
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/notifications.py
+      - plugins/training-core/backend/services/notification_operations.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useProjectWebhooks.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useProjectWebhooks.ts
+      - plugins/training-core/frontend/composables/projectWebhooks.ts
+      - plugins/training-core/frontend/components/ProjectWebhookSettings.vue
+      - plugins/training-core/backend/api/notifications.py
+      - plugins/training-core/backend/services/notification_operations.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_project.tab_retention]
+  - test_id: plugins/training-core/tests/security/useProjectResourcePool.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useProjectResourcePool.ts
+      - plugins/training-core/frontend/composables/projectResourcePool.ts
+      - plugins/training-core/frontend/components/ProjectResourcePoolSettings.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_project.tab_retention]
+  - test_id: plugins/training-core/tests/security/useProjectNotificationPreferences.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useProjectNotificationPreferences.ts
+      - plugins/training-core/frontend/composables/projectNotificationPreferences.ts
+      - plugins/training-core/frontend/components/ProjectNotificationPreferences.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_project.tab_retention]
+  - test_id: plugins/training-core/tests/security/useProjectSummary.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useProjectSummary.ts
+      - plugins/training-core/frontend/composables/projectSummaryParsers.ts
+      - plugins/training-core/frontend/TrainingProjectDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins.training-core.tests.security.test_project_activity_pages_http
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/experiments.py
+      - plugins/training-core/backend/api/jobs.py
+      - plugins/training-core/backend/schemas/project_activity.py
+      - plugins/training-core/backend/schemas/job_lists.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useProjectActivityPage.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useProjectActivityPage.ts
+      - plugins/training-core/frontend/composables/projectActivityPages.ts
+      - plugins/training-core/frontend/TrainingProjectDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/projectActivityNavigation.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/projectActivityNavigation.ts
+      - plugins/training-core/frontend/composables/projectActivityPages.ts
+      - plugins/training-core/frontend/composables/projectActivityQuery.ts
+      - plugins/training-core/frontend/TrainingProjectDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useExperimentAnalysis.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useExperimentAnalysis.ts
+      - plugins/training-core/frontend/TrainingExperimentDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useExperimentCatalog.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useExperimentCatalog.ts
+      - plugins/training-core/frontend/composables/experimentDetailParsers.ts
+      - plugins/training-core/frontend/TrainingExperimentDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/experimentTabs.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/experimentTabs.ts
+      - plugins/training-core/frontend/TrainingExperimentDetail.vue
+    attack_types: [forbidden, validation]
+  - test_id: plugins.training-core.tests.security.test_job_archive_actions_http
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/jobs.py
+      - plugins/training-core/backend/services/job_query.py
+      - plugins/training-core/backend/schemas/job_lists.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useExperimentJobArchive.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useExperimentJobArchive.ts
+      - plugins/training-core/frontend/TrainingExperimentDetail.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins.training-core.tests.security.test_code_delivery_http
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/code_delivery.py
+      - plugins/training-core/backend/services/code_delivery.py
+      - plugins/training-core/backend/repositories/code_delivery.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_code.upload_completion]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectCodeWorkspaceMount.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/ProjectCodeWorkspace.vue
+      - plugins/training-core/frontend/composables/useCodeWorkspace.ts
+      - plugins/training-core/frontend/composables/useTrainingPluginNavigation.ts
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/test_envpreset_version_route_scope.py
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/api/envpresets.py
+      - plugins/training-core/backend/services/envpreset.py
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useEnvPresetVersions.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useEnvPresetVersions.ts
+      - plugins/training-core/frontend/components/EnvPresetVersions.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/EnvPresetVersionActions.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/EnvPresetVersionActions.vue
+    attack_types: [forbidden, validation]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/useDatasetExpansion.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useDatasetExpansion.ts
+      - plugins/training-core/frontend/TrainingDatasetList.vue
+    attack_types: [forbidden, validation]
+  - test_id: plugins/training-core/tests/security/useEnvPresetCatalog.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useEnvPresetCatalog.ts
+      - plugins/training-core/frontend/TrainingEnvPresetList.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/security/useEnvPresetDelete.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useEnvPresetDelete.ts
+      - plugins/training-core/frontend/TrainingEnvPresetList.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/EnvPresetRowActions.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/EnvPresetRowActions.vue
+      - plugins/training-core/frontend/TrainingEnvPresetList.vue
+    attack_types: [forbidden, validation]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/useDatasetDelete.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useDatasetDelete.ts
+      - plugins/training-core/frontend/TrainingDatasetList.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/DatasetRowActions.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/DatasetRowActions.vue
+      - plugins/training-core/frontend/TrainingDatasetList.vue
+    attack_types: [forbidden, validation]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectRowActions.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/ProjectRowActions.vue
+      - plugins/training-core/frontend/TrainingProjectsList.vue
+    attack_types: [forbidden, validation]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/useHpoExperimentOptions.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useHpoExperimentOptions.ts
+      - plugins/training-core/frontend/TrainingHpoStudyList.vue
+    attack_types: [validation, information_disclosure]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/HpoCreateDialog.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/components/HpoCreateDialog.vue
+      - plugins/training-core/frontend/TrainingHpoStudyList.vue
+    attack_types: [validation, forbidden]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/useHpoStudyCatalog.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useHpoStudyCatalog.ts
+      - plugins/training-core/frontend/TrainingHpoStudyList.vue
+    attack_types: [validation, information_disclosure]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/DatasetResourceClipboard.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/DatasetResourceExplorer.vue
+      - plugins/training-core/frontend/components/DatasetResourcePreviewPanel.vue
+      - plugins/training-core/frontend/components/DatasetFileViewer.vue
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_dataset.viewer_route_scope]
+  - test_id: plugins.training-core.tests.security.test_dataset_profile_projection.test_version_http_with_completed_profile_returns_true_sample_count
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset.py:_all_selected_rows
+      - plugins/training-core/backend/api/datasets.py:list_dataset_versions
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_dataset.viewer_route_scope]
+  - test_id: plugins.training-core.tests.security.test_dataset_profile_projection.test_selected_projection_still_rejects_missing_or_extra_fields
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset.py:_all_selected_rows
+    attack_types: [validation]
+    matrix_refs: [training_dataset.viewer_route_scope]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TrainingHpoFrontendWiring.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/TrainingHpoStudyList.vue
+    attack_types: [validation]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TrainingDatasetFrontendWiring.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/DatasetResourceExplorer.vue
+    attack_types: [validation]
+  - test_id: plugins.training-core.tests.security.test_dataset_schema_http.test_schema_http_scope_permissions_and_saved_contract
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/dataset_governance.py
+    attack_types: [idor, validation]
+    matrix_refs: [training_dataset.schema_governance_scope]
+  - test_id: plugins.training-core.tests.security.dataset-schema-response.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/datasetSchemaParsers.ts
+    attack_types: [validation]
+    matrix_refs: [training_dataset.schema_governance_scope]
+  - test_id: plugins.training-core.tests.security.model-download-parser.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/modelRegistryParsers.ts
+    attack_types: [validation]
+    matrix_refs: [training_model_registry.download_response]
+  - test_id: plugins.training-core.tests.security.test_pipeline_validation_http.test_pipeline_validation_roles_scope_and_no_persistence
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/pipelines.py
+    attack_types: [idor, forbidden]
+    matrix_refs: [training_pipeline.editor_draft_validation]
+  - test_id: plugins.training-core.tests.security.pipeline-draft-validation.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/usePipelineDraftValidation.ts
+    attack_types: [validation]
+    matrix_refs: [training_pipeline.editor_draft_validation]
+  - test_id: plugins.training-core.tests.frontend_vitest.unit.ProjectDatasetReferences.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/loadProjectDatasetReferences.ts
+    attack_types: [validation, idor]
+    matrix_refs: [training_dataset.project_reference_catalog]
+  - test_id: plugins.training-core.tests.security.test_dataset_version_pagination_http.test_version_pages_scope_validation_and_page_local_summaries
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/datasets.py
+    attack_types: [validation, idor]
+    matrix_refs: [training_dataset.version_catalog_pagination]
+  - test_id: plugins.training-core.tests.frontend_vitest.unit.DatasetVersionPagination.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/loadDatasetVersions.ts
+    attack_types: [validation]
+    matrix_refs: [training_dataset.version_catalog_pagination]
+  - test_id: plugins.training-core.tests.security.test_dataset_viewer_route_scope_http.test_dataset_viewer_routes_bind_project_dataset_and_version
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/datasets.py
+    attack_types: [idor, validation]
+    matrix_refs: [training_dataset.viewer_route_scope]
+  - test_id: plugins.training-core.tests.frontend_vitest.unit.DatasetExplorerNavigation.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/DatasetResourceExplorer.vue
+    attack_types: [validation]
+    matrix_refs: [training_dataset.viewer_route_scope]
+  - test_id: plugins.training-core.tests.security.test_dataset_list_pagination_http.test_dataset_list_pages_validate_query_and_project_visibility
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/datasets.py
+    attack_types: [idor, validation]
+    matrix_refs: [training_dataset.list_pagination]
+  - test_id: plugins.training-core.tests.frontend_vitest.unit.DatasetListPagination.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/loadDatasetList.ts
+    attack_types: [validation]
+    matrix_refs: [training_dataset.list_pagination]
+  - test_id: plugins.training-core.tests.security.test_experiment_reports_http.test_report_http_validation_idempotency_and_project_isolation
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/experiment_reports.py
+    attack_types: [idor, validation, replay]
+    matrix_refs: [training_reports.input_and_snapshot]
+  - test_id: plugins.training-core.tests.security.TrainingHpoNavigation.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/TrainingHpoStudyList.vue
+    attack_types: [validation, idor]
+    matrix_refs: [training_detail.route_selection]
+  - test_id: plugins.training-core.tests.security.test_run_search_structured_http.test_structured_run_search_http_validates_and_filters
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/tracking.py
+    attack_types: [validation, idor]
+    matrix_refs: [training_detail.route_selection]
+  - test_id: plugins.training-core.tests.frontend_vitest.unit.TrainingRuns.spec
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/TrainingRunList.vue
+    attack_types: [validation]
+    matrix_refs: [training_detail.route_selection]
+  - test_id: plugins.training-core.tests.security.TrainingDetailSelection.spec
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/composables/useTrainingDetailSelection.ts
+    attack_types: [validation, idor]
+    matrix_refs: [training_detail.route_selection]
+  - test_id: plugins.training-core.tests.security.test_envpreset_approval_callback_security.test_callback_rejects_subject_context_mismatch_before_delete
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-core/backend/services/approval_callback.py
+    attack_types: [idor, validation]
+    matrix_refs: [training_envpreset.approval_callback]
+  - test_id: plugins.training-core.tests.security.test_dataset_consumption.test_register_rejects_spoofed_provider_plugin_id
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset_consumption.py:api_dataset_register_consumption_profile
+      - plugins/training-core/backend/services/dataset_consumption.py:register_consumption_profile
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_dataset.consumption_profiles]
+  - test_id: plugins.training-core.tests.security.test_dataset_consumption.test_list_hides_other_project_profiles_from_ordinary_member
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset_consumption.py:api_dataset_list_consumption_profiles
+      - plugins/training-core/backend/api/datasets.py:list_consumption_profiles
+    attack_types: [idor, forbidden]
+    matrix_refs: [training_dataset.consumption_profiles]
+  - test_id: plugins.training-core.tests.test_dataset_consumption.test_submit_uses_profile_command_not_client_supplied_entrypoint
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/submission.py:SubmissionService.submit
+    attack_types: [validation, forbidden]
+    matrix_refs: [training_dataset.consumption_profiles]
+  - test_id: plugins.training-core.tests.test_dataset_consumption.test_submit_rejects_incompatible_environment_before_job_creation
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset_consumption.py:assert_environment_requirement
+      - plugins/training-core/backend/services/submission.py:SubmissionService.submit
+    attack_types: [validation]
+    matrix_refs: [training_dataset.consumption_profiles]
+  - test_id: plugins.training-core.tests.test_host_plugin_boundary.test_host_production_code_does_not_reference_training_plugins
+    surfaces: [plugin, worker]
+    entrypoints:
+      - apps/plugin/core/boundary_policy.py:find_host_plugin_boundary_violations
+      - scripts/check_plugin_boundaries.py:main
+    attack_types: [forbidden]
+    matrix_refs: [plugin_architecture.non_intrusive_boundary]
+  - test_id: plugins.training-core.tests.test_pool_adjustment.test_admin_lowering_pool_below_committed_is_rejected
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/project.py:update_project_pool
+    attack_types: [validation, forbidden]
+    matrix_refs: [training_resource_budget.pools]
+  - test_id: plugins.training-core.tests.test_pool_adjustment.test_update_user_pool_rejects_limit_below_used_plus_reserved
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/project.py:update_user_pool
+    attack_types: [validation, forbidden]
+  - test_id: plugins.training-core.tests.test_pool_adjustment.test_manual_user_pool_cycle_reset_preserves_reserved_budget
+    surfaces: [worker, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/project.py:reset_user_pool_cycle
+    attack_types: [validation]
+  - test_id: plugins.training-core.tests.test_manifest.test_scheduler_facade_write_routes_require_scheduler_admin
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/hooks.py:queue/<uuid:job_id>/cancel
+      - plugins/training-core/backend/hooks.py:gpu-pools/upsert
+    attack_types: [forbidden]
+    matrix_refs: [training_scheduler_admin.scheduler_queue]
+  - test_id: plugins.training-scheduler.tests.test_plugin_apis.test_queue_requeue_rejects_dispatched_entry_with_active_allocations
+    surfaces: [plugin, worker]
+    entrypoints:
+      - plugins/training-scheduler/backend/services/plugin_apis_v3.py:api_queue_requeue
+    attack_types: [validation]
+  - test_id: plugins.training-scheduler.tests.security.test_caller_authz.test_scheduler_event_hooks_do_not_dispatch_by_string_handler_name
+    surfaces: [plugin]
+    entrypoints:
+      - plugins/training-scheduler/backend/hooks.py:_safe_event_call
+    attack_types: [validation]
+    matrix_refs: [training_event_hooks.hooks_events]
+  - test_id: plugins.training-core.tests.test_job_timeline.test_job_timeline_detects_faults_timeout_and_no_logs
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/timeline.py:job_timeline
+      - plugins/training-core/backend/services/timeline.py:_persist_timeline_items
+      - plugins/training-core/backend/services/timeline.py:_persist_diagnostics
+    attack_types: [validation]
+  - test_id: plugins.training-core.tests.test_job_timeline.test_job_timeline_uses_log_chunks_to_clear_no_logs_warning
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/timeline.py:job_timeline
+      - plugins/training-core/backend/services/timeline.py:_persist_diagnostics
+    attack_types: [validation]
+  - test_id: plugins.training-core.tests.test_job_timeline.test_materialize_job_observability_emits_outbox_events_idempotently
+    surfaces: [worker, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/timeline.py:materialize_job_observability
+      - plugins/training-core/backend/services/timeline.py:materialize_job_observability_handler
+    attack_types: [validation, nonce_replay]
+    matrix_refs: [training_observability_timeline.timeline]
+  - test_id: plugins.training-core.tests.test_log_ingest.test_runner_log_chunk_event_persists_log_metadata_idempotently
+    surfaces: [worker, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/log_ingest.py:on_runner_log_chunk
+      - plugins/training-core/backend/services/timeline.py:enqueue_job_observability_materialization
+    attack_types: [validation, nonce_replay]
+  - test_id: plugins.training-core.tests.test_scheduler_hooks.TestRecordObservation.test_enqueues_observability_materialization_after_valid_observation
+    surfaces: [plugin, worker]
+    entrypoints:
+      - plugins/training-core/backend/services/scheduler_hooks.py:_record_observation
+      - plugins/training-core/backend/services/timeline.py:enqueue_job_observability_materialization
+    attack_types: [validation]
+  - test_id: plugins.training-core.tests.test_notifications.test_diagnosis_updated_event_sends_site_notifications
+    surfaces: [worker, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/notifications.py:on_training_event
+      - plugins/training-core/backend/services/notifications.py:_alert_from_event
+    attack_types: [forbidden]
+  - test_id: plugins.training-core.tests.security.test_security_boundaries.test_job_timeline_enforces_project_membership_idor
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/plugin.yaml:jobs/<job_id>/timeline
+      - plugins/training-core/backend/services/timeline.py:_visible_job
+    attack_types: [idor, forbidden]
+  - test_id: plugins.training-core.tests.security.test_tensorboard_proxy_http.test_tensorboard_proxy_uses_short_lived_ticket_and_scoped_cookie
+    surfaces: [api, plugin, process]
+    entrypoints:
+      - plugins/training-core/plugin.yaml:tensorboard-sessions/<uuid:session_id>/proxy-ticket
+      - plugins/training-core/plugin.yaml:tensorboard-sessions/<uuid:session_id>/proxy/<path:proxy_path>
+      - plugins/training-core/backend/services/tensorboard_session_v3.py
+    attack_types: [idor, forbidden, nonce_replay, resource_exhaustion]
+    matrix_refs: [training_tensorboard.proxy_session_isolation]
+  - test_id: plugins.training-core.tests.test_pipeline_security.test_condition_expression_no_eval
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/pipeline.py:create_pipeline
+      - plugins/training-core/backend/services/pipeline.py:run_pipeline
+    attack_types: [idor, validation, forbidden]
+    matrix_refs: [training_pipeline.crud_cache_contract_conditional]
+  - test_id: plugins.training-core.tests.security.test_workspace_provenance.test_job_submit_rejects_workspace_provenance_from_other_plugin
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/job_query.py:api_job_submit
+      - plugins/training-core/backend/services/submission.py:SubmissionService.submit
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_workspace.job_provenance]
+  - test_id: plugins.training-core.tests.test_model_registry.TestPromotionRequest.test_idor_cross_project_promotion
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/model_registry.py:transition_model_stage
+      - plugins/training-core/backend/services/model_registry.py:approve_promotion_request
+    attack_types: [idor, validation, forbidden]
+    matrix_refs: [training_model_registry.versions_aliases_promotion]
+  - test_id: plugins.training-core.tests.test_model_registry.TestModelVersion.test_source_references_are_project_scoped
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/backend/services/model_registry_operations.py:create_model_version
+    attack_types: [idor, validation]
+    matrix_refs: [training_model_registry.versions_aliases_promotion]
+  - test_id: plugins.training-core.tests.test_v3_storage_accounting.test_storage_rejects_cross_project_user_and_idempotency_rebinding
+    surfaces: [plugin, api, worker]
+    entrypoints:
+      - plugins/training-core/backend/services/storage_accounting.py
+    attack_types: [idor, validation]
+    matrix_refs: [training_storage.central_accounting]
+  - test_id: plugins.training-core.tests.security.test_resource_series_http
+    surfaces: [api, plugin, database]
+    entrypoints:
+      - plugins/training-core/backend/api/jobs.py:get_job_resource_series
+      - plugins/training-core/backend/services/resource_series.py:resource_series
+    attack_types: [idor, validation, information_disclosure]
+    matrix_refs: [training_job.resource_series_boundary]
+  - test_id: plugins.training-core.tests.test_job_resource_series
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/resource_series.py:resource_series
+    attack_types: [idor, validation, information_disclosure]
+    matrix_refs: [training_job.resource_series_boundary]
+  - test_id: plugins.training-core.tests.test_resource_samples_worker
+    surfaces: [plugin, worker, database]
+    entrypoints:
+      - plugins/training-core/backend/services/scheduler_hooks.py:on_runner_heartbeat
+      - plugins/training-core/backend/services/resource_samples_worker.py:write_resource_samples
+    attack_types: [validation, replay, spoofing]
+    matrix_refs: [training_job.resource_sample_ingest]
+  - test_id: plugins.training-core.tests.test_gpu_sampling_chain
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/hooks.py
+      - apps/plugin/core/sdk_adapter.py:_gpu_process_read
+      - apps/plugin/core/port_adapters.py:PerProcessGpuPortAdapter
+    attack_types: [authorization, validation, spoofing]
+    matrix_refs: [training_job.resource_sample_ingest, training_job.resource_series_boundary]
+  - test_id: plugins/training-core/tests/test_code_commits.py
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/code_commits.py
+      - plugins/training-core/backend/api/code_commits.py
+    attack_types: [validation, idor, replay]
+    matrix_refs: [training_code.commit_sync_scope]
+  - test_id: plugins/training-core/tests/security/test_runner_code_projection.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/services/job_query.py]
+    attack_types: [idor, validation]
+    matrix_refs: [training_code.snapshot_queue_gating]
+  - test_id: plugins/training-core/tests/test_git_credentials.py
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/git_credentials.py
+      - plugins/training-core/backend/api/git_credentials.py
+    attack_types: [validation, idor, privilege_escalation]
+    matrix_refs: [training_code.git_credentials_scope]
+  - test_id: plugins/training-core/tests/test_dataset_revision.py
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset.py
+      - plugins/training-core/backend/api/datasets.py
+    attack_types: [validation, idor]
+    matrix_refs: [training_dataset.revision_resolution]
+  - test_id: plugins/training-core/tests/test_dataset_catalog.py
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset_catalog.py
+      - plugins/training-core/backend/api/dataset_catalog.py
+    attack_types: [validation, idor]
+    matrix_refs: [training_dataset.catalog_scope]
+  - test_id: plugins/training-core/tests/test_dataset_import.py
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset_import.py
+      - plugins/training-core/backend/services/dataset_sources.py
+    attack_types: [validation, idor, privilege_escalation]
+    matrix_refs: [training_dataset.external_import_scope]
+  - test_id: plugins.training-core.tests.test_code_delivery
+    surfaces: [plugin, api, database, audit]
+    entrypoints:
+      - plugins/training-core/backend/services/code_delivery.py
+      - plugins/training-core/backend/repositories/code_delivery.py
+    attack_types: [integrity, idor, replay, validation]
+    matrix_refs:
+      - training_code.snapshot_commit_binding
+      - training_code.platform_neutral_git_access
+  - test_id: plugins.training-core.tests.test_dataset_tar_delivery
+    surfaces: [plugin, file, network, database]
+    entrypoints:
+      - plugins/training-core/backend/services/dataset.py
+    attack_types: [integrity, resource_exhaustion, validation, information_disclosure]
+    matrix_refs: [training_dataset.large_directory_delivery]

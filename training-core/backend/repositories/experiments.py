@@ -1,0 +1,373 @@
+"""Declared-data persistence for experiment CRUD, analysis, and deletion."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Mapping
+
+from src.plugin_sdk.data import (
+    CreateRecord,
+    DataFilter,
+    DataQuery,
+    DataSort,
+    RecordDTO,
+    RecordKey,
+)
+
+from ..exceptions import Conflict, NotFound
+from ..repro_bundle import public_repro_bundle
+
+
+_EXPERIMENT_FIELDS = (
+    "id", "project_id", "name", "description", "created_by_id", "git_repo",
+    "git_commit_sha", "created_at", "updated_at", "version", "idempotency_key",
+)
+_JOB_FIELDS = (
+    "id", "experiment_id", "project_id", "submitted_by_user_id", "state",
+    "gpu_request_json", "estimated_gpu_hours", "reserved_gpu_hours", "actual_gpu_hours",
+    "env_preset_version_id", "dataset_version_ids_json", "entrypoint", "args_json",
+    "repro_bundle_json", "runner_kind", "max_runtime_seconds", "submitted_at",
+    "started_at", "finished_at", "exit_code", "archived_at", "version",
+)
+_TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "preempted"})
+
+
+def _datetime(value: object) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _mapping(value: object, *, default: Mapping[str, object] | None = None) -> Mapping[str, object]:
+    if value is None and default is not None:
+        return dict(default)
+    if not isinstance(value, Mapping):
+        raise ValueError("Host 返回 JSON 对象无效")
+    return dict(value)
+
+
+def _list(value: object) -> tuple[object, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("Host 返回 JSON 列表无效")
+    return tuple(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentRecord:
+    id: str
+    project_id: str
+    name: str
+    description: str
+    created_by_id: int
+    git_repo: str
+    git_commit_sha: str
+    created_at: datetime | None
+    updated_at: datetime | None
+    version: int
+    idempotency_key: str
+    created: bool
+
+    @classmethod
+    def from_dto(cls, value: RecordDTO) -> "ExperimentRecord":
+        fields = value.fields
+        if type(value.version) is not int or int(fields["version"]) != value.version:
+            raise ValueError("Experiment Host 并发版本无效")
+        return cls(
+            id=str(value.key.id), project_id=str(fields["project_id"]),
+            name=str(fields["name"]), description=str(fields.get("description") or ""),
+            created_by_id=int(fields["created_by_id"]), git_repo=str(fields.get("git_repo") or ""),
+            git_commit_sha=str(fields.get("git_commit_sha") or ""),
+            created_at=_datetime(fields.get("created_at")),
+            updated_at=_datetime(fields.get("updated_at")), version=value.version,
+            idempotency_key=str(fields.get("idempotency_key") or ""), created=value.created,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentPage:
+    records: tuple[ExperimentRecord, ...]
+    total: int
+    page: int
+    page_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExperimentDraft:
+    project_id: str
+    name: str
+    description: str
+    created_by_id: int
+    git_repo: str
+    git_commit_sha: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AnalysisJobRecord:
+    id: str
+    experiment_id: str
+    project_id: str
+    submitted_by_user_id: int
+    state: str
+    gpu_request: Mapping[str, object]
+    estimated_gpu_hours: Decimal
+    reserved_gpu_hours: Decimal
+    actual_gpu_hours: Decimal | None
+    env_preset_version_id: str
+    dataset_version_ids: tuple[object, ...]
+    entrypoint: str
+    args: tuple[object, ...]
+    repro_bundle: Mapping[str, object]
+    runner_kind: str
+    max_runtime_seconds: int
+    submitted_at: datetime | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    exit_code: int | None
+    version: int
+
+    @classmethod
+    def from_dto(cls, value: RecordDTO) -> "AnalysisJobRecord":
+        fields = value.fields
+        if type(value.version) is not int or int(fields["version"]) != value.version:
+            raise ValueError("TrainingJob Host 并发版本无效")
+        return cls(
+            id=str(value.key.id), experiment_id=str(fields["experiment_id"]),
+            project_id=str(fields["project_id"]),
+            submitted_by_user_id=int(fields.get("submitted_by_user_id") or 0),
+            state=str(fields["state"]), gpu_request=_mapping(fields.get("gpu_request_json"), default={}),
+            estimated_gpu_hours=Decimal(str(fields.get("estimated_gpu_hours") or 0)),
+            reserved_gpu_hours=Decimal(str(fields.get("reserved_gpu_hours") or 0)),
+            actual_gpu_hours=(
+                None if fields.get("actual_gpu_hours") is None
+                else Decimal(str(fields["actual_gpu_hours"]))
+            ),
+            env_preset_version_id=str(fields.get("env_preset_version_id") or ""),
+            dataset_version_ids=_list(fields.get("dataset_version_ids_json") or []),
+            entrypoint=str(fields.get("entrypoint") or ""),
+            args=_list(fields.get("args_json") or []),
+            repro_bundle=public_repro_bundle(_mapping(fields.get("repro_bundle_json"), default={})),
+            runner_kind=str(fields.get("runner_kind") or ""),
+            max_runtime_seconds=int(fields.get("max_runtime_seconds") or 0),
+            submitted_at=_datetime(fields.get("submitted_at")),
+            started_at=_datetime(fields.get("started_at")),
+            finished_at=_datetime(fields.get("finished_at")),
+            exit_code=(None if fields.get("exit_code") is None else int(fields["exit_code"])),
+            version=value.version,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MetricRecord:
+    id: str
+    job_id: str
+    step: int
+    name: str
+    value: Decimal
+    recorded_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactRecord:
+    id: str
+    job_id: str
+    object_key: str
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointRecord:
+    id: str
+    artifact_id: str
+    job_id: str
+    step: int
+    metric_name: str
+    metric_value: Decimal | None
+    is_latest: bool
+    is_best: bool
+    created_at: datetime | None
+
+
+class ExperimentRepository:
+    __slots__ = ("__data",)
+
+    def __init__(self, data) -> None:
+        self.__data = data
+
+    @staticmethod
+    def _experiment(value: RecordDTO) -> ExperimentRecord:
+        return ExperimentRecord.from_dto(value)
+
+    def get(self, experiment_id: str, *, repository=None) -> ExperimentRecord | None:
+        target = repository or self.__data.repository("Experiment")
+        value = target.get(key=RecordKey(experiment_id), select=_EXPERIMENT_FIELDS)
+        return None if value is None else self._experiment(value)
+
+    def list_for_project(self, project_id: str, *, page: int, page_size: int, sort_by: str = 'created_at', descending: bool = True) -> ExperimentPage:
+        result = self.__data.repository("Experiment").list(DataQuery(
+            filters=(DataFilter("project_id", "eq", project_id),),
+            ordering=(DataSort(sort_by, 'desc' if descending else 'asc'), DataSort("id", "desc")),
+            page=page, page_size=page_size, select=_EXPERIMENT_FIELDS,
+        ))
+        return ExperimentPage(
+            records=tuple(self._experiment(item) for item in result.records),
+            total=result.total, page=result.page, page_size=result.page_size,
+        )
+
+    def create(self, draft: ExperimentDraft, *, idempotency_key: str) -> ExperimentRecord:
+        with self.__data.transaction() as transaction:
+            experiments = transaction.repository("Experiment")
+            value = experiments.create(CreateRecord({
+                "project_id": draft.project_id, "name": draft.name,
+                "description": draft.description, "created_by_id": draft.created_by_id,
+                "git_repo": draft.git_repo, "git_commit_sha": draft.git_commit_sha,
+            }), idempotency_key=idempotency_key, select=_EXPERIMENT_FIELDS)
+            record = self._experiment(value)
+            transaction.repository("JobOutboxEvent").create(CreateRecord({
+                "aggregate_id": record.id, "project_id": draft.project_id,
+                "event_type": "training.experiment.created",
+                "payload_json": {
+                    "experiment_id": record.id, "project_id": draft.project_id,
+                    "name": draft.name, "created_by_id": draft.created_by_id,
+                },
+                "published": False,
+            }), idempotency_key=f"experiment-created:{idempotency_key}")
+            return record
+
+    def list_jobs(
+        self, experiment_id: str, *, requested_ids: tuple[str, ...] = (), limit: int = 8,
+    ) -> tuple[AnalysisJobRecord, ...]:
+        filters = [
+            DataFilter("experiment_id", "eq", experiment_id),
+            DataFilter("archived_at", "is_null", True),
+        ]
+        if requested_ids:
+            filters.append(DataFilter("id", "in", requested_ids))
+        result = self.__data.repository("TrainingJob").list(DataQuery(
+            filters=tuple(filters), ordering=(DataSort("submitted_at", "desc"), DataSort("id", "desc")),
+            page_size=max(1, len(requested_ids) if requested_ids else limit), select=_JOB_FIELDS,
+        ))
+        return tuple(AnalysisJobRecord.from_dto(item) for item in result.records)
+
+    def list_metrics(
+        self, job_ids: tuple[str, ...], *, metric_names: tuple[str, ...] = (),
+    ) -> tuple[MetricRecord, ...]:
+        filters = [DataFilter("job_id", "in", job_ids)]
+        if metric_names:
+            filters.append(DataFilter("name", "in", metric_names))
+        result: list[MetricRecord] = []
+        page = 1
+        while True:
+            batch = self.__data.repository("TrainingJobMetric").list(DataQuery(
+                filters=tuple(filters),
+                ordering=(DataSort("job_id"), DataSort("name"), DataSort("step"), DataSort("recorded_at"), DataSort("id")),
+                page=page, page_size=500,
+            ))
+            result.extend(MetricRecord(
+                id=str(item.key.id), job_id=str(item.fields["job_id"]),
+                step=int(item.fields.get("step") or 0), name=str(item.fields["name"]),
+                value=Decimal(str(item.fields["value"])),
+                recorded_at=_datetime(item.fields.get("recorded_at")),
+            ) for item in batch.records)
+            if page * batch.page_size >= batch.total:
+                break
+            page += 1
+        return tuple(result)
+
+    def checkpoint_recommendations(
+        self, job_ids: tuple[str, ...],
+    ) -> dict[str, tuple[CheckpointRecord, ArtifactRecord]]:
+        if not job_ids:
+            return {}
+        artifacts_page = self.__data.repository("TrainingArtifact").list(DataQuery(
+            filters=(DataFilter("job_id", "in", job_ids), DataFilter("deleted", "eq", False)),
+            page_size=500, select=("id", "job_id", "object_key", "deleted"),
+        ))
+        artifacts = {
+            str(item.key.id): ArtifactRecord(
+                id=str(item.key.id), job_id=str(item.fields["job_id"]),
+                object_key=str(item.fields["object_key"]),
+            )
+            for item in artifacts_page.records
+        }
+        if not artifacts:
+            return {}
+        checkpoints_page = self.__data.repository("Checkpoint").list(DataQuery(
+            filters=(DataFilter("job_id", "in", job_ids), DataFilter("artifact_id", "in", tuple(artifacts))),
+            ordering=(DataSort("job_id"), DataSort("is_best", "desc"), DataSort("is_latest", "desc"),
+                      DataSort("step", "desc"), DataSort("created_at", "desc"), DataSort("id", "desc")),
+            page_size=500,
+        ))
+        output: dict[str, tuple[CheckpointRecord, ArtifactRecord]] = {}
+        for item in checkpoints_page.records:
+            fields = item.fields
+            job_id = str(fields["job_id"])
+            artifact_id = str(fields["artifact_id"])
+            artifact = artifacts.get(artifact_id)
+            if job_id in output or artifact is None:
+                continue
+            metric_value = fields.get("metric_value")
+            output[job_id] = (
+                CheckpointRecord(
+                    id=str(item.key.id), artifact_id=artifact_id, job_id=job_id,
+                    step=int(fields.get("step") or 0), metric_name=str(fields.get("metric_name") or ""),
+                    metric_value=None if metric_value is None else Decimal(str(metric_value)),
+                    is_latest=bool(fields.get("is_latest")), is_best=bool(fields.get("is_best")),
+                    created_at=_datetime(fields.get("created_at")),
+                ),
+                artifact,
+            )
+        return output
+
+    @staticmethod
+    def _delete_matching(repository, filters: tuple[DataFilter, ...]) -> None:
+        while True:
+            page = repository.list(DataQuery(filters=filters, page_size=500))
+            if not page.records:
+                return
+            for item in page.records:
+                repository.delete(RecordKey(item.key.id), expected_version=item.version)
+
+    def delete(self, current: ExperimentRecord, *, approval_id: str, actor_user_id: int) -> None:
+        with self.__data.transaction() as transaction:
+            experiments = transaction.repository("Experiment")
+            locked = self.get(current.id, repository=experiments)
+            if locked is None:
+                raise NotFound("实验不存在")
+            if locked.version != current.version:
+                raise Conflict("实验已被并发修改")
+            jobs = transaction.repository("TrainingJob")
+            job_page = jobs.list(DataQuery(
+                filters=(DataFilter("experiment_id", "eq", current.id),),
+                ordering=(DataSort("id"),), page_size=500, select=("id", "state", "version"),
+            ))
+            if job_page.total > len(job_page.records):
+                raise Conflict("实验任务数超过单次安全删除上限")
+            if any(str(item.fields["state"]) not in _TERMINAL_STATES for item in job_page.records):
+                raise Conflict("实验下仍有未结束任务，无法删除")
+            for job in job_page.records:
+                job_id = str(job.key.id)
+                for model in ("TrainingJobMetric", "TrainingJobLogChunk", "ExperimentArchive"):
+                    self._delete_matching(
+                        transaction.repository(model), (DataFilter("job_id", "eq", job_id),),
+                    )
+                jobs.delete(RecordKey(job_id), expected_version=job.version)
+            transaction.repository("JobOutboxEvent").create(CreateRecord({
+                "aggregate_id": locked.id, "project_id": locked.project_id,
+                "event_type": "training.experiment.deleted",
+                "payload_json": {
+                    "experiment_id": locked.id, "project_id": locked.project_id,
+                    "name": locked.name, "approval_id": approval_id,
+                    "actor_user_id": actor_user_id,
+                },
+                "published": False,
+            }), idempotency_key=f"experiment-deleted:{locked.id}:{locked.version}")
+            experiments.delete(RecordKey(locked.id), expected_version=locked.version)
+
+
+__all__ = (
+    "AnalysisJobRecord", "ExperimentDraft", "ExperimentPage", "ExperimentRecord",
+    "ExperimentRepository", "MetricRecord",
+)

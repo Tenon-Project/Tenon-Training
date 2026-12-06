@@ -1,0 +1,1167 @@
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Mapping
+from urllib.parse import urlsplit
+
+from src.plugin_sdk.errors import PluginError, PluginUnavailableError
+from src.plugin_sdk.time import ensure_aware_datetime
+
+from ..dtos import ActorContext, RuntimePoolPolicy
+from ..exceptions import (
+    WorkspaceConflictError,
+    WorkspaceDependencyUnavailable,
+    WorkspaceForbidden,
+    WorkspaceNotFound,
+    WorkspaceProtocolError,
+    WorkspaceValidationError,
+    WorkspaceRepositoryMismatch,
+)
+from ..repositories import WorkspaceAccessRepository
+from ..storage import usage_is_fresh
+from .external_url import is_https_or_loopback_http
+from .lifecycle import WorkspaceConflict, WorkspaceLifecycleService
+from .editor_repository import EditorRepository
+from .storage_accounting import WorkspaceStorageAccountingService
+
+
+_PROJECT_ROLES = frozenset({"member", "admin", "owner", "superuser"})
+_ADMIN_ROLES = frozenset({"admin", "owner", "superuser"})
+_POOL_FIELDS = frozenset({
+    "id", "name", "target_kind", "storage_mode", "architectures",
+    "health", "draining", "available",
+})
+_POOL_TARGET_KINDS = frozenset(
+    {"panel_local", "dedicated_hosts", "node_group", "fixed_node"}
+)
+_POOL_STORAGE_MODES = frozenset({"node_local", "shared"})
+_CREATE_REQUIRED_FIELDS = frozenset({
+    "name", "runtime_pool_id", "runtime_template_version_id", "resource_class",
+    "repository_name", "idempotency_key", "cpu_millicores", "memory_bytes", "disk_bytes",
+}) - {"runtime_pool_id"}
+_CREATE_FIELDS = _CREATE_REQUIRED_FIELDS | {"runtime_pool_id", "idle_timeout_seconds"}
+_IDLE_TIMEOUT_MIN_SECONDS = 60
+_IDLE_TIMEOUT_MAX_SECONDS = 24 * 60 * 60
+_DEFAULT_IDLE_TIMEOUT_SECONDS = 30 * 60
+_OPERATION_RESULT_FIELDS = frozenset({
+    "job_id", "snapshot_id", "job_state", "forced_with_unsaved_risk", "reason",
+})
+_PRIVATE_EDITOR_VIEW_FIELDS = frozenset({
+    "id", "name", "state", "version", "last_activity_at",
+})
+
+
+def _utc_aware(value: datetime) -> datetime:
+    return ensure_aware_datetime(value).astimezone(timezone.utc)
+
+
+def _uuid(value: object, field: str) -> str:
+    if type(value) is not str:
+        raise WorkspaceValidationError(f"{field} must be a UUID")
+    try:
+        normalized = str(uuid.UUID(value))
+    except ValueError as error:
+        raise WorkspaceValidationError(f"{field} must be a UUID") from error
+    if normalized != value:
+        raise WorkspaceValidationError(f"{field} must be canonical")
+    return value
+
+
+def _operation_record(value: Mapping[str, object]) -> dict[str, object]:
+    raw_result = value.get("result_json")
+    result_source = raw_result if isinstance(raw_result, Mapping) else {}
+    result: dict[str, object] = {}
+    for key in _OPERATION_RESULT_FIELDS:
+        item = result_source.get(key)
+        if key == "forced_with_unsaved_risk":
+            if type(item) is bool:
+                result[key] = item
+        elif key == "reason":
+            if type(item) is str and 0 < len(item) <= 200:
+                result[key] = item
+        elif isinstance(item, (str, uuid.UUID)) and 0 < len(str(item)) <= 64:
+            result[key] = str(item)
+    return {
+        "id": str(value.get("id")),
+        "workspace_id": str(value.get("workspace_id")),
+        "actor_user_id": int(value.get("actor_user_id") or 0),
+        "kind": str(value.get("kind") or ""),
+        "state": str(value.get("state") or ""),
+        "attempts": int(value.get("attempts") or 0),
+        "error_code": str(value.get("error_code") or ""),
+        "error_message": str(value.get("error_message") or ""),
+        "result": result,
+        "started_at": value.get("started_at"),
+        "completed_at": value.get("completed_at"),
+        "created_at": value.get("created_at"),
+        "updated_at": value.get("updated_at"),
+    }
+
+
+def _lifecycle_error(error: WorkspaceConflict):
+    message = str(error)
+    if "invalid" in message or "must be" in message:
+        return WorkspaceValidationError(message)
+    return WorkspaceConflictError(message)
+
+
+class WorkspaceAccessService:
+    def __init__(
+        self,
+        repository: WorkspaceAccessRepository | None,
+        *,
+        lifecycle: WorkspaceLifecycleService | None,
+        resolve_project_role: Callable[[ActorContext, str], str],
+        list_runtime_pools: Callable[[ActorContext], object],
+        resolve_project_web_entry: Callable[[ActorContext, str], object] | None = None,
+        require_code_access: Callable[[str, int], int] | None = None,
+        resolve_editor_repository: Callable[[str, int, str | None], EditorRepository] | None = None,
+        runtime_pool_policy: RuntimePoolPolicy | None = None,
+        clock: Callable[[], datetime] | None = None,
+        storage_accounting: WorkspaceStorageAccountingService | None = None,
+        list_user_summaries: Callable[[tuple[int, ...]], Mapping[int, Mapping[str, object]]] | None = None,
+    ) -> None:
+        if repository is not None and type(repository) is not WorkspaceAccessRepository:
+            raise TypeError("repository 必须是精确 WorkspaceAccessRepository")
+        if lifecycle is not None and type(lifecycle) is not WorkspaceLifecycleService:
+            raise TypeError("lifecycle 必须是精确 WorkspaceLifecycleService")
+        self._repository = repository
+        self._lifecycle = lifecycle
+        self._resolve_project_role = resolve_project_role
+        self._list_runtime_pools = list_runtime_pools
+        self._resolve_project_web_entry = resolve_project_web_entry
+        if require_code_access is not None and not callable(require_code_access):
+            raise TypeError('project code access resolver is invalid')
+        self._require_code_access = require_code_access
+        if resolve_editor_repository is not None and not callable(resolve_editor_repository):
+            raise TypeError('editor repository resolver is invalid')
+        self._resolve_editor_repository = resolve_editor_repository
+        self._runtime_pool_policy = runtime_pool_policy or RuntimePoolPolicy(
+            allowed_target_kinds=frozenset(_POOL_TARGET_KINDS),
+            default_pool_id="",
+            allow_project_pool_selection=True,
+        )
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        if (
+            storage_accounting is not None
+            and type(storage_accounting) is not WorkspaceStorageAccountingService
+        ):
+            raise TypeError(
+                "storage_accounting 必须是精确 WorkspaceStorageAccountingService"
+            )
+        self._storage_accounting = storage_accounting
+        self._list_user_summaries = list_user_summaries
+
+    def _attach_owner_summaries(
+        self, rows: tuple[dict[str, object], ...]
+    ) -> tuple[dict[str, object], ...]:
+        """为会话行补充宿主允许暴露的属主姓名与邮箱；属主缺失时留空由前端降级展示。"""
+        if self._list_user_summaries is None or not rows:
+            return rows
+        owner_ids: list[int] = []
+        for row in rows:
+            owner_id = row.get("owner_user_id")
+            if type(owner_id) is not int or owner_id <= 0:
+                raise WorkspaceProtocolError("workspace owner reference is invalid")
+            if owner_id not in owner_ids:
+                owner_ids.append(owner_id)
+        try:
+            summaries = self._list_user_summaries(tuple(owner_ids))
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError("user summaries are unavailable") from error
+        if not isinstance(summaries, Mapping):
+            raise WorkspaceProtocolError("user summaries response is invalid")
+        for row in rows:
+            summary = summaries.get(row["owner_user_id"])
+            name = ""
+            email = ""
+            if summary is not None:
+                if not isinstance(summary, Mapping):
+                    raise WorkspaceProtocolError("user summary is invalid")
+                username = summary.get("username")
+                real_name = summary.get("real_name")
+                if type(username) is not str or not len(username) <= 500:
+                    raise WorkspaceProtocolError("user summary is invalid")
+                if type(real_name) is not str or not len(real_name) <= 500:
+                    raise WorkspaceProtocolError("user summary is invalid")
+                name = real_name or username
+                email_value = summary.get("email")
+                if type(email_value) is not str or not len(email_value) <= 254:
+                    raise WorkspaceProtocolError("user summary is invalid")
+                email = email_value
+            row["owner_name"] = name
+            row["owner_email"] = email
+        return rows
+
+    def _repo(self) -> WorkspaceAccessRepository:
+        if self._repository is None:
+            raise WorkspaceProtocolError("workspace repository is unavailable")
+        return self._repository
+
+    def _lifecycle_service(self) -> WorkspaceLifecycleService:
+        if self._lifecycle is None:
+            raise WorkspaceProtocolError("workspace lifecycle is unavailable")
+        return self._lifecycle
+
+    def _now(self) -> datetime:
+        value = self._clock()
+        if not isinstance(value, datetime):
+            raise WorkspaceProtocolError("workspace clock is invalid")
+        return _utc_aware(value)
+
+    def _role(self, actor: ActorContext, project_id: object) -> tuple[str, str]:
+        if not isinstance(actor, ActorContext) or actor.is_anonymous:
+            raise WorkspaceForbidden("authentication required")
+        normalized_project_id = _uuid(project_id, "project_id")
+        try:
+            role = self._resolve_project_role(actor, normalized_project_id)
+        except WorkspaceForbidden:
+            raise
+        except Exception as error:
+            raise WorkspaceForbidden("project access denied") from error
+        if role not in _PROJECT_ROLES:
+            raise WorkspaceProtocolError("project role is invalid")
+        return normalized_project_id, role
+
+    def _available_pools(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+    ) -> tuple[dict[str, object], ...]:
+        self._role(actor, project_id)
+        raw_pools = self._list_runtime_pools(actor)
+        if not isinstance(raw_pools, (tuple, list)):
+            raise WorkspaceProtocolError("pool catalog must be a list")
+        result = []
+        for item in raw_pools:
+            if not isinstance(item, Mapping) or set(item) != _POOL_FIELDS:
+                raise WorkspaceProtocolError("pool catalog fields are invalid")
+            pool = dict(item)
+            _uuid(pool["id"], "pool.id")
+            if type(pool["name"]) is not str or not 1 <= len(pool["name"]) <= 100:
+                raise WorkspaceProtocolError("pool name is invalid")
+            if pool["target_kind"] not in _POOL_TARGET_KINDS:
+                raise WorkspaceProtocolError("pool target kind is invalid")
+            if pool["storage_mode"] not in _POOL_STORAGE_MODES:
+                raise WorkspaceProtocolError("pool storage mode is invalid")
+            if (
+                type(pool["architectures"]) is not list
+                or not pool["architectures"]
+                or any(type(value) is not str or not value for value in pool["architectures"])
+            ):
+                raise WorkspaceProtocolError("pool architectures are invalid")
+            if type(pool["health"]) is not str:
+                raise WorkspaceProtocolError("pool health is invalid")
+            if type(pool["draining"]) is not bool or type(pool["available"]) is not bool:
+                raise WorkspaceProtocolError("pool availability is invalid")
+            if (
+                pool["target_kind"]
+                in self._runtime_pool_policy.allowed_target_kinds
+                and pool["available"]
+                and not pool["draining"]
+            ):
+                result.append(pool)
+        return tuple(result)
+
+    def list_pools(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+    ) -> tuple[dict[str, object], ...]:
+        return self._available_pools(actor, project_id=project_id)
+
+    def pool_catalog(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+    ) -> dict[str, object]:
+        _project_id, role = self._role(actor, project_id)
+        pools = self._available_pools(actor, project_id=project_id)
+        policy = self._runtime_pool_policy
+        selection_allowed = (
+            policy.allow_project_pool_selection and role in _ADMIN_ROLES
+        )
+        return {
+            "items": pools,
+            "selection_allowed": selection_allowed,
+            "default_pool_id": policy.default_pool_id or None,
+            "allowed_target_kinds": sorted(policy.allowed_target_kinds),
+        }
+
+    def list_workspaces(self, actor: ActorContext, *, project_id: str) -> tuple[dict[str, object], ...]:
+        project_id, role = self._role(actor, project_id)
+        try:
+            rows = self._repo().list_workspaces(
+                project_id=project_id,
+                owner_user_id=None if role in _ADMIN_ROLES else actor.user_id,
+            )
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        can_resize = role in _ADMIN_ROLES
+        now = self._now()
+        enriched = tuple(
+            self._storage_view({**row, "can_resize": can_resize}, now=now)
+            for row in rows
+        )
+        return self._attach_owner_summaries(enriched)
+
+    def list_admin_workspaces(
+        self,
+        actor: ActorContext,
+        *,
+        projects: tuple[Mapping[str, object], ...],
+    ) -> dict[str, object]:
+        """返回管理员运行管理页所需的跨项目只读聚合。
+
+        运行池与 Runtime 模板是系统目录，会话仍逐项目读取并经过项目归属校验。
+        聚合在服务端按顺序执行，避免前端对同一插件发起 N×3 并发调用耗尽沙箱执行槽。
+        """
+        if type(projects) is not tuple:
+            raise WorkspaceValidationError("admin workspace projects must be a tuple")
+        normalized_projects: list[dict[str, str]] = []
+        seen_project_ids: set[str] = set()
+        for project in projects:
+            if not isinstance(project, Mapping):
+                raise WorkspaceProtocolError("admin workspace project is invalid")
+            project_id = _uuid(project.get("id"), "project.id")
+            name = project.get("name")
+            if type(name) is not str or not 1 <= len(name.strip()) <= 200:
+                raise WorkspaceProtocolError("admin workspace project name is invalid")
+            if project_id in seen_project_ids:
+                continue
+            seen_project_ids.add(project_id)
+            normalized_projects.append({"id": project_id, "name": name.strip()})
+
+        if not normalized_projects:
+            return {
+                "projects": [],
+                "templates": [],
+                "runtime_pools": [],
+                "items": [],
+            }
+
+        first_project_id, first_role = self._role(
+            actor,
+            normalized_projects[0]["id"],
+        )
+        if first_role not in _ADMIN_ROLES:
+            raise WorkspaceForbidden("workspace administration required")
+        templates = self.list_runtime_templates(actor, project_id=first_project_id)
+        runtime_pools = self.list_pools(actor, project_id=first_project_id)
+        items: list[dict[str, object]] = []
+        for project in normalized_projects:
+            project_workspaces = self.list_workspaces(
+                actor,
+                project_id=project["id"],
+            )
+            items.extend(
+                {
+                    **workspace,
+                    "project_id": project["id"],
+                    "project_name": project["name"],
+                }
+                for workspace in project_workspaces
+            )
+        return {
+            "projects": normalized_projects,
+            "templates": templates,
+            "runtime_pools": runtime_pools,
+            "items": items,
+        }
+
+    def project_web_entry(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+    ) -> dict[str, str]:
+        project_id, _role = self._role(actor, project_id)
+        if self._resolve_project_web_entry is None:
+            raise WorkspaceDependencyUnavailable("SCM project entry is unavailable")
+        try:
+            result = self._resolve_project_web_entry(actor, project_id)
+        except (LookupError, PluginUnavailableError) as error:
+            raise WorkspaceDependencyUnavailable(
+                "SCM project entry is unavailable"
+            ) from error
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError("SCM project entry response is invalid") from error
+        if not isinstance(result, Mapping) or set(result) != {"url"}:
+            raise WorkspaceProtocolError("SCM project entry response is invalid")
+        url = result.get("url")
+        if type(url) is not str or not 1 <= len(url) <= 500:
+            raise WorkspaceProtocolError("SCM project entry URL is invalid")
+        parsed = urlsplit(url)
+        if (
+            parsed.fragment
+            or not parsed.path.startswith("/")
+            or parsed.path.startswith("//")
+            or (
+                parsed.scheme
+                or parsed.netloc
+            )
+            and not (
+                parsed.scheme
+                and parsed.netloc
+                and is_https_or_loopback_http(parsed)
+            )
+        ):
+            raise WorkspaceProtocolError("SCM project entry URL is invalid")
+        return {"url": url}
+
+    def list_runtime_templates(self, actor: ActorContext, *, project_id: str) -> tuple[dict[str, object], ...]:
+        self._role(actor, project_id)
+        try:
+            return self._repo().list_runtime_templates()
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+
+    def get_workspace(self, actor: ActorContext, *, project_id: str, workspace_id: str) -> dict[str, object]:
+        project_id, role = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        try:
+            result = self._repo().get_workspace(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                owner_user_id=None if role in _ADMIN_ROLES else actor.user_id,
+            )
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        if result is None:
+            raise WorkspaceNotFound("workspace not found")
+        return self._attach_owner_summaries(
+            (self._storage_view(result, now=self._now()),)
+        )[0]
+
+    @staticmethod
+    def _storage_view(
+        workspace: Mapping[str, object], *, now: datetime
+    ) -> dict[str, object]:
+        result = dict(workspace)
+        generation = result.get("storage_usage_generation")
+        if type(generation) is not int or generation < 0:
+            raise WorkspaceProtocolError("workspace storage generation is invalid")
+        result["storage_freshness"] = (
+            "fresh"
+            if usage_is_fresh(result.get("storage_measured_at"), now=now)
+            else ("unknown" if generation == 0 else "stale")
+        )
+        return result
+
+    def list_operations(
+        self, actor: ActorContext, *, project_id: str, workspace_id: str, limit: int = 20
+    ) -> tuple[dict[str, object], ...]:
+        project_id, _ = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise WorkspaceValidationError("operation limit must be between 1 and 100")
+        self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        try:
+            rows = self._repo().list_operations(workspace_id=workspace_id, limit=limit)
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        return tuple(_operation_record(row) for row in rows)
+
+    def traffic_summary(self, actor: ActorContext, *, project_id: str, workspace_id: str) -> dict[str, object]:
+        project_id, _ = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        try:
+            summary = self._repo().traffic_summary(workspace_id=workspace_id, project_id=project_id)
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        return {"workspace_id": workspace_id, **summary}
+
+    def diagnostics(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+        workspace_id: str,
+    ) -> dict[str, object]:
+        """Return administrator-safe, source-backed facts for one session.
+
+        The diagnostic surface intentionally does not invent request logs,
+        connection counts, throughput, or node telemetry. Those are separate
+        Runtime capabilities and are returned only when the host contract
+        actually provides them.
+        """
+        project_id, role = self._role(actor, project_id)
+        if role not in _ADMIN_ROLES:
+            raise WorkspaceForbidden("workspace diagnostics require administration")
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        workspace = self.get_workspace(
+            actor,
+            project_id=project_id,
+            workspace_id=workspace_id,
+        )
+        try:
+            binding = self._repo().runtime_binding(workspace_id=workspace_id)
+            operations = self._repo().list_operations(workspace_id=workspace_id, limit=1)
+            traffic_source = self._repo().traffic_summary(
+                workspace_id=workspace_id,
+                project_id=project_id,
+            )
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError("workspace diagnostic facts are invalid") from error
+
+        if binding is None:
+            runtime = {
+                "pool_name": "",
+                "target_kind": "",
+                "binding_state": "unbound",
+                "placement_available": False,
+                "synced_at": None,
+            }
+        else:
+            pool_name = binding.get("pool_name")
+            target_kind = binding.get("pool_target_kind")
+            binding_state = binding.get("runtime_state")
+            placement_id = binding.get("placement_id")
+            synced_at = binding.get("synced_at")
+            if (
+                type(pool_name) is not str
+                or len(pool_name) > 120
+                or type(target_kind) is not str
+                or len(target_kind) > 24
+                or type(binding_state) is not str
+                or len(binding_state) > 24
+                or (placement_id is not None and not isinstance(placement_id, str))
+                or (synced_at is not None and not isinstance(synced_at, datetime))
+            ):
+                raise WorkspaceProtocolError("workspace runtime binding facts are invalid")
+            runtime = {
+                "pool_name": pool_name,
+                "target_kind": target_kind,
+                "binding_state": binding_state,
+                "placement_available": placement_id is not None,
+                "synced_at": synced_at,
+            }
+
+        traffic = {
+            key: traffic_source[key]
+            for key in (
+                "window_count",
+                "ingress_bytes",
+                "egress_bytes",
+                "peak_connections",
+                "active_milliseconds",
+                "rate_limit_events",
+                "backpressure_milliseconds",
+                "abnormal_disconnects",
+            )
+        }
+        latest_operation = _operation_record(operations[0]) if operations else None
+        return {
+            "workspace": workspace,
+            "runtime": runtime,
+            "traffic": {"workspace_id": workspace_id, **traffic},
+            "latest_operation": latest_operation,
+        }
+
+    def create_workspace(self, actor: ActorContext, *, project_id: str, value: object, repository_binding: EditorRepository | None = None) -> dict[str, object]:
+        project_id, role = self._role(actor, project_id)
+        if (
+            not isinstance(value, Mapping)
+            or not _CREATE_REQUIRED_FIELDS <= set(value) <= _CREATE_FIELDS
+        ):
+            raise WorkspaceValidationError("create fields are invalid")
+        payload = dict(value)
+        if repository_binding is not None and (type(repository_binding) is not EditorRepository or repository_binding.project_id != project_id or repository_binding.user_id != actor.user_id or payload['repository_name'] != repository_binding.name):
+            raise WorkspaceProtocolError('editor repository binding differs from workspace')
+        self._check_code_access(project_id, actor.user_id)
+        idle_timeout = payload.get(
+            "idle_timeout_seconds", _DEFAULT_IDLE_TIMEOUT_SECONDS
+        )
+        if (
+            isinstance(idle_timeout, bool)
+            or not isinstance(idle_timeout, int)
+            or not _IDLE_TIMEOUT_MIN_SECONDS <= idle_timeout <= _IDLE_TIMEOUT_MAX_SECONDS
+        ):
+            raise WorkspaceValidationError("idle_timeout_seconds is invalid")
+        payload["idle_timeout_seconds"] = idle_timeout
+        repository_name = str(payload.get("repository_name") or "")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}" if repository_binding is not None else r"[a-z0-9][a-z0-9._-]{0,99}", repository_name):
+            raise WorkspaceValidationError("repository_name is invalid")
+        supplied_pool_id = payload.get("runtime_pool_id")
+        policy = self._runtime_pool_policy
+        if supplied_pool_id is not None:
+            if (
+                not policy.allow_project_pool_selection
+                or role not in _ADMIN_ROLES
+            ):
+                raise WorkspaceForbidden(
+                    "runtime pool selection requires project administration"
+                )
+            pool_id = _uuid(supplied_pool_id, "runtime_pool_id")
+        else:
+            if not policy.default_pool_id:
+                raise WorkspaceConflictError(
+                    "default runtime pool is not configured"
+                )
+            pool_id = policy.default_pool_id
+        payload["runtime_pool_id"] = pool_id
+        pools = {str(pool["id"]): pool for pool in self.list_pools(actor, project_id=project_id)}
+        pool = pools.get(pool_id)
+        if pool is None:
+            raise WorkspaceForbidden("runtime pool is unavailable")
+        template_id = _uuid(payload["runtime_template_version_id"], "runtime_template_version_id")
+        try:
+            template = self._repo().get_available_template(template_id)
+        except PluginUnavailableError:
+            raise
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        architectures = template.get("architectures_json") if template else None
+        if (
+            template is None
+            or type(architectures) is not list
+            or not set(architectures).intersection(pool["architectures"])
+        ):
+            raise WorkspaceForbidden("runtime template is unavailable for this pool")
+        defaults = template.get("runtime_defaults_json")
+        if not isinstance(defaults, Mapping):
+            raise WorkspaceProtocolError("runtime template defaults are invalid")
+        disk_inodes = defaults.get("inodes_logical_limit")
+        if type(disk_inodes) is not int or disk_inodes < 1:
+            raise WorkspaceProtocolError("runtime template inode limit is invalid")
+        create_payload = {
+            **payload,
+            "runtime_config_schema_version": int(template["config_schema_version"]),
+            "runtime_volume_schema_version": int(template["volume_schema_version"]),
+            "code_repository_id": repository_binding.repository_id if repository_binding is not None else str(uuid.uuid4()),
+            "repository_source": 'project' if repository_binding is not None else 'new',
+            "repository_default_branch": repository_binding.default_branch if repository_binding is not None else 'main',
+            "volume_id": str(uuid.uuid4()),
+            "project_id": project_id,
+            "owner_user_id": actor.user_id,
+            "operation_id": str(uuid.uuid4()),
+            "reservation_expires_at": self._now() + timedelta(minutes=5),
+            "disk_inodes": disk_inodes,
+        }
+        try:
+            return self._lifecycle_service().create(create_payload)
+        except WorkspaceConflict as error:
+            raise _lifecycle_error(error) from error
+
+    @staticmethod
+    def _is_private_editor_workspace(
+        workspace: Mapping[str, object],
+        *,
+        owner_user_id: int,
+    ) -> bool:
+        """以服务端固定命名空间识别普通用户唯一允许操作的会话。"""
+
+        return (
+            workspace.get("owner_user_id") == owner_user_id
+            and workspace.get("name") == f"private-editor-{owner_user_id}"
+            and workspace.get("resource_class") == "private-editor-default"
+        )
+
+    def _private_editor_workspace(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+    ) -> tuple[str, Mapping[str, object] | None]:
+        project_id, _role = self._role(actor, project_id)
+        self._check_code_access(project_id, actor.user_id)
+        try:
+            existing = self._repo().list_workspaces(
+                project_id=project_id,
+                owner_user_id=actor.user_id,
+            )
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        private_workspaces = tuple(
+            workspace
+            for workspace in existing
+            if self._is_private_editor_workspace(workspace, owner_user_id=actor.user_id)
+        )
+        if len(private_workspaces) > 1:
+            raise WorkspaceProtocolError("multiple private editor workspaces found")
+        return project_id, private_workspaces[0] if private_workspaces else None
+
+    def _check_code_access(self, project_id: str, user_id: int) -> None:
+        if self._require_code_access is None:
+            raise WorkspaceDependencyUnavailable('project code access is unavailable')
+        version = self._require_code_access(project_id, user_id)
+        if type(version) is not int or version < 1:
+            raise WorkspaceProtocolError('project code access version is invalid')
+
+    @staticmethod
+    def _private_editor_view(workspace: Mapping[str, object]) -> dict[str, object]:
+        """私有编辑页只能得到启动和跳转所需的最小会话投影。"""
+
+        result = {field: workspace.get(field) for field in _PRIVATE_EDITOR_VIEW_FIELDS}
+        if (
+            type(result["id"]) is not str
+            or type(result["name"]) is not str
+            or type(result["state"]) is not str
+            or type(result["version"]) is not int
+            or result["version"] < 1
+            or result["last_activity_at"] is not None
+            and not isinstance(result["last_activity_at"], (str, datetime))
+        ):
+            raise WorkspaceProtocolError("private editor workspace projection is invalid")
+        return result
+
+    def _check_private_repository(self, workspace: Mapping[str, object], project_id: str, repository_id: str | None) -> None:
+        if repository_id is None:
+            return
+        expected = _uuid(repository_id, 'repository_id')
+        try:
+            actual = self._repo().workspace_repository(str(workspace['id']), project_id)
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError('private editor repository is unavailable') from error
+        if actual != expected:
+            raise WorkspaceRepositoryMismatch()
+
+    def get_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
+        """返回当前用户的私有编辑会话，不创建新的运行时资源。"""
+
+        _project_id, workspace = self._private_editor_workspace(
+            actor,
+            project_id=project_id,
+        )
+        if workspace is None:
+            return {"workspace": None}
+        self._check_private_repository(workspace, _project_id, repository_id)
+        return {"workspace": self._private_editor_view(
+            self._storage_view(workspace, now=self._now())
+        )}
+
+    def ensure_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
+        """Return the caller's private editor session, creating its safe default on demand.
+
+        The user-facing editor flow must not expose Runtime Pool, template, or
+        cgroup fields.  Those values remain policy-owned; this method resolves
+        only the configured default pool and a compatible active template.
+        """
+        project_id, existing = self._private_editor_workspace(
+            actor,
+            project_id=project_id,
+        )
+        if existing is not None:
+            self._check_private_repository(existing, project_id, repository_id)
+            return {
+                "workspace": self._private_editor_view(
+                    self._storage_view(existing, now=self._now())
+                ),
+                "created": False,
+            }
+
+        if self._resolve_editor_repository is None:
+            raise WorkspaceDependencyUnavailable('project repository selection is unavailable')
+        binding = self._resolve_editor_repository(project_id, actor.user_id, repository_id)
+        if type(binding) is not EditorRepository or binding.project_id != project_id or binding.user_id != actor.user_id or repository_id is not None and binding.repository_id != repository_id:
+            raise WorkspaceProtocolError('project repository selection is invalid')
+
+        pools = self.list_pools(actor, project_id=project_id)
+        pool_id = self._runtime_pool_policy.default_pool_id
+        pool = next((item for item in pools if item["id"] == pool_id), None)
+        if pool is None:
+            raise WorkspaceConflictError("default runtime pool is not configured or unavailable")
+        templates = self.list_runtime_templates(actor, project_id=project_id)
+        template = next(
+            (
+                item for item in templates
+                if isinstance(item.get("architectures"), list)
+                and bool(set(item["architectures"]).intersection(pool["architectures"]))
+            ),
+            None,
+        )
+        if template is None:
+            raise WorkspaceConflictError("no compatible active code-server template is available")
+
+        key = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"training-workspace/private-editor/{project_id}/{actor.user_id}",
+        )
+        try:
+            result = self.create_workspace(
+                actor,
+                project_id=project_id,
+                value={
+                    "name": f"private-editor-{actor.user_id}",
+                    "runtime_template_version_id": str(template["id"]),
+                    "resource_class": "private-editor-default",
+                    "repository_name": binding.name,
+                    "idempotency_key": f"private-editor:{key}",
+                    "cpu_millicores": 2000,
+                    "memory_bytes": 4 * 1024 * 1024 * 1024,
+                    "disk_bytes": 20 * 1024 * 1024 * 1024,
+                    "idle_timeout_seconds": _DEFAULT_IDLE_TIMEOUT_SECONDS,
+                },
+                repository_binding=binding,
+            )
+        except WorkspaceConflictError:
+            try:
+                _project_id, existing = self._private_editor_workspace(
+                    actor,
+                    project_id=project_id,
+                )
+            except (PluginError, TypeError, ValueError) as error:
+                raise WorkspaceProtocolError(str(error)) from error
+            if existing is None:
+                raise
+            self._check_private_repository(existing, project_id, binding.repository_id)
+            return {
+                "workspace": self._private_editor_view(
+                    self._storage_view(existing, now=self._now())
+                ),
+                "created": False,
+            }
+        if not isinstance(result, Mapping):
+            raise WorkspaceProtocolError("private editor create result is invalid")
+        workspace = result.get("workspace")
+        if not isinstance(workspace, Mapping):
+            raise WorkspaceProtocolError("private editor workspace result is invalid")
+        return {
+            "workspace": self._private_editor_view(workspace),
+            "created": True,
+        }
+
+    def open_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
+        """确保私有会话存在；只有其已停止时才为本人提交一次启动。"""
+
+        ensured = self.ensure_private_editor(actor, project_id=project_id, repository_id=repository_id)
+        workspace = ensured.get("workspace")
+        if not isinstance(workspace, Mapping):
+            raise WorkspaceProtocolError("private editor workspace result is invalid")
+        if workspace.get("state") not in {"stopped", "dormant"}:
+            return ensured
+        workspace_id = workspace.get("id")
+        version = workspace.get("version")
+        if type(workspace_id) is not str or type(version) is not int or version < 1:
+            raise WorkspaceProtocolError("private editor workspace state is invalid")
+        started = self._request(
+            "start",
+            actor,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            expected_version=version,
+            operation_id=str(uuid.uuid4()),
+            idempotency_key=f"private-editor-open:{workspace_id}:{version}",
+        )
+        started_workspace = started.get("workspace")
+        if not isinstance(started_workspace, Mapping):
+            raise WorkspaceProtocolError("private editor start result is invalid")
+        return {
+            "workspace": self._private_editor_view(started_workspace),
+            "created": False,
+        }
+
+    def resize_workspace(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+        workspace_id: str,
+        expected_version: int,
+        idempotency_key: str,
+        disk_bytes: int,
+        disk_inodes: int,
+        reason: str,
+    ) -> dict[str, object]:
+        project_id, role = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if role not in _ADMIN_ROLES:
+            raise WorkspaceForbidden("workspace resize requires project administration")
+        if type(expected_version) is not int or expected_version < 1:
+            raise WorkspaceValidationError("expected_version is invalid")
+        if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
+            raise WorkspaceValidationError("idempotency_key is invalid")
+        if type(disk_bytes) is not int or disk_bytes < 1:
+            raise WorkspaceValidationError("disk_bytes is invalid")
+        if type(disk_inodes) is not int or disk_inodes < 1:
+            raise WorkspaceValidationError("disk_inodes is invalid")
+        if type(reason) is not str or not 1 <= len(reason) <= 500 or reason != reason.strip():
+            raise WorkspaceValidationError("resize reason is invalid")
+        accounting = self._storage_accounting
+        reservation = None
+        facts = None
+        if accounting is not None:
+            try:
+                facts = accounting.volume_facts(
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                )
+            except PluginUnavailableError:
+                raise
+            except (PluginError, TypeError, ValueError) as error:
+                raise WorkspaceProtocolError(str(error)) from error
+            if facts is None:
+                raise WorkspaceNotFound("workspace not found")
+            reservation = accounting.reserve(
+                actor=actor.to_plugin_payload(),
+                project_id=project_id,
+                user_id=facts.owner_user_id,
+                workspace_id=workspace_id,
+                logical_bytes=disk_bytes,
+                inodes=disk_inodes,
+                idempotency_key=idempotency_key,
+            )
+        try:
+            result, replayed = self._repo().resize(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                actor_user_id=actor.user_id,
+                expected_version=expected_version,
+                idempotency_key=idempotency_key,
+                disk_bytes=disk_bytes,
+                disk_inodes=disk_inodes,
+                storage_reservation_id=(
+                    reservation.reservation_id if reservation is not None else None
+                ),
+                reason=reason,
+                now=self._now(),
+            )
+        except LookupError as error:
+            if reservation is not None and accounting is not None and facts is not None:
+                accounting.release_or_defer(
+                    actor=actor.to_plugin_payload(),
+                    payload=self._release_payload(
+                        facts=facts,
+                        reservation_id=reservation.reservation_id,
+                    ),
+                )
+            raise WorkspaceNotFound("workspace not found") from error
+        except TypeError as error:
+            if reservation is not None and accounting is not None and facts is not None:
+                accounting.release_or_defer(
+                    actor=actor.to_plugin_payload(),
+                    payload=self._release_payload(
+                        facts=facts,
+                        reservation_id=reservation.reservation_id,
+                    ),
+                )
+            raise WorkspaceValidationError(str(error)) from error
+        except PluginUnavailableError:
+            raise
+        except (PluginError, ValueError) as error:
+            if reservation is not None and accounting is not None and facts is not None:
+                accounting.release_or_defer(
+                    actor=actor.to_plugin_payload(),
+                    payload=self._release_payload(
+                        facts=facts,
+                        reservation_id=reservation.reservation_id,
+                    ),
+                )
+            raise WorkspaceConflictError(str(error)) from error
+        if reservation is not None and accounting is not None and facts is not None:
+            raw_operation = result.get("operation")
+            raw_result = (
+                raw_operation.get("result_json")
+                if isinstance(raw_operation, Mapping)
+                else None
+            )
+            accounting_was_finalized = (
+                isinstance(raw_operation, Mapping)
+                and raw_operation.get("state") == "succeeded"
+                and isinstance(raw_result, Mapping)
+                and raw_result.get("storage_reservation_id")
+                == reservation.reservation_id
+                and isinstance(raw_result.get("storage_allocation_id"), str)
+            )
+            try:
+                allocation_id = accounting.commit(
+                    actor=actor.to_plugin_payload(),
+                    project_id=project_id,
+                    user_id=facts.owner_user_id,
+                    workspace_id=workspace_id,
+                    reservation_id=reservation.reservation_id,
+                    logical_bytes=disk_bytes,
+                    inodes=disk_inodes,
+                    idempotency_key=idempotency_key,
+                )
+            except PluginUnavailableError:
+                raise
+            except Exception as error:
+                try:
+                    self._repo().rollback_resize_accounting(
+                        workspace_id=workspace_id,
+                        idempotency_key=idempotency_key,
+                        storage_reservation_id=reservation.reservation_id,
+                        now=self._now(),
+                        error_message=str(error),
+                    )
+                finally:
+                    accounting.release_or_defer(
+                        actor=actor.to_plugin_payload(),
+                        payload=self._release_payload(
+                            facts=facts,
+                            reservation_id=reservation.reservation_id,
+                        ),
+                    )
+                raise
+            try:
+                result["operation"] = self._repo().finalize_resize_accounting(
+                    workspace_id=workspace_id,
+                    idempotency_key=idempotency_key,
+                    storage_reservation_id=reservation.reservation_id,
+                    storage_allocation_id=allocation_id,
+                    now=self._now(),
+                )
+            except PluginUnavailableError:
+                raise
+            except (PluginError, TypeError, ValueError) as error:
+                raise WorkspaceProtocolError(
+                    "workspace storage allocation persistence failed"
+                ) from error
+            if replayed and not accounting_was_finalized:
+                replayed = False
+        result["operation"] = _operation_record(result["operation"])
+        result["_replayed"] = replayed
+        return result
+
+    @staticmethod
+    def _release_payload(*, facts, reservation_id: str) -> dict[str, object]:
+        return {
+            "owner_plugin_id": "training-workspace",
+            "project_id": facts.project_id,
+            "user_id": facts.owner_user_id,
+            "workspace_id": facts.workspace_id,
+            "resource_kind": "workspace_volume",
+            "reservation_id": reservation_id,
+            "idempotency_key": f"workspace-storage-release:{reservation_id}",
+        }
+
+    def update_workspace_policy(
+        self,
+        actor: ActorContext,
+        *,
+        project_id: str,
+        workspace_id: str,
+        expected_version: int,
+        idempotency_key: str,
+        idle_timeout_minutes: int,
+        max_runtime_minutes: int,
+        reason: str,
+    ) -> dict[str, object]:
+        project_id, role = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if role not in _ADMIN_ROLES:
+            raise WorkspaceForbidden("workspace policy update requires project administration")
+        if type(expected_version) is not int or expected_version < 1:
+            raise WorkspaceValidationError("expected_version is invalid")
+        if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
+            raise WorkspaceValidationError("idempotency_key is invalid")
+        if type(idle_timeout_minutes) is not int or not 5 <= idle_timeout_minutes <= 1440:
+            raise WorkspaceValidationError("idle_timeout_minutes must be between 5 and 1440")
+        if type(max_runtime_minutes) is not int or not 30 <= max_runtime_minutes <= 4320:
+            raise WorkspaceValidationError("max_runtime_minutes must be between 30 and 4320")
+        if type(reason) is not str or not 1 <= len(reason) <= 200 or reason != reason.strip():
+            raise WorkspaceValidationError("policy reason is invalid")
+        try:
+            result, replayed = self._repo().update_policy(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                actor_user_id=actor.user_id,
+                expected_version=expected_version,
+                idempotency_key=idempotency_key,
+                idle_timeout_seconds=idle_timeout_minutes * 60,
+                max_runtime_seconds=max_runtime_minutes * 60,
+                reason=reason,
+                now=self._now(),
+            )
+        except LookupError as error:
+            raise WorkspaceNotFound("workspace not found") from error
+        except TypeError as error:
+            raise WorkspaceValidationError(str(error)) from error
+        except PluginUnavailableError:
+            raise
+        except (PluginError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+        result = dict(result)
+        result["operation"] = _operation_record(result["operation"])
+        result["_replayed"] = replayed
+        return result
+
+    def report_activity(
+        self, actor: ActorContext, *, project_id: str, workspace_id: str, now: datetime
+    ) -> dict[str, object]:
+        project_id, _ = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if not isinstance(now, datetime):
+            raise WorkspaceValidationError("now must be a datetime")
+        try:
+            return self._repo().report_activity(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                owner_user_id=actor.user_id,
+                now=_utc_aware(now),
+            )
+        except LookupError as error:
+            raise WorkspaceNotFound("workspace not found") from error
+        except PermissionError as error:
+            raise WorkspaceForbidden(str(error)) from error
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+
+    def request_start(self, actor: ActorContext, **kwargs) -> dict[str, object]:
+        return self._request("start", actor, **kwargs)
+
+    def request_stop(self, actor: ActorContext, **kwargs) -> dict[str, object]:
+        return self._request("stop", actor, **kwargs)
+
+    def request_delete(self, actor: ActorContext, **kwargs) -> dict[str, object]:
+        return self._request("delete", actor, **kwargs)
+
+    def _request(
+        self,
+        kind: str,
+        actor: ActorContext,
+        *,
+        project_id: str,
+        workspace_id: str,
+        expected_version: int,
+        operation_id: str,
+        idempotency_key: str,
+    ) -> dict[str, object]:
+        project_id, role = self._role(actor, project_id)
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        if kind == "start" and self._storage_accounting is not None:
+            try:
+                facts = self._storage_accounting.volume_facts(
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                )
+            except PluginUnavailableError:
+                raise
+            except (PluginError, TypeError, ValueError) as error:
+                raise WorkspaceProtocolError(str(error)) from error
+            if facts is None:
+                raise WorkspaceNotFound("workspace not found")
+            self._storage_accounting.assert_writable(
+                facts,
+                actor=actor.to_plugin_payload(),
+                allow_pristine=True,
+                allow_stale_volume_recheck=True,
+            )
+        method = {
+            "start": self._lifecycle_service().request_start,
+            "stop": self._lifecycle_service().request_stop,
+            "delete": self._lifecycle_service().request_delete,
+        }[kind]
+        try:
+            return method(
+                workspace_id=workspace_id,
+                project_id=project_id,
+                actor_user_id=actor.user_id,
+                expected_version=expected_version,
+                operation_id=operation_id,
+                idempotency_key=idempotency_key,
+                allow_project_admin=role in _ADMIN_ROLES,
+            )
+        except WorkspaceConflict as error:
+            raise _lifecycle_error(error) from error
+
+
+__all__ = ["WorkspaceAccessService"]

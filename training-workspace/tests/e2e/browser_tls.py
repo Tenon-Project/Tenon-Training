@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import datetime as dt
+import ipaddress
+import os
+import re
+import socket
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from cryptography.x509.oid import NameOID
+
+
+_DNS_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _hostname(value: str) -> str:
+    hostname = value.strip().lower()
+    if (
+        not hostname
+        or hostname != value
+        or len(hostname) > 253
+        or "/" in hostname
+        or ":" in hostname
+        or any(not _DNS_LABEL.fullmatch(label) for label in hostname.split("."))
+    ):
+        raise RuntimeError("Codex browser E2E public host is invalid")
+    return hostname
+
+
+def _regular_file(path_value: str, *, label: str, maximum: int) -> Path:
+    path = Path(path_value)
+    if not path.is_absolute() or not path.is_file() or path.is_symlink():
+        raise RuntimeError(f"Codex browser E2E {label} file is invalid")
+    if not 1 <= path.stat().st_size <= maximum:
+        raise RuntimeError(f"Codex browser E2E {label} file size is invalid")
+    return path
+
+
+def _dns_name_matches(pattern: str, hostname: str) -> bool:
+    candidate = pattern.strip().lower()
+    if "*" not in candidate:
+        return candidate == hostname
+    if not candidate.startswith("*.") or candidate.count("*") != 1:
+        return False
+    suffix = candidate[2:]
+    return (
+        bool(suffix)
+        and hostname.endswith("." + suffix)
+        and hostname.count(".") == suffix.count(".") + 1
+    )
+
+
+def _require_loopback_browser_host(hostname: str) -> None:
+    hostname = _hostname(hostname)
+    try:
+        addresses = {
+            ipaddress.ip_address(result[4][0])
+            for result in socket.getaddrinfo(
+                hostname,
+                443,
+                type=socket.SOCK_STREAM,
+            )
+        }
+    except (OSError, ValueError) as error:
+        raise RuntimeError("Codex browser E2E public host cannot be resolved") from error
+    if not addresses or any(not address.is_loopback for address in addresses):
+        raise RuntimeError("Codex browser E2E public host must resolve only to loopback")
+
+
+def _write_self_signed_https_certificate(
+    directory: Path,
+    hostnames: tuple[str, ...],
+) -> tuple[Path, Path]:
+    if not hostnames:
+        raise RuntimeError("Codex browser E2E certificate requires a hostname")
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostnames[0])])
+    now = dt.datetime.now(dt.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(hostname) for hostname in hostnames]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    certificate_path = directory / "nginx.pem"
+    private_key_path = directory / "nginx.key"
+    certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    private_key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    certificate_path.chmod(0o644)
+    private_key_path.chmod(0o600)
+    return certificate_path, private_key_path
+
+
+def _resolve_browser_https_certificate(
+    directory: Path,
+    hostname: str,
+    *,
+    use_codex_browser: bool,
+    additional_hostnames: tuple[str, ...] = (),
+) -> tuple[Path, Path]:
+    required_hostnames = tuple(
+        dict.fromkeys((_hostname(hostname), *(_hostname(value) for value in additional_hostnames)))
+    )
+    if not use_codex_browser:
+        return _write_self_signed_https_certificate(directory, required_hostnames)
+
+    certificate_path = _regular_file(
+        os.environ.get("WORKSPACE_RUNTIME_BROWSER_TLS_CERTIFICATE_FILE", ""),
+        label="certificate",
+        maximum=1024 * 1024,
+    )
+    private_key_path = _regular_file(
+        os.environ.get("WORKSPACE_RUNTIME_BROWSER_TLS_PRIVATE_KEY_FILE", ""),
+        label="private key",
+        maximum=64 * 1024,
+    )
+    if private_key_path.stat().st_mode & 0o077:
+        raise RuntimeError("Codex browser E2E private key permissions are too broad")
+
+    certificate_bytes = certificate_path.read_bytes()
+    private_key_bytes = private_key_path.read_bytes()
+    try:
+        certificate = x509.load_pem_x509_certificate(certificate_bytes)
+        private_key = load_pem_private_key(private_key_bytes, password=None)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("Codex browser E2E TLS material is invalid") from error
+    if certificate.issuer == certificate.subject:
+        raise RuntimeError("Codex browser E2E certificate is self-signed")
+    now = dt.datetime.now(dt.UTC)
+    if not certificate.not_valid_before_utc <= now < certificate.not_valid_after_utc:
+        raise RuntimeError("Codex browser E2E certificate is not currently valid")
+    try:
+        names = certificate.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        ).value.get_values_for_type(x509.DNSName)
+    except x509.ExtensionNotFound as error:
+        raise RuntimeError("Codex browser E2E certificate has no DNS SAN") from error
+    for required_hostname in required_hostnames:
+        if not any(_dns_name_matches(name, required_hostname) for name in names):
+            raise RuntimeError(
+                "Codex browser E2E certificate does not cover "
+                f"{required_hostname}"
+            )
+    certificate_public_key = certificate.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    private_public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    if certificate_public_key != private_public_key:
+        raise RuntimeError("Codex browser E2E certificate and private key differ")
+
+    target_certificate = directory / "nginx.pem"
+    target_private_key = directory / "nginx.key"
+    target_certificate.write_bytes(certificate_bytes)
+    target_private_key.write_bytes(private_key_bytes)
+    target_certificate.chmod(0o644)
+    target_private_key.chmod(0o600)
+    return target_certificate, target_private_key
+
+
+__all__ = [
+    "_dns_name_matches",
+    "_require_loopback_browser_host",
+    "_resolve_browser_https_certificate",
+]

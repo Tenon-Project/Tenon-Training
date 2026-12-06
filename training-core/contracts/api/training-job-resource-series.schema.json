@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training job resource series",
+  "routes": [
+    {
+      "path": "jobs/<uuid:job_id>/resource-series",
+      "methods": ["GET"],
+      "handler": "_r_job_resource_series",
+      "required_permission": "plugin.training-core.job.read",
+      "request_schema": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "start_ts": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "end_ts": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "interval": { "type": "string", "pattern": "^[0-9]+[smhd]$", "maxLength": 8 }
+        }
+      },
+      "response_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": [
+          "job_id", "start_ts", "end_ts", "interval",
+          "node_series", "accelerator_series", "task_series",
+          "precision", "degraded"
+        ],
+        "properties": {
+          "job_id": { "type": "string", "format": "uuid" },
+          "start_ts": { "type": "integer", "minimum": 0 },
+          "end_ts": { "type": "integer", "minimum": 0 },
+          "interval": { "type": "string", "pattern": "^[0-9]+[smhd]$" },
+          "node_series": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": [
+                "timestamp", "ts", "cpu_usage", "memory_used", "memory_total",
+                "memory_usage", "swap_used", "loadavg_1m", "loadavg_5m", "loadavg_15m"
+              ],
+              "properties": {
+                "timestamp": { "type": "string" },
+                "ts": { "type": "integer", "minimum": 0 },
+                "cpu_usage": { "type": ["number", "null"] },
+                "memory_used": { "type": ["number", "null"] },
+                "memory_total": { "type": ["integer", "null"] },
+                "memory_usage": { "type": ["number", "null"] },
+                "swap_used": { "type": ["number", "null"] },
+                "loadavg_1m": { "type": ["number", "null"] },
+                "loadavg_5m": { "type": ["number", "null"] },
+                "loadavg_15m": { "type": ["number", "null"] }
+              }
+            }
+          },
+          "accelerator_series": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": [
+                "accelerator_id", "label", "timestamp", "ts", "gpu_util",
+                "memory_used", "memory_total", "memory_usage", "temperature", "power_usage"
+              ],
+              "properties": {
+                "accelerator_id": { "type": "string", "minLength": 1 },
+                "label": { "type": "string" },
+                "timestamp": { "type": "string" },
+                "ts": { "type": "integer", "minimum": 0 },
+                "gpu_util": { "type": ["number", "null"] },
+                "memory_used": { "type": ["number", "null"] },
+                "memory_total": { "type": ["number", "null"] },
+                "memory_usage": { "type": ["number", "null"] },
+                "temperature": { "type": ["number", "null"] },
+                "power_usage": { "type": ["number", "null"] }
+              }
+            }
+          },
+          "task_series": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["timestamp", "ts", "cpu_usage", "memory_used", "memory_total", "memory_usage"],
+              "properties": {
+                "timestamp": { "type": "string" },
+                "ts": { "type": "integer", "minimum": 0 },
+                "cpu_usage": { "type": ["number", "null"] },
+                "memory_used": { "type": ["number", "null"] },
+                "memory_total": { "type": ["number", "null"] },
+                "memory_usage": { "type": ["number", "null"] }
+              }
+            }
+          },
+          "precision": {
+            "type": "object", "additionalProperties": false,
+            "required": ["node", "accelerator", "task"],
+            "properties": {
+              "node": { "enum": ["node", "none"] },
+              "accelerator": { "enum": ["process", "node", "none"] },
+              "task": { "enum": ["container", "process", "none"] }
+            }
+          },
+          "degraded": {
+            "type": "array",
+            "items": { "enum": ["node_series", "accelerator_series", "task_series"] }
+          }
+        }
+      }
+    }
+  ]
+}

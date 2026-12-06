@@ -1,0 +1,111 @@
+version: 1
+mappings:
+  - test_id: plugins.training-cvat.tests.security.test_import_delegation
+    surfaces: [plugin, api, worker, database]
+    entrypoints: [plugins/training-cvat/backend/services/import_continuation.py, plugins/training-cvat/backend/services/import_workers.py]
+    attack_types: [authorization, idor, race, validation]
+    matrix_refs: [training_cvat.import_delegation]
+  - test_id: plugins.training-cvat.tests.test_acceptance_stack
+    surfaces: [plugin, container, file, network]
+    entrypoints: [plugins/training-cvat/tests/e2e/acceptance_stack.py]
+    attack_types: [isolation, recovery, credential_leakage, validation]
+    matrix_refs: [training_cvat.connector_boundary]
+  - test_id: plugins.training-cvat.tests.e2e.test_cvat_dataset_import_e2e
+    surfaces: [plugin, api, worker, container, file]
+    entrypoints: [plugins/training-cvat/tests/e2e/test_cvat_dataset_import_e2e.py]
+    attack_types: [recovery, integrity, authorization]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins.training-cvat.tests.security.test_collection_and_connection_races
+    surfaces: [plugin, api, network]
+    entrypoints: [plugins/training-cvat/backend/repositories.py, plugins/training-cvat/backend/api/connections.py, plugins/training-cvat/backend/services/connections.py]
+    attack_types: [validation, idor, race, recovery]
+    matrix_refs: [training_cvat.connector_boundary, training_cvat.import_boundary]
+  - test_id: plugins.training-cvat.tests.security.test_transport_errors
+    surfaces: [plugin, api, secret]
+    entrypoints: [plugins/training-cvat/backend/services/cvat_client.py]
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/CvatConnectionActions.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/components/CvatConnectionActions.vue
+      - plugins/training-cvat/frontend/components/CvatConnectionTable.vue
+      - plugins/training-cvat/frontend/components/CvatConnectionCard.vue
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/CvatConnections.test.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/CvatConnections.vue
+    attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/useCvatConnections.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/composables/useCvatConnections.ts
+      - plugins/training-cvat/frontend/composables/cvatConnectionParsers.ts
+      - plugins/training-cvat/frontend/CvatConnections.vue
+    attack_types: [forbidden, validation, information_disclosure, cross_session_leakage]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/CvatConnectionTable.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/components/CvatConnectionTable.vue
+      - plugins/training-cvat/frontend/CvatConnections.vue
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins.training-cvat.tests.security.test_import_query_contract.test_import_query_rejected_before_service_or_audit
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-cvat/backend/api/import_runs.py
+      - plugins/training-cvat/backend/api/_helpers.py
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins.training-cvat.tests.security.test_import_query_contract.test_source_id_requires_json_positive_integer_before_service
+    surfaces: [plugin, api]
+    entrypoints:
+      - plugins/training-cvat/backend/api/import_runs.py:create_import
+    attack_types: [validation]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/CvatImportDrawerRouting.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/CvatImportRuns.vue
+    attack_types: [validation, cross_session_leakage]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/useCvatImportNavigation.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/composables/useCvatImportNavigation.ts
+      - plugins/training-cvat/frontend/CvatImportRuns.vue
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/useCvatImportRuns.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/composables/useCvatImportRuns.ts
+      - plugins/training-cvat/frontend/composables/cvatImportParsers.ts
+      - plugins/training-cvat/frontend/CvatImportRuns.vue
+    attack_types: [forbidden, validation, information_disclosure]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins/training-cvat/tests/frontend_vitest/unit/useCvatImportDetail.spec.ts
+    surfaces: [plugin, api, frontend]
+    entrypoints:
+      - plugins/training-cvat/frontend/composables/useCvatImportDetail.ts
+      - plugins/training-cvat/frontend/composables/cvatImportParsers.ts
+      - plugins/training-cvat/frontend/CvatImportDetail.vue
+    attack_types: [forbidden, validation, information_disclosure]
+    matrix_refs: [training_cvat.import_boundary]
+  - test_id: plugins.training-cvat.tests.security.test_plugin_boundaries.test_backend_uses_only_plugin_sdk_and_local_modules
+    surfaces: [plugin, network, api]
+    entrypoints:
+      - plugins/training-cvat/backend
+      - plugins/training-cvat/plugin.yaml
+    attack_types: [forbidden, validation]
+    matrix_refs: [training_cvat.connector_boundary]
+  - test_id: plugins.training-cvat.tests.security.test_import_run_security.test_worker_payload_rejects_unknown_or_secret_fields
+    surfaces: [plugin, worker, api]
+    entrypoints:
+      - plugins/training-cvat/backend/services/import_workers.py:export_worker_handler
+    attack_types: [validation, information_disclosure]
+    matrix_refs: [training_cvat.import_boundary]

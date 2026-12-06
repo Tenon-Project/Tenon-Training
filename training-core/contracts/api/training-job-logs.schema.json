@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training job logs",
+  "routes": [
+    {
+      "path": "jobs/<uuid:job_id>/log-stream-ticket",
+      "methods": ["POST"],
+      "handler": "_r_job_log_stream_ticket",
+      "required_permission": "plugin.training-core.job.read",
+      "request_schema": { "type": "object", "additionalProperties": false },
+      "response_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["url", "expires_at", "stream_id"],
+        "properties": {
+          "url": { "type": "string", "minLength": 1 },
+          "expires_at": { "type": "integer" },
+          "stream_id": { "type": "string", "pattern": "^jobs/[^/]+/stdout$" }
+        }
+      }
+    },
+    {
+      "path": "jobs/<uuid:job_id>/logs",
+      "methods": ["GET"],
+      "handler": "_r_job_log_history",
+      "required_permission": "plugin.training-core.job.read",
+      "request_schema": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "stream": { "enum": ["stdout", "stderr"] },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+          "max_bytes": { "type": "integer", "minimum": 2097152, "maximum": 8388608 }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "required": ["job_id", "stream", "chunks", "total_chunks", "returned_chunks", "returned_bytes", "truncated"],
+        "properties": {
+          "job_id": { "type": "string", "format": "uuid" },
+          "stream": { "enum": ["stdout", "stderr"] },
+          "chunks": { "type": "array", "items": {
+            "type": "object", "required": ["offset", "text"],
+            "properties": { "offset": { "type": "integer", "minimum": 0 }, "text": { "type": "string" } }
+          } },
+          "total_chunks": { "type": "integer", "minimum": 0 },
+          "returned_chunks": { "type": "integer", "minimum": 0 },
+          "returned_bytes": { "type": "integer", "minimum": 0 },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    }
+  ]
+}

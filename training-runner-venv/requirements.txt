@@ -1,0 +1,2 @@
+# Phase 1a: no third-party deps.
+# Phase 1b may add psutil for process probing.

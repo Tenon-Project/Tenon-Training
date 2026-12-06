@@ -1,0 +1,498 @@
+{
+  "training_cvat": {
+    "sheet": {
+      "close": "向下拖动或点击关闭",
+      "expandTitle": "展开完整标题",
+      "collapseTitle": "收起标题"
+    },
+    "menu": {
+      "connections": "CVAT 数据源",
+      "importRuns": "CVAT 导入记录"
+    },
+    "title": "CVAT 数据集导入",
+    "errors": {
+      "httpClientUnavailable": "HTTP 客户端未初始化",
+      "requestFailed": "操作失败，请稍后重试"
+    },
+    "common": {
+      "eyebrow": "训练数据 · CVAT",
+      "project": "CVAT Project",
+      "task": "CVAT Task",
+      "resourceFallback": "未命名资源",
+      "notAvailable": "—",
+      "notSelected": "未选择",
+      "notProvided": "未填写",
+      "actions": {
+        "refresh": "刷新",
+        "refreshStatus": "刷新状态",
+        "cancel": "取消",
+        "viewRecords": "查看导入记录",
+        "backToRecords": "返回导入记录"
+      }
+    },
+    "connections": {
+      "title": "CVAT 数据源",
+      "subtitle": "管理当前项目的 CVAT 连接",
+      "tokenNote": "Token 仅用于读取和导出 CVAT 数据。",
+      "listAria": "CVAT 连接列表",
+      "metrics": {
+        "aria": "连接摘要",
+        "total": "总数",
+        "connected": "已连接",
+        "failed": "验证失败",
+        "disabled": "已停用"
+      },
+      "filters": {
+        "all": "全部",
+        "enabled": "已启用",
+        "disabled": "已停用",
+        "attention": "需要处理",
+        "search": "搜索连接名称或地址",
+        "status": "状态",
+        "clear": "重置",
+        "emptyTitle": "没有匹配的连接",
+        "emptyDescription": "调整搜索词或状态筛选后重试。"
+      },
+      "detail": {
+        "aria": "CVAT 连接详情",
+        "close": "关闭连接详情",
+        "credential": "凭据状态",
+        "secretRef": "Token 已配置",
+        "organization": "Organization",
+        "verification": "最近验证",
+        "lastTestedAt": "验证时间",
+        "updated": "最近更新",
+        "notAvailable": "暂无记录",
+        "secretNote": "仅展示配置状态，不回显 Token 明文。"
+      },
+      "organization": "Organization：{value}",
+      "verifiedSummary": "已验证 · CVAT {version} · {count} 个模板",
+      "testFailed": "连接测试失败，请检查地址或凭据",
+      "mobile": {
+        "notTested": "尚未测试连接"
+      },
+      "tokenConfigured": "Token 已配置",
+      "tokenMissing": "缺少 Token",
+      "enabled": "已启用",
+      "disabled": "已停用",
+      "validation": {
+        "required": "此项不能为空"
+      },
+      "headers": {
+        "connection": "连接",
+        "url": "地址",
+        "credential": "凭据",
+        "status": "启用状态",
+        "verification": "验证",
+        "actions": "操作"
+      },
+      "verification": {
+        "never": "未验证",
+        "connected": "已连接",
+        "failed": "验证失败"
+      },
+      "actions": {
+        "startImport": "开始导入",
+        "add": "添加连接",
+        "test": "测试连接",
+        "details": "查看详情",
+        "more": "更多操作",
+        "importFromConnection": "从此连接导入数据",
+        "rotateToken": "轮换 Token",
+        "delete": "删除连接",
+        "deleteAria": "删除连接 {name}",
+        "save": "保存连接",
+        "saveToken": "保存新 Token",
+        "viewRuns": "导入记录"
+      },
+      "onboarding": {
+        "title": "第一次使用？按这 3 步完成",
+        "addFirst": "添加第一个 CVAT 连接",
+        "readOnly": "你可以查看数据源，但没有添加连接的权限。请联系当前项目管理员。",
+        "connect": {
+          "title": "添加连接",
+          "copy": "填写 CVAT 地址和 Personal Access Token。"
+        },
+        "test": {
+          "title": "测试连接",
+          "copy": "确认地址、凭据和可用导出格式。"
+        },
+        "import": {
+          "title": "导入数据",
+          "copy": "选择 Project 或 Task，再选择训练模板。"
+        }
+      },
+      "dialog": {
+        "createTitle": "添加 CVAT 连接",
+        "createSubtitle": "填写 CVAT 地址与访问 Token",
+        "rotateTitle": "轮换 {name} 的 Token",
+        "rotateSubtitle": "输入新的访问 Token",
+        "name": "连接名称",
+        "nameHint": "例如：研发 CVAT",
+        "url": "CVAT 地址",
+        "urlPlaceholder": "https://cvat.example.com",
+        "urlHint": "浏览器访问 CVAT 的根地址",
+        "organization": "Organization slug（可选）",
+        "organizationHint": "使用 Organization 隔离数据时填写",
+        "token": "CVAT Personal Access Token",
+        "tokenHint": "在 CVAT 个人设置中创建",
+        "tokenHelp": "需具备查看任务与导出数据集权限。"
+      },
+      "deleteDialog": {
+        "title": "删除连接",
+        "body": "确定删除连接“{name}”吗？删除后不能再用它发起新导入。"
+      },
+      "loadError": {
+        "title": "暂时无法读取 CVAT 连接",
+        "description": "加载失败，请稍后重试",
+        "retry": "重新加载"
+      },
+      "messages": {
+        "tokenRotated": "Token 已轮换，可以重新测试连接",
+        "created": "CVAT 连接已创建，下一步请测试连接",
+        "tested": "连接成功：CVAT {version}，可用模板 {count} 个",
+        "deleted": "连接已删除"
+      }
+    },
+    "wizard": {
+      "title": "从 CVAT 导入训练数据",
+      "subtitle": "选择标注数据和训练模板，自动导出并创建数据集版本。",
+      "note": "提交后将在后台导出并创建数据集。",
+      "resourceKind": {
+        "project": "完整 Project",
+        "task": "单个 Task"
+      },
+      "steps": {
+        "connection": {
+          "title": "验证连接",
+          "description": "选择当前项目的 CVAT 连接"
+        },
+        "resource": {
+          "title": "选择数据",
+          "description": "选择整个 Project 或单个 Task"
+        },
+        "template": {
+          "title": "训练模板",
+          "description": "选择数据布局和训练入口"
+        },
+        "review": {
+          "title": "确认导入",
+          "description": "命名数据集版本"
+        }
+      },
+      "summary": {
+        "title": "导入摘要",
+        "subtitle": "当前已选资源概览",
+        "fields": {
+          "connection": "CVAT 连接",
+          "source": "数据来源",
+          "template": "训练模板",
+          "target": "目标数据集"
+        },
+        "checkTitle": "提交前检查",
+        "checks": {
+          "connection": "连接已验证",
+          "resource": "数据来源已选择",
+          "template": "训练模板已选择"
+        },
+        "connectionVersion": "CVAT {version} 已验证"
+      }
+    },
+    "connectionStep": {
+      "title": "选择并验证 CVAT 连接",
+      "subtitle": "验证连接后读取可访问的 Project 和 Task。",
+      "selectLabel": "CVAT 连接",
+      "selectHint": "选择当前项目的连接",
+      "tokenConfigured": "Token 已配置",
+      "urlProtected": "地址已保存",
+      "validated": "连接已验证",
+      "validationError": "连接验证失败，请检查地址、Token 和网络后重试。",
+      "versionDetected": "版本已识别",
+      "validationSummary": "CVAT {version} · {count} 个可用训练模板",
+      "noTemplates": "未找到匹配的导出格式，请检查 CVAT 配置。",
+      "empty": {
+        "title": "还没有可用的 CVAT 连接",
+        "description": "配置 CVAT 地址和 Token 后即可选择训练数据。",
+        "action": "先配置 CVAT 连接"
+      },
+      "loadError": {
+        "title": "无法读取 CVAT 连接",
+        "description": "加载失败，请稍后重试",
+        "retry": "重新加载连接"
+      },
+      "actions": {
+        "manage": "管理连接",
+        "validate": "验证连接并加载资源",
+        "revalidate": "重新验证",
+        "next": "下一步：选择数据"
+      }
+    },
+    "resourceStep": {
+      "title": "选择要训练的数据",
+      "subtitle": "可导入整个 Project 或单个 Task。",
+      "projectOption": {
+        "title": "导入整个 Project",
+        "description": "适合完整训练集"
+      },
+      "taskOption": {
+        "title": "只导入一个 Task",
+        "description": "适合小批次或增量标注"
+      },
+      "projectLabel": "CVAT Project",
+      "projectHint": "可输入名称搜索",
+      "projectEmpty": "当前连接下没有可用 Project",
+      "taskLabel": "CVAT Task",
+      "taskHint": "先选择 Project，再选择其中的 Task",
+      "taskEmpty": "所选 Project 下没有可用 Task",
+      "selected": "已选择：{name}",
+      "updatedAt": "CVAT 最近更新于 {time}",
+      "tasksError": {
+        "title": "无法读取所选 Project 的 Task",
+        "description": "Task 列表加载失败，请重试。",
+        "retry": "重新加载 Task"
+      },
+      "actions": {
+        "back": "返回连接",
+        "next": "下一步：选择训练模板"
+      }
+    },
+    "templateStep": {
+      "title": "选择训练模板",
+      "subtitle": "模板决定导入后的目录结构与训练入口。",
+      "imagesAndAnnotations": "包含图像与标注",
+      "annotationsOnly": "仅导入标注",
+      "environmentRequired": "需要 {requirement}",
+      "actions": {
+        "back": "返回数据选择",
+        "next": "下一步：确认导入"
+      }
+    },
+    "reviewStep": {
+      "title": "确认数据集名称并开始导入",
+      "subtitle": "导入后将生成可复现的数据集版本。",
+      "datasetName": "数据集名称",
+      "datasetNameHint": "例如：道路缺陷检测",
+      "version": "版本标识",
+      "versionHint": "例如 v1、2026-07-13",
+      "summaryTitle": "导入内容确认",
+      "fields": {
+        "connection": "CVAT 连接",
+        "source": "数据来源",
+        "template": "训练模板",
+        "version": "创建版本"
+      },
+      "backgroundHint": "提交后将在后台导出并校验数据，可随时离开页面。",
+      "progressHint": "提交后可在导入记录中查看进度",
+      "actions": {
+        "back": "返回模板选择",
+        "submit": "确认并开始导入"
+      }
+    },
+    "progress": {
+      "title": "导入进度",
+      "subtitle": "导入将在后台继续。",
+      "stepsAria": "CVAT 数据集导入步骤",
+      "stepSummary": "第 {currentStep} 步，共 {total} 步"
+    },
+    "lifecycle": {
+      "ariaLabel": "导入生命周期",
+      "queued": {
+        "title": "等待开始",
+        "description": "等待后台处理"
+      },
+      "exporting": {
+        "title": "正在请求导出",
+        "description": "正在向 CVAT 请求导出数据"
+      },
+      "waiting_cvat": {
+        "title": "等待 CVAT 生成文件",
+        "description": "CVAT 正在打包图像与标注"
+      },
+      "importing": {
+        "title": "正在保存数据",
+        "description": "正在解包并写入数据集存储"
+      },
+      "validating": {
+        "title": "正在校验数据",
+        "description": "正在检查目录结构和训练入口"
+      },
+      "cancelled": "导入已取消。",
+      "failed": "导入已停止，原因见下方错误信息。"
+    },
+    "runs": {
+      "title": "CVAT 导入记录",
+      "subtitle": "查看导入进度与数据集版本。",
+      "version": "版本 {version}",
+      "headers": {
+        "dataset": "数据集",
+        "source": "CVAT 来源",
+        "template": "训练模板",
+        "status": "状态",
+        "progress": "进度",
+        "createdAt": "创建时间"
+      },
+      "actions": {
+        "newImport": "新建导入",
+        "handleFailure": "查看原因并处理",
+        "viewResult": "查看结果",
+        "viewProgress": "查看进度"
+      },
+      "empty": {
+        "title": "还没有导入记录",
+        "description": "选择 CVAT Project 或 Task 创建训练数据集版本。",
+        "action": "从 CVAT 导入第一个数据集",
+        "readOnly": "你可以查看导入记录，但没有新建导入的权限。请联系当前项目管理员。"
+      },
+      "loadError": {
+        "title": "暂时无法读取导入记录",
+        "description": "加载失败，请稍后重试",
+        "retry": "重新加载"
+      },
+      "filters": {
+        "allStatuses": "全部状态",
+        "search": "搜索数据集、来源或模板",
+        "searchHint": "按名称、来源或模板筛选",
+        "status": "状态",
+        "noMatch": "没有匹配的导入记录"
+      },
+      "metrics": {
+        "active": "处理中",
+        "queued": "待处理",
+        "completed": "已完成",
+        "failed": "失败"
+      },
+      "detail": {
+        "title": "导入记录详情",
+        "eyebrow": "导入记录详情",
+        "close": "关闭详情",
+        "progressAria": "导入进度 {progress}%",
+        "completed": "已完成",
+        "openDetail": "打开完整详情"
+      }
+    },
+    "detail": {
+      "eyebrow": "CVAT 导入详情",
+      "loadingTitle": "正在读取导入任务",
+      "loadingStatus": "正在读取最新状态…",
+      "loadError": {
+        "title": "无法读取导入任务",
+        "description": "导入记录不存在或无法访问，请返回重试。",
+        "retry": "重新读取"
+      },
+      "refreshError": {
+        "title": "暂时无法更新最新状态",
+        "description": "状态刷新失败，请稍后重试。",
+        "retry": "重新获取状态"
+      },
+      "actionError": {
+        "title": "操作没有完成",
+        "cancelDescription": "取消请求未完成，请刷新状态或重试。",
+        "retryDescription": "重试请求未完成，请刷新状态或重试。",
+        "retryCancel": "再次尝试取消",
+        "retryImport": "再次尝试重试"
+      },
+      "progressAria": "导入进度 {progress}%",
+      "backgroundRefreshHint": "导入在后台继续，可随时离开页面。",
+      "fields": {
+        "source": "数据来源",
+        "template": "训练模板",
+        "version": "目标版本",
+        "format": "数据格式",
+        "images": "内容范围",
+        "createdAt": "创建时间",
+        "updatedAt": "更新时间",
+        "completedAt": "完成时间"
+      },
+      "values": {
+        "annotationsOnly": "仅标注",
+        "imagesAndAnnotations": "图像与标注"
+      },
+      "sidebar": {
+        "factsTitle": "导入内容",
+        "factsSubtitle": "导入配置与来源信息",
+        "resultTitle": "数据集结果",
+        "versionReady": "已创建数据集版本。",
+        "versionPending": "导入完成后才会生成数据集版本。",
+        "closeAria": "关闭导入内容"
+      },
+      "actions": {
+        "cancelImport": "取消导入",
+        "confirmCancel": "确认取消导入",
+        "checkConnection": "检查 CVAT 连接",
+        "retryImport": "重试导入",
+        "copyDatasetVersion": "复制数据集版本 ID",
+        "viewImportContents": "查看导入内容"
+      },
+      "messages": {
+        "cancelled": "导入已取消，没有生成数据集版本",
+        "retryCreated": "已创建新的导入任务",
+        "versionCopied": "数据集版本 ID 已复制",
+        "copyFailed": "无法复制数据集版本 ID，请在数据集页面选择版本"
+      },
+      "cancelDialog": {
+        "title": "取消导入",
+        "body": "确定取消这次导入吗？已创建的临时内容会被清理，不会生成数据集版本。"
+      },
+      "failed": {
+        "title": "导入失败",
+        "cleanup": "临时文件已自动清理。",
+        "whatHappened": "发生了什么",
+        "defaultError": "后台处理失败，请重试。",
+        "errorCode": "错误标识：{code}",
+        "nextSteps": "下一步怎么做",
+        "nextStepsHint": "请检查 CVAT 连接与源数据状态后重新导入。"
+      },
+      "completed": {
+        "title": "数据集已准备好",
+        "description": "已创建数据集版本和训练配置。",
+        "trainingHint": "可在训练任务提交页选择此数据集版本，或复制版本 ID 使用。"
+      }
+    },
+    "status": {
+      "queued": {
+        "label": "等待开始",
+        "description": "等待后台处理"
+      },
+      "exporting": {
+        "label": "正在请求导出",
+        "description": "正在向 CVAT 请求导出数据"
+      },
+      "waiting_cvat": {
+        "label": "等待 CVAT 生成文件",
+        "description": "CVAT 正在打包图像与标注"
+      },
+      "importing": {
+        "label": "正在保存数据",
+        "description": "正在解包并写入数据集存储"
+      },
+      "validating": {
+        "label": "正在校验数据",
+        "description": "正在检查目录结构和训练入口"
+      },
+      "completed": {
+        "label": "导入完成",
+        "description": "数据集版本已准备好，可以用于训练"
+      },
+      "failed": {
+        "label": "导入失败",
+        "description": "导入未创建可用的数据集版本"
+      },
+      "cancelled": {
+        "label": "已取消",
+        "description": "导入已停止，未创建数据集版本"
+      },
+      "unknown": {
+        "label": "处理中",
+        "description": "系统正在处理此导入任务"
+      }
+    },
+    "templates": {
+      "ultralytics-yolo-detect": "Ultralytics YOLO 检测",
+      "ultralytics-yolo-segment": "Ultralytics YOLO 分割",
+      "ultralytics-yolo-pose": "Ultralytics YOLO 姿态估计",
+      "ultralytics-yolo-obb": "Ultralytics YOLO 旋转框",
+      "coco-detection": "COCO 检测",
+      "unknown": "未知模板"
+    }
+  }
+}

@@ -1,0 +1,917 @@
+"""Declared-data project and membership operations for the project facade."""
+
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal
+from typing import Mapping
+
+from src.plugin_sdk.errors import PluginConflictError
+from src.plugin_sdk.time import system_now
+
+from ..dtos import ActorContext
+from ..exceptions import (
+    Conflict, IDORError, InsufficientUserQuota, NotFound, ValidationError,
+)
+from ..models import ProjectRole
+from ..repositories.project_management import (
+    ActiveProjectJobs, ProjectManagementRepository, UserPoolQuotaExceeded,
+)
+from . import project as facade
+from .scheduler_contract import list_resource_pool_assignment_options
+
+
+_UNSET = object()
+
+
+def repo() -> ProjectManagementRepository:
+    from .. import _get_plugin
+
+    return ProjectManagementRepository(_get_plugin().ctx.data)
+
+
+def _project(project_id: str):
+    value = repo().project(project_id)
+    if value is None:
+        raise NotFound('项目不存在')
+    return value
+
+
+def _member_role(repository, project, actor: ActorContext) -> str:
+    if actor.is_superuser:
+        return 'superuser'
+    if project.owner_user_id == actor.user_id:
+        return ProjectRole.OWNER
+    member = repository.member(project.id, actor.user_id)
+    return '' if member is None else member.role
+
+
+def _require_member(repository, project, actor: ActorContext) -> str:
+    from ..invocation_scope import require_project_scope
+    require_project_scope(project.id)
+    role = _member_role(repository, project, actor)
+    if not role:
+        raise IDORError('不是项目成员')
+    return role
+
+
+def _require_admin(repository, project, actor: ActorContext) -> str:
+    from ..invocation_scope import require_project_scope
+    require_project_scope(project.id)
+    role = _member_role(repository, project, actor)
+    if role not in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN}:
+        raise IDORError('需要项目管理员权限')
+    return role
+
+
+def create_project(
+    actor: ActorContext, *, name: str, slug: str = '', description: str = '',
+    pool_total_gpu_hours: Decimal = Decimal('0'),
+    agent_auto_approve_threshold_gpu_hours: Decimal | None = None,
+    default_image: str = '', group_id: int | None = None, idempotency_key: str = '',
+):
+    facade._require_actor(actor)
+    if not name or not name.strip():
+        raise ValidationError('项目名不能为空')
+    pool_total = facade._C.to_decimal(pool_total_gpu_hours)
+    if pool_total < 0:
+        raise ValidationError('pool_total_gpu_hours 不能为负')
+    threshold = None
+    if agent_auto_approve_threshold_gpu_hours is not None:
+        threshold = facade._C.to_decimal(agent_auto_approve_threshold_gpu_hours)
+        if threshold < 0:
+            raise ValidationError('agent_auto_approve_threshold 不能为负')
+    write_key = str(idempotency_key or '').strip() or f'project-create:{uuid.uuid4()}'
+    try:
+        value = repo().create_project(
+            actor_user_id=actor.user_id, enforce_quota=not actor.is_superuser,
+            idempotency_key=write_key,
+            values={
+                'name': name.strip(), 'slug': slug, 'description': description,
+                'owner_user_id': actor.user_id, 'group_id': group_id,
+                'budget_source_user_id': actor.user_id,
+                'pool_total_gpu_hours': pool_total,
+                'pool_used_gpu_hours': Decimal('0'),
+                'pool_reserved_gpu_hours': Decimal('0'),
+                'agent_auto_approve_threshold_gpu_hours': threshold,
+                'archived': False, 'over_committed': False,
+                'default_image': default_image, 'created_by_id': actor.user_id,
+            },
+        )
+    except UserPoolQuotaExceeded as exc:
+        raise InsufficientUserQuota(
+            requested=exc.requested, remaining=exc.remaining,
+        ) from exc
+    except PluginConflictError as exc:
+        raise Conflict(str(exc)) from exc
+    return value.to_dto()
+
+
+def update_project_meta(
+    actor: ActorContext, project_id: str, *, name: str | None = None,
+    description: str | None = None, default_image: str | None = None,
+):
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    changes = {}
+    if name is not None and name.strip():
+        changes['name'] = name.strip()
+    if description is not None:
+        changes['description'] = description
+    if default_image is not None:
+        changes['default_image'] = default_image
+    if changes:
+        try:
+            project = repository.update_project(project, changes)
+        except PluginConflictError as exc:
+            raise Conflict('项目已被其他请求修改，请重试') from exc
+    return project.to_dto()
+
+
+def project_resource_pool_options(actor: ActorContext, project_id: str):
+    """列出当前项目管理员可绑定的 Scheduler 资源池摘要。"""
+
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    return list_resource_pool_assignment_options(actor)
+
+
+def update_project_resource_pool(
+    actor: ActorContext,
+    project_id: str,
+    *,
+    resource_pool_slug: str | None,
+):
+    """原子绑定/解绑项目默认资源池，并保留 Scheduler 名称快照。"""
+
+    facade._require_actor(actor)
+    if resource_pool_slug is not None:
+        resource_pool_slug = resource_pool_slug.strip()
+        if (
+            not resource_pool_slug
+            or len(resource_pool_slug) > 64
+            or any(
+                not (character.isalnum() or character in {'_', '-'})
+                for character in resource_pool_slug
+            )
+        ):
+            raise ValidationError('资源池标识无效')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+
+    pool_name = ''
+    if resource_pool_slug is not None:
+        options = list_resource_pool_assignment_options(actor)
+        option = next(
+            (item for item in options if item.slug == resource_pool_slug),
+            None,
+        )
+        if option is None or not option.enabled:
+            raise NotFound('资源池不存在、已停用或当前不可绑定')
+        pool_name = option.name
+
+    if (
+        project.default_resource_pool_slug == (resource_pool_slug or '')
+        and project.default_resource_pool_name == pool_name
+    ):
+        return project.to_dto()
+
+    changes = {
+        'default_resource_pool_slug': resource_pool_slug or '',
+        'default_resource_pool_name': pool_name,
+    }
+    try:
+        updated = repository.update_project_with_event(
+            project,
+            changes,
+            event_type='training.project.resource_pool.updated',
+            event_generation=project.version,
+            payload={
+                'project_id': project.id,
+                'previous_resource_pool_slug': project.default_resource_pool_slug,
+                'resource_pool_slug': resource_pool_slug or '',
+                'resource_pool_name': pool_name,
+            },
+        )
+    except PluginConflictError as exc:
+        raise Conflict('项目资源池已被其他请求修改，请重试') from exc
+    facade._emit_pool_audit(
+        'training.project.resource_pool.update',
+        actor,
+        (
+            f'project_id={updated.id}; previous_slug={project.default_resource_pool_slug}; '
+            f'slug={updated.default_resource_pool_slug}; name={updated.default_resource_pool_name}'
+        ),
+    )
+    return updated.to_dto()
+
+
+def update_project_pool(
+    actor: ActorContext, project_id: str, *, new_pool_total_gpu_hours: Decimal,
+):
+    facade._require_actor(actor)
+    new_total = facade._C.to_decimal(new_pool_total_gpu_hours)
+    if new_total < 0:
+        raise ValidationError('pool_total_gpu_hours 不能为负')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    committed = project.pool_used_gpu_hours + project.pool_reserved_gpu_hours
+    if new_total < committed:
+        raise Conflict(
+            'pool_total_gpu_hours 不能低于已使用与已预留额度之和：'
+            f'new_total={new_total} committed={committed}'
+        )
+    changes = {'pool_total_gpu_hours': new_total, 'over_committed': False}
+    try:
+        if project.over_committed:
+            project = repository.update_project_with_event(
+                project, changes, event_type='training.project.over_commit_cleared',
+                event_generation=project.version,
+                payload={
+                    'project_id': project.id,
+                    'pool_total_gpu_hours': str(new_total),
+                },
+            )
+        else:
+            project = repository.update_project(project, changes)
+    except PluginConflictError as exc:
+        raise Conflict('项目额度已被其他请求修改，请重试') from exc
+    return project.to_dto()
+
+
+def preview_project_pool_update(
+    actor: ActorContext, project_id: str, *, new_pool_total_gpu_hours: Decimal,
+) -> dict:
+    facade._require_actor(actor)
+    new_total = facade._C.to_decimal(new_pool_total_gpu_hours)
+    if new_total < 0:
+        raise ValidationError('pool_total_gpu_hours 不能为负')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    committed = project.pool_used_gpu_hours + project.pool_reserved_gpu_hours
+    user_pool = repository.user_pool(project.budget_source_user_id)
+    user_remaining = None
+    user_unlimited = True
+    if user_pool is not None and user_pool.total_gpu_hours_per_month is not None:
+        user_unlimited = False
+        user_remaining = (
+            user_pool.total_gpu_hours_per_month - user_pool.used_this_cycle
+            - user_pool.reserved_this_cycle
+        )
+    return {
+        'project_id': project.id,
+        'previous_pool_total_gpu_hours': str(project.pool_total_gpu_hours),
+        'new_pool_total_gpu_hours': str(new_total),
+        'pool_used_gpu_hours': str(project.pool_used_gpu_hours),
+        'pool_reserved_gpu_hours': str(project.pool_reserved_gpu_hours),
+        'pool_committed_gpu_hours': str(committed),
+        'remaining_after_update': str(new_total - committed),
+        'will_be_over_committed': new_total < committed,
+        'budget_source_user_id': project.budget_source_user_id,
+        'user_pool_unlimited': user_unlimited,
+        'user_pool_remaining_gpu_hours': (
+            str(user_remaining) if user_remaining is not None else None
+        ),
+        'inflight_reserved_gpu_hours': str(project.pool_reserved_gpu_hours),
+        'would_affect_inflight_budget_consistency': new_total < committed,
+        'would_be_rejected': new_total < committed,
+        'minimum_safe_pool_total_gpu_hours': str(committed),
+    }
+
+
+def transfer_budget_source(
+    actor: ActorContext, project_id: str, *, new_user_id: int, approval_token: str = '',
+):
+    facade._require_actor(actor)
+    if not new_user_id:
+        raise ValidationError('new_user_id 必填')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    if project.budget_source_user_id == int(new_user_id):
+        raise ValidationError('新预算源用户与当前相同')
+    if repository.member(project_id, int(new_user_id)) is None:
+        raise ValidationError('新预算源用户不是项目成员')
+    from .approval_gate import STATUS_PENDING, request_approval
+    decision = request_approval(
+        operation='training.transfer_budget_source', resource_id=project_id,
+        requester_user_id=actor.user_id,
+        reason=(
+            f'转移预算源用户从 {project.budget_source_user_id} 到 {int(new_user_id)}'
+        ), urgency='high', idempotency_token=approval_token,
+    )
+    if decision.unavailable:
+        raise ValidationError('审批服务不可用，请稍后重试')
+    if decision.denied:
+        raise IDORError(decision.reason or '预算源转移请求被审批拒绝')
+    if decision.status == STATUS_PENDING:
+        raise ValidationError('需要审批确认')
+    user_pool = repository.user_pool(int(new_user_id))
+    if user_pool is None:
+        raise ValidationError('新预算源用户没有用户资源池')
+    if user_pool.total_gpu_hours_per_month is not None:
+        remaining = (
+            user_pool.total_gpu_hours_per_month - user_pool.used_this_cycle
+            - user_pool.reserved_this_cycle
+        )
+        if project.pool_total_gpu_hours > remaining:
+            raise InsufficientUserQuota(
+                requested=project.pool_total_gpu_hours, remaining=remaining,
+            )
+    old_user_id = project.budget_source_user_id
+    try:
+        project = repository.update_project_with_event(
+            project, {'budget_source_user_id': int(new_user_id)},
+            event_type='training.project.budget_source_transferred',
+            event_generation=project.version,
+            payload={
+                'project_id': project.id, 'old_budget_source_user_id': old_user_id,
+                'new_budget_source_user_id': int(new_user_id),
+                'transferred_by': actor.user_id,
+            },
+        )
+    except PluginConflictError as exc:
+        raise Conflict('项目预算源已被其他请求修改，请重试') from exc
+    return project.to_dto()
+
+
+def add_member(
+    actor: ActorContext, project_id: str, *, user_id: int,
+    role: str = ProjectRole.DEVELOPER,
+) -> dict:
+    facade._require_actor(actor)
+    if role not in ProjectRole.ALL:
+        raise ValidationError(f'role 只能是 {sorted(ProjectRole.ALL)}')
+    if not user_id:
+        raise ValidationError('user_id 必填')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    try:
+        member, created, _previous = repository.set_member(
+            project_id=project_id, user_id=int(user_id), role=role,
+            actor_user_id=actor.user_id,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('成员写入发生并发冲突') from exc
+    return {
+        'project_id': project_id, 'user_id': member.user_id,
+        'role': member.role, 'created': created,
+    }
+
+
+def list_members(actor: ActorContext, project_id: str) -> list[dict]:
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_member(repository, project, actor)
+    members = repository.members(project_id)
+    from .identity import user_summary_map
+    user_map = user_summary_map([member.user_id for member in members])
+    return [
+        {
+            'user_id': member.user_id,
+            'username': str(user_map.get(member.user_id, {}).get('username') or ''),
+            'user': user_map.get(member.user_id, {'id': member.user_id}),
+            'role': member.role,
+            'joined_at': member.created_at.isoformat() if member.created_at else None,
+        }
+        for member in members
+    ]
+
+
+def project_access_summary(actor: ActorContext, project_id: str) -> dict[str, object]:
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    role = _member_role(repository, project, actor)
+    return {
+        'current_user_role': role,
+        'can_manage_project': role in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN},
+    }
+
+
+def list_member_candidates(
+    actor: ActorContext, project_id: str, *, search: str = '', limit: int = 20,
+) -> list[dict[str, object]]:
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    from .identity import active_user_summaries
+    existing_ids = {member.user_id for member in repository.members(project_id)}
+    needle = str(search or '').strip().casefold()
+    candidates = []
+    for summary in active_user_summaries():
+        user_id = int(summary['id'])
+        if user_id in existing_ids:
+            continue
+        searchable = ' '.join(
+            str(summary.get(field) or '')
+            for field in ('username', 'real_name', 'display_name', 'email')
+        ).casefold()
+        if needle and needle not in searchable:
+            continue
+        candidates.append(summary)
+    candidates.sort(
+        key=lambda item: (str(item.get('display_name') or '').casefold(), int(item['id'])),
+    )
+    return candidates[:limit]
+
+
+def update_member_role(
+    actor: ActorContext, project_id: str, *, user_id: int, new_role: str,
+) -> dict:
+    facade._require_actor(actor)
+    if new_role not in ProjectRole.ALL:
+        raise ValidationError(f'role 只能是 {sorted(ProjectRole.ALL)}')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    current = repository.member(project_id, int(user_id))
+    if current is None:
+        raise NotFound('成员不存在')
+    if current.role == new_role:
+        return {
+            'project_id': project_id, 'user_id': int(user_id),
+            'role': new_role, 'changed': False,
+        }
+    try:
+        member, _created, previous = repository.set_member(
+            project_id=project_id, user_id=int(user_id), role=new_role,
+            actor_user_id=actor.user_id,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('成员角色已被其他请求修改，请重试') from exc
+    return {
+        'project_id': project_id, 'user_id': member.user_id,
+        'previous_role': previous, 'role': member.role, 'changed': True,
+    }
+
+
+def remove_member(actor: ActorContext, project_id: str, *, user_id: int) -> bool:
+    facade._require_actor(actor)
+    if not user_id:
+        raise ValidationError('user_id 必填')
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    if project.owner_user_id == int(user_id):
+        raise Conflict('项目所有者不可移除')
+    member = repository.member(project_id, int(user_id))
+    if member is None:
+        return False
+    try:
+        repository.remove_member(member, actor_user_id=actor.user_id)
+    except PluginConflictError as exc:
+        raise Conflict('成员已被其他请求修改，请重试') from exc
+    return True
+
+
+def list_projects_page(
+    actor: ActorContext, *, page: int, page_size: int,
+) -> tuple[tuple[object, ...], int]:
+    facade._require_actor(actor)
+    values, total = repo().project_page(
+        user_id=actor.user_id, is_superuser=actor.is_superuser,
+        page=page, page_size=page_size,
+    )
+    return tuple(value.to_dto() for value in values), total
+
+
+def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, object]]:
+    """项目列表页逐行只读指标：成员/实验/运行中作业计数与当前用户管理权限。
+
+    权限语义与 project_access_summary 完全一致：superuser / owner / admin 可管理。
+    仅返回当前用户可见页内的项目，不做任何写操作。
+    """
+    facade._require_actor(actor)
+    if not dtos:
+        return {}
+    repository = repo()
+    project_ids = tuple(str(dto.id) for dto in dtos)
+    stats = repository.project_list_stats(project_ids)
+    membership_project_ids = tuple(
+        str(dto.id) for dto in dtos if dto.owner_user_id != actor.user_id
+    )
+    memberships = (
+        {} if actor.is_superuser
+        else repository.members_for_projects(membership_project_ids, actor.user_id)
+    )
+    result: dict[str, dict[str, object]] = {}
+    for dto in dtos:
+        project_id = str(dto.id)
+        if actor.is_superuser:
+            role = 'superuser'
+        elif dto.owner_user_id == actor.user_id:
+            role = ProjectRole.OWNER
+        else:
+            member = memberships.get(project_id)
+            role = '' if member is None else member.role
+        counts = stats.get(project_id) or {
+            'member_count': 0, 'experiment_count': 0, 'running_job_count': 0,
+            'total_job_count': 0,
+            'job_status_counts': {
+                'running': 0, 'queued': 0, 'completed': 0, 'error': 0,
+            },
+        }
+        status_counts = counts.get('job_status_counts')
+        if not isinstance(status_counts, dict):
+            raise ValidationError('项目列表任务状态聚合无效')
+        if int(status_counts.get('running', 0)) > 0:
+            project_status = 'running'
+        elif int(status_counts.get('queued', 0)) > 0:
+            project_status = 'queued'
+        elif (
+            int(status_counts.get('error', 0)) > 0
+            and int(status_counts.get('completed', 0)) == 0
+        ):
+            # 项目是容器不是任务：只要历史上出现过一次失败任务就永久标记
+            # 「异常」，会让一个完全可用、之后还成功跑过任务的项目一直显示红
+            # 色，与详情页的「可用」自相矛盾。只有「有失败且从未成功」才代表
+            # 该项目当前确实跑不通。
+            project_status = 'error'
+        elif int(status_counts.get('completed', 0)) > 0:
+            project_status = 'completed'
+        else:
+            project_status = 'stopped'
+        result[project_id] = {
+            'member_count': int(counts.get('member_count', 0)),
+            'experiment_count': int(counts.get('experiment_count', 0)),
+            'running_job_count': int(counts.get('running_job_count', 0)),
+            'total_job_count': int(counts.get('total_job_count', 0)),
+            'project_status': project_status,
+            'job_status_counts': {
+                'running': int(status_counts.get('running', 0)),
+                'queued': int(status_counts.get('queued', 0)),
+                'completed': int(status_counts.get('completed', 0)),
+                'error': int(status_counts.get('error', 0)),
+            },
+            'current_user_role': role,
+            'can_manage_project': role in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN},
+        }
+    return result
+
+
+def list_projects_for_user(actor: ActorContext):
+    values, _total = list_projects_page(actor, page=1, page_size=500)
+    return values
+
+
+def get_project_for_user(actor: ActorContext, project_id: str):
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_member(repository, project, actor)
+    return project.to_dto()
+
+
+def delete_project(
+    actor: ActorContext, project_id: str, *, approval_token: str = '',
+) -> dict:
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    from .approval_gate import STATUS_PENDING, request_approval
+    decision = request_approval(
+        operation='training.delete.project', resource_id=str(project_id),
+        requester_user_id=actor.user_id, reason=f'删除训练项目 {project.name}',
+        urgency='high',
+        idempotency_token=approval_token or f'delete-project:{project_id}',
+        pending_context={
+            'project_id': str(project_id),
+            'project_name': project.name,
+            'actor_is_superuser': actor.is_superuser,
+        },
+    )
+    if decision.unavailable:
+        return {
+            'deleted': False, 'state': 'pending_approval_unavailable',
+            'approval_id': decision.approval_id, 'reason': decision.reason,
+        }
+    if decision.denied:
+        raise IDORError(decision.reason or '删除请求被审批拒绝')
+    if decision.status == STATUS_PENDING:
+        return {
+            'deleted': False, 'state': 'pending_approval',
+            'approval_id': decision.approval_id,
+        }
+    if not decision.approved:
+        return {
+            'deleted': False, 'state': decision.status,
+            'approval_id': decision.approval_id,
+        }
+    try:
+        repository.delete_project_tree(
+            project, approval_id=decision.approval_id, actor_user_id=actor.user_id,
+        )
+    except ActiveProjectJobs as exc:
+        raise Conflict('项目下仍有未结束任务，无法删除') from exc
+    except PluginConflictError as exc:
+        raise Conflict('项目删除发生并发冲突，请重试') from exc
+    return {
+        'deleted': True, 'state': 'deleted', 'approval_id': decision.approval_id,
+        'project_id': str(project_id),
+    }
+
+
+def _pool_result(pool) -> dict[str, object]:
+    result = {
+        'user_id': pool.user_id,
+        'total_gpu_hours_per_month': (
+            str(pool.total_gpu_hours_per_month)
+            if pool.total_gpu_hours_per_month is not None else None
+        ),
+        'unlimited': pool.total_gpu_hours_per_month is None,
+        'used_this_cycle': str(pool.used_this_cycle),
+        'reserved_this_cycle': str(pool.reserved_this_cycle),
+    }
+    result.update(facade._serialize_user_pool_limits(pool))
+    return result
+
+
+def update_user_pool(
+    actor: ActorContext, *, target_user_id: int,
+    new_total_gpu_hours_per_month: Decimal | None | object = _UNSET,
+    cpu_cores_limit: int | None | object = _UNSET,
+    cpu_model: str | None | object = _UNSET,
+    memory_gb_limit: Decimal | None | object = _UNSET,
+    storage_gb_limit: Decimal | None | object = _UNSET,
+    runner_kind_limit: str | None | object = _UNSET,
+    gpu_cards_limit: int | None | object = _UNSET,
+    runtime_instances_limit: int | None | object = _UNSET,
+    training_concurrency_limit: int | None | object = _UNSET,
+    workspace_concurrency_limit: int | None | object = _UNSET,
+    gpu_quotas: object = _UNSET,
+    runtime_instance_quotas: object = _UNSET,
+    storage_quotas: object = _UNSET,
+) -> dict:
+    facade._require_actor(actor)
+    if not actor.is_superuser:
+        raise IDORError('需要超级管理员权限')
+    unchanged = _UNSET
+    if new_total_gpu_hours_per_month is unchanged:
+        new_total = unchanged
+    elif new_total_gpu_hours_per_month is None:
+        new_total = None
+    else:
+        new_total = facade._C.to_decimal(new_total_gpu_hours_per_month)
+        if new_total < 0:
+            raise ValidationError('total_gpu_hours_per_month 不能为负')
+    normalized = {
+        'cpu_cores_limit': (
+            unchanged if cpu_cores_limit is unchanged
+            else facade._normalize_optional_int_limit(cpu_cores_limit, 'cpu_cores_limit')
+        ),
+        'cpu_model': (
+            unchanged if cpu_model is unchanged else facade._normalize_optional_text_limit(
+                cpu_model, 'cpu_model', max_length=120,
+            )
+        ),
+        'memory_gb_limit': (
+            unchanged if memory_gb_limit is unchanged
+            else facade._normalize_optional_decimal_limit(memory_gb_limit, 'memory_gb_limit')
+        ),
+        'storage_gb_limit': (
+            unchanged if storage_gb_limit is unchanged
+            else facade._normalize_optional_decimal_limit(storage_gb_limit, 'storage_gb_limit')
+        ),
+        'runner_kind_limit': (
+            unchanged if runner_kind_limit is unchanged
+            else facade._normalize_optional_text_limit(
+                runner_kind_limit, 'runner_kind_limit', max_length=40,
+            )
+        ),
+    }
+    for field_name, value in (
+        ('gpu_cards_limit', gpu_cards_limit),
+        ('runtime_instances_limit', runtime_instances_limit),
+        ('training_concurrency_limit', training_concurrency_limit),
+        ('workspace_concurrency_limit', workspace_concurrency_limit),
+    ):
+        normalized[field_name] = (
+            unchanged if value is unchanged
+            else facade._normalize_optional_int_limit(value, field_name)
+        )
+    if gpu_quotas is not unchanged:
+        from .user_quota import normalize_gpu_quotas
+        normalized['gpu_quotas_json'] = normalize_gpu_quotas(gpu_quotas)
+    if runtime_instance_quotas is not unchanged:
+        from .user_quota import normalize_runtime_instance_quotas
+        normalized['runtime_instance_quotas_json'] = normalize_runtime_instance_quotas(
+            runtime_instance_quotas,
+        )
+    if storage_quotas is not unchanged:
+        from .user_quota import normalize_storage_quotas
+        normalized['storage_quotas_json'] = normalize_storage_quotas(storage_quotas)
+    if (
+        normalized['runner_kind_limit'] is not unchanged
+        and str(normalized['runner_kind_limit']) not in facade._USER_POOL_RUNNER_KINDS
+    ):
+        raise ValidationError(
+            f'runner_kind_limit 只能是 {sorted(facade._USER_POOL_RUNNER_KINDS)}'
+        )
+    repository = repo()
+    current = repository.user_pool(int(target_user_id))
+    if current is not None and new_total is not unchanged and new_total is not None:
+        committed = current.used_this_cycle + current.reserved_this_cycle
+        if new_total < committed:
+            raise Conflict(
+                'total_gpu_hours_per_month 不能低于用户已使用与已预留额度之和：'
+                f'new_total={new_total} committed={committed}'
+            )
+    changes = {
+        name: value for name, value in {
+            'total_gpu_hours_per_month': new_total, **normalized,
+        }.items() if value is not unchanged
+    }
+    try:
+        _previous, updated = repository.update_user_pool(
+            user_id=int(target_user_id), changes=changes, actor_user_id=actor.user_id,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('用户资源池已被其他请求修改，请重试') from exc
+    return _pool_result(updated)
+
+
+def list_user_pools(
+    actor: ActorContext, *, page: int = 1, page_size: int = 50, search: str = '',
+) -> dict:
+    facade._require_actor(actor)
+    if not actor.is_superuser:
+        raise IDORError('需要超级管理员权限')
+    rows, total = repo().user_pool_page(page=page, page_size=page_size)
+    usernames = facade._username_map(row.user_id for row in rows)
+    items = []
+    for row in rows:
+        status = facade._pool_quota_status(
+            row.total_gpu_hours_per_month, row.used_this_cycle, row.reserved_this_cycle,
+        )
+        item = _pool_result(row)
+        item.update({
+            'username': usernames.get(row.user_id, ''),
+            'remaining_this_cycle': (
+                str(status['remaining']) if status['remaining'] is not None else None
+            ),
+            'over_quota': status['over_quota'],
+            'near_exhausted': status['near_exhausted'],
+            'usage_ratio': status['usage_ratio'],
+            'last_reset_at': row.last_reset_at.isoformat() if row.last_reset_at else None,
+        })
+        items.append(item)
+    if search:
+        needle = str(search).strip().lower()
+        items = [
+            item for item in items
+            if needle in str(item['username']).lower() or needle in str(item['user_id'])
+        ]
+        total = len(items)
+    return {'items': items, 'page': page, 'page_size': page_size, 'total': total}
+
+
+def get_user_pool_status(actor: ActorContext, target_user_id: int) -> dict:
+    facade._require_actor(actor)
+    if not actor.is_superuser and int(target_user_id) != actor.user_id:
+        raise IDORError('无权查看其他用户的资源池')
+    pool = repo().user_pool(int(target_user_id))
+    if pool is None:
+        result = {
+            'user_id': int(target_user_id), 'total_gpu_hours_per_month': '0',
+            'used_this_cycle': '0', 'reserved_this_cycle': '0',
+            'remaining_this_cycle': '0', 'unlimited': False, 'over_quota': False,
+            'near_exhausted': True, 'usage_ratio': '1.0000', 'last_reset_at': None,
+        }
+        result.update(facade._empty_user_pool_limits())
+        return result
+    status = facade._pool_quota_status(
+        pool.total_gpu_hours_per_month, pool.used_this_cycle, pool.reserved_this_cycle,
+    )
+    result = _pool_result(pool)
+    result.update({
+        'username': facade._username_for_user_id(pool.user_id),
+        'remaining_this_cycle': (
+            str(status['remaining']) if status['remaining'] is not None else None
+        ),
+        'over_quota': status['over_quota'], 'near_exhausted': status['near_exhausted'],
+        'usage_ratio': status['usage_ratio'],
+        'last_reset_at': pool.last_reset_at.isoformat() if pool.last_reset_at else None,
+    })
+    return result
+
+
+def reset_user_pool_cycle(actor: ActorContext, *, target_user_id: int) -> dict:
+    facade._require_actor(actor)
+    if not actor.is_superuser:
+        raise IDORError('需要超级管理员权限')
+    repository = repo()
+    pool = repository.user_pool(int(target_user_id))
+    if pool is None:
+        raise IDORError(f'用户 {target_user_id} 无资源池')
+    reset_at = system_now()
+    try:
+        updated = repository.reset_user_pool(
+            pool=pool, reset_at=reset_at, trigger='manual', actor_user_id=actor.user_id,
+            cycle_start=None,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('用户资源池已被其他请求修改，请重试') from exc
+    facade._emit_pool_audit(
+        'training.user_pool.cycle_reset', actor,
+        f'管理员 {actor.user_id} 手动重置用户 {int(target_user_id)} 月度用量：'
+        f'used={pool.used_this_cycle} -> 0，reserved={pool.reserved_this_cycle} 保留',
+    )
+    result = _pool_result(updated)
+    result['last_reset_at'] = (
+        updated.last_reset_at.isoformat() if updated.last_reset_at else None
+    )
+    return result
+
+
+def auto_reset_expired_user_pools(payload: Mapping[str, object] | None = None) -> dict:
+    if payload is not None:
+        if not isinstance(payload, Mapping):
+            raise ValidationError('worker payload 必须是对象')
+        if payload:
+            raise ValidationError(
+                f'worker payload 包含未知字段: {", ".join(sorted(payload))}'
+            )
+    now = system_now()
+    cycle_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    repository = repo()
+    pools = repository.stale_user_pools(cycle_start)
+    try:
+        count = repository.reset_user_pools_batch(
+            pools=pools, reset_at=now, cycle_start=cycle_start,
+        )
+    except PluginConflictError as exc:
+        raise Conflict('用户资源池重置发生并发冲突，请重试') from exc
+    return {'reset_count': count, 'cycle_start': cycle_start.isoformat()}
+
+
+def list_user_pool_reset_records(
+    actor: ActorContext, *, target_user_id: int | None = None,
+    page: int = 1, page_size: int = 50,
+) -> dict:
+    facade._require_actor(actor)
+    if not actor.is_superuser:
+        target_user_id = actor.user_id
+    rows, total = repo().reset_records_page(
+        user_id=target_user_id, page=page, page_size=page_size,
+    )
+    return {
+        'items': [{
+            'id': row.id, 'user_id': row.user_id, 'trigger': row.trigger,
+            'reset_at': row.reset_at.isoformat() if row.reset_at else None,
+            'cycle_start': row.cycle_start.isoformat() if row.cycle_start else None,
+            'previous_used_this_cycle': str(row.previous_used_this_cycle),
+            'previous_reserved_this_cycle': str(row.previous_reserved_this_cycle),
+            'admin_user_id': row.admin_user_id,
+        } for row in rows],
+        'page': page, 'page_size': page_size, 'total': total,
+    }
+
+
+__all__ = (
+    'add_member', 'auto_reset_expired_user_pools', 'create_project', 'delete_project',
+    'get_project_for_user', 'get_user_pool_status', 'list_member_candidates',
+    'list_members', 'list_projects_for_user', 'list_projects_page', 'list_user_pools',
+    'list_user_pool_reset_records', 'preview_project_pool_update', 'project_access_summary',
+    'remove_member', 'reset_user_pool_cycle', 'transfer_budget_source',
+    'update_member_role', 'update_project_meta', 'update_project_pool', 'update_user_pool',
+)

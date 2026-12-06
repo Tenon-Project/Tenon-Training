@@ -1,0 +1,3774 @@
+{
+  "training_core": {
+    "common": {
+      "empty": "-",
+      "unset": "Unset",
+      "loading": "Loading...",
+      "actions": {
+        "actions": "Actions",
+        "back": "Back",
+        "cancel": "Cancel",
+        "close": "Close",
+        "copy": "Copy",
+        "confirm": "Confirm",
+        "refresh": "Refresh",
+        "retry": "Retry",
+        "save": "Save"
+      },
+      "errors": {
+        "httpClientMissing": "HTTP client is not initialized",
+        "unknown": "Unknown error"
+      }
+    },
+    "userIdentity": {
+      "fallback": "Unknown user"
+    },
+    "log": {
+      "title": "Logs",
+      "previewTitle": "Logs (latest {count} lines)",
+      "realtime": "Live",
+      "disconnected": "Disconnected",
+      "lineUnit": "lines",
+      "export": "Export Logs",
+      "copy": "Copy",
+      "copied": "Copied",
+      "openFull": "Open full logs",
+      "resume": "Resume",
+      "pause": "Pause",
+      "clear": "Clear",
+      "waiting": "Waiting for log output...",
+      "disabled": "Logs are not enabled",
+      "errors": {
+        "missingContext": "Missing jobId or HTTP client",
+        "historyFailed": "Failed to load historical logs. Live streaming will still connect.",
+        "ticketFailed": "Failed to get log stream ticket",
+        "maxReconnect": "Log connection failed after the maximum retries"
+      },
+      "messages": {
+        "ticketUnavailable": "[Logs] Live logs are not enabled yet. The stream ticket endpoint is pending.",
+        "connectFailed": "[Logs] Live log connection failed. Try again later or refresh the job details."
+      }
+    },
+    "nodeDetailJobs": {
+      "title": "Running Training Jobs",
+      "count": "{count}",
+      "loading": "Loading...",
+      "empty": "No running training jobs on this node",
+      "labels": {
+        "job": "Training job {number}"
+      },
+      "actions": {
+        "refresh": "Refresh"
+      },
+      "headers": {
+        "job": "Training job",
+        "state": "State",
+        "submittedBy": "Submitted By",
+        "startedAt": "Started At"
+      }
+    },
+    "budgetSnapshot": {
+      "title": "Resource Quota Snapshot",
+      "overCommitted": "Overcommitted",
+      "committed": "Used + In-flight Reserved",
+      "occupiedPercent": "{percent}% occupied",
+      "remaining": "Remaining {hours}",
+      "used": "Used",
+      "reserved": "In-flight Reserved"
+    },
+    "jobStates": {
+      "queued": "Queued",
+      "pendingApproval": "Pending Approval",
+      "pendingApprovalUnavailable": "Approval Unavailable",
+      "blockedNoRunner": "No runner available",
+      "allocating": "Allocating Resources",
+      "scheduled": "Scheduled",
+      "dispatching": "Dispatching",
+      "running": "Running",
+      "completed": "Completed",
+      "failed": "Failed",
+      "cancelled": "Cancelled",
+      "preempted": "Preempted",
+      "deleted": "Deleted",
+      "unknown": "Unknown status"
+    },
+    "credField": {
+      "actions": {
+        "show": "Show",
+        "hide": "Hide",
+        "copy": "Copy"
+      }
+    },
+    "datasetUpload": {
+      "title": {
+        "create": "New Dataset",
+        "newVersion": "New Version - {name}"
+      },
+      "subtitle": {
+        "create": "Create a dataset and commit the first version",
+        "newVersion": "Commit new version files for the current dataset"
+      },
+      "currentDataset": "Current Dataset",
+      "fields": {
+        "name": "Dataset Name",
+        "dataset": "Dataset",
+        "version": "Version",
+        "sourceType": "Source Type",
+        "externalFileName": "Target File Name"
+      },
+      "placeholders": {
+        "name": "Enter dataset name",
+        "version": "Enter a version, for example v1.0.0"
+      },
+      "sections": {
+        "uploadMethod": "Upload Method"
+      },
+      "methods": {
+        "web": "Web Direct Upload"
+      },
+      "source": {
+        "file": "File",
+        "directory": "Directory"
+      },
+      "dropzone": {
+        "file": "Click or drag a file here",
+        "directory": "Click to choose a local directory, or drag files/directories here",
+        "selectedDirectory": "{count} files selected for directory upload",
+        "selectedFile": "File selected"
+      },
+      "selectedCount": "{count} files selected",
+      "external": {
+        "title": {
+          "git": "Git Bundle Direct Upload",
+          "sftp": "SFTP/Batch Tool Direct Upload"
+        },
+        "hint": {
+          "git": "After Django authentication, the backend issues temporary MinIO credentials. Upload a git bundle or archive to the target object.",
+          "sftp": "After Django authentication, the backend issues temporary MinIO credentials. Use an S3/MinIO-compatible client to upload to the target object."
+        }
+      },
+      "credentialNotice": "Temporary upload credentials have been issued. Upload to the target object with a supported client, then confirm completion.",
+      "credentials": {
+        "endpoint": "Endpoint",
+        "bucket": "Bucket",
+        "accessKey": "Access Key",
+        "secretKey": "Secret Key",
+        "sessionToken": "Session Token",
+        "s3Uri": "S3 URI",
+        "repoUrl": "Repository URL",
+        "branch": "Branch",
+        "host": "Host",
+        "port": "Port",
+        "username": "Username",
+        "password": "Password",
+        "targetObject": "Target Object",
+        "targetPath": "Target Path"
+      },
+      "actions": {
+        "uploadAndSubmit": "Upload and Commit",
+        "next": "Next: Get Upload Credentials",
+        "confirm": "Confirm Upload Complete"
+      },
+      "validation": {
+        "nameRequired": "Name is required",
+        "versionRequired": "Version is required"
+      },
+      "status": {
+        "preparing": "Preparing upload",
+        "issuing": "Issuing temporary MinIO credentials",
+        "waitingExternal": "Waiting for client upload completion",
+        "hashingFiles": "Calculating file hashes",
+        "generatingManifest": "Generating directory manifest",
+        "hashingFile": "Calculating hash {current}/{total}: {path}",
+        "dedupe": "Deduplicated {current}/{total}: {path}",
+        "preparingChunks": "Preparing chunks {current}/{total}: {path}",
+        "uploadingChunk": "Uploading chunk {current}/{total}: {path}",
+        "refreshingChunk": "Refreshing temporary upload credentials {current}/{total}: {path}"
+      },
+      "errors": {
+        "invalidFileName": "Invalid file name",
+        "projectMissing": "Missing project ID; cannot create dataset",
+        "datasetMissing": "Unable to locate dataset ID",
+        "uploadFailed": "Upload failed: {message}",
+        "prepareExternalFailed": "Failed to issue upload credentials: {message}",
+        "sessionExpired": "Upload session has expired",
+        "fileSpecMissing": "Missing file spec: {path}",
+        "chunkRefreshFailed": "Chunk credential refresh failed: {path}#{index}",
+        "wasmExportsIncomplete": "Built-in WASM hash module exports are incomplete",
+        "workerHashFailed": "Worker hash failed",
+        "invalidSha256": "WASM returned an invalid sha256",
+        "uploadUrlMissing": "Upload URL is missing",
+        "network": "Network error",
+        "idsMissing": "Missing project ID or dataset ID"
+      }
+    },
+    "projects": {
+      "eyebrow": "Training",
+      "title": "Training Projects",
+      "breadcrumb": "Training / Projects",
+      "subtitle": "Organize experiments, code, data, and training jobs by project.",
+      "searchPlaceholder": "Search projects by name or description",
+      "fields": {
+        "status": "Status"
+      },
+      "list": {
+        "title": "Projects",
+        "count": "({count} total)"
+      },
+      "actions": {
+        "refresh": "Refresh",
+        "create": "Create Project",
+        "createFirst": "Create First Project",
+        "reset": "Reset",
+        "open": "Open",
+        "more": "More",
+        "delete": "Delete Project"
+      },
+      "headers": {
+        "name": "Project / Description",
+        "description": "Description",
+        "owner": "Owner",
+        "defaultImage": "Default Environment",
+        "defaultPool": "Default Resource Pool",
+        "status": "Status",
+        "updatedAt": "Updated",
+        "memberCount": "Members",
+        "experimentCount": "Experiments",
+        "runningJobs": "Running Jobs",
+        "activeTasks": "Active Tasks",
+        "actions": "Actions"
+      },
+      "resource": {
+        "used": "Used",
+        "reserved": "Reserved",
+        "remaining": "Remaining",
+        "gpuHours": "{hours} GPU hours"
+      },
+      "quota": {
+        "unassigned": "Unassigned"
+      },
+      "filters": {
+        "all": "All statuses"
+      },
+      "myQuota": {
+        "title": "My Monthly GPU Quota",
+        "used": "Used",
+        "reserved": "Reserved",
+        "remaining": "Remaining",
+        "nearExhausted": "Nearly Exhausted"
+      },
+      "status": {
+        "overCommitted": "Overcommitted",
+        "healthy": "Healthy",
+        "available": "Available",
+        "running": "Running",
+        "queued": "Queued",
+        "completed": "Completed",
+        "error": "Error",
+        "stopped": "Stopped",
+        "paused": "Paused",
+        "archived": "Archived"
+      },
+      "empty": {
+        "noMatchTitle": "No matching projects",
+        "noProjectsTitle": "No training projects yet",
+        "noMatchText": "Try another keyword",
+        "noProjectsText": "Create a project to start managing training jobs"
+      },
+      "messages": {
+        "created": "Project created",
+        "deleted": "Project deleted"
+      },
+      "errors": {
+        "loadFailedTitle": "Unable to load training projects",
+        "loadFailedText": "The project list is temporarily unavailable. Try again."
+      },
+      "time": {
+        "justNow": "Just now",
+        "minutesAgo": "{n} min ago",
+        "hoursAgo": "{n} h ago",
+        "daysAgo": "{n} d ago"
+      },
+      "mobile": {
+        "experiments": "{n} experiments",
+        "tasks": "{n} tasks",
+        "prevPage": "Previous",
+        "nextPage": "Next",
+        "pageInfo": "{page} / {total}"
+      }
+    },
+    "projectForm": {
+      "title": "Create Training Project",
+      "subtitle": "Configure project basics, resource quota, and default runtime settings.",
+      "fields": {
+        "name": "Project Name",
+        "slug": "Project Slug (optional)",
+        "quota": "GPU Quota (GPU hours)",
+        "autoApproveThreshold": "Auto-Approval Threshold (optional)",
+        "defaultImage": "Default Image (optional)",
+        "groupId": "Node Group ID (optional)",
+        "description": "Project Description"
+      },
+      "placeholders": {
+        "name": "Enter project name",
+        "slug": "Lowercase letters, numbers, and hyphens",
+        "quota": "Enter quota, for example 780",
+        "autoApproveThreshold": "Enter threshold, for example 300",
+        "groupId": "Enter node group ID",
+        "description": "Enter project description (optional)"
+      },
+      "hints": {
+        "slug": "Leave blank to let the system generate one. Avoid changing it after creation.",
+        "quota": "Allowed range is 0 and above. 0 means no GPU hours are allocated yet.",
+        "autoApproveThreshold": "Requests with GPU hours less than or equal to this value can be auto-approved.",
+        "description": "Optional, up to 4096 characters."
+      },
+      "warnings": {
+        "zeroQuota": "Jobs cannot be submitted while quota is 0. Allocate GPU hours after project creation."
+      },
+      "validation": {
+        "nameRequired": "Project name is required",
+        "quotaRequired": "GPU quota is required",
+        "quotaNonNegative": "Quota cannot be negative",
+        "thresholdNonNegative": "Auto-approval threshold cannot be negative",
+        "groupIdPositiveInteger": "Node group ID must be a positive integer"
+      }
+    },
+    "projectDelete": {
+      "title": "Delete Training Project",
+      "subtitle": "The delete request enters approval and takes effect only after approval.",
+      "warning": "Deleting will cascade through experiments, datasets, and environment presets. Approval is required before it takes effect.",
+      "defaultProjectName": "Current Training Project",
+      "fields": {
+        "project": "Project"
+      },
+      "actions": {
+        "submit": "Submit Delete"
+      },
+      "states": {
+        "deleted": "Deleted",
+        "pendingApproval": "Pending Approval",
+        "approvalUnavailable": "Approval Unavailable",
+        "approved": "Approved",
+        "denied": "Denied",
+        "submitted": "Submitted",
+        "unknown": "Unknown status"
+      },
+      "result": {
+        "pendingTitle": "Approval Result Status",
+        "pendingDescription": "The approval status will update after submission.",
+        "title": "Approval Result Status: {state}",
+        "defaultDescription": "Delete request submitted. Wait for the approval result."
+      }
+    },
+    "experimentForm": {
+      "title": "Create Experiment",
+      "subtitle": "Record the experiment goal and description; manage code through Ready snapshots on the project code page.",
+      "fields": {
+        "name": "Experiment Name",
+        "description": "Experiment Description"
+      },
+      "placeholders": {
+        "name": "Enter experiment name",
+        "description": "Enter experiment description (optional)"
+      },
+      "hints": {
+        "description": "Optional, up to 4096 characters.",
+        "codeSource": "Manage code on the project code page and submit training from a Ready snapshot."
+      },
+      "validation": {
+        "nameRequired": "Experiment name is required"
+      }
+    },
+    "projectDetail": {
+      "eyebrow": "Training Project",
+      "actions": {
+        "codeManager": "Code management",
+        "refresh": "Refresh",
+        "deleteProject": "Delete Project"
+      },
+      "hero": {
+        "backAria": "Back to training projects",
+        "fallbackName": "Project Details",
+        "defaultDescription": "Manage this project's experiments, training jobs, data, and environments.",
+        "owner": "Owner",
+        "actions": {
+          "editCode": "Edit Code"
+        }
+      },
+      "states": {
+        "available": "Available",
+        "archived": "Archived"
+      },
+      "meta": {
+        "defaultImage": "Default Image",
+        "notSet": "Not Set",
+        "createdBy": "Created By",
+        "createdAt": "Created",
+        "agentThreshold": "Agent Auto-Approval Threshold",
+        "gpuHoursValue": "{hours} GPU hours"
+      },
+      "tabs": {
+        "overview": "Overview",
+        "experiments": "Experiments",
+        "jobs": "Training Jobs",
+        "datasets": "Datasets",
+        "envPresets": "Environment Presets",
+        "code": "Code",
+        "members": "Members",
+        "pool": "Quota",
+        "notifications": "Notifications",
+        "secrets": "Secrets",
+        "settings": "Settings"
+      },
+      "common": {
+        "actions": "Actions",
+        "delete": "Delete"
+      },
+      "resourcePool": {
+        "title": "Default Resource Pool",
+        "subtitle": "Choose the scheduler resource pool used by default for training jobs. Pools are managed by Training Scheduler.",
+        "field": "Resource Pool",
+        "unset": "No resource pool bound",
+        "save": "Save Resource Pool",
+        "empty": "No resource pool is available. Configure one in Training Scheduler first.",
+        "messages": {
+          "saved": "Default resource pool saved"
+        },
+        "errors": {
+          "loadFailed": "Resource pools could not be loaded. Try again later."
+        }
+      },
+      "experiments": {
+        "title": "Experiments",
+        "empty": "No experiments yet",
+        "actions": {
+          "create": "Create Experiment",
+          "createFirst": "Create First Experiment"
+        },
+        "headers": {
+          "name": "Name",
+          "description": "Description",
+          "createdBy": "Created By",
+          "createdAt": "Created"
+        },
+        "messages": {
+          "created": "Experiment created"
+        }
+      },
+      "jobs": {
+        "title": "Training Jobs",
+        "empty": "No training jobs yet",
+        "fallbackName": "Unnamed training job",
+        "headers": {
+          "name": "Job",
+          "state": "State",
+          "createdAt": "Created",
+          "updatedAt": "Updated"
+        }
+      },
+      "overview": {
+        "title": "Project Summary",
+        "statsAria": "Project overview statistics",
+        "updatedAt": "Updated {time}",
+        "createdAt": "Created {time}",
+        "actions": {
+          "view": "View"
+        },
+        "stats": {
+          "experiments": {
+            "label": "Experiments",
+            "note": "Experiments in this project"
+          },
+          "jobs": {
+            "label": "Training Jobs",
+            "note": "Submitted jobs",
+            "noPermission": "No read permission",
+            "loadFailed": "Load failed"
+          },
+          "datasets": {
+            "label": "Datasets",
+            "note": "Datasets linked to this project"
+          },
+          "environments": {
+            "label": "Environments",
+            "note": "Available environment presets"
+          }
+        },
+        "latestExperiment": {
+          "title": "Latest Experiment",
+          "noDescription": "No experiment description",
+          "empty": "No experiments yet",
+          "viewAll": "View All Experiments"
+        },
+        "latestJob": {
+          "title": "Latest Training Job",
+          "fallbackName": "Unnamed training job",
+          "state": "Current state: {state}",
+          "unknownState": "Unknown",
+          "empty": "No training jobs yet",
+          "noPermission": "No training-job read permission",
+          "loadFailed": "Training jobs are temporarily unavailable. Refresh or try again later.",
+          "viewAll": "View All Jobs"
+        },
+        "code": {
+          "title": "Code and Snapshots",
+          "empty": "No code snapshot yet",
+          "snapshotHint": "View snapshot status and references in code management.",
+          "hint": "Connect a repository or upload code in code management."
+        }
+      },
+      "notifications": {
+        "title": "My Notification Preferences",
+        "enabled": "Enable Notifications",
+        "channelsLabel": "Channels",
+        "rateLimit": "Rate Limit (seconds)",
+        "alertTypes": "Alert Types",
+        "quietStart": "Quiet Start",
+        "quietEnd": "Quiet End",
+        "channels": {
+          "site": "In-App Notifications",
+          "webhook": "Webhook"
+        },
+        "messages": {
+          "saved": "Notification preferences saved"
+        }
+      },
+      "webhooks": {
+        "title": "Project Webhooks",
+        "form": {
+          "name": "Name",
+          "url": "HTTPS URL",
+          "events": "Events",
+          "enabled": "Enable after creation"
+        },
+        "actions": {
+          "create": "Add Webhook",
+          "add": "Add",
+          "details": "Webhook details",
+          "enable": "Enable webhook",
+          "disable": "Disable webhook"
+        },
+        "headers": {
+          "name": "Name",
+          "url": "URL",
+          "events": "Events",
+          "enabled": "Enabled",
+          "lastDelivered": "Last Delivered",
+          "failureCount": "Failures",
+          "dlqAt": "Dead Letter At",
+          "error": "Error"
+        },
+        "errors": {
+          "noPermission": "This account cannot manage project webhooks",
+          "loadFailed": "Unable to load webhooks. Please retry.",
+          "writeFailed": "The webhook operation was not completed. Please retry.",
+          "urlInvalid": "Enter a valid HTTPS address without account credentials",
+          "nameInvalid": "Enter a name with 1 to 120 characters"
+        },
+        "messages": {
+          "created": "Webhook created",
+          "deleted": "Webhook deleted"
+        },
+        "empty": "No webhooks",
+        "allEvents": "All events",
+        "states": {
+          "enabled": "Enabled",
+          "disabled": "Disabled"
+        },
+        "confirm": {
+          "title": "Delete webhook",
+          "description": "Delete “{name}”? Events will no longer be delivered to this address."
+        }
+      },
+      "settings": {
+        "navigation": "Settings category",
+        "resources": "Resources and scheduling",
+        "notifications": "Notification preferences",
+        "integrations": "Integrations and credentials",
+        "unsavedTitle": "Discard unsaved changes?",
+        "unsavedDescription": "Leaving the current settings will discard unsaved notification preference changes."
+      },
+      "secrets": {
+        "title": "Project Secrets",
+        "form": {
+          "name": "Name",
+          "value": "Value",
+          "description": "Description"
+        },
+        "actions": {
+          "create": "Add Secret",
+          "add": "Add",
+          "details": "Secret details",
+          "copyReference": "Copy reference"
+        },
+        "maskedUnavailable": "Masked",
+        "headers": {
+          "name": "Name",
+          "description": "Description",
+          "maskedValue": "Masked Value",
+          "expiresAt": "Expires At",
+          "updatedAt": "Updated"
+        },
+        "errors": {
+          "noPermission": "This account cannot view project secrets",
+          "loadFailed": "Unable to load secrets. Please retry.",
+          "writeFailed": "The secret operation was not completed. Please retry.",
+          "nameInvalid": "Use 1–160 letters, digits, dots, underscores or hyphens",
+          "valueInvalid": "Enter a non-empty secret value up to 64 KiB (UTF-8)",
+          "descriptionInvalid": "The description must be at most 500 characters",
+          "copyFailed": "Unable to copy the reference. Please retry."
+        },
+        "empty": "No project secrets",
+        "referenceConfigured": "Reference configured",
+        "confirm": {
+          "title": "Delete secret",
+          "description": "Delete “{name}”? Subsequent operations using this reference will no longer have access to the secret."
+        },
+        "messages": {
+          "created": "Secret created",
+          "deleted": "Secret deleted",
+          "copied": "Secret reference copied"
+        }
+      },
+      "messages": {
+        "loadFailed": "Failed to load project",
+        "deleted": "Project deleted",
+        "deleteSubmitted": "Delete request submitted ({state})"
+      }
+    },
+    "projectMembers": {
+      "title": "Project Members",
+      "count": "{count}",
+      "loading": "Loading...",
+      "empty": "No project members yet",
+      "userFallback": "User #{id}",
+      "headers": {
+        "user": "User",
+        "role": "Role",
+        "joinedAt": "Joined At",
+        "actions": "Actions"
+      },
+      "actions": {
+        "addMember": "Add Member",
+        "add": "Add",
+        "removeWithName": "Remove {name}"
+      },
+      "roles": {
+        "owner": "Owner",
+        "admin": "Admin",
+        "developer": "Developer",
+        "viewer": "Viewer",
+        "unknown": "Unknown role"
+      },
+      "addDialog": {
+        "title": "Add Project Member",
+        "searchLabel": "Search Users",
+        "searchPlaceholder": "Search by username",
+        "roleLabel": "Role"
+      },
+      "confirm": {
+        "remove": "Remove member {name}?"
+      },
+      "messages": {
+        "added": "Member added",
+        "addedCount": "{count} members added",
+        "roleUpdated": "Role updated",
+        "removed": "Member removed"
+      }
+    },
+    "jobDetail": {
+      "title": "Training job",
+      "breadcrumbLabel": "Training job path",
+      "breadcrumbs": {
+        "training": "Training projects",
+        "projectFallback": "Project",
+        "experimentFallback": "Experiment",
+        "detail": "Job details"
+      },
+      "header": {
+        "duration": "Runtime"
+      },
+      "loadErrorTitle": "Unable to view training job",
+      "loadFailed": "The training job could not be loaded. Please try again later.",
+      "accessDenied": "You do not have permission to view this training job.",
+      "notFound": "The training job does not exist or has been removed.",
+      "archived": "Archived",
+      "lifecycleLabel": "Job lifecycle",
+      "actions": {
+        "retry": "Retry",
+        "retryPage": "Retry",
+        "clone": "Clone",
+        "cancel": "Cancel",
+        "stop": "Stop job",
+        "confirmStop": "Confirm stop",
+        "more": "More actions",
+        "moreLabel": "More",
+        "noMoreActions": "No actions available",
+        "archive": "Remove from experiment list",
+        "download": "Download",
+        "delete": "Delete",
+        "markLatest": "Mark latest",
+        "markBest": "Mark best",
+        "resolveDiagnosis": "Mark handled",
+        "replayCleanup": "Replay cleanup"
+      },
+      "cards": {
+        "resources": "Resource Usage",
+        "summary": "Run Summary",
+        "details": "Details",
+        "configuration": "Configuration",
+        "scheduling": "Scheduling and resource allocation",
+        "recentEvents": "Recent events"
+      },
+      "resources": {
+        "gpuHours": "GPU Hours",
+        "submittedBy": "Submitted By",
+        "exitCode": "Exit Code",
+        "exitReason": "End Reason",
+        "state": "Job state",
+        "gpu": "GPU request",
+        "nodes": "Running nodes",
+        "priority": "Priority",
+        "estimatedGpuHours": "Estimated GPU hours",
+        "actualGpuHours": "Actual GPU hours",
+        "project": "Project",
+        "experiment": "Experiment",
+        "scheduleState": "Scheduling state",
+        "launchMode": "Submission method",
+        "startTime": "Start time",
+        "duration": "Runtime",
+        "launchModes": {
+          "human": "Manual submission",
+          "agent": "Agent submission",
+          "unknown": "Controlled entry point"
+        }
+      },
+      "configuration": {
+        "environment": "Environment preset",
+        "codeSnapshot": "Code snapshot",
+        "datasets": "Dataset versions",
+        "secrets": "Secret references",
+        "entrypoint": "Entrypoint",
+        "notConfigured": "Not configured",
+        "environmentFallback": "Environment version",
+        "codeSnapshotFallback": "Ready code snapshot",
+        "datasetVersionFallback": "Dataset version",
+        "secretReferenceFallback": "Project credential reference",
+        "priority": "Priority",
+        "gpu": "GPU request"
+      },
+      "exit": {
+        "success": "0 (completed successfully)",
+        "failureType": "Failure type: {type}",
+        "failureTypes": {
+          "userCode": "Training code",
+          "resource": "Resource or scheduling",
+          "runner": "Runner",
+          "budget": "Resource quota",
+          "infrastructure": "Infrastructure",
+          "unknown": "Other reason"
+        },
+        "cancelled": "The job ended after a stop request",
+        "preempted": "The job ended because its resources were preempted",
+        "unknownSignal": "Runner returned no reason; the process may have been terminated by a signal or forced cleanup",
+        "unknownFailure": "The job failed without a detailed Runner reason"
+      },
+      "details": {
+        "entrypoint": "Entrypoint",
+        "submittedAt": "Submitted At",
+        "lineage": "Lineage",
+        "checkpoint": "Checkpoint",
+        "checkpointConfigured": "Recovery checkpoint configured",
+        "startedAt": "Started At",
+        "finishedAt": "Finished At",
+        "nodes": "Nodes"
+      },
+      "tabs": {
+        "overview": "Overview",
+        "logs": "Logs",
+        "timeline": "Diagnostics",
+        "artifacts": "Artifacts",
+        "checkpoints": "Checkpoints",
+        "models": "Models"
+      },
+      "timeline": {
+        "unifiedHelp": "Runtime events merge SDK, TensorBoard, scheduler, Runner, node telemetry, and checkpoints by time to locate failures by step, node, and rank.",
+        "events": "Events",
+        "logChunks": "Log Chunks",
+        "runner": "Runner",
+        "runnerBound": "Bound",
+        "runnerUnbound": "Unbound",
+        "nodes": "Nodes",
+        "nodeCount": "{count} nodes assigned",
+        "requiresApproval": "Approval required",
+        "noDiagnostics": "No infrastructure fault signatures detected",
+        "empty": "No timeline events",
+        "statuses": {
+          "completed": "Completed",
+          "running": "Running",
+          "error": "Error",
+          "cancelled": "Cancelled",
+          "preempted": "Preempted",
+          "failed": "Failed"
+        },
+        "eventsMap": {
+          "submitted": "Job Submitted",
+          "stateChanged": "Job State Changed",
+          "cancelled": "Job Cancelled",
+          "settled": "Job Resource Status Updated",
+          "archiveCompleted": "Archive Completed",
+          "logChunk": "Log Chunk",
+          "diagnosisResolved": "Diagnosis Resolved",
+          "cleanupReplayRequested": "Cleanup Replay Requested",
+          "gpuAllocated": "GPU Allocated",
+          "jobDispatched": "Job Dispatched",
+          "runnerStateChanged": "Runner State Changed",
+          "runnerCleanupCompleted": "Runner Cleanup Completed",
+          "runnerCleanupFailed": "Runner Cleanup Failed",
+          "unknown": "Other runtime event"
+        },
+        "headers": {
+          "phase": "Phase",
+          "status": "Status",
+          "startedAt": "Started",
+          "endedAt": "Ended",
+          "duration": "Duration",
+          "actor": "Actor",
+          "error": "Error"
+        }
+      },
+      "artifacts": {
+        "empty": "No artifacts",
+        "headers": {
+          "name": "Name",
+          "type": "Type",
+          "size": "Size",
+          "hash": "Hash",
+          "source": "Source",
+          "actions": "Actions"
+        },
+        "types": {
+          "checkpoint": "Checkpoint",
+          "model": "Model",
+          "metric": "Metric",
+          "log": "Log",
+          "tensorboard": "TensorBoard",
+          "archive": "Archive",
+          "other": "Other",
+          "unknown": "Artifact"
+        },
+        "sources": {
+          "runner": "Runner",
+          "agent": "Agent",
+          "user": "User upload",
+          "system": "System",
+          "sdk": "SDK",
+          "unknown": "Controlled source"
+        }
+      },
+      "checkpoints": {
+        "empty": "No checkpoints",
+        "headers": {
+          "step": "Step",
+          "metric": "Metric",
+          "policy": "Policy",
+          "object": "Object",
+          "mark": "Mark"
+        },
+        "latest": "Latest",
+        "best": "Best",
+        "policies": {
+          "keep": "Keep",
+          "latest_only": "Keep latest only",
+          "best_only": "Keep best only",
+          "ttl": "Keep for a time limit",
+          "delete": "Delete",
+          "unknown": "Retention policy"
+        }
+      },
+      "models": {
+        "empty": "No model versions",
+        "headers": {
+          "version": "Version",
+          "status": "Status",
+          "approval": "Approval",
+          "createdAt": "Created At"
+        },
+        "statuses": {
+          "draft": "Draft",
+          "pending_approval": "Pending approval",
+          "approved": "Approved",
+          "published": "Published",
+          "rejected": "Rejected",
+          "archived": "Archived",
+          "unknown": "Unknown status"
+        },
+        "approvalStates": {
+          "not_required": "Not required",
+          "pending": "Pending approval",
+          "approved": "Approved",
+          "rejected": "Rejected",
+          "unknown": "Approval state"
+        }
+      },
+      "clone": {
+        "title": "Clone Historical Job",
+        "entrypoint": "Entrypoint",
+        "gpuCount": "GPU Count",
+        "priority": "Priority",
+        "maxRuntimeSeconds": "Max Seconds",
+        "resumeCheckpoint": "Resume from checkpoint (optional)",
+        "submit": "Submit Clone"
+      },
+      "stopDialog": {
+        "title": "Stop training job",
+        "description": "The system sends a stop signal to the Runner and releases GPUs. If the process does not exit in time, forced cleanup follows."
+      },
+      "archiveDialog": {
+        "title": "Remove from experiment list",
+        "description": "The job is hidden from the default experiment list; logs, metrics, artifacts, checkpoints, and audit records remain available by direct link."
+      },
+      "lineage": {
+        "retry": "Historical job retry, attempt {attempt}",
+        "clone": "Cloned from a historical job",
+        "original": "Original submission"
+      },
+      "duration": {
+        "seconds": "{seconds}s",
+        "minutesSeconds": "{minutes}m {seconds}s",
+        "minutes": "{minutes}m",
+        "hoursMinutes": "{hours}h {minutes}m",
+        "hours": "{hours}h"
+      },
+      "steps": {
+        "queued": "Queued",
+        "allocating": "Scheduling",
+        "dispatching": "Dispatching",
+        "running": "Running",
+        "completed": "Completed"
+      },
+      "confirm": {
+        "cancel": "Cancel this training job? Running jobs will receive a stop signal and release GPU resources.",
+        "resolveDiagnosis": "Mark diagnostic \"{title}\" as handled? This will not clean containers, processes, or files automatically.",
+        "replayCleanup": "Request Runner cleanup replay? After approval, containers, processes, or work directories may be cleaned again."
+      },
+      "messages": {
+        "cancelRequested": "Stop request sent",
+        "archived": "Job removed from the default experiment list",
+        "retryCreated": "Retry job created",
+        "cloneCreated": "Clone job created",
+        "artifactDeleted": "Artifact deleted",
+        "markedLatest": "Marked latest checkpoint",
+        "markedBest": "Marked best checkpoint",
+        "diagnosisResolved": "Diagnostic marked as handled",
+        "cleanupReplayPending": "Cleanup replay submitted for approval",
+        "cleanupReplayApprovalUnavailable": "Approval service unavailable; diagnostic remains pending",
+        "cleanupReplayRequested": "Runner cleanup replay requested",
+        "cleanupReplayRecorded": "Cleanup replay request recorded"
+      }
+    },
+  "jobSubmit": {
+    "title": "Submit Training Job",
+    "subtitle": "Choose a reproducible environment, code revision, and available GPU capacity.",
+    "breadcrumb": "Training Project / Experiment / Submit Training Job",
+    "breadcrumbAriaLabel": "Training job submission path",
+    "breadcrumbTrainingProjects": "Training Projects",
+    "breadcrumbSubmit": "Submit Training Job",
+      "selection": {
+        "environment": "Environment",
+        "codeSnapshot": "Code Snapshot",
+        "datasets": "Dataset",
+        "pending": "Pending selection",
+        "optional": "Optional",
+        "versionCount": "{count} versions",
+        "edit": "Edit",
+        "editEnvironment": "Edit environment",
+        "editCodeSnapshot": "Edit code snapshot",
+        "editDatasets": "Edit datasets"
+      },
+      "versionLabel": "v{version}",
+      "unnamedVersion": "Unnamed version {number}",
+      "sections": {
+        "environment": "Environment",
+      "codeData": "Code & Data",
+      "resources": "Resources & Limits",
+      "resourceSelection": "Select Resources",
+      "runConfig": "Run Configuration",
+      "runConfigHint": "The entrypoint, priority, and runtime limit are submitted with the job specification.",
+      "runtimeSource": "Runtime Source",
+        "runtimeSourceHint": "Pin the environment, code, and data versions for reproducibility.",
+        "resourcesHint": "Capacity reflects currently online nodes and scheduler inventory.",
+        "advanced": "Advanced Runtime Configuration",
+        "advancedHint": "Most jobs can use the defaults; expand this section for arguments, variables, and credential references."
+      },
+      "fields": {
+        "envPreset": "Environment Preset",
+        "version": "Version",
+        "entrypoint": "Entrypoint",
+        "entrypointHint": "Relative to the code snapshot root, for example train.py or scripts/train.sh.",
+        "codeSnapshot": "Code Snapshot",
+        "secretRefs": "Secret References",
+        "gpuCount": "GPU Count",
+        "maxRuntime": "Max Runtime",
+        "priority": "Priority",
+        "priorityHint": "Only changes relative order within the same scheduler queue."
+      },
+      "validation": {
+        "envPresetRequired": "Select an environment preset",
+        "versionRequired": "Select a version",
+        "envPresetVersionRequired": "Select an environment preset version",
+        "entrypointRequired": "Enter an entrypoint",
+        "codeSnapshotRequired": "Select a code snapshot",
+        "gpuVendorRequired": "Select a GPU vendor"
+      },
+      "codeSnapshots": {
+        "empty": "No ready code snapshots. Create a Git snapshot or upload a code package first.",
+        "upload": "Upload Package",
+        "git": "Git",
+        "readySnapshot": "Ready Snapshot"
+      },
+      "datasets": {
+        "title": "Dataset Versions (optional)",
+        "placeholder": "Search and select dataset versions",
+        "empty": "No datasets. You can skip this step.",
+        "unnamedDataset": "Unnamed dataset",
+        "unnamedVersion": "Unnamed version {number}"
+      },
+      "advanced": {
+        "args": "Launch Arguments",
+        "envVars": "Environment Variables",
+        "argsSummary": "Launch Arguments · {count}",
+        "envSummary": "Environment Variables · {count}",
+        "argName": "Argument",
+        "argValue": "Value",
+        "envName": "Variable",
+        "envValue": "Value",
+        "noArgs": "No launch arguments configured",
+        "noEnvVars": "No additional environment variables"
+      },
+      "credentials": {
+        "summary": "Credential References · {count}",
+        "description": "Credentials are injected by reference only; plaintext secrets are never read or displayed here.",
+        "label": "Project credential references",
+        "placeholder": "Search project credentials",
+        "empty": "No project credentials are available"
+      },
+      "resources": {
+        "modeTitle": "Execution Topology",
+        "singleNode": "Single node",
+        "multiNode": "Multi-node",
+        "singleNodeDescription": "The scheduler selects enough GPUs on one machine.",
+        "multiNodeDescription": "For DDP-style jobs; every selected node must have enough free GPUs.",
+        "noCapacity": "No schedulable GPUs are available. Try again later or contact an administrator.",
+        "unavailableSummary": "No GPUs available",
+        "vendor": "GPU vendor",
+        "vendorHint": "Vendor is an actual resource constraint submitted to the scheduler.",
+        "vendorOption": "{vendor} · {count} available",
+        "minMemory": "Minimum VRAM GiB (optional)",
+        "minMemoryHint": "Only a real minimum-VRAM constraint is submitted; leave empty for no limit.",
+        "inventoryAria": "GPU inventory",
+        "vendorInventory": "{vendor}: {free} available / {total} total",
+        "matchingFreeTotal": "Available GPUs matching constraints",
+      "schedulerPlacementHint": "The scheduler places the job automatically from vendor, GPU count, minimum VRAM, and actual capacity.",
+      "nodeCapacityAria": "Node capacity",
+      "nodeCapacity": "Node capacity",
+      "nodeCapacityHint": "Shows redacted capacity for online nodes; placement remains automatic and does not pin a node.",
+        "node": "Node",
+        "model": "GPU model",
+        "memory": "VRAM per GPU",
+        "memoryValue": "{count} GB",
+        "unknownValue": "—",
+        "unnamedNode": "Online GPU node",
+      "capacity": "Free / total",
+      "vendorCapacity": "{vendor} {free} / {total}",
+        "selectionUnavailable": "Current inventory cannot satisfy the selected GPU constraints",
+        "gpuPerNode": "GPUs per node",
+        "freeTotal": "Cluster free",
+        "maxPerNode": "Up to {count} free GPUs on one node",
+        "nodes": "Training nodes",
+        "nodesHint": "Select at least 2 nodes; each receives the same GPU count.",
+        "nodesRequired": "Multi-node training requires at least 2 available nodes",
+        "freeCards": "{count} free",
+        "clusterSummary": "{nodes} nodes · {perNode} GPUs per node · {total} GPUs total"
+      },
+      "summary": "{gpus} GPUs · max {runtime}",
+      "submissionSummary": {
+        "title": "Submission Summary",
+        "ariaLabel": "Training job submission summary",
+        "ready": "Ready to submit",
+        "incomplete": "Incomplete",
+    "reproducibility": "Reproducible inputs",
+    "project": "Project",
+    "experiment": "Experiment",
+        "credentials": "Credential references",
+        "credentialCount": "{count} references",
+        "resources": "Resource check",
+        "gpuRequest": "{count} × {vendor}",
+        "minMemoryValue": "{count} GiB",
+        "noMinMemory": "No minimum",
+        "matchingCapacity": "Matching capacity",
+        "capacityValue": "{free} / {total} available",
+        "readyHint": "The backend validates resources, project ownership, and immutable versions again when submitting.",
+    "incompleteHint": "Complete the environment, code snapshot, and available GPU constraints first.",
+    "capacityReady": "Resources available",
+    "capacityPending": "Scheduler check",
+    "capacityRequest": "{requested} / {free} free GPUs will be requested",
+    "capacityUnavailable": "{free} GPUs currently free",
+    "capacityReadyHint": "The backend validates resources, project ownership, and immutable versions again when submitting.",
+    "capacityPendingHint": "Complete the environment, code snapshot, and available GPU constraints before submitting.",
+    "capacityLoading": "Reading current capacity…",
+    "capacityProgressAria": "GPU request against current free capacity"
+      },
+      "actions": {
+        "addArg": "Add Argument",
+        "removeArg": "Remove Argument",
+        "addEnvVar": "Add Variable",
+        "removeEnvVar": "Remove Variable",
+    "submit": "Submit Job",
+    "closeSourceDetails": "Collapse runtime source details"
+      },
+      "budget": {
+        "estimated": "Estimated",
+        "projectRemaining": "Project Remaining",
+        "userRemaining": "Personal Remaining"
+      },
+      "retry": {
+        "infrastructure": "Auto-retry infrastructure failures",
+        "maxAttempts": "Max Retry Attempts",
+        "backoffSeconds": "Backoff Seconds"
+      },
+      "runtime": {
+        "oneHour": "1 hour",
+        "sixHours": "6 hours",
+        "twelveHours": "12 hours",
+        "oneDay": "24 hours",
+        "threeDays": "3 days",
+        "sevenDays": "7 days",
+        "unlimited": "Unlimited",
+        "hours": "hours",
+        "days": "days",
+        "hourCount": "{count} hours",
+        "dayCount": "{count} days"
+      },
+      "priority": {
+        "normal": "Normal",
+        "high": "High",
+        "urgent": "Urgent"
+      },
+      "errors": {
+        "missingExperimentId": "Experiment ID is missing",
+        "experimentLoadFailed": "Failed to load experiment: {message}",
+        "submitFailed": "Submit failed"
+      },
+      "messages": {
+        "submitted": "Job submitted"
+      }
+    },
+    "experimentDetail": {
+      "eyebrow": "Experiment",
+      "breadcrumbs": {
+        "ariaLabel": "Experiment hierarchy",
+        "projects": "Training Projects",
+        "experiment": "Experiment"
+      },
+      "actions": {
+        "back": "Back",
+        "refresh": "Refresh",
+        "submitJob": "Submit Training Job",
+        "submitFirstJob": "Submit First Job",
+        "deleteExperiment": "Delete Experiment",
+        "compare": "Update Comparison",
+        "openRunTracking": "Open Run Tracking"
+      },
+      "tabs": {
+        "overview": "Overview",
+        "jobs": "Training Jobs",
+        "tracking": "Run Tracking",
+        "reports": "Reports"
+      },
+      "status": {
+        "pending": "Not started",
+        "running": "In progress",
+        "completed": "Completed",
+        "failed": "Failed or cancelled",
+        "attention": "Has tasks requiring attention"
+      },
+      "overview": {
+        "recentJobs": "Recent Training Jobs",
+        "viewAllJobs": "View All Jobs",
+        "noJobs": "No training jobs yet",
+        "activity": "Recent Activity",
+        "viewAll": "View All",
+        "noActivity": "Real task state changes will appear here once tasks exist.",
+        "gpuFallback": "GPU",
+        "minimumMemory": "≥ {memory} GB",
+        "headers": {
+          "task": "Task",
+          "gpu": "GPU Request",
+          "entrypoint": "Entrypoint",
+          "envPreset": "Environment",
+          "envShort": "Env",
+          "dataset": "Dataset Version",
+          "datasetShort": "Dataset",
+          "gpuShort": "GPU",
+          "started": "Started",
+          "updated": "Last Updated"
+        },
+        "resourceConfigured": {
+          "env": "Configured",
+          "dataset": "{count} dataset version(s)"
+        },
+        "metrics": {
+          "ariaLabel": "Experiment job statistics",
+          "total": "Total Jobs",
+          "active": "In Progress",
+          "completed": "Completed",
+          "failed": "Failed/Cancelled"
+        }
+      },
+      "reports": {
+        "title": "Experiment Reports",
+        "description": "Reports are generated from real experiment and Run data and can be created, viewed, and managed on the reports page.",
+        "open": "Open Experiment Reports"
+      },
+      "meta": {
+        "gitRepo": "Git Repo",
+        "gitCommit": "Git Commit",
+        "codeSnapshot": "Code Snapshot",
+        "owner": "Owner",
+        "createdBy": "Created By",
+        "createdAt": "Created At"
+      },
+      "analysis": {
+        "title": "Experiment Analysis",
+        "metricFilter": "Metric Filter",
+        "metricFilterPlaceholder": "For example, loss,accuracy",
+        "selectedCount": "{count}/{max} jobs selected",
+        "selectedHint": "Select jobs using the first column of the jobs table below",
+        "compareHint": "Regenerate rankings, curves, diffs, and checkpoint suggestions for the selected jobs",
+        "loading": "Analyzing...",
+        "emptyHint": "Select jobs to generate metric curves, parameter diffs, and best checkpoint suggestions.",
+        "bestJobs": "Best Jobs",
+        "lowerBetter": "Lower is better",
+        "higherBetter": "Higher is better",
+        "noRankings": "No rankable metrics",
+        "anomalies": "Anomalies",
+        "noAnomalies": "No anomalies",
+        "metricCurves": "Metric Curves",
+        "pointCount": "{count} sampled points",
+        "noMetricCurves": "No metric curves",
+        "diffFields": "Diff Fields",
+        "noDiffs": "Selected jobs share the same key parameters",
+        "checkpointRecommendations": "Checkpoint Recommendations",
+        "checkpointStep": "step {step}",
+        "bestCheckpoint": "Best",
+        "latestCheckpoint": "Latest",
+        "metricRange": "Range {min} - {max}",
+        "field": "Field",
+        "job": "Job",
+        "checkpoint": "Checkpoint",
+        "metric": "Metric",
+        "object": "File",
+        "openCheckpoint": "Open job checkpoint",
+    "jobLabel": "Job {number} · {name}",
+        "anomalyTypes": {
+          "noMetrics": "No metrics",
+          "failedJob": "Job failed",
+          "missingCheckpoint": "No checkpoint",
+          "unknown": "Other anomaly"
+        },
+        "anomalyDescriptions": {
+          "noMetrics": "The job has no comparable metric samples; reporting may not have started or training ended early.",
+          "failedJob": "The job ended in a failed state. Open job details for the exit reason, logs, and diagnostics.",
+          "missingCheckpoint": "The job has not registered a resumable checkpoint.",
+          "unknown": "Open job details to inspect the anomaly context."
+        },
+        "diffLabels": {
+          "entrypoint": "Entrypoint",
+          "args": "Launch arguments",
+          "gpuRequest": "GPU request",
+          "envVersion": "Environment version",
+          "datasets": "Dataset versions",
+          "codeSnapshot": "Code snapshot",
+          "codeSnapshotConfigured": "Ready snapshot attached",
+          "envVersionConfigured": "Environment version configured",
+          "datasetsConfigured": "{count} dataset versions configured",
+          "notConfigured": "Not configured",
+          "unknown": "Other configuration",
+          "argsConfigured": "Launch arguments configured",
+          "gpuRequestConfigured": "GPU constraints configured",
+          "imageConfigured": "Runtime image configured",
+          "configured": "Configured",
+          "runnerDocker": "Docker",
+          "runnerVenv": "Python venv",
+          "runnerUnknown": "Runner",
+          "image": "Image digest",
+          "runner": "Runner",
+          "runtime": "Max runtime"
+        }
+      },
+      "jobs": {
+        "title": "Training Jobs",
+        "count": "{count}",
+        "filteredCount": "{visible}/{total}",
+        "search": "Search jobs",
+    "searchPlaceholder": "Entrypoint, state, or submitter",
+    "fallbackName": "Unnamed training job",
+        "empty": "No training jobs yet",
+        "headers": {
+          "state": "State",
+          "submittedBy": "Submitted By",
+          "estimatedGpuHours": "Estimated GPU h",
+          "submittedAt": "Submitted At",
+          "actions": "Actions"
+        },
+        "actions": {
+          "open": "View details",
+          "archive": "Remove from list"
+        },
+        "archiveDialog": {
+          "title": "Remove job from experiment list",
+          "description": "Only the list entry is hidden; logs, metrics, artifacts, and audit records remain."
+        },
+        "messages": {
+          "archived": "Job removed from the default experiment list"
+        }
+      },
+      "confirm": {
+        "delete": "Delete experiment \"{name}\"? This cannot be undone."
+      },
+      "messages": {
+        "deleted": "Experiment deleted",
+        "deleteSubmitted": "Delete request submitted ({state})"
+      }
+    },
+    "datasetList": {
+      "title": "Datasets",
+      "subtitle": "Manage training data versions and governance status.",
+      "searchPlaceholder": "Search datasets...",
+      "actions": {
+        "refresh": "Refresh",
+        "upload": "Upload data",
+        "create": "Create Dataset",
+        "more": "More actions",
+        "viewDetail": "View details",
+        "browseFiles": "Browse files",
+        "compareVersions": "Compare versions",
+        "governance": "Data governance",
+        "newVersion": "Upload new version",
+        "copyVersionId": "Copy latest version ID",
+        "delete": "Delete",
+        "clearFilters": "Clear filters"
+      },
+      "headers": {
+        "name": "Name",
+        "status": "Status",
+        "createdAt": "Created At",
+        "defaultBranch": "Default branch",
+        "latestVersion": "Latest version",
+        "dataVolume": "Data volume",
+        "governance": "Schema / Profile",
+        "quality": "Quality status",
+        "referencedJobs": "Job references",
+        "updatedAt": "Last updated"
+      },
+      "filters": {
+        "status": "Status",
+        "governance": "Governance",
+        "recent": "Last updated",
+        "all": "All statuses",
+        "allGovernance": "All governance statuses",
+        "allRecent": "Any time",
+        "recent24h": "Last 24 hours",
+        "recent7d": "Last 7 days",
+        "recent30d": "Last 30 days"
+      },
+      "status": {
+        "archived": "Archived",
+        "available": "Available"
+      },
+      "governance": {
+        "schema": "Schema",
+        "profile": "Profile",
+        "passed": "Quality passed",
+        "attention": "Needs attention",
+        "pending": "Pending check",
+        "unconfigured": "Not configured",
+        "unavailable": "Unavailable"
+      },
+      "units": {
+        "versions": "versions",
+        "files": "files"
+      },
+      "tooltips": {
+        "resourceExplorer": "Resource Explorer",
+        "detail": "Dataset Details",
+        "newVersion": "Add Version",
+        "delete": "Delete Dataset",
+        "copyLatestVersion": "Copy latest version ID"
+      },
+      "empty": {
+        "noMatchTitle": "No matching datasets",
+        "noMatchText": "Try another keyword",
+        "noDataTitle": "No datasets yet",
+        "noDataText": "Datasets hold training data and can be uploaded by SFTP, Git, or Web upload."
+      },
+      "recentActivity": {
+        "title": "Recent activity",
+        "source": "Derived from real dataset update times",
+        "updated": "Dataset updated",
+        "emptyTitle": "No recent activity",
+        "emptyText": "Dataset creation or updates will appear here."
+      },
+      "errors": {
+        "load": "Failed to load datasets. Try again later."
+      },
+      "confirm": {
+        "delete": "Deleting dataset \"{name}\" requires approval. Submit the request?"
+      },
+      "messages": {
+        "uploaded": "Dataset uploaded",
+        "deleted": "Dataset deleted",
+        "deleteSubmitted": "Delete request submitted",
+        "versionIdCopied": "Latest version ID copied"
+      }
+    },
+    "datasetDetail": {
+      "title": "Dataset Details",
+      "subtitle": "Review immutable versions, tags, and authorized governance data.",
+      "breadcrumbAria": "Breadcrumb",
+      "breadcrumb": {
+        "project": "Training project",
+        "dataset": "Dataset"
+      },
+      "latestVersion": "Latest version",
+      "loading": "Loading dataset details...",
+      "actions": {
+        "uploadData": "Upload Data",
+        "uploadVersion": "Upload Version",
+        "merge": "Merge",
+        "more": "More",
+        "browseFiles": "View Files",
+        "viewAllFiles": "View All Files",
+        "viewAllFilesHint": "See the complete file list in the resource browser",
+        "viewLineage": "View Lineage",
+        "governance": "Data governance",
+        "copyVersionId": "Copy latest version ID"
+      },
+      "tabs": {
+        "overview": "Overview",
+        "versions": "Branches & versions",
+        "schema": "Schema",
+        "profile": "Profile",
+        "quality": "Quality",
+        "slices": "Slice",
+        "governance": "Data governance",
+        "tags": "Tags"
+      },
+      "stats": {
+        "ariaLabel": "Dataset summary",
+        "status": "Version status",
+        "available": "Healthy",
+        "fileCount": "Files",
+        "fileCountUnit": "files",
+        "lastUpdated": "Last Updated",
+        "updatedBy": "Updated by {name}",
+        "totalSize": "Total version size",
+        "immutableHint": "Across versions"
+      },
+      "overview": {
+        "filesTitle": "File browser",
+        "filesSubtitle": "Browse the default version index; previews and downloads live in the file viewer.",
+        "fileUnit": "indexed files",
+        "binary": "Binary file",
+        "loadingFiles": "Loading file index...",
+        "noFiles": "No files are indexed for this version",
+        "versionsSubtitle": "Immutable versions and content hashes.",
+        "governanceSubtitle": "Read-only Schema, profile, quality rules, and slices.",
+        "tagsSubtitle": "Labels for reusable dataset versions."
+      },
+      "sections": {
+        "versions": "Versions",
+        "tags": "Tags",
+        "governance": "Data Governance"
+      },
+      "fields": {
+        "branch": "Branch",
+        "version": "Version"
+      },
+      "governance": {
+        "needVersion": "Select a dataset version to view governance details"
+      },
+      "errors": {
+        "loadFailed": "Failed to load dataset details. Try again later.",
+        "filesLoadFailed": "Failed to load the file index. Try again",
+        "versionsLoadFailed": "Failed to load version history. Try again",
+        "retry": "Retry"
+      }
+    },
+    "datasetVersionHistory": {
+      "ariaLabel": "Version History",
+      "title": "Version History",
+      "subtitle": "Immutable versions, newest first.",
+      "loading": "Loading versions...",
+      "empty": "This dataset has no versions yet",
+      "headers": {
+        "version": "Version",
+        "createdAt": "Created At",
+        "createdBy": "Created By",
+        "fileCount": "Files",
+        "actions": "Actions"
+      },
+      "latest": "Latest",
+      "actions": {
+        "browseFiles": "Browse Files",
+        "compare": "Compare"
+      },
+      "compareDisabledHint": "At least two versions are required to compare",
+      "viewAll": "View All Versions"
+    },
+    "datasetResourceExplorer": {
+      "title": "Dataset Resource Explorer",
+      "datasetFallback": "Dataset",
+      "fileCount": "{count} files",
+      "breadcrumb": {
+        "datasets": "Datasets"
+      },
+      "fields": {
+        "branch": "Branch",
+        "version": "Version"
+      },
+      "unnamedVersion": "Unnamed version",
+      "actions": {
+        "download": "Download",
+        "openWindow": "Open in New Window",
+        "copyPath": "Copy Path",
+        "backToDetail": "Back to Dataset Details"
+      },
+      "sections": {
+        "tree": "Folders",
+        "files": "Files",
+        "preview": "File Details"
+      },
+      "table": {
+        "ariaLabel": "Files in the current folder",
+        "name": "Name",
+        "type": "Type",
+        "size": "Size",
+        "indexedAt": "Indexed at"
+      },
+      "search": "Search files in this version",
+      "folder": "Folder",
+      "loading": "Loading files...",
+      "empty": {
+        "selectFile": "Select a file from the folders or file list",
+        "files": "No files are available in this version"
+      },
+      "metadata": {
+        "path": "Path",
+        "type": "MIME",
+        "size": "Size",
+        "sha256": "SHA-256",
+        "indexedAt": "Indexed at",
+        "symlink": "Link",
+        "yes": "Yes",
+        "no": "No",
+        "unknownMime": "application/octet-stream",
+        "binary": "Binary file"
+      },
+      "messages": {
+        "pathCopied": "File path copied"
+      },
+      "errors": {
+        "loadFailed": "Failed to load the file index. Try again later."
+      },
+      "versionFallback": "Untitled Version"
+    },
+    "datasetBranchSelector": {
+      "label": "Branch"
+    },
+    "datasetFileTree": {
+      "parentDirectory": "Parent Directory",
+      "loading": "Loading file list...",
+      "summary": "{count} files, {size}",
+      "empty": {
+        "currentDir": "No files in this folder",
+        "root": "No files are available, or indexing is still running"
+      },
+      "item": {
+        "folder": "Folder",
+        "imagePreview": "{size} · image preview: select the file"
+      }
+    },
+    "datasetTags": {
+      "empty": "No tags"
+    },
+    "datasetMerge": {
+      "title": "Merge Dataset Branches",
+      "description": "Branch merge validates conflicts on the backend and creates a new dataset version.",
+      "fields": {
+        "sourceBranch": "Source Branch",
+        "targetBranch": "Target Branch",
+        "version": "New Version",
+        "allowConflicts": "Allow conflicts and let source branch overwrite target branch"
+      },
+      "hints": {
+        "version": "The new dataset version created on the target branch after merge succeeds"
+      },
+      "actions": {
+        "merge": "Merge"
+      },
+      "validation": {
+        "branchRequired": "Select both source and target branches",
+        "branchDifferent": "Source and target branches must be different",
+        "versionRequired": "New version is required"
+      },
+      "messages": {
+        "merged": "Dataset branches merged"
+      }
+    },
+    "datasetFileViewer": {
+      "loading": "Loading file content...",
+      "binaryUnavailable": "This binary file cannot be previewed",
+      "actions": {
+        "download": "Download",
+        "downloadFile": "Download File"
+      },
+      "errors": {
+        "imageLoadFailed": "Image failed to load",
+        "tooLargeOrUnindexed": "File is too large or not indexed yet, so online preview is unavailable",
+        "unavailable": "File content is unavailable",
+        "pluginUnavailable": "Storage service is temporarily unavailable",
+        "notFound": "File was not found or is unavailable",
+        "forbidden": "No permission to access this file",
+        "minioForbidden": "MinIO denied access. Check the presigned URL or proxy Host configuration.",
+        "minioNotFound": "MinIO object does not exist or has expired",
+        "loadFailed": "Failed to load file",
+        "minioRequestFailed": "MinIO request failed"
+      }
+    },
+    "datasetVersions": {
+      "title": "Version History ({count})",
+      "loading": "Loading version data...",
+      "empty": "This dataset has no versions yet",
+      "headers": {
+        "version": "Version",
+        "branch": "Branch",
+        "size": "Size",
+        "fileCount": "Files",
+        "contentHash": "Content Hash",
+        "createdAt": "Created At",
+        "createdBy": "Created By",
+        "actions": "Actions"
+      },
+      "tooltips": {
+        "copyHash": "Copy Full Hash",
+        "browseFiles": "Browse Files",
+        "compare": "Compare Versions",
+        "compareDisabled": "At least two versions are required to compare",
+        "delete": "Delete Version"
+      },
+      "dialogs": {
+        "browseTitle": "File Browser - {version}",
+        "compareTitle": "Version Compare"
+      },
+      "confirm": {
+        "delete": "Deleting version \"{version}\" requires approval. Submit the request?"
+      },
+      "messages": {
+        "deleted": "Version deleted",
+        "deleteSubmitted": "Delete request submitted",
+        "hashCopied": "Hash copied to clipboard"
+      }
+    },
+    "datasetCompare": {
+      "title": "Version Compare"
+    },
+    "datasetVersionDiff": {
+      "fields": {
+        "baseVersion": "Base Version",
+        "compareVersion": "Compare Version"
+      },
+      "actions": {
+        "compare": "Compare"
+      },
+      "summary": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Modified",
+        "unchanged": "Unchanged"
+      },
+      "empty": {
+        "selectFile": "Select a file on the left to view the diff",
+        "selectVersions": "Select two versions and click Compare"
+      },
+      "messages": {
+        "fileRemoved": "The file was removed in the newer version",
+        "fileAdded": "New file",
+        "noDiff": "(no differences)"
+      },
+      "loading": {
+        "diff": "Loading diff...",
+        "compare": "Comparing..."
+      },
+      "labels": {
+        "hashCompare": "Hash Compare"
+      },
+      "changeLabels": {
+        "added": "Added · {size}",
+        "removed": "Removed · {size}",
+        "modified": "Modified · {fromSize} -> {toSize}"
+      },
+      "errors": {
+        "missingHash": "Missing file hashes, cannot generate diff",
+        "binary": "Binary file, line diff is unavailable",
+        "tooLarge": "File is too large for line diff",
+        "unavailable": "Diff is unavailable",
+        "loadFailed": "Failed to load diff"
+      },
+      "versionFallback": "Untitled Version"
+    },
+    "envPresetList": {
+      "eyebrow": "Training Resources",
+      "breadcrumbAria": "Current location",
+      "title": "Environment Presets",
+      "subtitle": "Manage immutable runtime versions used by training jobs.",
+      "actions": {
+        "refresh": "Refresh",
+        "create": "Create Preset",
+        "newVersion": "New Version",
+        "more": "More preset actions",
+        "delete": "Delete",
+        "resetFilters": "Reset",
+        "search": "Search"
+      },
+      "headers": {
+        "name": "Name",
+        "presetName": "Preset name",
+        "latestVersion": "Latest Version",
+        "versionCount": "Versions",
+        "status": "Status",
+        "updatedAt": "Updated At",
+        "actions": "Actions",
+        "cuda": "CUDA",
+        "python": "Python",
+        "jobCount": "Referenced Jobs",
+        "framework": "Framework",
+        "imageSource": "Image Source",
+        "imageSourceReadable": "Image source (readable)"
+      },
+      "status": {
+        "archived": "Archived",
+        "available": "Available"
+      },
+      "filters": {
+        "searchLabel": "Search environment presets",
+        "searchPlaceholder": "Search by preset name",
+        "frameworkLabel": "Framework",
+        "frameworkAll": "All frameworks",
+        "statusLabel": "Status",
+        "status": {
+          "all": "All statuses",
+          "available": "Available",
+          "archived": "Archived"
+        }
+      },
+      "references": "{count} references",
+      "empty": {
+        "title": "No environment presets yet",
+        "description": "Environment presets describe the runtime needed for training, such as Docker images or venv package lists.",
+        "filteredTitle": "No matching environment presets",
+        "filteredDescription": "Adjust the search terms or reset the filters."
+      },
+      "pagination": {
+        "pageSummary": "Page {page} of {maxPage}",
+        "aria": "Environment preset pagination"
+      },
+      "errors": {
+        "load": "Failed to load environment presets. Try again later."
+      },
+      "confirm": {
+        "delete": "Deleting environment preset \"{name}\" requires approval. Submit the request?"
+      },
+      "messages": {
+        "saved": "Environment preset saved",
+        "deleted": "Environment preset deleted",
+        "deleteSubmitted": "Delete request submitted"
+      },
+      "kind": {
+        "docker": "Docker Image",
+        "venv": "Python venv"
+      },
+      "imageSources": {
+        "manual": "Manual upload",
+        "publicPull": "Public pull",
+        "dockerPush": "Docker Push",
+        "dockerBuild": "Docker Build"
+      }
+    },
+    "envPresetEdit": {
+      "title": {
+        "create": "Create Environment Preset",
+        "newVersion": "New Version - {name}"
+      },
+      "subtitle": {
+        "create": "Configure the training runtime and default dependencies",
+        "newVersion": "Add a new runtime version to the current environment preset"
+      },
+      "currentPreset": "Current Environment Preset",
+      "fields": {
+        "name": "Preset Name",
+        "preset": "Environment Preset",
+        "kind": "Runtime Type",
+        "containerImageManager": "Container Image Registry",
+        "dockerImage": "Docker Image Reference",
+        "runtime": "Runtime",
+        "framework": "Training Framework",
+        "description": "Version Description",
+        "environmentVariableNames": "Environment Variable Names",
+        "pythonVersion": "Python Version",
+        "architecture": "Target Architecture",
+        "platform": "Target Platform",
+        "cudaVersion": "CUDA Version",
+        "uploadRequirements": "Upload requirements.txt",
+        "requirements": "requirements.txt",
+        "securityIsolation": "Security Isolation",
+        "allowInsecureFallback": "Allow setpriv fallback when systemd-run is missing"
+      },
+      "placeholders": {
+        "name": "Enter preset name",
+        "dockerImage": "Select an image to fill this field",
+        "runtime": "For example, nvidia",
+        "pythonVersion": "For example, 3.11",
+        "architecture": "For example, x86_64",
+        "platform": "For example, linux",
+        "cudaVersion": "For example, 12.4",
+        "requirements": "torch==2.2.2\ntransformers==4.41.2",
+        "description": "Describe supported jobs, key dependencies, or runtime notes",
+        "environmentVariableNames": "One name per line, for example HF_HOME"
+      },
+      "unknownArchitecture": "Unknown architecture",
+      "kinds": {
+        "docker": "Docker Container",
+        "venv": "Python venv"
+      },
+      "frameworks": {
+        "pytorch": "PyTorch",
+        "tensorflow": "TensorFlow",
+        "jax": "JAX",
+        "mindspore": "MindSpore",
+        "other": "Other"
+      },
+      "sections": {
+        "dockerAria": "Docker Configuration",
+        "containerImage": "Container Image",
+        "venvAria": "Python venv Configuration",
+        "metadataAria": "Version Metadata",
+        "metadata": "Version Metadata"
+      },
+      "hints": {
+        "containerImage": "Select a published image from the host catalog; its reference and digest are supplied by the catalog.",
+        "dockerImageReadonly": "This value comes from the published image catalog and cannot be edited manually.",
+        "metadata": "Saved with the immutable version for identification in lists and details; runtime settings remain owned by the runner configuration.",
+        "environmentVariableNames": "Register names only; do not enter secret values.",
+        "venv": "Define the runtime platform, Python version, and requirements.txt content.",
+        "insecureFallback": "Disabled by default. When enabled, only project admins or owners may save it, and the node cannot provide cgroup-level CPU, memory, PID, or disk isolation."
+      },
+      "actions": {
+        "refreshImages": "Refresh Images",
+        "buildImage": "Build New Image",
+        "retryImages": "Retry",
+        "save": "Save Preset"
+      },
+      "empty": {
+        "images": "No published images are available. Publish one in Container Image Management first."
+      },
+      "errors": {
+        "imagesLoad": "The image catalog could not be loaded. Try again."
+      },
+      "validation": {
+        "nameRequired": "Name is required",
+        "imageRequired": "Select a published image",
+        "pythonVersionRequired": "Python version is required",
+        "requirementsRequired": "requirements.txt is required",
+        "environmentVariableNamesInvalid": "Names may contain letters, numbers, and underscores, and cannot start with a number"
+      }
+    },
+    "envPresetVersions": {
+      "loading": "Loading versions...",
+      "empty": "This preset has no versions yet",
+      "emptyDescription": "No version description",
+      "emptyEnvironmentVariables": "No environment variable names declared",
+      "eyebrow": "Environment Preset Details",
+      "referencedWarning": "Referenced by {count} training job(s). Versions are immutable; to change the configuration, create and publish a new version.",
+      "immutableHint": "Environment preset versions are immutable. Publish a new version to change the configuration; versions referenced by training jobs cannot be deleted.",
+      "versionLabel": "v{version}",
+      "requirementsSummary": "{count} requirements.txt dependencies configured",
+      "aria": {
+        "label": "Environment preset version details",
+        "versionList": "Version list"
+      },
+      "placeholder": {
+        "selectPreset": "Select an environment preset from the list to view its versions"
+      },
+      "sections": {
+        "versions": "Versions",
+        "basicInfo": "Basic information",
+        "selectedVersion": "Viewing",
+        "description": "Version Description",
+        "environmentVariables": "Environment Variables"
+      },
+      "fields": {
+        "framework": "Training Framework",
+        "imageSource": "Image Source",
+        "containerImage": "Container Image",
+        "imageDigest": "Image Digest",
+        "runtime": "Runtime",
+        "pythonVersion": "Python Version",
+        "platform": "Target Platform",
+        "architecture": "Target Architecture",
+        "cudaVersion": "CUDA Version",
+        "createdAt": "Created At",
+        "requirements": "Dependencies"
+      },
+      "actions": {
+        "publishVersion": "Publish New Version",
+        "copy": "Copy This Version",
+        "retry": "Retry",
+        "buildWheelhouse": "Build wheel cache",
+        "delete": "Delete version",
+        "more": "More version actions"
+      },
+      "kinds": {
+        "docker": "Docker Container",
+        "venv": "Python venv",
+        "unknown": "Unknown runtime"
+      },
+      "imageSources": {
+        "manual": "Manual upload",
+        "publicPull": "Public pull",
+        "dockerPush": "Docker Push",
+        "dockerBuild": "Docker Build"
+      },
+      "errors": {
+        "load": "The versions could not be loaded. Try again."
+      },
+      "wheelhouse": {
+        "ready": "Cached",
+        "building": "Building",
+        "pending": "Pending",
+        "failed": "Failed",
+        "notBuilt": "Not Built"
+      },
+      "confirm": {
+        "delete": "Deleting version \"{version}\" requires approval. Submit the request?"
+      },
+      "messages": {
+        "deleted": "Version deleted",
+        "deleteSubmitted": "Delete request submitted",
+        "buildSubmitted": "Wheel cache build submitted"
+      }
+    },
+    "projectPool": {
+      "title": "Resource Pool Configuration",
+      "budgetSource": "Resource quota owner: {source}",
+      "budgetSourceAdmin": "Administrator configuration",
+      "alerts": {
+        "overCommittedTitle": "Project pool is overcommitted",
+        "overCommittedBody": "Used plus reserved quota exceeds the total quota. New jobs cannot be submitted now; running jobs may continue. Increase the resource quota or wait for in-flight jobs to finish.",
+        "rejected": "The new quota is below used plus in-flight reserved quota, so the backend will reject the save. Set the quota to at least {minimum} GPU h.",
+        "willOverCommit": "The new quota is below used plus reserved ({hours} GPU h), so the project will be marked overcommitted.",
+        "willOverCommitShort": "This change will mark the project overcommitted",
+        "cleared": "The new quota covers used plus reserved quota and will clear the overcommitted state."
+      },
+      "metrics": {
+        "ariaLabel": "Resource pool usage",
+        "used": "Used",
+        "reserved": "In-flight Reserved",
+        "remaining": "Remaining"
+      },
+      "form": {
+        "totalLabel": "Pool Quota (GPU hours)"
+      },
+      "actions": {
+        "reset": "Reset",
+        "confirm": "Confirm"
+      },
+      "confirm": {
+        "title": "Confirm Quota Change",
+        "previous": "Previous quota",
+        "next": "New quota",
+        "unlimited": "Unlimited"
+      },
+      "validation": {
+        "required": "Quota is required",
+        "nonNegative": "Quota cannot be negative"
+      },
+      "hint": {
+        "committed": "Current used plus reserved: {hours} GPU h",
+        "default": "Adjust the total GPU capacity available to this project"
+      },
+      "messages": {
+        "updated": "Quota updated and audited"
+      }
+    },
+    "userPools": {
+      "title": "User Resource Pools",
+      "subtitle": "Review and adjust real monthly GPU hours, resource limits, and storage quotas.",
+      "empty": "No user resource pools",
+      "actions": {
+        "refresh": "Refresh",
+        "retry": "Retry",
+        "editQuota": "Edit Quota",
+        "resetQuota": "Reset Monthly Quota"
+      },
+      "headers": {
+        "username": "Username",
+        "monthlyQuota": "Monthly Quota",
+        "used": "Used",
+        "reserved": "Reserved",
+        "remaining": "Remaining",
+        "status": "Status",
+        "cpuCores": "CPU Cores",
+        "cpuModel": "CPU Model",
+        "memoryGb": "Memory",
+        "storageGb": "Storage",
+        "runnerKind": "Runner",
+        "actions": "Actions"
+      },
+      "status": {
+        "unlimited": "Unlimited",
+        "limited": "Limited",
+        "notLimited": "No limit",
+        "unknownUser": "Unnamed user",
+        "unknownRunner": "Unknown runtime"
+      },
+      "edit": {
+        "title": "Edit User Quota",
+        "targetUser": "User {user}",
+        "unlimited": "Unlimited",
+        "monthlyQuota": "Monthly GPU-hour quota",
+        "quotaHint": "Must be no lower than used plus reserved",
+        "resourceLimits": "Resource Limits",
+        "cpuCoresLimit": "CPU core limit",
+        "cpuModelLimit": "CPU model",
+        "memoryGbLimit": "Memory limit (GB)",
+        "storageGbLimit": "Storage limit (GB)",
+        "runnerKindLimit": "Runner kind limit",
+        "runnerAny": "No limit",
+        "runnerDocker": "Docker",
+        "runnerVenv": "Venv"
+      },
+      "confirm": {
+        "reset": "Reset the monthly quota for user {user}?"
+      },
+      "messages": {
+        "invalidQuota": "Enter a non-negative quota, or enable unlimited",
+        "invalidResourceLimit": "Resource limits must be blank or non-negative numbers",
+        "loadFailed": "User resource pools could not be loaded. Try again.",
+        "operationFailed": "User quota could not be saved. Try again.",
+        "updated": "User quota updated",
+        "reset": "Quota reset"
+      }
+    },
+    "queue": {
+      "eyebrow": "Training Resources",
+      "title": "Scheduling Queue",
+      "description": "Review training jobs waiting, scheduling, or running.",
+      "breadcrumb": "Training Center",
+      "snapshotNote": "This is a scheduling snapshot and may be delayed; it is not a live runtime metric.",
+      "empty": "No scheduling queue entries",
+      "emptyFiltered": "No queue entries match the current filters",
+      "jobFallback": "Unnamed training job",
+    "filters": {
+      "label": "Queue filters",
+      "search": "Search entrypoint or project",
+      "project": "Project",
+      "state": "State",
+      "priority": "Priority",
+      "allProjects": "All projects",
+      "allStates": "All states",
+      "allPriorities": "All priorities",
+      "positivePriority": "Greater than 0",
+      "zeroPriority": "Equal to 0",
+      "negativePriority": "Less than 0",
+      "open": "Filters",
+      "close": "Hide filters"
+    },
+      "labels": {
+        "estimated": "Est."
+      },
+      "summary": {
+        "total": "Total",
+        "waiting": "Waiting",
+        "preparing": "Preparing",
+        "running": "Running",
+        "attention": "Needs attention"
+      },
+      "actions": {
+        "refresh": "Refresh",
+        "retry": "Retry",
+        "clearFilters": "Clear filters",
+        "viewDetail": "View details",
+        "closeDetail": "Close details",
+        "viewDetailAria": "View queue entry details",
+        "priority": "Priority",
+        "updatePriority": "Update priority",
+        "requeue": "Requeue",
+        "cancel": "Cancel"
+      },
+      "headers": {
+        "job": "Job",
+        "project": "Project / experiment",
+        "state": "State",
+        "position": "Position",
+        "priority": "Priority",
+        "requestGpu": "Requested GPU",
+        "wait": "Wait Time",
+        "estimatedWait": "Estimated Wait",
+        "reason": "Unscheduled Reason",
+        "attempts": "Attempts",
+        "submittedAt": "Submitted"
+      },
+      "states": {
+        "waiting": "Waiting",
+        "allocating": "Preparing",
+        "ready": "Preparing",
+        "dispatched": "Running",
+        "unknown": "Unknown status"
+      },
+      "duration": {
+        "seconds": "{seconds}s",
+        "minutesSeconds": "{minutes}m {seconds}s",
+        "minutes": "{minutes}m",
+        "hoursMinutes": "{hours}h {minutes}m",
+        "hours": "{hours}h"
+      },
+      "detail": {
+        "eyebrow": "Queue job",
+        "scheduling": "Scheduling details",
+        "noReason": "No scheduling explanation",
+        "resources": "Resource request",
+        "gpu": "Requested GPU",
+        "nodes": "Assigned nodes",
+        "nodeCount": "{count} nodes",
+        "visibleCapacity": "Visible GPU capacity",
+        "capacityLegend": "Free / total",
+        "noPools": "No visible resource pools",
+        "events": "Event trail",
+        "event": "Queue event",
+        "noEvents": "No events available",
+        "jobUnavailable": "Job details are temporarily unavailable; showing the queue snapshot only."
+      },
+      "errors": {
+        "loadFailed": "The scheduling queue could not be loaded. Try again."
+      },
+      "prompt": {
+        "priority": "Enter a new priority"
+      },
+      "dialogs": {
+        "priority": {
+          "title": "Adjust queue priority",
+          "description": "Set the queue priority for {jobTitle}. Higher values run first."
+        },
+        "requeue": {
+          "title": "Requeue",
+          "description": "Requeue {jobTitle} and run resource matching again."
+        },
+        "cancel": {
+          "title": "Cancel scheduled job",
+          "description": "Cancel the queue entry for {jobTitle}."
+        }
+      },
+      "confirm": {
+        "requeue": "Requeue this job?",
+        "cancel": "Cancel this queue entry?",
+        "cancel_warning": "After cancellation, the job will no longer participate in scheduling."
+      },
+      "messages": {
+        "priorityUpdated": "Priority updated",
+        "invalidPriority": "Priority must be numeric",
+        "requeued": "Queue entry requeued",
+        "cancelled": "Queue entry cancelled"
+      }
+    },
+    "alerts": {
+      "title": "Alert Center",
+      "subtitle": "Review training alerts in a project and handle alerts that are still active.",
+      "unknownProject": "Unnamed project",
+      "listTitle": "Alerts",
+      "listAria": "Alert list",
+      "total": "{count} total",
+      "actions": {
+        "refresh": "Refresh",
+        "retry": "Retry",
+        "viewDetail": "View Details",
+        "resolve": "Resolve Manually",
+        "resetFilters": "Reset"
+      },
+      "filters": {
+        "project": "Project",
+        "status": "Status",
+        "level": "Level",
+        "type": "Type"
+      },
+      "status": {
+        "active": "Active",
+        "resolved": "Resolved",
+        "unknown": "Unknown status"
+      },
+      "levels": {
+        "info": "Info",
+        "warning": "Warning",
+        "error": "Error",
+        "success": "Success",
+        "unknown": "Unknown level"
+      },
+      "headers": {
+        "level": "Level",
+        "status": "Status",
+        "type": "Type",
+        "title": "Title",
+        "lastSeen": "Last Seen",
+        "actions": "Actions"
+      },
+      "empty": {
+        "selectProject": "Select a project to view alerts.",
+        "loadProjects": "Unable to load accessible projects. Try again.",
+        "loadAlerts": "Unable to load alerts. Try again later.",
+        "noProjectsTitle": "No accessible training projects",
+        "noProjectsDescription": "Create a project or join one to review its alerts here.",
+        "noRecords": "No alerts",
+        "filtered": "No alerts match the current filters."
+      },
+      "detail": {
+        "aria": "Alert details",
+        "emptyTitle": "Select an alert to view its details",
+        "emptyDescription": "Details show the alert's actual status and timestamps.",
+        "type": "Alert Type",
+        "entityId": "Entity ID",
+        "status": "Status",
+        "firstSeen": "First Seen",
+        "lastSeen": "Last Seen",
+        "resolvedAt": "Resolved At",
+        "job": "Related Job",
+        "content": "Details",
+        "payload": "Payload"
+      },
+      "pagination": {
+        "pageSummary": "Page {page} of {maxPage}",
+        "aria": "Alert pagination"
+      },
+      "types": {
+        "unknown": "Unknown alert type",
+        "gpuLowUtilization": "Low GPU Utilization",
+        "jobSubmitted": "Job Submitted",
+        "jobStarted": "Job Started",
+        "jobCompleted": "Job Completed",
+        "jobFailed": "Job Failed",
+        "jobCancelled": "Job Cancelled",
+        "jobSettled": "Job Resource Status Updated",
+        "jobDiagnosisUpdated": "Job Diagnosis Updated",
+        "jobNoLogs": "No Logs",
+        "jobMetricsStalled": "Metrics Stalled",
+        "queueWaitOverdue": "Queue Wait Overdue",
+        "gangSchedulingFailed": "Gang Scheduling Failed",
+        "nodeOffline": "Node Offline",
+        "nodeDrained": "Node Drained",
+        "retryExhausted": "Retry Exhausted",
+        "projectNearExhausted": "Project Resource Quota Nearly Exhausted",
+        "projectOverCommitted": "Project Resource Quota Overcommitted",
+        "userNearExhausted": "User Resource Quota Nearly Exhausted",
+        "userOverQuota": "User Resource Quota Overcommitted"
+      },
+      "confirm": {
+        "resolve": "Resolve alert \"{title}\" manually?"
+      },
+      "messages": {
+        "resolved": "Alert resolved"
+      }
+    },
+    "gpuPools": {
+      "eyebrow": "Training Resources",
+      "title": "GPU Resource Pools",
+      "empty": "No resource pools",
+      "summary": {
+        "active": "Active {count}",
+        "capacity": "Capacity Snapshot"
+      },
+      "actions": {
+        "refresh": "Refresh",
+        "create": "Create Pool",
+        "apply": "Apply",
+        "edit": "Edit",
+        "delete": "Delete"
+      },
+      "headers": {
+        "name": "Name",
+        "architecture": "Architecture",
+        "totalCapacity": "Total Capacity",
+        "idle": "Idle",
+        "activeAllocations": "Active Allocations",
+        "members": "Members",
+        "enabled": "Enabled"
+      },
+      "allocationHeaders": {
+        "job": "Job",
+        "node": "Node",
+        "state": "State",
+        "reservedAt": "Reserved At"
+      },
+      "deviceState": {
+        "title": "Node/GPU State",
+        "nodeUuid": "Node UUID",
+        "gpuId": "GPU ID (empty for whole node)",
+        "state": "State"
+      },
+      "deviceStates": {
+        "drain": "Drain",
+        "online": "Online",
+        "offline": "Offline"
+      },
+      "status": {
+        "enabled": "Enabled",
+        "disabled": "Disabled"
+      },
+      "editor": {
+        "createTitle": "Create Resource Pool",
+        "editTitle": "Edit Resource Pool",
+        "slug": "Pool Key",
+        "slugHint": "Used by API and scheduling references. Letters, numbers, underscores, and hyphens only.",
+        "name": "Name",
+        "description": "Description",
+        "enabled": "Enable Scheduling",
+        "homogeneousRule": "A resource pool can only contain members with the same GPU vendor, architecture, generation, and SDK family. The scheduler validates this on save.",
+        "nodeMembers": "Whole-Node Members",
+        "nodeHint": "Search node UUIDs. Press Enter to add a new node.",
+        "deviceMembers": "Specific GPU Members",
+        "deviceHint": "Search node_uuid,accelerator_id. Press Enter to add a new GPU."
+      },
+      "allocations": {
+        "title": "Active Allocations: {pool}"
+      },
+      "messages": {
+        "memberRequired": "Add at least one whole node or one specific GPU",
+        "saved": "Resource pool saved",
+        "deleted": "Resource pool deleted",
+        "adminRequired": "Scheduler administrator permission is required",
+        "nodeRequired": "Enter a node UUID",
+        "stateUpdated": "State updated; affected {count} GPUs"
+      },
+      "confirm": {
+        "delete": "Delete GPU resource pool \"{name}\"?"
+      }
+    },
+    "runList": {
+      "title": "Run Tracking",
+      "subtitle": "Review runs for this experiment and compare real metrics in read-only mode.",
+      "empty": "No tracking runs yet",
+      "emptyHint": "Runs appear here after the SDK or Runner writes them.",
+      "emptyFiltered": "No runs match the current filters",
+      "emptyFilteredHint": "Clear the filters to view all runs for this experiment.",
+      "context": {
+        "experiment": "Experiment",
+        "currentExperiment": "Current experiment"
+      },
+      "toolbar": {
+        "search": "Search Run name or tag",
+        "searchPlaceholder": "For example baseline or lr=0.001",
+        "compareMode": "Compare mode"
+      },
+      "aria": {
+        "toolbar": "Run toolbar",
+        "filters": "Run filters",
+        "list": "Run list"
+      },
+    "listCount": "{count} Runs",
+      "unnamed": "Unnamed run",
+      "actions": {
+        "back": "Back to experiment",
+        "refresh": "Refresh",
+        "open": "Open Run details"
+      },
+      "filters": {
+        "status": "Status",
+        "framework": "Framework",
+        "reset": "Reset"
+      },
+      "headers": {
+        "name": "Run name",
+        "status": "Status",
+        "framework": "Framework",
+        "source": "Source",
+        "tags": "Tags",
+        "startedAt": "Started at",
+        "duration": "Duration",
+        "actions": "Actions"
+      },
+      "selection": {
+        "selected": "{count} selected",
+        "selectAll": "Select runs in the current list",
+        "selectRun": "Select {name}",
+        "limit": "You can select up to 12 runs"
+      },
+      "pagination": {
+        "showing": "Showing {from}-{to} of {total}"
+      },
+      "duration": {
+        "hms": "{hours}h {minutes}m",
+        "ms": "{minutes}m {seconds}s"
+      },
+      "comparison": {
+        "title": "Run comparison",
+        "titleCount": "Compare {count} runs",
+        "readOnly": "Read-only comparison from the Tracking API",
+        "clear": "Clear comparison",
+        "selectHint": "Select at least 2 runs to compare",
+        "selectDescription": "The panel shows parameters, tags, and real metric series.",
+        "params": "Parameter differences",
+        "fields": "fields",
+        "parameter": "Parameter",
+        "tags": "Tags",
+        "metrics": "Metric history",
+        "summary": "Metric summary",
+        "metric": "Metric",
+        "best": "Best",
+        "minimize": "Lower is better",
+        "maximize": "Higher is better",
+        "openRun": "View Run details",
+        "loadFailed": "Unable to load the Run comparison. Please retry."
+      },
+      "statuses": {
+        "running": "Running",
+        "finished": "Completed",
+        "failed": "Failed",
+        "cancelled": "Cancelled",
+        "killed": "Terminated",
+        "unknown": "Unknown status"
+      },
+      "frameworks": {
+        "pytorch": "PyTorch",
+        "tensorflow": "TensorFlow",
+        "sklearn": "scikit-learn",
+        "hfTrainer": "Hugging Face Trainer",
+        "lightning": "PyTorch Lightning",
+        "rllib": "Ray RLlib",
+        "yolo": "YOLO"
+      },
+      "errors": {
+        "experimentUnavailable": "Unable to load experiment information",
+        "loadFailed": "Unable to load tracking runs. Please try again later."
+      }
+    },
+    "runDetail": {
+      "title": "Run details",
+      "actions": {
+        "back": "Back",
+        "refresh": "Refresh"
+      },
+      "meta": "Metadata",
+      "source": "Source",
+      "framework": "Framework",
+      "job": "Linked job",
+      "attempt": "Execution attempt",
+      "startedAt": "Started at",
+      "endedAt": "Ended at",
+      "params": "Parameters",
+      "tags": "Tags",
+      "metricSummary": "Latest {value} @ step {step} · {count} samples",
+      "unnamed": "Unnamed run",
+      "rank": "Rank {rank}",
+      "openLinkedJob": "Open linked training job",
+      "attemptSummary": "Attempt {attempt} · {runner} · {state}",
+      "exitCode": "Exit code: {code}",
+      "artifact": "Unnamed artifact",
+      "datasetVersion": "Dataset version",
+      "datasetVersionUnavailable": "No slice information provided",
+      "runnerKinds": {
+        "docker": "Docker",
+        "venv": "Python venv",
+        "unknown": "Runtime environment"
+      },
+      "datasetRoles": {
+        "train": "Training",
+        "validation": "Validation",
+        "val": "Validation",
+        "test": "Test",
+        "inference": "Inference",
+        "unknown": "Dataset role"
+      },
+      "sources": {
+        "sdk": "SDK",
+        "runner": "Runner",
+        "manual": "Manual",
+        "framework": "Framework",
+        "framework_epoch": "Framework epoch",
+        "framework_eval": "Framework evaluation",
+        "framework_final": "Framework final result",
+        "tensorboard": "TensorBoard",
+        "log_parser": "Log parser",
+        "unknown": "Controlled source"
+      },
+      "artifactKinds": {
+        "checkpoint": "Checkpoint",
+        "model": "Model",
+        "metric": "Metric",
+        "log": "Log",
+        "tensorboard": "TensorBoard",
+        "archive": "Archive",
+        "other": "Other",
+        "unknown": "Artifact"
+      },
+      "tabs": {
+        "metrics": "Metrics",
+        "params": "Parameters & Tags",
+        "artifacts": "Artifacts",
+        "datasets": "Input datasets"
+      }
+    },
+    "runMetrics": {
+      "metric": "Metric",
+      "rank": "Rank",
+      "smooth": "Smooth",
+      "allRanks": "All",
+      "empty": "No metric data",
+      "errors": {
+        "loadFailed": "Unable to load metric data. Please retry."
+      }
+    },
+    "runSearch": {
+      "title": "Run Search",
+      "structuredMode": "Structured filters",
+      "dslMode": "Legacy DSL",
+      "searchAction": "Search",
+      "experimentSelect": "Experiment",
+      "experimentId": "Experiment ID",
+      "unnamedExperiment": "Unnamed experiment {number}",
+      "statuses": "Statuses (comma-separated)",
+      "frameworks": "Frameworks (comma-separated)",
+      "names": "Run names (comma-separated)",
+      "filterKey": "Key",
+      "filterValue": "Value",
+      "operator": "Operator",
+      "aggregation": "Aggregation",
+      "metricName": "Metric name",
+      "tags": "Tag filters",
+      "addFilter": "Add filter",
+      "likeHint": "like supports only * and ? wildcards; raw regular expressions are not executed",
+      "datasetFilters": "Dataset filters",
+      "datasetVersionSelect": "Dataset version",
+      "versionFallback": "Version {number}",
+      "datasetVersionIds": "Dataset version IDs (comma-separated)",
+      "datasetRoles": "Dataset roles (comma-separated)",
+      "datasetSliceRefs": "Slice references (comma-separated)",
+      "modelFilters": "Model filters",
+      "modelVersionSelect": "Model version",
+      "registeredModelSelect": "Registered model",
+      "unnamedModel": "Unnamed model {number}",
+      "modelVersionIds": "Model version IDs (comma-separated)",
+      "registeredModelIds": "Registered model IDs (comma-separated)",
+      "modelStages": "Model stages",
+      "duplicateFilter": "Duplicate filter key: {key}",
+      "invalidMetricValue": "Metric {key} must be numeric",
+      "experimentsLoadFailed": "Failed to load experiment filter options",
+      "datasetsLoadFailed": "Failed to load dataset filter options",
+      "datasetVersionsLoadFailed": "Some dataset version filter options failed to load",
+      "modelsLoadFailed": "Failed to load model filter options",
+      "modelVersionsLoadFailed": "Some model version filter options failed to load",
+      "queryLabel": "Search DSL",
+      "queryPlaceholder": "status = \"running\" and param.lr > 0.001",
+      "queryHint": "Fields: status, framework, source, name, tag.<key>, param.<key>, metric.<name>.min/max/last",
+      "empty": "Enter a query and click search",
+      "total": "Total",
+      "runs": "runs",
+      "savedViews": "Saved Views",
+      "compare": "Compare",
+      "compareTitle": "Run Comparison",
+      "runName": "Name",
+      "unnamedRun": "Unnamed run {number}",
+      "params": "Parameters",
+      "paramKey": "Parameter",
+      "metrics": "Metric Rankings",
+      "savedViewsTitle": "Saved Search Views",
+      "noQuery": "No query",
+      "noSavedViews": "No saved views",
+      "viewName": "View name",
+      "shared": "Share with project members",
+      "saveView": "Save current search",
+      "comparisonSets": "Comparison Sets",
+      "comparisonSetsTitle": "Saved Run Comparison Sets",
+      "noComparisonSets": "No comparison sets",
+      "comparisonSetName": "Comparison set name",
+      "saveComparisonSet": "Save current comparison",
+      "visualize": "Visualize",
+      "visualizeTitle": "Run visualization data",
+      "selectedRuns": "Selected runs",
+      "matchingRuns": "Matching runs",
+      "countRuns": "Count runs",
+      "parallelCoordinates": "Parallel coordinates",
+      "xAxis": "X axis",
+      "yAxis": "Y axis",
+      "colorBy": "Color by",
+      "scatter": "Scatter plot",
+      "visualizeNeedRuns": "Select at least two runs, or search first and use the current page results.",
+      "parallelPreview": "Parallel coordinates data preview",
+      "scatterPreview": "Scatter data preview"
+    },
+    "reports": {
+      "title": "Experiment Reports",
+      "generate": "Generate Report",
+      "generateTitle": "Generate Experiment Report",
+      "detailTitle": "Report Detail",
+      "detailEmpty": "No report content to display",
+      "empty": "No reports",
+      "formTitle": "Report title",
+      "formRuns": "Runs to compare (optional)",
+      "formRunsHint": "Only runs visible in the current project are listed",
+      "formRunIds": "Run IDs (comma-separated)",
+      "formRunIdsPlaceholder": "run-id-1, run-id-2",
+      "formMetricNames": "Metric names (comma-separated, optional)",
+      "formMaxPoints": "Max points per series",
+      "headers": {
+        "title": "Title",
+        "size": "Size",
+        "createdAt": "Created At"
+      },
+      "actions": {
+        "view": "View report",
+        "delete": "Delete report"
+      },
+      "errors": {
+        "loadFailed": "Unable to load experiment reports. Please try again later.",
+        "runsLoadFailed": "Unable to load runs for comparison. Please try again later.",
+        "detailLoadFailed": "Unable to load report content. Please try again.",
+        "deleteFailed": "Unable to delete the report. Please try again.",
+        "generateFailed": "Unable to generate the report. Please try again."
+      },
+      "confirmDeleteTitle": "Delete experiment report",
+      "confirmDelete": "The report cannot be recovered after deletion. Continue?"
+    },
+    "archives": {
+      "title": "Experiment Archives",
+      "empty": "No experiment archives",
+      "detailTitle": "Archive Detail",
+      "detailEmpty": "No archive content to display",
+      "status": "Archive status",
+      "completed": "Completed",
+      "objectKey": "Object Key",
+      "size": "Size",
+      "archivedAt": "Archived At",
+      "actions": {
+        "view": "View archive"
+      },
+      "errors": {
+        "loadFailed": "Unable to load experiment archives. Please try again later.",
+        "detailLoadFailed": "Unable to load archive details. Please try again."
+      }
+    },
+    "reportWorkspace": {
+      "breadcrumb": "Training Projects / Experiment Reports",
+      "breadcrumbWithExperiment": "Training Projects / {experiment} / Experiment Reports",
+      "generatedStatus": "Generated",
+      "readOnlyLabel": "Read-only report snapshot",
+      "readOnlyToolbar": "Read-only editing toolbar",
+      "bodyFormat": "Body",
+      "toolbar": {
+        "bold": "Bold",
+        "italic": "Italic",
+        "underline": "Underline",
+        "bulletedList": "Bulleted list",
+        "numberedList": "Numbered list",
+        "align": "Align",
+        "link": "Link",
+        "image": "Image",
+        "table": "Table",
+        "quote": "Quote",
+        "fullscreen": "Fullscreen"
+      },
+      "rawAction": "View raw Markdown",
+      "switchReport": "Switch report",
+      "outline": "Report outline",
+      "emptyTitle": "No experiment reports yet",
+      "emptyDescription": "Reports are generated from authorized experiment, Run, and metric snapshots in this project.",
+      "snapshotInvalid": "The report snapshot could not be parsed. Check the raw response or try again later.",
+      "attributes": "Report properties",
+      "reportTitle": "Report name",
+      "status": "Report status",
+      "visibility": "Visibility",
+      "projectMembers": "Authorized project members",
+      "includedRuns": "Included runs",
+      "noRuns": "No Run comparison was saved.",
+      "checksum": "Checksum",
+      "generatedAt": "Generated at",
+      "format": "Format",
+      "size": "Size",
+      "experimentSection": "Experiment information",
+      "experimentName": "Experiment name",
+      "projectScope": "Current project report",
+      "source": "Data source",
+      "trackingSnapshot": "Tracking Run snapshot",
+      "reportGenerator": "Training Core report generator",
+      "metricCount": "Compared metrics",
+      "comparisonSection": "Run comparison",
+      "comparisonHint": "The following content comes from the Run, parameter, tag, and metric snapshot saved when the report was generated.",
+      "metric": "Metric",
+      "bestRun": "Best run",
+      "noComparison": "This report has no saved Run comparison data.",
+      "chartsSection": "Training curves",
+      "chartPoints": "Final values come from real Tracking metric samples.",
+      "noMetricPoints": "This metric has no numeric samples to plot.",
+      "noCharts": "No metric curves are available to plot.",
+      "parametersSection": "Parameters and tags",
+      "parameters": "Parameters",
+      "tags": "Tags",
+      "noParameters": "This report has no saved parameter or tag comparison data.",
+      "resultSection": "Result summary",
+      "bestMetricFact": "The best Run for {metric} is {run}, with a final value of {value}.",
+      "noResultFacts": "This report has no structured metric results; the raw Markdown remains available.",
+      "rawSection": "Raw content",
+      "overviewWithMetrics": "This report saved {metrics} metric comparisons for {runs} Runs for later review.",
+      "overviewWithoutMetrics": "This report was generated from authorized project data by Training Core. The content and structured snapshot are read-only.",
+      "notAvailable": "—",
+      "sections": {
+        "summary": "Summary",
+        "experiment": "Experiment",
+        "comparison": "Run comparison",
+        "charts": "Training curves",
+        "parameters": "Parameters and tags",
+        "result": "Result summary",
+        "raw": "Raw content"
+      }
+    },
+    "modelRegistry": {
+      "breadcrumb": "Training / Projects / Model Registry",
+      "breadcrumbRoot": "Training projects",
+      "breadcrumbProjectFallback": "Current project",
+      "breadcrumbCurrent": "Model Registry",
+      "title": "Model Registry",
+      "titleTablet": "Register model",
+      "subtitle": "Manage, version, and trace machine-learning model artifacts",
+      "subtitleDesktop": "Trace model versions from registered training artifacts",
+      "subtitleHint": "Model versions, stages, and artifact information come from the real registry contract.",
+      "create": "Register Model",
+      "createTitle": "Register New Model",
+      "formName": "Model name",
+      "formDescription": "Description",
+      "archived": "Archived",
+      "active": "Active",
+      "promotionRequests": "Model Promotion Approvals",
+      "noPromotionRequests": "No promotion requests",
+      "transition": "Stage transition",
+      "reason": "Reason",
+      "requester": "Requester",
+      "approve": "Approve",
+      "reject": "Reject",
+      "rejectedByReviewer": "Rejected by reviewer",
+      "empty": "No registered models",
+      "modelName": "Model Name",
+      "taskType": "Task Type",
+      "latestVersion": "Latest Version",
+      "updatedAt": "Updated At",
+      "version": "Version",
+      "stage": "Stage",
+      "status": "Status",
+      "createdAt": "Created At",
+      "aliases": "Aliases",
+      "addVersion": "Add Version",
+      "createVersionTitle": "Create Model Version",
+      "formVersionDesc": "Version description",
+      "sourceSection": "Source binding (optional)",
+      "sourceSectionHint": "Choose a real project training job, Tracking Run, or model artifact. Unselected sources stay unlinked; internal IDs are never shown.",
+      "sourceOptional": "No source binding",
+      "sourceJobFallback": "Project training job",
+      "sourceRunFallback": "Project Tracking Run",
+      "sourcePreview": "Traceable context from the selected job",
+      "sourceArtifactNeedsJob": "Select a source training job first",
+      "noVersions": "No versions",
+      "versionDetails": "Version details",
+      "downloadVersion": "Download artifact",
+      "versionPanelTitle": "Model version v{version}",
+      "objectKey": "Object key",
+      "description": "Description",
+      "signature": "Model signature",
+      "signatureInputs": "Inputs JSON",
+      "signatureOutputs": "Outputs JSON",
+      "signatureParams": "Params JSON",
+      "examplesArtifactId": "Example Artifact ID",
+      "modelCard": "Model card",
+      "modelCardBody": "Body Markdown",
+      "modelCardRisks": "Risks JSON",
+      "modelCardIntendedUse": "Intended Use JSON",
+      "modelCardLimitations": "Limitations JSON",
+      "signatureSaved": "Model signature saved",
+      "cardSaved": "Model card saved",
+      "jsonArrayRequired": "{field} must be a JSON array",
+      "jsonObjectArrayRequired": "Each item in {field} must be an object",
+      "jsonObjectRequired": "{field} must be a JSON object",
+      "search": "Search model name or owner",
+      "noSearchResults": "No matching models",
+      "filters": { "stage": "Filter by stage", "all": "All stages" },
+      "visibility": "Visibility",
+      "visibilityOptions": { "private": "Creator only", "project": "Project members", "public": "Public", "unknown": "Unknown visibility" },
+      "actions": { "open": "Open model details", "delete": "Delete model", "close": "Close model details", "collapse": "Collapse model details", "closeVersion": "Close version details", "removeField": "Remove field" },
+      "selectModelTitle": "Select a model",
+      "selectModelHint": "Open the right-side detail panel to inspect versions and lifecycle.",
+      "lifecycle": "Lifecycle",
+      "versions": "Versions",
+      "versionHistory": "Version history",
+      "versionUnavailable": "Version unavailable",
+      "stageOptions": { "none": "Draft", "dev": "Development", "staging": "Staging", "prod": "Production", "archived": "Archived", "unknown": "Unknown stage" },
+      "stageDescriptions": { "none": "Draft", "dev": "In development", "staging": "Testing", "prod": "In production", "archived": "Archived" },
+      "statusOptions": { "draft": "Draft", "pending_review": "Pending review", "approved": "Approved", "rejected": "Rejected", "archived": "Archived", "unknown": "Unknown status" },
+      "promotionStates": { "pending": "Pending", "approved": "Approved", "rejected": "Rejected", "expired": "Expired", "unavailable": "Unavailable", "unknown": "Unknown approval status" },
+      "noActions": "No actions",
+      "noAliases": "No aliases",
+      "downloadAvailable": "A downloadable artifact is attached to this version",
+      "exampleArtifactLinked": "Example artifact linked",
+      "signatureHint": "Describe inputs, outputs, and parameters as fields; raw JSON editing is not required.",
+      "inputs": "Inputs",
+      "outputs": "Outputs",
+      "parameters": "Parameters",
+      "fieldName": "Field name",
+      "dtype": "Data type",
+      "shape": "Shape (comma-separated; * means dynamic)",
+      "parameterName": "Parameter name",
+      "parameterValue": "Parameter value",
+      "addField": "Add field",
+      "addParameter": "Add parameter",
+      "addEntry": "Add entry",
+      "risks": "Risks",
+      "intendedUse": "Intended use",
+      "limitations": "Limitations",
+      "structuredValue": "Structured value (managed by SDK)",
+      "input": "Input",
+      "output": "Output",
+      "invalidShape": "Shape must contain non-negative integers or dynamic dimensions",
+      "fieldNameRequired": "{kind} field name is required",
+      "paramNameRequired": "Parameter name is required",
+      "intendedUseNameRequired": "Intended-use name is required",
+      "signatureInvalid": "Model signature fields are invalid",
+      "cardInvalid": "Model card fields are invalid",
+      "formDescriptionHint": "Describe the model purpose or training source; do not enter internal IDs.",
+      "formVersionHint": "The version source is linked by the real artifact flow; no internal ID is required here.",
+      "versionSourceHint": "Source binding is optional; linked project jobs, Tracking Runs, and artifacts appear in the traceable version details.",
+      "versionInformation": "Version information",
+      "provenance": "Provenance (traceable)",
+      "provenanceMobile": "Provenance",
+      "sourceRun": "Source Run",
+      "sourceRunMobile": "Source task",
+      "primaryMetrics": "Primary metrics",
+      "sourceJob": "Source training job",
+      "sourceJobMobile": "Source task",
+      "sourceDataset": "Training dataset",
+      "sourceEnvironment": "Training environment",
+      "sourceEnvironmentMobile": "Training framework",
+      "sourceCodeSnapshot": "Code snapshot",
+      "sourceCodeSnapshotMobile": "Snapshot",
+      "sourceArtifact": "Source artifact",
+      "sourceModelVersion": "Source model version",
+      "sourceBound": "Linked",
+      "sourceNotBound": "Not linked",
+      "lineageRecorded": "Lineage information recorded",
+      "lineageNotRecorded": "No lineage information",
+      "modelArtifact": "Model artifact",
+      "modelArtifactMobile": "Model artifact",
+      "artifactReady": "Model artifact linked",
+      "artifactNotBound": "No model artifact linked",
+      "artifactVerified": "Verified",
+      "artifactName": "Model file",
+      "artifactSourceHint": "The download entry appears after the real training artifact flow completes.",
+      "evaluation": "Evaluation (validation set)",
+      "evaluationMobile": "Validation metrics",
+      "noEvaluations": "No validation metrics",
+      "evaluationStatus": "Evaluation status",
+      "owner": "Owner",
+      "registeredAt": "Registered at",
+      "registeredOn": "Registered",
+      "sourceOpen": "Open source job",
+      "promoteToProduction": "Promote to Production",
+      "rollbackToDraft": "Roll back to Draft",
+      "promoteCompact": "Promote",
+      "rollbackCompact": "Roll back",
+      "downloadCompact": "Download",
+      "sourceOpenCompact": "Open source job",
+      "modelCardSummary": "Model card (summary)",
+      "modelCardSummaryMobile": "Model Card",
+      "noModelCard": "No model card summary",
+      "approvalAudit": "Approval and audit",
+      "noApprovalAudit": "No approval records for this model",
+      "validation": { "nameRequired": "Model name is required" },
+      "messages": { "created": "Model registered", "deleted": "Model deleted", "versionCreated": "Model version created", "stageUpdated": "Model stage updated", "promotionSubmitted": "Promotion request submitted for approval", "signatureSaved": "Model signature saved", "cardSaved": "Model card saved" },
+      "confirmDeleteTitle": "Delete model",
+      "confirmDelete": "The model and its versions, aliases, and metadata cannot be recovered after deletion. Continue?",
+      "confirmDeleteAliasTitle": "Delete model alias",
+      "confirmDeleteAlias": "Deleting this alias will not delete the model version. Continue?",
+      "confirmApproveTitle": "Approve model promotion",
+      "confirmApprove": "The model stage will be updated as requested. Continue?",
+      "confirmRejectTitle": "Reject model promotion",
+      "confirmReject": "This promotion request will be closed as rejected. Continue?",
+      "errors": { "loadFailed": "Unable to load the model registry. Try again later.", "promotionsLoadFailed": "Unable to load promotion requests. Try again later.", "versionsLoadFailed": "Unable to load model versions. Try again later.", "versionDetailLoadFailed": "Unable to load model version details. Try again later.", "aliasesLoadFailed": "Unable to load model aliases. Try again later.", "createFailed": "Model registration failed. Check the input and try again.", "createVersionFailed": "Model version creation failed. Try again later.", "deleteFailed": "Model deletion failed. Try again later.", "deleteAliasFailed": "Model alias deletion failed. Try again later.", "downloadFailed": "Preparing the model artifact download failed. Try again later.", "saveSignatureFailed": "Saving the model signature failed. Refresh and try again.", "saveCardFailed": "Saving the model card failed. Refresh and try again.", "approveFailed": "Approving the promotion failed. Refresh and try again.", "rejectFailed": "Rejecting the promotion failed. Refresh and try again.", "sourcesLoadFailed": "Source jobs and Runs could not be loaded; you can still create an unlinked version.", "sourceArtifactsLoadFailed": "Source artifacts could not be loaded. Try again later." }
+    },
+    "hpo": {
+      "title": "Hyperparameter Search",
+      "breadcrumb": "Training / Hyperparameter Search",
+      "subtitle": "Create optimization studies to explore better hyperparameter combinations.",
+      "create": "Create Study",
+      "createTitle": "Create HPO Study",
+      "formName": "Study name",
+      "formExperiment": "Experiment",
+      "noExperiments": "Create an experiment in this project before creating an HPO study.",
+      "formStrategy": "Strategy",
+      "formObjective": "Objective metric",
+      "formDirection": "Direction",
+      "formMaxTrials": "Max trials",
+      "formMaxConcurrent": "Max concurrent",
+      "searchSpace": "Search space",
+      "parameterName": "Parameter name",
+      "parameterType": "Type",
+      "parameterValues": "Range or values",
+      "minimum": "Minimum",
+      "maximum": "Maximum",
+      "addParameter": "Add parameter",
+      "removeParameter": "Remove parameter",
+      "parameterTypes": {
+        "double": "Continuous",
+        "log": "Log continuous",
+        "int": "Integer",
+        "categorical": "Categorical"
+      },
+      "jobConfiguration": "Job configuration",
+      "entrypoint": "Entrypoint",
+      "trialGpuCount": "GPU count per trial",
+      "strategies": {
+        "random": "Random",
+        "grid": "Grid",
+        "asha": "ASHA",
+        "unknown": "Search strategy"
+      },
+      "directions": {
+        "minimize": "Minimize",
+        "maximize": "Maximize",
+        "unknown": "Optimization direction"
+      },
+      "states": {
+        "draft": "Draft",
+        "pending_approval": "Pending approval",
+        "running": "Running",
+        "paused": "Paused",
+        "completed": "Completed",
+        "failed": "Failed",
+        "cancelled": "Cancelled",
+        "unknown": "Unknown status"
+      },
+      "empty": "No HPO studies",
+      "emptyHint": "Create a study to see real trials and optimization results here.",
+      "noMatches": "No matching studies",
+      "noMatchesHint": "Adjust the search or state filter.",
+      "listTitle": "Optimization studies",
+      "listSummary": "{count} studies",
+      "searchPlaceholder": "Search study name",
+      "stateFilter": "Filter by state",
+      "stateAll": "All states",
+      "studyName": "Name",
+      "strategy": "Strategy",
+      "objective": "Metric",
+      "direction": "Direction",
+      "progress": "Progress",
+      "best": "Best",
+      "createdAt": "Created",
+      "trials": "Trials",
+      "state": "State",
+      "task": "Task",
+      "start": "Start",
+      "pause": "Pause",
+      "cancel": "Cancel",
+      "detail": "Detail",
+      "startSuccess": "Study started",
+      "pauseSuccess": "Study paused",
+      "cancelSuccess": "Study cancelled",
+      "actionSuccess": "Study status updated",
+      "ashaRungs": "Rungs",
+      "ashaDivisor": "Reduction factor",
+      "ashaInterval": "Rung interval",
+      "errors": {
+        "loadFailed": "Unable to load HPO studies. Try again.",
+        "experimentsLoadFailed": "Unable to load experiments. Try again.",
+        "createFailed": "Unable to create the HPO study. Check the fields and try again.",
+        "detailLoadFailed": "Unable to load study details. Try again.",
+        "trialsLoadFailed": "Unable to load trials. Try again.",
+        "actionFailed": "The study operation failed. Try again."
+      },
+      "cancelConfirm": {
+        "title": "Cancel HPO study",
+        "description": "Cancel “{name}”? This cannot be undone."
+      },
+      "detailPanel": {
+        "ariaLabel": "HPO study details",
+        "eyebrow": "Optimization study details",
+        "createdAt": "Created {value}",
+        "objective": "Metric: {value}",
+        "progress": "Trial progress",
+        "bestObjective": "Best {value}",
+        "currentTrial": "Current trial",
+        "none": "—",
+        "noActiveTrial": "No trial is currently running",
+        "concurrent": "Max concurrency",
+        "concurrentHint": "Actual scheduling limit",
+        "strategy": "Strategy: {value}",
+        "direction": "Direction: {value}",
+        "noSearchSpace": "No search space configured",
+        "unset": "Not set",
+        "asha": "Rungs / factor / interval",
+        "trialsSummary": "{count} trials",
+        "loadingTrials": "Loading trials…",
+        "trendTitle": "Metric trend · {value}",
+        "trendSubtitle": "Derived only from real trial objective values",
+        "trendAriaLabel": "Trial objective value trend",
+        "noTrendData": "At least two real trials with objective values are required to show a trend",
+        "noBestTrial": "No best trial yet",
+        "trialLabel": "Trial {no}",
+        "retry": "Retry"
+      },
+      "trialsTitle": "Trials",
+      "trialNo": "No.",
+      "params": "Parameters",
+      "objectiveValue": "Objective",
+      "rung": "Rung",
+      "pruned": "Pruned",
+      "noTrials": "No trials"
+    },
+    "datasetGovernance": {
+      "title": "Data Governance",
+      "currentVersion": "Current version",
+      "versionScope": "Version: {version}",
+      "profile": {
+        "title": "Dataset Profile",
+        "build": "Build Profile",
+        "rebuild": "Rebuild",
+        "status": {
+          "pending": "Building",
+          "completed": "Completed",
+          "failed": "Failed",
+          "unknown": "Unknown status"
+        },
+        "summary": "Summary",
+        "columns": "Columns",
+        "fileCount": "File Count",
+        "totalSize": "Total Size",
+        "mimeType": "MIME type",
+        "headers": {
+          "name": "Name",
+          "type": "Type",
+          "nullable": "Nullable",
+          "missing": "Missing rate",
+          "unique": "Unique values"
+        },
+        "empty": {
+          "title": "No Profile",
+          "text": "Click Build Profile to analyze the dataset version"
+        },
+        "loading": "Loading profile..."
+      },
+      "schema": {
+        "title": "Dataset Schema",
+        "infer": "Infer Schema",
+        "set": "Set Schema",
+        "inferred": "Inferred",
+        "manual": "Manual",
+        "hash": "Schema hash",
+        "fields": {
+          "title": "Field definition",
+          "hint": "Use the structured field editor to set names, types, and nullability.",
+          "name": "Field name",
+          "type": "Type",
+          "nullable": "Nullable",
+          "add": "Add field",
+          "remove": "Remove field",
+          "invalid": "Enter a unique field name and type for every field."
+        },
+        "fieldName": "Field Name",
+        "fieldType": "Type",
+        "nullable": "Nullable",
+        "empty": {
+          "title": "No Schema",
+          "text": "Click Infer Schema to auto-analyze, or set manually",
+          "readonlyText": "This account has read-only access. Ask a project administrator to add a Schema."
+        },
+        "loading": "Loading schema..."
+      },
+      "quality": {
+        "title": "Quality Rules",
+        "createRule": "Create Rule",
+        "runCheck": "Run Check",
+        "results": "Results",
+        "ruleName": "Rule Name",
+        "ruleType": "Rule Type",
+        "severity": "Severity",
+        "enabled": "Enabled",
+        "passed": "Passed",
+        "failed": "Failed",
+        "actualValue": "Actual",
+        "expectedValue": "Expected",
+        "headers": {
+          "name": "Name",
+          "type": "Type",
+          "severity": "Severity",
+          "enabled": "Enabled",
+          "passed": "Passed",
+          "actual": "Actual",
+          "expected": "Expected",
+          "message": "Message",
+          "checkedAt": "Checked at"
+        },
+        "states": {
+          "enabled": "Enabled",
+          "disabled": "Disabled"
+        },
+        "ruleTypes": {
+          "rowCountMin": "Minimum file count",
+          "rowCountMax": "Maximum file count",
+          "nullRatioThreshold": "Missing-value threshold",
+          "uniqueCheck": "Unique-value check",
+          "valueRange": "Value range",
+          "schemaMatch": "Schema exists",
+          "custom": "Custom rule",
+          "unknown": "Unknown rule type"
+        },
+        "severities": {
+          "info": "Info",
+          "warning": "Warning",
+          "error": "Error",
+          "blocker": "Blocking",
+          "unknown": "Unknown severity"
+        },
+        "config": {
+          "minimumFileCount": "Minimum file count",
+          "minimumFileCountHint": "The version must contain at least this many files.",
+          "maximumFileCount": "Maximum file count",
+          "maximumFileCountHint": "The version must not contain more than this many files.",
+          "column": "Column name",
+          "nullRatioThreshold": "Maximum missing-value ratio",
+          "nullRatioThresholdHint": "Enter a decimal from 0 to 1; for example, 0.05 means 5%.",
+          "expectedUnique": "Expected unique value count",
+          "expectedUniqueHint": "Leave blank to only require that the column has a unique value.",
+          "minimumValue": "Minimum allowed value",
+          "maximumValue": "Maximum allowed value",
+          "schemaMatchHint": "This rule checks whether the version already has a schema; no additional settings are required.",
+          "customHint": "Custom rules are evaluated by controlled backend code; this form does not accept free-form JSON."
+        },
+        "validation": {
+          "invalidConfig": "Complete the required rule settings."
+        },
+        "empty": {
+          "title": "No Quality Rules",
+          "text": "Create rules to automate data quality checks"
+        },
+        "loading": "Loading quality rules..."
+      },
+      "slice": {
+        "title": "Data Slices",
+        "create": "Create Slice",
+        "filterExpr": "Filter Expression",
+        "pathPrefix": "Path prefix",
+        "pathPrefixHint": "Enter a directory prefix such as train/; leave empty to include all files.",
+        "filterAll": "All files",
+        "filterPathPrefix": "Path prefix: {value}",
+        "filterConfigured": "Filter configured",
+        "sampleCount": "Sample Count",
+        "headers": {
+          "name": "Name",
+          "filter": "Filter",
+          "samples": "Samples",
+          "hash": "Content hash",
+          "created": "Created"
+        },
+        "empty": {
+          "title": "No Slices",
+          "text": "Create named slices to mark data subsets"
+        },
+        "loading": "Loading slices..."
+      },
+      "lineage": {
+        "title": "Data Lineage",
+        "nodes": "Nodes",
+        "edges": "Edges",
+        "depth": "Depth",
+        "sourceType": "Source Type",
+        "sourceId": "Source ID",
+        "scope": "Scope",
+        "projectScope": "Project Graph",
+        "datasetVersionScope": "Dataset Version",
+        "modelVersionScope": "Model Version",
+        "datasetVersionId": "Dataset Version ID",
+        "modelVersionId": "Model Version ID",
+        "projectContext": "Current project scope",
+        "sourceBound": "{source} selected from the detail page",
+        "sourceRequired": "Open lineage from the corresponding dataset or model detail page",
+        "nodeOrdinal": "{label} #{number}",
+        "metadataSummary": "{count} metadata entries",
+        "source": "Source",
+        "edge": "Edge",
+        "target": "Target",
+        "metadata": "Metadata",
+        "created": "Created",
+        "datasetVersion": "Dataset Version",
+        "trackingRun": "Tracking Run",
+        "artifact": "Artifact",
+        "modelVersion": "Model Version",
+        "unknownNode": "Lineage node",
+        "unknownEdge": "Lineage relationship",
+        "edgeTypes": {
+          "consumedBy": "Consumed by",
+          "producedBy": "Produced",
+          "registeredFrom": "Registered from",
+          "derivedFrom": "Derived from"
+        },
+        "empty": {
+          "title": "No Lineage",
+          "text": "Lineage will be materialized after tracking data is written"
+        },
+        "loading": "Loading lineage graph..."
+      },
+      "actions": {
+        "refresh": "Refresh",
+        "close": "Close",
+        "delete": "Delete",
+        "update": "Update"
+      },
+      "deleteConfirm": {
+        "title": "Confirm deletion",
+        "text": "This cannot be undone. Continue?",
+        "cancel": "Cancel",
+        "confirm": "Delete"
+      },
+      "messages": {
+        "buildSubmitted": "Profile build submitted",
+        "schemaInferSubmitted": "Schema inference submitted",
+        "qualityCheckSubmitted": "Quality check submitted",
+        "sliceCreated": "Slice created",
+        "sliceDeleted": "Slice deleted",
+        "ruleCreated": "Rule created",
+        "ruleUpdated": "Rule updated",
+        "ruleDeleted": "Rule deleted",
+        "schemaSet": "Schema set"
+      }
+    },
+    "pipelines": {
+      "title": "Pipelines",
+      "breadcrumb": "Training project / Pipelines",
+      "subtitle": "Orchestrate data preparation, training, evaluation, and model registration.",
+      "create": "Create Pipeline",
+      "noPipelines": "No pipelines",
+      "emptyHint": "Create a pipeline to see its real steps, runs, and validation results here.",
+      "searchPlaceholder": "Search pipeline name or description",
+      "stateFilter": "State",
+      "stateAll": "All states",
+      "running": "Running",
+      "triggerAll": "All triggers",
+      "invalid": "Invalid",
+      "valid": "Valid",
+      "version": "Version",
+      "versionValue": "v{value}",
+      "stepCount": "Steps",
+      "stepCountValue": "{count} steps",
+      "triggerMode": "Trigger",
+      "manual": "Manual",
+      "latestRun": "Latest run",
+      "result": "Latest result",
+      "owner": "Owner",
+      "ownerAll": "All owners",
+      "updatedAt": "Updated",
+      "updatedValue": "Updated {value}",
+      "none": "-",
+      "noDescription": "No description",
+      "noMatches": "No matching pipelines",
+      "noMatchesHint": "Adjust the search or state filter and try again.",
+      "tableAriaLabel": "Pipeline list",
+      "listSummary": "{count} pipelines",
+      "createdAt": "Created",
+      "run": "Run",
+      "delete": "Delete",
+      "detail": "Details",
+      "detailAriaLabel": "Pipeline details",
+      "detailEyebrow": "Pipeline details",
+      "edit": "Edit",
+      "deleteTitle": "Delete pipeline",
+      "confirmDelete": "Delete pipeline \u201c{name}\u201d?",
+      "createSuccess": "Pipeline created",
+      "createFailed": "Pipeline creation failed. Check the fields and try again.",
+      "runTriggered": "Run triggered",
+      "runFailed": "Failed to trigger the run. Try again.",
+      "editor": {
+        "loading": "Loading pipeline editor...",
+        "loadFailedTitle": "Unable to open pipeline",
+        "breadcrumbAria": "Pipeline editor path",
+        "breadcrumbTraining": "Training projects",
+        "projectFallback": "Current project",
+        "breadcrumbEdit": "Edit",
+        "untitled": "Untitled pipeline",
+        "savedAt": "Saved {value}",
+        "unsaved": "Unsaved changes",
+        "subtitle": "Compose real steps, input references, and runtime resources; saving creates a new pipeline version.",
+        "validate": "Validate",
+        "saveVersion": "Save version",
+        "referencesLoadWarning": "Some project references failed to load; unverifiable references are not shown as usable options.",
+        "canvasTab": "Canvas",
+        "nodesTab": "Nodes",
+        "validationTab": "Validation",
+        "libraryAria": "Pipeline node library",
+        "libraryTitle": "Node library",
+        "libraryHint": "Only nodes supported by the current contract are shown",
+        "librarySearch": "Search nodes",
+        "libraryTasks": "Task nodes",
+        "taskNode": "Training task",
+        "taskNodeHint": "Runs with the existing JobSpec",
+        "libraryControl": "Flow control",
+        "conditionalNode": "Conditional branch",
+        "conditionalNodeHint": "Selects downstream steps from real run state",
+        "libraryFooter": "Click a node to add it to the draft; save to write it to the pipeline.",
+        "readOnlyLibrary": "This account is read-only and cannot add nodes.",
+        "canvasAria": "Pipeline canvas",
+        "canvasTitle": "Flow topology",
+        "addDependency": "Add dependency",
+        "removeNode": "Remove selected node",
+        "selectNode": "Select node {name}",
+        "unconfiguredNode": "Needs configuration",
+        "emptyCanvasTitle": "No steps on the canvas",
+        "emptyCanvasHint": "Add a real task step from the node library.",
+        "canvasHint": "Nodes and dependencies stay in the draft until Save version is submitted to the service.",
+        "readOnlyCanvasHint": "This account is read-only; topology and node configuration can only be viewed.",
+        "configAria": "Node configuration",
+        "selectedReady": "Configured",
+        "selectedNeedsConfig": "Needs configuration",
+        "configTab": "Configuration",
+        "advancedTab": "Advanced",
+        "notesTab": "Notes",
+        "stepName": "Node name",
+        "environment": "Runtime environment version",
+        "codeSnapshot": "Code snapshot",
+        "datasetVersions": "Input dataset versions",
+        "entrypoint": "Entrypoint",
+        "entrypointPlaceholder": "For example train.py",
+        "resourceConfig": "GPU request",
+        "resourceConfigHint": "Use only vendor, count, and minimum memory constraints; the scheduler places the job.",
+        "gpuVendor": "GPU vendor",
+        "gpuCount": "GPU count",
+        "minMemory": "Minimum memory GiB",
+        "timeout": "Maximum runtime seconds",
+        "secretRefs": "Secret references",
+        "secretHint": "Select references only; plaintext is never read or shown.",
+        "priority": "Queue priority",
+        "workingDirectory": "Working directory",
+        "args": "Arguments",
+        "envVars": "Environment variables",
+        "inputContracts": "Input contracts",
+        "outputContracts": "Output contracts",
+        "outputsAria": "Node output contracts",
+        "outputsTitle": "Outputs",
+        "outputsHint": "Only saved output contracts are shown.",
+        "noOutputs": "No output contracts",
+        "currentVendor": "Saved vendor",
+        "gpuVendorOption": "{vendor} · {count} available",
+        "selectStepTitle": "Select a node",
+        "selectStepHint": "Click a canvas node to view and edit real configuration.",
+        "validationAria": "Pipeline validation results",
+        "validationTitle": "Validation results",
+        "validationHint": "Check draft topology and real references in the current JobSpec.",
+        "validateAgain": "Validate again",
+        "warningCount": "warnings",
+        "errorCount": "errors",
+        "noIssues": "No topology errors found",
+        "notChecked": "Validation has not run",
+        "validationNoSteps": "A pipeline needs at least one step.",
+        "validationDuplicateStep": "Step keys must be unique.",
+        "validationEdgeTarget": "A dependency references a missing step.",
+        "validationSelfEdge": "A step cannot depend on itself.",
+        "validationCycle": "The pipeline contains a dependency cycle.",
+        "validationStepIncomplete": "Node “{name}” is missing: {fields}.",
+        "validationUnknownIssue": "Validation returned an unknown issue: {code}.",
+        "validationRequestFailed": "Server-side validation could not be completed. Check the network and try again.",
+        "newTaskName": "Training task {number}",
+        "removeNodeTitle": "Remove node",
+        "removeNodeText": "Remove “{name}” from this draft? It is submitted only after saving.",
+        "edgeInvalid": "Choose two different steps.",
+        "edgeDuplicate": "This dependency already exists.",
+        "saveNodeBeforeContract": "Save the new node before adding a contract.",
+        "conditionalInvalid": "Choose two different steps.",
+        "saveNodeBeforeConditional": "Save the new node before adding a conditional branch.",
+        "saveBlockedByValidation": "Fix validation errors before saving the version.",
+        "saveSuccess": "Pipeline version saved",
+        "saveFailed": "Failed to save the pipeline version. Try again."
+      },
+      "deleteSuccess": "Pipeline deleted",
+      "deleteFailed": "Failed to delete the pipeline. Try again.",
+      "retry": "Retry",
+      "loadFailed": "Failed to load pipelines. Try again.",
+      "detailLoadFailed": "Failed to load pipeline details. Try again.",
+      "runsLoadFailed": "Failed to load pipeline runs. Try again.",
+      "name": "Name",
+      "description": "Description",
+      "steps": "Steps",
+      "defaultStepName": "Training",
+      "stepName": "Step Name",
+      "stepKeyInput": "Step Key",
+      "retryLimit": "Retry Limit",
+      "retrySummary": "Retries: {count}",
+      "addStep": "Add Step",
+      "removeStep": "Remove step",
+      "edges": "Edges",
+      "addEdge": "Add Edge",
+      "removeEdge": "Remove dependency edge",
+      "dagGraph": "DAG Graph",
+      "noSteps": "No steps",
+      "noEdges": "No edges",
+      "flowTitle": "Pipeline flow",
+      "flowHint": "{steps} steps · {edges} dependency edges",
+      "inputTitle": "Inputs",
+      "inputHint": "Only references that actually exist in the step configuration are shown.",
+      "datasetInput": "Dataset versions",
+      "environmentInput": "Training environments",
+      "codeInput": "Code snapshots",
+      "entrypointInput": "Entrypoint",
+      "referenceCount": "{count} references",
+      "recentRuns": "Recent runs",
+      "recentRunsHint": "{count} records",
+      "viewAllRuns": "View all runs",
+      "runNumber": "Run",
+      "runNumberValue": "Run {value}",
+      "duration": "Duration",
+      "seconds": "{count}s",
+      "minutes": "{count}m",
+      "noRuns": "No runs yet",
+      "invalidHint": "This pipeline has not passed DAG validation and cannot run yet.",
+      "contracts": "Contracts",
+      "conditionals": "Conditionals",
+      "selectStep": "Please select a step",
+      "addContract": "Add Contract",
+      "contractType": "Type",
+      "contractInput": "Input",
+      "contractOutput": "Output",
+      "contractName": "Name",
+      "artifactPattern": "Artifact location pattern",
+      "noArtifactPattern": "No artifact location pattern",
+      "schemaJson": "Schema JSON",
+      "required": "Required",
+      "contractSaved": "Contract saved",
+      "addConditional": "Add Conditional",
+      "fromStep": "From Step",
+      "toStep": "To Step",
+      "conditionType": "Condition Type",
+      "conditionExpr": "Condition Expression",
+      "condExpr": "Expression",
+      "condAlways": "Always",
+      "condOnSuccess": "On Success",
+      "condOnFailure": "On Failure",
+      "conditionalUnknown": "Unknown condition",
+      "unknownStep": "Unnamed step",
+      "alwaysTrue": "Always true",
+      "conditionalSaved": "Conditional saved",
+      "runPage": {
+        "loading": "Loading run details...",
+        "loadFailed": "Unable to load pipeline run details. Try again.",
+        "back": "Back",
+        "detail": "Run details",
+        "versionValue": "Pipeline version v{value}",
+        "rerun": "Rerun",
+        "refresh": "Refresh",
+        "lifecycleAria": "Pipeline execution lifecycle",
+        "tabs": {
+          "overview": "Overview",
+          "steps": "Nodes",
+          "logs": "Logs",
+          "events": "Events",
+          "artifacts": "Artifacts"
+        },
+        "executionOverview": "Execution overview",
+        "inputs": "Inputs",
+        "environment": "Environment",
+        "dataset": "Dataset",
+        "code": "Code snapshot",
+        "secret": "Secret reference",
+        "resources": "Resource request",
+        "entrypoint": "Entrypoint",
+        "realtimeLogs": "Realtime training logs",
+        "realtime": "Realtime",
+        "openLogs": "Open full logs",
+        "noLogs": "No realtime logs",
+        "noJobForLogs": "The step has not created a training job yet",
+        "duration": "Duration",
+        "triggerMode": "Trigger mode",
+        "eventTimeline": "Event timeline",
+        "noEvents": "No events",
+        "stepExecution": "Node execution details",
+        "output": "Output artifacts",
+        "artifacts": "Run artifacts",
+        "noArtifacts": "No run artifacts",
+        "artifactsHint": "Artifacts appear after a job completes with persistent outputs.",
+        "noResource": "No resource request",
+        "started": "Pipeline run started",
+        "stepStarted": "Node “{name}” started",
+        "stepFinished": "Node “{name}” finished",
+        "finished": "Pipeline run finished",
+        "seconds": "{value}s",
+        "minutesSeconds": "{minutes}m {seconds}s",
+        "minutes": "{value}m",
+        "gpuValue": "{vendor} · {count} GPU(s) · minimum {memory} GiB",
+        "anyVendor": "Any vendor",
+        "confirmRerun": "Rerun “{name}”?",
+        "rerunSuccess": "A new run was created"
+      },
+      "runDetail": "Pipeline Run Detail",
+      "cancelRun": "Cancel Run",
+      "pipelineName": "Pipeline",
+      "runId": "Run ID",
+      "triggeredBy": "Triggered By",
+      "startedAt": "Started At",
+      "finishedAt": "Finished At",
+      "stepRuns": "Step Runs",
+      "stepKey": "Step Key",
+      "state": "State",
+      "jobId": "Job ID",
+      "attempt": "Attempt",
+      "cacheHit": "Cache Hit",
+      "noStepRuns": "No step runs",
+      "lineage": "Data Lineage",
+      "connections": "Connections",
+      "noLineage": "No lineage data",
+      "confirmCancel": "Are you sure you want to cancel this run?",
+      "cancelSuccess": "Run cancelled",
+      "pipelineVersion": "Pipeline version",
+      "runLoadFailed": "Unable to load the pipeline run. Try again.",
+      "jobCreated": "Created",
+      "noJob": "Not created",
+      "states": {
+        "pending": "Pending",
+        "waitingDeps": "Waiting for dependencies",
+        "dispatching": "Dispatching",
+        "running": "Running",
+        "completed": "Completed",
+        "failed": "Failed",
+        "cancelled": "Cancelled",
+        "skipped": "Skipped",
+        "unknown": "Unknown status"
+      }
+    },
+    "codeManager": {
+      "eyebrow": "Training project",
+      "title": "Code management",
+      "breadcrumb": "Training project",
+      "subtitle": "Choose a Ready snapshot for training; editing code resumes the project's private editing session.",
+      "actions": {
+        "back": "Back to project",
+        "edit": "Edit code",
+        "refresh": "Refresh",
+        "retry": "Retry"
+      },
+      "source": {
+        "title": "Source and snapshots",
+        "description": "The repository is for ongoing editing; Ready snapshots provide reproducible training inputs.",
+        "repositories": "repositories",
+        "readySnapshots": "Ready snapshots"
+      },
+      "projectTabs": {
+        "ariaLabel": "Project navigation"
+      },
+      "mobileControls": {
+        "ariaLabel": "Code source selection",
+        "repository": "Source repository",
+        "repositoryEmpty": "No repository bound",
+        "snapshot": "Ready snapshot",
+        "snapshotEmpty": "No snapshot available"
+      },
+      "repositories": {
+        "title": "Git repositories",
+        "empty": "No Git repository is bound",
+        "headers": {
+          "url": "URL",
+          "branch": "Default branch"
+        },
+        "actions": {
+          "bind": "Bind repository",
+          "snapshot": "Create snapshot"
+        },
+        "dialog": {
+          "title": "Bind Git repository",
+          "url": "Repository URL",
+          "urlPlaceholder": "https://github.com/example/project.git",
+          "branch": "Default branch",
+          "credential": "Git credential Secret (optional)"
+        }
+      },
+      "upload": {
+        "title": "Upload code archive",
+        "file": "Code archive",
+        "fileHint": "Supports .tar.gz, .tgz, and .zip; maximum 10GiB",
+        "hash": "SHA-256",
+        "hashHint": "Calculate the archive hash locally with sha256sum or an equivalent tool",
+        "actions": {
+          "upload": "Upload and verify"
+        }
+      },
+      "snapshots": {
+        "title": "Reproducible snapshots",
+        "empty": "No code snapshot has been created",
+        "headers": {
+          "source": "Source",
+          "revision": "Revision",
+          "reference": "Reference",
+          "createdAt": "Created",
+          "status": "Status"
+        },
+        "noReference": "No reference provided",
+        "source": {
+          "git": "Git",
+          "upload": "Upload archive",
+          "unknown": "Unknown source"
+        },
+        "status": {
+          "pending": "Waiting for verification",
+          "running": "Verifying",
+          "ready": "Ready",
+          "failed": "Failed",
+          "unknown": "Unknown status"
+        },
+        "failedHint": "Snapshot verification failed. Check repository access or retry later."
+      },
+      "snapshotDetail": {
+        "title": "Snapshot summary (read-only)",
+        "description": "Training submissions use verified Ready snapshots only.",
+        "empty": "Real metadata appears here after a snapshot is created or selected.",
+        "previewUnavailable": "The current contract provides snapshot metadata only; view the code tree and files in the private editor session.",
+        "select": "View summary"
+      },
+      "messages": {
+        "loadFailed": "Code and snapshots could not be loaded. Please retry.",
+        "repositoryCreated": "Git repository bound",
+        "repositoryCreateFailed": "The Git repository could not be bound. Check the URL and retry.",
+        "snapshotQueued": "Code snapshot queued",
+        "snapshotCreateFailed": "The code snapshot could not be created. Please retry later.",
+        "uploadUrlMissing": "Upload URL is missing",
+        "uploadQueued": "Code archive uploaded and snapshot verification queued",
+        "uploadFailed": "Code archive upload failed (HTTP {status})",
+        "uploadFailedGeneric": "The code archive could not be uploaded. Check the file and SHA-256, then retry.",
+        "uploadNetworkError": "Code archive upload network error",
+        "editorUnavailable": "The editor entry is currently unavailable. Please try again later."
+      }
+    }
+  },
+  "trackingSdkGuide": {
+    "title": "Tracking SDK guide",
+    "note": "The runner automatically injects SM_* env vars and issues a short-lived token; never expose the token in logs or the frontend.",
+    "install": "Install",
+    "envVars": "Runner-injected environment variables",
+    "snippets": "Framework integration snippets"
+  },
+  "tensorboardSessions": {
+    "title": "TensorBoard sessions",
+    "create": "Create session",
+    "sessionId": "Session ID",
+    "proxyPath": "Proxy path",
+    "status": "Status",
+    "owner": "Owner",
+    "ownerUnknown": "Unknown user",
+    "expiresAt": "Expires at",
+    "lastAccessedAt": "Last accessed",
+    "logdirPrefix": "Log dir prefix",
+    "stop": "Stop",
+    "accessInfo": "Access info",
+    "eventFiles": "Event files",
+    "metricsIngested": "Metrics ingested",
+    "accessMode": "Access mode",
+    "ingestedMetrics": "Use Tracking metrics view",
+    "embeddedAccess": "Embedded TensorBoard proxy",
+    "embeddedTitle": "TensorBoard training metrics",
+    "openable": "Session proxy is ready",
+    "proxyNotReady": "No TensorBoard reverse proxy is available. Use ingested Tracking metrics to inspect data.",
+    "proxyReasons": {
+      "proxy_not_configured": "TensorBoard reverse proxy is not configured. Use ingested Tracking metrics to inspect data.",
+      "preparing": "Downloading event files and starting TensorBoard.",
+      "failed": "The TensorBoard session failed to start. Inspect the session error and retry.",
+      "service_not_running": "The TensorBoard local service is not running.",
+      "ready": "The TensorBoard proxy is ready.",
+      "stopped": "The TensorBoard session is stopped.",
+      "expired": "The TensorBoard session has expired.",
+      "archived": "The TensorBoard session is archived."
+    },
+    "extend": "Extend",
+    "extendSeconds": "Extend seconds",
+    "touch": "Touch",
+    "preparing": "Preparing",
+    "active": "Active",
+    "failed": "Failed",
+    "stopped": "Stopped",
+    "expired": "Expired",
+    "archived": "Archived",
+    "noSessions": "No TensorBoard sessions",
+    "confirmStop": "Stop this session?",
+    "createSuccess": "Session created",
+    "stopSuccess": "Session stopped",
+    "extendSuccess": "Session extended",
+    "stopForbidden": "Only the session owner or admin can stop",
+    "extendForbidden": "Only the session owner or admin can extend",
+    "invalidPrefix": "Log dir prefix is invalid",
+    "expiresTooShort": "Expires seconds must be at least 60",
+    "expiresTooLong": "Expires seconds must not exceed 24 hours"
+  },
+  "unifiedTimeline": {
+    "title": "Runtime Events",
+    "source": "Source",
+    "eventType": "Event type",
+    "label": "Label",
+    "status": "Status",
+    "step": "Step",
+    "wallTime": "Time",
+    "actor": "Actor",
+    "node": "Node",
+    "nodeReference": "Node {index}",
+    "nodeUnknown": "Node",
+    "summary": {
+      "title": "Distribution summary",
+      "bySource": "By source",
+      "byStatus": "By status",
+      "firstWallTime": "First event",
+      "lastWallTime": "Last event"
+    },
+    "filterSource": "Filter by source",
+    "filterStatus": "Filter by status",
+    "filterNode": "Filter by node",
+    "filterRank": "Filter by rank",
+    "loadMore": "Load more",
+    "noEvents": "No runtime events",
+    "noEventsHint": "Events reported by the SDK, Runner, or scheduler appear here in time order.",
+    "total": "Total",
+    "sourceUnknown": "Controlled source",
+    "eventTypeUnknown": "Runtime event",
+    "eventTypes": {
+      "runStarted": "Run started",
+      "runEnded": "Run ended",
+      "tensorboardEventParsed": "TensorBoard event parsed",
+      "jobSubmitted": "Job submitted",
+      "jobStateChanged": "Job state changed"
+    },
+    "sources": {
+      "sdk": "SDK",
+      "tensorboard": "TensorBoard",
+      "runner": "Runner",
+      "scheduler": "Scheduler",
+      "telemetry": "Telemetry",
+      "checkpoint": "Checkpoint"
+    },
+    "statuses": {
+      "info": "Info",
+      "success": "Success",
+      "warning": "Warning",
+      "error": "Error",
+      "critical": "Critical"
+    }
+  },
+  "navigation": {
+    "training": {
+      "lineage": "Data Lineage"
+    }
+  }
+}

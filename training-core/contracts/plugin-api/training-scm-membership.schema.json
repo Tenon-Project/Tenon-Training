@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training repository membership source",
+  "description": "A missing Project is revoked only when a matching persistent project deletion fact exists. Deleted projects return membership_version 9223372036854775807, desired_role removed, an empty user_ids directory and can_edit false. The terminal version is reserved from active membership mutations. Unknown projects remain not found; deletion facts must be retained for access revocation recovery.",
+  "allowed_callers": ["training-workspace"],
+  "plugin_api": [
+    {
+      "name": "training.project.code_access",
+      "request_schema": {
+        "type": "object", "additionalProperties": false, "required": ["project_id", "user_id"],
+        "properties": {"project_id": {"$ref": "#/$defs/uuid"}, "user_id": {"$ref": "#/$defs/positive_int"}}
+      },
+      "response_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "user_id", "can_edit", "membership_version"],
+        "properties": {
+          "project_id": {"$ref": "#/$defs/uuid"}, "user_id": {"$ref": "#/$defs/positive_int"},
+          "can_edit": {"type": "boolean"}, "membership_version": {"$ref": "#/$defs/positive_int"}
+        }
+      }
+    },
+    {
+      "name": "training.project.scm_membership",
+      "request_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "user_id"],
+        "properties": {"project_id": {"$ref": "#/$defs/uuid"}, "user_id": {"$ref": "#/$defs/positive_int"}}
+      },
+      "response_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "user_id", "desired_role", "membership_version"],
+        "properties": {
+          "project_id": {"$ref": "#/$defs/uuid"}, "user_id": {"$ref": "#/$defs/positive_int"},
+          "desired_role": {"enum": ["read", "write", "admin", "removed"]},
+          "membership_version": {"$ref": "#/$defs/positive_int"}
+        }
+      }
+    },
+    {
+      "name": "training.project.scm_members",
+      "request_schema": {
+        "type": "object", "additionalProperties": false, "required": ["project_id"],
+        "properties": {"project_id": {"$ref": "#/$defs/uuid"}}
+      },
+      "response_schema": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "membership_version", "user_ids"],
+        "properties": {
+          "project_id": {"$ref": "#/$defs/uuid"}, "membership_version": {"$ref": "#/$defs/positive_int"},
+          "user_ids": {"type": "array", "maxItems": 10001, "uniqueItems": true, "items": {"$ref": "#/$defs/positive_int"}}
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "positive_int": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+  }
+}

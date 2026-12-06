@@ -1,0 +1,3843 @@
+{
+  "training_core": {
+    "common": {
+      "empty": "-",
+      "unset": "未设置",
+      "loading": "加载中...",
+      "actions": {
+        "actions": "操作",
+        "back": "返回",
+        "cancel": "取消",
+        "close": "关闭",
+        "copy": "复制",
+        "confirm": "确认",
+        "refresh": "刷新",
+        "retry": "重试",
+        "save": "保存"
+      },
+      "errors": {
+        "httpClientMissing": "HTTP 客户端未初始化",
+        "unknown": "未知错误"
+      }
+    },
+    "userIdentity": {
+      "fallback": "未知用户"
+    },
+    "log": {
+      "title": "日志",
+      "previewTitle": "日志（最新 {count} 行）",
+      "realtime": "实时",
+      "disconnected": "断开",
+      "lineUnit": "行",
+      "export": "导出日志",
+      "copy": "复制",
+      "copied": "已复制",
+      "openFull": "打开完整日志",
+      "resume": "继续",
+      "pause": "暂停",
+      "clear": "清空",
+      "waiting": "等待日志输出...",
+      "disabled": "日志暂未启用",
+      "errors": {
+        "missingContext": "缺少 jobId 或 httpClient",
+        "historyFailed": "历史日志加载失败，实时日志仍会继续连接",
+        "ticketFailed": "日志流 ticket 获取失败",
+        "maxReconnect": "日志连接失败，已达到最大重试次数"
+      },
+      "messages": {
+        "ticketUnavailable": "[日志] 实时日志暂未启用（待后端 stream ticket 端点上线）",
+        "connectFailed": "[日志] 实时日志连接失败，请稍后重试或刷新任务详情"
+      }
+    },
+    "nodeDetailJobs": {
+      "title": "运行中的训练任务",
+      "count": "{count} 个",
+      "loading": "加载中...",
+      "empty": "该节点上没有运行中的训练任务",
+      "labels": {
+        "job": "训练任务 {number}"
+      },
+      "actions": {
+        "refresh": "刷新"
+      },
+      "headers": {
+        "job": "训练任务",
+        "state": "状态",
+        "submittedBy": "提交人",
+        "startedAt": "开始时间"
+      }
+    },
+    "budgetSnapshot": {
+      "title": "资源额度快照",
+      "overCommitted": "已超额",
+      "committed": "已用 + 在飞预留",
+      "occupiedPercent": "{percent}% 占用",
+      "remaining": "剩余 {hours}",
+      "used": "已使用",
+      "reserved": "在飞预留"
+    },
+    "jobStates": {
+      "queued": "排队中",
+      "pendingApproval": "等待审批",
+      "pendingApprovalUnavailable": "审批不可用",
+      "blockedNoRunner": "无可用 runner",
+      "allocating": "分配资源中",
+      "scheduled": "已调度",
+      "dispatching": "派发中",
+      "running": "运行中",
+      "completed": "已完成",
+      "failed": "失败",
+      "cancelled": "已取消",
+      "preempted": "被抢占",
+      "deleted": "已删除",
+      "unknown": "未知状态"
+    },
+    "credField": {
+      "actions": {
+        "show": "显示",
+        "hide": "隐藏",
+        "copy": "复制"
+      }
+    },
+    "datasetUpload": {
+      "title": {
+        "create": "新建数据集",
+        "newVersion": "新版本 - {name}"
+      },
+      "subtitle": {
+        "create": "创建数据集并提交首个版本",
+        "newVersion": "为当前数据集提交新的版本文件"
+      },
+      "currentDataset": "当前数据集",
+      "fields": {
+        "name": "数据集名称",
+        "dataset": "数据集",
+        "version": "版本号",
+        "sourceType": "来源类型",
+        "externalFileName": "目标文件名"
+      },
+      "placeholders": {
+        "name": "请输入数据集名称",
+        "version": "请输入版本号（如：v1.0.0）"
+      },
+      "sections": {
+        "uploadMethod": "上传方式"
+      },
+      "methods": {
+        "web": "Web 直传"
+      },
+      "source": {
+        "file": "文件",
+        "directory": "目录"
+      },
+      "dropzone": {
+        "file": "点击或拖拽文件到此",
+        "directory": "点击选择本地目录，或拖拽目录/文件到此",
+        "selectedDirectory": "{count} 个文件，目录上传",
+        "selectedFile": "已选择文件"
+      },
+      "selectedCount": "已选择 {count} 个文件",
+      "external": {
+        "title": {
+          "git": "Git 数据包直传",
+          "sftp": "SFTP/批量工具直传"
+        },
+        "hint": {
+          "git": "后端完成 Django 鉴权后签发 MinIO 临时账号；将 git bundle 或归档上传到指定对象。",
+          "sftp": "后端完成 Django 鉴权后签发 MinIO 临时账号；使用 S3/MinIO 兼容客户端上传到指定对象。"
+        }
+      },
+      "credentialNotice": "已签发临时上传凭证。使用支持的客户端上传到目标对象后，再确认上传完成。",
+      "credentials": {
+        "endpoint": "Endpoint",
+        "bucket": "Bucket",
+        "accessKey": "Access Key",
+        "secretKey": "Secret Key",
+        "sessionToken": "Session Token",
+        "s3Uri": "S3 URI",
+        "repoUrl": "仓库地址",
+        "branch": "分支",
+        "host": "主机",
+        "port": "端口",
+        "username": "用户名",
+        "password": "密码",
+        "targetObject": "目标对象",
+        "targetPath": "目标路径"
+      },
+      "actions": {
+        "uploadAndSubmit": "上传并提交",
+        "next": "下一步：获取上传凭证",
+        "confirm": "确认上传完成"
+      },
+      "validation": {
+        "nameRequired": "名称必填",
+        "versionRequired": "版本号必填"
+      },
+      "status": {
+        "preparing": "准备上传",
+        "issuing": "签发 MinIO 临时账号",
+        "waitingExternal": "等待客户端直传完成",
+        "hashingFiles": "计算文件 Hash",
+        "generatingManifest": "生成目录清单",
+        "hashingFile": "计算 Hash {current}/{total}: {path}",
+        "dedupe": "秒传 {current}/{total}: {path}",
+        "preparingChunks": "准备分块 {current}/{total}: {path}",
+        "uploadingChunk": "上传分块 {current}/{total}: {path}",
+        "refreshingChunk": "临时上传凭证续签 {current}/{total}: {path}"
+      },
+      "errors": {
+        "invalidFileName": "文件名不合法",
+        "projectMissing": "项目 ID 缺失，无法创建数据集",
+        "datasetMissing": "无法定位数据集 ID",
+        "uploadFailed": "上传失败: {message}",
+        "prepareExternalFailed": "签发上传账号失败: {message}",
+        "sessionExpired": "上传会话已失效",
+        "fileSpecMissing": "文件清单缺失: {path}",
+        "chunkRefreshFailed": "分块续签失败: {path}#{index}",
+        "wasmExportsIncomplete": "内置 WASM Hash 模块导出不完整",
+        "workerHashFailed": "Worker Hash 失败",
+        "invalidSha256": "WASM 返回的 sha256 非法",
+        "uploadUrlMissing": "上传地址缺失",
+        "network": "网络错误",
+        "idsMissing": "项目 ID 或数据集 ID 缺失"
+      }
+    },
+    "projects": {
+      "eyebrow": "训练系统",
+      "title": "训练项目",
+      "breadcrumb": "训练管理 / 训练项目",
+      "subtitle": "按项目组织实验、代码、数据与训练任务。",
+      "searchPlaceholder": "搜索项目名称或描述",
+      "fields": {
+        "status": "状态"
+      },
+      "list": {
+        "title": "项目列表",
+        "count": "（共 {count} 项）"
+      },
+      "actions": {
+        "refresh": "刷新",
+        "create": "新建项目",
+        "createFirst": "新建第一个项目",
+        "reset": "重置",
+        "open": "打开",
+        "more": "更多",
+        "delete": "删除项目"
+      },
+      "headers": {
+        "name": "项目名称/描述",
+        "description": "描述",
+        "owner": "所有者",
+        "defaultImage": "默认环境",
+        "defaultPool": "默认资源池",
+        "status": "状态",
+        "updatedAt": "更新时间",
+        "memberCount": "成员数",
+        "experimentCount": "实验数",
+        "runningJobs": "运行中作业",
+        "activeTasks": "活跃任务",
+        "actions": "操作"
+      },
+      "resource": {
+        "used": "已用",
+        "reserved": "预留",
+        "remaining": "剩余",
+        "gpuHours": "{hours} GPU·小时"
+      },
+      "quota": {
+        "unassigned": "未分配"
+      },
+      "filters": {
+        "all": "全部状态"
+      },
+      "myQuota": {
+        "title": "我的月度 GPU 额度",
+        "used": "已使用",
+        "reserved": "已预留",
+        "remaining": "剩余",
+        "nearExhausted": "即将耗尽"
+      },
+      "status": {
+        "overCommitted": "资源额度超额",
+        "healthy": "健康",
+        "available": "可用",
+        "running": "运行中",
+        "queued": "排队中",
+        "completed": "已完成",
+        "error": "异常",
+        "stopped": "已停止",
+        "paused": "已暂停",
+        "archived": "已归档"
+      },
+      "empty": {
+        "noMatchTitle": "没有找到匹配的项目",
+        "noProjectsTitle": "还没有训练项目",
+        "noMatchText": "换个关键词试试",
+        "noProjectsText": "新建一个项目开始管理你的训练任务"
+      },
+      "messages": {
+        "created": "项目已创建",
+        "deleted": "项目已删除"
+      },
+      "errors": {
+        "loadFailedTitle": "无法加载训练项目",
+        "loadFailedText": "项目列表服务暂时不可用，请重试。"
+      },
+      "time": {
+        "justNow": "刚刚",
+        "minutesAgo": "{n} 分钟前",
+        "hoursAgo": "{n} 小时前",
+        "daysAgo": "{n} 天前"
+      },
+      "mobile": {
+        "experiments": "{n} 个实验",
+        "tasks": "{n} 个任务",
+        "prevPage": "上一页",
+        "nextPage": "下一页",
+        "pageInfo": "{page} / {total}"
+      }
+    },
+    "projectForm": {
+      "title": "新建训练项目",
+      "subtitle": "配置项目基础信息、资源配额与默认运行参数。",
+      "fields": {
+        "name": "项目名称",
+        "slug": "项目标识（可选）",
+        "quota": "GPU 配额（GPU·小时）",
+        "autoApproveThreshold": "自动审批阈值（可选）",
+        "defaultImage": "默认镜像（可选）",
+        "groupId": "节点组 ID（可选）",
+        "description": "项目描述"
+      },
+      "placeholders": {
+        "name": "请输入项目名称",
+        "slug": "小写字母、数字、短横线",
+        "quota": "请输入配额，如 780",
+        "autoApproveThreshold": "请输入阈值，如 300",
+        "groupId": "请输入节点组 ID",
+        "description": "请输入项目描述（可选）"
+      },
+      "hints": {
+        "slug": "留空时由系统自动生成；创建后不建议变更。",
+        "quota": "可用范围：0 及以上，0 表示暂不分配 GPU·小时。",
+        "autoApproveThreshold": "申请的 GPU·小时小于或等于阈值时可自动通过。",
+        "description": "可选，最多 4096 字。"
+      },
+      "warnings": {
+        "zeroQuota": "配额为 0 时无法提交训练任务，请在项目创建后及时分配 GPU·小时。"
+      },
+      "validation": {
+        "nameRequired": "项目名称必填",
+        "quotaRequired": "GPU 配额必填",
+        "quotaNonNegative": "配额不能为负",
+        "thresholdNonNegative": "自动审批阈值不能为负",
+        "groupIdPositiveInteger": "节点组 ID 必须为正整数"
+      }
+    },
+    "projectDelete": {
+      "title": "删除训练项目",
+      "subtitle": "删除请求会进入审批流程，审批通过后才会生效。",
+      "warning": "删除后将级联处理实验、数据集和环境预设，此操作需审批后生效。",
+      "defaultProjectName": "当前训练项目",
+      "fields": {
+        "project": "项目"
+      },
+      "actions": {
+        "submit": "提交删除"
+      },
+      "states": {
+        "deleted": "已删除",
+        "pendingApproval": "等待审批",
+        "approvalUnavailable": "审批暂不可用",
+        "approved": "审批已通过",
+        "denied": "审批已拒绝",
+        "submitted": "已提交",
+        "unknown": "未知状态"
+      },
+      "result": {
+        "pendingTitle": "审批结果状态",
+        "pendingDescription": "当前审批状态将在提交后更新。",
+        "title": "审批结果状态：{state}",
+        "defaultDescription": "删除请求已提交，请等待审批结果。"
+      }
+    },
+    "experimentForm": {
+      "title": "新建实验",
+      "subtitle": "记录实验目标和说明；代码来源由项目代码页的 Ready 快照管理。",
+      "fields": {
+        "name": "实验名称",
+        "description": "实验描述"
+      },
+      "placeholders": {
+        "name": "请输入实验名称",
+        "description": "请输入实验描述（可选）"
+      },
+      "hints": {
+        "description": "可选，最多 4096 字。",
+        "codeSource": "代码请在项目“代码”页管理，并从已就绪快照提交训练。"
+      },
+      "validation": {
+        "nameRequired": "实验名称必填"
+      }
+    },
+    "projectDetail": {
+      "eyebrow": "训练项目",
+      "actions": {
+        "codeManager": "代码管理",
+        "refresh": "刷新",
+        "deleteProject": "删除项目"
+      },
+      "hero": {
+        "backAria": "返回训练项目列表",
+        "fallbackName": "项目详情",
+        "defaultDescription": "集中管理项目中的实验、训练任务、数据与环境。",
+        "owner": "负责人",
+        "actions": {
+          "editCode": "编辑代码"
+        }
+      },
+      "states": {
+        "available": "可用",
+        "archived": "已归档"
+      },
+      "meta": {
+        "defaultImage": "默认镜像",
+        "notSet": "未设置",
+        "createdBy": "创建者",
+        "createdAt": "创建时间",
+        "agentThreshold": "Agent 自动审批阈值",
+        "gpuHoursValue": "{hours} GPU·小时"
+      },
+      "tabs": {
+        "overview": "概览",
+        "experiments": "实验",
+        "jobs": "训练任务",
+        "datasets": "数据集",
+        "envPresets": "环境预设",
+        "code": "代码",
+        "members": "成员",
+        "pool": "配额",
+        "notifications": "通知",
+        "secrets": "密钥",
+        "settings": "设置"
+      },
+      "common": {
+        "actions": "操作",
+        "delete": "删除"
+      },
+      "resourcePool": {
+        "title": "默认资源池",
+        "subtitle": "选择训练任务默认使用的调度资源池。资源池由训练调度模块管理。",
+        "field": "资源池",
+        "unset": "未绑定资源池",
+        "save": "保存资源池",
+        "empty": "当前没有可绑定的资源池，请先在训练调度中配置资源池。",
+        "messages": {
+          "saved": "默认资源池已保存"
+        },
+        "errors": {
+          "loadFailed": "资源池列表加载失败，请稍后重试"
+        }
+      },
+      "experiments": {
+        "title": "实验列表",
+        "empty": "还没有实验",
+        "actions": {
+          "create": "新建实验",
+          "createFirst": "创建第一个实验"
+        },
+        "headers": {
+          "name": "名称",
+          "description": "描述",
+          "createdBy": "创建者",
+          "createdAt": "创建时间"
+        },
+        "messages": {
+          "created": "实验已创建"
+        }
+      },
+      "jobs": {
+        "title": "训练任务",
+        "empty": "暂无训练任务",
+        "fallbackName": "未命名训练任务",
+        "headers": {
+          "name": "任务",
+          "state": "状态",
+          "createdAt": "创建时间",
+          "updatedAt": "更新时间"
+        }
+      },
+      "overview": {
+        "title": "项目摘要",
+        "statsAria": "项目概览统计",
+        "updatedAt": "更新于 {time}",
+        "createdAt": "创建于 {time}",
+        "actions": {
+          "view": "查看"
+        },
+        "stats": {
+          "experiments": {
+            "label": "实验",
+            "note": "项目中的实验"
+          },
+          "jobs": {
+            "label": "训练任务",
+            "note": "已提交的任务",
+            "noPermission": "暂无读取权限",
+            "loadFailed": "加载失败"
+          },
+          "datasets": {
+            "label": "数据集",
+            "note": "项目已关联的数据集"
+          },
+          "environments": {
+            "label": "环境",
+            "note": "可用环境预设"
+          }
+        },
+        "latestExperiment": {
+          "title": "最近实验",
+          "noDescription": "未填写实验说明",
+          "empty": "暂无实验",
+          "viewAll": "查看全部实验"
+        },
+        "latestJob": {
+          "title": "最近训练任务",
+          "fallbackName": "未命名训练任务",
+          "state": "当前状态：{state}",
+          "unknownState": "未知",
+          "empty": "暂无训练任务",
+          "noPermission": "暂无训练任务读取权限",
+          "loadFailed": "暂时无法加载训练任务，请刷新或稍后重试。",
+          "viewAll": "查看全部任务"
+        },
+        "code": {
+          "title": "代码与快照",
+          "empty": "尚未创建代码快照",
+          "snapshotHint": "快照状态和引用请在代码管理页查看。",
+          "hint": "在代码管理页连接仓库或上传代码。"
+        }
+      },
+      "notifications": {
+        "title": "我的通知偏好",
+        "enabled": "启用通知",
+        "channelsLabel": "渠道",
+        "rateLimit": "频率限制（秒）",
+        "alertTypes": "告警类型",
+        "quietStart": "静默开始",
+        "quietEnd": "静默结束",
+        "channels": {
+          "site": "站内通知",
+          "webhook": "Webhook"
+        },
+        "messages": {
+          "saved": "通知偏好已保存"
+        }
+      },
+      "webhooks": {
+        "title": "项目 Webhook",
+        "form": {
+          "name": "名称",
+          "url": "HTTPS URL",
+          "events": "事件",
+          "enabled": "创建后启用"
+        },
+        "actions": {
+          "create": "新增 Webhook",
+          "add": "新增",
+          "details": "Webhook 详情",
+          "enable": "启用 Webhook",
+          "disable": "停用 Webhook"
+        },
+        "headers": {
+          "name": "名称",
+          "url": "URL",
+          "events": "事件",
+          "enabled": "启用",
+          "lastDelivered": "最近投递",
+          "failureCount": "失败次数",
+          "dlqAt": "死信时间",
+          "error": "错误"
+        },
+        "errors": {
+          "noPermission": "当前账号无项目 Webhook 管理权限",
+          "loadFailed": "Webhook 加载失败，请重试。",
+          "writeFailed": "Webhook 操作未完成，请重试。",
+          "urlInvalid": "请输入不含账户凭证的有效 HTTPS 地址",
+          "nameInvalid": "请输入 1–120 个字符的名称"
+        },
+        "messages": {
+          "created": "Webhook 已创建",
+          "deleted": "Webhook 已删除"
+        },
+        "empty": "暂无 Webhook",
+        "allEvents": "全部事件",
+        "states": {
+          "enabled": "已启用",
+          "disabled": "已停用"
+        },
+        "confirm": {
+          "title": "删除 Webhook",
+          "description": "确认删除“{name}”？删除后将停止向此地址投递事件。"
+        }
+      },
+      "settings": {
+        "navigation": "设置分组",
+        "resources": "资源与调度",
+        "notifications": "通知偏好",
+        "integrations": "集成与凭据",
+        "unsavedTitle": "放弃未保存的修改？",
+        "unsavedDescription": "离开当前设置后，未保存的通知偏好修改将丢失。"
+      },
+      "secrets": {
+        "title": "项目密钥",
+        "form": {
+          "name": "名称",
+          "value": "值",
+          "description": "描述"
+        },
+        "actions": {
+          "create": "新增 Secret",
+          "add": "新增",
+          "details": "Secret 详情",
+          "copyReference": "复制引用"
+        },
+        "maskedUnavailable": "已脱敏",
+        "headers": {
+          "name": "名称",
+          "description": "描述",
+          "maskedValue": "脱敏值",
+          "expiresAt": "过期时间",
+          "updatedAt": "更新时间"
+        },
+        "errors": {
+          "noPermission": "当前账号无项目 Secret 查看权限",
+          "loadFailed": "Secret 列表加载失败，请重试。",
+          "writeFailed": "Secret 操作未完成，请重试。",
+          "nameInvalid": "名称仅支持字母、数字、点、下划线和短横线，长度 1–160",
+          "valueInvalid": "请输入非空 Secret 值（UTF-8 最多 64 KiB）",
+          "descriptionInvalid": "说明不能超过 500 个字符",
+          "copyFailed": "引用复制失败，请重试。"
+        },
+        "empty": "暂无项目 Secret",
+        "referenceConfigured": "引用已配置",
+        "confirm": {
+          "title": "删除 Secret",
+          "description": "确认删除“{name}”？依赖此引用的后续操作将无法使用该 Secret。"
+        },
+        "messages": {
+          "created": "Secret 已创建",
+          "deleted": "Secret 已删除",
+          "copied": "Secret 引用已复制"
+        }
+      },
+      "messages": {
+        "loadFailed": "项目加载失败",
+        "deleted": "项目已删除",
+        "deleteSubmitted": "删除请求已提交（{state}）"
+      }
+    },
+    "projectMembers": {
+      "title": "项目成员",
+      "count": "{count} 人",
+      "loading": "加载中...",
+      "empty": "还没有项目成员",
+      "userFallback": "用户 #{id}",
+      "headers": {
+        "user": "用户",
+        "role": "角色",
+        "joinedAt": "加入时间",
+        "actions": "操作"
+      },
+      "actions": {
+        "addMember": "添加成员",
+        "add": "添加",
+        "removeWithName": "移除 {name}"
+      },
+      "roles": {
+        "owner": "所有者",
+        "admin": "管理员",
+        "developer": "开发者",
+        "viewer": "查看者",
+        "unknown": "未知角色"
+      },
+      "addDialog": {
+        "title": "添加项目成员",
+        "searchLabel": "搜索用户",
+        "searchPlaceholder": "输入用户名搜索",
+        "roleLabel": "角色"
+      },
+      "confirm": {
+        "remove": "移除成员 {name}？"
+      },
+      "messages": {
+        "added": "成员已添加",
+        "addedCount": "已添加 {count} 名成员",
+        "roleUpdated": "角色已更新",
+        "removed": "成员已移除"
+      }
+    },
+    "jobDetail": {
+      "title": "训练任务",
+      "breadcrumbLabel": "训练任务路径",
+      "breadcrumbs": {
+        "training": "训练项目",
+        "projectFallback": "项目",
+        "experimentFallback": "实验",
+        "detail": "任务详情"
+      },
+      "header": {
+        "duration": "运行时长"
+      },
+      "loadErrorTitle": "无法查看训练任务",
+      "loadFailed": "训练任务加载失败，请稍后重试",
+      "accessDenied": "你没有权限查看该训练任务",
+      "notFound": "训练任务不存在或已被移除",
+      "archived": "已归档",
+      "lifecycleLabel": "任务生命周期",
+      "actions": {
+        "retry": "重试",
+        "retryPage": "重试",
+        "clone": "克隆",
+        "cancel": "取消",
+        "stop": "停止任务",
+        "confirmStop": "确认停止",
+        "more": "更多操作",
+        "moreLabel": "更多",
+        "noMoreActions": "当前没有可用操作",
+        "archive": "从实验列表移除",
+        "download": "下载",
+        "delete": "删除",
+        "markLatest": "标记 latest",
+        "markBest": "标记 best",
+        "resolveDiagnosis": "标记已处理",
+        "replayCleanup": "重放清理"
+      },
+      "cards": {
+        "resources": "资源使用",
+        "summary": "运行摘要",
+        "details": "详细信息",
+        "configuration": "配置信息",
+        "scheduling": "调度与资源分配",
+        "recentEvents": "最近事件"
+      },
+      "resources": {
+        "gpuHours": "GPU·小时",
+        "submittedBy": "提交人",
+        "exitCode": "退出码",
+        "exitReason": "结束原因",
+        "state": "任务状态",
+        "gpu": "GPU 请求",
+        "nodes": "运行节点",
+        "priority": "优先级",
+        "estimatedGpuHours": "预计 GPU·小时",
+        "actualGpuHours": "实际 GPU·小时",
+        "project": "项目",
+        "experiment": "实验",
+        "scheduleState": "调度状态",
+        "launchMode": "提交方式",
+        "startTime": "开始时间",
+        "duration": "运行时长",
+        "launchModes": {
+          "human": "手动提交",
+          "agent": "Agent 提交",
+          "unknown": "受控入口"
+        }
+      },
+      "configuration": {
+        "environment": "环境预设",
+        "codeSnapshot": "代码快照",
+        "datasets": "数据集版本",
+        "secrets": "Secret 引用",
+        "entrypoint": "入口命令",
+        "notConfigured": "未配置",
+        "environmentFallback": "环境版本",
+        "codeSnapshotFallback": "Ready 代码快照",
+        "datasetVersionFallback": "数据集版本",
+        "secretReferenceFallback": "项目凭证引用",
+        "priority": "优先级",
+        "gpu": "GPU 请求"
+      },
+      "exit": {
+        "success": "0（正常结束）",
+        "failureType": "失败类型：{type}",
+        "failureTypes": {
+          "userCode": "训练代码",
+          "resource": "资源或调度",
+          "runner": "运行器",
+          "budget": "资源额度",
+          "infrastructure": "基础设施",
+          "unknown": "其他原因"
+        },
+        "cancelled": "任务收到停止请求后结束",
+        "preempted": "任务因资源抢占而结束",
+        "unknownSignal": "Runner 未返回明确原因，进程可能被信号或强制清理终止",
+        "unknownFailure": "任务失败，但 Runner 未上报具体原因"
+      },
+      "details": {
+        "entrypoint": "入口命令",
+        "submittedAt": "提交时间",
+        "lineage": "来源",
+        "checkpoint": "Checkpoint",
+        "checkpointConfigured": "已配置恢复 Checkpoint",
+        "startedAt": "开始时间",
+        "finishedAt": "结束时间",
+        "nodes": "运行节点"
+      },
+      "tabs": {
+        "overview": "概览",
+        "logs": "日志",
+        "timeline": "诊断",
+        "artifacts": "产出物",
+        "checkpoints": "Checkpoint",
+        "models": "模型"
+      },
+      "timeline": {
+        "unifiedHelp": "运行事件把 SDK、TensorBoard、调度器、Runner、节点遥测和 Checkpoint 按时间合并，用于定位某一步在哪台节点、哪个 Rank 出现异常。",
+        "events": "事件",
+        "logChunks": "日志分片",
+        "runner": "Runner",
+        "runnerBound": "已绑定",
+        "runnerUnbound": "未绑定",
+        "nodes": "节点",
+        "nodeCount": "已分配 {count} 个节点",
+        "requiresApproval": "需审批",
+        "noDiagnostics": "未识别到基础故障特征",
+        "empty": "暂无时间线事件",
+        "statuses": {
+          "completed": "已完成",
+          "running": "运行中",
+          "error": "异常",
+          "cancelled": "已取消",
+          "preempted": "被抢占",
+          "failed": "失败"
+        },
+        "eventsMap": {
+          "submitted": "任务提交",
+          "stateChanged": "任务状态变更",
+          "cancelled": "任务取消",
+          "settled": "任务资源状态更新",
+          "archiveCompleted": "归档完成",
+          "logChunk": "日志分片",
+          "diagnosisResolved": "诊断已处理",
+          "cleanupReplayRequested": "清理重放请求",
+          "gpuAllocated": "GPU 分配",
+          "jobDispatched": "任务派发",
+          "runnerStateChanged": "Runner 状态变更",
+          "runnerCleanupCompleted": "Runner 清理完成",
+          "runnerCleanupFailed": "Runner 清理失败",
+          "unknown": "其他运行事件"
+        },
+        "headers": {
+          "phase": "阶段",
+          "status": "状态",
+          "startedAt": "开始",
+          "endedAt": "结束",
+          "duration": "耗时",
+          "actor": "操作方",
+          "error": "错误"
+        }
+      },
+      "artifacts": {
+        "empty": "暂无产出物",
+        "headers": {
+          "name": "名称",
+          "type": "类型",
+          "size": "大小",
+          "hash": "哈希",
+          "source": "来源",
+          "actions": "操作"
+        },
+        "types": {
+          "checkpoint": "Checkpoint",
+          "model": "模型",
+          "metric": "指标",
+          "log": "日志",
+          "tensorboard": "TensorBoard",
+          "archive": "归档",
+          "other": "其他",
+          "unknown": "产出物"
+        },
+        "sources": {
+          "runner": "Runner",
+          "agent": "Agent",
+          "user": "用户上传",
+          "system": "系统",
+          "sdk": "SDK",
+          "unknown": "受控来源"
+        }
+      },
+      "checkpoints": {
+        "empty": "暂无 Checkpoint",
+        "headers": {
+          "step": "Step",
+          "metric": "指标",
+          "policy": "策略",
+          "object": "对象",
+          "mark": "标记"
+        },
+        "latest": "最新",
+        "best": "最佳",
+        "policies": {
+          "keep": "保留",
+          "latest_only": "仅保留最新",
+          "best_only": "仅保留最佳",
+          "ttl": "按时限保留",
+          "delete": "删除",
+          "unknown": "保留策略"
+        }
+      },
+      "models": {
+        "empty": "暂无模型版本",
+        "headers": {
+          "version": "版本",
+          "status": "状态",
+          "approval": "审批",
+          "createdAt": "创建时间"
+        },
+        "statuses": {
+          "draft": "草稿",
+          "pending_approval": "待审批",
+          "approved": "已批准",
+          "published": "已发布",
+          "rejected": "已拒绝",
+          "archived": "已归档",
+          "unknown": "未知状态"
+        },
+        "approvalStates": {
+          "not_required": "无需审批",
+          "pending": "待审批",
+          "approved": "已批准",
+          "rejected": "已拒绝",
+          "unknown": "审批状态"
+        }
+      },
+      "clone": {
+        "title": "克隆历史任务",
+        "entrypoint": "入口命令",
+        "gpuCount": "GPU 数量",
+        "priority": "优先级",
+        "maxRuntimeSeconds": "最大秒数",
+        "resumeCheckpoint": "从 checkpoint 恢复（可选）",
+        "submit": "提交克隆"
+      },
+      "stopDialog": {
+        "title": "停止训练任务",
+        "description": "系统会向 Runner 发送停止信号并释放 GPU。若任务未在超时时间内退出，将进入强制清理流程。"
+      },
+      "archiveDialog": {
+        "title": "从实验列表移除",
+        "description": "任务会从实验默认列表中隐藏，但日志、指标、产物、Checkpoint 和审计记录仍会保留，可通过直接链接继续查看。"
+      },
+      "lineage": {
+        "retry": "历史任务重试，第 {attempt} 次",
+        "clone": "克隆自历史任务",
+        "original": "原始提交"
+      },
+      "duration": {
+        "seconds": "{seconds} 秒",
+        "minutesSeconds": "{minutes} 分 {seconds} 秒",
+        "minutes": "{minutes} 分",
+        "hoursMinutes": "{hours} 小时 {minutes} 分",
+        "hours": "{hours} 小时"
+      },
+      "steps": {
+        "queued": "排队",
+        "allocating": "调度",
+        "dispatching": "派发",
+        "running": "运行",
+        "completed": "完成"
+      },
+      "confirm": {
+        "cancel": "确认取消该训练任务？运行中的任务将发送停止信号并释放 GPU 资源。",
+        "resolveDiagnosis": "确认将诊断「{title}」标记为已处理？此操作不会自动清理容器、进程或文件。",
+        "replayCleanup": "确认请求重放 Runner 清理？审批通过后将再次清理容器、进程或工作目录。"
+      },
+      "messages": {
+        "cancelRequested": "已发送停止请求",
+        "archived": "任务已从实验默认列表移除",
+        "retryCreated": "已创建重试任务",
+        "cloneCreated": "已创建克隆任务",
+        "artifactDeleted": "已删除产出物",
+        "markedLatest": "已标记 latest checkpoint",
+        "markedBest": "已标记 best checkpoint",
+        "diagnosisResolved": "诊断已标记为已处理",
+        "cleanupReplayPending": "清理重放已提交审批",
+        "cleanupReplayApprovalUnavailable": "审批服务暂不可用，已保持诊断待处理",
+        "cleanupReplayRequested": "已请求 Runner 重放清理",
+        "cleanupReplayRecorded": "清理重放请求已记录"
+      }
+    },
+  "jobSubmit": {
+    "title": "提交训练任务",
+    "subtitle": "选择可复现的运行环境、代码版本和可用 GPU 资源。",
+    "breadcrumb": "训练项目 / 实验 / 提交训练任务",
+    "breadcrumbAriaLabel": "训练任务提交路径",
+    "breadcrumbTrainingProjects": "训练项目",
+    "breadcrumbSubmit": "提交训练任务",
+      "selection": {
+        "environment": "环境",
+        "codeSnapshot": "代码快照",
+        "datasets": "数据集",
+        "pending": "待选择",
+        "optional": "可选",
+        "versionCount": "{count} 个版本",
+        "edit": "修改",
+        "editEnvironment": "修改环境",
+        "editCodeSnapshot": "修改代码快照",
+        "editDatasets": "修改数据集"
+      },
+      "versionLabel": "v{version}",
+      "unnamedVersion": "未命名版本 {number}",
+  "sections": {
+    "environment": "环境",
+    "codeData": "代码 & 数据",
+    "resources": "资源与时限",
+    "resourceSelection": "选择资源",
+    "runConfig": "运行配置",
+    "runConfigHint": "入口命令、优先级和运行时限会随任务规格一起提交。",
+    "runtimeSource": "运行来源",
+        "runtimeSourceHint": "固定环境、代码和数据版本，确保任务可复现。",
+        "resourcesHint": "容量来自当前在线节点和调度库存。",
+        "advanced": "高级运行配置",
+        "advancedHint": "大多数任务无需修改；展开后可配置参数、环境变量和凭证引用。"
+      },
+      "fields": {
+        "envPreset": "环境预设",
+        "version": "环境版本",
+        "entrypoint": "入口命令",
+        "entrypointHint": "相对于代码快照根目录，例如 train.py 或 scripts/train.sh。",
+        "codeSnapshot": "代码快照",
+        "secretRefs": "凭证引用",
+        "gpuCount": "GPU 数量",
+        "maxRuntime": "最大运行时长",
+        "priority": "优先级",
+        "priorityHint": "仅影响同一调度队列中的相对顺序。"
+      },
+      "validation": {
+        "envPresetRequired": "请选择环境预设",
+        "versionRequired": "请选择版本",
+        "envPresetVersionRequired": "请选择环境预设版本",
+        "entrypointRequired": "请输入入口命令",
+        "codeSnapshotRequired": "请选择代码快照",
+        "gpuVendorRequired": "请选择 GPU 厂商"
+      },
+      "codeSnapshots": {
+        "empty": "暂无可用代码快照，请先创建 Git 快照或上传代码包",
+        "upload": "上传包",
+        "git": "Git",
+        "readySnapshot": "已就绪快照"
+      },
+      "datasets": {
+        "title": "数据集版本（可选）",
+        "placeholder": "搜索并选择数据集版本",
+        "empty": "暂无数据集，可跳过此步",
+        "unnamedDataset": "未命名数据集",
+        "unnamedVersion": "未命名版本 {number}"
+      },
+      "advanced": {
+        "args": "启动参数",
+        "envVars": "环境变量",
+        "argsSummary": "启动参数 · {count} 项",
+        "envSummary": "环境变量 · {count} 项",
+        "argName": "参数",
+        "argValue": "值",
+        "envName": "变量名",
+        "envValue": "值",
+        "noArgs": "未配置启动参数",
+        "noEnvVars": "未配置额外环境变量"
+      },
+      "credentials": {
+        "summary": "凭证引用 · {count} 项",
+        "description": "凭证只以引用方式注入任务，页面和任务规格不会读取或显示密钥明文。",
+        "label": "项目凭证引用",
+        "placeholder": "搜索项目凭证",
+        "empty": "项目内暂无可用凭证"
+      },
+      "resources": {
+        "modeTitle": "运行拓扑",
+        "singleNode": "单机",
+        "multiNode": "多机",
+        "singleNodeDescription": "调度器会在单台机器上选择满足数量要求的 GPU。",
+        "multiNodeDescription": "面向 DDP 等分布式训练，所选节点必须同时具备足够空闲 GPU。",
+        "noCapacity": "当前没有可调度的 GPU，请稍后重试或联系管理员。",
+        "unavailableSummary": "暂无可用 GPU",
+        "vendor": "GPU 厂商",
+        "vendorHint": "厂商是提交给调度器的实际资源约束。",
+        "vendorOption": "{vendor} · 可用 {count}",
+        "minMemory": "最低显存 GiB（可选）",
+        "minMemoryHint": "仅提交真实的最低显存约束；留空表示不限定。",
+        "inventoryAria": "GPU 库存",
+        "vendorInventory": "{vendor}：可用 {free} / 共 {total}",
+        "matchingFreeTotal": "满足约束的可用 GPU",
+    "schedulerPlacementHint": "调度器会根据厂商、卡数、最低显存和实际容量自动放置任务。",
+    "nodeCapacityAria": "节点容量",
+    "nodeCapacity": "节点容量",
+    "nodeCapacityHint": "仅展示当前在线节点的脱敏容量；提交时仍由调度器自动放置，不固定节点。",
+        "node": "节点",
+        "model": "GPU 型号",
+        "memory": "单卡显存",
+        "memoryValue": "{count} GB",
+        "unknownValue": "—",
+        "unnamedNode": "在线 GPU 节点",
+    "capacity": "空闲 / 总数",
+    "vendorCapacity": "{vendor} {free} / {total}",
+        "selectionUnavailable": "当前库存不足以满足所选 GPU 约束",
+        "gpuPerNode": "每台节点 GPU 数",
+        "freeTotal": "集群空闲",
+        "maxPerNode": "单机最多 {count} 张空闲卡",
+        "nodes": "参与训练的节点",
+        "nodesHint": "至少选择 2 台节点，每台节点分配相同数量的 GPU。",
+        "nodesRequired": "多机训练至少选择 2 台可用节点",
+        "freeCards": "空闲 {count}",
+        "clusterSummary": "共 {nodes} 台节点、每台 {perNode} 张 GPU，总计 {total} 张 GPU。"
+      },
+      "summary": "{gpus} 张 GPU · 最长 {runtime}",
+  "submissionSummary": {
+        "title": "提交摘要",
+        "ariaLabel": "训练任务提交摘要",
+        "ready": "可提交",
+        "incomplete": "待补全",
+    "reproducibility": "可复现来源",
+    "project": "项目",
+    "experiment": "实验",
+        "credentials": "凭证引用",
+        "credentialCount": "{count} 项",
+        "resources": "资源检查",
+        "gpuRequest": "{count} 张 · {vendor}",
+        "minMemoryValue": "{count} GiB",
+        "noMinMemory": "未限定",
+        "matchingCapacity": "约束可用",
+        "capacityValue": "{free} / {total} 可用",
+    "readyHint": "提交时会再次由后端校验资源、项目归属和不可变版本。",
+    "incompleteHint": "请先补全环境、代码快照和可用 GPU 约束。",
+    "capacityReady": "资源满足",
+    "capacityPending": "调度检查",
+    "capacityRequest": "{requested} / {free} 张空闲 GPU 将被请求",
+    "capacityUnavailable": "当前空闲 {free} 张 GPU",
+    "capacityReadyHint": "提交时会再次校验资源、项目归属和不可变版本。",
+    "capacityPendingHint": "补全环境、代码快照和可用 GPU 约束后才能提交。",
+    "capacityLoading": "正在读取当前容量…",
+    "capacityProgressAria": "GPU 请求占用当前空闲容量"
+  },
+  "actions": {
+        "addArg": "添加参数",
+        "removeArg": "删除参数",
+        "addEnvVar": "添加变量",
+        "removeEnvVar": "删除变量",
+    "submit": "提交任务",
+    "closeSourceDetails": "收起运行来源详情"
+      },
+      "budget": {
+        "estimated": "预估消耗",
+        "projectRemaining": "项目剩余",
+        "userRemaining": "个人剩余"
+      },
+      "retry": {
+        "infrastructure": "基础设施失败自动重试",
+        "maxAttempts": "最大重试次数",
+        "backoffSeconds": "退避秒数"
+      },
+      "runtime": {
+        "oneHour": "1 小时",
+        "sixHours": "6 小时",
+        "twelveHours": "12 小时",
+        "oneDay": "24 小时",
+        "threeDays": "3 天",
+        "sevenDays": "7 天",
+        "unlimited": "不限",
+        "hours": "小时",
+        "days": "天",
+        "hourCount": "{count} 小时",
+        "dayCount": "{count} 天"
+      },
+      "priority": {
+        "normal": "普通",
+        "high": "高",
+        "urgent": "紧急"
+      },
+      "errors": {
+        "missingExperimentId": "实验 ID 缺失",
+        "experimentLoadFailed": "无法加载实验信息: {message}",
+        "submitFailed": "提交失败"
+      },
+      "messages": {
+        "submitted": "任务已提交"
+      }
+    },
+    "experimentDetail": {
+      "eyebrow": "实验",
+      "breadcrumbs": {
+        "ariaLabel": "实验层级",
+        "projects": "训练项目",
+        "experiment": "实验"
+      },
+      "actions": {
+        "back": "返回",
+        "refresh": "刷新",
+        "submitJob": "提交训练任务",
+        "submitFirstJob": "提交第一个任务",
+        "deleteExperiment": "删除实验",
+        "compare": "更新对比",
+        "openRunTracking": "打开 Run 追踪"
+      },
+      "tabs": {
+        "overview": "概览",
+        "jobs": "训练任务",
+        "tracking": "Run 追踪",
+        "reports": "报告"
+      },
+      "status": {
+        "pending": "未开始",
+        "running": "进行中",
+        "completed": "已完成",
+        "failed": "失败或已取消",
+        "attention": "存在异常任务"
+      },
+      "overview": {
+        "recentJobs": "最近训练任务",
+        "viewAllJobs": "查看全部任务",
+        "noJobs": "尚无训练任务",
+        "activity": "最新动态",
+        "viewAll": "查看全部",
+        "noActivity": "任务产生后，这里会显示真实状态变化。",
+        "gpuFallback": "GPU",
+        "minimumMemory": "≥ {memory} GB",
+        "headers": {
+          "task": "任务名称",
+          "gpu": "GPU 请求",
+          "entrypoint": "入口",
+          "envPreset": "环境预设",
+          "envShort": "环境",
+          "dataset": "数据集版本",
+          "datasetShort": "数据集",
+          "gpuShort": "GPU",
+          "started": "开始时间",
+          "updated": "最近更新"
+        },
+        "resourceConfigured": {
+          "env": "已配置",
+          "dataset": "{count} 个数据集版本"
+        },
+        "metrics": {
+          "ariaLabel": "实验任务统计",
+          "total": "总任务数",
+          "active": "进行中",
+          "completed": "已完成",
+          "failed": "失败/取消"
+        }
+      },
+      "reports": {
+        "title": "实验报告",
+        "description": "报告由真实实验与 Run 数据生成，可在报告页创建、查看和管理。",
+        "open": "打开实验报告"
+      },
+      "meta": {
+        "gitRepo": "Git 仓库",
+        "gitCommit": "Git Commit",
+        "codeSnapshot": "代码快照",
+        "owner": "所有者",
+        "createdBy": "创建者",
+        "createdAt": "创建时间"
+      },
+      "analysis": {
+        "title": "实验分析",
+        "metricFilter": "指标过滤",
+        "metricFilterPlaceholder": "例如 loss,accuracy",
+        "selectedCount": "已选择 {count}/{max} 个任务",
+        "selectedHint": "在下方任务表第一列勾选需要对比的任务",
+        "compareHint": "按任务表勾选结果重新生成排行、曲线、差异和 Checkpoint 建议",
+        "loading": "分析中...",
+        "emptyHint": "选择任务后生成指标曲线、参数差异和最佳 checkpoint 建议",
+        "bestJobs": "最佳任务",
+        "lowerBetter": "越低越好",
+        "higherBetter": "越高越好",
+        "noRankings": "暂无可排名指标",
+        "anomalies": "异常标记",
+        "noAnomalies": "暂无异常",
+        "metricCurves": "指标曲线",
+        "pointCount": "{count} 个采样点",
+        "noMetricCurves": "暂无指标曲线",
+        "diffFields": "差异字段",
+        "noDiffs": "所选任务关键参数一致",
+        "checkpointRecommendations": "Checkpoint 推荐",
+        "checkpointStep": "step {step}",
+        "bestCheckpoint": "最佳",
+        "latestCheckpoint": "最新",
+        "metricRange": "范围 {min} - {max}",
+        "field": "字段",
+        "job": "任务",
+        "checkpoint": "Checkpoint",
+        "metric": "指标",
+        "object": "文件",
+        "openCheckpoint": "打开任务 Checkpoint",
+    "jobLabel": "任务 {number} · {name}",
+        "anomalyTypes": {
+          "noMetrics": "无指标数据",
+          "failedJob": "任务失败",
+          "missingCheckpoint": "无 Checkpoint",
+          "unknown": "其他异常"
+        },
+        "anomalyDescriptions": {
+          "noMetrics": "任务没有可用于对比的指标采样，可能尚未上报或训练提前结束。",
+          "failedJob": "任务以失败状态结束，打开任务详情可查看退出原因、日志和诊断。",
+          "missingCheckpoint": "任务尚未登记可恢复的 Checkpoint。",
+          "unknown": "打开任务详情查看该异常的上下文。"
+        },
+        "diffLabels": {
+          "entrypoint": "入口命令",
+          "args": "启动参数",
+          "gpuRequest": "GPU 请求",
+          "envVersion": "环境版本",
+          "datasets": "数据集版本",
+          "codeSnapshot": "代码快照",
+          "codeSnapshotConfigured": "已绑定 Ready 快照",
+          "envVersionConfigured": "已配置环境版本",
+          "datasetsConfigured": "已配置 {count} 个数据集版本",
+          "notConfigured": "未配置",
+          "unknown": "其他配置项",
+          "argsConfigured": "已配置启动参数",
+          "gpuRequestConfigured": "已配置 GPU 约束",
+          "imageConfigured": "已配置运行镜像",
+          "configured": "已配置",
+          "runnerDocker": "Docker",
+          "runnerVenv": "Python venv",
+          "runnerUnknown": "运行器",
+          "image": "镜像摘要",
+          "runner": "运行器",
+          "runtime": "最大运行时长"
+        }
+      },
+      "jobs": {
+        "title": "训练任务",
+        "count": "{count} 个",
+        "filteredCount": "{visible}/{total} 个",
+        "search": "搜索任务",
+    "searchPlaceholder": "入口、状态或提交人",
+    "fallbackName": "未命名训练任务",
+        "empty": "还没有训练任务",
+        "headers": {
+          "state": "状态",
+          "submittedBy": "提交人",
+          "estimatedGpuHours": "预估 GPU·h",
+          "submittedAt": "提交时间",
+          "actions": "操作"
+        },
+        "actions": {
+          "open": "查看详情",
+          "archive": "从列表移除"
+        },
+        "archiveDialog": {
+          "title": "从实验列表移除任务",
+          "description": "仅隐藏任务记录，日志、指标、产物和审计仍会保留。"
+        },
+        "messages": {
+          "archived": "任务已从实验默认列表移除"
+        }
+      },
+      "confirm": {
+        "delete": "确定删除实验 \"{name}\"？此操作不可恢复。"
+      },
+      "messages": {
+        "deleted": "实验已删除",
+        "deleteSubmitted": "删除请求已提交（{state}）"
+      }
+    },
+    "datasetList": {
+      "title": "数据集",
+      "subtitle": "管理训练数据版本与治理状态。",
+      "searchPlaceholder": "搜索数据集名称...",
+      "actions": {
+        "refresh": "刷新",
+        "upload": "上传数据",
+        "create": "新建数据集",
+        "more": "更多操作",
+        "viewDetail": "查看详情",
+        "browseFiles": "浏览文件",
+        "compareVersions": "版本对比",
+        "governance": "数据治理",
+        "newVersion": "上传新版本",
+        "copyVersionId": "复制最新版本 ID",
+        "delete": "删除",
+        "clearFilters": "清除筛选"
+      },
+      "headers": {
+        "name": "名称",
+        "status": "状态",
+        "createdAt": "创建时间",
+        "defaultBranch": "默认分支",
+        "latestVersion": "最新版本",
+        "dataVolume": "数据量",
+        "governance": "Schema / Profile",
+        "quality": "质量状态",
+        "referencedJobs": "被任务引用",
+        "updatedAt": "最近更新"
+      },
+      "filters": {
+        "status": "状态",
+        "governance": "治理状态",
+        "recent": "最近更新",
+        "all": "全部状态",
+        "allGovernance": "全部治理状态",
+        "allRecent": "全部时间",
+        "recent24h": "最近 24 小时",
+        "recent7d": "最近 7 天",
+        "recent30d": "最近 30 天"
+      },
+      "status": {
+        "archived": "已归档",
+        "available": "可用"
+      },
+      "governance": {
+        "schema": "Schema",
+        "profile": "Profile",
+        "passed": "质量通过",
+        "attention": "需要关注",
+        "pending": "待检查",
+        "unconfigured": "未配置",
+        "unavailable": "不可用"
+      },
+      "units": {
+        "versions": "个版本",
+        "files": "个文件"
+      },
+      "tooltips": {
+        "resourceExplorer": "资源管理器",
+        "detail": "数据集详情",
+        "newVersion": "添加新版本",
+        "delete": "删除数据集",
+        "copyLatestVersion": "复制最新版本 ID"
+      },
+      "empty": {
+        "noMatchTitle": "未找到匹配的数据集",
+        "noMatchText": "尝试更换关键词重新搜索",
+        "noDataTitle": "还没有数据集",
+        "noDataText": "数据集承载训练所需的数据，可以通过 SFTP / Git / Web 上传"
+      },
+      "recentActivity": {
+        "title": "最近动态",
+        "source": "根据数据集真实更新时间整理",
+        "updated": "数据集已更新",
+        "emptyTitle": "暂无最近动态",
+        "emptyText": "数据集创建或更新后会显示在这里。"
+      },
+      "errors": {
+        "load": "数据集加载失败，请稍后重试。"
+      },
+      "confirm": {
+        "delete": "删除数据集 \"{name}\" 需要审批，确认提交？"
+      },
+      "messages": {
+        "uploaded": "数据集已上传",
+        "deleted": "数据集已删除",
+        "deleteSubmitted": "删除请求已提交",
+        "versionIdCopied": "已复制最新版本 ID"
+      }
+    },
+    "datasetDetail": {
+      "title": "数据集详情",
+      "subtitle": "查看不可变版本、标签和已授权的数据治理信息。",
+      "breadcrumbAria": "当前位置",
+      "breadcrumb": {
+        "project": "训练项目",
+        "dataset": "数据集"
+      },
+      "latestVersion": "最新版本",
+      "loading": "正在加载数据集详情...",
+      "actions": {
+        "uploadData": "上传数据",
+        "uploadVersion": "上传版本",
+        "merge": "合并",
+        "more": "更多",
+        "browseFiles": "查看文件",
+        "viewAllFiles": "查看全部文件",
+        "viewAllFilesHint": "在资源浏览器中查看完整文件列表",
+        "viewLineage": "查看血缘",
+        "governance": "数据治理",
+        "copyVersionId": "复制最新版本 ID"
+      },
+      "tabs": {
+        "overview": "概览",
+        "versions": "分支与版本",
+        "schema": "Schema",
+        "profile": "Profile",
+        "quality": "质量",
+        "slices": "Slice",
+        "governance": "数据治理",
+        "tags": "标签"
+      },
+      "stats": {
+        "ariaLabel": "数据集摘要",
+        "status": "版本状态",
+        "available": "正常",
+        "fileCount": "文件数",
+        "fileCountUnit": "个文件",
+        "lastUpdated": "最后更新",
+        "updatedBy": "由 {name} 更新",
+        "totalSize": "版本总大小",
+        "immutableHint": "按版本累计"
+      },
+      "overview": {
+        "filesTitle": "文件浏览",
+        "filesSubtitle": "从默认版本浏览文件索引，预览和下载在文件查看器完成。",
+        "fileUnit": "个已索引文件",
+        "binary": "二进制文件",
+        "loadingFiles": "正在加载文件索引...",
+        "noFiles": "当前版本暂无文件索引",
+        "versionsSubtitle": "不可变版本及其内容哈希。",
+        "governanceSubtitle": "只读查看 Schema、画像、质量规则和数据切片。",
+        "tagsSubtitle": "用于标记可复用的数据集版本。"
+      },
+      "sections": {
+        "versions": "版本",
+        "tags": "标签",
+        "governance": "数据治理"
+      },
+      "fields": {
+        "branch": "分支",
+        "version": "版本"
+      },
+      "governance": {
+        "needVersion": "请选择一个数据集版本后查看治理详情"
+      },
+      "errors": {
+        "loadFailed": "数据集详情加载失败，请稍后重试",
+        "filesLoadFailed": "文件索引加载失败，请重试",
+        "versionsLoadFailed": "版本历史加载失败，请重试",
+        "retry": "重试"
+      }
+    },
+    "datasetVersionHistory": {
+      "ariaLabel": "版本历史",
+      "title": "版本历史",
+      "subtitle": "不可变版本，按创建时间倒序。",
+      "loading": "正在加载版本...",
+      "empty": "此数据集还没有版本",
+      "headers": {
+        "version": "版本",
+        "createdAt": "创建时间",
+        "createdBy": "创建者",
+        "fileCount": "文件数",
+        "actions": "操作"
+      },
+      "latest": "最新",
+      "actions": {
+        "browseFiles": "浏览文件",
+        "compare": "对比"
+      },
+      "compareDisabledHint": "至少需要两个版本才能对比",
+      "viewAll": "查看全部版本"
+    },
+    "datasetResourceExplorer": {
+      "title": "数据集资源管理器",
+      "datasetFallback": "数据集",
+      "fileCount": "{count} 个文件",
+      "breadcrumb": {
+        "datasets": "数据集"
+      },
+      "fields": {
+        "branch": "分支",
+        "version": "版本"
+      },
+      "unnamedVersion": "未命名版本",
+      "actions": {
+        "download": "下载",
+        "openWindow": "在新窗口查看",
+        "copyPath": "复制路径",
+        "backToDetail": "返回数据集详情"
+      },
+      "sections": {
+        "tree": "目录",
+        "files": "文件",
+        "preview": "文件详情"
+      },
+      "table": {
+        "ariaLabel": "当前目录文件",
+        "name": "名称",
+        "type": "类型",
+        "size": "大小",
+        "indexedAt": "索引时间"
+      },
+      "search": "搜索当前版本文件",
+      "folder": "文件夹",
+      "loading": "正在加载文件...",
+      "empty": {
+        "selectFile": "从左侧目录或文件列表选择文件",
+        "files": "当前版本暂无可浏览文件"
+      },
+      "metadata": {
+        "path": "路径",
+        "type": "MIME",
+        "size": "大小",
+        "sha256": "SHA-256",
+        "indexedAt": "索引时间",
+        "symlink": "链接",
+        "yes": "是",
+        "no": "否",
+        "unknownMime": "application/octet-stream",
+        "binary": "二进制文件"
+      },
+      "messages": {
+        "pathCopied": "已复制文件路径"
+      },
+      "errors": {
+        "loadFailed": "文件索引加载失败，请稍后重试"
+      },
+      "versionFallback": "未命名版本"
+    },
+    "datasetBranchSelector": {
+      "label": "分支"
+    },
+    "datasetFileTree": {
+      "parentDirectory": "上一级",
+      "loading": "加载文件列表...",
+      "summary": "{count} 个文件，共 {size}",
+      "empty": {
+        "currentDir": "当前目录暂无文件",
+        "root": "暂无文件，或索引仍在后台生成"
+      },
+      "item": {
+        "folder": "文件夹",
+        "imagePreview": "{size} · 图片预览：点击文件"
+      }
+    },
+    "datasetTags": {
+      "empty": "暂无标签"
+    },
+    "datasetMerge": {
+      "title": "合并数据集分支",
+      "description": "分支合并会在后端完成冲突校验，并生成新的数据集版本。",
+      "fields": {
+        "sourceBranch": "来源分支",
+        "targetBranch": "目标分支",
+        "version": "新版本号",
+        "allowConflicts": "允许冲突时以来源分支覆盖目标分支"
+      },
+      "hints": {
+        "version": "合并成功后在目标分支创建的新数据集版本号"
+      },
+      "actions": {
+        "merge": "合并"
+      },
+      "validation": {
+        "branchRequired": "请选择来源分支和目标分支",
+        "branchDifferent": "来源分支和目标分支不能相同",
+        "versionRequired": "新版本号必填"
+      },
+      "messages": {
+        "merged": "数据集分支已合并"
+      }
+    },
+    "datasetFileViewer": {
+      "loading": "加载文件内容...",
+      "binaryUnavailable": "无法预览此文件（二进制格式）",
+      "actions": {
+        "download": "下载",
+        "downloadFile": "下载文件"
+      },
+      "errors": {
+        "imageLoadFailed": "图片加载失败",
+        "tooLargeOrUnindexed": "文件过大或尚未索引，无法在线预览",
+        "unavailable": "文件内容不可用",
+        "pluginUnavailable": "存储服务暂不可用",
+        "notFound": "文件未找到或不可用",
+        "forbidden": "没有权限访问此文件",
+        "minioForbidden": "MinIO 拒绝访问，请检查预签名 URL 或代理 Host 配置",
+        "minioNotFound": "MinIO 对象不存在或已过期",
+        "loadFailed": "加载文件失败",
+        "minioRequestFailed": "MinIO 请求失败"
+      }
+    },
+    "datasetVersions": {
+      "title": "版本历史 ({count})",
+      "loading": "正在加载版本数据...",
+      "empty": "此数据集还没有版本数据",
+      "headers": {
+        "version": "版本",
+        "branch": "分支",
+        "size": "大小",
+        "fileCount": "文件数",
+        "contentHash": "内容哈希",
+        "createdAt": "创建时间",
+        "createdBy": "创建者",
+        "actions": "操作"
+      },
+      "tooltips": {
+        "copyHash": "复制完整 Hash",
+        "browseFiles": "浏览文件",
+        "compare": "版本对比",
+        "compareDisabled": "至少需要两个版本才能对比",
+        "delete": "删除版本"
+      },
+      "dialogs": {
+        "browseTitle": "文件浏览 - {version}",
+        "compareTitle": "版本对比"
+      },
+      "confirm": {
+        "delete": "删除版本 \"{version}\" 需要审批，确认提交？"
+      },
+      "messages": {
+        "deleted": "版本已删除",
+        "deleteSubmitted": "删除请求已提交",
+        "hashCopied": "已复制 Hash 到剪贴板"
+      }
+    },
+    "datasetCompare": {
+      "title": "版本对比"
+    },
+    "datasetVersionDiff": {
+      "fields": {
+        "baseVersion": "基准版本 (base)",
+        "compareVersion": "对比版本 (compare)"
+      },
+      "actions": {
+        "compare": "对比"
+      },
+      "summary": {
+        "added": "新增",
+        "removed": "删除",
+        "modified": "修改",
+        "unchanged": "不变"
+      },
+      "empty": {
+        "selectFile": "选择左侧文件查看 diff",
+        "selectVersions": "选择两个版本并点击“对比”"
+      },
+      "messages": {
+        "fileRemoved": "文件已在新版本中删除",
+        "fileAdded": "新增文件",
+        "noDiff": "(无差异)"
+      },
+      "loading": {
+        "diff": "加载 diff...",
+        "compare": "正在对比..."
+      },
+      "labels": {
+        "hashCompare": "Hash 对比"
+      },
+      "changeLabels": {
+        "added": "新增 · {size}",
+        "removed": "删除 · {size}",
+        "modified": "修改 · {fromSize} -> {toSize}"
+      },
+      "errors": {
+        "missingHash": "缺少文件哈希，无法生成 diff",
+        "binary": "二进制文件，无法生成行级 diff",
+        "tooLarge": "文件过大，无法生成行级 diff",
+        "unavailable": "无法生成 diff",
+        "loadFailed": "加载 diff 失败"
+      },
+      "versionFallback": "未命名版本"
+    },
+    "envPresetList": {
+      "eyebrow": "训练资源",
+      "breadcrumbAria": "当前位置",
+      "title": "环境预设",
+      "subtitle": "管理训练任务使用的不可变运行环境版本。",
+      "actions": {
+        "refresh": "刷新",
+        "create": "新建预设",
+        "newVersion": "新版本",
+        "more": "更多预设操作",
+        "delete": "删除",
+        "resetFilters": "重置",
+        "search": "搜索"
+      },
+      "headers": {
+        "name": "名称",
+        "presetName": "预设名称",
+        "latestVersion": "最新版本",
+        "versionCount": "版本数",
+        "status": "状态",
+        "updatedAt": "更新时间",
+        "actions": "操作",
+        "cuda": "CUDA",
+        "python": "Python",
+        "jobCount": "引用任务",
+        "framework": "框架",
+        "imageSource": "镜像来源",
+        "imageSourceReadable": "镜像来源（可读）"
+      },
+      "status": {
+        "archived": "已归档",
+        "available": "可用"
+      },
+      "filters": {
+        "searchLabel": "搜索环境预设",
+        "searchPlaceholder": "按预设名称搜索",
+        "frameworkLabel": "框架",
+        "frameworkAll": "全部框架",
+        "statusLabel": "状态",
+        "status": {
+          "all": "全部状态",
+          "available": "可用",
+          "archived": "已归档"
+        }
+      },
+      "references": "{count} 个引用",
+      "empty": {
+        "title": "还没有环境预设",
+        "description": "环境预设描述训练所需的运行环境（Docker 镜像或 venv 包列表）。",
+        "filteredTitle": "没有匹配的环境预设",
+        "filteredDescription": "请调整搜索条件或重置筛选。"
+      },
+      "pagination": {
+        "pageSummary": "第 {page} / {maxPage} 页",
+        "aria": "环境预设分页"
+      },
+      "errors": {
+        "load": "环境预设加载失败，请稍后重试。"
+      },
+      "confirm": {
+        "delete": "删除环境预设 \"{name}\" 需要审批，确认提交？"
+      },
+      "messages": {
+        "saved": "环境预设已保存",
+        "deleted": "环境预设已删除",
+        "deleteSubmitted": "删除请求已提交"
+      },
+      "kind": {
+        "docker": "Docker 镜像",
+        "venv": "Python venv"
+      },
+      "imageSources": {
+        "manual": "手动上传",
+        "publicPull": "公网拉取",
+        "dockerPush": "Docker Push",
+        "dockerBuild": "Docker Build"
+      }
+    },
+    "envPresetEdit": {
+      "title": {
+        "create": "新建环境预设",
+        "newVersion": "新版本 - {name}"
+      },
+      "subtitle": {
+        "create": "配置训练运行环境和默认依赖",
+        "newVersion": "为当前环境预设追加新的运行环境版本"
+      },
+      "currentPreset": "当前环境预设",
+      "fields": {
+        "name": "预设名称",
+        "preset": "环境预设",
+        "kind": "运行环境类型",
+        "containerImageManager": "容器镜像管理",
+        "dockerImage": "Docker 镜像引用",
+        "runtime": "运行时",
+        "framework": "训练框架",
+        "description": "版本说明",
+        "environmentVariableNames": "环境变量名称",
+        "pythonVersion": "Python 版本",
+        "architecture": "目标架构",
+        "platform": "目标平台",
+        "cudaVersion": "CUDA 版本",
+        "uploadRequirements": "上传 requirements.txt",
+        "requirements": "requirements.txt",
+        "securityIsolation": "安全隔离",
+        "allowInsecureFallback": "缺少 systemd-run 时允许 setpriv 回退"
+      },
+      "placeholders": {
+        "name": "请输入预设名称",
+        "dockerImage": "选择镜像后自动填充",
+        "runtime": "例如 nvidia",
+        "pythonVersion": "例如 3.11",
+        "architecture": "例如 x86_64",
+        "platform": "例如 linux",
+        "cudaVersion": "例如 12.4",
+        "requirements": "torch==2.2.2\ntransformers==4.41.2",
+        "description": "说明适用任务、主要依赖或运行注意事项",
+        "environmentVariableNames": "每行填写一个名称，例如 HF_HOME"
+      },
+      "unknownArchitecture": "未知架构",
+      "kinds": {
+        "docker": "Docker 容器",
+        "venv": "Python venv"
+      },
+      "frameworks": {
+        "pytorch": "PyTorch",
+        "tensorflow": "TensorFlow",
+        "jax": "JAX",
+        "mindspore": "MindSpore",
+        "other": "其他"
+      },
+      "sections": {
+        "dockerAria": "Docker 配置",
+        "containerImage": "容器镜像",
+        "venvAria": "Python venv 配置",
+        "metadataAria": "版本元数据",
+        "metadata": "版本元数据"
+      },
+      "hints": {
+        "containerImage": "只能选择宿主镜像目录中已发布的镜像；镜像引用和摘要由目录提供。",
+        "dockerImageReadonly": "此字段来自已发布镜像目录，不能手动修改。",
+        "metadata": "这些信息会随不可变版本保存，用于列表和详情识别；运行参数仍由对应运行环境配置提供。",
+        "environmentVariableNames": "仅登记名称，不填写密钥值。",
+        "venv": "定义运行平台、Python 版本和 requirements.txt 内容。",
+        "insecureFallback": "默认关闭。启用后只允许项目管理员或所有者保存，且节点无法提供 cgroup 级 CPU / 内存 / PID / 磁盘隔离。"
+      },
+      "actions": {
+        "refreshImages": "刷新镜像",
+        "buildImage": "构建新镜像",
+        "retryImages": "重试",
+        "save": "保存预设"
+      },
+      "empty": {
+        "images": "暂无可用的已发布镜像，请先在容器镜像管理中完成发布。"
+      },
+      "errors": {
+        "imagesLoad": "镜像目录加载失败，请重试。"
+      },
+      "validation": {
+        "nameRequired": "名称必填",
+        "imageRequired": "请选择已发布镜像",
+        "pythonVersionRequired": "Python 版本必填",
+        "requirementsRequired": "requirements.txt 必填",
+        "environmentVariableNamesInvalid": "环境变量名称只能包含字母、数字和下划线，且不能以数字开头"
+      }
+    },
+    "envPresetVersions": {
+      "loading": "加载版本...",
+      "empty": "此预设还没有版本",
+      "emptyDescription": "暂无版本说明",
+      "emptyEnvironmentVariables": "未声明环境变量名称",
+      "eyebrow": "环境预设详情",
+      "referencedWarning": "已被 {count} 个训练任务引用。版本不可编辑，如需修改请创建并发布新版本。",
+      "immutableHint": "环境预设版本不可编辑。若要调整配置，请发布新版本；被训练任务引用的版本无法删除。",
+      "versionLabel": "v{version}",
+      "requirementsSummary": "已配置 {count} 条 requirements.txt 依赖",
+      "aria": {
+        "label": "环境预设版本详情",
+        "versionList": "版本列表"
+      },
+      "placeholder": {
+        "selectPreset": "从列表中选择一个环境预设以查看版本详情"
+      },
+      "sections": {
+        "versions": "版本",
+        "basicInfo": "基本信息",
+        "selectedVersion": "当前查看",
+        "description": "版本说明",
+        "environmentVariables": "环境变量"
+      },
+      "fields": {
+        "framework": "训练框架",
+        "imageSource": "镜像来源",
+        "containerImage": "容器镜像",
+        "imageDigest": "镜像 digest",
+        "runtime": "运行时",
+        "pythonVersion": "Python 版本",
+        "platform": "目标平台",
+        "architecture": "目标架构",
+        "cudaVersion": "CUDA 版本",
+        "createdAt": "创建时间",
+        "requirements": "依赖"
+      },
+      "actions": {
+        "publishVersion": "发布新版本",
+        "copy": "复制此版本",
+        "retry": "重试",
+        "buildWheelhouse": "构建 wheel 缓存",
+        "delete": "删除版本",
+        "more": "更多版本操作"
+      },
+      "kinds": {
+        "docker": "Docker 容器",
+        "venv": "Python venv",
+        "unknown": "未知运行环境"
+      },
+      "imageSources": {
+        "manual": "手动上传",
+        "publicPull": "公网拉取",
+        "dockerPush": "Docker Push",
+        "dockerBuild": "Docker Build"
+      },
+      "errors": {
+        "load": "版本加载失败，请重试。"
+      },
+      "wheelhouse": {
+        "ready": "已缓存",
+        "building": "构建中",
+        "pending": "等待中",
+        "failed": "失败",
+        "notBuilt": "未构建"
+      },
+      "confirm": {
+        "delete": "删除版本 \"{version}\" 需要审批，确认提交？"
+      },
+      "messages": {
+        "deleted": "版本已删除",
+        "deleteSubmitted": "删除请求已提交",
+        "buildSubmitted": "wheel 缓存构建已提交"
+      }
+    },
+    "projectPool": {
+      "title": "资源池配置",
+      "budgetSource": "资源额度归属：{source}",
+      "budgetSourceAdmin": "管理员配置",
+      "alerts": {
+        "overCommittedTitle": "项目池已超额",
+        "overCommittedBody": "已用 + 预留超过总额度，当前无法提交新任务；已运行任务可继续运行。建议提高资源额度或等待在飞任务结束。",
+        "rejected": "新配额低于已使用 + 在飞预留，后端会拒绝保存。请将配额调至至少 {minimum} GPU·h。",
+        "willOverCommit": "新配额低于已使用 + 预留（{hours} GPU·h），将使项目进入「超额」状态",
+        "willOverCommitShort": "此调整将触发超额标记",
+        "cleared": "新配额可覆盖已用 + 预留，将解除超额状态。"
+      },
+      "metrics": {
+        "ariaLabel": "资源池用量",
+        "used": "已使用",
+        "reserved": "在飞预留",
+        "remaining": "剩余"
+      },
+      "form": {
+        "totalLabel": "池配额（GPU·小时）"
+      },
+      "actions": {
+        "reset": "重置",
+        "confirm": "确认"
+      },
+      "confirm": {
+        "title": "确认调整配额",
+        "previous": "原配额",
+        "next": "新配额",
+        "unlimited": "无限制"
+      },
+      "validation": {
+        "required": "配额必填",
+        "nonNegative": "配额不能为负"
+      },
+      "hint": {
+        "committed": "当前已用+预留：{hours} GPU·h",
+        "default": "调整项目可用 GPU 资源总量"
+      },
+      "messages": {
+        "updated": "配额已更新（已审计）"
+      }
+    },
+    "userPools": {
+      "title": "用户资源池",
+      "subtitle": "查看并调整真实的月度 GPU 小时、资源限制与存储额度。",
+      "empty": "暂无用户资源池",
+      "actions": {
+        "refresh": "刷新",
+        "retry": "重试",
+        "editQuota": "编辑额度",
+        "resetQuota": "重置月度配额"
+      },
+      "headers": {
+        "username": "用户名",
+        "monthlyQuota": "月度额度",
+        "used": "已使用",
+        "reserved": "已预留",
+        "remaining": "剩余",
+        "status": "状态",
+        "cpuCores": "CPU 核数",
+        "cpuModel": "处理器型号",
+        "memoryGb": "内存",
+        "storageGb": "存储",
+        "runnerKind": "Runner",
+        "actions": "操作"
+      },
+      "status": {
+        "unlimited": "无限额",
+        "limited": "有限额",
+        "notLimited": "不限制"
+        ,"unknownUser": "未命名用户",
+        "unknownRunner": "未知运行环境"
+      },
+      "edit": {
+        "title": "编辑用户额度",
+        "targetUser": "用户 {user}",
+        "unlimited": "无限额",
+        "monthlyQuota": "月度 GPU 小时额度",
+        "quotaHint": "必须不低于已使用与已预留之和",
+        "resourceLimits": "资源限制",
+        "cpuCoresLimit": "CPU 核数上限",
+        "cpuModelLimit": "处理器型号",
+        "memoryGbLimit": "内存上限 (GB)",
+        "storageGbLimit": "存储上限 (GB)",
+        "runnerKindLimit": "Runner 类型限制",
+        "runnerAny": "不限制",
+        "runnerDocker": "Docker",
+        "runnerVenv": "Venv"
+      },
+      "confirm": {
+        "reset": "确定重置用户 {user} 的月度配额？"
+      },
+      "messages": {
+        "invalidQuota": "请输入非负额度，或开启无限额",
+        "invalidResourceLimit": "资源限制必须为空或非负数字",
+        "loadFailed": "无法加载用户资源池，请重试。",
+        "operationFailed": "保存用户额度失败，请重试。",
+        "updated": "用户额度已更新",
+        "reset": "配额已重置"
+      }
+    },
+    "queue": {
+      "eyebrow": "训练资源",
+      "title": "调度队列",
+      "description": "查看等待、调度与运行中的训练任务。",
+      "breadcrumb": "训练中心",
+      "snapshotNote": "以下为调度快照，数据可能有延迟，不作为实时运行指标。",
+      "empty": "暂无调度队列条目",
+      "emptyFiltered": "没有符合当前筛选条件的队列条目",
+      "jobFallback": "未命名训练任务",
+    "filters": {
+      "label": "队列筛选",
+      "search": "搜索任务入口点或项目",
+      "project": "项目",
+      "state": "状态",
+      "priority": "优先级",
+      "allProjects": "全部项目",
+      "allStates": "全部状态",
+      "allPriorities": "全部优先级",
+      "positivePriority": "高于 0",
+      "zeroPriority": "等于 0",
+      "negativePriority": "低于 0",
+      "open": "筛选",
+      "close": "收起筛选"
+    },
+      "labels": {
+        "estimated": "预计"
+      },
+      "summary": {
+        "total": "合计",
+        "waiting": "等待中",
+        "preparing": "准备中",
+        "running": "运行中",
+        "attention": "需关注"
+      },
+      "actions": {
+        "refresh": "刷新",
+        "retry": "重试",
+        "clearFilters": "清除筛选",
+        "viewDetail": "查看详情",
+        "closeDetail": "关闭详情",
+        "viewDetailAria": "查看队列条目详情",
+        "priority": "优先级",
+        "updatePriority": "更新优先级",
+        "requeue": "重入队",
+        "cancel": "取消"
+      },
+      "headers": {
+        "job": "任务",
+        "project": "项目 / 实验",
+        "state": "状态",
+        "position": "顺序",
+        "priority": "优先级",
+        "requestGpu": "请求 GPU",
+        "wait": "等待时长",
+        "estimatedWait": "预计等待",
+        "reason": "未调度原因",
+        "attempts": "尝试",
+        "submittedAt": "提交时间"
+      },
+      "states": {
+        "waiting": "等待中",
+        "allocating": "准备中",
+        "ready": "准备中",
+        "dispatched": "运行中",
+        "unknown": "未知状态"
+      },
+      "duration": {
+        "seconds": "{seconds} 秒",
+        "minutesSeconds": "{minutes} 分 {seconds} 秒",
+        "minutes": "{minutes} 分",
+        "hoursMinutes": "{hours} 小时 {minutes} 分",
+        "hours": "{hours} 小时"
+      },
+      "detail": {
+        "eyebrow": "队列任务",
+        "scheduling": "调度说明",
+        "noReason": "暂无调度说明",
+        "resources": "资源请求",
+        "gpu": "请求 GPU",
+        "nodes": "已分配节点",
+        "nodeCount": "{count} 个节点",
+        "visibleCapacity": "可见 GPU 容量",
+        "capacityLegend": "空闲 / 总数",
+        "noPools": "暂无可见资源池",
+        "events": "事件轨迹",
+        "event": "队列事件",
+        "noEvents": "暂无可用事件",
+        "jobUnavailable": "任务详情暂不可用，以下仅展示队列快照。"
+      },
+      "errors": {
+        "loadFailed": "调度队列加载失败，请重试。"
+      },
+      "prompt": {
+        "priority": "输入新的优先级"
+      },
+      "dialogs": {
+        "priority": {
+          "title": "调整队列优先级",
+          "description": "设置“{jobTitle}”的队列优先级。数值越大越优先。"
+        },
+        "requeue": {
+          "title": "重新入队",
+          "description": "将“{jobTitle}”重新入队，并重新执行资源匹配。"
+        },
+        "cancel": {
+          "title": "取消调度任务",
+          "description": "取消“{jobTitle}”的调度队列条目。"
+        }
+      },
+      "confirm": {
+        "requeue": "确认重新入队吗？",
+        "cancel": "确认取消调度队列条目吗？",
+        "cancel_warning": "取消后任务不会继续参与调度。"
+      },
+      "messages": {
+        "priorityUpdated": "优先级已更新",
+        "invalidPriority": "优先级必须是数字",
+        "requeued": "队列条目已重新入队",
+        "cancelled": "队列条目已取消"
+      }
+    },
+    "alerts": {
+      "title": "告警中心",
+      "subtitle": "查看项目中的训练告警，并处理仍处于活跃状态的告警。",
+      "unknownProject": "未命名项目",
+      "listTitle": "告警列表",
+      "listAria": "告警列表",
+      "total": "共 {count} 条",
+      "actions": {
+        "refresh": "刷新",
+        "retry": "重试",
+        "viewDetail": "查看详情",
+        "resolve": "手动解决",
+        "resetFilters": "重置"
+      },
+      "filters": {
+        "project": "项目",
+        "status": "状态",
+        "level": "级别",
+        "type": "类型"
+      },
+      "status": {
+        "active": "活跃",
+        "resolved": "已解决",
+        "unknown": "未知状态"
+      },
+      "levels": {
+        "info": "Info",
+        "warning": "Warning",
+        "error": "Error",
+        "success": "Success",
+        "unknown": "未知级别"
+      },
+      "headers": {
+        "level": "级别",
+        "status": "状态",
+        "type": "类型",
+        "title": "标题",
+        "lastSeen": "最后出现",
+        "actions": "操作"
+      },
+      "empty": {
+        "selectProject": "请选择一个项目查看告警。",
+        "loadProjects": "无法加载可访问项目。请重试。",
+        "loadAlerts": "告警加载失败，请稍后重试。",
+        "noProjectsTitle": "暂无可访问训练项目",
+        "noProjectsDescription": "创建项目或加入项目后，可在这里查看告警。",
+        "noRecords": "暂无告警记录",
+        "filtered": "没有匹配当前筛选条件的告警。"
+      },
+      "detail": {
+        "aria": "告警详情",
+        "emptyTitle": "选择一条告警查看详情",
+        "emptyDescription": "详情会显示该告警的真实状态与时间信息。",
+        "type": "告警类型",
+        "entityId": "实体 ID",
+        "status": "状态",
+        "firstSeen": "首次出现",
+        "lastSeen": "最后出现",
+        "resolvedAt": "解决时间",
+        "job": "关联任务",
+        "content": "详情",
+        "payload": "Payload"
+      },
+      "pagination": {
+        "pageSummary": "第 {page} / {maxPage} 页",
+        "aria": "告警分页"
+      },
+      "types": {
+        "unknown": "未知告警类型",
+        "gpuLowUtilization": "GPU 低利用率",
+        "jobSubmitted": "任务提交",
+        "jobStarted": "任务启动",
+        "jobCompleted": "任务完成",
+        "jobFailed": "任务失败",
+        "jobCancelled": "任务取消",
+        "jobSettled": "任务资源状态更新",
+        "jobDiagnosisUpdated": "任务诊断更新",
+        "jobNoLogs": "无日志",
+        "jobMetricsStalled": "指标停滞",
+        "queueWaitOverdue": "排队超时",
+        "gangSchedulingFailed": "Gang 调度失败",
+        "nodeOffline": "节点离线",
+        "nodeDrained": "节点 drained",
+        "retryExhausted": "重试耗尽",
+        "projectNearExhausted": "项目资源额度即将耗尽",
+        "projectOverCommitted": "项目资源额度已超额",
+        "userNearExhausted": "用户资源额度即将耗尽",
+        "userOverQuota": "用户资源额度已超额"
+      },
+      "confirm": {
+        "resolve": "确定手动解决告警「{title}」？"
+      },
+      "messages": {
+        "resolved": "告警已解决"
+      }
+    },
+    "gpuPools": {
+      "eyebrow": "训练资源",
+      "title": "GPU 资源池",
+      "empty": "暂无资源池",
+      "summary": {
+        "active": "活跃 {count}",
+        "capacity": "容量快照"
+      },
+      "actions": {
+        "refresh": "刷新",
+        "create": "新建资源池",
+        "apply": "应用",
+        "edit": "编辑",
+        "delete": "删除"
+      },
+      "headers": {
+        "name": "名称",
+        "architecture": "架构",
+        "totalCapacity": "总容量",
+        "idle": "空闲",
+        "activeAllocations": "活跃分配",
+        "members": "成员",
+        "enabled": "启用"
+      },
+      "allocationHeaders": {
+        "job": "任务",
+        "node": "节点",
+        "state": "状态",
+        "reservedAt": "保留时间"
+      },
+      "deviceState": {
+        "title": "节点/GPU 状态",
+        "nodeUuid": "节点 UUID",
+        "gpuId": "GPU ID（留空为整机）",
+        "state": "状态"
+      },
+      "deviceStates": {
+        "drain": "Drain",
+        "online": "Online",
+        "offline": "Offline"
+      },
+      "status": {
+        "enabled": "启用",
+        "disabled": "禁用"
+      },
+      "editor": {
+        "createTitle": "新建资源池",
+        "editTitle": "编辑资源池",
+        "slug": "资源池标识",
+        "slugHint": "用于 API 和调度引用，仅支持字母、数字、下划线和短横线",
+        "name": "名称",
+        "description": "描述",
+        "enabled": "启用调度",
+        "homogeneousRule": "同一资源池只能包含同一 GPU 厂商、架构、代际和 SDK family 的成员，保存时会由调度器校验。",
+        "nodeMembers": "整机成员",
+        "nodeHint": "搜索节点 UUID，回车可添加新节点",
+        "deviceMembers": "指定 GPU 成员",
+        "deviceHint": "搜索 node_uuid,accelerator_id，回车可添加新 GPU"
+      },
+      "allocations": {
+        "title": "活跃分配：{pool}"
+      },
+      "messages": {
+        "memberRequired": "至少添加一台整机或一张指定 GPU",
+        "saved": "资源池已保存",
+        "deleted": "资源池已删除",
+        "adminRequired": "需要调度管理员权限",
+        "nodeRequired": "请填写节点 UUID",
+        "stateUpdated": "状态已更新，影响 {count} 张 GPU"
+      },
+      "confirm": {
+        "delete": "删除 GPU 资源池 \"{name}\"？"
+      }
+    },
+    "runList": {
+      "title": "Run 追踪",
+      "subtitle": "查看本实验的运行记录，并基于真实指标进行只读对比。",
+      "empty": "暂无 TrackingRun",
+      "emptyHint": "运行记录会在 SDK 或 Runner 写入后显示在这里。",
+      "emptyFiltered": "没有符合当前筛选条件的 Run",
+      "emptyFilteredHint": "可以清除筛选后重新查看本实验的运行记录。",
+      "context": {
+        "experiment": "实验",
+        "currentExperiment": "当前实验"
+      },
+      "toolbar": {
+        "search": "搜索 Run 名称或标签",
+        "searchPlaceholder": "例如 baseline 或 lr=0.001",
+        "compareMode": "对比模式"
+      },
+      "aria": {
+        "toolbar": "Run 工具栏",
+        "filters": "Run 筛选",
+        "list": "Run 列表"
+      },
+    "listCount": "共 {count} 个 Run",
+      "unnamed": "未命名 Run",
+      "actions": {
+        "back": "返回实验",
+        "refresh": "刷新",
+        "open": "打开 Run 详情"
+      },
+      "filters": {
+        "status": "状态",
+        "framework": "框架",
+        "reset": "重置"
+      },
+      "headers": {
+        "name": "Run 名称",
+        "status": "状态",
+        "framework": "框架",
+        "source": "来源",
+        "tags": "标签",
+        "startedAt": "开始时间",
+        "duration": "时长",
+        "actions": "操作"
+      },
+      "selection": {
+        "selected": "已选 {count}",
+        "selectAll": "选择当前列表中的 Run",
+        "selectRun": "选择 {name}",
+        "limit": "最多同时选择 12 个 Run"
+      },
+      "pagination": {
+        "showing": "显示 {from}-{to} / {total} 条"
+      },
+      "duration": {
+        "hms": "{hours} 小时 {minutes} 分",
+        "ms": "{minutes} 分 {seconds} 秒"
+      },
+      "comparison": {
+        "title": "Run 对比",
+        "titleCount": "比较 {count} 个 Run",
+        "readOnly": "只读对比，数据来自 Tracking API",
+        "clear": "清空对比",
+        "selectHint": "选择至少 2 个 Run 开始对比",
+        "selectDescription": "对比面板会显示参数、标签和真实指标曲线。",
+        "params": "参数差异",
+        "fields": "项",
+        "parameter": "参数",
+        "tags": "标签",
+        "metrics": "历史指标对比",
+        "summary": "指标摘要",
+        "metric": "指标",
+        "best": "最佳",
+        "minimize": "越低越好",
+        "maximize": "越高越好",
+        "openRun": "查看 Run 详情",
+        "loadFailed": "无法加载 Run 对比，请重试"
+      },
+      "statuses": {
+        "running": "运行中",
+        "finished": "已完成",
+        "failed": "失败",
+        "cancelled": "已取消",
+        "killed": "已终止",
+        "unknown": "未知状态"
+      },
+      "frameworks": {
+        "pytorch": "PyTorch",
+        "tensorflow": "TensorFlow",
+        "sklearn": "scikit-learn",
+        "hfTrainer": "Hugging Face Trainer",
+        "lightning": "PyTorch Lightning",
+        "rllib": "Ray RLlib",
+        "yolo": "YOLO"
+      },
+      "errors": {
+        "experimentUnavailable": "无法加载实验信息",
+        "loadFailed": "无法加载 Tracking Run，请稍后重试"
+      }
+    },
+    "runDetail": {
+      "title": "Run 详情",
+      "actions": {
+        "back": "返回",
+        "refresh": "刷新"
+      },
+      "meta": "元数据",
+      "source": "来源",
+      "framework": "框架",
+      "job": "关联任务",
+      "attempt": "执行尝试",
+      "startedAt": "开始时间",
+      "endedAt": "结束时间",
+      "params": "参数",
+      "tags": "标签",
+      "metricSummary": "最新 {value} @ step {step} · 共 {count} 样本",
+      "unnamed": "未命名 Run",
+      "rank": "Rank {rank}",
+      "openLinkedJob": "打开关联训练任务",
+      "attemptSummary": "第 {attempt} 次 · {runner} · {state}",
+      "exitCode": "退出码：{code}",
+      "artifact": "未命名产物",
+      "datasetVersion": "数据集版本",
+      "datasetVersionUnavailable": "未提供切片信息",
+      "runnerKinds": {
+        "docker": "Docker",
+        "venv": "Python venv",
+        "unknown": "运行环境"
+      },
+      "datasetRoles": {
+        "train": "训练",
+        "validation": "验证",
+        "val": "验证",
+        "test": "测试",
+        "inference": "推理",
+        "unknown": "数据用途"
+      },
+      "sources": {
+        "sdk": "SDK",
+        "runner": "Runner",
+        "manual": "手动记录",
+        "framework": "框架",
+        "framework_epoch": "框架 Epoch",
+        "framework_eval": "框架评估",
+        "framework_final": "框架最终结果",
+        "tensorboard": "TensorBoard",
+        "log_parser": "日志解析器",
+        "unknown": "受控来源"
+      },
+      "artifactKinds": {
+        "checkpoint": "Checkpoint",
+        "model": "模型",
+        "metric": "指标",
+        "log": "日志",
+        "tensorboard": "TensorBoard",
+        "archive": "归档",
+        "other": "其他",
+        "unknown": "产物"
+      },
+      "tabs": {
+        "metrics": "指标",
+        "params": "参数与标签",
+        "artifacts": "产物",
+        "datasets": "输入数据集"
+      }
+    },
+    "runMetrics": {
+      "metric": "指标",
+      "rank": "Rank",
+      "smooth": "平滑",
+      "allRanks": "全部",
+      "empty": "暂无指标数据",
+      "errors": {
+        "loadFailed": "无法加载指标数据，请重试"
+      }
+    },
+    "runSearch": {
+      "title": "运行搜索",
+      "structuredMode": "结构化筛选",
+      "dslMode": "兼容 DSL",
+      "searchAction": "搜索",
+      "experimentSelect": "实验",
+      "experimentId": "实验 ID",
+      "unnamedExperiment": "未命名实验 {number}",
+      "statuses": "状态（逗号分隔）",
+      "frameworks": "框架（逗号分隔）",
+      "names": "运行名称（逗号分隔）",
+      "filterKey": "键名",
+      "filterValue": "值",
+      "operator": "操作符",
+      "aggregation": "聚合",
+      "metricName": "指标名",
+      "tags": "标签过滤",
+      "addFilter": "添加过滤条件",
+      "likeHint": "like 仅支持 * 和 ? 通配符，不执行原始正则",
+      "datasetFilters": "数据集过滤",
+      "datasetVersionSelect": "数据集版本",
+      "versionFallback": "版本 {number}",
+      "datasetVersionIds": "数据集版本 ID（逗号分隔）",
+      "datasetRoles": "数据角色（逗号分隔）",
+      "datasetSliceRefs": "切片引用（逗号分隔）",
+      "modelFilters": "模型过滤",
+      "modelVersionSelect": "模型版本",
+      "registeredModelSelect": "注册模型",
+      "unnamedModel": "未命名模型 {number}",
+      "modelVersionIds": "模型版本 ID（逗号分隔）",
+      "registeredModelIds": "注册模型 ID（逗号分隔）",
+      "modelStages": "模型阶段",
+      "duplicateFilter": "过滤键重复: {key}",
+      "invalidMetricValue": "指标 {key} 必须是数值",
+      "experimentsLoadFailed": "实验筛选项加载失败",
+      "datasetsLoadFailed": "数据集筛选项加载失败",
+      "datasetVersionsLoadFailed": "部分数据集版本筛选项加载失败",
+      "modelsLoadFailed": "模型筛选项加载失败",
+      "modelVersionsLoadFailed": "部分模型版本筛选项加载失败",
+      "queryLabel": "搜索 DSL",
+      "queryPlaceholder": "status = \"running\" and param.lr > 0.001",
+      "queryHint": "支持字段: status, framework, source, name, tag.<key>, param.<key>, metric.<name>.min/max/last",
+      "empty": "输入搜索条件后点击搜索",
+      "total": "共",
+      "runs": "条",
+      "savedViews": "保存视图",
+      "compare": "对比",
+      "compareTitle": "运行对比",
+      "runName": "名称",
+      "unnamedRun": "未命名运行 {number}",
+      "params": "参数对比",
+      "paramKey": "参数",
+      "metrics": "指标排名",
+      "savedViewsTitle": "保存的搜索视图",
+      "noQuery": "无搜索条件",
+      "noSavedViews": "暂无保存视图",
+      "viewName": "视图名称",
+      "shared": "共享给项目成员",
+      "saveView": "保存当前搜索",
+      "comparisonSets": "对比集",
+      "comparisonSetsTitle": "保存的运行对比集",
+      "noComparisonSets": "暂无对比集",
+      "comparisonSetName": "对比集名称",
+      "saveComparisonSet": "保存当前对比",
+      "visualize": "可视化",
+      "visualizeTitle": "运行可视化数据",
+      "selectedRuns": "已选运行",
+      "matchingRuns": "匹配运行",
+      "countRuns": "统计数量",
+      "parallelCoordinates": "平行坐标",
+      "xAxis": "X 轴",
+      "yAxis": "Y 轴",
+      "colorBy": "颜色维度",
+      "scatter": "散点图",
+      "visualizeNeedRuns": "请选择至少两个运行，或先执行搜索后使用当前页结果",
+      "parallelPreview": "平行坐标数据预览",
+      "scatterPreview": "散点数据预览"
+    },
+    "reports": {
+      "title": "实验报告",
+      "generate": "生成报告",
+      "generateTitle": "生成实验报告",
+      "detailTitle": "报告详情",
+      "detailEmpty": "报告暂无可显示内容",
+      "empty": "暂无报告",
+      "formTitle": "报告标题",
+      "formRuns": "选择对比运行（可选）",
+      "formRunsHint": "只显示当前项目有权查看的运行名称",
+      "formRunIds": "Run ID（逗号分隔）",
+      "formRunIdsPlaceholder": "run-id-1, run-id-2",
+      "formMetricNames": "指标名（逗号分隔，可选）",
+      "formMaxPoints": "每条曲线最大点数",
+      "headers": {
+        "title": "标题",
+        "size": "大小",
+        "createdAt": "生成时间"
+      },
+      "actions": {
+        "view": "查看报告",
+        "delete": "删除报告"
+      },
+      "errors": {
+        "loadFailed": "无法加载实验报告，请稍后重试",
+        "runsLoadFailed": "无法加载可对比的运行，请稍后重试",
+        "detailLoadFailed": "无法加载报告内容，请重试",
+        "deleteFailed": "删除报告失败，请重试",
+        "generateFailed": "生成报告失败，请重试"
+      },
+      "confirmDeleteTitle": "删除实验报告",
+      "confirmDelete": "删除后报告内容将无法恢复，是否继续？"
+    },
+    "archives": {
+      "title": "实验归档",
+      "empty": "暂无实验归档",
+      "detailTitle": "归档详情",
+      "detailEmpty": "归档暂无可显示内容",
+      "status": "归档状态",
+      "completed": "已完成",
+      "objectKey": "对象 Key",
+      "size": "大小",
+      "archivedAt": "归档时间",
+      "actions": {
+        "view": "查看归档"
+      },
+      "errors": {
+        "loadFailed": "无法加载实验归档，请稍后重试",
+        "detailLoadFailed": "无法加载归档详情，请重试"
+      }
+    },
+    "reportWorkspace": {
+      "breadcrumb": "训练项目 / 实验报告",
+      "breadcrumbWithExperiment": "训练项目 / {experiment} / 实验报告",
+      "generatedStatus": "已生成",
+      "readOnlyLabel": "只读报告快照",
+      "readOnlyToolbar": "只读编辑工具栏",
+      "bodyFormat": "正文",
+      "toolbar": {
+        "bold": "加粗",
+        "italic": "斜体",
+        "underline": "下划线",
+        "bulletedList": "项目符号列表",
+        "numberedList": "编号列表",
+        "align": "对齐",
+        "link": "链接",
+        "image": "图片",
+        "table": "表格",
+        "quote": "引用",
+        "fullscreen": "全屏"
+      },
+      "rawAction": "查看原始 Markdown",
+      "switchReport": "切换报告",
+      "outline": "报告大纲",
+      "emptyTitle": "还没有实验报告",
+      "emptyDescription": "报告会从当前项目授权的实验、Run 和指标快照生成。",
+      "snapshotInvalid": "报告快照结构无法解析，请查看原始接口内容或稍后重试。",
+      "attributes": "报告属性",
+      "reportTitle": "报告名称",
+      "status": "报告状态",
+      "visibility": "可见范围",
+      "projectMembers": "项目授权成员",
+      "includedRuns": "包含运行",
+      "noRuns": "没有保存 Run 对比。",
+      "checksum": "校验摘要",
+      "generatedAt": "生成时间",
+      "format": "格式",
+      "size": "大小",
+      "experimentSection": "实验信息",
+      "experimentName": "实验名称",
+      "projectScope": "当前项目报告",
+      "source": "数据来源",
+      "trackingSnapshot": "Tracking Run 快照",
+      "reportGenerator": "Training Core 报告生成器",
+      "metricCount": "对比指标",
+      "comparisonSection": "运行对比",
+      "comparisonHint": "以下内容来自报告生成时保存的 Run、参数、标签和指标快照。",
+      "metric": "指标",
+      "bestRun": "最佳运行",
+      "noComparison": "该报告没有保存 Run 对比数据。",
+      "chartsSection": "训练曲线",
+      "chartPoints": "末值来自真实 Tracking 指标样本",
+      "noMetricPoints": "该指标暂无可绘制的数值样本",
+      "noCharts": "暂无可绘制的指标曲线。",
+      "parametersSection": "参数与标签",
+      "parameters": "参数",
+      "tags": "标签",
+      "noParameters": "该报告没有保存参数或标签对比数据。",
+      "resultSection": "结果摘要",
+      "bestMetricFact": "{metric} 的最佳 Run 为 {run}，末值 {value}。",
+      "noResultFacts": "该报告没有可结构化展示的指标结果，仍可查看原始 Markdown。",
+      "rawSection": "原始内容",
+      "overviewWithMetrics": "本报告保存了 {runs} 个 Run 的 {metrics} 项指标对比，可用于回看生成时的训练结果。",
+      "overviewWithoutMetrics": "本报告由 Training Core 根据当前项目授权数据生成，正文与结构化快照均为只读。",
+      "notAvailable": "—",
+      "sections": {
+        "summary": "摘要",
+        "experiment": "实验信息",
+        "comparison": "运行对比",
+        "charts": "训练曲线",
+        "parameters": "参数与标签",
+        "result": "结果摘要",
+        "raw": "原始内容"
+      }
+    },
+    "modelRegistry": {
+      "breadcrumb": "训练管理 / 训练项目 / 模型注册",
+      "breadcrumbRoot": "训练项目",
+      "breadcrumbProjectFallback": "当前项目",
+      "breadcrumbCurrent": "模型注册",
+      "title": "模型注册",
+      "titleTablet": "注册模型",
+      "subtitle": "管理、版本化和追溯机器学习模型制品",
+      "subtitleDesktop": "从训练制品登记可追溯模型版本",
+      "create": "注册模型",
+      "createTitle": "注册新模型",
+      "formName": "模型名称",
+      "formDescription": "描述",
+      "archived": "已归档",
+      "active": "活跃",
+      "promotionRequests": "模型晋级审批",
+      "noPromotionRequests": "暂无晋级请求",
+      "transition": "阶段转换",
+      "reason": "原因",
+      "requester": "申请人",
+      "approve": "批准",
+      "reject": "拒绝",
+      "rejectedByReviewer": "审批人拒绝",
+      "empty": "暂无注册模型",
+      "modelName": "模型名称",
+      "taskType": "任务类型",
+      "latestVersion": "最新版本",
+      "updatedAt": "更新时间",
+      "version": "版本",
+      "stage": "阶段",
+      "status": "状态",
+      "createdAt": "创建时间",
+      "aliases": "别名",
+      "addVersion": "添加版本",
+      "createVersionTitle": "创建模型版本",
+      "formVersionDesc": "版本描述",
+      "sourceSection": "来源绑定（可选）",
+      "sourceSectionHint": "选择项目内真实训练任务、Tracking Run 或模型制品；未选择时保持未关联，不显示内部 ID。",
+      "sourceOptional": "不绑定来源",
+      "sourceJobFallback": "项目内训练任务",
+      "sourceRunFallback": "项目内 Tracking Run",
+      "sourcePreview": "已选择任务的可追溯上下文",
+      "sourceArtifactNeedsJob": "先选择来源训练任务",
+      "noVersions": "暂无版本",
+      "versionDetails": "版本详情",
+      "downloadVersion": "下载制品",
+      "versionPanelTitle": "模型版本 v{version}",
+      "objectKey": "对象键",
+      "description": "描述",
+      "signature": "模型签名",
+      "signatureInputs": "Inputs JSON",
+      "signatureOutputs": "Outputs JSON",
+      "signatureParams": "Params JSON",
+      "examplesArtifactId": "示例 Artifact ID",
+      "modelCard": "模型卡片",
+      "modelCardBody": "Body Markdown",
+      "modelCardRisks": "Risks JSON",
+      "modelCardIntendedUse": "Intended Use JSON",
+      "modelCardLimitations": "Limitations JSON",
+      "signatureSaved": "模型签名已保存",
+      "cardSaved": "模型卡片已保存",
+      "jsonArrayRequired": "{field} 必须是 JSON 数组",
+      "jsonObjectArrayRequired": "{field} 的每一项必须是对象",
+      "jsonObjectRequired": "{field} 必须是 JSON 对象",
+      "search": "搜索模型名称或负责人",
+      "noSearchResults": "没有匹配的模型",
+      "filters": {
+        "stage": "按阶段筛选",
+        "all": "全部阶段"
+      },
+      "visibility": "可见范围",
+      "visibilityOptions": {
+        "private": "仅创建者可见",
+        "project": "项目成员可见",
+        "public": "公开",
+        "unknown": "未知可见范围"
+      },
+      "actions": {
+        "open": "打开模型详情",
+        "delete": "删除模型",
+        "close": "关闭模型详情",
+        "collapse": "收起模型详情",
+        "closeVersion": "关闭版本详情",
+        "removeField": "移除字段"
+      },
+      "subtitleHint": "模型版本、阶段和制品信息均来自真实注册表契约。",
+      "selectModelTitle": "选择一个模型",
+      "selectModelHint": "从列表打开右侧详情面板，查看版本和生命周期。",
+      "lifecycle": "生命周期",
+      "versions": "版本列表",
+      "versionHistory": "版本历史",
+      "versionUnavailable": "版本不可用",
+      "stageOptions": {
+        "none": "草稿",
+        "dev": "开发",
+        "staging": "预发布",
+        "prod": "生产",
+        "archived": "已归档",
+        "unknown": "未知阶段"
+      },
+      "stageDescriptions": {
+        "none": "草稿",
+        "dev": "开发中",
+        "staging": "测试中",
+        "prod": "生产中",
+        "archived": "已归档"
+      },
+      "statusOptions": {
+        "draft": "草稿",
+        "pending_review": "待审核",
+        "approved": "已批准",
+        "rejected": "已拒绝",
+        "archived": "已归档",
+        "unknown": "未知状态"
+      },
+      "promotionStates": {
+        "pending": "待审批",
+        "approved": "已批准",
+        "rejected": "已拒绝",
+        "expired": "已过期",
+        "unavailable": "不可用",
+        "unknown": "未知审批状态"
+      },
+      "noActions": "无可用操作",
+      "noAliases": "暂无别名",
+      "downloadAvailable": "该版本已绑定可下载制品",
+      "exampleArtifactLinked": "已关联示例制品",
+      "signatureHint": "使用字段行描述输入、输出和参数；不要求编辑原始 JSON。",
+      "inputs": "输入字段",
+      "outputs": "输出字段",
+      "parameters": "参数",
+      "fieldName": "字段名",
+      "dtype": "数据类型",
+      "shape": "形状（逗号分隔，* 表示动态）",
+      "parameterName": "参数名",
+      "parameterValue": "参数值",
+      "addField": "添加字段",
+      "addParameter": "添加参数",
+      "addEntry": "添加条目",
+      "risks": "风险",
+      "intendedUse": "预期用途",
+      "limitations": "限制",
+      "structuredValue": "结构化值（由 SDK 管理）",
+      "input": "输入",
+      "output": "输出",
+      "invalidShape": "形状必须是非负整数或动态维度",
+      "fieldNameRequired": "{kind}字段名不能为空",
+      "paramNameRequired": "参数名不能为空",
+      "intendedUseNameRequired": "预期用途名称不能为空",
+      "signatureInvalid": "模型签名字段无效",
+      "cardInvalid": "模型卡片字段无效",
+      "formDescriptionHint": "补充模型用途或训练来源说明，不要填写内部 ID。",
+      "formVersionHint": "版本来源需通过真实训练制品链路关联；本表单不要求手填内部 ID。",
+      "versionSourceHint": "来源绑定是可选的；选择项目内训练任务、Tracking Run 或制品后，详情会显示可追溯信息。",
+      "versionInformation": "版本信息",
+      "provenance": "来源信息（可追溯）",
+      "provenanceMobile": "来源（Provenance）",
+      "sourceRun": "来源 Run",
+      "sourceRunMobile": "来源任务",
+      "primaryMetrics": "主要指标",
+      "sourceJob": "来源训练任务",
+      "sourceJobMobile": "来源任务",
+      "sourceDataset": "训练数据",
+      "sourceEnvironment": "训练环境",
+      "sourceEnvironmentMobile": "训练框架",
+      "sourceCodeSnapshot": "代码快照",
+      "sourceCodeSnapshotMobile": "快照",
+      "sourceArtifact": "来源制品",
+      "sourceModelVersion": "来源模型版本",
+      "sourceBound": "已关联",
+      "sourceNotBound": "未关联",
+      "lineageRecorded": "已记录血缘信息",
+      "lineageNotRecorded": "暂无血缘信息",
+      "modelArtifact": "模型制品",
+      "modelArtifactMobile": "模型产物",
+      "artifactReady": "已绑定模型制品",
+      "artifactNotBound": "尚未绑定模型制品",
+      "artifactVerified": "已校验",
+      "artifactName": "模型文件",
+      "artifactSourceHint": "真实训练制品链路完成后显示下载入口",
+      "evaluation": "评估（验证集）",
+      "evaluationMobile": "验证指标（验证集）",
+      "noEvaluations": "暂无验证集评估指标",
+      "evaluationStatus": "评估状态",
+      "owner": "负责人",
+      "registeredAt": "注册时间",
+      "registeredOn": "注册于",
+      "sourceOpen": "打开来源任务",
+      "promoteToProduction": "晋级到生产",
+      "rollbackToDraft": "回退到草稿",
+      "promoteCompact": "晋级",
+      "rollbackCompact": "回退",
+      "downloadCompact": "下载",
+      "sourceOpenCompact": "打开来源任务",
+      "modelCardSummary": "模型卡（摘要）",
+      "modelCardSummaryMobile": "模型卡（Model Card）",
+      "noModelCard": "暂无模型卡摘要",
+      "approvalAudit": "审批与审计",
+      "noApprovalAudit": "暂无该模型的审批记录",
+      "validation": {
+        "nameRequired": "模型名称不能为空"
+      },
+      "messages": {
+        "created": "模型已注册",
+        "deleted": "模型已删除",
+        "versionCreated": "模型版本已创建",
+        "stageUpdated": "模型阶段已更新",
+        "promotionSubmitted": "晋级请求已提交审批",
+        "signatureSaved": "模型签名已保存",
+        "cardSaved": "模型卡片已保存"
+      },
+      "confirmDeleteTitle": "删除模型",
+      "confirmDelete": "删除后模型及其版本、别名和元数据将无法恢复，是否继续？",
+      "confirmDeleteAliasTitle": "删除模型别名",
+      "confirmDeleteAlias": "删除该别名后不会删除模型版本，是否继续？",
+      "confirmApproveTitle": "批准模型晋级",
+      "confirmApprove": "批准后模型阶段将按请求更新，是否继续？",
+      "confirmRejectTitle": "拒绝模型晋级",
+      "confirmReject": "拒绝后该晋级请求将结束，是否继续？",
+      "errors": {
+        "loadFailed": "无法加载模型注册表，请稍后重试",
+        "promotionsLoadFailed": "无法加载晋级请求，请稍后重试",
+        "versionsLoadFailed": "无法加载模型版本，请稍后重试",
+        "versionDetailLoadFailed": "无法加载模型版本详情，请稍后重试",
+        "aliasesLoadFailed": "无法加载模型别名，请稍后重试",
+        "createFailed": "模型注册失败，请检查输入后重试",
+        "createVersionFailed": "模型版本创建失败，请稍后重试",
+        "deleteFailed": "模型删除失败，请稍后重试",
+        "deleteAliasFailed": "模型别名删除失败，请稍后重试",
+        "downloadFailed": "模型制品下载准备失败，请稍后重试",
+        "saveSignatureFailed": "模型签名保存失败，请刷新后重试",
+        "saveCardFailed": "模型卡片保存失败，请刷新后重试",
+        "approveFailed": "晋级批准失败，请刷新后重试",
+        "rejectFailed": "晋级拒绝失败，请刷新后重试",
+        "sourcesLoadFailed": "来源任务与 Run 加载失败，仍可创建未关联版本",
+        "sourceArtifactsLoadFailed": "来源制品加载失败，请稍后重试"
+      }
+    },
+    "hpo": {
+      "title": "超参搜索",
+      "breadcrumb": "训练管理 / 超参搜索",
+      "subtitle": "创建优化任务，探索最佳超参数组合。",
+      "create": "创建 Study",
+      "createTitle": "创建 HPO Study",
+      "formName": "Study 名称",
+      "formExperiment": "实验",
+      "noExperiments": "请先在项目中创建实验，再创建 HPO Study。",
+      "formStrategy": "搜索策略",
+      "formObjective": "优化指标",
+      "formDirection": "方向",
+      "formMaxTrials": "最大 Trial 数",
+      "formMaxConcurrent": "最大并发",
+      "searchSpace": "搜索空间",
+      "parameterName": "参数名",
+      "parameterType": "类型",
+      "parameterValues": "范围或候选值",
+      "minimum": "最小值",
+      "maximum": "最大值",
+      "addParameter": "添加参数",
+      "removeParameter": "移除参数",
+      "parameterTypes": {
+        "double": "连续值",
+        "log": "对数连续值",
+        "int": "整数",
+        "categorical": "离散值"
+      },
+      "jobConfiguration": "任务配置",
+      "entrypoint": "启动入口",
+      "trialGpuCount": "每 Trial GPU 数量",
+      "strategies": {
+        "random": "随机",
+        "grid": "网格",
+        "asha": "ASHA",
+        "unknown": "搜索策略"
+      },
+      "directions": {
+        "minimize": "最小化",
+        "maximize": "最大化",
+        "unknown": "优化方向"
+      },
+      "states": {
+        "draft": "草稿",
+        "pending_approval": "待审批",
+        "running": "运行中",
+        "paused": "已暂停",
+        "completed": "已完成",
+        "failed": "失败",
+        "cancelled": "已取消",
+        "unknown": "未知状态"
+      },
+      "empty": "暂无 HPO Study",
+      "emptyHint": "创建 Study 后，真实 Trial 和优化结果会显示在这里。",
+      "noMatches": "没有匹配的优化任务",
+      "noMatchesHint": "请调整搜索或状态筛选条件。",
+      "listTitle": "优化任务列表",
+      "listSummary": "共 {count} 个 Study",
+      "searchPlaceholder": "搜索 Study 名称",
+      "stateFilter": "状态筛选",
+      "stateAll": "全部状态",
+      "studyName": "名称",
+      "strategy": "策略",
+      "objective": "指标",
+      "direction": "方向",
+      "progress": "进度",
+      "best": "最佳值",
+      "createdAt": "创建时间",
+      "trials": "Trial 数",
+      "state": "状态",
+      "task": "任务",
+      "start": "启动",
+      "pause": "暂停",
+      "cancel": "取消",
+      "detail": "详情",
+      "startSuccess": "Study 已启动",
+      "pauseSuccess": "Study 已暂停",
+      "cancelSuccess": "Study 已取消",
+      "actionSuccess": "Study 状态已更新",
+      "ashaRungs": "Rung 数",
+      "ashaDivisor": "淘汰因子",
+      "ashaInterval": "Rung 间隔",
+      "errors": {
+        "loadFailed": "无法加载 HPO Study，请重试",
+        "experimentsLoadFailed": "实验列表加载失败，请重试",
+        "createFailed": "创建 HPO Study 失败，请检查字段后重试",
+        "detailLoadFailed": "Study 详情加载失败，请重试",
+        "trialsLoadFailed": "Trial 列表加载失败，请重试",
+        "actionFailed": "Study 操作失败，请重试"
+      },
+      "cancelConfirm": {
+        "title": "取消 HPO Study",
+        "description": "确定要取消「{name}」吗？取消后无法恢复。"
+      },
+      "detailPanel": {
+        "ariaLabel": "HPO Study 详情",
+        "eyebrow": "优化任务详情",
+        "createdAt": "创建时间：{value}",
+        "objective": "指标：{value}",
+        "progress": "Trial 进度",
+        "bestObjective": "最佳 {value}",
+        "currentTrial": "当前 Trial",
+        "none": "—",
+        "noActiveTrial": "当前没有运行中的 Trial",
+        "concurrent": "最大并发",
+        "concurrentHint": "真实调度上限",
+        "strategy": "策略：{value}",
+        "direction": "方向：{value}",
+        "noSearchSpace": "尚未配置搜索空间",
+        "unset": "未设置",
+        "asha": "Rung / 因子 / 间隔",
+        "trialsSummary": "共 {count} 个 Trial",
+        "loadingTrials": "正在加载 Trial…",
+        "trendTitle": "指标趋势 · {value}",
+        "trendSubtitle": "仅根据真实 Trial 目标值绘制",
+        "trendAriaLabel": "Trial 目标值趋势图",
+        "noTrendData": "至少需要两个带目标值的真实 Trial 才能显示趋势",
+        "noBestTrial": "暂无最佳 Trial",
+        "trialLabel": "Trial {no}",
+        "retry": "重试"
+      },
+      "trialsTitle": "Trial 列表",
+      "trialNo": "编号",
+      "params": "参数",
+      "objectiveValue": "目标值",
+      "rung": "Rung",
+      "pruned": "已剪枝",
+      "noTrials": "暂无 Trial"
+    },
+    "datasetGovernance": {
+      "title": "数据治理",
+      "currentVersion": "当前版本",
+      "versionScope": "版本：{version}",
+      "profile": {
+        "title": "数据画像",
+        "build": "构建画像",
+        "rebuild": "重新构建",
+        "status": {
+          "pending": "构建中",
+          "completed": "已完成",
+          "failed": "失败",
+          "unknown": "未知状态"
+        },
+        "summary": "统计摘要",
+        "columns": "列统计",
+        "fileCount": "文件数",
+        "totalSize": "总大小",
+        "mimeType": "MIME 类型",
+        "headers": {
+          "name": "名称",
+          "type": "类型",
+          "nullable": "可为空",
+          "missing": "缺失率",
+          "unique": "唯一值"
+        },
+        "empty": {
+          "title": "无画像",
+          "text": "点击「构建画像」开始分析数据集版本"
+        },
+        "loading": "正在加载画像..."
+      },
+      "schema": {
+        "title": "数据 Schema",
+        "infer": "推断 Schema",
+        "set": "设置 Schema",
+        "inferred": "自动推断",
+        "manual": "手动设置",
+        "hash": "Schema Hash",
+        "fields": {
+          "title": "字段定义",
+          "hint": "使用结构化字段编辑器设置名称、类型和可空性。",
+          "name": "字段名",
+          "type": "类型",
+          "nullable": "可为空",
+          "add": "添加字段",
+          "remove": "删除字段",
+          "invalid": "请填写唯一的字段名和类型。"
+        },
+        "fieldName": "字段名",
+        "fieldType": "类型",
+        "nullable": "可空",
+        "empty": {
+          "title": "无 Schema",
+          "text": "点击「推断 Schema」自动分析，或手动设置",
+          "readonlyText": "当前账号只有查看权限，暂无 Schema 时请联系项目管理员处理"
+        },
+        "loading": "正在加载 Schema..."
+      },
+      "quality": {
+        "title": "质量规则",
+        "createRule": "创建规则",
+        "runCheck": "运行检查",
+        "results": "检查结果",
+        "ruleName": "规则名称",
+        "ruleType": "规则类型",
+        "severity": "严重级别",
+        "enabled": "启用",
+        "passed": "通过",
+        "failed": "失败",
+        "actualValue": "实际值",
+        "expectedValue": "期望值",
+        "headers": {
+          "name": "名称",
+          "type": "类型",
+          "severity": "严重级别",
+          "enabled": "启用",
+          "passed": "通过",
+          "actual": "实际值",
+          "expected": "期望值",
+          "message": "说明",
+          "checkedAt": "检查时间"
+        },
+        "states": {
+          "enabled": "已启用",
+          "disabled": "已停用"
+        },
+        "ruleTypes": {
+          "rowCountMin": "最少文件数",
+          "rowCountMax": "最多文件数",
+          "nullRatioThreshold": "缺失率阈值",
+          "uniqueCheck": "唯一值检查",
+          "valueRange": "数值范围",
+          "schemaMatch": "Schema 存在",
+          "custom": "自定义规则",
+          "unknown": "未知规则类型"
+        },
+        "severities": {
+          "info": "提示",
+          "warning": "警告",
+          "error": "错误",
+          "blocker": "阻断",
+          "unknown": "未知级别"
+        },
+        "config": {
+          "minimumFileCount": "最少文件数",
+          "minimumFileCountHint": "检查版本中的文件数不少于此值。",
+          "maximumFileCount": "最多文件数",
+          "maximumFileCountHint": "检查版本中的文件数不超过此值。",
+          "column": "列名",
+          "nullRatioThreshold": "最大缺失率",
+          "nullRatioThresholdHint": "输入 0 到 1 之间的小数，例如 0.05 表示 5%。",
+          "expectedUnique": "期望唯一值数量",
+          "expectedUniqueHint": "留空时仅检查该列存在唯一值。",
+          "minimumValue": "最小允许值",
+          "maximumValue": "最大允许值",
+          "schemaMatchHint": "此规则检查版本是否已有 Schema，无需额外参数。",
+          "customHint": "自定义规则需要在受控后端实现中评估，此处不接受自由 JSON。"
+        },
+        "validation": {
+          "invalidConfig": "请补全规则所需的参数。"
+        },
+        "empty": {
+          "title": "无质量规则",
+          "text": "创建规则以自动化数据质量检查"
+        },
+        "loading": "正在加载质量规则..."
+      },
+      "slice": {
+        "title": "数据切片",
+        "create": "创建切片",
+        "filterExpr": "过滤表达式",
+        "pathPrefix": "路径前缀",
+        "pathPrefixHint": "只填写要包含的目录前缀，例如 train/；留空表示全部文件。",
+        "filterAll": "全部文件",
+        "filterPathPrefix": "路径前缀：{value}",
+        "filterConfigured": "已配置过滤条件",
+        "sampleCount": "样本数",
+        "headers": {
+          "name": "名称",
+          "filter": "过滤条件",
+          "samples": "样本数",
+          "hash": "内容哈希",
+          "created": "创建时间"
+        },
+        "empty": {
+          "title": "无切片",
+          "text": "创建命名切片以标记数据子集"
+        },
+        "loading": "正在加载切片..."
+      },
+      "lineage": {
+        "title": "数据血缘",
+        "nodes": "节点",
+        "edges": "关系",
+        "depth": "查询深度",
+        "sourceType": "起始节点类型",
+        "sourceId": "起始节点 ID",
+        "scope": "范围",
+        "projectScope": "项目图",
+        "datasetVersionScope": "数据集版本",
+        "modelVersionScope": "模型版本",
+        "datasetVersionId": "数据集版本 ID",
+        "modelVersionId": "模型版本 ID",
+        "projectContext": "当前项目范围",
+        "sourceBound": "已从详情页选择 {source}",
+        "sourceRequired": "请从对应的数据集或模型详情页打开数据血缘",
+        "nodeOrdinal": "{label} #{number}",
+        "metadataSummary": "{count} 项元数据",
+        "source": "来源",
+        "edge": "关系",
+        "target": "目标",
+        "metadata": "元数据",
+        "created": "创建时间",
+        "datasetVersion": "数据集版本",
+        "trackingRun": "追踪 Run",
+        "artifact": "训练产物",
+        "modelVersion": "模型版本",
+        "unknownNode": "血缘节点",
+        "unknownEdge": "血缘关系",
+        "edgeTypes": {
+          "consumedBy": "被消费",
+          "producedBy": "产出",
+          "registeredFrom": "注册来源",
+          "derivedFrom": "派生来源"
+        },
+        "empty": {
+          "title": "无血缘",
+          "text": "血缘将在 Tracking 数据写入后自动物化"
+        },
+        "loading": "正在加载血缘图..."
+      },
+      "actions": {
+        "refresh": "刷新",
+        "close": "关闭",
+        "delete": "删除",
+        "update": "更新"
+      },
+      "deleteConfirm": {
+        "title": "确认删除",
+        "text": "删除后不可恢复，确认继续吗？",
+        "cancel": "取消",
+        "confirm": "删除"
+      },
+      "messages": {
+        "buildSubmitted": "画像构建已提交",
+        "schemaInferSubmitted": "Schema 推断已提交",
+        "qualityCheckSubmitted": "质量检查已提交",
+        "sliceCreated": "切片已创建",
+        "sliceDeleted": "切片已删除",
+        "ruleCreated": "规则已创建",
+        "ruleUpdated": "规则已更新",
+        "ruleDeleted": "规则已删除",
+        "schemaSet": "Schema 已设置"
+      }
+    },
+    "pipelines": {
+      "title": "流水线",
+      "breadcrumb": "训练项目 / 流水线",
+      "subtitle": "编排数据准备、训练、评估与模型登记流程。",
+      "create": "创建流水线",
+      "noPipelines": "暂无流水线",
+      "emptyHint": "创建流水线后，真实步骤、运行记录和校验结果会显示在这里。",
+      "searchPlaceholder": "搜索流水线名称或描述",
+      "stateFilter": "状态",
+      "stateAll": "全部状态",
+      "running": "运行中",
+      "triggerAll": "全部触发方式",
+      "invalid": "无效",
+      "valid": "有效",
+      "version": "版本",
+      "versionValue": "v{value}",
+      "stepCount": "节点数",
+      "stepCountValue": "{count} 个节点",
+      "triggerMode": "触发方式",
+      "manual": "手动",
+      "latestRun": "最近运行",
+      "result": "最近结果",
+      "owner": "负责人",
+      "ownerAll": "全部负责人",
+      "updatedAt": "更新时间",
+      "updatedValue": "更新于 {value}",
+      "none": "—",
+      "noDescription": "无描述",
+      "noMatches": "没有匹配的流水线",
+      "noMatchesHint": "调整搜索或状态筛选后重试。",
+      "tableAriaLabel": "流水线列表",
+      "listSummary": "共 {count} 条流水线",
+      "createdAt": "创建",
+      "run": "执行",
+      "delete": "删除",
+      "detail": "详情",
+      "detailAriaLabel": "流水线详情",
+      "detailEyebrow": "流水线详情",
+      "edit": "编辑",
+      "deleteTitle": "删除流水线",
+      "confirmDelete": "确定删除流水线“{name}”吗？",
+      "createSuccess": "流水线已创建",
+      "createFailed": "流水线创建失败，请检查字段后重试",
+      "runTriggered": "执行已触发",
+      "runFailed": "运行触发失败，请重试",
+      "editor": {
+        "loading": "正在加载流水线编辑器...",
+        "loadFailedTitle": "无法打开流水线",
+        "breadcrumbAria": "流水线编辑路径",
+        "breadcrumbTraining": "训练项目",
+        "projectFallback": "当前项目",
+        "breadcrumbEdit": "编辑",
+        "untitled": "未命名流水线",
+        "savedAt": "已保存 {value}",
+        "unsaved": "有未保存修改",
+        "subtitle": "编排真实步骤、输入引用和运行资源，保存后生成新的流水线版本。",
+        "validate": "校验",
+        "saveVersion": "保存版本",
+        "referencesLoadWarning": "部分项目引用加载失败；不可验证的引用不会被伪装成可用选项。",
+        "canvasTab": "画布",
+        "nodesTab": "节点",
+        "validationTab": "校验",
+        "libraryAria": "流水线节点库",
+        "libraryTitle": "节点库",
+        "libraryHint": "仅显示当前契约支持的节点",
+        "librarySearch": "搜索节点",
+        "libraryTasks": "任务节点",
+        "taskNode": "训练任务",
+        "taskNodeHint": "使用现有 JobSpec 运行",
+        "libraryControl": "流程控制",
+        "conditionalNode": "条件分支",
+        "conditionalNodeHint": "按真实运行状态决定后续步骤",
+        "libraryFooter": "点击节点加入草稿，保存后才会写入流水线。",
+        "readOnlyLibrary": "当前账号只读，不能添加节点。",
+        "canvasAria": "流水线画布",
+        "canvasTitle": "流程拓扑",
+        "addDependency": "添加依赖",
+        "removeNode": "移除选中节点",
+        "selectNode": "选择节点 {name}",
+        "unconfiguredNode": "待配置",
+        "emptyCanvasTitle": "画布暂无步骤",
+        "emptyCanvasHint": "从节点库添加一个真实任务步骤。",
+        "canvasHint": "节点和依赖先保存在草稿中，点击“保存版本”后才提交到服务端。",
+        "readOnlyCanvasHint": "当前账号只读；节点配置和拓扑仅可查看。",
+        "configAria": "节点配置",
+        "selectedReady": "配置完整",
+        "selectedNeedsConfig": "待补配置",
+        "configTab": "配置",
+        "advancedTab": "高级设置",
+        "notesTab": "注释",
+        "stepName": "节点名称",
+        "environment": "运行环境版本",
+        "codeSnapshot": "代码快照",
+        "datasetVersions": "输入数据集版本",
+        "entrypoint": "入口脚本",
+        "entrypointPlaceholder": "例如 train.py",
+        "resourceConfig": "GPU 请求",
+        "resourceConfigHint": "仅使用厂商、卡数和最低显存约束；调度器负责实际放置。",
+        "gpuVendor": "GPU 厂商",
+        "gpuCount": "GPU 数量",
+        "minMemory": "最低显存 GiB",
+        "timeout": "最大运行秒数",
+        "secretRefs": "Secret 引用",
+        "secretHint": "只选择引用名，不读取或回显明文。",
+        "priority": "队列优先级",
+        "workingDirectory": "工作目录",
+        "args": "启动参数",
+        "envVars": "环境变量",
+        "inputContracts": "输入契约",
+        "outputContracts": "输出契约",
+        "outputsAria": "节点输出契约",
+        "outputsTitle": "输出产物",
+        "outputsHint": "仅展示已保存的真实输出契约。",
+        "noOutputs": "暂无输出契约",
+        "currentVendor": "当前已保存厂商",
+        "gpuVendorOption": "{vendor} · 可用 {count}",
+        "selectStepTitle": "选择一个节点",
+        "selectStepHint": "点击画布节点查看和编辑真实配置。",
+        "validationAria": "流水线校验结果",
+        "validationTitle": "校验结果",
+        "validationHint": "检查草稿拓扑和当前 JobSpec 中真实存在的引用。",
+        "validateAgain": "重新校验",
+        "warningCount": "个警告",
+        "errorCount": "个错误",
+        "noIssues": "未发现拓扑错误",
+        "notChecked": "尚未完成校验",
+        "validationNoSteps": "流水线至少需要一个步骤。",
+        "validationDuplicateStep": "步骤标识不能重复。",
+        "validationEdgeTarget": "依赖边引用了不存在的步骤。",
+        "validationSelfEdge": "不允许步骤依赖自身。",
+        "validationCycle": "流水线存在循环依赖。",
+        "validationStepIncomplete": "节点“{name}”仍缺少：{fields}。",
+        "validationUnknownIssue": "校验返回了未识别的问题：{code}。",
+        "validationRequestFailed": "无法完成服务端校验，请检查网络后重试。",
+        "newTaskName": "训练任务 {number}",
+        "removeNodeTitle": "移除节点",
+        "removeNodeText": "确定从当前草稿移除“{name}”吗？保存后才会提交。",
+        "edgeInvalid": "请选择两个不同的步骤。",
+        "edgeDuplicate": "这条依赖边已经存在。",
+        "saveNodeBeforeContract": "请先保存新增节点，再添加契约。",
+        "conditionalInvalid": "请选择两个不同的步骤。",
+        "saveNodeBeforeConditional": "请先保存新增节点，再添加条件分支。",
+        "saveBlockedByValidation": "请先修复校验错误，再保存版本。",
+        "saveSuccess": "流水线版本已保存",
+        "saveFailed": "流水线版本保存失败，请重试"
+      },
+      "deleteSuccess": "流水线已删除",
+      "deleteFailed": "流水线删除失败，请重试",
+      "retry": "重试",
+      "loadFailed": "流水线列表加载失败，请重试",
+      "detailLoadFailed": "流水线详情加载失败，请重试",
+      "runsLoadFailed": "运行记录加载失败，请重试",
+      "name": "名称",
+      "description": "描述",
+      "steps": "步骤",
+      "defaultStepName": "训练",
+      "stepName": "步骤名",
+      "stepKeyInput": "步骤标识",
+      "retryLimit": "重试次数",
+      "retrySummary": "重试：{count}",
+      "addStep": "添加步骤",
+      "removeStep": "移除步骤",
+      "edges": "依赖边",
+      "addEdge": "添加边",
+      "removeEdge": "移除依赖边",
+      "dagGraph": "DAG 图",
+      "noSteps": "暂无步骤",
+      "noEdges": "无依赖边",
+      "flowTitle": "流程拓扑",
+      "flowHint": "{steps} 个步骤 · {edges} 条依赖边",
+      "inputTitle": "输入配置",
+      "inputHint": "仅展示当前步骤配置中真实存在的引用",
+      "datasetInput": "数据集版本",
+      "environmentInput": "训练环境",
+      "codeInput": "代码快照",
+      "entrypointInput": "启动入口",
+      "referenceCount": "{count} 个引用",
+      "recentRuns": "最近运行",
+      "recentRunsHint": "共 {count} 条记录",
+      "viewAllRuns": "查看全部运行",
+      "runNumber": "运行",
+      "runNumberValue": "第 {value} 次",
+      "duration": "耗时",
+      "seconds": "{count} 秒",
+      "minutes": "{count} 分钟",
+      "noRuns": "暂无运行记录",
+      "invalidHint": "流水线未通过 DAG 校验，暂不能运行",
+      "contracts": "契约",
+      "conditionals": "条件分支",
+      "selectStep": "请选择一个步骤",
+      "addContract": "添加契约",
+      "contractType": "类型",
+      "contractInput": "输入",
+      "contractOutput": "输出",
+      "contractName": "名称",
+      "artifactPattern": "产物位置模式",
+      "noArtifactPattern": "未设置产物位置模式",
+      "schemaJson": "Schema JSON",
+      "required": "必需",
+      "contractSaved": "契约已保存",
+      "addConditional": "添加条件",
+      "fromStep": "源步骤",
+      "toStep": "目标步骤",
+      "conditionType": "条件类型",
+      "conditionExpr": "条件表达式",
+      "condExpr": "表达式",
+      "condAlways": "总是执行",
+      "condOnSuccess": "成功时",
+      "condOnFailure": "失败时",
+      "conditionalUnknown": "未知条件",
+      "unknownStep": "未命名步骤",
+      "alwaysTrue": "总是执行",
+      "conditionalSaved": "条件已保存",
+      "runPage": {
+        "loading": "正在加载运行详情...",
+        "loadFailed": "无法加载流水线运行详情，请重试。",
+        "back": "返回",
+        "detail": "运行详情",
+        "versionValue": "流水线版本 v{value}",
+        "rerun": "重新运行",
+        "refresh": "刷新",
+        "lifecycleAria": "流水线执行生命周期",
+        "tabs": {
+          "overview": "概览",
+          "steps": "节点",
+          "logs": "日志",
+          "events": "事件",
+          "artifacts": "产物"
+        },
+        "executionOverview": "执行概览",
+        "inputs": "输入信息",
+        "environment": "环境",
+        "dataset": "数据集",
+        "code": "代码快照",
+        "secret": "Secret 引用",
+        "resources": "资源请求",
+        "entrypoint": "入口脚本",
+        "realtimeLogs": "实时训练日志",
+        "realtime": "实时",
+        "openLogs": "打开完整日志",
+        "noLogs": "暂无实时日志",
+        "noJobForLogs": "步骤尚未创建训练任务",
+        "duration": "耗时",
+        "triggerMode": "触发方式",
+        "eventTimeline": "事件时间线",
+        "noEvents": "暂无事件",
+        "stepExecution": "节点执行详情",
+        "output": "输出产物",
+        "artifacts": "运行产物",
+        "noArtifacts": "暂无运行产物",
+        "artifactsHint": "任务完成并产生可持久化输出后，产物会显示在这里。",
+        "noResource": "暂无资源请求",
+        "started": "流水线运行已启动",
+        "stepStarted": "节点“{name}”开始执行",
+        "stepFinished": "节点“{name}”执行结束",
+        "finished": "流水线运行已结束",
+        "seconds": "{value} 秒",
+        "minutesSeconds": "{minutes} 分 {seconds} 秒",
+        "minutes": "{value} 分钟",
+        "gpuValue": "{vendor} · {count} 卡 · 最低 {memory} GiB",
+        "anyVendor": "任意厂商",
+        "confirmRerun": "确定重新运行“{name}”吗？",
+        "rerunSuccess": "已创建新的运行"
+      },
+      "runDetail": "流水线运行详情",
+      "cancelRun": "取消运行",
+      "pipelineName": "流水线",
+      "runId": "运行 ID",
+      "triggeredBy": "触发者",
+      "startedAt": "开始时间",
+      "finishedAt": "结束时间",
+      "stepRuns": "步骤运行状态",
+      "stepKey": "步骤 Key",
+      "state": "状态",
+      "jobId": "关联任务",
+      "attempt": "尝试",
+      "cacheHit": "缓存命中",
+      "noStepRuns": "暂无步骤运行记录",
+      "lineage": "数据血缘",
+      "connections": "连接",
+      "noLineage": "暂无血缘数据",
+      "confirmCancel": "确认取消此运行？",
+      "cancelSuccess": "运行已取消",
+      "pipelineVersion": "流水线版本",
+      "runLoadFailed": "无法加载流水线运行详情，请重试。",
+      "jobCreated": "已创建",
+      "noJob": "尚未创建",
+      "states": {
+        "pending": "等待执行",
+        "waitingDeps": "等待依赖",
+        "dispatching": "正在调度",
+        "running": "运行中",
+        "completed": "已完成",
+        "failed": "失败",
+        "cancelled": "已取消",
+        "skipped": "已跳过",
+        "unknown": "未知状态"
+      }
+    },
+    "codeManager": {
+      "eyebrow": "训练项目",
+      "title": "代码管理",
+      "breadcrumb": "训练项目",
+      "subtitle": "选择 Ready 快照提交训练；编辑代码会恢复当前项目的私有编辑会话。",
+      "actions": {
+        "back": "返回项目",
+        "edit": "编辑代码",
+        "refresh": "刷新",
+        "retry": "重试"
+      },
+      "source": {
+        "title": "源代码与快照",
+        "description": "仓库用于持续编辑，Ready 快照用于训练复现。",
+        "repositories": "个仓库",
+        "readySnapshots": "个 Ready 快照"
+      },
+      "projectTabs": {
+        "ariaLabel": "项目导航"
+      },
+      "mobileControls": {
+        "ariaLabel": "代码来源选择",
+        "repository": "源代码仓库",
+        "repositoryEmpty": "暂无已绑定仓库",
+        "snapshot": "Ready 快照",
+        "snapshotEmpty": "暂无可用快照"
+      },
+      "repositories": {
+        "title": "Git 仓库",
+        "empty": "尚未绑定 Git 仓库",
+        "headers": {
+          "url": "地址",
+          "branch": "默认分支"
+        },
+        "actions": {
+          "bind": "绑定仓库",
+          "snapshot": "创建快照"
+        },
+        "dialog": {
+          "title": "绑定 Git 仓库",
+          "url": "仓库地址",
+          "urlPlaceholder": "https://github.com/example/project.git",
+          "branch": "默认分支",
+          "credential": "Git 凭据 Secret（可选）"
+        }
+      },
+      "upload": {
+        "title": "上传代码包",
+        "file": "代码归档",
+        "fileHint": "支持 .tar.gz、.tgz、.zip，最大 10GiB",
+        "hash": "SHA-256",
+        "hashHint": "使用本地 sha256sum 或等价工具计算归档哈希",
+        "actions": {
+          "upload": "上传并校验"
+        }
+      },
+      "snapshots": {
+        "title": "可复现快照",
+        "empty": "尚未创建代码快照",
+        "headers": {
+          "source": "来源",
+          "revision": "版本",
+          "reference": "引用",
+          "createdAt": "创建时间",
+          "status": "状态"
+        },
+        "noReference": "未提供引用",
+        "source": {
+          "git": "Git",
+          "upload": "上传包",
+          "unknown": "未知来源"
+        },
+        "status": {
+          "pending": "等待校验",
+          "running": "校验中",
+          "ready": "可用",
+          "failed": "失败",
+          "unknown": "未知状态"
+        },
+        "failedHint": "快照校验失败，请检查仓库访问权限或稍后重试。"
+      },
+      "snapshotDetail": {
+        "title": "快照摘要（只读）",
+        "description": "训练提交只使用已校验的 Ready 快照。",
+        "empty": "创建或选择快照后，这里会显示真实元数据。",
+        "previewUnavailable": "当前接口只提供快照元数据；代码树和文件预览请通过私有编辑会话查看。",
+        "select": "查看摘要"
+      },
+      "messages": {
+        "loadFailed": "代码与快照加载失败，请重试。",
+        "repositoryCreated": "Git 仓库已绑定",
+        "repositoryCreateFailed": "Git 仓库绑定失败，请检查地址后重试。",
+        "snapshotQueued": "代码快照已加入队列",
+        "snapshotCreateFailed": "代码快照创建失败，请稍后重试。",
+        "uploadUrlMissing": "上传地址缺失",
+        "uploadQueued": "代码包已上传，正在校验快照",
+        "uploadFailed": "代码包上传失败（HTTP {status}）",
+        "uploadFailedGeneric": "代码包上传失败，请检查文件和 SHA-256 后重试。",
+        "uploadNetworkError": "代码包上传网络异常",
+        "editorUnavailable": "编辑器入口当前不可用，请稍后重试。"
+      }
+    }
+  },
+  "trackingSdkGuide": {
+    "title": "Tracking SDK 接入指南",
+    "note": "Runner 会自动注入 SM_* 环境变量并签发短期 token，无需手动配置凭证。请勿在日志或前端暴露 token。",
+    "install": "安装",
+    "envVars": "Runner 注入的环境变量",
+    "snippets": "框架接入示例"
+  },
+  "tensorboardSessions": {
+    "title": "TensorBoard 会话",
+    "create": "创建会话",
+    "sessionId": "会话 ID",
+    "proxyPath": "代理路径",
+    "status": "状态",
+    "owner": "所有者",
+    "ownerUnknown": "未知用户",
+    "expiresAt": "过期时间",
+    "lastAccessedAt": "最近访问",
+    "logdirPrefix": "日志目录前缀",
+    "stop": "停止",
+    "accessInfo": "访问信息",
+    "eventFiles": "事件文件",
+    "metricsIngested": "已摄取指标",
+    "accessMode": "访问模式",
+    "ingestedMetrics": "使用 Tracking 指标视图",
+    "embeddedAccess": "嵌入 TensorBoard 代理",
+    "embeddedTitle": "TensorBoard 训练指标",
+    "openable": "会话代理已就绪",
+    "proxyNotReady": "未检测到可用 TensorBoard 反向代理，请使用已摄取的 Tracking 指标查看数据",
+    "proxyReasons": {
+      "proxy_not_configured": "当前系统未配置 TensorBoard 反向代理，请使用已摄取的 Tracking 指标查看数据",
+      "preparing": "正在下载事件文件并启动 TensorBoard",
+      "failed": "TensorBoard 会话启动失败，请查看会话错误并重试",
+      "service_not_running": "TensorBoard 本地服务未运行",
+      "ready": "TensorBoard 代理已就绪",
+      "stopped": "TensorBoard 会话已停止",
+      "expired": "TensorBoard 会话已过期",
+      "archived": "TensorBoard 会话已归档"
+    },
+    "extend": "延长",
+    "extendSeconds": "延长秒数",
+    "touch": "访问",
+    "preparing": "准备中",
+    "active": "活跃",
+    "failed": "失败",
+    "stopped": "已停止",
+    "expired": "已过期",
+    "archived": "已归档",
+    "noSessions": "暂无 TensorBoard 会话",
+    "confirmStop": "确认停止此会话？",
+    "createSuccess": "会话已创建",
+    "stopSuccess": "会话已停止",
+    "extendSuccess": "会话已延长",
+    "stopForbidden": "只有会话所有者或管理员可停止会话",
+    "extendForbidden": "只有会话所有者或管理员可延长会话",
+    "invalidPrefix": "日志目录前缀非法",
+    "expiresTooShort": "过期时间不能小于 60 秒",
+    "expiresTooLong": "过期时间不能超过 24 小时"
+  },
+  "unifiedTimeline": {
+    "title": "运行事件",
+    "source": "来源",
+    "eventType": "事件类型",
+    "label": "标签",
+    "status": "状态",
+    "step": "Step",
+    "wallTime": "时间",
+    "actor": "操作者",
+    "node": "节点",
+    "nodeReference": "节点 {index}",
+    "nodeUnknown": "节点",
+    "summary": {
+      "title": "分布摘要",
+      "bySource": "按来源",
+      "byStatus": "按状态",
+      "firstWallTime": "最早事件",
+      "lastWallTime": "最晚事件"
+    },
+    "filterSource": "按来源过滤",
+    "filterStatus": "按状态过滤",
+    "filterNode": "按节点过滤",
+    "filterRank": "按 Rank 过滤",
+    "loadMore": "加载更多",
+    "noEvents": "暂无运行事件",
+    "noEventsHint": "SDK、Runner 或调度器上报事件后，会在这里按时间合并展示。",
+    "total": "总计",
+    "sourceUnknown": "受控来源",
+    "eventTypeUnknown": "运行事件",
+    "eventTypes": {
+      "runStarted": "运行已开始",
+      "runEnded": "运行已结束",
+      "tensorboardEventParsed": "TensorBoard 事件已解析",
+      "jobSubmitted": "任务已提交",
+      "jobStateChanged": "任务状态已变更"
+    },
+    "sources": {
+      "sdk": "SDK",
+      "tensorboard": "TensorBoard",
+      "runner": "Runner",
+      "scheduler": "调度器",
+      "telemetry": "遥测",
+      "checkpoint": "Checkpoint"
+    },
+    "statuses": {
+      "info": "信息",
+      "success": "成功",
+      "warning": "警告",
+      "error": "错误",
+      "critical": "严重"
+    }
+  },
+  "navigation": {
+    "training": {
+      "lineage": "数据血缘"
+    }
+  }
+}

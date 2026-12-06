@@ -1,0 +1,242 @@
+"""Runner 侧产物收集链（training.artifacts.prepare / finish）。
+
+这条链此前**零测试覆盖**，我因此误判成「功能未实现」——实际 core 两个
+plugin_api、runner 调用（`training.artifacts.prepare` + 节点
+`docker:workspace:collect`）、节点实现全都已存在。没有测试就没有存在感，
+也意味着它一旦回归没人会发现。
+
+覆盖点：
+1. 任务未配 `artifact_outputs` → prepare 返回空 files（不收集）。
+2. 任务配了输出但未到终态 → pending（runner 会 10s 后重试）。
+3. 任务 completed + 有 attempt → 返回预签名 PUT 计划（含 transfer_id）。
+4. finish 的 missing 回执 → 记录 status 而非报错。
+5. finish 重复调用 → 幂等返回 finished。
+"""
+from __future__ import annotations
+
+import uuid as uuid_mod
+from dataclasses import replace as dc_replace
+
+import pytest
+from django.utils import timezone as dj_timezone
+
+import training_core_test_factories as F
+
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+
+@pytest.fixture(autouse=True)
+def _declared_submission_plugin(monkeypatch):
+    return F.bind_declared_worker_plugin(monkeypatch)
+
+
+class _Storage:
+    """最小对象存储桩：只实现产物校验用到的方法。"""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def presigned_put(self, key: str, **kwargs):
+        # _presigned_put_to_response 认的是 'url' / 'presigned_url'。
+        return {
+            'url': f'https://s3.test/{key}?method=put',
+            'headers': {},
+            'content_type': 'application/octet-stream',
+            'max_size_bytes': kwargs.get('max_size_bytes') or 0,
+        }
+
+    def presigned_get(self, key: str, *, expires_seconds: int, absolute: bool = False):
+        return f'https://s3.test/{key}'
+
+    def head(self, key: str):
+        if key not in self.objects:
+            return None
+        return {'size': len(self.objects[key])}
+
+    def sha256(self, key: str) -> str:
+        import hashlib
+
+        return hashlib.sha256(self.objects[key]).hexdigest()
+
+    def write(self, key: str, data: bytes) -> None:
+        self.objects[key] = data
+
+    def compose(self, key: str, sources) -> None:
+        self.objects.setdefault(key, b'')
+
+    def delete(self, key: str) -> None:
+        self.objects.pop(key, None)
+
+
+def _runner_job(*, outputs, state: str = 'completed', runner_kind: str = 'venv'):
+    """提交任务并把状态改成 runner 侧可识别的形态。
+
+    ``outputs`` 是 ``(name, path, type, required)`` 四元组列表；JobSpec 的
+    ``outputs`` 字段接受 ``ArtifactOutput``，落库后进入
+    ``repro_bundle['artifact_outputs']``，这正是 prepare 的判定依据。
+
+    Returns:
+        ``(job, handle, node_uuid)``。
+    """
+    from backend.artifact_delivery import ArtifactOutput
+
+    F.make_user_pool(user_id=7401, total=None)
+    project = F.make_project(owner_user_id=7401, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=7401)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=7401)
+    spec = dc_replace(
+        F.make_job_spec(project_id=project.id, experiment_id=exp.id, env_version_id=env.id),
+        outputs=tuple(
+            ArtifactOutput(name=name, path=path, type=kind, required=required)
+            for name, path, kind, required in outputs
+        ),
+    )
+    from backend.services.submission import SubmissionService
+
+    result = SubmissionService.submit(F.actor(7401), spec)
+    job = F.get_model('TrainingJob').objects.get(id=result.job_id)
+    handle = f'dispatch-{uuid_mod.uuid4().hex}'
+    node_uuid = str(uuid_mod.uuid4())
+    F.get_model('TrainingJob').objects.filter(id=job.id).update(
+        runner_kind=runner_kind,
+        runner_exec_handle=handle,
+        assigned_node_uuids_json=[node_uuid],
+        state=state,
+        finished_at=dj_timezone.now(),
+    )
+    # 建 attempt 行：prepare 依赖它拿 transfer_id 与投递记录。
+    F.get_model('TrainingJobAttempt').objects.create(
+        id=uuid_mod.uuid4(),
+        job_id=job.id,
+        project_id=project.id,
+        experiment_id=exp.id,
+        attempt_no=1,
+        runner_exec_handle=handle,
+        runner_kind=runner_kind,
+        assigned_node_uuids_json=[node_uuid],
+        artifact_delivery_json={},
+        idempotency_key=f'attempt-{uuid_mod.uuid4().hex}',
+    )
+    job.refresh_from_db()
+    return job, handle, node_uuid
+
+
+def _wire(monkeypatch, storage: _Storage):
+    """绑定 caller 身份（runner）与存储桩。"""
+    from backend.services import _auth, artifact_delivery
+
+    class _Plugin:
+        def host_storage_presigned_get(self, key: str, **kwargs):
+            return f'https://s3.test/{key}'
+
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(_Plugin()))
+    import backend
+
+    monkeypatch.setattr(backend, '_get_plugin', lambda: plugin)
+    monkeypatch.setattr(artifact_delivery, '_artifact_storage', lambda: storage)
+    # caller_required 装饰器读 _auth 模块内的同名函数，两处都要替换。
+    monkeypatch.setattr(_auth, '_current_caller_plugin_id', lambda: 'training-runner-venv')
+    monkeypatch.setattr(
+        artifact_delivery, '_current_caller_plugin_id', lambda: 'training-runner-venv',
+    )
+    return artifact_delivery
+
+
+def test_prepare_returns_no_files_without_declared_outputs(monkeypatch) -> None:
+    """未声明 artifact_outputs 的任务不应产生收集计划。"""
+    job, handle, node_uuid = _runner_job(outputs=[])
+    delivery = _wire(monkeypatch, _Storage())
+
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+
+    assert plan == {'files': []}
+
+
+def test_prepare_is_pending_before_terminal_state(monkeypatch) -> None:
+    """任务未完成时 runner 应拿到 pending 而不是空计划。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[('best.pt', 'best.pt', 'model', True)],
+        state='running',
+    )
+    delivery = _wire(monkeypatch, _Storage())
+
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+
+    assert plan.get('pending') is True
+    assert plan['files'] == []
+
+
+def test_prepare_issues_presigned_put_plan_for_completed_job(monkeypatch) -> None:
+    """任务完成后应给出带 transfer_id 的上传计划。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[
+            ('best.pt', 'weights/best.pt', 'model', True),
+            ('results.csv', 'results.csv', 'metric', False),
+        ],
+    )
+    delivery = _wire(monkeypatch, _Storage())
+
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+
+    assert plan.get('pending') is not True
+    assert plan['transfer_id']
+    assert [f['path'] for f in plan['files']] == ['weights/best.pt', 'results.csv']
+    assert all(f['presigned_url'].startswith('https://s3.test/') for f in plan['files'])
+    assert plan['working_dir'] == job.working_dir
+
+
+def test_finish_records_missing_receipt_as_status_not_error(monkeypatch) -> None:
+    """产物缺失是可接受结果（required=False），必须记录状态而非抛错。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[('results.csv', 'results.csv', 'metric', False)],
+    )
+    delivery = _wire(monkeypatch, _Storage())
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+
+    result = delivery.api_finish_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+        transfer_id=plan['transfer_id'],
+        receipts=[{'index': 0, 'status': 'missing'}],
+    )
+
+    assert result['finished'] is True
+    # output_results 读的是 DTO（TrainingJobDTO），不是 ORM 模型；
+    # 复用 delivery 自己的解析函数拿同一份 DTO。
+    dto = delivery._runner_job(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+    assert delivery.output_results(dto)[0]['status'] == 'missing'
+
+
+def test_finish_is_idempotent_on_replay(monkeypatch) -> None:
+    """重复 finish 必须幂等，不能重复登记产物。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[('best.pt', 'best.pt', 'model', True)],
+    )
+    delivery = _wire(monkeypatch, _Storage())
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+
+    first = delivery.api_finish_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+        transfer_id=plan['transfer_id'],
+        receipts=[{'index': 0, 'status': 'failed'}],
+    )
+    second = delivery.api_finish_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+        transfer_id=plan['transfer_id'],
+        receipts=[{'index': 0, 'status': 'failed'}],
+    )
+
+    assert first['finished'] is True
+    assert second['finished'] is True

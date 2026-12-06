@@ -1,0 +1,10 @@
+{
+  "security.workspace.trust.enabled": false,
+  "workbench.startupEditor": "none",
+  "workbench.secondarySideBar.defaultVisibility": "hidden",
+  "chat.commandCenter.enabled": false,
+  "terminal.integrated.confirmOnExit": "never",
+  "git.autofetch": false,
+  "files.autoSave": "off",
+  "workbench.editor.restoreViewState": true
+}

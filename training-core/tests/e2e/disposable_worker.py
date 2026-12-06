@@ -1,0 +1,176 @@
+"""管理停机恢复测试的独立 Panel、Worker 和 Scheduler。"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+from time import monotonic, sleep
+import re
+import certifi
+import requests
+import hashlib
+import ipaddress
+from urllib.parse import urlsplit, urlunsplit
+
+from disposable_stack import OWNER_LABEL, docker, environment_for, private_write, read_state, network_for, network_path, default_network
+
+
+def wait_for_panel(url: str | None = None) -> None:
+    """等待本轮真实认证入口就绪，不把容器启动等同于应用可用。"""
+    url = url or default_network().panel_url
+    deadline = monotonic() + 60
+    with requests.Session() as session:
+        session.trust_env = False
+        while monotonic() < deadline:
+            try:
+                with session.get(url + '/api/auth/public-key',
+                        timeout=(1, 1), allow_redirects=False) as response:
+                    if response.status_code == 200:
+                        payload = response.json()
+                        if (type(payload) is dict and payload.get('status') == 1
+                                and type(payload.get('data')) is dict
+                                and type(payload['data'].get('public_key')) is str
+                                and payload['data']['public_key'].startswith('-----BEGIN PUBLIC KEY-----')):
+                            return
+            except (requests.RequestException, ValueError):
+                pass
+            sleep(1)
+    raise RuntimeError('独立 Panel 认证入口未在限定时间就绪')
+
+
+
+def verify_image_source(image: str, repository: Path) -> None:
+    """启动前核对实际产品源码，拒绝旧 Worker 镜像。"""
+    roots = ('Tenon', 'apps', 'consumers', 'middleware', 'util', 'src.plugin_sdk',
+        *(f'plugins/{name}/{part}' for name in ('training-core', 'training-scheduler',
+            'training-runner-docker', 'training-runner-venv', 'training-cvat') for part in ('backend', 'node')))
+    manifests = tuple(f'plugins/{name}/{filename}' for name in ('training-core', 'training-scheduler',
+        'training-runner-docker', 'training-runner-venv', 'training-cvat') for filename in ('plugin.yaml', 'requirements.txt'))
+    expected = {str(path.relative_to(repository)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for name in roots for path in (repository / name).rglob('*.py')}
+    expected.update({name: hashlib.sha256((repository / name).read_bytes()).hexdigest()
+        for name in manifests if (repository / name).is_file()})
+    script = ('import hashlib,json,pathlib; root=pathlib.Path("/app"); names=' + repr(roots) + '; '
+        'files=' + repr(manifests) + '; '
+        'result={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest() '
+        'for name in names for p in (root/name).rglob("*.py")}; '
+        'result.update({name:hashlib.sha256((root/name).read_bytes()).hexdigest() '
+        'for name in files if (root/name).is_file()}); print(json.dumps(result))')
+    actual = json.loads(docker('run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL',
+        '--security-opt=no-new-privileges', '--entrypoint=python', image, '-c', script))
+    if not expected or actual != expected:
+        raise RuntimeError('Worker 镜像源码与当前仓库不一致，请重新构建')
+
+
+def panel_proxy_cidrs(existing: str) -> str:
+    """仅信任本机 Docker 网桥网关，仍要求独立代理密钥和客户端证书。"""
+    gateway = docker('network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}')
+    address = ipaddress.ip_address(gateway)
+    if not address.is_private or address.is_unspecified or address.is_multicast:
+        raise RuntimeError('Docker 网桥网关必须为明确的私网地址')
+    return existing + ',' + str(address) + '/' + str(address.max_prefixlen)
+
+
+def container_environment(path: Path, state: dict) -> dict[str, str]:
+    network = network_for(path)
+    source = environment_for(path, state)
+    names = ('TRAINING_E2E_DISPOSABLE', 'DJANGO_SETTINGS_MODULE', 'DEBUG', 'SKIP_READY_DB_ACCESS',
+        'TENON_FORCE_SQLITE', 'DJANGO_SECRET_KEY', 'JWT_SECRET_KEY', 'DATABASE_URL', 'REDIS_URL',
+        'S3_ENDPOINT', 'S3_PUBLIC_ENDPOINT', 'S3_ACCESS_KEY', 'S3_SECRET_KEY', 'S3_BUCKET',
+        'S3_SECURE', 'S3_PUBLIC_SECURE', 'TRAINING_E2E_NETWORK_CONFIG',
+        'TRAINING_E2E_TDENGINE_PASSWORD', 'TDENGINE_URL', 'TDENGINE_DB', 'TDENGINE_USER', 'TDENGINE_PASSWORD',
+        'TDENGINE_KEEP_DAYS', 'TENON_WORKER_MODE', 'PLUGIN_BUNDLE_SIGNING_KEY_ID',
+        'NODE_MTLS_MODE', 'NODE_MTLS_TRUSTED_PROXY_CIDRS', 'NODE_MTLS_PROXY_SECRET')
+    environment = {name: source[name] for name in names}
+    for name in ('DATABASE_URL', 'REDIS_URL', 'TDENGINE_URL'):
+        value = urlsplit(environment[name])
+        authority = value.netloc.rsplit('@', 1)
+        host = authority[-1]
+        if value.hostname == network.bind_host:
+            authority[-1] = network.container_host + ':' + str(value.port)
+        environment[name] = urlunsplit((value.scheme, '@'.join(authority), value.path, value.query, value.fragment))
+    environment['S3_ENDPOINT'] = f'{network.container_host}:{network.storage_port}'
+    for suffix in ('ENDPOINT', 'PUBLIC_ENDPOINT', 'ACCESS_KEY', 'SECRET_KEY', 'BUCKET', 'SECURE', 'PUBLIC_SECURE'):
+        environment['RUSTFS_' + suffix] = environment['S3_' + suffix]
+    environment.update({'TRAINING_E2E_CONTAINER': '1', 'TRAINING_E2E_STATE_DIRECTORY': '/run/acceptance',
+        'TRAINING_E2E_NETWORK_CONFIG': '/run/acceptance/network.json',
+        'PLUGIN_BUNDLE_SIGNING_PRIVATE_KEY_FILE': '/run/acceptance/publisher.key',
+        'REQUESTS_CA_BUNDLE': '/run/acceptance/ca.pem'})
+    return environment
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=('start', 'status', 'stop'))
+    parser.add_argument('--state', type=Path, required=True)
+    parser.add_argument('--image', default='tenon-worker:training-audit-20261029')
+    parser.add_argument('--role', choices=('worker', 'scheduler', 'panel'), default='worker')
+    arguments = parser.parse_args()
+    path = arguments.state.absolute()
+    state = read_state(path)
+    owner = state['owner']
+    name = owner + '-' + arguments.role
+    existing = docker('ps', '-aq', '--filter', 'name=^/' + name + '$')
+    if existing:
+        actual_owner = docker('inspect', '--format', '{{index .Config.Labels "' + OWNER_LABEL + '"}}', existing)
+        if actual_owner != owner:
+            raise RuntimeError('同名 Worker 不属于本轮验收')
+    if arguments.action == 'status':
+        print(docker('ps', '-a', '--filter', 'name=^/' + name + '$', '--format', '{{.Names}} {{.Status}}'))
+        return
+    if arguments.action == 'stop':
+        if existing:
+            docker('rm', '--force', existing)
+        return
+    if existing:
+        raise RuntimeError('本轮 Worker 已存在，禁止覆盖')
+    image = docker('image', 'inspect', '--format', '{{.Id}}', arguments.image)
+    if re.fullmatch(r'sha256:[0-9a-f]{64}', image) is None:
+        raise RuntimeError('Worker 镜像摘要非法')
+    verify_image_source(image, Path(__file__).resolve().parents[4])
+    environment = container_environment(path, state)
+    if arguments.role == 'panel':
+        environment['NODE_MTLS_TRUSTED_PROXY_CIDRS'] = panel_proxy_cidrs(environment['NODE_MTLS_TRUSTED_PROXY_CIDRS'])
+    media = path.parent / (arguments.role + '-media')
+    media.mkdir(mode=0o700, exist_ok=True)
+    mounts = []
+    for source, target in ((path.parent / 'tls/ca.pem', '/run/acceptance/ca.pem'),
+        (path.parent / 'tls/publisher.key', '/run/acceptance/publisher.key')):
+        if source.is_symlink() or not source.is_file() or source.stat().st_mode & 0o077:
+            raise RuntimeError('Worker 凭据必须为本轮私有文件')
+        mounts.extend(['--mount', f'type=bind,src={source},dst={target},readonly'])
+    certificate_path = docker('run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL',
+        '--entrypoint=python', image, '-c', 'import certifi; print(certifi.where())')
+    if re.fullmatch(r'/usr/local/lib/python3\.11/site-packages/certifi/cacert\.pem', certificate_path) is None:
+        raise RuntimeError('Worker CA 路径不符合固定镜像布局')
+    ca_bundle = path.parent / 'worker-ca-bundle.pem'
+    combined = Path(certifi.where()).read_bytes() + b'\n' + (path.parent / 'tls/ca.pem').read_bytes()
+    if ca_bundle.exists():
+        if ca_bundle.is_symlink() or ca_bundle.stat().st_mode & 0o077 or ca_bundle.read_bytes() != combined:
+            raise RuntimeError('Worker CA 与本轮验收不一致')
+    else:
+        private_write(ca_bundle, combined)
+    mounts.extend(['--mount', f'type=bind,src={ca_bundle},dst={certificate_path},readonly'])
+    env_arguments = [item for key in environment for item in ('--env', key)]
+    network = network_for(path)
+    mounts.extend(['--mount', f'type=bind,src={network_path(path)},dst=/run/acceptance/network.json,readonly'])
+    runtime_arguments = ['--publish', f'{network.bind_host}:{network.panel_port}:8000', '--entrypoint', 'python'] if arguments.role == 'panel' else []
+    command = ['-m', 'daphne', '-b', '0.0.0.0', '-p', '8000', 'Tenon.asgi:application'] if arguments.role == 'panel' else ['run_' + arguments.role]
+    client_environment = {key: os.environ[key] for key in ('PATH', 'HOME', 'DOCKER_CONFIG') if key in os.environ}
+    client_environment.update(environment)
+    docker('run', '--detach', '--pull=never', '--restart=always', '--name', name, '--label', f'{OWNER_LABEL}={owner}',
+        '--memory=1536m', '--cpus=2', '--pids-limit=512', '--security-opt=no-new-privileges',
+        '--cap-drop=ALL', '--mount', f'type=bind,src={media},dst=/run/acceptance/media',
+        *mounts, *env_arguments, *runtime_arguments, image, *command, environment=client_environment)
+    receipt = path.parent / (arguments.role + '.json')
+    temporary = receipt.with_suffix('.new')
+    private_write(temporary, json.dumps({'owner': owner, 'image': image, 'container': name}))
+    temporary.replace(receipt)
+    if arguments.role == 'panel':
+        wait_for_panel(network_for(path).panel_url)
+    print(f'独占 {arguments.role} 容器已启动')
+
+
+if __name__ == '__main__':
+    main()

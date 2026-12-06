@@ -1,0 +1,2525 @@
+id: training-core
+group: training
+name: Training Core
+version: 0.1.0
+author: Tenon
+api_version: 2
+sdk_version: ^3.0
+description: 训练任务核心：项目、实验、任务、数据集（版本化）、环境预设（版本化）、归档、两层资源池
+auto_enable: false
+test_placement: plugin_only
+icon:
+  type: mdi
+  value: mdi-rocket-launch
+  background: '#FF6F00'
+i18n:
+  zh-CN:
+    name: 训练任务核心
+    description: 训练项目、实验、任务、数据集、环境管理
+  en:
+    name: Training Core
+    description: Projects, experiments, jobs, datasets, env presets, archives
+management_commands:
+- name: migrate_model_versions_to_registry
+  module: backend.management.commands.migrate_model_versions_to_registry
+  description:
+    zh-CN: 将旧 ModelVersion 幂等迁移到完整 Model Registry
+    en-US: Idempotently migrate legacy ModelVersion rows into the full Model Registry
+system_services:
+  approval_review:
+  - operation: decision.read
+    purpose:
+      zh-CN: 读取与当前模型版本及项目绑定的真实审批结果
+      en: Read the approval result bound to the current model version and project
+  - operation: decision.submit
+    purpose:
+      zh-CN: 以真实最终用户身份提交模型晋级审批并保留宿主策略
+      en: Submit model promotion reviews as the actual final user under host approval policies
+  users:
+  - operation: account_status.read
+    purpose:
+      zh-CN: 执行仓库请求前确认当前用户账户仍可用
+      en: Confirm the account remains active before executing a repository request
+  - operation: permissions.check
+    purpose:
+      zh-CN: 执行仓库请求前复查当前用户的项目读写权限
+      en: Recheck the current user's project permissions before executing a repository request
+  - operation: profile.read
+    purpose:
+      zh-CN: 校验存储核算和仓库管理中的可信当前用户管理员身份
+      en: Verify the trusted current user's administrator status for storage accounting and repository management
+  - operation: summaries.read
+    purpose:
+      zh-CN: 展示训练项目与任务中的用户摘要
+      en: Display user summaries in training projects and jobs
+  - operation: visible.list
+    purpose:
+      zh-CN: 列出最终用户可见的训练项目候选成员
+      en: List project-member candidates visible to the final user
+  llm:
+  - operation: text.generate
+    purpose:
+      zh-CN: 根据代码提交、数据集与训练参数为任务生成便于检索的名称
+      en: Generate a searchable job name from code commit
+      datasets: null
+      and training parameters: null
+permissions:
+- permission: plugin.invocation.delegate
+  purpose:
+    zh-CN: 为已确认的训练派发和仓库请求签发短期最终用户调用委托
+    en: Issue short-lived final-user invocation delegations for confirmed dispatches and repository requests
+  effect:
+    zh-CN: 委托绑定固定调用插件、Runner或Workspace适配器API、项目范围和五分钟有效期，不返回前端
+    en: Delegations bind the caller, a fixed Runner or Workspace adapter API, project scope, and a five-minute lifetime and
+      are never returned to the frontend
+- permission: package.import
+  purpose:
+    zh-CN: 导入 Optuna、Pydantic 等插件隔离依赖
+    en: Import isolated plugin dependencies such as Optuna and Pydantic
+  effect:
+    zh-CN: 仅从 training-core 独立虚拟环境加载 requirements.txt 中声明的第三方包
+    en: Load declared third-party packages only from the isolated training-core virtual environment
+- permission: container.image.read
+  purpose:
+    zh-CN: 通过宿主只读目录选择已发布容器镜像
+    en: Select published container images through the host read-only catalog
+  effect:
+    zh-CN: 仅返回 ready 状态的镜像摘要，不开放宿主镜像管理 API
+    en: Returns only ready image summaries without exposing host image-management APIs
+- permission: runtime.async
+  purpose:
+    zh-CN: TDengine 异步查询需要 asyncio 事件循环
+    en: TDengine async queries require asyncio event loop
+  effect:
+    zh-CN: 可导入 asyncio 用于异步 TDengine 数据库查询
+    en: Can import asyncio for async TDengine database queries
+- permission: database.read
+  purpose:
+    zh-CN: 读取训练相关表（项目、实验、任务、资源池、归档、Outbox）
+    en: Read training-related tables (projects, experiments, jobs, pools, archives, outbox)
+  effect:
+    zh-CN: 插件可查询训练领域所有数据
+    en: Plugin can query all training-domain data
+- permission: database.write
+  purpose:
+    zh-CN: 写入训练相关表，包括 select_for_update 配额扣减和 Outbox 写入
+    en: Write training-related tables, including select_for_update budget deduction and Outbox writes
+  effect:
+    zh-CN: 插件可创建/更新/删除训练项目、实验、任务、版本等
+    en: Plugin can create/update/delete training projects, experiments, jobs, versions
+- permission: plugin.authenticated_http.request
+  purpose:
+    zh-CN: 从 HuggingFace / ModelScope 拉取外部数据集清单
+    en: Fetch external dataset file listings from HuggingFace / ModelScope
+  effect:
+    zh-CN: 仅在声明过的 egress 出口与已登记的 Secret 范围内发起 GET 请求，插件不接触 Secret 明文
+    en: Can issue GET requests only to declared egress endpoints using registered secrets; the plugin never sees secret plaintext
+- permission: plugin.transfer.download
+  purpose:
+    zh-CN: 导入外部数据集时并行分块下载文件
+    en: Download external dataset files in parallel chunks during import
+  effect:
+    zh-CN: 由宿主传输线程池按声明出口拉取，支持断点续传与重试；并发、分块大小与重试次数均受平台上限约束
+    en: Downloads run on the host transfer pool against declared egress endpoints with resume and retry; concurrency, chunk
+      size and retry counts are capped by the platform
+- permission: plugin.storage.read
+  purpose:
+    zh-CN: 读取归档对象的元数据
+    en: Read archive object metadata
+  effect:
+    zh-CN: 可列出 plugin/training-core/ 命名空间下的对象
+    en: Can list objects under plugin/training-core/ namespace
+- permission: plugin.storage.write
+  purpose:
+    zh-CN: 存储实验归档
+    en: Store experiment archives
+  effect:
+    zh-CN: 可写入 plugin/training-core/ 下的对象
+    en: Can upload to plugin/training-core/
+- permission: plugin.storage.delete
+  purpose:
+    zh-CN: 项目删除时清理归档
+    en: Cleanup archives on project delete
+  effect:
+    zh-CN: 可删除 plugin/training-core/ 下的对象
+    en: Can delete plugin/training-core/ objects
+- permission: plugin.source.archive.create
+  purpose:
+    zh-CN: 通过宿主受控端口创建 Git 代码版本归档
+    en: Create Git code version archives through the host controlled port
+  effect:
+    zh-CN: 宿主在独立临时目录拉取固定 ref 并写入本插件对象存储命名空间；插件不直接访问网络、宿主文件系统或凭据明文
+    en: Host fetches a fixed ref in an isolated temporary directory and writes it to this plugin namespace; plugin has no
+      direct network, host filesystem, or credential plaintext access
+- permission: plugin.secret.delegation.accept
+  purpose:
+    zh-CN: 接受 Workspace 插件定向签发的单版本短期 Git Secret
+    en: Accept a version-scoped short-lived Git Secret delegated by a Workspace plugin
+  effect:
+    zh-CN: 宿主只把 Secret 复制到本插件项目命名空间并返回 SecretRef，物化结束立即撤销
+    en: The host only copies the Secret into this plugin's project namespace and returns a SecretRef, revoked immediately
+      after materialization
+- permission: plugin.external_archive.lease.issue
+  purpose:
+    zh-CN: 为受限外部数据 provider 签发 DatasetTreeImportLease
+    en: Issue DatasetTreeImportLease grants to constrained external data providers
+  effect:
+    zh-CN: 仅允许 provider 将安全展开后的内容写入 training-core CAS 命名空间，并由 core lease 模型最终确认
+    en: Allows providers to write safely extracted content only to the training-core CAS namespace, finalized by the core
+      lease model
+- permission: plugin.telemetry.read
+  purpose:
+    zh-CN: 查询训练任务关联节点的资源与加速器时序数据
+    en: Query resource and accelerator telemetry for nodes assigned to training jobs
+  effect:
+    zh-CN: 仅可读取 telemetry_access 白名单中的 st_node_accelerator、st_node_usage、st_node_accelerator_process、st_plugin_metric 超级表
+    en: Can only read the st_node_accelerator, st_node_usage, st_node_accelerator_process and st_plugin_metric supertables
+      declared in telemetry_access
+- permission: plugin.telemetry.write
+  purpose:
+    zh-CN: 将训练 run 的高频原始指标与任务运行资源样本写入本插件声明的通用时序流
+    en: Write high-frequency run metrics and task runtime resource samples to declared generic telemetry streams
+  effect:
+    zh-CN: 宿主自动绑定 training-core 命名空间，仅允许写入 telemetry_write 声明的 metrics 与 resource 流
+    en: Host binds the training-core namespace automatically and only permits the declared metrics and resource streams
+- permission: package.install
+  required: false
+  purpose:
+    zh-CN: 在宿主受控端口中为 venv 环境构建 pip wheel 缓存
+    en: Build pip wheelhouse caches for venv environments through the host package port
+  effect:
+    zh-CN: 可触发受控的 pip wheel 子进程，输出仅写入训练环境 wheel 缓存
+    en: Can trigger controlled pip wheel subprocesses whose output is stored as training env wheelhouse cache
+- permission: file.read
+  required: false
+  purpose:
+    zh-CN: 读取本插件受控临时工作区中的 requirements 与 wheel 文件
+    en: Read requirements and wheel files from this plugin's controlled temporary workspace
+  effect:
+    zh-CN: 仅允许读取 training-core/data 下由 workspace Port 创建的临时文件
+    en: Can only read temporary files created by the workspace port under training-core/data
+- permission: file.write
+  required: false
+  purpose:
+    zh-CN: 在本插件受控临时工作区生成 wheelhouse 归档
+    en: Build wheelhouse archives in this plugin's controlled temporary workspace
+  effect:
+    zh-CN: 仅允许写入 training-core/data，完成上传后由临时目录上下文清理
+    en: Can only write under training-core/data and temporary files are cleaned after upload
+- permission: plugin.local_service.manage
+  required: true
+  purpose:
+    zh-CN: 由宿主受控启动和代理 TensorBoard 本地服务
+    en: Start and proxy TensorBoard through the host-managed local service port
+  effect:
+    zh-CN: 仅可执行插件隔离环境入口，工作目录限定在插件数据目录，代理目标固定为 localhost
+    en: Only plugin-venv entry points may run; cwd stays in plugin data and proxy targets localhost
+- permission: plugin.scheduler.register
+  purpose:
+    zh-CN: 注册任务状态对账任务
+    en: Register job-state reconciler
+  effect:
+    zh-CN: 可声明周期任务
+    en: Can declare periodic jobs
+- permission: plugin.scheduler.manage
+  purpose:
+    zh-CN: 管理本插件周期任务
+    en: Manage own periodic jobs
+  effect:
+    zh-CN: 可取消注册自己的周期任务
+    en: Can unregister own periodic jobs
+- permission: plugin.realtime.publish
+  purpose:
+    zh-CN: 推送任务状态实时事件
+    en: Push job state realtime events
+  effect:
+    zh-CN: 可在 plugin/training-core/* 流上推事件
+    en: Can push events on plugin/training-core/* streams
+- permission: worker.enqueue
+  purpose:
+    zh-CN: 派发归档与对账任务
+    en: Enqueue archival/reconcile work
+  effect:
+    zh-CN: 可向 default 队列入队 training_core.* 任务
+    en: Can enqueue training_core.* tasks to default queue
+- permission: worker.handler
+  purpose:
+    zh-CN: 处理归档与对账任务
+    en: Handle archival/reconcile work
+  effect:
+    zh-CN: 可注册 training_core.* worker handler
+    en: Can register training_core.* worker handlers
+- permission: audit.define
+  purpose:
+    zh-CN: 定义训练相关审计事件
+    en: Define training audit events
+  effect:
+    zh-CN: 可声明 training.* audit action
+    en: Can declare training.* audit actions
+- permission: audit.write
+  purpose:
+    zh-CN: 写入训练审计事件
+    en: Write training audit events
+  effect:
+    zh-CN: 状态变更/资源池变更触发审计
+    en: Emit audit on state/pool changes
+- permission: permission.define
+  purpose:
+    zh-CN: 定义训练域用户权限项
+    en: Define training-domain user permission items
+  effect:
+    zh-CN: 插件声明 training.project.read 等权限码
+    en: Plugin declares permission codes like training.project.read
+- permission: api.route
+  purpose:
+    zh-CN: 注册训练 HTTP API 路由
+    en: Register training HTTP API routes
+  effect:
+    zh-CN: 暴露 /api/plugins/training-core/* 端点
+    en: Exposes /api/plugins/training-core/* endpoints
+- permission: plugin.api
+  purpose:
+    zh-CN: 暴露 training.* plugin_api 供调度器/runner/Agent 调用
+    en: Expose training.* plugin_api for scheduler/runner/Agent
+  effect:
+    zh-CN: 注册 training.budget.settle / training.job.update_state 等跨插件 API
+    en: Register training.budget.settle / training.job.update_state cross-plugin APIs
+- permission: plugin.api:training-scheduler.scheduler.queue.detailed_snapshot
+  purpose:
+    zh-CN: 为本插件调度队列页面读取 scheduler 队列快照
+    en: Read scheduler queue snapshots for this plugin's queue page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的队列只读接口
+    en: Calls the training-scheduler queue read API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.queue.adjust_priority
+  purpose:
+    zh-CN: 为本插件调度队列页面调整队列优先级
+    en: Adjust queue priority from this plugin's queue page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的队列优先级接口
+    en: Calls the training-scheduler queue priority API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.queue.requeue
+  purpose:
+    zh-CN: 为本插件调度队列页面重新入队异常条目
+    en: Requeue scheduler entries from this plugin's queue page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的重新入队接口
+    en: Calls the training-scheduler requeue API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.queue.cancel
+  purpose:
+    zh-CN: 为本插件调度队列页面取消队列条目
+    en: Cancel queue entries from this plugin's queue page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的队列取消接口
+    en: Calls the training-scheduler queue cancel API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.resource_pool.list
+  purpose:
+    zh-CN: 为本插件 GPU 资源池页面读取 scheduler 资源池列表
+    en: Read scheduler resource pools for this plugin's GPU pool page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池列表接口
+    en: Calls the training-scheduler resource pool list API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.resource_pool.assignment_options
+  purpose:
+    zh-CN: 为项目管理员读取可绑定的资源池摘要
+    en: Read resource-pool summaries that project administrators may bind
+  effect:
+    zh-CN: 仅通过 Plugin API 读取资源池名称和调度能力摘要，不返回节点或 GPU 成员
+    en: Reads only resource-pool names and scheduling capability summaries, never node or GPU members
+- permission: plugin.api:training-scheduler.scheduler.resource_pool.upsert
+  purpose:
+    zh-CN: 为本插件 GPU 资源池页面创建或更新 scheduler 资源池
+    en: Create or update scheduler resource pools from this plugin's GPU pool page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池 upsert 接口
+    en: Calls the training-scheduler resource pool upsert API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.resource_pool.delete
+  purpose:
+    zh-CN: 为本插件 GPU 资源池页面删除 scheduler 资源池
+    en: Delete scheduler resource pools from this plugin's GPU pool page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池删除接口
+    en: Calls the training-scheduler resource pool delete API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.resource_pool.capacity
+  purpose:
+    zh-CN: 为本插件 GPU 资源池页面读取容量快照
+    en: Read scheduler resource pool capacity snapshots for this plugin's GPU pool page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池容量接口
+    en: Calls the training-scheduler resource pool capacity API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.cluster.capacity
+  purpose:
+    zh-CN: 为训练任务提交页读取集群与单节点 GPU 可用容量
+    en: Read cluster and per-node GPU capacity for the job submission page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的只读集群容量接口
+    en: Calls the training-scheduler read-only cluster capacity API through Plugin API
+- permission: plugin.api:training-workspace.workspace.quota.snapshot
+  purpose:
+    zh-CN: 为管理员用户额度页读取指定用户项目的 Runtime 与持久化存储使用量
+    en: Read Runtime and persistent-storage usage for the selected user and project on the administrator quota page
+  effect:
+    zh-CN: 通过 Workspace Plugin API 获取按用户和项目归属过滤的并发与逻辑存储用量，不返回会话内部凭据
+    en: Read user/project-scoped concurrency and logical storage usage through the Workspace Plugin API without exposing session
+      credentials
+- permission: scm.provider.use
+  purpose:
+    zh-CN: 通过宿主中性 SCM Provider 只读浏览项目仓库的分支、提交与目录内容
+    en: Read project repository branches, commits and tree entries through the neutral host SCM provider
+  effect:
+    zh-CN: 宿主注入可信调用插件身份；仅能读取同项目内可读仓库绑定，不能创建或归档仓库
+    en: The host injects the trusted caller identity; only same-project readable bindings are accessible and repositories
+      cannot be created or archived
+- permission: plugin.api:training-workspace.workspace.code_snapshot.source_prepare
+  purpose:
+    zh-CN: 为已排队托管快照获取短期只读凭据
+    en: Obtain a short-lived read-only source credential for a queued managed snapshot
+  effect:
+    zh-CN: 按固定快照用户项目与期限委托，不创建编辑会话，不返回明文
+    en: Bind the snapshot user
+    project and deadline without creating an editor session or returning plaintext: null
+- permission: plugin.api:training-workspace.workspace.code_snapshot.source_cleanup
+  purpose:
+    zh-CN: 回收已结束或过期快照的只读凭据
+    en: Reclaim credentials for completed or expired snapshots
+  effect:
+    zh-CN: 仅允许本插件已持久化回收状态的快照，不因用户禁用或项目归档跳过清理
+    en: Only clean persisted snapshot cleanup intents
+    including disabled users and archived projects: null
+- permission: plugin.api:training-workspace.workspace.code_repository.capabilities
+  purpose:
+    zh-CN: 读取项目原生仓库创建能力
+    en: Read project native-repository creation capability
+  effect:
+    zh-CN: 仅交换受委托项目的能力布尔值，不读取凭据
+    en: Exchange only capability booleans for the delegated project without credentials
+- permission: plugin.api:training-workspace.workspace.code_repository.provision
+  purpose:
+    zh-CN: 执行Core持久化的项目仓库创建请求
+    en: Execute Core-owned persistent repository creation requests
+  effect:
+    zh-CN: 仅使用原操作ID和版本，不创建编辑会话或Runtime
+    en: Use only the original operation identity and revision without creating editor sessions or runtimes
+- permission: plugin.api:training-workspace.workspace.code_repository.synchronize
+  purpose:
+    zh-CN: 确认项目仓库成员同步进度
+    en: Confirm repository membership synchronization progress
+  effect:
+    zh-CN: 只对受委托项目与操作返回实际成员版本进度
+    en: Return actual member-version progress only for the delegated project and operation
+- permission: plugin.api:training-scheduler.scheduler.resource_pool.allocations
+  purpose:
+    zh-CN: 为本插件 GPU 资源池页面读取活跃分配
+    en: Read scheduler active allocations for this plugin's GPU pool page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池分配接口
+    en: Calls the training-scheduler resource pool allocation API through Plugin API
+- permission: plugin.api:training-scheduler.scheduler.gpu_device.set_state
+  purpose:
+    zh-CN: 为本插件 GPU 资源池页面调整节点或单卡调度状态
+    en: Update node or GPU scheduling state from this plugin's GPU pool page
+  effect:
+    zh-CN: 通过 Plugin API 调用 training-scheduler 的 GPU 状态接口
+    en: Calls the training-scheduler GPU state API through Plugin API
+- permission: plugin.api:training-runner-docker.training.runner.cleanup.replay
+  purpose:
+    zh-CN: 审批通过后重放 Docker Runner 的 cleanup 清理动作
+    en: Replay Docker runner cleanup after approval
+  effect:
+    zh-CN: 仅按已记录的 cleanup failed 事件载荷重放容器/工作目录清理
+    en: Replays container and workspace cleanup only from recorded cleanup-failed event payloads
+- permission: plugin.api:training-runner-venv.training.runner.cleanup.replay
+  purpose:
+    zh-CN: 审批通过后重放 Venv Runner 的 cleanup 清理动作
+    en: Replay Venv runner cleanup after approval
+  effect:
+    zh-CN: 仅按已记录的 cleanup failed 事件载荷重放进程/工作目录清理
+    en: Replays process and workspace cleanup only from recorded cleanup-failed event payloads
+- permission: plugin.hook
+  purpose:
+    zh-CN: 订阅调度器/runner/审批事件以驱动状态机
+    en: Subscribe scheduler/runner/approval hooks to drive the job state machine
+  effect:
+    zh-CN: 注册 scheduler.* / runner.* / approval.decision hook 消费者
+    en: Register consumer handlers for scheduler.* / runner.* / approval.decision
+- permission: event.publish
+  purpose:
+    zh-CN: 发布 training.* 领域事件
+    en: Publish training.* domain events
+  effect:
+    zh-CN: 提交、状态变更、结算时向事件总线广播
+    en: Broadcast events on submit / state transition / settle
+- permission: event.subscribe
+  purpose:
+    zh-CN: 订阅节点/系统级事件辅助任务对账
+    en: Subscribe node/system events to assist reconciliation
+  effect:
+    zh-CN: 通过事件总线订阅其它插件发布的非 hook 事件
+    en: Subscribe to non-hook events via the event bus
+- permission: command.execute_node
+  purpose:
+    zh-CN: 在训练节点上执行 Shell 命令（TensorBoard 事件文件发现）
+    en: Execute shell commands on training nodes (TensorBoard event discovery)
+  effect:
+    zh-CN: 可通过 NodeCommandBus 在节点上执行 find/touch 等命令
+    en: Can execute find/touch commands on nodes via NodeCommandBus
+- permission: plugin.artifact.upload
+  purpose:
+    zh-CN: 请求节点将 TensorBoard 事件文件上传到 S3存储
+    en: Request node to upload TensorBoard event files to S3 storage
+  effect:
+    zh-CN: 可通过 NodeArtifactUploadPort 将节点本地文件流式上传到插件命名空间
+    en: Can stream-upload node-local files to plugin namespace via NodeArtifactUploadPort
+- permission: notification.send
+  purpose:
+    zh-CN: 向训练项目成员发送站内通知
+    en: Send site notifications to training project members
+  effect:
+    zh-CN: 可通过宿主消息中心创建用户站内信
+    en: Can create user site messages through the host message center
+- permission: webhook.deliver
+  purpose:
+    zh-CN: 通过宿主 Webhook 端口发送训练告警
+    en: Deliver training alerts through the host Webhook port
+  effect:
+    zh-CN: 只能调用宿主 Webhook 能力，URL 校验和外部 HTTP 投递由宿主统一执行
+    en: Can only call the host Webhook capability; URL validation and HTTP delivery are centralized in the host
+- permission: plugin.secret.write
+  purpose:
+    zh-CN: 通过宿主 Secret 端口保存、轮换和吊销训练项目密钥
+    en: Store, rotate, and revoke project secrets through the host Secret port
+  effect:
+    zh-CN: Secret 明文只进入宿主加密端口；training-core 仅保存项目级脱敏引用
+    en: Plaintext only enters the host encrypted Secret port; training-core stores masked project references
+- permission: plugin.secret.read
+  purpose:
+    zh-CN: 预留运行时短时读取训练项目密钥用于 Runner 注入
+    en: Reserve runtime secret resolution for short-lived Runner injection
+  effect:
+    zh-CN: 不提供给 Agent 或前端；后续仅由受控运行时注入路径使用
+    en: Not exposed to agents or frontend; reserved for controlled runtime injection
+- permission: cache.read
+  purpose:
+    zh-CN: 读取训练通知去重与限流缓存
+    en: Read training notification deduplication and rate-limit cache entries
+  effect:
+    zh-CN: 可读取用于告警去重和限流的缓存键
+    en: Can read cache keys used for alert deduplication and rate limiting
+- permission: cache.write
+  purpose:
+    zh-CN: 写入通知去重、限流及代码浏览准备协调缓存
+    en: Write notification deduplication, rate-limit and code browser preparation coordination entries
+  effect:
+    zh-CN: 可协调告警发送频率和代码浏览索引准备任务
+    en: Can coordinate notification frequency and code browser index preparation tasks
+- permission: frontend.page
+  purpose:
+    zh-CN: 注册训练前端页面（项目/实验/任务等）
+    en: Register training frontend pages (projects/experiments/jobs)
+  effect:
+    zh-CN: 可在前端宿主注入 plugin/training-core/* 页面
+    en: Can inject plugin/training-core/* pages into the frontend host
+- permission: frontend.component
+  purpose:
+    zh-CN: 向 host slot（节点详情等）贡献组件
+    en: Contribute components to host slots (node detail etc.)
+  effect:
+    zh-CN: 可在受控 host slot 注入训练相关组件
+    en: Can inject training-related components into controlled host slots
+permission_items:
+- permission: project.read
+  translate: 查看训练项目
+  description:
+    zh-CN: 可查看自己所在的训练项目
+    en: View Training Projects
+    ja: 訓練プロジェクトの閲覧
+    zh-TW: 檢視訓練專案
+  risk_level: read
+  label:
+    zh-CN: 查看训练项目
+    en: View Training Projects
+    ja: 訓練プロジェクトの閲覧
+    zh-TW: 檢視訓練專案
+- permission: project.write
+  translate: 创建训练项目
+  description:
+    zh-CN: 可创建训练项目
+    en: Create Training Projects
+    ja: 訓練プロジェクトの作成
+    zh-TW: 建立訓練專案
+  risk_level: write
+  label:
+    zh-CN: 创建训练项目
+    en: Create Training Projects
+    ja: 訓練プロジェクトの作成
+    zh-TW: 建立訓練專案
+- permission: project.admin
+  translate: 管理训练项目
+  description:
+    zh-CN: 可管理项目成员/池配额
+    en: Manage Training Projects
+    ja: 訓練プロジェクトの管理
+    zh-TW: 管理訓練專案
+  risk_level: admin
+  label:
+    zh-CN: 管理训练项目
+    en: Manage Training Projects
+    ja: 訓練プロジェクトの管理
+    zh-TW: 管理訓練專案
+- permission: training.scheduler.read
+  translate: 查看训练调度
+  description:
+    zh-CN: training-core 调度桥接页读取队列与 GPU 池
+    en: View Training Scheduler
+    ja: 訓練スケジューラの閲覧
+    zh-TW: 檢視訓練排程
+  risk_level: read
+  label:
+    zh-CN: 查看训练调度
+    en: View Training Scheduler
+    ja: 訓練スケジューラの閲覧
+    zh-TW: 檢視訓練排程
+- permission: training.scheduler.capacity.read
+  translate: 查看训练提交 GPU 容量
+  description:
+    zh-CN: 提交训练任务时读取集群和单节点 GPU 空闲容量
+    en: View GPU Capacity
+    ja: 訓練 GPU 容量の閲覧
+    zh-TW: 檢視訓練提交 GPU 容量
+  risk_level: read
+  label:
+    zh-CN: 查看训练提交 GPU 容量
+    en: View GPU Capacity
+    ja: 訓練 GPU 容量の閲覧
+    zh-TW: 檢視訓練提交 GPU 容量
+- permission: training.scheduler.admin
+  translate: 管理训练调度
+  description:
+    zh-CN: training-core 调度桥接页管理队列、GPU 池和设备状态
+    en: Manage Training Scheduler
+    ja: 訓練スケジューラの管理
+    zh-TW: 管理訓練排程
+  risk_level: admin
+  label:
+    zh-CN: 管理训练调度
+    en: Manage Training Scheduler
+    ja: 訓練スケジューラの管理
+    zh-TW: 管理訓練排程
+- permission: experiment.read
+  translate: 查看实验
+  description:
+    zh-CN: 可查看实验
+    en: View Experiments
+    ja: 実験の閲覧
+    zh-TW: 檢視實驗
+  risk_level: read
+  label:
+    zh-CN: 查看实验
+    en: View Experiments
+    ja: 実験の閲覧
+    zh-TW: 檢視實驗
+- permission: experiment.write
+  translate: 创建或修改实验
+  description:
+    zh-CN: 可创建、修改实验
+    en: Create or Edit Experiments
+    ja: 実験の作成・編集
+    zh-TW: 建立或修改實驗
+  risk_level: write
+  label:
+    zh-CN: 创建或修改实验
+    en: Create or Edit Experiments
+    ja: 実験の作成・編集
+    zh-TW: 建立或修改實驗
+- permission: job.read
+  translate: 查看任务
+  description:
+    zh-CN: 可查看训练任务
+    en: View Training Jobs
+    ja: 訓練ジョブの閲覧
+    zh-TW: 檢視訓練任務
+  risk_level: read
+  label:
+    zh-CN: 查看任务
+    en: View Training Jobs
+    ja: 訓練ジョブの閲覧
+    zh-TW: 檢視訓練任務
+- permission: job.submit
+  translate: 提交训练任务
+  description:
+    zh-CN: 可提交训练任务
+    en: Submit Training Jobs
+    ja: 訓練ジョブの投入
+    zh-TW: 提交訓練任務
+  risk_level: write
+  label:
+    zh-CN: 提交训练任务
+    en: Submit Training Jobs
+    ja: 訓練ジョブの投入
+    zh-TW: 提交訓練任務
+- permission: job.cancel
+  translate: 取消训练任务
+  description:
+    zh-CN: 可取消训练任务
+    en: Cancel Training Jobs
+    ja: 訓練ジョブのキャンセル
+    zh-TW: 取消訓練任務
+  risk_level: write
+  label:
+    zh-CN: 取消训练任务
+    en: Cancel Training Jobs
+    ja: 訓練ジョブのキャンセル
+    zh-TW: 取消訓練任務
+- permission: tracking.read
+  translate: 查看训练跟踪
+  description:
+    zh-CN: 可查看 Tracking Run、参数、指标、标签、输入数据和产物引用
+    en: View Training Tracking
+    ja: 訓練トラッキングの閲覧
+    zh-TW: 檢視訓練追蹤
+  risk_level: read
+  label:
+    zh-CN: 查看训练跟踪
+    en: View Training Tracking
+    ja: 訓練トラッキングの閲覧
+    zh-TW: 檢視訓練追蹤
+- permission: tracking.write
+  translate: 写入训练跟踪
+  description:
+    zh-CN: 可通过 SDK、CLI、Runner 或框架适配器写入训练跟踪数据
+    en: Write Training Tracking
+    ja: 訓練トラッキングの記録
+    zh-TW: 寫入訓練追蹤
+  risk_level: write
+  label:
+    zh-CN: 写入训练跟踪
+    en: Write Training Tracking
+    ja: 訓練トラッキングの記録
+    zh-TW: 寫入訓練追蹤
+- permission: tracking.admin
+  translate: 管理训练跟踪
+  description:
+    zh-CN: 可吊销 tracking token、重放离线批次和处理异常写入
+    en: Manage Training Tracking
+    ja: 訓練トラッキングの管理
+    zh-TW: 管理訓練追蹤
+  risk_level: admin
+  label:
+    zh-CN: 管理训练跟踪
+    en: Manage Training Tracking
+    ja: 訓練トラッキングの管理
+    zh-TW: 管理訓練追蹤
+- permission: code.branch.read
+  translate: 查看代码分支
+  description:
+    zh-CN: 可查看项目代码仓库的分支与提交投影
+    en: View Code Branches
+    ja: コードブランチの閲覧
+    zh-TW: 檢視程式碼分支
+  risk_level: read
+  label:
+    zh-CN: 查看代码分支
+    en: View Code Branches
+    ja: コードブランチの閲覧
+    zh-TW: 檢視程式碼分支
+- permission: code.branch.write
+  translate: 同步代码分支
+  description:
+    zh-CN: 可触发代码仓库的分支与提交同步
+    en: Sync Code Branches
+    ja: コードブランチの同期
+    zh-TW: 同步程式碼分支
+  risk_level: write
+  label:
+    zh-CN: 同步代码分支
+    en: Sync Code Branches
+    ja: コードブランチの同期
+    zh-TW: 同步程式碼分支
+- permission: git.token.read
+  translate: 查看 Git 访问令牌
+  description:
+    zh-CN: 可查看自己创建的 Git 访问令牌（不含明文）
+    en: View Git Access Tokens
+    ja: Git アクセストークンの閲覧
+    zh-TW: 檢視 Git 存取權杖
+  risk_level: read
+  label:
+    zh-CN: 查看 Git 访问令牌
+    en: View Git Access Tokens
+    ja: Git アクセストークンの閲覧
+    zh-TW: 檢視 Git 存取權杖
+- permission: git.token.write
+  translate: 管理 Git 访问令牌
+  description:
+    zh-CN: 可创建与吊销自己的 Git 访问令牌
+    en: Manage Git Access Tokens
+    ja: Git アクセストークンの管理
+    zh-TW: 管理 Git 存取權杖
+  risk_level: write
+  label:
+    zh-CN: 管理 Git 访问令牌
+    en: Manage Git Access Tokens
+    ja: Git アクセストークンの管理
+    zh-TW: 管理 Git 存取權杖
+- permission: git.ssh_key.read
+  translate: 查看 Git SSH 公钥
+  description:
+    zh-CN: 可查看自己登记的 SSH 公钥
+    en: View Git SSH Keys
+    ja: Git SSH 公開鍵の閲覧
+    zh-TW: 檢視 Git SSH 公鑰
+  risk_level: read
+  label:
+    zh-CN: 查看 Git SSH 公钥
+    en: View Git SSH Keys
+    ja: Git SSH 公開鍵の閲覧
+    zh-TW: 檢視 Git SSH 公鑰
+- permission: git.ssh_key.write
+  translate: 管理 Git SSH 公钥
+  description:
+    zh-CN: 可登记与删除自己的 SSH 公钥
+    en: Manage Git SSH Keys
+    ja: Git SSH 公開鍵の管理
+    zh-TW: 管理 Git SSH 公鑰
+  risk_level: write
+  label:
+    zh-CN: 管理 Git SSH 公钥
+    en: Manage Git SSH Keys
+    ja: Git SSH 公開鍵の管理
+    zh-TW: 管理 Git SSH 公鑰
+- permission: dataset.read
+  translate: 查看数据集
+  description:
+    zh-CN: 可查看数据集
+    en: View Datasets
+    ja: データセットの閲覧
+    zh-TW: 檢視資料集
+  risk_level: read
+  label:
+    zh-CN: 查看数据集
+    en: View Datasets
+    ja: データセットの閲覧
+    zh-TW: 檢視資料集
+- permission: dataset.write
+  translate: 创建或版本化数据集
+  description:
+    zh-CN: 可创建、版本化数据集
+    en: Create/Version Datasets
+    ja: データセットの作成・版管理
+    zh-TW: 建立或版本化資料集
+  risk_level: write
+  label:
+    zh-CN: 创建或版本化数据集
+    en: Create/Version Datasets
+    ja: データセットの作成・版管理
+    zh-TW: 建立或版本化資料集
+- permission: dataset.admin
+  translate: 管理数据集
+  description:
+    zh-CN: 可删除数据集/版本/分支、锁定分支/标签
+    en: Manage Datasets
+    ja: データセットの管理
+    zh-TW: 管理資料集
+  risk_level: admin
+  label:
+    zh-CN: 管理数据集
+    en: Manage Datasets
+    ja: データセットの管理
+    zh-TW: 管理資料集
+- permission: dataset.governance.read
+  translate: 查看数据治理
+  description:
+    zh-CN: 可查看数据画像、Schema、质量规则与结果、数据切片和数据血缘
+    en: View Data Governance
+    ja: データガバナンスの閲覧
+    zh-TW: 檢視資料治理
+  risk_level: read
+  label:
+    zh-CN: 查看数据治理
+    en: View Data Governance
+    ja: データガバナンスの閲覧
+    zh-TW: 檢視資料治理
+- permission: dataset.governance.write
+  translate: 写入数据治理
+  description:
+    zh-CN: 可触发数据画像与 Schema 推断、创建质量规则和数据切片
+    en: Write Data Governance
+    ja: データガバナンスの編集
+    zh-TW: 寫入資料治理
+  risk_level: write
+  label:
+    zh-CN: 写入数据治理
+    en: Write Data Governance
+    ja: データガバナンスの編集
+    zh-TW: 寫入資料治理
+- permission: env.read
+  translate: 查看环境预设
+  description:
+    zh-CN: 可查看环境预设
+    en: View Environment Presets
+    ja: 環境プリセットの閲覧
+    zh-TW: 檢視環境預設
+  risk_level: read
+  label:
+    zh-CN: 查看环境预设
+    en: View Environment Presets
+    ja: 環境プリセットの閲覧
+    zh-TW: 檢視環境預設
+- permission: env.write
+  translate: 创建或版本化环境预设
+  description:
+    zh-CN: 可创建、版本化环境预设
+    en: Create/Version Environments
+    ja: 環境プリセットの作成・版管理
+    zh-TW: 建立或版本化環境預設
+  risk_level: write
+  label:
+    zh-CN: 创建或版本化环境预设
+    en: Create/Version Environments
+    ja: 環境プリセットの作成・版管理
+    zh-TW: 建立或版本化環境預設
+- permission: archive.read
+  translate: 查看实验归档
+  description:
+    zh-CN: 可查看实验归档列表与详情
+    en: View Experiment Archives
+    ja: 実験アーカイブの閲覧
+    zh-TW: 檢視實驗歸檔
+  risk_level: read
+  label:
+    zh-CN: 查看实验归档
+    en: View Experiment Archives
+    ja: 実験アーカイブの閲覧
+    zh-TW: 檢視實驗歸檔
+- permission: artifact.read
+  translate: 查看训练产出物
+  description:
+    zh-CN: 可查看任务产出物、Checkpoint、模型版本和评估结果
+    en: View Training Artifacts
+    ja: 訓練成果物の閲覧
+    zh-TW: 檢視訓練產出物
+  risk_level: read
+  label:
+    zh-CN: 查看训练产出物
+    en: View Training Artifacts
+    ja: 訓練成果物の閲覧
+    zh-TW: 檢視訓練產出物
+- permission: artifact.write
+  translate: 登记训练产出物
+  description:
+    zh-CN: 可登记 Runner 上传的产出物、Checkpoint、模型版本和评估结果
+    en: Register Training Artifacts
+    ja: 訓練成果物の登録
+    zh-TW: 登記訓練產出物
+  risk_level: write
+  label:
+    zh-CN: 登记训练产出物
+    en: Register Training Artifacts
+    ja: 訓練成果物の登録
+    zh-TW: 登記訓練產出物
+- permission: artifact.delete
+  translate: 删除训练产出物
+  description:
+    zh-CN: 可删除任务产出物及关联 Checkpoint 元数据
+    en: Delete Training Artifacts
+    ja: 訓練成果物の削除
+    zh-TW: 刪除訓練產出物
+  risk_level: danger
+  label:
+    zh-CN: 删除训练产出物
+    en: Delete Training Artifacts
+    ja: 訓練成果物の削除
+    zh-TW: 刪除訓練產出物
+- permission: model.read
+  translate: 查看模型版本
+  description:
+    zh-CN: 可查看模型版本、注册模型和评估结果
+    en: View Model Versions
+    ja: モデルバージョンの閲覧
+    zh-TW: 檢視模型版本
+  risk_level: read
+  label:
+    zh-CN: 查看模型版本
+    en: View Model Versions
+    ja: モデルバージョンの閲覧
+    zh-TW: 檢視模型版本
+- permission: model.write
+  translate: 登记模型版本
+  description:
+    zh-CN: 可登记模型版本、注册模型、签名、卡片和评估结果
+    en: Register Model Versions
+    ja: モデルバージョンの登録
+    zh-TW: 登記模型版本
+  risk_level: write
+  label:
+    zh-CN: 登记模型版本
+    en: Register Model Versions
+    ja: モデルバージョンの登録
+    zh-TW: 登記模型版本
+- permission: model.admin
+  translate: 管理模型注册表
+  description:
+    zh-CN: 可审批晋级请求、删除注册模型、修改别名和归档版本
+    en: Manage Model Registry
+    ja: モデルレジストリの管理
+    zh-TW: 管理模型註冊表
+  risk_level: admin
+  label:
+    zh-CN: 管理模型注册表
+    en: Manage Model Registry
+    ja: モデルレジストリの管理
+    zh-TW: 管理模型註冊表
+- permission: secret.read
+  translate: 查看项目 Secret
+  description:
+    zh-CN: 可查看项目 Secret 的名称、状态和脱敏引用
+    en: View Project Secrets
+    ja: プロジェクトシークレット閲覧
+    zh-TW: 檢視專案 Secret
+  risk_level: read
+  label:
+    zh-CN: 查看项目 Secret
+    en: View Project Secrets
+    ja: プロジェクトシークレット閲覧
+    zh-TW: 檢視專案 Secret
+- permission: secret.write
+  translate: 管理项目 Secret
+  description:
+    zh-CN: 可创建、轮换和吊销项目 Secret，明文不会回显
+    en: Manage Project Secrets
+    ja: プロジェクトシークレット管理
+    zh-TW: 管理專案 Secret
+  risk_level: write
+  label:
+    zh-CN: 管理项目 Secret
+    en: Manage Project Secrets
+    ja: プロジェクトシークレット管理
+    zh-TW: 管理專案 Secret
+- permission: pipeline.read
+  translate: 查看流水线
+  description:
+    zh-CN: 可查看流水线定义和执行记录
+    en: View Pipelines
+    ja: パイプラインの閲覧
+    zh-TW: 檢視流水線
+  risk_level: read
+  label:
+    zh-CN: 查看流水线
+    en: View Pipelines
+    ja: パイプラインの閲覧
+    zh-TW: 檢視流水線
+- permission: pipeline.write
+  translate: 创建或修改流水线
+  description:
+    zh-CN: 可创建、修改流水线定义
+    en: Create/Edit Pipelines
+    ja: パイプラインの作成・編集
+    zh-TW: 建立或修改流水線
+  risk_level: write
+  label:
+    zh-CN: 创建或修改流水线
+    en: Create/Edit Pipelines
+    ja: パイプラインの作成・編集
+    zh-TW: 建立或修改流水線
+- permission: pipeline.run
+  translate: 执行流水线
+  description:
+    zh-CN: 可触发流水线执行和取消运行
+    en: Run Pipelines
+    ja: パイプラインの実行
+    zh-TW: 執行流水線
+  risk_level: write
+  label:
+    zh-CN: 执行流水线
+    en: Run Pipelines
+    ja: パイプラインの実行
+    zh-TW: 執行流水線
+- permission: outbox.admin
+  translate: 管理 Outbox 事件
+  description:
+    zh-CN: 可重放死信或卡住的 Outbox 事件
+    en: Manage Outbox Events
+    ja: Outbox イベントの管理
+    zh-TW: 管理 Outbox 事件
+  risk_level: admin
+  label:
+    zh-CN: 管理 Outbox 事件
+    en: Manage Outbox Events
+    ja: Outbox イベントの管理
+    zh-TW: 管理 Outbox 事件
+- permission: tensorboard.read
+  translate: 查看 TensorBoard
+  description:
+    zh-CN: 可查看 TensorBoard event 文件、Profiler 摘要和会话
+    en: View TensorBoard
+    ja: TensorBoard の閲覧
+    zh-TW: 檢視 TensorBoard
+  risk_level: read
+  label:
+    zh-CN: 查看 TensorBoard
+    en: View TensorBoard
+    ja: TensorBoard の閲覧
+    zh-TW: 檢視 TensorBoard
+- permission: tensorboard.admin
+  translate: 管理 TensorBoard
+  description:
+    zh-CN: 可创建、停止、归档 TensorBoard 会话
+    en: Manage TensorBoard
+    ja: TensorBoard の管理
+    zh-TW: 管理 TensorBoard
+  risk_level: admin
+  label:
+    zh-CN: 管理 TensorBoard
+    en: Manage TensorBoard
+    ja: TensorBoard の管理
+    zh-TW: 管理 TensorBoard
+- permission: report.read
+  translate: 查看实验报告
+  description:
+    zh-CN: 可查看实验分析报告与运行对比快照
+    en: View Experiment Reports
+    ja: 実験レポートの閲覧
+    zh-TW: 檢視實驗報告
+  risk_level: read
+  label:
+    zh-CN: 查看实验报告
+    en: View Experiment Reports
+    ja: 実験レポートの閲覧
+    zh-TW: 檢視實驗報告
+- permission: report.write
+  translate: 生成实验报告
+  description:
+    zh-CN: 可生成、更新和删除实验分析报告
+    en: Generate Experiment Reports
+    ja: 実験レポートの生成
+    zh-TW: 產生實驗報告
+  risk_level: write
+  label:
+    zh-CN: 生成实验报告
+    en: Generate Experiment Reports
+    ja: 実験レポートの生成
+    zh-TW: 產生實驗報告
+- permission: hpo.read
+  translate: 查看 HPO
+  description:
+    zh-CN: 可查看超参搜索 Study 和 Trial
+    en: View HPO Studies
+    ja: HPO の閲覧
+    zh-TW: 檢視 HPO
+  risk_level: read
+  label:
+    zh-CN: 查看 HPO
+    en: View HPO Studies
+    ja: HPO の閲覧
+    zh-TW: 檢視 HPO
+- permission: hpo.write
+  translate: 创建 HPO
+  description:
+    zh-CN: 可创建、启动、暂停和取消超参搜索
+    en: Create HPO Studies
+    ja: HPO の作成
+    zh-TW: 建立 HPO
+  risk_level: write
+  label:
+    zh-CN: 创建 HPO
+    en: Create HPO Studies
+    ja: HPO の作成
+    zh-TW: 建立 HPO
+permission_presets:
+- key: viewer
+  title:
+    zh-CN: 训练观察者
+    en: Training Observer
+  description:
+    zh-CN: 查看训练项目、实验、任务、数据集、环境、归档和产物
+    en: View training projects, experiments, jobs, datasets, environments, archives, and artifacts
+  icon: mdi-eye-outline
+  order: 30
+  permissions:
+  - project.read
+  - experiment.read
+  - job.read
+  - tracking.read
+  - dataset.read
+  - env.read
+  - archive.read
+  - artifact.read
+  - model.read
+  - secret.read
+  - training.scheduler.read
+  - report.read
+  - hpo.read
+  - dataset.governance.read
+  nodes:
+  - plugin.training-core.*.read
+  - plugin.training-core.training.scheduler.read
+  - plugin.training-core.dataset.governance.read
+- key: operator
+  title:
+    zh-CN: 训练执行者
+    en: Training Operator
+  description:
+    zh-CN: 查看并提交训练任务，登记训练产物和 Tracking 数据
+    en: View and submit training jobs, then register artifacts and tracking data
+  icon: mdi-run-fast
+  order: 31
+  permissions:
+  - project.read
+  - experiment.read
+  - experiment.write
+  - job.read
+  - job.submit
+  - job.cancel
+  - training.scheduler.capacity.read
+  - tracking.read
+  - tracking.write
+  - dataset.read
+  - env.read
+  - archive.read
+  - artifact.read
+  - artifact.write
+  - model.read
+  - model.write
+  - secret.read
+  - report.read
+  - report.write
+  - model.admin
+  - hpo.read
+  - hpo.write
+  - dataset.governance.read
+  - dataset.governance.write
+  nodes:
+  - plugin.training-core.*
+  - -plugin.training-core.project.admin
+  - -plugin.training-core.training.scheduler.admin
+  - -plugin.training-core.tracking.admin
+  - -plugin.training-core.dataset.admin
+  - -plugin.training-core.outbox.admin
+  - -plugin.training-core.tensorboard.admin
+  - -plugin.training-core.artifact.delete
+cache_namespaces:
+- name: managed_repository_backfill
+  operations:
+  - get
+  - set
+  key_fields:
+  - name: name
+    type: str
+    max_length: 16
+  default_ttl_seconds: 86400
+  max_ttl_seconds: 86400
+  max_value_bytes: 64
+  loss_tolerance: acceptable
+  recovery: resume_project_scan_from_start
+  sensitive: false
+- name: code_refs
+  operations:
+  - get
+  - set
+  key_fields:
+  - name: fingerprint
+    type: str
+    max_length: 64
+  default_ttl_seconds: 60
+  max_ttl_seconds: 60
+  max_value_bytes: 65536
+  loss_tolerance: acceptable
+  recovery: refetch_branch_commit_and_tree_list_from_scm_provider
+  sensitive: false
+- name: code_browser_build
+  operations:
+  - add
+  key_fields:
+  - name: fingerprint
+    type: str
+    max_length: 64
+  default_ttl_seconds: 300
+  max_ttl_seconds: 300
+  max_value_bytes: 8
+  loss_tolerance: acceptable
+  recovery: rebuild_immutable_browser_index_after_lease_expiry_or_cache_loss
+  sensitive: false
+- name: notification_rate_limit
+  operations:
+  - add
+  key_fields:
+  - name: channel
+    type: str
+    max_length: 32
+  - name: project_id
+    type: str
+    max_length: 64
+  - name: recipient_id
+    type: str
+    max_length: 128
+  - name: alert_type
+    type: str
+    max_length: 80
+  - name: entity_id
+    type: str
+    max_length: 128
+  default_ttl_seconds: 300
+  max_ttl_seconds: 86400
+  max_value_bytes: 8
+  loss_tolerance: acceptable
+  recovery: resend_notification_if_event_replayed
+  sensitive: false
+storage:
+  bucket_quota_bytes: 10737418240
+  max_object_bytes: 1073741824
+  allowed_content_types:
+  - application/gzip
+  - application/octet-stream
+  - application/json
+  - text/plain
+  - text/yaml
+  retention_days: 365
+telemetry_access:
+- super_table: st_node_accelerator
+  scope: all_nodes
+- super_table: st_node_usage
+  scope: all_nodes
+- super_table: st_node_accelerator_process
+  scope: all_nodes
+- super_table: st_plugin_metric
+  scope: own_plugin
+telemetry_write:
+- stream: metrics
+- stream: resource
+docs:
+  directory: docs/help
+  group:
+    id: training-platform
+    title:
+      zh-CN: 训练平台
+      en-US: Training Platform
+      en: Training Platform
+    icon: mdi-school-outline
+    order: 120
+  required_permissions:
+  - plugin.training-core.project.read
+network:
+  egress:
+  - name: managed_code_sources
+    hosts:
+    - managed-repository-host
+    schemes:
+    - ssh
+    - https
+    ports:
+    - 22
+    - 443
+    methods:
+    - GET
+    allow_private_network: true
+    trusted_endpoint: true
+    purpose:
+      zh-CN: 从平台自建托管仓库读取源码；地址由管理员配置的 SCM 服务返回，可为容器服务名或内网地址，仍需受管只读密钥与固定 Host Key
+      en: Read source from host-managed repositories; addresses come from the administrator-configured SCM service and may be
+        container service names or private addresses, still requiring a managed read-only key and pinned host key
+  - name: managed_local_code_sources
+    hosts:
+    - localhost
+    - 127.0.0.1
+    schemes:
+    - ssh
+    ports:
+    - 443
+    methods:
+    - GET
+    allow_private_network: true
+    purpose:
+      zh-CN: 仅从已登记托管仓库的本机SSH 443入口读取源码，需受管只读密钥和固定Host Key
+      en: Read source only through registered managed repositories on loopback SSH 443 with a managed read-only key and pinned
+        host key
+  - name: code_sources
+    hosts:
+    - '*'
+    schemes:
+    - https
+    - ssh
+    ports:
+    - 443
+    - 22
+    methods:
+    - GET
+    allow_private_network: false
+    purpose: Fetch public Git source archives through the host
+  - name: huggingface_hub
+    hosts:
+    - huggingface.co
+    - www.huggingface.co
+    - cdn-lfs.huggingface.co
+    - cdn-lfs-us-1.huggingface.co
+    - '*.cdn.hf.co'
+    schemes:
+    - https
+    ports:
+    - 443
+    methods:
+    - GET
+    allow_private_network: false
+    purpose:
+      zh-CN: 读取 HuggingFace 数据集文件清单并下载文件（含 LFS 重定向域）
+      en: Read HuggingFace dataset file listings and download files, including LFS redirect hosts
+  - name: modelscope_hub
+    hosts:
+    - modelscope.cn
+    - www.modelscope.cn
+    - cdn-lfs-cn-1.modelscope.cn
+    schemes:
+    - https
+    ports:
+    - 443
+    methods:
+    - GET
+    allow_private_network: false
+    purpose:
+      zh-CN: 读取 ModelScope 数据集文件清单并下载文件（含 LFS 重定向域）
+      en: Read ModelScope dataset file listings and download files, including LFS redirect hosts
+security_matrix:
+- id: training_job.compute_placement
+  area: training_job
+  surface: project capacity and training hardware request
+  required_permissions:
+  - plugin.training-core.job.submit
+  - plugin.training-core.training.scheduler.capacity.read
+  must_cover:
+  - 项目成员只能读取项目可用节点
+  - 拒绝跨项目和越权指定节点
+  - 拒绝重复节点及非法卡数
+  - 按各节点实际卡数预估配额
+  - CPU和内存并发预留及终态释放
+  - Runner应用对应硬件限额
+- id: training_code.automatic_repository
+  area: training_code
+  surface: automatic project repository creation and recovery
+  required_permissions:
+  - plugin.training-core.project.read
+  must_cover:
+  - 管理员与普通项目成员均不能通过HTTP手动建仓或绑定
+  - 项目创建事件校验来源与项目负责人
+  - 重投幂等
+  - 临时失败后恢复
+  - 分批补查不重复开通
+- id: training_dataset.blob_reference_authorization
+  area: training_dataset
+  surface: directory reuse, manifest indexing and external tree import
+  required_permissions:
+  - plugin.training-core.dataset.write
+  must_cover:
+  - 已知外项目哈希不能跳过上传
+  - 同项目跨数据集复用保留
+  - 伪造清单和外项目对象键拒绝
+  - 服务端清单隔离于上传凭证且绑定内容摘要
+  - 宿主导入回执绑定项目调用方租约和原始清单
+  - 派生源先验证再读取
+  - 回收候选必须经宿主回执认证
+  - 分批授权查询有界
+- id: training_dataset.batched_chunk_credentials
+  area: training_dataset
+  surface: bounded multi-file chunk credential requests
+  required_permissions:
+  - plugin.training-core.dataset.write
+  must_cover:
+  - 每批最多16文件与128分块
+  - 真实管理员普通成员及无权限身份
+  - 跨项目数据集拒绝
+  - 未知字段与非法类型拒绝
+  - 只为缺失分块签发
+  - 整批配额不足返回可理解的错误
+  - 前端六路上传及失败取消保持有界
+  - 原单文件接口回归
+- id: training_dataset.interrupted_upload_integrity
+  area: training_dataset
+  surface: reselected files, resumable chunks and immutable verification snapshots
+  required_permissions:
+  - plugin.training-core.dataset.write
+  must_cover:
+  - 关闭页面后仅传缺失或大小异常分块
+  - 回执丢失后不重复PUT
+  - 继续上传保留数据集与版本归属
+  - 已签发地址迟到写入不能污染CAS
+  - 不可变私有快照校验后发布
+  - 哈希失败不发布并清理坏分块
+  - 正常及失败路径清理临时快照
+  - GiB级真实冷上传
+- id: training_dataset.upload_batch_operations
+  area: training_dataset
+  surface: durable asynchronous directory preparation and completion
+  required_permissions:
+  - plugin.training-core.dataset.write
+  must_cover:
+  - 大目录请求不逐项执行存储IO
+  - Worker有界分批与游标持久化
+  - 最终用户和项目绑定的短期委托
+  - 普通用户与跨项目操作ID拒绝
+  - 重复请求与重复投递幂等
+  - 过期领取恢复与Worker重启
+  - 权限撤销后停止执行
+  - 失败重试保留已完成批次
+  - 对象存储错误不泄露诊断
+  - GiB级真实图片目录上传与下载核验
+- id: training_project.async_panel_loading
+  area: training_project
+  surface: project list surface and asynchronous project panels
+  required_permissions:
+  - plugin.training-core.project.read
+  must_cover:
+  - 同项目刷新保留摘要且显示加载状态
+  - 切项目与权限变更清理旧数据
+  - 异步模块加载占位与失败提示
+  - 内部模块异常不展示敏感正文
+  - 主题表面与键盘打开项目
+- id: training_dataset.upload_availability_and_retry
+  area: training_dataset
+  surface: dataset name and version preflight, upload retry and error presentation
+  required_permissions:
+  - plugin.training-core.dataset.write
+  must_cover:
+  - 普通成员和管理员可校验本项目
+  - 无权限与跨项目数据集ID拒绝
+  - 未知重复和非法查询参数拒绝
+  - 查询有界且不写业务数据
+  - 输入防抖与过期回执丢弃及卸载取消
+  - 同名与重复版本在字段提示并禁止提交
+  - 失败重试只复用本次成功创建的容器
+  - 结构化错误只显示一次且不转换对象字符串
+  - 多分块与中文路径使用真实SDK合并参数
+  - 新窗口预览不执行上传的HTML或SVG脚本且保留原文件下载
+  - 真实内置浏览器上传与刷新下载校验
+- id: training_core.actor_identity
+  area: training_core
+  surface: host final-user identity and delegated project scope
+  required_permissions:
+  - plugin.api
+  must_cover:
+  - 自报用户管理员及服务身份拒绝
+  - 后台插件缺最终用户不得冒充项目所有者
+  - 宿主签名委托绑定真实用户项目和API
+  - 同一所有者其它项目仍不得越界
+  - 正常CVAT导入消费档案继续可用
+- id: training_code.snapshot_recovery
+  area: training_code
+  surface: durable pending snapshot reconciliation
+  required_permissions:
+  - worker.handler
+  - worker.enqueue
+  must_cover:
+  - 真实Redis任务丢失后原快照恢复Ready
+  - 周期任务注册及单实例
+  - 只扫描超时pending和running
+  - 过期running释放后实际物化器不再busy
+  - 新近任务与终态不改写
+  - CAS抢占防止重复恢复
+  - 恢复入队在事务之外
+  - 入队失败可再次恢复且不阻断其它快照
+  - 批次有界且最旧优先
+  - 拒绝未知字段与伪造身份
+  - 原始快照ID内容哈希与大小保持
+  - Git两代归档隔离且旧代不删除新代或撤销其凭据
+  - 新代Ready后旧归档清理且不返回失效元数据
+  - 错误不泄漏凭据
+- id: training_pipeline.run_definition
+  area: training_pipeline
+  surface: immutable run definition and recovery
+  required_permissions:
+  - plugin.training-core.pipeline.run
+  - plugin.training-core.pipeline.read
+  - plugin.training-core.pipeline.write
+  must_cover:
+  - 触发与编辑通过父流水线CAS串行
+  - 步骤依赖条件约束及版本冻结
+  - 活跃运行编辑后派发重试详情和执行图不变
+  - 私有快照字段不能由HTTP注入
+  - 跨项目及未知字段枚举和循环依赖拒绝
+  - 已通过分支重试不重复条件门控
+  - 条件跳过传播未启动后代
+  - 无快照及损坏快照不猜测当前定义
+  - 坏运行不阻断其它运行恢复
+  - 旧运行任务保留至权威终态且重放幂等
+  - 旧表加列保留数据且默认未知
+  - 历史重试上限未知不伪造为零
+  - 真实CUDA运行期间修改仍按原计划完成
+- id: training_code.scheduler_projection
+  area: training_code
+  surface: scheduler job code snapshot projection
+  required_permissions:
+  - plugin.api
+  must_cover:
+  - 仅返回快照ID引用
+  - 快照必须属于任务项目且Ready
+  - 已删除或失败快照不得派发
+  - 不返回对象路径及签名URL
+  - 真实上传代码被CUDA任务执行
+- id: training_pipeline.terminal_event_delivery
+  area: training_pipeline
+  surface: scheduler terminal events and pipeline step convergence
+  required_permissions:
+  - event.subscribe
+  must_cover:
+  - 事件必须注册为实际订阅
+  - 发布方必须为Scheduler
+  - 拒绝未知字段及伪造身份
+  - 对照权威Job状态和项目
+  - 重复投递不重复步骤或下游任务
+  - 完成失败取消均推进步骤与运行
+  - 真实代码上传快照和CUDA故障链路
+  - 丢失事件通过持久Job对账恢复
+  - 重试和迟到回执不重复消耗重试次数
+  - 条件决策与状态推进原子回滚
+  - 正常投递与恢复使用相同权威退出码
+- id: training_core.disposable_runtime_acceptance
+  area: training_acceptance
+  surface: isolated runtime bootstrap and failure injection
+  required_permissions: []
+  must_cover:
+  - 私有状态与owner标签校验
+  - 拒绝旧源码镜像
+  - 网络地址和端口统一读取配置且拒绝未知字段与不安全绑定
+  - 替代配置贯通宿主容器节点和反代入口
+  - 生产配置及RustFS优先环境变量不继承
+  - 证书最少挂载与客户端证书分离
+  - 严格X509校验与服务端和客户端用途
+  - 客户端CA增量合并保留挂载inode且不改变服务端信任
+  - 独立客户端CA不替换服务端信任且拒绝链接公开文件与非法路径
+  - 启动及口令轮换响应丢失恢复
+  - 故障仅操作本轮容器
+  - GPU拓扑验收前校验实际计算进程且不自动停止外部服务
+  - 双主机取消后分配队列与预算归零
+  - 节点回收同时校验精确名称与owner且不删除其他角色
+  - SSH目标与命令参数校验
+  - 单卡单卡双卡拓扑不重复分配设备且离线排队恢复取消预算闭环
+  - 本机CPU节点不接收GPU任务且与远端故障隔离
+  - 本机节点不继承远程Docker目标且不挂载发布私钥
+  - 下载白名单匹配对象存储真实主机且不放宽TLS
+  - 授权同步仅允许停止同owner实例后的独立环境
+- id: training_job.execution_identity
+  area: training_job
+  surface: trusted runner state receipts and scheduler execution rebinding
+  required_permissions:
+  - plugin.api
+  must_cover:
+  - 迟到回执不得覆盖当前执行
+  - 空绑定拒绝旧执行回执
+  - Runner必须声明执行身份
+  - Scheduler首次绑定及重入队保持CAS
+  - 拒绝后状态事件和预算不变
+- id: training_job.resource_series_boundary
+  area: training_job
+  surface: job runtime resource series via telemetry port
+  required_permissions:
+  - plugin.training-core.job.read
+  - plugin.telemetry.read
+  must_cover:
+  - 跨项目任务ID拒绝
+  - 未知查询字段拒绝
+  - 非法interval拒绝
+  - 节点范围仅来自任务分配
+  - 按进程数据按job_id_hint过滤
+  - 查询失败降级不泄漏其他节点
+  - 非成员访问拒绝
+  - 内存总量缺失时不伪造百分比
+- id: training_job.resource_sample_ingest
+  area: training_job
+  surface: runner heartbeat resource samples to telemetry stream
+  required_permissions:
+  - plugin.telemetry.write
+  - worker.enqueue
+  must_cover:
+  - 未知字段拒绝
+  - 非法来源拒绝
+  - 非有限数值丢弃
+  - 不存在任务丢弃
+  - 重复心跳幂等分桶
+  - 入队失败不阻断心跳
+  - 写入只在Worker执行
+- id: plugin_runtime.gpu_process_port_boundary
+  area: plugin_runtime
+  surface: per-process GPU sampling control on nodes
+  required_permissions:
+  - plugin.gpu_process.enable
+  - plugin.gpu_process.read
+  must_cover:
+  - 插件自报超级用户拒绝
+  - 多节点授权拒绝
+  - 非授权节点拒绝
+  - 采样上限不得提高
+  - 下发动作要求签名
+  - 配置读回不含进程环境或命令行
+  - 启停写审计
+- id: training_core.log_resume_binding
+  area: training
+  surface: persisted runner log byte offsets
+  required_permissions:
+  - plugin.api
+  must_cover:
+  - 日志位置绑定Runner类型和执行句柄
+  - 不同Runner不得枚举
+  - 无日志返回零偏移
+  - 读取持久日志元数据
+- id: training_job.submission_intent
+  area: training_job
+  surface: immutable submission identity across runtime and settlement changes
+  required_permissions:
+  - plugin.training-core.job.submit
+  must_cover:
+  - 终态后相同提交重放返回原任务
+  - 不重复预留结算及Outbox
+  - 改变载荷或项目用户不得重用原键
+  - 页面请求中重复提交拦截
+  - 页面失败重试及成功跳转前相同载荷复用原键
+  - 页面载荷变化重新生成键
+  - 历史无指纹记录只核对不可变字段
+  - 内部指纹不进入公共响应比较与导出
+- id: training_core.project_catalog_lifecycle
+  area: training_project
+  surface: paginated project catalog and scoped creation intent in the frontend
+  required_permissions:
+  - plugin.training-core.project.read
+  - plugin.training-core.project.write
+  must_cover:
+  - 无创建权限不呈现或执行创建
+  - 重复提交仅发送一次
+  - 同载荷失败重试复用幂等键
+  - 修改载荷或成功后新建使用新键
+  - 旧响应与卸载后请求不覆盖当前数据
+  - 第二页项目可检索和打开
+  - 缺页重复项目或变化分页拒绝部分展示
+  - 用户摘要批量查询且未授权身份保持脱敏
+- id: training_core.project_creation_intent
+  area: training_project
+  surface: immutable creation intent, same-user replay and transactional project creation
+  required_permissions:
+  - database.read
+  - database.write
+  - plugin.training-core.project.write
+  must_cover:
+  - 原始创建请求指纹与调用人持久化
+  - 其他用户复用幂等键不返回项目数据
+  - 不同载荷同键拒绝且不改写原项目
+  - 项目元数据更新后原意图重放不回滚新状态
+  - 已删除项目不被旧创建意图复活
+  - 缺少可验证原意图时拒绝重放
+  - 意图成员或事件写后故障回滚整个创建事务
+  - 等价Decimal输入指纹一致
+  - 正负零与历史零值指纹兼容
+  - 额度规范化不受上下文精度影响
+  - 并发重放不重复项目成员与创建事件
+- id: training_core.external_http_acceptance
+  area: training_core
+  surface: fixed-origin authenticated HTTP acceptance and scoped cleanup through real approvals
+  required_permissions: []
+  must_cover:
+  - RSA密文登录及whoami身份一致
+  - 不同验收身份不得混用
+  - 拒绝跨域重定向和凭据头覆盖
+  - 非JSON和裸数据不得包装成功
+  - HTTP状态与整数业务状态及错误码分别校验
+  - 响应大小与等待有界
+  - 仅清理随机前缀且精确ID和所有者匹配的项目
+  - 删除经过真实异人审批并检查终态
+  - 非法写入后完整项目ID集合和目标字段保持不变
+- id: training_core.live_input_boundaries
+  area: training_core
+  surface: authenticated project and job HTTP validation without business writes
+  required_permissions:
+  - plugin.training-core.project.read
+  - plugin.training-core.project.write
+  - plugin.training-core.job.read
+  - plugin.training-core.job.submit
+  must_cover:
+  - 真实加密登录并核对最终用户
+  - 未知字段和非法类型及状态与分页拒绝
+  - 不存在资源返回稳定错误码
+  - 重复非法请求不创建项目或任务
+  - 拒绝后项目元数据额度及列表保持不变
+- id: training_project.feature_navigation
+  area: training_project
+  surface: project-scoped navigation to implemented feature pages
+  required_permissions:
+  - plugin.training-core.project.read
+  must_cover:
+  - 项目读取成功后才提供入口
+  - 各领域读取权限分别过滤
+  - 无权限不显示菜单
+  - 资源切换或权限撤销关闭旧菜单
+  - 旧菜单项不导航到新项目
+  - 重复导航去重
+  - 迟到失败不污染新项目
+  - 六个目标页面均在本插件正式路由声明中
+- id: training_code.deleted_project_access
+  area: training_code
+  surface: persistent deletion facts and terminal SCM membership revocation
+  required_permissions:
+  - plugin.api
+  - database.read
+  must_cover:
+  - 仅可信Workspace调用且维持项目委托范围
+  - 未知项目不得借其他项目删除记录返回撤权
+  - 删除事实必须与原项目匹配且载荷严格校验
+  - 已删除项目返回空成员目录与终态撤权版本
+  - 活跃成员版本不能进入终态保留值
+  - 删除查询幂等且不创建仓库或会话
+  - 删除事实不因消息发布成功而失效
+- id: training_code.managed_source_egress
+  area: training_code
+  surface: database-owned managed repository provenance and exact loopback SSH source egress
+  required_permissions:
+  - plugin.source.archive.create
+  - plugin.storage.write
+  - database.read
+  must_cover:
+  - 托管事实从已登记仓库读取而非队列参数自报
+  - 普通外部绑定不允许回环SSH地址
+  - 私网出口仅localhost或127.0.0.1的SSH 443
+  - 其他主机端口协议或未托管来源不得套用私网出口
+  - 私网通配不允许且DNS固定与Host Key检查保留
+  - 凭据只经宿主引用注入且不返回明文
+- id: training_core.workspace_continuation
+  area: training_core
+  surface: trusted final-user project delegation for Workspace snapshot and job APIs
+  required_permissions:
+  - plugin.api
+  - database.read
+  must_cover:
+  - Workspace调用必须具备真实最终用户与明确项目委托
+  - 拒绝请求体自报管理员或service身份
+  - 当前账户状态系统读取提交权限与真实成员角色复查
+  - 只读成员不创建快照或提交任务
+  - 归档项目及跨项目拒绝
+  - 原其他调用方语义不因局部接续改写
+- id: training_core.managed_repository_requests
+  area: training_core
+  surface: project-owned managed repository request, receipt and retry-generation persistence
+  required_permissions:
+  - database.read
+  - database.write
+  - worker.enqueue
+  - worker.handler
+  - audit.write
+  must_cover:
+  - 请求拒绝未知字段及用户身份字段
+  - 项目归属与归档状态核对
+  - 同幂等键改意图拒绝且不重复审计
+  - 原生名称大小写冲突拒绝
+  - 原请求人与当前执行人分开记录
+  - 重试代次使旧Worker失效
+  - 远端结果与Core仓库登记同事务
+  - 成员版本变化不提前激活仓库
+  - 审计Outbox失败业务回滚
+  - 凭据URL拒绝且公开进度不含远端内部数据
+  - 私有会话登记不继承自报超级管理员且只读成员不可写入
+  - 账户与系统权限及真实项目角色执行时复查
+  - 委托固定API项目最终用户及短期用途
+  - 持久未完成请求分页恢复且跨项目不可读写
+  - 提交不确定保留幂等意图且重复点击不多次派发
+  - 切项目撤权和ABA丢弃旧响应但单纯切出不取消已提交写入
+  - 非终态才使用可取消退避与可见性轮询
+  - 原生权限未同步或非成员管理员不提前得到仓库操作入口
+- id: training_code.scm_membership_source
+  area: training_code
+  surface: owner-authorized SCM membership facts and transactional project membership revisions
+  required_permissions:
+  - plugin.api
+  - plugin.training-core.project.admin
+  must_cover:
+  - 仅受权适配器读取成员事实
+  - 所有者管理员开发者只读者移除者角色投影
+  - 跨项目查询不引用其他项目成员
+  - 成员变更与版本及Outbox同事务回滚
+  - 相同角色重放不增加版本
+  - 未知字段与非规范ID拒绝
+- id: training_code.platform_neutral_git_access
+  area: training_code
+  surface: platform-owned git access without exposing the underlying SCM provider
+  required_permissions:
+  - plugin.training-core.project.read
+  must_cover:
+  - 前端不呈现底层代码托管服务的界面入口或域名
+  - 克隆地址只来自平台配置且不含提供者内部路径
+  - SSH 仓库不猜测网页入口
+  - 分支与提交浏览由本插件提供
+  - 非安全协议凭据和畸形路径不得生成浏览链接
+  - 复制操作的项目切换与Tab失活和ABA隔离
+  - 原绑定上传和私有编辑权限保留
+- id: training_code.commit_sync_scope
+  area: training_code
+  surface: branch and commit projections scoped to a project repository
+  required_permissions:
+  - plugin.training-core.project.read
+  - plugin.training-core.job.submit
+  must_cover:
+  - 仅同步本项目仓库的分支与提交
+  - 跨项目仓库与提交读取拒绝
+  - Provider 不可用时不伪造空列表
+  - 重复同步幂等不产生重复行
+  - 提交说明与作者长度受限
+  - 镜像绑定使用提交SHA而非可变分支名
+  - 同一提交复用同一镜像
+  - 分支移动后不复用旧镜像
+- id: training_code.snapshot_queue_gating
+  area: training_code
+  surface: pending code image gating for scheduler dispatch and job submission
+  required_permissions:
+  - plugin.training-core.job.submit
+  - plugin.api
+  must_cover:
+  - 镜像未就绪时任务保持排队且不判失败
+  - 镜像就绪后调度器可重新解析并派发
+  - 镜像失败时任务进入终态并带可读原因
+  - 重复提交复用同一镜像
+  - 非项目成员不得确保镜像
+  - 提交必须是完整SHA而非分支名
+- id: training_code.git_credentials_scope
+  area: training_code
+  surface: self-service HTTPS tokens and SSH public keys
+  required_permissions:
+  - plugin.training-core.git.token.read
+  - plugin.training-core.git.token.write
+  - plugin.training-core.git.ssh_key.read
+  - plugin.training-core.git.ssh_key.write
+  must_cover:
+  - 令牌明文仅在创建响应返回一次且库中只存哈希
+  - 列表与吊销接口永不回显明文
+  - 不得吊销或删除他人凭据
+  - 令牌绑定项目且非成员不得创建
+  - 作用域仅限read与write
+  - 公钥类型与内容一致且重复公钥拒绝
+  - 凭据数量有上限
+  - 匿名与服务身份拒绝
+- id: training_dataset.revision_resolution
+  area: training_dataset
+  surface: dataset revision resolution across hash, prefix, tag, branch and legacy label
+  required_permissions:
+  - plugin.training-core.dataset.read
+  must_cover:
+  - 完整哈希与唯一前缀命中
+  - 歧义前缀拒绝而非任选
+  - 标签与分支解析到绑定版本
+  - 历史手填版本号继续可用
+  - 跨项目数据集拒绝
+  - 空revision拒绝
+  - 未知revision返回稳定错误
+- id: training_dataset.catalog_scope
+  area: training_dataset
+  surface: dataset card, config and split lifecycle
+  required_permissions:
+  - plugin.training-core.dataset.read
+  - plugin.training-core.dataset.write
+  must_cover:
+  - 非成员不得读写数据卡与配置
+  - 数据卡重复写入覆盖而非新增
+  - 正文长度受限
+  - 配置名唯一且重复创建幂等
+  - 切分必须绑定已存在配置
+  - 删除配置连带删除切分
+  - 配置与切分数量有上限
+  - 路径模式条数受限
+- id: training_dataset.external_import_scope
+  area: training_dataset
+  surface: HuggingFace and ModelScope dataset import
+  required_permissions:
+  - plugin.training-core.dataset.write
+  - plugin.transfer.download
+  must_cover:
+  - 非成员不得导入
+  - 未知提供方拒绝
+  - 仓库标识与文件路径拒绝穿越与绝对路径
+  - 文件数与总大小有上限
+  - 同名数据集拒绝覆盖
+  - 下载经宿主传输端口且并发分段受平台上限约束
+  - 认证Token不出现在响应日志与审计
+  - 失败时作业标记失败并保留原因
+  - 导入结果与手工上传数据集结构一致
+- id: training_code.commit_summary
+  area: training_code
+  surface: immutable snapshot commit subject author and timestamp
+  required_permissions:
+  - plugin.training-core.project.read
+  must_cover:
+  - 仅Worker从真实Git对象读取摘要
+  - 不读取作者邮箱或Secret
+  - 拒绝控制字符与非法时间并限制长度
+  - 摘要与Ready状态同一CAS事务持久化
+  - 上传和旧快照保持空摘要
+  - 目录浏览和文件选择不得修改快照
+  - 项目权限与跨项目访问仍生效
+- id: training_code.upload_completion
+  area: training_code
+  surface: upload completion identity state queue acknowledgement and public snapshot identifiers
+  required_permissions:
+  - plugin.training-core.job.submit
+  must_cover:
+  - 完成响应绑定当前项目上传包快照与对象
+  - 列表与详情使用同一公开上传ID且批量映射不泄漏跨项目引用
+  - 空响应失败状态及未知字段不提示成功
+  - 入队失败返回503且持久状态失败
+  - 快速Worker就绪失败与确认丢失不返回旧状态
+  - 网络未知结果显式重试同一上传ID且不再次PUT
+  - 排队在数据事务外执行
+  - 重复请求不创建额外快照
+- id: training_code.browser_read_model
+  area: training_code
+  surface: authorized archive browser read models and bounded worker preparation
+  required_permissions:
+  - plugin.training-core.project.read
+  - plugin.storage.read
+  - plugin.storage.write
+  - worker.enqueue
+  - cache.write
+  must_cover:
+  - 成员和Ready范围在缓存读取前校验
+  - HTTP不读散列或解压源码归档
+  - Worker只读索引不触发Git物化
+  - 损坏JSON身份路径字段类型时间戳或超限对象可受限重建
+  - 缓存失败不伪装空目录
+  - 声明式原子租约合并并发入队
+  - 入队失败租约到期和协调缓存丢失可恢复
+  - 预览大小链接路径及目录数量受限
+  - 无固定轮询且三语准备状态一致
+- id: training_project.tab_retention
+  area: training_project
+  surface: project tab data and code selection lifecycle
+  required_permissions:
+  - plugin.training-core.project.read
+  must_cover:
+  - 首次进入代码才加载
+  - 同项目往返保留实例与选择且不重复请求
+  - 切项目和撤权清除旧面板
+  - 显式刷新重读且不卸载
+  - 隐藏面板不执行旧编辑器跳转
+  - 设置成功空态和失败读取不因激活重试
+  - 设置刷新中断后重入恢复读取
+  - 设置旧写不回显且重入重新核对
+  - Secret离开即清明文且仅保留元数据
+- id: training_project.member_responsive
+  area: training_project
+  surface: responsive member read state and shared role removal actions
+  required_permissions:
+  - plugin.training-core.project.read
+  - plugin.training-core.project.admin
+  must_cover:
+  - 普通只读与所有者无编辑入口
+  - 手机角色更新沿用真实API
+  - 移除确认取消不写入
+  - 失败不伪装空列表或零成员
+  - 切项目与卸载丢弃旧读取
+  - 确认期间切项目不移除新项目成员
+  - 候选搜索绑定项目且批量添加不跨项目续写
+- id: training_job.lifecycle_actions
+  area: training_job
+  surface: stop archive retry and clone lifecycle
+  required_permissions:
+  - plugin.training-core.job.read
+  - plugin.training-core.job.submit
+  - plugin.training-core.job.cancel
+  must_cover:
+  - 确认取消和重复点击
+  - 资源及权限变化后旧确认和响应失效
+  - 同一页面失败重试复用幂等键且克隆参数变化隔离
+  - 响应及新任务项目实验血缘校验
+  - 克隆字段范围与GPU白名单及Checkpoint归属
+  - 停止未知字段拒绝
+  - 角色与跨项目写入及重复请求事件状态
+- id: training_job.artifact_actions
+  area: training_job
+  surface: job artifact deletion download and checkpoint marking
+  required_permissions:
+  - plugin.training-core.artifact.read
+  - plugin.training-core.artifact.write
+  - plugin.training-core.artifact.delete
+  must_cover:
+  - 删除确认取消与重复点击
+  - 任务切换和权限撤销后不执行旧确认
+  - 响应必须匹配项目任务资源
+  - 下载仅HTTP与HTTPS且禁止凭据与活动协议
+  - 旧响应不打开窗口或更新新任务
+  - 服务失败不得提示成功
+  - 本机真实签名下载字节和哈希校验及匿名坏签名拒绝
+  - 删除与夹具清理必须明确NoSuchKey且重复删除仅一个事件
+  - 结果表只读无写入口且忙碌禁用
+  - 长名称按文本转义且零值保留与未知大小不伪造零
+- id: training_pipeline.artifact_bindings
+  area: training_pipeline
+  surface: declared task artifacts, pipeline binding and runner transfer
+  required_permissions:
+  - plugin.training-core.pipeline.read
+  must_cover:
+  - 项目成员与权限校验
+  - 拒绝未知字段与非法类型
+  - 拒绝路径穿越绝对路径链接和通配符
+  - 拒绝重复名称和冲突文件路径
+  - 输入仅引用本次运行直接上游的已登记输出
+  - 未登记的必需产物阻止下游派发
+  - 草稿校验无持久写入
+  - 签名上传地址仅绑定当前运行节点和执行
+  - 核对存储对象的实际大小和摘要
+  - 真实Docker容器发布并接收指定产物
+- id: training_job.timeline_read_state
+  area: training_job
+  surface: job timeline and diagnostic read state
+  required_permissions:
+  - plugin.training-core.job.read
+  must_cover:
+  - 加载与失败不得显示无故障或空事件
+  - 本区块重试与重复点击隔离
+  - 刷新失败保留已知事件并警示
+  - 旧请求与资源重置隔离
+  - 缺失观测字段不伪造零与未绑定
+- id: training_job.result_lists
+  area: training_job
+  surface: job result list loading and tab navigation
+  required_permissions:
+  - plugin.training-core.artifact.read
+  - plugin.training-core.model.read
+  must_cover:
+  - 无结果读取权限不发请求且深链回概览
+  - 服务或网络失败不显示成功空态且保留已知数据
+  - 401和403及404清除旧结果并区分访问状态
+  - 单区块重试不受其他请求阻塞
+  - Abort与资源重置后迟到响应不覆盖
+  - Tab历史保留其他query与hash
+- id: training_job.log_surface
+  area: training_job
+  surface: history and live log display lifecycle
+  required_permissions:
+  - plugin.training-core.job.read
+  must_cover:
+  - 历史响应与流ID匹配当前任务
+  - 切换任务和卸载中止读取及订阅
+  - 旧票据及旧事件不能污染新任务
+  - 连接错误不进入日志正文
+  - 无权限立即清空显示
+  - 分片去重且日志缓存有界
+  - 真实加载空态失败重试及终态空日志
+  - 两路输出按持久序号合并且相同偏移不互相覆盖
+  - 合并历史与票据沿用项目授权
+  - 合并流不可写入
+  - 终端控制码不进入显示或导出
+  - 终态只读历史并关闭订阅且补齐最后日志
+- id: training_job.detail_header
+  area: training_job
+  surface: job detail title and lifecycle action presentation
+  required_permissions:
+  - plugin.training-core.job.read
+  - plugin.training-core.job.submit
+  - plugin.training-core.job.cancel
+  must_cover:
+  - 只读无写操作和空更多
+  - 停止与归档保持原确认链路
+  - 权限撤销后写入口消失
+  - 写入期间阻止重复动作
+  - 长标题可展开且切换任务重置
+- id: training_hpo.executor_membership
+  area: training_hpo
+  surface: study creator project membership before approval and trial execution
+  required_permissions:
+  - plugin.training-core.hpo.write
+  must_cover:
+  - 非项目成员创建者启动前拒绝且不进入审批或运行
+  - 拒绝请求不写Trial或修改Study版本
+  - 成员身份恢复后沿用正常启动流程
+  - 控制器不得继承管理员权限
+- id: training_hpo.detail_surface
+  area: training_hpo
+  surface: responsive study detail drawer and bottom sheet
+  required_permissions:
+  - plugin.training-core.hpo.read
+  must_cover:
+  - 只读角色无启动暂停取消入口
+  - 界面关闭不触发任务取消
+  - 忙碌操作禁用
+  - 长标题展开与资源切换重置
+  - 手柄关闭保持原受权深链选择链路
+  - 固定头部仅内容滚动
+  - 详情和Trial响应项目及Study归属校验
+  - 关闭或切换资源取消在途读取
+  - 在途去重和15秒传输期限
+  - A到B到A旧响应不覆盖
+  - Trial独立失败重试保留详情
+- id: training_hpo.job_template_contract
+  area: training_hpo
+  surface: HPO study creation and persisted trial job template
+  required_permissions:
+  - plugin.training-core.hpo.write
+  must_cover:
+  - 顶层和嵌套未知字段拒绝
+  - 未消费重试策略拒绝
+  - 环境与快照引用的项目归属校验
+  - 快照只能使用Ready状态
+  - 启动前缺少环境或快照拒绝且不进入审批或运行
+  - 创建者必须具备项目成员身份且控制器不得继承管理员权限
+  - 整数字段不接受布尔和小数
+  - 引用数组及环境变量类型校验
+  - 拒绝后不写Study或创建审计
+  - 原项目归属与写权限保持
+- id: training_envpreset.detail_navigation
+  area: training_envpreset
+  surface: project-scoped preset and version query selection
+  required_permissions:
+  - plugin.training-core.env.read
+  must_cover:
+  - 仅从受权目录与版本页恢复选择
+  - 预设和版本项目归属校验
+  - 重复和目录外query不生成假预选
+  - 关闭保留筛选并支持前进后退
+  - 分页单值正整数校验
+- id: training_envpreset.approval_callback
+  area: training_envpreset
+  surface: approval callback subject and context binding before destructive version deletion
+  required_permissions:
+  - plugin.training-core.env.write
+  must_cover:
+  - 回调主体与审批请求绑定一致
+  - 拒绝主体或上下文不匹配的删除
+  - 不匹配时不删除版本且不写审计
+  - 重复回调幂等
+  - 跨项目审批请求拒绝
+  - 审批终态与版本状态一致
+- id: training_pipeline.editor_resource_read
+  area: training_pipeline
+  surface: pipeline editor initial resource read and transport lifecycle
+  required_permissions:
+  - plugin.training-core.pipeline.read
+  must_cover:
+  - 响应归一后匹配路由UUID
+  - 拒绝错误资源响应
+  - 初始读取15秒传输期限
+  - 卸载中止请求不提示错误
+  - 重复加载去重与失败重试
+  - 保留403和404返回及服务失败重试分类
+- id: training_pipeline.list_detail_navigation
+  area: training_pipeline
+  surface: project pipeline list detail query and asynchronous response lifecycle
+  required_permissions:
+  - plugin.training-core.pipeline.read
+  must_cover:
+  - 详情仅从当前项目受权列表选择
+  - 拒绝重复参数与路径注入和列表外UUID
+  - 关闭或切换详情后旧响应不覆盖当前资源
+  - 详情和运行记录响应必须匹配项目和流水线
+  - 刷新与前进后退恢复受权选择
+  - 关闭中止在途详情和运行记录传输
+  - A到B到A交错请求拒绝旧响应
+  - 重复加载去重且失败可重试
+  - 运行记录失败不抹掉已加载详情
+  - 跨项目拒绝返回403和status0及错误码且不写入
+- id: training_dataset.schema_governance_scope
+  area: training_dataset
+  surface: version-scoped schema and governance endpoints
+  required_permissions:
+  - plugin.training-core.dataset.governance.read
+  - plugin.training-core.dataset.governance.write
+  must_cover:
+  - 数据集路径与版本归属一致
+  - 只读和无权限写入拒绝
+  - Schema字段类型和未知字段拒绝
+  - 重复同内容设置不重复记录
+  - Schema审计使用已注册模块
+  - 不修改不可变版本内容
+  - Schema响应归属类型和未知字段校验
+  - 旧版本响应不覆盖新版本
+  - 卸载取消推断刷新计时器
+- id: training_model_registry.download_response
+  area: training_model_registry
+  surface: model version artifact download response parser
+  required_permissions:
+  - plugin.training-core.model.read
+  must_cover:
+  - 下载响应完整性校验
+  - 拒绝javascript和data及file协议
+  - 接受现有版本元数据与预签名下载字段组合
+- id: training_pipeline.editor_draft_validation
+  area: training_pipeline
+  surface: pipeline editor draft validation request and response lifecycle
+  required_permissions:
+  - plugin.training-core.pipeline.read
+  must_cover:
+  - 响应必须匹配请求流水线
+  - 未知和错误类型响应拒绝
+  - 编辑草稿或离开页面后旧响应失效
+  - 重复校验不重复请求
+  - 失败后可重试且旧错误清除
+  - 校验请求字段类型错误返回400
+  - 无权限和跨项目请求拒绝
+  - 重复校验不修改版本拓扑或发布领域事件
+  - 校验请求超时可取消并重试
+  - 草稿清理取消传输且不提示失败
+  - 加载403或404提供返回而非无效重试
+- id: training_dataset.project_reference_catalog
+  area: training_dataset
+  surface: job submit, Run search and pipeline dataset reference selectors
+  required_permissions:
+  - plugin.training-core.dataset.read
+  - plugin.training-core.job.submit
+  - plugin.training-core.tracking.read
+  - plugin.training-core.pipeline.read
+  must_cover:
+  - 后续数据集与版本分页可达
+  - 引用加载并发有界
+  - 失败不得提供不完整目录
+  - 旧范围结果不得覆盖新项目
+  - datasetVersionId 只匹配本项目授权版本
+- id: training_dataset.version_catalog_pagination
+  area: training_dataset
+  surface: project-scoped dataset version pages and detail/viewer catalog loading
+  required_permissions:
+  - plugin.training-core.dataset.read
+  must_cover:
+  - 超过首批 50 与 200 的版本可选择
+  - 每页只汇总当前版本且文件统计无逐行查询
+  - 未知重复非法分页拒绝
+  - 非成员无权限和路径错配拒绝
+  - 跨页重复或目录变动不得静默丢数据
+  - 旧请求不得覆盖新范围
+- id: training_dataset.viewer_route_scope
+  area: training_dataset
+  surface: dataset detail governance tabs and project-scoped version tree/file reads
+  required_permissions:
+  - plugin.training-core.dataset.read
+  - plugin.training-core.dataset.governance.read
+  must_cover:
+  - 项目和数据集路径必须与版本归属一致
+  - 跨项目与无权限拒绝
+  - 文件树未知和重复查询拒绝
+  - 无治理权限深链回退概览
+  - 文件索引失败不得显示为空数据且可重试
+  - 旧响应不得覆盖新版本
+  - 缩略图支持宿主统一响应封装
+  - 通用二进制响应不阻断已支持文本预览
+  - 版本提交失败保留表单并显示持续错误
+  - 成功提交关闭上传窗口
+- id: training_dataset.list_pagination
+  area: training_dataset
+  surface: project dataset list summaries and frontend page loading
+  required_permissions:
+  - plugin.training-core.dataset.read
+  must_cover:
+  - 分页之后的数据集可搜索与访问
+  - 未知和重复查询拒绝
+  - 跨项目与无权限拒绝
+  - 旧请求不得覆盖新项目
+  - 主分支聚合按有界批次查询
+- id: training_reports.input_and_snapshot
+  area: training_reports
+  surface: report generation, list, detail, deletion and read-only snapshot rendering
+  required_permissions:
+  - plugin.training-core.report.read
+  - plugin.training-core.report.write
+  must_cover:
+  - 生成输入类型错误与未知字段拒绝
+  - 列表未知和重复查询拒绝
+  - 重试复用幂等键且仅生成一次
+  - 跨项目与普通只读写入拒绝
+  - 参数值按 run_id 与列标题对齐
+  - 目录分页覆盖 500 条且不加载正文或对象路径
+  - 不存在项目不能生成孤立报告
+- id: training_detail.route_selection
+  area: training_detail
+  surface: Run and HPO Study detail route selection
+  required_permissions:
+  - plugin.training-core.tracking.read
+  - plugin.training-core.hpo.read
+  must_cover:
+  - 深链资源必须在本实验或项目授权列表内
+  - 重复 query 不读取详情
+  - 列表权限丢失关闭详情
+  - 刷新与前进后退恢复选择
+  - 快速切换不能渲染旧资源响应
+  - Run 搜索 GET 拒绝未知和重复参数及非法分页或排序值
+  - tracking.read 可读取最小实验上下文且不授予实验详情权限
+- id: training_workspace.job_provenance
+  area: training_workspace
+  surface: training-workspace to training-core job submission provenance
+  required_permissions:
+  - plugin.api
+  - plugin.training-core.job.submit
+  must_cover:
+  - 只有可信 training-workspace 调用方可设置 workspace_id
+  - workspace_id 与 code_snapshot_id 均按 UUID 严格校验
+  - 重复提交只创建一个任务
+  - 取消结算重试后来源不丢失
+  - 非 Workspace 调用方不能伪造来源
+- id: training_dataset.consumption_profiles
+  area: training_dataset
+  surface: dataset consumption profile registration, listing and server-bound job submission
+  required_permissions:
+  - plugin.api
+  - plugin.training-core.dataset.read
+  - plugin.training-core.job.submit
+  must_cover:
+  - provider_plugin_id 必须绑定可信调用方
+  - 普通成员只能读取本项目 profile
+  - profile 必须绑定已选数据集版本
+  - 服务端 profile 命令覆盖客户端命令
+  - 环境依赖不满足时拒绝提交
+  - 路径穿越与 NUL 字符拒绝
+- id: training_resource_budget.pools
+  area: training_resource_budget
+  surface: training-core project/user pools
+  required_permissions:
+  - plugin.training-core.project.admin
+  - plugin.manage
+  must_cover:
+  - 额度下调不得低于 used+reserved
+  - 月度 reset 保留在飞 reserved
+  - 预算结算幂等
+  - 普通用户越权修改拒绝
+  - 审计与事件脱敏
+- id: training_storage.central_accounting
+  area: training_storage
+  surface: training.storage reserve/commit/release/publish/summary plugin APIs
+  required_permissions:
+  - plugin.api
+  must_cover:
+  - 真实 caller 必须匹配 owner_plugin_id
+  - 最终用户必须匹配 user_id
+  - 用户必须属于 project_id
+  - user 后 project 固定顺序事务串行化
+  - reservation 与 allocation 幂等释放
+  - generation 冲突与陈旧上报
+  - accounting_incomplete 时预留 fail closed
+  - 账本失败整笔回滚
+  - 跨项目与跨插件资源 IDOR 拒绝
+- id: training_scheduler_admin.scheduler_queue
+  area: training_scheduler_admin
+  surface: training-core scheduler facade / training-scheduler queue APIs
+  required_permissions:
+  - training.scheduler.admin
+  must_cover:
+  - facade 写接口不能使用 project.read
+  - queue cancel/requeue 同步 TrainingJob 事实状态
+  - 已派发活跃分配禁止直接 requeue
+  - 投影漂移可恢复
+  - 跨插件调用失败可观测
+- id: training_event_hooks.hooks_events
+  area: training_event_hooks
+  surface: scheduler/core/runner Hook and event consumers
+  required_permissions:
+  - plugin.hook
+  - event.subscribe
+  - event.publish
+  must_cover:
+  - 禁止字符串 handler 动态分发
+  - 事件有消费者
+  - 重复投递幂等
+  - 失败重试或死信
+  - 日志不泄露 token/Secret
+- id: training_observability_timeline.timeline
+  area: training_observability_timeline
+  surface: training-core job timeline and failure diagnosis
+  required_permissions:
+  - plugin.training-core.job.read
+  must_cover:
+  - 项目成员 IDOR 校验
+  - 时间线重复读取幂等
+  - 旧诊断可标记 resolved
+  - runner/log 写路径入队物化 worker
+  - job.diagnosis.updated 有通知消费者
+  - outbox 审计关联可追踪
+  - 不触发 runner/scheduler 外部副作用
+- id: training_tensorboard.proxy_session_isolation
+  area: training_tensorboard
+  surface: training-core TensorBoard session / ticket / iframe proxy / lifecycle
+  required_permissions:
+  - plugin.training-core.tensorboard.read
+  - plugin.training-core.tensorboard.admin
+  - plugin.local_service.manage
+  must_cover:
+  - 创建会话校验项目与 job/run 归属
+  - object prefix 绑定单个 job
+  - 短期票据只绑定单个 session
+  - iframe Cookie 限定路径且 HttpOnly
+  - 未认证代理只接受有效票据
+  - 非项目成员 IDOR 拒绝
+  - 30 分钟空闲自动回收
+  - Panel 重启后丢失进程重新入队
+  - 停止或过期吊销票据并释放进程
+- id: training_pipeline.crud_cache_contract_conditional
+  area: training_pipeline
+  surface: training-core pipeline CRUD / cache / contracts / conditionals / lineage
+  required_permissions:
+  - plugin.training-core.pipeline.read
+  - plugin.training-core.pipeline.write
+  - plugin.training-core.pipeline.run
+  must_cover:
+  - 非项目成员不能 list/update/delete 流水线（IDOR）
+  - 删除流水线时活跃运行保护拒绝
+  - 缓存键确定性和过期不命中
+  - 条件表达式不使用 eval 仅支持 == / !=
+  - 契约必需输出校验
+  - lineage 不跨项目泄漏
+  - reconcile 卡住运行幂等
+  - 普通用户无 pipeline.write 不能创建或修改
+  - 普通用户无 pipeline.run 不能触发执行
+- id: training_model_registry.versions_aliases_promotion
+  area: training_model_registry
+  surface: training-core model registry versions / aliases / stage transition / promotion
+  required_permissions:
+  - plugin.training-core.model.read
+  - plugin.training-core.model.write
+  - plugin.training-core.model.admin
+  must_cover:
+  - 非项目成员不能创建或删除模型（IDOR）
+  - 阶段转换 dev->staging->prod 权限递进
+  - 别名 champion/challenger 并发设置安全
+  - promotion 审批门控
+  - 删除模型需要 model.admin
+  - 普通用户只能查看不能修改
+  - lineage 不跨项目泄漏
+  - 模型版本来源 Run/任务/制品/旧模型版本必须存在且属于当前项目
+  - 来源引用之间不匹配时拒绝写入
+- id: training_delete.approval_callback
+  area: training_approval
+  surface: dataset and environment preset delete approval callback and physical deletion recovery
+  required_permissions:
+  - plugin.training-core.dataset.write
+  - plugin.training-core.env.write
+  - approval.review
+  - worker.handler
+  must_cover:
+  - 审批操作与资源 UUID 严格绑定
+  - 上下文未知字段拒绝
+  - requester/project/dataset/version/preset 归属再次校验
+  - 任务引用仍禁止物理删除
+  - 删除提交后 mark_resumed 失败可由同一 outbox 证明幂等恢复
+  - 非成员或跨项目请求不得标记 resumed
+  - 审批或数据服务异常保留待重试
+- id: training_code.snapshot_commit_binding
+  area: training_code
+  surface: 训练任务代码镜像与提交的绑定关系
+  required_permissions:
+  - plugin.training-core.job.submit
+  - plugin.training-core.job.read
+  must_cover:
+  - 任务只绑定镜像不绑定可变分支引用
+  - 镜像记录 repository 与 commit_sha
+  - 源分支 force-push 后已提交任务仍取回原始字节
+  - 镜像去重键为仓库加提交摘要
+  - 分支移动不复用旧镜像
+  - 跨项目提交摘要不可引用
+- id: training_dataset.large_directory_delivery
+  area: training_dataset
+  surface: 大目录数据集的训练侧下发与节点落地
+  required_permissions:
+  - plugin.training-core.job.submit
+  - plugin.training-core.dataset.read
+  must_cover:
+  - 文件数不设硬上限按字节配额准入
+  - 配额只统计 CAS 未命中的新增字节
+  - 超阈值打包分卷按字节而非按文件切分
+  - 分卷内成员为普通文件且拒绝符号链接与路径穿越
+  - 分卷签名地址为短时效
+  - 分卷在相同内容摘要间复用不重复打包
+  - 版本删除时回收派生归档
+  - 分发只含本项目版本文件
+host_slots:
+- slot_id: node.detail.tabs
+  name: NodeDetailJobsTab
+  component_path: frontend/HostSlots/NodeDetailJobsTab.vue
+  title: 训练任务
+  icon: mdi-rocket-launch
+  required_permissions:
+  - plugin.training-core.job.read
+  slot_priority: 50

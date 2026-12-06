@@ -1,0 +1,671 @@
+"""通用外部文件树导入、版本提交与 CAS 引用回收。"""
+from __future__ import annotations
+
+import dataclasses
+import base64
+import hashlib
+import json
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta, timezone
+
+from ..dtos import ActorContext, ExternalTreeImportEntry, ExternalTreeImportStart
+from ..exceptions import (
+    Conflict,
+    CrossPluginAuthzError,
+    IDORError,
+    MissingFieldError,
+    NotFound,
+    UnknownFieldError,
+    ValidationError,
+)
+from ..repositories.external_tree_imports import ExternalTreeImportRepository
+from ..repositories.project_access import ProjectAccessRepository
+from ._auth import _current_caller_plugin_id, actor_required
+
+
+DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE = 'training_core.dataset_external_import_gc'
+_LEASE_TTL_SECONDS = 30 * 60
+_MAX_DERIVED_TEXT_BYTES = 1024 * 1024
+_MAX_DERIVED_REPLACEMENT_MATCHES = 100_000
+
+
+def _data():
+    from .. import _get_plugin
+
+    return _get_plugin().ctx.data
+
+
+def _repository() -> ExternalTreeImportRepository:
+    return ExternalTreeImportRepository(_data())
+
+
+def _require_member(actor: ActorContext, project_id: str) -> None:
+    from ..invocation_scope import require_project_scope
+    require_project_scope(project_id)
+    access = ProjectAccessRepository(_data())
+    if not access.exists(project_id):
+        raise NotFound('项目不存在')
+    if actor.is_superuser:
+        return
+    try:
+        access.require_member(project_id, user_id=actor.user_id)
+    except PermissionError as exc:
+        raise IDORError('不是项目成员') from exc
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _strict_payload(payload: Mapping[str, object], *, required: set[str], optional: set[str] = set()) -> dict:
+    if not isinstance(payload, Mapping):
+        raise ValidationError('payload 必须是对象')
+    unknown = set(payload) - required - optional
+    if unknown:
+        raise UnknownFieldError(unknown)
+    missing = {field for field in required if field not in payload}
+    if missing:
+        raise MissingFieldError(missing)
+    return dict(payload)
+
+
+def _normalize_hashes(values) -> tuple[str, ...]:
+    if values is None:
+        return ()
+    if not isinstance(values, (list, tuple)):
+        raise ValidationError('created_blob_hashes 必须是数组')
+    result = []
+    for value in values:
+        normalized = str(value or '').strip().lower()
+        if len(normalized) != 64 or any(char not in '0123456789abcdef' for char in normalized):
+            raise ValidationError('created_blob_hashes 包含非法 SHA-256')
+        if normalized not in result:
+            result.append(normalized)
+    return tuple(result)
+
+
+def assert_external_import_caller(
+    actor: ActorContext,
+    *,
+    expected_caller_plugin_id: str,
+) -> None:
+    if actor is None or not actor.service_caller_plugin_id:
+        raise PermissionError('external_import_caller_denied')
+    if actor.service_caller_plugin_id != str(expected_caller_plugin_id or '').strip():
+        raise PermissionError('external_import_caller_mismatch')
+
+
+def _require_trusted_caller(expected_caller_plugin_id: str) -> str:
+    trusted_caller = _current_caller_plugin_id()
+    if not trusted_caller:
+        raise CrossPluginAuthzError(
+            caller_plugin_id='',
+            required='可信 plugin_api 调用方上下文',
+        )
+    if trusted_caller != str(expected_caller_plugin_id or '').strip():
+        raise CrossPluginAuthzError(
+            caller_plugin_id=trusted_caller,
+            required=f'调用方必须匹配 provider {expected_caller_plugin_id}',
+        )
+    return trusted_caller
+
+
+def normalize_import_entries(
+    entries: Iterable[Mapping[str, object] | ExternalTreeImportEntry],
+) -> tuple[ExternalTreeImportEntry, ...]:
+    normalized: list[ExternalTreeImportEntry] = []
+    seen_paths: set[str] = set()
+    for raw in tuple(entries or ()):
+        if isinstance(raw, ExternalTreeImportEntry):
+            entry = raw
+        elif isinstance(raw, Mapping):
+            unknown = set(raw) - {
+                'path', 'sha256', 'blob_hash', 'size_bytes', 'object_key', 'mime_type',
+            }
+            if unknown:
+                raise ValueError(f'unknown_import_entry_fields:{sorted(unknown)}')
+            entry = ExternalTreeImportEntry(
+                path=str(raw.get('path') or ''),
+                blob_hash=str(raw.get('blob_hash') or raw.get('sha256') or ''),
+                size_bytes=raw.get('size_bytes'),
+                object_key=str(raw.get('object_key') or ''),
+                mime_type=str(raw.get('mime_type') or 'application/octet-stream'),
+            )
+        else:
+            raise ValueError('invalid_import_entry')
+        if entry.path in seen_paths:
+            raise ValueError('duplicate_import_path')
+        seen_paths.add(entry.path)
+        normalized.append(entry)
+    if not normalized:
+        raise ValueError('empty_import_entries')
+    return tuple(sorted(normalized, key=lambda item: item.path))
+
+
+def materialize_derived_import_entries(
+    entries: Iterable[Mapping[str, object] | ExternalTreeImportEntry],
+    *,
+    plugin,
+) -> tuple[tuple[Mapping[str, object] | ExternalTreeImportEntry, ...], tuple[str, ...]]:
+    """在 training-core 自有 CAS 中物化受限的文本替换/追加条目。"""
+    materialized: list[Mapping[str, object] | ExternalTreeImportEntry] = []
+    created_hashes: list[str] = []
+    for raw in tuple(entries or ()):
+        if not isinstance(raw, Mapping) or not (
+            'append_text_base64' in raw or 'text_replacements' in raw
+        ):
+            materialized.append(raw)
+            continue
+        allowed = {
+            'path', 'source_sha256', 'source_object_key',
+            'append_text_base64', 'text_replacements', 'mime_type',
+        }
+        unknown = set(raw) - allowed
+        if unknown:
+            raise ValidationError(f'派生导入条目包含未知字段: {sorted(unknown)}')
+        source_hash = str(raw.get('source_sha256') or '').strip().lower()
+        if len(source_hash) != 64 or any(char not in '0123456789abcdef' for char in source_hash):
+            raise ValidationError('source_sha256 非法')
+        expected_object_key = f'plugin/training-core/cas/{source_hash[:2]}/{source_hash}'
+        if str(raw.get('source_object_key') or '') != expected_object_key:
+            raise ValidationError('source_object_key 与 source_sha256 不匹配')
+        source = plugin.host_storage_read(
+            f'cas/{source_hash[:2]}/{source_hash}',
+            max_bytes=_MAX_DERIVED_TEXT_BYTES,
+        )
+        if not isinstance(source, (bytes, bytearray)):
+            raise ValidationError('源 CAS 对象不是字节内容')
+        source = bytes(source)
+        if len(source) > _MAX_DERIVED_TEXT_BYTES or hashlib.sha256(source).hexdigest() != source_hash:
+            raise ValidationError('源 CAS 对象校验失败')
+        try:
+            source.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ValidationError('源 CAS 对象必须是 UTF-8 文本') from exc
+
+        payload = source
+        replacements = raw.get('text_replacements')
+        if replacements is not None:
+            if not isinstance(replacements, (list, tuple)) or not 1 <= len(replacements) <= 16:
+                raise ValidationError('text_replacements 必须包含 1 到 16 项')
+            for index, replacement in enumerate(replacements):
+                allowed_replacement_fields = {
+                    'old_text_base64', 'new_text_base64', 'expected_count',
+                }
+                if (
+                    not isinstance(replacement, Mapping)
+                    or not {'old_text_base64', 'new_text_base64'}.issubset(replacement)
+                    or set(replacement) - allowed_replacement_fields
+                ):
+                    raise ValidationError(f'text_replacements[{index}] 字段非法')
+                old = _decode_derived_text(
+                    replacement.get('old_text_base64'),
+                    f'text_replacements[{index}].old_text_base64',
+                    allow_empty=False,
+                )
+                new = _decode_derived_text(
+                    replacement.get('new_text_base64'),
+                    f'text_replacements[{index}].new_text_base64',
+                    allow_empty=True,
+                )
+                expected_count = replacement.get('expected_count', 1)
+                if (
+                    isinstance(expected_count, bool)
+                    or not isinstance(expected_count, int)
+                    or not 1 <= expected_count <= _MAX_DERIVED_REPLACEMENT_MATCHES
+                ):
+                    raise ValidationError(f'text_replacements[{index}].expected_count 非法')
+                actual_count = payload.count(old)
+                if actual_count != expected_count:
+                    if expected_count == 1:
+                        raise ValidationError(f'text_replacements[{index}] 必须精确匹配一次')
+                    raise ValidationError(
+                        f'text_replacements[{index}] 匹配次数必须为 {expected_count}'
+                    )
+                payload = payload.replace(old, new)
+
+        if 'append_text_base64' in raw:
+            appended = _decode_derived_text(
+                raw.get('append_text_base64'),
+                'append_text_base64',
+                allow_empty=False,
+            )
+            payload += appended
+        if len(payload) > _MAX_DERIVED_TEXT_BYTES:
+            raise ValidationError('派生文本超过大小限制')
+        digest = hashlib.sha256(payload).hexdigest()
+        relative_key = f'cas/{digest[:2]}/{digest}'
+        mime_type = str(raw.get('mime_type') or 'text/plain')
+        if plugin.host_storage_head(relative_key) is None:
+            plugin.host_storage_write(relative_key, payload, content_type=mime_type)
+            created_hashes.append(digest)
+        materialized.append({
+            'path': str(raw.get('path') or ''),
+            'sha256': digest,
+            'size_bytes': len(payload),
+            'object_key': f'plugin/training-core/{relative_key}',
+            'mime_type': mime_type,
+        })
+    return tuple(materialized), tuple(created_hashes)
+
+
+def _decode_derived_text(value: object, field: str, *, allow_empty: bool) -> bytes:
+    """严格解码派生文本字段，并限制单个变换的资源消耗。"""
+    if not isinstance(value, str):
+        raise ValidationError(f'{field} 必须是 base64 字符串')
+    try:
+        decoded = base64.b64decode(value, validate=True)
+        decoded.decode('utf-8')
+    except (ValueError, TypeError, UnicodeDecodeError) as exc:
+        raise ValidationError(f'{field} 必须是 UTF-8 文本') from exc
+    if (not allow_empty and not decoded) or len(decoded) > 64 * 1024 or b'\0' in decoded:
+        raise ValidationError(f'{field} 为空、过大或包含 NUL')
+    return decoded
+
+
+def compute_tree_content_hash(entries: Iterable[ExternalTreeImportEntry]) -> str:
+    digest = hashlib.sha256()
+    for entry in sorted(tuple(entries), key=lambda item: item.path):
+        digest.update(entry.path.encode('utf-8'))
+        digest.update(b'\0')
+        digest.update(entry.blob_hash.encode('ascii'))
+        digest.update(b'\0')
+        digest.update(str(entry.size_bytes).encode('ascii'))
+        digest.update(b'\n')
+    return digest.hexdigest()
+
+
+def _issue_external_archive_lease(**kwargs) -> dict[str, object]:
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise RuntimeError('training-core plugin instance is not available')
+    result = plugin.host_issue_external_archive_lease(
+        caller_plugin_id=kwargs['caller_plugin_id'],
+        project_id=kwargs['project_id'],
+        egress=kwargs['egress'],
+        target_prefix='cas',
+        expires_at=kwargs['expires_at'],
+        max_archive_bytes=kwargs.get('max_archive_bytes', 10 * 1024 * 1024 * 1024),
+        max_files=kwargs.get('max_files', 100_000),
+        max_single_file_bytes=kwargs.get('max_single_file_bytes', 2 * 1024 * 1024 * 1024),
+        max_uncompressed_bytes=kwargs.get('max_uncompressed_bytes', 20 * 1024 * 1024 * 1024),
+        max_compression_ratio=kwargs.get('max_compression_ratio', 200.0),
+        lease_id=kwargs['lease_id'],
+    )
+    if isinstance(result, Mapping):
+        return {
+            'token': str(result.get('token') or ''),
+            'lease_id': str(result.get('lease_id') or ''),
+            'caller_plugin_id': str(result.get('caller_plugin_id') or ''),
+            'target_plugin_id': str(result.get('target_plugin_id') or ''),
+            'project_id': str(result.get('project_id') or ''),
+            'expires_at': int(result.get('expires_at') or 0),
+        }
+    return {
+        'token': str(result.token or ''),
+        'lease_id': str(result.lease_id or ''),
+        'caller_plugin_id': str(result.caller_plugin_id or ''),
+        'target_plugin_id': str(result.target_plugin_id or ''),
+        'project_id': str(result.project_id or ''),
+        'expires_at': int(result.expires_at or 0),
+    }
+
+
+def _write_import_manifest(
+    *,
+    content_hash: str,
+    entries: tuple[ExternalTreeImportEntry, ...],
+    total_size_bytes: int,
+) -> str:
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise RuntimeError('training-core plugin instance is not available')
+    key = f'manifests/external/{content_hash}.json'
+    payload = json.dumps(
+        {
+            'format': 'tenon.training.external-tree.v1',
+            'content_hash': content_hash,
+            'total_size_bytes': total_size_bytes,
+            'files': [dataclasses.asdict(entry) for entry in entries],
+        },
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    plugin.host_storage_write(key, payload, content_type='application/json')
+    return key
+
+
+def _enqueue_gc(lease_id: str, blob_hashes: Iterable[str] = ()) -> None:
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        return
+    try:
+        plugin.host_enqueue_task(
+            'default',
+            DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE,
+            {'lease_id': str(lease_id), 'blob_hashes': list(_normalize_hashes(tuple(blob_hashes)))},
+            idempotency_key=f'training-core:dataset-external-import-gc:{lease_id}',
+        )
+    except Exception as exc:
+        from src.plugin_sdk import Log
+
+        Log.warning(
+            '[training-core/external-import] GC enqueue failed '
+            f'lease_id={lease_id} error={type(exc).__name__}'
+        )
+
+
+def start_external_tree_import(
+    actor: ActorContext,
+    request: ExternalTreeImportStart,
+) -> dict[str, object]:
+    if actor is None or bool(actor.is_anonymous):
+        raise IDORError('未授权')
+    if not isinstance(request, ExternalTreeImportStart):
+        raise ValidationError('request 必须是 ExternalTreeImportStart')
+    if actor.user_id != request.actor_user_id and not actor.is_superuser:
+        raise IDORError('actor_user_id 与当前用户不一致')
+    _require_member(actor, request.project_id)
+    repository = _repository()
+    expires_at_epoch = int((_utcnow() + timedelta(seconds=_LEASE_TTL_SECONDS)).timestamp())
+    placeholder_hash = hashlib.sha256(
+        f'issuing:{request.project_id}:{request.actor_user_id}:{_utcnow().isoformat()}'.encode(),
+    ).hexdigest()
+    lease_record = repository.create_lease(
+        request, placeholder_hash=placeholder_hash,
+        expires_at=datetime.fromtimestamp(expires_at_epoch, tz=timezone.utc),
+    )
+    lease_id = lease_record.id
+
+    try:
+        lease = _issue_external_archive_lease(
+            lease_id=lease_id,
+            caller_plugin_id=request.caller_plugin_id,
+            project_id=str(request.project_id),
+            egress=request.egress,
+            expires_at=expires_at_epoch,
+        )
+        if (
+            lease['lease_id'] != lease_id
+            or lease['caller_plugin_id'] != request.caller_plugin_id
+            or lease['target_plugin_id'] != 'training-core'
+            or lease['project_id'] != str(request.project_id)
+            or not lease['token']
+        ):
+            raise ValidationError('宿主返回的外部归档 lease 与请求不一致')
+        token_hash = hashlib.sha256(lease['token'].encode('utf-8')).hexdigest()
+        repository.update_lease(lease_record, {
+            'status': 'issued', 'lease_token_hash': token_hash,
+        })
+        return {
+            'lease_id': lease_id,
+            'lease': lease['token'],
+            'expires_at': expires_at_epoch,
+        }
+    except Exception:
+        repository.mark_aborted(lease_id, ())
+        raise
+
+
+def _load_lease_for_actor(lease_id: str, actor: ActorContext):
+    lease = _repository().get_lease(lease_id)
+    if lease is None:
+        raise NotFound('外部导入 lease 不存在')
+    if not actor.is_superuser and int(lease.actor_user_id) != int(actor.user_id):
+        raise IDORError('仅导入发起用户可完成或终止导入')
+    _require_member(actor, lease.project_id)
+    return lease
+
+
+def _verify_import_result(lease, data):
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    if plugin is None:
+        raise RuntimeError('training-core plugin instance is not available')
+    originals = normalize_import_entries(data['original_entries'])
+    created_hashes = _normalize_hashes(data.get('created_blob_hashes') or ())
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    verified = plugin.host_verify_external_archive_result(receipt=data['receipt'],
+        lease_id=lease.id, caller_plugin_id=lease.caller_plugin_id, project_id=lease.project_id,
+        entries_digest=digest([[item.path, item.blob_hash, item.size_bytes, item.object_key] for item in originals]),
+        created_hashes_digest=digest(sorted(created_hashes)))
+    if verified is not True:
+        raise ValidationError('外部导入回执无效')
+    return originals, created_hashes
+
+
+def finalize_external_tree_import(
+    actor: ActorContext,
+    payload: Mapping[str, object],
+    *,
+    caller_plugin_id: str = '',
+):
+    if actor is None or bool(actor.is_anonymous):
+        raise IDORError('未授权')
+    data = _strict_payload(
+        payload,
+        required={'lease_id', 'total_size_bytes', 'entries', 'original_entries', 'receipt'},
+        optional={'content_hash', 'created_blob_hashes'},
+    )
+    lease = _load_lease_for_actor(str(data['lease_id']), actor)
+    if caller_plugin_id and caller_plugin_id != lease.caller_plugin_id:
+        raise CrossPluginAuthzError(
+            caller_plugin_id=caller_plugin_id,
+            required=f'调用方须为 {lease.caller_plugin_id}',
+        )
+    if lease.status == 'completed' and lease.dataset_version_id:
+        version = _repository().version(lease.dataset_version_id)
+        if version is None:
+            raise Conflict('已完成 lease 缺少 DatasetVersion')
+        return version
+    if lease.status not in {'issued', 'finalizing'}:
+        raise Conflict(f'lease 状态不允许 finalize: {lease.status}')
+    if lease.expires_at and lease.expires_at <= _utcnow():
+        raise Conflict('外部导入 lease 已过期')
+    originals, created_hashes = _verify_import_result(lease, data)
+    original_files = {(item.path, item.blob_hash, item.size_bytes, item.object_key) for item in originals}
+    original_sources = {(item.blob_hash, item.object_key) for item in originals}
+    raw_entries = tuple(data['entries'] or ())
+    for raw in raw_entries:
+        if isinstance(raw, Mapping) and ('append_text_base64' in raw or 'text_replacements' in raw):
+            if (str(raw.get('source_sha256') or ''), str(raw.get('source_object_key') or '')) not in original_sources:
+                raise ValidationError('派生文件不属于本次导入')
+        else:
+            entry = normalize_import_entries((raw,))[0]
+            if (entry.path, entry.blob_hash, entry.size_bytes, entry.object_key) not in original_files:
+                raise ValidationError('文件不属于本次导入')
+    derived_created: tuple[str, ...] = ()
+    if any(
+        isinstance(item, Mapping)
+        and ('append_text_base64' in item or 'text_replacements' in item)
+        for item in raw_entries
+    ):
+        from .. import _get_plugin
+
+        plugin = _get_plugin()
+        if plugin is None:
+            raise RuntimeError('training-core plugin instance is not available')
+        raw_entries, derived_created = materialize_derived_import_entries(raw_entries, plugin=plugin)
+    entries = normalize_import_entries(raw_entries)
+    computed_content_hash = compute_tree_content_hash(entries)
+    content_hash = str(data.get('content_hash') or '').strip().lower()
+    if content_hash and computed_content_hash != content_hash:
+        raise ValidationError('content_hash 与文件树不一致')
+    content_hash = computed_content_hash
+    total_size_bytes = data['total_size_bytes']
+    if isinstance(total_size_bytes, bool) or not isinstance(total_size_bytes, int) or total_size_bytes < 0:
+        raise ValidationError('total_size_bytes 必须是非负整数')
+    if sum(entry.size_bytes for entry in entries) != total_size_bytes:
+        raise ValidationError('total_size_bytes 与文件树不一致')
+    created_hashes = _normalize_hashes(created_hashes + derived_created)
+
+    repository = _repository()
+    lease = repository.claim_finalize(lease, created_hashes)
+
+    try:
+        manifest_object_key = _write_import_manifest(
+            content_hash=content_hash,
+            entries=entries,
+            total_size_bytes=total_size_bytes,
+        )
+        version = repository.finalize(
+            lease, entries=entries, content_hash=content_hash,
+            manifest_object_key=manifest_object_key, total_size_bytes=total_size_bytes,
+            actor_user_id=actor.user_id,
+        )
+        unused_created_hashes = tuple(
+            blob_hash for blob_hash in created_hashes
+            if blob_hash not in {entry.blob_hash for entry in entries}
+        )
+        if unused_created_hashes:
+            _enqueue_gc(lease.id, unused_created_hashes)
+        return version
+    except Exception:
+        repository.mark_aborted(lease.id, created_hashes)
+        _enqueue_gc(lease.id)
+        raise
+
+
+def abort_external_tree_import(
+    actor: ActorContext,
+    lease_id: str,
+    *,
+    caller_plugin_id: str = '',
+    created_blob_hashes=(),
+    original_entries=(),
+    receipt: str = '',
+) -> dict[str, object]:
+    if actor is None or bool(actor.is_anonymous):
+        raise IDORError('未授权')
+    candidate_hashes = _normalize_hashes(created_blob_hashes)
+    lease = _load_lease_for_actor(str(lease_id), actor)
+    if caller_plugin_id and caller_plugin_id != lease.caller_plugin_id:
+        raise CrossPluginAuthzError(
+            caller_plugin_id=caller_plugin_id,
+            required=f'调用方须为 {lease.caller_plugin_id}',
+        )
+    if candidate_hashes:
+        _verify_import_result(lease, {'original_entries': original_entries, 'receipt': receipt,
+            'created_blob_hashes': candidate_hashes})
+    updated = _repository().mark_aborted(lease.id, candidate_hashes)
+    if updated is None:
+        raise NotFound('外部导入 lease 不存在')
+    _enqueue_gc(updated.id)
+    return {'lease_id': updated.id, 'status': 'aborted'}
+
+
+def dataset_external_import_gc_handler(payload=None) -> dict[str, int]:
+    payload = dict(payload or {})
+    lease_id = str(payload.get('lease_id') or '').strip()
+    direct_hashes = _normalize_hashes(payload.get('blob_hashes') or ())
+    now = _utcnow()
+    repository = _repository()
+    leases = repository.gc_leases(lease_id=lease_id, now=now)
+    deleted = 0
+    retained = 0
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    for blob_hash in direct_hashes:
+        referenced = repository.blob_referenced(blob_hash)
+        if referenced or plugin is None:
+            retained += 1
+            continue
+        try:
+            plugin.host_storage_delete(f'cas/{blob_hash[:2]}/{blob_hash}')
+            deleted += 1
+        except Exception:
+            retained += 1
+    for lease in leases:
+        remaining = []
+        for blob_hash in _normalize_hashes(lease.candidate_blob_hashes):
+            referenced = repository.blob_referenced(blob_hash)
+            if referenced or plugin is None:
+                remaining.append(blob_hash)
+                retained += 1
+                continue
+            try:
+                plugin.host_storage_delete(f'cas/{blob_hash[:2]}/{blob_hash}')
+                deleted += 1
+            except Exception:
+                remaining.append(blob_hash)
+                retained += 1
+        repository.update_lease(lease, {'candidate_blob_hashes_json': remaining})
+    return {'deleted': deleted, 'retained': retained}
+
+
+@actor_required(allow_observer=False)
+def api_external_tree_import_start(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    data = _strict_payload(
+        payload,
+        required={
+            'project_id', 'dataset_name', 'version', 'caller_plugin_id',
+            'actor_user_id', 'source_uri',
+        },
+        optional={'egress'},
+    )
+    _require_trusted_caller(str(data['caller_plugin_id']))
+    request = ExternalTreeImportStart(
+        project_id=str(data['project_id']),
+        dataset_name=str(data['dataset_name']),
+        version=str(data['version']),
+        caller_plugin_id=str(data['caller_plugin_id']),
+        actor_user_id=data['actor_user_id'],
+        source_uri=str(data['source_uri']),
+        egress=str(data.get('egress') or 'external_api'),
+    )
+    return start_external_tree_import(actor, request)
+
+
+@actor_required(allow_observer=False)
+def api_external_tree_import_finalize(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(payload, Mapping):
+        raise ValidationError('payload 必须是对象')
+    lease_id = str(payload.get('lease_id') or '').strip()
+    lease = _load_lease_for_actor(lease_id, actor)
+    trusted_caller = _require_trusted_caller(lease.caller_plugin_id)
+    return dataclasses.asdict(finalize_external_tree_import(
+        actor,
+        payload,
+        caller_plugin_id=trusted_caller,
+    ))
+
+
+@actor_required(allow_observer=False)
+def api_external_tree_import_abort(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    data = _strict_payload(
+        payload,
+        required={'lease_id'},
+        optional={'created_blob_hashes', 'original_entries', 'receipt'},
+    )
+    lease = _load_lease_for_actor(str(data['lease_id']), actor)
+    trusted_caller = _require_trusted_caller(lease.caller_plugin_id)
+    return abort_external_tree_import(
+        actor,
+        str(data['lease_id']),
+        caller_plugin_id=trusted_caller,
+        created_blob_hashes=data.get('created_blob_hashes') or (),
+        original_entries=data.get('original_entries') or (), receipt=data.get('receipt') or '',
+    )
+
+
+__all__ = [
+    'DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE',
+    'abort_external_tree_import',
+    'api_external_tree_import_abort',
+    'api_external_tree_import_finalize',
+    'api_external_tree_import_start',
+    'assert_external_import_caller',
+    'compute_tree_content_hash',
+    'dataset_external_import_gc_handler',
+    'finalize_external_tree_import',
+    'materialize_derived_import_entries',
+    'normalize_import_entries',
+    'start_external_tree_import',
+]

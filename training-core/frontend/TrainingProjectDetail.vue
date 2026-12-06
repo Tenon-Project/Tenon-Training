@@ -1,0 +1,905 @@
+<template>
+  <v-container fluid class="training-project-detail">
+    <ProjectDetailHero
+      :project="project"
+      :owner-label="ownerLabel"
+      :created-at="formatTime(project?.created_at)"
+      :members="memberPreviews"
+      :member-count="memberTotal"
+      :member-read-state="memberReadState"
+      :status-label="projectStatusLabel"
+      :status-color="projectStatusColor"
+      :submit-experiment-id="submitExperimentId"
+      :can-submit-job="canSubmitJob"
+      :can-manage-project="canManageProject"
+      :loading="loadingProject"
+      :section-label="activeSectionLabel"
+      @back="router.push('/plugins/training-core/projects')"
+      @submit-job="openSubmitJob"
+      @open-settings="openProjectSettings"
+      @refresh="refreshProject"
+      @remove="confirmDelete = true"
+    >
+      <template #tools>
+        <ProjectToolsMenu :project-id="project?.id || ''" :readable="canOpenCode && !loadingProject" :can-manage="canManageProject" @remove="confirmDelete = true" />
+      </template>
+    </ProjectDetailHero>
+
+    <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-3">
+      {{ loadError }}
+    </v-alert>
+
+    <section class="training-project-detail__surface" :aria-busy="loadingProject">
+      <v-progress-linear v-if="loadingProject" indeterminate height="2" color="primary" :aria-label="t('training_core.common.loading', '加载中...')" />
+      <v-tabs
+        hide-slider
+        density="compact"
+        class="training-project-detail__tabs"
+        :model-value="activeTab"
+        :disabled="loadingProject || !project"
+        color="primary"
+        align-tabs="start"
+        show-arrows
+        @update:model-value="selectProjectTab"
+      >
+        <v-tab :rounded="0" :ripple="false" value="overview">
+          <v-icon start size="18">mdi-view-dashboard-outline</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.overview', '概览') }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" v-if="canReadExperiments" value="experiments">
+          <v-icon start size="18">mdi-flask-outline</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.experiments', '实验') }}</span>
+          <span v-if="experimentTotal" class="training-project-detail__tab-count">{{ experimentTotal }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" v-if="canReadJobs" value="jobs">
+          <v-icon start size="18">mdi-play-circle-outline</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.jobs', '训练任务') }}</span>
+          <span v-if="jobCount" class="training-project-detail__tab-count">{{ jobCount }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" v-if="canReadDatasets" value="datasets">
+          <v-icon start size="18">mdi-database-outline</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.datasets', '数据集') }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" v-if="canReadEnvPresets" value="env-presets">
+          <v-icon start size="18">mdi-package-variant</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.envPresets', '环境预设') }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" value="code">
+          <v-icon start size="18">mdi-source-branch</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.code', '代码') }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" v-if="canOpenWorkspace" value="workspace">
+          <v-icon start size="18">mdi-monitor-dashboard</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.workspace', '工作区') }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" value="members">
+          <v-icon start size="18">mdi-account-group-outline</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.members', '成员') }}</span>
+          <span v-if="memberTotal" class="training-project-detail__tab-count">{{ memberTotal }}</span>
+        </v-tab>
+        <v-tab :rounded="0" :ripple="false" value="settings">
+          <v-icon start size="18">mdi-cog-outline</v-icon>
+          <span>{{ t('training_core.projectDetail.tabs.settings', '设置') }}</span>
+        </v-tab>
+      </v-tabs>
+      <v-divider class="ma-0" />
+      <v-window :model-value="activeTab" :touch="false" @update:model-value="selectProjectTab">
+        <v-window-item value="overview" eager :transition="false" :reverse-transition="false">
+          <div class="training-project-detail__overview">
+            <ProjectOverview
+              :experiments="overviewExperiments"
+              :experiment-total="experimentTotal"
+              :experiment-read-state="experimentReadState"
+              :jobs="overviewJobs"
+              :job-total="jobCount"
+              :job-read-state="jobReadState"
+              :dataset-version-count="datasetVersionCount"
+              :dataset-read-state="datasetReadState"
+              :member-count="memberTotal"
+              :code-read-state="codeReadState"
+              :code-loading="summary.codeLoading.value"
+              :member-read-state="memberReadState"
+              :member-loading="summary.memberLoading.value"
+              :snapshots="snapshots"
+              :repositories="repositories"
+              :default-resource-pool="project?.default_resource_pool ?? null"
+              :can-open-code="canOpenCode"
+              :can-manage-project="canManageProject"
+              :can-create-experiment="canCreateExperiment"
+              :can-submit-job="canSubmitJob && Boolean(submitExperimentId)"
+              :loading="loadingProject"
+              @open-experiment="openExperiment"
+              @open-job="openJob"
+              @open-code="openCodeManager"
+              @create-experiment="creatingExp = true"
+              @submit-job="openSubmitJob"
+              @retry-code="summary.loadCode"
+              @retry-members="summary.loadMembers"
+              @open-tab="activeTab = $event"
+            />
+          </div>
+        </v-window-item>
+
+        <!-- 实验 -->
+        <v-window-item v-if="canReadExperiments" value="experiments" eager :transition="false" :reverse-transition="false">
+          <div class="training-project-detail__panel">
+            <section class="training-project-detail__surface-panel">
+              <header class="training-project-detail__tab-header">
+                <div class="training-project-detail__tab-title">
+                  <h2>{{ t('training_core.projectDetail.experiments.title', '实验列表') }}</h2>
+                  <span v-if="experimentReadState === 'available'" class="training-project-detail__count-badge">{{ experimentTotal }}</span>
+                </div>
+                <v-btn
+                  v-if="canCreateExperiment"
+                  color="primary"
+                  variant="flat"
+                  rounded="lg"
+                  prepend-icon="mdi-plus"
+                  size="small"
+                  :disabled="loadingProject || !project"
+                  @click="creatingExp = true"
+                >
+                  {{ t('training_core.projectDetail.experiments.actions.create', '新建实验') }}
+                </v-btn>
+              </header>
+              <ProjectActivityTable kind="experiments" :items="experiments" :read-state="experimentReadState" :loading="loadingProject || experimentPage.loading.value" :time="formatTime"
+                :total="experimentTotal" :page="experimentPage.page.value" :page-size="experimentPage.pageSize.value" :sort-by="experimentPage.sortBy.value" :descending="experimentPage.descending.value"
+                @change="changeExperimentPage" @details="openExperiment" @retry="load">
+                <template #empty-action>
+                  <v-btn v-if="canCreateExperiment" class="mt-2" size="small" color="primary" variant="flat" rounded="lg" prepend-icon="mdi-plus" :disabled="loadingProject || !project" @click="creatingExp = true">
+                    {{ t('training_core.projectDetail.experiments.actions.createFirst', '创建第一个实验') }}
+                  </v-btn>
+                </template>
+              </ProjectActivityTable>
+            </section>
+          </div>
+        </v-window-item>
+
+        <v-window-item v-if="canReadJobs" value="jobs" eager :transition="false" :reverse-transition="false">
+          <div class="training-project-detail__panel">
+            <section class="training-project-detail__surface-panel">
+              <header class="training-project-detail__tab-header">
+                <div class="training-project-detail__tab-title">
+                  <h2>{{ t('training_core.projectDetail.jobs.title', '训练任务') }}</h2>
+                  <span v-if="jobReadState === 'available' && jobCount !== null" class="training-project-detail__count-badge">{{ jobCount }}</span>
+                </div>
+                <v-btn
+                  v-if="canSubmitJob && submitExperimentId"
+                  color="primary"
+                  variant="flat"
+                  rounded="lg"
+                  prepend-icon="mdi-play-circle-outline"
+                  size="small"
+                  :disabled="loadingProject || !project"
+                  @click="openSubmitJob"
+                >
+                  {{ t('training_core.projectDetail.hero.actions.submitJob', '提交训练任务') }}
+                </v-btn>
+              </header>
+              <ProjectActivityTable kind="jobs" :items="jobs" :read-state="jobReadState" :loading="loadingProject || jobPage.loading.value" :time="formatTime"
+                :total="jobCount" :page="jobPage.page.value" :page-size="jobPage.pageSize.value" :sort-by="jobPage.sortBy.value" :descending="jobPage.descending.value"
+                @change="changeJobPage" @details="openJob" @retry="load" />
+            </section>
+          </div>
+        </v-window-item>
+
+        <!-- 数据集（嵌入页面） -->
+        <v-window-item v-if="canReadDatasets" value="datasets" eager :transition="false" :reverse-transition="false">
+          <div v-if="visitedPanels.has('datasets') && project" class="training-project-detail__panel">
+            <TrainingDatasetList :key="projectId" :active="activeTab === 'datasets'" embedded />
+          </div>
+        </v-window-item>
+
+        <!-- 环境预设（嵌入页面） -->
+        <v-window-item v-if="canReadEnvPresets" value="env-presets" eager :transition="false" :reverse-transition="false">
+          <div v-if="visitedPanels.has('env-presets') && project" class="training-project-detail__panel">
+            <TrainingEnvPresetList :key="projectId" :active="activeTab === 'env-presets'" embedded />
+          </div>
+        </v-window-item>
+
+        <v-window-item value="code" eager :transition="false" :reverse-transition="false">
+          <div v-if="canOpenCode && codeVisited" class="training-project-detail__panel">
+            <ProjectCodeWorkspace v-if="canOpenCode && codeVisited" ref="codePanel" :project-id="projectId" :active="activeTab === 'code'" @changed="refreshCodeSummary" />
+          </div>
+        </v-window-item>
+
+        <!-- 成员 -->
+        <v-window-item value="members" eager :transition="false" :reverse-transition="false">
+          <div v-if="visitedPanels.has('members') && project" class="training-project-detail__panel">
+            <section class="training-project-detail__surface-panel">
+              <ProjectMembers :active="activeTab === 'members'" :project-id="projectId" :project="project" :can-manage="canManageProject" />
+            </section>
+          </div>
+        </v-window-item>
+
+        <!-- 设置 -->
+        <v-window-item value="settings" eager :transition="false" :reverse-transition="false">
+          <div v-if="visitedPanels.has('settings') && project" class="training-project-detail__panel">
+            <section class="training-project-detail__surface-panel">
+              <ProjectSettingsPanel
+                :project-id="projectId"
+                :project-readable="canOpenCode"
+                :loading="loadingProject"
+                :active="activeTab === 'settings'"
+                :can-manage-resource-pool="canManageProject"
+                :resource-pool-binding="project?.default_resource_pool ?? null"
+                :can-manage-webhooks="canManageWebhooks"
+                :can-read-secrets="canReadSecrets"
+                :can-write-secrets="canWriteSecrets"
+                @resource-pool-updated="updateResourcePoolBinding"
+                @navigation-guard="guardSettingsNavigation = $event"
+              />
+            </section>
+          </div>
+        </v-window-item>
+      </v-window>
+    </section>
+
+    <TrainingExperimentFormDialog
+      v-if="canCreateExperiment && creatingExp"
+      v-model="creatingExp"
+      v-model:form="expForm"
+      :project-id="projectId"
+      :submitting="creatingExpLoading"
+      @submit="onCreateExp"
+    />
+
+    <TrainingProjectDeleteDialog
+      v-if="confirmDelete"
+      v-model="confirmDelete"
+      :deleting="deleting"
+      :project-name="project?.name"
+      :result="lastDeleteResult"
+      @confirm="onDelete"
+    />
+  </v-container>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, defineAsyncComponent, onMounted, onUnmounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import ProjectDetailHero from './components/ProjectDetailHero.vue'
+import ProjectToolsMenu from './components/ProjectToolsMenu.vue'
+import ProjectPanelPlaceholder from './components/ProjectPanelPlaceholder.vue'
+const ProjectCodeWorkspace = defineAsyncComponent({ loader: () => import('./components/ProjectCodeWorkspace.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
+import ProjectOverview from './components/ProjectOverview.vue'
+const ProjectMembers = defineAsyncComponent({ loader: () => import('./components/ProjectMembers.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
+const ProjectSettingsPanel = defineAsyncComponent({ loader: () => import('./components/ProjectSettingsPanel.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
+import type { ProjectResourcePoolBinding } from './composables/projectResourcePool.ts'
+import type { UserIdentitySnapshot } from './components/UserIdentity.vue'
+import ProjectActivityTable from './components/ProjectActivityTable.vue'
+const TrainingExperimentFormDialog = defineAsyncComponent(() => import('./TrainingExperimentFormDialog.vue'))
+const TrainingProjectDeleteDialog = defineAsyncComponent(() => import('./TrainingProjectDeleteDialog.vue'))
+const TrainingDatasetList = defineAsyncComponent({ loader: () => import('./TrainingDatasetList.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
+const TrainingEnvPresetList = defineAsyncComponent({ loader: () => import('./TrainingEnvPresetList.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
+import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
+import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { useTrainingPluginNavigation } from './composables/useTrainingPluginNavigation.ts'
+import { trainingRouteParam } from './utils/routeParams.ts'
+import { canOpenProjectActivity } from './composables/projectActivityNavigation.ts'
+import { useProjectActivityPage } from './composables/useProjectActivityPage.ts'
+import { parseProjectExperiment, parseProjectJob } from './composables/projectActivityPages.ts'
+import { parseProjectActivityQuery, projectActivityQuery, type ProjectActivityOptions } from './composables/projectActivityQuery.ts'
+import type { TrainingExperimentDetailItem as TrainingExperimentItem } from './types/experimentDetail.ts'
+import { sameUuid } from './utils/uuid.ts'
+import { useProjectSummary } from './composables/useProjectSummary.ts'
+import { parseProjectJobStatusCounts, type ProjectJobStatusCounts } from './composables/projectSummaryParsers.ts'
+import { loadDatasetList } from './composables/loadDatasetList.ts'
+
+interface TrainingProjectDetailItem {
+  id: string
+  name: string
+  slug?: string
+  description?: string
+  owner_user_id?: number
+  group_id?: number | null
+  archived?: boolean
+  job_status_counts: ProjectJobStatusCounts | null
+  default_image?: string
+  default_resource_pool?: {
+    slug: string
+    name: string
+  } | null
+  created_by_id?: number | null
+  created_by?: UserIdentitySnapshot | null
+  current_user_role?: string
+  can_manage_project?: boolean
+  member_count?: number
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+interface TrainingExperimentFormModel {
+  name: string
+  description: string
+  git_repo?: string
+  git_commit_sha?: string
+}
+
+
+interface DeleteProjectResult {
+  deleted?: boolean
+  state?: string
+  approval_id?: string | number
+  reason?: string
+}
+
+
+
+
+
+const route = useRoute()
+const router = useRouter()
+const { apiCall, showSuccess, showError, hasPermission } = useTrainingApi()
+const { t } = useTrainingI18n()
+const { navigateToPluginPage } = useTrainingPluginNavigation(router)
+const projectId = computed(() => trainingRouteParam(route, 'projectId'))
+const canReadExperiments = computed(() => hasPermission('plugin.training-core.experiment.read'))
+const canReadJobs = computed(() => hasPermission('plugin.training-core.job.read'))
+const experimentPage = useProjectActivityPage({ projectId, permitted: canReadExperiments, parseItem: parseProjectExperiment,
+  endpoint: (id, page, pageSize, sortBy, sortDesc) => trainingEndpoints.projects.experiments(id, { page, pageSize, ...(sortBy ? { sortBy, sortDesc } : {}) }) })
+const jobPage = useProjectActivityPage({ projectId, permitted: canReadJobs, parseItem: parseProjectJob,
+  endpoint: (id, page, pageSize, sortBy, sortDesc) => trainingEndpoints.jobs.list({ project_id: id, page, pageSize, ...(sortBy ? { sortBy: sortBy === 'name' ? 'entrypoint' : sortBy, sortDesc } : {}) }) })
+const { items: experiments, preview: overviewExperiments, readState: experimentReadState } = experimentPage
+const { items: jobs, preview: overviewJobs, total: jobCount, readState: jobReadState } = jobPage
+const experimentTotal = computed(() => experimentPage.total.value ?? 0)
+
+const project = ref<TrainingProjectDetailItem | null>(null)
+const summary = useProjectSummary({ projectId, ready: computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value))) })
+const { repositories, snapshots, members: memberPreviews, codeState: codeReadState, memberState: memberReadState } = summary
+const datasetVersionCount = ref<number | null>(null)
+const datasetReadState = ref<'available' | 'forbidden' | 'error'>('forbidden')
+const activeTab = ref(normalizeProjectTab(route.query.tab))
+const visitedPanels = ref(new Set([activeTab.value]))
+watch(activeTab, tab => { visitedPanels.value.add(tab) })
+const codePanel = ref<{ refresh: () => Promise<void> } | null>(null)
+const codeVisited = ref(false)
+const activeSectionLabel = computed(() => t(`training_core.projectDetail.tabs.${activeTab.value === 'env-presets' ? 'envPresets' : activeTab.value}`))
+
+function refreshProject(): void {
+  void load(true)
+  if (activeTab.value === 'code') void codePanel.value?.refresh()
+}
+function refreshCodeSummary(id: string): void {
+  if (canOpenCode.value && sameUuid(id, projectId.value)) void summary.loadCode()
+}
+const loadingProject = ref(false)
+const creatingExp = ref(false)
+const creatingExpLoading = ref(false)
+const confirmDelete = ref(false)
+const deleting = ref(false)
+const lastDeleteResult = ref<DeleteProjectResult | null>(null)
+const loadError = ref('')
+let projectReadGeneration = 0
+let projectReadController: AbortController | null = null
+let destroyed = false
+let writeScope = 0
+let experimentIntent: { projectId: string; payload: string; key: string } | null = null
+
+const defaultExpForm = (): TrainingExperimentFormModel => ({
+  name: '',
+  description: '',
+})
+const expForm = ref<TrainingExperimentFormModel>(defaultExpForm())
+
+const latestExperiment = computed(() => latestByTime(overviewExperiments.value))
+
+
+
+
+
+const canManageProject = computed(() => (
+  Boolean(project.value?.can_manage_project)
+  && !project.value?.archived
+  && hasPermission('plugin.training-core.project.admin')
+))
+const canCreateExperiment = computed(() => hasPermission('plugin.training-core.experiment.write'))
+const canReadDatasets = computed(() => hasPermission('plugin.training-core.dataset.read'))
+const canReadEnvPresets = computed(() => hasPermission('plugin.training-core.env.read'))
+const canSubmitJob = computed(() => hasPermission('plugin.training-core.job.submit'))
+const canOpenWorkspace = computed(() => canManageProject.value && hasPermission('plugin.manage'))
+const canOpenCode = computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value)))
+watch([activeTab, canOpenCode, projectId], ([tab, readable], previous) => {
+  if (!readable || (previous && previous[2] !== projectId.value)) codeVisited.value = false
+  if (readable && tab === 'code') codeVisited.value = true
+}, { immediate: true, flush: 'sync' })
+const memberTotal = computed(() => memberReadState.value === 'available' ? memberPreviews.value.length : null)
+const submitExperimentId = computed(() => latestExperiment.value?.id || null)
+const projectStatusCounts = computed(() => canReadJobs.value ? parseProjectJobStatusCounts(project.value?.job_status_counts) : null)
+const projectStatusLabel = computed(() => {
+  if (project.value?.archived) return t('training_core.projectDetail.states.archived', '已归档')
+  if (canReadJobs.value && !projectStatusCounts.value) return t('training_core.jobStates.unknown', '未知状态')
+  if (projectStatusCounts.value?.running) return t('training_core.projectDetail.states.running', '运行中')
+  if (projectStatusCounts.value?.queued) {
+    return t('training_core.projectDetail.states.queued', '排队中')
+  }
+  // 与列表页同口径：只有「有失败且从未成功」才算异常。缺这一分支会让列表
+  // 显示红色「异常」而详情显示绿色「可用」，同一项目两处结论相反。
+  if (projectStatusCounts.value?.error && !projectStatusCounts.value?.completed) {
+    return t('training_core.projectDetail.states.error', '异常')
+  }
+  return t('training_core.projectDetail.states.available', '可用')
+})
+const projectStatusColor = computed<'success' | 'info' | 'warning' | 'error' | 'muted'>(() => {
+  if (project.value?.archived) return 'muted'
+  if (canReadJobs.value && !projectStatusCounts.value) return 'muted'
+  if (projectStatusCounts.value?.running) return 'success'
+  if (projectStatusCounts.value?.queued) return 'info'
+  if (projectStatusCounts.value?.error && !projectStatusCounts.value?.completed) return 'error'
+  return 'success'
+})
+const canReadSecrets = computed(() => hasPermission('plugin.training-core.secret.read'))
+const canWriteSecrets = computed(() => hasPermission('plugin.training-core.secret.write') && Boolean(project.value?.can_manage_project))
+const canManageWebhooks = computed(() => (
+  Boolean(project.value?.can_manage_project)
+  && hasPermission('plugin.training-core.project.admin')
+))
+
+function formatTime(v: string | null | undefined): string {
+  if (!v) return t('training_core.common.empty', '—')
+  try {
+    const d = new Date(v)
+    if (isNaN(d.getTime())) return v
+    return d.toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  } catch { return String(v) }
+}
+
+const ownerLabel = computed(() => {
+  const owner = project.value?.created_by
+  if (!owner) return t('training_core.common.empty', '-')
+  return owner.display_name || owner.displayName || owner.real_name || owner.realName || owner.username || owner.userName || t('training_core.common.empty', '-')
+})
+
+function latestByTime<TItem extends { created_at?: string | null, updated_at?: string | null, submitted_at?: string | null }>(items: TItem[]): TItem | null {
+  if (!items.length) return null
+  return [...items].sort((left, right) => {
+    const leftTime = Date.parse(left.updated_at || left.created_at || left.submitted_at || '') || 0
+    const rightTime = Date.parse(right.updated_at || right.created_at || right.submitted_at || '') || 0
+    return rightTime - leftTime
+  })[0] || null
+}
+
+function deleteStateLabel(state: string | null | undefined): string {
+  const labels: Record<string, { key: string; fallback: string }> = {
+    pending: { key: 'submitted', fallback: '已提交' },
+    submitted: { key: 'submitted', fallback: '已提交' },
+    pending_approval: { key: 'pendingApproval', fallback: '等待审批' },
+    pending_approval_unavailable: { key: 'approvalUnavailable', fallback: '审批暂不可用' },
+    approved: { key: 'approved', fallback: '审批已通过' },
+    denied: { key: 'denied', fallback: '审批已拒绝' },
+    deleted: { key: 'deleted', fallback: '已删除' },
+  }
+  const entry = labels[String(state || '')]
+  return entry
+    ? t(`training_core.projectDelete.states.${entry.key}`, entry.fallback)
+    : t('training_core.projectDelete.states.submitted', '已提交')
+}
+
+function openCodeManager() {
+  openCodePage()
+}
+
+function openCodePage() {
+  if (!canOpenCode.value) return
+  selectProjectTab('code')
+}
+
+function openSubmitJob() {
+  const experimentId = submitExperimentId.value
+  if (!canSubmitJob.value || !experimentId) return
+  void router.push(`/plugins/training-core/experiments/${experimentId}/jobs/submit`)
+}
+
+function openProjectSettings() {
+  if (!canManageProject.value) return
+  void router.push({ query: { ...route.query, tab: 'settings', settingsGroup: 'resources' } })
+}
+
+async function openWorkspacePage(current: () => boolean = () => true, authorize: (path: string) => void = () => undefined): Promise<void> {
+  if (!canOpenWorkspace.value || !projectId.value) return
+  const id = projectId.value
+  const canNavigate = () => current() && projectId.value === id && canOpenWorkspace.value
+  try {
+    const navigated = await navigateToPluginPage(
+      { pluginId: 'training-workspace', componentName: 'WorkspaceManager', params: {} },
+      canNavigate,
+      authorize,
+    )
+    if (!navigated) {
+      showError(t('training_core.projectDetail.workspace.navigationUnavailable'))
+    }
+  } catch {
+    showError(t('training_core.projectDetail.workspace.navigationFailed'))
+  }
+}
+
+const guardSettingsNavigation = ref<((action: (current: () => boolean, authorize: (path: string) => void) => Promise<void>) => Promise<void>) | null>(null)
+function openWorkspaceTab(): void {
+  if (activeTab.value === 'settings' && guardSettingsNavigation.value) void guardSettingsNavigation.value(openWorkspacePage)
+  else void openWorkspacePage()
+}
+
+function normalizeProjectTab(value: unknown): string {
+  return value === 'experiments'
+    || value === 'jobs'
+    || value === 'datasets'
+    || value === 'env-presets'
+    || value === 'code'
+    || value === 'workspace'
+    || value === 'members'
+    || value === 'settings'
+    ? String(value)
+    : 'overview'
+}
+
+function accessibleProjectTab(value: unknown): string {
+  const tab = normalizeProjectTab(value)
+  if (!project.value) return tab
+  if (tab === 'experiments' && !canReadExperiments.value) return 'overview'
+  if (tab === 'jobs' && !canReadJobs.value) return 'overview'
+  if (tab === 'datasets' && !canReadDatasets.value) return 'overview'
+  if (tab === 'env-presets' && !canReadEnvPresets.value) return 'overview'
+  if (tab === 'workspace' && !canOpenWorkspace.value) return 'overview'
+  return tab
+}
+
+function selectProjectTab(value: unknown): void {
+  const tab = accessibleProjectTab(value)
+  if (tab === activeTab.value || !project.value) return
+  if (tab === 'workspace') { openWorkspaceTab(); return }
+  void router.push({ query: tab === 'overview' ? {} : { tab } })
+}
+
+function openExperiment(experimentId: string) {
+  if (!canOpenProjectActivity({ id: experimentId, projectId: projectId.value, items: [...experiments.value, ...overviewExperiments.value],
+    permitted: canReadExperiments.value, loading: loadingProject.value, readState: experimentReadState.value })) return
+  router.push(`/plugins/training-core/experiments/${experimentId}`)
+}
+
+function openJob(jobId: string) {
+  if (!canOpenProjectActivity({ id: jobId, projectId: projectId.value, items: [...jobs.value, ...overviewJobs.value],
+    permitted: canReadJobs.value, loading: loadingProject.value, readState: jobReadState.value })) return
+  router.push(`/plugins/training-core/jobs/${jobId}`)
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  const status = errorStatus(err)
+  if (status === 403) return t('training_core.projectDetail.messages.forbidden', '当前账号无权访问此项目')
+  if (status === 404) return t('training_core.projectDetail.messages.notFound', '项目不存在或已被删除')
+  if (status !== null && status >= 500) return t('training_core.projectDetail.messages.serviceUnavailable', '训练服务暂时不可用，请稍后重试')
+  return fallback
+}
+
+function errorStatus(err: unknown): number | null {
+  if (!isRecord(err)) return null
+  const response = err.response
+  if (isRecord(response) && typeof response.status === 'number') return response.status
+  return typeof err.status === 'number' ? err.status : null
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}
+
+function changeExperimentPage(value: ProjectActivityOptions): void {
+  if (!loadingProject.value && project.value && canReadExperiments.value) void router.push({ query: { tab: 'experiments', ...projectActivityQuery(value) } })
+}
+function changeJobPage(value: ProjectActivityOptions): void {
+  if (!loadingProject.value && project.value && canReadJobs.value) void router.push({ query: { tab: 'jobs', ...projectActivityQuery(value) } })
+}
+
+async function load(retainProject = false) {
+  const pid = projectId.value
+  if (destroyed || !pid) return
+  projectReadController?.abort()
+  const generation = ++projectReadGeneration, controller = new AbortController()
+  projectReadController = controller
+  const permissions = [canReadExperiments.value, canReadJobs.value, canReadDatasets.value]
+  const current = () => !destroyed && generation === projectReadGeneration && pid === projectId.value
+    && permissions.every((value, index) => value === [canReadExperiments.value, canReadJobs.value, canReadDatasets.value][index])
+  loadingProject.value = true
+  loadError.value = ''
+  if (retainProject !== true || !project.value || !sameUuid(project.value.id, pid)) {
+    project.value = null
+    experimentPage.reset(); jobPage.reset()
+    summary.reset()
+    datasetVersionCount.value = null; datasetReadState.value = 'forbidden'
+  }
+  try {
+    const proj = await apiCall<TrainingProjectDetailItem>(
+      c => c.get<TrainingProjectDetailItem>(trainingEndpoints.projects.detail(pid), { signal: controller.signal }),
+      { silent: true },
+    )
+    if (!current()) return
+    if (!proj || !sameUuid(proj.id, pid)) throw new Error('Invalid project scope')
+    project.value = proj
+    const expOptions = activeTab.value === 'experiments' ? parseProjectActivityQuery(route.query, 'experiments') : { page: 1, pageSize: experimentPage.pageSize.value, sortBy: '', descending: false }
+    void experimentPage.load(expOptions.page, expOptions.pageSize, expOptions.sortBy, expOptions.descending)
+    void loadOverviewResources(pid, current)
+  } catch (err: unknown) {
+    if (!current()) return
+    project.value = null
+    loadError.value = errorMessage(err, t('training_core.projectDetail.messages.loadFailed', '项目加载失败'))
+  } finally {
+    if (current()) loadingProject.value = false
+  }
+}
+
+async function loadOverviewResources(pid: string, current: () => boolean) {
+  const codeRequest = summary.loadCode()
+  const memberRequest = summary.loadMembers()
+  const jobOptions = activeTab.value === 'jobs' ? parseProjectActivityQuery(route.query, 'jobs') : { page: 1, pageSize: jobPage.pageSize.value, sortBy: '', descending: false }
+  const jobRequest = jobPage.load(jobOptions.page, jobOptions.pageSize, jobOptions.sortBy, jobOptions.descending)
+  const datasetRequest = canReadDatasets.value
+    ? loadDatasetList(apiCall, pid, current).then(datasets => datasets.reduce((total, dataset) => total + dataset.version_count, 0))
+      .then((count) => ({ count, error: null as unknown }))
+      .catch((error: unknown) => ({ count: null, error }))
+    : Promise.resolve({ count: null, error: null as unknown })
+  const [, , , datasetList] = await Promise.all([
+    codeRequest,
+    memberRequest,
+    jobRequest,
+    datasetRequest,
+  ])
+  if (!current()) return
+  if (!canReadDatasets.value || trainingApiErrorStatus(datasetList.error) === 403) {
+    datasetVersionCount.value = null
+    datasetReadState.value = 'forbidden'
+  } else if (datasetList.error) {
+    datasetVersionCount.value = null
+    datasetReadState.value = 'error'
+  } else {
+    datasetVersionCount.value = datasetList.count
+    datasetReadState.value = 'available'
+  }
+
+}
+
+function updateResourcePoolBinding(binding: ProjectResourcePoolBinding | null): void {
+  if (!canManageProject.value || !canOpenCode.value || !project.value) return
+  project.value = { ...project.value, default_resource_pool: binding }
+}
+
+
+
+async function onCreateExp() {
+  const pid = projectId.value
+  if (destroyed || creatingExpLoading.value || !pid || !hasPermission('plugin.training-core.experiment.write') || !canOpenCode.value || !expForm.value.name?.trim()) return
+  const scope = writeScope
+  const current = () => !destroyed && scope === writeScope && pid === projectId.value
+  const payload: TrainingExperimentFormModel = {
+    name: expForm.value.name.trim(),
+    description: expForm.value.description || '',
+  }
+  if (expForm.value.git_repo?.trim()) payload.git_repo = expForm.value.git_repo.trim()
+  if (expForm.value.git_commit_sha?.trim()) payload.git_commit_sha = expForm.value.git_commit_sha.trim()
+  creatingExpLoading.value = true
+  try {
+    const fingerprint = JSON.stringify(payload)
+    if (!experimentIntent || experimentIntent.projectId !== pid || experimentIntent.payload !== fingerprint) {
+      experimentIntent = { projectId: pid, payload: fingerprint, key: `ui-experiment-${pid}-${crypto.randomUUID()}` }
+    }
+    const idempotencyKey = experimentIntent.key
+    await apiCall<TrainingExperimentItem>(c => c.post<TrainingExperimentItem>(
+      trainingEndpoints.projects.createExperiment(pid),
+      payload,
+      { headers: { 'Idempotency-Key': idempotencyKey } },
+    ), { silent: true })
+    if (!current() || !hasPermission('plugin.training-core.experiment.write') || !canOpenCode.value) return
+    experimentIntent = null
+    showSuccess(t('training_core.projectDetail.experiments.messages.created', '实验已创建'))
+    creatingExp.value = false
+    expForm.value = defaultExpForm()
+    await load()
+  } catch (error) {
+    if (current() && hasPermission('plugin.training-core.experiment.write') && canOpenCode.value) {
+      showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
+    }
+  }
+  finally { if (current()) creatingExpLoading.value = false }
+}
+
+async function onDelete() {
+  const pid = projectId.value
+  if (destroyed || deleting.value || !pid || !hasPermission('plugin.training-core.project.admin') || !canManageProject.value || !canOpenCode.value) return
+  const scope = writeScope
+  const current = () => !destroyed && scope === writeScope && pid === projectId.value
+  deleting.value = true
+  try {
+    const resp = await apiCall<DeleteProjectResult>(c => c.post<DeleteProjectResult>(trainingEndpoints.projects.delete(pid), {}), { silent: true })
+    if (!current() || !hasPermission('plugin.training-core.project.admin') || !canManageProject.value || !canOpenCode.value) return
+    lastDeleteResult.value = resp
+    if (resp?.deleted) {
+      showSuccess(t('training_core.projectDetail.messages.deleted', '项目已删除'))
+      confirmDelete.value = false
+      router.push('/plugins/training-core/projects')
+    } else {
+      showSuccess(t(
+        'training_core.projectDetail.messages.deleteSubmitted',
+        '删除请求已提交（{state}）',
+        { state: deleteStateLabel(resp?.state) },
+      ))
+    }
+  } catch (error) {
+    if (current() && hasPermission('plugin.training-core.project.admin') && canManageProject.value && canOpenCode.value) {
+      showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
+    }
+  }
+  finally { if (current()) deleting.value = false }
+}
+
+onMounted(() => {
+  void load()
+})
+watch(() => route.path, (n, o) => { if (n !== o) load() })
+watch([canReadExperiments, canReadJobs, canReadDatasets], () => { void load() }, { flush: 'sync' })
+watch(projectId, () => {
+  visitedPanels.value = new Set([activeTab.value])
+  writeScope++; experimentIntent = null
+  creatingExp.value = false; creatingExpLoading.value = false
+  confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null
+  expForm.value = defaultExpForm()
+}, { flush: 'sync' })
+onUnmounted(() => { destroyed = true; writeScope++; projectReadGeneration++; projectReadController?.abort() })
+watch(activeTab, (tab) => {
+  const accessibleTab = accessibleProjectTab(tab)
+  if (accessibleTab !== tab) {
+    activeTab.value = accessibleTab
+    return
+  }
+  if (normalizeProjectTab(route.query.tab) !== tab) {
+    void router.replace({ query: tab === 'overview' ? {} : { tab } })
+  }
+})
+watch(() => route.query.tab, (tab) => {
+  const next = accessibleProjectTab(tab)
+  if (activeTab.value !== next) activeTab.value = next
+})
+watch(() => route.query, query => {
+  if (!project.value) return
+  const tab = accessibleProjectTab(query.tab)
+  if (tab !== 'experiments' && tab !== 'jobs') return
+  const options = parseProjectActivityQuery(query, tab), catalog = tab === 'experiments' ? experimentPage : jobPage
+  if (options.page !== catalog.page.value || options.pageSize !== catalog.pageSize.value || options.sortBy !== catalog.sortBy.value || options.descending !== catalog.descending.value) {
+    void catalog.load(options.page, options.pageSize, options.sortBy, options.descending)
+  }
+})
+watch(() => [loadingProject.value, experimentPage.page.value, experimentPage.loading.value, jobPage.page.value, jobPage.loading.value], () => {
+  const tab = accessibleProjectTab(route.query.tab)
+  if (!project.value || loadingProject.value || (tab !== 'experiments' && tab !== 'jobs')) return
+  const catalog = tab === 'experiments' ? experimentPage : jobPage
+  if (catalog.loading.value || catalog.readState.value !== 'available') return
+  const options = parseProjectActivityQuery(route.query, tab)
+  if (options.page === catalog.requestedPage.value && options.page !== catalog.page.value) void router.replace({ query: { tab, ...projectActivityQuery({ ...options, page: catalog.page.value }) } })
+})
+watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPresets, canOpenWorkspace], () => {
+  const next = accessibleProjectTab(activeTab.value)
+  if (activeTab.value !== next) activeTab.value = next
+})
+</script>
+
+<style scoped>
+.training-project-detail__surface {
+  overflow: visible;
+  background: transparent;
+}
+
+.training-project-detail :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
+  border-radius: var(--sm-radius, 8px) !important;
+}
+
+.training-project-detail__tabs {
+  --v-tabs-height: 40px;
+}
+
+.training-project-detail__tabs :deep(.v-tab) {
+  min-width: 0;
+  height: 40px;
+  min-height: 40px;
+  padding-inline: 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  border-bottom: 2px solid transparent;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.training-project-detail__tabs :deep(.v-tab:not(.v-tab--selected):hover) {
+  color: rgba(var(--v-theme-on-surface), 0.94);
+  background: rgba(var(--v-theme-on-surface), 0.04);
+}
+
+.training-project-detail__tabs :deep(.v-tab--selected) {
+  color: rgb(var(--v-theme-primary));
+  font-weight: 600;
+  border-bottom-color: rgb(var(--v-theme-primary));
+}
+
+.training-project-detail__tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.training-project-detail__tabs :deep(.v-tab--selected) .training-project-detail__tab-count {
+  background: rgba(var(--v-theme-primary), 0.14);
+  color: rgb(var(--v-theme-primary));
+}
+
+.training-project-detail__surface :deep(.v-window) { min-height: 320px; }
+.training-project-detail__surface :deep(.v-tab--selected .v-btn__overlay) { opacity: 0; }
+.training-project-detail__surface :deep(.v-tab:focus-visible) { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
+
+.training-project-detail__surface > :deep(.v-divider),
+.training-project-detail__overview :deep(.project-overview__design-card > .v-divider) {
+  margin: 0;
+}
+
+.training-project-detail__overview,
+.training-project-detail__panel {
+  padding: 16px 0 0;
+  min-width: 0;
+}
+
+.training-project-detail__surface-panel {
+  overflow: hidden;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: var(--sm-radius, 8px);
+  background: rgb(var(--v-theme-surface));
+  box-shadow: var(--sm-shadow, none);
+}
+
+.training-project-detail__tab-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  min-height: 50px;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.14));
+  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 20%, rgb(var(--v-theme-surface)));
+}
+
+.training-project-detail__tab-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.training-project-detail__tab-title h2 {
+  margin: 0;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.training-project-detail__count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-surface-variant), 0.85);
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+</style>

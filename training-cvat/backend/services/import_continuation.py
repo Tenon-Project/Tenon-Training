@@ -1,0 +1,43 @@
+from src.plugin_sdk.time import system_now
+from src.plugin_sdk.service import PluginService
+
+from ..dtos import ActorContext, actor_plugin_payload
+from ..exceptions import CvatForbidden
+from ..repositories import CvatDataRepository, CvatImportRunRecord
+
+_APIS = frozenset({'training.project.get', 'training.dataset.external_tree_import.start',
+    'training.dataset.external_tree_import.finalize', 'training.dataset.external_tree_import.abort',
+    'training.dataset.consumption.register'})
+
+
+def call_import_core(plugin: PluginService, row: CvatImportRunRecord, api: str, *args: object) -> object:
+    """按持久导入记录执行限时的用户与项目委托。"""
+    current = CvatDataRepository().get_import_run(row.id)
+    if (current is None or current.project_id != row.project_id
+            or current.created_by_user_id != row.created_by_user_id or api not in _APIS
+            or (current.status in {'completed', 'failed', 'cancelled'}
+                and api != 'training.dataset.external_tree_import.abort')):
+        raise CvatForbidden('导入任务身份不匹配')
+    if api == 'training.project.get':
+        valid = args == (current.project_id,)
+    elif len(args) != 1 or type(args[0]) is not dict:
+        valid = False
+    elif api == 'training.dataset.external_tree_import.start':
+        valid = (args[0].get('project_id') == current.project_id
+            and args[0].get('actor_user_id') == current.created_by_user_id
+            and args[0].get('caller_plugin_id') == 'training-cvat')
+    elif api == 'training.dataset.consumption.register':
+        valid = args[0].get('dataset_version_id') == current.dataset_version_id
+    else:
+        valid = bool(current.external_lease_id) and args[0].get('lease_id') == current.external_lease_id
+    if not valid:
+        raise CvatForbidden('请求不属于当前导入任务')
+    purpose = f'cvat-import:{current.id}:{api}'
+    lease = plugin.host_issue_invocation_delegation(caller_plugin_id='training-cvat',
+        target_plugin_id='training-core', api_name=api, final_user_id=current.created_by_user_id,
+        project_ids=(current.project_id,), purpose=purpose, expires_at=int(system_now().timestamp()) + 300)
+    checked = CvatDataRepository().get_import_run(current.id)
+    if checked is None or checked.version != current.version:
+        raise CvatForbidden('导入任务已变更，请重试')
+    return plugin.call_plugin_api_delegated('training-core', api, lease.reference, purpose,
+        actor_plugin_payload(ActorContext(user_id=current.created_by_user_id)), *args)

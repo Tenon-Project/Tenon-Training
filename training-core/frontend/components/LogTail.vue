@@ -1,0 +1,258 @@
+<template>
+  <section class="training-log-tail" :class="{ 'training-log-tail--compact': compact }" :aria-label="t('training_core.jobDetail.tabs.logs', '日志')">
+    <div class="training-log-tail__toolbar">
+      <template v-if="compact">
+        <v-icon class="me-2 training-log-tail__toolbar-icon" size="18">mdi-console-line</v-icon>
+        <span class="training-log-tail__title">{{ t('training_core.log.previewTitle', '日志（最新 {count} 行）', { count: 100 }) }}</span>
+      </template>
+      <v-spacer />
+      <div class="training-log-tail__actions">
+        <v-chip v-if="finished" size="small" variant="tonal" color="grey">{{ t('training_core.log.ended', '已结束') }}</v-chip>
+        <v-chip v-else-if="status === 'open'" size="small" variant="tonal" color="success">
+          <v-icon start size="x-small">mdi-circle</v-icon>{{ t('training_core.log.realtime', '实时') }}
+        </v-chip>
+        <v-chip v-else-if="streamFailed && !accessError" size="small" variant="tonal" :color="status === 'reconnecting' ? 'warning' : 'error'">
+          {{ status === 'reconnecting' ? t('training_core.log.reconnecting') : t('training_core.log.disconnected') }}
+        </v-chip>
+        <template v-if="compact">
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-content-copy" :disabled="visibleLines.length === 0" @click="copyLogs">
+            {{ copyState === 'copied' ? t('training_core.log.copied', '已复制') : t('training_core.log.copy', '复制') }}
+          </v-btn>
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-open-in-new" @click="openFullLogs">
+            {{ t('training_core.log.openFull', '打开完整日志') }}
+          </v-btn>
+        </template>
+        <template v-else>
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :disabled="lines.length === 0" @click="exportLogs">
+            {{ t('training_core.log.export', '导出日志') }}
+          </v-btn>
+          <v-btn
+            class="training-log-tail__btn"
+            color="default"
+            rounded="lg"
+            :icon="paused ? 'mdi-play' : 'mdi-pause'"
+            size="small"
+            variant="text"
+            :title="paused ? t('training_core.log.resume', '继续') : t('training_core.log.pause', '暂停')"
+            :aria-label="paused ? t('training_core.log.resume') : t('training_core.log.pause')"
+            @click="paused = !paused"
+          />
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" icon="mdi-delete-sweep-outline" size="small" variant="text" :disabled="visibleLines.length === 0" :title="t('training_core.log.clear')" :aria-label="t('training_core.log.clear')" @click="clearLogs" />
+        </template>
+      </div>
+    </div>
+    <v-progress-linear v-if="loading || status === 'connecting'" height="2" indeterminate color="primary" :aria-label="t('training_core.common.loading')" />
+    <v-alert v-if="accessError || historyFailed || streamFailed" type="warning" variant="tonal" density="compact" class="ma-3">
+      {{ errorText }}
+      <template v-if="!accessError" #append><v-btn color="default" rounded="lg" size="small" variant="text" :loading="retrying" :disabled="retrying" @click="retry">{{ t('training_core.common.actions.retry') }}</v-btn></template>
+    </v-alert>
+    <v-alert v-if="copyState === 'failed'" type="warning" variant="tonal" density="compact" class="ma-2">{{ t('training_core.log.errors.copyFailed') }}</v-alert>
+    <p v-if="truncated && !compact" class="text-caption text-medium-emphasis ma-3">{{ t('training_core.log.windowNotice', { count: visibleLines.length }) }}</p>
+    <pre v-if="visibleLines.length" ref="logBox" class="training-log-tail__content" :class="{ 'training-log-tail__content--paused': paused }">{{ visibleLines.join('\n') }}</pre>
+    <div v-if="visibleLines.length === 0 && !accessError && !historyFailed && !streamFailed && (cleared || (!loading && status !== 'connecting'))" class="training-log-tail__empty" role="status">
+      <v-icon icon="mdi-console-line" size="28" />
+      <span>
+        {{ cleared ? t('training_core.log.clearedWindow') : finished ? t('training_core.log.emptyFinished') : t('training_core.log.waiting') }}
+      </span>
+    </div>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, watch, toRef, nextTick, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
+import { useJobLogs } from '../composables/useJobLogs.ts'
+
+const props = withDefaults(defineProps<{ jobId: string; compact?: boolean; finished?: boolean }>(), { compact: false, finished: false })
+const { t } = useTrainingI18n()
+const route = useRoute(), router = useRouter()
+const { lines, loading, historyFailed, status, accessError, truncated, cleared, retry, clear } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
+const paused = ref(false), frozenLines = ref<string[]>([])
+const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
+const logBox = ref<HTMLPreElement | null>(null)
+let copyGeneration = 0
+let logResizeObserver: ResizeObserver | null = null
+const visibleLines = computed(() => {
+  if (accessError.value) return []
+  const current = paused.value ? frozenLines.value : lines.value
+  return props.compact ? current.slice(-100) : current
+})
+const retrying = computed(() => loading.value || status.value === 'connecting')
+const streamFailed = computed(() => status.value === 'failed' || status.value === 'reconnecting')
+const errorText = computed(() => accessError.value
+  ? t(accessError.value === 'denied' ? 'training_core.jobDetail.accessDenied' : 'training_core.jobDetail.notFound')
+  : historyFailed.value ? t('training_core.log.errors.historyFailed') : t('training_core.log.errors.ticketFailed'))
+watch(paused, value => { if (value) frozenLines.value = [...lines.value] })
+watch(() => props.jobId, () => { paused.value = false; frozenLines.value = []; copyState.value = 'idle' }, { flush: 'sync' })
+watch(accessError, value => { if (value) { paused.value = false; frozenLines.value = []; copyState.value = 'idle' } }, { flush: 'sync' })
+function scrollToLatest(): void { if (!paused.value && logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
+watch(visibleLines, () => { if (!paused.value) void nextTick(scrollToLatest) })
+watch(logBox, box => {
+  logResizeObserver?.disconnect()
+  logResizeObserver = null
+  if (!box || typeof ResizeObserver === 'undefined') return
+  logResizeObserver = new ResizeObserver(() => { if (logBox.value === box) scrollToLatest() })
+  logResizeObserver.observe(box)
+}, { flush: 'post' })
+onBeforeUnmount(() => { copyGeneration++; logResizeObserver?.disconnect() })
+function clearLogs(): void { clear(); frozenLines.value = []; copyState.value = 'idle' }
+async function copyLogs(): Promise<void> {
+  if (!visibleLines.value.length) return
+  const serial = copyGeneration
+  try {
+    await navigator.clipboard.writeText(visibleLines.value.join('\n'))
+    if (serial === copyGeneration) copyState.value = 'copied'
+  } catch { if (serial === copyGeneration) copyState.value = 'failed' }
+}
+watch(visibleLines, () => { copyGeneration++; copyState.value = 'idle' }, { flush: 'sync' })
+function openFullLogs(): void { void router.push({ path: route.path, query: { ...route.query, tab: 'logs' }, hash: route.hash }) }
+function exportLogs(): void {
+  if (!visibleLines.value.length) return
+  const blob = new Blob([`${visibleLines.value.join('\n')}\n`], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob), link = document.createElement('a')
+  link.href = url
+  link.download = `training-job-${props.jobId.replace(/[^A-Za-z0-9._-]+/g, '-') || 'logs'}.log`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+}
+</script>
+
+<style scoped>
+.training-log-tail__toolbar {
+  display: flex;
+  align-items: center;
+  min-height: 52px;
+  padding: 6px 12px 6px 16px;
+  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
+  border-bottom: 1px solid rgba(var(--v-border-color), 0.12);
+}
+
+.training-log-tail__toolbar-icon {
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
+
+.training-log-tail__title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.training-log-tail__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.training-log-tail__btn {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
+  color: rgba(var(--v-theme-on-surface), 0.78) !important;
+}
+
+.training-log-tail__btn:hover:not(:disabled) {
+  color: rgb(var(--v-theme-on-surface)) !important;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+}
+
+.training-log-tail:not(.training-log-tail--compact) .training-log-tail__toolbar {
+  min-height: 40px;
+  padding: 4px 12px;
+  font-size: 14px;
+  line-height: 24px;
+}
+
+.training-log-tail {
+  display: grid;
+  gap: 0;
+  min-width: 0;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
+  border-radius: var(--sm-radius, 8px);
+  overflow: hidden;
+  background: rgb(var(--v-theme-surface));
+  --training-log-background: #111b2a;
+  --training-log-foreground: #e7edf5;
+}
+
+.training-log-tail__content {
+  background: var(--training-log-background);
+  color: var(--training-log-foreground);
+  font-family: 'JetBrains Mono', 'Menlo', 'Consolas', monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.55;
+  padding: 12px 14px;
+  margin: 0;
+  max-height: min(55dvh, 26rem);
+  overflow: auto;
+  scrollbar-width: thin;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.v-theme--dark .training-log-tail {
+  --training-log-background: rgb(var(--v-theme-surface));
+  --training-log-foreground: rgb(var(--v-theme-on-surface));
+}
+
+.training-log-tail__content--paused {
+  color: color-mix(in srgb, var(--training-log-foreground) 60%, transparent);
+}
+
+.training-log-tail--compact .training-log-tail__toolbar {
+  min-height: 48px;
+  padding: 4px 12px 4px 16px;
+}
+
+.training-log-tail--compact .training-log-tail__content {
+  max-height: min(40dvh, 15rem);
+}
+
+.training-log-tail--compact .training-log-tail__empty {
+  height: auto;
+  min-height: 96px;
+  padding: 16px;
+}
+
+.training-log-tail--compact .training-log-tail__actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.training-log-tail__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: min(30dvh, 12rem);
+  padding: 24px;
+  background: var(--training-log-background);
+  color: var(--training-log-foreground);
+  font-size: 13px;
+}
+
+.training-log-tail__empty > * {
+  opacity: 0.72;
+}
+
+@media (max-width: 700px) {
+  .training-log-tail__toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .training-log-tail__toolbar :deep(.v-spacer) {
+    display: none;
+  }
+
+  .training-log-tail__actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+</style>

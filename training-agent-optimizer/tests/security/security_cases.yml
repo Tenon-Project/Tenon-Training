@@ -1,0 +1,10 @@
+version: 1
+mappings:
+  - test_id: plugins.training-agent-optimizer.tests.test_adapter_write
+    surfaces: [plugin, api, audit]
+    entrypoints:
+      - plugins/training-agent-optimizer/backend/adapters/training_write.py
+      - plugins/training-agent-optimizer/backend/services/approval_callback.py
+      - plugins/training-agent-optimizer/backend/operations.py
+    attack_types: [privilege_escalation, idor, authorization, replay, validation]
+    matrix_refs: [training_agent.approval_gated_resource_writes]

@@ -1,0 +1,465 @@
+id: training-runner-venv
+group: training
+name: Training Runner — Venv
+version: 0.1.10
+api_version: 2
+sdk_version: "^3.0"
+author: Tenon
+description: Venv 训练任务启动器（单节点 Python 虚拟环境生命周期）。
+auto_enable: false
+test_placement: plugin_only
+boundary_tokens:
+  - "node:venv_"
+  - "panel:venv_"
+  - "venv_runner"
+  - "allow_venv_"
+  - "VenvRunnerService"
+  - "parse_venv_"
+node_bundle:
+  path: node
+  permissions:
+    - node.action
+    - node.action.critical
+    - runtime.workspace
+    - runtime.process
+    - runtime.artifact.download
+    - runtime.artifact.upload
+    - runtime.user.managed
+  runtime_capabilities:
+    - workspace
+    - artifact.download
+    - artifact.upload
+    - archive.extract
+    - process.exec
+    - process.managed
+    - process.isolation
+    - user.managed
+icon:
+  type: mdi
+  value: mdi-language-python
+  background: "#FFD43B"
+i18n:
+  zh-CN:
+    name: 训练 Runner — Venv
+    description: Venv 训练任务启动器
+  en:
+    name: Training Runner — Venv
+    description: Python virtual environment training job launcher
+
+dependencies:
+  - id: training-core
+    version: ">=0.1.0"
+  - id: training-scheduler
+    version: ">=0.1.0"
+
+# RunnerPort 跨插件契约：声明本插件能承接的 runner kind。manifest 是稳定声明
+# （UI 据此呈现可选 runner 列表）；运行时实际能力由 capabilities() 返回。
+provides_runner_kinds:
+  - venv
+
+security_matrix:
+  - id: training_runner_venv.log_redaction_recovery
+    area: training
+    surface: encrypted execution log redaction context
+    required_permissions: [plugin.secret.read, plugin.secret.write]
+    must_cover: [Worker重启后凭据继续脱敏, Redis丢失后恢复, 分片完整性和owner校验, 合法64KiB凭据与64项引用, 上下文异常时拒绝读取原始日志, 终态清理]
+  - id: training_runner_venv.execution_events
+    area: training_runner_venv
+    surface: process runner state event identity
+    required_permissions: [event.publish]
+    must_cover: [准备运行失败及终态事件保留执行类型, 连续监控不丢失执行归属, 发布失败不得伪造成功回执]
+  - id: training_runner_venv.node_launch_isolation
+    area: training_runner_venv
+    surface: plugin-owned managed process isolation contract
+    required_permissions: [training.runner.manage]
+    must_cover: [必须 restricted isolation, per-job 用户创建失败 fail-closed, setpriv fallback 必须显式 opt-in, 环境变量白名单, 清理进程和用户残留]
+
+permissions:
+  - permission: plugin.api:training-core.training.logs.resume_offsets
+    purpose: { zh-CN: 恢复日志字节读取位置, en: Recover persisted log byte offsets }
+    effect: { zh-CN: 仅查询本 Runner 绑定执行句柄的已存储日志位置, en: Reads offsets only for execution handles bound to this runner }
+  - permission: plugin.secret.write
+    purpose: { zh-CN: 保存和清理执行期日志脱敏上下文, en: Store and remove execution log redaction context }
+    effect: { zh-CN: 上下文由宿主加密并限期保存, en: Context is encrypted by the host with an expiry }
+  - permission: plugin.secret.read
+    purpose: { zh-CN: Worker 恢复后读取本插件的日志脱敏上下文, en: Restore this runner's log redaction context after worker recovery }
+    effect: { zh-CN: 仅恢复本插件执行句柄的脱敏值, en: Restores redaction values for this runner's execution handle }
+  - permission: node.action
+    purpose:
+      zh-CN: 声明本插件拥有的节点动作契约
+      en: Declare node action contracts owned by this plugin
+    effect:
+      zh-CN: 仅注册 training-runner-venv 插件命名空间下的动作
+      en: Registers actions only under the training-runner-venv plugin namespace
+  - permission: node.action.critical
+    purpose:
+      zh-CN: 要求所有 Runner 节点动作使用 HMAC 签名
+      en: Require HMAC signatures for all runner node actions
+    effect:
+      zh-CN: 防止节点动作被伪造或重放
+      en: Prevents forged or replayed node actions
+  - permission: command.execute_node
+    purpose:
+      zh-CN: 在节点上创建 venv、安装依赖、启动训练进程
+      en: Create venv, install dependencies, and launch training processes on nodes
+    effect:
+      zh-CN: 可经 NodeCommandBus 在指定节点执行 shell 命令
+      en: Can execute shell commands on nodes via NodeCommandBus
+  - permission: node.command
+    purpose:
+      zh-CN: 派发节点 venv 管理动作
+      en: Dispatch node venv management actions
+    effect:
+      zh-CN: 可经 NodeCommandBus 调用节点进程控制
+      en: Can call process control via NodeCommandBus
+  - permission: plugin.gpu_process.enable
+    purpose:
+      zh-CN: 在训练进程运行期间启用节点按进程加速器采样
+      en: Enable node per-process accelerator sampling while the training process runs
+    effect:
+      zh-CN: 仅能在本 Runner 已派发任务的节点上按宿主上限启停采样，并在清理时关闭
+      en: Can only start and stop sampling on nodes running this runner's jobs, within host limits, and disables it on cleanup
+  - permission: plugin.gpu_process.read
+    purpose:
+      zh-CN: 读取节点按进程加速器采样状态以判断是否已有其他任务在采样
+      en: Read node per-process accelerator sampling state to detect jobs already sampling
+    effect:
+      zh-CN: 仅返回采样开关与间隔等配置，不含进程环境或命令行
+      en: Returns only sampling settings such as enabled flag and intervals, never process environment or command lines
+  - permission: plugin.realtime.publish
+    purpose:
+      zh-CN: 推送训练日志流到浏览器
+      en: Push training log stream to browser
+    effect:
+      zh-CN: 可在 plugin/training-runner-venv/* 命名空间下推送实时流
+      en: Can push events on plugin/training-runner-venv/* streams
+  - permission: plugin.artifact.upload
+    purpose:
+      zh-CN: 归档训练产物到 S3存储
+      en: Upload training artifacts to S3 storage
+    effect:
+      zh-CN: 可请求节点把 checkpoint/metrics 上传到本插件 S3存储 命名空间
+      en: Can request node to upload checkpoints / metrics to plugin namespace
+  - permission: plugin.storage.write
+    purpose:
+      zh-CN: 写入训练日志/产物到本插件 S3存储 命名空间
+      en: Write training logs / artifacts to plugin S3 storage namespace
+    effect:
+      zh-CN: 可对 plugin/training-runner-venv/ 命名空间下对象签发 PUT URL 或直接落盘
+      en: Can put/sign objects under plugin/training-runner-venv/ namespace
+  - permission: plugin.storage.read
+    purpose:
+      zh-CN: 读取 requirements 与训练日志/产物
+      en: Read requirements and training logs / artifacts
+    effect:
+      zh-CN: 可对 plugin/training-runner-venv/ 命名空间下对象签发 GET URL
+      en: Can presign GET URL for objects under plugin/training-runner-venv/
+  - permission: worker.handler
+    purpose:
+      zh-CN: 处理 runner 后台任务（日志收集、清理等）
+      en: Handle runner background tasks (log collection, cleanup, etc.)
+    effect:
+      zh-CN: 可在 worker 队列注册 training_runner_venv.* 任务处理器
+      en: Can register training_runner_venv.* handlers in worker queue
+  - permission: worker.enqueue
+    purpose:
+      zh-CN: 派发 runner 后台任务（监控轮询、清理）
+      en: Enqueue runner background tasks (monitor polling, cleanup)
+    effect:
+      zh-CN: 可向 worker 队列入队 training_runner_venv.* 任务
+      en: Can enqueue training_runner_venv.* tasks
+  - permission: plugin.scheduler.register
+    purpose:
+      zh-CN: 注册周期 monitor tick（5s 间隔）
+      en: Register periodic monitor tick (5s interval)
+    effect:
+      zh-CN: 可声明 manifest scheduler_jobs 周期任务
+      en: Can declare manifest scheduler_jobs periodic tasks
+  - permission: plugin.scheduler.manage
+    purpose:
+      zh-CN: 管理本插件已注册的 monitor tick
+      en: Manage own registered monitor tick
+    effect:
+      zh-CN: 可注销/暂停本插件的周期任务
+      en: Can unregister/pause own periodic jobs
+  - permission: plugin.api
+    purpose:
+      zh-CN: 调用调度/核心 API，并暴露受控 runner cleanup 重放 API
+      en: Call scheduler/core APIs and expose the controlled runner cleanup replay API
+    effect:
+      zh-CN: 启用时注册 venv kind runner，并允许 training-core 审批后请求 cleanup 重放
+      en: Registers itself as a venv-kind runner and allows training-core approved cleanup replay
+  - permission: plugin.api:training-core.training.job.get
+    purpose:
+      zh-CN: 运行任务前读取 training-core 的训练任务规约
+      en: Read training-core job spec before launching process
+    effect:
+      zh-CN: 调用 training.job.get 取出 entrypoint / args / env
+      en: Calls training.job.get to fetch entrypoint / args / env
+  - permission: plugin.api:training-core.training.secrets.resolve_for_job
+    purpose:
+      zh-CN: 进程启动前解析当前任务引用的项目 Secret
+      en: Resolve project Secrets referenced by the current job before process launch
+    effect:
+      zh-CN: 仅在启动当前任务时取得临时环境变量值，并用于日志脱敏
+      en: Receives temporary environment variable values only for the current launch and log redaction
+  - permission: plugin.api:training-core.training.tracking.start_run_for_job
+    purpose:
+      zh-CN: 进程启动前为当前训练任务创建 Tracking Run 与短期写入 token
+      en: Create a Tracking Run and short-lived write token for the current job before process launch
+    effect:
+      zh-CN: 仅返回当前 job 绑定的 run、attempt 与一次性明文 tracking token
+      en: Returns only the run, attempt, and one-time plaintext tracking token bound to the current job
+  - permission: plugin.api:training-core.training.logs.store_chunk
+    purpose:
+      zh-CN: 把当前任务日志分块交付到 training-core 自有对象命名空间
+      en: Deliver current-job log chunks into the training-core object namespace
+    effect:
+      zh-CN: 仅允许写入已存在任务的 stdout/stderr 分块，并同步登记日志元数据
+      en: Can only store stdout/stderr chunks for an existing job and register their metadata
+  - permission: plugin.api:training-core.training.job.update_state
+    purpose:
+      zh-CN: 进程启动 / 终态时推进任务状态
+      en: Advance job state on process start / terminal
+    effect:
+      zh-CN: 调用 training.job.update_state 写入状态机迁移
+      en: Calls training.job.update_state to commit state transitions
+  - permission: plugin.api:training-core.training.artifacts.inputs
+    purpose:
+      zh-CN: 下载当前任务的输入产物
+      en: Download input artifacts for the current execution
+    effect:
+      zh-CN: 只读取当前执行已绑定的同项目工件
+      en: Read only same-project artifacts bound to the execution
+  - permission: plugin.api:training-core.training.artifacts.prepare
+    purpose:
+      zh-CN: 为当前执行签发产物上传地址
+      en: Prepare artifact uploads for the current execution
+    effect:
+      zh-CN: 为当前执行声明的输出签发限时上传地址
+      en: Issue scoped upload URLs for declared outputs
+  - permission: plugin.api:training-core.training.artifacts.finish
+    purpose:
+      zh-CN: 提交当前执行的产物上传回执
+      en: Submit artifact upload receipts for the current execution
+    effect:
+      zh-CN: 核验对象后登记产物并更新交付状态
+      en: Verify uploaded objects and record delivery results
+  - permission: plugin.api:training-core.training.artifacts.recover
+    purpose:
+      zh-CN: 恢复尚未完成产物清理的执行
+      en: Recover executions with pending artifact cleanup
+    effect:
+      zh-CN: 只恢复本 Runner 当前执行的持久记录
+      en: Recover only current executions owned by this runner
+  - permission: plugin.api:training-core.training.artifacts.cleanup_done
+    purpose:
+      zh-CN: 确认节点已清理当前执行的工作目录
+      en: Acknowledge workspace cleanup for the current execution
+    effect:
+      zh-CN: 结束本次执行的产物清理恢复流程
+      en: Close artifact cleanup recovery for this execution
+  - permission: plugin.api:training-core.training.runner.execution.register
+    purpose:
+      zh-CN: 持久登记当前进程执行身份
+      en: Persist the current process execution identity
+    effect:
+      zh-CN: 仅登记与当前派发绑定匹配的进程、节点和执行句柄
+      en: Registers only the process, node, and handle bound to the current dispatch
+  - permission: plugin.api:training-core.training.runner.execution.list_active
+    purpose:
+      zh-CN: Redis 丢失后恢复本 Runner 的活动进程索引
+      en: Recover this runner's active process index after Redis loss
+    effect:
+      zh-CN: 仅返回 venv kind 且仍处于活动状态的执行
+      en: Returns only active executions owned by the venv runner kind
+  - permission: plugin.api:training-core.training.runner.execution.get
+    purpose:
+      zh-CN: 确认进程执行登记是否已持久提交
+      en: Confirm whether process execution registration was durably committed
+    effect:
+      zh-CN: 仅读取当前 Venv Runner 自身的精确任务和执行句柄
+      en: Reads only the exact job and handle owned by this Venv runner
+  - permission: plugin.api:training-core.training.env.resolve
+    purpose:
+      zh-CN: 解析 EnvPreset 版本快照取依赖列表
+      en: Resolve EnvPreset version for dependency list
+    effect:
+      zh-CN: 调用 training.env.resolve 取 venv 依赖
+      en: Calls training.env.resolve for venv requirements
+  - permission: plugin.api:training-core.training.dataset.resolve
+    purpose:
+      zh-CN: 解析 Dataset 版本快照取本地缓存配置
+      en: Resolve dataset version for local cache config
+    effect:
+      zh-CN: 调用 training.dataset.resolve 取 content_hash 与 manifest
+      en: Calls training.dataset.resolve for content_hash & manifest
+  - permission: audit.define
+    purpose:
+      zh-CN: 定义 runner 审计事件
+      en: Define runner audit events
+    effect:
+      zh-CN: 可在系统审计目录登记 runner.venv.* 动作
+      en: Can declare runner.venv.* actions in the audit catalog
+  - permission: audit.write
+    purpose:
+      zh-CN: 写入 runner 审计日志
+      en: Write runner audit logs
+    effect:
+      zh-CN: venv 生命周期事件触发审计记录
+      en: Emits audit entries on venv lifecycle events
+  - permission: event.subscribe
+    purpose:
+      zh-CN: 订阅调度器派发与取消请求事件
+      en: Subscribe to scheduler dispatch / cancel request events
+    effect:
+      zh-CN: 可订阅 scheduler.job.dispatched / scheduler.job.cancel_requested
+      en: Can subscribe to scheduler.job.dispatched / scheduler.job.cancel_requested
+  - permission: event.publish
+    purpose:
+      zh-CN: 发布 runner 执行状态、心跳、清理结果、产出物、日志分块事件
+      en: Publish runner exec state, heartbeat, cleanup result, artifact-ready, log-chunk events
+    effect:
+      zh-CN: 可发布 runner.exec.* 与 runner.cleanup.* 事件
+      en: Can publish runner.exec.* and runner.cleanup.* events
+  - permission: setting.define
+    purpose:
+      zh-CN: 声明 Venv Runner 的 tracking 接入配置
+      en: Define tracking integration settings for the Venv runner
+    effect:
+      zh-CN: 可注册 plugin.training-runner-venv.tracking_uri 设置项
+      en: Can register the plugin.training-runner-venv.tracking_uri setting
+  - permission: setting.read
+    purpose:
+      zh-CN: 读取 Venv Runner 自身的 tracking 接入地址
+      en: Read this Venv runner's tracking endpoint setting
+    effect:
+      zh-CN: 仅读取本插件命名空间内的 tracking_uri，用于注入 SM_TRACKING_URI
+      en: Reads only this plugin namespace's tracking_uri to inject SM_TRACKING_URI
+
+# 业务声明（事件订阅、审计动作、monitor tick、plugin_api）位于 backend/hooks.py。
+
+node_actions:
+  - name: prepare
+    direction: panel_to_node
+    needs_signature: true
+    protocol_version: 8
+    channel: command
+  - name: launch
+    direction: panel_to_node
+    needs_signature: true
+    # 12：payload 新增可选 user_identity（平台用户持久 home）。
+    protocol_version: 12
+    channel: command
+  - name: signal
+    direction: panel_to_node
+    needs_signature: true
+    protocol_version: 6
+    channel: command
+  - name: probe
+    direction: panel_to_node
+    needs_signature: true
+    # 7：probe 回传增加可选的进程 CPU / 内存资源用量字段。
+    protocol_version: 7
+    channel: command
+  - name: cleanup
+    direction: panel_to_node
+    needs_signature: true
+    protocol_version: 6
+    channel: command
+  - name: collect
+    direction: panel_to_node
+    needs_signature: true
+    protocol_version: 1
+    channel: command
+    timeout_seconds: 600
+
+settings:
+  - key: tracking_uri
+    label: 训练 Tracking 地址
+    description: 进程访问的外部地址，如 https://panel.example.com
+    type: str
+    default: ""
+    ui:
+      component: text
+      order: 10
+
+cache_namespaces:
+  - name: dispatch_state
+    operations: [get, set, add, delete]
+    key_fields:
+      - name: dispatch_id
+        type: str
+        max_length: 64
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 16384
+    loss_tolerance: recoverable
+    recovery: reprobe_from_node
+    sensitive: false
+  - name: prep_state
+    operations: [get, set, delete]
+    key_fields:
+      - name: handle_id
+        type: str
+        max_length: 128
+    default_ttl_seconds: 3600
+    max_ttl_seconds: 3600
+    max_value_bytes: 262144
+    loss_tolerance: recoverable
+    recovery: recompute_on_dispatch
+    sensitive: false
+  - name: exec_state
+    operations: [get, set, delete]
+    key_fields:
+      - name: handle_id
+        type: str
+        max_length: 128
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 262144
+    loss_tolerance: recoverable
+    recovery: reprobe_from_node
+    sensitive: false
+  - name: log_offset
+    operations: [get, set, delete]
+    key_fields:
+      - name: handle_id
+        type: str
+        max_length: 128
+      - name: stream
+        type: enum
+        enum_values: [stdout, stderr]
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 64
+    loss_tolerance: acceptable
+    recovery: rescan_from_start
+    sensitive: false
+  - name: node_output
+    operations: [get, set, delete]
+    key_fields:
+      - name: request_id
+        type: str
+        max_length: 128
+      - name: stream
+        type: enum
+        enum_values: [stdout, stderr]
+    default_ttl_seconds: 3600
+    max_ttl_seconds: 3600
+    max_value_bytes: 360000
+    loss_tolerance: acceptable
+    recovery: recollect_from_node_when_available
+    sensitive: true
+  - name: active_execs
+    operations: [get, set, delete]
+    key_fields:
+      - name: scope
+        type: enum
+        enum_values: [active]
+    default_ttl_seconds: 604800
+    max_ttl_seconds: 604800
+    max_value_bytes: 262144
+    loss_tolerance: recoverable
+    recovery: rebuild_from_exec_keys
+    sensitive: false

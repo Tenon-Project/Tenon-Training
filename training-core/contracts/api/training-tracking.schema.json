@@ -1,0 +1,323 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training tracking HTTP API contracts",
+  "description_i18n": {
+    "zh-CN": "训练 Tracking SDK 写入与 artifact HTTP API 契约。",
+    "en": "Training tracking SDK ingest and artifact HTTP API contracts."
+  },
+  "routes": [
+    {
+      "path": "experiments/<uuid:experiment_id>/tracking-context",
+      "methods": ["GET"],
+      "handler": "_r_tracking_experiment_context",
+      "required_permission": "plugin.training-core.tracking.read",
+      "description_i18n": {
+        "zh-CN": "读取有权项目内实验的 Tracking 上下文。",
+        "en": "Read the Tracking context of an experiment in an accessible project."
+      },
+      "request_schema": { "type": "object", "additionalProperties": false },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "project_id", "name"],
+        "properties": {
+          "id": { "$ref": "#/$defs/uuid" },
+          "project_id": { "$ref": "#/$defs/uuid" },
+          "name": { "type": "string" }
+        }
+      }
+    },
+    {
+      "path": "tracking/ingest",
+      "methods": ["POST"],
+      "handler": "_r_tracking_ingest",
+      "required_permission": "allowAny",
+      "description_i18n": {
+        "zh-CN": "SDK 使用短期 tracking token 写入一个幂等批次。",
+        "en": "SDK endpoint that writes an idempotent batch with a short-lived tracking token."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "batch_id"],
+        "properties": {
+          "token": { "$ref": "#/$defs/tracking_token" },
+          "run_id": { "$ref": "#/$defs/optional_uuid" },
+          "batch_id": { "type": "string", "minLength": 1, "maxLength": 160 },
+          "params": { "$ref": "#/$defs/key_value_map" },
+          "tags": { "$ref": "#/$defs/key_value_map" },
+          "metrics": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": { "$ref": "#/$defs/metric_sample" }
+          },
+          "input_datasets": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/input_dataset" }
+          },
+          "artifact_refs": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/artifact_ref" }
+          },
+          "end_status": { "$ref": "#/$defs/run_status_or_null" }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/flush_response"
+      }
+    },
+    {
+      "path": "tracking/artifacts/prepare-upload",
+      "methods": ["POST"],
+      "handler": "_r_tracking_artifact_prepare_upload",
+      "required_permission": "allowAny",
+      "description_i18n": {
+        "zh-CN": "SDK 使用短期 artifact token 获取受控预上传 URL。",
+        "en": "SDK endpoint that obtains a controlled presigned upload URL with a short-lived artifact token."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "file_name"],
+        "properties": {
+          "token": { "$ref": "#/$defs/tracking_token" },
+          "run_id": { "$ref": "#/$defs/optional_uuid" },
+          "file_name": { "type": "string", "minLength": 1, "maxLength": 220 },
+          "artifact_type": { "type": "string", "maxLength": 32 },
+          "content_type": { "type": "string", "maxLength": 120 },
+          "size_bytes": { "type": "integer", "minimum": 0, "maximum": 5368709120 },
+          "logical_path": { "type": "string", "maxLength": 500 },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/prepare_artifact_upload_response"
+      }
+    },
+    {
+      "path": "tracking/artifacts/complete-upload",
+      "methods": ["POST"],
+      "handler": "_r_tracking_artifact_complete_upload",
+      "required_permission": "allowAny",
+      "description_i18n": {
+        "zh-CN": "SDK 完成 artifact 元数据登记并绑定 TrackingRun。",
+        "en": "SDK endpoint that completes artifact metadata registration and links it to a TrackingRun."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["token", "object_key", "artifact_type"],
+        "properties": {
+          "token": { "$ref": "#/$defs/tracking_token" },
+          "run_id": { "$ref": "#/$defs/optional_uuid" },
+          "object_key": { "type": "string", "minLength": 1, "maxLength": 500 },
+          "artifact_type": { "type": "string", "minLength": 1, "maxLength": 32 },
+          "name": { "type": "string", "maxLength": 200 },
+          "size_bytes": { "type": "integer", "minimum": 0, "maximum": 5368709120 },
+          "sha256": { "type": "string", "maxLength": 64 },
+          "content_type": { "type": "string", "maxLength": 120 },
+          "logical_path": { "type": "string", "maxLength": 500 },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "checkpoint": {
+            "type": ["object", "null"],
+            "additionalProperties": true
+          }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/complete_artifact_upload_response"
+      }
+    }
+  ],
+  "$defs": {
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id"],
+      "properties": {
+        "artifact_id": { "$ref": "#/$defs/uuid" },
+        "kind": { "type": "string", "maxLength": 32 },
+        "logical_path": { "type": "string", "maxLength": 500 },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "complete_artifact_upload_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "artifact", "artifact_refs_created"],
+      "properties": {
+        "run": { "$ref": "#/$defs/run_response" },
+        "artifact": {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["id", "job_id", "project_id", "object_key"]
+        },
+        "artifact_refs_created": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "flush_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run",
+        "batch_id",
+        "idempotency_replay",
+        "params_created",
+        "tags_changed",
+        "metrics_created",
+        "input_datasets_created",
+        "artifact_refs_created"
+      ],
+      "properties": {
+        "run": { "$ref": "#/$defs/run_response" },
+        "batch_id": { "type": "string" },
+        "idempotency_replay": { "type": "boolean" },
+        "params_created": { "type": "integer", "minimum": 0 },
+        "tags_changed": { "type": "integer", "minimum": 0 },
+        "metrics_created": { "type": "integer", "minimum": 0 },
+        "input_datasets_created": { "type": "integer", "minimum": 0 },
+        "artifact_refs_created": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "input_dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dataset_version_id"],
+      "properties": {
+        "dataset_version_id": { "$ref": "#/$defs/uuid" },
+        "role": { "type": "string", "maxLength": 40 },
+        "schema_hash": { "type": "string", "maxLength": 64 },
+        "slice_ref": { "type": "string", "maxLength": 160 }
+      }
+    },
+    "key_value_map": {
+      "type": "object",
+      "maxProperties": 1000,
+      "additionalProperties": {
+        "type": ["string", "number", "integer", "boolean", "object", "array", "null"]
+      }
+    },
+    "metric_sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "metric": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "value": { "type": ["number", "integer", "string"] },
+        "step": { "type": "integer", "minimum": 0 },
+        "wall_time": { "type": ["string", "null"], "format": "date-time" },
+        "source": { "$ref": "#/$defs/run_source" },
+        "rank": { "type": "integer", "minimum": 0 },
+        "node_uuid": { "type": "string", "maxLength": 64 },
+        "series_key": { "type": "string", "maxLength": 220 },
+        "idempotency_key": { "type": "string", "maxLength": 160 }
+      }
+    },
+    "optional_uuid": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "prepare_artifact_upload_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "project_id",
+        "job_id",
+        "object_key",
+        "file_name",
+        "artifact_type",
+        "content_type",
+        "logical_path",
+        "presigned_put_url",
+        "headers",
+        "expires_at",
+        "max_size_bytes"
+      ],
+      "properties": {
+        "run_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "job_id": { "$ref": "#/$defs/uuid" },
+        "object_key": { "type": "string", "minLength": 1 },
+        "file_name": { "type": "string", "minLength": 1 },
+        "artifact_type": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "content_type": { "type": "string", "minLength": 1 },
+        "logical_path": { "type": "string" },
+        "presigned_put_url": { "type": "string", "minLength": 1 },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "expires_at": { "type": "integer", "minimum": 0 },
+        "max_size_bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "run_response": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "project_id",
+        "experiment_id",
+        "job_id",
+        "attempt_id",
+        "status",
+        "source",
+        "framework",
+        "idempotency_replay"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "experiment_id": { "$ref": "#/$defs/uuid" },
+        "job_id": { "type": "string" },
+        "attempt_id": { "type": "string" },
+        "status": { "$ref": "#/$defs/run_status" },
+        "source": { "$ref": "#/$defs/run_source" },
+        "framework": { "type": "string" },
+        "idempotency_replay": { "type": "boolean" }
+      }
+    },
+    "run_source": {
+      "type": "string",
+      "enum": [
+        "sdk",
+        "runner",
+        "manual",
+        "framework",
+        "framework_epoch",
+        "framework_eval",
+        "framework_final",
+        "tensorboard",
+        "log_parser"
+      ]
+    },
+    "run_status": {
+      "type": "string",
+      "enum": ["running", "finished", "failed", "cancelled", "killed"]
+    },
+    "run_status_or_null": {
+      "type": ["string", "null"],
+      "enum": ["running", "finished", "failed", "cancelled", "killed", null]
+    },
+    "tracking_token": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 512
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

@@ -1,0 +1,91 @@
+from contextlib import contextmanager
+
+import pytest
+
+import training_core_test_factories as F
+
+pytestmark = [pytest.mark.security, pytest.mark.django_db(transaction=True)]
+
+
+@pytest.fixture(autouse=True)
+def bind_data(monkeypatch):
+    return F.bind_declared_worker_plugin(monkeypatch)
+
+
+@contextmanager
+def invocation(user_id=None, project_ids=(), caller='training-cvat', *, delegated=False):
+    from src.apps.plugin.core.invocation import PluginInvocationContext, get_current_invocation, set_current_invocation
+    from src.apps.plugin.core.invocation_delegation import InvocationDelegationCodec
+    from src.apps.plugin.ports.invocation_delegation import InvocationDelegationIssueRequest
+
+    previous = get_current_invocation()
+    identity = ''
+    api = 'training.dataset.consumption.register'
+    if delegated:
+        codec = InvocationDelegationCodec(b'test-delegation-key-at-least-16', clock=lambda: 1000)
+        lease = codec.issue(InvocationDelegationIssueRequest('training-cvat', caller, 'training-core',
+            api, user_id, tuple(project_ids), 'cvat-import:test', 1300))
+        validated = codec.validate(lease.reference, caller_plugin_id=caller,
+            target_plugin_id='training-core', api_name=api, expected_purpose='cvat-import:test')
+        identity = validated['delegation_id']
+        user_id, project_ids = validated['final_user_id'], validated['project_ids']
+    set_current_invocation(PluginInvocationContext(caller, 'training-core', 'plugin.api', api,
+        actor_user_id=user_id, project_ids=tuple(project_ids), delegation_id=identity))
+    try:
+        yield
+    finally:
+        set_current_invocation(previous)
+
+
+def payload(version_id):
+    return {'dataset_version_id': str(version_id), 'provider_plugin_id': 'training-cvat',
+        'template_id': 'cvat-yolo', 'display_name': 'CVAT 导入', 'data_entry_path': 'data.yaml',
+        'entrypoint': 'python', 'args': ['train.py'], 'environment_requirement': '',
+        'validation_summary': {'valid': True}}
+
+
+@pytest.mark.parametrize('caller', ['training-cvat', 'rogue-plugin'])
+def test_background_caller_cannot_impersonate_an_owner_without_final_user(caller):
+    from backend.exceptions import IDORError
+    from backend.services.dataset_consumption import api_dataset_register_consumption_profile
+
+    project = F.make_project(owner_user_id=951)
+    version = F.make_dataset_version(project_id=project.id, created_by_id=951)
+    F.make_host_actor_user(951)
+    with invocation(caller=caller), pytest.raises(IDORError):
+        api_dataset_register_consumption_profile({'user_id': 951, 'is_superuser': False}, payload(version.id))
+    assert F.get_model('DatasetConsumptionProfile').objects.count() == 0
+
+
+def test_cvat_worker_can_register_with_a_host_verified_user_and_project_delegation():
+    from backend.services.dataset_consumption import api_dataset_register_consumption_profile
+
+    project = F.make_project(owner_user_id=951)
+    version = F.make_dataset_version(project_id=project.id, created_by_id=951)
+    F.make_host_actor_user(951)
+    with invocation(951, (str(project.id),), delegated=True):
+        result = api_dataset_register_consumption_profile({'user_id': 951, 'is_superuser': False}, payload(version.id))
+    assert result['provider_plugin_id'] == 'training-cvat'
+    assert str(result['dataset_version_id']) == str(version.id)
+    assert F.get_model('DatasetConsumptionProfile').objects.count() == 1
+
+
+def test_scoped_delegation_cannot_write_another_project_of_the_same_user():
+    from backend.exceptions import IDORError
+    from backend.services.dataset_consumption import api_dataset_register_consumption_profile
+
+    first = F.make_project(owner_user_id=951)
+    other = F.make_project(owner_user_id=951)
+    version = F.make_dataset_version(project_id=other.id, created_by_id=951)
+    F.make_host_actor_user(951)
+    with invocation(951, (str(first.id),), delegated=True), pytest.raises(IDORError):
+        api_dataset_register_consumption_profile({'user_id': 951, 'is_superuser': True}, payload(version.id))
+    assert F.get_model('DatasetConsumptionProfile').objects.count() == 0
+
+
+def test_cvat_worker_cannot_claim_superuser_without_final_user():
+    from backend.exceptions import IDORError
+    from backend.services._auth import _coerce_actor
+
+    with invocation(), pytest.raises(IDORError):
+        _coerce_actor({'user_id': 953, 'is_superuser': True})

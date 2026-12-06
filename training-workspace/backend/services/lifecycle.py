@@ -1,0 +1,483 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Callable, Mapping
+
+from src.plugin_sdk.time import ensure_aware_datetime
+from src.plugin_sdk.errors import PluginError, PluginUnavailableError
+
+from ..repositories import WorkspaceLifecycleRepository
+from .storage_accounting import WorkspaceStorageAccountingService
+
+
+class WorkspaceConflict(ValueError):
+    pass
+
+
+_COMPLETION_RESULT_FIELDS = {
+    "create": {"provisioned"},
+    "start": {"runtime_ready"},
+    "stop": {"runtime_absent", "forced_with_unsaved_risk"},
+    "delete": {"volume_deleted"},
+}
+_COMPLETION_SUCCESS_FIELDS = {
+    "create": "provisioned",
+    "start": "runtime_ready",
+    "stop": "runtime_absent",
+    "delete": "volume_deleted",
+}
+_COMPLETION_TARGET_STATES = {
+    "create": "stopped",
+    "start": "running",
+    "stop": "stopped",
+    "delete": "deleted",
+}
+_CREATE_FIELDS = {
+    "volume_id",
+    "project_id",
+    "owner_user_id",
+    "name",
+    "runtime_pool_id",
+    "runtime_template_version_id",
+    "runtime_config_schema_version",
+    "runtime_volume_schema_version",
+    "resource_class",
+    "code_repository_id",
+    "repository_name",
+    "repository_source",
+    "repository_default_branch",
+    "operation_id",
+    "idempotency_key",
+    "reservation_expires_at",
+    "cpu_millicores",
+    "memory_bytes",
+    "disk_bytes",
+    "disk_inodes",
+    "idle_timeout_seconds",
+}
+
+
+def _positive_limit(value: object, field: str) -> int:
+    if type(value) is not int or not 1 <= value <= 1000:
+        raise WorkspaceConflict(f"{field} must be between 1 and 1000")
+    return value
+
+
+def _uuid(value: object, field: str) -> str:
+    if type(value) is not str:
+        raise WorkspaceConflict(f"{field} must be a UUID")
+    try:
+        normalized = str(uuid.UUID(value))
+    except ValueError as error:
+        raise WorkspaceConflict(f"{field} must be a UUID") from error
+    if normalized != value:
+        raise WorkspaceConflict(f"{field} must be canonical")
+    return value
+
+
+def _utc_aware(value: datetime) -> datetime:
+    return ensure_aware_datetime(value).astimezone(timezone.utc)
+
+
+def _request_fields(
+    *,
+    actor_user_id: int,
+    expected_version: int,
+    operation_id: str,
+    idempotency_key: str,
+) -> None:
+    if type(actor_user_id) is not int or actor_user_id < 1:
+        raise WorkspaceConflict("actor_user_id is invalid")
+    if type(expected_version) is not int or expected_version < 1:
+        raise WorkspaceConflict("expected_version is invalid")
+    _uuid(operation_id, "operation_id")
+    if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
+        raise WorkspaceConflict("idempotency_key is invalid")
+
+
+class WorkspaceLifecycleService:
+    def __init__(
+        self,
+        repository: WorkspaceLifecycleRepository,
+        dispatch_operation: Callable[[dict[str, object]], None] | None = None,
+        *,
+        max_workspaces_per_user: int = 10,
+        max_running_workspaces_per_user: int = 1,
+        clock: Callable[[], datetime] | None = None,
+        storage_accounting: WorkspaceStorageAccountingService | None = None,
+    ) -> None:
+        if type(repository) is not WorkspaceLifecycleRepository:
+            raise TypeError("repository 必须是精确 WorkspaceLifecycleRepository")
+        self._repository = repository
+        self._dispatch_operation = dispatch_operation
+        self._max_workspaces_per_user = _positive_limit(
+            max_workspaces_per_user, "max_workspaces_per_user"
+        )
+        self._max_running_workspaces_per_user = _positive_limit(
+            max_running_workspaces_per_user, "max_running_workspaces_per_user"
+        )
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        if (
+            storage_accounting is not None
+            and type(storage_accounting) is not WorkspaceStorageAccountingService
+        ):
+            raise TypeError(
+                "storage_accounting 必须是精确 WorkspaceStorageAccountingService"
+            )
+        self._storage_accounting = storage_accounting
+
+    def _now(self) -> datetime:
+        value = self._clock()
+        if not isinstance(value, datetime):
+            raise WorkspaceConflict("clock is invalid")
+        return _utc_aware(value)
+
+    @staticmethod
+    def _translate(call: Callable[[], dict[str, object]]) -> dict[str, object]:
+        try:
+            return call()
+        except WorkspaceConflict:
+            raise
+        except PluginUnavailableError:
+            raise
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflict(str(error)) from error
+
+    def _dispatch(self, result: dict[str, object]) -> None:
+        dispatch_required = result.pop("_dispatch_required", False)
+        if dispatch_required is not True or self._dispatch_operation is None:
+            return
+        operation = result.get("operation")
+        workspace = result.get("workspace")
+        if type(operation) is not dict or type(workspace) is not dict:
+            raise WorkspaceConflict("lifecycle result is invalid")
+        payload = {
+            "operation_id": str(operation.get("id")),
+            "workspace_id": str(workspace.get("id")),
+            "kind": str(operation.get("kind")),
+            "workspace_version": workspace.get("version"),
+        }
+        self._dispatch_operation(payload)
+
+    def create(self, value: object) -> dict[str, object]:
+        accepted_fields = _CREATE_FIELDS - {"idle_timeout_seconds", "repository_source", "repository_default_branch"}
+        if (
+            not isinstance(value, Mapping)
+            or not accepted_fields <= set(value) <= _CREATE_FIELDS
+        ):
+            raise WorkspaceConflict("create fields are invalid")
+        payload = dict(value)
+        source = payload.setdefault('repository_source', 'new')
+        branch = payload.setdefault('repository_default_branch', 'main')
+        if type(source) is not str or source not in {'new', 'project'} or type(branch) is not str or not 1 <= len(branch) <= 255 or branch != branch.strip() or any(ord(char) < 32 or ord(char) == 127 for char in branch):
+            raise WorkspaceConflict('repository source or branch is invalid')
+        idle_timeout = payload.setdefault("idle_timeout_seconds", 30 * 60)
+        if (
+            isinstance(idle_timeout, bool)
+            or not isinstance(idle_timeout, int)
+            or not 60 <= idle_timeout <= 24 * 60 * 60
+        ):
+            raise WorkspaceConflict("idle_timeout_seconds is invalid")
+        for field in (
+            "volume_id", "project_id", "runtime_pool_id",
+            "runtime_template_version_id", "code_repository_id", "operation_id",
+        ):
+            payload[field] = _uuid(payload[field], field)
+        for field in ("runtime_config_schema_version", "runtime_volume_schema_version"):
+            if type(payload[field]) is not int or payload[field] < 1:
+                raise WorkspaceConflict("runtime schema versions are invalid")
+        owner_user_id = payload["owner_user_id"]
+        if type(owner_user_id) is not int or owner_user_id < 1:
+            raise WorkspaceConflict("owner_user_id is invalid")
+        for field, maximum in (("name", 120), ("repository_name", 100)):
+            item = payload[field]
+            if type(item) is not str or not 1 <= len(item) <= maximum or item != item.strip():
+                raise WorkspaceConflict(f"{field} is invalid")
+        idempotency_key = payload["idempotency_key"]
+        if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
+            raise WorkspaceConflict("idempotency_key is invalid")
+        expires_at = payload["reservation_expires_at"]
+        if not isinstance(expires_at, datetime):
+            raise WorkspaceConflict("reservation expiry is invalid")
+        expires_at = _utc_aware(expires_at)
+        if expires_at <= self._now():
+            raise WorkspaceConflict("reservation expiry is invalid")
+        payload["reservation_expires_at"] = expires_at
+        for field in ("cpu_millicores", "memory_bytes", "disk_bytes", "disk_inodes"):
+            if type(payload[field]) is not int or payload[field] < 1:
+                raise WorkspaceConflict("reservation resources are invalid")
+        accounting = self._storage_accounting
+        result = self._translate(lambda: self._repository.create(
+            payload,
+            max_workspaces_per_user=self._max_workspaces_per_user,
+            accounting_required=accounting is not None,
+        ))
+        local_reservation_id = result.pop("_storage_reservation_id", None)
+        local_allocation_id = result.pop("_storage_allocation_id", None)
+        if accounting is None:
+            self._dispatch(result)
+            return result
+
+        workspace = result.get("workspace")
+        operation = result.get("operation")
+        if type(workspace) is not dict or type(operation) is not dict:
+            raise WorkspaceConflict("lifecycle result is invalid")
+        if operation.get("state") == "failed":
+            raise WorkspaceConflict("workspace storage accounting previously failed")
+        workspace_id = _uuid(workspace.get("id"), "workspace_id")
+        actor = {
+            "user_id": owner_user_id,
+            "username": f"user-{owner_user_id}",
+            "is_superuser": False,
+        }
+        reservation = None
+        try:
+            reservation = accounting.reserve(
+                actor=actor,
+                project_id=str(payload["project_id"]),
+                user_id=owner_user_id,
+                workspace_id=workspace_id,
+                logical_bytes=int(payload["disk_bytes"]),
+                inodes=int(payload["disk_inodes"]),
+                idempotency_key=str(payload["idempotency_key"]),
+            )
+            if (
+                local_reservation_id is not None
+                and local_reservation_id != reservation.reservation_id
+            ):
+                raise WorkspaceConflict("workspace storage reservation differs")
+            if local_reservation_id is None:
+                result = self._translate(
+                    lambda: self._repository.bind_create_reservation(
+                        workspace_id=workspace_id,
+                        idempotency_key=str(idempotency_key),
+                        storage_reservation_id=reservation.reservation_id,
+                    )
+                )
+            allocation_id = accounting.commit(
+                actor=actor,
+                project_id=str(payload["project_id"]),
+                user_id=owner_user_id,
+                workspace_id=workspace_id,
+                reservation_id=reservation.reservation_id,
+                logical_bytes=int(payload["disk_bytes"]),
+                inodes=int(payload["disk_inodes"]),
+                idempotency_key=idempotency_key,
+            )
+            if local_allocation_id is not None and local_allocation_id != allocation_id:
+                raise WorkspaceConflict("workspace storage allocation differs")
+            if local_allocation_id is None:
+                result = self._translate(
+                    lambda: self._repository.finalize_create_accounting(
+                        workspace_id=workspace_id,
+                        idempotency_key=str(idempotency_key),
+                        storage_reservation_id=reservation.reservation_id,
+                        storage_allocation_id=allocation_id,
+                    )
+                )
+        except Exception as error:
+            message = str(error).strip() or "workspace storage accounting failed"
+            try:
+                self.fail_operation(
+                    operation_id=str(operation["id"]),
+                    workspace_id=workspace_id,
+                    error_code="storage_accounting_failed",
+                    error_message=message[:500],
+                    storage_reservation_id=(
+                        reservation.reservation_id
+                        if reservation is not None
+                        else None
+                    ),
+                )
+            except Exception as failure_error:
+                raise WorkspaceConflict(
+                    "workspace storage accounting failure could not be persisted"
+                ) from failure_error
+            raise
+        self._dispatch(result)
+        return result
+
+    def _request_operation(
+        self,
+        *,
+        kind: str,
+        target_state: str,
+        desired_state: str,
+        workspace_id: str,
+        project_id: str,
+        actor_user_id: int,
+        expected_version: int,
+        operation_id: str,
+        idempotency_key: str,
+        allow_project_admin: bool = False,
+        system_reason: str = "",
+        code_access_version: int | None = None,
+    ) -> dict[str, object]:
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        project_id = _uuid(project_id, "project_id")
+        if system_reason:
+            if (
+                actor_user_id != 0
+                or kind != "stop"
+                or system_reason
+                not in {"idle_timeout", "max_runtime", "storage_over_limit", "membership_changed"}
+            ):
+                raise WorkspaceConflict("system operation is invalid")
+            validation_actor = 1
+        else:
+            validation_actor = actor_user_id
+        _request_fields(
+            actor_user_id=validation_actor,
+            expected_version=expected_version,
+            operation_id=operation_id,
+            idempotency_key=idempotency_key,
+        )
+        result = self._translate(lambda: self._repository.request_operation(
+            kind=kind,
+            target_state=target_state,
+            desired_state=desired_state,
+            workspace_id=workspace_id,
+            project_id=project_id,
+            actor_user_id=actor_user_id,
+            expected_version=expected_version,
+            operation_id=operation_id,
+            idempotency_key=idempotency_key,
+            allow_project_admin=bool(allow_project_admin),
+            system_reason=system_reason,
+            code_access_version=code_access_version,
+            now=self._now(),
+            max_running_workspaces_per_user=self._max_running_workspaces_per_user,
+        ))
+        self._dispatch(result)
+        return result
+
+    def request_start(self, **kwargs) -> dict[str, object]:
+        return self._request_operation(
+            kind="start", target_state="queued", desired_state="running", **kwargs
+        )
+
+    def request_stop(self, **kwargs) -> dict[str, object]:
+        return self._request_operation(
+            kind="stop", target_state="stopping", desired_state="stopped", **kwargs
+        )
+
+    def request_delete(self, **kwargs) -> dict[str, object]:
+        return self._request_operation(
+            kind="delete", target_state="deleting", desired_state="deleted", **kwargs
+        )
+
+    def request_system_stop(
+        self,
+        *,
+        workspace_id: str,
+        project_id: str,
+        expected_version: int,
+        operation_id: str,
+        idempotency_key: str,
+        reason: str,
+        code_access_version: int | None = None,
+    ) -> dict[str, object]:
+        return self._request_operation(
+            kind="stop",
+            target_state="stopping",
+            desired_state="stopped",
+            workspace_id=workspace_id,
+            project_id=project_id,
+            actor_user_id=0,
+            expected_version=expected_version,
+            operation_id=operation_id,
+            idempotency_key=idempotency_key,
+            allow_project_admin=False,
+            system_reason=reason,
+            code_access_version=code_access_version,
+        )
+
+    def begin_operation(
+        self, *, operation_id: str, workspace_id: str, expected_version: int
+    ) -> dict[str, object]:
+        operation_id = _uuid(operation_id, "operation_id")
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if type(expected_version) is not int or expected_version < 1:
+            raise WorkspaceConflict("expected_version is invalid")
+        return self._translate(lambda: self._repository.begin_operation(
+            operation_id=operation_id,
+            workspace_id=workspace_id,
+            expected_version=expected_version,
+            now=self._now(),
+        ))
+
+    def _complete_operation(
+        self,
+        *,
+        kind: str,
+        operation_id: str,
+        workspace_id: str,
+        expected_version: int,
+        result: object,
+    ) -> dict[str, object]:
+        operation_id = _uuid(operation_id, "operation_id")
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if type(expected_version) is not int or expected_version < 1:
+            raise WorkspaceConflict("expected_version is invalid")
+        fields = _COMPLETION_RESULT_FIELDS[kind]
+        success_field = _COMPLETION_SUCCESS_FIELDS[kind]
+        if (
+            not isinstance(result, Mapping)
+            or set(result) != fields
+            or any(type(result[field]) is not bool for field in fields)
+            or result[success_field] is not True
+        ):
+            raise WorkspaceConflict("result is invalid")
+        return self._translate(lambda: self._repository.complete_operation(
+            kind=kind,
+            target_state=_COMPLETION_TARGET_STATES[kind],
+            operation_id=operation_id,
+            workspace_id=workspace_id,
+            expected_version=expected_version,
+            result=dict(result),
+            now=self._now(),
+        ))
+
+    def complete_create(self, **kwargs) -> dict[str, object]:
+        return self._complete_operation(kind="create", **kwargs)
+
+    def complete_start(self, **kwargs) -> dict[str, object]:
+        return self._complete_operation(kind="start", **kwargs)
+
+    def complete_stop(self, **kwargs) -> dict[str, object]:
+        return self._complete_operation(kind="stop", **kwargs)
+
+    def complete_delete(self, **kwargs) -> dict[str, object]:
+        return self._complete_operation(kind="delete", **kwargs)
+
+    def fail_operation(
+        self,
+        *,
+        operation_id: str,
+        workspace_id: str,
+        error_code: str,
+        error_message: str,
+        storage_reservation_id: object = None,
+    ) -> dict[str, object]:
+        operation_id = _uuid(operation_id, "operation_id")
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        if type(error_code) is not str or not 1 <= len(error_code) <= 64:
+            raise WorkspaceConflict("error_code is invalid")
+        if type(error_message) is not str or not 1 <= len(error_message) <= 500:
+            raise WorkspaceConflict("error_message is invalid")
+        if storage_reservation_id is not None:
+            storage_reservation_id = _uuid(
+                storage_reservation_id, "storage_reservation_id"
+            )
+        return self._translate(lambda: self._repository.fail_operation(
+            operation_id=operation_id,
+            workspace_id=workspace_id,
+            error_code=error_code,
+            error_message=error_message,
+            storage_reservation_id=storage_reservation_id,
+            now=self._now(),
+        ))
+
+
+__all__ = ["WorkspaceConflict", "WorkspaceLifecycleService"]

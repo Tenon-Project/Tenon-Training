@@ -1,0 +1,625 @@
+from __future__ import annotations
+
+import importlib.util
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[6]
+RUNTIME_PYTHON_ROOT = ROOT / "src" / "plugins" / "training" / "training-workspace" / "python"
+DOCKERFILE = ROOT / "src/plugins/training/training-workspace/deploy/code-server/Dockerfile"
+ENTRYPOINT = ROOT / "src/plugins/training/training-workspace/deploy/code-server/entrypoint.sh"
+GIT_BOOTSTRAP = ROOT / "src/plugins/training/training-workspace/deploy/code-server/git_bootstrap.py"
+ETC_DIR = ROOT / "src/plugins/training/training-workspace/deploy/code-server/etc"
+PASSWD_TEMPLATE = ETC_DIR / "passwd.template"
+GROUP_TEMPLATE = ETC_DIR / "group.template"
+GIT_SSH_PROXY = ROOT / "src/plugins/training/training-workspace/deploy/code-server/git_ssh_proxy.py"
+GIT_SSH_WRAPPER = ROOT / "src/plugins/training/training-workspace/deploy/code-server/git_ssh_wrapper.sh"
+MANAGED_EXTENSIONS = ROOT / "src/plugins/training/training-workspace/deploy/code-server/install_managed_extensions.py"
+LANGUAGE_MODELS = ROOT / "src/plugins/training/training-workspace/deploy/code-server/configure_language_models.py"
+LANGUAGE_PACK = ROOT / "src/plugins/training/training-workspace/deploy/code-server/configure_language_pack.py"
+DISCONNECT_OVERLAY = ROOT / "src/plugins/training/training-workspace/deploy/code-server/workspace_disconnect_overlay.js"
+ZH_HANS_NLS_BUILDER = ROOT / "src/plugins/training/training-workspace/deploy/code-server/build_zh_hans_nls.py"
+EGRESS_PROXY = RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "egress_proxy.py"
+
+
+def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
+    text = DOCKERFILE.read_text(encoding="utf-8")
+
+    assert "codercom/code-server:4.128.0" in text
+    assert "codercom/code-server:4.128.0@sha256:" in text
+    assert ":latest" not in text
+    assert "git-lfs" in text
+    assert "openssh-client" in text
+    assert "python3" in text
+    assert "curl" in text
+    assert "gzip" in text
+    assert "tar" in text
+    assert "USER coder" in text
+    assert text.rfind("USER coder") > text.rfind("USER root")
+    assert "sm-git-credential" not in text
+    assert "sm_git_credential.py" not in text
+    assert "git config --system credential.interactive false" in text
+    assert "apt-get purge -y sudo" in text
+    assert "rm -f /usr/bin/fixuid" in text
+    assert "chmod a-s" in text
+    assert "-perm -4000" in text
+    assert "-perm -2000" in text
+    assert "const timeoutInterval = 10000" in text
+    assert "const timeoutInterval = 60000" in text
+    assert "grep -Fqx" in text
+    assert "/usr/lib/code-server/out/node/cli.js" in text
+    assert '"disable-extension": { type: "string[]"' in text
+    assert '"force-disable-user-env": { type: "boolean"' in text
+    assert "build_vsix.py" in text
+    assert "COPY plugins/training-workspace/extension /opt/tenon/extension" in text
+    assert "/usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control" in text
+    assert "package.nls.zh-cn.json" in text
+    assert "package.nls.zh-hans.json" in text
+    assert "bundle.l10n.zh-hans.json" in text
+    assert "media/workspace-control.svg" in text
+    assert "cd /opt/tenon/extension" in text
+    assert "tenon-workspace-control.builtin.sha256" in text
+    assert "HEALTHCHECK" in text
+    assert "http://127.0.0.1:8080/healthz" in text
+    assert "plugins/training-workspace/python/workspace_runtime_agent/egress_proxy.py" in text
+    assert "/opt/tenon/bin/workspace-egress-proxy" in text
+    assert "/opt/tenon/bin/workspace-git-ssh-proxy" in text
+    assert "/opt/tenon/bin/workspace-git-ssh" in text
+    assert "/opt/tenon/bin/workspace-git-bootstrap" in text
+    assert "/opt/tenon/bin/workspace-configure-language-models" in text
+    assert "/opt/tenon/bin/workspace-configure-language-pack" in text
+    assert "/opt/tenon/bin/workspace-install-managed-extensions" in text
+    assert "nss_wrapper" in text
+    assert "libnss_wrapper.so" in text
+    assert "debian:bookworm-slim@sha256:" in text
+    assert "libnss-wrapper" in text
+    assert "passwd.template" in text
+    assert "group.template" in text
+    assert "privileged" not in text.lower()
+    assert "CODE_SERVER_ZH_HANS_VERSION=1.128.2026071013" in text
+    assert "CODE_SERVER_ZH_HANS_SHA256=d7591f535eb168289f71ab99bd1ed7f7a25497f3b4f41315a7d1bdb8a899b236" in text
+    assert "vscode-language-pack-zh-hans" in text
+    assert "build-zh-hans-nls" in text
+    assert "nls.messages.zh-cn.js" in text
+    assert "tenon-workspace-disconnect.js" in text
+    assert "\\t<script" not in text
+
+
+def test_entrypoint_uses_explicit_writable_mounts_and_fixed_security_flags():
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+
+    assert "SM_WORKSPACE_DIR" in text
+    assert "SM_CODE_SERVER_USER_DATA_DIR" in text
+    assert "SM_CODE_SERVER_EXTENSIONS_DIR" in text
+    assert "language_pack_target" in text
+    assert "workspace-configure-language-pack" in text
+    assert 'document["locale"] = "zh-cn"' in text
+    assert 'cp -R "$language_pack_source" "$language_pack_target"' in text
+    assert 'cp -a "$language_pack_source" "$language_pack_target"' not in text
+    assert "SM_WORKSPACE_HOME" in text
+    assert "SM_WORKSPACE_RUNTIME_DIR" in text
+    assert "SM_WORKSPACE_CAPABILITY_FILE" in text
+    assert "SM_WORKSPACE_GIT_PRIVATE_KEY_FILE" in text
+    assert "SM_WORKSPACE_GIT_KNOWN_HOSTS_FILE" in text
+    assert "SM_RUNTIME_IDLE_TIMEOUT_SECONDS" in text
+    assert "--auth none" in text
+    assert "--locale zh-cn" in text
+    assert "--disable-telemetry" in text
+    assert "--disable-update-check" in text
+    assert "--disable-extension GitHub.copilot-chat" not in text
+    assert "--force-disable-user-env" in text
+    assert "export SHELL=/bin/bash" in text
+    assert "export USER=coder" in text
+    assert "export LOGNAME=coder" in text
+    assert "--config" in text
+    assert "--idle-timeout-seconds" in text
+    assert "--user-data-dir" in text
+    assert "--extensions-dir" in text
+    assert "tenon-workspace-control.builtin.sha256" in text
+    assert "platform_extension_target" not in text
+    assert 'cp "$platform_extension_dir' not in text
+    assert "--install-extension" not in text
+    assert "--list-extensions" not in text
+    assert "--base-path" not in text
+    assert text.index("workspace-install-managed-extensions") < text.rindex("workspace-configure-language-pack")
+    assert "git config --global --unset-all credential.helper" in text
+    wrapper = GIT_SSH_WRAPPER.read_text(encoding="utf-8")
+    assert "StrictHostKeyChecking=yes" in wrapper
+    assert "IdentitiesOnly=yes" in wrapper
+    assert 'if [ -n "${NSS_WRAPPER_PASSWD:-}" ] && [ -n "${NSS_WRAPPER_GROUP:-}" ]; then' in wrapper
+    assert "export LD_PRELOAD=/usr/lib/libnss_wrapper.so" in wrapper
+    assert "GIT_TERMINAL_PROMPT=0" in text
+    assert "SM_WORKSPACE_GIT_AUTHOR_NAME" in text
+    assert "SM_WORKSPACE_GIT_AUTHOR_EMAIL" in text
+    assert "git config --global user.name" in text
+    assert "git config --global user.email" in text
+    assert "python3 /opt/tenon/bin/workspace-git-bootstrap" in text
+    assert "python3 /opt/tenon/bin/workspace-configure-language-models" in text
+    assert "python3 /opt/tenon/bin/workspace-install-managed-extensions" in text
+    assert "export GIT_SSH=/opt/tenon/bin/workspace-git-ssh" in text
+    assert "export GIT_SSH_VARIANT=ssh" in text
+    assert "SSL_CERT_FILE" in text
+    assert "http.sslCAInfo" in text
+    assert "/run/secrets/panel-public-ca.pem" in text
+    assert "sslVerify false" not in text
+    assert "LD_PRELOAD" in text
+    assert "NSS_WRAPPER_PASSWD" in text
+    assert "NSS_WRAPPER_GROUP" in text
+    assert 'nss_dir="$workspace_home/.nss"' in text
+    assert "/opt/tenon/etc/passwd.template" in text
+    assert "/opt/tenon/etc/group.template" in text
+    assert all(word not in text.lower() for word in ("sudo", "chown", "chmod 777", "fixuid"))
+
+
+def test_nss_wrapper_templates_carry_placeholders_without_secrets():
+    passwd = PASSWD_TEMPLATE.read_text(encoding="utf-8")
+    group = GROUP_TEMPLATE.read_text(encoding="utf-8")
+    assert "__UID__" in passwd
+    assert "__GID__" in passwd
+    assert "__HOME__" in passwd
+    assert "__GID__" in group
+    assert all("__UID__" not in line for line in group.splitlines())
+    assert all(line.count(":") >= 4 for line in passwd.splitlines())
+    assert all(line.count(":") >= 3 for line in group.splitlines())
+    combined = (passwd + group).lower()
+    assert "token" not in combined
+    assert "secret" not in combined
+    assert "password" not in combined
+
+
+def test_image_scripts_are_executable_and_do_not_embed_secrets():
+    assert ENTRYPOINT.stat().st_mode & 0o111
+    assert GIT_BOOTSTRAP.stat().st_mode & 0o111
+    combined = ENTRYPOINT.read_text(encoding="utf-8")
+    assert "workspace-capability-token" not in combined
+    assert "oauth-token" not in combined
+    assert "SM_RUNTIME_CREDENTIAL_BROKER_URL" not in combined
+    assert EGRESS_PROXY.is_file()
+    assert GIT_SSH_PROXY.is_file()
+    assert GIT_SSH_WRAPPER.is_file()
+    assert MANAGED_EXTENSIONS.is_file()
+    assert LANGUAGE_MODELS.is_file()
+    assert LANGUAGE_PACK.is_file()
+    assert LANGUAGE_MODELS.stat().st_mode & 0o111
+    assert "Proxy-Authorization" not in GIT_SSH_PROXY.read_text(encoding="utf-8")
+    assert "ProxyCommand=/opt/tenon/bin/workspace-git-ssh-proxy %h %p" in (
+        GIT_SSH_WRAPPER.read_text(encoding="utf-8")
+    )
+    assert "Proxy-Authorization" not in EGRESS_PROXY.read_text(encoding="utf-8")
+
+
+def test_workspace_disconnect_overlay_replaces_code_server_reconnect_modal_with_panel_handoff():
+    text = DISCONNECT_OVERLAY.read_text(encoding="utf-8")
+
+    assert "monaco-dialog-modal-block" in text
+    assert "Reconnect Now" not in text
+    assert "工作区连接已关闭" in text
+    assert "返回面板" in text
+    assert "panel_url" in text
+    assert "window.location.assign(panelUrl)" in text
+    assert "MutationObserver" in text
+    assert "tenon-workspace-lifecycle-ended" in text
+    assert "tenon-workspace-reconnect-dialog" in text
+    assert "display: none !important" in text
+    assert "node.hidden = true" in text
+    assert "node.inert = true" in text
+    assert "tenon-panel-dark" in text
+    assert "tenon-panel-light" in text
+    assert "innerHTML" in text
+    assert "./_tenon/lifecycle" in text
+    assert "response.status !== 410" in text
+    assert "panel_url" in text
+    assert "PANEL_WORKSPACE_PATH" not in text
+
+
+def test_zh_hans_nls_builder_fails_closed_for_invalid_metadata():
+    text = ZH_HANS_NLS_BUILDER.read_text(encoding="utf-8")
+
+    assert "zip(module_keys, defaults, strict=True)" in text
+    assert "VS Code NLS message set is unexpectedly incomplete" in text
+    assert "globalThis._VSCODE_NLS_MESSAGES" in text
+
+
+def test_language_pack_registry_exposes_the_immutable_workspace_control_bundle(tmp_path):
+    spec = importlib.util.spec_from_file_location("workspace_language_pack", LANGUAGE_PACK)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    user_data = tmp_path / "user-data"
+    language_pack = tmp_path / "extensions" / "ms-ceintl.vscode-language-pack-zh-hans-1.0.0"
+    control_extension = tmp_path / "control"
+    (language_pack / "translations").mkdir(parents=True)
+    (control_extension / "l10n").mkdir(parents=True)
+    (language_pack / "translations" / "main.i18n.json").write_text('{"contents":{}}', encoding="utf-8")
+    (language_pack / "package.json").write_text(json.dumps({
+        "version": "1.0.0",
+        "contributes": {"localizations": [{
+            "languageId": "zh-cn",
+            "localizedLanguageName": "中文(简体)",
+            "translations": [{"id": "vscode", "path": "./translations/main.i18n.json"}],
+        }]},
+    }), encoding="utf-8")
+    (control_extension / "l10n" / "bundle.l10n.zh-cn.json").write_text(
+        json.dumps({"End workspace": "结束工作区"}), encoding="utf-8"
+    )
+
+    module.configure(
+        user_data_dir=user_data,
+        language_pack_dir=language_pack,
+        control_extension_dir=control_extension,
+    )
+
+    registry = json.loads((user_data / "languagepacks.json").read_text(encoding="utf-8"))
+    translations = registry["zh-cn"]["translations"]
+    bundle_path = Path(translations["tenon.tenon-workspace-control"])
+    assert translations["vscode"] == str(language_pack / "translations" / "main.i18n.json")
+    assert json.loads(bundle_path.read_text(encoding="utf-8")) == {
+        "contents": {"bundle": {"End workspace": "结束工作区"}},
+    }
+
+
+def test_image_uses_an_atomic_custom_endpoint_and_immutable_control_extension():
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+    entrypoint = ENTRYPOINT.read_text(encoding="utf-8")
+    assert "configure_language_models.py" in dockerfile
+    assert "workspace-configure-language-models" in entrypoint
+    assert "/opt/tenon/extension" in dockerfile
+
+
+def test_language_model_config_reconciles_only_the_managed_custom_endpoint(tmp_path):
+    capability = tmp_path / "inference-capability"
+    capability.write_text("a" * 43, encoding="ascii")
+    capability.chmod(0o400)
+    target = tmp_path / "user-data" / "User" / "chatLanguageModels.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps([{
+        "name": "Personal", "vendor": "customendpoint", "apiKey": "personal-key", "models": [],
+    }, {
+        "name": "Tenon Workspace", "vendor": "customendpoint", "apiKey": "stale", "models": [],
+    }]), encoding="utf-8")
+    environment = {
+        "SM_CODE_SERVER_USER_DATA_DIR": str(tmp_path / "user-data"),
+        "SM_WORKSPACE_INFERENCE_CAPABILITY_FILE": str(capability),
+        "SM_WORKSPACE_INFERENCE_ENDPOINT": "http://sm-inference-broker:8181/v1/workspaces/123e4567-e89b-42d3-a456-426614174000",
+        "SM_WORKSPACE_INFERENCE_MODELS_JSON": json.dumps([{
+            "id": "gpt-4.1-mini", "name": "gpt-4.1-mini",
+            "url": "http://sm-inference-broker:8181/v1/workspaces/123e4567-e89b-42d3-a456-426614174000/chat/completions",
+            "apiType": "chat-completions", "maxInputTokens": 32768, "maxOutputTokens": 8192,
+        }]),
+    }
+    subprocess.run([sys.executable, str(LANGUAGE_MODELS)], check=True, env=environment)
+    providers = json.loads(target.read_text(encoding="utf-8"))
+    assert [item["name"] for item in providers] == ["Personal", "Tenon Workspace"]
+    managed = providers[-1]
+    assert managed["vendor"] == "customendpoint"
+    assert managed["apiKey"] == "a" * 43
+    assert managed["models"][0]["toolCalling"] is True
+    assert managed["models"][0]["url"].endswith("/chat/completions")
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_language_model_config_removes_stale_managed_provider_without_inference(tmp_path):
+    capability = tmp_path / "inference-capability"
+    capability.write_text("a" * 43, encoding="ascii")
+    capability.chmod(0o400)
+    target = tmp_path / "user-data" / "User" / "chatLanguageModels.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps([
+        {"name": "Personal", "vendor": "customendpoint", "apiKey": "personal-key", "models": []},
+        {"name": "Tenon Workspace", "vendor": "customendpoint", "apiKey": "expired", "models": []},
+    ]), encoding="utf-8")
+    subprocess.run([sys.executable, str(LANGUAGE_MODELS)], check=True, env={
+        "SM_CODE_SERVER_USER_DATA_DIR": str(tmp_path / "user-data"),
+        # This file is mounted for every Workspace.  It must not make an
+        # otherwise inference-free Workspace fail startup or retain stale UI.
+        "SM_WORKSPACE_INFERENCE_CAPABILITY_FILE": str(capability),
+    })
+    assert json.loads(target.read_text(encoding="utf-8")) == [
+        {"name": "Personal", "vendor": "customendpoint", "apiKey": "personal-key", "models": []},
+    ]
+
+
+def _load_managed_extensions_module():
+    spec = importlib.util.spec_from_file_location("workspace_managed_extensions_test", MANAGED_EXTENSIONS)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_managed_extension_installer_verifies_digest_and_signature_before_code_server_install(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    module = _load_managed_extensions_module()
+    root = tmp_path / "keys"
+    root.mkdir()
+    key = root / "company.pem"
+    key.write_text("public-key", encoding="utf-8")
+    key.chmod(0o400)
+    artifact_source, signature_source = tmp_path / "extension.vsix", tmp_path / "extension.vsix.sig"
+    with ZipFile(artifact_source, "w") as archive:
+        archive.writestr("extension/package.json", "{}")
+    signature_source.write_bytes(b"signature")
+    digest = hashlib.sha256(artifact_source.read_bytes()).hexdigest()
+    calls: list[list[str]] = []
+    monkeypatch.setattr(module, "_PUBLIC_KEY_ROOT", root)
+
+    def download(url, destination, **_kwargs):
+        destination.write_bytes(artifact_source.read_bytes() if url.endswith(".vsix") else signature_source.read_bytes())
+
+    monkeypatch.setattr(module, "_download", download)
+    monkeypatch.setattr(module.subprocess, "run", lambda argv, **_kwargs: calls.append(argv) or SimpleNamespace(returncode=0))
+    module._install({
+        "extension_id": "vendor.safe", "version": "1.2.3", "sha256": digest,
+        "artifact_url": "https://objects.example.test/extension.vsix",
+        "signature_url": "https://objects.example.test/extension.vsix.sig",
+        "public_key_path": str(key),
+    }, extensions_dir=tmp_path, code_server="code-server")
+    assert calls[0][:4] == ["openssl", "pkeyutl", "-verify", "-pubin"]
+    assert calls[1][0] == "code-server"
+    assert "--install-extension" in calls[1]
+
+
+def test_managed_extension_manifest_rejects_an_arbitrary_download_url(tmp_path, monkeypatch):
+    module = _load_managed_extensions_module()
+    monkeypatch.setattr(module, "_PUBLIC_KEY_ROOT", tmp_path)
+    with pytest.raises(module.ExtensionInstallError, match="artifact_url"):
+        module._entries('[{"extension_id":"vendor.safe","version":"1.2.3","sha256":"' + "a" * 64 + '","artifact_url":"http://evil.example.test/a","signature_url":"https://objects.example.test/a.sig","public_key_path":"' + str(tmp_path / "company.pem") + '"}]')
+
+
+def test_managed_extension_target_set_replaces_revoked_extensions_and_writes_applied_receipt(tmp_path, monkeypatch):
+    module = _load_managed_extensions_module()
+    extensions_dir = tmp_path / "extensions"
+    extensions_dir.mkdir()
+    (extensions_dir / "vendor.old-1.0.0").mkdir()
+    (extensions_dir / "vendor.old-1.0.0" / "package.json").write_text(json.dumps({"publisher": "vendor", "name": "old"}), encoding="utf-8")
+    (extensions_dir / module._RECEIPT_FILENAME).write_text(json.dumps({
+        "schema_version": 1, "state": "applied", "manifest_revision": 8,
+        "applied_at": "2026-08-09T00:00:00+00:00",
+        "extensions": [{"extension_id": "vendor.old", "version": "1.0.0", "sha256": "d" * 64}],
+    }), encoding="utf-8")
+    calls: list[tuple[str, Path]] = []
+
+    def fake_install(entry, *, extensions_dir, code_server):
+        calls.append((entry["extension_id"], extensions_dir))
+        target = extensions_dir / "vendor.safe-1.2.3"
+        target.mkdir()
+        (target / "package.json").write_text("new", encoding="utf-8")
+
+    monkeypatch.setattr(module, "_install", fake_install)
+    monkeypatch.setenv("SM_CODE_SERVER_EXTENSIONS_DIR", str(extensions_dir))
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_REVISION", "9")
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_JSON", json.dumps([{
+        "extension_id": "vendor.safe", "version": "1.2.3", "sha256": "a" * 64,
+        "artifact_url": "https://objects.example.test/safe.vsix",
+        "signature_url": "https://objects.example.test/safe.vsix.sig",
+        "public_key_path": "/run/secrets/workspace-extension-keys/company.pem",
+        "installation_id": "installation-1",
+    }]))
+
+    assert module.install_from_environment() == 1
+    assert not (extensions_dir / "vendor.old-1.0.0").exists()
+    assert (extensions_dir / "vendor.safe-1.2.3" / "package.json").read_text(encoding="utf-8") == "new"
+    receipt = module.read_application_receipt(extensions_dir / module._RECEIPT_FILENAME)
+    assert receipt["state"] == "applied"
+    assert receipt["manifest_revision"] == 9
+    assert receipt["extensions"] == [{
+        "extension_id": "vendor.safe", "installation_id": "installation-1",
+        "sha256": "a" * 64, "version": "1.2.3",
+    }]
+    assert calls and calls[0][1] != extensions_dir
+
+
+def test_managed_extension_target_set_rolls_back_when_new_target_is_corrupt(tmp_path, monkeypatch):
+    module = _load_managed_extensions_module()
+    extensions_dir = tmp_path / "extensions"
+    extensions_dir.mkdir()
+    sentinel = extensions_dir / "vendor.old-1.0.0" / "package.json"
+    sentinel.parent.mkdir()
+    sentinel.write_text("trusted-old", encoding="utf-8")
+
+    def corrupt_install(*_args, extensions_dir, **_kwargs):
+        (extensions_dir / "vendor.safe-1.2.3").write_text("not-a-directory", encoding="utf-8")
+
+    monkeypatch.setattr(module, "_install", corrupt_install)
+    monkeypatch.setenv("SM_CODE_SERVER_EXTENSIONS_DIR", str(extensions_dir))
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_JSON", json.dumps([{
+        "extension_id": "vendor.safe", "version": "1.2.3", "sha256": "a" * 64,
+        "artifact_url": "https://objects.example.test/safe.vsix",
+        "signature_url": "https://objects.example.test/safe.vsix.sig",
+        "public_key_path": "/run/secrets/workspace-extension-keys/company.pem",
+    }]))
+
+    with pytest.raises(module.ExtensionInstallError, match="target is corrupt"):
+        module.install_from_environment()
+    assert sentinel.read_text(encoding="utf-8") == "trusted-old"
+    assert not list(tmp_path.glob(".extensions.rollback-*"))
+
+
+def test_managed_extension_empty_target_is_a_real_reconcile_on_restart(tmp_path, monkeypatch):
+    module = _load_managed_extensions_module()
+    extensions_dir = tmp_path / "extensions"
+    extensions_dir.mkdir()
+    (extensions_dir / "vendor.old-1.0.0").mkdir()
+    (extensions_dir / "vendor.old-1.0.0" / "package.json").write_text(json.dumps({"publisher": "vendor", "name": "old"}), encoding="utf-8")
+    (extensions_dir / module._RECEIPT_FILENAME).write_text(json.dumps({
+        "schema_version": 1, "state": "applied", "manifest_revision": 9,
+        "applied_at": "2026-08-09T00:00:00+00:00",
+        "extensions": [{"extension_id": "vendor.old", "version": "1.0.0", "sha256": "d" * 64}],
+    }), encoding="utf-8")
+    monkeypatch.setenv("SM_CODE_SERVER_EXTENSIONS_DIR", str(extensions_dir))
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_REVISION", "10")
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_JSON", "[]")
+
+    assert module.install_from_environment() == 0
+    assert not (extensions_dir / "vendor.old-1.0.0").exists()
+    receipt = module.read_application_receipt(extensions_dir / module._RECEIPT_FILENAME)
+    assert receipt["state"] == "applied"
+    assert receipt["extensions"] == []
+
+
+def test_managed_extension_reconcile_works_when_only_extensions_mount_is_writable(tmp_path, monkeypatch):
+    module = _load_managed_extensions_module()
+    extensions_dir = tmp_path / "extensions"
+    extensions_dir.mkdir()
+
+    def fake_install(entry, *, extensions_dir, code_server):
+        target = extensions_dir / f"{entry['extension_id']}-{entry['version']}"
+        target.mkdir()
+        (target / "package.json").write_text(
+            json.dumps({"publisher": "vendor", "name": "safe"}), encoding="utf-8"
+        )
+
+    monkeypatch.setattr(module, "_install", fake_install)
+    real_access = module.os.access
+
+    def access(path, mode):
+        if Path(path) == extensions_dir.parent and mode & module.os.W_OK:
+            return False
+        return real_access(path, mode)
+
+    monkeypatch.setattr(module.os, "access", access)
+    monkeypatch.setenv("SM_CODE_SERVER_EXTENSIONS_DIR", str(extensions_dir))
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_REVISION", "11")
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_JSON", json.dumps([{
+        "extension_id": "vendor.safe", "version": "1.2.3", "sha256": "a" * 64,
+        "artifact_url": "https://objects.example.test/safe.vsix",
+        "signature_url": "https://objects.example.test/safe.vsix.sig",
+        "public_key_path": "/run/secrets/workspace-extension-keys/company.pem",
+    }]))
+
+    assert module.install_from_environment() == 1
+    assert (extensions_dir / "vendor.safe-1.2.3" / "package.json").is_file()
+    assert module.read_application_receipt(extensions_dir / module._RECEIPT_FILENAME)["manifest_revision"] == 11
+
+
+def test_managed_extension_reconcile_preserves_valid_user_extension(tmp_path, monkeypatch):
+    module = _load_managed_extensions_module()
+    extensions_dir = tmp_path / "extensions"
+    user_extension = extensions_dir / "user.tool-1.0.0"
+    user_extension.mkdir(parents=True)
+    (user_extension / "package.json").write_text(
+        json.dumps({"publisher": "user", "name": "tool"}), encoding="utf-8"
+    )
+    monkeypatch.setenv("SM_CODE_SERVER_EXTENSIONS_DIR", str(extensions_dir))
+    monkeypatch.setenv("SM_WORKSPACE_EXTENSION_MANIFEST_JSON", "[]")
+
+    assert module.install_from_environment() == 0
+    assert (extensions_dir / "user.tool-1.0.0" / "package.json").exists()
+
+
+def _load_git_bootstrap_module():
+    spec = importlib.util.spec_from_file_location(
+        "workspace_git_bootstrap_test",
+        GIT_BOOTSTRAP,
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_git_bootstrap_checks_out_existing_remote_branch_before_ide_start(tmp_path):
+    bootstrap = _load_git_bootstrap_module()
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    workspace = tmp_path / "workspace"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test User"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.test"], check=True)
+    (seed / "README.md").write_text("# Seed\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "seed"], check=True)
+    subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True)
+    workspace.mkdir()
+
+    bootstrap.bootstrap(
+        bootstrap.GitBootstrapConfig(
+            root=workspace,
+            remote=str(remote),
+            branch="main",
+        )
+    )
+
+    assert (workspace / "README.md").read_text(encoding="utf-8") == "# Seed\n"
+    assert subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip() == "origin/main"
+
+
+def test_git_bootstrap_uses_verified_mirror_and_fixed_commit_before_ide_start(tmp_path):
+    bootstrap = _load_git_bootstrap_module()
+    remote = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    mirror = tmp_path / "git-mirror" / "repository"
+    workspace = tmp_path / "workspace"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test User"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.test"], check=True)
+    (seed / "README.md").write_text("# Mirror\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "mirror"], check=True)
+    commit = subprocess.run(
+        ["git", "-C", str(seed), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True)
+    mirror.parent.mkdir()
+    subprocess.run(["git", "clone", "--mirror", str(remote), str(mirror)], check=True)
+    workspace.mkdir()
+
+    bootstrap.bootstrap(
+        bootstrap.GitBootstrapConfig(
+            root=workspace,
+            remote=str(remote),
+            branch="main",
+            checkout_commit=commit,
+            mirror=mirror,
+        )
+    )
+
+    assert (workspace / "README.md").read_text(encoding="utf-8") == "# Mirror\n"
+    assert (workspace / ".git" / "objects" / "info" / "alternates").read_text(
+        encoding="utf-8"
+    ).strip() == str(mirror / "objects")
+    assert subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip() == commit
+
+
+def test_git_bootstrap_refuses_to_overwrite_non_git_workspace_content(tmp_path):
+    bootstrap = _load_git_bootstrap_module()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "do-not-overwrite.txt").write_text("preserve", encoding="utf-8")
+
+    with pytest.raises(bootstrap.GitBootstrapError, match="non-empty"):
+        bootstrap.bootstrap(
+            bootstrap.GitBootstrapConfig(
+                root=workspace,
+                remote="ssh://git@git.workspace.example:443/team/repository.git",
+                branch="main",
+            )
+        )

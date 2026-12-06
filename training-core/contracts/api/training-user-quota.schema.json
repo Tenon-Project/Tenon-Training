@@ -1,0 +1,210 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training user quota HTTP API contracts",
+  "description_i18n": {
+    "zh-CN": "管理员用户额度目录与项目范围额度快照 HTTP API 契约。",
+    "en": "HTTP API contracts for the administrator user-quota catalog and project-scoped quota snapshots."
+  },
+  "routes": [
+    {
+      "path": "pools/quota-catalog",
+      "methods": ["GET"],
+      "handler": "_r_pool_quota_catalog",
+      "required_permission": "managePlugins",
+      "description_i18n": {
+        "zh-CN": "列出管理员可查看的活动用户与未归档项目范围。",
+        "en": "Lists active user and non-archived project scopes visible to an administrator."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "truncated"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 2000,
+            "items": { "$ref": "#/$defs/catalog_item" }
+          },
+          "truncated": { "type": "boolean" }
+        }
+      }
+    },
+    {
+      "path": "pools/quota-overview",
+      "methods": ["GET"],
+      "handler": "_r_pool_quota_overview",
+      "required_permission": "managePlugins",
+      "description_i18n": {
+        "zh-CN": "读取指定用户在指定项目范围内的额度策略、训练作业、GPU 库存、Runtime 与持久化存储事实。",
+        "en": "Reads quota policy, training-job, GPU-inventory, Runtime, and persistent-storage facts for a selected user and project."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["userId", "projectId"],
+        "properties": {
+          "userId": { "type": "integer", "minimum": 1 },
+          "projectId": { "$ref": "#/$defs/uuid" }
+        }
+      },
+      "response_schema": { "$ref": "#/$defs/overview" }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "catalog_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "user_id", "user_label", "project_id", "project_name", "project_slug"],
+      "properties": {
+        "key": { "type": "string", "minLength": 3, "maxLength": 250 },
+        "user_id": { "type": "integer", "minimum": 1 },
+        "user_label": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "project_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "project_slug": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "nullable_count": {
+      "type": ["integer", "null"]
+    },
+    "amount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["quota", "used", "remaining"],
+      "properties": {
+        "quota": { "$ref": "#/$defs/nullable_count" },
+        "used": { "$ref": "#/$defs/nullable_count" },
+        "remaining": { "$ref": "#/$defs/nullable_count" }
+      }
+    },
+    "storage_amount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["quota_bytes", "used_bytes", "remaining_bytes"],
+      "properties": {
+        "quota_bytes": { "$ref": "#/$defs/nullable_count" },
+        "used_bytes": { "$ref": "#/$defs/nullable_count" },
+        "remaining_bytes": { "$ref": "#/$defs/nullable_count" }
+      }
+    },
+    "gpu_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vendor", "model", "memory_gb", "free", "total", "quota", "used", "remaining"],
+      "properties": {
+        "vendor": { "type": "string", "maxLength": 32 },
+        "model": { "type": "string", "maxLength": 128 },
+        "memory_gb": { "type": "number", "minimum": 0 },
+        "free": { "$ref": "#/$defs/nullable_count" },
+        "total": { "$ref": "#/$defs/nullable_count" },
+        "quota": { "$ref": "#/$defs/nullable_count" },
+        "used": { "$ref": "#/$defs/nullable_count" },
+        "remaining": { "$ref": "#/$defs/nullable_count" }
+      }
+    },
+    "runtime_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "quota", "used", "remaining"],
+      "properties": {
+        "type": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "quota": { "$ref": "#/$defs/nullable_count" },
+        "used": { "$ref": "#/$defs/nullable_count" },
+        "remaining": { "$ref": "#/$defs/nullable_count" }
+      }
+    },
+    "storage_row": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "quota_bytes", "used_bytes", "remaining_bytes"],
+      "properties": {
+        "type": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "quota_bytes": { "$ref": "#/$defs/nullable_count" },
+        "used_bytes": { "$ref": "#/$defs/nullable_count" },
+        "remaining_bytes": { "$ref": "#/$defs/nullable_count" }
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": { "type": "string", "enum": ["fresh", "partial", "unavailable"] }
+      }
+    },
+    "overview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["selected", "summary", "gpu_quotas", "runtime_instance_quotas", "storage_quotas", "sources", "notes"],
+      "properties": {
+        "selected": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["user", "project"],
+          "properties": {
+            "user": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "label"],
+              "properties": {
+                "id": { "type": "integer", "minimum": 1 },
+                "label": { "type": "string", "minLength": 1 }
+              }
+            },
+            "project": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "name", "slug"],
+              "properties": {
+                "id": { "$ref": "#/$defs/uuid" },
+                "name": { "type": "string", "minLength": 1 },
+                "slug": { "type": "string" }
+              }
+            }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["gpu_cards", "runtime_instances", "training_concurrency", "workspace_concurrency", "persistent_storage"],
+          "properties": {
+            "gpu_cards": { "$ref": "#/$defs/amount" },
+            "runtime_instances": { "$ref": "#/$defs/amount" },
+            "training_concurrency": { "$ref": "#/$defs/amount" },
+            "workspace_concurrency": { "$ref": "#/$defs/amount" },
+            "persistent_storage": { "$ref": "#/$defs/storage_amount" }
+          }
+        },
+        "gpu_quotas": { "type": "array", "maxItems": 2000, "items": { "$ref": "#/$defs/gpu_row" } },
+        "runtime_instance_quotas": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/runtime_row" } },
+        "storage_quotas": { "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/storage_row" } },
+        "sources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["jobs", "scheduler", "workspace"],
+          "properties": {
+            "jobs": { "$ref": "#/$defs/source" },
+            "scheduler": { "$ref": "#/$defs/source" },
+            "workspace": { "$ref": "#/$defs/source" }
+          }
+        },
+        "notes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["gpu_model_is_inventory_only"],
+          "properties": { "gpu_model_is_inventory_only": { "type": "boolean" } }
+        }
+      }
+    }
+  }
+}

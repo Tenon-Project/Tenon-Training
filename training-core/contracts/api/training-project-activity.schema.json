@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training project activity pagination",
+  "routes": [
+    {
+      "path": "projects/<uuid:project_id>",
+      "methods": ["GET"],
+      "handler": "_r_projects_get",
+      "required_permission": "plugin.training-core.project.read",
+      "request_schema": { "type": "object", "additionalProperties": false },
+      "response_schema": {
+        "type": "object", "required": ["id", "job_status_counts"],
+        "properties": {
+          "id": { "$ref": "#/$defs/id" },
+          "job_status_counts": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/job_status_counts" }] }
+        }
+      }
+    },
+    {
+      "path": "projects/<uuid:project_id>/experiments",
+      "methods": ["GET"],
+      "handler": "_r_exp_list",
+      "required_permission": "plugin.training-core.experiment.read",
+      "request_schema": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "page": { "type": "integer", "minimum": 1, "default": 1 },
+          "pageSize": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+          "sortBy": { "enum": ["name", "description", "created_by_id", "created_at"], "default": "created_at" },
+          "sortDesc": { "type": "boolean", "default": true }
+        }
+      },
+      "response_schema": { "$ref": "#/$defs/page" }
+    },
+    {
+      "path": "jobs",
+      "methods": ["GET"],
+      "handler": "_r_job_list",
+      "required_permission": "plugin.training-core.job.read",
+      "request_schema": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "project_id": { "$ref": "#/$defs/id" },
+          "experiment_id": { "$ref": "#/$defs/id" },
+          "node_uuid": { "$ref": "#/$defs/id" },
+          "state": { "enum": ["queued", "allocating", "dispatching", "running", "completed", "failed", "cancelled", "preempted", "pending_approval", "blocked_no_runner", "pending_approval_unavailable"] },
+          "active": { "type": "boolean", "default": false },
+          "include_archived": { "type": "boolean", "default": false },
+          "page": { "type": "integer", "minimum": 1, "default": 1 },
+          "pageSize": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+          "sortBy": { "enum": ["entrypoint", "state", "submitted_at"], "default": "submitted_at" },
+          "sortDesc": { "type": "boolean", "default": true }
+        }
+      },
+      "response_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/page" },
+          { "properties": { "list": { "type": "array", "items": { "$ref": "#/$defs/diagnosis_summary" } } } }
+        ]
+      }
+    },
+    {
+      "path": "jobs/<uuid:job_id>", "methods": ["GET"], "handler": "_r_job_get",
+      "required_permission": "plugin.training-core.job.read",
+      "request_schema": { "type": "object", "additionalProperties": false },
+      "response_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/diagnosis_summary" },
+          { "type": "object", "required": ["id", "project_id"], "properties": { "id": { "$ref": "#/$defs/id" }, "project_id": { "$ref": "#/$defs/id" } } }
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "diagnosis_summary": {
+      "type": "object", "required": ["diagnosis_available", "diagnosis_count", "diagnosis_severity"],
+      "properties": {
+        "diagnosis_available": { "type": "boolean" },
+        "diagnosis_count": { "type": "integer", "minimum": 0 },
+        "diagnosis_severity": { "enum": ["error", "warning", "info", null] }
+      }
+    },
+    "job_status_counts": {
+      "type": "object", "additionalProperties": false,
+      "required": ["running", "queued", "completed", "error"],
+      "properties": {
+        "running": { "type": "integer", "minimum": 0 },
+        "queued": { "type": "integer", "minimum": 0 },
+        "completed": { "type": "integer", "minimum": 0 },
+        "error": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "id": { "type": "string", "pattern": "^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$" },
+    "page": {
+      "type": "object", "additionalProperties": false,
+      "required": ["list", "total", "pageSize", "maxPage", "currentPage"],
+      "properties": {
+        "list": {
+          "type": "array", "maxItems": 200,
+          "items": {
+            "type": "object", "required": ["id", "project_id"],
+            "properties": { "id": { "$ref": "#/$defs/id" }, "project_id": { "$ref": "#/$defs/id" } }
+          }
+        },
+        "total": { "type": "integer", "minimum": 0 },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 200 },
+        "maxPage": { "type": "integer", "minimum": 0 },
+        "currentPage": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

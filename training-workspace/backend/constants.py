@@ -1,0 +1,1 @@
+RUNTIME_RELEASE_SIGNATURE_REF_PREFIX = "resource-release://"

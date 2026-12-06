@@ -1,0 +1,147 @@
+"""Declared-data repository for the one-way legacy ModelVersion migration."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Mapping
+
+from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, DataSort
+from src.plugin_sdk.errors import PluginConflictError
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyModelVersionRecord:
+    id: str
+    project_id: str
+    job_id: str
+    artifact_id: str
+    version_name: str
+    dataset_version_ids: tuple[object, ...]
+    git_commit_sha: str
+    env_preset_version_id: str
+    status: str
+    approval_state: str
+    metrics: Mapping[str, object]
+    metadata: Mapping[str, object]
+    created_by_user_id: int
+
+
+def _mapping(value: object, *, field: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} Host 返回值无效")
+    return dict(value)
+
+
+class ModelVersionMigrationRepository:
+    __slots__ = ("__data",)
+
+    def __init__(self, data) -> None:
+        self.__data = data
+
+    @staticmethod
+    def _legacy(value) -> LegacyModelVersionRecord:
+        fields = value.fields
+        dataset_ids = fields.get("dataset_version_ids_json")
+        if not isinstance(dataset_ids, (list, tuple)):
+            raise ValueError("dataset_version_ids_json Host 返回值无效")
+        return LegacyModelVersionRecord(
+            id=str(value.key.id), project_id=str(fields["project_id"]),
+            job_id=str(fields.get("job_id") or ""), artifact_id=str(fields.get("artifact_id") or ""),
+            version_name=str(fields.get("version_name") or ""),
+            dataset_version_ids=tuple(dataset_ids), git_commit_sha=str(fields.get("git_commit_sha") or ""),
+            env_preset_version_id=str(fields.get("env_preset_version_id") or ""),
+            status=str(fields.get("status") or ""),
+            approval_state=str(fields.get("approval_state") or ""),
+            metrics=_mapping(fields.get("metrics_json"), field="metrics_json"),
+            metadata=_mapping(fields.get("metadata_json"), field="metadata_json"),
+            created_by_user_id=int(fields.get("created_by_user_id") or 0),
+        )
+
+    def list_legacy(self, *, project_id: str = "") -> tuple[LegacyModelVersionRecord, ...]:
+        filters = (DataFilter("project_id", "eq", project_id),) if project_id else ()
+        records: list[LegacyModelVersionRecord] = []
+        page = 1
+        while True:
+            result = self.__data.repository("ModelVersion").list(DataQuery(
+                filters=filters, ordering=(DataSort("id"),), page=page, page_size=500,
+            ))
+            records.extend(self._legacy(item) for item in result.records)
+            if page * result.page_size >= result.total:
+                return tuple(records)
+            page += 1
+
+    @staticmethod
+    def _existing_version(repository, legacy_id: str):
+        result = repository.list(DataQuery(
+            filters=(DataFilter("source_model_version_id", "eq", legacy_id),), page_size=1,
+        ))
+        return result.records[0] if result.records else None
+
+    def is_migrated(self, legacy_id: str) -> bool:
+        return self._existing_version(
+            self.__data.repository("RegisteredModelVersion"), legacy_id,
+        ) is not None
+
+    def _migrate_once(self, legacy: LegacyModelVersionRecord) -> str:
+        with self.__data.transaction() as transaction:
+            versions = transaction.repository("RegisteredModelVersion")
+            if self._existing_version(versions, legacy.id) is not None:
+                return "skipped"
+            models = transaction.repository("RegisteredModel")
+            model_name = legacy.version_name.strip() or f"model-{legacy.id.replace('-', '')[:8]}"
+            existing_models = models.list(DataQuery(
+                filters=(
+                    DataFilter("project_id", "eq", legacy.project_id),
+                    DataFilter("name", "eq", model_name),
+                ),
+                page_size=1,
+            ))
+            if existing_models.records:
+                registered_model_id = str(existing_models.records[0].key.id)
+            else:
+                model_key = hashlib.sha256(model_name.encode("utf-8")).hexdigest()[:32]
+                registered_model = models.create(CreateRecord({
+                    "project_id": legacy.project_id, "name": model_name,
+                    "description": f"迁移自旧 ModelVersion (id={legacy.id})",
+                    "owner_user_id": legacy.created_by_user_id,
+                    "visibility": "project", "archived": False,
+                }), idempotency_key=f"legacy-model:{legacy.project_id}:{model_key}")
+                registered_model_id = str(registered_model.key.id)
+            latest = versions.list(DataQuery(
+                filters=(DataFilter("registered_model_id", "eq", registered_model_id),),
+                ordering=(DataSort("version", "desc"), DataSort("id", "desc")), page_size=1,
+            ))
+            next_version = int(latest.records[0].fields["version"]) + 1 if latest.records else 1
+            versions.create(CreateRecord({
+                "registered_model_id": registered_model_id,
+                "project_id": legacy.project_id, "version": next_version,
+                "source_run_id": None, "source_job_id": legacy.job_id or None,
+                "source_artifact_id": legacy.artifact_id or None,
+                "source_model_version_id": legacy.id, "status": "draft", "stage": "none",
+                "description": legacy.version_name, "object_key": "",
+                "lineage_json": {
+                    "metrics": dict(legacy.metrics), "metadata": dict(legacy.metadata),
+                    "dataset_version_ids": list(legacy.dataset_version_ids),
+                    "git_commit_sha": legacy.git_commit_sha,
+                    "env_preset_version_id": legacy.env_preset_version_id,
+                    "artifact_id": legacy.artifact_id, "old_status": legacy.status,
+                    "old_approval_state": legacy.approval_state,
+                },
+                "created_by_user_id": legacy.created_by_user_id,
+            }), idempotency_key=f"legacy-model-version:{legacy.id}")
+            return "migrated"
+
+    def migrate(self, legacy: LegacyModelVersionRecord) -> str:
+        for attempt in range(3):
+            try:
+                return self._migrate_once(legacy)
+            except PluginConflictError:
+                if self.is_migrated(legacy.id):
+                    return "skipped"
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
+
+
+__all__ = ("LegacyModelVersionRecord", "ModelVersionMigrationRepository")

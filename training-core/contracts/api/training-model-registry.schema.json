@@ -1,0 +1,385 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Training model registry high-risk HTTP API contracts",
+  "description_i18n": {
+    "zh-CN": "训练模型注册表晋级、别名、签名和模型卡高风险写接口契约。",
+    "en": "Training model registry high-risk write API contracts for stage transitions, aliases, signatures, and model cards."
+  },
+  "routes": [
+    {
+      "path": "model-versions/<uuid:version_id>/transition-stage",
+      "methods": ["POST"],
+      "handler": "_r_versions_transition",
+      "required_permission": "plugin.training-core.model.write",
+      "description_i18n": {
+        "zh-CN": "转换模型版本 stage；高风险转换会返回晋级请求。",
+        "en": "Transitions a model version stage; high-risk transitions return a promotion request."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["to_stage"],
+        "properties": {
+          "to_stage": { "$ref": "#/$defs/model_stage" },
+          "reason": { "type": "string", "maxLength": 5000 },
+          "approval_token": { "type": "string", "maxLength": 200 }
+        }
+      },
+      "response_schema": {
+        "oneOf": [
+          { "$ref": "#/$defs/model_version_response" },
+          { "$ref": "#/$defs/promotion_request_response" }
+        ]
+      }
+    },
+    {
+      "path": "models/<uuid:model_id>/aliases/set",
+      "methods": ["POST"],
+      "handler": "_r_aliases_set",
+      "required_permission": "plugin.training-core.model.write",
+      "description_i18n": {
+        "zh-CN": "设置或更新模型别名指向的版本。",
+        "en": "Sets or updates the model version referenced by an alias."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["alias", "version_id"],
+        "properties": {
+          "alias": { "$ref": "#/$defs/model_alias" },
+          "version_id": { "$ref": "#/$defs/uuid" }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/alias_response"
+      }
+    },
+    {
+      "path": "models/<uuid:model_id>/aliases/<slug:alias>/delete",
+      "methods": ["POST"],
+      "handler": "_r_aliases_delete",
+      "required_permission": "plugin.training-core.model.admin",
+      "description_i18n": {
+        "zh-CN": "删除模型别名。",
+        "en": "Deletes a model alias."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "response_schema": {
+        "$ref": "#/$defs/deleted_response"
+      }
+    },
+    {
+      "path": "model-versions/<uuid:version_id>/signature",
+      "methods": ["POST"],
+      "handler": "_r_signature_set",
+      "required_permission": "plugin.training-core.model.write",
+      "description_i18n": {
+        "zh-CN": "创建或更新模型版本签名。",
+        "en": "Creates or updates a model version signature."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/signature_field" }
+          },
+          "outputs": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/signature_field" }
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {
+              "type": ["string", "number", "integer", "boolean", "object", "array", "null"]
+            }
+          },
+          "examples_artifact_id": { "$ref": "#/$defs/optional_uuid" }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/signature_response"
+      }
+    },
+    {
+      "path": "model-versions/<uuid:version_id>/card",
+      "methods": ["POST"],
+      "handler": "_r_card_set",
+      "required_permission": "plugin.training-core.model.write",
+      "description_i18n": {
+        "zh-CN": "创建或更新模型卡片。",
+        "en": "Creates or updates a model card."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "body_md": { "type": "string", "maxLength": 50000 },
+          "risks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "intended_use": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "limitations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/card_response"
+      }
+    },
+    {
+      "path": "promotion-requests/<uuid:request_id>/approve",
+      "methods": ["POST"],
+      "handler": "_r_promotions_approve",
+      "required_permission": "plugin.training-core.model.admin",
+      "description_i18n": {
+        "zh-CN": "审批通过模型晋级请求并执行 stage 转换。",
+        "en": "Approves a model promotion request and applies the stage transition."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "approval_token": { "type": "string", "maxLength": 200 }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/promotion_request_response"
+      }
+    },
+    {
+      "path": "promotion-requests/<uuid:request_id>/reject",
+      "methods": ["POST"],
+      "handler": "_r_promotions_reject",
+      "required_permission": "plugin.training-core.model.admin",
+      "description_i18n": {
+        "zh-CN": "拒绝模型晋级请求。",
+        "en": "Rejects a model promotion request."
+      },
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "reason": { "type": "string", "maxLength": 5000 }
+        }
+      },
+      "response_schema": {
+        "$ref": "#/$defs/promotion_request_response"
+      }
+    }
+  ],
+  "$defs": {
+    "alias_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "registered_model_id",
+        "project_id",
+        "alias",
+        "version_id",
+        "updated_by_user_id"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "registered_model_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "alias": { "$ref": "#/$defs/model_alias" },
+        "version_id": { "$ref": "#/$defs/uuid" },
+        "updated_by_user_id": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "card_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version_id", "project_id", "body_md", "risks", "intended_use", "limitations"],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "version_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "body_md": { "type": "string" },
+        "risks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "intended_use": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "updated_by_user_id": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "deleted_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deleted"],
+      "properties": {
+        "deleted": { "type": "boolean", "const": true }
+      }
+    },
+    "model_alias": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,99}$"
+    },
+    "model_stage": {
+      "type": "string",
+      "enum": ["none", "dev", "staging", "prod", "archived"]
+    },
+    "model_status": {
+      "type": "string",
+      "enum": ["draft", "pending_review", "approved", "rejected", "archived"]
+    },
+    "model_version_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "registered_model_id",
+        "project_id",
+        "version",
+        "status",
+        "stage"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "registered_model_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "version": { "type": "integer", "minimum": 1 },
+        "source_run_id": { "type": "string" },
+        "source_job_id": { "type": "string" },
+        "source_artifact_id": { "type": "string" },
+        "source_model_version_id": { "type": "string" },
+        "status": { "$ref": "#/$defs/model_status" },
+        "stage": { "$ref": "#/$defs/model_stage" },
+        "description": { "type": "string" },
+        "object_key": { "type": "string" },
+        "lineage": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "created_by_user_id": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "nullable_datetime": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "optional_uuid": {
+      "type": ["string", "null"],
+      "format": "uuid"
+    },
+    "promotion_request_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version_id",
+        "registered_model_id",
+        "project_id",
+        "from_stage",
+        "to_stage",
+        "state",
+        "reason",
+        "requested_by_user_id",
+        "approved_by_user_id"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "version_id": { "$ref": "#/$defs/uuid" },
+        "registered_model_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "from_stage": { "$ref": "#/$defs/model_stage" },
+        "to_stage": { "$ref": "#/$defs/model_stage" },
+        "state": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected", "expired", "unavailable"]
+        },
+        "reason": { "type": "string" },
+        "requested_by_user_id": { "type": "integer", "minimum": 0 },
+        "approved_by_user_id": { "type": "integer", "minimum": 0 },
+        "approval_id": { "type": "string" },
+        "idempotency_key": { "type": "string" },
+        "resolved_at": { "$ref": "#/$defs/nullable_datetime" },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "signature_field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "dtype"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "dtype": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "shape": {
+          "type": "array",
+          "items": { "type": ["integer", "string", "null"] }
+        },
+        "description": { "type": "string", "maxLength": 1000 }
+      }
+    },
+    "signature_response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version_id", "project_id", "inputs", "outputs", "params"],
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "version_id": { "$ref": "#/$defs/uuid" },
+        "project_id": { "$ref": "#/$defs/uuid" },
+        "inputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/signature_field" }
+        },
+        "outputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/signature_field" }
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "examples_artifact_id": { "type": "string" },
+        "created_by_user_id": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "#/$defs/nullable_datetime" },
+        "updated_at": { "$ref": "#/$defs/nullable_datetime" }
+      }
+    },
+    "uuid": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

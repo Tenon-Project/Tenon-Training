@@ -1,0 +1,95 @@
+{
+  "name": "tenon-workspace-control",
+  "displayName": "%extension.displayName%",
+  "description": "%extension.description%",
+  "version": "0.1.0",
+  "publisher": "tenon",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.104.0"
+  },
+  "categories": ["Other"],
+  "extensionKind": ["workspace"],
+  "activationEvents": [
+    "onCommand:workspace.prepareStop",
+    "onCommand:workspace.endWorkspace",
+    "onCommand:workspace.openWorkspaceDashboard",
+    "onCommand:workspace.openTrainingProject",
+    "onCommand:workspace.submitTraining",
+    "onCommand:workspace.openTrainingJob",
+    "onCommand:workspace.reportActivity",
+    "onCommand:workspace.getDirtySummary",
+    "workspaceContains:.git",
+    "*"
+  ],
+  "main": "./dist/extension.js",
+  "l10n": "./l10n",
+  "contributes": {
+    "configuration": {
+      "title": "%configuration.title%",
+      "properties": {
+        "tenonWorkspace.trainingDefaults": {
+          "type": "object",
+          "default": {},
+          "description": "%config.trainingDefaults.description%"
+        },
+        "tenonWorkspace.stopNotice.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.stopNotice.enabled.description%"
+        }
+      }
+    },
+    "commands": [
+      {"command": "workspace.prepareStop", "title": "%command.prepareStop.title%"},
+      {"command": "workspace.endWorkspace", "title": "%command.endWorkspace.title%", "icon": "$(stop-circle)"},
+      {"command": "workspace.openWorkspaceDashboard", "title": "%command.openWorkspaceDashboard.title%", "icon": "$(dashboard)"},
+      {"command": "workspace.openTrainingProject", "title": "%command.openTrainingProject.title%", "icon": "$(flask)"},
+      {"command": "workspace.submitTraining", "title": "%command.submitTraining.title%", "icon": "$(cloud-upload)"},
+      {"command": "workspace.openTrainingJob", "title": "%command.openTrainingJob.title%"},
+      {"command": "workspace.reportActivity", "title": "%command.reportActivity.title%"},
+      {"command": "workspace.getDirtySummary", "title": "%command.getDirtySummary.title%"}
+    ],
+    "menus": {
+      "commandPalette": [
+        {"command": "workspace.prepareStop", "when": "true"},
+        {"command": "workspace.endWorkspace", "when": "true"},
+        {"command": "workspace.openWorkspaceDashboard", "when": "true"},
+        {"command": "workspace.openTrainingProject", "when": "true"},
+        {"command": "workspace.submitTraining", "when": "true"},
+        {"command": "workspace.openTrainingJob", "when": "true"},
+        {"command": "workspace.reportActivity", "when": "true"},
+        {"command": "workspace.getDirtySummary", "when": "true"}
+      ],
+      "view/title": [
+        {
+          "command": "workspace.submitTraining",
+          "when": "view == workbench.explorer.fileView",
+          "group": "navigation@10"
+        }
+      ],
+      "view/item/context": [
+        {"command": "workspace.submitTraining", "when": "view == tenonWorkspace.control && viewItem == training-submit", "group": "inline"}
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {"id": "tenonWorkspace", "title": "Tenon 工作区", "icon": "media/workspace-control.svg"}
+      ]
+    },
+    "views": {
+      "tenonWorkspace": [
+        {"id": "tenonWorkspace.control", "name": "训练与运行控制"}
+      ]
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "check": "tsc -p ./ --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.96.0",
+    "typescript": "^5.7.2"
+  }
+}

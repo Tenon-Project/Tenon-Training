@@ -1,0 +1,447 @@
+"""monitor — 容器状态轮询 + 日志流转（worker tick 模式）。
+
+Architecture
+============
+
+沙箱禁止 ``threading``，所以无法用后台守护线程；改用 worker tick 模式：
+
+- 每个 launched ExecHandle 注册到已声明的活动执行命名空间
+- 周期 worker handler ``training_runner_docker.monitor_tick``（5s）从集合
+  里读出所有 handle_id，对每个调用 ``poll_once_for_handle``
+- 单次 poll 同步 inspect + logs + flush + 事件；命中终态时从集合移除
+- cleanup 时也从集合移除（重复 remove 是 idempotent）
+
+测试约定：
+- ``poll_once_for_handle(handle_id, deps)`` 可独立调用；不依赖 worker scheduler
+- 注入 ``MonitorDeps`` 提供 inspect/logs/publish/save_state seam
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Callable, Optional
+
+from src.plugin_sdk import Log
+
+
+STATE_PREPARING = "preparing"
+STATE_RUNNING = "running"
+STATE_PAUSED = "paused"
+STATE_COMPLETED = "completed"
+STATE_FAILED = "failed"
+STATE_KILLED = "killed"
+
+TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_KILLED})
+
+DEFAULT_POLL_INTERVAL_SECONDS = 5
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
+
+# 终态事件里携带的日志尾部长度。Core 的故障归因（FAULT_PATTERNS）只读事件
+# 载荷，不带尾部时所有基于 stderr 关键词的规则都无法命中，用户只能看到
+# 泛化的 nonzero_exit。
+LOG_TAIL_MAX_BYTES = 2048
+
+
+def add_active_exec(handle_id: str) -> None:
+    from . import state_cache
+    state_cache.add_active_exec(handle_id)
+
+
+def remove_active_exec(handle_id: str) -> None:
+    from . import state_cache
+    state_cache.remove_active_exec(handle_id)
+
+
+def list_active_execs() -> list:
+    from . import state_cache
+    return state_cache.list_active_execs()
+
+
+@dataclass
+class MonitorDeps:
+    docker_inspect: Callable[[str, str], dict]
+    docker_logs: Callable[[str, str, int, int], dict]
+    publish_event: Callable[[str, dict], None]
+    flush_stdout: Callable[[bytes], None]
+    flush_stderr: Callable[[bytes], None]
+    maybe_flush_buffers: Callable[[], list]
+    save_state: Callable[[str], None]
+    flush_terminal_buffers: Callable[[], list] | None = None
+    # 可选的容器资源快照；仅在心跳点调用一次，缺失时心跳退化为原载荷。
+    docker_stats: Callable[[str, str], dict] | None = None
+    clock: Callable[[], float] = time.monotonic
+    # 审计写入（action_id, module, content）；缺失时状态转换不落审计。
+    write_audit: Callable[[str, str, str], None] | None = None
+
+
+@dataclass
+class MonitorContext:
+    job_id: str
+    handle_id: str
+    node_uuid: str
+    container_id: str
+    started_at_ms: int
+    last_state: str = STATE_PREPARING
+    last_heartbeat_ts: float = 0.0
+    stdout_offset_local: int = 0
+    stderr_offset_local: int = 0
+    # 最近一次 stats 归一后的资源用量，随心跳上报。
+    last_resource: dict | None = None
+
+
+def poll_once(ctx: MonitorContext, deps: MonitorDeps,
+              *, heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS) -> dict:
+    """单次轮询。更新 ctx；返回 {state, exit_code, transitions, log_flush_results, heartbeat_emitted}."""
+    outcome = {
+        "state": ctx.last_state,
+        "exit_code": None,
+        "transitions": [],
+        "log_flush_results": [],
+        "heartbeat_emitted": False,
+        "terminal_committed": False,
+    }
+    try:
+        inspect = deps.docker_inspect(ctx.node_uuid, ctx.container_id) or {}
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] inspect failed for "
+                    f"container={ctx.container_id}: {exc}")
+        return outcome
+
+    new_state, exit_code = _parse_inspect_state(inspect)
+    outcome["state"] = new_state
+    outcome["exit_code"] = exit_code
+
+    try:
+        logs = deps.docker_logs(
+            ctx.node_uuid, ctx.container_id,
+            ctx.stdout_offset_local, ctx.stderr_offset_local,
+        ) or {}
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] logs fetch failed for "
+                    f"container={ctx.container_id}: {exc}")
+        if new_state in TERMINAL_STATES:
+            return outcome
+        logs = {}
+
+    stdout_data = logs.get("stdout") or b""
+    stderr_data = logs.get("stderr") or b""
+    if stdout_data:
+        deps.flush_stdout(stdout_data)
+        ctx.stdout_offset_local += len(stdout_data)
+    if stderr_data:
+        deps.flush_stderr(stderr_data)
+        ctx.stderr_offset_local += len(stderr_data)
+
+    try:
+        flush = deps.flush_terminal_buffers if new_state in TERMINAL_STATES and logs.get("has_more") is not True and deps.flush_terminal_buffers is not None else deps.maybe_flush_buffers
+        flush_results = flush() or []
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] log buffer flush failed: {exc}")
+        if new_state in TERMINAL_STATES:
+            return outcome
+        flush_results = []
+    outcome["log_flush_results"] = list(flush_results)
+    for r in flush_results:
+        if r:
+            _emit_artifact_ready(ctx, deps, r)
+
+    if new_state in TERMINAL_STATES and logs.get("has_more") is True:
+        return outcome
+
+    if new_state != ctx.last_state or new_state in TERMINAL_STATES:
+        outcome["transitions"].append((ctx.last_state, new_state))
+        if _emit_state_changed(ctx, deps, new_state, exit_code,
+                finished_at=_container_finished_at(inspect, ctx) if new_state in TERMINAL_STATES else 0,
+                stdout_tail=_log_tail_text(stdout_data) if new_state in TERMINAL_STATES else '',
+                stderr_tail=_log_tail_text(stderr_data) if new_state in TERMINAL_STATES else ''):
+            ctx.last_state = new_state
+            outcome["terminal_committed"] = new_state in TERMINAL_STATES
+
+    now = deps.clock()
+    if (new_state == STATE_RUNNING
+            and now - ctx.last_heartbeat_ts >= heartbeat_interval_seconds):
+        # 每次只取一次 stats 快照（与心跳同频，约 30s），失败不影响心跳本身。
+        ctx.last_resource = _sample_container_resource(ctx, deps) if deps.docker_stats else None
+        _emit_heartbeat(ctx, deps)
+        ctx.last_heartbeat_ts = now
+        outcome["heartbeat_emitted"] = True
+
+    return outcome
+
+
+def _log_tail_text(data: bytes) -> str:
+    """把日志字节流截成尾部文本，供终态事件携带。
+
+    只保留最后 ``LOG_TAIL_MAX_BYTES`` 字节：故障原因在日志尾部，全量会撑大
+    事件载荷并随 outbox 落库。解码用 replace，避免非法字节让事件发布失败。
+
+    Args:
+        data: 本次轮询读到的日志字节。
+
+    Returns:
+        尾部文本；无内容时返回空串。
+    """
+    if not data:
+        return ''
+    return data[-LOG_TAIL_MAX_BYTES:].decode('utf-8', errors='replace')
+
+
+def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps,
+                        new_state: str, exit_code, *, finished_at: int | None = None,
+                        stdout_tail: str = '', stderr_tail: str = '') -> bool:
+    payload = {
+        "handle_id": ctx.handle_id,
+        "job_id": ctx.job_id,
+        "runner_kind": "docker",
+        "state": new_state,
+        # CPU 任务零 GPU 分配，终态节点归属依赖此字段回填运行节点。
+        "node_uuid": ctx.node_uuid,
+        "started_at": ctx.started_at_ms // 1000 if ctx.started_at_ms else 0,
+        "finished_at": (finished_at if finished_at is not None else int(time.time())) if new_state in TERMINAL_STATES else 0,
+        "exit_code": exit_code if new_state in TERMINAL_STATES else None,
+        "ts": int(time.time() * 1000),
+    }
+    # 终态附带日志尾部，使 Core 的故障归因规则（缺数据集、显存不足、依赖安装
+    # 失败等）能在事件语料上命中，而不是只报一个泛化的退出码。
+    if new_state in TERMINAL_STATES:
+        if stdout_tail:
+            payload["stdout_tail"] = stdout_tail
+        if stderr_tail:
+            payload["stderr_tail"] = stderr_tail
+    try:
+        deps.publish_event("runner.exec.state_changed", payload)
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] publish state_changed failed: {exc}")
+        return False
+    try:
+        deps.save_state(new_state)
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] save_state failed: {exc}")
+        return False
+    # 状态转换审计：只记 handle/job/状态与退出码，不含容器内命令原文。
+    if deps.write_audit is not None:
+        try:
+            deps.write_audit(
+                "runner.docker.state_change",
+                "TrainingRunnerDocker",
+                (
+                    f"handle={ctx.handle_id} job={ctx.job_id} state={new_state} "
+                    f"exit_code={payload.get('exit_code')}"
+                ),
+            )
+        except Exception as exc:
+            # 审计失败不得影响状态机推进。
+            Log.warning(f"[training-runner-docker] audit state_change failed: {exc}")
+    return True
+
+
+def _container_finished_at(inspect: dict, ctx: MonitorContext) -> int:
+    now = int(time.time())
+    state = inspect.get('State')
+    raw = state.get('FinishedAt') if isinstance(state, dict) else inspect.get('finished_at')
+    try:
+        if type(raw) is str and len(raw) <= 64:
+            parsed = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+            value = int(parsed.timestamp()) if parsed.tzinfo is not None else 0
+        else:
+            value = raw if type(raw) is int else 0
+        if max(1, ctx.started_at_ms // 1000 - 5) <= value <= now:
+            return value
+    except (ValueError, OverflowError, OSError):
+        pass
+    return now
+
+
+def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
+    payload = {
+        "handle_id": ctx.handle_id,
+        "job_id": ctx.job_id,
+        "ts": int(time.time() * 1000),
+    }
+    if ctx.last_resource:
+        payload["resource"] = ctx.last_resource
+    try:
+        deps.publish_event("runner.exec.heartbeat", payload)
+    except Exception as exc:
+        Log.debug(f"[training-runner-docker] heartbeat publish failed: {exc}")
+
+
+def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps) -> dict | None:
+    """获取一次容器资源快照并归一为上报字段。
+
+    ``docker stats`` 单次快照自带 ``precpu_stats``，可直接用同一响应的前后
+    计数差分算出 CPU 百分比，无需跨轮保存状态。
+    """
+    stats_fn = deps.docker_stats
+    if stats_fn is None:
+        return None
+    try:
+        stats = stats_fn(ctx.node_uuid, ctx.container_id) or {}
+    except Exception as exc:
+        Log.debug(f"[training-runner-docker] stats unavailable for {ctx.container_id}: {exc}")
+        return None
+    if not isinstance(stats, dict) or not stats:
+        return None
+
+    cpu_usage_pct = _cpu_usage_percent(stats)
+    memory = stats.get("memory_stats")
+    memory_used_bytes = None
+    memory_limit_bytes = None
+    if isinstance(memory, dict):
+        limit = _finite_number(memory.get("limit"))
+        usage = _finite_number(memory.get("usage"))
+        if usage is not None:
+            # 与 docker CLI 一致：扣掉 page cache 才是实际进程占用。
+            cache = _finite_number((memory.get("stats") or {}).get("cache")) if isinstance(
+                memory.get("stats"), dict,
+            ) else None
+            memory_used_bytes = max(0.0, usage - (cache or 0.0))
+        if limit is not None and limit > 0:
+            memory_limit_bytes = limit
+    if cpu_usage_pct is None and memory_used_bytes is None:
+        return None
+    return {
+        "cpu_usage_pct": cpu_usage_pct,
+        "memory_used_bytes": memory_used_bytes,
+        "memory_limit_bytes": memory_limit_bytes,
+        "source": "docker",
+    }
+
+
+def _cpu_usage_percent(stats: dict) -> float | None:
+    """按 docker 官方公式从 cpu_stats/precpu_stats 计算使用率。"""
+    current = stats.get("cpu_stats")
+    previous = stats.get("precpu_stats")
+    if not isinstance(current, dict) or not isinstance(previous, dict):
+        return None
+    cpu_total = _finite_number(
+        (current.get("cpu_usage") or {}).get("total_usage")
+        if isinstance(current.get("cpu_usage"), dict) else None
+    )
+    pre_total = _finite_number(
+        (previous.get("cpu_usage") or {}).get("total_usage")
+        if isinstance(previous.get("cpu_usage"), dict) else None
+    )
+    system_total = _finite_number(current.get("system_cpu_usage"))
+    pre_system_total = _finite_number(previous.get("system_cpu_usage"))
+    if None in (cpu_total, pre_total, system_total, pre_system_total):
+        return None
+    cpu_delta = cpu_total - pre_total
+    system_delta = system_total - pre_system_total
+    if system_delta <= 0 or cpu_delta < 0:
+        return None
+    online_cpus = current.get("online_cpus")
+    if isinstance(online_cpus, bool) or not isinstance(online_cpus, int) or online_cpus <= 0:
+        per_cpu = (current.get("cpu_usage") or {}).get("percpu_usage")
+        online_cpus = len(per_cpu) if isinstance(per_cpu, list) and per_cpu else 1
+    return cpu_delta / system_delta * online_cpus * 100.0
+
+
+def _finite_number(value) -> float | None:
+    """把输入归一为有限浮点数，否则返回 ``None``。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _emit_artifact_ready(ctx: MonitorContext, deps: MonitorDeps, flush_meta: dict) -> None:
+    try:
+        deps.publish_event("runner.exec.artifact_ready", {
+            "handle_id": ctx.handle_id,
+            "job_id": ctx.job_id,
+            "kind": f"log/{flush_meta.get('stream', '')}",
+            "s3_key": flush_meta.get("object_key", ""),
+            "size": flush_meta.get("size", 0),
+            "offset": flush_meta.get("offset", 0),
+            "ts": int(time.time() * 1000),
+        })
+    except Exception as exc:
+        Log.debug(f"[training-runner-docker] artifact_ready publish failed: {exc}")
+
+
+def _parse_inspect_state(inspect: dict) -> tuple[str, Optional[int]]:
+    """Parse (state, exit_code) from docker inspect output."""
+    if not isinstance(inspect, dict):
+        return STATE_PREPARING, None
+    direct_state = inspect.get("state")
+    if isinstance(direct_state, str):
+        return _normalize_state(direct_state, inspect.get("exit_code"), inspect.get("oom_killed"))
+    state_dict = inspect.get("State") or {}
+    if not isinstance(state_dict, dict):
+        return STATE_PREPARING, None
+    raw = str(state_dict.get("Status") or "").lower()
+    return _normalize_state(raw, state_dict.get("ExitCode"), state_dict.get("OOMKilled"))
+
+
+def _normalize_state(raw: str, exit_code, oom_killed) -> tuple[str, Optional[int]]:
+    raw = str(raw or "").lower()
+    if raw in ("created", "preparing"):
+        return STATE_PREPARING, None
+    if raw in ("running", "restarting"):
+        return STATE_RUNNING, None
+    if raw == STATE_COMPLETED:
+        return STATE_COMPLETED, _coerce_int(exit_code, 0)
+    if raw == STATE_FAILED:
+        return STATE_FAILED, _coerce_int(exit_code, 1)
+    if raw == "paused":
+        return STATE_PAUSED, None
+    if raw in ("exited", "dead", "removing"):
+        ec = _coerce_int(exit_code, 0)
+        if oom_killed:
+            return STATE_KILLED, ec
+        if ec == 0:
+            return STATE_COMPLETED, ec
+        if ec in (137, 143):
+            return STATE_KILLED, ec
+        return STATE_FAILED, ec
+    if raw == "killed":
+        return STATE_KILLED, _coerce_int(exit_code, 137)
+    return STATE_PREPARING, None
+
+
+def _coerce_int(value, default=0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def reset_registry() -> None:
+    """测试 seam：清空 active execs set（向后兼容老 API 名）。"""
+    from . import state_cache
+    try:
+        state_cache.clear_active_execs()
+    except RuntimeError:
+        # 未绑定 SDK 运行时的纯函数测试没有可清理的宿主缓存。
+        pass
+
+
+__all__ = [
+    "MonitorDeps",
+    "MonitorContext",
+    "poll_once",
+    "STATE_PREPARING",
+    "STATE_RUNNING",
+    "STATE_PAUSED",
+    "STATE_COMPLETED",
+    "STATE_FAILED",
+    "STATE_KILLED",
+    "TERMINAL_STATES",
+    "add_active_exec",
+    "remove_active_exec",
+    "list_active_execs",
+    "reset_registry",
+    "_parse_inspect_state",
+    "DEFAULT_POLL_INTERVAL_SECONDS",
+    "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
+]

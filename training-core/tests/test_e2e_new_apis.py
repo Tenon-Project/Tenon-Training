@@ -1,0 +1,955 @@
+"""端到端：通过 service 层走完整数据流，验证新增的 5 个功能（B1-B5）可用。
+
+覆盖：
+1. 数据集版本列表 (B1)
+2. 环境预设版本列表 (B2)
+3. 数据集 prepare-upload + commit-upload web 直传，以及 SFTP/Git S3存储 临时账号直传 (B3)
+4. 项目成员列表 (B4)
+5. 项目成员角色更新 (B5)
+"""
+from __future__ import annotations
+
+import uuid
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from django.test import TestCase
+
+import training_core_test_factories as F
+
+
+@pytest.fixture
+def actor():
+    from backend.dtos import ActorContext
+    pool = F.make_user_pool(user_id=1001, total='1000')
+    return ActorContext(user_id=1001, username='e2e-user', is_superuser=True)
+
+
+@pytest.fixture
+def project(actor):
+    return F.make_project(owner_user_id=actor.user_id, pool_total='100')
+
+
+@pytest.fixture(autouse=True)
+def declared_project_plugin(monkeypatch):
+    plugin = F.bind_declared_worker_plugin(monkeypatch)
+    from backend.services import dataset
+
+    monkeypatch.setattr(dataset, '_data', lambda: plugin.ctx.data)
+    return plugin
+
+
+@pytest.mark.django_db(transaction=True)
+def test_dataset_version_with_manifest_enqueues_index_worker(actor, project, monkeypatch):
+    import backend as training_backend
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def __init__(self):
+            self.enqueued = []
+
+        def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
+            self.enqueued.append((queue, task_type, dict(payload), idempotency_key))
+            return 'task-dataset-index'
+
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(FakePlugin()))
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: plugin)
+
+    with TestCase.captureOnCommitCallbacks(execute=True):
+        version = ds.create_dataset(
+            actor,
+            project_id=str(project.id),
+            name='ds-index-queue',
+            version='v1',
+            content_hash='e' * 64,
+            manifest_object_key=f'datasets/{project.id}/queued/v1/dataset-manifest.json',
+            total_size_bytes=3,
+        )
+
+    assert plugin.enqueued
+    queue, task_type, payload, idem = plugin.enqueued[0]
+    assert queue == 'default'
+    assert task_type == ds.DATASET_INDEX_TASK_TYPE
+    assert payload['version_id'] == version.id
+    assert payload['manifest_object_key'].endswith('/dataset-manifest.json')
+    assert idem.startswith(f'dataset-index:{version.id}:')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b1_list_dataset_versions(actor, project):
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-1', version='v1',
+        content_hash='a' * 64, total_size_bytes=100,
+    )
+    v2 = ds.create_dataset_version(
+        actor, dataset_id=v1.dataset_id, version='v2',
+        content_hash='b' * 64, total_size_bytes=200,
+    )
+
+    versions = list(ds.list_dataset_versions(actor, v1.dataset_id))
+    assert len(versions) == 2
+    versions_by_v = {v.version: v for v in versions}
+    assert 'v1' in versions_by_v and 'v2' in versions_by_v
+
+
+@pytest.mark.django_db(transaction=True)
+def test_dataset_file_preview_returns_presigned_url_without_backend_stream(actor, project, monkeypatch):
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def __init__(self):
+            self.presigned_keys = []
+            self.read_called = False
+
+        def host_storage_presigned_get(self, key, *, expires_seconds):
+            self.presigned_keys.append((key, expires_seconds))
+            return f'http://s3:9000/file-distribution/plugin/training-core/{key}?X-Amz-SignedHeaders=host'
+
+        def host_storage_read(self, key, *, max_bytes=None):
+            self.read_called = True
+            raise AssertionError('文件预览接口不应通过后端读取对象内容')
+
+    import backend as training_backend
+    plugin = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: plugin)
+
+    version = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-presigned-preview', version='v1',
+        content_hash='1' * 64, total_size_bytes=11,
+    )
+    DatasetFile = F.get_model('DatasetFile')
+    DatasetFile.objects.create(
+        id=uuid.uuid4(),
+        version_id=version.id,
+        path='images/a.txt',
+        blob_hash='a' * 64,
+        size_bytes=11,
+        mime_type='text/plain',
+        is_symlink=False,
+        link_target='',
+    )
+
+    result = ds.get_version_file(actor, version.id, 'images/a.txt')
+
+    assert result['mode'] == 'presigned'
+    assert result['presigned_url'].startswith('http://s3:9000/')
+    assert result['created_at']
+    assert plugin.presigned_keys == [(ds._cas_object_key('a' * 64), 600)]
+    assert plugin.read_called is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reserve_dataset_allows_first_committed_version(actor, project, monkeypatch):
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def host_storage_head(self, key):
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=5,
+                content_type='application/octet-stream',
+                etag='"1234567890abcdef1234567890abcdef"',
+                last_modified=123456,
+            )
+
+    import backend as training_backend
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(FakePlugin()))
+
+    reserved = ds.reserve_dataset(actor, project_id=str(project.id), name='ds-reserved')
+    assert reserved['name'] == 'ds-reserved'
+
+    v1 = ds.commit_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=reserved['id'],
+        version='v1',
+        upload_type='web',
+        manifest_object_key=f"datasets/{project.id}/{reserved['id']}/v1/data.bin",
+        total_size_bytes=5,
+    )
+    assert v1.dataset_id == reserved['id']
+    assert v1.version == 'v1'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b2_list_preset_versions(actor, project, monkeypatch):
+    from backend.services import envpreset as ep
+    F.bind_declared_worker_plugin(monkeypatch)
+
+    v1 = ep.create_env_preset(
+        actor, project_id=str(project.id), name='preset-1', kind='docker',
+        spec_json={'image': 'pytorch/pytorch:2.0'}, idempotency_key=str(uuid.uuid4()),
+    )
+    v2 = ep.create_env_preset_version(
+        actor, preset_id=v1.preset_id, kind='docker',
+        spec_json={'image': 'pytorch/pytorch:2.1'}, idempotency_key=str(uuid.uuid4()),
+    )
+
+    versions = list(ep.list_preset_versions(actor, v1.preset_id).records)
+    assert len(versions) == 2
+    assert [version.version for version in versions] == [2, 1]
+    images = {v.spec_json.get('image') for v in versions}
+    assert 'pytorch/pytorch:2.0' in images
+    assert 'pytorch/pytorch:2.1' in images
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_prepare_upload_web_normalizes_storage_port_result(actor, project, monkeypatch):
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def host_storage_presigned_put(self, **kwargs):
+            return SimpleNamespace(
+                url='http://localhost:9000/tenon/plugin/training-core/datasets/demo.bin?signature=ok',
+                headers=(('Content-Type', kwargs['content_type']),),
+                fields=(),
+                expires_at=123456,
+                object_key='plugin/training-core/datasets/demo.bin',
+                max_size_bytes=kwargs['max_size_bytes'],
+                content_type=kwargs['content_type'],
+            )
+
+        def host_storage_head(self, key):
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=42,
+                content_type='application/octet-stream',
+                etag='"1234567890abcdef1234567890abcdef"',
+                last_modified=123456,
+            )
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-web', version='v1',
+        content_hash='2' * 64,
+    )
+    import backend as training_backend
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(FakePlugin()))
+
+    info = ds.prepare_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type='web', file_name='data.bin',
+        content_type='application/octet-stream',
+    )
+
+    assert info['upload_type'] == 'web'
+    assert info['presigned_put_url'].startswith('http://localhost:9000/')
+    assert info['object_key'] == f'datasets/{project.id}/{v1.dataset_id}/v2/data.bin'
+
+    v2 = ds.commit_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type='web',
+        manifest_object_key=info['object_key'],
+        total_size_bytes=42,
+    )
+    assert v2.content_hash.startswith('1234567890abcdef1234567890abcdef')
+    assert len(v2.content_hash) == 64
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_upload_prepares_chunks_completes_manifest_and_indexes(actor, project, monkeypatch):
+    from backend.dtos import DatasetUploadFileSpec
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def __init__(self):
+            self.objects: dict[str, bytes] = {}
+            self.presigned_keys: list[str] = []
+
+        def _key(self, key: str) -> str:
+            prefix = 'plugin/training-core/'
+            return key[len(prefix):] if key.startswith(prefix) else key
+
+        def host_storage_presigned_put(self, **kwargs):
+            key = kwargs['key']
+            self.presigned_keys.append(key)
+            return SimpleNamespace(
+                url=f'http://localhost:9000/tenon/plugin/training-core/{key}?signature=ok',
+                headers=(('Content-Type', kwargs['content_type']),),
+                fields=(),
+                expires_at=123456,
+                object_key=f'plugin/training-core/{key}',
+                max_size_bytes=kwargs['max_size_bytes'],
+                content_type=kwargs['content_type'],
+            )
+
+        def host_storage_head(self, key):
+            key = self._key(key)
+            if key not in self.objects:
+                return None
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=len(self.objects[key]),
+                content_type='application/octet-stream',
+                etag='etag',
+                last_modified=123456,
+            )
+
+        def host_storage_read(self, key, *, max_bytes=None):
+            key = self._key(key)
+            payload = self.objects[key]
+            if max_bytes is not None and len(payload) > max_bytes:
+                raise RuntimeError('too large')
+            return payload
+
+        def host_storage_write(self, key, data, *, content_type):
+            key = self._key(key)
+            self.objects[key] = bytes(data)
+
+        def host_storage_compose(self, destination_key, sources, *, content_type):
+            self.objects[self._key(destination_key)] = b''.join(
+                self.objects[self._key(source.get('key'))] for source in sources
+            )
+
+        def host_storage_sha256(self, key):
+            import hashlib
+            key = self._key(key)
+            return hashlib.sha256(self.objects[key]).hexdigest()
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-dir', version='v1',
+        content_hash='6' * 64,
+    )
+    fake = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: fake)
+
+    large_payload = b'x' * (8 * 1024 * 1024 + 9)
+    files = [
+        DatasetUploadFileSpec(path='images/a.txt', size_bytes=3, content_type='text/plain'),
+        DatasetUploadFileSpec(path='labels/b.txt', size_bytes=4, content_type='text/plain'),
+        DatasetUploadFileSpec(path='大文件/train.csv', size_bytes=len(large_payload), content_type='text/csv'),
+    ]
+    session = ds.prepare_directory_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        files=files,
+    )
+    assert session['upload_mode'] == 'directory'
+    assert len(session['files']) == 3
+
+    for item, payload in zip(files, (b'abc', b'defg', large_payload)):
+        chunk_info = ds.prepare_directory_file_upload(
+            actor,
+            project_id=str(project.id),
+            dataset_id=v1.dataset_id,
+            version='v2',
+            session_id=session['session_id'],
+            path=item.path,
+            size_bytes=item.size_bytes,
+            content_type=item.content_type,
+        )
+        assert chunk_info['chunks'][0]['presigned_put_url'].startswith('http://localhost:9000/')
+        if item.path == '大文件/train.csv':
+            assert len(chunk_info['chunks']) == 2
+        for index, chunk in enumerate(chunk_info['chunks']):
+            start = index * chunk_info['chunk_size_bytes']
+            fake.objects[fake._key(chunk['object_key'])] = payload[start:start + chunk_info['chunk_size_bytes']]
+
+    completed = ds.complete_directory_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        session_id=session['session_id'],
+        files=files,
+    )
+    assert completed['manifest_object_key'].endswith('/dataset-manifest.json')
+    assert completed['content_hash'] and len(completed['content_hash']) == 64
+    assert completed['total_size_bytes'] == 7 + len(large_payload)
+
+    v2 = ds.commit_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        upload_type='web',
+        manifest_object_key=completed['manifest_object_key'],
+        total_size_bytes=completed['total_size_bytes'],
+        content_hash=completed['content_hash'],
+    )
+    tree = ds.list_version_tree(actor, v2.id, recursive=True)
+    assert {row['path'] for row in tree} == {'images/a.txt', 'labels/b.txt', '大文件/train.csv'}
+    assert all(row['blob_hash'] for row in tree)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_directory_presign_failure_is_retryable_without_exposing_storage_details(actor, project, monkeypatch):
+    from backend.exceptions import UpstreamUnavailable
+    from backend.services import dataset as ds
+
+    dataset = ds.reserve_dataset(actor, project_id=str(project.id), name='storage-outage')
+
+    class UnavailableStorage:
+        def host_storage_head(self, _key):
+            return None
+
+        def host_storage_presigned_put(self, **_kwargs):
+            raise RuntimeError('http://private-user:private-password@storage.internal:9000')
+
+    storage = F.bind_sdk_context(UnavailableStorage())
+    monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: storage)
+    with pytest.raises(UpstreamUnavailable) as failure:
+        ds.prepare_directory_file_upload(actor, project_id=str(project.id), dataset_id=dataset['id'],
+            version='v1', session_id='a' * 32, path='sample.csv', size_bytes=12, content_type='text/csv')
+    assert failure.value.http_status == 503
+    assert failure.value.code == 'training.upstream_unavailable'
+    assert str(failure.value) == '对象存储暂不可用，请稍后重试'
+    assert 'private-password' not in str(failure.value)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_upload_skips_file_when_sha256_matches_cas(actor, project, monkeypatch):
+    from backend.dtos import DatasetUploadFileSpec
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def __init__(self):
+            self.objects: dict[str, bytes] = {}
+            self.presigned_count = 0
+
+        def _key(self, key: str) -> str:
+            prefix = 'plugin/training-core/'
+            return key[len(prefix):] if key.startswith(prefix) else key
+
+        def host_storage_presigned_put(self, **kwargs):
+            self.presigned_count += 1
+            raise AssertionError('秒传命中不应生成分块上传 URL')
+
+        def host_storage_head(self, key):
+            key = self._key(key)
+            if key not in self.objects:
+                return None
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=len(self.objects[key]),
+                content_type='application/octet-stream',
+                etag='etag',
+                last_modified=123456,
+            )
+
+        def host_storage_read(self, key, *, max_bytes=None):
+            key = self._key(key)
+            payload = self.objects[key]
+            if max_bytes is not None and len(payload) > max_bytes:
+                raise RuntimeError('too large')
+            return payload
+
+        def host_storage_write(self, key, data, *, content_type):
+            self.objects[self._key(key)] = bytes(data)
+
+        def host_storage_compose(self, destination_key, sources, *, content_type):
+            self.objects[self._key(destination_key)] = b''.join(
+                self.objects[self._key(source.get('key'))] for source in sources
+            )
+
+        def host_storage_sha256(self, key):
+            import hashlib
+            return hashlib.sha256(self.objects[self._key(key)]).hexdigest()
+
+    fake = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: fake)
+
+    payload = b'abc'
+    import hashlib
+    sha = hashlib.sha256(payload).hexdigest()
+    fake.objects[ds._cas_object_key(sha)] = payload
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-dir-dedupe', version='v1',
+        content_hash='1' * 64,
+    )
+    ds._batch_upsert_files(v1.id, [{'path': 'images/a.txt', 'size_bytes': 3, 'blob_hash': sha}])
+    files = [DatasetUploadFileSpec(path='images/a.txt', size_bytes=3, content_type='text/plain', sha256=sha)]
+    session = ds.prepare_directory_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        files=files,
+    )
+    assert session['files'][0]['skip_upload'] is True
+    assert session['upload_required_bytes'] == 0
+
+    completed = ds.complete_directory_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        session_id=session['session_id'],
+        files=files,
+    )
+    assert completed['files_count'] == 1
+    assert fake.presigned_count == 0
+
+    v2 = ds.commit_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        upload_type='web',
+        manifest_object_key=completed['manifest_object_key'],
+        total_size_bytes=completed['total_size_bytes'],
+        content_hash=completed['content_hash'],
+    )
+    tree = ds.list_version_tree(actor, v2.id, recursive=True)
+    assert tree[0]['blob_hash'] == sha
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_tree_reads_worker_indexed_manifest(actor, project, monkeypatch):
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def __init__(self):
+            self.objects: dict[str, bytes] = {}
+
+        def _key(self, key: str) -> str:
+            prefix = 'plugin/training-core/'
+            return key[len(prefix):] if key.startswith(prefix) else key
+
+        def host_storage_read(self, key, *, max_bytes=None):
+            payload = self.objects[self._key(key)]
+            if max_bytes is not None and len(payload) > max_bytes:
+                raise RuntimeError('too large')
+            return payload
+
+        def host_storage_head(self, key):
+            key = self._key(key)
+            if key not in self.objects:
+                return None
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=len(self.objects[key]),
+                content_type='application/json',
+                etag='etag',
+                last_modified=123456,
+            )
+
+    fake = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: fake)
+
+    import hashlib
+    import json
+    reserved = ds.reserve_dataset(actor, project_id=str(project.id), name='ds-lazy-tree')
+    manifest = json.dumps({'format': ds._DATASET_MANIFEST_FORMAT,
+        'project_id': str(project.id), 'dataset_id': reserved['id'], 'version': 'v1',
+        'files': [
+            {'path': 'images/a.txt', 'size_bytes': 3, 'blob_hash': hashlib.sha256(b'abc').hexdigest()},
+            {'path': 'labels/b.txt', 'size_bytes': 4, 'blob_hash': hashlib.sha256(b'defg').hexdigest()},
+        ]}).encode()
+    manifest_key = f"upload-manifests/{project.id}/{reserved['id']}/{hashlib.sha256(manifest).hexdigest()}/dataset-manifest.json"
+    fake.objects[manifest_key] = manifest
+    version = ds.create_dataset_version(actor, dataset_id=reserved['id'], version='v1',
+        content_hash='8' * 64, manifest_object_key=manifest_key, total_size_bytes=7)
+
+    DatasetFile = F.get_model('DatasetFile')
+    DatasetFile.objects.filter(version_id=version.id).delete()
+
+    tree = ds.list_version_tree(actor, version.id, recursive=True)
+    assert tree == []
+
+    result = ds.dataset_index_handler({
+        'version_id': version.id,
+        'manifest_object_key': manifest_key,
+    })
+    assert result['indexed'] == 2
+    tree = ds.list_version_tree(actor, version.id, recursive=True)
+    assert {row['path'] for row in tree} == {'images/a.txt', 'labels/b.txt'}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_manifest_index_does_not_require_tempfile(actor, project, monkeypatch):
+    from backend.services import dataset as ds
+
+    import hashlib
+    import json
+    reserved = ds.reserve_dataset(actor, project_id=str(project.id), name='ds-temp-free-manifest')
+    manifest = json.dumps({'format': ds._DATASET_MANIFEST_FORMAT,
+        'project_id': str(project.id), 'dataset_id': reserved['id'], 'version': 'v1',
+        'files': [{'path': 'images/a.txt', 'size_bytes': 3,
+            'blob_hash': hashlib.sha256(b'abc').hexdigest()}]}).encode()
+    manifest_key = f"upload-manifests/{project.id}/{reserved['id']}/{hashlib.sha256(manifest).hexdigest()}/dataset-manifest.json"
+
+    class FakePlugin:
+        def host_storage_read(self, key, *, max_bytes=None):
+            assert key == manifest_key
+            return manifest
+
+    def fail_tempfile(*args, **kwargs):
+        raise FileNotFoundError('No usable temporary directory found')
+
+    monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: F.bind_sdk_context(FakePlugin()))
+    monkeypatch.setattr(ds.tempfile, 'NamedTemporaryFile', fail_tempfile)
+
+    version = ds.create_dataset_version(actor, dataset_id=reserved['id'], version='v1',
+        content_hash='9' * 64, manifest_object_key=manifest_key, total_size_bytes=3)
+
+    ds.dataset_index_handler({'version_id': version.id, 'manifest_object_key': manifest_key})
+    tree = ds.list_version_tree(actor, version.id, recursive=True)
+    assert [row['path'] for row in tree] == ['images/a.txt']
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_upload_rejects_path_traversal(actor, project):
+    from backend.dtos import DatasetUploadFileSpec
+    from backend.exceptions import ValidationError
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-dir-bad', version='v1',
+        content_hash='7' * 64,
+    )
+
+    with pytest.raises(ValidationError):
+        ds.prepare_directory_upload(
+            actor,
+            project_id=str(project.id),
+            dataset_id=v1.dataset_id,
+            version='v2',
+            files=[DatasetUploadFileSpec(path='../escape.txt', size_bytes=1)],
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize('upload_type', ['sftp', 'git'])
+def test_b3_prepare_upload_non_web_issues_scoped_s3_credentials(actor, project, upload_type, monkeypatch):
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name=f'ds-{upload_type}', version='v1',
+        content_hash='c' * 64,
+    )
+
+    class FakePlugin:
+        def __init__(self):
+            self.issued = []
+
+        def host_storage_temporary_credentials(self, prefix, **kwargs):
+            self.issued.append((prefix, dict(kwargs)))
+            return SimpleNamespace(
+                endpoint='http://localhost:9000',
+                bucket='file-distribution',
+                prefix=f'plugin/training-core/{prefix}',
+                access_key='tmp-access',
+                secret_key='tmp-secret',
+                session_token='tmp-session',
+                expiration='2030-01-01T00:00:00+00:00',
+                expires_at=123456,
+                actions=tuple(kwargs.get('actions') or ()),
+            )
+
+    import backend as training_backend
+    plugin = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: plugin)
+
+    info = ds.prepare_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type=upload_type, file_name='data.tar.gz',
+    )
+
+    assert info['upload_type'] == upload_type
+    assert info['upload_mode'] == 's3_sts'
+    assert info['credential_type'] == 's3_sts'
+    assert info['object_key'] == f'datasets/{project.id}/{v1.dataset_id}/v2/data.tar.gz'
+    assert info['s3']['access_key'] == 'tmp-access'
+    assert info['s3']['prefix'].startswith('plugin/training-core/datasets/')
+    assert 'host' not in info
+    assert 'repo_url' not in info
+    assert 'deploy_key' not in info
+    assert '占位' not in str(info)
+    assert plugin.issued[0][0] == f'datasets/{project.id}/{v1.dataset_id}/v2/'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_prepare_upload_invalid_type(actor, project):
+    from backend.services import dataset as ds
+    from backend.exceptions import ValidationError
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-bad', version='v1',
+        content_hash='e' * 64,
+    )
+    with pytest.raises(ValidationError):
+        ds.prepare_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v2', upload_type='ftp', file_name='x',  # invalid
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize('upload_type', ['sftp', 'git'])
+def test_b3_commit_upload_non_web_requires_uploaded_s3_object(actor, project, upload_type, monkeypatch):
+    from backend.exceptions import ValidationError
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name=f'ds-commit-{upload_type}', version='v1',
+        content_hash='d' * 64,
+    )
+    object_key = f'datasets/{project.id}/{v1.dataset_id}/v2/data.tar.gz'
+
+    class MissingPlugin:
+        def host_storage_head(self, key):
+            return None
+
+    import backend as training_backend
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(MissingPlugin()))
+    with pytest.raises(ValidationError, match='上传对象不存在'):
+        ds.commit_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v2', upload_type=upload_type,
+            manifest_object_key=object_key,
+        )
+
+    class UploadedPlugin:
+        def host_storage_head(self, key):
+            assert key == object_key
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=42,
+                content_type='application/octet-stream',
+                etag='"1234567890abcdef1234567890abcdef"',
+                last_modified=123456,
+            )
+
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(UploadedPlugin()))
+    v2 = ds.commit_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type=upload_type,
+        manifest_object_key=object_key,
+    )
+    assert v2.version == 'v2'
+    assert v2.manifest_object_key == object_key
+    assert v2.total_size_bytes == 42
+    assert v2.source_uri == f's3-object://plugin/training-core/{object_key}'
+    assert v2.content_hash.startswith('1234567890abcdef1234567890abcdef')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_commit_upload(actor, project):
+    """commit_upload 创建 DatasetVersion，content_hash 为 placeholder。"""
+    from backend.services import dataset as ds
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-commit', version='v1',
+        content_hash='f' * 64,
+    )
+    v2 = ds.commit_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type='web',
+        manifest_object_key=f'datasets/{project.id}/{v1.dataset_id}/v2/data.tar.gz',
+        total_size_bytes=1024,
+        content_hash='1' * 64,
+    )
+    assert v2.version == 'v2'
+    assert v2.content_hash == '1' * 64
+    assert v2.total_size_bytes == 1024
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b4_list_members(actor, project, monkeypatch, declared_project_plugin):
+    from backend.services import project as proj
+    import backend
+
+    monkeypatch.setattr(backend, 'get_user_summaries', lambda user_ids: {user_id: {
+        'id': int(user_id),
+        'userName': f'user-{user_id}',
+        'realName': f'User {user_id}',
+        'email': f'user-{user_id}@example.com',
+        'avatar': f'/media/avatar-{user_id}.png',
+    } for user_id in user_ids})
+    proj.add_member(actor, str(project.id), user_id=2001, role='developer')
+    proj.add_member(actor, str(project.id), user_id=3001, role='viewer')
+
+    members = proj.list_members(actor, str(project.id))
+    assert len(members) >= 3  # owner + 2 added
+    user_ids = {m['user_id'] for m in members}
+    assert 1001 in user_ids  # owner
+    assert 2001 in user_ids
+    assert 3001 in user_ids
+    role_by_uid = {m['user_id']: m['role'] for m in members}
+    assert role_by_uid[2001] == 'developer'
+    assert role_by_uid[3001] == 'viewer'
+    member_by_uid = {m['user_id']: m for m in members}
+    assert member_by_uid[2001]['user']['display_name'] == 'User 2001'
+    assert member_by_uid[2001]['user']['avatar'] == '/media/avatar-2001.png'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b5_update_member_role(actor, project, declared_project_plugin):
+    from backend.services import project as proj
+    proj.add_member(actor, str(project.id), user_id=4001, role='viewer')
+
+    result = proj.update_member_role(actor, str(project.id), user_id=4001, new_role='admin')
+    assert result['changed'] is True
+    assert result['previous_role'] == 'viewer'
+    assert result['role'] == 'admin'
+
+    members = proj.list_members(actor, str(project.id))
+    role_by_uid = {m['user_id']: m['role'] for m in members}
+    assert role_by_uid[4001] == 'admin'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b5_update_member_role_no_op(actor, project, declared_project_plugin):
+    from backend.services import project as proj
+    proj.add_member(actor, str(project.id), user_id=5001, role='developer')
+    result = proj.update_member_role(actor, str(project.id), user_id=5001, new_role='developer')
+    assert result['changed'] is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b5_update_member_role_invalid(actor, project, declared_project_plugin):
+    from backend.services import project as proj
+    from backend.exceptions import ValidationError
+    proj.add_member(actor, str(project.id), user_id=6001, role='developer')
+    with pytest.raises(ValidationError):
+        proj.update_member_role(actor, str(project.id), user_id=6001, new_role='god-mode')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_upload_reuses_unchanged_blobs(actor, project, monkeypatch):
+    """未变更文件在新版本里只增加引用行，不重复占用对象存储。
+
+    这是 50G 级数据集能被反复改版的前提：第二版若全量复制，存储会按版本数
+    线性膨胀。判定依据是 ``upload_required_bytes`` 只统计 CAS 未命中的字节。
+    """
+    import hashlib
+
+    from backend.dtos import DatasetUploadFileSpec
+    from backend.services import dataset as ds
+
+    class FakePlugin:
+        def __init__(self):
+            self.objects: dict[str, bytes] = {}
+            self.compose_calls: list[str] = []
+
+        def _key(self, key: str) -> str:
+            prefix = 'plugin/training-core/'
+            return key[len(prefix):] if key.startswith(prefix) else key
+
+        def host_storage_presigned_put(self, **kwargs):
+            key = kwargs['key']
+            return SimpleNamespace(
+                url=f'http://localhost:9000/b/{key}?sig=ok',
+                headers=(),
+                fields=(),
+                expires_at=123456,
+                object_key=f'plugin/training-core/{key}',
+                max_size_bytes=kwargs['max_size_bytes'],
+                content_type=kwargs['content_type'],
+            )
+
+        def host_storage_head(self, key):
+            key = self._key(key)
+            if key not in self.objects:
+                return None
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=len(self.objects[key]),
+                content_type='application/octet-stream',
+                etag='etag',
+                last_modified=123456,
+            )
+
+        def host_storage_read(self, key, *, max_bytes=None):
+            key = self._key(key)
+            return self.objects[key]
+
+        def host_storage_write(self, key, data, *, content_type):
+            self.objects[self._key(key)] = bytes(data)
+
+        def host_storage_compose(self, destination_key, sources, *, content_type):
+            self.compose_calls.append(destination_key)
+            self.objects[self._key(destination_key)] = b''.join(
+                self.objects[self._key(source.get('key'))] for source in sources
+            )
+
+        def host_storage_sha256(self, key):
+            return hashlib.sha256(self.objects[self._key(key)]).hexdigest()
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-dedupe', version='v1',
+        content_hash='7' * 64,
+    )
+    fake = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(ds, '_resolve_storage_plugin', lambda: fake)
+
+    stable = b'stable-content'
+    stable_hash = hashlib.sha256(stable).hexdigest()
+    files = [
+        DatasetUploadFileSpec(
+            path='a.txt', size_bytes=len(stable), content_type='text/plain', sha256=stable_hash,
+        ),
+        DatasetUploadFileSpec(
+            path='b.txt', size_bytes=len(stable), content_type='text/plain', sha256=stable_hash,
+        ),
+    ]
+
+    # 走真实两段式：v2 必须先上传并落库，v3 才能从已有 DatasetFile 行获得
+    # CAS 授权（不能凭任意 hash 探测对象是否存在）。
+    first = ds.prepare_directory_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id, version='v2', files=files,
+    )
+    assert first['upload_required_bytes'] == len(stable) * 2, '首版必须全量上传'
+
+    for item in first['files']:
+        chunk_info = ds.prepare_directory_file_upload(
+            actor,
+            project_id=str(project.id),
+            dataset_id=v1.dataset_id,
+            version='v2',
+            session_id=first['session_id'],
+            path=item['path'],
+            size_bytes=len(stable),
+            content_type='text/plain',
+        )
+        for index, chunk in enumerate(chunk_info['chunks']):
+            start = index * chunk_info['chunk_size_bytes']
+            fake.objects[fake._key(chunk['object_key'])] = stable[
+                start:start + chunk_info['chunk_size_bytes']
+            ]
+    ds.complete_directory_upload(
+        actor,
+        project_id=str(project.id),
+        dataset_id=v1.dataset_id,
+        version='v2',
+        session_id=first['session_id'],
+        files=files,
+    )
+
+    second = ds.prepare_directory_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id, version='v3', files=files,
+    )
+
+    assert second['total_size_bytes'] == len(stable) * 2, '逻辑大小不变'
+    assert second['upload_required_bytes'] == 0, '未变更文件不得重复占用存储'
+    assert all(entry['skip_upload'] for entry in second['files'])
+    assert all(entry['dedupe_object_key'] for entry in second['files'])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_directory_session_is_order_independent(project, monkeypatch):
+    """同一份文件清单换顺序必须算出同一个 session。
+
+    session 决定上传前缀；若顺序参与哈希，前端分批/并发提交同一清单时会
+    落到不同前缀，complete 阶段就会报「缺少上传分块」。
+    """
+    from backend.dtos import DatasetUploadFileSpec
+    from backend.services import dataset as ds
+
+    specs = [
+        DatasetUploadFileSpec(path='b/z.txt', size_bytes=3, content_type='text/plain'),
+        DatasetUploadFileSpec(path='a/y.txt', size_bytes=4, content_type='text/plain'),
+    ]
+
+    forward = ds._directory_session_id(
+        project_id='p-1', dataset_id='d-1', version='v1', files=specs,
+    )
+    backward = ds._directory_session_id(
+        project_id='p-1', dataset_id='d-1', version='v1', files=list(reversed(specs)),
+    )
+
+    assert forward == backward

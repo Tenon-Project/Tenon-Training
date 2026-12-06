@@ -1,0 +1,141 @@
+"""Scheduler 派发状态机的严格 plugin API 适配器。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+import time
+
+from src.plugin_sdk.runtime import get_caller_plugin_id, get_context
+from src.plugin_sdk.time import parse_datetime_value
+
+from ..repositories.training_job_states import (
+    SchedulerDispatchBinding,
+    SchedulerJobDispatchResult,
+    TrainingJobDispatchProjection,
+)
+from .v3_scheduler_job_state import SchedulerJobStateV3Service
+
+
+_SCHEDULER_PLUGIN_ID = "training-scheduler"
+_REQUEST_FIELDS = frozenset({
+    "project_id",
+    "job_id",
+    "node_uuid",
+    "expected_job_version",
+    "dispatch_id",
+    "runner_kind",
+    "runner_plugin_id",
+    "exec_handle_id",
+    "allocation_ids",
+    "transitioned_at",
+})
+
+
+def _request(value: object) -> SchedulerDispatchBinding:
+    if type(value) is not dict or frozenset(value) != _REQUEST_FIELDS:
+        raise TypeError("Scheduler dispatch 请求必须是精确固定字段 dict")
+    allocation_ids = value["allocation_ids"]
+    if type(allocation_ids) is not list:
+        raise TypeError("allocation_ids 必须是精确 list")
+    transitioned_at = value["transitioned_at"]
+    if type(transitioned_at) is not str or not transitioned_at:
+        raise TypeError("transitioned_at 必须是规范 UTC ISO 字符串")
+    parsed = parse_datetime_value(transitioned_at)
+    if (
+        parsed is None
+        or parsed.utcoffset() != timedelta(0)
+        or parsed.isoformat() != transitioned_at
+    ):
+        raise ValueError("transitioned_at 必须是规范 UTC ISO 字符串")
+    return SchedulerDispatchBinding(
+        project_id=value["project_id"],
+        job_id=value["job_id"],
+        node_uuid=value["node_uuid"],
+        expected_job_version=value["expected_job_version"],
+        dispatch_id=value["dispatch_id"],
+        runner_kind=value["runner_kind"],
+        runner_plugin_id=value["runner_plugin_id"],
+        exec_handle_id=value["exec_handle_id"],
+        allocation_ids=tuple(allocation_ids),
+        transitioned_at=parsed,
+    )
+
+
+def _response(value: object, *, delegation_reference: str = "") -> dict[str, object]:
+    if type(value) is not SchedulerJobDispatchResult:
+        raise TypeError("Scheduler dispatch 结果类型无效")
+    raw = tuple(value)
+    if len(raw) != 3 or (value.job, value.phase, value.replayed) != raw:
+        raise ValueError("Scheduler dispatch 结果 shape 无效")
+    job = value.job
+    if type(job) is not TrainingJobDispatchProjection:
+        raise TypeError("Scheduler dispatch job 类型无效")
+    job_raw = tuple(job)
+    if len(job_raw) != 13 or tuple(TrainingJobDispatchProjection(*job_raw)) != job_raw:
+        raise ValueError("Scheduler dispatch job shape 无效")
+    return {
+        "phase": value.phase,
+        "replayed": value.replayed,
+        "delegation_reference": delegation_reference,
+        "job": {
+            "job_id": job.job_id,
+            "project_id": job.project_id,
+            "state": job.state,
+            "version": job.version,
+            "runner_kind": job.runner_kind,
+            "runner_plugin_id": job.runner_plugin_id,
+            "dispatch_id": job.dispatch_id,
+            "exec_handle_id": job.exec_handle_id,
+            "node_uuid": job.node_uuid,
+            "allocation_ids": list(job.allocation_ids),
+            "state_changed_at": job.state_changed_at.isoformat(),
+        },
+    }
+
+
+def _dispatch(value: object, *, operation: str) -> dict[str, object]:
+    caller_plugin_id = get_caller_plugin_id()
+    if caller_plugin_id != _SCHEDULER_PLUGIN_ID:
+        raise PermissionError(
+            "Scheduler dispatch API 仅允许 training-scheduler 调用"
+        )
+    request = _request(value)
+    service = SchedulerJobStateV3Service(
+        get_context().data,
+        caller_plugin_id=caller_plugin_id,
+    )
+    if operation == "ensure":
+        result = service.ensure_dispatch(request)
+        from .. import _require_plugin
+        if (
+            result.job.project_id != request.project_id
+            or result.job.submitted_by_user_id <= 0
+        ):
+            raise PermissionError("无法为派发任务建立可信最终用户委托")
+        lease = _require_plugin().host_issue_invocation_delegation(
+            caller_plugin_id=_SCHEDULER_PLUGIN_ID,
+            target_plugin_id=request.runner_plugin_id,
+            api_name="training.runner.dispatch.v3",
+            final_user_id=result.job.submitted_by_user_id,
+            project_ids=(result.job.project_id,),
+            purpose=f"training-dispatch:{request.dispatch_id}",
+            expires_at=int(time.time()) + 300,
+        )
+        return _response(result, delegation_reference=lease.reference)
+    if operation == "commit":
+        return _response(service.commit_dispatch(request))
+    raise ValueError("Scheduler dispatch operation 无效")
+
+
+def ensure_dispatch_from_plugin_api(value: object) -> dict[str, object]:
+    return _dispatch(value, operation="ensure")
+
+
+def commit_dispatch_from_plugin_api(value: object) -> dict[str, object]:
+    return _dispatch(value, operation="commit")
+
+
+__all__ = (
+    "commit_dispatch_from_plugin_api",
+    "ensure_dispatch_from_plugin_api",
+)

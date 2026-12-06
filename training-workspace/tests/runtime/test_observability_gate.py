@@ -1,0 +1,32 @@
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+
+def test_workspace_runtime_instrumentation_contract_has_real_production_callers():
+    module_path = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "check_observability.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "training_workspace_observability_gate",
+        module_path,
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("could not load Workspace observability gate")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    repository_root = Path(__file__).resolve().parents[6]
+
+    assert module.check(repository_root) == []
+    report = module.contract_report(repository_root)
+    assert report["contract_ok"] is True
+    assert report["r48_release_ready"] is False
+    assert report["missing_release_evidence"] == [
+        "target_pool_cold_start_p50_p95",
+        "target_pool_hot_restore_p50_p95",
+        "git_mirror_cache_hit_samples",
+    ]

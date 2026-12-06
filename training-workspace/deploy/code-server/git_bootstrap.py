@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""在 code-server 对外监听前完成受约束的工作区 Git 基线同步。"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+_GIT = "/usr/bin/git"
+_RETRY_SECONDS = 2.0
+_TIMEOUT_SECONDS = 120.0
+_COMMAND_TIMEOUT_SECONDS = 20.0
+_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+
+
+class GitBootstrapError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class GitBootstrapConfig:
+    root: Path
+    remote: str
+    branch: str
+    checkout_commit: str = ""
+    mirror: Path | None = None
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip("[]").lower()
+    return (
+        normalized in {"localhost", "localhost.localdomain", "::1"}
+        or normalized.startswith("127.")
+        or normalized.endswith(".localhost")
+    )
+
+
+def _validate_config(environ: dict[str, str]) -> GitBootstrapConfig | None:
+    root_text = environ.get("SM_WORKSPACE_DIR", "")
+    remote = environ.get("SM_WORKSPACE_GIT_REMOTE_URL", "")
+    branch = environ.get("SM_WORKSPACE_GIT_DEFAULT_BRANCH", "")
+    checkout_commit = environ.get("SM_WORKSPACE_GIT_CHECKOUT_COMMIT", "")
+    mirror_text = environ.get("SM_WORKSPACE_GIT_MIRROR_PATH", "")
+    if not remote and not branch:
+        return None
+    if not root_text or not remote or not branch:
+        raise GitBootstrapError("Workspace Git bootstrap configuration is incomplete")
+    if checkout_commit and re.fullmatch(
+        r"[0-9a-f]{40}(?:[0-9a-f]{24})?", checkout_commit, flags=re.IGNORECASE
+    ) is None:
+        raise GitBootstrapError("Workspace Git checkout commit is invalid")
+    root = Path(root_text)
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+        raise GitBootstrapError("Workspace Git root is invalid")
+    if (
+        not _BRANCH.fullmatch(branch)
+        or ".." in branch.split("/")
+        or "//" in branch
+        or branch.startswith("/")
+        or branch.endswith(("/", ".", ".lock"))
+    ):
+        raise GitBootstrapError("Workspace Git branch is invalid")
+    parsed = urlsplit(remote)
+    segments = tuple(item for item in parsed.path.split("/") if item)
+    if (
+        not parsed.hostname
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or len(segments) < 2
+        or not segments[-1].endswith(".git")
+        or any(not _SEGMENT.fullmatch(item) for item in segments)
+    ):
+        raise GitBootstrapError("Workspace Git remote is invalid")
+    if parsed.scheme == "ssh":
+        permitted = parsed.username == "git" and parsed.port == 443
+    elif parsed.scheme == "https":
+        permitted = parsed.username is None
+    else:
+        permitted = (
+            parsed.scheme == "http"
+            and parsed.username is None
+            and _is_loopback_host(parsed.hostname)
+        )
+    if not permitted:
+        raise GitBootstrapError("Workspace Git remote is invalid")
+    mirror = None
+    if mirror_text:
+        mirror = Path(mirror_text)
+        objects = mirror / "objects"
+        if (
+            not mirror.is_absolute()
+            or not mirror.is_dir()
+            or mirror.is_symlink()
+            or not objects.is_dir()
+            or objects.is_symlink()
+        ):
+            raise GitBootstrapError("Workspace Git mirror is invalid")
+    return GitBootstrapConfig(
+        root=root,
+        remote=remote,
+        branch=branch,
+        checkout_commit=checkout_commit.lower(),
+        mirror=mirror,
+    )
+
+
+def _run(config: GitBootstrapConfig, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            (_GIT, "-C", str(config.root), *args),
+            check=check,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_COMMAND_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise GitBootstrapError("Workspace Git command did not complete") from error
+    except subprocess.CalledProcessError as error:
+        detail = " ".join((error.stderr or "").split())[:256]
+        raise GitBootstrapError(
+            f"Workspace Git command failed{': ' + detail if detail else ''}"
+        ) from error
+
+
+def _retry(config: GitBootstrapConfig, args: tuple[str, ...], message: str) -> subprocess.CompletedProcess[str]:
+    deadline = time.monotonic() + _TIMEOUT_SECONDS
+    while True:
+        result = _run(config, *args, check=False)
+        if result.returncode == 0:
+            return result
+        if time.monotonic() >= deadline:
+            raise GitBootstrapError(message)
+        time.sleep(_RETRY_SECONDS)
+
+
+def _is_ancestor(config: GitBootstrapConfig, older: str, newer: str) -> bool:
+    """判断 older 是否为 newer 的祖先提交。
+
+    仅当远端确实在自己的提交之上前进时才允许按分支跟踪；
+    远端被强制回滚时 older 不是祖先，调用方会保留严格校验。
+    """
+    result = _run(
+        config,
+        "merge-base",
+        "--is-ancestor",
+        older,
+        newer,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _configure_mirror_alternate(config: GitBootstrapConfig) -> None:
+    """将受 Agent 校验的 bare mirror 作为只读 Git objects alternate。"""
+    alternate = config.root / ".git" / "objects" / "info" / "alternates"
+    if config.mirror is None:
+        if alternate.exists():
+            try:
+                content = alternate.read_text(encoding="utf-8")
+            except OSError as error:
+                raise GitBootstrapError("Workspace Git alternates is invalid") from error
+            if content.strip().endswith("/git-mirror/objects") or content.strip().endswith("/git-mirror/repository/objects"):
+                alternate.unlink()
+        return
+    alternate.parent.mkdir(parents=True, exist_ok=True)
+    if alternate.exists() and alternate.is_symlink():
+        raise GitBootstrapError("Workspace Git alternates is invalid")
+    alternate.write_text(
+        f"{config.mirror / 'objects'}\n",
+        encoding="utf-8",
+    )
+    alternate.chmod(0o600)
+
+
+def bootstrap(config: GitBootstrapConfig) -> None:
+    git_directory = config.root / ".git"
+    if git_directory.exists() and not git_directory.is_dir():
+        raise GitBootstrapError("Workspace Git metadata is invalid")
+    if not git_directory.exists():
+        if any(config.root.iterdir()):
+            raise GitBootstrapError("Workspace Git root is non-empty and cannot be initialized")
+        _run(config, "init", "-b", config.branch)
+    _configure_mirror_alternate(config)
+
+    remote = _run(config, "remote", "get-url", "origin", check=False)
+    if remote.returncode != 0:
+        _run(config, "remote", "add", "origin", config.remote)
+    elif remote.stdout.strip() != config.remote:
+        raise GitBootstrapError("Workspace Git origin differs from the bound repository")
+    _run(config, "config", "--local", f"branch.{config.branch}.remote", "origin")
+    _run(config, "config", "--local", f"branch.{config.branch}.merge", f"refs/heads/{config.branch}")
+
+    has_head = _run(config, "rev-parse", "--verify", "HEAD", check=False).returncode == 0
+    if has_head:
+        return
+    remote_head = _retry(
+        config,
+        ("ls-remote", "--heads", "origin", config.branch),
+        "Workspace Git remote probe timed out",
+    )
+    if not remote_head.stdout.strip():
+        return
+    remote_commit = remote_head.stdout.split()[0].strip().lower()
+    if config.checkout_commit and remote_commit != config.checkout_commit:
+        # 供给侧的 checkout 记录只在建仓时写入一次。用户在工作区里提交并推送后，
+        # 远端分支会前进；此时按分支跟踪最新提交，而不是让容器启动失败。
+        # 先取回远端分支才能判断祖先关系（全新工作区本地没有对象）。
+        _retry(
+            config,
+            ("fetch", "--no-tags", "origin", config.branch),
+            "Workspace Git fetch timed out",
+        )
+        if _is_ancestor(config, config.checkout_commit, remote_commit):
+            config = replace(config, checkout_commit="")
+        else:
+            raise GitBootstrapError("Workspace Git remote branch differs from checkout commit")
+    fetch_ref = config.checkout_commit or config.branch
+    _retry(
+        config,
+        ("fetch", "--no-tags", "origin", fetch_ref),
+        "Workspace Git fetch timed out",
+    )
+    if config.checkout_commit:
+        resolved = _run(config, "rev-parse", "FETCH_HEAD").stdout.strip().lower()
+        if resolved != config.checkout_commit:
+            raise GitBootstrapError("Workspace Git checkout commit differs from remote")
+        _run(config, "checkout", "-B", config.branch, config.checkout_commit)
+    else:
+        if _run(config, "rev-parse", "--verify", f"origin/{config.branch}", check=False).returncode != 0:
+            raise GitBootstrapError("Workspace Git remote branch disappeared during bootstrap")
+        _run(config, "checkout", "-B", config.branch, "--track", f"origin/{config.branch}")
+
+
+def main() -> int:
+    try:
+        config = _validate_config(dict(os.environ))
+        if config is not None:
+            bootstrap(config)
+    except GitBootstrapError as error:
+        print(str(error), file=sys.stderr)
+        return 78
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

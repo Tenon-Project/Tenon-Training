@@ -1,0 +1,22 @@
+export interface JobArtifactItem {
+  id: string
+  name?: string | null
+  artifact_type: string
+  object_key: string
+  size_bytes?: number | string | null
+  sha256?: string | null
+  content_type?: string | null
+  source?: string | null
+  created_at?: string | null
+}
+
+export interface JobCheckpointItem {
+  id: string
+  step: number | string
+  metric_name?: string | null
+  metric_value?: number | string | null
+  retention_policy?: string | null
+  is_latest?: boolean
+  is_best?: boolean
+  artifact?: { id: string; object_key?: string | null } | null
+}

@@ -1,0 +1,621 @@
+from __future__ import annotations
+
+import uuid
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+from django.utils import timezone as dj_timezone
+
+import training_core_test_factories as F
+
+
+def test_long_log_source_keys_are_bounded_stable_and_do_not_collide_on_shared_prefix():
+    from backend.services.timeline import _source_key_for_item
+    prefix = 'job:log:0:jobs/' + 'x' * 200
+    first = _source_key_for_item('job', {'source_key': prefix + '/first.bin'})
+    second = _source_key_for_item('job', {'source_key': prefix + '/second.bin'})
+    assert len(first) <= 128 and first != second
+    assert first == _source_key_for_item('job', {'source_key': prefix + '/first.bin'})
+    assert _source_key_for_item('job', {'source_key': 'existing-key'}) == 'existing-key'
+
+
+@pytest.fixture(autouse=True)
+def _declared_plugin(monkeypatch):
+    return F.bind_declared_worker_plugin(monkeypatch)
+
+
+def _make_job(*, project, exp, env, user_id: int, state='failed', exit_code=137, max_runtime_seconds=3600):
+    TrainingJob = F.get_model('TrainingJob')
+    finished = dj_timezone.now()
+    started = finished - timedelta(seconds=max_runtime_seconds + 5)
+    return TrainingJob.objects.create(
+        id=uuid.uuid4(),
+        experiment_id=exp.id,
+        project_id=project.id,
+        submitted_by_user_id=user_id,
+        state=state,
+        gpu_request_json={'count': 1, 'kind': 'gpu'},
+        estimated_gpu_hours=Decimal('1.0'),
+        reserved_gpu_hours=Decimal('1.0'),
+        actual_gpu_hours=Decimal('1.0') if state == 'completed' else None,
+        max_runtime_seconds=max_runtime_seconds,
+        env_preset_version_id=env.id,
+        dataset_version_ids_json=[],
+        entrypoint='train.py',
+        args_json=[],
+        env_vars_json={},
+        repro_bundle_json={'git_commit_sha': 'a' * 40, 'image_digest_at_submit': 'sha256:a', 'seed': 42},
+        assigned_node_uuids_json=['node-a'],
+        assigned_gpu_alloc_ids_json=[],
+        runner_exec_handle='runner-job-1',
+        runner_kind='docker',
+        state_changed_at=finished,
+        started_at=started,
+        finished_at=finished,
+        exit_code=exit_code,
+        idempotency_key=f'test-timeline-{uuid.uuid4().hex}',
+    )
+
+
+def _add_event(job, *, event_type='training.observed.runner.exec.state_changed', payload=None):
+    JobOutboxEvent = F.get_model('JobOutboxEvent')
+    return JobOutboxEvent.objects.create(
+        id=uuid.uuid4(),
+        aggregate_id=job.id,
+        project_id=job.project_id,
+        event_type=event_type,
+        payload_json=payload or {},
+        published=False,
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_job_timeline_detects_faults_timeout_and_no_logs():
+    user_id = 820
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+    _add_event(
+        job,
+        payload={
+            'new_state': 'failed',
+            'caller_plugin_id': 'training-runner-docker',
+            'error_message': 'CUDA out of memory while allocating tensor',
+            'stderr_tail': 'RuntimeError: CUDA out of memory',
+        },
+    )
+
+    from backend.services import timeline
+
+    result = timeline.job_timeline(F.actor(user_id), str(job.id))
+    codes = {item['code'] for item in result['diagnostics']}
+
+    assert result['job_id'] == str(job.id)
+    assert result['observability']['outbox_event_count'] == 1
+    assert result['observability']['log_chunk_count'] == 0
+    assert result['observability']['has_runner_exec_handle'] is True
+    assert result['observability']['assigned_node_uuids'] == ['node-a']
+    assert {'cuda_oom', 'nonzero_exit', 'no_logs', 'timeout'} <= codes
+    assert any(item['label'] == '运行事件' for item in result['timeline'])
+    assert all(item['requires_approval'] is False for item in result['diagnostics'])
+
+    by_code = {item['code']: item for item in result['diagnostics']}
+    assert by_code['nonzero_exit']['title'] == '训练进程异常退出'
+    assert '137' in by_code['nonzero_exit']['summary']
+    assert 'exit_code=' not in by_code['nonzero_exit']['summary']
+    assert by_code['cuda_oom']['title'] == 'GPU 显存不足'
+    assert '从任务事件或错误摘要中识别到匹配特征' not in by_code['cuda_oom']['summary']
+    assert 'max_runtime_seconds=' not in by_code['timeout']['summary']
+    assert not any(item['label'] == '入队/等待' for item in result['timeline'])
+    assert any(item['label'] == '排队等待' for item in result['timeline'])
+
+    TrainingJobTimelineEvent = F.get_model('TrainingJobTimelineEvent')
+    TrainingFailureDiagnosis = F.get_model('TrainingFailureDiagnosis')
+    rows = list(TrainingJobTimelineEvent.objects.filter(job_id=job.id).order_by('source_key'))
+    row_count = len(rows)
+    assert row_count >= 5
+    assert any(row.event_type == 'training.observed.runner.exec.state_changed' for row in rows)
+    assert any(row.source_key.startswith(f'{job.id}:outbox:') for row in rows)
+    persisted_codes = set(TrainingFailureDiagnosis.objects.filter(job_id=job.id).values_list('code', flat=True))
+    assert {'cuda_oom', 'nonzero_exit', 'no_logs', 'timeout'} <= persisted_codes
+
+    timeline.job_timeline(F.actor(user_id), str(job.id))
+    assert TrainingJobTimelineEvent.objects.filter(job_id=job.id).count() == row_count
+    assert TrainingFailureDiagnosis.objects.filter(job_id=job.id, code='cuda_oom').count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_job_timeline_resolves_user_actor_without_exposing_numeric_id(monkeypatch):
+    user_id = 821
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+
+    from backend.services import identity, timeline
+
+    monkeypatch.setattr(identity, 'user_summary', lambda _user_id: {
+        'username': 'timeline-owner',
+        'display_name': '时间线提交人',
+    })
+
+    result = timeline.job_timeline(F.actor(user_id), str(job.id))
+    submit_item = next(item for item in result['timeline'] if item['phase'] == 'submit')
+
+    assert submit_item['actor'] == '时间线提交人 (@timeline-owner)'
+    assert f'user:{user_id}' not in submit_item['actor']
+
+
+@pytest.mark.django_db(transaction=True)
+def test_job_timeline_materializes_runner_cleanup_failure():
+    user_id = 823
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+    _add_event(
+        job,
+        event_type='training.observed.runner.cleanup.failed',
+        payload={
+            'runner_kind': 'docker',
+            'source_plugin': 'training-runner-docker',
+            'exec_handle_id': 'runner-job-1',
+            'node_uuid': 'node-a',
+            'container_id': 'container-1',
+            'error_code': 'runner.cleanup_failed',
+            'error_summary': 'workspace_cleanup_failed: permission denied',
+        },
+    )
+
+    from backend.services import timeline
+
+    result = timeline.job_timeline(F.actor(user_id), str(job.id))
+    codes = {item['code'] for item in result['diagnostics']}
+    cleanup_items = [
+        item for item in result['timeline']
+        if item['event_type'] == 'training.observed.runner.cleanup.failed'
+    ]
+
+    assert 'runner_cleanup_failed' in codes
+    assert cleanup_items[0]['label'] == '清理失败'
+    assert cleanup_items[0]['status'] == 'error'
+    assert cleanup_items[0]['actor'] == 'training-runner-docker'
+
+    TrainingJobTimelineEvent = F.get_model('TrainingJobTimelineEvent')
+    TrainingFailureDiagnosis = F.get_model('TrainingFailureDiagnosis')
+    assert TrainingJobTimelineEvent.objects.filter(
+        job_id=job.id,
+        event_type='training.observed.runner.cleanup.failed',
+        label='清理失败',
+        status='error',
+    ).exists()
+    assert TrainingFailureDiagnosis.objects.filter(
+        job_id=job.id,
+        code='runner_cleanup_failed',
+        requires_approval=True,
+    ).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_resolve_job_diagnosis_is_idempotent_and_stays_resolved(monkeypatch):
+    user_id = 824
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+    _add_event(
+        job,
+        event_type='training.observed.runner.cleanup.failed',
+        payload={
+            'runner_kind': 'docker',
+            'source_plugin': 'training-runner-docker',
+            'exec_handle_id': 'runner-job-1',
+            'node_uuid': 'node-a',
+            'container_id': 'container-1',
+            'error_code': 'runner.cleanup_failed',
+            'error_summary': 'workspace_cleanup_failed: permission denied',
+        },
+    )
+
+    class FakePlugin:
+        def __init__(self):
+            self.audits = []
+
+        def write_audit(self, user_id, action, module, content):
+            self.audits.append((user_id, action, module, content))
+
+    fake = F.bind_declared_data_context(F.bind_sdk_context(FakePlugin()))
+    import backend as training_backend
+
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: fake)
+
+    from backend.services import timeline
+
+    before = timeline.job_timeline(F.actor(user_id), str(job.id))
+    assert {item['code'] for item in before['diagnostics']} >= {'runner_cleanup_failed'}
+
+    first = timeline.resolve_job_diagnosis(
+        F.actor(user_id),
+        str(job.id),
+        'runner_cleanup_failed',
+        resolution_note='confirmed cleaned on node',
+        idempotency_key='diag-resolve-1',
+    )
+    second = timeline.resolve_job_diagnosis(
+        F.actor(user_id),
+        str(job.id),
+        'runner_cleanup_failed',
+        resolution_note='confirmed cleaned on node',
+        idempotency_key='diag-resolve-1',
+    )
+    after = timeline.job_timeline(F.actor(user_id), str(job.id))
+
+    assert first['changed'] is True
+    assert first['resolved_at'] is not None
+    assert second['changed'] is False
+    assert 'runner_cleanup_failed' not in {item['code'] for item in after['diagnostics']}
+    assert any(item['label'] == '诊断已处理' for item in after['timeline'])
+
+    JobOutboxEvent = F.get_model('JobOutboxEvent')
+    resolved_events = list(JobOutboxEvent.objects.filter(
+        aggregate_id=job.id,
+        event_type='training.job.diagnosis.resolved',
+    ))
+    assert len(resolved_events) == 1
+    assert resolved_events[0].payload_json['diagnosis_code'] == 'runner_cleanup_failed'
+    assert resolved_events[0].payload_json['idempotency_key'] == 'diag-resolve-1'
+    assert fake.audits == [(
+        user_id,
+        'training.job.diagnosis.resolved',
+        'TrainingJobs',
+        f'job_id={job.id} diagnosis_code=runner_cleanup_failed idempotency_key=diag-resolve-1',
+    )]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_resolve_job_diagnosis_requires_project_admin():
+    owner_id = 825
+    member_id = 826
+    F.make_user_pool(user_id=owner_id, total=None)
+    F.make_user_pool(user_id=member_id, total=None)
+    project = F.make_project(owner_user_id=owner_id, pool_total='100')
+    F.add_member(project.id, member_id, role='developer')
+    exp = F.make_experiment(project_id=project.id, created_by_id=owner_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=owner_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=owner_id)
+    _add_event(job, event_type='training.observed.runner.cleanup.failed')
+
+    from backend.exceptions import IDORError
+    from backend.services import timeline
+
+    timeline.job_timeline(F.actor(owner_id), str(job.id))
+    with pytest.raises(IDORError):
+        timeline.resolve_job_diagnosis(
+            F.actor(member_id),
+            str(job.id),
+            'runner_cleanup_failed',
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_replay_runner_cleanup_requires_approval_and_is_idempotent(monkeypatch):
+    user_id = 827
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+    _add_event(
+        job,
+        event_type='training.observed.runner.cleanup.failed',
+        payload={
+            'runner_kind': 'docker',
+            'source_plugin': 'training-runner-docker',
+            'exec_handle_id': 'runner-job-old',
+            'node_uuid': 'node-old',
+            'container_id': 'container-old',
+            'error_code': 'runner.cleanup_failed',
+            'error_summary': 'older cleanup failure',
+        },
+    )
+    cleanup_event = _add_event(
+        job,
+        event_type='training.observed.runner.cleanup.failed',
+        payload={
+            'runner_kind': 'docker',
+            'source_plugin': 'training-runner-docker',
+            'exec_handle_id': 'runner-job-1',
+            'node_uuid': 'node-a',
+            'container_id': 'container-1',
+            'error_code': 'runner.cleanup_failed',
+            'error_summary': 'workspace_cleanup_failed: permission denied',
+        },
+    )
+
+    class FakePlugin:
+        def __init__(self):
+            self.calls = []
+            self.audits = []
+
+        def call_plugin_api(self, target_plugin_id, api_name, payload):
+            self.calls.append((target_plugin_id, api_name, dict(payload)))
+            return {'replayed': True, 'event': 'runner.cleanup.completed', 'errors': []}
+
+        def write_audit(self, user_id, action, module, content):
+            self.audits.append((user_id, action, module, content))
+
+    from backend.services.approval_gate import DecisionResult, STATUS_APPROVED
+    import backend as training_backend
+    from backend.services import approval_gate, timeline
+
+    fake = F.bind_declared_data_context(F.bind_sdk_context(FakePlugin()))
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: fake)
+    monkeypatch.setattr(
+        approval_gate,
+        'request_approval',
+        lambda **kwargs: DecisionResult(status=STATUS_APPROVED, approval_id='approval-cleanup-1'),
+    )
+
+    timeline.job_timeline(F.actor(user_id), str(job.id))
+    first = timeline.replay_runner_cleanup_for_diagnosis(
+        F.actor(user_id),
+        str(job.id),
+        'runner_cleanup_failed',
+        reason='retry cleanup',
+        idempotency_key='cleanup-replay-1',
+    )
+    second = timeline.replay_runner_cleanup_for_diagnosis(
+        F.actor(user_id),
+        str(job.id),
+        'runner_cleanup_failed',
+        reason='retry cleanup',
+        idempotency_key='cleanup-replay-1',
+    )
+
+    assert first['state'] == 'replayed'
+    assert first['replayed'] is True
+    assert second['idempotency_replay'] is True
+    assert len(fake.calls) == 1
+    target_plugin_id, api_name, payload = fake.calls[0]
+    assert target_plugin_id == 'training-runner-docker'
+    assert api_name == 'training.runner.cleanup.replay'
+    assert payload['cleanup_event_id'] == str(cleanup_event.id)
+    assert payload['node_uuid'] == 'node-a'
+    assert payload['container_id'] == 'container-1'
+    assert payload['approval_id'] == 'approval-cleanup-1'
+
+    JobOutboxEvent = F.get_model('JobOutboxEvent')
+    replay_events = list(JobOutboxEvent.objects.filter(
+        aggregate_id=job.id,
+        event_type='training.job.cleanup.replay.requested',
+    ))
+    assert len(replay_events) == 1
+    assert replay_events[0].payload_json['idempotency_key'] == 'cleanup-replay-1'
+    assert replay_events[0].payload_json['state'] == 'replayed'
+    assert fake.audits == [(
+        user_id,
+        'training.job.cleanup.replay.requested',
+        'TrainingJobs',
+        f'job_id={job.id} diagnosis_code=runner_cleanup_failed '
+        'runner_plugin_id=training-runner-docker idempotency_key=cleanup-replay-1',
+    )]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_replay_runner_cleanup_pending_approval_does_not_call_runner(monkeypatch):
+    user_id = 828
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+    _add_event(
+        job,
+        event_type='training.observed.runner.cleanup.failed',
+        payload={
+            'runner_kind': 'docker',
+            'source_plugin': 'training-runner-docker',
+            'exec_handle_id': 'runner-job-1',
+            'node_uuid': 'node-a',
+            'container_id': 'container-1',
+        },
+    )
+
+    class FakePlugin:
+        def call_plugin_api(self, target_plugin_id, api_name, payload):
+            raise AssertionError('runner cleanup replay must wait for approval')
+
+    from backend.services.approval_gate import DecisionResult, STATUS_PENDING
+    import backend as training_backend
+    from backend.services import approval_gate, timeline
+
+    fake = F.bind_declared_data_context(F.bind_sdk_context(FakePlugin()))
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: fake)
+    monkeypatch.setattr(
+        approval_gate,
+        'request_approval',
+        lambda **kwargs: DecisionResult(status=STATUS_PENDING, approval_id='approval-pending-1'),
+    )
+
+    timeline.job_timeline(F.actor(user_id), str(job.id))
+    result = timeline.replay_runner_cleanup_for_diagnosis(
+        F.actor(user_id),
+        str(job.id),
+        'runner_cleanup_failed',
+        idempotency_key='cleanup-replay-pending',
+    )
+
+    assert result['state'] == 'pending_approval'
+    assert result['approval_id'] == 'approval-pending-1'
+    JobOutboxEvent = F.get_model('JobOutboxEvent')
+    assert not JobOutboxEvent.objects.filter(
+        aggregate_id=job.id,
+        event_type='training.job.cleanup.replay.requested',
+    ).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_job_timeline_uses_log_chunks_to_clear_no_logs_warning():
+    user_id = 821
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id, state='completed', exit_code=0)
+    TrainingJobLogChunk = F.get_model('TrainingJobLogChunk')
+    TrainingFailureDiagnosis = F.get_model('TrainingFailureDiagnosis')
+    TrainingJobLogChunk.objects.create(
+        job_id=job.id,
+        project_id=job.project_id,
+        seq=1,
+        object_key=f'logs/{job.id}/0001.log',
+        byte_size=128,
+        lines_count=4,
+        level='info',
+    )
+    TrainingFailureDiagnosis.objects.create(
+        id=uuid.uuid4(),
+        job_id=job.id,
+        project_id=job.project_id,
+        code='stale_no_logs',
+        title='旧无日志诊断',
+        severity='warning',
+    )
+
+    from backend.services import timeline
+
+    result = timeline.job_timeline(F.actor(user_id), str(job.id))
+    codes = {item['code'] for item in result['diagnostics']}
+
+    assert result['observability']['log_chunk_count'] == 1
+    assert 'no_logs' not in codes
+    assert all('object_key=' not in (item.get('error_summary') or '') for item in result['timeline'])
+    stale = TrainingFailureDiagnosis.objects.get(job_id=job.id, code='stale_no_logs')
+    assert stale.resolved_at is not None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_materialize_job_observability_emits_outbox_events_idempotently():
+    user_id = 822
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id)
+    _add_event(
+        job,
+        payload={
+            'new_state': 'failed',
+            'caller_plugin_id': 'training-runner-docker',
+            'error_message': 'CUDA out of memory',
+        },
+    )
+
+    from backend.services import timeline
+
+    first = timeline.materialize_job_observability(str(job.id), reason='test', emit_events=True)
+    second = timeline.materialize_job_observability(str(job.id), reason='test', emit_events=True)
+
+    assert first['materialized'] is True
+    assert first['emitted_events'] == ['training.job.timeline.recorded', 'training.job.diagnosis.updated']
+    assert second['materialized'] is True
+    assert second['emitted_events'] == []
+
+    JobOutboxEvent = F.get_model('JobOutboxEvent')
+    event_types = list(
+        JobOutboxEvent.objects.filter(aggregate_id=job.id)
+        .order_by('event_type')
+        .values_list('event_type', flat=True)
+    )
+    assert event_types.count('training.job.timeline.recorded') == 1
+    assert event_types.count('training.job.diagnosis.updated') == 1
+
+
+@pytest.mark.parametrize(
+    ('log_text', 'expected_code'),
+    [
+        # E2E 实测：未选数据集时训练脚本只输出这一行，然后 exit 2。
+        ('[yolo-e2e] dataset yaml not found; entries=[]', 'dataset_not_attached'),
+        ("python: can't open file '//train.py'", 'code_not_attached'),
+        ('FileNotFoundError: /workspace/data/coco128.yaml', 'dataset_missing'),
+        ('RuntimeError: CUDA out of memory', 'cuda_oom'),
+    ],
+)
+def test_diagnose_matches_log_tail_keywords(log_text, expected_code):
+    """日志尾部正文必须参与故障特征匹配。
+
+    此前 ``_diagnose`` 只读事件载荷，Runner 不上报 tail 时所有基于日志关键词
+    的规则都不会命中，用户只能看到泛化的 nonzero_exit。
+    """
+    from types import SimpleNamespace
+
+    from backend.services.timeline import _diagnose
+
+    job = SimpleNamespace(
+        state='failed', exit_code=2, started_at=None, finished_at=None,
+        max_runtime_seconds=0,
+    )
+    codes = {
+        item['code']
+        for item in _diagnose(
+            job, [], log_chunk_count=1, log_tail_text=log_text,
+        )
+    }
+    assert expected_code in codes
+
+
+def test_diagnose_without_log_tail_only_reports_generic_exit():
+    """没有日志正文时不得凭空产出关键词类诊断（避免误报）。"""
+    from types import SimpleNamespace
+
+    from backend.services.timeline import _diagnose
+
+    job = SimpleNamespace(
+        state='failed', exit_code=2, started_at=None, finished_at=None,
+        max_runtime_seconds=0,
+    )
+    codes = {item['code'] for item in _diagnose(job, [], log_chunk_count=1)}
+    assert 'nonzero_exit' in codes
+    assert 'dataset_not_attached' not in codes
+    assert 'code_not_attached' not in codes
+    assert 'cuda_oom' not in codes
+
+
+def test_latest_dispatch_id_is_read_from_dispatch_events():
+    """dispatch_id 只随派发事件落库，管理面重置 uncertain 时要能取到。"""
+    from types import SimpleNamespace
+
+    from backend.services.timeline import _latest_dispatch_id
+
+    first = 'a' * 64
+    second = 'b' * 64
+    events = [
+        SimpleNamespace(event_type='training.job.submitted', payload_json={}),
+        SimpleNamespace(
+            event_type='training.job.dispatch_committed.v3',
+            payload_json={'dispatch_id': first},
+        ),
+        SimpleNamespace(
+            event_type='training.job.dispatch_committed.v3',
+            payload_json={'dispatch_id': second},
+        ),
+        # 非派发事件里即便带同名字段也不采纳。
+        SimpleNamespace(
+            event_type='training.observed.runner.exec.state_changed',
+            payload_json={'dispatch_id': 'c' * 64},
+        ),
+    ]
+    assert _latest_dispatch_id(events) == second
+
+
+def test_latest_dispatch_id_is_empty_without_dispatch_events():
+    """没有派发记录时返回空串，前端据此隐藏重置入口。"""
+    from backend.services.timeline import _latest_dispatch_id
+
+    assert _latest_dispatch_id([]) == ''

@@ -1,0 +1,90 @@
+x-audit-environment: &audit-environment
+  CVAT_POSTGRES_PASSWORD: ${TRAINING_CVAT_DB_PASSWORD:?}
+  CLICKHOUSE_PASSWORD: ${TRAINING_CVAT_CLICKHOUSE_PASSWORD:?}
+  NUMPROCS: 1
+  CVAT_ANALYTICS: 0
+
+x-audit-dependencies: &audit-dependencies
+  cvat_db:
+    condition: service_started
+  cvat_redis_inmem:
+    condition: service_started
+  cvat_redis_ondisk:
+    condition: service_started
+
+x-audit-server-image: &audit-server-image cvat/server@sha256:bb7140df428053f51db5beb974bc06d9355a31962fb9dc127ae66603cbafd613
+
+services:
+  cvat_db:
+    image: postgres@sha256:3d0f7584ed7d04e27fa050d6683a74746608faf21f202be78460d679cc56461f
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-db
+    restart: "no"
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD: ${TRAINING_CVAT_DB_PASSWORD:?}
+  cvat_redis_inmem:
+    image: redis@sha256:1a34bdba051ecd8a58ec8a3cc460acef697a1605e918149cc53d920673c1a0a7
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-redis
+    restart: "no"
+  cvat_redis_ondisk:
+    image: apache/kvrocks@sha256:0192707bd335ad546d8ec7826b1553b674fff27d6cea4195e22c0f1adbdbea40
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-kvrocks
+    restart: "no"
+  cvat_clickhouse:
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-clickhouse
+    restart: "no"
+    environment:
+      CLICKHOUSE_PASSWORD: ${TRAINING_CVAT_CLICKHOUSE_PASSWORD:?}
+  cvat_opa:
+    image: openpolicyagent/opa@sha256:b1400dba9c2356292d8229cbceddcd95158c7d2a8e1f53947ae3bd8e70478b61
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-opa
+    restart: "no"
+  cvat_server:
+    image: *audit-server-image
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-server
+    restart: "no"
+    depends_on: !override
+      <<: *audit-dependencies
+      cvat_opa:
+        condition: service_started
+    ports:
+      - 127.0.0.1:${TRAINING_CVAT_PORT:-18480}:8080
+    environment:
+      <<: *audit-environment
+      CVAT_ANALYTICS: 0
+      CVAT_BASE_URL: http://127.0.0.1:${TRAINING_CVAT_PORT:-18480}
+  cvat_worker_import:
+    image: *audit-server-image
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-import
+    restart: "no"
+    depends_on: !override
+      <<: *audit-dependencies
+    environment: *audit-environment
+  cvat_worker_export:
+    image: *audit-server-image
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-export
+    restart: "no"
+    depends_on: !override
+      <<: *audit-dependencies
+    environment: *audit-environment
+  cvat_worker_annotation:
+    image: *audit-server-image
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-annotation
+    restart: "no"
+    depends_on: !override
+      <<: *audit-dependencies
+    environment: *audit-environment
+  cvat_worker_chunks:
+    image: *audit-server-image
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-chunks
+    restart: "no"
+    depends_on: !override
+      <<: *audit-dependencies
+    environment: *audit-environment
+  cvat_worker_utils:
+    image: *audit-server-image
+    container_name: ${TRAINING_E2E_PREFIX:?}-cvat-utils
+    restart: "no"
+    depends_on: !override
+      <<: *audit-dependencies
+    environment: *audit-environment

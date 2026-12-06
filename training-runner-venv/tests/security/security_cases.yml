@@ -1,0 +1,39 @@
+version: 1
+mappings:
+  - test_id: plugins.training-runner-venv.tests.security.test_log_stream_boundaries
+    surfaces: [plugin, log, worker]
+    entrypoints: [plugins/training-runner-venv/backend/services/log_redactor.py]
+    attack_types: [information_disclosure, validation, integrity]
+    matrix_refs: [training_runner_venv.log_redaction_recovery]
+  - test_id: plugins.training-runner-venv.tests.security.test_log_upload_retry
+    surfaces: [plugin, log, worker, secret]
+    entrypoints: [plugins/training-runner-venv/backend/services/log_buffer.py, plugins/training-runner-venv/backend/services/dispatch_v3.py]
+    attack_types: [replay, recovery, information_disclosure]
+    matrix_refs: [training_runner_venv.log_redaction_recovery]
+  - test_id: plugins.training-runner-venv.tests.security.test_terminal_log_recovery
+    surfaces: [plugin, event, log, worker]
+    entrypoints: [plugins/training-runner-venv/backend/services/monitor.py]
+    attack_types: [replay, recovery, integrity]
+    matrix_refs: [training_runner_venv.execution_events]
+  - test_id: plugins.training-runner-venv.tests.security.test_log_redaction_recovery
+    surfaces: [plugin, secret, log, worker]
+    entrypoints: [plugins/training-runner-venv/backend/event_handlers.py, plugins/training-runner-venv/backend/services/log_redaction_context.py]
+    attack_types: [information_disclosure, recovery, validation, idor]
+    matrix_refs: [training_runner_venv.log_redaction_recovery]
+  - test_id: plugins.training-runner-venv.tests.test_event_handlers.test_monitor_state_events_declare_venv_identity
+    surfaces: [plugin, event, worker]
+    entrypoints: [plugins/training-runner-venv/backend/services/monitor.py, plugins/training-runner-venv/backend/services/lifecycle.py]
+    attack_types: [validation, recovery]
+    matrix_refs: [training_runner_venv.execution_events]
+  - test_id: plugins.training-runner-venv.tests.node.test_node_plugin.test_launch_parser_requires_restricted_isolation
+    surfaces: [plugin, node, process]
+    entrypoints:
+      - plugins/training-runner-venv/node/handler.py:parse_launch_payload
+    attack_types: [validation, privilege_escalation]
+    matrix_refs: [training_runner_venv.node_launch_isolation]
+  - test_id: plugins.training-runner-venv.tests.test_venv_spec.test_allow_insecure_fallback_without_approval_is_rejected
+    surfaces: [plugin, node, process]
+    entrypoints:
+      - plugins/training-runner-venv/backend/services/venv_spec.py:VenvRunSpec
+    attack_types: [forbidden, privilege_escalation]
+    matrix_refs: [training_runner_venv.node_launch_isolation]

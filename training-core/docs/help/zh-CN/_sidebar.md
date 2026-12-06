@@ -1,0 +1,4 @@
+- [训练平台概览](README.md)
+- [提交训练任务](submit-job.md)
+- [实验对比与分析](experiment-analysis.md)
+- [任务日志与诊断](job-detail.md)

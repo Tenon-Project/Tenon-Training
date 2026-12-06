@@ -1,0 +1,1016 @@
+"""外部数据集导入：从 HuggingFace / ModelScope 拉取到平台数据集。
+
+流程只有三步，重活都在宿主：
+
+1. 适配器只问文件清单（一次小请求）；
+2. ``host_transfer_download`` 在宿主传输线程池内完成分块并行、断点续传、
+   指数退避重试与摘要校验——插件沙箱没有线程与套接字，无法自行并行；
+3. 复用既有目录上传的 manifest 与版本落库链路，保证导入结果与手工上传
+   的数据集在结构上完全一致。
+
+因此插件侧只有一张作业表：进度、重试与分块状态由宿主按目标对象键管理。
+"""
+from __future__ import annotations
+
+import hashlib
+import time
+from datetime import datetime, timezone
+
+from src.plugin_sdk.data import (
+    CreateRecord,
+    DataFilter,
+    DataQuery,
+    DataSort,
+    RecordKey,
+    UpdateRecord,
+)
+from src.plugin_sdk.errors import PluginConflictError
+
+from ..dtos import ActorContext
+from ..exceptions import Conflict, IDORError, ImportCancelled, NotFound, UpstreamUnavailable, ValidationError
+from . import dataset as dataset_service
+from . import dataset_sources
+
+_IMPORT_FIELDS = (
+    'id', 'project_id', 'dataset_id', 'provider', 'repo_id', 'revision',
+    'resolved_revision', 'state', 'total_files', 'total_bytes', 'processed_files',
+    'error_message', 'created_by_id', 'created_at', 'updated_at', 'version',
+)
+_STATE_QUEUED = 'queued'
+_STATE_RUNNING = 'running'
+_STATE_COMPLETED = 'completed'
+_STATE_FAILED = 'failed'
+_STATE_CANCELLED = 'cancelled'
+#: 导入作业的 Worker 任务类型；HTTP 只建作业并入队，下载在 worker 内执行。
+IMPORT_TASK_TYPE = 'training_core.dataset_import'
+_SEGMENT_BYTES = 16 * 1024 * 1024
+#: 每次向宿主传输端口提交的文件数。批次越小进度越细，但请求往返越多。
+_TRANSFER_BATCH_SIZE = 8
+#: 无服务端复制能力时搬运对象的读取粒度。
+_CAS_COPY_CHUNK_BYTES = 8 * 1024 * 1024
+#: 未推进的作业判定为僵尸的时长。Worker 重启会丢弃内存中的队列条目，
+#: 而作业行仍停在 running，此后所有重试都会被「仍在进行」直接短路。
+#: 阈值按「单批最坏耗时」留足余量：每批默认 8 个文件、单文件可到数 GiB，
+#: 慢速链路上单批超过 15 分钟是可能的，取 1 小时避免把正常下载误判为僵尸。
+_STALE_JOB_SECONDS = 3600
+
+
+def _is_stale_job(fields: dict[str, object]) -> bool:
+    """判断排队中或运行中的导入作业是否已停止推进。
+
+    Args:
+        fields: 导入作业字段。
+
+    Returns:
+        最后更新时间早于阈值时返回 True。
+    """
+    stamp = fields.get('updated_at') or fields.get('created_at')
+    if isinstance(stamp, datetime):
+        moment = stamp
+    elif isinstance(stamp, str) and stamp:
+        try:
+            moment = datetime.fromisoformat(stamp)
+        except ValueError:
+            return False
+    else:
+        return False
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - moment).total_seconds() > _STALE_JOB_SECONDS
+
+
+def _store():
+    """返回导入作业的声明式仓储。"""
+    return dataset_service._data().repository('DatasetImportJob')
+
+
+def _fields(row) -> dict[str, object]:
+    """读取记录字段。
+
+    Args:
+        row: 记录对象。
+
+    Returns:
+        字段字典。
+    """
+    return getattr(row, 'fields', {}) or {}
+
+
+def _record_id(row) -> str:
+    """读取记录主键。
+
+    Args:
+        row: 记录对象。
+
+    Returns:
+        主键字符串。
+    """
+    key = getattr(row, 'key', None)
+    return str(getattr(key, 'id', '') or '')
+
+
+def _require_member(actor: ActorContext, project_id: str) -> None:
+    """校验调用方是项目成员。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+
+    Raises:
+        IDORError: 未授权或非成员。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    dataset_service._require_project(actor, project_id)
+
+
+def _plugin():
+    """返回当前插件实例。
+
+    Returns:
+        插件对象。
+
+    Raises:
+        RuntimeError: 插件上下文不可用。
+    """
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise RuntimeError('training-core 插件上下文不可用')
+    return plugin
+
+
+def _materialize_cas_object(plugin, *, source_key: str, blob_hash: str, size_bytes: int) -> None:
+    """把导入下载落地的对象搬进 CAS，供训练下发按摘要读取。
+
+    训练侧按 ``cas/<摘要前两位>/<摘要>`` 取文件，导入若只记录摘要而不落
+    CAS，数据集能列出却拉不到内容。这里用服务端 compose 复制单源对象，
+    不经过插件进程搬运字节。
+
+    Args:
+        plugin: 插件实例。
+        source_key: 下载落地对象键。
+        blob_hash: 期望的内容摘要。
+        size_bytes: 对象字节数。
+
+    Raises:
+        UpstreamUnavailable: 复制失败或复制后摘要不符。
+    """
+    storage = dataset_service._sdk_storage(plugin)
+    target = dataset_service._cas_object_key(blob_hash)
+    try:
+        existing = storage.head(target)
+    except Exception:
+        existing = None
+    if existing is not None:
+        return
+    try:
+        try:
+            # 生产后端支持服务端复制，字节不经过插件进程。
+            storage.compose(
+                target,
+                ({'key': source_key, 'size_bytes': int(size_bytes)},),
+                content_type='application/octet-stream',
+            )
+        except AttributeError:
+            _copy_object_chunks(storage, source_key, target, int(size_bytes))
+    except Exception as exc:
+        raise UpstreamUnavailable(
+            f'导入文件写入 CAS 失败: {type(exc).__name__}', code='training.dataset_cas_write_failed',
+        ) from exc
+    try:
+        actual = str(storage.sha256(target) or '')
+    except Exception as exc:
+        raise UpstreamUnavailable(
+            f'导入文件 CAS 校验失败: {type(exc).__name__}', code='training.dataset_cas_verify_failed',
+        ) from exc
+    if actual != blob_hash:
+        raise UpstreamUnavailable(
+            '导入文件 CAS 摘要与下载结果不一致', code='training.dataset_cas_mismatch',
+        )
+
+
+def _copy_object_chunks(storage, source_key: str, target_key: str, size_bytes: int) -> None:
+    """在缺少服务端复制能力时，按区间读搬运对象内容。
+
+    Args:
+        storage: 对象存储适配器。
+        source_key: 源对象键。
+        target_key: 目标对象键。
+        size_bytes: 对象字节数。
+    """
+    offset = 0
+    payload = bytearray()
+    while offset < size_bytes:
+        length = min(_CAS_COPY_CHUNK_BYTES, size_bytes - offset)
+        chunk = storage.read_range(source_key, offset=offset, length=length)
+        data = bytes(chunk or b'')
+        if not data:
+            break
+        payload.extend(data)
+        offset += len(data)
+    storage.write(target_key, bytes(payload), content_type='application/octet-stream')
+
+
+def _http(plugin):
+    """返回宿主出站请求函数。
+
+    Args:
+        plugin: 插件实例。
+
+    Returns:
+        可调用对象，签名兼容 host_authenticated_http_request。
+    """
+    def _request(*, egress: str, method: str, url: str, params=(), secret_ref: str = '',
+                 authorization_scheme: str = '') -> object:
+        """发起一次受控出站请求。
+
+        Args:
+            egress: 命名出口。
+            method: HTTP 方法。
+            url: 目标地址。
+            params: 查询参数。
+            secret_ref: 可选 Secret 引用。
+            authorization_scheme: 认证方案。
+
+        Returns:
+            宿主响应对象。
+        """
+        kwargs = {
+            'egress': egress,
+            'method': method,
+            'url': url,
+            'params': tuple(params or ()),
+        }
+        if secret_ref:
+            kwargs['secret_ref'] = secret_ref
+            kwargs['authorization_scheme'] = authorization_scheme or 'Bearer'
+        else:
+            kwargs['secret_ref'] = ''
+            kwargs['authorization_scheme'] = ''
+        return plugin.host_authenticated_http_request(**kwargs)
+
+    return _request
+
+
+def _job_for_key(project_id: str, repo_id: str, revision: str):
+    """按来源三元组查找最近的导入作业。
+
+    幂等键为「项目 + 远端仓库 + 修订」，重试时复用同一行而不是新造一行，
+    避免同一来源的作业无限累积。
+
+    Args:
+        project_id: 项目 ID。
+        repo_id: 远端仓库标识。
+        revision: 远端修订。
+
+    Returns:
+        作业记录；不存在时返回 None。
+    """
+    rows = _store().list(DataQuery(
+        filters=(
+            DataFilter('project_id', 'eq', project_id),
+            DataFilter('repo_id', 'eq', repo_id),
+            DataFilter('revision', 'eq', revision),
+        ),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+        page_size=1,
+        select=_IMPORT_FIELDS,
+    )).records
+    return rows[0] if rows else None
+
+
+def _job_payload(fields: dict[str, object], *, record_id: str = '') -> dict[str, object]:
+    """把作业行转换为响应字典。
+
+    Args:
+        fields: 作业行字段。
+        record_id: 记录主键。
+
+    Returns:
+        响应字典。
+    """
+    def _iso(value: object) -> str | None:
+        return value.isoformat() if hasattr(value, 'isoformat') else None
+
+    return {
+        'id': record_id,
+        'project_id': str(fields.get('project_id') or ''),
+        'dataset_id': str(fields.get('dataset_id') or ''),
+        'provider': str(fields.get('provider') or ''),
+        'repo_id': str(fields.get('repo_id') or ''),
+        'revision': str(fields.get('revision') or ''),
+        'resolved_revision': str(fields.get('resolved_revision') or ''),
+        'state': str(fields.get('state') or _STATE_QUEUED),
+        'total_files': int(fields.get('total_files') or 0),
+        'total_bytes': int(fields.get('total_bytes') or 0),
+        'processed_files': int(fields.get('processed_files') or 0),
+        'error_message': str(fields.get('error_message') or ''),
+        'created_at': _iso(fields.get('created_at')),
+        'updated_at': _iso(fields.get('updated_at')),
+    }
+
+
+def start_import(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    provider: str,
+    repo_id: str,
+    revision: str = 'main',
+    dataset_name: str,
+    version_label: str = '',
+) -> dict[str, object]:
+    """创建外部数据集导入作业并排队下载。
+
+    下载必须异步：清单一次取回后，文件下载由宿主传输线程池并行完成，真实
+    数据集动辄数十秒到数分钟，同步执行会必然撞上插件调用超时，导致作业
+    卡在 running 而调用方只得到一个超时错误。
+
+    Args:
+        actor: 调用身份。
+        project_id: 目标项目。
+        provider: ``hf`` 或 ``modelscope``。
+        repo_id: 远端仓库标识。
+        revision: 分支、标签或提交。
+        dataset_name: 新建数据集名称。
+        version_label: 版本显示标签；为空时按内容哈希派生。
+
+    Returns:
+        导入结果，含数据集与版本标识。
+
+    Raises:
+        ValidationError: 参数非法或文件数超限。
+        IDORError: 非项目成员。
+    """
+    _require_member(actor, str(project_id))
+    label = str(dataset_name or '').strip()
+    if not label or len(label) > 200:
+        raise ValidationError('dataset_name 必填且不超过 200 字符')
+    plugin = _plugin()
+    source = dataset_sources.build_source(provider, http=_http(plugin))
+    tree = source.list_files(repo_id, revision)
+    if not tree.files:
+        raise ValidationError('远端数据集没有任何文件')
+    # 文件数不设上限：散图数据集动辄数万小文件，真正该管的是可用空间。
+    # 配额按清单总字节预估（此刻还没下载，无法判断 CAS 命中）。
+    total_bytes = sum(item.size_bytes for item in tree.files)
+    dataset_service._assert_storage_quota(
+        actor,
+        project_id=str(project_id),
+        incoming_bytes=total_bytes,
+        incoming_inodes=len(tree.files),
+    )
+    # 幂等键按「项目 + 远端仓库 + 修订 + 平台数据集名」去重。重复导入同一来源
+    # 有两种语义：仍在进行则直接复用；已结束（完成或失败）则把原作业重置为
+    # running 重新执行——既保住幂等键，又让失败重试不必换键。
+    existing = _job_for_key(str(project_id), str(repo_id), str(revision or 'main'))
+    if existing is not None:
+        fields = _fields(existing)
+        if (
+            str(fields.get('state') or '') in {_STATE_QUEUED, _STATE_RUNNING}
+            and not _is_stale_job(fields)
+        ):
+            return _job_payload(fields, record_id=_record_id(existing))
+        try:
+            job = _store().update(
+                RecordKey(_record_id(existing)),
+                UpdateRecord({
+                    'provider': source.provider,
+                    'resolved_revision': tree.resolved_revision,
+                    'state': _STATE_RUNNING,
+                    'total_files': len(tree.files),
+                    'total_bytes': total_bytes,
+                    'processed_files': 0,
+                    'error_message': '',
+                    'dataset_id': None,
+                }),
+                expected_version=getattr(existing, 'version', None),
+                select=_IMPORT_FIELDS,
+            )
+        except PluginConflictError:
+            # 并发请求已经把这行重置并入队：直接读回现状，不重复入队。
+            concurrent = _job_for_key(str(project_id), str(repo_id), str(revision or 'main'))
+            if concurrent is None:
+                raise
+            return _job_payload(_fields(concurrent), record_id=_record_id(concurrent))
+    else:
+        try:
+            job = _store().create(CreateRecord({
+                'project_id': str(project_id),
+                'dataset_id': None,
+                'provider': source.provider,
+                'repo_id': str(repo_id),
+                'revision': str(revision or 'main'),
+                'resolved_revision': tree.resolved_revision,
+                'state': _STATE_QUEUED,
+                'total_files': len(tree.files),
+                'total_bytes': total_bytes,
+                'processed_files': 0,
+                'error_message': '',
+                'created_by_id': actor.user_id,
+            }), idempotency_key=f'dataset-import:{project_id}:{repo_id}:{revision}:{label}',
+                select=_IMPORT_FIELDS)
+        except PluginConflictError:
+            # 并发请求抢先建了同一来源的作业：复用那一行而不是报 500，
+            # 也不重复入队（对方已经入队）。
+            concurrent = _job_for_key(str(project_id), str(repo_id), str(revision or 'main'))
+            if concurrent is None:
+                raise
+            concurrent_fields = _fields(concurrent)
+            return _job_payload(concurrent_fields, record_id=_record_id(concurrent))
+    job_id = _record_id(job)
+    # 幂等键必须保证每次投递唯一：worker 的幂等锁一旦占用就不再释放，复用
+    # 同一个键会让后续投递被静默跳过、作业永远停在 running。乐观锁版本号在
+    # 事务外读可能已过期，因此再取一次当前值；仍取不到时用时间戳兜底。
+    attempt = _current_job_version(job_id) or int(time.time() * 1000000)
+    plugin.host_enqueue_task(
+        'default',
+        IMPORT_TASK_TYPE,
+        {
+            'job_id': job_id,
+            'project_id': str(project_id),
+            'provider': source.provider,
+            'repo_id': str(repo_id),
+            'revision': str(revision or 'main'),
+            'dataset_name': label,
+            'version_label': str(version_label or ''),
+            'actor_user_id': actor.user_id,
+            # 同源重试才允许复用同名数据集容器；不同来源抢同名必须拒绝。
+            'reimport': existing is not None,
+        },
+        idempotency_key=f'dataset-import-task:{job_id}:{attempt}',
+    )
+    return {
+        'job': _job(job_id),
+        'dataset_id': '',
+        'version_id': '',
+        'state': str(_fields(job).get('state') or _STATE_QUEUED),
+        'total_files': len(tree.files),
+        'total_bytes': total_bytes,
+        'queued': True,
+    }
+
+
+def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
+    """Worker 入口：执行一次导入作业的下载与落库。
+
+    Args:
+        plugin: 插件实例（提供宿主能力）。
+        task: 含作业与来源信息的任务载荷。
+
+    Returns:
+        含数据集与版本标识的结果。
+
+    Raises:
+        ValidationError: 载荷缺失关键字段。
+        UpstreamUnavailable: 下载失败。
+    """
+    job_id = str(task.get('job_id') or '').strip()
+    project_id = str(task.get('project_id') or '').strip()
+    label = str(task.get('dataset_name') or '').strip()
+    if not job_id or not project_id or not label:
+        raise ValidationError('导入任务载荷缺少 job_id / project_id / dataset_name')
+    actor = ActorContext(
+        user_id=int(task.get('actor_user_id') or 0), _is_service=True,
+    )
+    provider = str(task.get('provider') or 'hf')
+    repo_id = str(task.get('repo_id') or '')
+    revision = str(task.get('revision') or 'main')
+    version_label = str(task.get('version_label') or '')
+    _require_member(actor, project_id)
+    source = dataset_sources.build_source(provider, http=_http(plugin))
+    tree = source.list_files(repo_id, revision)
+    if not tree.files:
+        raise ValidationError('远端数据集没有任何文件')
+    # 把解析出的提交 SHA 写回作业：导入版本要能按提交复现，作业列表也要能
+    # 看出这次到底拉了哪一份字节。
+    if tree.resolved_revision:
+        _update_job(job_id, {'resolved_revision': tree.resolved_revision})
+    dataset_id = ''
+    created_container = False
+    try:
+        existing_dataset = _dataset_id_by_name(project_id, label)
+        dataset_id = _create_dataset_container(
+            actor, project_id, label, reimport=bool(task.get('reimport')),
+        )
+        created_container = not existing_dataset
+        prefix = f'imports/{project_id}/{job_id}/'
+        sources = [
+            {
+                'url': source.file_url(repo_id, resolved_revision(tree), item.path),
+                'destination_key': f'{prefix}{item.path}',
+                'size_bytes': item.size_bytes,
+                'sha256': item.sha256,
+                'expected_etag': item.etag,
+            }
+            for item in tree.files
+        ]
+        # 分批下载并按批写回进度：宿主传输端口只在整批结束后返回结果，
+        # 一次性提交全部文件会让作业在整个下载期间恒为 0/N，用户看不到推进。
+        outcomes: list[dict] = []
+        failed_count = 0
+        for offset in range(0, len(sources), _TRANSFER_BATCH_SIZE):
+            if _is_cancelled(job_id):
+                _discard_import_objects(plugin, [spec['destination_key'] for spec in sources])
+                raise ImportCancelled('导入已取消')
+            batch = sources[offset:offset + _TRANSFER_BATCH_SIZE]
+            batch_result = plugin.host_transfer_download(
+                egress='huggingface_hub' if source.provider == 'hf' else 'modelscope_hub',
+                sources=batch,
+                concurrency=8,
+                segment_bytes=_SEGMENT_BYTES,
+                max_retries=5,
+                resume=True,
+                deadline_seconds=3600,
+            )
+            outcomes.extend(batch_result.get('outcomes') or [])
+            failed_count += int(batch_result.get('failed_count') or 0)
+            _update_job(job_id, {'processed_files': min(offset + len(batch), len(sources))})
+        result = {'outcomes': outcomes, 'failed_count': failed_count}
+        if failed_count:
+            # 逐文件给出可诊断原因：只说「N 个文件下载失败」时运维无法判断是
+            # 网络、鉴权还是上游文件缺失，也不知道具体是哪几个文件。
+            detail = _failure_detail(result)
+            _discard_import_objects(plugin, [source_spec['destination_key'] for source_spec in sources])
+            raise UpstreamUnavailable(f'{failed_count} 个文件下载失败: {detail}')
+        by_path = {
+            str(outcome.get('destination_key') or ''): outcome
+            for outcome in (result.get('outcomes') or [])
+        }
+        manifest_files = []
+        for item in tree.files:
+            key = f'{prefix}{item.path}'
+            outcome = by_path.get(key) or {}
+            digest = str(outcome.get('sha256') or item.sha256 or '')
+            if not digest:
+                continue
+            size_bytes = int(outcome.get('size_bytes') or item.size_bytes)
+            # 训练下发按 cas/<前两位>/<摘要> 取对象，因此导入文件必须真正落进
+            # CAS。只把摘要写进清单会让数据集「能列出、训练拉不到」。
+            _materialize_cas_object(
+                plugin, source_key=key, blob_hash=digest, size_bytes=size_bytes,
+            )
+            manifest_files.append({
+                'path': item.path,
+                'size_bytes': size_bytes,
+                'blob_hash': digest,
+            })
+        if not manifest_files:
+            _discard_import_objects(plugin, [spec['destination_key'] for spec in sources])
+            raise UpstreamUnavailable('导入后没有得到可索引的文件')
+        # 内容已全部进 CAS，中转对象不再需要：留着会让每个导入数据集长期多占
+        # 一份原始体积（50GB 数据集就多占 50GB）。
+        _discard_import_objects(plugin, [spec['destination_key'] for spec in sources])
+        version = str(version_label or '').strip()
+        # 版本名必须先确定再写清单：索引时会校验清单内 ``version`` 与版本行
+        # 的版本名一致，事后派生会让两者对不上，整个索引被判为不匹配。
+        if not version:
+            digest = hashlib.sha256()
+            for item in manifest_files:
+                digest.update(item['path'].encode('utf-8'))
+                digest.update(b'\0')
+                digest.update(str(item['size_bytes']).encode('ascii'))
+                digest.update(b'\0')
+                digest.update(item['blob_hash'].encode('ascii'))
+                digest.update(b'\n')
+            version = dataset_service.derive_revision_label(digest.hexdigest()) or 'import'
+        payload = dataset_service._write_directory_manifest(
+            plugin,
+            project_id=str(project_id),
+            dataset_id=str(dataset_id),
+            version=version,
+            expected_session=f'import-{job_id}',
+            manifest_files=manifest_files,
+        )
+        resolved_version = version
+
+        dto = dataset_service.create_dataset_version(
+            actor,
+            dataset_id=str(dataset_id),
+            version=resolved_version,
+            content_hash=str(payload['content_hash']),
+            manifest_object_key=str(payload['manifest_object_key']),
+            total_size_bytes=int(payload['total_size_bytes']),
+            source_uri=f'{source.provider}://datasets/{repo_id}@{resolved_revision(tree)}',
+        )
+        _finish(job_id, state=_STATE_COMPLETED, dataset_id=str(dataset_id),
+                processed_files=len(manifest_files))
+        return {
+            'job': _job(job_id),
+            'dataset_id': str(dataset_id),
+            'version_id': dto.id,
+            'version': resolved_version,
+            'content_hash': str(payload['content_hash']),
+            'files': len(manifest_files),
+        }
+    except Conflict:
+        # 内容哈希相同说明这次导入与现有版本完全一致（例如失败后重试但远端
+        # 内容没变）。此时结果是幂等的成功，不应把作业标成失败。
+        # 注意不能顺手改写旧版本的 source_uri：DatasetVersion 是不可变快照，
+        # 访问声明里根本没有 update 操作。
+        existing_version = _existing_version(
+            str(dataset_id), str(payload.get('content_hash') or ''),
+        )
+        _finish(job_id, state=_STATE_COMPLETED, dataset_id=str(dataset_id),
+                processed_files=len(manifest_files))
+        return {
+            'job': _job(job_id),
+            'dataset_id': str(dataset_id),
+            'version_id': existing_version,
+            'version': resolved_version,
+            'content_hash': str(payload.get('content_hash') or ''),
+            'files': len(manifest_files),
+            'reused': True,
+        }
+    except ImportCancelled:
+        # 取消是用户意图，不是故障：清理容器但终态记为 cancelled，
+        # 不写错误消息，也不让 worker 走重试。
+        if created_container and dataset_id:
+            _discard_empty_dataset(str(dataset_id))
+        _finish(job_id, state=_STATE_CANCELLED, dataset_id=str(dataset_id),
+                error_message='已取消')
+        raise
+    except Exception as exc:
+        # 导入彻底失败且容器是本次新建的，要删掉：否则列表里会留下一个没有
+        # 任何版本的空数据集，用户能看到的只是一个打不开的残缺条目。
+        if created_container and dataset_id:
+            _discard_empty_dataset(str(dataset_id))
+        _finish(job_id, state=_STATE_FAILED, dataset_id=str(dataset_id),
+                error_message=str(exc)[:500])
+        raise
+
+
+def _current_job_version(job_id: str) -> int:
+    """读取作业当前的乐观锁版本号。
+
+    Args:
+        job_id: 作业 ID。
+
+    Returns:
+        版本号；作业不存在时返回 0。
+    """
+    row = _store().get(key=RecordKey(job_id), select=('version',))
+    if row is None:
+        return 0
+    try:
+        return int(row.fields.get('version') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_cancelled(job_id: str) -> bool:
+    """读取作业是否已被取消。
+
+    Args:
+        job_id: 作业 ID。
+
+    Returns:
+        状态为 cancelled 时返回 True。
+    """
+    row = _store().get(key=RecordKey(job_id), select=('state',))
+    return row is not None and str(row.fields.get('state') or '') == _STATE_CANCELLED
+
+
+def _update_job(job_id: str, changes: dict[str, object]) -> None:
+    """更新导入作业的部分字段。
+
+    Args:
+        job_id: 作业 ID。
+        changes: 要写入的字段。
+    """
+    row = _store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
+    if row is None:
+        return
+    _store().update(
+        RecordKey(job_id),
+        UpdateRecord(dict(changes)),
+        expected_version=getattr(row, 'version', None),
+        select=_IMPORT_FIELDS,
+    )
+
+
+def _dataset_id_by_name(project_id: str, name: str) -> str:
+    """按名称查找项目内数据集。
+
+    Args:
+        project_id: 项目 ID。
+        name: 数据集名称。
+
+    Returns:
+        数据集 ID；不存在时返回空串。
+    """
+    rows = dataset_service._data().repository('Dataset').list(DataQuery(
+        filters=(DataFilter('project_id', 'eq', project_id),),
+        page_size=200,
+        select=('id', 'name'),
+    )).records
+    for row in rows:
+        if str(_fields(row).get('name') or '') == name:
+            return _record_id(row)
+    return ''
+
+
+def _discard_empty_dataset(dataset_id: str) -> None:
+    """删除没有任何版本的数据集容器。
+
+    只清理本次导入新建且仍为空的数据集，避免失败导入在列表里留下空壳。
+
+    Args:
+        dataset_id: 数据集 ID。
+    """
+    if not dataset_id:
+        return
+    repo = dataset_service._data().repository('Dataset')
+    versions = dataset_service._data().repository('DatasetVersion').list(DataQuery(
+        filters=(DataFilter('dataset_id', 'eq', dataset_id),),
+        page_size=1,
+        select=('id',),
+    )).records
+    if versions:
+        return
+    row = repo.get(key=RecordKey(dataset_id), select=('id', 'version'))
+    if row is None:
+        return
+    repo.delete(RecordKey(dataset_id), expected_version=getattr(row, 'version', None))
+
+
+def _existing_version(dataset_id: str, content_hash: str) -> str:
+    """按内容哈希查找数据集已有版本。
+
+    Args:
+        dataset_id: 数据集 ID。
+        content_hash: 版本内容哈希。
+
+    Returns:
+        版本记录 ID；未命中时返回空串。
+    """
+    if not dataset_id or not content_hash:
+        return ''
+    rows = dataset_service._data().repository('DatasetVersion').list(DataQuery(
+        filters=(
+            DataFilter('dataset_id', 'eq', dataset_id),
+            DataFilter('content_hash', 'eq', content_hash),
+        ),
+        page_size=1,
+        select=('id', 'content_hash'),
+    )).records
+    return _record_id(rows[0]) if rows else ''
+
+
+def list_remote_revisions(
+    actor: ActorContext, *, project_id: str, provider: str, repo_id: str,
+) -> dict[str, object]:
+    """列出远端仓库可选的修订，供导入表单下拉选择。
+
+    上游不提供该能力时返回空列表，前端退化为手填——不让用户面对一个永远
+    为空的必选下拉。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        provider: ``hf`` 或 ``modelscope``。
+        repo_id: 远端仓库标识。
+
+    Returns:
+        含 ``list`` 的修订清单，每项有 ``name``、``commit`` 与 ``kind``。
+    """
+    _require_member(actor, str(project_id))
+    plugin = _plugin()
+    source = dataset_sources.build_source(provider, http=_http(plugin))
+    return {'list': list(source.list_revisions(repo_id))}
+
+
+def list_remote_commits(
+    actor: ActorContext, *, project_id: str, provider: str, repo_id: str, revision: str,
+) -> dict[str, object]:
+    """列出远端仓库某个分支下的提交历史，供导入表单选择具体提交。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        provider: ``hf`` 或 ``modelscope``。
+        repo_id: 远端仓库标识。
+        revision: 分支或标签。
+
+    Returns:
+        含 ``list`` 的提交清单，每项有 ``commit`` 与 ``title``。
+    """
+    _require_member(actor, str(project_id))
+    plugin = _plugin()
+    source = dataset_sources.build_source(provider, http=_http(plugin))
+    return {'list': list(source.list_commits(repo_id, revision))}
+
+
+def resolved_revision(tree: dataset_sources.RemoteTree) -> str:
+    """返回用于固定下载内容的修订标识。
+
+    Args:
+        tree: 远端清单。
+
+    Returns:
+        稳定修订；未知时回退默认分支名。
+    """
+    return tree.resolved_revision or tree.default_branch
+
+
+def _failure_detail(result: dict, *, limit: int = 5) -> str:
+    """汇总下载失败的文件与原因。
+
+    Args:
+        result: 传输结果。
+        limit: 最多列出多少条。
+
+    Returns:
+        形如 ``path: reason; path: reason`` 的明细；无失败项时给出通用说明。
+    """
+    failures = [
+        outcome for outcome in (result.get('outcomes') or [])
+        if str(outcome.get('state') or '') == 'failed'
+    ]
+    if not failures:
+        return '未知原因'
+    parts = []
+    for outcome in failures[:limit]:
+        path = str(outcome.get('destination_key') or '').rsplit('/', 1)[-1] or '未知文件'
+        reason = str(outcome.get('error') or '未知原因')
+        parts.append(f'{path}: {reason}')
+    if len(failures) > limit:
+        parts.append(f'另有 {len(failures) - limit} 个文件失败')
+    return '; '.join(parts)
+
+
+def _discard_import_objects(plugin, keys) -> None:
+    """删除导入用的中转对象。
+
+    对象内容已复制进 CAS 或本次导入失败时调用；删除失败只记日志，不影响
+    导入结论（残留对象由后续清理覆盖，不会污染数据集）。
+
+    Args:
+        plugin: 插件实例。
+        keys: 待删除的对象键。
+    """
+    from src.plugin_sdk import Log
+
+    storage = dataset_service._sdk_storage(plugin)
+    for key in keys:
+        try:
+            storage.delete(key)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不改变导入结论
+            Log.warning(f'[training-core/dataset] 删除导入中转对象失败 key={key}: {type(exc).__name__}')
+
+
+def _create_dataset_container(
+    actor: ActorContext, project_id: str, name: str, *, reimport: bool = False,
+) -> str:
+    """创建只含名称和版本的数据集容器。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        name: 数据集名称。
+        reimport: 是否为同源重试；为真时同名数据集直接复用。
+
+    Returns:
+        数据集 ID。
+
+    Raises:
+        ValidationError: 同名数据集已存在且不属于本次导入来源。
+    """
+    existing = dataset_service._data().repository('Dataset').list(DataQuery(
+        filters=(DataFilter('project_id', 'eq', project_id),),
+        page_size=200,
+        select=('id', 'name'),
+    )).records
+    for row in existing:
+        if str(_fields(row).get('name') or '') == name:
+            # 同源重试会再次进入这里：此时目标是继续向同一数据集追加版本，
+            # 而不是拒绝。数据集本身由版本号区分内容，不会互相覆盖。
+            if reimport:
+                return _record_id(row)
+            raise ValidationError('同名数据集已存在')
+    created = dataset_service._data().repository('Dataset').create(CreateRecord({
+        'project_id': project_id,
+        'name': name,
+        'archived': False,
+    }), idempotency_key=f'dataset-container:{project_id}:{name}', select=('id', 'name'))
+    return _record_id(created)
+
+
+def _finish(
+    job_id: str, *, state: str, dataset_id: str = '', processed_files: int = 0,
+    error_message: str = '',
+) -> None:
+    """更新作业终态。
+
+    Args:
+        job_id: 作业 ID。
+        state: 终态。
+        dataset_id: 关联数据集 ID。
+        processed_files: 已处理文件数。
+        error_message: 失败原因。
+    """
+    rows = _store().list(DataQuery(
+        filters=(DataFilter('id', 'eq', str(job_id)),),
+        page_size=1,
+        select=_IMPORT_FIELDS,
+    )).records
+    if not rows:
+        return
+    row = rows[0]
+    update: dict[str, object] = {'state': state, 'error_message': error_message[:500]}
+    if dataset_id:
+        update['dataset_id'] = dataset_id
+    if processed_files:
+        update['processed_files'] = processed_files
+    _store().update(
+        RecordKey(str(job_id)), UpdateRecord(update),
+        expected_version=getattr(row, 'version', None), select=_IMPORT_FIELDS,
+    )
+
+
+def _job(job_id: str) -> dict[str, object]:
+    """读取作业详情。
+
+    Args:
+        job_id: 作业 ID。
+
+    Returns:
+        作业摘要。
+
+    Raises:
+        NotFound: 作业不存在。
+    """
+    rows = _store().list(DataQuery(
+        filters=(DataFilter('id', 'eq', str(job_id)),),
+        page_size=1,
+        select=_IMPORT_FIELDS,
+    )).records
+    if not rows:
+        raise NotFound('导入作业不存在')
+    return _job_payload(_fields(rows[0]), record_id=str(job_id))
+
+
+def list_imports(actor: ActorContext, *, project_id: str) -> dict[str, object]:
+    """列出项目的导入作业。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+
+    Returns:
+        作业列表。
+    """
+    _require_member(actor, str(project_id))
+    rows = _store().list(DataQuery(
+        filters=(DataFilter('project_id', 'eq', str(project_id)),),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+        page_size=100,
+        select=_IMPORT_FIELDS,
+    )).records
+    return {'list': [_job_payload(_fields(row), record_id=_record_id(row)) for row in rows]}
+
+
+def cancel_import(actor: ActorContext, *, project_id: str, job_id: str) -> dict[str, object]:
+    """取消一个排队中或运行中的导入作业。
+
+    Worker 每批下载后回读状态，看到 ``cancelled`` 即停止后续批次并清理中转
+    对象；已下载的分片由传输端按目标键管理，不额外保留。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        job_id: 作业 ID。
+
+    Returns:
+        更新后的作业。
+
+    Raises:
+        NotFound: 作业不存在或不属于该项目。
+        IDORError: 非项目成员。
+        Conflict: 作业已结束，无法取消。
+    """
+    _require_member(actor, str(project_id))
+    row = _store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
+    if row is None or str(row.fields.get('project_id') or '') != str(project_id):
+        raise NotFound('导入作业不存在')
+    state = str(row.fields.get('state') or '')
+    if state in {_STATE_COMPLETED, _STATE_FAILED, _STATE_CANCELLED}:
+        return _job_payload(_fields(row), record_id=job_id)
+    updated = _store().update(
+        row.key,
+        UpdateRecord({'state': _STATE_CANCELLED, 'error_message': '已取消'}),
+        expected_version=row.version,
+        select=_IMPORT_FIELDS,
+    )
+    return _job_payload(_fields(updated), record_id=job_id)
+
+
+__all__ = (
+    'cancel_import',
+    'list_imports',
+    'list_remote_commits',
+    'resolved_revision',
+    'start_import',
+)

@@ -1,0 +1,16 @@
+{
+  "projectId": "a932d74e-9376-4aba-8e59-7d6eccf14f89",
+  "presetId": "3b3dbe1f-c77a-492d-ae37-ab290dacdc5f",
+  "initialVersionId": "7111fd5c-09c2-48e9-bcc9-d02516dc130d",
+  "name": "UI验收-P07-图像预处理与离线依赖版本发布-LongEnvironmentPresetNameForResponsiveLayout",
+  "versions": [
+    {
+      "id": "a2175acb-4077-41c2-b185-146e006218b4",
+      "version": 2
+    },
+    {
+      "id": "7111fd5c-09c2-48e9-bcc9-d02516dc130d",
+      "version": 1
+    }
+  ]
+}

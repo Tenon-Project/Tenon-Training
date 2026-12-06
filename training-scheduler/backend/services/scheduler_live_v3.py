@@ -1,0 +1,225 @@
+"""Real worker entrypoint for the declared-data single-entry scheduler cycle."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime
+
+from src.plugin_sdk.time import system_now
+
+from ..repositories import SchedulerDataRepository
+from .fair_share_v3 import FairShareConfig
+from .gang_live_v3 import dispatch_waiting_gangs_v3
+from .priority_aging_v3 import PriorityAgingConfig
+from .scheduler_cycle_v3 import run_single_entry_scheduler_cycle
+from .scheduler_host_adapter_v3 import SchedulerHostAdapterV3
+from .scheduler_planning_v3 import SchedulerPlanningConfig
+
+
+_DEFAULT_DISPATCH_LIMIT = 50
+_DEFAULT_WAITING_SCAN_LIMIT = 150
+_DEFAULT_AGING_THRESHOLD_SECONDS = 300
+_DEFAULT_AGING_BOOST_PER_TICK = 1
+_DEFAULT_AGING_MAX_PRIORITY = 10
+_DEFAULT_FAIR_SHARE_WEIGHT = 0.5
+_DEFAULT_FAIR_SHARE_MAX_PENALTY = 20
+
+
+def _exact_mapping(value: object, *, field_name: str) -> dict[str, object]:
+    if type(value) is not dict:
+        raise TypeError(f"{field_name} 必须是精确 dict")
+    if any(type(key) is not str for key in value):
+        raise TypeError(f"{field_name} 的键必须是精确字符串")
+    return dict(value)
+
+
+def _reject_unknown(value: Mapping[str, object], *, allowed: set[str], field_name: str) -> None:
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise ValueError(f"{field_name} 包含未知字段: {', '.join(unknown)}")
+
+
+def _exact_bool(value: object, *, field_name: str) -> bool:
+    if type(value) is not bool:
+        raise TypeError(f"{field_name} 必须是精确 bool")
+    return value
+
+
+def _exact_int(
+    value: object,
+    *,
+    field_name: str,
+    minimum: int,
+    maximum: int,
+) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{field_name} 无效")
+    return value
+
+
+def _planning_config(payload: object) -> SchedulerPlanningConfig:
+    root = {} if payload is None else _exact_mapping(payload, field_name="tick payload")
+    _reject_unknown(root, allowed={"scheduling_strategy"}, field_name="tick payload")
+    strategy = _exact_mapping(
+        root.get("scheduling_strategy", {}),
+        field_name="scheduling_strategy",
+    )
+    _reject_unknown(
+        strategy,
+        allowed={"aging", "fair_share", "dispatch_limit", "waiting_scan_limit"},
+        field_name="scheduling_strategy",
+    )
+
+    aging_raw = _exact_mapping(strategy.get("aging", {}), field_name="aging")
+    _reject_unknown(
+        aging_raw,
+        allowed={"enabled", "threshold_seconds", "boost_per_tick", "max_priority", "limit"},
+        field_name="aging",
+    )
+    aging_enabled = _exact_bool(aging_raw.get("enabled", True), field_name="aging.enabled")
+    aging = None
+    if aging_enabled:
+        aging = PriorityAgingConfig(
+            threshold_seconds=_exact_int(
+                aging_raw.get("threshold_seconds", _DEFAULT_AGING_THRESHOLD_SECONDS),
+                field_name="aging.threshold_seconds",
+                minimum=1,
+                maximum=7 * 24 * 3600,
+            ),
+            boost_per_tick=_exact_int(
+                aging_raw.get("boost_per_tick", _DEFAULT_AGING_BOOST_PER_TICK),
+                field_name="aging.boost_per_tick",
+                minimum=1,
+                maximum=1_000,
+            ),
+            max_priority=_exact_int(
+                aging_raw.get("max_priority", _DEFAULT_AGING_MAX_PRIORITY),
+                field_name="aging.max_priority",
+                minimum=-1_000,
+                maximum=1_000,
+            ),
+            limit=_exact_int(
+                aging_raw.get("limit", 200),
+                field_name="aging.limit",
+                minimum=1,
+                maximum=500,
+            ),
+        )
+
+    fair_share_raw = _exact_mapping(
+        strategy.get("fair_share", {}),
+        field_name="fair_share",
+    )
+    _reject_unknown(
+        fair_share_raw,
+        allowed={"enabled", "weight", "max_penalty"},
+        field_name="fair_share",
+    )
+    fair_share_enabled = _exact_bool(
+        fair_share_raw.get("enabled", True),
+        field_name="fair_share.enabled",
+    )
+    fair_share = None
+    if fair_share_enabled:
+        weight = fair_share_raw.get("weight", _DEFAULT_FAIR_SHARE_WEIGHT)
+        if type(weight) not in {int, float}:
+            raise TypeError("fair_share.weight 必须是精确数值")
+        fair_share = FairShareConfig(
+            weight=weight,
+            max_penalty=_exact_int(
+                fair_share_raw.get("max_penalty", _DEFAULT_FAIR_SHARE_MAX_PENALTY),
+                field_name="fair_share.max_penalty",
+                minimum=0,
+                maximum=1_000,
+            ),
+        )
+    return SchedulerPlanningConfig(
+        aging=aging,
+        fair_share=fair_share,
+        dispatch_limit=_exact_int(
+            strategy.get("dispatch_limit", _DEFAULT_DISPATCH_LIMIT),
+            field_name="dispatch_limit",
+            minimum=1,
+            maximum=150,
+        ),
+        waiting_scan_limit=_exact_int(
+            strategy.get("waiting_scan_limit", _DEFAULT_WAITING_SCAN_LIMIT),
+            field_name="waiting_scan_limit",
+            minimum=1,
+            maximum=150,
+        ),
+    )
+
+
+def run_scheduler_tick_v3(
+    plugin: object,
+    payload: object = None,
+    *,
+    now: datetime | None = None,
+    call_training_core=None,
+) -> dict[str, object]:
+    """Execute one real V3 cycle and return primitive worker-observability stats."""
+    config = _planning_config(payload)
+    current_time = system_now() if now is None else now
+    core_call = call_training_core
+    if core_call is None:
+        from .. import call_training_core as core_call
+    repository = SchedulerDataRepository(plugin.ctx.data)
+    adapter = SchedulerHostAdapterV3(
+        plugin,
+        repository,
+        call_training_core=core_call,
+    )
+    gang = dispatch_waiting_gangs_v3(
+        plugin,
+        repository,
+        call_training_core=core_call,
+        now=current_time,
+        limit=config.dispatch_limit,
+    )
+    result = run_single_entry_scheduler_cycle(
+        repository,
+        now=current_time,
+        config=config,
+        resolve_fair_share_job_identity=adapter.resolve_fair_share_identity,
+        resolve_candidate_identity=adapter.resolve_candidate_identity,
+        resolve_job=adapter.resolve_job,
+        resolve_runner=adapter.resolve_runner,
+        build_envelope=adapter.build_envelope,
+        deliver_core=adapter.deliver_core,
+        deliver_runner=adapter.deliver_runner,
+    )
+    preparation = result.preparation.counts
+    delivery = result.delivery.counts
+    return {
+        "gang": gang,
+        "scanned": preparation.scanned,
+        "prepared": preparation.prepared,
+        "replayed": preparation.replayed,
+        "no_capacity": preparation.no_capacity,
+        "no_runner": preparation.blocked_no_runner,
+        "retryable": preparation.retryable,
+        "preparation_failed": preparation.failed,
+        "dispatched": delivery.acknowledged + delivery.ack_replayed,
+        "delivery": {
+            "skipped": delivery.skipped,
+            "build_failed": delivery.build_failed,
+            "core_ensure_retryable": delivery.core_ensure_retryable,
+            "in_progress": delivery.in_progress,
+            "compensated": delivery.compensated,
+            "uncertain": delivery.uncertain,
+            "core_commit_retryable": delivery.core_commit_retryable,
+            "ack_retryable": delivery.ack_retryable,
+        },
+        "aging": {
+            "aged": len(result.planning.aging.aged_job_ids),
+            "skipped": result.planning.aging.skipped,
+            "capped": result.planning.aging.capped,
+        },
+        "fair_share": {
+            "active_allocations": result.planning.fair_share.active_allocations,
+            "unresolved_jobs": len(result.planning.fair_share.unresolved_job_ids),
+        },
+    }
+
+
+__all__ = ("run_scheduler_tick_v3",)

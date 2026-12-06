@@ -1,0 +1,399 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Mapping, Optional, Tuple
+from pathlib import PurePosixPath
+import re
+
+
+@dataclass(frozen=True)
+class ActorContext:
+    user_id: int
+    username: str = ''
+    is_superuser: bool = False
+    service_caller_plugin_id: str = ''
+    # 标记是否为已授权的 service actor（scheduler/runner/observer）。
+    # 由 _auth 装饰器在通过 _assert_actor_authorized 后写入，供后续 IDOR
+    # 检查快速判断是否绕过项目成员校验。默认 False。
+    _is_service: bool = False
+
+    @property
+    def is_anonymous(self) -> bool:
+        return not self.user_id and not self.service_caller_plugin_id
+
+    @property
+    def is_service_actor(self) -> bool:
+        return bool(self.service_caller_plugin_id)
+
+
+@dataclass(frozen=True)
+class DatasetUploadFileSpec:
+    path: str
+    size_bytes: int
+    content_type: str = 'application/octet-stream'
+    sha256: str = ''
+
+
+@dataclass(frozen=True)
+class ProjectDTO:
+    id: str
+    name: str
+    slug: str
+    description: str
+    owner_user_id: int
+    group_id: Optional[int]
+    budget_source_user_id: int
+    pool_total_gpu_hours: Decimal
+    pool_used_gpu_hours: Decimal
+    pool_reserved_gpu_hours: Decimal
+    agent_auto_approve_threshold_gpu_hours: Optional[Decimal]
+    archived: bool
+    over_committed: bool
+    default_image: str
+    created_by_id: int
+    created_at: datetime
+    updated_at: datetime
+    # Scheduler-owned pool reference. Core stores only the human-readable
+    # snapshot needed by project views; it never imports scheduler models.
+    default_resource_pool_slug: str = ''
+    default_resource_pool_name: str = ''
+
+    @property
+    def pool_remaining_gpu_hours(self) -> Decimal:
+        return self.pool_total_gpu_hours - self.pool_used_gpu_hours - self.pool_reserved_gpu_hours
+
+
+@dataclass(frozen=True)
+class UserPoolDTO:
+    user_id: int
+    total_gpu_hours_per_month: Optional[Decimal]
+    last_reset_at: Optional[datetime]
+    used_this_cycle: Decimal
+    reserved_this_cycle: Decimal
+
+    @property
+    def remaining_this_cycle(self) -> Optional[Decimal]:
+        if self.total_gpu_hours_per_month is None:
+            return None
+        return self.total_gpu_hours_per_month - self.used_this_cycle - self.reserved_this_cycle
+
+    @property
+    def unlimited(self) -> bool:
+        return self.total_gpu_hours_per_month is None
+
+
+@dataclass(frozen=True)
+class ExperimentDTO:
+    id: str
+    project_id: str
+    name: str
+    description: str
+    created_by_id: int
+    git_repo: str
+    git_commit_sha: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class EnvPresetVersionDTO:
+    id: str
+    preset_id: str
+    project_id: str
+    version: int
+    kind: str
+    spec_json: dict
+    created_by_id: int
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DatasetVersionDTO:
+    id: str
+    dataset_id: str
+    project_id: str
+    version: str
+    content_hash: str
+    manifest_object_key: str
+    total_size_bytes: int
+    source_uri: Optional[str]
+    branch_id: str
+    parent_version_id: str
+    created_by_id: int
+    created_at: datetime
+    file_count: int = 0
+    # 仅在画像或可证明的图片文件索引能够给出样本数时返回；未知时为 None。
+    sample_count: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class DatasetVersionPageDTO:
+    records: tuple[DatasetVersionDTO, ...]
+    total: int
+
+
+@dataclass(frozen=True)
+class DatasetListSummaryDTO:
+    """项目数据集列表所需的服务端真实摘要。"""
+
+    id: str
+    project_id: str
+    name: str
+    archived: bool
+    created_at: Optional[datetime]
+    updated_at: Optional[datetime]
+    default_branch_name: str
+    latest_version_id: str
+    latest_version: str
+    version_count: int
+    latest_file_count: int
+    latest_size_bytes: int
+    #: 最新版本的来源标识（外部导入时形如 hf://datasets/org/repo@<commit>）。
+    latest_source_uri: str
+    referenced_job_count: int
+    schema_status: str
+    profile_status: str
+    quality_status: str
+
+
+@dataclass(frozen=True)
+class DatasetConsumptionProfileDTO:
+    id: str
+    dataset_version_id: str
+    provider_plugin_id: str
+    template_id: str
+    display_name: str
+    data_entry_path: str
+    entrypoint: str
+    args: Tuple[str, ...]
+    environment_requirement: str
+    validation_summary: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class DatasetFileDTO:
+    """单个 DatasetVersion 内的文件条目（CAS 索引）。"""
+    path: str
+    type: str               # 'file' | 'dir'
+    size_bytes: int
+    blob_hash: str          # 空字符串表示未索引/超大
+    mime_type: str
+    is_symlink: bool
+    link_target: str
+
+
+_PLUGIN_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$')
+
+
+@dataclass(frozen=True)
+class ExternalTreeImportStart:
+    project_id: str
+    dataset_name: str
+    version: str
+    caller_plugin_id: str
+    actor_user_id: int
+    source_uri: str
+    egress: str = 'external_api'
+
+    def __post_init__(self) -> None:
+        if not str(self.project_id or '').strip():
+            raise ValueError('project_id 必填')
+        if not str(self.dataset_name or '').strip() or len(self.dataset_name) > 200:
+            raise ValueError('dataset_name 必填且不能超过 200 字符')
+        if not str(self.version or '').strip() or len(self.version) > 100:
+            raise ValueError('version 必填且不能超过 100 字符')
+        if not _PLUGIN_ID_RE.fullmatch(str(self.caller_plugin_id or '').strip()):
+            raise ValueError('caller_plugin_id 格式非法')
+        if isinstance(self.actor_user_id, bool) or not isinstance(self.actor_user_id, int) or self.actor_user_id <= 0:
+            raise ValueError('actor_user_id 必须是正整数')
+        if not str(self.source_uri or '').strip() or len(self.source_uri) > 500:
+            raise ValueError('source_uri 必填且不能超过 500 字符')
+        if not _PLUGIN_ID_RE.fullmatch(str(self.egress or '').strip()):
+            raise ValueError('egress 格式非法')
+
+
+@dataclass(frozen=True)
+class ExternalTreeImportEntry:
+    path: str
+    blob_hash: str
+    size_bytes: int
+    object_key: str
+    mime_type: str = 'application/octet-stream'
+
+    def __post_init__(self) -> None:
+        normalized = str(self.path or '').replace('\\', '/')
+        path = PurePosixPath(normalized)
+        if not normalized or normalized.startswith('/') or path.is_absolute() or '..' in path.parts:
+            raise ValueError('unsafe_import_path')
+        if not re.fullmatch(r'[0-9a-f]{64}', str(self.blob_hash or '')):
+            raise ValueError('invalid_blob_hash')
+        if isinstance(self.size_bytes, bool) or not isinstance(self.size_bytes, int) or self.size_bytes < 0:
+            raise ValueError('invalid_blob_size')
+        expected_suffix = f'/{self.blob_hash[:2]}/{self.blob_hash}'
+        if not str(self.object_key or '').startswith('plugin/training-core/cas/') or not str(self.object_key).endswith(expected_suffix):
+            raise ValueError('invalid_blob_object_key')
+        if not str(self.mime_type or '').strip() or len(self.mime_type) > 100:
+            raise ValueError('invalid_mime_type')
+
+
+@dataclass(frozen=True)
+class DiffEntryDTO:
+    """diff 条目。"""
+    path: str
+    change: str             # 'added' | 'removed' | 'modified'
+    from_hash: str
+    to_hash: str
+    from_size: int
+    to_size: int
+    mime_type: str
+
+
+@dataclass(frozen=True)
+class DiffResultDTO:
+    """版本对比结果。"""
+    from_version_id: str
+    to_version_id: str
+    summary: dict           # {added, removed, modified, unchanged}
+    entries: tuple          # tuple[DiffEntryDTO, ...]
+
+
+@dataclass(frozen=True)
+class TrainingJobDTO:
+    id: str
+    experiment_id: str
+    project_id: str
+    name: str
+    name_source: str
+    submitted_by_user_id: int
+    submitted_via: str
+    agent_session_id: Optional[str]
+    source_workspace_id: Optional[str]
+    parent_job_id: Optional[str]
+    derived_from_job_id: Optional[str]
+    clone_source_job_id: Optional[str]
+    retry_attempt: int
+    lineage_kind: str
+    auto_retry_enabled: bool
+    auto_retry_max_attempts: int
+    auto_retry_backoff_seconds: int
+    auto_retry_failure_types: Tuple[str, ...]
+    auto_retry_exhausted_at: Optional[datetime]
+    failure_type: str
+    failure_reason: str
+    resume_checkpoint_id: Optional[str]
+    state: str
+    priority: int
+    version: int
+    gpu_request_json: dict
+    node_constraint_json: dict
+    estimated_gpu_hours: Decimal
+    reserved_gpu_hours: Decimal
+    actual_gpu_hours: Optional[Decimal]
+    max_runtime_seconds: int
+    env_preset_version_id: str
+    code_snapshot_id: Optional[str]
+    dataset_version_ids: Tuple[str, ...]
+    entrypoint: str
+    args: Tuple[str, ...]
+    env_vars: dict
+    secret_refs: Tuple[str, ...]
+    secret_bindings: Tuple[dict[str, str], ...]
+    service_endpoints: Tuple[dict[str, object], ...]
+    working_dir: str
+    timeout_seconds: int
+    repro_bundle: dict
+    assigned_node_uuids: Tuple[str, ...]
+    assigned_gpu_alloc_ids: Tuple[str, ...]
+    runner_exec_handle: Optional[str]
+    runner_kind: Optional[str]
+    submitted_at: datetime
+    started_at: Optional[datetime]
+    finished_at: Optional[datetime]
+    exit_code: Optional[int]
+    archived_at: Optional[datetime]
+    archived_by_user_id: Optional[int]
+    idempotency_key: Optional[str]
+
+
+@dataclass(frozen=True)
+class BudgetSnapshotDTO:
+    project_id: str
+    pool_total_gpu_hours: Decimal
+    pool_used_gpu_hours: Decimal
+    pool_reserved_gpu_hours: Decimal
+    pool_remaining_gpu_hours: Decimal
+    over_committed: bool
+    agent_auto_approve_threshold_gpu_hours: Optional[Decimal]
+    user_pool: Optional[UserPoolDTO]
+
+
+@dataclass(frozen=True)
+class BudgetSettleResult:
+    job_id: str
+    settled: bool
+    refund_amount: Decimal
+    charge_amount: Decimal
+    final_state: str
+    actual_gpu_hours: Decimal
+    over_commit_cleared: bool
+
+
+@dataclass(frozen=True)
+class SubmissionResult:
+    job_id: str
+    state: str
+    reserved_gpu_hours: Decimal
+    estimated_gpu_hours: Decimal
+    repro_bundle: dict
+    submitted_at: datetime
+    idempotency_replay: bool = False
+
+
+SCHEDULER_PLUGIN_ID = 'training-scheduler'
+RUNNER_PLUGIN_PREFIX = 'training-runner-'
+# 只读观测插件（agent-optimizer 等）允许通过 service-actor 通道走非用户身份的
+# 跨项目只读查询。写路径仍然需要 actor.user_id（如 submit/cancel 由 agent
+# 携带最终用户身份发起，不走 observer 通道）。
+OBSERVER_PLUGIN_IDS = frozenset({'training-agent-optimizer'})
+
+
+def is_scheduler_caller(caller_plugin_id: str) -> bool:
+    return str(caller_plugin_id or '') == SCHEDULER_PLUGIN_ID
+
+
+def is_runner_caller(caller_plugin_id: str) -> bool:
+    cid = str(caller_plugin_id or '')
+    return cid.startswith(RUNNER_PLUGIN_PREFIX)
+
+
+def is_observer_caller(caller_plugin_id: str) -> bool:
+    """只读观测插件白名单：可以读取所有项目的任务/实验/项目元数据，
+    但不能调用写路径（settle/update_state/submit/cancel）。"""
+    return str(caller_plugin_id or '') in OBSERVER_PLUGIN_IDS
+
+
+__all__ = (
+    'ActorContext',
+    'DatasetUploadFileSpec',
+    'ExternalTreeImportStart',
+    'ExternalTreeImportEntry',
+    'ProjectDTO',
+    'UserPoolDTO',
+    'ExperimentDTO',
+    'EnvPresetVersionDTO',
+    'DatasetVersionDTO',
+    'DatasetListSummaryDTO',
+    'DatasetConsumptionProfileDTO',
+    'TrainingJobDTO',
+    'BudgetSnapshotDTO',
+    'BudgetSettleResult',
+    'SubmissionResult',
+    'SCHEDULER_PLUGIN_ID',
+    'RUNNER_PLUGIN_PREFIX',
+    'OBSERVER_PLUGIN_IDS',
+    'is_scheduler_caller',
+    'is_runner_caller',
+    'is_observer_caller',
+)

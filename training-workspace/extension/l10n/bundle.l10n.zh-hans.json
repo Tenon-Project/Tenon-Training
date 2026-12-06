@@ -1,0 +1,23 @@
+{
+  "Workspace stop countdown": "工作区停止倒计时",
+  "Workspace stops in {0}s": "工作区将在 {0} 秒后停止",
+  "Continue running": "继续运行",
+  "Workspace will stop in {0} seconds ({1}).": "工作区将在 {0} 秒后停止（{1}）。",
+  "Open workspace controls": "打开工作区控制中心",
+  "Open the workspace stop confirmation": "打开工作区停止确认",
+  "End workspace from the status bar": "从状态栏结束工作区",
+  "End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.": "结束此工作区？已保存的文件和 Git 数据会保留，但终端、任务和调试会话会结束。",
+  "End workspace": "结束工作区",
+  "Submit training": "提交训练任务",
+  "Choose training experiment": "选择训练实验",
+  "Choose an experiment in the training project before submitting code": "提交代码前先在训练项目中选择实验",
+  "Open training project": "打开训练项目",
+  "Enter experiment ID": "输入实验 ID",
+  "Choose a training experiment before submitting workspace code.": "提交工作区代码前，请先选择训练实验。",
+  "Submit workspace code for training": "提交工作区代码用于训练",
+  "Training experiment UUID": "训练实验 UUID",
+  "Enter a valid experiment UUID": "请输入有效的实验 UUID",
+  "Workspace dashboard": "工作区控制中心",
+  "Open dashboard": "打开控制中心",
+  "Training submission accepted. Operation ID: {0}": "训练提交已受理，操作 ID：{0}"
+}

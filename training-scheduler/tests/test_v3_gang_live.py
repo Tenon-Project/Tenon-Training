@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
+from src.plugin_sdk.system.nodes import NodeDetail, NodeSummary
+
+from test_v3_device_repository import _rendezvous_port_lease_host
+from test_v3_queue_orphan_reconciliation import _device_snapshot, _repository
+from test_v3_scheduler_delivery import _core_result, _receipt_payload
+
+
+pytestmark = pytest.mark.unit
+
+
+def _job(job_id: str) -> dict[str, object]:
+    return {
+        "id": job_id,
+        "project_id": "00000000-0000-0000-0000-000000000202",
+        "submitted_by_user_id": 42,
+        "state": "queued",
+        "version": 7,
+        "runner_kind": "docker",
+        "gpu_request_json": {"count": 1, "vendor": "nvidia", "min_memory_gb": 1},
+        "node_constraint_json": {"node_uuids": ["node-a", "node-b"]},
+        "env_preset_version_spec": {"kind": "docker", "docker_image": "python:3.13"},
+        "entrypoint": "train.py",
+        "args": [],
+        "env_vars": {},
+        "secret_refs": [],
+        "secret_bindings": [],
+        "service_endpoints": [],
+        "working_dir": "/workspace",
+        "timeout_seconds": 3600,
+        "max_runtime_seconds": 3600,
+        "repro_bundle": {},
+        "dataset_version_refs": [],
+        "code_repo_ref": {},
+    }
+
+
+@pytest.mark.parametrize("scenario", ["ready", "interrupted", "unreachable"])
+def test_v3_gang_live_dispatches_all_members_with_stable_rendezvous(monkeypatch, scenario) -> None:
+    from backend.services.gang_live_v3 import dispatch_waiting_gangs_v3
+    import backend.services.gang_live_v3 as gang_live
+
+    base_host, repository = _repository()
+    host = _rendezvous_port_lease_host(base_host)
+    job_id = "00000000-0000-0000-0000-000000000201"
+    repository.enqueue_queue_entry(job_id=job_id, priority=10)
+    repository.save_gpu_device(_device_snapshot(node_uuid="node-a", accelerator_id="gpu-0"))
+    repository.save_gpu_device(_device_snapshot(node_uuid="node-b", accelerator_id="gpu-0"))
+    calls: list[tuple[str, str, dict[str, object]]] = []
+    job_state = _job(job_id)
+    launches = []
+
+    def call_plugin_api(plugin_id: str, api_name: str, payload: dict[str, object] | None = None, **kwargs):
+        if api_name == "training.job.gang.network.record":
+            assert kwargs["report"]["ready"] is (scenario != "unreachable")
+            return None
+        if api_name == "training.job.update_state":
+            job_state["state"] = kwargs["new_state"]
+            return None
+        if api_name == "training.budget.settle":
+            return None
+        calls.append((plugin_id, api_name, payload))
+        if api_name == "training.job.gang.members.ensure":
+            return {"members": {member["dispatch_id"]: "member-token" for member in payload["members"]},
+                    "network": "network-token", "network_previously_ready": bool(launches)}
+        if plugin_id == "training-core":
+            if api_name == "training.job.dispatch.ensure.v3":
+                job_state.update(state="allocating", version=8)
+            else:
+                job_state.update(state="dispatching", version=9)
+            return _core_result(
+                payload,
+                phase="prepared" if api_name.endswith("ensure.v3") else "committed",
+            )
+        return _receipt_payload(payload)
+
+    def call_delegated(plugin_id, api_name, reference, purpose, payload):
+        if api_name == "training.runner.gang.network.prepare":
+            assert reference == "network-token"
+            assert purpose == f'training-network:{payload["gang_id"]}'
+            return {"ready": scenario != "unreachable"}
+        assert reference == "member-token"
+        assert purpose == f'training-dispatch:{payload["dispatch_id"]}'
+        launches.append(payload["dispatch_id"])
+        if scenario == "interrupted" and len(launches) == 2:
+            raise TimeoutError("Runner 回执暂不可用")
+        return call_plugin_api(plugin_id, api_name, payload)
+
+    node_summaries = (
+        NodeSummary(node_id="node-a", name="node-a", status="online"),
+        NodeSummary(node_id="node-b", name="node-b", status="online"),
+    )
+    node_details = {
+        "node-a": NodeDetail(
+            node_id="node-a", name="node-a", status="online", hostname="node-a",
+        ),
+        "node-b": NodeDetail(
+            node_id="node-b", name="node-b", status="online", hostname="node-b",
+        ),
+    }
+    plugin = SimpleNamespace(
+        ctx=host.context(),
+        get_inventory_nodes=lambda: node_summaries,
+        get_node=lambda node_uuid: node_details.get(node_uuid),
+        host_resolve_runner=lambda kind: "training-runner-docker" if kind == "docker" else None,
+        call_plugin_api=call_plugin_api,
+        call_plugin_api_delegated=call_delegated,
+        publish_event=lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        gang_live,
+        "ensure_persisted_gang_rendezvous_secret",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            material=SimpleNamespace(value="a" * 64),
+        ),
+    )
+    if scenario == "unreachable":
+        monkeypatch.setattr("backend.services.terminal_events_v3._release_gang_rendezvous", lambda *_: None)
+
+    def dispatch():
+        return dispatch_waiting_gangs_v3(
+            plugin, repository,
+            call_training_core=lambda _api, **_kwargs: dict(job_state),
+            now=datetime(2030, 1, 1, tzinfo=timezone.utc),
+        )
+
+    stats = dispatch()
+    if scenario == "unreachable":
+        assert stats["dispatched"] == 0
+        assert not launches
+        assert not repository.list_active_gpu_allocations()
+        assert job_state["state"] == "failed"
+        assert repository.get_queue_entry_by_job(job_id).state == "done"
+        return
+    if scenario == "interrupted":
+        assert stats["errors"] == 1
+        assert len(repository.list_active_gpu_allocations()) == 2
+        assert repository.get_queue_entry_by_job(job_id).state == "allocating"
+        before = tuple(item.id for item in repository.list_active_gpu_allocations())
+        calls.clear()
+        stats = dispatch()
+        assert launches[:2] == launches[2:]
+        assert tuple(item.id for item in repository.list_active_gpu_allocations()) == before
+
+    assert stats == {
+        "scanned": 1,
+        "gangs": 1,
+        "dispatched": 1,
+        "no_capacity": 0,
+        "no_runner": 0,
+        "errors": 0,
+        "last_error": "",
+    }
+    runner_calls = [payload for plugin_id, _api, payload in calls if plugin_id != "training-core"]
+    assert len(runner_calls) == 2
+    assert {item["allocation"]["assignments"][0]["rendezvous"]["node_rank"] for item in runner_calls} == {0, 1}
+    assert {item["allocation"]["assignments"][0]["rendezvous"]["world_size"] for item in runner_calls} == {2}
+    assert len({item["dispatch_id"] for item in runner_calls}) == 2
+    entry = repository.get_queue_entry_by_job(job_id)
+    assert entry is not None and entry.state == "dispatched" and entry.gang_id is not None
+    assert {item["allocation"]["assignments"][0]["rendezvous"]["master_addr"] for item in runner_calls} == {
+        f"sm-training-{entry.gang_id}-0",
+    }
+    assert repository.list_active_gpu_allocations() and len(repository.list_active_gpu_allocations()) == 2

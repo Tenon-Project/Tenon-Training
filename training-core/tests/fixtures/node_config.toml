@@ -1,0 +1,40 @@
+# Training E2E 节点配置样例
+#
+# 说明：
+# - 这是给训练联调/compose 复用的节点配置样例，不是当前远端节点的实际配置。
+# - 真正联调时，节点要连接 Panel 的测试入口并启用所需节点插件。
+
+[server]
+server_host = "panel"
+server_port = 8000
+enable_SSL = false
+client_name = "training-demo-node"
+client_token = "replace-with-real-token"
+re_connect = true
+multi_channel = false
+
+[safe]
+execute_command = true
+connect_terminal = true
+download_file = true
+process_list = true
+process_kill = true
+load_plugins = true
+file_manager = true
+file_manager_read = true
+file_manager_write = true
+file_manager_delete = true
+file_manager_chmod = false
+file_manager_upload = true
+file_manager_root = "data/file_manager"
+allow_custom_file_manager_root = true
+allow_file_manager_host_path = false
+allow_custom_download_path = true
+allow_custom_exec_path = true
+docker_manager = false
+docker_image_manage = false
+docker_container_manage = false
+docker_network_manage = false
+docker_volume_manage = false
+docker_config_manage = false
+remote_desktop = false

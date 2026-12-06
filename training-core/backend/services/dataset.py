@@ -1,0 +1,3762 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import mimetypes
+import os
+import re
+import tarfile
+import tempfile
+import time
+import uuid
+import zipfile
+from dataclasses import dataclass, replace
+from typing import Iterable, List, Optional, Tuple
+
+from src.plugin_sdk import Log
+from src.plugin_sdk.data import CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, NamedQueryRequest, RelationFilter
+from src.plugin_sdk.errors import PluginConflictError, PluginQuotaError
+
+from ..dtos import ActorContext, DatasetListSummaryDTO, DatasetUploadFileSpec, DatasetVersionDTO, DatasetVersionPageDTO
+from ..exceptions import Conflict, IDORError, NotFound, UpstreamUnavailable, ValidationError
+from ..repositories.datasets import DatasetRecord, DatasetRepository, stable_key
+from ..models import JobState, ProjectRole
+from ..repositories.project_management import ProjectManagementRepository
+from . import _common as _C
+
+
+_MAX_FILE_SIZE_FOR_CAS = 500 * 1024 * 1024   # 单文件超过 500MB 不写 CAS，仅记录元信息
+_INDEXING_TIMEOUT_SECONDS = 300              # 整体索引超时 5 分钟
+_CAS_PREFIX = 'cas'                          # CAS 对象 key 前缀（在 plugin namespace 内）
+_DOWNLOAD_CHUNK_SIZE = 1024 * 1024           # 1 MiB 流式下载块
+_DATASET_MANIFEST_FORMAT = 'tenon.training.dataset.v1'
+_DIRECTORY_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+# 文件数与分块数都不设业务上限：散图数据集动辄数万个小文件，任何按文件数
+# 封顶的阈值都会把正常业务挡在门外。容量由项目/用户的存储配额（字节）约束。
+_DIRECTORY_UPLOAD_MAX_PATH_LENGTH = 500
+_DIRECTORY_UPLOAD_MAX_FILE_SIZE = 1024 * 1024 * 1024
+DATASET_INDEX_TASK_TYPE = 'training_core.dataset_index'
+RESERVED_DATASET_RECLAIM_TASK_TYPE = 'training_core.reclaim_reserved_datasets'
+#: 逐文件签发 URL 与打包 tar 的切换阈值。少量文件直接发签名 URL 最省事；
+#: 超过该数量则打包，避免节点建立数万条连接。
+_RUNNER_TAR_FILE_THRESHOLD = 512
+#: tar 分卷大小上限。单卷过大不便断点续传与重试。
+_RUNNER_TAR_VOLUME_BYTES = 4 * 1024 * 1024 * 1024
+#: 分卷内部的上传分段大小。打包按此粒度落对象再由服务端拼接，
+#: 内存占用恒等于一段而不是整卷（4GiB 整卷入内存会直接 OOM）。
+_RUNNER_TAR_SEGMENT_BYTES = 64 * 1024 * 1024
+_PENDING_DIRECTORY_INDEX_TTL_SECONDS = 3600
+_PENDING_DIRECTORY_INDEX_MAX_ENTRIES = 256
+_pending_directory_indexes: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _same_uuid_text(left: object, right: object) -> bool:
+    """接受同一 UUID 的带连字符与紧凑表示，避免跨 API 投影错配。"""
+    left_text = str(left or '').replace('-', '').lower()
+    right_text = str(right or '').replace('-', '').lower()
+    return bool(left_text and right_text) and left_text == right_text
+
+
+def _data():
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise RuntimeError('training-core 插件上下文不可用')
+    return plugin.ctx.data
+
+
+def _repository(source=None) -> DatasetRepository:
+    return DatasetRepository(source or _data())
+
+
+def _require_project(actor: ActorContext, project_id: str):
+    projects = ProjectManagementRepository(_data())
+    project = projects.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    if actor.is_superuser or project.owner_user_id == actor.user_id:
+        return project
+    if projects.member(project_id, actor.user_id) is None:
+        raise IDORError('不是项目成员')
+    return project
+
+
+def _require_project_admin(actor: ActorContext, project_id: str):
+    projects = ProjectManagementRepository(_data())
+    project = projects.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    if actor.is_superuser or project.owner_user_id == actor.user_id:
+        return project
+    member = projects.member(project_id, actor.user_id)
+    if member is None or member.role not in {ProjectRole.OWNER, ProjectRole.ADMIN}:
+        raise IDORError('需要项目管理员权限')
+    return project
+
+
+def _release_external_blob_references(
+    repository: DatasetRepository, version_ids,
+) -> tuple[str, ...]:
+    """删除版本文件索引并递减仅由外部导入维护的 CAS 引用。"""
+    normalized_ids = tuple(version_ids or ())
+    if not normalized_ids:
+        return ()
+    files = repository.all(
+        'DatasetFile', (DataFilter('version_id', 'in', normalized_ids),),
+        ordering=(DataSort('path'), DataSort('id')),
+    )
+    hashes = [row.blob_hash for row in files if row.blob_hash]
+    for row in files:
+        repository.delete(row)
+    for blob_hash in hashes:
+        reference = repository.first(
+            'DatasetBlobReference', (DataFilter('blob_hash', 'eq', blob_hash),),
+        )
+        if reference is not None and reference.ref_count > 0:
+            repository.update(reference, {'ref_count': reference.ref_count - 1})
+    return tuple(sorted(set(str(value) for value in hashes if value)))
+
+
+def _enqueue_external_import_gc(blob_hashes) -> None:
+    hashes = tuple(sorted(set(str(value) for value in (blob_hashes or ()) if value)))
+    if not hashes:
+        return
+    from .. import _get_plugin
+    from .external_tree_import import DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE
+
+    plugin = _get_plugin()
+    if plugin is None:
+        return
+    digest = hashlib.sha256(':'.join(hashes).encode('utf-8')).hexdigest()
+    plugin.host_enqueue_task(
+        'default',
+        DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE,
+        {'blob_hashes': list(hashes)},
+        idempotency_key=f'training-core:dataset-blob-gc:{digest}',
+    )
+
+
+def _cas_object_key(blob_hash: str) -> str:
+    """CAS 在 plugin namespace 下的 key：cas/<hash[:2]>/<hash>"""
+    return f'{_CAS_PREFIX}/{blob_hash[:2]}/{blob_hash}'
+
+
+def _normalize_content_hash(value: str) -> str:
+    if not value or not isinstance(value, str):
+        raise ValidationError('content_hash 必填')
+    cleaned = value.strip().lower()
+    if len(cleaned) != 64 or not all(c in '0123456789abcdef' for c in cleaned):
+        raise ValidationError('content_hash 必须是 64 字符 lowercase hex')
+    return cleaned
+
+
+def _validate_manifest_reference(project_id: str, key: str) -> str:
+    if not key:
+        return ''
+    key = _storage_relative_key(key)
+    parts = key.split('/')
+    if ('\\' in key or '\x00' in key or any(part in ('', '.', '..') for part in parts)
+            or len(parts) < 3 or parts[0] not in {'datasets', 'upload-manifests'}
+            or not _same_uuid_text(parts[1], project_id)):
+        raise ValidationError('上传对象不属于当前项目')
+    return key
+
+
+def _presigned_put_url_value(result) -> str:
+    """Return the concrete PUT URL from storage-port results."""
+    if isinstance(result, str):
+        return result
+    url = result.url
+    if isinstance(url, str) and url.strip():
+        return url
+    if isinstance(result, dict):
+        url = result.get('url')
+        if isinstance(url, str) and url.strip():
+            return url
+    raise ValidationError('生成上传 URL 失败: storage port 未返回可用 URL')
+
+
+def _metadata_etag_value(metadata) -> str:
+    if metadata is None:
+        return ''
+    if isinstance(metadata, dict):
+        return str(metadata.get('etag', '') or '')
+    return str(metadata.etag or '')
+
+
+def _metadata_size_value(metadata) -> int:
+    if metadata is None:
+        return 0
+    if isinstance(metadata, dict):
+        return int(metadata.get('size_bytes', metadata.get('size', 0)) or 0)
+    return int(metadata.size_bytes or 0)
+
+
+def _temporary_credentials_value(result) -> dict:
+    if isinstance(result, dict):
+        data = dict(result)
+    else:
+        data = {
+            'endpoint': result.endpoint,
+            'bucket': result.bucket,
+            'prefix': result.prefix,
+            'access_key': result.access_key,
+            'secret_key': result.secret_key,
+            'session_token': result.session_token,
+            'expiration': result.expiration,
+            'expires_at': result.expires_at,
+            'actions': result.actions,
+        }
+    required = ('bucket', 'prefix', 'access_key', 'secret_key', 'session_token')
+    missing = [field for field in required if not data.get(field)]
+    if missing:
+        raise ValidationError(f'S3存储 临时凭据不完整: {", ".join(missing)}')
+    return {
+        'endpoint': str(data.get('endpoint') or ''),
+        'bucket': str(data.get('bucket') or ''),
+        'prefix': str(data.get('prefix') or ''),
+        'access_key': str(data.get('access_key') or ''),
+        'secret_key': str(data.get('secret_key') or ''),
+        'session_token': str(data.get('session_token') or ''),
+        'expiration': str(data.get('expiration') or ''),
+        'expires_at': int(data.get('expires_at') or 0),
+        'actions': list(data.get('actions') or []),
+    }
+
+
+def _metadata_hash_fallback(*, object_key: str, etag: str, size_bytes: int) -> str:
+    etag_clean = str(etag or '').strip('"')
+    if etag_clean and len(etag_clean) == 32 and all(c in '0123456789abcdefABCDEF' for c in etag_clean):
+        suffix = hashlib.sha256((object_key + etag_clean).encode('utf-8')).hexdigest()[:32]
+        return etag_clean.lower() + suffix
+    return hashlib.sha256(f'{object_key}:{etag_clean}:{int(size_bytes)}'.encode('utf-8')).hexdigest()
+
+
+def create_dataset(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    name: str,
+    version: str,
+    content_hash: str,
+    manifest_object_key: str = '',
+    total_size_bytes: int = 0,
+    source_uri: Optional[str] = None,
+    branch_id: Optional[str] = None,
+) -> DatasetVersionDTO:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    if not name or not name.strip():
+        raise ValidationError('name 不能为空')
+    if not version or not str(version).strip():
+        raise ValidationError('version 不能为空')
+    content_hash = _normalize_content_hash(content_hash)
+    if total_size_bytes < 0:
+        raise ValidationError('total_size_bytes 不能为负')
+
+    _require_project(actor, project_id)
+    manifest_object_key = _validate_manifest_reference(project_id, manifest_object_key)
+    generation = stable_key('dataset-create', project_id, name.strip())
+    try:
+        with _data().transaction() as transaction_data:
+            repository = _repository(transaction_data)
+            ds = repository.create('Dataset', {
+                'project_id': project_id, 'name': name.strip(), 'archived': False,
+            }, write_key=generation)
+            if not ds.created:
+                raise Conflict(f'同名 Dataset 已存在: {name}')
+            dsv = repository.create('DatasetVersion', {
+                'dataset_id': ds.id, 'project_id': project_id, 'version': str(version),
+                'content_hash': content_hash, 'manifest_object_key': manifest_object_key,
+                'total_size_bytes': int(total_size_bytes), 'source_uri': source_uri or None,
+                'branch_id': branch_id or '', 'parent_version_id': '',
+                'created_by_id': actor.user_id,
+            }, write_key=stable_key('dataset-version', ds.id, version))
+            if not dsv.created:
+                raise Conflict('Dataset 版本冲突')
+            repository.emit_event(
+                event_type='training.dataset.version.created', aggregate_id=dsv.id,
+                project_id=project_id, generation=dsv.id, payload={
+                    'dataset_id': ds.id, 'version_id': dsv.id, 'version': str(version),
+                    'content_hash': content_hash, 'project_id': str(project_id),
+                    'created_by_id': actor.user_id,
+                },
+            )
+    except PluginConflictError as exc:
+        raise Conflict(f'同名 Dataset 或版本已存在: {name}') from exc
+    if manifest_object_key:
+        _enqueue_dataset_index(dsv.id, manifest_object_key)
+
+    return _C.dataset_version_to_dto(dsv)
+
+
+def check_upload_availability(
+    actor: ActorContext, *, project_id: str, name: str, version: str, dataset_id: str | None = None,
+) -> dict:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    _require_project(actor, project_id)
+    repository = _repository()
+    if dataset_id:
+        dataset = _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+        if name and dataset.name != name:
+            raise ValidationError('数据集名称与 ID 不匹配')
+        name_available = True
+    else:
+        dataset = repository.first('Dataset', (
+            DataFilter('project_id', 'eq', project_id), DataFilter('name', 'eq', name),
+        ))
+        name_available = dataset is None
+    version_exists = dataset is not None and repository.first('DatasetVersion', (
+        DataFilter('dataset_id', 'eq', dataset.id), DataFilter('version', 'eq', version),
+    )) is not None
+    return {'name_available': name_available, 'version_available': not version_exists}
+
+
+def reserve_dataset(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    name: str,
+) -> dict:
+    """Create the Dataset container without creating a DatasetVersion.
+
+    Browser uploads need a dataset_id before bytes can be uploaded, but the
+    user-provided version must only be written after upload completion.
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    if not name or not name.strip():
+        raise ValidationError('name 不能为空')
+
+    _require_project(actor, project_id)
+    try:
+        ds = _repository().create('Dataset', {
+            'project_id': project_id, 'name': name.strip(), 'archived': False,
+        }, write_key=stable_key('dataset-reserve', project_id, name.strip()))
+        if not ds.created:
+            raise Conflict(f'同名 Dataset 已存在: {name}')
+    except PluginConflictError as exc:
+        raise Conflict(f'同名 Dataset 已存在: {name}') from exc
+
+    return {
+        'id': _C.to_uuid_str(ds.id),
+        'project_id': _C.to_uuid_str(ds.project_id),
+        'name': ds.name,
+        'archived': bool(ds.archived),
+        'created_at': ds.created_at,
+    }
+
+
+def abandon_reserved_dataset(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+) -> dict:
+    """放弃零版本预留数据集——上传失败/取消后的即时回收通道。
+
+    reserve 是两阶段设计的占名容器：只有 commit-upload 才写版本。上传
+    失败或用户取消后，零版本空壳会挡住同名重试（availability 冲突），
+    而列表只展示有版本的数据集，用户看不到也删不掉；后台 reclaim 有
+    6 小时窗口兜底，但窗口内名称仍被锁。本接口给前端失败/取消路径
+    提供即时回收。
+
+    与 reclaim_reserved_datasets 同口径：只删零版本行（S3 staging 对象
+    交由保留期清理任务统一回收，与后台 reclaim 行为一致）；产生过版本
+    的数据集一律走审批删除（delete_dataset），这里显式拒绝。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    _require_project(actor, project_id)
+    with _data().transaction() as transaction_data:
+        repository = _repository(transaction_data)
+        ds = repository.get('Dataset', dataset_id)
+        if ds is None or _C.to_uuid_str(ds.project_id) != _C.to_uuid_str(project_id):
+            # 归属不一致与不存在同响应，避免泄露其他项目数据集的存在性。
+            raise NotFound('Dataset 不存在')
+        if bool(ds.archived):
+            raise Conflict('已归档数据集不能通过放弃通道删除')
+        has_version = repository.first(
+            'DatasetVersion',
+            (DataFilter('dataset_id', 'eq', str(ds.id)),),
+        ) is not None
+        if has_version:
+            raise Conflict('Dataset 已产生版本，请走审批删除通道')
+        repository.delete(ds)
+    return {'abandoned': True, 'dataset_id': str(dataset_id)}
+
+
+# 浏览器上传先 reserve Dataset 再上传字节，只有 commit-upload 才写版本。若上传
+# 中途失败或浏览器关闭，Dataset 会永久停在“零版本”状态，并且唯一约束
+# (project_id, name) 会让用户无法用同名重新上传，删除又要走审批门控，形成死角。
+# 因此需要按保留时长回收这类空壳数据集；失败/取消路径由 abandon_reserved_dataset
+# 即时回收，本任务仅兜底浏览器直接关闭等未走放弃通道的场景。
+_RESERVED_DATASET_GC_SECONDS = 6 * 3600
+_RESERVED_DATASET_GC_LIMIT = 200
+
+
+def collect_reserved_dataset_candidates(*, now=None, older_than_seconds: int = _RESERVED_DATASET_GC_SECONDS,
+    limit: int = _RESERVED_DATASET_GC_LIMIT) -> list[dict]:
+    """列出超过保留时长且从未产生版本的数据集保留记录。
+
+    只返回元数据（id/项目/名称/创建时间），不做任何写入，供回收任务与
+    运维排查复用。
+
+    Args:
+        now: 当前时间，默认取 UTC 当前时刻；测试可注入固定值。
+        older_than_seconds: 保留时长阈值，必须为正整数。
+        limit: 单次返回上限，避免一次扫描过大结果集。
+
+    Returns:
+        按创建时间升序排列的候选列表，每项包含 ``id``、``project_id``、
+        ``name`` 与 ``created_at``。
+
+    Raises:
+        ValidationError: 阈值或上限非法。
+    """
+    if isinstance(older_than_seconds, bool) or not isinstance(older_than_seconds, int) or older_than_seconds <= 0:
+        raise ValidationError('保留时长阈值必须是正整数')
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise ValidationError('回收上限必须在 1 到 1000 之间')
+
+    from datetime import datetime, timedelta, timezone as dt_timezone
+
+    current = now or datetime.now(dt_timezone.utc)
+    repository = _repository()
+    candidates = repository.all(
+        'Dataset',
+        (DataFilter('created_at', 'lte', current - timedelta(seconds=older_than_seconds)),),
+        ordering=(DataSort('created_at'), DataSort('id')),
+        maximum=limit * 5,
+    )
+    with_version = {
+        str(version.dataset_id)
+        for version in repository.all('DatasetVersion', (), maximum=limit * 50)
+    }
+    reserved = [
+        {
+            'id': _C.to_uuid_str(dataset.id),
+            'project_id': _C.to_uuid_str(dataset.project_id),
+            'name': dataset.name,
+            'created_at': dataset.created_at,
+        }
+        for dataset in candidates
+        if str(dataset.id) not in with_version
+    ]
+    return reserved[:limit]
+
+
+def reclaim_reserved_datasets(*, now=None, older_than_seconds: int = _RESERVED_DATASET_GC_SECONDS,
+    limit: int = _RESERVED_DATASET_GC_LIMIT) -> dict:
+    """回收超时且无任何版本的数据集保留记录。
+
+    回收只针对“零版本空壳”：一旦数据集产生过版本（含已删除版本留下的审批
+    事件），说明它承载过真实数据，必须走审批删除而不是被后台静默清理。
+
+    Args:
+        now: 当前时间，默认取 UTC 当前时刻。
+        older_than_seconds: 保留时长阈值，必须为正整数。
+        limit: 单次回收上限。
+
+    Returns:
+        统计结果，包含 ``scanned``、``reclaimed``、``skipped`` 与 ``failed``。
+
+    Raises:
+        ValidationError: 阈值或上限非法。
+    """
+    candidates = collect_reserved_dataset_candidates(
+        now=now, older_than_seconds=older_than_seconds, limit=limit,
+    )
+    result = {'scanned': len(candidates), 'reclaimed': 0, 'skipped': 0, 'failed': 0}
+    for candidate in candidates:
+        try:
+            with _data().transaction() as transaction_data:
+                repository = _repository(transaction_data)
+                current = repository.get('Dataset', candidate['id'])
+                if current is None:
+                    result['skipped'] += 1
+                    continue
+                has_version = repository.first(
+                    'DatasetVersion',
+                    (DataFilter('dataset_id', 'eq', str(current.id)),),
+                ) is not None
+                if has_version:
+                    # 并发上传已写入版本，回收必须让位。
+                    result['skipped'] += 1
+                    continue
+                repository.delete(current)
+            result['reclaimed'] += 1
+        except Exception as exc:
+            result['failed'] += 1
+            Log.warning(
+                f'[training-core/dataset] 预留数据集回收失败 id={candidate["id"]} '
+                f'error={type(exc).__name__}'
+            )
+    return result
+
+
+def create_dataset_version(
+    actor: ActorContext,
+    *,
+    dataset_id: str,
+    version: str,
+    content_hash: str,
+    manifest_object_key: str = '',
+    total_size_bytes: int = 0,
+    source_uri: Optional[str] = None,
+    branch_id: Optional[str] = None,
+) -> DatasetVersionDTO:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    if not version or not str(version).strip():
+        raise ValidationError('version 不能为空')
+    content_hash = _normalize_content_hash(content_hash)
+    if total_size_bytes < 0:
+        raise ValidationError('total_size_bytes 不能为负')
+
+    ds = _repository().get('Dataset', dataset_id)
+    if ds is None:
+        raise NotFound('Dataset 不存在')
+    _require_project(actor, ds.project_id)
+    manifest_object_key = _validate_manifest_reference(ds.project_id, manifest_object_key)
+    try:
+        with _data().transaction() as transaction_data:
+            repository = _repository(transaction_data)
+            ds = repository.get('Dataset', dataset_id)
+            if ds is None:
+                raise NotFound('Dataset 不存在')
+            branch_obj = None
+            parent_version_id = ''
+            if branch_id:
+                branch_obj = repository.get('DatasetBranch', branch_id)
+                if branch_obj is None or branch_obj.dataset_id != dataset_id:
+                    raise NotFound('指定的分支不存在')
+                parent_version_id = branch_obj.head_version_id or ''
+            dsv = repository.create('DatasetVersion', {
+                'dataset_id': dataset_id, 'project_id': ds.project_id,
+                'version': str(version), 'content_hash': content_hash,
+                'manifest_object_key': manifest_object_key,
+                'total_size_bytes': int(total_size_bytes), 'source_uri': source_uri or None,
+                'branch_id': branch_id or '', 'parent_version_id': parent_version_id,
+                'created_by_id': actor.user_id,
+            }, write_key=stable_key('dataset-version', dataset_id, version))
+            if not dsv.created:
+                raise Conflict('Dataset 版本号或 content_hash 已存在')
+            if branch_obj is not None:
+                repository.update(branch_obj, {'head_version_id': dsv.id})
+            repository.emit_event(
+                event_type='training.dataset.version.created', aggregate_id=dsv.id,
+                project_id=ds.project_id, generation=dsv.id, payload={
+                    'dataset_id': dataset_id, 'version_id': dsv.id, 'version': str(version),
+                    'content_hash': content_hash, 'project_id': ds.project_id,
+                    'created_by_id': actor.user_id,
+                },
+            )
+    except PluginConflictError as exc:
+        raise Conflict('Dataset 版本号或 content_hash 已存在') from exc
+    if manifest_object_key:
+        _enqueue_dataset_index(dsv.id, manifest_object_key)
+
+    return _C.dataset_version_to_dto(dsv)
+
+
+def list_datasets(actor: ActorContext, project_id: str) -> Iterable:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    _require_project(actor, project_id)
+    return _repository().all(
+        'Dataset', (DataFilter('project_id', 'eq', project_id),),
+        ordering=(DataSort('name'), DataSort('id')),
+    )
+
+
+def _all_selected_rows(
+    model: str,
+    filters,
+    select: tuple[str, ...],
+    *,
+    ordering: tuple[DataSort, ...] = (),
+    maximum: int = 10_000,
+) -> list[dict]:
+    """读取插件模型的显式字段，供列表聚合使用。"""
+    rows: list[dict] = []
+    selected_fields = tuple(field for field in select if field != 'id')
+    page_number = 1
+    while True:
+        remaining = maximum - len(rows)
+        if remaining <= 0:
+            raise ValidationError(f'{model} 列表超过安全上限')
+        page = _data().repository(model).list(DataQuery(
+            filters=tuple(filters),
+            ordering=ordering,
+            page=page_number,
+            page_size=min(500, remaining),
+            select=selected_fields,
+        ))
+        for value in page.records:
+            fields = value.fields
+            if set(fields) != set(selected_fields):
+                raise ValidationError(f'{model} 列表字段无效')
+            projected = dict(fields)
+            if 'id' in select:
+                projected['id'] = str(value.key.id)
+            rows.append(projected)
+        if len(rows) >= int(page.total or 0):
+            return rows
+        page_number += 1
+
+
+def _summary_status(value: object, *, default: str) -> str:
+    normalized = str(value or '').strip().lower()
+    return normalized or default
+
+
+def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[DatasetListSummaryDTO, ...]:
+    """返回 P08 列表所需的项目内真实数据摘要。
+
+    版本、文件、分支、治理和任务引用均来自已持久化记录，所有聚合先绑定
+    到 project_id，不创建或猜测视觉稿中的字段。
+    """
+    datasets = tuple(list_datasets(actor, project_id))
+    if not datasets:
+        return ()
+
+    repository = _repository()
+    dataset_ids = tuple(str(row.id) for row in datasets)
+    versions = repository.all(
+        'DatasetVersion', (DataFilter('project_id', 'eq', project_id),),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+    version_ids = tuple(str(row.id) for row in versions)
+    files = tuple(
+        file_row
+        for offset in range(0, len(version_ids), 200)
+        for file_row in repository.all(
+            'DatasetFile', (DataFilter('version_id', 'in', version_ids[offset:offset + 200]),),
+            ordering=(DataSort('path'), DataSort('id')),
+        )
+    )
+    branches = tuple(
+        branch
+        for offset in range(0, len(dataset_ids), 200)
+        for branch in repository.all(
+            'DatasetBranch', (DataFilter('dataset_id', 'in', dataset_ids[offset:offset + 200]), DataFilter('name', 'eq', 'main')),
+            ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+        )
+    )
+    jobs = repository.jobs_for_project(project_id)
+
+    profiles = _all_selected_rows(
+        'DatasetProfile',
+        (DataFilter('project_id', 'eq', project_id),),
+        ('dataset_version_id', 'status', 'created_at'),
+    ) if version_ids else []
+    schemas = _all_selected_rows(
+        'DatasetSchema',
+        (DataFilter('project_id', 'eq', project_id),),
+        ('dataset_version_id', 'created_at'),
+    ) if version_ids else []
+    rules = _all_selected_rows(
+        'DatasetQualityRule',
+        (DataFilter('project_id', 'eq', project_id),),
+        ('dataset_id', 'enabled'),
+    )
+    quality_results = _all_selected_rows(
+        'DatasetQualityResult',
+        (DataFilter('project_id', 'eq', project_id),),
+        ('dataset_version_id', 'passed', 'checked_at'),
+    ) if version_ids else []
+
+    versions_by_dataset: dict[str, list] = {dataset_id: [] for dataset_id in dataset_ids}
+    version_to_dataset: dict[str, str] = {}
+    for version in versions:
+        dataset_id = str(version.dataset_id)
+        versions_by_dataset.setdefault(dataset_id, []).append(version)
+        version_to_dataset[str(version.id)] = dataset_id
+    files_by_version: dict[str, int] = {}
+    for file_row in files:
+        version_id = str(file_row.version_id)
+        files_by_version[version_id] = files_by_version.get(version_id, 0) + 1
+    branches_by_dataset: dict[str, list] = {dataset_id: [] for dataset_id in dataset_ids}
+    for branch in branches:
+        branches_by_dataset.setdefault(str(branch.dataset_id), []).append(branch)
+    job_ids_by_dataset: dict[str, set[str]] = {dataset_id: set() for dataset_id in dataset_ids}
+    for job in jobs:
+        for version_id in job.dataset_version_ids:
+            dataset_id = version_to_dataset.get(str(version_id))
+            if dataset_id:
+                job_ids_by_dataset.setdefault(dataset_id, set()).add(str(job.id))
+
+    profile_by_version = {str(row['dataset_version_id']): row for row in profiles}
+    schema_versions = {str(row['dataset_version_id']) for row in schemas}
+    enabled_rule_datasets = {
+        str(row['dataset_id']) for row in rules if bool(row['enabled'])
+    }
+    results_by_version: dict[str, list[bool]] = {}
+    for row in quality_results:
+        results_by_version.setdefault(str(row['dataset_version_id']), []).append(bool(row['passed']))
+
+    summaries: list[DatasetListSummaryDTO] = []
+    for dataset in datasets:
+        dataset_id = str(dataset.id)
+        dataset_versions = versions_by_dataset.get(dataset_id, [])
+        dataset_branches = branches_by_dataset.get(dataset_id, [])
+        main_branch = next((branch for branch in dataset_branches if branch.name == 'main'), None)
+        latest = None
+        if main_branch is not None and main_branch.head_version_id:
+            latest = next(
+                (version for version in dataset_versions if _same_uuid_text(version.id, main_branch.head_version_id)),
+                None,
+            )
+        if latest is None and dataset_versions:
+            latest = dataset_versions[0]
+        latest_id = str(latest.id) if latest is not None else ''
+        latest_profile = profile_by_version.get(latest_id)
+        result_values = results_by_version.get(latest_id, [])
+        if dataset_id not in enabled_rule_datasets:
+            quality_status = 'unconfigured'
+        elif not result_values:
+            quality_status = 'pending'
+        else:
+            quality_status = 'passed' if all(result_values) else 'attention'
+        latest_file_count = files_by_version.get(latest_id, 0)
+        summaries.append(DatasetListSummaryDTO(
+            id=dataset_id,
+            project_id=str(dataset.project_id),
+            name=dataset.name,
+            archived=bool(dataset.archived),
+            created_at=dataset.created_at,
+            updated_at=latest.created_at if latest is not None else dataset.created_at,
+            default_branch_name=main_branch.name if main_branch is not None else '',
+            latest_version_id=latest_id,
+            latest_version=str(latest.version) if latest is not None else '',
+            version_count=len(dataset_versions),
+            # 文件数按实际索引行统计，大小取版本行声明值。两者口径不同：索引
+            # 未完成或版本由外部写入时会出现「0 个文件但 N MB」，展示上以
+            # 文件数为准——没有任何已索引文件时大小也按 0 呈现，避免自相矛盾。
+            latest_file_count=latest_file_count,
+            latest_size_bytes=(
+                int(latest.total_size_bytes)
+                if latest is not None and latest_file_count > 0 else 0
+            ),
+            latest_source_uri=str(getattr(latest, 'source_uri', '') or '') if latest is not None else '',
+            referenced_job_count=len(job_ids_by_dataset.get(dataset_id, set())),
+            schema_status='available' if latest_id in schema_versions else 'unavailable',
+            profile_status=_summary_status(
+                latest_profile.get('status') if latest_profile is not None else None,
+                default='unavailable',
+            ),
+            quality_status=quality_status,
+        ))
+    return tuple(summaries)
+
+
+def list_dataset_versions(
+    actor: ActorContext,
+    dataset_id: str,
+    *,
+    expected_project_id: Optional[str] = None,
+) -> Iterable[DatasetVersionDTO]:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    ds = _repository().get('Dataset', dataset_id)
+    if ds is None:
+        raise NotFound('Dataset 不存在')
+    if expected_project_id is not None and ds.project_id != str(expected_project_id):
+        raise ValidationError('dataset_id 不属于指定项目')
+    _require_project(actor, ds.project_id)
+    repository = _repository()
+    rows = repository.all(
+        'DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+    return _summarize_dataset_versions(repository, rows)
+
+
+def list_dataset_version_page(actor: ActorContext, dataset_id: str, *, expected_project_id: str, page: int, page_size: int) -> DatasetVersionPageDTO:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    if page < 1 or page_size < 1 or page_size > 200:
+        raise ValidationError('版本分页参数无效')
+    repository = _repository()
+    dataset = repository.get('Dataset', dataset_id)
+    if dataset is None:
+        raise NotFound('Dataset 不存在')
+    if not _same_uuid_text(dataset.project_id, expected_project_id):
+        raise ValidationError('dataset_id 不属于指定项目')
+    _require_project(actor, dataset.project_id)
+    result = repository.version_page(dataset_id, page=page, page_size=page_size)
+    return DatasetVersionPageDTO(_summarize_dataset_versions(repository, result.records), result.total)
+
+
+def _summarize_dataset_versions(repository: DatasetRepository, rows: Iterable[DatasetRecord]) -> tuple[DatasetVersionDTO, ...]:
+    rows = tuple(rows)
+    file_counts: dict[str, int] = {}
+    sample_counts: dict[str, int] = {}
+    for offset in range(0, len(rows), 200):
+        sample_counts.update(_sample_counts_for_versions(
+            repository, tuple(str(row.id) for row in rows[offset:offset + 200]), file_counts=file_counts,
+        ))
+    return tuple(
+        replace(
+            _C.dataset_version_to_dto(row),
+            file_count=file_counts.get(str(row.id), 0),
+            sample_count=sample_counts.get(str(row.id)),
+        )
+        for row in rows
+    )
+
+
+def user_display_name(user_id: object) -> str:
+    """用户显示名解析（复用 _common.user_display_name），供 API 层序列化版本创建者。"""
+    return _C.user_display_name(user_id)
+
+
+def user_display_names(user_ids: Iterable[object]) -> dict[int, str]:
+    """版本列表序列化使用的批量创建者显示名解析。"""
+    return _C.user_display_names(user_ids)
+
+
+def prepare_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    upload_type: str,
+    file_name: str,
+    content_type: str = 'application/octet-stream',
+    branch_id: Optional[str] = None,
+) -> dict:
+    """生成上传凭证。流量不走后端。
+
+    返回数据形态因 upload_type 而异：
+    - web:  presigned PUT URL，前端直传 S3存储
+    - sftp/git: S3存储 STS 临时凭据，客户端用受限账号直接写入本版本前缀
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    upload_type = str(upload_type or '').strip().lower()
+    if upload_type not in ('web', 'sftp', 'git'):
+        raise ValidationError('upload_type 必须是 web / sftp / git')
+
+    ds = _repository().get('Dataset', dataset_id)
+    if ds is None or ds.project_id != str(project_id):
+        raise NotFound('Dataset 不存在')
+    _require_project(actor, ds.project_id)
+
+    import time
+    expires_at = int(time.time()) + 3600  # 1 小时有效期
+    safe_file_name = str(file_name or '').strip().lstrip('/') or ('repository.bundle' if upload_type == 'git' else 'dataset.tar.gz')
+    if '/' in safe_file_name or '\\' in safe_file_name or safe_file_name in ('.', '..'):
+        raise ValidationError('file_name 只能是文件名，不能包含目录')
+    object_prefix = f'datasets/{project_id}/{dataset_id}/{version}/'
+    object_key = f'{object_prefix}{safe_file_name}'
+
+    if upload_type == 'web':
+        # 通过 SDK object_storage 生成 presigned PUT URL；前端直传 S3存储
+        try:
+            from .. import _get_plugin
+            plugin = _get_plugin()
+            if plugin is None:
+                raise RuntimeError('training-core plugin instance not available')
+            storage = _sdk_storage(plugin)
+            presigned_result = storage.presigned_put(
+                key=object_key,
+                content_type=content_type,
+                expires_seconds=3600,
+                max_size_bytes=1024 * 1024 * 1024,  # 1 GiB（与 plugin.yaml storage.max_object_bytes 一致）
+            )
+            presigned_url = _presigned_put_url_value(presigned_result)
+        except Exception as exc:
+            raise ValidationError(f'生成上传 URL 失败: {exc}') from exc
+        return {
+            'upload_type': 'web',
+            'presigned_put_url': presigned_url,
+            'object_key': object_key,
+            'expires_at': expires_at,
+            'method': 'PUT',
+            'headers': {'Content-Type': content_type},
+        }
+
+    try:
+        from .. import _get_plugin
+        plugin = _get_plugin()
+        if plugin is None:
+            raise RuntimeError('training-core plugin instance not available')
+        storage = _sdk_storage(plugin)
+        issue = storage.temporary_credentials
+        if not callable(issue):
+            raise RuntimeError('object_storage 未暴露 S3存储 临时凭据能力')
+        credentials = _temporary_credentials_value(issue(
+            object_prefix,
+            expires_seconds=3600,
+            content_type=content_type,
+            max_size_bytes=1024 * 1024 * 1024,
+            actions=(
+                's3:PutObject',
+                's3:GetObject',
+                's3:AbortMultipartUpload',
+                's3:ListMultipartUploadParts',
+                's3:ListBucket',
+                's3:GetBucketLocation',
+            ),
+        ))
+    except Exception as exc:
+        raise ValidationError(f'生成 S3存储 临时上传凭据失败: {exc}') from exc
+
+    storage_object_key = f"plugin/training-core/{object_key}"
+    return {
+        'upload_type': upload_type,
+        'upload_mode': 's3_sts',
+        'credential_type': 's3_sts',
+        'object_key': object_key,
+        'manifest_object_key': object_key,
+        'storage_object_key': storage_object_key,
+        'prefix': object_prefix,
+        'storage_prefix': credentials['prefix'],
+        'bucket': credentials['bucket'],
+        'endpoint': credentials['endpoint'],
+        's3_uri': f"s3://{credentials['bucket']}/{storage_object_key}",
+        'expires_at': credentials['expires_at'] or expires_at,
+        'method': 'S3',
+        's3': credentials,
+        'headers': {'Content-Type': content_type},
+    }
+
+
+def _require_upload_dataset(actor: ActorContext, *, project_id: str, dataset_id: str):
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    ds = _repository().get('Dataset', dataset_id)
+    if ds is None or ds.project_id != str(project_id):
+        raise NotFound('Dataset 不存在')
+    _require_project(actor, ds.project_id)
+    return ds
+
+
+def _normalize_dataset_upload_path(path: str) -> str:
+    if not isinstance(path, str):
+        raise ValidationError('files[].path 必须是字符串')
+    if '\x00' in path:
+        raise ValidationError('files[].path 含非法字符')
+    if '\\' in path:
+        raise ValidationError('files[].path 不允许包含反斜杠')
+    raw = path.strip()
+    if raw.startswith('/'):
+        raise ValidationError('files[].path 不允许使用绝对路径')
+    while raw.startswith('./'):
+        raw = raw[2:]
+    if not raw:
+        raise ValidationError('files[].path 不能为空')
+    if len(raw) > _DIRECTORY_UPLOAD_MAX_PATH_LENGTH:
+        raise ValidationError(f'files[].path 长度不能超过 {_DIRECTORY_UPLOAD_MAX_PATH_LENGTH}')
+    if raw.startswith('plugin/'):
+        raise ValidationError('files[].path 不能包含对象存储命名空间前缀')
+    parts = raw.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        raise ValidationError(f'非法目录文件路径: {path}')
+    return '/'.join(parts)
+
+
+def _validate_directory_upload_files(files: Iterable[DatasetUploadFileSpec]) -> List[DatasetUploadFileSpec]:
+    normalized: List[DatasetUploadFileSpec] = []
+    seen = set()
+    total_chunks = 0
+    for index, file_spec in enumerate(files):
+        if not isinstance(file_spec, DatasetUploadFileSpec):
+            raise ValidationError(f'files[{index}] 必须是 DatasetUploadFileSpec')
+        path = _normalize_dataset_upload_path(file_spec.path)
+        if path in seen:
+            raise ValidationError(f'重复文件路径: {path}')
+        seen.add(path)
+        size = int(file_spec.size_bytes)
+        if size < 0:
+            raise ValidationError(f'files[{index}].size_bytes 不能为负')
+        if size > _DIRECTORY_UPLOAD_MAX_FILE_SIZE:
+            raise ValidationError(f'files[{index}].size_bytes 超过单文件上限 {_DIRECTORY_UPLOAD_MAX_FILE_SIZE}')
+        content_type = str(file_spec.content_type or 'application/octet-stream').strip() or 'application/octet-stream'
+        if len(content_type) > 200:
+            raise ValidationError(f'files[{index}].content_type 长度不能超过 200')
+        sha256 = str(file_spec.sha256 or '').strip().lower()
+        if sha256 and (len(sha256) != 64 or not all(c in '0123456789abcdef' for c in sha256)):
+            raise ValidationError(f'files[{index}].sha256 必须是 64 字符 lowercase hex')
+        chunks = max(1, (size + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE)
+        total_chunks += chunks
+        normalized.append(DatasetUploadFileSpec(
+            path=path,
+            size_bytes=size,
+            content_type=content_type,
+            sha256=sha256,
+        ))
+    if not normalized:
+        raise ValidationError('files 不能为空')
+    return normalized
+
+
+def _directory_session_id(
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    files: Iterable[DatasetUploadFileSpec],
+) -> str:
+    payload = {
+        'project_id': str(project_id),
+        'dataset_id': str(dataset_id),
+        'version': str(version),
+        # 必须按 path 排序：session 决定上传前缀，若顺序参与哈希，前端分批/并发
+        # 提交同一份清单时会算出不同 session，分块落到不同前缀下，complete 阶段
+        # 就报「缺少上传分块」。顺序对幂等语义没有意义。
+        'files': [
+            {
+                'path': item.path,
+                'size_bytes': item.size_bytes,
+                'content_type': item.content_type,
+                'sha256': item.sha256,
+            }
+            for item in sorted(files, key=lambda entry: entry.path)
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _directory_upload_prefix(project_id: str, dataset_id: str, version: str, session_id: str) -> str:
+    return f'datasets/{project_id}/{dataset_id}/{version}/.uploads/{session_id}'
+
+
+def _directory_file_id(path: str) -> str:
+    return hashlib.sha256(path.encode('utf-8')).hexdigest()[:24]
+
+
+def _directory_final_object_key(project_id: str, dataset_id: str, version: str, path: str) -> str:
+    return f'datasets/{project_id}/{dataset_id}/{version}/files/{path}'
+
+
+def _directory_chunk_key(prefix: str, path: str, chunk_index: int) -> str:
+    return f'{prefix}/chunks/{_directory_file_id(path)}/{chunk_index:08d}.part'
+
+
+def _directory_manifest_key(project_id: str, dataset_id: str, version: str) -> str:
+    return f'upload-manifests/{project_id}/{dataset_id}/{version}/dataset-manifest.json'
+
+
+def _authorized_cas_hashes(project_id: str, files: Iterable[DatasetUploadFileSpec]) -> frozenset[str]:
+    requested = {item.sha256: item.size_bytes for item in files if item.sha256}
+    allowed = set()
+    hashes = tuple(requested)
+    for offset in range(0, len(hashes), 64):
+        grants = _data().repository('DatasetBlobGrant').list(DataQuery(
+            filters=(DataFilter('project_id', 'eq', project_id),
+                DataFilter('blob_hash', 'in', hashes[offset:offset + 64])),
+            page=1, page_size=500, select=('blob_hash', 'size_bytes'),
+        ))
+        allowed.update(row.fields['blob_hash'] for row in grants.records
+            if row.fields['size_bytes'] == requested[row.fields['blob_hash']])
+        page = _data().repository('DatasetFile').query_named(NamedQueryRequest('project_blob_sizes',
+            filters=DataPredicate.all_of(DataFilter('blob_hash', 'in', hashes[offset:offset + 64]),
+                DataFilter('is_symlink', 'eq', False)),
+            related_filters=(RelationFilter('version', (DataFilter('project_id', 'eq', project_id),)),)))
+        allowed.update(row.fields['blob_hash'] for row in page.records
+            if requested[row.fields['blob_hash']] == row.fields['size_bytes'])
+    return frozenset(allowed)
+
+
+def _record_verified_blob(project_id: str, blob_hash: str, size_bytes: int) -> None:
+    _data().repository('DatasetBlobGrant').create(CreateRecord({
+        'project_id': project_id, 'blob_hash': blob_hash, 'size_bytes': size_bytes,
+    }), idempotency_key=stable_key('dataset-blob-grant', project_id, blob_hash, size_bytes),
+        select=('blob_hash', 'size_bytes'))
+
+
+def _assert_storage_quota(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    incoming_bytes: int,
+    incoming_inodes: int,
+) -> None:
+    """校验上传是否会突破项目或用户的存储配额。
+
+    数据集不再按文件数或总字节硬封顶——散图数据集动辄数万小文件、几十 GB，
+    真正该管的是「这个项目/用户还能用多少空间」。未配置配额时视为不限，
+    避免默认部署下把所有上传都拒掉。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        incoming_bytes: 本次新增写入的逻辑字节数（已扣除 CAS 命中）。
+        incoming_inodes: 本次新增的文件数。
+
+    Raises:
+        ValidationError: 超出配额，或配额记账不一致。
+    """
+    if incoming_bytes <= 0 and incoming_inodes <= 0:
+        return
+    scopes = _read_quota_scopes(str(project_id), int(actor.user_id))
+    for kind, scope in scopes:
+        label = '项目' if kind == 'project' else '用户'
+        limit = scope.get('logical_bytes_limit')
+        if isinstance(limit, int) and limit > 0:
+            used = int(scope.get('used_logical_bytes') or 0)
+            if used + incoming_bytes > limit:
+                raise ValidationError(
+                    f'{label}存储空间不足：本次需要 '
+                    f'{_human_bytes(incoming_bytes)}，剩余 {_human_bytes(max(0, limit - used))}'
+                )
+
+
+def _read_quota_scopes(project_id: str, user_id: int) -> list[tuple[str, dict]]:
+    """读取项目与用户两个维度的存储配额。
+
+    只读 ``StorageQuotaScope`` 而不走 ``storage.summary``：后者要求
+    ``resource_kind`` 属于受管资源类型（目前仅 workspace_volume），数据集
+    上传不属于那个维度，但配额上限本身是按项目/用户记录的，可以直接读。
+
+    Args:
+        project_id: 项目 ID。
+        user_id: 用户 ID。
+
+    Returns:
+        (维度, 配额字典) 列表；未配置的维度不出现。
+    """
+    result: list[tuple[str, dict]] = []
+    try:
+        repository = _data().repository('StorageQuotaScope')
+    except Exception:
+        return result
+    for kind, value in (('project', project_id), ('user', str(user_id))):
+        try:
+            rows = repository.list(DataQuery(
+                filters=(DataFilter('scope_key', 'eq', f'{kind}:{value}'),),
+                page_size=1,
+            )).records
+        except Exception:
+            continue
+        if not rows:
+            continue
+        fields = getattr(rows[0], 'fields', {}) or {}
+        used = (
+            int(fields.get('allocated_logical_bytes') or 0)
+            + int(fields.get('unallocated_logical_bytes') or 0)
+        )
+        result.append((kind, {
+            'logical_bytes_limit': fields.get('logical_bytes_limit'),
+            'used_logical_bytes': used,
+        }))
+    return result
+
+
+def _human_bytes(value: int) -> str:
+    """把字节数格式化为便于阅读的单位。
+
+    Args:
+        value: 字节数。
+
+    Returns:
+        带单位的字符串。
+    """
+    size = float(max(0, int(value)))
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if size < 1024 or unit == 'TiB':
+            return f'{size:.0f} {unit}' if unit == 'B' else f'{size:.1f} {unit}'
+        size /= 1024
+    return f'{size:.1f} TiB'
+
+
+def _cas_hit_for_file(plugin, file_spec: DatasetUploadFileSpec, *, authorized_hashes=frozenset()) -> bool:
+    if not file_spec.sha256 or file_spec.sha256 not in authorized_hashes:
+        return False
+    try:
+        head = _sdk_storage(plugin).head(_cas_object_key(file_spec.sha256))
+    except Exception:
+        return False
+    if head is None:
+        return False
+    return _metadata_size_value(head) == int(file_spec.size_bytes)
+
+
+def _storage_plugin():
+    plugin = _resolve_storage_plugin()
+    if plugin is None:
+        raise ValidationError('training-core plugin instance not available')
+    return plugin
+
+
+def _resolve_storage_plugin():
+    """Resolve the running training-core plugin instance for this package."""
+    from .. import _get_plugin
+    return _get_plugin()
+
+
+def _storage_relative_key(key: str) -> str:
+    prefix = 'plugin/training-core/'
+    if isinstance(key, str) and key.startswith(prefix):
+        return key[len(prefix):]
+    return key
+
+
+def _prune_pending_directory_indexes(now: float) -> None:
+    """清理过期的目录上传轻量索引缓存，避免 worker 进程长期运行时无限增长。"""
+    expired_keys = [
+        key for key, (created_at, _) in _pending_directory_indexes.items()
+        if now - created_at > _PENDING_DIRECTORY_INDEX_TTL_SECONDS
+    ]
+    for key in expired_keys:
+        _pending_directory_indexes.pop(key, None)
+    while len(_pending_directory_indexes) > _PENDING_DIRECTORY_INDEX_MAX_ENTRIES:
+        oldest_key = min(
+            _pending_directory_indexes,
+            key=lambda item: _pending_directory_indexes[item][0],
+        )
+        _pending_directory_indexes.pop(oldest_key, None)
+
+
+def _remember_pending_directory_index(manifest_object_key: str, files: list[dict]) -> None:
+    """记录目录上传过程中已得到的文件索引，等待 commit 后绑定到 DatasetVersion。
+
+    这里不读 S3存储、不解包、不重新 hash，只保存 complete_directory_upload 已经拿到
+    的 path/size/blob_hash/mime 元数据，因此不会明显拖慢上传完成路径。
+    """
+    if not manifest_object_key or not files:
+        return
+    now = time.time()
+    _prune_pending_directory_indexes(now)
+    entries = []
+    for item in files:
+        entries.append({
+            'path': item.get('path', ''),
+            'blob_hash': item.get('blob_hash', ''),
+            'size_bytes': int(item.get('size_bytes', 0) or 0),
+            'mime_type': item.get('mime_type') or item.get('content_type') or '',
+            'is_symlink': False,
+            'link_target': '',
+        })
+    _pending_directory_indexes[str(manifest_object_key)] = (now, entries)
+
+
+def _consume_pending_directory_index(version_id, manifest_object_key: str) -> int:
+    """将目录上传阶段缓存的轻量索引批量写入 DatasetFile。"""
+    if not manifest_object_key:
+        return 0
+    _prune_pending_directory_indexes(time.time())
+    cached = _pending_directory_indexes.pop(str(manifest_object_key), None)
+    if not cached:
+        return 0
+    _, entries = cached
+    return _batch_upsert_files(version_id, entries)
+
+
+def _sdk_storage(plugin):
+    ctx = plugin.ctx or plugin.context
+    storage = ctx.object_storage if ctx is not None else None
+    if storage is None:
+        raise RuntimeError('training-core plugin context does not expose object_storage')
+    return storage
+
+
+def prepare_directory_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    files: Iterable[DatasetUploadFileSpec],
+    branch_id: Optional[str] = None,
+) -> dict:
+    """准备浏览器目录上传会话。
+
+    返回 deterministic session_id；客户端可中断后用相同文件清单重新获取凭证。
+    """
+    _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    normalized = _validate_directory_upload_files(files)
+    session_id = _directory_session_id(
+        project_id=project_id,
+        dataset_id=dataset_id,
+        version=version,
+        files=normalized,
+    )
+    prefix = _directory_upload_prefix(project_id, dataset_id, version, session_id)
+    expires_at = int(time.time()) + 3600
+    total_size = sum(item.size_bytes for item in normalized)
+    plugin = _storage_plugin()
+    authorized_hashes = _authorized_cas_hashes(project_id, normalized)
+    file_entries = []
+    upload_required_bytes = 0
+    for item in normalized:
+        skip_upload = _cas_hit_for_file(plugin, item, authorized_hashes=authorized_hashes)
+        if not skip_upload:
+            upload_required_bytes += item.size_bytes
+        file_entries.append({
+            'path': item.path,
+            'size_bytes': item.size_bytes,
+            'content_type': item.content_type,
+            'sha256': item.sha256,
+            'chunk_count': max(1, (item.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE),
+            'object_key': _directory_final_object_key(project_id, dataset_id, version, item.path),
+            'file_id': _directory_file_id(item.path),
+            'skip_upload': skip_upload,
+            'upload_required': not skip_upload,
+            'dedupe_object_key': _cas_object_key(item.sha256) if skip_upload else '',
+        })
+    # 配额按「本次实际新写入字节」校验：CAS 命中的文件在新版本里只增加索引行，
+    # 不占额外对象存储，因此不能计入配额，否则增量上传 50G 数据集的第 2 版
+    # 会被误判为超出限额。
+    _assert_storage_quota(
+        actor,
+        project_id=str(project_id),
+        incoming_bytes=upload_required_bytes,
+        incoming_inodes=sum(1 for item in file_entries if item['upload_required']),
+    )
+    return {
+        'upload_type': 'web',
+        'upload_mode': 'directory',
+        'session_id': session_id,
+        'chunk_size_bytes': _DIRECTORY_UPLOAD_CHUNK_SIZE,
+        'expires_at': expires_at,
+        'total_size_bytes': total_size,
+        'upload_required_bytes': upload_required_bytes,
+        'files': file_entries,
+        'upload_prefix': prefix,
+        'manifest_object_key': _directory_manifest_key(project_id, dataset_id, version),
+    }
+
+
+def prepare_directory_files_upload(actor: ActorContext, *, project_id: str, dataset_id: str,
+    version: str, session_id: str, files: Iterable[DatasetUploadFileSpec]) -> dict:
+    items = list(files)
+    if not 1 <= len(items) <= 16:
+        raise ValidationError('每批文件数必须在 1 到 16 之间')
+    normalized = _validate_directory_upload_files(items)
+    chunk_count = sum(max(1, (item.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE) for item in normalized)
+    if chunk_count > 128:
+        raise ValidationError('每批分块数不能超过 128')
+    _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    session = str(session_id or '').strip()
+    if not re.fullmatch(r'[a-f0-9]{32}', session):
+        raise ValidationError('session_id 非法')
+    prefix = _directory_upload_prefix(project_id, dataset_id, version, session)
+    storage = _sdk_storage(_storage_plugin())
+    results, requests, pending = [], [], []
+    try:
+        for item in normalized:
+            count = max(1, (item.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE)
+            chunks = []
+            for index in range(count):
+                offset = index * _DIRECTORY_UPLOAD_CHUNK_SIZE
+                size = min(_DIRECTORY_UPLOAD_CHUNK_SIZE, max(0, item.size_bytes - offset))
+                key = _directory_chunk_key(prefix, item.path, index)
+                chunk = {'index': index, 'offset': offset, 'size_bytes': size, 'object_key': key}
+                existing = storage.head(key)
+                if existing is not None and _metadata_size_value(existing) == size:
+                    chunk['skip_upload'] = True
+                else:
+                    requests.append({'key': key, 'content_type': 'application/octet-stream', 'max_size_bytes': max(1, size)})
+                    pending.append(chunk)
+                chunks.append(chunk)
+            results.append({'upload_type': 'web', 'upload_mode': 'directory', 'session_id': session,
+                'path': item.path, 'size_bytes': item.size_bytes, 'content_type': item.content_type,
+                'chunk_size_bytes': _DIRECTORY_UPLOAD_CHUNK_SIZE, 'chunk_count': count,
+                'object_key': _directory_final_object_key(project_id, dataset_id, version, item.path), 'chunks': chunks})
+        if requests:
+            signed = storage.presigned_put_many(requests, expires_seconds=3600)
+            if len(signed) != len(pending):
+                raise ValueError('批量上传凭证数量不匹配')
+            for chunk, presigned in zip(pending, signed):
+                chunk.update({'presigned_put_url': _presigned_put_url_value(presigned),
+                    'headers': {'Content-Type': 'application/octet-stream'}, 'expires_at': int(presigned.expires_at or 0)})
+    except PluginQuotaError:
+        raise Conflict('存储空间不足，请清理数据后重试') from None
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 分块上传地址签发失败: {type(exc).__name__}')
+        raise UpstreamUnavailable('对象存储暂不可用，请稍后重试') from None
+    return {'files': results}
+
+
+def prepare_directory_file_upload(actor: ActorContext, *, project_id: str, dataset_id: str,
+    version: str, session_id: str, path: str, size_bytes: int, content_type: str) -> dict:
+    result = prepare_directory_files_upload(actor, project_id=project_id, dataset_id=dataset_id,
+        version=version, session_id=session_id, files=[DatasetUploadFileSpec(path=path,
+            size_bytes=size_bytes, content_type=content_type, sha256='')])
+    return result['files'][0]
+
+
+def _storage_write_blob(plugin, *, object_key: str, data: bytes, content_type: str) -> None:
+    _sdk_storage(plugin).write(object_key, data, content_type=content_type)
+
+
+def _compose_uploaded_file(
+    plugin,
+    *,
+    destination_key: str,
+    chunk_keys: List[str],
+    chunk_sizes: List[int],
+    content_type: str,
+) -> None:
+    storage = _sdk_storage(plugin)
+    if len(chunk_keys) != len(chunk_sizes):
+        raise ValidationError('chunk_keys 与 chunk_sizes 数量不一致')
+    if not chunk_keys:
+        _storage_write_blob(plugin, object_key=destination_key, data=b'', content_type=content_type)
+        return
+    storage.compose(
+        destination_key,
+        tuple(
+            {'key': key, 'size_bytes': size}
+            for key, size in zip(chunk_keys, chunk_sizes)
+        ),
+        content_type=content_type,
+    )
+    return
+
+
+def _materialize_directory_file(plugin, file_spec: DatasetUploadFileSpec, *, project_id: str, dataset_id: str, version: str, prefix: str, cas_verified: bool | None = None) -> dict:
+    storage = _sdk_storage(plugin)
+    cached = _cas_hit_for_file(plugin, file_spec,
+        authorized_hashes=_authorized_cas_hashes(project_id, (file_spec,))) if cas_verified is None else cas_verified
+    if cached:
+        blob_hash = file_spec.sha256
+        object_key = _cas_object_key(blob_hash)
+        chunk_count = max(1, (file_spec.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE)
+        for chunk_index in range(chunk_count):
+            try:
+                storage.delete(_directory_chunk_key(prefix, file_spec.path, chunk_index))
+            except Exception as exc:
+                Log.warning(f'[training-core/dataset] 上传分块清理失败: {type(exc).__name__}')
+    else:
+        chunk_count = max(1, (file_spec.size_bytes + _DIRECTORY_UPLOAD_CHUNK_SIZE - 1) // _DIRECTORY_UPLOAD_CHUNK_SIZE)
+        chunk_keys, chunk_sizes = [], []
+        for chunk_index in range(chunk_count):
+            expected_size = min(_DIRECTORY_UPLOAD_CHUNK_SIZE, max(0, file_spec.size_bytes - chunk_index * _DIRECTORY_UPLOAD_CHUNK_SIZE))
+            chunk_key = _directory_chunk_key(prefix, file_spec.path, chunk_index)
+            head = storage.head(chunk_key)
+            if head is None:
+                # 带上 prefix 与最终 key：缺分块时只有文件名无法判断是上传没到位
+                # 还是前缀（session/version）对不上。
+                Log.warning(
+                    f'[Dataset] 缺少上传分块 path={file_spec.path} '
+                    f'index={chunk_index} prefix={prefix} key={chunk_key}'
+                )
+                raise ValidationError(f'缺少上传分块: {file_spec.path} #{chunk_index}')
+            if _metadata_size_value(head) != expected_size:
+                raise ValidationError(f'分块大小不匹配: {file_spec.path} #{chunk_index}')
+            chunk_keys.append(chunk_key)
+            chunk_sizes.append(expected_size)
+        snapshot = f'upload-snapshots/{uuid.uuid4().hex}'
+        retained = False
+        try:
+            _compose_uploaded_file(plugin, destination_key=snapshot, chunk_keys=chunk_keys,
+                chunk_sizes=chunk_sizes, content_type='application/octet-stream')
+            blob_hash = storage.sha256(snapshot)
+            if (not isinstance(blob_hash, str) or not re.fullmatch(r'[0-9a-f]{64}', blob_hash)
+                    or (file_spec.sha256 and file_spec.sha256 != blob_hash)):
+                for key in chunk_keys:
+                    storage.delete(key)
+                raise ValidationError(f'文件 sha256 校验失败: {file_spec.path}，请重新上传')
+            object_key = snapshot
+            if file_spec.size_bytes <= _MAX_FILE_SIZE_FOR_CAS:
+                cas_key = _cas_object_key(blob_hash)
+                if storage.head(cas_key) is None:
+                    _compose_uploaded_file(plugin, destination_key=cas_key, chunk_keys=[snapshot],
+                        chunk_sizes=[file_spec.size_bytes], content_type='application/octet-stream')
+                object_key = cas_key
+                _record_verified_blob(project_id, blob_hash, file_spec.size_bytes)
+            else:
+                retained = True
+        finally:
+            if not retained:
+                try:
+                    storage.delete(snapshot)
+                except Exception as exc:
+                    Log.warning(f'[training-core/dataset] 上传快照清理失败: {type(exc).__name__}')
+        if not retained:
+            for key in chunk_keys:
+                try:
+                    storage.delete(key)
+                except Exception as exc:
+                    Log.warning(f'[training-core/dataset] 上传分块清理失败: {type(exc).__name__}')
+    return {'path': file_spec.path, 'size_bytes': file_spec.size_bytes,
+        'mime_type': mimetypes.guess_type(file_spec.path)[0] or file_spec.content_type or '',
+        'content_type': file_spec.content_type, 'blob_hash': blob_hash, 'object_key': object_key}
+
+
+def _write_directory_manifest(plugin, *, project_id: str, dataset_id: str, version: str, expected_session: str, manifest_files: list[dict]) -> dict:
+    total_size = sum(item['size_bytes'] for item in manifest_files)
+    dataset_hash = hashlib.sha256()
+    for item in manifest_files:
+        dataset_hash.update(item['path'].encode('utf-8'))
+        dataset_hash.update(b'\0')
+        dataset_hash.update(str(item['size_bytes']).encode('ascii'))
+        dataset_hash.update(b'\0')
+        dataset_hash.update(item['blob_hash'].encode('ascii'))
+        dataset_hash.update(b'\n')
+    content_hash = dataset_hash.hexdigest()
+    manifest = {
+        'format': _DATASET_MANIFEST_FORMAT,
+        'project_id': str(project_id),
+        'dataset_id': str(dataset_id),
+        'version': str(version),
+        'session_id': expected_session,
+        'content_hash': content_hash,
+        'total_size_bytes': total_size,
+        'files': manifest_files,
+        'created_at': int(time.time()),
+    }
+    manifest_payload = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    manifest_key = (f'upload-manifests/{project_id}/{dataset_id}/'
+        f'{hashlib.sha256(manifest_payload).hexdigest()}/dataset-manifest.json')
+    _storage_write_blob(
+        plugin,
+        object_key=manifest_key,
+        data=manifest_payload,
+        content_type='application/json',
+    )
+    _remember_pending_directory_index(manifest_key, manifest_files)
+    return {
+        'upload_type': 'web',
+        'upload_mode': 'directory',
+        'session_id': expected_session,
+        'manifest_object_key': manifest_key,
+        'content_hash': content_hash,
+        'total_size_bytes': total_size,
+        'files_count': len(manifest_files),
+    }
+
+
+def complete_directory_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    session_id: str,
+    files: Iterable[DatasetUploadFileSpec],
+    branch_id: Optional[str] = None,
+) -> dict:
+    _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    normalized = _validate_directory_upload_files(files)
+    expected_session = _directory_session_id(
+        project_id=project_id,
+        dataset_id=dataset_id,
+        version=version,
+        files=normalized,
+    )
+    if str(session_id or '').strip() != expected_session:
+        raise ValidationError('session_id 与文件清单不匹配')
+    plugin = _storage_plugin()
+    prefix = _directory_upload_prefix(project_id, dataset_id, version, expected_session)
+    manifest_files = []
+    authorized_hashes = _authorized_cas_hashes(project_id, normalized)
+
+    for file_spec in normalized:
+        materialized = _materialize_directory_file(plugin, file_spec, project_id=project_id,
+            dataset_id=dataset_id, version=version, prefix=prefix,
+            cas_verified=_cas_hit_for_file(plugin, file_spec, authorized_hashes=authorized_hashes))
+        manifest_files.append(materialized)
+
+    return _write_directory_manifest(plugin, project_id=project_id, dataset_id=dataset_id, version=version, expected_session=expected_session, manifest_files=manifest_files)
+
+
+def commit_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    upload_type: str,
+    manifest_object_key: str,
+    total_size_bytes: int = 0,
+    content_hash: Optional[str] = None,
+    source_uri: Optional[str] = None,
+    branch_id: Optional[str] = None,
+) -> DatasetVersionDTO:
+    """上传完成后记录版本元数据。
+
+    若未提供 content_hash，从 storage 后端读取对象元数据（ETag）作为代理。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    upload_type = str(upload_type or '').strip().lower()
+    if upload_type not in ('web', 'sftp', 'git'):
+        raise ValidationError('upload_type 必须是 web / sftp / git')
+    _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    manifest_object_key = _validate_manifest_reference(project_id, str(manifest_object_key or '').strip())
+    if not manifest_object_key:
+        raise ValidationError('manifest_object_key 必填')
+    if total_size_bytes < 0:
+        raise ValidationError('total_size_bytes 不能为负')
+
+    # 若客户端未上报 hash，尝试从 S3存储 ETag 推导
+    head = None
+    if not content_hash:
+        try:
+            from .. import _get_plugin
+            plugin = _get_plugin()
+            if plugin is not None:
+                head = _sdk_storage(plugin).head(manifest_object_key)
+                etag = _metadata_etag_value(head)
+                if head is not None:
+                    total_size_bytes = total_size_bytes or _metadata_size_value(head)
+                    # S3存储 单段上传时 ETag 即 md5。直接用 32 位 ETag 作为 content_hash
+                    # 前缀，再用 manifest_object_key 的 sha256 补齐到 64 位，避免不同版本
+                    # 产生相同 placeholder hash 导致唯一约束冲突（H6 修复）。
+                    content_hash = _metadata_hash_fallback(
+                        object_key=manifest_object_key,
+                        etag=etag,
+                        size_bytes=total_size_bytes,
+                    )
+        except Exception as exc:
+            Log.warning(f'[training-core/dataset] 从对象元数据推导 content_hash 失败 key={manifest_object_key}: {exc}')
+
+    if upload_type in ('sftp', 'git') and head is None:
+        try:
+            from .. import _get_plugin
+            plugin = _get_plugin()
+            if plugin is not None:
+                head = _sdk_storage(plugin).head(manifest_object_key)
+        except Exception as exc:
+            Log.warning(f'[training-core/dataset] 校验 S3存储 上传对象失败 key={manifest_object_key}: {exc}')
+        if head is None:
+            raise ValidationError('上传对象不存在或尚未上传完成')
+        total_size_bytes = total_size_bytes or _metadata_size_value(head)
+        if not content_hash:
+            content_hash = _metadata_hash_fallback(
+                object_key=manifest_object_key,
+                etag=_metadata_etag_value(head),
+                size_bytes=total_size_bytes,
+            )
+
+    if not content_hash:
+        # 不能用随机 UUID 兜底，否则相同内容每次都会算出不同 hash，去重直接失效。
+        # 客户端没给 content_hash 且无法从 ETag 推导时，改为基于 manifest_object_key
+        # 生成确定性 hash，代价是只对同一个 key 幂等。
+        content_hash = hashlib.sha256(manifest_object_key.encode('utf-8')).hexdigest()
+
+    if upload_type in ('sftp', 'git') and not source_uri:
+        source_uri = f's3-object://plugin/training-core/{manifest_object_key}'
+
+    dto = create_dataset_version(
+        actor,
+        dataset_id=dataset_id,
+        version=version,
+        content_hash=content_hash,
+        manifest_object_key=manifest_object_key,
+        total_size_bytes=total_size_bytes,
+        source_uri=source_uri,
+        branch_id=branch_id,
+    )
+    try:
+        _consume_pending_directory_index(dto.id, manifest_object_key)
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] pending directory index apply failed: {exc}')
+
+    return dto
+
+
+def resolve_version(actor: ActorContext, version_id: str) -> DatasetVersionDTO:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    version = _repository().get('DatasetVersion', version_id)
+    if version is None:
+        raise NotFound('Dataset 版本不存在')
+    _require_project(actor, version.project_id)
+    return _C.dataset_version_to_dto(version)
+
+
+def build_runner_dataset_refs(
+    actor: ActorContext,
+    version_ids,
+    *,
+    expires_seconds: int = 600,
+) -> list[dict[str, object]]:
+    """为受信 scheduler 构造不暴露对象 key 的短期数据集下载清单。
+
+    文件数较少时逐文件签发 URL；超过阈值时把整个版本打包成按 4GiB 切分的
+    tar 分卷，只签发分卷 URL。散图数据集有数万个小文件，逐文件下发会让节点
+    建立数万条连接、Panel 签发数万个 URL，是典型的 I/O 爆炸。
+    """
+    from ._auth import _assert_actor_authorized
+
+    is_service_actor = _assert_actor_authorized(actor, allow_observer=False)
+    if expires_seconds < 60 or expires_seconds > 3600:
+        raise ValidationError('数据集下载 URL 有效期非法')
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    if plugin is None:
+        raise ValidationError('training-core 存储能力不可用')
+    storage = _sdk_storage(plugin)
+    refs: list[dict[str, object]] = []
+    for raw_version_id in version_ids or ():
+        version = _repository().get('DatasetVersion', str(raw_version_id))
+        if version is None:
+            raise NotFound('Dataset 版本不存在')
+        if not (
+            is_service_actor
+            or actor.is_superuser
+            or ProjectManagementRepository(_data()).member(
+                version.project_id, actor.user_id,
+            ) is not None
+        ):
+            raise IDORError('不是项目成员')
+        try:
+            rows = _repository().all(
+                'DatasetFile', (DataFilter('version_id', 'eq', version.id),),
+                ordering=(DataSort('path'), DataSort('id')),
+                maximum=_RUNNER_TAR_FILE_THRESHOLD + 1,
+            )
+        except ValueError as exc:
+            raise ValidationError('Dataset 版本文件数过多，无法枚举') from exc
+        if len(rows) > _RUNNER_TAR_FILE_THRESHOLD:
+            refs.append(_tar_dataset_ref(storage, version, rows, expires_seconds=expires_seconds))
+            continue
+        files: list[dict[str, object]] = []
+        for item in rows:
+            if item.is_symlink or not re.fullmatch(r'[0-9a-f]{64}', str(item.blob_hash or '')):
+                raise ValidationError(f'Dataset 文件不可物化: {item.path}')
+            blob_hash = str(item.blob_hash)
+            url = storage.presigned_get(
+                key=_cas_object_key(blob_hash),
+                expires_seconds=expires_seconds,
+                absolute=True,
+            )
+            files.append({
+                'path': str(item.path),
+                'sha256': blob_hash,
+                'size_bytes': int(item.size_bytes or 0),
+                'presigned_url': str(url),
+            })
+        refs.append({
+            'version_id': str(version.id),
+            'content_hash': str(version.content_hash),
+            'files': files,
+        })
+    return refs
+
+
+def _tar_dataset_ref(storage, version, rows, *, expires_seconds: int) -> dict[str, object]:
+    """把版本打包成按体积切分的 tar 分卷并签发下载地址。
+
+    散图数据集有数万个小文件。逐文件签发 URL 会让节点建立数万条连接、Panel
+    签发数万个签名，是 I/O 与请求数双重爆炸；打包后节点只需下载少量分卷再
+    本地解包。分卷在版本内容哈希相同的重复提交之间复用，不会重复打包。
+
+    Args:
+        storage: 存储适配器。
+        version: 数据集版本行。
+        rows: 该版本的文件行（含 blob_hash 与 path）。
+        expires_seconds: 下载地址有效期。
+
+    Returns:
+        含 volumes 列表的数据集引用；每个分卷含 URL、字节数与摘要。
+    """
+    archive_key = _tar_archive_key(version)
+    volumes = _read_tar_volume_index(storage, archive_key)
+    if volumes is None:
+        volumes = _build_tar_volumes(storage, version, rows, archive_key)
+    signed = []
+    for item in volumes:
+        signed.append({
+            'volume_index': int(item['volume_index']),
+            'object_key_hint': str(item['object_key_hint']),
+            'size_bytes': int(item['size_bytes']),
+            'sha256': str(item['sha256']),
+            'presigned_url': str(storage.presigned_get(
+                key=item['object_key'],
+                expires_seconds=expires_seconds,
+                absolute=True,
+            )),
+        })
+    return {
+        'version_id': str(version.id),
+        'content_hash': str(version.content_hash),
+        'archive_format': 'tar',
+        'volumes': signed,
+        'files': [],
+    }
+
+
+def _tar_archive_key(version) -> str:
+    """返回版本归档的索引对象键。
+
+    Args:
+        version: 数据集版本行。
+
+    Returns:
+        索引对象键。
+    """
+    return f'runner-archives/{version.dataset_id}/{version.content_hash}/index.json'
+
+
+@dataclass(frozen=True)
+class _ArchiveVersionRef:
+    """归档定位所需的最小版本信息。
+
+    版本行删除后不能再读其字段，因此清理归档前先取出这两个值。
+
+    Attributes:
+        dataset_id: 数据集 ID。
+        content_hash: 版本内容哈希，构成归档路径。
+    """
+
+    dataset_id: str
+    content_hash: str
+
+
+def discard_tar_archive(storage, version) -> int:
+    """删除版本对应的 tar 归档分卷与索引。
+
+    归档是下发的派生副本（原始字节仍在 CAS 里），版本删除后必须一并回收，
+    否则每个下载过的版本都会永久多占一份等同于数据集大小的空间。
+
+    Args:
+        storage: 存储适配器。
+        version: 数据集版本行。
+
+    Returns:
+        删除的对象数量。
+    """
+    archive_key = _tar_archive_key(version)
+    removed = 0
+    volumes = _read_tar_volume_index(storage, archive_key)
+    for item in volumes or ():
+        key = str(item.get('object_key') or '')
+        if not key:
+            continue
+        try:
+            storage.delete(key)
+            removed += 1
+        except Exception:  # noqa: BLE001 - 单个分卷缺失不阻断其余清理
+            pass
+    try:
+        storage.delete(archive_key)
+        removed += 1
+    except Exception:  # noqa: BLE001
+        pass
+    return removed
+
+
+def _read_tar_volume_index(storage, archive_key: str) -> list[dict] | None:
+    """读取已存在的分卷索引，命中则直接复用。
+
+    Args:
+        storage: 存储适配器。
+        archive_key: 索引对象键。
+
+    Returns:
+        分卷列表；不存在或格式不符时返回 None。
+    """
+    try:
+        payload = storage.read(archive_key)
+    except Exception:
+        return None
+    try:
+        data = json.loads(payload.decode('utf-8'))
+    except Exception:
+        return None
+    volumes = data.get('volumes') if isinstance(data, dict) else None
+    return volumes if isinstance(volumes, list) and volumes else None
+
+
+def _build_tar_volumes(storage, version, rows, archive_key: str) -> list[dict]:
+    """把版本内所有文件流式写入 tar 分卷。
+
+    单个成员文件可能远大于一个分卷（几十 GB 的单个样本包），因此不能按
+    「文件」切分而是要按「字节」切分：任一时刻只把一个分卷的内存缓冲写到
+    存储，成员内容通过区间读取流式搬运。
+
+    Args:
+        storage: 存储适配器。
+        version: 数据集版本行。
+        rows: 文件行。
+        archive_key: 索引对象键。
+
+    Returns:
+        分卷列表。
+    """
+    base = archive_key.rsplit('/index.json', 1)[0]
+    volumes: list[dict] = []
+    # 分卷按 64MiB 分段写入存储，再用服务端 compose 拼成整卷。这样内存占用
+    # 恒等于单段大小，不会因为分卷上限是 4GiB 就把 4GiB 塞进堆内存。
+    segments: list[str] = []
+    state = {'handle': None, 'path': None}
+    members_in_volume = 0
+
+    def _open_volume() -> None:
+        """开启新的分卷临时文件。"""
+        handle, path = tempfile.mkstemp(prefix='runner-tar-', suffix='.tar')
+        state['handle'] = os.fdopen(handle, 'w+b')
+        state['path'] = path
+
+    def _current_bytes() -> int:
+        """返回当前分卷已写入的字节数。
+
+        ``tarfile`` 的流式写入在 handle 上留有内部缓冲，``tell()`` 不可信，
+        因此直接看临时文件的实际大小。
+
+        Returns:
+            当前分卷字节数。
+        """
+        try:
+            return int(os.path.getsize(state['path']))
+        except OSError:
+            return 0
+
+    def _flush_segment() -> None:
+        """把当前已写内容整体上传为一个分段对象并清空临时文件。
+
+        分段上传后由服务端 compose 拼成整卷，因此内存占用恒等于单段大小。
+        """
+        handle = state['handle']
+        size = _current_bytes()
+        if size <= 0:
+            return
+        handle.flush()
+        handle.seek(0)
+        index = len(segments)
+        part_key = f'{base}/_seg-{len(volumes):05d}-{index:05d}'
+        storage.write(part_key, handle.read(size), content_type='application/x-tar')
+        segments.append(part_key)
+        handle.seek(0)
+        handle.truncate(0)
+
+    def _close_volume() -> dict:
+        """结束当前分卷：把剩余内容作为最后一段上传后拼接。"""
+        _flush_segment()
+        index = len(volumes)
+        key = f'{base}/volume-{index:05d}.tar'
+        parts = list(segments)
+        if not parts:
+            raise ValidationError('数据集归档为空，无法生成分卷')
+        storage.compose(key, [{'key': part} for part in parts], content_type='application/x-tar')
+        for part in parts:
+            try:
+                storage.delete(part)
+            except Exception:  # noqa: BLE001 - 清理失败不影响分卷可用
+                pass
+        segments.clear()
+        handle = state['handle']
+        handle.close()
+        try:
+            os.unlink(state['path'])
+        except OSError:
+            pass
+        head = storage.head(key)
+        size = int(getattr(head, 'size_bytes', 0) or 0)
+        return {
+            'volume_index': index,
+            'object_key': key,
+            'object_key_hint': f'volume-{index:05d}.tar',
+            'size_bytes': size,
+            'sha256': str(storage.sha256(key)),
+        }
+
+    _open_volume()
+    tar = tarfile.open(fileobj=state['handle'], mode='w|', format=tarfile.PAX_FORMAT)
+
+    def _rotate_volume() -> None:
+        """切卷：关闭当前 tar 流并开启新分卷。"""
+        nonlocal tar, members_in_volume
+        tar.close()
+        volumes.append(_close_volume())
+        _open_volume()
+        tar = tarfile.open(fileobj=state['handle'], mode='w|', format=tarfile.PAX_FORMAT)
+        members_in_volume = 0
+
+    for row in rows:
+        blob_hash = str(row.blob_hash or '')
+        if row.is_symlink or not re.fullmatch(r'[0-9a-f]{64}', blob_hash):
+            raise ValidationError(f'Dataset 文件不可物化: {row.path}')
+        info = tarfile.TarInfo(name=str(row.path))
+        info.size = int(row.size_bytes or 0)
+        info.mtime = 0
+        info.mode = 0o440
+        # 单成员可能远大于一个分卷，因此只在「本卷已有成员」时才切卷，
+        # 保证任何单文件都不会被拆到两个 tar 里（tar 格式不支持跨卷续写）。
+        if members_in_volume and _current_bytes() + info.size > _RUNNER_TAR_VOLUME_BYTES:
+            _rotate_volume()
+        tar.addfile(info, _BlobStreamReader(storage, _cas_object_key(blob_hash), info.size))
+        members_in_volume += 1
+        if _current_bytes() >= _RUNNER_TAR_SEGMENT_BYTES:
+            _flush_segment()
+    if members_in_volume:
+        tar.close()
+        volumes.append(_close_volume())
+    else:
+        state['handle'].close()
+        try:
+            os.unlink(state['path'])
+        except OSError:
+            pass
+
+    storage.write(archive_key, json.dumps({
+        'format': 'tenon.training.dataset.tar.v1',
+        'dataset_id': str(version.dataset_id),
+        'content_hash': str(version.content_hash),
+        'volume_bytes_limit': _RUNNER_TAR_VOLUME_BYTES,
+        'volumes': volumes,
+    }, ensure_ascii=False, sort_keys=True).encode('utf-8'), content_type='application/json')
+    return volumes
+
+
+class _BlobStreamReader(io.RawIOBase):
+    """把对象存储中的 blob 暴露成 tarfile 可读的流。
+
+    tarfile 会按需 ``read``，所以这里用区间读取回源，避免把整个成员文件
+    读入内存。
+    """
+
+    _CHUNK = 8 * 1024 * 1024
+
+    def __init__(self, storage, key: str, size: int) -> None:
+        """初始化流读取器。
+
+        Args:
+            storage: 存储适配器。
+            key: blob 对象键。
+            size: 成员字节数。
+        """
+        super().__init__()
+        self._storage = storage
+        self._key = key
+        self._size = max(0, int(size))
+        self._offset = 0
+        self._buffer = b''
+
+    def readable(self) -> bool:
+        """声明可读。
+
+        Returns:
+            恒为 True。
+        """
+        return True
+
+    def readinto(self, target) -> int:
+        """把数据读入调用方缓冲。
+
+        ``_offset`` 记录已从存储取回的字节数，``_buffer`` 保存尚未被调用方
+        消费的尾部；两者分开，才能在调用方每次只取一小段时不丢数据。
+
+        Args:
+            target: 目标缓冲。
+
+        Returns:
+            实际写入的字节数。
+        """
+        if not self._buffer:
+            if self._offset >= self._size:
+                return 0
+            length = min(self._CHUNK, self._size - self._offset)
+            self._buffer = self._storage.read_range(self._key, offset=self._offset, length=length)
+            if not self._buffer:
+                return 0
+            self._offset += len(self._buffer)
+        take = min(len(target), len(self._buffer))
+        target[:take] = self._buffer[:take]
+        self._buffer = self._buffer[take:]
+        return take
+
+
+
+def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, ctx):
+    from .approval_gate import request_approval, STATUS_PENDING
+    decision = request_approval(
+        operation=operation,
+        resource_id=str(resource_id),
+        requester_user_id=requester_user_id,
+        reason=reason,
+        urgency='high',
+        idempotency_token=token,
+        pending_context=ctx,
+    )
+    if decision.unavailable:
+        return ('unavailable', {'deleted': False, 'state': 'pending_approval_unavailable', 'approval_id': decision.approval_id, 'reason': decision.reason})
+    if decision.denied:
+        raise IDORError(decision.reason or '删除请求被审批拒绝')
+    if decision.status == STATUS_PENDING:
+        return ('pending', {'deleted': False, 'state': 'pending_approval', 'approval_id': decision.approval_id})
+    if not decision.approved:
+        return ('other', {'deleted': False, 'state': decision.status, 'approval_id': decision.approval_id})
+    return ('approved', decision)
+
+
+def _delete_dataset_approved(actor: ActorContext, dataset_id: str, approval_id: str) -> dict:
+    with _data().transaction() as transaction_data:
+        repository = _repository(transaction_data)
+        ds = repository.get('Dataset', dataset_id)
+        if ds is None:
+            raise NotFound('Dataset 不存在')
+        versions = repository.all(
+            'DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
+            ordering=(DataSort('created_at'), DataSort('id')),
+        )
+        version_ids = tuple(version.id for version in versions)
+        if version_ids:
+            version_id_strings = {str(vid) for vid in version_ids}
+            if any(
+                version_id_strings.intersection(job.dataset_version_ids)
+                for job in repository.jobs_for_project(ds.project_id)
+            ):
+                raise Conflict('Dataset 仍被任务引用（包括终态任务的 repro_bundle），无法物理删除')
+        released_blob_hashes = _release_external_blob_references(repository, version_ids)
+        for version in versions:
+            repository.delete(version)
+        repository.emit_event(
+            event_type='training.dataset.deleted', aggregate_id=ds.id,
+            project_id=ds.project_id, generation=approval_id, payload={
+                'dataset_id': ds.id, 'project_id': ds.project_id, 'name': ds.name,
+                'approval_id': approval_id, 'actor_user_id': actor.user_id,
+            },
+        )
+        repository.delete(ds)
+    _enqueue_external_import_gc(released_blob_hashes)
+    return {'deleted': True, 'state': 'deleted', 'approval_id': approval_id, 'dataset_id': str(dataset_id)}
+
+
+def _delete_dataset_version_approved(actor: ActorContext, version_id: str, approval_id: str) -> dict:
+    with _data().transaction() as transaction_data:
+        repository = _repository(transaction_data)
+        version = repository.get('DatasetVersion', version_id)
+        if version is None:
+            raise NotFound('Dataset 版本不存在')
+        vid_str = str(version_id)
+        if any(
+            vid_str in job.dataset_version_ids
+            for job in repository.jobs_for_project(version.project_id)
+        ):
+            raise Conflict('Dataset 版本仍被任务引用（包括终态任务的 repro_bundle），无法物理删除')
+        released_blob_hashes = _release_external_blob_references(repository, [version_id])
+        repository.emit_event(
+            event_type='training.dataset.version.deleted', aggregate_id=version.id,
+            project_id=version.project_id, generation=approval_id, payload={
+                'dataset_id': version.dataset_id, 'version_id': version.id,
+                'project_id': version.project_id, 'approval_id': approval_id,
+                'actor_user_id': actor.user_id,
+            },
+        )
+        repository.delete(version)
+    _enqueue_external_import_gc(released_blob_hashes)
+    # 派生归档在事务外回收：它是下发副本，原始字节仍在 CAS，删失败只需重试。
+    try:
+        archive_version = _ArchiveVersionRef(
+            dataset_id=str(version.dataset_id), content_hash=str(version.content_hash),
+        )
+        discard_tar_archive(_sdk_storage(_storage_plugin()), archive_version)
+    except Exception as exc:  # noqa: BLE001 - 归档残留不影响版本删除结果
+        Log.warning(f'[Dataset] 清理归档失败 version={version_id}: {type(exc).__name__}')
+    return {'deleted': True, 'state': 'deleted', 'approval_id': approval_id, 'version_id': str(version_id)}
+
+
+def delete_dataset(actor: ActorContext, dataset_id: str, *, approval_token: str = '') -> dict:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    ds = _repository().get('Dataset', dataset_id)
+    if ds is None:
+        raise NotFound('Dataset 不存在')
+    _require_project_admin(actor, ds.project_id)
+
+    outcome, payload = _gate_decision(
+        operation='training.delete.dataset',
+        resource_id=str(dataset_id),
+        requester_user_id=actor.user_id,
+        reason=f'删除 Dataset {ds.name}',
+        token=approval_token or f'delete-dataset:{dataset_id}',
+        ctx={
+            'dataset_id': str(dataset_id),
+            'project_id': str(ds.project_id),
+            'actor_is_superuser': bool(actor.is_superuser),
+        },
+    )
+    if outcome != 'approved':
+        return payload
+    return _delete_dataset_approved(actor, str(dataset_id), payload.approval_id)
+
+
+def delete_dataset_version(actor: ActorContext, version_id: str, *, approval_token: str = '') -> dict:
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    version = _repository().get('DatasetVersion', version_id)
+    if version is None:
+        raise NotFound('Dataset 版本不存在')
+    _require_project_admin(actor, version.project_id)
+
+    outcome, payload = _gate_decision(
+        operation='training.delete.dataset_version',
+        resource_id=str(version_id),
+        requester_user_id=actor.user_id,
+        reason=f'删除 Dataset 版本 {version_id}',
+        token=approval_token or f'delete-dataset-version:{version_id}',
+        ctx={
+            'version_id': str(version_id),
+            'dataset_id': str(version.dataset_id),
+            'project_id': str(version.project_id),
+            'actor_is_superuser': bool(actor.is_superuser),
+        },
+    )
+    if outcome != 'approved':
+        return payload
+    return _delete_dataset_version_approved(actor, str(version_id), payload.approval_id)
+
+
+def replay_approved_delete(
+    *,
+    operation: str,
+    subject_id: str,
+    requester_id: int,
+    project_id: str,
+    dataset_id: str,
+    version_id: str,
+    approval_id: str,
+    actor_is_superuser: bool,
+) -> dict:
+    actor = ActorContext(user_id=requester_id, is_superuser=actor_is_superuser)
+    repository = _repository()
+    if operation == 'training.delete.dataset':
+        if subject_id != dataset_id:
+            return {'success': False, 'error': 'subject_context_mismatch'}
+        current = repository.get('Dataset', dataset_id)
+        if current is None:
+            already_deleted = repository.has_deletion_event(
+                dataset_id,
+                event_type='training.dataset.deleted',
+                approval_id=approval_id,
+                project_id=project_id,
+            )
+            return {
+                'success': already_deleted,
+                'state': 'already_deleted' if already_deleted else 'missing',
+                'error': None if already_deleted else 'resource_not_found',
+                'approval_id': approval_id,
+                'dataset_id': dataset_id,
+            }
+        if current.project_id != project_id:
+            return {'success': False, 'error': 'resource_project_mismatch'}
+        _require_project_admin(actor, project_id)
+        result = _delete_dataset_approved(actor, dataset_id, approval_id)
+        return {'success': True, **result}
+    if operation == 'training.delete.dataset_version':
+        if subject_id != version_id:
+            return {'success': False, 'error': 'subject_context_mismatch'}
+        current = repository.get('DatasetVersion', version_id)
+        if current is None:
+            already_deleted = repository.has_deletion_event(
+                version_id,
+                event_type='training.dataset.version.deleted',
+                approval_id=approval_id,
+                project_id=project_id,
+            )
+            return {
+                'success': already_deleted,
+                'state': 'already_deleted' if already_deleted else 'missing',
+                'error': None if already_deleted else 'resource_not_found',
+                'approval_id': approval_id,
+                'version_id': version_id,
+            }
+        if current.project_id != project_id or current.dataset_id != dataset_id:
+            return {'success': False, 'error': 'resource_project_mismatch'}
+        _require_project_admin(actor, project_id)
+        result = _delete_dataset_version_approved(actor, version_id, approval_id)
+        return {'success': True, **result}
+    raise ValueError('审批操作不受支持')
+
+
+def _detect_archive_type(local_path: str) -> str:
+    """根据文件头探测压缩格式：tar / zip / unknown。"""
+    try:
+        if zipfile.is_zipfile(local_path):
+            return 'zip'
+        if tarfile.is_tarfile(local_path):
+            return 'tar'
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 探测归档格式失败 path={local_path}: {exc}')
+    return 'unknown'
+
+
+def _download_to_tempfile(plugin, manifest_object_key: str) -> Optional[str]:
+    """通过 SDK object_storage 流式下载到临时文件。返回本地路径或 None。"""
+    if not manifest_object_key:
+        return None
+    from src.plugin_sdk import Log
+
+    storage_key = _storage_relative_key(manifest_object_key)
+    errors: list[str] = []
+    try:
+        suffix = '.dataset-manifest.json' if storage_key.endswith('/dataset-manifest.json') else '.archive'
+        return _sdk_storage(plugin).download_to_tempfile(
+            storage_key,
+            expires_seconds=900,
+            suffix=suffix,
+        )
+    except Exception as exc:
+        errors.append(f'sdk_download: {exc}')
+        Log.warning(f'[training-core/dataset] download manifest failed before GET: {manifest_object_key}; {"; ".join(errors)}')
+        return None
+
+
+def _hash_and_upload_blob(plugin, file_obj, declared_size: int) -> Tuple[str, int]:
+    """流式读取 file_obj，计算 sha256 并上传到 CAS（若不存在）。返回 (sha256, size)。"""
+    # 第一遍：流式 hash + 写入临时文件（避免重复读 tar/zip stream）
+    h = hashlib.sha256()
+    spool = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode='w+b')
+    total = 0
+    try:
+        while True:
+            chunk = file_obj.read(_DOWNLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+            spool.write(chunk)
+            total += len(chunk)
+        sha = h.hexdigest()
+        cas_key = _cas_object_key(sha)
+        storage = _sdk_storage(plugin)
+        try:
+            existing = storage.head(cas_key)
+            if existing:
+                return sha, total
+        except Exception as exc:
+            Log.warning(f'[training-core/dataset] 查询 CAS 对象失败 key={cas_key}: {exc}')
+        spool.seek(0)
+        try:
+            storage.write(cas_key, spool.read(), content_type='application/octet-stream')
+        except Exception as exc:
+            Log.warning(f'[training-core/dataset] 写入 CAS 对象失败 key={cas_key}: {exc}')
+        return sha, total
+    finally:
+        spool.close()
+
+
+def _batch_upsert_files(version_id, entries: list) -> int:
+    """批量 upsert DatasetFile 行，避免 N+1 的 update_or_create。
+
+    策略：先 delete 该 version_id 下与 entries.path 重叠的行，再 bulk_create。
+    幂等性：同一条目被多次索引时不会产生重复。
+    """
+    if not entries:
+        return 0
+    paths = tuple(str(entry['path']) for entry in entries)
+    with _data().transaction() as transaction_data:
+        repository = _repository(transaction_data)
+        for offset in range(0, len(paths), 200):
+            existing = repository.all('DatasetFile', (
+                DataFilter('version_id', 'eq', str(version_id)),
+                DataFilter('path', 'in', paths[offset:offset + 200]),
+            ), maximum=200)
+            for row in existing:
+                repository.delete(row)
+        for entry in entries:
+            path = str(entry['path'])
+            repository.create('DatasetFile', {
+                'version_id': str(version_id), 'path': path,
+                'blob_hash': entry.get('blob_hash', ''),
+                'size_bytes': int(entry.get('size_bytes', 0)),
+                'mime_type': entry.get('mime_type', ''),
+                'is_symlink': bool(entry.get('is_symlink', False)),
+                'link_target': entry.get('link_target', ''),
+            }, write_key=stable_key('dataset-file', version_id, path))
+    return len(entries)
+
+
+def _index_tar_archive(plugin, version_id, local_path: str, deadline: float) -> int:
+    """索引 tar/tar.gz 包。返回索引到的文件数。"""
+    entries = []
+    with tarfile.open(local_path, 'r:*') as tar:
+        for member in tar:
+            if time.time() > deadline:
+                break
+            if member.isdir():
+                continue
+            path = member.name.lstrip('./').lstrip('/')
+            if not path:
+                continue
+
+            if member.issym() or member.islnk():
+                entries.append({
+                    'path': path, 'blob_hash': '', 'size_bytes': 0,
+                    'mime_type': '', 'is_symlink': True,
+                    'link_target': str(member.linkname or ''),
+                })
+                continue
+
+            if not member.isfile():
+                continue
+
+            size = int(member.size or 0)
+            mime = mimetypes.guess_type(path)[0] or ''
+
+            if size > _MAX_FILE_SIZE_FOR_CAS:
+                entries.append({
+                    'path': path, 'blob_hash': '', 'size_bytes': size,
+                    'mime_type': mime, 'is_symlink': False, 'link_target': '',
+                })
+                continue
+
+            f = tar.extractfile(member)
+            if f is None:
+                continue
+            try:
+                sha, actual_size = _hash_and_upload_blob(plugin, f, size)
+            finally:
+                f.close()
+
+            entries.append({
+                'path': path, 'blob_hash': sha, 'size_bytes': actual_size,
+                'mime_type': mime, 'is_symlink': False, 'link_target': '',
+            })
+
+    return _batch_upsert_files(version_id, entries)
+
+
+def _index_zip_archive(plugin, version_id, local_path: str, deadline: float) -> int:
+    """索引 zip 包。返回索引到的文件数。"""
+    entries = []
+    with zipfile.ZipFile(local_path, 'r') as zf:
+        for info in zf.infolist():
+            if time.time() > deadline:
+                break
+            if info.is_dir():
+                continue
+            path = info.filename.lstrip('./').lstrip('/')
+            if not path:
+                continue
+            size = int(info.file_size or 0)
+            mime = mimetypes.guess_type(path)[0] or ''
+
+            if size > _MAX_FILE_SIZE_FOR_CAS:
+                entries.append({
+                    'path': path, 'blob_hash': '', 'size_bytes': size,
+                    'mime_type': mime, 'is_symlink': False, 'link_target': '',
+                })
+                continue
+
+            with zf.open(info, 'r') as f:
+                sha, actual_size = _hash_and_upload_blob(plugin, f, size)
+
+            entries.append({
+                'path': path, 'blob_hash': sha, 'size_bytes': actual_size,
+                'mime_type': mime, 'is_symlink': False, 'link_target': '',
+            })
+
+    return _batch_upsert_files(version_id, entries)
+
+
+def _index_dataset_manifest_payload(version_id, payload: bytes, deadline: float) -> Optional[int]:
+    """索引 Web 目录上传生成的 Dataset manifest JSON bytes。"""
+    try:
+        manifest = json.loads(payload.decode('utf-8'))
+    except Exception:
+        return None
+    if not isinstance(manifest, dict) or manifest.get('format') != _DATASET_MANIFEST_FORMAT:
+        return None
+    version = _repository().get('DatasetVersion', str(version_id))
+    if version is None:
+        raise NotFound('Dataset 版本不存在')
+    if (not _same_uuid_text(manifest.get('project_id'), version.project_id)
+            or not _same_uuid_text(manifest.get('dataset_id'), version.dataset_id)
+            or str(manifest.get('version') or '') != version.version_name):
+        raise ValidationError('文件清单与数据集版本不匹配')
+    trusted_key = (f'upload-manifests/{version.project_id}/{version.dataset_id}/'
+        f'{hashlib.sha256(payload).hexdigest()}/dataset-manifest.json')
+    trusted = _storage_relative_key(version.manifest_object_key) == trusted_key
+    files = manifest.get('files')
+    if not isinstance(files, list):
+        raise ValidationError('dataset manifest files 必须是数组')
+    entries = []
+    for index, item in enumerate(files):
+        if time.time() > deadline:
+            break
+        if not isinstance(item, dict):
+            raise ValidationError(f'dataset manifest files[{index}] 必须是对象')
+        path = _normalize_dataset_upload_path(str(item.get('path') or ''))
+        size = int(item.get('size_bytes', 0) or 0)
+        if size < 0:
+            raise ValidationError(f'dataset manifest files[{index}].size_bytes 不能为负')
+        blob_hash = str(item.get('blob_hash') or '').strip().lower()
+        if blob_hash and (len(blob_hash) != 64 or not all(c in '0123456789abcdef' for c in blob_hash)):
+            blob_hash = ''
+        mime = str(item.get('mime_type') or item.get('content_type') or mimetypes.guess_type(path)[0] or '')
+        entries.append({
+            'path': path, 'blob_hash': blob_hash, 'size_bytes': size,
+            'mime_type': mime[:100], 'is_symlink': False, 'link_target': '',
+        })
+    if not trusted:
+        references = [DatasetUploadFileSpec(path=item['path'], size_bytes=item['size_bytes'],
+            content_type=item['mime_type'], sha256=item['blob_hash']) for item in entries]
+        authorized = _authorized_cas_hashes(version.project_id, references)
+        if any(not item['blob_hash'] or item['blob_hash'] not in authorized for item in entries):
+            raise ValidationError('文件清单包含未经授权的内容，请重新上传文件')
+    return _batch_upsert_files(version_id, entries)
+
+
+def _index_dataset_manifest(plugin, version_id, local_path: str, deadline: float) -> Optional[int]:
+    """索引 Web 目录上传生成的 Dataset manifest JSON。"""
+    try:
+        with open(local_path, 'rb') as f:
+            payload = f.read(20 * 1024 * 1024)
+    except Exception:
+        return None
+    return _index_dataset_manifest_payload(version_id, payload, deadline)
+
+
+def _read_dataset_manifest_payload(plugin, manifest_object_key: str) -> Optional[bytes]:
+    """Read directory-upload manifest without using a filesystem temp file."""
+    storage_key = _storage_relative_key(manifest_object_key)
+    if not storage_key.endswith('/dataset-manifest.json'):
+        return None
+    return _sdk_storage(plugin).read(storage_key, max_bytes=20 * 1024 * 1024)
+
+
+def _index_version_files(version_id: str, manifest_object_key: str) -> dict:
+    """索引一个 DatasetVersion 的清单包内容到 DatasetFile + CAS。
+
+    幂等：对已存在的 (version_id, path) 行使用 update_or_create。
+    返回 {indexed: int, skipped: bool, archive_type: str}。
+    """
+    from src.plugin_sdk import Log
+
+    plugin = _resolve_storage_plugin()
+    if plugin is None:
+        return {'indexed': 0, 'skipped': True, 'archive_type': 'no_plugin'}
+    if not manifest_object_key:
+        return {'indexed': 0, 'skipped': True, 'archive_type': 'no_manifest'}
+    version = _repository().get('DatasetVersion', str(version_id))
+    if version is None or version.manifest_object_key != manifest_object_key:
+        raise ValidationError('索引对象与数据集版本不匹配')
+
+    deadline = time.time() + _INDEXING_TIMEOUT_SECONDS
+    if str(manifest_object_key).endswith('/dataset-manifest.json'):
+        try:
+            manifest_payload = _read_dataset_manifest_payload(plugin, manifest_object_key)
+            if manifest_payload is not None:
+                indexed = _index_dataset_manifest_payload(version_id, manifest_payload, deadline)
+                if indexed is not None:
+                    return {'indexed': indexed, 'skipped': False, 'archive_type': 'dataset-manifest'}
+        except Exception as exc:
+            Log.warning(f'[training-core/dataset] dataset manifest in-memory index failed for version {version_id}: {exc}')
+
+    local_path = _download_to_tempfile(plugin, manifest_object_key)
+    if local_path is None:
+        Log.warning(f'[training-core/dataset] download manifest failed: {manifest_object_key}')
+        return {'indexed': 0, 'skipped': True, 'archive_type': 'download_failed'}
+
+    try:
+        archive_type = _detect_archive_type(local_path)
+        try:
+            manifest_indexed = _index_dataset_manifest(plugin, version_id, local_path, deadline)
+            if manifest_indexed is not None:
+                indexed = manifest_indexed
+                archive_type = 'dataset-manifest'
+            elif archive_type == 'tar':
+                indexed = _index_tar_archive(plugin, version_id, local_path, deadline)
+            elif archive_type == 'zip':
+                indexed = _index_zip_archive(plugin, version_id, local_path, deadline)
+            else:
+                indexed = _index_single_file(plugin, version_id, local_path, manifest_object_key)
+        except Exception as exc:
+            Log.warning(f'[training-core/dataset] index error for version {version_id}: {exc}')
+            return {'indexed': 0, 'skipped': True, 'archive_type': archive_type, 'error': str(exc)}
+        return {'indexed': indexed, 'skipped': False, 'archive_type': archive_type}
+    finally:
+        try:
+            os.unlink(local_path)
+        except OSError as exc:
+            Log.warning(f'[training-core/dataset] 删除临时索引文件失败 path={local_path}: {exc}')
+
+
+def _enqueue_dataset_index(version_id, manifest_object_key: str) -> str:
+    """将 DatasetVersion 文件索引投递到 worker，避免 HTTP 请求路径做 S3存储 IO。
+
+    返回任务 ID；未投递时返回空串。调用方在版本已落库后必须确认非空，
+    否则会留下一个「有版本但点不进任何文件」的残缺数据集。
+
+    Args:
+        version_id: 数据集版本 ID。
+        manifest_object_key: 清单对象键。
+
+    Returns:
+        任务 ID，未投递时为空串。
+    """
+    if not manifest_object_key:
+        return ''
+    from src.plugin_sdk import Log
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        Log.warning(f'[training-core/dataset] 索引未投递：当前上下文没有插件实例 version={version_id}')
+        return ''
+    try:
+        return plugin.host_enqueue_task(
+            'default',
+            DATASET_INDEX_TASK_TYPE,
+            {
+                'version_id': _C.to_uuid_str(version_id),
+                'manifest_object_key': str(manifest_object_key),
+            },
+            idempotency_key=f'dataset-index:{_C.to_uuid_str(version_id)}:{manifest_object_key}',
+        )
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] enqueue index failed for version {version_id}: {exc}')
+        return ''
+
+
+def dataset_index_handler(payload) -> dict:
+    """worker handler: 索引 DatasetVersion 的 manifest/archive 文件。
+
+    索引失败必须让任务失败而不是静默返回 0：版本行已经落库，用户能看到
+    一个版本却点不进任何文件，把失败吞成「完成」会让这种半成品看起来正常。
+
+    Args:
+        payload: 含 ``version_id`` 与 ``manifest_object_key`` 的任务参数。
+
+    Returns:
+        索引统计，含 ``indexed`` 与 ``archive_type``。
+
+    Raises:
+        ValidationError: 版本与清单对象不匹配。
+        UpstreamUnavailable: 清单读取失败或没有索引到任何文件。
+    """
+    payload = payload or {}
+    version_id = str(payload.get('version_id') or '').strip()
+    manifest_object_key = str(payload.get('manifest_object_key') or '').strip()
+    if not version_id or not manifest_object_key:
+        raise ValidationError('数据集索引参数不完整')
+    result = _index_version_files(version_id, manifest_object_key)
+    if result.get('skipped') or int(result.get('indexed') or 0) <= 0:
+        reason = str(result.get('error') or result.get('archive_type') or 'unknown')
+        raise UpstreamUnavailable(
+            f'数据集版本 {version_id} 未能索引任何文件（{reason}）',
+            code='training.dataset_index_empty',
+        )
+    return result
+
+
+def reserved_dataset_reclaim_handler(payload: object = None) -> dict:
+    """worker handler: 回收超时且零版本的预留数据集。
+
+    Args:
+        payload: 调度任务参数，仅允许 ``older_than_seconds`` 与 ``limit``。
+
+    Returns:
+        ``reclaim_reserved_datasets`` 的统计结果。
+
+    Raises:
+        ValidationError: 参数包含未知字段或取值非法。
+    """
+    value = dict(payload or {}) if isinstance(payload, dict) else None
+    if value is None:
+        raise ValidationError('预留数据集回收参数必须是对象')
+    unknown = set(value) - {'older_than_seconds', 'limit'}
+    if unknown:
+        raise ValidationError(f'预留数据集回收参数非法: {sorted(unknown)}')
+    return reclaim_reserved_datasets(
+        older_than_seconds=value.get('older_than_seconds', _RESERVED_DATASET_GC_SECONDS),
+        limit=value.get('limit', _RESERVED_DATASET_GC_LIMIT),
+    )
+
+
+def _index_single_file(plugin, version_id, local_path: str, manifest_object_key: str) -> int:
+    """非 tar/zip 包：把单文件作为根目录下的条目索引。"""
+    name = os.path.basename(manifest_object_key) or 'data'
+    size = os.path.getsize(local_path)
+    mime = mimetypes.guess_type(name)[0] or ''
+    if size > _MAX_FILE_SIZE_FOR_CAS:
+        return _batch_upsert_files(version_id, [{
+            'path': name, 'blob_hash': '', 'size_bytes': size, 'mime_type': mime,
+            'is_symlink': False, 'link_target': '',
+        }])
+    with open(local_path, 'rb') as f:
+        sha, actual_size = _hash_and_upload_blob(plugin, f, size)
+    return _batch_upsert_files(version_id, [{
+        'path': name, 'blob_hash': sha, 'size_bytes': actual_size, 'mime_type': mime,
+        'is_symlink': False, 'link_target': '',
+    }])
+
+
+def list_version_tree(actor: ActorContext, version_id: str, *, prefix: str = '', recursive: bool = False, expected_project_id: Optional[str] = None, expected_dataset_id: Optional[str] = None) -> List[dict]:
+    """列出某版本的文件树。
+
+    - prefix=''       → 返回根目录的直接子项
+    - prefix='data/'  → 返回 data/ 下的直接子项
+    - recursive=True  → 返回扁平全量文件列表（不聚合目录）
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    version = _repository().get('DatasetVersion', version_id)
+    if version is None:
+        raise NotFound('Dataset 版本不存在')
+    _require_project(actor, version.project_id)
+    if expected_project_id is not None and not _same_uuid_text(version.project_id, expected_project_id):
+        raise ValidationError('版本不属于指定项目')
+    if expected_dataset_id is not None and not _same_uuid_text(version.dataset_id, expected_dataset_id):
+        raise ValidationError('版本不属于指定数据集')
+    norm_prefix = (prefix or '').lstrip('/').rstrip('/')
+    rows = _repository().all(
+        'DatasetFile', (DataFilter('version_id', 'eq', version_id),),
+        ordering=(DataSort('path'), DataSort('id')),
+    )
+    if norm_prefix:
+        rows = tuple(row for row in rows if row.path.startswith(norm_prefix + '/'))
+
+    if recursive:
+        return [
+            {
+                'path': f.path,
+                'type': 'file',
+                'size_bytes': int(f.size_bytes or 0),
+                'blob_hash': f.blob_hash or '',
+                'mime_type': f.mime_type or '',
+                'created_at': f.created_at.isoformat() if f.created_at else None,
+                'is_symlink': bool(f.is_symlink),
+                'link_target': f.link_target or '',
+            }
+            for f in rows
+        ]
+
+    # 非递归：聚合目录
+    seen_dirs: set = set()
+    items: List[dict] = []
+    base_len = len(norm_prefix) + 1 if norm_prefix else 0
+    for f in rows:
+        rest = f.path[base_len:]
+        if '/' in rest:
+            top = rest.split('/', 1)[0]
+            if top in seen_dirs:
+                continue
+            seen_dirs.add(top)
+            full = (norm_prefix + '/' if norm_prefix else '') + top
+            items.append({
+                'path': full,
+                'type': 'dir',
+                'size_bytes': 0,
+                'blob_hash': '',
+                'mime_type': '',
+                'created_at': None,
+                'is_symlink': False,
+                'link_target': '',
+            })
+        else:
+            items.append({
+                'path': f.path,
+                'type': 'file',
+                'size_bytes': int(f.size_bytes or 0),
+                'blob_hash': f.blob_hash or '',
+                'mime_type': f.mime_type or '',
+                'created_at': f.created_at.isoformat() if f.created_at else None,
+                'is_symlink': bool(f.is_symlink),
+                'link_target': f.link_target or '',
+            })
+    items.sort(key=lambda x: (0 if x['type'] == 'dir' else 1, x['path']))
+    return items
+
+
+def get_version_file(actor: ActorContext, version_id: str, file_path: str, *, expected_project_id: Optional[str] = None, expected_dataset_id: Optional[str] = None) -> dict:
+    """读取版本中的单个文件元信息 + 内容获取方式。
+
+    返回结构：
+    - 可用文件：{path, blob_hash, size_bytes, mime_type, mode: 'presigned', presigned_url}
+    - 占位/无 hash：{path, size_bytes, mime_type, mode: 'unavailable', reason}
+
+    注意：HTTP 路径只做权限校验和签发 S3存储 URL，不读取/转发对象内容。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    version = _repository().get('DatasetVersion', version_id)
+    if version is None:
+        raise NotFound('Dataset 版本不存在')
+    _require_project(actor, version.project_id)
+    if expected_project_id is not None and not _same_uuid_text(version.project_id, expected_project_id):
+        raise ValidationError('版本不属于指定项目')
+    if expected_dataset_id is not None and not _same_uuid_text(version.dataset_id, expected_dataset_id):
+        raise ValidationError('版本不属于指定数据集')
+
+    norm_path = (file_path or '').lstrip('/')
+    f = _repository().first('DatasetFile', (
+        DataFilter('version_id', 'eq', version_id), DataFilter('path', 'eq', norm_path),
+    ))
+    if f is None:
+        raise NotFound('文件不存在')
+
+    base = {
+        'path': f.path,
+        'blob_hash': f.blob_hash or '',
+        'size_bytes': int(f.size_bytes or 0),
+        'mime_type': f.mime_type or '',
+        'created_at': f.created_at.isoformat() if f.created_at else None,
+        'is_symlink': bool(f.is_symlink),
+        'link_target': f.link_target or '',
+    }
+    if not f.blob_hash:
+        return {**base, 'mode': 'unavailable', 'reason': 'file_too_large_or_unindexed'}
+
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    if plugin is None:
+        return {**base, 'mode': 'unavailable', 'reason': 'plugin_unavailable'}
+
+    storage = _sdk_storage(plugin)
+    cas_key = _cas_object_key(f.blob_hash)
+    try:
+        url = storage.presigned_get(key=cas_key, expires_seconds=600)
+    except Exception as exc:
+        return {**base, 'mode': 'unavailable', 'reason': f'presign_failed: {exc}'}
+    return {
+        **base,
+        'mode': 'presigned',
+        'presigned_url': url,
+        'preview': _file_preview_hint(path=norm_path, size_bytes=int(f.size_bytes or 0)),
+    }
+
+
+_ROW_PREVIEW_SUFFIXES = {'.csv': 'csv', '.tsv': 'tsv', '.jsonl': 'jsonl', '.ndjson': 'jsonl'}
+_MAX_ROW_PREVIEW_BYTES = 8 * 1024 * 1024
+
+
+def _file_preview_hint(*, path: str, size_bytes: int) -> dict[str, object]:
+    """给出该文件的预览方式提示。
+
+    后端只签发地址、不转发内容，因此这里只回答「前端该用哪种预览器」，不返回
+    任何行数据。超过阈值的表格文件按不可行回报，避免前端拉取整份大文件。
+
+    Args:
+        path: 仓库内相对路径。
+        size_bytes: 文件字节数。
+
+    Returns:
+        含 kind 的提示字典；``kind`` 为 ``table`` / ``text`` / ``binary``。
+    """
+    lowered = str(path or '').lower()
+    for suffix, flavor in _ROW_PREVIEW_SUFFIXES.items():
+        if lowered.endswith(suffix):
+            return {
+                'kind': 'table',
+                'format': flavor,
+                'rows_inline': size_bytes > 0 and size_bytes <= _MAX_ROW_PREVIEW_BYTES,
+                'size_limit_bytes': _MAX_ROW_PREVIEW_BYTES,
+            }
+    if size_bytes and size_bytes <= _MAX_ROW_PREVIEW_BYTES:
+        return {'kind': 'text', 'format': 'raw'}
+    return {'kind': 'binary', 'format': ''}
+
+
+def diff_versions(actor: ActorContext, dataset_id: str, *, from_version_id: str, to_version_id: str) -> dict:
+    """对比两个 DatasetVersion 的文件级差异。"""
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    if from_version_id == to_version_id:
+        raise ValidationError('from 与 to 版本相同')
+    repository = _repository()
+    v_from = repository.get('DatasetVersion', from_version_id)
+    v_to = repository.get('DatasetVersion', to_version_id)
+    if (
+        v_from is None or v_to is None
+        or v_from.dataset_id != dataset_id or v_to.dataset_id != dataset_id
+    ):
+        raise NotFound('Dataset 版本不存在或不属于该 dataset')
+    if v_from.project_id != v_to.project_id:
+        raise ValidationError('两个版本不属于同一项目')
+    _require_project(actor, v_from.project_id)
+
+    files_from = {f.path: f for f in repository.all(
+        'DatasetFile', (DataFilter('version_id', 'eq', from_version_id),),
+        ordering=(DataSort('path'), DataSort('id')),
+    )}
+    files_to = {f.path: f for f in repository.all(
+        'DatasetFile', (DataFilter('version_id', 'eq', to_version_id),),
+        ordering=(DataSort('path'), DataSort('id')),
+    )}
+
+    paths = sorted(set(files_from.keys()) | set(files_to.keys()))
+    added: List[dict] = []
+    removed: List[dict] = []
+    modified: List[dict] = []
+    unchanged_count = 0
+
+    for p in paths:
+        a = files_from.get(p)
+        b = files_to.get(p)
+        if a is None:
+            added.append({'path': p, 'to_hash': b.blob_hash or '', 'to_size': int(b.size_bytes or 0), 'mime_type': b.mime_type or ''})
+        elif b is None:
+            removed.append({'path': p, 'from_hash': a.blob_hash or '', 'from_size': int(a.size_bytes or 0), 'mime_type': a.mime_type or ''})
+        elif (a.blob_hash or '') != (b.blob_hash or '') or int(a.size_bytes or 0) != int(b.size_bytes or 0):
+            modified.append({
+                'path': p,
+                'from_hash': a.blob_hash or '',
+                'to_hash': b.blob_hash or '',
+                'from_size': int(a.size_bytes or 0),
+                'to_size': int(b.size_bytes or 0),
+                'mime_type': b.mime_type or a.mime_type or '',
+            })
+        else:
+            unchanged_count += 1
+
+    return {
+        'from_version': {
+            'id': str(v_from.id),
+            'version': v_from.version,
+            'created_at': v_from.created_at.isoformat() if v_from.created_at else None,
+        },
+        'to_version': {
+            'id': str(v_to.id),
+            'version': v_to.version,
+            'created_at': v_to.created_at.isoformat() if v_to.created_at else None,
+        },
+        'summary': {
+            'added': len(added),
+            'removed': len(removed),
+            'modified': len(modified),
+            'unchanged': unchanged_count,
+        },
+        'added': added,
+        'removed': removed,
+        'modified': modified,
+    }
+
+
+def diff_blob(actor: ActorContext, dataset_id: str, *, from_hash: str, to_hash: str) -> dict:
+    """获取两个 blob 的 unified diff（仅文本）。
+
+    返回：{mode: 'unified', diff} 或 {mode: 'binary'|'too_large', from_size, to_size}
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    repository = _repository()
+    ds = repository.get('Dataset', dataset_id)
+    if ds is None:
+        raise NotFound('Dataset 不存在')
+    _require_project(actor, ds.project_id)
+
+    # 校验两个 hash 都属于该 dataset 的某个版本（防止跨数据集枚举 CAS）
+    version_ids = tuple(version.id for version in repository.all(
+        'DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
+    ))
+    valid_hashes = {
+        row.blob_hash for row in repository.all('DatasetFile', (
+            DataFilter('version_id', 'in', version_ids),
+            DataFilter('blob_hash', 'in', (from_hash, to_hash)),
+        ))
+    } if version_ids else set()
+    if from_hash not in valid_hashes or to_hash not in valid_hashes:
+        raise NotFound('blob hash 不属于该 Dataset')
+
+    MAX_DIFF_BYTES = 10 * 1024 * 1024  # 单边 10 MiB
+
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    if plugin is None:
+        raise NotFound('plugin 不可用')
+    storage = _sdk_storage(plugin)
+
+    def _fetch(h: str) -> Tuple[Optional[bytes], int]:
+        try:
+            head = storage.head(_cas_object_key(h))
+            size = int((head or {}).get('size', 0)) if isinstance(head, dict) else 0
+        except Exception:
+            size = 0
+        if size > MAX_DIFF_BYTES:
+            return None, size
+        try:
+            data = storage.read(_cas_object_key(h), max_bytes=MAX_DIFF_BYTES + 1)
+            if len(data) > MAX_DIFF_BYTES:
+                return None, len(data)
+            return data, len(data)
+        except Exception:
+            return None, size
+
+    from_data, from_size = _fetch(from_hash)
+    to_data, to_size = _fetch(to_hash)
+
+    if from_data is None or to_data is None:
+        return {
+            'mode': 'too_large',
+            'from_size': from_size,
+            'to_size': to_size,
+            'limit_bytes': MAX_DIFF_BYTES,
+        }
+
+    # 二进制检测：含 NUL 字节
+    if b'\x00' in from_data[:8192] or b'\x00' in to_data[:8192]:
+        return {
+            'mode': 'binary',
+            'from_size': from_size,
+            'to_size': to_size,
+        }
+
+    try:
+        from_text = from_data.decode('utf-8', errors='replace')
+        to_text = to_data.decode('utf-8', errors='replace')
+    except Exception:
+        return {
+            'mode': 'binary',
+            'from_size': from_size,
+            'to_size': to_size,
+        }
+
+    import difflib
+    diff_lines = difflib.unified_diff(
+        from_text.splitlines(keepends=True),
+        to_text.splitlines(keepends=True),
+        fromfile=f'a/{from_hash[:12]}',
+        tofile=f'b/{to_hash[:12]}',
+        n=3,
+    )
+    return {
+        'mode': 'unified',
+        'diff': ''.join(diff_lines),
+        'from_size': from_size,
+        'to_size': to_size,
+    }
+
+
+def _require_dataset_access(actor: ActorContext, dataset_id: str):
+    """校验 actor 身份并加载 Dataset，确保其为项目成员。
+
+    返回 Dataset 模型实例。供分支/标签相关接口复用鉴权逻辑。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    ds = _repository().get('Dataset', dataset_id)
+    if ds is None:
+        raise NotFound('Dataset 不存在')
+    _require_project(actor, ds.project_id)
+    return ds
+
+
+def _branch_to_dict(branch) -> dict:
+    """将 DatasetBranch 实例序列化为字典。"""
+    return {
+        'id': _C.to_uuid_str(branch.id),
+        'dataset_id': _C.to_uuid_str(branch.dataset_id),
+        'name': branch.name,
+        'parent_version_id': branch.parent_version_id or '',
+        'head_version_id': branch.head_version_id or '',
+        'is_locked': bool(branch.is_locked),
+        'created_by_id': int(branch.created_by_id),
+        'created_at': branch.created_at,
+    }
+
+
+def _tag_to_dict(tag) -> dict:
+    """将 DatasetTag 实例序列化为字典。"""
+    return {
+        'id': _C.to_uuid_str(tag.id),
+        'dataset_id': _C.to_uuid_str(tag.dataset_id),
+        'version_id': _C.to_uuid_str(tag.version_id),
+        'name': tag.name,
+        'message': tag.message or '',
+        'is_locked': bool(tag.is_locked),
+        'created_by_id': int(tag.created_by_id),
+        'created_at': tag.created_at,
+    }
+
+
+def list_branches(actor: ActorContext, dataset_id: str) -> Iterable:
+    """列出指定 Dataset 的所有分支，按创建时间倒序返回 QuerySet。"""
+    _require_dataset_access(actor, dataset_id)
+    return _repository().all(
+        'DatasetBranch', (DataFilter('dataset_id', 'eq', dataset_id),),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+
+
+def create_branch(
+    actor: ActorContext,
+    dataset_id: str,
+    name: str,
+    parent_version_id: Optional[str] = None,
+) -> dict:
+    """为 Dataset 创建新分支。
+
+    - 校验分支名称非空且在该 Dataset 内唯一；
+    - 若 parent_version_id 为空，则使用默认分支（main）的 head 作为起点；
+    - 若该 Dataset 尚无任何分支，则将当前分支作为默认分支（命名为 main）创建；
+    - 新分支的 head_version_id 初始等于 parent_version_id。
+
+    返回新建分支的字典表示。
+    """
+    _require_dataset_access(actor, dataset_id)
+    norm_name = (name or '').strip()
+    if not norm_name:
+        raise ValidationError('分支名称不能为空')
+    if len(norm_name) > 100:
+        raise ValidationError('分支名称长度不能超过 100')
+
+    first_branch_original_name = norm_name
+    renamed_first_branch = False
+    try:
+        with _data().transaction() as transaction_data:
+            repository = _repository(transaction_data)
+            current_dataset = repository.get('Dataset', dataset_id)
+            if current_dataset is None:
+                raise NotFound('Dataset 不存在')
+            repository.update(current_dataset, {'archived': current_dataset.archived})
+            branches = repository.all(
+                'DatasetBranch', (DataFilter('dataset_id', 'eq', dataset_id),),
+                ordering=(DataSort('created_at'), DataSort('id')),
+            )
+            has_branches = bool(branches)
+            if not has_branches:
+                if norm_name != 'main':
+                    renamed_first_branch = True
+                norm_name = 'main'
+            if any(item.name == norm_name for item in branches):
+                raise Conflict(f'分支名称已存在: {norm_name}')
+            resolved_parent = parent_version_id or ''
+            if not resolved_parent and has_branches:
+                default_branch = next((item for item in branches if item.name == 'main'), None)
+                if default_branch is not None:
+                    resolved_parent = default_branch.head_version_id or ''
+            branch = repository.create('DatasetBranch', {
+                'dataset_id': dataset_id, 'name': norm_name,
+                'parent_version_id': resolved_parent, 'head_version_id': resolved_parent,
+                'is_locked': False, 'created_by_id': actor.user_id,
+            }, write_key=stable_key('dataset-branch', dataset_id, norm_name))
+            if not branch.created:
+                raise Conflict(f'分支名称已存在: {norm_name}')
+    except PluginConflictError as exc:
+        raise Conflict('分支创建冲突') from exc
+
+    if renamed_first_branch:
+        # 事务内禁止调用日志等外部能力，重命名日志必须在事务提交后记录。
+        Log.info(
+            f'[training-core] first branch for dataset {dataset_id} '
+            f'renamed from "{first_branch_original_name}" to "main" (default branch)'
+        )
+
+    return _branch_to_dict(branch)
+
+
+def delete_branch(actor: ActorContext, branch_id: str, *, approval_token: str = '') -> dict:
+    """删除指定分支。
+
+    - 不允许删除默认分支（main）；
+    - 不允许删除已锁定（is_locked=True）的分支；
+    - 需要项目管理员权限；
+    - 需要通过审批门控（与 delete_dataset_version 一致）；
+    - 删除前检查版本是否被 tag 引用、被其它分支的 parent_version_id 指向、
+      被活跃任务引用（H10 修复）；
+    - 删除该分支上的所有 DatasetVersion；
+    - 最后删除分支本身。
+
+    返回 {deleted: True, branch_id: ...}。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    branch = _repository().get('DatasetBranch', branch_id)
+    if branch is None:
+        raise NotFound('分支不存在')
+
+    ds = _require_dataset_access(actor, branch.dataset_id)
+    _require_project_admin(actor, ds.project_id)
+
+    if branch.name == 'main':
+        raise Conflict('不允许删除默认分支 main')
+    if bool(branch.is_locked):
+        raise Conflict('分支已锁定，无法删除')
+
+    # 删除分支与删除数据集、删除版本走同一道审批门控
+    outcome, payload = _gate_decision(
+        operation='training.delete.dataset_branch',
+        resource_id=str(branch_id),
+        requester_user_id=actor.user_id,
+        reason=f'删除分支 {branch.name}',
+        token=approval_token or f'delete-branch:{branch_id}',
+        ctx={'branch_id': str(branch_id), 'dataset_id': _C.to_uuid_str(branch.dataset_id)},
+    )
+    if outcome != 'approved':
+        return payload
+
+    with _data().transaction() as transaction_data:
+        repository = _repository(transaction_data)
+        branch = repository.get('DatasetBranch', branch_id)
+        if branch is None:
+            raise NotFound('分支不存在')
+        versions = repository.all(
+            'DatasetVersion', (DataFilter('branch_id', 'eq', branch_id),),
+            ordering=(DataSort('created_at'), DataSort('id')),
+        )
+        version_ids = tuple(version.id for version in versions)
+        if version_ids:
+            tags = repository.all(
+                'DatasetTag', (DataFilter('version_id', 'in', version_ids),),
+                ordering=(DataSort('created_at'), DataSort('id')), maximum=500,
+            )
+            if tags:
+                raise Conflict(
+                    '分支上的版本被标签引用，无法删除。涉及标签: '
+                    + ', '.join(tag.name for tag in tags[:5])
+                )
+            other_branches = repository.all(
+                'DatasetBranch', (
+                    DataFilter('dataset_id', 'eq', branch.dataset_id),
+                    DataFilter('parent_version_id', 'in', version_ids),
+                ), maximum=500,
+            )
+            other_branches = tuple(item for item in other_branches if item.id != branch.id)
+            if other_branches:
+                raise Conflict(
+                    '分支上的版本被其它分支引用为 parent，无法删除。涉及分支: '
+                    + ', '.join(item.name for item in other_branches[:5])
+                )
+            for job in repository.jobs_for_project(ds.project_id):
+                if job.state not in JobState.TERMINAL and set(version_ids).intersection(
+                    job.dataset_version_ids,
+                ):
+                    raise Conflict(f'分支上的版本被活跃任务 {job.id} 引用，无法删除')
+        released_blob_hashes = _release_external_blob_references(repository, version_ids)
+        for version in versions:
+            repository.delete(version)
+        repository.delete(branch)
+    _enqueue_external_import_gc(released_blob_hashes)
+
+    return {'deleted': True, 'branch_id': _C.to_uuid_str(branch_id)}
+
+
+def lock_branch(actor: ActorContext, branch_id: str, locked: bool = True) -> dict:
+    """切换分支的锁定状态。
+
+    需要项目管理员权限（锁定/解锁会影响其他成员的工作流）。
+    设置 is_locked = locked；返回更新后的分支字典。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    branch = _repository().get('DatasetBranch', branch_id)
+    if branch is None:
+        raise NotFound('分支不存在')
+    ds = _require_dataset_access(actor, branch.dataset_id)
+    _require_project_admin(actor, ds.project_id)
+    branch = _repository().update(branch, {'is_locked': bool(locked)})
+    return _branch_to_dict(branch)
+
+
+def list_tags(actor: ActorContext, dataset_id: str) -> Iterable:
+    """列出指定 Dataset 的所有标签，按创建时间倒序返回 QuerySet。"""
+    _require_dataset_access(actor, dataset_id)
+    return _repository().all(
+        'DatasetTag', (DataFilter('dataset_id', 'eq', dataset_id),),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+
+
+def create_tag(
+    actor: ActorContext,
+    dataset_id: str,
+    version_id: str,
+    name: str,
+    message: str = '',
+    is_locked: bool = False,
+) -> dict:
+    """为 Dataset 的某个版本创建标签。
+
+    - 校验 version_id 存在且属于该 Dataset；
+    - 校验标签名称在该 Dataset 内唯一；
+    - 返回新建标签的字典表示。
+    """
+    _require_dataset_access(actor, dataset_id)
+    norm_name = (name or '').strip()
+    if not norm_name:
+        raise ValidationError('标签名称不能为空')
+    if len(norm_name) > 100:
+        raise ValidationError('标签名称长度不能超过 100')
+
+    version = _repository().get('DatasetVersion', version_id)
+    if version is None or version.dataset_id != dataset_id:
+        raise NotFound('Dataset 版本不存在或不属于该 Dataset')
+    try:
+        tag = _repository().create('DatasetTag', {
+            'dataset_id': dataset_id, 'version_id': version_id, 'name': norm_name,
+            'message': message or '', 'is_locked': bool(is_locked),
+            'created_by_id': actor.user_id,
+        }, write_key=stable_key('dataset-tag', dataset_id, norm_name))
+        if not tag.created:
+            raise Conflict(f'标签名称已存在: {norm_name}')
+    except PluginConflictError as exc:
+        raise Conflict('标签创建冲突') from exc
+
+    return _tag_to_dict(tag)
+
+
+def delete_tag(actor: ActorContext, tag_id: str, *, approval_token: str = '') -> dict:
+    """删除指定标签。
+
+    - 不允许删除已锁定（is_locked=True）的标签；
+    - 需要项目管理员权限；
+    - 需要通过审批门控（与 delete_dataset_version 一致）；
+    - 返回 {deleted: True, tag_id: ...}。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    tag = _repository().get('DatasetTag', tag_id)
+    if tag is None:
+        raise NotFound('标签不存在')
+    ds = _require_dataset_access(actor, tag.dataset_id)
+    _require_project_admin(actor, ds.project_id)
+
+    if bool(tag.is_locked):
+        raise Conflict('标签已锁定，无法删除')
+
+    # 删除标签同样需要审批门控
+    outcome, payload = _gate_decision(
+        operation='training.delete.dataset_tag',
+        resource_id=str(tag_id),
+        requester_user_id=actor.user_id,
+        reason=f'删除标签 {tag.name}',
+        token=approval_token or f'delete-tag:{tag_id}',
+        ctx={'tag_id': str(tag_id), 'dataset_id': _C.to_uuid_str(tag.dataset_id)},
+    )
+    if outcome != 'approved':
+        return payload
+
+    current = _repository().get('DatasetTag', tag_id)
+    if current is None:
+        raise NotFound('标签不存在')
+    _repository().delete(current)
+    return {'deleted': True, 'tag_id': _C.to_uuid_str(tag_id)}
+
+
+def merge_branch(
+    actor: ActorContext,
+    dataset_id: str,
+    source_branch_id: str,
+    target_branch_id: str,
+    version: str,
+    allow_conflicts: bool = False,
+) -> dict:
+    """将源分支合并到目标分支，在目标分支上产生一个新的 DatasetVersion。
+
+    采用 2-way merge（source overwrites target on conflict）。
+    当 allow_conflicts=False 时，检测到源与目标对同一文件有不同修改会拒绝合并。
+
+    合并策略：
+    - 以目标分支 head 版本的文件集合为基底；
+    - 源分支中「新增」的文件加入合并集；
+    - 源分支中「修改」的文件以源版本为准；
+    - 源分支中「删除」的文件从合并集中移除；
+    - 仅在目标分支中存在的文件保持不变。
+
+    约束：
+    - 目标分支不能处于锁定状态；
+    - 两个分支必须属于同一 Dataset；
+    - 合并产生的新版本号由调用方提供。
+
+    返回摘要：{merged_version_id, files_added, files_removed, files_modified}。
+    """
+    ds = _require_dataset_access(actor, dataset_id)
+    norm_version = (version or '').strip()
+    if not norm_version:
+        raise ValidationError('version 不能为空')
+
+    try:
+        with _data().transaction() as transaction_data:
+            repository = _repository(transaction_data)
+            source_branch = repository.get('DatasetBranch', source_branch_id)
+            if source_branch is None or source_branch.dataset_id != dataset_id:
+                raise NotFound('源分支不存在或不属于该 Dataset')
+            target_branch = repository.get('DatasetBranch', target_branch_id)
+            if target_branch is None or target_branch.dataset_id != dataset_id:
+                raise NotFound('目标分支不存在或不属于该 Dataset')
+            if source_branch.id == target_branch.id:
+                raise ValidationError('源分支与目标分支相同')
+            if target_branch.is_locked:
+                raise Conflict('目标分支已锁定，无法合并')
+            source_head_id = source_branch.head_version_id or ''
+            target_head_id = target_branch.head_version_id or ''
+            if not source_head_id:
+                raise ValidationError('源分支无 head 版本，无法合并')
+            if not target_head_id:
+                raise ValidationError('目标分支无 head 版本，无法合并')
+            target_files = {item.path: item for item in repository.all(
+                'DatasetFile', (DataFilter('version_id', 'eq', target_head_id),),
+                ordering=(DataSort('path'), DataSort('id')),
+            )}
+            source_files = {item.path: item for item in repository.all(
+                'DatasetFile', (DataFilter('version_id', 'eq', source_head_id),),
+                ordering=(DataSort('path'), DataSort('id')),
+            )}
+            target_paths = set(target_files)
+            source_paths = set(source_files)
+            added_paths = source_paths - target_paths
+            removed_paths = target_paths - source_paths
+            modified_paths = {
+                path for path in source_paths.intersection(target_paths)
+                if (
+                    source_files[path].blob_hash != target_files[path].blob_hash
+                    or source_files[path].size_bytes != target_files[path].size_bytes
+                )
+            }
+
+            if not allow_conflicts and modified_paths:
+                conflict_list = sorted(modified_paths)[:10]
+                raise Conflict(
+                    f'检测到 {len(modified_paths)} 个文件冲突（源分支和目标分支均有修改），'
+                    f"冲突文件: {', '.join(conflict_list)}"
+                    f"{'...' if len(modified_paths) > 10 else ''}。"
+                    f'设置 allow_conflicts=true 可强制合并（冲突文件以源分支为准）。'
+                )
+            merged_files = dict(source_files)
+
+            merge_hasher = hashlib.sha256()
+            total_size = 0
+            for path in sorted(merged_files):
+                item = merged_files[path]
+                merge_hasher.update(path.encode('utf-8'))
+                merge_hasher.update(b'\0')
+                merge_hasher.update(str(item.size_bytes).encode('ascii'))
+                merge_hasher.update(b'\0')
+                merge_hasher.update(item.blob_hash.encode('ascii'))
+                merge_hasher.update(b'\n')
+                total_size += item.size_bytes
+            merged_version = repository.create('DatasetVersion', {
+                'dataset_id': dataset_id, 'project_id': ds.project_id,
+                'version': norm_version, 'content_hash': merge_hasher.hexdigest(),
+                'manifest_object_key': '', 'total_size_bytes': total_size,
+                'source_uri': None, 'created_by_id': actor.user_id,
+                'branch_id': target_branch_id, 'parent_version_id': target_head_id,
+            }, write_key=stable_key('dataset-version', dataset_id, norm_version))
+            if not merged_version.created:
+                raise Conflict('合并版本号或 content_hash 已存在')
+            for path, item in merged_files.items():
+                repository.create('DatasetFile', {
+                    'version_id': merged_version.id, 'path': path,
+                    'blob_hash': item.blob_hash, 'size_bytes': item.size_bytes,
+                    'mime_type': item.mime_type, 'is_symlink': item.is_symlink,
+                    'link_target': item.link_target,
+                }, write_key=stable_key('dataset-file', merged_version.id, path))
+            repository.update(target_branch, {'head_version_id': merged_version.id})
+            repository.emit_event(
+                event_type='training.dataset.version.merged',
+                aggregate_id=merged_version.id, project_id=ds.project_id,
+                generation=merged_version.id, payload={
+                    'dataset_id': dataset_id, 'merged_version_id': merged_version.id,
+                    'source_branch_id': source_branch_id,
+                    'target_branch_id': target_branch_id,
+                    'source_head_version_id': source_head_id,
+                    'target_head_version_id': target_head_id,
+                    'project_id': ds.project_id, 'created_by_id': actor.user_id,
+                    'files_added': len(added_paths), 'files_removed': len(removed_paths),
+                    'files_modified': len(modified_paths),
+                },
+            )
+    except PluginConflictError as exc:
+        raise Conflict('合并版本号或 content_hash 已存在') from exc
+
+    return {
+        'merged_version_id': _C.to_uuid_str(merged_version.id),
+        'files_added': len(added_paths),
+        'files_removed': len(removed_paths),
+        'files_modified': len(modified_paths),
+    }
+
+
+def _json_object(value: object) -> dict:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value:
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _validated_sample_count(value: object) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _sample_counts_for_versions(
+    repository: DatasetRepository,
+    version_ids: tuple[str, ...],
+    *,
+    file_counts: Optional[dict[str, int]] = None,
+) -> dict[str, int]:
+    """读取版本的可证明样本数，不把文件数或切片数当作样本数。
+
+    已完成画像可以提供结构化数据的真实样本数；没有画像时，图片文件索引
+    是当前唯一可从 DatasetFile 直接证明的样本语义。其他文件类型返回空值，
+    由前端显示“未统计”。所有查询都限定在传入的版本 ID 集合内。
+    """
+    normalized_ids = tuple(dict.fromkeys(str(value) for value in version_ids if value))
+    if not normalized_ids:
+        return {}
+
+    counts: dict[str, int] = {}
+    # DatasetRepository 只维护数据集/版本等主领域模型的字段映射；画像属于
+    # 治理子域，使用显式字段查询避免把它伪装成主仓储模型，也避免读取无关字段。
+    profiles = _all_selected_rows(
+        'DatasetProfile',
+        (
+            DataFilter('dataset_version_id', 'in', normalized_ids),
+            DataFilter('status', 'eq', 'completed'),
+        ),
+        ('id', 'dataset_version_id', 'summary_json', 'created_at'),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+    for profile in profiles:
+        version_id = str(profile['dataset_version_id'])
+        if version_id in counts:
+            continue
+        summary = _json_object(profile.get('summary_json'))
+        if 'sample_count' not in summary:
+            continue
+        sample_count = _validated_sample_count(summary.get('sample_count'))
+        if sample_count is not None:
+            counts[version_id] = sample_count
+
+    files = repository.all(
+        'DatasetFile', (DataFilter('version_id', 'in', normalized_ids),),
+        ordering=(DataSort('path'), DataSort('id')),
+    )
+    image_counts: dict[str, int] = {}
+    for file_row in files:
+        version_id = str(file_row.version_id)
+        if file_counts is not None:
+            file_counts[version_id] = file_counts.get(version_id, 0) + 1
+        if bool(file_row.is_symlink):
+            continue
+        mime_type = str(file_row.mime_type or '').strip().lower()
+        if mime_type.startswith('image/'):
+            version_id = str(file_row.version_id)
+            image_counts[version_id] = image_counts.get(version_id, 0) + 1
+    for version_id, image_count in image_counts.items():
+        counts.setdefault(version_id, image_count)
+    return counts
+
+
+def get_dataset_detail(actor: ActorContext, dataset_id: str) -> dict:
+    """返回数据集的综合详情。
+
+    包括：基本信息、默认分支（main）、分支数、版本数、标签数、
+    总体量（所有版本 total_size_bytes 之和）、最近 5 个版本、全部标签。
+
+    概览统计字段（P09 数据集详情概览卡）：
+    - latest_version_id / latest_version_number：最新版本（默认分支 head 优先，
+      否则按 created_at 倒序取最新）
+    - latest_file_count：最新版本已索引文件数（point 查询 total，不拉全量行）
+    - latest_created_at / latest_created_by_name：最新版本创建时间与创建者显示名
+    """
+    ds = _require_dataset_access(actor, dataset_id)
+    repository = _repository()
+    filters = (DataFilter('dataset_id', 'eq', dataset_id),)
+    branches = repository.all(
+        'DatasetBranch', filters,
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+    versions = repository.all(
+        'DatasetVersion', filters,
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+    tags = repository.all(
+        'DatasetTag', filters,
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    )
+    default_branch = next((item for item in branches if item.name == 'main'), None)
+    total_size = sum(version.total_size_bytes for version in versions)
+    latest_version = None
+    if default_branch is not None and default_branch.head_version_id:
+        latest_version = next(
+            (version for version in versions
+             if str(version.id) == str(default_branch.head_version_id)),
+            None,
+        )
+    if latest_version is None and versions:
+        latest_version = versions[0]
+    version_ids = tuple(dict.fromkeys(
+        [str(version.id) for version in versions[:5]]
+        + ([str(latest_version.id)] if latest_version is not None else []),
+    ))
+    sample_counts = _sample_counts_for_versions(repository, version_ids)
+    latest_file_count = 0
+    latest_sample_count = None
+    latest_created_at = None
+    latest_created_by_name = ''
+    if latest_version is not None:
+        latest_file_count = repository.count(
+            'DatasetFile',
+            (DataFilter('version_id', 'eq', str(latest_version.id)),),
+        )
+        latest_created_at = (
+            latest_version.created_at.isoformat() if latest_version.created_at else None
+        )
+        latest_created_by_name = _C.user_display_name(latest_version.created_by_id)
+        latest_sample_count = sample_counts.get(str(latest_version.id))
+    recent_versions = [
+        replace(
+            _C.dataset_version_to_dto(version),
+            sample_count=sample_counts.get(str(version.id)),
+            # 内嵌版本同样要给出文件数：留 0 会让 API 消费者以为该版本没有
+            # 文件，而顶层 latest_file_count 又是对的，形成自相矛盾。
+            file_count=repository.count(
+                'DatasetFile', (DataFilter('version_id', 'eq', str(version.id)),),
+            ),
+        )
+        for version in versions[:5]
+    ]
+    tags_list = [_tag_to_dict(tag) for tag in tags]
+
+    return {
+        'id': _C.to_uuid_str(ds.id),
+        'project_id': _C.to_uuid_str(ds.project_id),
+        'name': ds.name,
+        'archived': bool(ds.archived),
+        'created_at': ds.created_at,
+        'default_branch': _branch_to_dict(default_branch) if default_branch else None,
+        'counts': {
+            'branches': len(branches),
+            'versions': len(versions),
+            'tags': len(tags),
+        },
+        'total_size_bytes': total_size,
+        'latest_version_id': str(latest_version.id) if latest_version is not None else '',
+        'latest_version_number': str(latest_version.version) if latest_version is not None else '',
+        'latest_file_count': latest_file_count,
+        'latest_sample_count': latest_sample_count,
+        'latest_created_at': latest_created_at,
+        'latest_created_by_name': latest_created_by_name,
+        'recent_versions': recent_versions,
+        'tags': tags_list,
+    }
+
+
+_REVISION_SHA_RE = re.compile(r'[0-9a-f]{64}')
+_REVISION_PREFIX_RE = re.compile(r'[0-9a-f]{7,63}')
+
+
+def derive_revision_label(content_hash: str) -> str:
+    """由内容哈希派生默认版本显示标签。
+
+    数据集版本的可复现标识是内容哈希，用户不必再手填 ``v1``、``v2`` 这类与内容
+    无关的序号。默认标签取哈希前 12 位，需要可读名时用分支或标签引用。
+
+    Args:
+        content_hash: 64 位内容哈希。
+
+    Returns:
+        12 位短哈希；输入非法时返回空串。
+    """
+    value = str(content_hash or '').strip().lower()
+    return value[:12] if _REVISION_SHA_RE.fullmatch(value) else ''
+
+
+def resolve_revision(
+    actor: ActorContext,
+    dataset_id: str,
+    revision: str,
+) -> DatasetVersionDTO:
+    """把 revision 解析为具体数据集版本。
+
+    解析顺序与 HuggingFace 一致：完整内容哈希 → 唯一哈希前缀 → 标签名 →
+    分支头 → 历史版本号字符串。前缀命中多条时拒绝而不是任选其一；旧版本号
+    作为最后兜底，保证导入前的数据仍然可访问。
+
+    Args:
+        actor: 调用身份。
+        dataset_id: 数据集 ID。
+        revision: 完整哈希、哈希前缀、标签名、分支名或历史版本号。
+
+    Returns:
+        解析到的版本。
+
+    Raises:
+        ValidationError: revision 为空或前缀歧义。
+        NotFound: 无法解析。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    value = str(revision or '').strip()
+    if not value:
+        raise ValidationError('revision 不能为空')
+    dataset = _repository().get('Dataset', dataset_id)
+    if dataset is None:
+        raise NotFound('数据集不存在')
+    project_id = dataset.project_id
+    _require_project(actor, project_id)
+    lowered = value.lower()
+    versions = tuple(_repository().all(
+        'DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
+        ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
+    ))
+    by_hash = {str(row.content_hash or '').lower(): row for row in versions}
+    if _REVISION_SHA_RE.fullmatch(lowered):
+        match = by_hash.get(lowered)
+        if match is None:
+            raise NotFound('该 revision 不存在')
+        return _C.dataset_version_to_dto(match)
+    if _REVISION_PREFIX_RE.fullmatch(lowered):
+        matches = [row for digest, row in by_hash.items() if digest.startswith(lowered)]
+        if len(matches) == 1:
+            return _C.dataset_version_to_dto(matches[0])
+        if len(matches) > 1:
+            raise ValidationError('revision 前缀存在歧义，请提供更长的哈希')
+    tags = _repository().all(
+        'DatasetTag', (DataFilter('dataset_id', 'eq', dataset_id),),
+        ordering=(DataSort('created_at'), DataSort('id')),
+    )
+    for tag in tags:
+        if str(tag.name or '') == value:
+            version = _repository().get('DatasetVersion', str(tag.version_id or ''))
+            if version is None:
+                raise NotFound('标签指向的版本不存在')
+            return _C.dataset_version_to_dto(version)
+    branches = _repository().all(
+        'DatasetBranch', (DataFilter('dataset_id', 'eq', dataset_id),),
+        ordering=(DataSort('created_at'), DataSort('id')),
+    )
+    for branch in branches:
+        if str(branch.name or '') == value:
+            head = str(branch.head_version_id or '')
+            version = _repository().get('DatasetVersion', head) if head else None
+            if version is None:
+                raise NotFound('分支尚无可用版本')
+            return _C.dataset_version_to_dto(version)
+    for row in versions:
+        if str(row.version or '') == value:
+            return _C.dataset_version_to_dto(row)
+    raise NotFound('无法解析该 revision')
+
+
+__all__ = (
+    'list_dataset_version_page',
+    'create_dataset',
+    'reserve_dataset',
+    'create_dataset_version',
+    'list_datasets',
+    'list_dataset_summaries',
+    'list_dataset_versions',
+    'prepare_upload',
+    'prepare_directory_upload',
+    'prepare_directory_file_upload',
+    'prepare_directory_files_upload',
+    'complete_directory_upload',
+    'commit_upload',
+    'resolve_version',
+    'delete_dataset',
+    'delete_dataset_version',
+    'replay_approved_delete',
+    'DATASET_INDEX_TASK_TYPE',
+    'dataset_index_handler',
+    '_index_version_files',
+    'list_version_tree',
+    'get_version_file',
+    'diff_versions',
+    'diff_blob',
+    'list_branches',
+    'create_branch',
+    'delete_branch',
+    'lock_branch',
+    'list_tags',
+    'create_tag',
+    'delete_tag',
+    'merge_branch',
+    'get_dataset_detail',
+    'user_display_name',
+    'user_display_names',
+    'resolve_revision',
+    'derive_revision_label',
+)

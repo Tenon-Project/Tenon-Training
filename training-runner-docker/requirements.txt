@@ -1,0 +1,2 @@
+# Phase 1a: no third-party deps.
+# Wave 6 may add docker SDK for container management.

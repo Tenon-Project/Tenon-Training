@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Authorized managed repository provisioning specification",
+  "allowed_callers": [
+    "training-workspace"
+  ],
+  "plugin_api": [
+    {
+      "name": "training.code_repository.provisioning_spec",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation_id",
+          "generation",
+          "claim_version"
+        ],
+        "properties": {
+          "operation_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "generation": {
+            "$ref": "#/$defs/positive_int"
+          },
+          "claim_version": {
+            "$ref": "#/$defs/positive_int"
+          }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation_id",
+          "generation",
+          "claim_version",
+          "project_id",
+          "repository_id",
+          "repository_name",
+          "description",
+          "project_display_name",
+          "default_branch",
+          "actor_user_id",
+          "membership_version",
+          "members",
+          "has_remote"
+        ],
+        "properties": {
+          "operation_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "generation": {
+            "$ref": "#/$defs/positive_int"
+          },
+          "claim_version": {
+            "$ref": "#/$defs/positive_int"
+          },
+          "project_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "repository_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "repository_name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "project_display_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100
+          },
+          "default_branch": {
+            "const": "main"
+          },
+          "actor_user_id": {
+            "$ref": "#/$defs/positive_int"
+          },
+          "membership_version": {
+            "$ref": "#/$defs/positive_int"
+          },
+          "members": {
+            "type": "array",
+            "maxItems": 10001,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "user_id",
+                "role"
+              ],
+              "properties": {
+                "user_id": {
+                  "$ref": "#/$defs/positive_int"
+                },
+                "role": {
+                  "enum": [
+                    "admin",
+                    "write",
+                    "read"
+                  ]
+                }
+              }
+            }
+          },
+          "has_remote": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "positive_int": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854775807
+    }
+  }
+}
