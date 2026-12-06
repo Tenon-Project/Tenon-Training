@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aiohttp import web
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
 
 from .app import GATEWAY_METRICS_KEY, create_gateway_app
 from .control import (
@@ -168,14 +168,14 @@ def _json_file(path: Path) -> dict[str, object]:
     return value
 
 
-def load_public_keys(path: Path) -> dict[str, Ed25519PublicKey]:
+def load_public_keys(path: Path) -> dict[str, MLDSA87PublicKey]:
     value = _json_file(path)
     if set(value) != {"schema_version", "keys"} or value["schema_version"] != 1:
         raise ValueError("ticket public key document is invalid")
     entries = value["keys"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= 8:
         raise ValueError("ticket public key list is invalid")
-    result: dict[str, Ed25519PublicKey] = {}
+    result: dict[str, MLDSA87PublicKey] = {}
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"key_id", "public_key_base64"}:
             raise ValueError("ticket public key entry is invalid")
@@ -185,7 +185,7 @@ def load_public_keys(path: Path) -> dict[str, Ed25519PublicKey]:
             raise ValueError("ticket public key entry is invalid")
         try:
             raw = base64.b64decode(encoded, validate=True)
-            result[key_id] = Ed25519PublicKey.from_public_bytes(raw)
+            result[key_id] = MLDSA87PublicKey.from_public_bytes(raw)
         except (ValueError, TypeError) as error:
             raise ValueError("ticket public key encoding is invalid") from error
     return result

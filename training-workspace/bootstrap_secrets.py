@@ -24,8 +24,14 @@ from typing import Final
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+_PYTHON_ROOT = str((Path(__file__).resolve().parent / "python"))
+if _PYTHON_ROOT not in sys.path:
+    sys.path.insert(0, _PYTHON_ROOT)
+
+from workspace_runtime_pki import generate_runtime_pki_key, signing_hash_algorithm
 
 
 _DIGEST: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -124,7 +130,7 @@ def _prepare_output_directory(output_dir: Path) -> tuple[Path, bool]:
     return target, created
 
 
-def _private_key_pem(key: Ed25519PrivateKey) -> bytes:
+def _private_key_pem(key) -> bytes:
     return key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -138,8 +144,8 @@ def _certificate_pem(certificate: x509.Certificate) -> bytes:
 
 def _build_ca(
     *, now: datetime
-) -> tuple[Ed25519PrivateKey, x509.Certificate]:
-    key = Ed25519PrivateKey.generate()
+):
+    key = generate_runtime_pki_key()
     subject = x509.Name(
         [x509.NameAttribute(NameOID.COMMON_NAME, "Workspace Runtime CA")]
     )
@@ -170,21 +176,21 @@ def _build_ca(
             x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
             critical=False,
         )
-        .sign(key, algorithm=None)
+        .sign(key, algorithm=signing_hash_algorithm(key))
     )
     return key, certificate
 
 
 def _build_leaf(
     *,
-    ca_key: Ed25519PrivateKey,
+    ca_key,
     ca_certificate: x509.Certificate,
     common_name: str,
     subject_alternative_name: x509.SubjectAlternativeName,
     extended_key_usage: x509.ObjectIdentifier,
     now: datetime,
-) -> tuple[Ed25519PrivateKey, x509.Certificate]:
-    key = Ed25519PrivateKey.generate()
+):
+    key = generate_runtime_pki_key()
     certificate = (
         x509.CertificateBuilder()
         .subject_name(
@@ -224,7 +230,7 @@ def _build_leaf(
             ),
             critical=False,
         )
-        .sign(ca_key, algorithm=None)
+        .sign(ca_key, algorithm=signing_hash_algorithm(ca_key))
     )
     return key, certificate
 
@@ -309,7 +315,7 @@ def bootstrap(
         extended_key_usage=ExtendedKeyUsageOID.CLIENT_AUTH,
         now=now,
     )
-    ticket_key = Ed25519PrivateKey.generate()
+    ticket_key = MLDSA87PrivateKey.generate()
 
     gateway_fingerprint = gateway_certificate.fingerprint(hashes.SHA256()).hex()
     agent_fingerprint = agent_certificate.fingerprint(hashes.SHA256()).hex()

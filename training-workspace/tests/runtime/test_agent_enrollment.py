@@ -7,7 +7,11 @@ import stat
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from workspace_runtime_pki import (
+    generate_runtime_pki_key,
+    public_keys_equal,
+    signing_hash_algorithm,
+)
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 
@@ -18,7 +22,7 @@ NOW = dt.datetime(2026, 7, 14, 12, 0, tzinfo=dt.UTC)
 
 
 def _sign_agent(csr_pem: str):
-    ca_key = Ed25519PrivateKey.generate()
+    ca_key = generate_runtime_pki_key()
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Runtime Test CA")])
     ca = (
         x509.CertificateBuilder()
@@ -29,7 +33,7 @@ def _sign_agent(csr_pem: str):
         .not_valid_before(NOW - dt.timedelta(days=1))
         .not_valid_after(NOW + dt.timedelta(days=365))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .sign(ca_key, algorithm=None)
+        .sign(ca_key, algorithm=signing_hash_algorithm(ca_key))
     )
     csr = x509.load_pem_x509_csr(csr_pem.encode())
     san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
@@ -47,7 +51,7 @@ def _sign_agent(csr_pem: str):
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
             critical=False,
         )
-        .sign(ca_key, algorithm=None)
+        .sign(ca_key, algorithm=signing_hash_algorithm(ca_key))
     )
     return ca, certificate
 
@@ -61,7 +65,7 @@ def test_agent_builds_host_bound_csr_and_active_probe_contract():
     private_key, csr_pem = build_enrollment_csr(HOST_ID, HOST_INSTANCE_ID)
     csr = x509.load_pem_x509_csr(csr_pem)
     assert csr.is_signature_valid
-    assert csr.public_key().public_bytes_raw() == private_key.public_key().public_bytes_raw()
+    assert public_keys_equal(csr.public_key(), private_key.public_key())
     assert csr.subject == x509.Name(
         [x509.NameAttribute(NameOID.COMMON_NAME, f"runtime-agent-{HOST_ID}")]
     )
@@ -225,7 +229,7 @@ def test_hostile_runtime_mode_refuses_to_start_when_hard_isolation_drifted():
 def test_agent_enrollment_accepts_explicit_panel_ca_without_disable_verify(tmp_path):
     from workspace_runtime_agent.enrollment import create_panel_ssl_context
 
-    ca_key = Ed25519PrivateKey.generate()
+    ca_key = generate_runtime_pki_key()
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Panel Test CA")])
     ca = (
         x509.CertificateBuilder()
@@ -236,7 +240,7 @@ def test_agent_enrollment_accepts_explicit_panel_ca_without_disable_verify(tmp_p
         .not_valid_before(NOW - dt.timedelta(days=1))
         .not_valid_after(NOW + dt.timedelta(days=365))
         .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .sign(ca_key, algorithm=None)
+        .sign(ca_key, algorithm=signing_hash_algorithm(ca_key))
     )
     ca_file = tmp_path / "panel-ca.pem"
     ca_file.write_bytes(ca.public_bytes(serialization.Encoding.PEM))

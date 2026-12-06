@@ -8,7 +8,7 @@ from pathlib import Path
 
 import aiohttp
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from .test_control_tunnel import (
     HOST_ID,
@@ -497,7 +497,7 @@ async def test_gateway_tunnel_upstream_resolver_bridges_real_http_to_agent_runti
             },
             now=1_752_355_200,
         )
-        signing_key = Ed25519PrivateKey.generate()
+        signing_key = MLDSA87PrivateKey.generate()
         app = create_gateway_app(
             database=database,
             ticket_verifier=GatewayTicketVerifier(

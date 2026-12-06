@@ -438,7 +438,7 @@ def _issue_ide_ticket_for_workspace(
         or set(result) != {"ticket", "workspace_id", "expires_at"}
         or result["workspace_id"] != workspace_id
         or not isinstance(result["ticket"], str)
-        or not result["ticket"].startswith("wrt1.")
+        or not result["ticket"].startswith("wrt2.")
         or isinstance(result["expires_at"], bool)
         or not isinstance(result["expires_at"], int)
     ):

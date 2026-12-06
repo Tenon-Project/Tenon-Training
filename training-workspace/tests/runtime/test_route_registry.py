@@ -5,7 +5,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 
 NOW = 1_752_355_200
@@ -526,7 +526,7 @@ def test_session_exchange_and_resolution_require_exact_active_route(tmp_path):
     from workspace_runtime_gateway.store import GatewaySessionStore, SessionRejectedError
 
     database = tmp_path / "gateway.sqlite3"
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     issuer = GatewayTicketIssuer("route-key", signing_key)
     verifier = GatewayTicketVerifier(
         public_keys={"route-key": signing_key.public_key()},

@@ -308,7 +308,7 @@ def test_volume_usage_generation_deduplicates_across_tunnel_connections():
 @pytest.mark.asyncio
 async def test_gateway_metrics_endpoint_uses_prometheus_text_format(tmp_path):
     import aiohttp
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         StaticResolver,
         gateway_fixture,
@@ -317,7 +317,7 @@ async def test_gateway_metrics_endpoint_uses_prometheus_text_format(tmp_path):
 
     app = gateway_fixture(
         tmp_path / "gateway.sqlite3",
-        signing_key=Ed25519PrivateKey.generate(),
+        signing_key=MLDSA87PrivateKey.generate(),
         resolver=StaticResolver("http://127.0.0.1:65534"),
     )
     async with running_app(app) as url, aiohttp.ClientSession() as client:

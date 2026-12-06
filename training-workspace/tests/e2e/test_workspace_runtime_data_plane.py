@@ -2832,8 +2832,7 @@ stream {
             key_data = key_payload.get("data")
             if key_status != 200 or key_payload.get("status") != 1 or not isinstance(key_data, dict):
                 raise RuntimeError(f"Panel login key unavailable: HTTP {key_status}")
-            public_key_pem = key_data.get("public_key")
-            if not isinstance(public_key_pem, str):
+            if not isinstance(key_data.get("public_key"), str):
                 raise RuntimeError("Panel login key response is invalid")
             login_status, login_payload, _login_headers = _public_json(
                 public_port,
@@ -2841,7 +2840,7 @@ stream {
                 host=public_netloc,
                 scheme=public_scheme,
                 method="POST",
-                body=encrypted_login_body(panel_username, panel_password, public_key_pem),
+                body=encrypted_login_body(panel_username, panel_password, key_data),
             )
             login_data = login_payload.get("data")
             if login_status != 200 or login_payload.get("status") != 1 or not isinstance(login_data, dict):

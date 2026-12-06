@@ -17,14 +17,17 @@ from urllib.parse import urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from workspace_runtime_contracts import (
     parse_runtime_host_capability,
+)
+from workspace_runtime_pki import (
+    generate_runtime_pki_key,
+    is_allowed_runtime_pki_public_key,
+    public_keys_equal,
+    signing_hash_algorithm,
+    verify_x509_certificate_signature,
 )
 
 
@@ -67,10 +70,10 @@ def _canonical_uuid(value: object, field: str) -> str:
 def build_enrollment_csr(
     host_id: str,
     host_instance_id: str,
-) -> tuple[Ed25519PrivateKey, bytes]:
+):
     host = _canonical_uuid(host_id, "host_id")
     instance = _canonical_uuid(host_instance_id, "host_instance_id")
-    key = Ed25519PrivateKey.generate()
+    key = generate_runtime_pki_key()
     uri = (
         "spiffe://tenon/runtime/host/"
         f"{host}/instance/{instance}"
@@ -93,7 +96,7 @@ def build_enrollment_csr(
             ),
             critical=False,
         )
-        .sign(key, algorithm=None)
+        .sign(key, algorithm=signing_hash_algorithm(key))
     )
     return key, csr.public_bytes(serialization.Encoding.PEM)
 
@@ -367,17 +370,14 @@ def _validate_exchange_response(
     ca_certificate = x509.load_pem_x509_certificate(
         data["ca_certificate_pem"].encode()
     )
-    if not isinstance(certificate.public_key(), Ed25519PublicKey):
+    if not is_allowed_runtime_pki_public_key(certificate.public_key()):
         raise ValueError("Runtime Agent certificate key type is invalid")
-    if certificate.public_key().public_bytes_raw() != private_key.public_key().public_bytes_raw():
+    if not public_keys_equal(certificate.public_key(), private_key.public_key()):
         raise ValueError("Runtime Agent certificate key differs")
     if certificate.issuer != ca_certificate.subject:
         raise ValueError("Runtime Agent certificate issuer differs")
     try:
-        ca_certificate.public_key().verify(
-            certificate.signature,
-            certificate.tbs_certificate_bytes,
-        )
+        verify_x509_certificate_signature(ca_certificate.public_key(), certificate)
     except Exception as error:
         raise ValueError("Runtime Agent certificate signature is invalid") from error
     eku = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value

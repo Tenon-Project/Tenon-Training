@@ -7,7 +7,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 
 NOW = 1_752_355_200
@@ -38,19 +38,19 @@ def ticket_claims(**overrides: object) -> dict[str, object]:
 
 
 @pytest.fixture
-def signing_key() -> Ed25519PrivateKey:
-    return Ed25519PrivateKey.generate()
+def signing_key() -> MLDSA87PrivateKey:
+    return MLDSA87PrivateKey.generate()
 
 
 @pytest.fixture
-def issuer(signing_key: Ed25519PrivateKey):
+def issuer(signing_key: MLDSA87PrivateKey):
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
 
     return GatewayTicketIssuer(key_id="key-2026-07", private_key=signing_key)
 
 
 @pytest.fixture
-def verifier(signing_key: Ed25519PrivateKey):
+def verifier(signing_key: MLDSA87PrivateKey):
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
     return GatewayTicketVerifier(
@@ -67,7 +67,7 @@ def _payload_segment(token: str) -> dict[str, object]:
 
 
 def _sign_unchecked(
-    signing_key: Ed25519PrivateKey,
+    signing_key: MLDSA87PrivateKey,
     payload: dict[str, object],
     *,
     key_id: str = "key-2026-07",
@@ -132,7 +132,7 @@ def test_ticket_round_trip_uses_strict_typed_claims(issuer, verifier):
     assert claims.route_version == 5
     assert claims.scopes == ("ide.connect",)
     assert claims.to_dict() == ticket_claims()
-    assert token.startswith("wrt1.key-2026-07.")
+    assert token.startswith("wrt2.key-2026-07.")
 
 
 def test_gateway_verifier_contains_public_keys_only(signing_key):
@@ -152,7 +152,7 @@ def test_gateway_verifier_contains_public_keys_only(signing_key):
     assert all("private" not in name for name in state)
     assert signing_key not in state.values()
     source = inspect.getsource(gateway_security)
-    assert "Ed25519PrivateKey" not in source
+    assert "MLDSA87PrivateKey" not in source
     assert "GatewayTicketIssuer" not in source
 
 
@@ -197,7 +197,7 @@ def test_ticket_rejects_tampering_wrong_key_and_unknown_key(issuer, verifier):
     with pytest.raises(TicketValidationError, match="signature"):
         verifier.verify(tampered, now=NOW)
 
-    other_key = Ed25519PrivateKey.generate()
+    other_key = MLDSA87PrivateKey.generate()
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
     wrong_verifier = GatewayTicketVerifier(
@@ -217,8 +217,8 @@ def test_public_key_rotation_accepts_overlap_then_rejects_retired_key():
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
-    old_key = Ed25519PrivateKey.generate()
-    new_key = Ed25519PrivateKey.generate()
+    old_key = MLDSA87PrivateKey.generate()
+    new_key = MLDSA87PrivateKey.generate()
     old_token = GatewayTicketIssuer("old", old_key).issue(ticket_claims())
     new_token = GatewayTicketIssuer("new", new_key).issue(
         ticket_claims(ticket_id=str(uuid.uuid4()), nonce="nonce_new_0123456789abcdef012345")

@@ -11,7 +11,7 @@ from http.cookies import SimpleCookie
 import aiohttp
 import pytest
 from aiohttp import WSMsgType, web
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 
 NOW = 1_752_355_200
@@ -211,7 +211,7 @@ def gateway_fixture(
 async def exchange_cookie(
     client: aiohttp.ClientSession,
     gateway_url: str,
-    signing_key: Ed25519PrivateKey,
+    signing_key: MLDSA87PrivateKey,
     *,
     public_origin: str = "https://panel.example.com",
     workspace_origin: str | None = None,
@@ -287,7 +287,7 @@ def revoke_route(database, *, reason: str) -> None:
 @pytest.mark.asyncio
 async def test_gateway_allows_http_only_for_loopback_public_origin(tmp_path):
     """本地验收可使用回环 HTTP；远程公开入口始终要求 HTTPS。"""
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     local_origin = "http://localhost"
     app = gateway_fixture(
         tmp_path / "local-gateway.sqlite3",
@@ -309,7 +309,7 @@ async def test_gateway_path_style_binds_project_and_strips_code_server_prefix(tm
     from src.apps.core.runtime_control.gateway_tickets import GatewayTicketIssuer
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "path-gateway.sqlite3"
     resolver = StaticResolver("http://127.0.0.1:9000")
     app = gateway_fixture(
@@ -394,7 +394,7 @@ async def test_gateway_path_style_binds_project_and_strips_code_server_prefix(tm
 async def test_lifecycle_endpoint_only_hands_off_an_authorized_intentional_stop(tmp_path):
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "lifecycle-gateway.sqlite3"
     workspace_origin = "https://workspace.example.com"
     workspace_base_path = "/ide/workspaces"
@@ -494,7 +494,7 @@ async def test_lifecycle_endpoint_only_hands_off_an_authorized_intentional_stop(
 async def test_lifecycle_endpoint_returns_configured_panel_handoff_for_stopped_workspace(tmp_path):
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "lifecycle-ended-gateway.sqlite3"
     panel_origin = "https://panel.example.com"
     panel_workspace_path = "/console/training"
@@ -553,7 +553,7 @@ async def test_lifecycle_endpoint_keeps_lease_expiry_and_replacement_recoverable
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "lifecycle-recovery-gateway.sqlite3"
     workspace_origin = "https://workspace.example.com"
     app = gateway_fixture(
@@ -634,7 +634,7 @@ async def test_lifecycle_endpoint_keeps_lease_expiry_and_replacement_recoverable
 async def test_lifecycle_terminal_page_is_session_bound_static_document(tmp_path):
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "lifecycle-terminal-gateway.sqlite3"
     workspace_origin = "https://workspace.example.com"
     app = gateway_fixture(
@@ -694,7 +694,7 @@ async def test_lifecycle_endpoints_make_unexpected_control_failures_private_and_
     from workspace_runtime_gateway.app import GATEWAY_PROXY_KEY
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "lifecycle-internal-error-gateway.sqlite3"
     workspace_origin = "https://workspace.example.com"
     app = gateway_fixture(
@@ -803,7 +803,7 @@ async def test_gateway_strips_external_ide_prefix_before_proxying_to_code_server
 
     upstream = web.Application()
     upstream.router.add_get("/", root)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -831,7 +831,7 @@ async def test_session_exchange_is_post_only_strict_origin_and_one_time(tmp_path
         return web.Response(text="ok")
 
     upstream.router.add_get("/", ok)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -904,7 +904,7 @@ async def test_http_proxy_streams_body_strips_identity_headers_and_ignores_targe
 
     upstream = web.Application()
     upstream.router.add_post("/echo", echo)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         resolver = StaticResolver(upstream_url)
         app = gateway_fixture(
@@ -973,7 +973,7 @@ async def test_http_proxy_rewrites_internal_absolute_redirect_to_public_origin(t
 
     upstream = web.Application()
     upstream.router.add_get("/redirect", redirect)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -1005,7 +1005,7 @@ async def test_proxy_returns_structured_401_413_429_and_503(tmp_path):
 
     upstream = web.Application()
     upstream.router.add_route("*", "/slow", slow)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     database = tmp_path / "gateway.sqlite3"
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
@@ -1092,7 +1092,7 @@ async def test_websocket_proxy_relays_text_binary_and_closes_oversized_frame(tmp
 
     upstream = web.Application()
     upstream.router.add_get("/ws", echo)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -1148,7 +1148,7 @@ async def test_large_streamed_response_completes_with_tiny_pending_budget(tmp_pa
 
     upstream = web.Application()
     upstream.router.add_get("/stream", stream)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -1187,7 +1187,7 @@ async def test_chunked_upload_over_limit_returns_413_without_unbounded_read(tmp_
 
     upstream = web.Application()
     upstream.router.add_post("/upload", consume)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -1222,7 +1222,7 @@ async def test_sqlite_session_lookup_does_not_block_gateway_event_loop(tmp_path)
 
     upstream = web.Application()
     upstream.router.add_get("/", ok)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",
@@ -1276,7 +1276,7 @@ async def test_aborted_slow_download_releases_upstream_connection_and_budgets(tm
 
     upstream = web.Application()
     upstream.router.add_get("/endless", endless)
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with running_app(upstream) as upstream_url:
         app = gateway_fixture(
             tmp_path / "gateway.sqlite3",

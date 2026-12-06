@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import generate_private_key
 
 from .support import (
@@ -43,7 +43,7 @@ def test_ticket_control_uses_authoritative_active_lease_and_exposes_no_host():
     lease = RuntimeLease.objects.get(id=binding.lease_id)
     lease.expires_at = now + timedelta(seconds=30)
     lease.save(update_fields=["expires_at", "updated_at"])
-    private_key = Ed25519PrivateKey.generate()
+    private_key = MLDSA87PrivateKey.generate()
     result = RuntimeTicketService(
         issuer=GatewayTicketIssuer("runtime-key-1", private_key),
         clock=lambda: clock[0],
@@ -92,10 +92,10 @@ def test_ticket_control_uses_authoritative_active_lease_and_exposes_no_host():
         )
 
 
-def test_ticket_private_key_loader_accepts_only_regular_ed25519_pem(tmp_path):
+def test_ticket_private_key_loader_accepts_only_regular_mldsa87_pem(tmp_path):
     from src.apps.core.runtime_control.ticket_control import load_ticket_private_key
 
-    private_key = Ed25519PrivateKey.generate()
+    private_key = MLDSA87PrivateKey.generate()
     key_path = tmp_path / "ticket-private-key.pem"
     key_path.write_bytes(
         private_key.private_bytes(
@@ -120,5 +120,5 @@ def test_ticket_private_key_loader_accepts_only_regular_ed25519_pem(tmp_path):
             encryption_algorithm=serialization.NoEncryption(),
         )
     )
-    with pytest.raises(ValueError, match="must be Ed25519"):
+    with pytest.raises(ValueError, match="must be ML-DSA-87"):
         load_ticket_private_key(rsa_path)

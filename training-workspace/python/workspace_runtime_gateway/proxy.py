@@ -46,7 +46,7 @@ from .traffic import GatewayTrafficReporter, WorkspaceTrafficRecord
 SESSION_COOKIE_NAME = "sm_workspace_session"
 WS_CLOSE_FRAME_TOO_LARGE = 1009
 WS_CLOSE_TRY_AGAIN_LATER = 1013
-SESSION_EXCHANGE_MAX_BYTES = 8192
+SESSION_EXCHANGE_MAX_BYTES = 24 * 1024
 _HOP_BY_HOP = frozenset(
     {
         "connection",

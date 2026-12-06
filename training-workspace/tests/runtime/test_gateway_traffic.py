@@ -136,7 +136,7 @@ def test_gateway_traffic_record_rejects_unbounded_or_invalid_values():
 
 @pytest.mark.asyncio
 async def test_gateway_proxy_persists_and_delivers_real_http_traffic(tmp_path):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         HOST_ID,
         NOW,
@@ -163,7 +163,7 @@ async def test_gateway_proxy_persists_and_delivers_real_http_traffic(tmp_path):
         "/traffic.txt",
         upstream_response,
     )
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with AsyncExitStack() as stack:
         upstream_url = await stack.enter_async_context(running_app(upstream))
         app = gateway_fixture(
@@ -204,7 +204,7 @@ async def test_gateway_proxy_persists_and_delivers_real_http_traffic(tmp_path):
 
 @pytest.mark.asyncio
 async def test_gateway_proxy_accounts_for_workspace_admission_rejection(tmp_path):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         StaticResolver,
         exchange_cookie,
@@ -235,7 +235,7 @@ async def test_gateway_proxy_accounts_for_workspace_admission_rejection(tmp_path
         "/slow",
         slow_upstream,
     )
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     async with AsyncExitStack() as stack:
         upstream_url = await stack.enter_async_context(running_app(upstream))
         app = gateway_fixture(
@@ -281,7 +281,7 @@ async def test_gateway_proxy_accounts_for_workspace_admission_rejection(tmp_path
 
 @pytest.mark.asyncio
 async def test_gateway_proxy_accounts_for_upstream_503_and_aborted_upload(tmp_path):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from .test_gateway_proxy import (
         StaticResolver,
         exchange_cookie,
@@ -298,7 +298,7 @@ async def test_gateway_proxy_accounts_for_upstream_503_and_aborted_upload(tmp_pa
         failed.set()
         return {"accepted": True, "usage_id": event["nonce"]}
 
-    signing_key = Ed25519PrivateKey.generate()
+    signing_key = MLDSA87PrivateKey.generate()
     app = gateway_fixture(
         tmp_path / "gateway.sqlite3",
         signing_key=signing_key,

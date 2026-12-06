@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 from django.test import override_settings
 from django.utils import timezone
 
@@ -190,7 +190,7 @@ def test_real_panel_login_and_plugin_route_issue_authoritative_ide_ticket(
     tmp_path,
     monkeypatch,
 ):
-    private_key = Ed25519PrivateKey.generate()
+    private_key = MLDSA87PrivateKey.generate()
     private_key_path = tmp_path / "workspace-ticket-private-key.pem"
     private_key_path.write_bytes(
         private_key.private_bytes(

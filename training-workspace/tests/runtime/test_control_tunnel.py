@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from workspace_runtime_pki import generate_runtime_pki_key, signing_hash_algorithm
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 if TYPE_CHECKING:
@@ -41,7 +41,7 @@ def certificate_chain(
     # test.  Explicit expiry behavior has dedicated verifier tests elsewhere.
     now = dt.datetime(2026, 7, 12, tzinfo=dt.UTC)
     if authority is None:
-        ca_key = Ed25519PrivateKey.generate()
+        ca_key = generate_runtime_pki_key()
         ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Workspace Runtime CA")])
         ca = (
             x509.CertificateBuilder()
@@ -66,11 +66,11 @@ def certificate_chain(
                 ),
                 critical=True,
             )
-            .sign(ca_key, algorithm=None)
+            .sign(ca_key, algorithm=signing_hash_algorithm(ca_key))
         )
     else:
         ca_key, ca = authority
-    leaf_key = Ed25519PrivateKey.generate()
+    leaf_key = generate_runtime_pki_key()
     leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Runtime Agent")])
     identity = (
         x509.DNSName(dns_name)
@@ -91,7 +91,7 @@ def certificate_chain(
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.SubjectAlternativeName([identity]), critical=False)
         .add_extension(x509.ExtendedKeyUsage([eku]), critical=True)
-        .sign(ca_key, algorithm=None)
+        .sign(ca_key, algorithm=signing_hash_algorithm(ca_key))
     )
     if return_keys:
         return ca_key, ca, leaf_key, leaf

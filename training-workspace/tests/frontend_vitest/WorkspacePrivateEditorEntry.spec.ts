@@ -42,7 +42,7 @@ const stoppedWorkspace = {
 }
 const runningWorkspace = { ...stoppedWorkspace, state: 'running', version: 4 }
 const ticket = {
-  ticket: 'wrt1.private-editor-ticket',
+  ticket: 'wrt2.private-editor-ticket',
   workspace_id: stoppedWorkspace.id,
   expires_at: 4_102_444_800,
   session_exchange_url: 'https://ws-76805f10386a46b1b94eeddf28a813b4.example.test/_session',

@@ -1282,7 +1282,7 @@ def compute_cache_key(
         'step_key': step_key, 'job_spec': job_spec_json or {},
         'inputs': sorted(input_artifact_uris or []),
     }, sort_keys=True, separators=(',', ':'))
-    return hashlib.md5(canonical.encode()).hexdigest()
+    return hashlib.md5(canonical.encode(), usedforsecurity=False).hexdigest()
 
 
 def lookup_cache(pipeline_id: str, step_key: str, cache_key: str) -> dict | None:

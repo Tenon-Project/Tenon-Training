@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 import aiohttp
 import pytest
 from aiohttp import web
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from .test_agent_runtime import start_payload, stop_payload
 from .test_gateway_proxy import proxy_policy
@@ -195,7 +195,7 @@ def app(database, resolver, *, trusted_host_store=None):
     from workspace_runtime_gateway.app import create_gateway_app
     from workspace_runtime_gateway.security import GatewayTicketVerifier
 
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     return create_gateway_app(
         database=database,
         ticket_verifier=GatewayTicketVerifier(public_keys={"k": key.public_key()}),

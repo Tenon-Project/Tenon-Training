@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
 from backend.services.extension_reconcile import WorkspaceExtensionReconcileService
 from backend.exceptions import WorkspaceProtocolError
@@ -48,7 +48,7 @@ class _Repository:
 
 
 def _fixture():
-    private = Ed25519PrivateKey.generate()
+    private = MLDSA87PrivateKey.generate()
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         archive.writestr("extension/package.json", "{}")
@@ -168,7 +168,7 @@ def test_worker_rejects_signed_vsix_with_unsafe_member_paths(member: str) -> Non
         archive.writestr(member, "unsafe")
     malicious = buffer.getvalue()
     descriptor = {**descriptor, "sha256": sha256(malicious).hexdigest()}
-    private = Ed25519PrivateKey.generate()
+    private = MLDSA87PrivateKey.generate()
     repository = _Repository(descriptor, private.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
     ).decode("utf-8"))

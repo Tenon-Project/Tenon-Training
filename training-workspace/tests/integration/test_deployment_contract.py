@@ -508,13 +508,13 @@ def test_panel_local_agent_wires_required_ipc_to_tunnel_and_runtime():
 
 def test_runtime_entrypoints_strictly_load_public_metadata(tmp_path):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
     from workspace_runtime_agent.main import load_image_catalog
     from workspace_runtime_agent.runtime import AgentRuntimePolicy
     from workspace_runtime_gateway.main import load_public_keys, load_trusted_hosts
 
-    public_key = Ed25519PrivateKey.generate().public_key().public_bytes(
+    public_key = MLDSA87PrivateKey.generate().public_key().public_bytes(
         serialization.Encoding.Raw,
         serialization.PublicFormat.Raw,
     )

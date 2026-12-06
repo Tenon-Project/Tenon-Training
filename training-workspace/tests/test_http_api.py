@@ -750,7 +750,7 @@ def test_private_editor_ticket_requires_owned_running_workspace_and_is_no_store(
         def issue_ticket(value):
             calls.append(value)
             return {
-                "ticket": "wrt1.key.payload.signature",
+                "ticket": "wrt2.key.payload.signature",
                 "workspace_id": workspace_id,
                 "expires_at": 1_752_355_259,
             }
@@ -785,7 +785,7 @@ def test_private_editor_ticket_requires_owned_running_workspace_and_is_no_store(
         "route_namespace": project_id,
     }]
     payload = json.loads(response.content)["data"]
-    assert payload["ticket"].startswith("wrt1.")
+    assert payload["ticket"].startswith("wrt2.")
     workspace_origin = (
         f"https://ws-{workspace_id.replace('-', '')}.workspaces.example.test"
     )
@@ -852,7 +852,7 @@ def test_ide_ticket_rejects_mismatched_trusted_ingress_configuration(monkeypatch
         @staticmethod
         def issue_ticket(value):
             return {
-                "ticket": "wrt1.key.payload.signature",
+                "ticket": "wrt2.key.payload.signature",
                 "workspace_id": workspace_id,
                 "expires_at": 1_752_355_259,
             }
@@ -901,7 +901,7 @@ def test_ide_ticket_rejects_missing_trusted_ingress_configuration(monkeypatch):
         @staticmethod
         def issue_ticket(value):
             return {
-                "ticket": "wrt1.key.payload.signature",
+                "ticket": "wrt2.key.payload.signature",
                 "workspace_id": workspace_id,
                 "expires_at": 1_752_355_259,
             }
@@ -947,7 +947,7 @@ def test_ide_ticket_supports_plugin_owned_base_path_url_style(monkeypatch):
         @staticmethod
         def issue_ticket(value):
             return {
-                "ticket": "wrt1.key.payload.signature",
+                "ticket": "wrt2.key.payload.signature",
                 "workspace_id": workspace_id,
                 "expires_at": 1_752_355_259,
             }

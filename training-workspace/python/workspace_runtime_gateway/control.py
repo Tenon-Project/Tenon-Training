@@ -17,8 +17,12 @@ from pathlib import Path
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed25519, ed448, padding, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID
+
+from workspace_runtime_pki import (
+    is_allowed_runtime_pki_public_key,
+    verify_x509_certificate_signature,
+)
 
 
 class CertificateIdentityError(ValueError):
@@ -1011,6 +1015,8 @@ class RuntimePeerCertificateVerifier:
             raise CertificateIdentityError("Runtime Agent certificate lacks required extensions") from error
         if constraints.ca:
             raise CertificateIdentityError("Runtime Agent leaf cannot be a CA")
+        if not is_allowed_runtime_pki_public_key(certificate.public_key()):
+            raise CertificateIdentityError("Runtime Agent certificate key type is invalid")
         if required_eku not in usages:
             raise CertificateIdentityError("Runtime Agent certificate EKU is invalid")
         matching_authorities = [
@@ -1024,31 +1030,8 @@ class RuntimePeerCertificateVerifier:
 
     @staticmethod
     def _signature_valid(certificate: x509.Certificate, authority: x509.Certificate) -> bool:
-        key = authority.public_key()
         try:
-            if isinstance(key, (ed25519.Ed25519PublicKey, ed448.Ed448PublicKey)):
-                key.verify(certificate.signature, certificate.tbs_certificate_bytes)
-            elif isinstance(key, rsa.RSAPublicKey):
-                key.verify(
-                    certificate.signature,
-                    certificate.tbs_certificate_bytes,
-                    padding.PKCS1v15(),
-                    certificate.signature_hash_algorithm,
-                )
-            elif isinstance(key, ec.EllipticCurvePublicKey):
-                key.verify(
-                    certificate.signature,
-                    certificate.tbs_certificate_bytes,
-                    ec.ECDSA(certificate.signature_hash_algorithm),
-                )
-            elif isinstance(key, dsa.DSAPublicKey):
-                key.verify(
-                    certificate.signature,
-                    certificate.tbs_certificate_bytes,
-                    certificate.signature_hash_algorithm,
-                )
-            else:
-                return False
+            verify_x509_certificate_signature(authority.public_key(), certificate)
         except Exception:
             return False
         return True

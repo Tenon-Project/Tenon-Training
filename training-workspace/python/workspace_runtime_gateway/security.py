@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
 
 from src.apps.core.runtime_control.gateway_tickets import (
     RUNTIME_TICKET_DOMAIN_SEPARATOR as DOMAIN_SEPARATOR,
@@ -23,7 +23,7 @@ class TicketValidationError(ValueError):
 
 
 TOKEN_AUDIENCE = "resource-gateway"
-MAX_TOKEN_BYTES = 8192
+MAX_TOKEN_BYTES = 16384
 MAX_PAYLOAD_BYTES = 4096
 
 _KEY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -285,7 +285,7 @@ def encode_ticket_claims(claims: Mapping[str, object], *, max_ttl_seconds: int =
 
 def assemble_signed_ticket(key_id: str, encoded_payload: str, signature: bytes) -> str:
     ticket_signing_input(key_id, encoded_payload)
-    if not isinstance(signature, bytes) or len(signature) != 64:
+    if not isinstance(signature, bytes) or len(signature) != 4627:
         raise TicketValidationError("ticket signature has an invalid length")
     return f"{TOKEN_VERSION}.{key_id}.{encoded_payload}.{_b64encode(signature)}"
 
@@ -294,18 +294,18 @@ class GatewayTicketVerifier:
     def __init__(
         self,
         *,
-        public_keys: Mapping[str, Ed25519PublicKey],
+        public_keys: Mapping[str, MLDSA87PublicKey],
         audience: str = TOKEN_AUDIENCE,
         max_ttl_seconds: int = 60,
     ) -> None:
         if not public_keys:
             raise TicketValidationError("at least one ticket public key is required")
-        copied: dict[str, Ed25519PublicKey] = {}
+        copied: dict[str, MLDSA87PublicKey] = {}
         for key_id, public_key in public_keys.items():
             if not isinstance(key_id, str) or not _KEY_ID.fullmatch(key_id):
                 raise TicketValidationError("ticket key id is invalid")
-            if not isinstance(public_key, Ed25519PublicKey):
-                raise TypeError("ticket key ring may contain Ed25519 public keys only")
+            if not isinstance(public_key, MLDSA87PublicKey):
+                raise TypeError("ticket key ring may contain ML-DSA-87 public keys only")
             copied[key_id] = public_key
         if not isinstance(max_ttl_seconds, int) or isinstance(max_ttl_seconds, bool):
             raise TicketValidationError("max_ttl_seconds is invalid")
@@ -330,8 +330,8 @@ class GatewayTicketVerifier:
         raw_payload = _b64decode(
             encoded_payload, label="payload", maximum=MAX_PAYLOAD_BYTES
         )
-        signature = _b64decode(encoded_signature, label="signature", maximum=64)
-        if len(signature) != 64:
+        signature = _b64decode(encoded_signature, label="signature", maximum=4627)
+        if len(signature) != 4627:
             raise TicketValidationError("ticket signature has an invalid length")
         try:
             public_key.verify(signature, ticket_signing_input(key_id, encoded_payload))

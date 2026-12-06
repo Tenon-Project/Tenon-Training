@@ -15,7 +15,7 @@ from zipfile import BadZipFile, ZipFile
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
 
 from ..exceptions import (
     WorkspaceConflictError,
@@ -71,15 +71,15 @@ def _bytes(value: object, *, maximum: int, label: str) -> bytes:
     return value
 
 
-def _verify_ed25519(public_key: object, artifact: bytes, signature: bytes) -> None:
+def _verify_mldsa87(public_key: object, artifact: bytes, signature: bytes) -> None:
     if type(public_key) is not str or not public_key:
         raise WorkspaceProtocolError("workspace extension signing key is unavailable")
     try:
         loaded = serialization.load_pem_public_key(public_key.encode("utf-8"))
     except (TypeError, ValueError) as error:
         raise WorkspaceProtocolError("workspace extension signing key is invalid") from error
-    if not isinstance(loaded, Ed25519PublicKey):
-        raise WorkspaceProtocolError("workspace extension signing key must be Ed25519")
+    if not isinstance(loaded, MLDSA87PublicKey):
+        raise WorkspaceProtocolError("workspace extension signing key must be ML-DSA-87")
     try:
         loaded.verify(signature, artifact)
     except InvalidSignature as error:
@@ -319,7 +319,7 @@ class WorkspaceExtensionReconcileService:
         if sha256(artifact).hexdigest() != spec.sha256:
             raise WorkspaceProtocolError("workspace extension digest is invalid")
         namespace, key = _secret_lookup(source.get("public_key_ref"))
-        _verify_ed25519(self.__resolve_secret(namespace, key), artifact, signature)
+        _verify_mldsa87(self.__resolve_secret(namespace, key), artifact, signature)
         _validate_vsix_archive(artifact)
         source_name = str(source["name"])
         self.__write(
