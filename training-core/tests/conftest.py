@@ -11,6 +11,10 @@ TESTS_ROOT = Path(__file__).resolve().parent
 plugin_root_str = str(PLUGIN_ROOT)
 if plugin_root_str not in sys.path:
     sys.path.insert(0, plugin_root_str)
+sdk_src = PLUGIN_ROOT / 'sdk' / 'src'
+sdk_src_str = str(sdk_src)
+if sdk_src_str not in sys.path:
+    sys.path.insert(0, sdk_src_str)
 for plugin_site_packages in sorted((PLUGIN_ROOT / 'venv' / 'lib').glob('python*/site-packages')):
     plugin_site_packages_str = str(plugin_site_packages)
     if plugin_site_packages_str not in sys.path:
