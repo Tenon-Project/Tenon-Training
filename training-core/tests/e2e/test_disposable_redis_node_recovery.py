@@ -20,7 +20,7 @@ _READBACK = '''
 import django,json,os,sys,time
 django.setup()
 from django.core.cache import cache
-from src.util.cache_keys import CACHE_KEY_NODE_ONLINE,CACHE_PREFIX_DOCKER_RESPONSE,CHANNEL_NODE_CLIENT
+from src.util.cache_keys import CACHE_PREFIX_DOCKER_RESPONSE,CHANNEL_NODE_CLIENT
 import redis
 node,request,user,seconds=sys.argv[1:]
 connection=redis.Redis.from_url(os.environ['REDIS_URL'])
@@ -34,7 +34,6 @@ result=value.get('result') if type(value) is dict else None
 print(json.dumps({'received':type(value) is dict,
     'identity_matches':type(value) is dict and value.get('request_user_id')==int(user),
     'ok':type(result) is dict and result.get('ok') is True,
-    'node_online':bool(cache.get(CACHE_KEY_NODE_ONLINE+'_'+node)),
     'group_members':connection.zcard('asgi:group:'+CHANNEL_NODE_CLIENT+'_'+node)}))
 '''
 
