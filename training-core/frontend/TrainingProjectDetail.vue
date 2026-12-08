@@ -625,6 +625,7 @@ async function load(retainProject = false) {
   } catch (err: unknown) {
     if (!current()) return
     project.value = null
+    overviewLoading.value = false
     loadError.value = errorMessage(err, t('training_core.projectDetail.messages.loadFailed', '项目加载失败'))
   } finally {
     if (current()) loadingProject.value = false
