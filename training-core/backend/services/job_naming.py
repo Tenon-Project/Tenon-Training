@@ -141,7 +141,10 @@ def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object
             max_chars=60,
         )
     except Exception as exc:  # noqa: BLE001 - LLM 通道异常按不可用处理
-        Log.debug(f'[training-core] 任务名生成通道异常 job={job_id}: {type(exc).__name__}')
+        Log.debug(
+            f'[training-core] 任务名生成通道异常 job={job_id}: '
+            f'{type(exc).__name__}: {str(exc)[:300]}'
+        )
         return {'updated': False, 'reason': 'generation_unavailable'}
     if not result.ok or not result.text.strip():
         # 静默降级：保留占位名，不重试、不告警给用户。
