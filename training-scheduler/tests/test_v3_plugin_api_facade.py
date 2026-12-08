@@ -338,6 +338,31 @@ def test_v3_api_filters_queue_by_trusted_visible_job_ids() -> None:
     assert snapshot["items"][0]["queue_position"] == 2
 
 
+def test_v3_queue_snapshot_includes_job_display_name() -> None:
+    """队列读模型应带回任务名，避免界面退回入口命令或「未命名训练任务」。"""
+    from backend.repositories import SchedulerDataRepository
+    from backend.services.plugin_apis_v3 import SchedulerPluginApiV3
+
+    repository = SchedulerDataRepository(_host().context().data)
+    repository.enqueue_queue_entry(job_id="job-named", priority=10)
+
+    def call_training_core(name: str, **kwargs: object) -> dict[str, object]:
+        assert name == "training.job.get"
+        assert kwargs.get("job_id") == "job-named"
+        return {"name": "行人车辆目标检测训练任务", "entrypoint": "python train.py"}
+
+    api = SchedulerPluginApiV3(
+        repository,
+        call_training_core=call_training_core,
+        filter_visible_job_ids=lambda _actor, job_ids: job_ids,
+    )
+
+    snapshot = api.list_queue(_reader())
+
+    assert snapshot["items"][0]["job_name"] == "行人车辆目标检测训练任务"
+    assert snapshot["items"][0]["entrypoint"] == "python train.py"
+
+
 def test_v3_live_visibility_checks_existing_jobs_for_superuser() -> None:
     from backend.services.plugin_apis_v3 import _training_core_visible_job_ids
 

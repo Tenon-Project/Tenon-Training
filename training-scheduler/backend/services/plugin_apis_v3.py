@@ -499,6 +499,9 @@ class SchedulerPluginApiV3:
             if not isinstance(raw_job, Mapping):
                 continue
             item: dict[str, object] = {}
+            job_name = raw_job.get("name")
+            if type(job_name) is str and job_name.strip():
+                item["job_name"] = job_name.strip()
             entrypoint = raw_job.get("entrypoint")
             if type(entrypoint) is str and entrypoint.strip():
                 item["entrypoint"] = entrypoint.strip()
@@ -1636,6 +1639,9 @@ class SchedulerPluginApiV3:
             "estimated_wait_seconds": estimated_wait if entry.state == "waiting" else None,
         }
         if job_metadata is not None:
+            job_name = job_metadata.get("job_name")
+            if type(job_name) is str and job_name:
+                detail["job_name"] = job_name
             entrypoint = job_metadata.get("entrypoint")
             if type(entrypoint) is str and entrypoint:
                 detail["entrypoint"] = entrypoint
