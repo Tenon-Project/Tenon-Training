@@ -83,37 +83,44 @@ def test_gateway_serializes_config_to_mapping():
 
 
 def test_dispatch_payload_carries_node_uuid():
-    """节点端 per-proc GPU 动作要求 node_uuid，缺失会被静默丢弃。"""
-    import inspect
-
+    """节点端 per-proc GPU 动作必须把 node_uuid 交给 typed RPC。"""
     from src.apps.plugin.core.port_adapters import PerProcessGpuPortAdapter
 
-    source = inspect.getsource(PerProcessGpuPortAdapter._dispatch)
-    assert '"node_uuid": node_uuid' in source
+    calls: list[tuple[str, dict]] = []
 
+    class _Rpc:
+        def configure_per_proc_gpu(self, node_uuid: str, **kwargs) -> None:
+            calls.append((node_uuid, kwargs))
 
-def test_dispatch_sends_signed_command():
-    """采样控制动作必须要求签名，防止被伪造下发。"""
-    from src.apps.plugin.core import port_adapters
-
-    class _Bus:
-        def __init__(self) -> None:
-            self.messages: list = []
-
-        def send_channel_message_sync(self, message) -> None:
-            self.messages.append(message)
-
-    bus = _Bus()
-    adapter = port_adapters.PerProcessGpuPortAdapter(
-        node_command_bus=bus, cache_backend=_FakeCache(),
-    )
+    adapter = PerProcessGpuPortAdapter(process_rpc=_Rpc(), cache_backend=_FakeCache())
     from src.apps.plugin.ports.command import ActorContext
 
     adapter.enable(ActorContext(user_id=1, allowed_nodes=(NODE_UUID,)), NODE_UUID)
 
-    payload = bus.messages[0].payload
-    assert payload['node_uuid'] == NODE_UUID
-    assert dict(bus.messages[0].extra)['__node_command__']['requires_signature'] is True
+    assert calls[0][0] == NODE_UUID
+    assert calls[0][1]['mode'] == 'enable'
+    assert calls[0][1]['enabled'] is True
+
+
+def test_dispatch_uses_typed_rpc_with_actor_identity():
+    """采样控制动作经 typed RPC 下发并携带调用人，不再拼装未签名的 WS payload。"""
+    from src.apps.plugin.core.port_adapters import PerProcessGpuPortAdapter
+
+    calls: list[tuple[str, dict]] = []
+
+    class _Rpc:
+        def configure_per_proc_gpu(self, node_uuid: str, **kwargs) -> None:
+            calls.append((node_uuid, kwargs))
+
+    adapter = PerProcessGpuPortAdapter(process_rpc=_Rpc(), cache_backend=_FakeCache())
+    from src.apps.plugin.ports.command import ActorContext
+
+    adapter.enable(ActorContext(user_id=7, allowed_nodes=(NODE_UUID,)), NODE_UUID)
+
+    kwargs = calls[0][1]
+    assert kwargs['actor_user_id'] == 7
+    assert kwargs['sample_interval_seconds'] > 0
+    assert not hasattr(adapter, '_node_command_bus')
 
 
 class _FakeCache:
