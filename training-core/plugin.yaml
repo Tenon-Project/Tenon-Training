@@ -1179,6 +1179,22 @@ permission_items:
     en: Create HPO Studies
     ja: HPO の作成
     zh-TW: 建立 HPO
+default_role_grants:
+  user:
+  - plugin.training-core.*.read
+  - plugin.training-core.training.scheduler.read
+  - plugin.training-core.dataset.governance.read
+  operator:
+  - plugin.training-core.job.submit
+  - plugin.training-core.job.cancel
+  - plugin.training-core.experiment.write
+  - plugin.training-core.tracking.write
+  - plugin.training-core.artifact.write
+  - plugin.training-core.model.write
+  - plugin.training-core.report.write
+  - plugin.training-core.hpo.write
+  - plugin.training-core.dataset.governance.write
+  - plugin.training-core.training.scheduler.capacity.read
 permission_presets:
 - key: viewer
   title:

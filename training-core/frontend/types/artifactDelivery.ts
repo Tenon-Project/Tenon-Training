@@ -17,4 +17,6 @@ export interface ArtifactInputRule {
 export interface ArtifactOutputResult extends ArtifactOutputRule {
   artifact_id?: string
   status: 'pending' | 'uploading' | 'ready' | 'missing' | 'failed' | 'skipped'
+  /** 收集失败时的宿主/节点原因，仅 failed/missing 状态存在。 */
+  detail?: string
 }

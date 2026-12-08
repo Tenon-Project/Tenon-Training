@@ -14,7 +14,7 @@ from ..serializers import (
     parse_str,
     parse_uuid,
 )
-from ..services import artifacts as artifact_service
+from ..services import artifact_delivery, artifacts as artifact_service
 from . import _helpers as H
 
 
@@ -43,6 +43,14 @@ def list_job_artifacts(request: HttpRequest, job_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
         return H.paginated_response(artifact_service.list_artifacts(actor, str(job_id)))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def retry_job_artifact_collection(request: HttpRequest, job_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        return H.json_response(artifact_delivery.api_retry_artifact_collection(actor, str(job_id)))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

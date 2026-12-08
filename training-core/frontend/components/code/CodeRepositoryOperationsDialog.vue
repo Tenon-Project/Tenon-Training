@@ -35,6 +35,7 @@
             />
             <div class="repository-operations__identity">
               <strong>{{ operation.name }}</strong>
+              <span>{{ progressText(operation) }}</span>
               <span v-if="operation.error_code">{{ failureText(operation.error_code) }}</span>
             </div>
             <v-chip size="small" :color="operation.state === 'failed' ? 'error' : 'info'" variant="tonal">
@@ -110,6 +111,16 @@ function stateText(state: string): string {
 function failureText(code: string): string {
   const known = ['permission_denied', 'provider_unavailable', 'retry_exhausted', 'project_unavailable', 'storage_limit']
   return t(`training_core.codeWorkspace.operations.errors.${known.includes(code) ? code : 'provisioning_failed'}`)
+}
+
+/** 展示尝试次数与最近进展时间；后端 updated_at 为 ISO 8601。 */
+function progressText(operation: ManagedRepositoryOperation): string {
+  const time = new Date(operation.updated_at).toLocaleString()
+  return t(
+    'training_core.codeWorkspace.operations.progress',
+    '第 {count} 次尝试 · 最近进展 {time}',
+    { count: operation.attempts, time },
+  )
 }
 
 async function load(): Promise<void> {

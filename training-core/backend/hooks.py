@@ -1281,6 +1281,11 @@ def _r_art_register(request, *a, **kw):
     from .api.artifacts import register_artifact
     return register_artifact(request, *a, **kw)
 
+@route(path="jobs/<uuid:job_id>/artifacts/retry", methods=["POST"], required_permission="plugin.training-core.artifact.write")
+def _r_art_retry(request, *a, **kw):
+    from .api.artifacts import retry_job_artifact_collection
+    return retry_job_artifact_collection(request, *a, **kw)
+
 @route(path="artifacts/<uuid:artifact_id>/delete", methods=["POST"], required_permission="plugin.training-core.artifact.delete")
 def _r_art_delete(request, *a, **kw):
     from .api.artifacts import delete_artifact

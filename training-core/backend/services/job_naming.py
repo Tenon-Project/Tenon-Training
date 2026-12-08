@@ -139,6 +139,7 @@ def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object
             prompt=prompt,
             instructions=_NAME_INSTRUCTIONS,
             max_chars=60,
+            timeout_seconds=60,
         )
     except Exception as exc:  # noqa: BLE001 - LLM 通道异常按不可用处理
         Log.debug(

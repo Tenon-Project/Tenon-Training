@@ -646,7 +646,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
     data = dict(payload or {})
     unknown_fields = set(data) - {
         "exec_handle_id", "retain_artifacts", "redactions_only", "collection_attempt",
-        "collection_request_id", "collection_transfer_id",
+        "collection_request_id", "collection_transfer_id", "collection_error",
     }
     if unknown_fields:
         names = ", ".join(sorted(str(field) for field in unknown_fields))
@@ -669,6 +669,8 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
 
     deps = _build_lifecycle_deps(plugin, {})
     execution = state_cache.load_exec_state(exec_handle_id)
+    collection_error = ""
+    collection_failed = False
     if execution and execution.get("collect_artifacts") is True and execution.get("last_known_state") == "completed":
         attempt = data.get("collection_attempt", 0)
         if type(attempt) is not int or not 0 <= attempt <= 60:
@@ -677,7 +679,9 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                    "node_uuid": execution["node_uuid"]}
         request_id = data.get("collection_request_id")
         transfer_id = data.get("collection_transfer_id")
+        collection_error = str(data.get("collection_error") or "")[:500]
         pending = False
+        collection_failed = False
         try:
             if request_id:
                 receipt = deps.get_node_operation_result(execution["actor_context"], request_id)
@@ -687,7 +691,9 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                     plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
                         transfer_id=transfer_id, receipts=receipt["result"]["data"]["receipts"])
                 else:
-                    raise RuntimeError("节点产物上传失败")
+                    raise RuntimeError(
+                        f"节点产物上传失败: {str(receipt.get('error') or '')[:300]}".strip()
+                    )
             else:
                 from .services.docker_spec import sanitize_workspace_id
 
@@ -700,18 +706,26 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                     request_id, transfer_id = dispatched["request_id"], plan["transfer_id"]
                     pending = True
         except Exception as exc:
+            collection_error = str(exc)[:500]
             Log.warning(
                 f"[training-runner-docker] 产物收集未完成 handle={exec_handle_id} "
-                f"error={type(exc).__name__} detail={str(exc)[:500]}"
+                f"error={type(exc).__name__} detail={collection_error}"
             )
             pending = True
             request_id, transfer_id = None, None
         if pending and attempt < 60:
             plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
                 {**data, "collection_attempt": attempt + 1,
-                 "collection_request_id": request_id, "collection_transfer_id": transfer_id}, delay_seconds=10,
+                 "collection_request_id": request_id, "collection_transfer_id": transfer_id,
+                 "collection_error": collection_error}, delay_seconds=10,
                 idempotency_key=f"runner-docker-collect:{exec_handle_id}:{attempt + 1}")
             return {"cleaned": False, "exec_handle_id": exec_handle_id}
+        if pending:
+            # 收集最终失败时保留工作目录，供用户从详情页重新收集。
+            collection_failed = True
+            retain_artifacts = True
+            if not collection_error:
+                collection_error = "产物收集超时，请检查节点工作目录与对象存储"
     cleaned = do_cleanup(exec_handle_id, retain_artifacts, deps)
     if cleaned and execution and execution.get("gang_id"):
         from .services.gang_network import remove_network_if_empty
@@ -722,9 +736,12 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
         )
         if type(member) is dict and member.get("gang_id") == execution["gang_id"]:
             remove_network_if_empty(network_deps, member["network_owner_node"], execution["gang_id"])
-    if cleaned and not retain_artifacts and execution and execution.get("collect_artifacts") is True:
+    if cleaned and execution and execution.get("collect_artifacts") is True and (
+        not retain_artifacts or collection_failed
+    ):
         plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done",
-            job_id=execution["job_id"], exec_handle_id=exec_handle_id, node_uuid=execution["node_uuid"])
+            job_id=execution["job_id"], exec_handle_id=exec_handle_id, node_uuid=execution["node_uuid"],
+            reason=collection_error)
     _delete_secret_redactions(plugin, exec_handle_id)
     return {"cleaned": cleaned, "exec_handle_id": exec_handle_id}
 

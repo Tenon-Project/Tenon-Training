@@ -195,11 +195,14 @@ interface Props {
   active?: boolean
   /** 后端返回的任务状态，用于活跃态兜底判断。 */
   jobState?: string
+  /** CPU-only 任务没有加速器采样，空态文案不能暗示「未在受管节点运行」。 */
+  cpuOnly?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   active: false,
   jobState: '',
+  cpuOnly: false,
 })
 
 const { t } = useTrainingI18n()
@@ -235,6 +238,12 @@ const emptyMessage = computed(() => {
     return t(
       'training_core.jobDetail.resourceCharts.emptyRunning',
       '任务运行中，正在等待第一批资源采样',
+    )
+  }
+  if (props.cpuOnly) {
+    return t(
+      'training_core.jobDetail.resourceCharts.emptyCpu',
+      '该 CPU 任务暂无资源采样，请确认任务已分配到节点且采样未过保留期',
     )
   }
   return t(

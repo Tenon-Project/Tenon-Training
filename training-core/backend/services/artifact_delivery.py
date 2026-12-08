@@ -78,6 +78,48 @@ def output_results(job: TrainingJobDTO) -> list[dict[str, object]]:
             for output in outputs]
 
 
+def api_retry_artifact_collection(actor: ActorContext, job_id: str) -> dict:
+    """重新触发已完成任务的产物收集。
+
+    仅重置当前 attempt 的收集状态并置 ``artifact_cleanup_pending``，
+    由 Runner 的周期恢复任务重新走 prepare/collect/finish；不重跑训练本身。
+
+    Args:
+        actor: 调用者上下文（项目成员校验在 ``get_job`` 内完成）。
+        job_id: 任务 ID。
+
+    Returns:
+        触发结果。
+
+    Raises:
+        Conflict: 任务未完成、无失败项或执行记录缺失时抛出。
+    """
+    from .job_query import get_job
+
+    job = get_job(actor, job_id)
+    if job.state != 'completed':
+        raise Conflict('只有已完成任务的产物收集可以重试')
+    attempt = _attempt(_data(), job)
+    if attempt is None:
+        raise Conflict('任务执行记录不存在，无法重试产物收集')
+    collection = attempt.fields['artifact_delivery_json'] or {}
+    results = collection.get('results') or {}
+    outputs = parse_artifact_outputs(job.repro_bundle.get('artifact_outputs', []))
+    if outputs and all(
+        isinstance(results.get(output.name), dict)
+        and results[output.name].get('status') == 'ready'
+        for output in outputs
+    ):
+        raise Conflict('当前产物均已收集完成，无需重试')
+    with _data().transaction() as transaction:
+        transaction.repository('TrainingJobAttempt').update(
+            RecordKey(attempt.key.id),
+            UpdateRecord({'artifact_delivery_json': {}, 'artifact_cleanup_pending': True}),
+            expected_version=attempt.version,
+        )
+    return {'retried': True, 'job_id': str(job.id)}
+
+
 def _prefix(job: TrainingJobDTO, attempt_id: str) -> str:
     return f'artifacts/{job.project_id}/{job.id}/{attempt_id}'
 
@@ -182,7 +224,10 @@ def api_finish_runner_artifacts(
     for index, receipt in enumerate(receipts):
         if type(receipt) is not dict or type(receipt.get('index')) is not int or receipt['index'] != index:
             raise ValidationError('产物回执顺序无效')
-        if receipt.get('status') in ('missing', 'failed') and set(receipt) == {'index', 'status'}:
+        if receipt.get('status') in ('missing', 'failed') and set(receipt) <= {'index', 'status', 'detail'}:
+            detail = receipt.get('detail')
+            if detail is not None and (type(detail) is not str or len(detail) > 500):
+                raise ValidationError('产物失败原因无效')
             continue
         if (
             set(receipt) != {'index', 'status', 'sha256', 'size_bytes'} or receipt.get('status') != 'uploaded'
@@ -233,6 +278,9 @@ def api_finish_runner_artifacts(
                 results[output.name] = {'status': 'ready', 'artifact_id': artifact['id']}
             else:
                 results[output.name] = {'status': receipt['status']}
+                detail = str(receipt.get('detail') or '').strip()
+                if detail:
+                    results[output.name]['detail'] = detail[:500]
         transaction.repository('TrainingJobAttempt').update(
             RecordKey(attempt.key.id),
             UpdateRecord({'artifact_delivery_json': {'transfer_id': transfer_id, 'results': results}}),
@@ -284,10 +332,14 @@ def api_runner_artifact_recovery() -> dict:
 
 
 @caller_required(*RUNNERS)
-def api_runner_artifact_cleanup_done(*, job_id: str, exec_handle_id: str, node_uuid: str) -> dict:
+def api_runner_artifact_cleanup_done(
+    *, job_id: str, exec_handle_id: str, node_uuid: str, reason: str = '',
+) -> dict:
     job = _runner_job(job_id, exec_handle_id, node_uuid)
     if job.state not in _TERMINAL:
         raise Conflict('任务尚未结束')
+    if type(reason) is not str or len(reason) > 500:
+        raise ValidationError('产物收集失败原因无效')
     attempt = _attempt(_data(), job)
     if attempt is not None and attempt.fields['artifact_cleanup_pending']:
         collection = dict(attempt.fields['artifact_delivery_json'])
@@ -298,7 +350,14 @@ def api_runner_artifact_cleanup_done(*, job_id: str, exec_handle_id: str, node_u
             prefix = _prefix(job, str(attempt.key.id))
             for output in outputs:
                 storage.delete(_transfer_key(prefix, transfer_id, output.name))
-            collection['results'] = {output.name: {'status': 'failed'} for output in outputs}
+            detail = reason.strip()
+            collection['results'] = {
+                output.name: (
+                    {'status': 'failed', 'detail': detail}
+                    if detail else {'status': 'failed'}
+                )
+                for output in outputs
+            }
         _data().repository('TrainingJobAttempt').update(
             RecordKey(attempt.key.id), UpdateRecord({
                 'artifact_cleanup_pending': False, 'artifact_delivery_json': collection,

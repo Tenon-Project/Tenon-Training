@@ -61,7 +61,13 @@ def test_direct_llm_call_generates_name_and_marks_source(monkeypatch):
         text='YOLOv8 标签映射修复验证',
         error='',
     )
-    plugin.ctx.llm = SimpleNamespace(text=lambda **_kwargs: loaded)
+    llm_kwargs = {}
+
+    def fake_text(**kwargs):
+        llm_kwargs.update(kwargs)
+        return loaded
+
+    plugin.ctx.llm = SimpleNamespace(text=fake_text)
 
     job_id = 'a' * 32
     monkeypatch.setattr(
@@ -75,6 +81,7 @@ def test_direct_llm_call_generates_name_and_marks_source(monkeypatch):
     result = generate_job_name_handler({'job_id': job_id})
     assert result['updated'] is True
     assert result['length'] == len('YOLOv8 标签映射修复验证')
+    assert llm_kwargs['timeout_seconds'] == 60
 
 
 @pytest.mark.parametrize('failure', [

@@ -30,8 +30,8 @@
             <strong v-if="!props.loading" class="project-overview__stat-value project-overview__stat-value--desktop">{{ stat.value }}</strong>
             <strong v-if="!props.loading" class="project-overview__stat-value project-overview__stat-value--mobile">{{ stat.mobileValue }}</strong>
             <span v-else class="project-overview__stat-skeleton" aria-hidden="true" />
-            <small class="project-overview__stat-note--desktop" :title="stat.note">{{ stat.note }}</small>
-            <small class="project-overview__stat-note--mobile" :title="stat.mobileNote">{{ stat.mobileNote }}</small>
+            <small v-if="!props.loading" class="project-overview__stat-note--desktop" :title="stat.note">{{ stat.note }}</small>
+            <small v-if="!props.loading" class="project-overview__stat-note--mobile" :title="stat.mobileNote">{{ stat.mobileNote }}</small>
           </div>
         </article>
       </div>

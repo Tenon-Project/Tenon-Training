@@ -458,7 +458,7 @@ def _coerce_payload(event_payload) -> dict:
 def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, object]:
     data = dict(payload or {})
     if set(data) - {"exec_handle_id", "retain_artifacts", "redactions_only", "collection_attempt",
-                    "collection_request_id", "collection_transfer_id"}:
+                    "collection_request_id", "collection_transfer_id", "collection_error"}:
         raise ValueError("cleanup payload 包含未知字段")
     handle = data.get("exec_handle_id")
     retain = data.get("retain_artifacts", False)
@@ -476,6 +476,8 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
 
     deps = _build_lifecycle_deps(plugin, {})
     execution = state_cache.load_exec_state(handle)
+    collection_error = ""
+    collection_failed = False
     if execution and execution.get("collect_artifacts") is True and execution.get("last_known_state") == "completed":
         attempt = data.get("collection_attempt", 0)
         if type(attempt) is not int or not 0 <= attempt <= 60:
@@ -483,6 +485,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
         binding = {"job_id": execution["job_id"], "exec_handle_id": handle, "node_uuid": execution["node_uuid"]}
         request_id = data.get("collection_request_id")
         transfer_id = data.get("collection_transfer_id")
+        collection_error = str(data.get("collection_error") or "")[:500]
         pending = False
         try:
             if request_id:
@@ -493,7 +496,9 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                     plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
                         transfer_id=transfer_id, receipts=receipt["result"]["receipts"])
                 else:
-                    raise RuntimeError("节点产物上传失败")
+                    raise RuntimeError(
+                        f"节点产物上传失败: {str(receipt.get('error') or '')[:300]}".strip()
+                    )
             else:
                 plan = plugin.call_plugin_api("training-core", "training.artifacts.prepare", **binding)
                 pending = plan.get("pending") is True
@@ -504,19 +509,32 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                     request_id, transfer_id = dispatched["request_id"], plan["transfer_id"]
                     pending = True
         except Exception as exc:
-            Log.warning(f"[training-runner-venv] 产物收集未完成 handle={handle} error={type(exc).__name__}")
+            collection_error = str(exc)[:500]
+            Log.warning(
+                f"[training-runner-venv] 产物收集未完成 handle={handle} "
+                f"error={type(exc).__name__} detail={collection_error}"
+            )
             pending = True
             request_id, transfer_id = None, None
         if pending and attempt < 60:
             plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
                 {**data, "collection_attempt": attempt + 1,
-                 "collection_request_id": request_id, "collection_transfer_id": transfer_id}, delay_seconds=10,
+                 "collection_request_id": request_id, "collection_transfer_id": transfer_id,
+                 "collection_error": collection_error}, delay_seconds=10,
                 idempotency_key=f"runner-venv-collect:{handle}:{attempt + 1}")
             return {"cleaned": False, "exec_handle_id": handle}
+        if pending:
+            collection_failed = True
+            retain = True
+            if not collection_error:
+                collection_error = "产物收集超时，请检查节点工作目录与对象存储"
     cleaned = do_cleanup(handle, retain, deps)
-    if cleaned and not retain and execution and execution.get("collect_artifacts") is True:
+    if cleaned and execution and execution.get("collect_artifacts") is True and (
+        not retain or collection_failed
+    ):
         plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done",
-            job_id=execution["job_id"], exec_handle_id=handle, node_uuid=execution["node_uuid"])
+            job_id=execution["job_id"], exec_handle_id=handle, node_uuid=execution["node_uuid"],
+            reason=collection_error)
     _delete_secret_redactions(plugin, handle)
     return {"cleaned": cleaned, "exec_handle_id": handle}
 

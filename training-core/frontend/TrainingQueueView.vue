@@ -1512,6 +1512,7 @@ onBeforeUnmount(() => {
 
 .training-queue-view__mobile-card-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
@@ -1519,8 +1520,13 @@ onBeforeUnmount(() => {
   padding-bottom: 8px;
 }
 
+.training-queue-view__mobile-card-title > .d-flex {
+  flex: 0 0 auto;
+}
+
 .training-queue-view__mobile-card-identity {
   display: flex;
+  flex: 1 1 240px;
   align-items: flex-start;
   gap: 10px;
   min-width: 0;
@@ -1860,11 +1866,11 @@ onBeforeUnmount(() => {
   }
 
   .training-queue-view__summary {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1px;
     border: 1px solid rgba(var(--v-border-color), 0.16);
     border-radius: 8px;
-    background: rgb(var(--v-theme-surface));
+    background: rgba(var(--v-border-color), 0.16);
     overflow: hidden;
   }
 
@@ -1874,10 +1880,8 @@ onBeforeUnmount(() => {
     justify-items: center;
     gap: 2px;
     border: 0;
-    border-right: 1px solid rgba(var(--v-border-color), 0.14);
-    border-top: 0;
     border-radius: 0;
-    background: transparent;
+    background: rgb(var(--v-theme-surface));
     padding: 10px 4px;
     text-align: center;
   }

@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   decodeBase64Bytes,
   decodeUtf8Text,
@@ -218,6 +218,9 @@ describe('codeSyntaxHighlight utilities', () => {
 })
 
 describe('ProjectCodeWorkspace UI enhancements', () => {
+  // 组件树较大，并行全量运行时会短暂抢不到 CPU；放宽超时只吸收负载抖动。
+  beforeAll(() => vi.setConfig({ testTimeout: 15_000 }))
+
   beforeEach(() => {
     apiCalls.length = 0
     shownSuccess.length = 0

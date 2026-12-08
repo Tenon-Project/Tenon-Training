@@ -107,7 +107,7 @@
               :can-manage-project="canManageProject"
               :can-create-experiment="canCreateExperiment"
               :can-submit-job="canSubmitJob && Boolean(submitExperimentId)"
-              :loading="loadingProject"
+              :loading="loadingProject || overviewLoading"
               @open-experiment="openExperiment"
               @open-job="openJob"
               @open-code="openCodeManager"
@@ -365,6 +365,8 @@ function refreshCodeSummary(id: string): void {
   if (canOpenCode.value && sameUuid(id, projectId.value)) void summary.loadCode()
 }
 const loadingProject = ref(false)
+/** 概览统计与最近活动是否仍在加载；避免把「未就绪」误显示成「暂无读取权限」。 */
+const overviewLoading = ref(true)
 const creatingExp = ref(false)
 const creatingExpLoading = ref(false)
 const confirmDelete = ref(false)
@@ -591,7 +593,10 @@ function changeJobPage(value: ProjectActivityOptions): void {
 
 async function load(retainProject = false) {
   const pid = projectId.value
-  if (destroyed || !pid) return
+  if (destroyed || !pid) {
+    overviewLoading.value = false
+    return
+  }
   projectReadController?.abort()
   const generation = ++projectReadGeneration, controller = new AbortController()
   projectReadController = controller
@@ -599,6 +604,7 @@ async function load(retainProject = false) {
   const current = () => !destroyed && generation === projectReadGeneration && pid === projectId.value
     && permissions.every((value, index) => value === [canReadExperiments.value, canReadJobs.value, canReadDatasets.value][index])
   loadingProject.value = true
+  overviewLoading.value = true
   loadError.value = ''
   if (retainProject !== true || !project.value || !sameUuid(project.value.id, pid)) {
     project.value = null
@@ -615,8 +621,7 @@ async function load(retainProject = false) {
     if (!proj || !sameUuid(proj.id, pid)) throw new Error('Invalid project scope')
     project.value = proj
     const expOptions = activeTab.value === 'experiments' ? parseProjectActivityQuery(route.query, 'experiments') : { page: 1, pageSize: experimentPage.pageSize.value, sortBy: '', descending: false }
-    void experimentPage.load(expOptions.page, expOptions.pageSize, expOptions.sortBy, expOptions.descending)
-    void loadOverviewResources(pid, current)
+    void loadOverviewResources(pid, current, expOptions)
   } catch (err: unknown) {
     if (!current()) return
     project.value = null
@@ -626,34 +631,39 @@ async function load(retainProject = false) {
   }
 }
 
-async function loadOverviewResources(pid: string, current: () => boolean) {
-  const codeRequest = summary.loadCode()
-  const memberRequest = summary.loadMembers()
-  const jobOptions = activeTab.value === 'jobs' ? parseProjectActivityQuery(route.query, 'jobs') : { page: 1, pageSize: jobPage.pageSize.value, sortBy: '', descending: false }
-  const jobRequest = jobPage.load(jobOptions.page, jobOptions.pageSize, jobOptions.sortBy, jobOptions.descending)
-  const datasetRequest = canReadDatasets.value
-    ? loadDatasetList(apiCall, pid, current).then(datasets => datasets.reduce((total, dataset) => total + dataset.version_count, 0))
-      .then((count) => ({ count, error: null as unknown }))
-      .catch((error: unknown) => ({ count: null, error }))
-    : Promise.resolve({ count: null, error: null as unknown })
-  const [, , , datasetList] = await Promise.all([
-    codeRequest,
-    memberRequest,
-    jobRequest,
-    datasetRequest,
-  ])
-  if (!current()) return
-  if (!canReadDatasets.value || trainingApiErrorStatus(datasetList.error) === 403) {
-    datasetVersionCount.value = null
-    datasetReadState.value = 'forbidden'
-  } else if (datasetList.error) {
-    datasetVersionCount.value = null
-    datasetReadState.value = 'error'
-  } else {
-    datasetVersionCount.value = datasetList.count
-    datasetReadState.value = 'available'
+async function loadOverviewResources(pid: string, current: () => boolean, expOptions: ProjectActivityOptions) {
+  try {
+    const codeRequest = summary.loadCode()
+    const memberRequest = summary.loadMembers()
+    const experimentRequest = experimentPage.load(expOptions.page, expOptions.pageSize, expOptions.sortBy, expOptions.descending)
+    const jobOptions = activeTab.value === 'jobs' ? parseProjectActivityQuery(route.query, 'jobs') : { page: 1, pageSize: jobPage.pageSize.value, sortBy: '', descending: false }
+    const jobRequest = jobPage.load(jobOptions.page, jobOptions.pageSize, jobOptions.sortBy, jobOptions.descending)
+    const datasetRequest = canReadDatasets.value
+      ? loadDatasetList(apiCall, pid, current).then(datasets => datasets.reduce((total, dataset) => total + dataset.version_count, 0))
+        .then((count) => ({ count, error: null as unknown }))
+        .catch((error: unknown) => ({ count: null, error }))
+      : Promise.resolve({ count: null, error: null as unknown })
+    const [, , , , datasetList] = await Promise.all([
+      codeRequest,
+      memberRequest,
+      experimentRequest,
+      jobRequest,
+      datasetRequest,
+    ])
+    if (!current()) return
+    if (!canReadDatasets.value || trainingApiErrorStatus(datasetList.error) === 403) {
+      datasetVersionCount.value = null
+      datasetReadState.value = 'forbidden'
+    } else if (datasetList.error) {
+      datasetVersionCount.value = null
+      datasetReadState.value = 'error'
+    } else {
+      datasetVersionCount.value = datasetList.count
+      datasetReadState.value = 'available'
+    }
+  } finally {
+    if (current()) overviewLoading.value = false
   }
-
 }
 
 function updateResourcePoolBinding(binding: ProjectResourcePoolBinding | null): void {

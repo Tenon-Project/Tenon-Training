@@ -240,3 +240,90 @@ def test_finish_is_idempotent_on_replay(monkeypatch) -> None:
 
     assert first['finished'] is True
     assert second['finished'] is True
+
+
+def test_finish_persists_failure_detail_for_user_display(monkeypatch) -> None:
+    """失败回执的 detail 必须落库并随 output_results 返回。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[('best.pt', 'best.pt', 'model', True)],
+    )
+    delivery = _wire(monkeypatch, _Storage())
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+
+    delivery.api_finish_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+        transfer_id=plan['transfer_id'],
+        receipts=[{'index': 0, 'status': 'failed', 'detail': '节点磁盘只读'}],
+    )
+
+    dto = delivery._runner_job(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+    assert delivery.output_results(dto)[0]['detail'] == '节点磁盘只读'
+
+
+def test_cleanup_done_records_collection_failure_reason(monkeypatch) -> None:
+    """放弃收集时也要把原因写进产物结果，供详情页展示与重试判断。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[('best.pt', 'best.pt', 'model', True)],
+    )
+    delivery = _wire(monkeypatch, _Storage())
+    delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+    F.get_model('TrainingJobAttempt').objects.filter(job_id=job.id).update(
+        artifact_cleanup_pending=True,
+    )
+
+    delivery.api_runner_artifact_cleanup_done(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+        reason='节点产物上传失败: HTTP 503',
+    )
+
+    dto = delivery._runner_job(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+    result = delivery.output_results(dto)[0]
+    assert result['status'] == 'failed'
+    assert result['detail'] == '节点产物上传失败: HTTP 503'
+
+
+def test_retry_artifact_collection_resets_failed_results(monkeypatch) -> None:
+    """失败后重试应清空结果并重新进入 Runner 恢复队列。"""
+    job, handle, node_uuid = _runner_job(
+        outputs=[('best.pt', 'best.pt', 'model', True)],
+    )
+    delivery = _wire(monkeypatch, _Storage())
+    plan = delivery.api_prepare_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+    )
+    delivery.api_finish_runner_artifacts(
+        job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid,
+        transfer_id=plan['transfer_id'],
+        receipts=[{'index': 0, 'status': 'failed', 'detail': '文件不存在'}],
+    )
+
+    result = delivery.api_retry_artifact_collection(F.actor(7401), str(job.id))
+
+    assert result == {'retried': True, 'job_id': str(job.id)}
+    attempt = F.get_model('TrainingJobAttempt').objects.get(job_id=job.id)
+    assert attempt.artifact_delivery_json == {}
+    assert attempt.artifact_cleanup_pending is True
+
+
+def test_retry_artifact_collection_rejects_fully_collected_job(monkeypatch) -> None:
+    """全部产物已就绪时不应允许重复收集。"""
+    from backend.exceptions import Conflict
+
+    job, _handle, _node_uuid = _runner_job(
+        outputs=[('results.csv', 'results.csv', 'metric', False)],
+    )
+    F.get_model('TrainingJobAttempt').objects.filter(job_id=job.id).update(
+        artifact_delivery_json={'results': {'results.csv': {'status': 'ready'}}},
+    )
+    delivery = _wire(monkeypatch, _Storage())
+
+    with pytest.raises(Conflict, match='均已收集完成'):
+        delivery.api_retry_artifact_collection(F.actor(7401), str(job.id))

@@ -7,6 +7,8 @@ export interface ManagedRepositoryOperation {
   state: ManagedRepositoryState
   error_code: string
   version: number
+  attempts: number
+  updated_at: string
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -20,7 +22,7 @@ function exact(value: unknown, keys: readonly string[]): Record<string, unknown>
 }
 
 export function parseManagedRepositoryOperation(value: unknown, projectId: string, operationId?: string): ManagedRepositoryOperation {
-  const row = exact(value, ['id', 'project_id', 'repository_id', 'name', 'state', 'error_code', 'version'])
+  const row = exact(value, ['id', 'project_id', 'repository_id', 'name', 'state', 'error_code', 'version', 'attempts', 'updated_at'])
   if (row.project_id !== projectId || typeof row.id !== 'string' || !uuid.test(row.id)
     || (operationId !== undefined && row.id !== operationId)
     || typeof row.repository_id !== 'string' || !uuid.test(row.repository_id)
@@ -28,6 +30,8 @@ export function parseManagedRepositoryOperation(value: unknown, projectId: strin
     || typeof row.state !== 'string' || !states.includes(row.state)
     || typeof row.error_code !== 'string' || !errors.includes(row.error_code)
     || (row.state === 'failed' ? !row.error_code : Boolean(row.error_code))
+    || typeof row.attempts !== 'number' || !Number.isSafeInteger(row.attempts) || row.attempts < 0 || row.attempts > 1000
+    || typeof row.updated_at !== 'string' || Number.isNaN(Date.parse(row.updated_at))
     || typeof row.version !== 'number' || !Number.isSafeInteger(row.version) || row.version < 1) throw new Error('Invalid repository operation')
   return row as unknown as ManagedRepositoryOperation
 }

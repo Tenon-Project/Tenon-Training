@@ -122,6 +122,7 @@ export const trainingEndpoints = {
     resolveDiagnosis: (jobId: string, code: string): string => path('jobs', jobId, 'diagnostics', code, 'resolve'),
     replayCleanupDiagnosis: (jobId: string, code: string): string => path('jobs', jobId, 'diagnostics', code, 'cleanup-replay'),
     artifacts: (jobId: string): string => path('jobs', jobId, 'artifacts'),
+    retryArtifactCollection: (jobId: string): string => path('jobs', jobId, 'artifacts', 'retry'),
     checkpoints: (jobId: string): string => path('jobs', jobId, 'checkpoints'),
     modelVersions: (jobId: string): string => path('jobs', jobId, 'model-versions'),
     cancel: (jobId: string): string => path('jobs', jobId, 'cancel'),

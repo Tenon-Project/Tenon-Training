@@ -1188,6 +1188,8 @@
       },
       "artifacts": {
         "declaredOutputs": "预期输出产物",
+        "retryCollection": "重新收集",
+        "retrySubmitted": "已提交重新收集，稍后刷新查看结果",
         "empty": "暂无产出物",
         "loadFailed": "无法加载产出物，请重试",
         "headers": {
@@ -1341,6 +1343,7 @@
         "interval": "采样粒度",
         "refresh": "刷新",
         "emptyRunning": "任务运行中，正在等待第一批资源采样",
+        "emptyCpu": "该 CPU 任务暂无资源采样，请确认任务已分配到节点且采样未过保留期",
         "empty": "该任务没有可用的资源采样，可能未在受管节点上运行或采样数据已过保留期",
         "errors": {
           "loadFailed": "无法加载资源曲线，请重试"
@@ -4927,6 +4930,7 @@
       "operations": {
         "title": "仓库创建记录",
         "empty": "暂无创建记录",
+        "progress": "第 {count} 次尝试 · 最近进展 {time}",
         "loadFailed": "创建记录加载失败，请重试。",
         "retryFailed": "重试提交失败，请稍后重试。",
         "states": {

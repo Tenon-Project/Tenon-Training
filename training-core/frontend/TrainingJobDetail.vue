@@ -409,29 +409,13 @@
         </div>
       </v-window-item>
       <v-window-item v-if="canReadArtifacts" value="artifacts" :transition="false" :reverse-transition="false">
-        <v-card v-if="job?.artifact_outputs?.length" variant="outlined" class="training-job-detail__surface-card mb-4">
-          <v-card-title class="training-job-detail__card-heading training-job-detail__card-heading--compact">
-            <span class="training-job-detail__card-heading-title">
-              <v-icon icon="mdi-export-variant" size="18" class="training-job-detail__card-heading-icon" />
-              <span>{{ t('training_core.jobDetail.artifacts.declaredOutputs', '声明产物输出') }}</span>
-            </span>
-            <v-chip size="x-small" variant="tonal" color="grey">{{ job.artifact_outputs.length }}</v-chip>
-          </v-card-title>
-          <v-divider />
-          <v-list density="compact" class="training-job-detail__output-list py-0">
-            <v-list-item v-for="output in job.artifact_outputs" :key="output.name" class="training-job-detail__output-item">
-              <template #title>
-                <span class="font-weight-medium">{{ output.name }}</span>
-              </template>
-              <template #subtitle>
-                <code class="training-job-detail__path-code">{{ output.path }}</code>
-              </template>
-              <template #append>
-                <v-chip size="small" variant="tonal" :color="artifactOutputStatusColor(output.status)">{{ t(`training_core.artifactDelivery.status.${output.status}`) }}</v-chip>
-              </template>
-            </v-list-item>
-          </v-list>
-        </v-card>
+        <JobDeclaredOutputs
+          v-if="job?.artifact_outputs?.length"
+          :outputs="job.artifact_outputs"
+          :can-retry="canRetryArtifactCollection"
+          :busy="retryArtifactCollectionBusy"
+          @retry="retryArtifactCollection"
+        />
         <v-progress-linear v-if="artifactLoading" height="2" indeterminate color="primary" :aria-label="t('training_core.common.loading', '加载中...')" class="mb-3" />
         <v-alert v-if="artifactLoadError" type="warning" variant="tonal" density="compact" rounded="lg" class="mb-3">
           {{ resultListError('artifacts') }}
@@ -490,6 +474,7 @@
         <JobResourceCharts
           :job-id="jobId"
           :job-state="job.state"
+          :cpu-only="job.gpu_request?.kind === 'cpu' || job.gpu_request?.vendor === 'cpu'"
         />
       </v-window-item>
     </v-window>
@@ -574,6 +559,7 @@ import { useRoute, useRouter } from 'vue-router'
 import JobLifecycleRail from './components/JobLifecycleRail.vue'
 import JobDetailHeader from './components/JobDetailHeader.vue'
 import JobArtifactsTable from './components/JobArtifactsTable.vue'
+import JobDeclaredOutputs from './components/JobDeclaredOutputs.vue'
 import JobCheckpointsTable from './components/JobCheckpointsTable.vue'
 import type { JobArtifactItem as ArtifactItem, JobCheckpointItem as CheckpointItem } from './types/jobResults.ts'
 import LogTail from './components/LogTail.vue'
@@ -845,6 +831,12 @@ const canCancelJob = computed(() => hasPermission('plugin.training-core.job.canc
 const canReadArtifacts = computed(() => hasPermission('plugin.training-core.artifact.read'))
 const canWriteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.write'))
 const canDeleteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.delete'))
+const retryArtifactCollectionBusy = ref(false)
+const canRetryArtifactCollection = computed(() => (
+  canWriteArtifacts.value
+  && job.value?.state === 'completed'
+  && Boolean(job.value.artifact_outputs?.some(output => output.status === 'failed' || output.status === 'missing'))
+))
 const canReadModels = computed(() => hasPermission('plugin.training-core.model.read'))
 const { downloadingArtifactId, deletingArtifactId, markingCheckpointId, busy: artifactActionBusy,
   onDeleteArtifact, onDownloadArtifact, onMarkCheckpoint } = useJobArtifactActions({
@@ -1566,15 +1558,6 @@ function timelineStatusColor(status: string | null | undefined): string {
   return 'grey'
 }
 
-function artifactOutputStatusColor(status: string | null | undefined): string {
-  const key = String(status || '')
-  if (key === 'uploaded' || key === 'completed' || key === 'available') return 'success'
-  if (key === 'uploading' || key === 'pending') return 'primary'
-  if (key === 'failed' || key === 'error') return 'error'
-  if (key === 'missing' || key === 'skipped') return 'warning'
-  return 'grey'
-}
-
 function modelStatusColor(value: string | null | undefined): string {
   const key = String(value || 'draft')
   if (key === 'published' || key === 'approved') return 'success'
@@ -1787,6 +1770,22 @@ function loadArtifactResults(signal?: AbortSignal): Promise<void> {
     c => c.get<ListResponse<ArtifactItem>>(trainingEndpoints.jobs.artifacts(currentJobId), { signal }),
     { silent: true },
   ), signal)
+}
+
+/** 触发 Runner 重新收集已完成任务的产物；成功后延迟刷新一次详情。 */
+async function retryArtifactCollection(): Promise<void> {
+  const current = job.value
+  if (!current || retryArtifactCollectionBusy.value) return
+  retryArtifactCollectionBusy.value = true
+  try {
+    await apiCall(c => c.post(trainingEndpoints.jobs.retryArtifactCollection(current.id), {}))
+    showSuccess(t('training_core.jobDetail.artifacts.retrySubmitted', '已提交重新收集，稍后刷新查看结果'))
+    window.setTimeout(() => { void load({ reschedule: true }) }, 8000)
+  } catch {
+    // apiCall 已向用户提示错误，这里只负责结束忙碌状态。
+  } finally {
+    retryArtifactCollectionBusy.value = false
+  }
 }
 
 function loadCheckpointResults(signal?: AbortSignal): Promise<void> {

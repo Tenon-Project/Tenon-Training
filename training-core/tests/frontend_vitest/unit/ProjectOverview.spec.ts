@@ -90,6 +90,19 @@ describe('ProjectOverview', () => {
     expect(wrapper.text()).not.toContain('training_core.projectDetail.overview.members.noPermission')
     wrapper.unmount()
   })
+  it('概览资源未就绪时显示加载态而不是暂无读取权限', () => {
+    const wrapper = mountOverview({
+      loading: true,
+      experimentReadState: 'forbidden',
+      jobReadState: 'forbidden',
+      datasetReadState: 'forbidden',
+    })
+    expect(wrapper.findAll('.project-overview__stat-skeleton').length).toBeGreaterThan(0)
+    expect(wrapper.text()).not.toContain('training_core.projectDetail.overview.stats.experiments.noPermission')
+    expect(wrapper.text()).not.toContain('training_core.projectDetail.overview.stats.jobs.noPermission')
+    expect(wrapper.text()).not.toContain('training_core.projectDetail.overview.stats.datasets.noPermission')
+    wrapper.unmount()
+  })
   it('代码入口只承诺打开代码页，读取中不触发导航', async () => {
     const wrapper = mountOverview({ canOpenCode: true })
     expect(wrapper.text()).not.toContain('编辑代码')

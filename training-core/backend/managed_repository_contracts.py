@@ -191,4 +191,5 @@ class ManagedRepositoryOperation:
     def public(self) -> dict[str, object]:
         return {'id': self.id, 'project_id': self.project_id, 'repository_id': self.repository_id,
             'name': self.name, 'state': 'syncing' if self.state == 'queued' and self.remote is not None else self.state,
-            'error_code': self.error_code, 'version': self.version}
+            'error_code': self.error_code, 'version': self.version, 'attempts': self.attempts,
+            'updated_at': self.updated_at.isoformat()}

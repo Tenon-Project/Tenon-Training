@@ -1188,6 +1188,8 @@
       },
       "artifacts": {
         "declaredOutputs": "Expected Outputs",
+        "retryCollection": "Retry collection",
+        "retrySubmitted": "Re-collection submitted. Refresh shortly to see the result.",
         "empty": "No artifacts",
         "loadFailed": "Could not load artifacts. Try again.",
         "headers": {
@@ -1341,6 +1343,7 @@
         "interval": "Interval",
         "refresh": "Refresh",
         "emptyRunning": "The job is running. Waiting for the first resource samples.",
+        "emptyCpu": "No resource samples for this CPU job. Confirm it was assigned to a node and the samples have not expired.",
         "empty": "No resource samples are available. The job may not have run on a managed node, or the samples have expired.",
         "errors": {
           "loadFailed": "Unable to load resource charts. Please retry."
@@ -4927,6 +4930,7 @@
       "operations": {
         "title": "Repository creation records",
         "empty": "No creation records yet",
+        "progress": "Attempt {count} · last progress {time}",
         "loadFailed": "Could not load creation records. Please retry.",
         "retryFailed": "Retry submission failed. Please retry later.",
         "states": {
