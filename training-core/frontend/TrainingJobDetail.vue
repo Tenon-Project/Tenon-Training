@@ -654,6 +654,7 @@ interface TrainingJobDetailItem {
   dataset_version_labels?: Array<string | null>
   code_snapshot_label?: string | null
   code_snapshot_id?: string | null
+  name?: string | null
   entrypoint?: string | null
   args?: string[]
   env_vars?: Record<string, unknown>
@@ -863,6 +864,8 @@ const { stopDialog, archiveDialog, cloneDialog, cancelling, archiving, retrying,
   reload: load, navigate: path => router.push(path),
 })
 const jobDisplayName = computed(() => {
+  const name = String(job.value?.name || '').trim()
+  if (name) return name
   const entrypoint = String(job.value?.entrypoint || '').trim()
   if (!entrypoint) return t('training_core.jobDetail.title', '训练任务')
   const configMatch = entrypoint.match(/(?:^|\s)(?:--config|-c)(?:=|\s+)([^\s]+)/)
