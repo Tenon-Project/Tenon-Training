@@ -700,7 +700,10 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                     request_id, transfer_id = dispatched["request_id"], plan["transfer_id"]
                     pending = True
         except Exception as exc:
-            Log.warning(f"[training-runner-docker] 产物收集未完成 handle={exec_handle_id} error={type(exc).__name__}")
+            Log.warning(
+                f"[training-runner-docker] 产物收集未完成 handle={exec_handle_id} "
+                f"error={type(exc).__name__} detail={str(exc)[:500]}"
+            )
             pending = True
             request_id, transfer_id = None, None
         if pending and attempt < 60:
