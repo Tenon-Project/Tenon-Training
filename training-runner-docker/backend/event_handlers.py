@@ -1074,6 +1074,7 @@ def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
             for endpoint in (job_spec_payload.get('service_endpoints') or ())
             if isinstance(endpoint, Mapping)
         ),
+        submitted_by_user_id=int(job_spec_payload.get('submitted_by_user_id') or 0),
     )
     return job_spec, allocation
 
@@ -1120,20 +1121,82 @@ def _unwrap_docker_data(result) -> dict:
     return dict(result)
 
 
-def _unwrap_docker_logs(result) -> dict:
-    if not isinstance(result, Mapping):
-        raise ValueError("Docker 日志响应必须是对象")
-    data = result.get("data")
-    source = data if isinstance(data, Mapping) else result
-    if set(source) != {"stdout_base64", "stderr_base64", "stdout_has_more", "stderr_has_more"}:
-        raise ValueError("节点不支持 Docker 日志字节传输")
+_DUAL_LOG_BASE64_FIELDS = frozenset({
+    "stdout_base64",
+    "stderr_base64",
+    "stdout_has_more",
+    "stderr_has_more",
+})
+
+
+def _is_docker_log_payload(source: Mapping) -> bool:
+    """判断映射是否已是 Node 返回的日志载荷而非 RPC 信封。"""
+    return any(
+        key in source
+        for key in ("stdout_base64", "stderr_base64", "stdout", "stderr")
+    )
+
+
+def _decode_dual_stream_base64(source: Mapping) -> dict:
+    """解码 Node 双流 base64 分页形态。"""
+    if set(source) != _DUAL_LOG_BASE64_FIELDS:
+        raise ValueError("Docker 日志双流 base64 字段集合非法")
     if type(source["stdout_has_more"]) is not bool or type(source["stderr_has_more"]) is not bool:
         raise ValueError("Docker 日志分页状态非法")
     try:
-        decoded = {stream: base64.b64decode(source[stream + "_base64"], validate=True) for stream in ("stdout", "stderr")}
-        return {**decoded, "has_more": source["stdout_has_more"] or source["stderr_has_more"]}
-    except (ValueError, TypeError):
+        decoded = {
+            stream: base64.b64decode(source[stream + "_base64"], validate=True)
+            for stream in ("stdout", "stderr")
+        }
+    except (TypeError, ValueError):
         raise ValueError("Docker 日志字节响应非法") from None
+    return {
+        **decoded,
+        "has_more": source["stdout_has_more"] or source["stderr_has_more"],
+    }
+
+
+def _decode_dual_stream_text(source: Mapping) -> dict:
+    """解码 Node 双流 utf-8 形态；该形态不截断，因此没有更多分页。"""
+    if set(source) - {"stdout", "stderr"}:
+        raise ValueError("Docker 日志文本响应包含未知字段")
+    values = {}
+    for stream in ("stdout", "stderr"):
+        value = source.get(stream, "")
+        if not isinstance(value, (str, bytes, bytearray)):
+            raise ValueError("Docker 日志文本响应字段类型非法")
+        values[stream] = _as_bytes(value)
+    return {**values, "has_more": False}
+
+
+def _unwrap_docker_logs(result) -> dict:
+    """解析 Node 真实 Docker 日志回包的四种形态。
+
+    Node 的 ``_container_log_delta`` 只会返回双流 base64（四字段）、双流
+    utf-8（``stdout``/``stderr``）或单流裸字符串三种载荷；外层再包一层
+    ``DockerResultResponse``（``{request_id, ok, data}``）。runner 固定请求
+    双流 base64，其余形态仅用于兼容单流回退，不能静默猜测流归属。
+    """
+    source = result
+    if isinstance(source, Mapping) and not _is_docker_log_payload(source):
+        nested = source.get("data")
+        if isinstance(nested, (Mapping, str, bytes, bytearray)):
+            source = nested
+    if isinstance(source, Mapping):
+        if "stdout_base64" in source or "stderr_base64" in source:
+            return _decode_dual_stream_base64(source)
+        if "stdout" in source or "stderr" in source:
+            return _decode_dual_stream_text(source)
+        raise ValueError(f"节点返回了不支持的 Docker 日志响应: {repr(result)[:400]}")
+    if isinstance(source, str):
+        try:
+            decoded = base64.b64decode(source, validate=True)
+        except (ValueError, TypeError):
+            raise ValueError("Docker 日志单流响应不是合法 base64") from None
+        return {"stdout": decoded, "stderr": b"", "has_more": False}
+    if isinstance(source, (bytes, bytearray)):
+        return {"stdout": bytes(source), "stderr": b"", "has_more": False}
+    raise ValueError(f"Docker 日志响应必须是对象或单流字符串，实际为 {type(source).__name__}")
 
 
 def _lookup_exec_handle_by_job_id(job_id: str) -> str:

@@ -181,6 +181,7 @@ def _payload() -> dict[str, object]:
                     "base_path": "/tensorboard/",
                 },
             ],
+            "submitted_by_user_id": 1,
         },
         "allocation": {
             "job_id": "job-1",
