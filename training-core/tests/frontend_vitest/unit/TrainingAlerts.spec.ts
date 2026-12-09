@@ -81,7 +81,7 @@ describe('TrainingAlerts', () => {
     const projects = deferred<unknown>()
     const get = vi.fn()
       .mockImplementationOnce(() => projects.promise)
-      .mockResolvedValueOnce({ status: 1, data: { list: [], total: 0 } })
+      .mockResolvedValueOnce({ status: 1, data: { list: [], total: 0, currentPage: 1, maxPage: 0 } })
     const wrapper = await mountAlerts(get)
 
     await flushPromises()
@@ -92,7 +92,7 @@ describe('TrainingAlerts', () => {
 
     projects.resolve({
       status: 1,
-      data: { list: [{ id: 'project-1', name: '训练项目' }] },
+      data: { list: [{ id: 'project-1', name: '训练项目' }], currentPage: 1, maxPage: 1 },
     })
     await flushPromises()
     await flushPromises()
@@ -103,7 +103,7 @@ describe('TrainingAlerts', () => {
   })
 
   it('shows a stable no-project state only after an empty project result is known', async () => {
-    const get = vi.fn().mockResolvedValue({ status: 1, data: { list: [] } })
+    const get = vi.fn().mockResolvedValue({ status: 1, data: { list: [], currentPage: 1, maxPage: 0 } })
     const wrapper = await mountAlerts(get)
 
     await flushPromises()
@@ -134,7 +134,7 @@ describe('TrainingAlerts', () => {
 
   it('does not turn an empty alert response into a no-alert state', async () => {
     const get = vi.fn()
-      .mockResolvedValueOnce({ status: 1, data: { list: [{ id: 'project-1', name: '训练项目' }] } })
+      .mockResolvedValueOnce({ status: 1, data: { list: [{ id: 'project-1', name: '训练项目' }], currentPage: 1, maxPage: 1 } })
       .mockResolvedValueOnce(null)
     const wrapper = await mountAlerts(get)
 
@@ -149,7 +149,7 @@ describe('TrainingAlerts', () => {
     const get = vi.fn()
       .mockResolvedValueOnce({
         status: 1,
-        data: { list: [{ id: 'project-1', name: '训练项目' }] },
+        data: { list: [{ id: 'project-1', name: '训练项目' }], currentPage: 1, maxPage: 1 },
       })
       .mockResolvedValueOnce({
         status: 1,
@@ -187,7 +187,7 @@ describe('TrainingAlerts', () => {
     const get = vi.fn()
       .mockResolvedValueOnce({
         status: 1,
-        data: { list: [{ id: 'project-1', name: '训练项目' }] },
+        data: { list: [{ id: 'project-1', name: '训练项目' }], currentPage: 1, maxPage: 1 },
       })
       .mockResolvedValueOnce({
         status: 1,
@@ -236,7 +236,7 @@ describe('TrainingAlerts', () => {
       last_seen_at: '2026-08-18T08:05:00Z',
     }
     const get = vi.fn((url: string) => {
-      if (url.endsWith('/projects')) return { status: 1, data: { list: [{ id: 'project-1', name: '训练项目' }] } }
+      if (url.endsWith('/projects')) return { status: 1, data: { list: [{ id: 'project-1', name: '训练项目' }], currentPage: 1, maxPage: 1 } }
       if (url.endsWith('/alerts/summary')) {
         summaryCalls += 1
         return {
@@ -272,8 +272,8 @@ describe('TrainingAlerts', () => {
 
   it('loads real summary counts separately from the current alert page', async () => {
     const get = vi.fn()
-      .mockResolvedValueOnce({ status: 1, data: { list: [{ id: 'project-1', name: '训练项目' }] } })
-      .mockResolvedValueOnce({ status: 1, data: { list: [], total: 0 } })
+      .mockResolvedValueOnce({ status: 1, data: { list: [{ id: 'project-1', name: '训练项目' }], currentPage: 1, maxPage: 1 } })
+      .mockResolvedValueOnce({ status: 1, data: { list: [], total: 0, currentPage: 1, maxPage: 0 } })
       .mockResolvedValueOnce({ status: 1, data: { active: 2, resolved: 5, error: 1, total: 7 } })
     const wrapper = await mountAlerts(get)
 

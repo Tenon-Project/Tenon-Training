@@ -412,6 +412,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { loadProjectPages, type ProjectListPage } from './composables/projectListPages.ts'
 import { formatTime as fmtTime } from './composables/useFormatting.ts'
 
 type AlertStatus = 'active' | 'resolved'
@@ -604,12 +605,17 @@ async function syncProjectQuery(): Promise<void> {
 async function loadProjects(): Promise<void> {
   projectState.value = 'loading'
   try {
-    const response = await apiCall<ListResponse<TrainingAlertProject>>(
-      (client) => client.get<ListResponse<TrainingAlertProject>>(trainingEndpoints.projects.list()),
-      { silent: true },
+    const rows = await loadProjectPages<TrainingAlertProject>(
+      (page) => apiCall<ProjectListPage<TrainingAlertProject>>(
+        (client) => client.get<ProjectListPage<TrainingAlertProject>>(
+          trainingEndpoints.projects.list(),
+          { params: { page, pageSize: 200 } },
+        ),
+        { silent: true },
+      ),
+      () => true,
     )
-    if (!response || !Array.isArray(response.list)) throw new Error('Training project response unavailable')
-    projects.value = response.list
+    projects.value = rows
     if (!projects.value.length) {
       selectedProjectId.value = ''
       selectedAlertId.value = ''
