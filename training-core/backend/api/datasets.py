@@ -337,7 +337,7 @@ def _public_origin(request: HttpRequest) -> str:
     """返回控制面生成 Git 推送 URL 使用的公网 origin。"""
     forwarded = str(request.META.get('HTTP_X_FORWARDED_PROTO') or '').split(',')[0].strip().lower()
     scheme = forwarded if forwarded in {'http', 'https'} else request.scheme
-    return f'{scheme}://{request.get_host()}'
+    return scheme + '://' + request.get_host()
 
 
 def prepare_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
