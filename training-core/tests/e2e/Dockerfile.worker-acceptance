@@ -2,7 +2,7 @@ ARG BASE_IMAGE=tenon-django:workspace-e2e-current
 FROM ${BASE_IMAGE}
 WORKDIR /tmp/acceptance-dependencies
 COPY requirements.txt ./requirements.txt
-COPY plugins/training-core/requirements.txt ./training-requirements.txt
+COPY src/plugins/training/training-core/requirements.txt ./training-requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip pip install --timeout 120 --retries 3 -r requirements.txt -r training-requirements.txt
 RUN python -m venv /opt/plugin-venvs/training-core
 RUN --mount=type=cache,target=/root/.cache/pip /opt/plugin-venvs/training-core/bin/pip install --timeout 120 --retries 3 -r training-requirements.txt
@@ -10,18 +10,18 @@ RUN python -c "import venv; [venv.create('/opt/plugin-venvs/' + name, with_pip=T
 RUN python -c "import pathlib,shutil; shutil.rmtree('/app'); pathlib.Path('/app').mkdir()"
 WORKDIR /app
 COPY Tenon ./Tenon
-COPY apps ./apps
-COPY consumers ./consumers
-COPY middleware ./middleware
-COPY util ./util
-COPY plugin_sdk ./plugin_sdk
+COPY src/apps ./src/apps
+COPY src/gen ./src/gen
+COPY src/middleware ./src/middleware
+COPY src/util ./src/util
+COPY src/plugin_sdk ./src/plugin_sdk
 COPY manage.py ./manage.py
-COPY plugins/training-core ./plugins/training-core
-COPY plugins/training-scheduler ./plugins/training-scheduler
-COPY plugins/training-runner-docker ./plugins/training-runner-docker
-COPY plugins/training-runner-venv ./plugins/training-runner-venv
-COPY plugins/training-cvat ./plugins/training-cvat
-ENV PYTHONPATH=/app/plugins/training-core/tests/e2e:/app \
+COPY src/plugins/training/training-core ./src/plugins/training/training-core
+COPY src/plugins/training/training-scheduler ./src/plugins/training/training-scheduler
+COPY src/plugins/training/training-runner-docker ./src/plugins/training/training-runner-docker
+COPY src/plugins/training/training-runner-venv ./src/plugins/training/training-runner-venv
+COPY src/plugins/training/training-cvat ./src/plugins/training/training-cvat
+ENV PYTHONPATH=/app/src/plugins/training/training-core/tests/e2e:/app \
     PLUGIN_VENV_ROOT=/opt/plugin-venvs
 ENTRYPOINT ["python", "manage.py"]
 CMD ["run_worker"]

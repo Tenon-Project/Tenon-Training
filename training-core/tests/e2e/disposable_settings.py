@@ -48,6 +48,6 @@ S3 = {
     'PUBLIC_SECURE': True,
 }
 TDENGINE = {'URL': f'http://{_local_host}:{_network.telemetry_port}', 'USER': 'root',
-    'PASSWORD': os.environ['TRAINING_E2E_TDENGINE_PASSWORD'], 'DATABASE': 'training_acceptance', 'KEEP_DAYS': 30}
+    'PASSWORD': os.environ['TRAINING_E2E_TDENGINE_PASSWORD'], 'DATABASE': 'training_acceptance', 'KEEP_DAYS': 180}
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 MEDIA_ROOT = str(Path(os.environ['TRAINING_E2E_STATE_DIRECTORY']) / 'media')

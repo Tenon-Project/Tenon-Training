@@ -33,7 +33,7 @@ def enable_plugin(plugin_id: str) -> None:
     from src.apps.plugin.core.manager import PermissionNotApprovedError, plugin_manager
     from src.apps.plugin.permissions import get_manifest_approval_ids
 
-    directory = Path(__file__).resolve().parents[4] / 'plugins' / plugin_id
+    directory = Path(__file__).resolve().parents[6] / 'src' / 'plugins' / 'training' / plugin_id
     manifest = plugin_manager._loader.load_manifest(str(directory))
     record = plugin_manager._sync_manifest_to_db(manifest, plugin_id, sandbox_disabled=False)
     record.approved_permissions = get_manifest_approval_ids(manifest)
@@ -71,6 +71,8 @@ def prepare_http_accounts() -> None:
     """为独立栈增加异人审批账号与只读成员，不重置已有身份。"""
     if os.environ.get('TRAINING_E2E_DISPOSABLE') != '1':
         raise RuntimeError('拒绝对非临时数据库建立 HTTP 验收身份')
+    import django
+    django.setup()
     from django.conf import settings
     network = network_for(Path(os.environ['TRAINING_E2E_STATE_DIRECTORY']) / 'state.json')
     if (settings.SETTINGS_MODULE != 'disposable_settings'

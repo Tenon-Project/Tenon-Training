@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[6]
 OWNER_LABEL = 'tenon.training.acceptance'
 IMAGES = {
     'postgres': 'docker.1ms.run/library/postgres:16-alpine',
@@ -319,7 +319,7 @@ def environment_for(path: Path, state: dict) -> dict[str, str]:
         'TRAINING_E2E_TDENGINE_PASSWORD': telemetry_state['password'],
         'TDENGINE_URL': network.telemetry_url, 'TDENGINE_DB': 'training_acceptance',
         'TDENGINE_USER': 'root', 'TDENGINE_PASSWORD': telemetry_state['password'],
-        'TDENGINE_KEEP_DAYS': '30',
+        'TDENGINE_KEEP_DAYS': '180',
         'TENON_WORKER_MODE': 'standalone', 'NODE_MTLS_MODE': 'required',
         'NODE_MTLS_TRUSTED_PROXY_CIDRS': ','.join(network.trusted_proxy_cidrs),
         'NODE_MTLS_PROXY_SECRET': state['proxy_secret'],

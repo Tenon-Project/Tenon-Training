@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import os
 from pathlib import Path
@@ -28,12 +30,17 @@ def wait_for_panel(url: str | None = None) -> None:
                         timeout=(1, 1), allow_redirects=False) as response:
                     if response.status_code == 200:
                         payload = response.json()
+                        data = payload.get('data') if type(payload) is dict else None
                         if (type(payload) is dict and payload.get('status') == 1
-                                and type(payload.get('data')) is dict
-                                and type(payload['data'].get('public_key')) is str
-                                and payload['data']['public_key'].startswith('-----BEGIN PUBLIC KEY-----')):
+                                and type(data) is dict
+                                and data.get('algorithm') == 'ML-KEM-1024+HKDF-SHA384+AES-256-GCM'
+                                and data.get('envelope_version') == 'pqc1'
+                                and type(data.get('key_id')) is str
+                                and re.fullmatch(r'kem_[0-9]+_[a-f0-9]{12}', data['key_id'])
+                                and type(data.get('public_key')) is str
+                                and len(base64.b64decode(data['public_key'], validate=True)) == 1568):
                             return
-            except (requests.RequestException, ValueError):
+            except (requests.RequestException, ValueError, binascii.Error):
                 pass
             sleep(1)
     raise RuntimeError('独立 Panel 认证入口未在限定时间就绪')
@@ -42,10 +49,10 @@ def wait_for_panel(url: str | None = None) -> None:
 
 def verify_image_source(image: str, repository: Path) -> None:
     """启动前核对实际产品源码，拒绝旧 Worker 镜像。"""
-    roots = ('Tenon', 'apps', 'consumers', 'middleware', 'util', 'src.plugin_sdk',
-        *(f'plugins/{name}/{part}' for name in ('training-core', 'training-scheduler',
+    roots = ('Tenon', 'src/apps', 'src/gen', 'src/middleware', 'src/util', 'src/plugin_sdk',
+        *(f'src/plugins/training/{name}/{part}' for name in ('training-core', 'training-scheduler',
             'training-runner-docker', 'training-runner-venv', 'training-cvat') for part in ('backend', 'node')))
-    manifests = tuple(f'plugins/{name}/{filename}' for name in ('training-core', 'training-scheduler',
+    manifests = tuple(f'src/plugins/training/{name}/{filename}' for name in ('training-core', 'training-scheduler',
         'training-runner-docker', 'training-runner-venv', 'training-cvat') for filename in ('plugin.yaml', 'requirements.txt'))
     expected = {str(path.relative_to(repository)): hashlib.sha256(path.read_bytes()).hexdigest()
         for name in roots for path in (repository / name).rglob('*.py')}
@@ -128,7 +135,7 @@ def main() -> None:
     image = docker('image', 'inspect', '--format', '{{.Id}}', arguments.image)
     if re.fullmatch(r'sha256:[0-9a-f]{64}', image) is None:
         raise RuntimeError('Worker 镜像摘要非法')
-    verify_image_source(image, Path(__file__).resolve().parents[4])
+    verify_image_source(image, Path(__file__).resolve().parents[6])
     environment = container_environment(path, state)
     if arguments.role == 'panel':
         environment['NODE_MTLS_TRUSTED_PROXY_CIDRS'] = panel_proxy_cidrs(environment['NODE_MTLS_TRUSTED_PROXY_CIDRS'])

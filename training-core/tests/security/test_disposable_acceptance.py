@@ -331,20 +331,20 @@ def test_worker_start_refuses_stale_image_sources(tmp_path, monkeypatch):
     import hashlib
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / 'e2e'))
     from e2e import disposable_worker as worker
-    source = tmp_path / 'apps/example.py'
-    source.parent.mkdir()
+    source = tmp_path / 'src/apps/example.py'
+    source.parent.mkdir(parents=True)
     source.write_text('value = 1\n')
-    snapshot = {'apps/example.py': hashlib.sha256(source.read_bytes()).hexdigest()}
+    snapshot = {'src/apps/example.py': hashlib.sha256(source.read_bytes()).hexdigest()}
     monkeypatch.setattr(worker, 'docker', lambda *_args: json.dumps(snapshot))
     worker.verify_image_source('sha256:' + 'a' * 64, tmp_path)
     source.write_text('value = 2\n')
     with pytest.raises(RuntimeError, match='源码'):
         worker.verify_image_source('sha256:' + 'a' * 64, tmp_path)
     source.write_text('value = 1\n')
-    manifest = tmp_path / 'plugins/training-core/plugin.yaml'
+    manifest = tmp_path / 'src/plugins/training/training-core/plugin.yaml'
     manifest.parent.mkdir(parents=True)
     manifest.write_text('permissions: []\n')
-    snapshot['plugins/training-core/plugin.yaml'] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    snapshot['src/plugins/training/training-core/plugin.yaml'] = hashlib.sha256(manifest.read_bytes()).hexdigest()
     worker.verify_image_source('sha256:' + 'a' * 64, tmp_path)
     manifest.write_text('permissions: [database.write]\n')
     with pytest.raises(RuntimeError, match='源码'):
