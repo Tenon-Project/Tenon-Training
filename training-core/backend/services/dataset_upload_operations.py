@@ -64,6 +64,15 @@ class _UserFacingUploadError(ValidationError):
     """可安全展示给最终用户的提交失败原因。"""
 
 
+def _is_validation_error(exc: BaseException) -> bool:
+    """识别跨插件沙箱模块副本的 ValidationError。
+
+    插件运行时可能为同一模块加载不同副本，``isinstance`` 会因类身份不同而
+    失配；这里以类名兜底，仅用于错误分类与清理，不放宽校验。
+    """
+    return isinstance(exc, ValidationError) or type(exc).__name__ == "ValidationError"
+
+
 def _repo(data=None):
     return (data or ds._data()).repository('DatasetUploadOperation')
 
@@ -247,6 +256,30 @@ def worker(payload: object) -> dict:
     return plugin.call_plugin_api_delegated('training-core', _PROCESS_API, lease.reference, purpose, payload)
 
 
+def _cleanup_sftp_staging(plugin, project_id: str, dataset_id: str, version: str) -> None:
+    """清理配额/校验失败后遗留的 SFTP staging 并吊销凭据。
+
+    Args:
+        plugin: 当前插件上下文。
+        project_id: 项目 ID。
+        dataset_id: 数据集 ID。
+        version: 数据集版本。
+    """
+    if not project_id or not dataset_id or not version:
+        return
+    prefix = ds._sftp_staging_prefix(project_id, dataset_id, version)
+    try:
+        storage = ds._sdk_storage(plugin)
+        for item in storage.list(prefix) or ():
+            storage.delete(str(item.key))
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 清理失败的 SFTP staging 失败: {type(exc).__name__}')
+    try:
+        plugin.host_sftp_revoke_upload(prefix)
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 吊销失败的 SFTP 凭据失败: {type(exc).__name__}')
+
+
 def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields, project_id: str, dataset_id: str) -> dict:
     """执行一批 SFTP 已上传对象的哈希/CAS 复制，全部完成后创建版本。
 
@@ -352,12 +385,18 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
             'request_json': request_data,
         }
 
-    ds._assert_storage_quota(
-        actor,
-        project_id=project_id,
-        incoming_bytes=new_bytes,
-        incoming_inodes=new_files,
-    )
+    try:
+        ds._assert_storage_quota(
+            actor,
+            project_id=project_id,
+            incoming_bytes=new_bytes,
+            incoming_inodes=new_files,
+        )
+    except Exception as exc:
+        if not _is_validation_error(exc):
+            raise
+        _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
+        raise _UserFacingUploadError(str(exc)) from exc
     expected_session = f'sftp-{operation_id[:28]}'
     try:
         manifest = ds._write_directory_manifest(
@@ -369,6 +408,7 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
             manifest_files=result,
         )
     except Exception as exc:
+        _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
         raise _UserFacingUploadError('生成数据集清单失败，请稍后重试') from exc
 
     try:
@@ -391,6 +431,11 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
         if not existing:
             raise
         version_dto = ds._C.dataset_version_to_dto(existing[0])
+    except Exception as exc:
+        if not _is_validation_error(exc):
+            raise
+        _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
+        raise _UserFacingUploadError(str(exc)) from exc
 
     try:
         ds._consume_pending_directory_index(version_dto.id, manifest['manifest_object_key'])
@@ -515,7 +560,8 @@ def process(payload: object) -> dict:
             'claim_until': 0,
             # 可展示的校验错误保留原文；其余固定文案、不带异常类型或消息。
             'error_message': (
-                str(exc) if isinstance(exc, _UserFacingUploadError)
+                str(exc)
+                if isinstance(exc, _UserFacingUploadError) or _is_validation_error(exc)
                 else '上传文件处理失败，请重试'
             ),
         }

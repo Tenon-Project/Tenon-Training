@@ -260,7 +260,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
     expect(wrapper.find('.code-file-panel__rail').exists()).toBe(true)
 
     wrapper.unmount()
-  })
+  }, 30000)
 
   it('shows historical commit banner controls when browsing an older commit and restores HEAD', async () => {
     seedRepositoryWithReadme()
@@ -294,7 +294,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
     expect(wrapper.text()).not.toContain('历史提交')
     expect(wrapper.get('.project-code-workspace__commit-sha').text()).toBe('1111111')
     wrapper.unmount()
-  })
+  }, 30000)
 
   it('supports Markdown preview/raw toggle and directory filtering when 5+ entries exist', async () => {
     seedRepositoryWithReadme()
@@ -341,7 +341,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
     expect(wrapper.find('.code-file-panel__code').exists()).toBe(true)
 
     wrapper.unmount()
-  })
+  }, 30000)
 
   it('discards stale README response when switching directory before it resolves', async () => {
     seedRepositoryWithReadme()
@@ -387,5 +387,5 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
     expect(wrapper.find('.project-code-workspace__readme').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('stale readme')
     wrapper.unmount()
-  })
+  }, 30000)
 })

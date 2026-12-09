@@ -131,6 +131,27 @@ def test_sftp_commit_indexes_files_and_creates_version(sftp_upload):
     assert _run(pending)['state'] == 'completed'
 
 
+def test_sftp_commit_quota_failure_cleans_staging(sftp_upload, monkeypatch):
+    """配额校验失败属于确定性失败：清理 staging 并吊销凭据，避免对象滞留。"""
+    from backend.exceptions import ValidationError
+
+    def reject_quota(*_args, **_kwargs):
+        raise ValidationError('项目存储空间不足')
+
+    monkeypatch.setattr(ds, '_assert_storage_quota', reject_quota)
+    pending = operations.request_sftp_commit(
+        sftp_upload.actor,
+        project_id=sftp_upload.project_id,
+        dataset_id=sftp_upload.dataset_id,
+        version='v1',
+    )
+    state = _run(pending)
+    assert state['state'] == 'failed'
+    assert '存储空间不足' in state['error_message']
+    assert sftp_upload.revoked == [sftp_upload.prefix]
+    assert not any(name.startswith(sftp_upload.prefix) for name in sftp_upload.storage.objects)
+
+
 def test_sftp_commit_empty_prefix_fails(sftp_upload):
     """没有上传任何文件时给出可行动错误。"""
     for name in list(sftp_upload.storage.objects):
