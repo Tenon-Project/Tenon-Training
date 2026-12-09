@@ -348,6 +348,25 @@ describe('DatasetUploadDialog', () => {
     expect(committed).toHaveBeenCalledWith(expect.objectContaining({ id: 'version-1' }))
   })
 
+  it('shows the unavailable reason and disables prepare when SFTP is not ready', async () => {
+    const get = vi.fn(async (url: string) => {
+      if (url.endsWith('/datasets/sftp-status')) {
+        return { status: 1, data: { available: false, reason: 'binary_missing' } }
+      }
+      return { status: 1, data: { name_available: true, version_available: true } }
+    })
+    const { wrapper } = mountHarness({ get })
+
+    await wrapper.find('[data-test="dataset-upload-name"]').setValue('不可用数据集')
+    await findButtonByText(wrapper, 'SFTP').trigger('click')
+    await settleAsyncWork()
+
+    expect(wrapper.find('[data-test="dataset-sftp-unavailable"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('SFTP 服务组件未安装，请联系管理员')
+    expect(findButtonByText(wrapper, '生成 SFTP 连接信息').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('keeps commit failure in the form and clears it after a successful retry', async () => {
     const base=createPostMock()
     let fail=true
