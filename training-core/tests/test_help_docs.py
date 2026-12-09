@@ -33,6 +33,7 @@ def test_training_help_directory_registers_docsify_navigation() -> None:
         "training-submit-job",
         "training-experiment-analysis",
         "training-job-detail",
+        "dataset-sftp-upload",
     }
     assert all(path.suffix == ".md" for path in docs_root.rglob("*" ) if path.is_file())
 
