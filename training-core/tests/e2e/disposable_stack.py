@@ -24,7 +24,7 @@ else:
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric import mldsa, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 ROOT = Path(__file__).resolve().parents[6]
@@ -82,6 +82,8 @@ def certificates(directory: Path, address: str, *, container_host: str | None = 
             key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False), critical=True)
         .sign(ca_key, hashes.SHA256()))
     private_write(directory / 'ca.pem', ca.public_bytes(serialization.Encoding.PEM))
+    private_write(directory / 'ca.key', ca_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     fingerprint = ''
     for name, usage in (('server', ExtendedKeyUsageOID.SERVER_AUTH), ('node', ExtendedKeyUsageOID.CLIENT_AUTH)):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -106,11 +108,11 @@ def certificates(directory: Path, address: str, *, container_host: str | None = 
             serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         if name == 'node':
             fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
-    publisher = ed25519.Ed25519PrivateKey.generate()
+    # 节点插件 bundle 使用 ML-DSA-87 发布签名；节点信任配置需要原始公钥字节。
+    publisher = mldsa.MLDSA87PrivateKey.generate()
     private_write(directory / 'publisher.key', publisher.private_bytes(serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    private_write(directory / 'publisher.pub', publisher.public_key().public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    private_write(directory / 'publisher.pub', publisher.public_key().public_bytes_raw())
     return fingerprint
 
 
@@ -313,7 +315,11 @@ def environment_for(path: Path, state: dict) -> dict[str, str]:
         'DJANGO_SECRET_KEY': state['secret_key'], 'JWT_SECRET_KEY': state['jwt_key'],
         'DATABASE_URL': f'postgresql://postgres:{state["database_password"]}@{network.bind_host}:{network.database_port}/training_acceptance',
         'REDIS_URL': network.redis_url, 'S3_ENDPOINT': network.storage_endpoint,
-        'S3_PUBLIC_ENDPOINT': f'{state["address"]}:{network.storage_tls_port}', 'S3_ACCESS_KEY': state['s3_user'],
+        # Docker Desktop 容器无法访问宿主机 LAN 地址，容器侧需经 host.docker.internal
+        # 访问验收对象存储入口；远端节点可用 --add-host 把该名称指向宿主机 LAN。
+        'S3_PUBLIC_ENDPOINT': os.environ.get('TENON_ACCEPTANCE_S3_PUBLIC_ENDPOINT')
+        or f'{state["address"]}:{network.storage_tls_port}',
+        'S3_ACCESS_KEY': state['s3_user'],
         'S3_SECRET_KEY': state['s3_password'], 'S3_BUCKET': 'training-acceptance',
         'S3_SECURE': 'False', 'S3_PUBLIC_SECURE': 'True',
         'TRAINING_E2E_TDENGINE_PASSWORD': telemetry_state['password'],

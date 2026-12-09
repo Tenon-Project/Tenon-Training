@@ -48,6 +48,39 @@ def test_runner_event_kind_must_match_trusted_publisher():
     assert calls == []
 
 
+def test_running_before_dispatch_commit_is_deferred_and_retried() -> None:
+    """running 早于 dispatch commit 时必须延迟重放，不得让任务卡在 dispatching。"""
+    from backend.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
+
+    tasks: list[dict[str, object]] = []
+
+    def call_plugin_api(plugin_id: str, api_name: str, **kwargs):
+        raise RuntimeError("非法状态迁移：allocating → running")
+
+    def enqueue_task(queue, task_type, payload, **kwargs):
+        tasks.append({"queue": queue, "task_type": task_type, "payload": payload, **kwargs})
+        return "task-1"
+
+    plugin = SimpleNamespace(
+        ctx=_host().context(),
+        call_plugin_api=call_plugin_api,
+        publish_event=lambda name, payload: None,
+        host_enqueue_task=enqueue_task,
+    )
+    result = handle_runner_exec_state_changed_v3(plugin, {
+        "job_id": "job-live",
+        "handle_id": "handle-live",
+        "state": "running",
+        "runner_kind": "venv",
+        "started_at": 100,
+        "actor_context": {"user_id": 2, "is_superuser": True},
+    })
+    assert result["deferred"] is True
+    assert tasks[0]["task_type"] == "training_scheduler.apply_runner_running"
+    assert tasks[0]["delay_seconds"] == 2
+    assert tasks[0]["payload"]["job_id"] == "job-live"
+
+
 def _plugin(host, calls, events):
     def call_plugin_api(plugin_id: str, api_name: str, **kwargs):
         calls.append((plugin_id, api_name, kwargs))

@@ -103,7 +103,16 @@ def container_environment(path: Path, state: dict) -> dict[str, str]:
     environment.update({'TRAINING_E2E_CONTAINER': '1', 'TRAINING_E2E_STATE_DIRECTORY': '/run/acceptance',
         'TRAINING_E2E_NETWORK_CONFIG': '/run/acceptance/network.json',
         'PLUGIN_BUNDLE_SIGNING_PRIVATE_KEY_FILE': '/run/acceptance/publisher.key',
-        'REQUESTS_CA_BUNDLE': '/run/acceptance/ca.pem'})
+        # 覆盖后的 certifi 证书库同时包含系统根证书与本轮验收 CA，公共 HTTPS
+        # 和私有验收入口都可用；只指向验收 CA 会破坏 HF/ModelScope 等出口。
+        'REQUESTS_CA_BUNDLE': '/usr/local/lib/python3.11/site-packages/certifi/cacert.pem',
+        'TENON_GATEWAY_INTERNAL_SECRET': state['proxy_secret'],
+        'TENON_GATEWAY_INTERNAL_ADDR': f'{network.container_host}:19441'})
+    # 宿主机代理栈（Surge/Clash）会把公网域名解析到 Fake-IP 保留段；只豁免
+    # 显式登记的网段，回环/私网/元数据地址仍由出站校验拒绝。
+    exempt_ips = os.environ.get('TENON_OUTBOUND_EXEMPT_IPS', '').strip()
+    if exempt_ips:
+        environment['TENON_OUTBOUND_EXEMPT_IPS'] = exempt_ips
     return environment
 
 

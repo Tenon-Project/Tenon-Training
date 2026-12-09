@@ -928,6 +928,12 @@ def _extract_process_id(result) -> str:
             return f"pid:{value}"
         if isinstance(value, str) and value.strip():
             return value.strip() if value.startswith("pid:") else f"pid:{value.strip()}"
+    for key in ("result", "data"):
+        nested = result.get(key)
+        if isinstance(nested, dict) and nested is not result:
+            process_id = _extract_process_id(nested)
+            if process_id:
+                return process_id
     return ""
 
 
@@ -954,6 +960,14 @@ def _extract_v3_process_id(result) -> str:
         process_id = normalize(result.get(key))
         if process_id:
             return process_id
+    # 节点动作结果可能被宿主再包一层 result/data；进程身份才是唯一的
+    # 成功判据，不能因为多一层信封就误判 uncertain 并永久禁止重放。
+    for key in ("result", "data"):
+        nested = result.get(key)
+        if type(nested) is dict and nested is not result:
+            process_id = _extract_v3_process_id(nested)
+            if process_id:
+                return process_id
     return ""
 
 

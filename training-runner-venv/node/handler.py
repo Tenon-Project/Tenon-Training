@@ -317,7 +317,7 @@ def _expand_workspace_args(args, workspace_root: str) -> tuple[str, ...]:
 class TrainingRunnerVenvNodePlugin(NodePluginBase):
     """通过通用运行时 Port 实现 Venv Runner 节点动作。"""
 
-    async def handle_prepare(self, payload: dict[str, object]) -> None:
+    async def handle_prepare(self, payload: dict[str, object]) -> dict[str, object]:
         """准备代码工作区和 Python 环境。"""
         try:
             data = parse_prepare_payload(payload)
@@ -325,7 +325,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             # 解析失败也必须回送 failed：否则宿主只能等 request 超时，
             # 把确定性拒绝误判成「状态不确定」，任务被永久禁止重放。
             await self._send_parse_failure(payload, "prepare", exc)
-            return
+            return {"ok": False}
         request_id = str(data["request_id"])
         job_id = str(data["job_id"])
         try:
@@ -340,20 +340,24 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             if self._cache_ready(cache_id):
                 self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
                 await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=True)
-                return
+                return {"ok": True, "cache_reused": True}
             await self._build_environment(request_id, job_id, cache_id, data)
             self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
             await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=False)
+            return {"ok": True, "cache_reused": False}
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "prepare", error=str(exc))
+            # 异步 state_changed 事件不保证送达，必须把失败作为动作结果
+            # 回传，否则 Panel 会把 prepare 当成功并继续 launch。
+            raise
 
-    async def handle_launch(self, payload: dict[str, object]) -> None:
+    async def handle_launch(self, payload: dict[str, object]) -> dict[str, object]:
         """启动训练进程。"""
         try:
             data = parse_launch_payload(payload)
         except Exception as exc:
             await self._send_parse_failure(payload, "launch", exc)
-            return
+            return {"ok": False}
         request_id = str(data["request_id"])
         job_id = str(data["job_id"])
         user_identity = str(data.get("user_identity") or "")
@@ -454,6 +458,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 **({"writable_directories": writable} if writable else {}),
             )
             await self._send_state(request_id, job_id, "running", "launch", pid=result["pid"])
+            # V3 dispatch 从动作结果读取 process identity；只发异步事件会让
+            # Panel 收到空结果并误判为 uncertain，永久禁止重放。
+            return {"ok": True, "pid": int(result["pid"])}
         except Exception as exc:
             # launch 失败必须释放刚挂的引用，否则引用计数悬空会让 GC 永远
             # 等不到 idle；重复 release 幂等，成功路径的释放不会受影响。
@@ -464,6 +471,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 except Exception as cleanup_error:
                     failure = cleanup_error
             await self._send_state(request_id, job_id, "failed", "launch", error=str(failure))
+            raise failure
 
     async def _release_platform_user(self, user_identity: str, job_id: str) -> None:
         """幂等释放平台用户引用，成功后移除恢复记录。"""
@@ -486,7 +494,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "signal", pid=pid, error=str(exc))
 
-    async def handle_probe(self, payload: dict[str, object]) -> None:
+    async def handle_probe(self, payload: dict[str, object]) -> dict[str, object]:
         """探测插件拥有的训练进程。"""
         data = _object(payload, "probe")
         _reject_unknown(data, _PROBE_FIELDS, "probe")
@@ -508,8 +516,18 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 memory_used_bytes=result.get("memory_used_bytes"),
                 memory_limit_bytes=result.get("memory_limit_bytes"),
             )
+            # Monitor 以动作结果判定进程终态；异步 state_changed 在 gRPC
+            # 节点链路上不保证送达，必须同步回传探测结果。
+            return {
+                "ok": True,
+                "pid": pid,
+                "status": str(result["status"]),
+                "exit_code": result.get("exit_code"),
+                "finished_at": result.get("finished_at"),
+            }
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "probe", pid=pid, error=str(exc))
+            raise
 
     async def handle_cleanup(self, payload: dict[str, object]) -> None:
         """清理插件工作负载。"""

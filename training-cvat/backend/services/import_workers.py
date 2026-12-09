@@ -372,7 +372,7 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
             lease_token=lease_token,
             download_url=result_url,
             secret_ref=connection.token_secret_ref,
-            authorization_scheme="Token",
+            authorization_scheme="Bearer",
         )
         if str(imported.lease_id) != lease_id:
             raise CvatProtocolError("外部归档结果 lease_id 不匹配")

@@ -812,7 +812,7 @@ function onImported(result: { dataset_id?: string; version_id?: string; total_fi
     { count: result.total_files ?? 0 },
   ))
   load()
-  importJobs.refresh()
+  importJobs.value?.refresh()
 }
 
 function syncCompactDesktop(): void {

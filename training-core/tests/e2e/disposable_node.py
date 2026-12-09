@@ -63,26 +63,94 @@ def _trusted_download_hosts(state_path: Path, state: dict, server_host: str) -> 
     return ','.join(sorted(host for host in hosts if host))
 
 
+def ensure_spiffe_node_certificate(directory: Path, node_uuid: str) -> str:
+    """确保节点客户端证书携带网关要求的 SPIFFE URI SAN。
+
+    网关从客户端证书的 ``spiffe://tenon.local/node/<uuid>`` SAN 绑定节点身份，
+    静态验收证书在节点创建前生成，需在拿到节点 UUID 后重签。
+
+    Args:
+        directory: 本轮私有 TLS 目录，包含 ``ca.pem``、``ca.key``。
+        node_uuid: 验收数据库中的节点 UUID。
+
+    Returns:
+        新客户端证书的 SHA-256 指纹（十六进制）。
+    """
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    expected_uri = 'spiffe://tenon.local/node/' + node_uuid
+    certificate_path = directory / 'node.pem'
+    key_path = directory / 'node.key'
+    existing = x509.load_pem_x509_certificate(certificate_path.read_bytes())
+    try:
+        existing_uris = existing.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName).value.get_values_for_type(x509.UniformResourceIdentifier)
+    except x509.ExtensionNotFound:
+        existing_uris = []
+    if any(str(uri) == expected_uri for uri in existing_uris):
+        return existing.fingerprint(hashes.SHA256()).hex()
+    ca_certificate = x509.load_pem_x509_certificate((directory / 'ca.pem').read_bytes())
+    ca_key = serialization.load_pem_private_key((directory / 'ca.key').read_bytes(), password=None)
+    now = datetime.now(timezone.utc)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    certificate = (x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'training-acceptance-node')]))
+        .issuer_name(ca_certificate.subject).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=3))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+            ca_certificate.public_key()), critical=False)
+        .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False,
+            key_encipherment=True, data_encipherment=False, key_agreement=False,
+            key_cert_sign=False, crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=True)
+        .add_extension(x509.SubjectAlternativeName([
+            x509.UniformResourceIdentifier(expected_uri)]), critical=False)
+        .sign(ca_key, hashes.SHA256()))
+    certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    certificate_path.chmod(0o600)
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    key_path.chmod(0o600)
+    return certificate.fingerprint(hashes.SHA256()).hex()
+
+
+GATEWAY_MTLS_PORT = 18441
+
+
 def _node_values(
     *, node: dict, owner: str, server_host: str, tls_root: str,
     signing_key: str, trusted_download_hosts: str, server_port: int | None = None,
+    host_data_root: str = '', gateway_endpoint: str = '',
 ) -> dict:
+    safe = {
+        'execute_command': True, 'process_kill': True, 'load_plugins': True,
+        'load_plugin_dependencies': False, 'allow_plugin_sandbox_disable': False,
+        'docker_manager': True, 'docker_container_manage': True, 'docker_image_manage': True,
+        'allow_docker_privileged': False, 'allow_docker_host_mounts': False,
+        'allow_unrestricted_docker_registries': False,
+        'trusted_download_hosts': trusted_download_hosts,
+        'allow_insecure_trusted_download_http': False,
+    }
+    if host_data_root:
+        safe['host_data_root'] = host_data_root
+    server = {
+        'server_host': server_host, 'server_port': server_port or default_network().node_tls_port, 'enable_SSL': True,
+        'client_name': node['name'], 'client_token': node['token'], 're_connect': True,
+        'require_mtls': True, 'tls_ca_file': tls_root + '/ca.pem',
+        'tls_client_cert_file': tls_root + '/node.pem', 'tls_client_key_file': tls_root + '/node.key',
+    }
+    if gateway_endpoint:
+        server['gateway_grpc_endpoint'] = gateway_endpoint
     return {
-        'server': {
-            'server_host': server_host, 'server_port': server_port or default_network().node_tls_port, 'enable_SSL': True,
-            'client_name': node['name'], 'client_token': node['token'], 're_connect': True,
-            'require_mtls': True, 'tls_ca_file': tls_root + '/ca.pem',
-            'tls_client_cert_file': tls_root + '/node.pem', 'tls_client_key_file': tls_root + '/node.key',
-        },
-        'safe': {
-            'execute_command': True, 'process_kill': True, 'load_plugins': True,
-            'load_plugin_dependencies': False, 'allow_plugin_sandbox_disable': False,
-            'docker_manager': True, 'docker_container_manage': True, 'docker_image_manage': True,
-            'allow_docker_privileged': False, 'allow_docker_host_mounts': False,
-            'allow_unrestricted_docker_registries': False,
-            'trusted_download_hosts': trusted_download_hosts,
-            'allow_insecure_trusted_download_http': False,
-        },
+        'server': server,
+        'safe': safe,
         'plugin_runtime': {
             'trusted_signing_keys': [owner + ':' + signing_key],
             'worker_require_os_sandbox': True,
@@ -241,11 +309,15 @@ def main() -> None:
         raise ValueError('测试节点镜像摘要非法')
     verify_image_source(image_id, arguments.source.resolve(strict=True), environment)
     node = json.loads((state_path.parent / 'node.json').read_text())
-    public = serialization.load_pem_public_key((state_path.parent / 'tls/publisher.pub').read_bytes())
-    signing_key = base64.b64encode(public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+    ensure_spiffe_node_certificate(state_path.parent / 'tls', str(node['uuid']))
+    public_bytes = (state_path.parent / 'tls/publisher.pub').read_bytes()
+    signing_key = base64.b64encode(public_bytes).decode()
     server_host = network_for(state_path).container_host if local else state['address']
     tls_root = '/run/acceptance/tls' if local else remote_directory
     config_path = state_path.parent / ('local-node-config.toml' if local else 'node-config.toml')
+    local_data_root = state_path.parent / 'node-data'
+    if local:
+        local_data_root.mkdir(mode=0o700, exist_ok=True)
     values = _node_values(
         node=node,
         owner=owner,
@@ -254,6 +326,10 @@ def main() -> None:
         signing_key=signing_key,
         trusted_download_hosts=_trusted_download_hosts(state_path, state, server_host),
         server_port=network_for(state_path).node_tls_port,
+        host_data_root=str(local_data_root) if local else '',
+        gateway_endpoint=(
+            network_for(state_path).container_host if local else str(state['address'])
+        ) + ':' + str(GATEWAY_MTLS_PORT),
     )
     _write_config(config_path, values)
     bundle = state_path.parent / 'node-ca-bundle.pem'
@@ -267,11 +343,14 @@ def main() -> None:
         tls_mounts = [argument for name in ('ca.pem', 'node.pem', 'node.key') for argument in (
             '--mount', f'type=bind,src={state_path.parent}/tls/{name},dst=/run/acceptance/tls/{name},readonly')]
         docker('run', '--detach', '--pull=never', '--name', container_name, '--label', f'{OWNER_LABEL}={owner}',
-            '--entrypoint', 'python', '--add-host', network_for(state_path).container_host + ':host-gateway',
+            '--entrypoint', 'python',
+            '--add-host', network_for(state_path).container_host + ':host-gateway',
+            '--add-host', str(state['address']) + ':host-gateway',
             '--workdir', '/app',
             *tls_mounts,
             '--mount', f'type=bind,src={bundle},dst=/run/acceptance/node-ca-bundle.pem,readonly',
             '--mount', f'type=bind,src={config_path},dst=/app/config.toml,readonly',
+            '--mount', f'type=bind,src={local_data_root},dst=/app/data',
             '--mount', 'type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock',
             *(('--gpus', gpu_request) if gpu_request else ()),
             '--env', 'SSL_CERT_FILE=/run/acceptance/node-ca-bundle.pem',
@@ -279,6 +358,10 @@ def main() -> None:
             '--memory=2g', '--cpus=2', '--pids-limit=512',
             '--user=0:0', '--security-opt=no-new-privileges', '--cap-drop=ALL',
             '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=CHOWN', '--cap-add=FOWNER', '--cap-add=DAC_OVERRIDE',
+            # 本机验收节点运行在 Docker Desktop Linux VM 内，磁盘配额卷需要
+            # 创建并挂载 loop 文件系统；Docker Desktop 的默认 seccomp 会拦截
+            # mount，只有 privileged 才能完成该测试环境路径。
+            '--privileged',
             image_id, '-m', 'node_agent', environment=environment)
         temporary = receipt.with_suffix('.new')
         private_write(temporary, json.dumps({'local': True, 'directory': str(state_path.parent), 'image': image_id}))

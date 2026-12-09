@@ -35,7 +35,7 @@ def test_start_export_uses_returned_runtime_format_name():
     assert port.last_request.method == 'POST'
 
 
-def test_client_uses_token_auth_and_organization_header_without_secret_value():
+def test_client_uses_bearer_auth_and_organization_header_without_secret_value():
     from backend.services.cvat_client import CvatClient
 
     port = FakeAuthenticatedHttpPort()
@@ -46,7 +46,7 @@ def test_client_uses_token_auth_and_organization_header_without_secret_value():
 
     assert health.ok is True
     assert health.version == '2.42.0'
-    assert port.last_request.authorization_scheme == 'Token'
+    assert port.last_request.authorization_scheme == 'Bearer'
     assert dict(port.last_request.headers)['X-Organization'] == 'vision-team'
     assert 'secret-token' not in repr(port.last_request)
 

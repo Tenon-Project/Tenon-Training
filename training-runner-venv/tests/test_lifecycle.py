@@ -523,3 +523,11 @@ def test_prepare_waits_past_30_seconds_when_node_still_runs_pip() -> None:
 
     assert result["prepared"] is True
     assert now[0] >= 1060.0
+
+
+def test_process_identity_extracts_nested_action_result() -> None:
+    """节点动作结果多包一层 result 时仍必须识别出进程身份。"""
+    from backend.services.lifecycle import _extract_process_id, _extract_v3_process_id
+
+    assert _extract_v3_process_id({"ok": True, "result": {"ok": True, "pid": 4321}}) == "pid:4321"
+    assert _extract_process_id({"data": {"pid": 99}}) == "pid:99"

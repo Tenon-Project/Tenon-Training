@@ -1,48 +1,122 @@
-# Training 插件验收记录
-
-日期：2026-12-09
+# Training 插件验收报告（2026-12-09 ~ 2026-12-10）
 
 ## 结论
 
-本轮未达到完整验收条件。CPU 训练和部分自动化回归有可核对结果；浏览器操作、GPU、对象存储完整降级、TDengine 遥测降级与回迁均未完成。未验证项不计为通过。
+本轮完成了独立 Docker 验收栈、管理员浏览器登录、数据集导入、CPU 真实训练、任务终态结算、TDengine 断连降级与恢复回迁的实测，并修复了 6 个阻断性缺陷。CPU 真实训练最终以 `completed`、退出码 `0` 结束，训练产出了 `best.pt`（5,646,255 字节）、`results.csv` 和完整图表。
 
-## 执行结果
+本轮**未达到完整验收条件**：GPU/P4 真实训练、`gakumas_rl`、LLM、普通用户完整流程、节点离线恢复、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成。未验证项不计为通过。
+
+## 测试环境
+
+| 组件 | 说明 |
+|---|---|
+| 验收栈 | `training-platform-8ea722a71923`，独立 PostgreSQL/Redis/RustFS/TDengine/nginx TLS/Panel/Worker/Scheduler |
+| 节点 | 本机 Docker 内的 arm64 验收节点，mTLS + SPIFFE + OS sandbox；为配额卷测试临时使用 privileged 容器 |
+| 前端 | Vite 开发服务器 `127.0.0.1:3002`，真实浏览器操作 |
+| GPU | 远端 Tesla P4（`192.168.100.10`）未进入本轮可安全复用的空闲状态，未执行 GPU 训练 |
+| 数据 | HuggingFace `abhinand4as/coco128`（128 图）导入为项目数据集版本 `443e3d52702c` |
+| 代码 | `code4.zip`（真实 `train.py`，读取 `SM_WORKSPACE_ROOT` 与数据集分版本目录） |
+| 环境预设 | `Ultralytics CPU venv` v1（torch 2.3.1 / torchvision 0.18.1 / ultralytics 8.3.0，aarch64 wheelhouse） |
+
+## 实际执行结果
 
 | 验证方式 | 范围 | 结果 | 证据 |
 |---|---|---|---|
-| 自动化测试 | 独立验收栈安全与资源边界 | 通过，31 项 | `training-core/tests/security/test_disposable_acceptance.py`，`31 passed` |
-| 自动化测试 | TDengine 模块单元测试 | 通过，99 项 | `src/apps/tdengine/tests.py`，配置 `TDENGINE_URL` 后 `99 passed` |
-| 自动化测试 | TDengine 首次运行配置下的隔离行为 | 失败，42 项；同一组在正确配置下通过 | 未设置 `TDENGINE_URL` 时测试进入主库降级路径，`SimpleTestCase` 禁止线程数据库连接 |
-| 真实环境测试 | Gakumas RL CPU 训练 | 独立执行完成 | SB3 MaskablePPO 实际运行 512 步，最小 rollout 为 512 步。生成 checkpoint、评估日志和回放文件。固定 seed 7319 的评估均值 reward 为 -14.506248。原始产物已随临时目录清理，模型质量和插件调度链路未验收 |
-| 真实环境测试 | TDengine 独占验收库和 schema | 部分通过 | 修正本轮库保留期为 180 天后，`ensure_tdengine_schema` 成功，发现 9 个超级表 |
-| 真实环境测试 | TDengine 遥测、断连降级和恢复回迁 | 未通过/未完成 | `st_node_usage` 行数为 0；服务日志持续出现 Keeper `6043` 连接拒绝和日志写入空间错误。没有足够证据验证遥测或回迁 |
-| 真实环境测试 | Tesla P4 训练和 GPU 调度 | 阻塞 | 远端已有容器请求 P4 UUID 或全部 GPU，不能安全复用；本地没有节点验收镜像。未启动 GPU 任务 |
-| 浏览器操作测试 | 管理员与普通用户 Training 业务流程 | 阻塞 | Codex 内置浏览器的独立 TLS 入口打开请求返回 `queued`。当前会话可调用的浏览器工具只接受打开请求，页面加载、点击、输入、截图和控制台均未验证 |
-| 探索性 UI/UX 检查 | 布局、文案、响应式、深色模式 | 未执行 | 需要浏览器交互能力 |
-| 真实环境测试 | RustFS/S3 正常、降级、断连和恢复 | 未执行 | 本轮未完成对象存储故障注入及数据一致性检查 |
-| 真实环境测试 | LLM、CVAT、工作区及多用户并发流程 | 未执行 | 没有浏览器验收证据或稳定的端到端运行证据 |
+| 浏览器 E2E | 管理员登录、项目/实验、数据集导入、提交页、任务详情、完成状态 | 部分通过 | 任务 `coco128-cpu-yolo-12` 页面显示“已完成”、退出码“0（正常结束）” |
+| 真实环境 | CPU YOLOv8n 训练 1 epoch（coco128，imgsz=320，batch=8） | 通过 | 任务 `99b619f7-9aaf-4ab0-9d91-47ac74eec81a`：`completed`，exit 0；训练产出 `best.pt` 5,646,255 B、`results.csv` 672 B、`results.png`、混淆矩阵与验证批次图 |
+| 真实环境 | 任务生命周期 | 通过（修复后） | 时间线包含 提交 → 排队 → 派发 → 运行 → 结算 → 完成；终态 `finished_at` 已写入 |
+| 真实环境 | TDengine 正常写入 | 通过 | `st_node_usage` 3403 行；`show stables` 返回 9 个超级表 |
+| 故障注入 | TDengine 停止 | 通过 | 停止后 `tdengine_telemetrynodeusage` 0 → 8 行，Redis `tdengine_degraded=1` |
+| 故障注入 | TDengine 恢复回迁 | 通过 | 恢复并修复容器重启后的 root 密码后，降级表回迁至 0 行，`tdengine_degraded` 清除，`st_node_usage` 增至 66 行 |
+| 故障注入 | S3 停止后的上传降级 | 部分通过 | `presigned_put_url` 切换为 Panel 本地票据 `/api/s3/storage/object/<ticket>`；PUT 返回 200，本地对象 937 B、sha256 正确 |
+| 故障注入 | S3 恢复与回迁 | 未通过 | 快照校验失败“上传对象不存在或大小与声明不一致”；S3 恢复后 `s3_degraded` 清除，但本地降级对象未回迁，仍留在 `/app/data/objectstore` |
+| 自动化 | 插件沙箱超时/清单契约 | 通过 15 项 | `src/apps/plugin/tests/test_worker_handler_timeout.py` |
+| 自动化 | Venv lifecycle / process identity | 通过 22 项 | `training-runner-venv/tests/test_lifecycle.py` |
+| 自动化 | Venv 节点插件 prepare/launch/probe | 通过 34 项 | `training-runner-venv/tests/node/test_node_plugin.py` |
+| 自动化 | Venv monitor 资源与 probe 信封 | 通过 18 项 | `training-runner-venv/tests/test_monitor_resource.py` |
+| 自动化 | Scheduler running 早于 dispatch commit 的延迟重放 | 通过 19 项 | `training-scheduler/tests/test_v3_terminal_live_events.py` |
+| 自动化 | 节点插件数据目录交接 | 通过 2 项 | `node/tests/unit/test_plugin_worker_data_handover.py` |
 
 ## 缺陷与修复
 
-1. 一次性 Worker 源码校验夹具仍使用旧 `apps/`、`plugins/` 路径，与当前 `src/` 布局不符。更新夹具后 `test_disposable_acceptance.py` 全部 31 项通过。
-2. 独立 TDengine 测试库按 30 天建立，而遥测 schema 中磁盘健康表要求 180 天，导致 TDengine 拒绝建表。将验收 settings、栈环境改为 180 天，并将本轮独占库调整为 180 天后，schema 初始化通过。
-3. TDengine 查询测试仍断言时间戳使用 `NOW` 且网络子表名没有哈希，与当前防止降级回迁重复及规范化名称碰撞的实现不符。更新为验证具体毫秒时间戳范围和哈希后，TDengine 测试 99 项通过。
+1. **Venv prepare 被 30 s 沙箱超时截断**：Panel 侧允许 prepare 等待 1900 s，但插件沙箱默认 30 s 会把仍在节点安装依赖的请求判超时。新增通用 manifest 字段 `runtime.execution_timeout_seconds`（1..3600），加载时应用到 `PluginSandbox`；`training-runner-venv` 声明 1900 s。涉及 `src/apps/plugin/core/loader.py`、`sandbox.py`、`plugin.yaml`、文档与单元测试。
+
+2. **节点插件启动时递归 chown 数万个 venv 缓存文件**：每次插件握手都 `os.walk` 整个 cache，超过 10 s 握手超时。交接前先检查数据根属主，已属于沙箱用户则跳过整树遍历；同时把 `managed_users/<owner>` 根纳入交接，否则降权插件无法创建临时用户。涉及 `node/node_agent/plugins/worker_process.py` 与节点单测。
+
+3. **节点 prepare/launch/probe 失败与结果被吞掉**：处理器只发异步 `state_changed`，而 gRPC 节点链路不转发插件异步事件。prepare 失败被当作成功、launch 缺少 pid、probe 永远返回空结果。改为同步返回结果并在失败时抛出，使 Panel 得到确定性失败/进程身份/终态。涉及 `training-runner-venv/node/handler.py` 与单测。
+
+4. **Panel 未解包节点动作结果信封**：`_extract_v3_process_id` 只查顶层字段，`_parse_probe_state` 不识别 `{action,ok,request_id,result}`，导致 launch 被判 uncertain、monitor 永远停在 `preparing`。两处均增加嵌套 `result` 解包并补测试。涉及 `lifecycle.py`、`monitor.py` 与单测。
+
+5. **running 事件早于 dispatch commit 导致任务卡在 dispatching**：Runner launch 返回后立即发布 running，而 Core 的 dispatch commit 事务稍后才把 allocating 推到 dispatching。Scheduler 捕获 `非法状态迁移` 后延迟 2 s 重放 running（新增 worker handler `training_scheduler.apply_runner_running`）。涉及 `terminal_events_v3.py`、scheduler `__init__.py` 与单测。
+
+6. **验收栈 S3 公网入口在 Docker Desktop 内不可达**：测试节点无法访问宿主机 LAN IP，bundle 同步超时。验收脚本允许 `TENON_ACCEPTANCE_S3_PUBLIC_ENDPOINT` 覆盖为 `host.docker.internal:18445`；仅影响测试栈。
+
+## 未修复/未完成问题
+
+1. **节点插件异步 state/output 事件在 gRPC 链路上丢失**：节点日志持续出现 `未映射的节点异步事件已丢弃: plugin:training-runner-venv:state_changed/output`。影响：训练日志页为空（`training_job_log_chunk` 0 行）、实时日志不可用。修复需要扩展 `async_events.proto` 并在 Go gateway/Panel 增加通用 plugin event 分发，本轮未实施。
+2. **S3 降级快照校验失败**：本地票据 PUT 成功且对象存在（937 B），但 `complete` 后的校验报“上传对象不存在或大小与声明不一致”。S3 恢复后本地对象未回迁，说明降级对象未登记到回迁索引或读取路径未走本地存储。
+3. **S3 降级上传缺少回迁记录**：恢复后 `s3_degraded` 清除，但 `/app/data/objectstore/.../source.zip` 仍保留，未迁移到 S3。
+4. **节点上线时 bundle 同步竞态**：节点连接事件触发同步时 tunnel 尚未就绪，3 次快速重试全部失败进入 DLQ；需人工重新入队。建议上线同步延迟或指数退避。
+5. **连续补偿失败后任务卡在 allocating**：第二次补偿失败会保留 `allocating` 且不再重试（attempts 达到当前轮次），只能人工取消。需增加 allocating 僵尸检测与兜底失败/重试出口。
+6. **运行时长统计偏大**：实际进程约 1 分钟结束，但任务在 27 分钟后才由 monitor 发现终态，页面显示“运行时长 27 分 12 秒”。终态探测链路仍有延迟。
+7. **TDengine 容器重启后 root 密码恢复默认**：验收环境重启 TDengine 后需手工 `alter user root pass ...`，否则回迁任务持续认证失败。属测试栈持久化配置问题，需在栈初始化中固定密码或持久化。
+8. **产物未发布**：本轮完成任务的 `training_artifact`/`training_checkpoint` 均为 0；训练产出在 clean 前存在于节点工作区，但未声明/验证产物发布链路（第二次带产物任务在 prepare 阶段超时，未完成）。
+
+## UI/UX 问题清单（按严重度/频率/价值排序）
+
+1. 高：提交页资源类型会被重置为 GPU（GPU 0/0），已选环境/数据集仍在，但“改用 CPU”需在最后再点一次；资源类型状态与表单其他字段不一致。
+2. 高：训练日志页在任务运行/完成后为空（后端事件丢失），用户无法判断训练进度与失败原因。
+3. 高：CPU 任务停止确认框写“释放 GPU 资源”，与 CPU 任务语义不符。
+4. 中：任务列表与详情状态不一致（列表“已暂停”/详情“可用”类问题此前已记录，本轮仍可见类似不一致）。
+5. 中：完成页“运行时长”包含终态探测延迟，显示 27 分钟，与实际训练时长不符。
+6. 中：项目详情页重复的“提交训练任务”按钮（hero + 概览区），自动化与用户都可能点错。
+7. 中：提交页 Monaco 入口命令编辑器在部分交互后宽度塌缩到 5 px，无法点击输入；需检查布局容器。
+8. 中：节点插件同步失败只进 DLQ，无页面提示或重试入口。
+9. 低：任务提交摘要“待补全”与实际已填环境/代码/数据不一致，提示“请先补全环境、代码镜像和可用 GPU 约束”会误导 CPU 用户。
+10. 低：项目成员显示“未知用户”、缺少权限引导（此前记录，本轮未复测）。
 
 ## 清理情况
 
-- 已按本轮 owner 标签停止并删除独立 Panel、Worker、Scheduler、PostgreSQL、Redis、RustFS、TDengine 和 TLS 入口容器。
-- Docker 盘点未发现本轮网络或命名数据卷。
-- 未执行全局 prune，未操作既有远程节点容器或其 GPU 分配。
-- 已删除本轮 Gakumas RL 训练产物目录及独立验收栈私有状态目录，复查两个目录均不存在。
+- 已删除本轮全部验收容器（Panel/Worker/Scheduler/Node/PostgreSQL/Redis/RustFS/TDengine/nginx/gateway）。
+- 已删除验收私有状态目录（1.5 GB，含 PostgreSQL、S3、节点缓存与训练工作区）。
+- 已删除本轮构建的验收镜像标签（worker/node/gateway/django）。
+- 已停止本轮启动的 Vite 开发服务器与 TCP 转发进程。
+- 未执行全局 `docker prune`，未操作既有远端节点、既有容器或 GPU 分配。
+- 保留 `.codex-artifacts/training-e2e-20261209/` 下的构建/测试日志与代码样本作为证据；未保留训练产物（节点工作区随任务清理）。
 
-## UI/UX 改进清单
+## 自动化命令与结果
 
-本轮没有可核实的页面操作证据，因此不对界面问题作严重程度排序，也不声称 UI/UX 审查通过。管理员与普通用户的流程、移动端布局、深色模式、表单错误反馈和导航仍需浏览器实测。
+```bash
+DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
+  .venv/bin/python -m pytest src/apps/plugin/tests/test_worker_handler_timeout.py -q
+# 15 passed
 
-## 遗留范围
+DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
+  .venv/bin/python -m pytest src/plugins/training/training-runner-venv/tests/test_lifecycle.py -q
+# 22 passed
 
-- 浏览器真实登录和页面业务流程、截图、控制台及网络检查。
-- Tesla P4 实际训练、微调及 GPU 资源释放验证。
-- S3 与 TDengine 未配置、服务断连、运行中恢复及数据一致性完整测试。
-- 集群离线/恢复、Worker/Scheduler 重启、任务队列和结算故障场景。
-- CVAT、LLM 优化器、工作区、管理员/普通用户跨项目权限和并发验收。
+DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
+  .venv/bin/python -m pytest src/plugins/training/training-runner-venv/tests/node/test_node_plugin.py -q
+# 34 passed
+
+DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
+  .venv/bin/python -m pytest src/plugins/training/training-runner-venv/tests/test_monitor_resource.py -q
+# 18 passed
+
+DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
+  .venv/bin/python -m pytest src/plugins/training/training-scheduler/tests/test_v3_terminal_live_events.py -q
+# 19 passed
+
+cd node && PYTHONPATH=. ../.venv/bin/python -m pytest tests/unit/test_plugin_worker_data_handover.py -q
+# 2 passed
+```
+
+## 遗留验收范围
+
+- Tesla P4 真实 GPU 训练/微调、GPU 分配与释放、配额与并发冲突。
+- `gakumas_rl` 真实训练与入口命令/环境预设组合。
+- 训练日志、Checkpoint、产物发布与模型导出的浏览器验收。
+- S3 未配置/断连/恢复的完整快照校验与数据一致性。
+- 节点离线/重连、Worker/Scheduler/Panel 重启恢复、重复提交、取消/重试。
+- LLM（`Qwen3.8-Flash-Next-Uncensored`）、CVAT、工作区、多用户并发与跨项目权限。
+- 桌面/移动/深色模式全量 UI/UX 与可访问性验收。

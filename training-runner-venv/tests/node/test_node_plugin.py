@@ -312,7 +312,7 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
         del args, kwargs
 
     plugin._send_state = ignore_state
-    asyncio.run(plugin.handle_launch({
+    result = asyncio.run(plugin.handle_launch({
         "request_id": "request-1",
         "job_id": "job-1",
         "entrypoint": "yolo",
@@ -327,6 +327,10 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
         "isolation": {"mode": "restricted"},
     }))
 
+    # V3 dispatch 只从动作结果读取 process identity；异步 state_changed
+    # 事件可能被宿主丢弃，不能作为唯一回传通道。
+    assert result == {"ok": True, "pid": 1234}
+
     assert launches[0]["env"]["HOME"] == "/owned/workload/job-1/workspace"
     assert launches[0]["env"]["TMPDIR"] == "/owned/workload/job-1/workspace"
     # 与 docker runner 同一契约：入口脚本用 SM_WORKSPACE_ROOT 定位可写工作区。
@@ -336,6 +340,50 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
     # 若 event_context 用带 -launch 的 operation id，日志会写到另一个键而丢失。
     # 此处 request_id 无后缀，应原样透传。
     assert launches[0]["event_context"]["request_id"] == "request-1"
+
+
+def test_launch_failure_is_returned_to_panel_instead_of_swallowed() -> None:
+    """启动失败必须让动作 RPC 失败，不能只发一条会被丢弃的异步事件。"""
+    module = _load_handler_module()
+    states: list[str] = []
+
+    class Runtime:
+        def read_json(self, *_args, **_kwargs):
+            return {"cache_id": "cache-1"}
+
+        def write_json(self, *_args, **_kwargs):
+            return None
+
+        def exists(self, *_args, **_kwargs):
+            return False
+
+        def resolve_path(self, scope, resource_id, relative=""):
+            return f"/owned/{scope}/{resource_id}/{relative}".rstrip("/")
+
+        async def start_process(self, **_kwargs):
+            raise RuntimeError("launch exploded")
+
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(Runtime())
+    plugin._resolve_launch_argv = lambda *args, **kwargs: ("/venv/bin/python3",)
+
+    async def state(_request_id, _job_id, status, _phase, **_extra):
+        states.append(status)
+
+    plugin._send_state = state
+    with pytest.raises(RuntimeError, match="launch exploded"):
+        asyncio.run(plugin.handle_launch({
+            "request_id": "request-1",
+            "job_id": "job-1",
+            "entrypoint": "train.py",
+            "args": [],
+            "env": [],
+            "working_dir": "workspace",
+            "gpu_indices": [],
+            "timeout_seconds": 60,
+            "isolation": {"mode": "restricted"},
+        }))
+    assert states[-1] == "failed"
 
 
 def test_prepare_uses_venv_safe_temporary_cache_id() -> None:
@@ -813,18 +861,19 @@ def test_launch_failure_releases_platform_user_reference() -> None:
         states.append({"status": status, "phase": phase})
 
     plugin._send_state = collect_state
-    asyncio.run(plugin.handle_launch({
-        "request_id": "request-1",
-        "job_id": "job-1",
-        "entrypoint": "python",
-        "args": [],
-        "env": [],
-        "working_dir": "workspace",
-        "gpu_indices": [],
-        "timeout_seconds": 60,
-        "isolation": {"mode": "restricted"},
-        "user_identity": "panel-user-42-abcd1234",
-    }))
+    with pytest.raises(RuntimeError, match="boom"):
+        asyncio.run(plugin.handle_launch({
+            "request_id": "request-1",
+            "job_id": "job-1",
+            "entrypoint": "python",
+            "args": [],
+            "env": [],
+            "working_dir": "workspace",
+            "gpu_indices": [],
+            "timeout_seconds": 60,
+            "isolation": {"mode": "restricted"},
+            "user_identity": "panel-user-42-abcd1234",
+        }))
 
     assert releases == [{"external_key": "panel-user-42-abcd1234", "ref": "job-1"}]
     assert states[-1]["status"] == "failed"
@@ -1002,3 +1051,33 @@ def test_cleanup_retains_real_training_outputs_before_workspace_volume_removal(t
         await port.close()
 
     asyncio.run(scenario())
+
+
+def test_probe_returns_terminal_state_synchronously() -> None:
+    """Monitor 依赖 probe 动作结果判定终态，不能只依赖异步状态事件。"""
+    module = _load_handler_module()
+
+    class Runtime:
+        async def probe_process(self, workload_id, pid):
+            assert (workload_id, pid) == ("job-1", 179)
+            return {"status": "completed", "exit_code": 0, "finished_at": 1796830000}
+
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(Runtime())
+
+    async def ignore_state(*args, **kwargs):
+        del args, kwargs
+
+    plugin._send_state = ignore_state
+    result = asyncio.run(plugin.handle_probe({
+        "request_id": "request-1",
+        "job_id": "job-1",
+        "pid": 179,
+    }))
+    assert result == {
+        "ok": True,
+        "pid": 179,
+        "status": "completed",
+        "exit_code": 0,
+        "finished_at": 1796830000,
+    }

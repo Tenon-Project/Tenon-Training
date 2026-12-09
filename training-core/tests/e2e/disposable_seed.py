@@ -147,6 +147,7 @@ def main() -> None:
     import django
     django.setup()
     from django.db import transaction
+    from src.apps.install.api.install_state import mark_system_installed
     from src.apps.install.services.seed import seed_admin_user
     from src.apps.install.services.system_sync import sync_system_state
     from src.apps.node_manager.models import Node
@@ -174,6 +175,7 @@ def main() -> None:
                     email=username + '@example.test', password=hashed, passwordSalt=salt, isNewUser=False)
             accounts[role] = {'id': user.id, 'username': username, 'password': password}
         Settings.objects.update_or_create(key='plugin.hot_reload_enabled', defaults={'value': 'False'})
+    mark_system_installed()
     administrator = User.objects.get(pk=accounts['admin']['id'])
     node = NodeLifecycleService.create_node(CreateNodeCommand(name=state['owner'], description='临时训练验收',
         tags=[], group_id=None, auth_enable=False, auth_method=None, auth_value=None,

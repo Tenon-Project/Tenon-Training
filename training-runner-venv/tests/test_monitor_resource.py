@@ -12,8 +12,10 @@ from backend.services import state_cache
 from backend.services.monitor import (
     MonitorContext,
     MonitorDeps,
+    STATE_COMPLETED,
     STATE_RUNNING,
     _extract_probe_resource,
+    _parse_probe_state,
     poll_once,
 )
 
@@ -255,3 +257,14 @@ def test_terminal_state_clears_resource() -> None:
     poll_once(ctx, deps, heartbeat_interval_seconds=0)
 
     assert ctx.last_resource is None
+
+
+def test_probe_state_unwraps_action_result_envelope() -> None:
+    """节点统一动作信封中的 result 必须被解包，否则终态永远无法识别。"""
+    state, exit_code = _parse_probe_state({
+        "action": "plugin:training-runner-venv:probe",
+        "ok": True,
+        "result": {"ok": True, "status": "completed", "exit_code": 0},
+    })
+    assert state == STATE_COMPLETED
+    assert exit_code == 0

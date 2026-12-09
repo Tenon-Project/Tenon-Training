@@ -34,10 +34,16 @@ if (_database['ENGINE'] not in {'django.db.backends.postgresql', 'django.db.back
         or _database['HOST'] != _local_host or int(_database['PORT']) != _network.database_port):
     raise RuntimeError('Django 实际数据库不属于独立验收栈')
 
-_public_address = ipaddress.ip_address(urlsplit('https://' + os.environ['S3_PUBLIC_ENDPOINT']).hostname)
-if not _public_address.is_private or _public_address.is_unspecified or _public_address.is_multicast:
-    raise RuntimeError('独立验收入口必须为明确的私网地址')
-ALLOWED_HOSTS = [_network.bind_host, 'localhost', _network.container_host, str(_public_address)]
+_public_hostname = urlsplit('https://' + os.environ['S3_PUBLIC_ENDPOINT']).hostname
+if _public_hostname == 'host.docker.internal':
+    # Docker Desktop 容器无法访问宿主机 LAN 地址，验收栈允许经该固定别名
+    # 访问宿主机私有入口；其他主机名仍必须解析为明确的私网 IP。
+    _public_address = None
+else:
+    _public_address = ipaddress.ip_address(_public_hostname)
+    if not _public_address.is_private or _public_address.is_unspecified or _public_address.is_multicast:
+        raise RuntimeError('独立验收入口必须为明确的私网地址')
+ALLOWED_HOSTS = [_network.bind_host, 'localhost', _network.container_host, _public_hostname]
 S3 = {
     'ENDPOINT': os.environ['S3_ENDPOINT'],
     'PUBLIC_ENDPOINT': os.environ['S3_PUBLIC_ENDPOINT'],

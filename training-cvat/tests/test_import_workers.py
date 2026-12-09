@@ -152,7 +152,7 @@ def test_profile_registration_failure_resumes_without_refinalizing_dataset():
         'signed-lease-token',
         'https://cvat.example/export.zip?signature=transient',
         f'plugin-secret://training-cvat/{secret_namespace}/{secret_key}',
-        'Token',
+        'Bearer',
     )]
 
 

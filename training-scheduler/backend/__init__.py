@@ -154,6 +154,11 @@ def _queue_orphan_shim(payload):
     return scan_queue_orphans_handler_v3(_require_plugin(), payload)
 
 
+def _apply_runner_running_shim(payload):
+    from .services.terminal_events_v3 import apply_runner_running_handler_v3
+    return apply_runner_running_handler_v3(_require_plugin(), payload)
+
+
 class TrainingScheduler(PluginService):
     plugin_id = 'training-scheduler'
     plugin_name = 'Training Scheduler'
@@ -180,6 +185,9 @@ class TrainingScheduler(PluginService):
         )
         self.host_register_worker_handler(
             'training_scheduler.scan_orphan_queue_entries', _queue_orphan_shim,
+        )
+        self.host_register_worker_handler(
+            'training_scheduler.apply_runner_running', _apply_runner_running_shim,
         )
         Log.info(
             f"[{self.plugin_id}] worker handlers wired "

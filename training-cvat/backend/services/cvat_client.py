@@ -85,7 +85,9 @@ class CvatClient:
             method=method,
             url=url,
             secret_ref=str(self._connection.token_secret_ref),
-            authorization_scheme='Token',
+            # CVAT 个人访问令牌使用 Authorization: Bearer；旧版 Token 方案在
+            # CVAT 2.x 上返回 401，导致连接测试与导入全部失败。
+            authorization_scheme='Bearer',
             headers=self._organization_header(),
             params=tuple((str(key), str(value)) for key, value in (params or {}).items()),
             json_body=json_body,

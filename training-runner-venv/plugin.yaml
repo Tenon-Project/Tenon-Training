@@ -1,13 +1,18 @@
 id: training-runner-venv
 group: training
 name: Training Runner — Venv
-version: 0.1.10
+version: 0.1.13
 api_version: 2
 sdk_version: "^3.0"
 author: Tenon
 description: Venv 训练任务启动器（单节点 Python 虚拟环境生命周期）。
 auto_enable: false
 test_placement: plugin_only
+# 首次 prepare 需要在目标节点创建 venv 并从本地 wheelhouse 安装依赖，
+# 大依赖（torch）远超沙箱默认 30 秒；Panel 侧对 prepare 的等待上限为
+# 1900 秒，沙箱超时必须对齐，否则节点仍在安装时宿主已判定超时。
+runtime:
+  execution_timeout_seconds: 1900
 boundary_tokens:
   - "node:venv_"
   - "panel:venv_"

@@ -133,6 +133,13 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps, *, heartbeat_interval_seco
 def _parse_probe_state(probe: dict) -> tuple[str, Optional[int]]:
     if not isinstance(probe, dict):
         return STATE_PREPARING, None
+    # 节点动作结果可能被宿主包在统一信封里（action/ok/request_id/result）；
+    # 终态字段在 result 内，必须解包后再判定，否则永远停在 preparing。
+    nested = probe.get("result")
+    if isinstance(nested, dict):
+        probe = nested
+    elif probe.get("ok") is False:
+        return STATE_FAILED, None
     raw = str(probe.get("state") or probe.get("status") or "").lower()
     exit_code = _coerce_int(probe.get("exit_code"), None)
     if raw in ("preparing", "created", "starting"):

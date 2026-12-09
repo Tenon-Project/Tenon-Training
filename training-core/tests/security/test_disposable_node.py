@@ -4,6 +4,8 @@ import sys
 import tomllib
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 
 from e2e.disposable_stack import OWNER_LABEL, certificates, read_state
 from .test_disposable_acceptance import state_file
@@ -204,7 +206,10 @@ def test_local_start_creates_ca_bundle_and_mounts_only_node_credentials(tmp_path
     tls = tmp_path / 'tls'
     tls.mkdir(mode=0o700)
     certificates(tls, '10.7.7.3')
-    node.private_write(tmp_path / 'node.json', json.dumps({'name': 'node', 'token': 'fixture-token'}))
+    node.private_write(tmp_path / 'node.json', json.dumps({
+        'name': 'node', 'token': 'fixture-token',
+        'uuid': '11111111-1111-4111-8111-111111111111',
+    }))
     monkeypatch.setattr(node, 'verify_image_source', lambda *_args: None)
     monkeypatch.setattr(node, '_trusted_download_hosts', lambda *_args: '10.7.7.3')
     calls = []
@@ -224,8 +229,30 @@ def test_local_start_creates_ca_bundle_and_mounts_only_node_credentials(tmp_path
     mounts = [command[index + 1] for index, value in enumerate(command) if value == '--mount']
     assert all('publisher.' not in value and 'state.json' not in value for value in mounts)
     assert f'type=bind,src={tmp_path},dst=/run/acceptance' not in mounts
-    assert len(mounts) == 6
+    assert len(mounts) == 7
     for filename in ('ca.pem', 'node.pem', 'node.key'):
         assert f'type=bind,src={tls}/{filename},dst=/run/acceptance/tls/{filename},readonly' in mounts
+    assert f'type=bind,src={tmp_path}/node-data,dst=/app/data' in mounts
     assert (tmp_path / 'node-ca-bundle.pem').read_bytes().endswith((tls / 'ca.pem').read_bytes())
+    configuration = tomllib.loads((tmp_path / 'local-node-config.toml').read_text())
+    assert configuration['safe']['host_data_root'] == str(tmp_path / 'node-data')
+    assert configuration['server']['gateway_grpc_endpoint'].endswith(':18441')
+    leaf = x509.load_pem_x509_certificate((tls / 'node.pem').read_bytes())
+    uris = leaf.extensions.get_extension_for_class(
+        x509.SubjectAlternativeName).value.get_values_for_type(x509.UniformResourceIdentifier)
+    assert [str(uri) for uri in uris] == [
+        'spiffe://tenon.local/node/11111111-1111-4111-8111-111111111111',
+    ]
     assert (tmp_path / 'local-node.json').is_file()
+
+
+def test_spiffe_node_certificate_is_idempotent(node, tmp_path):
+    tls = tmp_path / 'tls'
+    tls.mkdir(mode=0o700)
+    certificates(tls, '10.7.7.3')
+    node_uuid = '22222222-2222-4222-8222-222222222222'
+    first = node.ensure_spiffe_node_certificate(tls, node_uuid)
+    second = node.ensure_spiffe_node_certificate(tls, node_uuid)
+    assert first == second
+    leaf = x509.load_pem_x509_certificate((tls / 'node.pem').read_bytes())
+    assert first == leaf.fingerprint(hashes.SHA256()).hex()

@@ -293,19 +293,48 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
         raise ValueError("runner state 无效")
     actor = _actor(data)
     if state == "running":
-        _core_call(
-            plugin,
-            "training.job.update_state",
-            actor_context=actor,
-            job_id=job_id,
-            new_state="running",
-            runner_exec_handle=str(data.get("handle_id") or ""),
-            runner_kind=kind,
-            started_at_ts=_exact_nonnegative_int(
-                data.get("started_at", 0),
-                field_name="started_at",
-            ),
-        )
+        try:
+            _core_call(
+                plugin,
+                "training.job.update_state",
+                actor_context=actor,
+                job_id=job_id,
+                new_state="running",
+                runner_exec_handle=str(data.get("handle_id") or ""),
+                runner_kind=kind,
+                started_at_ts=_exact_nonnegative_int(
+                    data.get("started_at", 0),
+                    field_name="started_at",
+                ),
+            )
+        except Exception as exc:
+            # Runner 在 launch 返回后立即发布 running，而 Core 的
+            # dispatch commit 事务紧接着才把 allocating 推到 dispatching。
+            # 两个动作并发时 running 会先到并被状态机拒绝；延迟重放一次，
+            # 等 commit 落库后再完成 running 迁移，避免任务卡在 dispatching。
+            if "非法状态迁移" not in str(exc) or "running" not in str(exc):
+                raise
+            try:
+                plugin.host_enqueue_task(
+                    "default",
+                    "training_scheduler.apply_runner_running",
+                    {
+                        "job_id": job_id,
+                        "handle_id": str(data.get("handle_id") or ""),
+                        "runner_kind": kind,
+                        "started_at": data.get("started_at", 0),
+                        "actor_context": actor,
+                    },
+                    idempotency_key=f"runner-running:{job_id}:{data.get('handle_id') or ''}",
+                    delay_seconds=2,
+                )
+            except Exception as enqueue_exc:
+                Log.warning(
+                    "[training-scheduler] running 迁移延迟重放入队失败 "
+                    f"job_id={job_id} error={type(enqueue_exc).__name__}: {enqueue_exc}"
+                )
+                raise exc from enqueue_exc
+            return {"job_id": job_id, "state": "running", "deferred": True}
         return {"job_id": job_id, "state": "running", "terminal": False}
     if state not in _TERMINAL_MAP:
         return {"job_id": job_id, "state": state, "terminal": False}
@@ -469,7 +498,33 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
     }
 
 
+def apply_runner_running_handler_v3(plugin: object, value: object) -> dict[str, object]:
+    """延迟重放 Runner running 事件，等待 dispatch commit 落库。"""
+    if type(value) is not dict:
+        raise ValueError("runner running retry payload 必须是对象")
+    job_id = _identity(value.get("job_id"), field_name="job_id")
+    actor = value.get("actor_context")
+    if type(actor) is not dict:
+        raise ValueError("runner running retry actor_context 必须是对象")
+    kind = _runner_kind(value)
+    _core_call(
+        plugin,
+        "training.job.update_state",
+        actor_context=actor,
+        job_id=job_id,
+        new_state="running",
+        runner_exec_handle=str(value.get("handle_id") or ""),
+        runner_kind=kind,
+        started_at_ts=_exact_nonnegative_int(
+            value.get("started_at", 0),
+            field_name="started_at",
+        ),
+    )
+    return {"job_id": job_id, "state": "running", "deferred": False}
+
+
 __all__ = (
+    "apply_runner_running_handler_v3",
     "handle_runner_exec_state_changed_v3",
     "handle_training_job_cancelled_v3",
 )
