@@ -408,7 +408,9 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
             manifest_files=result,
         )
     except Exception as exc:
-        _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
+        if _is_validation_error(exc):
+            _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
+            raise _UserFacingUploadError(str(exc)) from exc
         raise _UserFacingUploadError('生成数据集清单失败，请稍后重试') from exc
 
     try:
