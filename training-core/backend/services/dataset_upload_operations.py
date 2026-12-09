@@ -560,8 +560,7 @@ def process(payload: object) -> dict:
             'claim_until': 0,
             # 可展示的校验错误保留原文；其余固定文案、不带异常类型或消息。
             'error_message': (
-                str(exc)
-                if isinstance(exc, _UserFacingUploadError) or _is_validation_error(exc)
+                str(exc) if isinstance(exc, _UserFacingUploadError)
                 else '上传文件处理失败，请重试'
             ),
         }
