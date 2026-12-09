@@ -152,6 +152,27 @@ def test_sftp_commit_quota_failure_cleans_staging(sftp_upload, monkeypatch):
     assert not any(name.startswith(sftp_upload.prefix) for name in sftp_upload.storage.objects)
 
 
+def test_sftp_commit_transient_manifest_failure_keeps_staging(sftp_upload, monkeypatch):
+    """瞬时存储异常保留 staging，允许用户直接重试而不必重新上传。"""
+    sftp_upload.storage.objects.pop(sftp_upload.prefix + 'empty.txt')
+
+    def fail_write(*_args, **_kwargs):
+        raise RuntimeError('transient storage failure')
+
+    monkeypatch.setattr(sftp_upload.storage, 'write', fail_write)
+    pending = operations.request_sftp_commit(
+        sftp_upload.actor,
+        project_id=sftp_upload.project_id,
+        dataset_id=sftp_upload.dataset_id,
+        version='v1',
+    )
+    state = _run(pending)
+    assert state['state'] == 'failed'
+    assert '生成数据集清单失败' in state['error_message']
+    assert sftp_upload.revoked == []
+    assert any(name.startswith(sftp_upload.prefix) for name in sftp_upload.storage.objects)
+
+
 def test_sftp_commit_empty_prefix_fails(sftp_upload):
     """没有上传任何文件时给出可行动错误。"""
     for name in list(sftp_upload.storage.objects):
