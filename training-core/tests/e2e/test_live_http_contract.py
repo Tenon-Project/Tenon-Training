@@ -8,8 +8,18 @@ from collections.abc import Iterator
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .live_http import Account, ApiClient, Reply
+from .live_http import (
+    PQC_ENVELOPE_VERSION,
+    PQC_HKDF_INFO,
+    Account,
+    ApiClient,
+    Reply,
+    pqc_envelope,
+)
 from .acceptance_network import default_network
 
 
@@ -87,6 +97,53 @@ def test_client_rejects_invalid_or_unbounded_content(content: bytes, monkeypatch
             client.request('GET', '/api/projects')
     finally:
         client.close()
+
+
+def test_pqc_envelope_round_trip_matches_backend_contract() -> None:
+    """pqc1 信封可按服务端派生参数解出原口令，且不包含明文。"""
+    private = MLKEM1024PrivateKey.generate()
+    key_id = 'contract-kem-key'
+    bundle = {
+        'algorithm': 'ML-KEM-1024+HKDF-SHA384+AES-256-GCM',
+        'envelope_version': PQC_ENVELOPE_VERSION,
+        'key_id': key_id,
+        'public_key': base64.b64encode(private.public_key().public_bytes_raw()).decode('ascii'),
+    }
+    envelope = pqc_envelope('contract-password', bundle)
+    assert 'contract-password' not in envelope
+    parts = envelope.split('.')
+    assert len(parts) == 5 and parts[0] == PQC_ENVELOPE_VERSION and parts[1] == key_id
+
+    def decode(segment: str) -> bytes:
+        """还原无填充 base64url 段。"""
+        return base64.urlsafe_b64decode(segment + '=' * ((-len(segment)) % 4))
+
+    shared_secret = private.decapsulate(decode(parts[2]))
+    aes_key = HKDF(
+        algorithm=hashes.SHA384(), length=32, salt=key_id.encode('ascii'), info=PQC_HKDF_INFO,
+    ).derive(shared_secret)
+    plaintext = AESGCM(aes_key).decrypt(
+        decode(parts[3]), decode(parts[4]), f'{PQC_ENVELOPE_VERSION}.{key_id}'.encode('ascii'),
+    )
+    assert plaintext == b'contract-password'
+
+
+@pytest.mark.parametrize('override', (
+    {'key_id': 'short'},
+    {'envelope_version': 'pqc2'},
+    {'public_key': '%%%'},
+))
+def test_pqc_envelope_rejects_invalid_bundle(override: dict[str, object]) -> None:
+    """非法 key_id、未知版本与非法公钥必须显式失败。"""
+    private = MLKEM1024PrivateKey.generate()
+    bundle: dict[str, object] = {
+        'envelope_version': PQC_ENVELOPE_VERSION,
+        'key_id': 'contract-kem-key',
+        'public_key': base64.b64encode(private.public_key().public_bytes_raw()).decode('ascii'),
+    }
+    bundle.update(override)
+    with pytest.raises(AssertionError):
+        pqc_envelope('contract-password', bundle)
 
 
 def test_login_encrypts_password_and_checks_identity_without_redirects(monkeypatch: pytest.MonkeyPatch) -> None:

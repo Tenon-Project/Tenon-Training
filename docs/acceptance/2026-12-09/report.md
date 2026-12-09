@@ -4,7 +4,7 @@
 
 本轮完成了独立 Docker 验收栈、管理员浏览器登录、数据集导入、CPU 与 Tesla P4 真实训练、任务终态结算、TDengine 断连降级与恢复回迁的实测，并修复了多个阻断性缺陷。CPU 真实训练以 `completed`、退出码 `0` 结束；Tesla P4 真实训练同样以 `completed`、退出码 `0` 结束，产出 `best.pt`（5,641,711 字节）、`last.pt`、`results.csv`，GPU 资源已释放。
 
-本轮**未达到完整验收条件**：`gakumas_rl`、LLM、普通用户完整流程、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成；GPU 产物上传因对象存储 `compose` 失败未进入平台产物库。复现表明该失败与宿主磁盘接近满时 RustFS 返回伪 `Disk full` 相关，本轮已将单源 compose 改为服务端复制并在正常磁盘下实测通过，但尚未用完整训练任务重新验证平台产物库。未验证项不计为通过。
+本轮**未达到完整验收条件**：`gakumas_rl`、LLM、普通用户完整流程、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成；GPU 产物上传因对象存储 `compose` 失败未进入平台产物库。本轮已将单源 compose 改为显式服务端复制并在 RustFS 上实测通过，但旧失败的完整根因尚未证实，也尚未用完整训练任务重新验证平台产物库。未验证项不计为通过。
 
 ## 测试环境
 
@@ -38,8 +38,8 @@
 | 自动化 | Venv monitor 资源与 probe 信封 | 通过 18 项 | `training-runner-venv/tests/test_monitor_resource.py` |
 | 自动化 | Scheduler running 早于 dispatch commit 的延迟重放 | 通过 19 项 | `training-scheduler/tests/test_v3_terminal_live_events.py` |
 | 自动化 | 节点插件数据目录交接 | 通过 2 项 | `node/tests/unit/test_plugin_worker_data_handover.py` |
-| 故障注入 | 节点停止与重启恢复 | 通过 | 停止节点容器后 10 s 内 `online=False`；重启后 12 s 内恢复 `online=True`，并自动重新下发 `training-runner-venv` bundle（`changed=True`） |
-| 真实环境 | 单源对象合成 | 通过 | RustFS 上 4 字节单源 `compose` 改走服务端复制后返回 True，读回内容 `ABCD`；`src/apps/s3_storage/tests` 与 HTTP 契约共 119 passed, 1 skipped |
+| 故障注入 | 节点停止与重启恢复 | 通过（人工观察，未保留原始时间戳日志） | 停止节点容器后 10 s 轮询点 `online=False`；重启后 12 s 轮询点恢复 `online=True`，worker 日志记录自动重新下发 `training-runner-venv` bundle（`changed=True`） |
+| 真实环境 | 单源对象合成 | 人工复现通过（未纳入自动化证据） | 12-10 在 RustFS 栈上手工执行 4 字节单源 compose 返回 True、读回 `ABCD`；自动化套件 `119 passed, 1 skipped`（mock 覆盖复制选路，不等同真实 RustFS 证据） |
 | 自动化 | 验收 HTTP 客户端 PQC 登录 | 通过 | 按 `pqc1` ML-KEM-1024 + AES-256-GCM 信封登录管理员成功；原 RSA-only helper 已修复 |
 | 浏览器 | 真实鼠标交互 | 阻塞 | 当前 IAB 后端未向前端投递任何 click/mousedown 事件（页面监听记录为空），Playwright 点击同样超时；仅 `fill`/键盘事件可用，故本轮无法完成真实点击型 E2E，原因记为工具环境限制 |
 
@@ -74,7 +74,9 @@
 
 13. **验收 HTTP 客户端仍按 RSA 登录**：认证入口已切换为 `ML-KEM-1024+HKDF-SHA384+AES-256-GCM` 的 `pqc1` 信封，`live_http.ApiClient.login` 仍调用 `load_pem_public_key`，导致依赖它的真实 HTTP 验收全部无法登录。已按前端契约实现 Python PQC 信封（`encapsulate()` 返回顺序为 `shared_secret, ciphertext`）并保留 RSA 回退，实测管理员登录成功。
 
-14. **单源对象合成触发 RustFS 伪 `Disk full`**：宿主盘接近写满时，RustFS 对 4 字节单段 multipart compose 返回 `InternalError: Disk full`，而上层只看到 `ValueError("compose 失败")`；同一对象走服务端复制正常。`compose_s3_object` 现对单源直接 `copy_object`，多源仍走 compose，并补单测。GPU 产物失败现场同时存在宿主盘接近写满；重启 Docker Desktop 后释放了旧验收卷句柄占用的空间，因此不再归因为纯 compose 逻辑缺陷，但通用复制优化保留。
+14. **单源对象合成触发 RustFS 伪 `Disk full`**：minio 7.2.20 对单源 compose 会短路为 `CopyObject`，并发送 `metadata_directive=REPLACE`；本轮改为显式 `copy_object`（默认 COPY 元数据）后，4 字节对象在 RustFS 上成功读回。旧路径失败的现场同时存在宿主盘接近写满，具体触发条件尚未证实，因此把“磁盘耗尽导致伪 Disk full”降级为相关性假设；单源复制优化保留，并增加源/目标 Content-Type 一致性判断与“禁止经 Panel 全量中继”的回退约束。
+
+15. **Workspace 验收登录客户端 PQC 契约错误**：`training-workspace/tests/e2e/panel_login.py` 使用 `kem_ciphertext` 作 HKDF salt、`tenon.password.kem.v1` 作 info，并要求旧算法名 `ML-KEM-1024`，真实 `/api/auth/public-key` 返回的 `pqc1` bundle 会在登录前直接失败；其自身测试用同一组错误常量做往返，形成假绿。已改为 `key_id` salt、`tenon.pwd.transport.pqc1` info、完整算法名与 `envelope_version` 校验，并补 PQC 往返及非法 key_id/版本/公钥负向测试。
 
 ## UI/UX 问题清单（按严重度/频率/价值排序）
 
@@ -129,6 +131,12 @@ DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
   .venv/bin/python -m pytest src/apps/s3_storage/tests \
   src/plugins/training/training-core/tests/e2e/test_live_http_contract.py -q
 # 119 passed, 1 skipped
+
+DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
+  .venv/bin/python -m pytest src/apps/s3_storage/tests/test_recovery_integration.py \
+  src/plugins/training/training-core/tests/e2e/test_live_http_contract.py \
+  src/plugins/training/training-workspace/tests/e2e/test_panel_login.py -q
+# 41 passed, 1 skipped（审查修复后的定向回归）
 ```
 
 ## 遗留验收范围

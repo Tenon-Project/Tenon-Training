@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 from collections.abc import Mapping
 
 from cryptography.hazmat.primitives import hashes
@@ -12,7 +13,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 _KEM_PREFIX = "pqc1"
-_HKDF_INFO = b"tenon.password.kem.v1"
+_KEM_ALGORITHM = "ML-KEM-1024+HKDF-SHA384+AES-256-GCM"
+_HKDF_INFO = b"tenon.pwd.transport.pqc1"
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def encrypted_login_body(
@@ -24,11 +27,15 @@ def encrypted_login_body(
 
     if not isinstance(public_key_payload, Mapping):
         raise ValueError("Panel login public key payload is invalid")
-    if public_key_payload.get("algorithm") != "ML-KEM-1024":
-        raise ValueError("Panel login public key algorithm must be ML-KEM-1024")
+    if public_key_payload.get("envelope_version") != _KEM_PREFIX:
+        raise ValueError("Panel login public key envelope version is unsupported")
+    if public_key_payload.get("algorithm") != _KEM_ALGORITHM:
+        raise ValueError("Panel login public key algorithm is unsupported")
     key_id = public_key_payload.get("key_id")
     encoded_pub = public_key_payload.get("public_key")
-    if not isinstance(key_id, str) or not key_id or not isinstance(encoded_pub, str) or not encoded_pub:
+    if not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id):
+        raise ValueError("Panel login ML-KEM-1024 key id is invalid")
+    if not isinstance(encoded_pub, str) or not encoded_pub:
         raise ValueError("Panel login ML-KEM-1024 key payload is incomplete")
     raw_pub = base64.b64decode(encoded_pub.encode("ascii"), validate=True)
     if len(raw_pub) != 1568:
@@ -39,7 +46,7 @@ def encrypted_login_body(
     aes_key = HKDF(
         algorithm=hashes.SHA384(),
         length=32,
-        salt=kem_ciphertext,
+        salt=key_id.encode("ascii"),
         info=_HKDF_INFO,
     ).derive(shared_secret)
     nonce = os.urandom(12)

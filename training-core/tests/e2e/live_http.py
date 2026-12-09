@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from time import monotonic
 from urllib.parse import urlsplit
@@ -17,6 +18,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 PQC_ENVELOPE_VERSION = 'pqc1'
 PQC_KEM_PUBLIC_KEY_BYTES = 1568
 PQC_HKDF_INFO = b'tenon.pwd.transport.pqc1'
+PQC_KEY_ID_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 
 
 def _base64url(value: bytes) -> str:
@@ -28,14 +30,16 @@ def pqc_envelope(password: str, bundle: dict[str, object]) -> str:
     """按前端 ML-KEM-1024 + AES-256-GCM 契约封装登录口令。"""
     key_id, version = bundle.get('key_id'), bundle.get('envelope_version')
     encoded = bundle.get('public_key')
-    if version != PQC_ENVELOPE_VERSION or type(key_id) is not str or not key_id or type(encoded) is not str:
+    if version != PQC_ENVELOPE_VERSION or type(key_id) is not str or not PQC_KEY_ID_RE.fullmatch(key_id) \
+            or type(encoded) is not str:
         raise AssertionError('PQC login key bundle is invalid')
     try:
-        public_key = mlkem.MLKEM1024PublicKey.from_public_bytes(base64.b64decode(encoded, validate=True))
-    except ValueError as error:
+        raw_public_key = base64.b64decode(encoded, validate=True)
+        if len(raw_public_key) != PQC_KEM_PUBLIC_KEY_BYTES:
+            raise ValueError('unexpected public key length')
+        public_key = mlkem.MLKEM1024PublicKey.from_public_bytes(raw_public_key)
+    except (ValueError, TypeError) as error:
         raise AssertionError('PQC login public key is invalid') from error
-    if len(base64.b64decode(encoded, validate=True)) != PQC_KEM_PUBLIC_KEY_BYTES:
-        raise AssertionError('PQC login public key length is invalid')
     shared_secret, ciphertext = public_key.encapsulate()
     aes_key = HKDF(
         algorithm=hashes.SHA384(), length=32, salt=key_id.encode('ascii'), info=PQC_HKDF_INFO,
@@ -153,7 +157,7 @@ class ApiClient:
         key = record(self.request('GET', '/api/auth/public-key').success())
         if key.get('envelope_version') == PQC_ENVELOPE_VERSION:
             encrypted_password = pqc_envelope(account.password, key)
-        else:
+        elif key.get('envelope_version') is None:
             pem = key.get('public_key')
             if type(pem) is not str:
                 raise AssertionError('Login public key is unavailable')
@@ -163,6 +167,8 @@ class ApiClient:
             encrypted = public.encrypt(account.password.encode(), padding.OAEP(
                 mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
             encrypted_password = base64.b64encode(encrypted).decode('ascii')
+        else:
+            raise AssertionError('Login public key envelope version is unsupported')
         result = record(self.request('POST', '/api/auth/login', body={
             'username': account.username, 'encrypted_password': encrypted_password,
             'device_name': 'Training Core functional acceptance'}).success())

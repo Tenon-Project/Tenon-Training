@@ -23,7 +23,8 @@ def test_login_ciphertext_round_trip_and_no_plaintext() -> None:
 
     private_key = MLKEM1024PrivateKey.generate()
     public_payload = {
-        "algorithm": "ML-KEM-1024",
+        "algorithm": "ML-KEM-1024+HKDF-SHA384+AES-256-GCM",
+        "envelope_version": "pqc1",
         "key_id": "test-kem-key",
         "public_key": base64.b64encode(private_key.public_key().public_bytes_raw()).decode("ascii"),
     }
@@ -36,8 +37,8 @@ def test_login_ciphertext_round_trip_and_no_plaintext() -> None:
     aes_key = HKDF(
         algorithm=hashes.SHA384(),
         length=32,
-        salt=_b64u_decode(parts[2]),
-        info=b"tenon.password.kem.v1",
+        salt=b"test-kem-key",
+        info=b"tenon.pwd.transport.pqc1",
     ).derive(shared_secret)
     plaintext = AESGCM(aes_key).decrypt(
         _b64u_decode(parts[3]),
@@ -48,18 +49,27 @@ def test_login_ciphertext_round_trip_and_no_plaintext() -> None:
     assert encrypted_login_body("runtime-e2e", "训练密文测试", public_payload) != body
 
 
-@pytest.mark.parametrize("kind", ("invalid", "wrong_algorithm", "bad_key_size"))
+@pytest.mark.parametrize("kind", ("invalid", "wrong_algorithm", "bad_key_size", "wrong_version"))
 def test_login_rejects_unusable_public_keys(kind: str) -> None:
     """非法或降级公钥不能使编排退回明文认证或弱算法。"""
 
     if kind == "invalid":
         payload = "unusable"
     elif kind == "wrong_algorithm":
-        payload = {"algorithm": "RSA-OAEP-2048", "key_id": "k1", "public_key": "AA=="}
+        payload = {
+            "algorithm": "RSA-OAEP-2048", "envelope_version": "pqc1",
+            "key_id": "test-kem-key", "public_key": "AA==",
+        }
+    elif kind == "wrong_version":
+        payload = {
+            "algorithm": "ML-KEM-1024+HKDF-SHA384+AES-256-GCM", "envelope_version": "pqc2",
+            "key_id": "test-kem-key", "public_key": "AA==",
+        }
     else:
         payload = {
-            "algorithm": "ML-KEM-1024",
-            "key_id": "k1",
+            "algorithm": "ML-KEM-1024+HKDF-SHA384+AES-256-GCM",
+            "envelope_version": "pqc1",
+            "key_id": "test-kem-key",
             "public_key": base64.b64encode(b"short").decode("ascii"),
         }
     with pytest.raises(ValueError):
