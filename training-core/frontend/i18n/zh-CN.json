@@ -142,7 +142,8 @@
         "show": "显示",
         "hide": "隐藏",
         "copy": "复制",
-        "copied": "已复制"
+        "copied": "已复制",
+        "copyFailed": "复制失败"
       }
     },
     "datasetUpload": {
@@ -182,12 +183,39 @@
       "selectedCount": "已选择 {count} 个文件",
       "external": {
         "title": {
-          "git": "Git 数据包直传",
-          "sftp": "SFTP/批量工具直传"
+          "git": "Git 数据包直传"
         },
         "hint": {
-          "git": "使用临时凭证将归档文件上传至对象存储。",
-          "sftp": "使用临时凭证通过 S3 兼容客户端上传文件。"
+          "git": "使用临时凭证将归档文件上传至对象存储。"
+        }
+      },
+      "sftp": {
+        "title": "SFTP 直传",
+        "intro": "生成临时账号后，用 FileZilla、WinSCP 或终端连接并上传数据集文件或目录。",
+        "generate": "生成 SFTP 连接信息",
+        "issuing": "正在生成临时 SFTP 账号",
+        "waiting": "等待通过 SFTP 客户端上传文件",
+        "indexing": "正在整理已上传文件",
+        "issued": "临时 SFTP 账号已签发",
+        "expired": "临时 SFTP 账号已过期",
+        "remaining": "剩余 {time}",
+        "refresh": "刷新凭证",
+        "username": "临时用户名",
+        "password": "临时密码",
+        "hint": "使用 FileZilla、WinSCP 或终端连接后，直接将数据集文件或文件夹拖入根目录即可，上传完成后点击下方确认。",
+        "limits": "单文件不超过 1 GiB，单次最多 50000 个文件。",
+        "terminal": "终端命令",
+        "command": "SFTP 命令",
+        "unavailableReasons": {
+          "disabled": "SFTP 上传已停用",
+          "s3NotConfigured": "对象存储未配置，暂不支持 SFTP 上传",
+          "s3Degraded": "对象存储暂不可用，请稍后重试",
+          "binaryMissing": "SFTP 服务组件未安装，请联系管理员",
+          "unsupportedArch": "当前平台暂不支持内置 SFTP 服务，请联系管理员",
+          "starting": "SFTP 服务正在启动，请稍后重试",
+          "failed": "SFTP 服务启动失败，请联系管理员",
+          "permissionPending": "SFTP 上传能力待管理员审批",
+          "generic": "SFTP 上传暂不可用"
         }
       },
       "credentialNotice": "使用上方信息通过客户端上传文件，完成后返回此处确认。",

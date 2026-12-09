@@ -25,13 +25,19 @@
         >
           <v-icon size="small">{{ copied ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
         </v-btn>
+        <span v-if="copied" class="cred-field__feedback" aria-live="polite">
+          {{ t('training_core.credField.actions.copied', '已复制') }}
+        </span>
+        <span v-else-if="copyFailed" class="cred-field__feedback cred-field__feedback--error" aria-live="polite">
+          {{ t('training_core.credField.actions.copyFailed', '复制失败') }}
+        </span>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 
 const props = defineProps<{
@@ -44,6 +50,8 @@ const props = defineProps<{
 const { t } = useTrainingI18n()
 const revealed = ref(false)
 const copied = ref(false)
+const copyFailed = ref(false)
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
 
 const displayValue = computed(() => {
   if (props.sensitive && !revealed.value) {
@@ -52,14 +60,47 @@ const displayValue = computed(() => {
   return props.value
 })
 
-/** 复制真实值到剪贴板，敏感字段即使隐藏也复制原始值。 */
+/** 复制真实值到剪贴板；局域网 HTTP 下回退到隐藏 textarea。 */
 async function copy(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(props.value)
-    copied.value = true
-    setTimeout(() => { copied.value = false }, 1500)
-  } catch { /* ignore */ }
+  const success = await writeClipboard(props.value)
+  copied.value = success
+  copyFailed.value = !success
+  if (copiedTimer) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    copied.value = false
+    copyFailed.value = false
+  }, 1800)
 }
+
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 非安全上下文或权限拒绝时继续走 execCommand 回退。
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.top = '-9999px'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const success = document.execCommand('copy')
+    document.body.removeChild(area)
+    return success
+  } catch {
+    return false
+  }
+}
+
+onBeforeUnmount(() => {
+  if (copiedTimer) clearTimeout(copiedTimer)
+})
 </script>
 
 <style scoped>
@@ -100,6 +141,17 @@ async function copy(): Promise<void> {
   display: flex;
   gap: 2px;
   flex-shrink: 0;
+}
+
+.cred-field__feedback {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: rgb(var(--v-theme-success));
+  white-space: nowrap;
+}
+
+.cred-field__feedback--error {
+  color: rgb(var(--v-theme-error));
 }
 
 .cred-field--compact {

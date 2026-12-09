@@ -471,13 +471,15 @@ def test_log_tail_uses_server_issued_sse_ticket_url_directly() -> None:
     assert "+ '/sse'" not in log_tail
 
 
-def test_dataset_upload_external_methods_use_s3_sts_not_placeholder_services():
+def test_dataset_upload_external_methods_use_host_credentials_not_placeholder_services():
     src = (FRONTEND_DIR / 'components' / 'DatasetUploadDialog.vue').read_text(encoding='utf-8')
-    assert re.search(r'\bany\b', src) is None
-    assert "toLocaleString('zh-CN'" not in src
-    assert "toLocaleDateString('zh-CN'" not in src
-    assert 'import axios' not in src
-    assert 'new WebSocket' not in src
+    sftp_src = (FRONTEND_DIR / 'components' / 'DatasetSftpCredentials.vue').read_text(encoding='utf-8')
+    for value in (src, sftp_src):
+        assert re.search(r'\bany\b', value) is None
+        assert "toLocaleString('zh-CN'" not in value
+        assert "toLocaleDateString('zh-CN'" not in value
+        assert 'import axios' not in value
+        assert 'new WebSocket' not in value
     for expected in (
         'interface UploadTicket',
         'interface DirectoryChunk',
@@ -487,19 +489,30 @@ def test_dataset_upload_external_methods_use_s3_sts_not_placeholder_services():
         'value="git"',
         'ticketS3',
         'Session Token',
+        'DatasetSftpCredentials',
         'trainingEndpoints.datasets.prepareUpload',
         'trainingEndpoints.datasets.commitUpload',
+        'trainingEndpoints.datasets.sftpStatus',
+        'trainingEndpoints.datasets.sftpCommit',
         'training_core.datasetUpload.actions.uploadAndSubmit',
         'submissionError.value = errorMessage(err)',
         'trainingEndpoints.datasets.availability',
     ):
         assert expected in src
+    for expected in (
+        'expiresInSeconds',
+        'terminalCommand',
+        'training_core.datasetUpload.sftp.hint',
+        'training_core.datasetUpload.sftp.refresh',
+    ):
+        assert expected in sftp_src
     for forbidden in (
         'sftp.training.local',
         'git@training.local',
         'deploy_key',
         'Deploy Key',
         '当前为占位',
+        'external.hint.sftp',
     ):
         assert forbidden not in src
 
@@ -1073,7 +1086,8 @@ def test_common_training_widgets_use_i18n_and_precise_types():
     budget_src = (FRONTEND_DIR / 'components' / 'BudgetSnapshot.vue').read_text(encoding='utf-8')
     state_src = (FRONTEND_DIR / 'components' / 'JobStateBadge.vue').read_text(encoding='utf-8')
     cred_src = (FRONTEND_DIR / 'components' / 'CredField.vue').read_text(encoding='utf-8')
-    for src in (budget_src, state_src, cred_src):
+    sftp_src = (FRONTEND_DIR / 'components' / 'DatasetSftpCredentials.vue').read_text(encoding='utf-8')
+    for src in (budget_src, state_src, cred_src, sftp_src):
         assert re.search(r'\bany\b', src) is None
         assert 'useTrainingI18n' in src
     for expected in (

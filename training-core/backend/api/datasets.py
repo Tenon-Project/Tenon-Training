@@ -337,7 +337,7 @@ def prepare_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse
     """生成数据集版本上传凭证（SFTP / Git / Web）。
 
     流量不走后端：
-    - SFTP: 返回 S3存储 STS 临时账号，用户用 S3 兼容工具直传
+    - SFTP: 宿主 SFTPGo 临时账号（host/port/username/password），客户端直连上传
     - Git:  返回 S3存储 STS 临时账号，用户上传 git bundle/archive
     - Web:  返回 S3存储 presigned PUT URL，前端直传
     """
@@ -366,8 +366,51 @@ def prepare_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse
             file_name=file_name,
             content_type=content_type,
             branch_id=branch_id,
+            public_host=request.get_host(),
         )
         return H.json_response(result, status=200)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def sftp_status(request: HttpRequest, project_id) -> JsonResponse:
+    """返回当前项目的数据集 SFTP 能力状态。"""
+    try:
+        actor = H.require_actor(request)
+        unknown = set(request.GET.keys())
+        if unknown:
+            raise UnknownFieldError(unknown)
+        result = dataset_service.sftp_status(
+            actor,
+            project_id=str(project_id),
+            public_host=request.get_host(),
+        )
+        return H.json_response(result)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def sftp_commit(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
+    """请求异步索引 SFTP 已上传文件并创建数据集版本（202）。"""
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'version', 'branch_id'},
+            required={'version'},
+        )
+        version = parse_str(body['version'], 'version', max_length=100)
+        branch_id = parse_optional_str(body, 'branch_id', max_length=64)
+        from ..services.dataset_upload_operations import request_sftp_commit
+
+        result = request_sftp_commit(
+            actor,
+            project_id=str(project_id),
+            dataset_id=str(dataset_id),
+            version=version,
+            branch_id=branch_id,
+        )
+        return H.json_response(result, status=202)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -877,6 +920,8 @@ __all__ = (
     'create_dataset_version',
     'list_dataset_versions',
     'prepare_upload',
+    'sftp_status',
+    'sftp_commit',
     'prepare_directory_upload',
     'prepare_directory_file_upload',
     'complete_directory_upload',

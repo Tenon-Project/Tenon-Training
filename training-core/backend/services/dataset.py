@@ -16,10 +16,15 @@ from typing import Iterable, List, Optional, Tuple
 
 from src.plugin_sdk import Log
 from src.plugin_sdk.data import CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, NamedQueryRequest, RelationFilter
-from src.plugin_sdk.errors import PluginConflictError, PluginQuotaError
+from src.plugin_sdk.errors import (
+    PluginConflictError,
+    PluginPermissionError,
+    PluginQuotaError,
+    PluginUnavailableError,
+)
 
 from ..dtos import ActorContext, DatasetListSummaryDTO, DatasetUploadFileSpec, DatasetVersionDTO, DatasetVersionPageDTO
-from ..exceptions import Conflict, IDORError, NotFound, UpstreamUnavailable, ValidationError
+from ..exceptions import Conflict, Forbidden, IDORError, NotFound, UpstreamUnavailable, ValidationError
 from ..repositories.datasets import DatasetRecord, DatasetRepository, stable_key
 from ..models import JobState, ProjectRole
 from ..repositories.project_management import ProjectManagementRepository
@@ -36,6 +41,8 @@ _DIRECTORY_UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
 # 封顶的阈值都会把正常业务挡在门外。容量由项目/用户的存储配额（字节）约束。
 _DIRECTORY_UPLOAD_MAX_PATH_LENGTH = 500
 _DIRECTORY_UPLOAD_MAX_FILE_SIZE = 1024 * 1024 * 1024
+#: SFTP 上传版本段：作为 S3 前缀一部分，只允许单段安全字符。
+_SFTP_VERSION_SEGMENT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
 DATASET_INDEX_TASK_TYPE = 'training_core.dataset_index'
 RESERVED_DATASET_RECLAIM_TASK_TYPE = 'training_core.reclaim_reserved_datasets'
 #: 逐文件签发 URL 与打包 tar 的切换阈值。少量文件直接发签名 URL 最省事；
@@ -820,6 +827,134 @@ def user_display_names(user_ids: Iterable[object]) -> dict[int, str]:
     return _C.user_display_names(user_ids)
 
 
+def _sftp_staging_prefix(project_id: str, dataset_id: str, version: str) -> str:
+    """返回数据集版本的插件相对 S3 前缀（SFTPGo 的 key_prefix 去掉命名空间）。"""
+    return f'datasets/{project_id}/{dataset_id}/{version}/'
+
+
+def _logical_quota_remaining(actor: ActorContext, project_id: str) -> tuple[bool, int]:
+    """读取项目/用户逻辑配额剩余量。
+
+    Returns:
+        ``(是否配置了上限, 剩余字节)``；未配置上限时剩余量无业务含义。
+    """
+    limits: list[int] = []
+    for _kind, scope in _read_quota_scopes(str(project_id), int(actor.user_id)):
+        limit = scope.get('logical_bytes_limit')
+        if isinstance(limit, int) and limit > 0:
+            used = int(scope.get('used_logical_bytes') or 0)
+            limits.append(max(0, limit - used))
+    return bool(limits), (min(limits) if limits else 0)
+
+
+def sftp_status(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    public_host: str = '',
+) -> dict:
+    """返回当前项目可用的数据集 SFTP 上传能力状态。
+
+    Args:
+        actor: 调用身份。
+        project_id: 项目 ID。
+        public_host: 当前请求 Host，用于推导展示给用户的 SFTP 主机名。
+
+    Returns:
+        含 ``available``/``host``/``port``/``mode``/``reason`` 的字典。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    _require_project(actor, str(project_id))
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable')
+    try:
+        result = plugin.host_sftp_status(public_host=str(public_host or ''))
+    except PluginPermissionError as exc:
+        raise Forbidden('SFTP 上传能力未授权，请联系管理员审批 host.sftp.upload') from exc
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 查询 SFTP 状态失败: {type(exc).__name__}')
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable') from exc
+    if not isinstance(result, dict):
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable')
+    return {
+        'available': bool(result.get('available')),
+        'host': str(result.get('host') or ''),
+        'port': int(result.get('port') or 0),
+        'mode': str(result.get('mode') or ''),
+        'reason': str(result.get('reason') or ''),
+    }
+
+
+def _prepare_sftp_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    public_host: str,
+) -> dict:
+    """通过宿主能力签发数据集版本的临时 SFTP 凭据。"""
+    if not _SFTP_VERSION_SEGMENT_RE.fullmatch(str(version or '')):
+        raise ValidationError('版本号只能包含字母、数字、点、下划线和短横线')
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable')
+    has_limit, remaining = _logical_quota_remaining(actor, project_id)
+    if has_limit and remaining <= 0:
+        raise ValidationError('项目或用户存储空间不足，无法签发 SFTP 上传凭据')
+    prefix = _sftp_staging_prefix(project_id, dataset_id, version)
+    try:
+        issued = plugin.host_sftp_issue_upload(
+            prefix,
+            scope={
+                'project_id': str(project_id),
+                'dataset_id': str(dataset_id),
+                'version': str(version),
+            },
+            max_total_bytes=remaining if has_limit else 0,
+            public_host=str(public_host or ''),
+        )
+    except PluginPermissionError as exc:
+        raise Forbidden('SFTP 上传能力未授权，请联系管理员审批 host.sftp.upload') from exc
+    except PluginQuotaError as exc:
+        raise ValidationError('存储空间不足，无法签发 SFTP 上传凭据') from exc
+    except PluginUnavailableError as exc:
+        raise UpstreamUnavailable(str(exc) or 'SFTP 上传暂不可用', code='training.sftp_unavailable') from exc
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 签发 SFTP 凭据失败: {type(exc).__name__}')
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable') from exc
+    if not isinstance(issued, dict):
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable')
+    required_text = ('host', 'username', 'password')
+    if any(not str(issued.get(key) or '').strip() for key in required_text):
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable')
+    try:
+        port = int(issued.get('port') or 0)
+        expires_at = int(issued.get('expires_at') or 0)
+        expires_in_seconds = int(issued.get('expires_in_seconds') or 0)
+    except (TypeError, ValueError) as exc:
+        raise UpstreamUnavailable('SFTP 上传暂不可用', code='training.sftp_unavailable') from exc
+    return {
+        'upload_type': 'sftp',
+        'host': str(issued.get('host')),
+        'port': port,
+        'username': str(issued.get('username')),
+        'password': str(issued.get('password')),
+        'expires_at': expires_at,
+        'expires_in_seconds': expires_in_seconds,
+        's3_key_prefix': str(issued.get('storage_prefix') or ''),
+        'staging_prefix': prefix,
+    }
+
+
 def prepare_upload(
     actor: ActorContext,
     *,
@@ -827,15 +962,17 @@ def prepare_upload(
     dataset_id: str,
     version: str,
     upload_type: str,
-    file_name: str,
+    file_name: str = '',
     content_type: str = 'application/octet-stream',
     branch_id: Optional[str] = None,
+    public_host: str = '',
 ) -> dict:
     """生成上传凭证。流量不走后端。
 
     返回数据形态因 upload_type 而异：
     - web:  presigned PUT URL，前端直传 S3存储
-    - sftp/git: S3存储 STS 临时凭据，客户端用受限账号直接写入本版本前缀
+    - sftp: 宿主 SFTPGo 临时账号（host/port/username/password），客户端直连上传
+    - git:  S3存储 STS 临时凭据，客户端用受限账号直接写入本版本前缀
     """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
@@ -847,6 +984,15 @@ def prepare_upload(
     if ds is None or ds.project_id != str(project_id):
         raise NotFound('Dataset 不存在')
     _require_project(actor, ds.project_id)
+
+    if upload_type == 'sftp':
+        return _prepare_sftp_upload(
+            actor,
+            project_id=str(project_id),
+            dataset_id=str(dataset_id),
+            version=str(version),
+            public_host=str(public_host or ''),
+        )
 
     import time
     expires_at = int(time.time()) + 3600  # 1 小时有效期
@@ -1568,7 +1714,7 @@ def commit_upload(
     dataset_id: str,
     version: str,
     upload_type: str,
-    manifest_object_key: str,
+    manifest_object_key: str = '',
     total_size_bytes: int = 0,
     content_hash: Optional[str] = None,
     source_uri: Optional[str] = None,
@@ -1583,6 +1729,8 @@ def commit_upload(
     upload_type = str(upload_type or '').strip().lower()
     if upload_type not in ('web', 'sftp', 'git'):
         raise ValidationError('upload_type 必须是 web / sftp / git')
+    if upload_type == 'sftp':
+        raise ValidationError('SFTP 上传请使用 sftp-commit 完成文件索引与版本提交')
     _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
     manifest_object_key = _validate_manifest_reference(project_id, str(manifest_object_key or '').strip())
     if not manifest_object_key:

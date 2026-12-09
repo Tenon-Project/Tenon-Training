@@ -142,7 +142,8 @@
         "show": "Show",
         "hide": "Hide",
         "copy": "Copy",
-        "copied": "Copied"
+        "copied": "Copied",
+        "copyFailed": "Copy failed"
       }
     },
     "datasetUpload": {
@@ -182,12 +183,39 @@
       "selectedCount": "{count} files selected",
       "external": {
         "title": {
-          "git": "Git Bundle Direct Upload",
-          "sftp": "SFTP/Batch Tool Direct Upload"
+          "git": "Git Bundle Direct Upload"
         },
         "hint": {
-          "git": "Upload the archive to object storage using temporary credentials.",
-          "sftp": "Upload files with an S3-compatible client using temporary credentials."
+          "git": "Upload the archive to object storage using temporary credentials."
+        }
+      },
+      "sftp": {
+        "title": "SFTP Direct Upload",
+        "intro": "Generate a temporary account, connect with FileZilla, WinSCP, or a terminal, and upload dataset files or folders.",
+        "generate": "Generate SFTP Connection",
+        "issuing": "Generating a temporary SFTP account",
+        "waiting": "Waiting for files over SFTP",
+        "indexing": "Indexing uploaded files",
+        "issued": "Temporary SFTP account issued",
+        "expired": "Temporary SFTP account expired",
+        "remaining": "{time} remaining",
+        "refresh": "Refresh credentials",
+        "username": "Temporary username",
+        "password": "Temporary password",
+        "hint": "Connect with FileZilla, WinSCP, or a terminal, then drag dataset files or folders into the root directory. Click confirm below after the upload finishes.",
+        "limits": "Up to 1 GiB per file and 50000 files per upload.",
+        "terminal": "Terminal command",
+        "command": "SFTP command",
+        "unavailableReasons": {
+          "disabled": "SFTP upload is disabled",
+          "s3NotConfigured": "Object storage is not configured, so SFTP upload is unavailable",
+          "s3Degraded": "Object storage is temporarily unavailable. Try again later",
+          "binaryMissing": "The SFTP service component is not installed. Contact an administrator",
+          "unsupportedArch": "Built-in SFTP is not supported on this platform. Contact an administrator",
+          "starting": "The SFTP service is starting. Try again shortly",
+          "failed": "The SFTP service failed to start. Contact an administrator",
+          "permissionPending": "SFTP upload capability is pending administrator approval",
+          "generic": "SFTP upload is temporarily unavailable"
         }
       },
       "credentialNotice": "Upload the file with the client using these details, then return here to confirm.",

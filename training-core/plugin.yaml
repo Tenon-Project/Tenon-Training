@@ -197,6 +197,13 @@ permissions:
   effect:
     zh-CN: 可删除 plugin/training-core/ 下的对象
     en: Can delete plugin/training-core/ objects
+- permission: host.sftp.upload
+  purpose:
+    zh-CN: 为数据集版本签发短期 SFTP 上传凭据
+    en: Issue short-lived SFTP upload credentials for dataset versions
+  effect:
+    zh-CN: 宿主托管 SFTPGo 并把临时账号限制在单个数据集版本前缀；凭据 30 分钟失效，S3 凭据只注入 SFTPGo 鉴权响应，不返回前端
+    en: Host-managed SFTPGo scopes each temporary account to one dataset version prefix; credentials expire in 30 minutes and S3 credentials are injected only into the SFTPGo auth response, never returned to the frontend
 - permission: plugin.source.archive.create
   purpose:
     zh-CN: 通过宿主受控端口创建 Git 代码版本归档
@@ -1558,6 +1565,23 @@ security_matrix:
   - 多分块与中文路径使用真实SDK合并参数
   - 新窗口预览不执行上传的HTML或SVG脚本且保留原文件下载
   - 真实内置浏览器上传与刷新下载校验
+- id: training_dataset.sftp_upload
+  area: training_dataset
+  surface: Dataset SFTP upload through host-managed SFTPGo external auth
+  required_permissions:
+  - plugin.training-core.dataset.write
+  - host.sftp.upload
+  must_cover:
+  - Hook共享密钥来源网段与限流校验失败统一拒绝
+  - 错误密码过期凭据与未知用户名统一401
+  - S3未配置或降级时Hook返回503
+  - 凭据只存密码HMAC且30分钟失效刷新后旧密码立即失效
+  - 前缀必须位于调用插件命名空间拒绝绝对路径回溯与plugin前缀
+  - SFTPGo权限不含download与delete且key_prefix隔离其他版本
+  - S3access_key与access_secret不返回前端日志或审计
+  - 凭据签发与吊销写审计但不含密码与secret
+  - SFTP提交仅允许项目成员跨项目与代执行被拒绝
+  - 重复确认幂等不重复创建版本
 - id: training_core.actor_identity
   area: training_core
   surface: host final-user identity and delegated project scope

@@ -615,7 +615,7 @@ def test_b3_directory_upload_rejects_path_traversal(actor, project):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize('upload_type', ['sftp', 'git'])
+@pytest.mark.parametrize('upload_type', ['git'])
 def test_b3_prepare_upload_non_web_issues_scoped_s3_credentials(actor, project, upload_type, monkeypatch):
     from backend.services import dataset as ds
 
@@ -680,7 +680,7 @@ def test_b3_prepare_upload_invalid_type(actor, project):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize('upload_type', ['sftp', 'git'])
+@pytest.mark.parametrize('upload_type', ['git'])
 def test_b3_commit_upload_non_web_requires_uploaded_s3_object(actor, project, upload_type, monkeypatch):
     from backend.exceptions import ValidationError
     from backend.services import dataset as ds
@@ -726,6 +726,102 @@ def test_b3_commit_upload_non_web_requires_uploaded_s3_object(actor, project, up
     assert v2.total_size_bytes == 42
     assert v2.source_uri == f's3-object://plugin/training-core/{object_key}'
     assert v2.content_hash.startswith('1234567890abcdef1234567890abcdef')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_prepare_upload_sftp_issues_host_credentials(actor, project, monkeypatch):
+    """SFTP 签发只返回连接信息，不返回任何 S3 凭据。"""
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-sftp', version='v1',
+        content_hash='c' * 64,
+    )
+    prefix = f'datasets/{project.id}/{v1.dataset_id}/v2/'
+
+    class FakePlugin:
+        def __init__(self):
+            self.calls = []
+
+        def host_sftp_issue_upload(self, upload_prefix, **kwargs):
+            self.calls.append((upload_prefix, dict(kwargs)))
+            return {
+                'host': 'sftp.example.com',
+                'port': 2022,
+                'username': 'up_0123456789abcdef',
+                'password': 'temporary-password',
+                'expires_at': 1760000000,
+                'expires_in_seconds': 1800,
+                'storage_prefix': f'plugin/training-core/{upload_prefix}',
+                'relative_prefix': upload_prefix,
+                'quota_size': 0,
+                'quota_files': 50000,
+            }
+
+    import backend as training_backend
+    plugin = F.bind_sdk_context(FakePlugin())
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: plugin)
+
+    info = ds.prepare_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type='sftp', public_host='192.168.1.32:8000',
+    )
+
+    assert info == {
+        'upload_type': 'sftp',
+        'host': 'sftp.example.com',
+        'port': 2022,
+        'username': 'up_0123456789abcdef',
+        'password': 'temporary-password',
+        'expires_at': 1760000000,
+        'expires_in_seconds': 1800,
+        's3_key_prefix': f'plugin/training-core/{prefix}',
+        'staging_prefix': prefix,
+    }
+    assert 's3' not in info
+    upload_prefix, kwargs = plugin.calls[0]
+    assert upload_prefix == prefix
+    assert kwargs['scope'] == {
+        'project_id': str(project.id),
+        'dataset_id': str(v1.dataset_id),
+        'version': 'v2',
+    }
+    assert kwargs['public_host'] == '192.168.1.32:8000'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_prepare_upload_sftp_rejects_unsafe_version(actor, project):
+    """版本号会进入 S3 前缀，拒绝路径分隔符与回溯片段。"""
+    from backend.exceptions import ValidationError
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-sftp-version', version='v1',
+        content_hash='c' * 64,
+    )
+    with pytest.raises(ValidationError, match='版本号'):
+        ds.prepare_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='../escape', upload_type='sftp',
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_commit_upload_rejects_sftp_single_object(actor, project):
+    """旧 SFTP 单对象提交被明确拒绝，引导走异步 sftp-commit。"""
+    from backend.exceptions import ValidationError
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-commit-sftp', version='v1',
+        content_hash='d' * 64,
+    )
+    with pytest.raises(ValidationError, match='sftp-commit'):
+        ds.commit_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v2', upload_type='sftp',
+            manifest_object_key=f'datasets/{project.id}/{v1.dataset_id}/v2/data.tar.gz',
+        )
 
 
 @pytest.mark.django_db(transaction=True)

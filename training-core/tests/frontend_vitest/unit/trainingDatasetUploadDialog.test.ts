@@ -17,7 +17,10 @@ const stubs = {
     props: ['label', 'value'],
     template: '<div class="cred-field"><span>{{ label }}</span><code>{{ value }}</code></div>',
   },
+  DatasetSftpCredentials: false,
   VAlert: { props: ['type'], template: '<aside :data-type="type"><slot /></aside>' },
+  VChip: { template: '<span><slot /></span>' },
+  VSpacer: { template: '<span />' },
   VBtn: defineComponent({
     props: ['disabled', 'loading', 'ariaLabel', 'value'],
     emits: ['click'],
@@ -90,14 +93,20 @@ function createPostMock() {
       return {
         status: 1,
         data: {
+          upload_type: 'sftp',
           host: 'sftp.example.com',
-          port: 22,
-          username: 'dataset_user',
+          port: 2022,
+          username: 'up_0123456789abcdef',
           password: 'temporary-password',
-          remote_path: '/upload/dataset-1',
-          manifest_object_key: 'datasets/dataset-1/manifest.json',
+          expires_at: Math.floor(Date.now() / 1000) + 1800,
+          expires_in_seconds: 1800,
+          s3_key_prefix: 'plugin/training-core/datasets/dataset-1/v2/',
+          staging_prefix: 'datasets/dataset-1/v2/',
         },
       }
+    }
+    if (url.endsWith('/versions/sftp-commit')) {
+      return { status: 1, data: { id: 'version-1', version: 'v2', files_count: 2 } }
     }
     if (url.endsWith('/versions/prepare-directory-upload')) {
       const files = Array.isArray(body.files)
@@ -130,7 +139,12 @@ function mountHarness(options: {
   get?: ReturnType<typeof vi.fn>
 } = {}) {
   const post = options.post || createPostMock()
-  const get = options.get || vi.fn(async () => ({ status: 1, data: { name_available: true, version_available: true } }))
+  const get = options.get || vi.fn(async (url: string) => {
+    if (url.endsWith('/datasets/sftp-status')) {
+      return { status: 1, data: { available: true, host: 'sftp.example.com', port: 2022, mode: 'embedded', reason: '' } }
+    }
+    return { status: 1, data: { name_available: true, version_available: true } }
+  })
   const notify = vi.fn()
   const committed = vi.fn()
   const Harness = defineComponent({
@@ -317,17 +331,18 @@ describe('DatasetUploadDialog', () => {
     await wrapper.find('[data-test="dataset-upload-version"]').setValue('v2')
     await findButtonByText(wrapper, 'SFTP').trigger('click')
     await settleAsyncWork()
-    await findButtonByText(wrapper, '下一步：获取上传凭证').trigger('click')
+    expect(wrapper.find('[data-test="dataset-upload-external-file-name"]').exists()).toBe(false)
+    await findButtonByText(wrapper, '生成 SFTP 连接信息').trigger('click')
     await settleAsyncWork()
 
     expect(wrapper.text()).toContain('sftp.example.com')
-    expect(wrapper.text()).toContain('/upload/dataset-1')
+    expect(wrapper.text()).toContain('up_0123456789abcdef')
+    expect(wrapper.text()).toContain('2022')
 
     await findButtonByText(wrapper, '确认上传完成').trigger('click')
     await settleAsyncWork()
 
-    expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/commit-upload'), expect.objectContaining({
-      upload_type: 'sftp',
+    expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/sftp-commit'), expect.objectContaining({
       version: 'v2',
     }))
     expect(committed).toHaveBeenCalledWith(expect.objectContaining({ id: 'version-1' }))
@@ -337,7 +352,7 @@ describe('DatasetUploadDialog', () => {
     const base=createPostMock()
     let fail=true
     const post=vi.fn(async(url:string,body:Record<string,unknown>={})=>{
-      if(url.endsWith('/versions/commit-upload') && fail) {
+      if(url.endsWith('/versions/sftp-commit') && fail) {
         fail=false
         throw Object.assign(new Error('conflict'),{response:{status:409,data:{message:'版本号已存在'}}})
       }
@@ -347,7 +362,7 @@ describe('DatasetUploadDialog', () => {
     await wrapper.find('[data-test="dataset-upload-version"]').setValue('v2')
     await findButtonByText(wrapper,'SFTP').trigger('click')
     await settleAsyncWork()
-    await findButtonByText(wrapper,'下一步：获取上传凭证').trigger('click')
+    await findButtonByText(wrapper,'生成 SFTP 连接信息').trigger('click')
     await settleAsyncWork()
     await findButtonByText(wrapper,'确认上传完成').trigger('click')
     await settleAsyncWork()
@@ -393,7 +408,7 @@ describe('DatasetUploadDialog', () => {
     await wrapper.find('[data-test="dataset-upload-name"]').setValue('慢速数据集')
     await findButtonByText(wrapper, 'SFTP').trigger('click')
     await settleAsyncWork()
-    await findButtonByText(wrapper, '下一步：获取上传凭证').trigger('click')
+    await findButtonByText(wrapper, '生成 SFTP 连接信息').trigger('click')
 
     expect(findButtonByText(wrapper, '取消').attributes('disabled')).toBeDefined()
     expect(wrapper.find('button[aria-label="关闭"]').attributes('disabled')).toBeDefined()

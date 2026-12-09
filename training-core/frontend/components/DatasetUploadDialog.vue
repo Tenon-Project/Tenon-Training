@@ -45,7 +45,7 @@
               :placeholder="t('training_core.datasetUpload.placeholders.name', '请输入数据集名称')"
               hide-details="auto"
               autofocus
-              :disabled="isBusy"
+              :disabled="isBusy || (uploadType === 'sftp' && !!ticket)"
               :loading="checkingAvailability"
               :error-messages="nameErrorMessages"
               data-test="dataset-upload-name"
@@ -69,7 +69,7 @@
               density="compact"
               variant="outlined"
               hide-details="auto"
-              :disabled="isBusy"
+              :disabled="isBusy || (uploadType === 'sftp' && !!ticket)"
               :loading="checkingAvailability"
               :error-messages="versionErrorMessages"
               data-test="dataset-upload-version"
@@ -163,7 +163,33 @@
           <p v-if="uploadStatusText" class="text-caption text-medium-emphasis mt-1 mb-0">{{ uploadStatusText }}</p>
         </div>
 
-        <div v-if="uploadType !== 'web' && !ticket" class="dataset-upload__hint">
+        <div v-if="uploadType === 'sftp' && !ticket" class="dataset-upload__hint">
+          <v-icon class="mt-1" icon="mdi-server-network" size="20" />
+          <div class="flex-grow-1">
+            <div class="text-body-2 font-weight-medium">{{ t('training_core.datasetUpload.sftp.title', 'SFTP 直传') }}</div>
+            <p class="text-caption text-medium-emphasis mt-1 mb-2">
+              {{ t('training_core.datasetUpload.sftp.intro', '生成临时账号后，用 FileZilla、WinSCP 或终端连接并上传数据集文件或目录。') }}
+            </p>
+            <v-progress-linear v-if="sftpChecking" indeterminate color="primary" height="3" rounded class="mb-2" />
+            <v-alert
+              v-else-if="sftpUnavailableText"
+              type="warning"
+              variant="tonal"
+              density="compact"
+              class="mb-0"
+              data-test="dataset-sftp-unavailable"
+            >
+              <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+                <span>{{ sftpUnavailableText }}</span>
+                <v-btn variant="text" size="small" @click="checkSftpStatus">
+                  {{ t('training_core.datasetUpload.validation.recheck', '重新检查') }}
+                </v-btn>
+              </div>
+            </v-alert>
+          </div>
+        </div>
+
+        <div v-if="uploadType === 'git' && !ticket" class="dataset-upload__hint">
           <v-icon class="mt-1" :icon="uploadTypeIcon" size="20" />
           <div class="flex-grow-1">
             <div class="text-body-2 font-weight-medium">{{ uploadTypeTitle }}</div>
@@ -181,7 +207,19 @@
           </div>
         </div>
 
-        <div v-if="uploadType !== 'web' && ticket" class="dataset-upload__credentials">
+        <div v-if="uploadType === 'sftp' && ticket" class="dataset-upload__credentials">
+          <DatasetSftpCredentials
+            :host="String(asRecord(ticket).host || '')"
+            :port="Number(asRecord(ticket).port || 0)"
+            :username="String(asRecord(ticket).username || '')"
+            :password="String(asRecord(ticket).password || '')"
+            :expires-in-seconds="Number(asRecord(ticket).expires_in_seconds || 0)"
+            :refreshing="preparing"
+            @refresh="refreshSftp"
+          />
+        </div>
+
+        <div v-if="uploadType === 'git' && ticket" class="dataset-upload__credentials">
           <section v-if="ticketS3Fields.destination.length" class="dataset-upload__destination">
             <div class="dataset-upload__credentials-heading">
               <v-icon icon="mdi-cloud-upload-outline" size="18" aria-hidden="true" />
@@ -265,10 +303,12 @@
           size="small"
           rounded="lg"
           :loading="preparing"
-          :disabled="!canPrepareExternal"
+          :disabled="uploadType === 'sftp' ? !canPrepareSftp : !canPrepareExternal"
           data-test="dataset-upload-external-prepare"
           @click="prepareExternal"
-        >{{ t('training_core.datasetUpload.actions.next', '下一步：获取上传凭证') }}</v-btn>
+        >{{ uploadType === 'sftp'
+          ? t('training_core.datasetUpload.sftp.generate', '生成 SFTP 连接信息')
+          : t('training_core.datasetUpload.actions.next', '下一步：获取上传凭证') }}</v-btn>
         <v-btn
           v-if="uploadType !== 'web' && ticket"
           color="primary"
@@ -292,6 +332,7 @@ import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { formatSize } from '../composables/useFormatting.ts'
 import CredField from './CredField.vue'
+import DatasetSftpCredentials from './DatasetSftpCredentials.vue'
 import { useTrainingPolling } from '../composables/useTrainingPolling.ts'
 import { groupUploadFiles, runDatasetUploadPipeline } from '../composables/datasetUploadPipeline.ts'
 import { DatasetHashWorkerPool } from '../composables/datasetHashWorkerPool.ts'
@@ -408,6 +449,10 @@ interface UploadTicket {
   port?: string | number
   username?: string
   password?: string
+  expires_at?: number
+  expires_in_seconds?: number
+  s3_key_prefix?: string
+  staging_prefix?: string
   remote_path?: string
   path?: string
   content_hash?: string
@@ -550,6 +595,9 @@ const checkingAvailability = ref(false)
 const nameConflict = ref(false)
 const versionConflict = ref(false)
 const availabilityError = ref('')
+const sftpChecking = ref(false)
+const sftpUnavailableReason = ref('')
+let sftpStatusSerial = 0
 let availabilitySerial = 0
 let availabilityTimer: ReturnType<typeof setTimeout> | undefined
 let availabilityController: AbortController | undefined
@@ -699,14 +747,28 @@ const canUploadWeb = computed(() => canPrepare.value && selectedEntries.value.le
 const externalFileNamePlaceholder = computed(() => uploadType.value === 'git' ? `${form.value.version || 'v1'}.bundle` : `${form.value.version || 'v1'}.tar.gz`)
 const resolvedExternalFileName = computed(() => normalizeExternalFileName(externalFileName.value || externalFileNamePlaceholder.value))
 const canPrepareExternal = computed(() => canPrepare.value && !!resolvedExternalFileName.value && !isBusy.value)
-const uploadTypeIcon = computed(() => uploadType.value === 'git' ? 'mdi-git' : 'mdi-server-network')
-const uploadTypeTitle = computed(() => uploadType.value === 'git'
-  ? t('training_core.datasetUpload.external.title.git', 'Git 数据包直传')
-  : t('training_core.datasetUpload.external.title.sftp', 'SFTP/批量工具直传'))
+const canPrepareSftp = computed(() =>
+  canPrepare.value && !isBusy.value && !sftpChecking.value && !sftpUnavailableReason.value
+)
+const sftpUnavailableText = computed(() => {
+  const reason = sftpUnavailableReason.value
+  if (!reason) return ''
+  const messages: Record<string, string> = {
+    disabled: t('training_core.datasetUpload.sftp.unavailableReasons.disabled', 'SFTP 上传已停用'),
+    s3_not_configured: t('training_core.datasetUpload.sftp.unavailableReasons.s3NotConfigured', '对象存储未配置，暂不支持 SFTP 上传'),
+    s3_degraded: t('training_core.datasetUpload.sftp.unavailableReasons.s3Degraded', '对象存储暂不可用，请稍后重试'),
+    binary_missing: t('training_core.datasetUpload.sftp.unavailableReasons.binaryMissing', 'SFTP 服务组件未安装，请联系管理员'),
+    unsupported_arch: t('training_core.datasetUpload.sftp.unavailableReasons.unsupportedArch', '当前平台暂不支持内置 SFTP 服务，请联系管理员'),
+    starting: t('training_core.datasetUpload.sftp.unavailableReasons.starting', 'SFTP 服务正在启动，请稍后重试'),
+    process_exited: t('training_core.datasetUpload.sftp.unavailableReasons.failed', 'SFTP 服务启动失败，请联系管理员'),
+    permission_pending: t('training_core.datasetUpload.sftp.unavailableReasons.permissionPending', 'SFTP 上传能力待管理员审批'),
+  }
+  return messages[reason] || t('training_core.datasetUpload.sftp.unavailableReasons.generic', 'SFTP 上传暂不可用')
+})
+const uploadTypeIcon = computed(() => 'mdi-git')
+const uploadTypeTitle = computed(() => t('training_core.datasetUpload.external.title.git', 'Git 数据包直传'))
 const uploadTypeHint = computed(() =>
-  uploadType.value === 'git'
-    ? t('training_core.datasetUpload.external.hint.git', '后端完成 Django 鉴权后签发 S3存储 临时账号；将 git bundle 或归档上传到指定对象。')
-    : t('training_core.datasetUpload.external.hint.sftp', '后端完成 Django 鉴权后签发 S3存储 临时账号；使用 S3 兼容客户端上传到指定对象。')
+  t('training_core.datasetUpload.external.hint.git', '后端完成 Django 鉴权后签发 S3存储 临时账号；将 git bundle 或归档上传到指定对象。')
 )
 const ticketS3 = computed(() => {
   const s3 = ticket.value?.s3 || {}
@@ -800,7 +862,9 @@ watch(uploadType, () => {
   ticket.value = null
   uploadProgress.value = 0
   uploadStatusText.value = ''
+  sftpUnavailableReason.value = ''
   if (uploadType.value !== 'web') clearSelection()
+  if (uploadType.value === 'sftp') void checkSftpStatus()
 })
 
 watch(webSourceMode, () => {
@@ -822,6 +886,9 @@ function resetState(): void {
   uploadStatusText.value = ''
   submissionError.value = ''
   externalFileName.value = ''
+  sftpChecking.value = false
+  sftpUnavailableReason.value = ''
+  ++sftpStatusSerial
   nameTouched.value = false
   versionTouched.value = false
   submitAttempted.value = false
@@ -987,8 +1054,33 @@ async function onWebUpload(): Promise<void> {
   }
 }
 
+/** 检查当前项目的 SFTP 能力可用性，用于禁用不可用的签发按钮。 */
+async function checkSftpStatus(): Promise<void> {
+  const serial = ++sftpStatusSerial
+  sftpChecking.value = true
+  sftpUnavailableReason.value = ''
+  try {
+    if (!effectiveProjectId.value) return
+    const resp = await apiCall<{ available?: boolean; reason?: string }>(
+      c => c.get(trainingEndpoints.datasets.sftpStatus(effectiveProjectId.value)),
+      { silent: true },
+    )
+    if (serial !== sftpStatusSerial) return
+    sftpUnavailableReason.value = resp?.available ? '' : String(resp?.reason || 'generic')
+  } catch {
+    if (serial !== sftpStatusSerial) return
+    sftpUnavailableReason.value = 'generic'
+  } finally {
+    if (serial === sftpStatusSerial) sftpChecking.value = false
+  }
+}
+
 /** 为 SFTP/Git 外部直传方式签发临时上传凭证。 */
 async function prepareExternal(): Promise<void> {
+  if (uploadType.value === 'sftp') {
+    await prepareSftp()
+    return
+  }
   if (!canPrepareExternal.value) {
     submitAttempted.value = true
     return
@@ -1016,6 +1108,41 @@ async function prepareExternal(): Promise<void> {
   } finally {
     preparing.value = false
   }
+}
+
+/** 签发临时 SFTP 连接信息；刷新时旧凭据由宿主在同一前缀下自动吊销。 */
+async function prepareSftp(): Promise<void> {
+  if (!canPrepareSftp.value) {
+    submitAttempted.value = true
+    return
+  }
+  preparing.value = true
+  submissionError.value = ''
+  uploadStatusText.value = t('training_core.datasetUpload.sftp.issuing', '正在生成临时 SFTP 账号')
+  try {
+    const datasetId = await ensureDatasetId()
+    if (!datasetId || !effectiveProjectId.value) return
+    const resp = await apiCall<UploadTicket>(c => c.post(
+      trainingEndpoints.datasets.prepareUpload(effectiveProjectId.value, datasetId),
+      {
+        version: form.value.version.trim(),
+        upload_type: 'sftp',
+        branch_id: props.branchId || undefined,
+      },
+    ), { silent: true })
+    ticket.value = mergeTicket(resp, datasetId)
+    uploadStatusText.value = t('training_core.datasetUpload.sftp.waiting', '等待通过 SFTP 客户端上传文件')
+  } catch (err: unknown) {
+    submissionError.value = errorMessage(err)
+  } finally {
+    preparing.value = false
+  }
+}
+
+/** 刷新 SFTP 凭据；失败时保留当前仍可能有效的连接信息。 */
+async function refreshSftp(): Promise<void> {
+  if (uploadType.value !== 'sftp' || !ticket.value) return
+  await prepareSftp()
 }
 
 /** 执行目录上传：Hash、分片直传、生成清单并提交版本。 */
@@ -1832,6 +1959,10 @@ async function commit(): Promise<void> {
   committing.value = true
   submissionError.value = ''
   try {
+    if (uploadType.value === 'sftp') {
+      await commitSftp(datasetId)
+      return
+    }
     const payload: CommitUploadPayload = {
       version: form.value.version.trim(),
       upload_type: uploadType.value,
@@ -1858,6 +1989,27 @@ async function commit(): Promise<void> {
     uploadStatusText.value = ''
   }
   finally { committing.value = false }
+}
+
+/** 提交 SFTP 已上传文件：后端异步索引并创建版本，前端轮询到版本 DTO。 */
+async function commitSftp(datasetId: string): Promise<void> {
+  const projectId = effectiveProjectId.value
+  if (!projectId) return
+  uploadStatusText.value = t('training_core.datasetUpload.sftp.indexing', '正在整理已上传文件')
+  const resp = await apiCall<UploadTicket | UploadOperation>(c => c.post(
+    trainingEndpoints.datasets.sftpCommit(projectId, datasetId),
+    {
+      version: form.value.version.trim(),
+      branch_id: props.branchId || undefined,
+    },
+  ), { silent: true })
+  const completed = await awaitUploadOperation(resp, datasetId)
+  const result = asRecord(completed)
+  emit('committed', {
+    ...result,
+    dataset_id: datasetId,
+    index_expected_files: Number(result.files_count || 0),
+  })
 }
 </script>
 

@@ -2,3 +2,4 @@
 - [提交训练任务](submit-job.md)
 - [实验对比与分析](experiment-analysis.md)
 - [任务日志与诊断](job-detail.md)
+- [数据集 SFTP 上传](dataset-sftp-upload.md)

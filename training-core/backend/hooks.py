@@ -364,6 +364,11 @@ def _r_ds_availability(request, *a, **kw):
     from .api.datasets import check_upload_availability
     return check_upload_availability(request, *a, **kw)
 
+@route(path="projects/<uuid:project_id>/datasets/sftp-status", methods=["GET"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_sftp_status(request, *a, **kw):
+    from .api.datasets import sftp_status
+    return sftp_status(request, *a, **kw)
+
 @route(path="projects/<uuid:project_id>/datasets/reserve", methods=["POST"], required_permission="plugin.training-core.dataset.write")
 def _r_ds_reserve(request, *a, **kw):
     from .api.datasets import reserve_dataset
@@ -383,6 +388,11 @@ def _r_ds_ver_list(request, *a, **kw):
 def _r_ds_prep_upload(request, *a, **kw):
     from .api.datasets import prepare_upload
     return prepare_upload(request, *a, **kw)
+
+@route(path="projects/<uuid:project_id>/datasets/<uuid:dataset_id>/versions/sftp-commit", methods=["POST"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_sftp_commit(request, *a, **kw):
+    from .api.datasets import sftp_commit
+    return sftp_commit(request, *a, **kw)
 
 @route(path="projects/<uuid:project_id>/datasets/<uuid:dataset_id>/versions/prepare-directory-upload", methods=["POST"], required_permission="plugin.training-core.dataset.write")
 def _r_ds_prep_dir(request, *a, **kw):
