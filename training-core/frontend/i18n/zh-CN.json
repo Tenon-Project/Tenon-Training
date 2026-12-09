@@ -168,7 +168,9 @@
         "uploadMethod": "上传方式"
       },
       "methods": {
-        "web": "Web 直传"
+        "web": "Web 直传",
+        "sftp": "SFTP",
+        "git": "Git"
       },
       "source": {
         "file": "文件",
@@ -188,6 +190,30 @@
         "hint": {
           "git": "使用临时凭证将归档文件上传至对象存储。"
         }
+      },
+      "gitPush": {
+        "title": "Git 直接推送",
+        "intro": "填写版本号后签发短期推送凭证，在本地仓库执行 git push 即可，无需任何 S3 配置。",
+        "issueAction": "签发推送凭证",
+        "issuing": "正在签发 Git 推送凭证",
+        "issueFailed": "签发 Git 推送凭证失败",
+        "issued": "已签发临时推送凭证",
+        "expiresIn": "有效期剩余 {time}",
+        "expired": "临时推送凭证已过期",
+        "expiredRefresh": "凭证已过期，请先刷新凭证",
+        "refresh": "刷新凭证",
+        "commandTitle": "推送命令",
+        "copy": "复制命令",
+        "copied": "已复制",
+        "copyFailed": "复制失败，请手动选择命令",
+        "waiting": "等待客户端推送",
+        "uploading": "正在接收 {size}",
+        "received": "服务端已接收",
+        "receivedWithCommit": "服务端已接收（{commit}）",
+        "hint": "在本地仓库执行以上命令；推送完成后返回此处点击“确认上传完成”。",
+        "limits": "单个版本上限 {size}。",
+        "versionInvalid": "版本号仅支持字母、数字、点、下划线和短横线",
+        "notReceived": "尚未收到 Git 推送，请确认推送命令已成功完成"
       },
       "sftp": {
         "title": "SFTP 直传",

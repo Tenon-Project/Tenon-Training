@@ -333,12 +333,19 @@ def list_dataset_versions(request: HttpRequest, project_id, dataset_id) -> JsonR
         return H.from_exception(exc)
 
 
+def _public_origin(request: HttpRequest) -> str:
+    """返回控制面生成 Git 推送 URL 使用的公网 origin。"""
+    forwarded = str(request.META.get('HTTP_X_FORWARDED_PROTO') or '').split(',')[0].strip().lower()
+    scheme = forwarded if forwarded in {'http', 'https'} else request.scheme
+    return f'{scheme}://{request.get_host()}'
+
+
 def prepare_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
     """生成数据集版本上传凭证（SFTP / Git / Web）。
 
     流量不走后端：
     - SFTP: 宿主 SFTPGo 临时账号（host/port/username/password），客户端直连上传
-    - Git:  返回 S3存储 STS 临时账号，用户上传 git bundle/archive
+    - Git:  宿主 Git 数据面的短期推送 Token 与 git push URL
     - Web:  返回 S3存储 presigned PUT URL，前端直传
     """
     try:
@@ -367,8 +374,30 @@ def prepare_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse
             content_type=content_type,
             branch_id=branch_id,
             public_host=request.get_host(),
+            public_origin=_public_origin(request),
         )
         return H.json_response(result, status=200)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def git_push_status(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
+    """返回 Git 推送状态与成功回执（不含对象 key/S3 信息）。"""
+    try:
+        actor = H.require_actor(request)
+        unknown = set(request.GET.keys()) - {'version'}
+        if unknown:
+            raise UnknownFieldError(unknown)
+        if len(request.GET.getlist('version')) != 1:
+            raise ValidationError('version 必须且只能出现一次')
+        version = parse_str(request.GET.get('version'), 'version', max_length=100)
+        result = dataset_service.git_push_status(
+            actor,
+            project_id=str(project_id),
+            dataset_id=str(dataset_id),
+            version=version,
+        )
+        return H.json_response(result)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -555,11 +584,15 @@ def commit_upload(request: HttpRequest, project_id, dataset_id) -> JsonResponse:
         body = H.parse_request_body(
             request,
             allowed={'version', 'upload_type', 'manifest_object_key', 'total_size_bytes', 'content_hash', 'source_uri', 'branch_id'},
-            required={'version', 'upload_type', 'manifest_object_key'},
+            required={'version', 'upload_type'},
         )
         version = parse_str(body['version'], 'version', max_length=100)
         upload_type = parse_str(body['upload_type'], 'upload_type', max_length=10)
-        manifest_object_key = parse_str(body['manifest_object_key'], 'manifest_object_key', max_length=500)
+        if upload_type not in ('web', 'sftp', 'git'):
+            raise ValidationError('upload_type 必须是 web / sftp / git')
+        manifest_object_key = parse_optional_str(body, 'manifest_object_key', max_length=500) or ''
+        if upload_type != 'git' and not manifest_object_key:
+            raise ValidationError('manifest_object_key 必填')
         total_size_bytes = 0
         if 'total_size_bytes' in body and body['total_size_bytes'] is not None:
             total_size_bytes = parse_int(body['total_size_bytes'], 'total_size_bytes', minimum=0)
@@ -920,6 +953,7 @@ __all__ = (
     'create_dataset_version',
     'list_dataset_versions',
     'prepare_upload',
+    'git_push_status',
     'sftp_status',
     'sftp_commit',
     'prepare_directory_upload',

@@ -147,6 +147,8 @@ export const trainingEndpoints = {
     commitUpload: (projectId: string, datasetId: string): string => path('projects', projectId, 'datasets', datasetId, 'versions', 'commit-upload'),
     sftpStatus: (projectId: string): string => path('projects', projectId, 'datasets', 'sftp-status'),
     sftpCommit: (projectId: string, datasetId: string): string => path('projects', projectId, 'datasets', datasetId, 'versions', 'sftp-commit'),
+    gitPushStatus: (projectId: string, datasetId: string, version: string): string =>
+      `${path('projects', projectId, 'datasets', datasetId, 'versions', 'git-push-status')}${queryString({ version })}`,
     prepareDirectoryUpload: (projectId: string, datasetId: string): string => path('projects', projectId, 'datasets', datasetId, 'versions', 'prepare-directory-upload'),
     completeDirectoryUpload: (projectId: string, datasetId: string): string => path('projects', projectId, 'datasets', datasetId, 'versions', 'complete-directory-upload'),
     uploadOperation: (projectId: string, datasetId: string, operationId: string): string => path('projects', projectId, 'datasets', datasetId, 'upload-operations', operationId),

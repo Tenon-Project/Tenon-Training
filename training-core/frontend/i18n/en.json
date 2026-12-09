@@ -168,7 +168,9 @@
         "uploadMethod": "Upload Method"
       },
       "methods": {
-        "web": "Web Direct Upload"
+        "web": "Web Direct Upload",
+        "sftp": "SFTP",
+        "git": "Git"
       },
       "source": {
         "file": "File",
@@ -188,6 +190,30 @@
         "hint": {
           "git": "Upload the archive to object storage using temporary credentials."
         }
+      },
+      "gitPush": {
+        "title": "Git Push",
+        "intro": "Issue a short-lived push credential after entering the version, then run git push from your local repository. No S3 configuration is required.",
+        "issueAction": "Issue Push Credential",
+        "issuing": "Issuing Git push credential",
+        "issueFailed": "Failed to issue Git push credential",
+        "issued": "Temporary push credential issued",
+        "expiresIn": "Expires in {time}",
+        "expired": "Temporary push credential expired",
+        "expiredRefresh": "Credential expired. Refresh it first.",
+        "refresh": "Refresh Credential",
+        "commandTitle": "Push Command",
+        "copy": "Copy Command",
+        "copied": "Copied",
+        "copyFailed": "Copy failed. Select the command manually.",
+        "waiting": "Waiting for push",
+        "uploading": "Receiving {size}",
+        "received": "Received by server",
+        "receivedWithCommit": "Received by server ({commit})",
+        "hint": "Run the command in your local repository, then click Confirm Upload Complete here.",
+        "limits": "Up to {size} per version.",
+        "versionInvalid": "Version may contain letters, digits, dots, underscores, and hyphens only",
+        "notReceived": "No Git push received yet. Verify the push command completed successfully."
       },
       "sftp": {
         "title": "SFTP Direct Upload",

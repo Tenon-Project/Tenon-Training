@@ -955,6 +955,82 @@ def _prepare_sftp_upload(
     }
 
 
+def _prepare_git_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    public_origin: str,
+) -> dict:
+    """通过宿主 Git 数据面签发短期推送 Token。"""
+    if not _SFTP_VERSION_SEGMENT_RE.fullmatch(str(version or '')):
+        raise ValidationError('版本号只能包含字母、数字、点、下划线和短横线')
+    existing = _repository().first('DatasetVersion', (
+        DataFilter('dataset_id', 'eq', str(dataset_id)),
+        DataFilter('version', 'eq', str(version)),
+    ))
+    if existing is not None:
+        raise Conflict('版本号已存在')
+    object_key = f'{_sftp_staging_prefix(project_id, dataset_id, version)}{version}.bundle'
+    has_limit, remaining = _logical_quota_remaining(actor, project_id)
+    if has_limit and remaining <= 0:
+        raise ValidationError('项目或用户存储空间不足，无法签发 Git 推送凭证')
+    max_bytes = min(1024 * 1024 * 1024, remaining) if has_limit else 1024 * 1024 * 1024
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable')
+    try:
+        issued = plugin.host_git_push_issue(
+            namespace='datasets',
+            resource_id=str(dataset_id),
+            repo=str(version),
+            object_key=object_key,
+            scope={
+                'project_id': str(project_id),
+                'dataset_id': str(dataset_id),
+                'version': str(version),
+            },
+            max_bytes=max_bytes,
+            ttl_seconds=900,
+        )
+    except PluginPermissionError as exc:
+        raise Forbidden('Git 推送能力未授权，请联系管理员审批 host.git.push') from exc
+    except PluginQuotaError as exc:
+        raise ValidationError('存储空间不足，无法签发 Git 推送凭证') from exc
+    except PluginUnavailableError as exc:
+        raise UpstreamUnavailable(str(exc) or 'Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 签发 Git 推送凭证失败: {type(exc).__name__}')
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    if not isinstance(issued, dict):
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable')
+    token = str(issued.get('token') or '').strip()
+    path = str(issued.get('path') or '').strip()
+    try:
+        expires_at = int(issued.get('expires_at') or 0)
+        issued_max_bytes = int(issued.get('max_bytes') or max_bytes)
+    except (TypeError, ValueError) as exc:
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    if not token or not path.startswith('/git/') or expires_at <= 0:
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable')
+    origin = str(public_origin or '').rstrip('/')
+    return {
+        'upload_type': 'git',
+        'upload_mode': 'git_push',
+        'credential_type': 'git_push_token',
+        'git_push_url': f'{origin}{path}' if origin else path,
+        'token': token,
+        'expires_at': expires_at,
+        'branch': 'main',
+        'max_bytes': issued_max_bytes,
+    }
+
+
 def prepare_upload(
     actor: ActorContext,
     *,
@@ -966,13 +1042,14 @@ def prepare_upload(
     content_type: str = 'application/octet-stream',
     branch_id: Optional[str] = None,
     public_host: str = '',
+    public_origin: str = '',
 ) -> dict:
     """生成上传凭证。流量不走后端。
 
     返回数据形态因 upload_type 而异：
     - web:  presigned PUT URL，前端直传 S3存储
     - sftp: 宿主 SFTPGo 临时账号（host/port/username/password），客户端直连上传
-    - git:  S3存储 STS 临时凭据，客户端用受限账号直接写入本版本前缀
+    - git:  宿主 Git 数据面的短期推送 Token 与推送 URL
     """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
@@ -985,6 +1062,14 @@ def prepare_upload(
         raise NotFound('Dataset 不存在')
     _require_project(actor, ds.project_id)
 
+    if upload_type == 'git':
+        return _prepare_git_upload(
+            actor,
+            project_id=str(project_id),
+            dataset_id=str(dataset_id),
+            version=str(version),
+            public_origin=str(public_origin or ''),
+        )
     if upload_type == 'sftp':
         return _prepare_sftp_upload(
             actor,
@@ -1707,6 +1792,150 @@ def complete_directory_upload(
     return _write_directory_manifest(plugin, project_id=project_id, dataset_id=dataset_id, version=version, expected_session=expected_session, manifest_files=manifest_files)
 
 
+def git_push_status(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+) -> dict:
+    """查询 Git 推送状态与成功回执。"""
+    _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    if not _SFTP_VERSION_SEGMENT_RE.fullmatch(str(version or '')):
+        raise ValidationError('版本号只能包含字母、数字、点、下划线和短横线')
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable')
+    try:
+        status = plugin.host_git_push_status(
+            namespace='datasets',
+            resource_id=str(dataset_id),
+            repo=str(version),
+        )
+    except PluginPermissionError as exc:
+        raise Forbidden('Git 推送能力未授权，请联系管理员审批 host.git.push') from exc
+    except PluginUnavailableError as exc:
+        raise UpstreamUnavailable(str(exc) or 'Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 查询 Git 推送状态失败: {type(exc).__name__}')
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    if not isinstance(status, dict):
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable')
+    state = str(status.get('state') or 'none')
+    if state not in {'none', 'pending', 'uploading', 'uploaded', 'expired'}:
+        state = 'none'
+    try:
+        result = {
+            'state': state,
+            'expires_at': int(status.get('expires_at') or 0),
+            'received_bytes': int(status.get('received_bytes') or 0),
+        }
+    except (TypeError, ValueError) as exc:
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    receipt = status.get('receipt')
+    if isinstance(receipt, dict):
+        try:
+            result.update({
+                'size_bytes': int(receipt.get('size_bytes') or 0),
+                'sha256': str(receipt.get('bundle_sha256') or ''),
+                'commit': str(receipt.get('commit') or ''),
+                'ref': str(receipt.get('ref') or ''),
+                'uploaded_at': int(receipt.get('uploaded_at') or 0),
+            })
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
+def _commit_git_upload(
+    actor: ActorContext,
+    *,
+    project_id: str,
+    dataset_id: str,
+    version: str,
+    branch_id: Optional[str],
+) -> DatasetVersionDTO:
+    """从 Git 数据面回执创建不可变数据集版本。"""
+    if not _SFTP_VERSION_SEGMENT_RE.fullmatch(str(version or '')):
+        raise ValidationError('版本号只能包含字母、数字、点、下划线和短横线')
+    _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
+    from .. import _get_plugin
+
+    plugin = _get_plugin()
+    if plugin is None:
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable')
+    try:
+        status = plugin.host_git_push_status(
+            namespace='datasets',
+            resource_id=str(dataset_id),
+            repo=str(version),
+        )
+    except PluginPermissionError as exc:
+        raise Forbidden('Git 推送能力未授权，请联系管理员审批 host.git.push') from exc
+    except PluginUnavailableError as exc:
+        raise UpstreamUnavailable(str(exc) or 'Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 读取 Git 推送回执失败: {type(exc).__name__}')
+        raise UpstreamUnavailable('Git 推送暂不可用', code='training.git_push_unavailable') from exc
+    if not isinstance(status, dict) or status.get('state') != 'uploaded':
+        raise Conflict('尚未收到 Git 推送或推送未完成')
+    receipt = status.get('receipt')
+    if not isinstance(receipt, dict):
+        raise Conflict('尚未收到 Git 推送或推送未完成')
+    try:
+        object_key = str(receipt.get('relative_object_key') or '').strip()
+        ref = str(receipt.get('ref') or '')
+        commit = str(receipt.get('commit') or '')
+        size_bytes = int(receipt.get('size_bytes') or 0)
+        bundle_sha256 = str(receipt.get('bundle_sha256') or '').strip().lower()
+    except (TypeError, ValueError) as exc:
+        raise Conflict('Git 推送回执非法') from exc
+    expected_key = f'{_sftp_staging_prefix(project_id, dataset_id, version)}{version}.bundle'
+    if object_key != expected_key:
+        raise Conflict('Git 推送回执与当前版本不匹配')
+    manifest_object_key = _validate_manifest_reference(project_id, object_key)
+    if not manifest_object_key:
+        raise Conflict('Git 推送回执缺少对象 key')
+    if size_bytes <= 0 or not re.fullmatch(r'[0-9a-f]{64}', bundle_sha256):
+        raise Conflict('Git 推送回执摘要非法')
+    if not re.fullmatch(r'[0-9a-f]{40}', commit) or not ref.startswith('refs/heads/'):
+        raise Conflict('Git 推送回执引用非法')
+    try:
+        head = _sdk_storage(plugin).head(manifest_object_key)
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] 校验 Git bundle 对象失败 key={manifest_object_key}: {exc}')
+        raise UpstreamUnavailable('Git 推送对象校验失败', code='training.git_push_unavailable') from exc
+    if head is None:
+        raise ValidationError('上传对象不存在或尚未上传完成')
+    if _metadata_size_value(head) != size_bytes:
+        raise Conflict('上传对象大小与推送回执不一致')
+    dto = create_dataset_version(
+        actor,
+        dataset_id=dataset_id,
+        version=version,
+        content_hash=bundle_sha256,
+        manifest_object_key=manifest_object_key,
+        total_size_bytes=size_bytes,
+        source_uri=f'git-bundle://{commit}/{ref}',
+        branch_id=branch_id,
+    )
+    try:
+        plugin.write_audit(
+            int(actor.user_id),
+            'training.dataset.git_push.completed',
+            'TrainingDatasets',
+            (
+                f'dataset={dataset_id} version={version} ref={ref} commit={commit} '
+                f'size={size_bytes} sha256={bundle_sha256}'
+            ),
+        )
+    except Exception as exc:
+        Log.warning(f'[training-core/dataset] Git 推送完成审计写入失败: {exc}')
+    return dto
+
+
 def commit_upload(
     actor: ActorContext,
     *,
@@ -1729,6 +1958,14 @@ def commit_upload(
     upload_type = str(upload_type or '').strip().lower()
     if upload_type not in ('web', 'sftp', 'git'):
         raise ValidationError('upload_type 必须是 web / sftp / git')
+    if upload_type == 'git':
+        return _commit_git_upload(
+            actor,
+            project_id=str(project_id),
+            dataset_id=str(dataset_id),
+            version=str(version),
+            branch_id=branch_id,
+        )
     if upload_type == 'sftp':
         raise ValidationError('SFTP 上传请使用 sftp-commit 完成文件索引与版本提交')
     _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
@@ -3878,6 +4115,7 @@ __all__ = (
     'list_dataset_summaries',
     'list_dataset_versions',
     'prepare_upload',
+    'git_push_status',
     'prepare_directory_upload',
     'prepare_directory_file_upload',
     'prepare_directory_files_upload',

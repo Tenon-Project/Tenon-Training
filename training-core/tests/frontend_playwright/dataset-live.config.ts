@@ -1,8 +1,11 @@
-import { defineConfig } from '../../../../web_develop/node_modules/@playwright/test'
+import { defineConfig } from '../../../../../../web_develop/node_modules/@playwright/test'
 
 export default defineConfig({
   testDir: '.',
-  testMatch: 'training-dataset-upload-live.spec.ts',
+  testMatch: [
+    'training-dataset-upload-live.spec.ts',
+    'training-dataset-git-push-live.spec.ts',
+  ],
   timeout: 240_000,
   expect: { timeout: 30_000 },
   workers: 1,

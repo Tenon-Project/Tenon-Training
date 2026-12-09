@@ -615,12 +615,12 @@ def test_b3_directory_upload_rejects_path_traversal(actor, project):
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize('upload_type', ['git'])
-def test_b3_prepare_upload_non_web_issues_scoped_s3_credentials(actor, project, upload_type, monkeypatch):
+def test_b3_prepare_upload_git_issues_push_token(actor, project, monkeypatch):
+    """Git 上传只签发推送 Token/URL，不返回任何 S3 凭据或对象 key。"""
     from backend.services import dataset as ds
 
     v1 = ds.create_dataset(
-        actor, project_id=str(project.id), name=f'ds-{upload_type}', version='v1',
+        actor, project_id=str(project.id), name='ds-git', version='v1',
         content_hash='c' * 64,
     )
 
@@ -628,19 +628,16 @@ def test_b3_prepare_upload_non_web_issues_scoped_s3_credentials(actor, project, 
         def __init__(self):
             self.issued = []
 
-        def host_storage_temporary_credentials(self, prefix, **kwargs):
-            self.issued.append((prefix, dict(kwargs)))
-            return SimpleNamespace(
-                endpoint='http://localhost:9000',
-                bucket='file-distribution',
-                prefix=f'plugin/training-core/{prefix}',
-                access_key='tmp-access',
-                secret_key='tmp-secret',
-                session_token='tmp-session',
-                expiration='2030-01-01T00:00:00+00:00',
-                expires_at=123456,
-                actions=tuple(kwargs.get('actions') or ()),
-            )
+        def host_git_push_issue(self, **kwargs):
+            self.issued.append(dict(kwargs))
+            return {
+                'path': f"/git/datasets/{v1.dataset_id}/v2.git",
+                'token': 'temporary-push-token',
+                'grant_id': 'grant-1',
+                'expires_at': 1760000000,
+                'expires_in_seconds': 900,
+                'max_bytes': 1024,
+            }
 
     import backend as training_backend
     plugin = F.bind_sdk_context(FakePlugin())
@@ -648,84 +645,60 @@ def test_b3_prepare_upload_non_web_issues_scoped_s3_credentials(actor, project, 
 
     info = ds.prepare_upload(
         actor, project_id=str(project.id), dataset_id=v1.dataset_id,
-        version='v2', upload_type=upload_type, file_name='data.tar.gz',
+        version='v2', upload_type='git', file_name='ignored.tar.gz',
+        public_origin='https://panel.example.com',
     )
 
-    assert info['upload_type'] == upload_type
-    assert info['upload_mode'] == 's3_sts'
-    assert info['credential_type'] == 's3_sts'
-    assert info['object_key'] == f'datasets/{project.id}/{v1.dataset_id}/v2/data.tar.gz'
-    assert info['s3']['access_key'] == 'tmp-access'
-    assert info['s3']['prefix'].startswith('plugin/training-core/datasets/')
-    assert 'host' not in info
-    assert 'repo_url' not in info
-    assert 'deploy_key' not in info
-    assert '占位' not in str(info)
-    assert plugin.issued[0][0] == f'datasets/{project.id}/{v1.dataset_id}/v2/'
+    assert info == {
+        'upload_type': 'git',
+        'upload_mode': 'git_push',
+        'credential_type': 'git_push_token',
+        'git_push_url': f'https://panel.example.com/git/datasets/{v1.dataset_id}/v2.git',
+        'token': 'temporary-push-token',
+        'expires_at': 1760000000,
+        'branch': 'main',
+        'max_bytes': 1024,
+    }
+    forbidden = {
+        's3', 'endpoint', 'bucket', 'access_key', 'secret_key', 'session_token',
+        's3_uri', 'storage_object_key', 'object_key', 'manifest_object_key',
+        'prefix', 'storage_prefix',
+    }
+    assert forbidden.isdisjoint(info)
+    call = plugin.issued[0]
+    assert call['namespace'] == 'datasets'
+    assert call['resource_id'] == str(v1.dataset_id)
+    assert call['repo'] == 'v2'
+    assert call['object_key'] == f'datasets/{project.id}/{v1.dataset_id}/v2/v2.bundle'
+    assert call['scope'] == {
+        'project_id': str(project.id),
+        'dataset_id': str(v1.dataset_id),
+        'version': 'v2',
+    }
+    assert call['ttl_seconds'] == 900
 
 
 @pytest.mark.django_db(transaction=True)
-def test_b3_prepare_upload_invalid_type(actor, project):
+def test_b3_prepare_upload_git_rejects_unsafe_or_existing_version(actor, project, monkeypatch):
+    """Git 版本号进入 URL/对象 key，必须拒绝路径字符与已存在版本。"""
+    from backend.exceptions import Conflict, ValidationError
     from backend.services import dataset as ds
-    from backend.exceptions import ValidationError
+
     v1 = ds.create_dataset(
-        actor, project_id=str(project.id), name='ds-bad', version='v1',
-        content_hash='e' * 64,
+        actor, project_id=str(project.id), name='ds-git-guard', version='v1',
+        content_hash='c' * 64,
     )
-    with pytest.raises(ValidationError):
+
+    with pytest.raises(ValidationError, match='版本号'):
         ds.prepare_upload(
             actor, project_id=str(project.id), dataset_id=v1.dataset_id,
-            version='v2', upload_type='ftp', file_name='x',  # invalid
+            version='../escape', upload_type='git',
         )
-
-
-@pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize('upload_type', ['git'])
-def test_b3_commit_upload_non_web_requires_uploaded_s3_object(actor, project, upload_type, monkeypatch):
-    from backend.exceptions import ValidationError
-    from backend.services import dataset as ds
-
-    v1 = ds.create_dataset(
-        actor, project_id=str(project.id), name=f'ds-commit-{upload_type}', version='v1',
-        content_hash='d' * 64,
-    )
-    object_key = f'datasets/{project.id}/{v1.dataset_id}/v2/data.tar.gz'
-
-    class MissingPlugin:
-        def host_storage_head(self, key):
-            return None
-
-    import backend as training_backend
-    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(MissingPlugin()))
-    with pytest.raises(ValidationError, match='上传对象不存在'):
-        ds.commit_upload(
+    with pytest.raises(Conflict, match='已存在'):
+        ds.prepare_upload(
             actor, project_id=str(project.id), dataset_id=v1.dataset_id,
-            version='v2', upload_type=upload_type,
-            manifest_object_key=object_key,
+            version='v1', upload_type='git',
         )
-
-    class UploadedPlugin:
-        def host_storage_head(self, key):
-            assert key == object_key
-            return SimpleNamespace(
-                key=f'plugin/training-core/{key}',
-                size_bytes=42,
-                content_type='application/octet-stream',
-                etag='"1234567890abcdef1234567890abcdef"',
-                last_modified=123456,
-            )
-
-    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(UploadedPlugin()))
-    v2 = ds.commit_upload(
-        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
-        version='v2', upload_type=upload_type,
-        manifest_object_key=object_key,
-    )
-    assert v2.version == 'v2'
-    assert v2.manifest_object_key == object_key
-    assert v2.total_size_bytes == 42
-    assert v2.source_uri == f's3-object://plugin/training-core/{object_key}'
-    assert v2.content_hash.startswith('1234567890abcdef1234567890abcdef')
 
 
 @pytest.mark.django_db(transaction=True)
@@ -803,6 +776,129 @@ def test_b3_prepare_upload_sftp_rejects_unsafe_version(actor, project):
         ds.prepare_upload(
             actor, project_id=str(project.id), dataset_id=v1.dataset_id,
             version='../escape', upload_type='sftp',
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_prepare_upload_invalid_type(actor, project):
+    from backend.services import dataset as ds
+    from backend.exceptions import ValidationError
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-bad', version='v1',
+        content_hash='e' * 64,
+    )
+    with pytest.raises(ValidationError):
+        ds.prepare_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v2', upload_type='ftp', file_name='x',  # invalid
+        )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b3_commit_upload_git_requires_push_receipt(actor, project, monkeypatch):
+    """Git 确认只信任数据面回执，并用回执的 key/size/sha256 创建版本。"""
+    from backend.exceptions import Conflict, ValidationError
+    from backend.services import dataset as ds
+
+    v1 = ds.create_dataset(
+        actor, project_id=str(project.id), name='ds-commit-git', version='v1',
+        content_hash='d' * 64,
+    )
+    object_key = f'datasets/{project.id}/{v1.dataset_id}/v2/v2.bundle'
+    commit = 'b' * 40
+    sha256 = 'a' * 64
+
+    class MissingPlugin:
+        def host_git_push_status(self, **kwargs):
+            return {'state': 'none', 'expires_at': 0, 'received_bytes': 0, 'receipt': None}
+
+    import backend as training_backend
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(MissingPlugin()))
+    with pytest.raises(Conflict, match='尚未收到'):
+        ds.commit_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v2', upload_type='git',
+        )
+
+    class MissingObjectPlugin:
+        def host_git_push_status(self, **kwargs):
+            return {
+                'state': 'uploaded',
+                'expires_at': 0,
+                'received_bytes': 0,
+                'receipt': {
+                    'relative_object_key': object_key,
+                    'ref': 'refs/heads/main',
+                    'commit': commit,
+                    'size_bytes': 42,
+                    'bundle_sha256': sha256,
+                    'uploaded_at': 1760000000,
+                },
+            }
+
+        def host_storage_head(self, key):
+            return None
+
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(MissingObjectPlugin()))
+    with pytest.raises(ValidationError, match='上传对象不存在'):
+        ds.commit_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v2', upload_type='git',
+        )
+
+    class UploadedPlugin:
+        def host_git_push_status(self, **kwargs):
+            return {
+                'state': 'uploaded',
+                'expires_at': 0,
+                'received_bytes': 0,
+                'receipt': {
+                    'relative_object_key': object_key,
+                    'ref': 'refs/heads/main',
+                    'commit': commit,
+                    'size_bytes': 42,
+                    'bundle_sha256': sha256,
+                    'uploaded_at': 1760000000,
+                },
+            }
+
+        def host_storage_head(self, key):
+            assert key == object_key
+            return SimpleNamespace(
+                key=f'plugin/training-core/{key}',
+                size_bytes=42,
+                content_type='application/x-git-bundle',
+                etag='"multipart-etag-1"',
+                last_modified=123456,
+            )
+
+        def write_audit(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(UploadedPlugin()))
+    v2 = ds.commit_upload(
+        actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+        version='v2', upload_type='git',
+    )
+    assert v2.version == 'v2'
+    assert v2.manifest_object_key == object_key
+    assert v2.total_size_bytes == 42
+    assert v2.source_uri == f'git-bundle://{commit}/refs/heads/main'
+    assert v2.content_hash == sha256
+
+    class MismatchedReceiptPlugin(UploadedPlugin):
+        def host_git_push_status(self, **kwargs):
+            payload = super().host_git_push_status(**kwargs)
+            payload['receipt']['relative_object_key'] = (
+                f'datasets/{project.id}/{v1.dataset_id}/v3/other.bundle'
+            )
+            return payload
+
+    monkeypatch.setattr(training_backend, '_get_plugin', lambda: F.bind_sdk_context(MismatchedReceiptPlugin()))
+    with pytest.raises(Conflict, match='不匹配'):
+        ds.commit_upload(
+            actor, project_id=str(project.id), dataset_id=v1.dataset_id,
+            version='v3', upload_type='git',
         )
 
 

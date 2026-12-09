@@ -389,6 +389,11 @@ def _r_ds_prep_upload(request, *a, **kw):
     from .api.datasets import prepare_upload
     return prepare_upload(request, *a, **kw)
 
+@route(path="projects/<uuid:project_id>/datasets/<uuid:dataset_id>/versions/git-push-status", methods=["GET"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_git_push_status(request, *a, **kw):
+    from .api.datasets import git_push_status
+    return git_push_status(request, *a, **kw)
+
 @route(path="projects/<uuid:project_id>/datasets/<uuid:dataset_id>/versions/sftp-commit", methods=["POST"], required_permission="plugin.training-core.dataset.write")
 def _r_ds_sftp_commit(request, *a, **kw):
     from .api.datasets import sftp_commit
@@ -2796,6 +2801,9 @@ def _audit_envpreset_deleted(): pass
 
 @audit_action(action="training.dataset.version.created", module="TrainingDatasets")
 def _audit_dataset_version_created(): pass
+
+@audit_action(action="training.dataset.git_push.completed", module="TrainingDatasets")
+def _audit_dataset_git_push_completed(): pass
 
 @audit_action(action="training.dataset.deleted", module="TrainingDatasets")
 def _audit_dataset_deleted(): pass

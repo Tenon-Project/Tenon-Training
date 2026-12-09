@@ -204,6 +204,13 @@ permissions:
   effect:
     zh-CN: 宿主托管 SFTPGo 并把临时账号限制在单个数据集版本前缀；凭据 30 分钟失效，S3 凭据只注入 SFTPGo 鉴权响应，不返回前端
     en: Host-managed SFTPGo scopes each temporary account to one dataset version prefix; credentials expire in 30 minutes and S3 credentials are injected only into the SFTPGo auth response, never returned to the frontend
+- permission: host.git.push
+  purpose:
+    zh-CN: 为数据集版本签发短期 Git 推送 Token，并将 Git Smart HTTP 数据流直接写入对象存储
+    en: Issue short-lived Git push tokens for dataset versions and stream Git Smart HTTP data directly into object storage
+  effect:
+    zh-CN: Token 绑定插件、最终用户、数据集版本与对象 key，15 分钟失效；独立 Git 数据面不落临时文件、不调用 git 子进程，S3 凭据不下发前端
+    en: Tokens bind the plugin, final user, dataset version, and object key for 15 minutes; the independent Git data plane writes no temporary files, runs no git subprocess, and never exposes S3 credentials to the frontend
 - permission: plugin.source.archive.create
   purpose:
     zh-CN: 通过宿主受控端口创建 Git 代码版本归档
@@ -1582,6 +1589,27 @@ security_matrix:
   - 凭据签发与吊销写审计但不含密码与secret
   - SFTP提交仅允许项目成员跨项目与代执行被拒绝
   - 重复确认幂等不重复创建版本
+- id: training_dataset.git_smart_http_push
+  area: training_dataset
+  surface: Git Smart HTTP push through host data plane and S3 multipart
+  required_permissions:
+  - plugin.training-core.dataset.write
+  - host.git.push
+  must_cover:
+  - 缺失错误过期和已刷新Token统一401并带WWW-Authenticate
+  - Token绑定插件最终用户仓库路径和对象key不可跨版本复用
+  - 普通成员管理员无权限用户与跨项目dataset拒绝
+  - prepare响应不含S3字段且前端Git分支不显示S3信息
+  - 畸形pkt-line多ref删除ref和SHA-256仓库拒绝
+  - PACK头与SHA-1 trailer校验失败不产生对象
+  - chunked与gzip请求体按上限流式处理
+  - 超额或配额不足abort multipart并释放锁
+  - 客户端断开abort multipart且无回执
+  - 并发push仅一个进入第二个明确拒绝
+  - 回执缺失或对象大小不符时确认拒绝
+  - Token与Authorization不进入日志审计或错误正文
+  - 数据面不写临时文件且不调用git子进程
+  - nginxGit数据面关闭请求缓冲且不透传auth_request
 - id: training_core.actor_identity
   area: training_core
   surface: host final-user identity and delegated project scope

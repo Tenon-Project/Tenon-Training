@@ -45,7 +45,7 @@
               :placeholder="t('training_core.datasetUpload.placeholders.name', '请输入数据集名称')"
               hide-details="auto"
               autofocus
-              :disabled="isBusy || (uploadType === 'sftp' && !!ticket)"
+              :disabled="isBusy || !!ticket"
               :loading="checkingAvailability"
               :error-messages="nameErrorMessages"
               data-test="dataset-upload-name"
@@ -69,7 +69,7 @@
               density="compact"
               variant="outlined"
               hide-details="auto"
-              :disabled="isBusy || (uploadType === 'sftp' && !!ticket)"
+              :disabled="isBusy || !!ticket"
               :loading="checkingAvailability"
               :error-messages="versionErrorMessages"
               data-test="dataset-upload-version"
@@ -93,8 +93,8 @@
             :disabled="isBusy"
           >
             <v-btn value="web" size="small" :disabled="isBusy"><v-icon start size="16">mdi-cloud-upload-outline</v-icon>{{ t('training_core.datasetUpload.methods.web', 'Web 直传') }}</v-btn>
-            <v-btn value="sftp" size="small" :disabled="isBusy"><v-icon start size="16">mdi-server-network</v-icon>SFTP</v-btn>
-            <v-btn value="git" size="small" :disabled="isBusy"><v-icon start size="16">mdi-git</v-icon>Git</v-btn>
+            <v-btn value="sftp" size="small" :disabled="isBusy"><v-icon start size="16">mdi-server-network</v-icon>{{ t('training_core.datasetUpload.methods.sftp', 'SFTP') }}</v-btn>
+            <v-btn value="git" size="small" :disabled="isBusy"><v-icon start size="16">mdi-git</v-icon>{{ t('training_core.datasetUpload.methods.git', 'Git') }}</v-btn>
           </v-btn-toggle>
         </section>
 
@@ -190,20 +190,14 @@
         </div>
 
         <div v-if="uploadType === 'git' && !ticket" class="dataset-upload__hint">
-          <v-icon class="mt-1" :icon="uploadTypeIcon" size="20" />
+          <v-icon class="mt-1" icon="mdi-git" size="20" />
           <div class="flex-grow-1">
-            <div class="text-body-2 font-weight-medium">{{ uploadTypeTitle }}</div>
-            <p class="text-caption text-medium-emphasis mt-1 mb-3">{{ uploadTypeHint }}</p>
-            <v-text-field
-              v-model="externalFileName"
-              density="compact"
-              variant="outlined"
-              :label="t('training_core.datasetUpload.fields.externalFileName', '目标文件名')"
-              :placeholder="externalFileNamePlaceholder"
-              hide-details="auto"
-              :disabled="isBusy"
-              data-test="dataset-upload-external-file-name"
-            />
+            <div class="text-body-2 font-weight-medium">
+              {{ t('training_core.datasetUpload.gitPush.title', 'Git 直接推送') }}
+            </div>
+            <p class="text-caption text-medium-emphasis mt-1 mb-0">
+              {{ t('training_core.datasetUpload.gitPush.intro', '填写版本号后签发短期推送凭证，在本地仓库执行 git push 即可，无需任何 S3 配置。') }}
+            </p>
           </div>
         </div>
 
@@ -220,54 +214,17 @@
         </div>
 
         <div v-if="uploadType === 'git' && ticket" class="dataset-upload__credentials">
-          <section v-if="ticketS3Fields.destination.length" class="dataset-upload__destination">
-            <div class="dataset-upload__credentials-heading">
-              <v-icon icon="mdi-cloud-upload-outline" size="18" aria-hidden="true" />
-              <span>{{ t('training_core.datasetUpload.credentials.destinationTitle', '上传目标') }}</span>
-            </div>
-            <CredField
-              v-for="field in ticketS3Fields.destination"
-              :key="field.label"
-              :label="field.label"
-              :value="field.value"
-              compact
-            />
-          </section>
-
-          <details
-            v-if="ticketS3Fields.access.length"
-            class="dataset-upload__access"
-            data-test="dataset-upload-access-details"
-          >
-            <summary>
-              <span>{{ t('training_core.datasetUpload.credentials.accessTitle', '临时访问凭证') }}</span>
-              <span class="dataset-upload__access-hint">{{ t('training_core.datasetUpload.credentials.accessHint', '仅在上传时使用') }}</span>
-            </summary>
-            <div class="dataset-upload__access-fields">
-              <CredField
-                v-for="field in ticketS3Fields.access"
-                :key="field.label"
-                :label="field.label"
-                :value="field.value"
-                :sensitive="field.sensitive"
-                compact
-              />
-            </div>
-          </details>
-
-          <div v-if="ticketOtherFields.length" class="dataset-upload__other-fields">
-            <CredField
-              v-for="field in ticketOtherFields"
-              :key="field.label"
-              :label="field.label"
-              :value="field.value"
-              :sensitive="field.sensitive"
-              compact
-            />
-          </div>
-          <p class="dataset-upload__credential-hint">
-            {{ t('training_core.datasetUpload.credentialNotice', '使用上方信息通过客户端上传文件，完成后返回此处确认。') }}
-          </p>
+          <DatasetGitPushCredentials
+            :push-url="String(ticket.git_push_url || '')"
+            :token="String(ticket.token || '')"
+            :expires-at="Number(ticket.expires_at || 0)"
+            :state="gitPushState"
+            :received-bytes="Number(gitPushStatus?.received_bytes || 0)"
+            :commit="String(gitPushStatus?.commit || '')"
+            :max-bytes="Number(ticket.max_bytes || 0)"
+            :refreshing="preparing"
+            @refresh="refreshGit"
+          />
         </div>
 
       </v-card-text>
@@ -308,7 +265,7 @@
           @click="prepareExternal"
         >{{ uploadType === 'sftp'
           ? t('training_core.datasetUpload.sftp.generate', '生成 SFTP 连接信息')
-          : t('training_core.datasetUpload.actions.next', '下一步：获取上传凭证') }}</v-btn>
+          : t('training_core.datasetUpload.gitPush.issueAction', '签发推送凭证') }}</v-btn>
         <v-btn
           v-if="uploadType !== 'web' && ticket"
           color="primary"
@@ -327,12 +284,12 @@
 
 <script setup lang="ts">
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { trainingApiErrorMessage, useTrainingApi } from '../composables/useTrainingApi.ts'
+import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from '../composables/useTrainingApi.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { formatSize } from '../composables/useFormatting.ts'
-import CredField from './CredField.vue'
 import DatasetSftpCredentials from './DatasetSftpCredentials.vue'
+import DatasetGitPushCredentials from './DatasetGitPushCredentials.vue'
 import { useTrainingPolling } from '../composables/useTrainingPolling.ts'
 import { groupUploadFiles, runDatasetUploadPipeline } from '../composables/datasetUploadPipeline.ts'
 import { DatasetHashWorkerPool } from '../composables/datasetHashWorkerPool.ts'
@@ -345,7 +302,7 @@ interface UploadOperation {
   state: 'queued' | 'running' | 'completed' | 'failed'
   processed_files: number
   total_files: number
-  result?: UploadTicket | null
+  result?: UploadTicket | Record<string, unknown> | null
   error_message?: string
 }
 
@@ -449,6 +406,9 @@ interface UploadTicket {
   port?: string | number
   username?: string
   password?: string
+  git_push_url?: string
+  token?: string
+  max_bytes?: number
   expires_at?: number
   expires_in_seconds?: number
   s3_key_prefix?: string
@@ -465,19 +425,26 @@ interface UploadTicket {
 interface CommitUploadPayload {
   version: string
   upload_type: UploadType
-  manifest_object_key: string
+  manifest_object_key?: string
   branch_id?: string
   content_hash?: string
   total_size_bytes?: number
 }
 
-type CommitUploadResponse = Record<string, unknown>
+type GitPushState = 'none' | 'pending' | 'uploading' | 'uploaded' | 'expired'
 
-interface CredentialFieldModel {
-  label: string
-  value: string
-  sensitive?: boolean
+interface GitPushStatus {
+  state: GitPushState
+  expires_at: number
+  received_bytes: number
+  size_bytes?: number
+  sha256?: string
+  commit?: string
+  ref?: string
+  uploaded_at?: number
 }
+
+type CommitUploadResponse = Record<string, unknown>
 
 interface UploadWasmBridge {
   sha256File?: (
@@ -505,6 +472,7 @@ interface BrowserFile extends File {
 
 const S3_PROXY_PREFIX = '/s3'
 const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'
+const GIT_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 const HASH_CHUNK_SIZE_BYTES = 4 * 1024 * 1024
 const HASH_CONCURRENCY = 2
 const PREPARE_CONCURRENCY = 6
@@ -552,11 +520,6 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-function fieldAsString(source: Record<string, unknown>, key: string): string {
-  const value = source[key]
-  return value === undefined || value === null ? '' : String(value)
-}
-
 function errorMessage(err: unknown): string {
   return trainingApiErrorMessage(err, t('training_core.datasetUpload.errors.uploadFailed', '上传失败，请重试'))
 }
@@ -582,7 +545,8 @@ const uploadStatusText = ref('')
 const submissionError = ref('')
 const chosenFile = ref<File | null>(null)
 const selectedEntries = ref<UploadEntry[]>([])
-const externalFileName = ref('')
+const gitPushVersion = ref('')
+const gitPushStatus = ref<GitPushStatus | null>(null)
 const dragOver = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 const directoryInput = ref<HTMLInputElement | null>(null)
@@ -677,7 +641,7 @@ const operationPolling = useTrainingPolling(async () => {
     if (state.state === 'completed' && state.result) {
       operationWaiter = null
       operationPolling.cancel()
-      current.resolve(state.result)
+      current.resolve(state.result as UploadTicket)
     } else if (state.state === 'failed') {
       throw new Error(state.error_message || t('training_core.datasetUpload.errors.uploadFailed', '上传失败，请重试'))
     } else {
@@ -696,7 +660,7 @@ const operationPolling = useTrainingPolling(async () => {
 function awaitUploadOperation(value: UploadTicket | UploadOperation | null, datasetId: string): Promise<UploadTicket> {
   if (!value) return Promise.reject(new Error(t('training_core.datasetUpload.errors.uploadFailed', '上传失败，请重试')))
   if (!('operation_id' in value)) return Promise.resolve(value)
-  if (value.state === 'completed' && value.result) return Promise.resolve(value.result)
+  if (value.state === 'completed' && value.result) return Promise.resolve(value.result as UploadTicket)
   return new Promise((resolve, reject) => {
     operationWaiter = { projectId: effectiveProjectId.value, datasetId, operationId: value.operation_id, resolve, reject }
     operationPolling.restart()
@@ -708,9 +672,38 @@ onBeforeUnmount(() => {
   hashWorkerPool?.dispose()
   operationController?.abort()
   operationPolling.cancel()
+  gitPushPolling.cancel()
   operationWaiter?.reject(new Error(t('training_core.datasetUpload.errors.uploadFailed', '上传失败，请重试')))
   operationWaiter = null
 })
+
+const gitPushPolling = useTrainingPolling(async () => {
+  const activeTicket = ticket.value
+  if (uploadType.value !== 'git' || !activeTicket?.git_push_url || !gitPushVersion.value) return
+  const projectId = effectiveProjectId.value
+  const datasetId = activeTicket._dataset_id || props.dataset?.id
+  if (!projectId || !datasetId) return
+  try {
+    const status = await apiCall<GitPushStatus>(client => client.get(
+      trainingEndpoints.datasets.gitPushStatus(projectId, datasetId, gitPushVersion.value),
+    ), { silent: true })
+    if (!status || uploadType.value !== 'git' || ticket.value !== activeTicket) return
+    gitPushStatus.value = status
+    if (status.state === 'uploaded' || status.state === 'none' || status.state === 'expired') {
+      gitPushPolling.cancel()
+      return
+    }
+    gitPushPolling.schedule(true)
+  } catch (error) {
+    if (uploadType.value !== 'git' || ticket.value !== activeTicket) return
+    const status = trainingApiErrorStatus(error)
+    if (status === 401 || status === 403 || status === 404) {
+      gitPushPolling.cancel()
+      return
+    }
+    gitPushPolling.schedule(true)
+  }
+}, { baseDelayMs: 5000, maxDelayMs: 30000 })
 
 const dialogTitle = computed(() => props.mode === 'create'
   ? t('training_core.datasetUpload.title.create', '新建数据集')
@@ -744,12 +737,16 @@ const canPrepare = computed(() => {
 })
 
 const canUploadWeb = computed(() => canPrepare.value && selectedEntries.value.length > 0 && !isBusy.value)
-const externalFileNamePlaceholder = computed(() => uploadType.value === 'git' ? `${form.value.version || 'v1'}.bundle` : `${form.value.version || 'v1'}.tar.gz`)
-const resolvedExternalFileName = computed(() => normalizeExternalFileName(externalFileName.value || externalFileNamePlaceholder.value))
-const canPrepareExternal = computed(() => canPrepare.value && !!resolvedExternalFileName.value && !isBusy.value)
+const gitVersionValid = computed(() => GIT_VERSION_RE.test(form.value.version.trim()))
+const canPrepareExternal = computed(() => canPrepare.value && gitVersionValid.value && !isBusy.value)
 const canPrepareSftp = computed(() =>
   canPrepare.value && !isBusy.value && !sftpChecking.value && !sftpUnavailableReason.value
 )
+const gitPushState = computed<GitPushState>(() => {
+  const state = gitPushStatus.value?.state
+  if (!state) return 'pending'
+  return state === 'none' ? 'expired' : state
+})
 const sftpUnavailableText = computed(() => {
   const reason = sftpUnavailableReason.value
   if (!reason) return ''
@@ -765,75 +762,26 @@ const sftpUnavailableText = computed(() => {
   }
   return messages[reason] || t('training_core.datasetUpload.sftp.unavailableReasons.generic', 'SFTP 上传暂不可用')
 })
-const uploadTypeIcon = computed(() => 'mdi-git')
-const uploadTypeTitle = computed(() => t('training_core.datasetUpload.external.title.git', 'Git 数据包直传'))
-const uploadTypeHint = computed(() =>
-  t('training_core.datasetUpload.external.hint.git', '后端完成 Django 鉴权后签发 S3存储 临时账号；将 git bundle 或归档上传到指定对象。')
-)
-const ticketS3 = computed(() => {
-  const s3 = ticket.value?.s3 || {}
-  return {
-    endpoint: String(s3.endpoint || ticket.value?.endpoint || ''),
-    bucket: String(s3.bucket || ticket.value?.bucket || ''),
-    access_key: String(s3.access_key || ''),
-    secret_key: String(s3.secret_key || ''),
-    session_token: String(s3.session_token || ''),
-  }
-})
-const ticketS3Fields = computed(() => {
-  const raw = asRecord(ticket.value)
-  const s3 = ticketS3.value
-  if (s3.endpoint || s3.bucket || s3.access_key || s3.session_token) {
-    return {
-      destination: [
-        { label: t('training_core.datasetUpload.credentials.endpoint', 'Endpoint'), value: s3.endpoint },
-        { label: t('training_core.datasetUpload.credentials.bucket', 'Bucket'), value: s3.bucket },
-        { label: t('training_core.datasetUpload.credentials.targetObject', '目标对象'), value: fieldAsString(raw, 'storage_object_key') || fieldAsString(raw, 'object_key') },
-        { label: t('training_core.datasetUpload.credentials.s3Uri', 'S3 URI'), value: fieldAsString(raw, 's3_uri') },
-      ].filter(field => field.value),
-      access: [
-        { label: t('training_core.datasetUpload.credentials.accessKey', 'Access Key'), value: s3.access_key },
-        { label: t('training_core.datasetUpload.credentials.secretKey', 'Secret Key'), value: s3.secret_key, sensitive: true },
-        { label: t('training_core.datasetUpload.credentials.sessionToken', 'Session Token'), value: s3.session_token, sensitive: true },
-      ].filter(field => field.value),
-    }
-  }
-  return { destination: [], access: [] }
-})
-const ticketOtherFields = computed<CredentialFieldModel[]>(() => {
-  if (ticketS3Fields.value.destination.length || ticketS3Fields.value.access.length) return []
-  const raw = asRecord(ticket.value)
-  if (uploadType.value === 'git') {
-    return [
-      { label: t('training_core.datasetUpload.credentials.repoUrl', 'Repo URL'), value: fieldAsString(raw, 'repo_url') || fieldAsString(raw, 'url') },
-      { label: t('training_core.datasetUpload.credentials.branch', 'Branch'), value: fieldAsString(raw, 'branch') },
-      { label: t('training_core.datasetUpload.credentials.targetObject', '目标对象'), value: fieldAsString(raw, 'manifest_object_key') || fieldAsString(raw, 'object_key') },
-    ].filter(field => field.value)
-  }
-  return [
-    { label: t('training_core.datasetUpload.credentials.host', 'Host'), value: fieldAsString(raw, 'host') || fieldAsString(raw, 'endpoint') },
-    { label: t('training_core.datasetUpload.credentials.port', 'Port'), value: raw.port === undefined || raw.port === null ? '' : String(raw.port) },
-    { label: t('training_core.datasetUpload.credentials.username', 'Username'), value: fieldAsString(raw, 'username') },
-    { label: t('training_core.datasetUpload.credentials.password', 'Password'), value: fieldAsString(raw, 'password'), sensitive: true },
-    { label: t('training_core.datasetUpload.credentials.targetPath', '目标路径'), value: fieldAsString(raw, 'remote_path') || fieldAsString(raw, 'path') },
-    { label: t('training_core.datasetUpload.credentials.targetObject', '目标对象'), value: fieldAsString(raw, 'manifest_object_key') || fieldAsString(raw, 'object_key') },
-  ].filter(field => field.value)
-})
 const nameErrorMessages = computed(() =>
   props.mode === 'create' && (nameTouched.value || submitAttempted.value) && !form.value.name?.trim()
     ? [t('training_core.datasetUpload.validation.nameRequired', '名称必填')]
     : nameConflict.value ? [t('training_core.datasetUpload.validation.nameConflict', '名称已存在')] : []
 )
-const versionErrorMessages = computed(() =>
-  (versionTouched.value || submitAttempted.value) && !form.value.version?.trim()
-    ? [t('training_core.datasetUpload.validation.versionRequired', '版本号必填')]
-    : versionConflict.value ? [t('training_core.datasetUpload.validation.versionConflict', '版本号已存在')] : []
-)
+const versionErrorMessages = computed(() => {
+  if ((versionTouched.value || submitAttempted.value) && !form.value.version?.trim()) {
+    return [t('training_core.datasetUpload.validation.versionRequired', '版本号必填')]
+  }
+  if (uploadType.value === 'git' && form.value.version.trim() && !gitVersionValid.value) {
+    return [t('training_core.datasetUpload.gitPush.versionInvalid', '版本号仅支持字母、数字、点、下划线和短横线')]
+  }
+  return versionConflict.value ? [t('training_core.datasetUpload.validation.versionConflict', '版本号已存在')] : []
+})
 
 watch(() => props.modelValue, (show) => {
   if (show) {
     resetState()
   } else {
+    gitPushPolling.cancel()
     void abandonUncommittedReservations()
   }
 })
@@ -859,6 +807,9 @@ async function abandonUncommittedReservations(): Promise<void> {
 }
 
 watch(uploadType, () => {
+  gitPushPolling.cancel()
+  gitPushStatus.value = null
+  gitPushVersion.value = ''
   ticket.value = null
   uploadProgress.value = 0
   uploadStatusText.value = ''
@@ -874,18 +825,20 @@ watch(webSourceMode, () => {
 /** 重置弹窗内的临时表单、凭证和上传进度状态。 */
 function resetState(): void {
   cancelAvailabilityCheck()
+  gitPushPolling.cancel()
   reservedDatasets.clear()
   form.value = { name: '', version: 'v1' }
   uploadType.value = 'web'
   webSourceMode.value = 'file'
   ticket.value = null
+  gitPushStatus.value = null
+  gitPushVersion.value = ''
   preparing.value = false
   uploading.value = false
   committing.value = false
   uploadProgress.value = 0
   uploadStatusText.value = ''
   submissionError.value = ''
-  externalFileName.value = ''
   sftpChecking.value = false
   sftpUnavailableReason.value = ''
   ++sftpStatusSerial
@@ -1000,14 +953,6 @@ function normalizeClientPath(path: string): string {
   return parts.join('/')
 }
 
-/** 规范化外部直传目标文件名，确保不会携带路径片段。 */
-function normalizeExternalFileName(value: string): string {
-  const raw = String(value || '').trim()
-  if (!raw || raw.includes('\0') || raw.includes('/') || raw.includes('\\')) return ''
-  if (raw === '.' || raw === '..') return ''
-  return raw
-}
-
 /** 创建或定位需要提交版本的数据集 ID。 */
 async function ensureDatasetId(): Promise<string> {
   if (!effectiveProjectId.value) {
@@ -1081,33 +1026,55 @@ async function prepareExternal(): Promise<void> {
     await prepareSftp()
     return
   }
+  await prepareGit()
+}
+
+/** 为 Git 推送签发短期 Token，并启动状态轮询。 */
+async function prepareGit(): Promise<void> {
   if (!canPrepareExternal.value) {
     submitAttempted.value = true
     return
   }
   preparing.value = true
   submissionError.value = ''
-  uploadStatusText.value = t('training_core.datasetUpload.status.issuing', '签发 S3存储 临时账号')
+  uploadStatusText.value = t('training_core.datasetUpload.gitPush.issuing', '正在签发 Git 推送凭证')
   try {
     const datasetId = await ensureDatasetId()
     if (!datasetId || !effectiveProjectId.value) return
+    const version = form.value.version.trim()
     const resp = await apiCall<UploadTicket>(c => c.post(
       trainingEndpoints.datasets.prepareUpload(effectiveProjectId.value, datasetId),
       {
-        version: form.value.version.trim(),
-        upload_type: uploadType.value,
-        file_name: resolvedExternalFileName.value,
-        content_type: 'application/octet-stream',
+        version,
+        upload_type: 'git',
         branch_id: props.branchId || undefined,
       },
     ), { silent: true })
+    if (!resp?.git_push_url || !resp?.token) {
+      throw new Error(t('training_core.datasetUpload.gitPush.issueFailed', '签发 Git 推送凭证失败'))
+    }
     ticket.value = mergeTicket(resp, datasetId)
-    uploadStatusText.value = t('training_core.datasetUpload.status.waitingExternal', '等待客户端直传完成')
+    gitPushVersion.value = version
+    gitPushStatus.value = {
+      state: 'pending',
+      expires_at: Number(resp.expires_at || 0),
+      received_bytes: 0,
+    }
+    uploadStatusText.value = t('training_core.datasetUpload.gitPush.waiting', '等待客户端推送')
+    gitPushPolling.restart()
   } catch (err: unknown) {
+    gitPushPolling.cancel()
+    gitPushStatus.value = null
     submissionError.value = errorMessage(err)
   } finally {
     preparing.value = false
   }
+}
+
+/** 刷新 Git 推送凭证；旧 Token 由宿主立即吊销。 */
+async function refreshGit(): Promise<void> {
+  if (uploadType.value !== 'git' || !ticket.value) return
+  await prepareGit()
 }
 
 /** 签发临时 SFTP 连接信息；刷新时旧凭据由宿主在同一前缀下自动吊销。 */
@@ -1966,25 +1933,36 @@ async function commit(): Promise<void> {
     const payload: CommitUploadPayload = {
       version: form.value.version.trim(),
       upload_type: uploadType.value,
-      manifest_object_key: resolveManifestObjectKey(ticket.value),
       branch_id: props.branchId || undefined,
     }
-    if (typeof ticket.value.content_hash === 'string' && ticket.value.content_hash) {
-      payload.content_hash = ticket.value.content_hash
-    }
-    if (typeof ticket.value.total_size_bytes === 'number') {
-      payload.total_size_bytes = ticket.value.total_size_bytes
-    } else if (selectedTotalBytes.value) {
-      payload.total_size_bytes = selectedTotalBytes.value
+    if (uploadType.value !== 'git') {
+      payload.manifest_object_key = resolveManifestObjectKey(ticket.value)
+      if (typeof ticket.value.content_hash === 'string' && ticket.value.content_hash) {
+        payload.content_hash = ticket.value.content_hash
+      }
+      if (typeof ticket.value.total_size_bytes === 'number') {
+        payload.total_size_bytes = ticket.value.total_size_bytes
+      } else if (selectedTotalBytes.value) {
+        payload.total_size_bytes = selectedTotalBytes.value
+      }
     }
     const resp = await apiCall<CommitUploadResponse>(c => c.post(
       trainingEndpoints.datasets.commitUpload(effectiveProjectId.value, datasetId),
       payload,
     ), { silent: true })
+    gitPushPolling.cancel()
     emit('committed', { ...resp, dataset_id: datasetId,
       index_expected_files: uploadType.value === 'web' && webSourceMode.value === 'directory' ? selectedEntries.value.length : 0 })
   } catch (error: unknown) {
-    submissionError.value = trainingApiErrorMessage(error, t('training_core.datasetUpload.errors.commitFailed', '版本提交失败，请重试'))
+    const message = trainingApiErrorMessage(
+      error,
+      t('training_core.datasetUpload.errors.commitFailed', '版本提交失败，请重试'),
+    )
+    if (uploadType.value === 'git' && trainingApiErrorStatus(error) === 409 && message.includes('尚未收到')) {
+      submissionError.value = t('training_core.datasetUpload.gitPush.notReceived', '尚未收到 Git 推送，请确认推送命令已成功完成')
+    } else {
+      submissionError.value = message
+    }
     uploadProgress.value = 0
     uploadStatusText.value = ''
   }

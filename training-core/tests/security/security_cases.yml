@@ -181,6 +181,23 @@ mappings:
       - plugins/training-core/frontend/composables/datasetUploadPipeline.ts
     attack_types: [validation, idor, authorization, resource_exhaustion]
     matrix_refs: [training_dataset.batched_chunk_credentials, training_dataset.upload_availability_and_retry]
+  - test_id: plugins.training-core.tests.security.test_dataset_sftp_security
+    surfaces: [plugin, api, file]
+    entrypoints:
+      - plugins/training-core/backend/api/datasets.py
+      - plugins/training-core/backend/services/dataset.py
+      - plugins/training-core/backend/services/dataset_upload_operations.py
+    attack_types: [idor, authorization, information_disclosure]
+    matrix_refs: [training_dataset.sftp_upload]
+  - test_id: plugins.training-core.tests.security.test_dataset_git_push_security
+    surfaces: [plugin, api, storage, frontend]
+    entrypoints:
+      - plugins/training-core/backend/api/datasets.py
+      - plugins/training-core/backend/services/dataset.py
+      - plugins/training-core/frontend/components/DatasetUploadDialog.vue
+      - src/apps/plugin/core/git_push_gateway/app.py
+    attack_types: [validation, idor, authorization, replay, resource_exhaustion, information_disclosure]
+    matrix_refs: [training_dataset.git_smart_http_push]
   - test_id: plugins.training-core.tests.security.test_dataset_blob_authorization
     surfaces: [plugin, database, file]
     entrypoints:

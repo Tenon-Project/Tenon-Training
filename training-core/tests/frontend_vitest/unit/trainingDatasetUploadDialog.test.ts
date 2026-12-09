@@ -49,6 +49,8 @@ const stubs = {
       return () => h('div', { role: 'group' }, slots.default?.())
     },
   }),
+  VChip: { template: '<span><slot /></span>' },
+  VSpacer: { template: '<span />' },
   VCard: { template: '<section><slot /></section>' },
   VCardActions: { template: '<footer><slot /></footer>' },
   VCardText: { template: '<main><slot /></main>' },
@@ -83,10 +85,14 @@ function createPostMock() {
         return {
           status: 1,
           data: {
-            repo_url: 'ssh://git.example.com/training/dataset.git',
+            upload_type: 'git',
+            upload_mode: 'git_push',
+            credential_type: 'git_push_token',
+            git_push_url: 'https://panel.example.com/git/datasets/dataset-1/v2.git',
+            token: 'temporary-push-token',
+            expires_at: Math.floor(Date.now() / 1000) + 900,
             branch: 'main',
-            deploy_key: 'preview-key',
-            manifest_object_key: 'datasets/dataset-1/manifest.json',
+            max_bytes: 1024 * 1024 * 1024,
           },
         }
       }
@@ -364,6 +370,45 @@ describe('DatasetUploadDialog', () => {
     expect(wrapper.find('[data-test="dataset-sftp-unavailable"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('SFTP 服务组件未安装，请联系管理员')
     expect(findButtonByText(wrapper, '生成 SFTP 连接信息').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('issues a Git push token, masks the command and copies the real token', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const { committed, notify, post, wrapper } = mountHarness()
+
+    await wrapper.find('[data-test="dataset-upload-name"]').setValue('Git 数据集')
+    await wrapper.find('[data-test="dataset-upload-version"]').setValue('v2')
+    await findButtonByText(wrapper, 'Git').trigger('click')
+    await settleAsyncWork()
+    expect(wrapper.find('[data-test="dataset-upload-external-file-name"]').exists()).toBe(false)
+    await findButtonByText(wrapper, '签发推送凭证').trigger('click')
+    await settleAsyncWork()
+
+    expect(wrapper.text()).toContain('已签发临时推送凭证')
+    expect(wrapper.text()).toContain('git push https://oauth2:••••••••@panel.example.com/git/datasets/dataset-1/v2.git HEAD:main')
+    expect(wrapper.text()).not.toContain('temporary-push-token')
+    expect(wrapper.text()).not.toContain('Endpoint')
+    expect(wrapper.text()).not.toContain('Access Key')
+    expect(wrapper.text()).not.toContain('Session Token')
+
+    await findButtonByText(wrapper, '复制命令').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(
+      'git push https://oauth2:temporary-push-token@panel.example.com/git/datasets/dataset-1/v2.git HEAD:main',
+    )
+    expect(notify).toHaveBeenCalledWith('已复制', 'success')
+
+    await findButtonByText(wrapper, '确认上传完成').trigger('click')
+    await settleAsyncWork()
+    const commitCall = post.mock.calls.find(([url]) => String(url).endsWith('/versions/commit-upload'))
+    expect(commitCall?.[1]).toEqual(expect.objectContaining({ version: 'v2', upload_type: 'git' }))
+    expect(commitCall?.[1]).not.toHaveProperty('manifest_object_key')
+    expect(committed).toHaveBeenCalledWith(expect.objectContaining({ id: 'version-1' }))
     wrapper.unmount()
   })
 

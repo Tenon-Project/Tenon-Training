@@ -179,17 +179,28 @@ assert_eq(status, 200, '列出数据集版本 (B1)')
 vers = unwrap(body).get('list', [])
 assert_eq(len(vers), 1, '版本数 == 1')
 
-# 三种上传方式准备凭证；SFTP/Git 走 S3存储 STS 临时账号，不返回占位服务凭证。
-for upload_type in ['sftp', 'git']:
-    status, body = req('POST',
-                       f'/api/plugins/training-core/projects/{PROJECT_ID}/datasets/{DATASET_ID}/versions/prepare-upload',
-                       {'version': f'v-{upload_type}', 'upload_type': upload_type, 'file_name': 'data.tar.gz'})
-    assert_eq(status, 200, f'prepare-upload [{upload_type}] (B3)')
-    info = unwrap(body)
-    assert_eq(info.get('upload_type'), upload_type, f'返回 upload_type == {upload_type}')
-    assert_eq(info.get('credential_type'), 's3_sts', f'{upload_type} 使用 S3存储 STS')
-    assert_eq(bool((info.get('s3') or {}).get('access_key')), True, f'{upload_type} 返回 access_key')
-    assert_eq('host' in info or 'deploy_key' in info or 'repo_url' in info, False, f'{upload_type} 不返回占位凭证')
+# 三种上传方式准备凭证：SFTP 返回临时账号，Git 返回短期推送 Token，均不返回 S3 凭据。
+status, body = req('POST',
+                   f'/api/plugins/training-core/projects/{PROJECT_ID}/datasets/{DATASET_ID}/versions/prepare-upload',
+                   {'version': 'v-sftp', 'upload_type': 'sftp', 'file_name': 'data.tar.gz'})
+assert_eq(status, 200, 'prepare-upload [sftp] (B3)')
+sftp_info = unwrap(body)
+assert_eq(sftp_info.get('upload_type'), 'sftp', 'SFTP upload_type')
+assert_eq(bool(sftp_info.get('host') and sftp_info.get('username') and sftp_info.get('password')), True, 'SFTP 返回临时账号')
+assert_eq('s3' in sftp_info, False, 'SFTP 不返回 S3 凭据')
+
+status, body = req('POST',
+                   f'/api/plugins/training-core/projects/{PROJECT_ID}/datasets/{DATASET_ID}/versions/prepare-upload',
+                   {'version': 'v-git', 'upload_type': 'git'})
+assert_eq(status, 200, 'prepare-upload [git] (B3)')
+git_info = unwrap(body)
+assert_eq(git_info.get('upload_type'), 'git', 'Git upload_type')
+assert_eq(git_info.get('upload_mode'), 'git_push', 'Git upload_mode')
+assert_eq(git_info.get('credential_type'), 'git_push_token', 'Git credential_type')
+assert_eq(bool(git_info.get('git_push_url')), True, 'Git 返回 git_push_url')
+assert_eq(bool(git_info.get('token')), True, 'Git 返回 token')
+for forbidden in ('s3', 'endpoint', 'bucket', 'access_key', 'secret_key', 'session_token', 's3_uri'):
+    assert_eq(forbidden in git_info, False, f'Git 不返回 {forbidden}')
 
 # Web 上传完整链路：拿到 presigned URL → PUT 到 S3存储 → commit
 step('E4.1: Web 真实上传到 S3存储')
