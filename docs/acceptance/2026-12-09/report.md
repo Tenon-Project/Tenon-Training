@@ -4,7 +4,7 @@
 
 本轮完成了独立 Docker 验收栈、管理员浏览器登录、数据集导入、CPU 与 Tesla P4 真实训练、任务终态结算、TDengine 断连降级与恢复回迁的实测，并修复了多个阻断性缺陷。CPU 真实训练以 `completed`、退出码 `0` 结束；Tesla P4 真实训练同样以 `completed`、退出码 `0` 结束，产出 `best.pt`（5,641,711 字节）、`last.pt`、`results.csv`，GPU 资源已释放。
 
-本轮**未达到完整验收条件**：`gakumas_rl`、LLM、普通用户完整流程、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成；GPU 产物上传因对象存储 `compose` 失败未进入平台产物库。本轮已将单源 compose 改为显式服务端复制并在 RustFS 上实测通过，但旧失败的完整根因尚未证实，也尚未用完整训练任务重新验证平台产物库。未验证项不计为通过。
+本轮**未达到完整验收条件**：`gakumas_rl`、LLM、普通用户完整流程、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成；GPU 产物上传因对象存储 `compose` 失败未进入平台产物库。本轮已将 Content-Type 一致的单源 compose 改为显式服务端复制（类型不一致仍走 compose），并在 RustFS 上实测通过，但旧失败的完整根因尚未证实，也尚未用完整训练任务重新验证平台产物库。未验证项不计为通过。
 
 ## 测试环境
 
@@ -74,7 +74,7 @@
 
 13. **验收 HTTP 客户端仍按 RSA 登录**：认证入口已切换为 `ML-KEM-1024+HKDF-SHA384+AES-256-GCM` 的 `pqc1` 信封，`live_http.ApiClient.login` 仍调用 `load_pem_public_key`，导致依赖它的真实 HTTP 验收全部无法登录。已按前端契约实现 Python PQC 信封（`encapsulate()` 返回顺序为 `shared_secret, ciphertext`）并保留 RSA 回退，实测管理员登录成功。
 
-14. **单源对象合成触发 RustFS 伪 `Disk full`**：minio 7.2.20 对单源 compose 会短路为 `CopyObject`，并发送 `metadata_directive=REPLACE`；本轮改为显式 `copy_object`（默认 COPY 元数据）后，4 字节对象在 RustFS 上成功读回。旧路径失败的现场同时存在宿主盘接近写满，具体触发条件尚未证实，因此把“磁盘耗尽导致伪 Disk full”降级为相关性假设；单源复制优化保留，并增加源/目标 Content-Type 一致性判断与“禁止经 Panel 全量中继”的回退约束。
+14. **单源对象合成触发 RustFS 伪 `Disk full`**：minio 7.2.20 对单源 compose 会短路为 `CopyObject`，并发送 `metadata_directive=REPLACE`；本轮改为显式 `copy_object`（默认 COPY 元数据）后，4 字节对象在 RustFS 上成功读回。旧路径失败的现场同时存在宿主盘接近写满，具体触发条件尚未证实，因此把“磁盘耗尽导致伪 Disk full”降级为相关性假设；单源复制优化保留，并增加源/目标 Content-Type 一致性判断与“禁止经 Panel 全量中继”的回退约束。单源复制会继承源对象的自定义 `x-amz-meta-*` 元数据，当前调用方不使用该元数据，差异暂可接受；目标已存在覆盖与 >5 GiB 分片路径未单独测试。
 
 15. **Workspace 验收登录客户端 PQC 契约错误**：`training-workspace/tests/e2e/panel_login.py` 使用 `kem_ciphertext` 作 HKDF salt、`tenon.password.kem.v1` 作 info，并要求旧算法名 `ML-KEM-1024`，真实 `/api/auth/public-key` 返回的 `pqc1` bundle 会在登录前直接失败；其自身测试用同一组错误常量做往返，形成假绿。已改为 `key_id` salt、`tenon.pwd.transport.pqc1` info、完整算法名与 `envelope_version` 校验，并补 PQC 往返及非法 key_id/版本/公钥负向测试。
 
