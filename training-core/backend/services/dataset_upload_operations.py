@@ -396,7 +396,9 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
         if not _is_validation_error(exc):
             raise
         _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
-        raise _UserFacingUploadError(str(exc)) from exc
+        raise _UserFacingUploadError(
+            f'{exc}；已清理本次上传文件，请调整配额后重新上传'
+        ) from exc
     expected_session = f'sftp-{operation_id[:28]}'
     try:
         manifest = ds._write_directory_manifest(
@@ -410,7 +412,9 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
     except Exception as exc:
         if _is_validation_error(exc):
             _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
-            raise _UserFacingUploadError(str(exc)) from exc
+            raise _UserFacingUploadError(
+                f'{exc}；已清理本次上传文件，请重新上传'
+            ) from exc
         raise _UserFacingUploadError('生成数据集清单失败，请稍后重试') from exc
 
     try:
@@ -437,7 +441,9 @@ def _process_sftp_commit(plugin, actor: ActorContext, operation_id: str, fields,
         if not _is_validation_error(exc):
             raise
         _cleanup_sftp_staging(plugin, project_id, dataset_id, version)
-        raise _UserFacingUploadError(str(exc)) from exc
+        raise _UserFacingUploadError(
+            f'{exc}；已清理本次上传文件，请重新上传'
+        ) from exc
 
     try:
         ds._consume_pending_directory_index(version_dto.id, manifest['manifest_object_key'])
