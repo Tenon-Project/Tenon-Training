@@ -3,13 +3,49 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 from dataclasses import dataclass, field
 from time import monotonic
 from urllib.parse import urlsplit
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import mlkem, padding, rsa
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+PQC_ENVELOPE_VERSION = 'pqc1'
+PQC_KEM_PUBLIC_KEY_BYTES = 1568
+PQC_HKDF_INFO = b'tenon.pwd.transport.pqc1'
+
+
+def _base64url(value: bytes) -> str:
+    """输出无填充的 base64url 文本。"""
+    return base64.urlsafe_b64encode(value).decode('ascii').rstrip('=')
+
+
+def pqc_envelope(password: str, bundle: dict[str, object]) -> str:
+    """按前端 ML-KEM-1024 + AES-256-GCM 契约封装登录口令。"""
+    key_id, version = bundle.get('key_id'), bundle.get('envelope_version')
+    encoded = bundle.get('public_key')
+    if version != PQC_ENVELOPE_VERSION or type(key_id) is not str or not key_id or type(encoded) is not str:
+        raise AssertionError('PQC login key bundle is invalid')
+    try:
+        public_key = mlkem.MLKEM1024PublicKey.from_public_bytes(base64.b64decode(encoded, validate=True))
+    except ValueError as error:
+        raise AssertionError('PQC login public key is invalid') from error
+    if len(base64.b64decode(encoded, validate=True)) != PQC_KEM_PUBLIC_KEY_BYTES:
+        raise AssertionError('PQC login public key length is invalid')
+    shared_secret, ciphertext = public_key.encapsulate()
+    aes_key = HKDF(
+        algorithm=hashes.SHA384(), length=32, salt=key_id.encode('ascii'), info=PQC_HKDF_INFO,
+    ).derive(shared_secret)
+    nonce = os.urandom(12)
+    aad = f'{PQC_ENVELOPE_VERSION}.{key_id}'.encode('ascii')
+    encrypted = AESGCM(aes_key).encrypt(nonce, password.encode('utf-8'), aad)
+    return '.'.join((
+        PQC_ENVELOPE_VERSION, key_id, _base64url(ciphertext), _base64url(nonce), _base64url(encrypted),
+    ))
 
 
 def record(value: object) -> dict[str, object]:
@@ -113,18 +149,22 @@ class ApiClient:
             raise AssertionError('E2E HTTP transport failed') from None
 
     def login(self, account: Account) -> int:
-        """发送RSA密文并核对真实用户身份，不修改设备安全策略。"""
+        """发送 PQC（或兼容 RSA）密文并核对真实用户身份，不修改设备安全策略。"""
         key = record(self.request('GET', '/api/auth/public-key').success())
-        pem = key.get('public_key')
-        if type(pem) is not str:
-            raise AssertionError('Login public key is unavailable')
-        public = serialization.load_pem_public_key(pem.encode('ascii'))
-        if not isinstance(public, rsa.RSAPublicKey) or public.key_size < 2048:
-            raise AssertionError('Login public key is invalid')
-        encrypted = public.encrypt(account.password.encode(), padding.OAEP(
-            mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+        if key.get('envelope_version') == PQC_ENVELOPE_VERSION:
+            encrypted_password = pqc_envelope(account.password, key)
+        else:
+            pem = key.get('public_key')
+            if type(pem) is not str:
+                raise AssertionError('Login public key is unavailable')
+            public = serialization.load_pem_public_key(pem.encode('ascii'))
+            if not isinstance(public, rsa.RSAPublicKey) or public.key_size < 2048:
+                raise AssertionError('Login public key is invalid')
+            encrypted = public.encrypt(account.password.encode(), padding.OAEP(
+                mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
+            encrypted_password = base64.b64encode(encrypted).decode('ascii')
         result = record(self.request('POST', '/api/auth/login', body={
-            'username': account.username, 'encrypted_password': base64.b64encode(encrypted).decode('ascii'),
+            'username': account.username, 'encrypted_password': encrypted_password,
             'device_name': 'Training Core functional acceptance'}).success())
         profile = record(result.get('user'))
         user_id = profile.get('id')
