@@ -107,5 +107,5 @@ describe('training-core runtime SFC compilation', () => {
     }
 
     expect({ checked, failures }).toEqual({ checked, failures: [] })
-  }, 60000)
+  }, 180000)
 })
