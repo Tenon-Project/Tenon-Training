@@ -1,9 +1,8 @@
 <template>
-  <div class="cred-field">
+  <div class="cred-field" :class="{ 'cred-field--compact': compact }">
     <div class="cred-field__label">{{ label }}</div>
-    <div class="cred-field__value" :class="{ 'cred-field__value--multiline': multiline }">
-      <code v-if="!multiline">{{ displayValue }}</code>
-      <pre v-else>{{ displayValue }}</pre>
+    <div class="cred-field__value">
+      <code>{{ displayValue }}</code>
       <div class="cred-field__actions">
         <v-btn
           v-if="sensitive"
@@ -11,11 +10,19 @@
           size="x-small"
           variant="text"
           @click="revealed = !revealed"
+          :aria-label="revealed ? t('training_core.credField.actions.hide', '隐藏') : t('training_core.credField.actions.show', '显示')"
           :title="revealed ? t('training_core.credField.actions.hide', '隐藏') : t('training_core.credField.actions.show', '显示')"
         >
           <v-icon size="small">{{ revealed ? 'mdi-eye-off' : 'mdi-eye' }}</v-icon>
         </v-btn>
-        <v-btn icon size="x-small" variant="text" @click="copy" :title="t('training_core.credField.actions.copy', '复制')">
+        <v-btn
+          icon
+          size="x-small"
+          variant="text"
+          :aria-label="t('training_core.credField.actions.copy', '复制') + label"
+          :title="copied ? t('training_core.credField.actions.copied', '已复制') : t('training_core.credField.actions.copy', '复制')"
+          @click="copy"
+        >
           <v-icon size="small">{{ copied ? 'mdi-check' : 'mdi-content-copy' }}</v-icon>
         </v-btn>
       </div>
@@ -31,7 +38,7 @@ const props = defineProps<{
   label: string
   value: string
   sensitive?: boolean
-  multiline?: boolean
+  compact?: boolean
 }>()
 
 const { t } = useTrainingI18n()
@@ -40,7 +47,6 @@ const copied = ref(false)
 
 const displayValue = computed(() => {
   if (props.sensitive && !revealed.value) {
-    if (props.multiline) return props.value.split('\n').map(l => l.replace(/./g, '•')).join('\n')
     return '•'.repeat(Math.min(props.value.length, 24))
   }
   return props.value
@@ -58,7 +64,7 @@ async function copy(): Promise<void> {
 
 <style scoped>
 .cred-field {
-  margin-bottom: 8px;
+  min-width: 0;
 }
 
 .cred-field__label {
@@ -69,6 +75,7 @@ async function copy(): Promise<void> {
 
 .cred-field__value {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 8px;
   background: rgb(var(--v-theme-surface));
@@ -80,20 +87,12 @@ async function copy(): Promise<void> {
 .cred-field__value code,
 .cred-field__value pre {
   flex: 1;
+  min-width: 0;
   margin: 0;
   font-family: 'JetBrains Mono', 'Menlo', monospace;
   font-size: 12px;
   background: transparent;
-  word-break: break-all;
-  white-space: pre-wrap;
-}
-
-.cred-field__value--multiline {
-  align-items: flex-start;
-}
-
-.cred-field__value--multiline pre {
-  max-height: 100px;
+  white-space: nowrap;
   overflow: auto;
 }
 
@@ -101,5 +100,29 @@ async function copy(): Promise<void> {
   display: flex;
   gap: 2px;
   flex-shrink: 0;
+}
+
+.cred-field--compact {
+  display: grid;
+  grid-template-columns: minmax(88px, 0.28fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.cred-field--compact .cred-field__label {
+  margin: 0;
+}
+
+.cred-field--compact .cred-field__value {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+@media (max-width: 600px) {
+  .cred-field--compact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+  }
 }
 </style>

@@ -889,7 +889,7 @@ watch(() => route.path, (n, o) => {
   margin-bottom: 16px;
 }
 
-.training-datasets :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
+.training-datasets :deep(.v-btn:not(.v-btn--icon):not(.v-tab):not(.v-btn-group > .v-btn)) {
   border-radius: var(--sm-radius, 8px) !important;
 }
 

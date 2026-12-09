@@ -18,6 +18,7 @@
           icon="mdi-close"
           variant="text"
           size="small"
+          class="training-experiment-form__close"
           :disabled="submitting"
           :aria-label="t('training_core.common.actions.close', '关闭')"
           data-test="training-experiment-form-close"
@@ -333,9 +334,9 @@ function submit(): void {
 }
 
 .training-experiment-form__header {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   min-height: 48px;
   padding: 10px 18px;
@@ -345,6 +346,7 @@ function submit(): void {
 
 .training-experiment-form__icon {
   display: inline-flex;
+  flex: 0 0 28px;
   align-items: center;
   justify-content: center;
   width: 28px;
@@ -355,7 +357,13 @@ function submit(): void {
 }
 
 .training-experiment-form__title {
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.training-experiment-form__close {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
 }
 
 .training-experiment-form__title h2 {

@@ -15,6 +15,7 @@
           icon="mdi-close"
           variant="text"
           density="comfortable"
+          class="training-project-form__close"
           :disabled="submitting"
           :aria-label="t('training_core.common.actions.close', '关闭')"
           data-test="training-project-form-close"
@@ -274,9 +275,9 @@ function submit(): void {
 }
 
 .training-project-form__header {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   min-height: 48px;
   padding: 10px 18px;
@@ -284,6 +285,7 @@ function submit(): void {
 }
 
 .training-project-form__icon {
+  flex: 0 0 28px;
   width: 28px;
   height: 28px;
   border-radius: 6px;
@@ -293,7 +295,13 @@ function submit(): void {
 }
 
 .training-project-form__title {
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.training-project-form__close {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
 }
 
 .training-project-form__title h2 {
@@ -321,13 +329,20 @@ function submit(): void {
 .training-project-form__grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 24px 16px;
 }
 
 .training-project-form__field {
   display: grid;
+  grid-template-rows: auto auto;
+  align-content: start;
   gap: 8px;
   min-width: 0;
+}
+
+.training-project-form__field :deep(.v-input) {
+  align-self: start;
 }
 
 .training-project-form__field--full {

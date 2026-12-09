@@ -16,6 +16,7 @@
           icon="mdi-close"
           variant="text"
           density="comfortable"
+          class="training-project-delete-dialog__close"
           :disabled="deleting"
           :aria-label="t('training_core.common.actions.close', '关闭')"
           data-test="training-project-delete-close"
@@ -156,9 +157,9 @@ function confirm(): void {
 }
 
 .training-project-delete-dialog__header {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   min-height: 48px;
   padding: 10px 18px;
@@ -167,6 +168,7 @@ function confirm(): void {
 }
 
 .training-project-delete-dialog__icon {
+  flex: 0 0 28px;
   width: 28px;
   height: 28px;
   border-radius: 6px;
@@ -176,7 +178,13 @@ function confirm(): void {
 }
 
 .training-project-delete-dialog__title {
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.training-project-delete-dialog__close {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
 }
 
 .training-project-delete-dialog__title h2 {

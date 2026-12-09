@@ -47,13 +47,33 @@
       <p class="text-body-2 text-medium-emphasis mt-2 mb-0">{{ t('training_core.projectMembers.empty', '还没有项目成员') }}</p>
     </div>
     <template v-else>
+      <div v-if="filteredMembers.length === 0" class="project-members__empty-filter">
+        <v-icon icon="mdi-account-search-outline" size="30" aria-hidden="true" />
+        <p>{{ t('training_core.projectMembers.emptyFilter', '没有找到匹配的成员') }}</p>
+        <v-btn variant="tonal" size="small" rounded="lg" @click="memberFilter = ''">
+          {{ t('training_core.projectMembers.actions.clearSearch', '清除搜索') }}
+        </v-btn>
+      </div>
+      <template v-else>
       <div class="project-members__mobile-list">
         <article v-for="m in filteredMembers" :key="m.user_id" class="project-members__mobile-card">
           <div class="project-members__mobile-heading">
             <UserIdentity :user="m.user" :user-id="m.user_id" :size="28" />
-            <v-chip v-if="!canEdit(m)" size="small" :color="roleColor(m.role)" variant="tonal"
-              :aria-label="`${t('training_core.projectMembers.headers.role')} ${roleLabel(m.role)}`">{{ roleLabel(m.role) }}</v-chip>
+            <v-chip
+              v-if="!canEdit(m)"
+              size="small"
+              :color="roleColor(m.role)"
+              variant="tonal"
+              class="project-members__role-badge"
+              :class="roleBadgeClass(m.role)"
+              :aria-label="`${t('training_core.projectMembers.headers.role')} ${roleLabel(m.role)}`"
+            >
+              <v-icon :icon="roleIcon(m.role)" size="14" start aria-hidden="true" />
+              <span>{{ roleLabel(m.role) }}</span>
+            </v-chip>
             <v-btn v-if="canEdit(m)" icon="mdi-delete-outline" size="small" variant="text" color="error"
+              class="project-members__remove-btn"
+              :disabled="updatingUserId === m.user_id"
               :aria-label="t('training_core.projectMembers.actions.removeWithName', { name: memberDisplayName(m) })"
               @click="onRemove(m)" />
           </div>
@@ -61,9 +81,43 @@
             <div v-if="canEdit(m)">
               <dt>{{ t('training_core.projectMembers.headers.role') }}</dt>
               <dd>
-                <v-select :model-value="m.role" :items="roleOptions" item-title="label" item-value="value"
-                  :aria-label="t('training_core.projectMembers.headers.role')" density="compact" variant="outlined" hide-details
-                  @update:model-value="(role) => onUpdateRole(m, String(role || ''))" />
+                <v-select
+                  :model-value="m.role"
+                  :items="editableRoleOptions(m.role)"
+                  item-title="label"
+                  item-value="value"
+                  :aria-label="t('training_core.projectMembers.actions.changeRoleFor', '修改 {name} 的角色', { name: memberDisplayName(m) })"
+                  density="compact"
+                  variant="outlined"
+                  hide-details
+                  :disabled="updatingUserId === m.user_id"
+                  :loading="updatingUserId === m.user_id"
+                  :menu-props="roleMenuProps"
+                  class="project-members__role-select project-members__role-select--mobile"
+                  :class="roleSelectClass(m.role)"
+                  @update:model-value="(role) => onUpdateRole(m, String(role || ''))"
+                >
+                  <template #selection="{ item }">
+                    <span class="project-members__role-select-value">
+                      <v-icon :icon="roleIcon(String(item.value || m.role))" size="14" aria-hidden="true" />
+                      <span class="project-members__role-select-text">{{ item.title }}</span>
+                    </span>
+                  </template>
+                  <template #item="{ props: itemProps, item }">
+                    <v-list-item v-bind="itemProps" :title="undefined" class="project-members__role-menu-item">
+                      <template #prepend>
+                        <span class="project-members__role-menu-icon" :class="`project-members__role-menu-icon--${item.value}`" aria-hidden="true">
+                          <v-icon :icon="roleIcon(String(item.value || ''))" size="16" />
+                        </span>
+                      </template>
+                      <v-list-item-title class="project-members__role-menu-title">{{ item.title }}</v-list-item-title>
+                      <v-list-item-subtitle class="project-members__role-menu-hint">{{ item.raw?.hint }}</v-list-item-subtitle>
+                      <template #append>
+                        <v-icon v-if="m.role === item.value" icon="mdi-check" size="16" color="primary" aria-hidden="true" />
+                      </template>
+                    </v-list-item>
+                  </template>
+                </v-select>
               </dd>
             </div>
             <div><dt>{{ t('training_core.projectMembers.headers.joinedAt') }}</dt><dd class="project-members__time">{{ formatTime(m.joined_at) }}</dd></div>
@@ -88,16 +142,52 @@
               <v-select
                 v-if="canEdit(m)"
                 :model-value="m.role"
-                :items="roleOptions"
+                :items="editableRoleOptions(m.role)"
                 item-title="label"
                 item-value="value"
                 density="compact"
                 variant="outlined"
                 hide-details
+                :disabled="updatingUserId === m.user_id"
+                :loading="updatingUserId === m.user_id"
+                :aria-label="t('training_core.projectMembers.actions.changeRoleFor', '修改 {name} 的角色', { name: memberDisplayName(m) })"
+                :menu-props="roleMenuProps"
                 class="project-members__role-select"
+                :class="roleSelectClass(m.role)"
                 @update:model-value="(role) => onUpdateRole(m, String(role || ''))"
-              />
-              <v-chip v-else size="x-small" :color="roleColor(m.role)" variant="tonal">{{ roleLabel(m.role) }}</v-chip>
+              >
+                <template #selection="{ item }">
+                  <span class="project-members__role-select-value">
+                    <v-icon :icon="roleIcon(String(item.value || m.role))" size="14" aria-hidden="true" />
+                    <span class="project-members__role-select-text">{{ item.title }}</span>
+                  </span>
+                </template>
+                <template #item="{ props: itemProps, item }">
+                  <v-list-item v-bind="itemProps" :title="undefined" class="project-members__role-menu-item">
+                    <template #prepend>
+                      <span class="project-members__role-menu-icon" :class="`project-members__role-menu-icon--${item.value}`" aria-hidden="true">
+                        <v-icon :icon="roleIcon(String(item.value || ''))" size="16" />
+                      </span>
+                    </template>
+                    <v-list-item-title class="project-members__role-menu-title">{{ item.title }}</v-list-item-title>
+                    <v-list-item-subtitle class="project-members__role-menu-hint">{{ item.raw?.hint }}</v-list-item-subtitle>
+                    <template #append>
+                      <v-icon v-if="m.role === item.value" icon="mdi-check" size="16" color="primary" aria-hidden="true" />
+                    </template>
+                  </v-list-item>
+                </template>
+              </v-select>
+              <v-chip
+                v-else
+                size="small"
+                :color="roleColor(m.role)"
+                variant="tonal"
+                class="project-members__role-badge"
+                :class="roleBadgeClass(m.role)"
+              >
+                <v-icon :icon="roleIcon(m.role)" size="14" start aria-hidden="true" />
+                <span>{{ roleLabel(m.role) }}</span>
+              </v-chip>
             </td>
             <td><time class="project-members__time">{{ formatTime(m.joined_at) }}</time></td>
             <td class="text-end">
@@ -107,6 +197,9 @@
                 size="small"
                 variant="text"
                 color="error"
+                rounded="lg"
+                class="project-members__remove-btn"
+                :disabled="updatingUserId === m.user_id"
                 @click="onRemove(m)"
                 :aria-label="t('training_core.projectMembers.actions.removeWithName', '移除 {name}', { name: memberDisplayName(m) })"
                 :title="t('training_core.projectMembers.actions.removeWithName', '移除 {name}', { name: memberDisplayName(m) })"
@@ -115,6 +208,7 @@
           </tr>
         </tbody>
       </v-table>
+      </template>
     </template>
 
     <v-dialog v-model="addDialog" max-width="540" scrollable>
@@ -292,6 +386,15 @@ interface RemoveMemberResponse {
 interface RoleOption {
   label: string
   value: ProjectRole
+  icon: string
+  hint: string
+}
+
+const roleMenuProps = {
+  contentClass: 'project-members__role-menu',
+  maxWidth: 292,
+  minWidth: 244,
+  offset: 4,
 }
 
 const props = defineProps<{
@@ -315,6 +418,8 @@ let readController: AbortController | null = null
 const addDialog = ref(false)
 const adding = ref(false)
 let addGeneration = 0
+let roleUpdateGeneration = 0
+const updatingUserId = ref<number | null>(null)
 const searching = ref(false)
 const searchResults = ref<UserSearchOption[]>([])
 let searchTimer: ReturnType<typeof setTimeout> | null = null
@@ -342,11 +447,25 @@ const userOptions = computed<UserSearchOption[]>(() => {
 })
 
 const roleOptions = computed<RoleOption[]>(() => [
-  { label: t('training_core.projectMembers.roles.owner', '所有者'), value: 'owner' },
-  { label: t('training_core.projectMembers.roles.admin', '管理员'), value: 'admin' },
-  { label: t('training_core.projectMembers.roles.developer', '开发者'), value: 'developer' },
-  { label: t('training_core.projectMembers.roles.viewer', '查看者'), value: 'viewer' },
+  { label: t('training_core.projectMembers.roles.owner', '所有者'), value: 'owner', icon: 'mdi-crown-outline', hint: t('training_core.projectMembers.roleHints.owner') },
+  { label: t('training_core.projectMembers.roles.admin', '管理员'), value: 'admin', icon: 'mdi-shield-account-outline', hint: t('training_core.projectMembers.roleHints.admin') },
+  { label: t('training_core.projectMembers.roles.developer', '开发者'), value: 'developer', icon: 'mdi-code-tags', hint: t('training_core.projectMembers.roleHints.developer') },
+  { label: t('training_core.projectMembers.roles.viewer', '查看者'), value: 'viewer', icon: 'mdi-eye-outline', hint: t('training_core.projectMembers.roleHints.viewer') },
 ])
+
+const assignableRoleOptions = computed<RoleOption[]>(() =>
+  roleOptions.value.filter(option => option.value !== 'owner'),
+)
+
+function editableRoleOptions(currentRole: string): RoleOption[] {
+  if (!currentRole || assignableRoleOptions.value.some(option => option.value === currentRole)) {
+    return assignableRoleOptions.value
+  }
+  return [
+    { label: roleLabel(currentRole), value: 'viewer', icon: roleIcon(currentRole), hint: '' },
+    ...assignableRoleOptions.value,
+  ]
+}
 
 const assignableRoleCards = computed(() => [
   { value: 'developer' as ProjectRole, icon: 'mdi-code-tags', label: t('training_core.projectMembers.roles.developer', '开发者'), hint: t('training_core.projectMembers.roleHints.developer') },
@@ -375,6 +494,19 @@ function roleColor(role: string): string | undefined {
   return isProjectRole(role) ? colors[role] : undefined
 }
 
+function roleIcon(role: string): string {
+  const found = roleOptions.value.find(option => option.value === role)
+  return found?.icon || 'mdi-account-outline'
+}
+
+function roleSelectClass(role: string): string {
+  return isProjectRole(role) ? `project-members__role-select--${role}` : 'project-members__role-select--viewer'
+}
+
+function roleBadgeClass(role: string): string {
+  return isProjectRole(role) ? `project-members__role-badge--${role}` : 'project-members__role-badge--viewer'
+}
+
 function canEdit(member: ProjectMemberItem): boolean {
   const context = memberContexts.get(member)
   return Boolean(props.canManage)
@@ -396,24 +528,28 @@ function formatTime(value: string | null | undefined): string {
 
 function retryRead(): void { if (!loading.value) void load() }
 
-async function load(): Promise<void> {
+async function load(options: { preserveRows?: boolean } = {}): Promise<void> {
   const generation = ++readGeneration
   readController?.abort()
-  members.value = []
+  const preserveRows = Boolean(options.preserveRows) && members.value.length > 0
+  if (!preserveRows) members.value = []
   loadError.value = false
   loading.value = false
   if (!props.projectId) return
   const controller = new AbortController()
   readController = controller
-  loading.value = true
+  if (!preserveRows) loading.value = true
   try {
     const resp = await apiCall<ListResponse<ProjectMemberItem>>(c => c.get<ListResponse<ProjectMemberItem>>(trainingEndpoints.projects.members(props.projectId), { signal: controller.signal }), { silent: true })
     if (generation !== readGeneration || controller.signal.aborted) return
-    if (!resp || !Array.isArray(resp.list)) { loadError.value = true; return }
+    if (!resp || !Array.isArray(resp.list)) {
+      if (!preserveRows) loadError.value = true
+      return
+    }
     members.value = resp.list.map(member => ({ ...member }))
     for (const member of members.value) memberContexts.set(member, { projectId: props.projectId, generation })
   } catch {
-    if (generation === readGeneration && !controller.signal.aborted) loadError.value = true
+    if (generation === readGeneration && !controller.signal.aborted && !preserveRows) loadError.value = true
   } finally {
     if (generation === readGeneration) { loading.value = false; readController = null }
   }
@@ -479,16 +615,31 @@ async function onAdd(): Promise<void> {
 }
 
 async function onUpdateRole(member: ProjectMemberItem, newRole: string): Promise<void> {
-  if (!canEdit(member) || !members.value.some(item => item.user_id === member.user_id) || !isProjectRole(newRole) || member.role === newRole || !props.projectId) return
+  if (
+    !canEdit(member)
+    || !members.value.some(item => item.user_id === member.user_id)
+    || !isProjectRole(newRole)
+    || newRole === 'owner'
+    || member.role === newRole
+    || !props.projectId
+    || updatingUserId.value === member.user_id
+  ) return
+  const generation = ++roleUpdateGeneration
+  const currentProjectId = props.projectId
+  updatingUserId.value = member.user_id
   try {
     await apiCall<UpdateMemberRoleResponse>(c => c.post<UpdateMemberRoleResponse>(
-      trainingEndpoints.projects.updateMemberRole(props.projectId, member.user_id),
+      trainingEndpoints.projects.updateMemberRole(currentProjectId, member.user_id),
       { role: newRole },
     ))
-    if (!canEdit(member)) return
+    if (generation !== roleUpdateGeneration || !canEdit(member)) return
+    member.role = newRole
     showSuccess(t('training_core.projectMembers.messages.roleUpdated', '角色已更新'))
-    await load()
+    await load({ preserveRows: true })
   } catch { /* handled */ }
+  finally {
+    if (generation === roleUpdateGeneration) updatingUserId.value = null
+  }
 }
 
 async function onRemove(member: ProjectMemberItem): Promise<void> {
@@ -506,7 +657,7 @@ async function onRemove(member: ProjectMemberItem): Promise<void> {
     ))
     if (!canEdit(member)) return
     showSuccess(t('training_core.projectMembers.messages.removed', '成员已移除'))
-    await load()
+    await load({ preserveRows: true })
   } catch { /* handled */ }
 }
 
@@ -553,6 +704,8 @@ function isProjectRole(value: string): value is ProjectRole {
 
 watch(() => props.projectId, () => {
   addGeneration++
+  roleUpdateGeneration++
+  updatingUserId.value = null
   adding.value = false
   searchRequestSequence++
   if (searchTimer) clearTimeout(searchTimer)
@@ -566,6 +719,8 @@ watch(() => props.projectId, () => {
 watch(() => props.canManage, (allowed) => {
   if (allowed) return
   addGeneration++
+  roleUpdateGeneration++
+  updatingUserId.value = null
   adding.value = false
   searchRequestSequence++
   if (searchTimer) clearTimeout(searchTimer)
@@ -573,7 +728,7 @@ watch(() => props.canManage, (allowed) => {
   searchResults.value = []
   addDialog.value = false
 }, { flush: 'sync' })
-onBeforeUnmount(() => { readGeneration++; addGeneration++; readController?.abort(); searchRequestSequence++; if (searchTimer) clearTimeout(searchTimer) })
+onBeforeUnmount(() => { readGeneration++; addGeneration++; roleUpdateGeneration++; updatingUserId.value = null; readController?.abort(); searchRequestSequence++; if (searchTimer) clearTimeout(searchTimer) })
 watch(() => props.active, active => { if (active === false) addDialog.value = false })
 watch(addDialog, (opened) => {
   if (opened) {
@@ -587,7 +742,7 @@ watch(addDialog, (opened) => {
 </script>
 
 <style scoped>
-.project-members :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
+.project-members :deep(.v-btn:not(.v-btn--icon):not(.v-tab):not(.v-btn-group > .v-btn)) {
   border-radius: var(--sm-radius, 8px) !important;
 }
 
@@ -648,29 +803,280 @@ watch(addDialog, (opened) => {
   text-align: center;
 }
 
+.project-members__desktop-table {
+  border: 0;
+  border-radius: 0;
+}
+
+.project-members :deep(.project-members__desktop-table.v-table) {
+  border: 0;
+  border-radius: 0;
+}
+
 .project-members__desktop-table :deep(thead th) {
+  height: 38px;
   font-size: 0.75rem;
   font-weight: 600;
   color: rgba(var(--v-theme-on-surface), 0.72);
   background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
-  border-bottom: 1px solid rgba(var(--v-border-color), 0.16);
+  border-bottom: 1px solid rgba(var(--v-border-color), 0.14);
 }
 
 .project-members__desktop-table :deep(td) {
-  height: 48px;
+  height: 54px;
+  padding-block: 8px;
+}
+
+.project-members__desktop-table :deep(tbody tr:last-child td) {
+  border-bottom: 0 !important;
+}
+
+.project-members__row {
+  transition: background-color 0.14s ease;
 }
 
 .project-members__row:hover {
-  background: rgba(var(--v-theme-primary), 0.04);
+  background: rgba(var(--v-theme-primary), 0.035);
 }
 
-.project-members__col-user { width: 42%; }
-.project-members__col-role { width: 24%; }
-.project-members__col-joined { width: 22%; }
-.project-members__col-actions { width: 12%; }
+.project-members__col-user { width: 42%; min-width: 200px; }
+.project-members__col-role { width: 24%; min-width: 140px; }
+.project-members__col-joined { width: 22%; min-width: 112px; }
+.project-members__col-actions { width: 12%; min-width: 68px; }
 
 .project-members__role-select {
-  max-width: 148px;
+  --role-fg: rgba(var(--v-theme-on-surface), 0.86);
+  --role-bg: rgba(var(--v-theme-surface-variant), 0.48);
+  --role-bg-hover: rgba(var(--v-theme-surface-variant), 0.72);
+  --role-border: rgba(var(--v-border-color), 0.24);
+  display: inline-grid;
+  flex: 0 0 auto;
+  width: fit-content;
+  min-width: 104px;
+  max-width: 168px;
+  vertical-align: middle;
+}
+
+.project-members__role-select--admin {
+  --role-fg: rgb(var(--v-theme-info));
+  --role-bg: rgba(var(--v-theme-info), 0.09);
+  --role-bg-hover: rgba(var(--v-theme-info), 0.15);
+  --role-border: rgba(var(--v-theme-info), 0.28);
+}
+
+.project-members__role-select--developer {
+  --role-fg: rgb(var(--v-theme-secondary));
+  --role-bg: rgba(var(--v-theme-secondary), 0.1);
+  --role-bg-hover: rgba(var(--v-theme-secondary), 0.16);
+  --role-border: rgba(var(--v-theme-secondary), 0.28);
+}
+
+.project-members__role-select--viewer {
+  --role-fg: rgba(var(--v-theme-on-surface), 0.78);
+  --role-bg: rgba(var(--v-theme-surface-variant), 0.52);
+  --role-bg-hover: rgba(var(--v-theme-surface-variant), 0.82);
+  --role-border: rgba(var(--v-border-color), 0.26);
+}
+
+.project-members__role-select :deep(.v-field) {
+  --v-input-control-height: 28px;
+  --v-input-padding-top: 0px;
+  --v-field-padding-top: 0px;
+  --v-field-padding-bottom: 0px;
+  --v-field-padding-start: 9px;
+  --v-field-padding-end: 5px;
+  --v-field-input-padding-top: 0px;
+  --v-field-input-padding-bottom: 0px;
+  min-block-size: 28px;
+  border-radius: 6px;
+  background: var(--role-bg);
+  color: var(--role-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.2;
+  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.project-members__role-select:hover :deep(.v-field:not(.v-field--disabled)) {
+  background: var(--role-bg-hover);
+}
+
+.project-members__role-select :deep(.v-field__outline) {
+  --v-field-border-opacity: 1;
+  color: var(--role-border);
+}
+
+.project-members__role-select:hover :deep(.v-field:not(.v-field--disabled) .v-field__outline) {
+  --v-field-border-opacity: 1;
+  color: color-mix(in srgb, var(--role-fg) 42%, transparent);
+}
+
+.project-members__role-select :deep(.v-field--focused .v-field__outline) {
+  --v-field-border-opacity: 1;
+  color: rgb(var(--v-theme-primary));
+}
+
+.project-members__role-select :deep(.v-field--focused) {
+  box-shadow: 0 0 0 2px rgba(var(--v-theme-primary), 0.14);
+}
+
+.project-members__role-select :deep(.v-field__field) {
+  min-width: max-content;
+  align-items: center;
+}
+
+.project-members__role-select :deep(.v-field__input) {
+  min-block-size: 28px;
+  padding-block: 0;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+.project-members__role-select :deep(.v-select__selection) {
+  margin: 0;
+  max-width: 100%;
+  min-inline-size: 0;
+}
+
+.project-members__role-select :deep(.v-field__append-inner) {
+  padding-top: 0;
+  align-items: center;
+  margin-inline-start: 1px;
+}
+
+.project-members__role-select :deep(.v-select__menu-icon) {
+  font-size: 16px;
+  opacity: 0.78;
+  color: var(--role-fg);
+  margin-inline-start: 2px;
+}
+
+.project-members__role-select-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  white-space: nowrap;
+}
+
+.project-members__role-select-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-members__role-badge {
+  min-block-size: 26px;
+  padding-inline: 9px;
+  border-radius: 6px !important;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.project-members__remove-btn {
+  opacity: 0.78;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+
+.project-members__row:hover .project-members__remove-btn,
+.project-members__remove-btn:focus-visible {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .project-members__role-select :deep(.v-field),
+  .project-members__role-select :deep(.v-field__input) {
+    min-block-size: 44px;
+  }
+
+  .project-members__remove-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+
+.project-members__empty-filter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 36px 20px;
+  text-align: center;
+  color: rgba(var(--v-theme-on-surface), 0.64);
+}
+
+.project-members__empty-filter p {
+  margin: 0;
+  font-size: 13px;
+}
+
+:global(.project-members__role-menu) {
+  border-radius: var(--sm-radius, 8px) !important;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12) !important;
+  overflow: hidden;
+}
+
+:global(.v-theme--dark .project-members__role-menu) {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42) !important;
+}
+
+:global(.project-members__role-menu .v-list) {
+  padding: 4px;
+}
+
+:global(.project-members__role-menu-item) {
+  min-height: 46px !important;
+  border-radius: 6px !important;
+  padding: 6px 10px !important;
+  margin-bottom: 2px;
+}
+
+:global(.project-members__role-menu-item:last-child) {
+  margin-bottom: 0;
+}
+
+:global(.project-members__role-menu-item .v-list-item__prepend) {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+:global(.project-members__role-menu-icon) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-inline-end: 10px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-surface-variant), 0.58);
+  color: rgba(var(--v-theme-on-surface), 0.78);
+}
+
+:global(.project-members__role-menu-icon--admin) {
+  background: rgba(var(--v-theme-info), 0.12);
+  color: rgb(var(--v-theme-info));
+}
+
+:global(.project-members__role-menu-icon--developer) {
+  background: rgba(var(--v-theme-secondary), 0.12);
+  color: rgb(var(--v-theme-secondary));
+}
+
+:global(.project-members__role-menu-title) {
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  line-height: 1.3 !important;
+}
+
+:global(.project-members__role-menu-hint) {
+  font-size: 11.5px !important;
+  line-height: 1.35 !important;
+  white-space: normal !important;
+  -webkit-line-clamp: 2 !important;
+  margin-top: 2px;
 }
 
 .project-members__time {
@@ -684,6 +1090,14 @@ watch(addDialog, (opened) => {
 .project-members__mobile-list { display: none; }
 
 @media (max-width: 599px) {
+  .project-members__header-right {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .project-members__search {
+    flex: 1 1 160px;
+    width: auto;
+  }
   .project-members__desktop-table { display: none; }
   .project-members__mobile-list { display: grid; padding: 0 14px; }
   .project-members__mobile-card { min-width: 0; padding: 10px 0; border-bottom: 1px solid rgba(var(--v-border-color), 0.2); }
@@ -695,6 +1109,10 @@ watch(addDialog, (opened) => {
   .project-members__mobile-facts > div { display: grid; grid-template-columns: minmax(64px, 0.4fr) minmax(0, 1fr); gap: 12px; align-items: center; }
   .project-members__mobile-facts dt { font-size: 12px; color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity)); }
   .project-members__mobile-facts dd { min-width: 0; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+  .project-members__role-select--mobile :deep(.v-field),
+  .project-members__role-select--mobile :deep(.v-field__input) {
+    min-block-size: 36px;
+  }
 }
 
 .project-members__empty {

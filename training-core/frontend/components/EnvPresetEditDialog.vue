@@ -19,6 +19,7 @@
           icon="mdi-close"
           variant="text"
           size="small"
+          class="env-preset-dialog__close"
           :disabled="saving"
           :aria-label="t('training_core.common.actions.close', '关闭')"
           data-test="env-preset-close"
@@ -62,6 +63,7 @@
                 color="primary"
                 variant="outlined"
                 density="compact"
+                rounded="lg"
                 divided
                 class="env-preset-dialog__kind-toggle"
                 :disabled="saving"
@@ -1053,9 +1055,9 @@ async function save(): Promise<void> {
 }
 
 .env-preset-dialog__header {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   min-height: 48px;
   padding: 10px 18px;
@@ -1065,6 +1067,7 @@ async function save(): Promise<void> {
 
 .env-preset-dialog__header-icon {
   display: inline-flex;
+  flex: 0 0 28px;
   align-items: center;
   justify-content: center;
   width: 28px;
@@ -1075,7 +1078,13 @@ async function save(): Promise<void> {
 }
 
 .env-preset-dialog__title {
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.env-preset-dialog__close {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
 }
 
 .env-preset-dialog__title h2 {
@@ -1106,6 +1115,7 @@ async function save(): Promise<void> {
 .env-preset-dialog__fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 14px;
 }
 
@@ -1119,8 +1129,14 @@ async function save(): Promise<void> {
 
 .env-preset-dialog__field {
   display: grid;
+  grid-template-rows: auto auto;
+  align-content: start;
   gap: 6px;
   min-width: 0;
+}
+
+.env-preset-dialog__field :deep(.v-input) {
+  align-self: start;
 }
 
 .env-preset-dialog__label-row {
@@ -1187,6 +1203,21 @@ async function save(): Promise<void> {
 
 .env-preset-dialog__kind-toggle {
   width: 100%;
+  border-radius: var(--sm-radius, 8px) !important;
+}
+
+.env-preset-dialog :deep(.v-btn-group > .v-btn) {
+  border-radius: 0 !important;
+}
+
+.env-preset-dialog :deep(.v-btn-group--horizontal > .v-btn:first-child) {
+  border-start-start-radius: inherit !important;
+  border-end-start-radius: inherit !important;
+}
+
+.env-preset-dialog :deep(.v-btn-group--horizontal > .v-btn:last-child) {
+  border-start-end-radius: inherit !important;
+  border-end-end-radius: inherit !important;
 }
 
 .env-preset-dialog__kind-toggle :deep(.v-btn) {

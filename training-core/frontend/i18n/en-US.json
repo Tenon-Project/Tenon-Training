@@ -141,7 +141,8 @@
       "actions": {
         "show": "Show",
         "hide": "Hide",
-        "copy": "Copy"
+        "copy": "Copy",
+        "copied": "Copied"
       }
     },
     "datasetUpload": {
@@ -189,8 +190,11 @@
           "sftp": "Upload files with an S3-compatible client using temporary credentials."
         }
       },
-      "credentialNotice": "Temporary upload credentials have been issued. Upload to the target object with a supported client, then confirm completion.",
+      "credentialNotice": "Upload the file with the client using these details, then return here to confirm.",
       "credentials": {
+        "destinationTitle": "Upload destination",
+        "accessTitle": "Temporary access credentials",
+        "accessHint": "Only needed during upload",
         "endpoint": "Endpoint",
         "bucket": "Bucket",
         "accessKey": "Access Key",
@@ -836,6 +840,7 @@
       "count": "{count}",
       "loading": "Loading...",
       "empty": "No project members yet",
+      "emptyFilter": "No matching members found",
       "userFallback": "User #{id}",
       "headers": {
         "user": "User",
@@ -846,6 +851,8 @@
       "actions": {
         "addMember": "Add Member",
         "add": "Add",
+        "clearSearch": "Clear search",
+        "changeRoleFor": "Change role for {name}",
         "removeWithName": "Remove {name}",
         "addCount": "Add {count} Members"
       },

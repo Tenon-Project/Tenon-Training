@@ -18,6 +18,7 @@
           icon="mdi-close"
           variant="text"
           size="small"
+          class="dataset-upload__close"
           :disabled="isBusy"
           :aria-label="t('training_core.common.actions.close', '关闭')"
           data-test="dataset-upload-close"
@@ -86,6 +87,7 @@
             color="primary"
             variant="outlined"
             density="compact"
+            rounded="lg"
             divided
             class="dataset-upload__method-toggle"
             :disabled="isBusy"
@@ -105,7 +107,9 @@
               color="primary"
               variant="outlined"
               density="compact"
+              rounded="lg"
               divided
+              class="dataset-upload__source-toggle"
               :disabled="isBusy"
             >
               <v-btn value="file" size="small" :disabled="isBusy"><v-icon start size="15">mdi-file-outline</v-icon>{{ t('training_core.datasetUpload.source.file', '文件') }}</v-btn>
@@ -177,18 +181,55 @@
           </div>
         </div>
 
-        <div v-if="uploadType !== 'web' && ticket" class="dataset-upload__creds">
-          <v-alert type="info" density="compact" variant="tonal">
-            {{ t('training_core.datasetUpload.credentialNotice', '已签发临时上传凭证。使用支持的客户端上传到目标对象后，再确认上传完成。') }}
-          </v-alert>
-          <CredField
-            v-for="field in ticketCredentialFields"
-            :key="field.label"
-            :label="field.label"
-            :value="field.value"
-            :sensitive="field.sensitive"
-            :multiline="field.multiline"
-          />
+        <div v-if="uploadType !== 'web' && ticket" class="dataset-upload__credentials">
+          <section v-if="ticketS3Fields.destination.length" class="dataset-upload__destination">
+            <div class="dataset-upload__credentials-heading">
+              <v-icon icon="mdi-cloud-upload-outline" size="18" aria-hidden="true" />
+              <span>{{ t('training_core.datasetUpload.credentials.destinationTitle', '上传目标') }}</span>
+            </div>
+            <CredField
+              v-for="field in ticketS3Fields.destination"
+              :key="field.label"
+              :label="field.label"
+              :value="field.value"
+              compact
+            />
+          </section>
+
+          <details
+            v-if="ticketS3Fields.access.length"
+            class="dataset-upload__access"
+            data-test="dataset-upload-access-details"
+          >
+            <summary>
+              <span>{{ t('training_core.datasetUpload.credentials.accessTitle', '临时访问凭证') }}</span>
+              <span class="dataset-upload__access-hint">{{ t('training_core.datasetUpload.credentials.accessHint', '仅在上传时使用') }}</span>
+            </summary>
+            <div class="dataset-upload__access-fields">
+              <CredField
+                v-for="field in ticketS3Fields.access"
+                :key="field.label"
+                :label="field.label"
+                :value="field.value"
+                :sensitive="field.sensitive"
+                compact
+              />
+            </div>
+          </details>
+
+          <div v-if="ticketOtherFields.length" class="dataset-upload__other-fields">
+            <CredField
+              v-for="field in ticketOtherFields"
+              :key="field.label"
+              :label="field.label"
+              :value="field.value"
+              :sensitive="field.sensitive"
+              compact
+            />
+          </div>
+          <p class="dataset-upload__credential-hint">
+            {{ t('training_core.datasetUpload.credentialNotice', '使用上方信息通过客户端上传文件，完成后返回此处确认。') }}
+          </p>
         </div>
 
       </v-card-text>
@@ -391,7 +432,6 @@ interface CredentialFieldModel {
   label: string
   value: string
   sensitive?: boolean
-  multiline?: boolean
 }
 
 interface UploadWasmBridge {
@@ -678,20 +718,29 @@ const ticketS3 = computed(() => {
     session_token: String(s3.session_token || ''),
   }
 })
-const ticketCredentialFields = computed<CredentialFieldModel[]>(() => {
+const ticketS3Fields = computed(() => {
   const raw = asRecord(ticket.value)
   const s3 = ticketS3.value
   if (s3.endpoint || s3.bucket || s3.access_key || s3.session_token) {
-    return [
-      { label: t('training_core.datasetUpload.credentials.endpoint', 'Endpoint'), value: s3.endpoint },
-      { label: t('training_core.datasetUpload.credentials.bucket', 'Bucket'), value: s3.bucket },
-      { label: t('training_core.datasetUpload.credentials.accessKey', 'Access Key'), value: s3.access_key },
-      { label: t('training_core.datasetUpload.credentials.secretKey', 'Secret Key'), value: s3.secret_key, sensitive: true },
-      { label: t('training_core.datasetUpload.credentials.sessionToken', 'Session Token'), value: s3.session_token, sensitive: true, multiline: true },
-      { label: t('training_core.datasetUpload.credentials.targetObject', '目标对象'), value: fieldAsString(raw, 'storage_object_key') || fieldAsString(raw, 'object_key') },
-      { label: t('training_core.datasetUpload.credentials.s3Uri', 'S3 URI'), value: fieldAsString(raw, 's3_uri') },
-    ].filter(field => field.value)
+    return {
+      destination: [
+        { label: t('training_core.datasetUpload.credentials.endpoint', 'Endpoint'), value: s3.endpoint },
+        { label: t('training_core.datasetUpload.credentials.bucket', 'Bucket'), value: s3.bucket },
+        { label: t('training_core.datasetUpload.credentials.targetObject', '目标对象'), value: fieldAsString(raw, 'storage_object_key') || fieldAsString(raw, 'object_key') },
+        { label: t('training_core.datasetUpload.credentials.s3Uri', 'S3 URI'), value: fieldAsString(raw, 's3_uri') },
+      ].filter(field => field.value),
+      access: [
+        { label: t('training_core.datasetUpload.credentials.accessKey', 'Access Key'), value: s3.access_key },
+        { label: t('training_core.datasetUpload.credentials.secretKey', 'Secret Key'), value: s3.secret_key, sensitive: true },
+        { label: t('training_core.datasetUpload.credentials.sessionToken', 'Session Token'), value: s3.session_token, sensitive: true },
+      ].filter(field => field.value),
+    }
   }
+  return { destination: [], access: [] }
+})
+const ticketOtherFields = computed<CredentialFieldModel[]>(() => {
+  if (ticketS3Fields.value.destination.length || ticketS3Fields.value.access.length) return []
+  const raw = asRecord(ticket.value)
   if (uploadType.value === 'git') {
     return [
       { label: t('training_core.datasetUpload.credentials.repoUrl', 'Repo URL'), value: fieldAsString(raw, 'repo_url') || fieldAsString(raw, 'url') },
@@ -1818,9 +1867,9 @@ async function commit(): Promise<void> {
 }
 
 .dataset-upload__header {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   min-height: 48px;
   padding: 10px 18px;
@@ -1830,9 +1879,15 @@ async function commit(): Promise<void> {
 
 .dataset-upload__title-wrap {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.dataset-upload__close {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
 }
 
 .dataset-upload__header-icon {
@@ -1866,6 +1921,7 @@ async function commit(): Promise<void> {
 .dataset-upload__fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 14px;
 }
 
@@ -1875,8 +1931,14 @@ async function commit(): Promise<void> {
 
 .dataset-upload__field {
   display: grid;
+  grid-template-rows: auto auto;
+  align-content: start;
   gap: 6px;
   min-width: 0;
+}
+
+.dataset-upload__field :deep(.v-input) {
+  align-self: start;
 }
 
 .dataset-upload__field label {
@@ -1892,6 +1954,8 @@ async function commit(): Promise<void> {
 }
 
 .dataset-upload__dataset-name {
+  display: flex;
+  align-items: center;
   min-height: 40px;
   padding: 8px 12px;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
@@ -1918,6 +1982,25 @@ async function commit(): Promise<void> {
 
 .dataset-upload__method-toggle {
   width: 100%;
+}
+
+.dataset-upload__method-toggle,
+.dataset-upload__source-toggle {
+  border-radius: var(--sm-radius, 8px) !important;
+}
+
+.dataset-upload :deep(.v-btn-group > .v-btn) {
+  border-radius: 0 !important;
+}
+
+.dataset-upload :deep(.v-btn-group--horizontal > .v-btn:first-child) {
+  border-start-start-radius: inherit !important;
+  border-end-start-radius: inherit !important;
+}
+
+.dataset-upload :deep(.v-btn-group--horizontal > .v-btn:last-child) {
+  border-start-end-radius: inherit !important;
+  border-end-end-radius: inherit !important;
 }
 
 .dataset-upload__method-toggle :deep(.v-btn) {
@@ -2029,13 +2112,73 @@ async function commit(): Promise<void> {
   white-space: nowrap;
 }
 
-.dataset-upload__creds {
+.dataset-upload__credentials {
   display: grid;
-  gap: 12px;
-  padding: 16px;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dataset-upload__destination {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px;
   border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
   border-radius: 8px;
-  background: rgba(var(--v-theme-surface-variant), 0.18);
+}
+
+.dataset-upload__credentials-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
+.dataset-upload__access {
+  min-width: 0;
+  border: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-radius: 8px;
+}
+
+.dataset-upload__access summary {
+  display: flex;
+  min-height: 48px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-weight: 500;
+}
+
+.dataset-upload__access summary:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+
+.dataset-upload__access-hint {
+  color: rgba(var(--v-theme-on-surface), 0.6);
+  font-size: 0.8125rem;
+  font-weight: 400;
+  text-align: end;
+}
+
+.dataset-upload__access-fields,
+.dataset-upload__other-fields {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 14px 14px;
+}
+
+.dataset-upload__credential-hint {
+  margin: 0;
+  color: rgba(var(--v-theme-on-surface), 0.68);
+  font-size: 0.8125rem;
+  line-height: 1.5;
 }
 
 .dataset-upload__actions {
@@ -2075,6 +2218,21 @@ async function commit(): Promise<void> {
 
   .dataset-upload__web-tools :deep(.v-btn) {
     flex: 1 1 0;
+  }
+
+  .dataset-upload__destination {
+    padding-inline: 12px;
+  }
+
+  .dataset-upload__access summary {
+    align-items: flex-start;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+  }
+
+  .dataset-upload__access-hint {
+    text-align: start;
   }
 
   .dataset-upload__actions {

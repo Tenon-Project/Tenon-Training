@@ -796,7 +796,7 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
   background: transparent;
 }
 
-.training-project-detail :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
+.training-project-detail :deep(.v-btn:not(.v-btn--icon):not(.v-tab):not(.v-btn-group > .v-btn)) {
   border-radius: var(--sm-radius, 8px) !important;
 }
 
@@ -870,6 +870,11 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
   box-shadow: var(--sm-shadow, none);
+}
+
+.training-project-detail__surface-panel :deep(.v-table) {
+  border: 0;
+  border-radius: 0;
 }
 
 .training-project-detail__tab-header {
