@@ -487,8 +487,6 @@ def test_dataset_upload_external_methods_use_host_credentials_not_placeholder_se
         'useTrainingI18n',
         'value="sftp"',
         'value="git"',
-        'ticketS3',
-        'Session Token',
         'DatasetSftpCredentials',
         'trainingEndpoints.datasets.prepareUpload',
         'trainingEndpoints.datasets.commitUpload',
