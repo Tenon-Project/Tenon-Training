@@ -2,9 +2,9 @@
 
 ## 结论
 
-本轮完成了独立 Docker 验收栈、管理员浏览器登录、数据集导入、CPU 真实训练、任务终态结算、TDengine 断连降级与恢复回迁的实测，并修复了 6 个阻断性缺陷。CPU 真实训练最终以 `completed`、退出码 `0` 结束，训练产出了 `best.pt`（5,646,255 字节）、`results.csv` 和完整图表。
+本轮完成了独立 Docker 验收栈、管理员浏览器登录、数据集导入、CPU 与 Tesla P4 真实训练、任务终态结算、TDengine 断连降级与恢复回迁的实测，并修复了多个阻断性缺陷。CPU 真实训练以 `completed`、退出码 `0` 结束；Tesla P4 真实训练同样以 `completed`、退出码 `0` 结束，产出 `best.pt`（5,641,711 字节）、`last.pt`、`results.csv`，GPU 资源已释放。
 
-本轮**未达到完整验收条件**：GPU/P4 真实训练、`gakumas_rl`、LLM、普通用户完整流程、节点离线恢复、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成。未验证项不计为通过。
+本轮**未达到完整验收条件**：`gakumas_rl`、LLM、普通用户完整流程、节点离线恢复、Worker/Scheduler 重启恢复、S3 降级后的快照校验与回迁、训练日志/产物页、桌面/移动/深色 UI 全量验收未完成；GPU 产物上传因对象存储 `compose` 失败未进入平台产物库。未验证项不计为通过。
 
 ## 测试环境
 
@@ -13,10 +13,10 @@
 | 验收栈 | `training-platform-8ea722a71923`，独立 PostgreSQL/Redis/RustFS/TDengine/nginx TLS/Panel/Worker/Scheduler |
 | 节点 | 本机 Docker 内的 arm64 验收节点，mTLS + SPIFFE + OS sandbox；为配额卷测试临时使用 privileged 容器 |
 | 前端 | Vite 开发服务器 `127.0.0.1:3002`，真实浏览器操作 |
-| GPU | 远端 Tesla P4（`192.168.100.10`）未进入本轮可安全复用的空闲状态，未执行 GPU 训练 |
-| 数据 | HuggingFace `abhinand4as/coco128`（128 图）导入为项目数据集版本 `443e3d52702c` |
-| 代码 | `code4.zip`（真实 `train.py`，读取 `SM_WORKSPACE_ROOT` 与数据集分版本目录） |
-| 环境预设 | `Ultralytics CPU venv` v1（torch 2.3.1 / torchvision 0.18.1 / ultralytics 8.3.0，aarch64 wheelhouse） |
+| GPU | 远端 Tesla P4（`192.168.100.10`，7.5 GiB，driver 580.178.04）；独立 mTLS 验收节点容器，只使用 GPU 0，未占用 V100 |
+| 数据 | HuggingFace `abhinand4as/coco128`（128 图）导入为项目数据集版本；CPU 与 GPU 两轮独立栈均复用同一仓库 |
+| 代码 | `code4.zip`（CPU）与 `code12.zip`（GPU：只读数据集复制、去缓存、`workers=0`、`amp=False`、`batch=2/imgsz=256`） |
+| 环境预设 | CPU：`Ultralytics CPU venv` v1；GPU：`Pascal CUDA 2.3.1` docker 预设，镜像 `servermanager/training-acceptance:...-recovery`（torch 2.3.1+cu121、Ultralytics 8.3.0） |
 
 ## 实际执行结果
 
@@ -24,6 +24,8 @@
 |---|---|---|---|
 | 浏览器 E2E | 管理员登录、项目/实验、数据集导入、提交页、任务详情、完成状态 | 部分通过 | 任务 `coco128-cpu-yolo-12` 页面显示“已完成”、退出码“0（正常结束）” |
 | 真实环境 | CPU YOLOv8n 训练 1 epoch（coco128，imgsz=320，batch=8） | 通过 | 任务 `99b619f7-9aaf-4ab0-9d91-47ac74eec81a`：`completed`，exit 0；训练产出 `best.pt` 5,646,255 B、`results.csv` 672 B、`results.png`、混淆矩阵与验证批次图 |
+| 真实环境 | Tesla P4 YOLOv8n GPU 训练 1 epoch（coco128，imgsz=256，batch=2） | 通过 | 任务 `21bd88a0-ac3d-47ee-9e43-ac508452af25`：`completed`，exit 0；日志显示 `CUDA:0 (Tesla P4, 7599MiB)`、`64/64` 批次、`0.245G` 显存、loss 约 `4.03/5.83/4.29`；`best.pt=5,641,711 B`、`last.pt`、`results.csv=672 B`；GPU 分配 `released`，P4 `0 MiB / 0%` |
+| 真实环境 | P4 资源申请与释放 | 通过 | GPU 分配 `636a...`（首轮失败任务）与最终任务分配均 `released`；`actual_gpu_hours≈0.027`；nvidia-smi 无训练进程，P4 使用率 0% |
 | 真实环境 | 任务生命周期 | 通过（修复后） | 时间线包含 提交 → 排队 → 派发 → 运行 → 结算 → 完成；终态 `finished_at` 已写入 |
 | 真实环境 | TDengine 正常写入 | 通过 | `st_node_usage` 3403 行；`show stables` 返回 9 个超级表 |
 | 故障注入 | TDengine 停止 | 通过 | 停止后 `tdengine_telemetrynodeusage` 0 → 8 行，Redis `tdengine_degraded=1` |
@@ -61,6 +63,10 @@
 6. **运行时长统计偏大**：实际进程约 1 分钟结束，但任务在 27 分钟后才由 monitor 发现终态，页面显示“运行时长 27 分 12 秒”。终态探测链路仍有延迟。
 7. **TDengine 容器重启后 root 密码恢复默认**：验收环境重启 TDengine 后需手工 `alter user root pass ...`，否则回迁任务持续认证失败。属测试栈持久化配置问题，需在栈初始化中固定密码或持久化。
 8. **产物未发布**：本轮完成任务的 `training_artifact`/`training_checkpoint` 均为 0；训练产出在 clean 前存在于节点工作区，但未声明/验证产物发布链路（第二次带产物任务在 prepare 阶段超时，未完成）。
+9. **GPU 产物上传 `compose` 失败**：最终 P4 任务 `21bd88a0` 已声明 `coco128-p4/weights/best.pt`，训练完成后 `api_finish_runner_artifacts` 在 `object_storage.compose` 抛 `ValueError("compose 失败")`，平台只登记了 10 个日志产物；`best.pt`/`last.pt` 仍保留在节点 `managed_workloads/21bd88a0.../outputs/coco128-p4/weights/`。
+10. **HF 数据集含旧 Ultralytics `.cache`**：导入版本内 `labels/train2017.cache` 由不同 numpy 生成，直接训练报 `ModuleNotFoundError: numpy._core`；数据集挂载为只读，训练脚本必须复制到可写目录并排除 `.cache`。
+11. **Docker 预设提交的 S3 直传 URL 返回 400**：当前栈的 `presigned_put_url` 直接 PUT 返回 `AuthorizationQueryParametersError`；本轮代码包改用 Panel 内 minio 客户端写入同一 object key 后完成快照。
+12. **P4 默认 batch/imgsz 会 CUDA OOM**：`batch=8/imgsz=320` 在 7.5 GiB P4 上报 `torch.cuda.OutOfMemoryError`（尝试分配 20 MiB），`batch=2/imgsz=256` 可稳定完成；建议在 GPU 预设中给出显存自适应默认值或在提交页提示。
 
 ## UI/UX 问题清单（按严重度/频率/价值排序）
 
@@ -77,12 +83,12 @@
 
 ## 清理情况
 
-- 已删除本轮全部验收容器（Panel/Worker/Scheduler/Node/PostgreSQL/Redis/RustFS/TDengine/nginx/gateway）。
-- 已删除验收私有状态目录（1.5 GB，含 PostgreSQL、S3、节点缓存与训练工作区）。
-- 已删除本轮构建的验收镜像标签（worker/node/gateway/django）。
+- 已删除本轮全部验收容器（CPU 栈与 GPU 栈的 Panel/Worker/Scheduler/Node/PostgreSQL/Redis/RustFS/TDengine/nginx/gateway）。
+- 已删除两份验收私有状态目录（CPU 栈 1.5 GB + GPU 栈），含 PostgreSQL、S3、节点缓存与训练工作区。
+- 已删除本轮构建的验收镜像标签（CPU/GPU worker、node、gateway、django）；远端临时目录 `/tmp/tenon-gpu-node` 与远端验收节点目录已回收。
 - 已停止本轮启动的 Vite 开发服务器与 TCP 转发进程。
-- 未执行全局 `docker prune`，未操作既有远端节点、既有容器或 GPU 分配。
-- 保留 `.codex-artifacts/training-e2e-20261209/` 下的构建/测试日志与代码样本作为证据；未保留训练产物（节点工作区随任务清理）。
+- 未执行全局 `docker prune`，未操作既有远端节点、V100 上的 llama-swap、既有容器或 GPU 分配；P4 复核为 `0 MiB / 0%`。
+- 保留 `.codex-artifacts/training-e2e-20261209/` 下的构建/测试日志、代码样本与 GPU 训练产物 `gpu-best.pt`（5,641,711 B）及 `gpu-results.csv` 作为证据。
 
 ## 自动化命令与结果
 
@@ -113,7 +119,8 @@ cd node && PYTHONPATH=. ../.venv/bin/python -m pytest tests/unit/test_plugin_wor
 
 ## 遗留验收范围
 
-- Tesla P4 真实 GPU 训练/微调、GPU 分配与释放、配额与并发冲突。
+- Tesla P4 微调、多卡/GPU 配额并发冲突；本轮只验证单卡单任务。
+- GPU 产物 `compose` 修复后的平台产物库/模型导出验收（当前 best.pt 仅保留在节点工作区）。
 - `gakumas_rl` 真实训练与入口命令/环境预设组合。
 - 训练日志、Checkpoint、产物发布与模型导出的浏览器验收。
 - S3 未配置/断连/恢复的完整快照校验与数据一致性。
