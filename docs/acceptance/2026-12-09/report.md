@@ -39,7 +39,7 @@
 | 自动化 | Scheduler running 早于 dispatch commit 的延迟重放 | 通过 19 项 | `training-scheduler/tests/test_v3_terminal_live_events.py` |
 | 自动化 | 节点插件数据目录交接 | 通过 2 项 | `node/tests/unit/test_plugin_worker_data_handover.py` |
 | 故障注入 | 节点停止与重启恢复 | 通过（人工观察，未保留原始时间戳日志） | 停止节点容器后 10 s 轮询点 `online=False`；重启后 12 s 轮询点恢复 `online=True`，worker 日志记录自动重新下发 `training-runner-venv` bundle（`changed=True`） |
-| 真实环境 | 单源对象合成 | 人工复现通过（未纳入自动化证据） | 12-10 在 RustFS 栈上手工执行 4 字节单源 compose 返回 True、读回 `ABCD`；自动化套件 `119 passed, 1 skipped`（mock 覆盖复制选路，不等同真实 RustFS 证据） |
+| 真实环境 | 单源对象合成 | 人工复现通过（未纳入自动化证据） | 12-10 在 RustFS 栈上手工执行 4 字节单源 compose 返回 True、读回 `ABCD`；自动化套件 `134 passed, 1 skipped`（mock 覆盖复制选路，不等同真实 RustFS 证据） |
 | 自动化 | 验收 HTTP 客户端 PQC 登录 | 通过 | 按 `pqc1` ML-KEM-1024 + AES-256-GCM 信封登录管理员成功；原 RSA-only helper 已修复 |
 | 浏览器 | 真实鼠标交互 | 阻塞 | 当前 IAB 后端未向前端投递任何 click/mousedown 事件（页面监听记录为空），Playwright 点击同样超时；仅 `fill`/键盘事件可用，故本轮无法完成真实点击型 E2E，原因记为工具环境限制 |
 
@@ -129,14 +129,9 @@ cd node && PYTHONPATH=. ../.venv/bin/python -m pytest tests/unit/test_plugin_wor
 
 DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
   .venv/bin/python -m pytest src/apps/s3_storage/tests \
-  src/plugins/training/training-core/tests/e2e/test_live_http_contract.py -q
-# 119 passed, 1 skipped
-
-DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
-  .venv/bin/python -m pytest src/apps/s3_storage/tests/test_recovery_integration.py \
   src/plugins/training/training-core/tests/e2e/test_live_http_contract.py \
   src/plugins/training/training-workspace/tests/e2e/test_panel_login.py -q
-# 41 passed, 1 skipped（审查修复后的定向回归）
+# 134 passed, 1 skipped（审查修复后的最终回归；skip 为未设置 SM_TEST_MINIO_ENDPOINT 的真实 MinIO 用例）
 ```
 
 ## 遗留验收范围

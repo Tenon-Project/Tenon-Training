@@ -13,8 +13,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from .live_http import (
-    PQC_ENVELOPE_VERSION,
-    PQC_HKDF_INFO,
     Account,
     ApiClient,
     Reply,
@@ -105,14 +103,14 @@ def test_pqc_envelope_round_trip_matches_backend_contract() -> None:
     key_id = 'contract-kem-key'
     bundle = {
         'algorithm': 'ML-KEM-1024+HKDF-SHA384+AES-256-GCM',
-        'envelope_version': PQC_ENVELOPE_VERSION,
+        'envelope_version': 'pqc1',
         'key_id': key_id,
         'public_key': base64.b64encode(private.public_key().public_bytes_raw()).decode('ascii'),
     }
     envelope = pqc_envelope('contract-password', bundle)
     assert 'contract-password' not in envelope
     parts = envelope.split('.')
-    assert len(parts) == 5 and parts[0] == PQC_ENVELOPE_VERSION and parts[1] == key_id
+    assert len(parts) == 5 and parts[0] == 'pqc1' and parts[1] == key_id
 
     def decode(segment: str) -> bytes:
         """还原无填充 base64url 段。"""
@@ -120,10 +118,11 @@ def test_pqc_envelope_round_trip_matches_backend_contract() -> None:
 
     shared_secret = private.decapsulate(decode(parts[2]))
     aes_key = HKDF(
-        algorithm=hashes.SHA384(), length=32, salt=key_id.encode('ascii'), info=PQC_HKDF_INFO,
+        algorithm=hashes.SHA384(), length=32, salt=key_id.encode('ascii'),
+        info=b'tenon.pwd.transport.pqc1',
     ).derive(shared_secret)
     plaintext = AESGCM(aes_key).decrypt(
-        decode(parts[3]), decode(parts[4]), f'{PQC_ENVELOPE_VERSION}.{key_id}'.encode('ascii'),
+        decode(parts[3]), decode(parts[4]), f'pqc1.{key_id}'.encode('ascii'),
     )
     assert plaintext == b'contract-password'
 
@@ -137,7 +136,7 @@ def test_pqc_envelope_rejects_invalid_bundle(override: dict[str, object]) -> Non
     """非法 key_id、未知版本与非法公钥必须显式失败。"""
     private = MLKEM1024PrivateKey.generate()
     bundle: dict[str, object] = {
-        'envelope_version': PQC_ENVELOPE_VERSION,
+        'envelope_version': 'pqc1',
         'key_id': 'contract-kem-key',
         'public_key': base64.b64encode(private.public_key().public_bytes_raw()).decode('ascii'),
     }
@@ -178,5 +177,77 @@ def test_login_encrypts_password_and_checks_identity_without_redirects(monkeypat
         assert client.login(Account('member', 7, 'password-for-contract')) == 7
         assert len(calls) == 3
         assert all(url.startswith(client.base_url + '/api/') for url, _ in calls)
+    finally:
+        client.close()
+
+
+def test_login_selects_pqc_branch_for_pqc_bundle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """登录入口收到 pqc1 bundle 时必须发送五段 ML-KEM 信封而非 RSA 密文。"""
+    private = MLKEM1024PrivateKey.generate()
+    key_id = 'login-contract-key'
+    bundle = {
+        'algorithm': 'ML-KEM-1024+HKDF-SHA384+AES-256-GCM',
+        'envelope_version': 'pqc1',
+        'key_id': key_id,
+        'public_key': base64.b64encode(private.public_key().public_bytes_raw()).decode('ascii'),
+    }
+    calls: list[str] = []
+
+    def request(method: str, url: str, **kwargs: object) -> Response:
+        """返回 PQC 公钥并解密登录信封。"""
+        calls.append(url)
+        if url.endswith('/public-key'):
+            data: dict[str, object] = bundle
+        elif url.endswith('/login'):
+            body = kwargs['json']
+            assert type(body) is dict and 'password' not in body
+            envelope = body['encrypted_password']
+            assert type(envelope) is str and envelope.startswith('pqc1.')
+            parts = envelope.split('.')
+            assert len(parts) == 5 and parts[1] == key_id
+
+            def decode(segment: str) -> bytes:
+                """还原无填充 base64url 段。"""
+                return base64.urlsafe_b64decode(segment + '=' * ((-len(segment)) % 4))
+
+            shared_secret = private.decapsulate(decode(parts[2]))
+            aes_key = HKDF(
+                algorithm=hashes.SHA384(), length=32, salt=key_id.encode('ascii'),
+                info=b'tenon.pwd.transport.pqc1',
+            ).derive(shared_secret)
+            assert AESGCM(aes_key).decrypt(
+                decode(parts[3]), decode(parts[4]), f'pqc1.{key_id}'.encode('ascii'),
+            ) == b'pqc-login-password'
+            data = {'access': 'contract.access.token', 'user': {'id': 7, 'userName': 'member'}}
+        else:
+            data = {'id': 7, 'userName': 'member'}
+        return Response(200, json.dumps({'status': 1, 'data': data}).encode())
+
+    client = ApiClient(default_network().panel_url)
+    monkeypatch.setattr(client._session, 'request', request)
+    try:
+        assert client.login(Account('member', 7, 'pqc-login-password')) == 7
+        assert len(calls) == 3
+    finally:
+        client.close()
+
+
+def test_login_rejects_unknown_envelope_version_before_posting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未知信封版本必须显式失败，不能降级为 RSA 解析。"""
+    calls: list[str] = []
+
+    def request(method: str, url: str, **kwargs: object) -> Response:
+        """只应收到公钥请求。"""
+        calls.append(url)
+        return Response(200, json.dumps({'status': 1, 'data': {
+            'envelope_version': 'pqc2', 'key_id': 'unknown-version-key', 'public_key': 'AA==',
+        }}).encode())
+
+    client = ApiClient(default_network().panel_url)
+    monkeypatch.setattr(client._session, 'request', request)
+    try:
+        with pytest.raises(AssertionError):
+            client.login(Account('member', 7, 'password-for-contract'))
+        assert len(calls) == 1
     finally:
         client.close()
