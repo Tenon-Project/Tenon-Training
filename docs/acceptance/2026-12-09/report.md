@@ -10,9 +10,9 @@
 
 | 组件 | 说明 |
 |---|---|
-| 验收栈 | `training-platform-8ea722a71923`，独立 PostgreSQL/Redis/RustFS/TDengine/nginx TLS/Panel/Worker/Scheduler |
+| 验收栈 | `training-platform-8ea722a71923`（CPU/GPU）与 `training-platform-5531eee9233e`（12-10 复验），独立 PostgreSQL/Redis/RustFS/TDengine/nginx TLS/Panel/Worker/Scheduler |
 | 节点 | 本机 Docker 内的 arm64 验收节点，mTLS + SPIFFE + OS sandbox；为配额卷测试临时使用 privileged 容器 |
-| 前端 | Vite 开发服务器 `127.0.0.1:3002`，真实浏览器操作 |
+| 前端 | Vite 开发服务器 `127.0.0.1:3002`；登录与页面渲染可用，但 12-10 复验时 IAB 后端未投递鼠标事件，点击型 E2E 未完成 |
 | GPU | 远端 Tesla P4（`192.168.100.10`，7.5 GiB，driver 580.178.04）；独立 mTLS 验收节点容器，只使用 GPU 0，未占用 V100 |
 | 数据 | HuggingFace `abhinand4as/coco128`（128 图）导入为项目数据集版本；CPU 与 GPU 两轮独立栈均复用同一仓库 |
 | 代码 | `code4.zip`（CPU）与 `code12.zip`（GPU：只读数据集复制、去缓存、`workers=0`、`amp=False`、`batch=2/imgsz=256`） |
@@ -74,7 +74,7 @@
 
 13. **验收 HTTP 客户端仍按 RSA 登录**：认证入口已切换为 `ML-KEM-1024+HKDF-SHA384+AES-256-GCM` 的 `pqc1` 信封，`live_http.ApiClient.login` 仍调用 `load_pem_public_key`，导致依赖它的真实 HTTP 验收全部无法登录。已按前端契约实现 Python PQC 信封（`encapsulate()` 返回顺序为 `shared_secret, ciphertext`）并保留 RSA 回退，实测管理员登录成功。
 
-14. **单源对象合成触发 RustFS 伪 `Disk full`**：宿主磁盘接近满时，RustFS 对 4 字节单段 multipart compose 返回 `InternalError: Disk full`，而上层只看到 `ValueError("compose 失败")`；同一对象走服务端复制正常。`compose_s3_object` 现对单源直接 `copy_object`，多源仍走 compose，并补单测。GPU 产物失败的现场同时存在宿主磁盘耗尽（Docker VM 持有旧验收 10 GB 稀疏卷句柄），因此不再归因为纯 compose 逻辑缺陷，但通用复制优化保留。
+14. **单源对象合成触发 RustFS 伪 `Disk full`**：宿主盘接近写满时，RustFS 对 4 字节单段 multipart compose 返回 `InternalError: Disk full`，而上层只看到 `ValueError("compose 失败")`；同一对象走服务端复制正常。`compose_s3_object` 现对单源直接 `copy_object`，多源仍走 compose，并补单测。GPU 产物失败现场同时存在宿主盘接近写满；重启 Docker Desktop 后释放了旧验收卷句柄占用的空间，因此不再归因为纯 compose 逻辑缺陷，但通用复制优化保留。
 
 ## UI/UX 问题清单（按严重度/频率/价值排序）
 
@@ -96,7 +96,7 @@
 - 已删除本轮构建的验收镜像标签（CPU/GPU worker、node、gateway、django；12-10 的 `training-e2e-20261210` 三个镜像）；远端临时目录 `/tmp/tenon-gpu-node` 与远端验收节点目录已回收。
 - 已停止本轮启动的 Vite 开发服务器与 TCP 转发进程；未操作既有的 5199/4174 等长期开发进程。
 - 未执行全局 `docker prune`，未操作既有远端节点、V100 上的 llama-swap、既有容器或 GPU 分配；P4 复核为 `0 MiB / 0%`。
-- 复验期间宿主盘一度接近写满（Docker VM 持有旧验收 10 GB 稀疏卷句柄），已重启 Docker Desktop 释放并复核容器列表为空；该环境问题与 RustFS 伪 `Disk full` 的复现直接相关。
+- 复验期间宿主盘一度接近写满（Docker VM 仍持有旧验收卷文件句柄），已重启 Docker Desktop 释放并复核容器列表为空；该环境问题与 RustFS 伪 `Disk full` 的复现直接相关。
 - 保留 `.codex-artifacts/training-e2e-20261209/` 下的构建/测试日志、代码样本与 GPU 训练产物 `gpu-best.pt`（5,641,711 B）及 `gpu-results.csv` 作为证据。
 
 ## 自动化命令与结果
@@ -138,6 +138,6 @@ DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
 - `gakumas_rl` 真实训练与入口命令/环境预设组合。
 - 训练日志、Checkpoint、产物发布与模型导出的浏览器验收。
 - S3 未配置/断连/恢复的完整快照校验与数据一致性。
-- 节点离线/重连、Worker/Scheduler/Panel 重启恢复、重复提交、取消/重试。
+- Worker/Scheduler/Panel 重启恢复、重复提交、取消/重试（节点离线/重连已做基础验证：10 s 离线、12 s 恢复并自动同步 bundle）。
 - LLM（`Qwen3.8-Flash-Next-Uncensored`）、CVAT、工作区、多用户并发与跨项目权限。
 - 桌面/移动/深色模式全量 UI/UX 与可访问性验收。
