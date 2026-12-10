@@ -1451,8 +1451,8 @@ def test_plugin_hooks_declared(manifest):
     """插件 Hook 声明必须只包含当前有发布者的事件名。"""
     hook_names = {hook['name'] for hook in manifest.get('plugin_hooks') or []}
     required = {
-        'scheduler.gpu.allocated', 'scheduler.job.dispatched',
-        'scheduler.job.cancel_requested',
+        'training.scheduler.gpu.allocated', 'training.scheduler.job.dispatched',
+        'training.scheduler.job.cancel_requested',
         'runner.exec.state_changed',
         'runner.cleanup.completed', 'runner.cleanup.failed',
         'approval.decision',
@@ -1461,7 +1461,7 @@ def test_plugin_hooks_declared(manifest):
     assert not missing, f'缺少 plugin_hooks 订阅声明: {sorted(missing)}'
     # Runner 发布的是事件，必须走事件订阅；只有 @plugin_hook 收不到心跳。
     event_names = {item['name'] for item in manifest.get('events') or []}
-    terminal_events = {'scheduler.job.completed', 'scheduler.job.failed'}
+    terminal_events = {'training.scheduler.job.completed', 'training.scheduler.job.failed'}
     assert terminal_events <= event_names
     assert 'runner.exec.heartbeat' in event_names
     assert 'runner.exec.heartbeat' not in hook_names, (

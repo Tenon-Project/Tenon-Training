@@ -57,6 +57,10 @@ class SchedulerObservationRepository:
     def record(self, event_name: str, payload: Mapping[str, object]) -> SchedulerObservation | None:
         if type(event_name) is not str or not event_name or len(event_name) > 100:
             raise ValueError("event_name 无效")
+        # training 域事件去掉 training. 段再拼观察前缀，观察事件名
+        # 保持 training.observed.<域>.<动作> 形态，与事件重命名解耦。
+        if event_name.startswith("training."):
+            event_name = event_name[len("training."):]
         normalized, encoded = _canonical_payload(payload)
         aggregate_id = next((
             _canonical_uuid(normalized.get(key))

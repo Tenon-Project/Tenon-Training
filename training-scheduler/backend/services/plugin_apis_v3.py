@@ -1517,7 +1517,7 @@ class SchedulerPluginApiV3:
                     "project_id": project_id,
                 }
                 try:
-                    self._publish_event("scheduler.gpu_device.state_changed", payload)
+                    self._publish_event("training.scheduler.gpu_device.state_changed", payload)
                 except Exception:
                     continue
         return {

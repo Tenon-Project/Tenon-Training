@@ -1,8 +1,8 @@
 """event_handlers — 订阅 scheduler 事件，触发 runner 生命周期。
 
 Handlers wired in manifest under ``events``:
-- ``scheduler.job.dispatched`` → ``on_scheduler_job_dispatched``
-- ``scheduler.job.cancel_requested`` → ``on_scheduler_job_cancel_requested``
+- ``training.scheduler.job.dispatched`` → ``on_scheduler_job_dispatched``
+- ``training.scheduler.job.cancel_requested`` → ``on_scheduler_job_cancel_requested``
 
 架构说明：
 - 沙箱禁止 ``threading``；后台监控以周期 worker tick 模式运行
@@ -153,7 +153,7 @@ def reset_start_monitor() -> None:
 
 
 def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
-    """``scheduler.job.dispatched`` → prepare + launch + 加入 active set。"""
+    """``training.scheduler.job.dispatched`` → prepare + launch + 加入 active set。"""
     data = _coerce_payload(event_payload)
     runner_kind = str(data.get("runner_kind") or "").strip().lower()
     if runner_kind != "docker":
@@ -225,7 +225,7 @@ def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
 
 
 def handle_scheduler_job_cancel_requested(plugin, event_payload: Any) -> None:
-    """``scheduler.job.cancel_requested`` → 对正在运行的 exec_handle 发 TERM。"""
+    """``training.scheduler.job.cancel_requested`` → 对正在运行的 exec_handle 发 TERM。"""
     data = _coerce_payload(event_payload)
     runner_kind = str(data.get("runner_kind") or "").strip().lower()
     if runner_kind and runner_kind != "docker":

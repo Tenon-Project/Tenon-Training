@@ -129,7 +129,7 @@ def test_v3_terminal_live_event_settles_from_local_allocations_then_releases() -
     assert settle[0]["idempotency_token"] == "settle:job-live:3700"
     assert all(item.state == "released" for item in repository.list_job_gpu_allocations("job-live"))
     assert repository.get_queue_entry_by_job("job-live").state == "done"
-    assert events[0][0] == "scheduler.job.completed"
+    assert events[0][0] == "training.scheduler.job.completed"
 
 
 def test_v3_waiting_cancel_event_replays_the_same_idempotent_settlement_intent() -> None:

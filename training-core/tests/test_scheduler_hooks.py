@@ -55,7 +55,7 @@ class TestRecordObservation:
     def test_creates_outbox_row(self):
         JobOutboxEvent = F.get_model('JobOutboxEvent')
         JobOutboxEvent.objects.all().delete()  # Clean up from previous tests
-        _record_observation('scheduler.gpu.allocated', {'job_id': '11111111-1111-1111-1111-111111111111', 'project_id': '11111111-1111-1111-1111-111111111111'})
+        _record_observation('training.scheduler.gpu.allocated', {'job_id': '11111111-1111-1111-1111-111111111111', 'project_id': '11111111-1111-1111-1111-111111111111'})
         rows = list(JobOutboxEvent.objects.all())
         assert len(rows) == 1
         assert rows[0].event_type == 'training.observed.scheduler.gpu.allocated'
@@ -64,14 +64,14 @@ class TestRecordObservation:
     def test_skips_when_no_aggregate(self):
         JobOutboxEvent = F.get_model('JobOutboxEvent')
         before = JobOutboxEvent.objects.count()
-        _record_observation('scheduler.gpu.allocated', {'project_id': '11111111-1111-1111-1111-111111111111'})
+        _record_observation('training.scheduler.gpu.allocated', {'project_id': '11111111-1111-1111-1111-111111111111'})
         after = JobOutboxEvent.objects.count()
         assert after == before
 
     def test_skips_when_not_mapping(self):
         JobOutboxEvent = F.get_model('JobOutboxEvent')
         before = JobOutboxEvent.objects.count()
-        _record_observation('scheduler.gpu.allocated', 'not-a-mapping')
+        _record_observation('training.scheduler.gpu.allocated', 'not-a-mapping')
         after = JobOutboxEvent.objects.count()
         assert after == before
 
@@ -190,7 +190,7 @@ class TestOnJobCompletedPipeline:
         job_id = str(PipelineStepRun.objects.get(pipeline_run_id=run['run_id'], pipeline_step_id=step_id).job_id)
         F.get_model('TrainingJob').objects.filter(pk=job_id).update(state='completed')
 
-        result = on_job_terminal(PluginEvent(name='scheduler.job.completed', source_plugin='training-scheduler', data={
+        result = on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-scheduler', data={
             'job_id': job_id, 'state': 'completed', 'released_allocations': 1, 'actual_gpu_hours': '0.1'}))
         assert result == {'observed': True}
 
@@ -217,7 +217,7 @@ class TestOnJobFailedPipeline:
         job_id = str(PipelineStepRun.objects.get(pipeline_run_id=run['run_id'], pipeline_step_id=step_id).job_id)
         F.get_model('TrainingJob').objects.filter(pk=job_id).update(state='failed')
 
-        result = on_job_terminal(PluginEvent(name='scheduler.job.failed', source_plugin='training-scheduler', data={
+        result = on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-scheduler', data={
             'job_id': job_id, 'state': 'failed', 'released_allocations': 1, 'actual_gpu_hours': '0.1'}))
         assert result == {'observed': True}
 

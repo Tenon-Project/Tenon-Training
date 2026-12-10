@@ -723,25 +723,25 @@ def _alert_from_event(event_type: str, payload: Mapping[str, object]) -> Optiona
             alert_type, title, level = 'job.cancelled', '训练任务已停止', 'warning'
         else:
             return None
-    elif event_type == 'scheduler.queue.wait_overdue':
+    elif event_type == 'training.scheduler.queue.wait_overdue':
         alert_type = 'queue.wait_overdue'
         title = '训练任务排队时间过长'
         level = 'warning'
-    elif event_type == 'scheduler.gang.scheduling_failed':
+    elif event_type == 'training.scheduler.gang.scheduling_failed':
         alert_type = 'gang.scheduling_failed'
         title = 'Gang 调度失败'
         level = 'error'
-    elif event_type == 'scheduler.gpu.low_utilization':
+    elif event_type == 'training.scheduler.gpu.low_utilization':
         alert_type = 'gpu.low_utilization'
         title = 'GPU 长时间低利用率'
         level = 'warning'
-    elif event_type == 'scheduler.gpu.low_utilization_recovered':
+    elif event_type == 'training.scheduler.gpu.low_utilization_recovered':
         alert_type = 'gpu.low_utilization'
         title = 'GPU 利用率已恢复'
         level = 'info'
         payload = dict(payload)
         payload['resolved'] = True
-    elif event_type == 'scheduler.gpu_device.state_changed':
+    elif event_type == 'training.scheduler.gpu_device.state_changed':
         state = str(payload.get('state') or '')
         if state == 'offline':
             alert_type = 'node.offline'

@@ -1573,7 +1573,7 @@ def test_v3_api_gpu_state_change_publishes_frozen_post_commit_projection() -> No
     assert callback_states == ["drain"]
     assert events == [
         (
-            "scheduler.gpu_device.state_changed",
+            "training.scheduler.gpu_device.state_changed",
             {
                 "node_uuid": "node-a",
                 "accelerator_id": "gpu-0",

@@ -2531,27 +2531,27 @@ def _api_store_runner_log_chunk(*args: object, **kwargs: object) -> dict[str, ob
     return api_store_runner_log_chunk(*args, **kwargs)
 
 
-@plugin_hook(name="scheduler.gpu.allocated")
+@plugin_hook(name="training.scheduler.gpu.allocated")
 def _hook_gpu_allocated(*args, **kwargs):
     from .services.scheduler_hooks import on_gpu_allocated
     return on_gpu_allocated(*args, **kwargs)
 
-@plugin_hook(name="scheduler.job.dispatched")
+@plugin_hook(name="training.scheduler.job.dispatched")
 def _hook_job_dispatched(*args, **kwargs):
     from .services.scheduler_hooks import on_job_dispatched
     return on_job_dispatched(*args, **kwargs)
 
-@event(name="scheduler.job.completed")
+@event(name="training.scheduler.job.completed")
 def _event_job_completed(value):
     from .services.scheduler_hooks import on_job_terminal
     return on_job_terminal(value)
 
-@event(name="scheduler.job.failed")
+@event(name="training.scheduler.job.failed")
 def _event_job_failed(value):
     from .services.scheduler_hooks import on_job_terminal
     return on_job_terminal(value)
 
-@plugin_hook(name="scheduler.job.cancel_requested")
+@plugin_hook(name="training.scheduler.job.cancel_requested")
 def _hook_job_cancel_requested(*args, **kwargs):
     """消费调度器发出的取消请求事件，推进关联的流水线步骤。"""
     from .services.scheduler_hooks import on_job_cancelled

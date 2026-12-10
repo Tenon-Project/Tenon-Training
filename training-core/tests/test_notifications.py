@@ -251,7 +251,7 @@ def test_scheduler_queue_wait_event_sends_notifications_and_webhook(monkeypatch)
         events=['queue.wait_overdue'],
     )
     result = notifications.on_training_event(
-        'scheduler.queue.wait_overdue',
+        'training.scheduler.queue.wait_overdue',
         {
             'project_id': str(project.id),
             'job_id': 'job-queue-1',
@@ -294,7 +294,7 @@ def test_scheduler_gang_failed_event_sends_notifications_and_webhook(monkeypatch
         events=['gang.scheduling_failed'],
     )
     result = notifications.on_training_event(
-        'scheduler.gang.scheduling_failed',
+        'training.scheduler.gang.scheduling_failed',
         {
             'project_id': str(project.id),
             'job_id': 'job-gang-1',
@@ -337,7 +337,7 @@ def test_scheduler_gpu_offline_event_sends_notifications_and_webhook(monkeypatch
         events=['node.offline'],
     )
     result = notifications.on_training_event(
-        'scheduler.gpu_device.state_changed',
+        'training.scheduler.gpu_device.state_changed',
         {
             'project_id': str(project.id),
             'job_id': 'job-node-1',
@@ -380,7 +380,7 @@ def test_scheduler_gpu_low_utilization_event_sends_notifications_and_webhook(mon
         events=['gpu.low_utilization'],
     )
     result = notifications.on_training_event(
-        'scheduler.gpu.low_utilization',
+        'training.scheduler.gpu.low_utilization',
         {
             'project_id': str(project.id),
             'job_id': 'job-gpu-low-1',
@@ -468,10 +468,10 @@ def test_scheduler_gpu_low_utilization_recovery_resolves_active_alert(monkeypatc
         'window_seconds': 900,
         'sample_count': 8,
     }
-    notifications.on_training_event('scheduler.gpu.low_utilization', active_payload)
+    notifications.on_training_event('training.scheduler.gpu.low_utilization', active_payload)
     fake_host._cache_host.gateway.v3_cache_values.clear()
     result = notifications.on_training_event(
-        'scheduler.gpu.low_utilization_recovered',
+        'training.scheduler.gpu.low_utilization_recovered',
         {
             **active_payload,
             'average_utilization': 42.0,
@@ -524,11 +524,11 @@ def test_scheduler_gpu_low_utilization_recovery_is_project_scoped(monkeypatch):
         'window_seconds': 900,
         'sample_count': 8,
     }
-    notifications.on_training_event('scheduler.gpu.low_utilization', active_payload)
+    notifications.on_training_event('training.scheduler.gpu.low_utilization', active_payload)
     cache.clear()
 
     result = notifications.on_training_event(
-        'scheduler.gpu.low_utilization_recovered',
+        'training.scheduler.gpu.low_utilization_recovered',
         {
             **active_payload,
             'project_id': str(project_b.id),
@@ -561,7 +561,7 @@ def test_scheduler_gpu_low_utilization_recovery_without_active_alert_is_skipped(
 
     monkeypatch.setattr(notifications, '_resolve_plugin', lambda: fake_host)
     result = notifications.on_training_event(
-        'scheduler.gpu.low_utilization_recovered',
+        'training.scheduler.gpu.low_utilization_recovered',
         {
             'project_id': str(project.id),
             'job_id': 'job-gpu-recovery-skip-1',

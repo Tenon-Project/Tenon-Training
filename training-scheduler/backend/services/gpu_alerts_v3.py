@@ -15,8 +15,8 @@ from types import MappingProxyType
 from ..repositories import SchedulerDataRepository
 
 
-EVENT_GPU_LOW_UTILIZATION = "scheduler.gpu.low_utilization"
-EVENT_GPU_LOW_UTILIZATION_RECOVERED = "scheduler.gpu.low_utilization_recovered"
+EVENT_GPU_LOW_UTILIZATION = "training.scheduler.gpu.low_utilization"
+EVENT_GPU_LOW_UTILIZATION_RECOVERED = "training.scheduler.gpu.low_utilization_recovered"
 MAX_GPU_ALERT_PAYLOAD_BYTES = 4_096
 MAX_GPU_TELEMETRY_SAMPLE_COUNT = 10_000_000
 _MAX_GPU_RUNTIME_SECONDS = 315_537_897_599

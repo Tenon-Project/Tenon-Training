@@ -187,7 +187,7 @@ def _cancel_gang_runners(plugin, repository, gang_id: str, member_job_ids, reaso
     if plans:
         job_id = repository.get_gang_set(gang_id).root_job_id
         for plan in plans:
-            plugin.publish_event("scheduler.job.cancel_requested", {
+            plugin.publish_event("training.scheduler.job.cancel_requested", {
                 "job_id": job_id,
                 "gang_id": gang_id,
                 "runner_kind": plan.runner_kind,
@@ -196,7 +196,7 @@ def _cancel_gang_runners(plugin, repository, gang_id: str, member_job_ids, reaso
             })
         return len(plans)
     for job_id in member_job_ids:
-        plugin.publish_event("scheduler.job.cancel_requested", {
+        plugin.publish_event("training.scheduler.job.cancel_requested", {
             "job_id": job_id,
             "gang_id": gang_id,
             "reason": reason,
@@ -397,7 +397,7 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
             last_error=str(data.get("error") or data.get("failure_reason") or "")[:1_000],
         ),
     )
-    event_name = "scheduler.job.completed" if target == "completed" else "scheduler.job.failed"
+    event_name = "training.scheduler.job.completed" if target == "completed" else "training.scheduler.job.failed"
     plugin.publish_event(event_name, {
         "job_id": job_id,
         "state": target,
@@ -458,7 +458,7 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
         raise
     if result.single is not None:
         if result.single.request_runner_cancellation_after_commit:
-            plugin.publish_event("scheduler.job.cancel_requested", {
+            plugin.publish_event("training.scheduler.job.cancel_requested", {
                 "job_id": job_id,
                 "runner_kind": str(data.get("runner_kind") or ""),
                 "exec_handle": str(

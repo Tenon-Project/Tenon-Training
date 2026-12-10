@@ -361,7 +361,7 @@ Django `field.attname`。ORM 模型实例、reverse/many-to-many、未声明关�
   校验通过后才 CAS 写入 `done`、
   `orphan_queue_entry_recovered`、aware `state_changed_at` 与 `version+1`；任一 allocation 或 queue
   update 回包的 ID/job/device/slice/state/time/version/created 字段伪造都会让整批 provisional 写入回滚。
-  返回结果不含预算结算意图，只包含成功提交后发布 `scheduler.queue.orphan_recovered` 所需的本地事实；
+  返回结果不含预算结算意图，只包含成功提交后发布 `training.scheduler.queue.orphan_recovered` 所需的本地事实；
   聚合结果还会本地复制重建每个 intent，再验证计数与唯一身份，预先篡改的 reason/identity/count 不会被
   原 tuple 绕过。
   重放和并发 skipped 不重复生成事件。live V1 会分别吞掉 allocation release、QueueEntry update 和事件
@@ -420,7 +420,7 @@ Django `field.attname`。ORM 模型实例、reverse/many-to-many、未声明关�
   `gpu_device in selected_ids AND state in (reserved, active)` 固定查询读取至多 500 条活跃分配，最后 CAS
   全部设备并返回冻结 previous/current device 与去重 active job IDs。501 条 released 历史不影响该查询；
   活跃 total 501、缺目标、分页/identity/owner/排序/更新回包畸形均 fail closed，第二设备
-  回包失败会回滚第一设备。training-core project resolver 和 `scheduler.gpu_device.state_changed` 发布只在
+  回包失败会回滚第一设备。training-core project resolver 和 `training.scheduler.gpu_device.state_changed` 发布只在
   本地提交后运行。requeue/cancel 的 training-core 调用同样只在提交后执行，调用失败向调用方抛出而不返回
   `scheduled/executed` 成功回包；已提交本地状态不会伪装成可回滚的外部事务。GPU project resolve 或 event
   publish 仍按 V1 best-effort 降级为空 project/跳过失败事件，最终 cutover 必须配套可观测告警或 outbox。

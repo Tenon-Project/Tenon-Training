@@ -318,8 +318,8 @@ permissions:
       zh-CN: 订阅调度器派发与取消请求事件
       en: Subscribe to scheduler dispatch / cancel request events
     effect:
-      zh-CN: 可订阅 scheduler.job.dispatched / scheduler.job.cancel_requested
-      en: Can subscribe to scheduler.job.dispatched / scheduler.job.cancel_requested
+      zh-CN: 可订阅 training.scheduler.job.dispatched / training.scheduler.job.cancel_requested
+      en: Can subscribe to training.scheduler.job.dispatched / training.scheduler.job.cancel_requested
   - permission: event.publish
     purpose:
       zh-CN: 发布 runner 执行状态、心跳、清理结果、产出物、日志分块事件

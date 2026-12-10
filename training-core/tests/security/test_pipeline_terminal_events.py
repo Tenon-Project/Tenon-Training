@@ -31,7 +31,7 @@ def run_with_job(state, *, retry_limit=0):
 def terminal_event(step, state='failed', **overrides):
     payload = {'job_id': str(step.job_id), 'state': state, 'released_allocations': 1, 'actual_gpu_hours': '0.01'}
     payload.update(overrides)
-    return PluginEvent(name='scheduler.job.completed' if state == 'completed' else 'scheduler.job.failed',
+    return PluginEvent(name='training.scheduler.job.completed' if state == 'completed' else 'training.scheduler.job.failed',
         source_plugin='training-scheduler', data=payload)
 
 

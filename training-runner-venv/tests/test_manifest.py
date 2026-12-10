@@ -155,8 +155,8 @@ def test_migrated_business_sections_not_kept_in_yaml(raw_manifest, manifest):
 def test_events_subscribe_to_scheduler(manifest):
     events = manifest.get("events", [])
     names = {e["name"] for e in events if isinstance(e, dict)}
-    assert "scheduler.job.dispatched" in names
-    assert "scheduler.job.cancel_requested" in names
+    assert "training.scheduler.job.dispatched" in names
+    assert "training.scheduler.job.cancel_requested" in names
 
 
 def test_plugin_apis_declared(manifest):

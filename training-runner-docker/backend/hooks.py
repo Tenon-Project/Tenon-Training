@@ -16,12 +16,12 @@ def _plugin():
     return get_plugin("training-runner-docker")
 
 
-@event("scheduler.job.dispatched")
+@event("training.scheduler.job.dispatched")
 def on_scheduler_job_dispatched(event_payload):
     return _plugin().on_scheduler_job_dispatched(event_payload)
 
 
-@event("scheduler.job.cancel_requested")
+@event("training.scheduler.job.cancel_requested")
 def on_scheduler_job_cancel_requested(event_payload):
     return _plugin().on_scheduler_job_cancel_requested(event_payload)
 

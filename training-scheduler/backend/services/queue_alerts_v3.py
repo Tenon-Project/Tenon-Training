@@ -14,7 +14,7 @@ from src.plugin_sdk.validation import CONTROL_CHAR_RE
 from ..repositories import QueueEntryRecord, SchedulerDataRepository
 
 
-EVENT_QUEUE_WAIT_OVERDUE = "scheduler.queue.wait_overdue"
+EVENT_QUEUE_WAIT_OVERDUE = "training.scheduler.queue.wait_overdue"
 MAX_QUEUE_WAIT_ALERT_LAST_ERROR_CHARS = 1_000
 MAX_QUEUE_WAIT_ALERT_PAYLOAD_BYTES = 8_192
 

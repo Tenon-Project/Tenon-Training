@@ -179,7 +179,7 @@ def scan_allocation_leaks_handler_v3(plugin: object, value: object) -> dict[str,
         dry_run=dry_run,
     )
     for intent in result.recovery_intents:
-        plugin.publish_event("scheduler.gpu.leak_recovered", {
+        plugin.publish_event("training.scheduler.gpu.leak_recovered", {
             "job_id": intent.job_id,
             "reason": intent.reason,
             "released_allocations": intent.released_allocations,
@@ -205,7 +205,7 @@ def scan_queue_orphans_handler_v3(plugin: object, value: object) -> dict[str, ob
         dry_run=dry_run,
     )
     for intent in result.recovery_intents:
-        plugin.publish_event("scheduler.queue.orphan_recovered", {
+        plugin.publish_event("training.scheduler.queue.orphan_recovered", {
             "entry_id": intent.entry_id,
             "job_id": intent.job_id,
             "previous_state": intent.previous_state,

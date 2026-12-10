@@ -460,11 +460,11 @@ class TrainingCore(PluginService):
                 'training.job.settled',
                 'training.job.diagnosis.updated',
                 'training.job.auto_retry_exhausted',
-                'scheduler.queue.wait_overdue',
-                'scheduler.gang.scheduling_failed',
-                'scheduler.gpu.low_utilization',
-                'scheduler.gpu.low_utilization_recovered',
-                'scheduler.gpu_device.state_changed',
+                'training.scheduler.queue.wait_overdue',
+                'training.scheduler.gang.scheduling_failed',
+                'training.scheduler.gpu.low_utilization',
+                'training.scheduler.gpu.low_utilization_recovered',
+                'training.scheduler.gpu_device.state_changed',
             ):
                 try:
                     self.subscribe_event(

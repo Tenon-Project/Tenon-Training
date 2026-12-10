@@ -85,7 +85,7 @@ class TrainingRunnerDocker(PluginService):
 
     def on_enable(self):
         """启用事件订阅；调度器通过 KIND/manifest 自动发现本 Runner。"""
-        Log.info(f"[{self.plugin_id}] 已启用（监听 scheduler.job.dispatched）")
+        Log.info(f"[{self.plugin_id}] 已启用（监听 training.scheduler.job.dispatched）")
 
     def on_disable(self):
         """停用 Runner；运行时发现会自动排除已卸载插件。"""

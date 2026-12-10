@@ -48,13 +48,13 @@ def _record_observation(event_name: str, payload: Mapping[str, object]) -> None:
 
 
 def on_gpu_allocated(*args, **kwargs):
-    _record_observation('scheduler.gpu.allocated', kwargs or (args[0] if args else {}))
+    _record_observation('training.scheduler.gpu.allocated', kwargs or (args[0] if args else {}))
     return {'observed': True}
 
 
 def on_job_dispatched(*args, **kwargs):
     payload = kwargs or (args[0] if args else {})
-    _record_observation('scheduler.job.dispatched', payload)
+    _record_observation('training.scheduler.job.dispatched', payload)
     return {'observed': True}
 
 
@@ -81,8 +81,8 @@ class SchedulerTerminalReceipt:
 def _terminal_receipt(value: object) -> SchedulerTerminalReceipt:
     if type(value) is not PluginEvent or value.source_plugin != 'training-scheduler':
         raise PermissionError('任务终态事件发布方无效')
-    expected_states = {'scheduler.job.completed': {JobState.COMPLETED},
-        'scheduler.job.failed': {JobState.FAILED, JobState.CANCELLED, JobState.PREEMPTED}}
+    expected_states = {'training.scheduler.job.completed': {JobState.COMPLETED},
+        'training.scheduler.job.failed': {JobState.FAILED, JobState.CANCELLED, JobState.PREEMPTED}}
     if value.name not in expected_states or type(value.data) is not dict:
         raise ValueError('任务终态事件信封无效')
     payload = value.data
@@ -137,14 +137,14 @@ def on_job_terminal(value: PluginEvent) -> dict[str, object]:
 def on_job_cancelled(*args, **kwargs):
     """处理取消请求事件，推进关联的流水线步骤并记录观察。
 
-    此 handler 消费的是 ``scheduler.job.cancel_requested`` 事件
+    此 handler 消费的是 ``training.scheduler.job.cancel_requested`` 事件
     （调度器实际发布的事件名），而非不存在的 ``scheduler.job.cancelled``。
     """
     payload = kwargs or (args[0] if args else {})
     job_id = payload.get('job_id') if isinstance(payload, Mapping) else None
     if job_id:
         _advance_pipeline_if_linked(str(job_id), {**(payload if isinstance(payload, Mapping) else {}), 'state': 'cancelled'})
-    _record_observation('scheduler.job.cancel_requested', payload)
+    _record_observation('training.scheduler.job.cancel_requested', payload)
     return {'observed': True}
 
 

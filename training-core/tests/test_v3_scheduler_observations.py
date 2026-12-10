@@ -50,7 +50,7 @@ def test_v3_scheduler_observation_skips_untraceable_payload(payload) -> None:
     host = _host()
     result = SchedulerObservationV3Service(
         host.context().data, lambda _job_id, _reason: None,
-    ).observe("scheduler.gpu.allocated", payload)
+    ).observe("training.scheduler.gpu.allocated", payload)
     assert result == {"observed": False, "reason": "missing_or_invalid_aggregate"}
     assert host.gateway.declared_v3_models["JobOutboxEvent"].rows == []
 
@@ -61,4 +61,4 @@ def test_v3_scheduler_observation_rejects_oversized_payload() -> None:
     with pytest.raises(ValueError, match="64KiB"):
         SchedulerObservationV3Service(
             _host().context().data, lambda _job_id, _reason: None,
-        ).observe("scheduler.job.completed", {"job_id": JOB_ID, "content": "x" * 70000})
+        ).observe("training.scheduler.job.completed", {"job_id": JOB_ID, "content": "x" * 70000})
