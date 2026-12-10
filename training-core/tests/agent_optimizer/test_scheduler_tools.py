@@ -7,6 +7,12 @@ from unittest.mock import MagicMock
 import pytest
 
 
+def _scheduler_admin(*, granted: bool = True) -> MagicMock:
+    plugin = MagicMock()
+    plugin.host_check_user_permission.return_value = granted
+    return plugin
+
+
 def _plugin_api(monkeypatch) -> MagicMock:
     """替换调度器服务入口，返回可配置 mock 模块命名空间。"""
     from backend.scheduler.services import plugin_apis_v3
@@ -96,9 +102,20 @@ class TestSchedulerReadTools:
 
 class TestSchedulerWriteApproval:
     def _plugin(self) -> MagicMock:
-        plugin = MagicMock()
-        plugin.publish_event = MagicMock()
-        return plugin
+        return _scheduler_admin()
+
+    def test_non_admin_never_requests_approval(self, monkeypatch):
+        from backend.agent_optimizer.adapters import training_write
+
+        request = MagicMock()
+        monkeypatch.setattr('src.plugin_sdk.services.business_approval.request', request)
+        plugin = _scheduler_admin(granted=False)
+        result = training_write.execute_write_operation(
+            'training.requeue_job', {'job_id': 'job-1'},
+            {'user_id': 5, 'is_superuser': True}, plugin,
+        )
+        assert result['error'] == 'scheduler_admin_required'
+        request.assert_not_called()
 
     def test_requeue_requests_approval_with_kind(self, monkeypatch):
         from backend.agent_optimizer.adapters import training_write
@@ -176,6 +193,21 @@ class TestSchedulerWriteApproval:
 
 
 class TestApprovedSchedulerReplay:
+    def test_revoked_permission_blocks_approved_replay(self, monkeypatch):
+        from backend.agent_optimizer.adapters import training_write
+
+        stub = _plugin_api(monkeypatch)
+        plugin = _scheduler_admin(granted=False)
+        result = training_write.execute_approved_operation(
+            plugin, 'training.requeue_job', {'job_id': 'job-1'},
+            {'user_id': 5, 'is_superuser': True},
+        )
+        assert result['error'] == 'scheduler_admin_required'
+        plugin.host_check_user_permission.assert_called_once_with(
+            5, 'plugin.training-core.training.scheduler.admin',
+        )
+        stub.api_queue_requeue.assert_not_called()
+
     def test_requeue_replays_with_admin_actor(self, monkeypatch):
         from backend.agent_optimizer.adapters import training_write
 
@@ -183,7 +215,7 @@ class TestApprovedSchedulerReplay:
         stub.api_queue_requeue.return_value = {'already_done': False}
 
         result = training_write.execute_approved_operation(
-            MagicMock(),
+            _scheduler_admin(),
             'training.requeue_job',
             {'job_id': 'job-1'},
             {'user_id': 5, 'is_superuser': False},
@@ -202,7 +234,7 @@ class TestApprovedSchedulerReplay:
         stub.api_queue_adjust_priority.return_value = {'priority': 10}
 
         result = training_write.execute_approved_operation(
-            MagicMock(),
+            _scheduler_admin(),
             'training.adjust_job_priority',
             {'job_id': 'job-1', 'priority': 10},
             {'user_id': 5},
@@ -220,7 +252,7 @@ class TestApprovedSchedulerReplay:
         stub = _plugin_api(monkeypatch)
 
         result = training_write.execute_approved_operation(
-            MagicMock(),
+            _scheduler_admin(),
             'training.adjust_job_priority',
             {'job_id': 'job-1', 'priority': True},
             {'user_id': 5},
@@ -301,7 +333,7 @@ class TestModuleSpecSchedulerTools:
         ):
             operation = operations[operation_id]
             assert operation.risk_level == 'write'
-            assert operation.required_permission == 'training.agent.iterate'
+            assert operation.required_permission == 'plugin.training-core.training.scheduler.admin'
             assert operation.requires_approval is True
 
     def test_adjust_priority_schema_bounds(self):

@@ -136,7 +136,12 @@ def _request_scheduler_approval(
     actor: dict,
     operation: str,
 ) -> dict:
-    """调度器管理写操作：一律人工审批，审批通过后由 guard 执行器重放。"""
+    """调度器管理写操作：请求人需真实持有调度管理员权限，且一律人工审批。"""
+    from .scheduler import _require_scheduler_admin
+
+    denied = _require_scheduler_admin(plugin, actor)
+    if denied is not None:
+        return denied
     job_id = str(args.get("job_id") or "")
     if not job_id:
         return {"success": False, "error": "missing_job_id"}
@@ -616,7 +621,7 @@ def execute_approved_operation(
         if operation in _SCHEDULER_ADMIN_OPERATIONS:
             from .scheduler import execute_approved_scheduler_operation
 
-            return execute_approved_scheduler_operation(operation, args, actor)
+            return execute_approved_scheduler_operation(plugin, operation, args, actor)
         return {"success": False, "error": f"unknown approved operation: {operation}"}
     except Exception as exc:
         return _api_error(operation, exc)

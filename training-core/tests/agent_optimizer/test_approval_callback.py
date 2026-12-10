@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+
 
 def _context(operation: str, *, args: dict | None = None, actor: dict | None = None):
     from src.plugin_sdk import guard
@@ -91,3 +93,30 @@ def test_executor_fails_closed_when_plugin_unavailable(monkeypatch):
 
     assert result.ok is False
     assert result.detail["error"] == "approved_operation_failed"
+
+
+@pytest.mark.parametrize(("operation", "api_name", "options"), [
+    ("requeue_job", "api_queue_requeue", {}),
+    ("cancel_job", "api_queue_cancel", {}),
+    ("adjust_job_priority", "api_queue_adjust_priority", {"priority": 10}),
+])
+def test_scheduler_executor_rechecks_requester(operation, api_name, options, monkeypatch):
+    from backend.scheduler.services import plugin_apis_v3
+
+    handlers = _handlers()
+    plugin = MagicMock()
+    plugin.host_check_user_permission.side_effect = [True, False]
+    monkeypatch.setattr(handlers, "get_plugin", lambda plugin_id: plugin)
+    api = MagicMock(return_value={"state": "updated"})
+    monkeypatch.setattr(plugin_apis_v3, api_name, api)
+
+    execute = getattr(handlers, f"_execute_{operation}")
+    ctx = _context(operation, args={"job_id": "job-1", **options})
+    assert execute(ctx).ok
+    denied = execute(ctx)
+    assert denied.detail["error"] == "scheduler_admin_required"
+    api.assert_called_once()
+
+    forged = _context(operation, args={"job_id": "job-1", **options}, actor={"user_id": 2})
+    assert execute(forged).detail["error"] == "approved_actor_mismatch"
+    assert plugin.host_check_user_permission.call_count == 2

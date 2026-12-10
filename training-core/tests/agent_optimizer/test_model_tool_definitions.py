@@ -40,4 +40,11 @@ async def test_declared_tools_reach_model_with_approval_and_schema(monkeypatch, 
         assert spec.plugin_id == module.module_id
         if spec.risk_level is RiskLevel.WRITE:
             assert spec.requires_approval is True
-            assert spec.required_permission == "training.agent.iterate"
+            permission = (
+                "training.scheduler.admin"
+                if name in {
+                    "training.requeue_job", "training.cancel_job", "training.adjust_job_priority",
+                }
+                else "training.agent.iterate"
+            )
+            assert spec.required_permission == f"plugin.training-core.{permission}"

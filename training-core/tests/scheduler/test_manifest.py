@@ -25,6 +25,9 @@ PLUGIN_DIR = os.path.dirname(
 )
 PLUGIN_ID = 'training-core'
 
+# 本文件只读清单与 Hook 注册表，不访问数据库；标 unit 后单独运行也无需建库。
+pytestmark = pytest.mark.unit
+
 
 @pytest.fixture(scope='module')
 def manifest():

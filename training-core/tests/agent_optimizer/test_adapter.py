@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from backend.agent_optimizer.adapters.training import execute_operation, _check_project_access
+from backend.agent_optimizer.adapters.training import execute_operation
 
 
 @pytest.fixture
@@ -19,38 +19,16 @@ def mock_plugin(monkeypatch):
 
 @pytest.fixture
 def actor():
-    return {"user_id": 1, "project_id": 10, "is_superuser": False}
+    from src.apps.agent.tools.base import ToolContext
+    from src.apps.agent.tools.plugin_tools import build_hook_payload
+
+    return build_hook_payload("training.list_jobs", {}, ToolContext(user=None, user_id=1))["actor_context"]
 
 
 @pytest.fixture
 def identity():
     """转发给 training-core 的身份载荷：不含本地 project_id。"""
-    return {"user_id": 1, "is_superuser": False}
-
-
-class TestCheckProjectAccess:
-    def test_matching_project_returns_none(self):
-        assert _check_project_access({"project_id": 10}, {"project_id": 10}) is None
-
-    def test_mismatch_returns_error(self):
-        result = _check_project_access({"project_id": 10}, {"project_id": 99})
-        assert result is not None
-        assert result["success"] is False
-        assert result["error"] == "cross_project_access_denied"
-
-    def test_no_project_id_in_args_returns_none(self):
-        # args 未提供 project_id 时不涉及跨项目访问，返回 None
-        assert _check_project_access({}, {"project_id": 10}) is None
-
-    def test_no_project_id_in_context_returns_fail_closed(self):
-        # fail-closed: args 有 project_id 但 context 缺 project_id 时拒绝
-        result = _check_project_access({"project_id": 10}, {})
-        assert result is not None
-        assert result["success"] is False
-        assert result["error"] == "missing_actor_project_context"
-
-    def test_none_project_id_in_args_returns_none(self):
-        assert _check_project_access({"project_id": None}, {"project_id": 10}) is None
+    return {"user_id": 1, "username": "", "is_superuser": False}
 
 
 class TestListProjects:
@@ -75,15 +53,6 @@ class TestListExperiments:
             "training.experiment.list",
             actor_context=identity, project_id=10,
         )
-
-    def test_cross_project_denied(self, mock_plugin, actor):
-        result = execute_operation(
-            "training.list_experiments", {"project_id": 99}, actor, mock_plugin,
-        )
-        assert result["success"] is False
-        assert result["error"] == "cross_project_access_denied"
-        mock_plugin.call_plugin_api.assert_not_called()
-
 
 class TestListJobs:
     def test_basic_call(self, mock_plugin, actor, identity):
@@ -111,14 +80,6 @@ class TestListJobs:
             actor_context=identity,
             filters={"project_id": 10, "state": "running", "experiment_id": 5, "pageSize": 20},
         )
-
-    def test_cross_project_denied(self, mock_plugin, actor):
-        result = execute_operation(
-            "training.list_jobs", {"project_id": 99}, actor, mock_plugin,
-        )
-        assert result["success"] is False
-        assert result["error"] == "cross_project_access_denied"
-
 
 class TestDescribeJob:
     def test_returns_job(self, mock_plugin, actor, identity):
@@ -202,12 +163,13 @@ class TestGetBudget:
             actor_context=identity, project_id=10,
         )
 
-    def test_cross_project_denied(self, mock_plugin, actor):
-        result = execute_operation(
-            "training.get_budget", {"project_id": 99}, actor, mock_plugin,
-        )
-        assert result["success"] is False
-        assert result["error"] == "cross_project_access_denied"
+@pytest.mark.parametrize("operation", ("list_experiments", "list_jobs", "get_budget"))
+def test_downstream_project_denial_does_not_expose_data(mock_plugin, actor, operation):
+    mock_plugin.call_plugin_api.side_effect = PermissionError("项目访问被拒绝")
+    result = execute_operation(f"training.{operation}", {"project_id": 99}, actor, mock_plugin)
+    assert result["success"] is False
+    assert result["error"] == "training_core_error"
+    mock_plugin.call_plugin_api.assert_called_once()
 
 
 class TestAdapterErrorHandling:

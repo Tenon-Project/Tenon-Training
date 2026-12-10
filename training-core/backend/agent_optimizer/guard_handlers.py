@@ -1,4 +1,4 @@
-"""training-agent-optimizer 审批写入的 Guard 执行器。
+"""训练 Agent 审批写入的 Guard 执行器。
 
 审批通过后由 Guard outbox 直接调用；执行器复用插件内已有的重放函数，
 不再依赖周期任务轮询已批准记录。
@@ -25,11 +25,17 @@ def _execute(ctx: guard.ExecuteContext, operation: str) -> guard.ExecuteResult:
         context = _context(ctx)
         args = context.get("args")
         actor = context.get("actor_context")
+        if not isinstance(actor, Mapping) or type(ctx.actor_user_id) is not int or actor.get("user_id") != ctx.actor_user_id:
+            return guard.ExecuteResult(
+                ok=False,
+                status="failed",
+                detail={"error": "approved_actor_mismatch"},
+            )
         result = execute_approved_operation(
             plugin,
             operation,
             dict(args) if isinstance(args, Mapping) else {},
-            dict(actor) if isinstance(actor, Mapping) else {},
+            dict(actor),
         )
     except Exception as exc:
         return guard.ExecuteResult(

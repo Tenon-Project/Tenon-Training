@@ -86,6 +86,14 @@ def _ensure_training_core_loaded() -> None:
         raise RuntimeError('training-core runtime failed to load')
 
 
+def _ensure_training_core_runtime_if_missing() -> None:
+    """只在插件运行时缺失时重载（会话级加载一次，避免每用例卸载重载的开销）。"""
+    from src.apps.plugin.core.manager import plugin_manager
+
+    if plugin_manager.registry.get_plugin('training-core') is None:
+        _ensure_training_core_loaded()
+
+
 def _scheduler_service_module() -> ModuleType:
     """返回宿主已加载的调度器服务模块实例。
 
@@ -104,22 +112,6 @@ def _scheduler_service_module() -> ModuleType:
     )
 
 
-@pytest.fixture(scope='session')
-def django_db_setup(django_db_setup, django_db_blocker):
-    with django_db_blocker.unblock():
-        try:
-            _seed_core_plugin_row()
-            _ensure_training_core_loaded()
-        finally:
-            # 插件加载会在连接上留下未结束的事务/游标；session 级 fixture 若
-            # 直接返回，后续 transaction=True 测试写宿主表（如 node_base_info）
-            # 会撞上 "database table is locked"。这里显式归还连接。
-            from django.db import connections
-
-            for alias in list(connections):
-                connections[alias].close()
-
-
 @pytest.fixture(autouse=True)
 def _ensure_scheduler_test_environment(request):
     """Refresh the plugin row and isolate scheduler tables around each DB test."""
@@ -128,8 +120,12 @@ def _ensure_scheduler_test_environment(request):
     if request.node.get_closest_marker("unit") is not None:
         yield
         return
+    # 父级 conftest 的会话夹具依赖 pytest-django 的 django_db_setup（先建库/迁移
+    # 再补齐动态表）；这里显式 request，单独运行本目录用例时也不会缺表。
+    request.getfixturevalue("_training_core_db_provisioning")
     request.getfixturevalue("transactional_db")
     _seed_core_plugin_row()
+    _ensure_training_core_runtime_if_missing()
     _delete_scheduler_rows()
     yield
     _delete_scheduler_rows()

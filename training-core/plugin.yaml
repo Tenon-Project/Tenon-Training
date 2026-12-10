@@ -11,12 +11,19 @@ test_placement: plugin_only
 # 退役插件接替声明：原 training-scheduler / training-agent-optimizer 于 2026-12
 # 并入本插件。宿主在启动同步时按此声明执行一次性、幂等的升级清理（旧表搬数、
 # 权限节点与 Guard kind 前缀改写、Agent 工具模块行清理、旧插件行删除）。
+agent_tools:
+- module_id: training-core
+  hook_name: invoke_operation
+  provider: build_agent_tool_module
 retired_plugin_contracts:
 - retired_plugin_ids:
   - training-scheduler
   legacy_table_prefixes:
   - old: plugin_training_scheduler_
     new: plugin_training_core_
+  legacy_secret_ref_columns:
+  - table: gang_rendezvous_secret_binding
+    column: secret_ref
   permission_node_prefix_rewrites:
   - old: plugin.training-scheduler.
     new: plugin.training-core.
@@ -145,10 +152,6 @@ system_services:
     purpose:
       zh-CN: 向宿主 Agent 注册训练观察、调度查看与审批门控写入工具
       en: Register training observation, scheduler inspection and approval-gated write tools with host Agent
-  - operation: module.unregister
-    purpose:
-      zh-CN: 从宿主 Agent 注销本插件的工具模块
-      en: Unregister this plugin's tool module from host Agent
   users:
   - operation: account_status.read
     purpose:
@@ -1433,23 +1436,6 @@ cache_namespaces:
   max_value_bytes: 8
   loss_tolerance: acceptable
   recovery: rebuild_immutable_browser_index_after_lease_expiry_or_cache_loss
-  sensitive: false
-- name: tensorboard_scan
-  operations:
-  - get
-  - set
-  key_fields:
-  - name: job_id
-    type: str
-    max_length: 128
-  - name: node_uuid
-    type: str
-    max_length: 128
-  default_ttl_seconds: 86400
-  max_ttl_seconds: 86400
-  max_value_bytes: 128
-  loss_tolerance: acceptable
-  recovery: rescan_from_start
   sensitive: false
 - name: notification_rate_limit
   operations:

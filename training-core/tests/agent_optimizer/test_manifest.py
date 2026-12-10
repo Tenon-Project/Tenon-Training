@@ -93,22 +93,12 @@ class TestManifestPermissions:
         missing = expected - permission_names
         assert not missing, f"manifest missing permissions: {sorted(missing)}"
 
-    def test_tensorboard_cursor_uses_declared_cache_namespace(self, manifest):
-        namespaces = {item["name"]: item for item in manifest["cache_namespaces"]}
-        assert namespaces["tensorboard_scan"] == {
-            "name": "tensorboard_scan",
-            "operations": ["get", "set"],
-            "key_fields": [
-                {"name": "job_id", "type": "str", "max_length": 128},
-                {"name": "node_uuid", "type": "str", "max_length": 128},
-            ],
-            "default_ttl_seconds": 86_400,
-            "max_ttl_seconds": 86_400,
-            "max_value_bytes": 128,
-            "loss_tolerance": "acceptable",
-            "recovery": "rescan_from_start",
-            "sensitive": False,
-        }
+    def test_tensorboard_scan_has_one_schedule(self, manifest):
+        tasks = [
+            item["task_type"] for item in manifest["scheduler_jobs"]
+            if "tensorboard" in item["task_type"] and "scan" in item["task_type"]
+        ]
+        assert tasks == ["training_core.tensorboard_scan"]
 
     def test_permission_items_present(self, manifest):
         perm_codes = {item["permission"] for item in manifest["permission_items"]}

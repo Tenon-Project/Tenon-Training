@@ -106,7 +106,7 @@ def test_queue_entry_dispatch_index_present():
     """
     QueueEntry = _model('QueueEntry')
     index_names = {idx.name for idx in QueueEntry._meta.indexes}
-    assert 'ts_queue_dispatch_idx' in index_names
+    assert 'tc_queue_dispatch_idx' in index_names
 
 
 def test_dynamic_queue_entry_model_matches_runtime_projection_fields():
@@ -122,7 +122,7 @@ def test_gpu_allocation_partial_unique_constraint_present():
     enforcement is covered in ``test_allocation_uniqueness``."""
     GpuAllocation = _model('GpuAllocation')
     constraint_names = {c.name for c in GpuAllocation._meta.constraints}
-    assert 'ts_alloc_uniq_active_per_slice' in constraint_names
+    assert 'tc_alloc_uniq_active_per_slice' in constraint_names
 
 
 @pytest.mark.django_db

@@ -125,6 +125,21 @@ def test_v3_tensorboard_scan_is_replay_safe_and_tolerates_one_unavailable_node()
     assert plugin.host_request_node_artifact_upload.call_count == 2
 
 
+def test_tensorboard_scan_skips_nodes_with_no_new_event_files() -> None:
+    """仅扫描输出了新事件文件的节点会提交上传。"""
+    host = _host()
+    nodes = (str(uuid4()), str(uuid4()))
+    _job(host, nodes=nodes)
+    plugin = _plugin()
+
+    assert _service(host, plugin).scan({}) == {
+        "scanned": 2, "uploaded": 0, "skipped": 0, "errors": 0,
+    }
+    assert tuple(call.kwargs["node_uuid"] for call in plugin.host_execute_command_on_node.call_args_list) == nodes
+    assert all("-newer" in call.kwargs["shell"] for call in plugin.host_execute_command_on_node.call_args_list)
+    plugin.host_request_node_artifact_upload.assert_not_called()
+
+
 def test_v3_tensorboard_scan_rejects_payload_and_unbounded_snapshot_before_side_effects() -> None:
     host = _host()
     plugin = _plugin()

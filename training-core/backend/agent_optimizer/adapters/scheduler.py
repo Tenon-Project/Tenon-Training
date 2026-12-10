@@ -5,7 +5,7 @@
 
 信任边界：
 - 工具级授权由宿主 Agent 工具门完成（只读要求 ``plugin.training-core.training.scheduler.read``，
-  写操作要求 ``training.agent.iterate`` 且必须经人工审批）；
+  写操作要求调度管理员权限且必须经过审批）；
 - 数据面授权由调度器自带逻辑执行：队列按项目成员关系过滤、库存按可见节点
   裁剪、管理写操作要求管理员权限。这里仅在进程内补齐调度器本地权限码，
   与 HTTP facade 的前缀→本地码投影是同一策略。
@@ -14,17 +14,22 @@
 from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Protocol
 
 from src.plugin_sdk import Log
 
 from ...dtos import OBSERVER_INTERNAL_IDENTITY
+from ..operations import SCHEDULER_ADMIN_PERMISSION
 
 READ_PERMISSION = 'training.scheduler.read'
 ADMIN_PERMISSION = 'training.scheduler.admin'
 
+class SchedulerPermissionChecker(Protocol):
+    def host_check_user_permission(self, user_id: int, permission_code: str) -> bool: ...
 
-def _jsonable(value: Any) -> Any:
+
+def _jsonable(value: object) -> object:
     """把 DTO / 容器转换为宿主 Agent 可序列化的纯 JSON 结构。"""
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
@@ -58,7 +63,34 @@ def _scheduler_actor(actor_context: object, *, permission: str) -> dict[str, obj
     return actor
 
 
-def execute_scheduler_read(operation_id: str, args: dict, actor_context: object) -> dict:
+def _require_scheduler_admin(
+    plugin: SchedulerPermissionChecker, actor_context: object,
+) -> dict[str, object] | None:
+    """调度管理写操作的请求人与重放者都必须真实持有调度管理员权限。
+
+    宿主 Agent 工具门会按 ``required_permission`` 在请求时拦截；这里在请求与
+    guard 重放两处再做一次纵深校验，避免只有审批、没有管理员身份的执行。
+    通过返回 None，否则返回错误结构。
+    """
+    source = actor_context if isinstance(actor_context, Mapping) else {}
+    user_id = source.get('user_id')
+    if type(user_id) is not int or user_id <= 0:
+        return {'success': False, 'error': 'invalid_actor_context'}
+    try:
+        granted = plugin.host_check_user_permission(user_id, SCHEDULER_ADMIN_PERMISSION)
+    except Exception as exc:
+        Log.warning(f'[training-core/agent-optimizer] 调度管理员校验失败: {exc}')
+        return {'success': False, 'error': 'scheduler_admin_check_failed'}
+    if granted is not True:
+        return {'success': False, 'error': 'scheduler_admin_required'}
+    return None
+
+
+def execute_scheduler_read(
+    operation_id: str,
+    args: dict[str, object],
+    actor_context: object,
+) -> dict[str, object]:
     """执行调度器域只读工具。"""
     try:
         actor = _scheduler_actor(actor_context, permission=READ_PERMISSION)
@@ -90,12 +122,17 @@ def execute_scheduler_read(operation_id: str, args: dict, actor_context: object)
 
 
 def execute_approved_scheduler_operation(
+    plugin: SchedulerPermissionChecker,
     operation: str,
-    args: dict,
+    args: dict[str, object],
     actor_context: object,
-) -> dict:
-    """审批通过后重放调度器管理写操作。"""
+) -> dict[str, object]:
+    """审批通过后重放调度器管理写操作（重放前再次校验管理员身份）。"""
+    denied = _require_scheduler_admin(plugin, actor_context)
+    if denied is not None:
+        return denied
     actor = _scheduler_actor(actor_context, permission=ADMIN_PERMISSION)
+    actor['is_superuser'] = False
     from ...scheduler.services.plugin_apis_v3 import (
         api_queue_adjust_priority,
         api_queue_cancel,

@@ -143,18 +143,52 @@ def _bind_test_backend_to_loaded_plugin():
     return backend, previous, bind_context(sdk_context)
 
 
-@pytest.fixture(scope='session')
-def django_db_setup(django_db_setup, django_db_blocker):
-    """Create training-core's dynamic tables once, outside any test transaction.
+def _session_requires_database(items) -> bool:
+    """本测试树存在非 unit 用例时视为需要数据库（非 unit 用例夹具会读写插件行）。"""
+    return any(item.get_closest_marker('unit') is None for item in items)
 
-    pytest-django runs ``django_db_setup`` as the single session-level database
-    setup step that persists across the whole session (unlike a session-scoped
-    ``django_db`` fixture, whose DDL gets rolled back by per-test transactions).
+
+@pytest.fixture(scope='session', autouse=True)
+def _training_core_db_provisioning(request, django_db_blocker):
+    """在会话开始时（任何测试事务之前）建库/迁移并补齐 training-core 动态表。
+
+    不能直接覆写 ``django_db_setup``：同名 fixture 在本级无法再取到
+    pytest-django 的原始实现（参数会被解析成 ``None``），单独运行本目录测试
+    时迁移不会执行。也不能等首个用例惰性触发：那时 transaction 已开启，
+    SQLite 拒绝在事务内改 schema。因此用会话级 autouse 夹具，先显式
+    request 原始 ``django_db_setup`` 完成建库/迁移，再物化动态表。
     """
+    if not _session_requires_database(request.session.items):
+        yield
+        return
+    request.getfixturevalue('django_db_setup')
     manifest = _manifest()
+    owned_database = None
     with django_db_blocker.unblock():
+        from django.db import connection
+
+        if 'plugin' not in set(connection.introspection.table_names()):
+            # pytest-django 只按 session.items 里的 django_db 标记/fixture 名
+            # 决定建库；本树存在仅经夹具 getfixturevalue 用库的非 unit 用例，
+            # 此时 aliases 为空、迁移不会执行。这里按同一套已生效的测试库配置
+            # 自行建库，并由本夹具在会话结束时销毁。
+            from django.test.utils import setup_databases
+
+            owned_database = setup_databases(verbosity=0, interactive=False, keepdb=False)
         _seed_plugin_row(manifest)
         _ensure_training_core_tables(manifest)
+    # 插件加载会在连接上留下未结束的事务/游标；显式归还连接，避免后续
+    # transaction=True 测试写宿主表时撞 "database table is locked"。
+    from django.db import connections
+
+    for alias in list(connections):
+        connections[alias].close()
+    yield
+    if owned_database is not None:
+        from django.test.utils import teardown_databases
+
+        with django_db_blocker.unblock():
+            teardown_databases(owned_database, verbosity=0)
 
 
 @pytest.fixture(autouse=True)
@@ -169,6 +203,7 @@ def _ensure_training_core_plugin_row(request):
     if request.node.get_closest_marker('django_db') is None:
         yield
         return
+    request.getfixturevalue('_training_core_db_provisioning')
     manifest = _manifest()
     _seed_plugin_row(manifest)
     _ensure_training_core_runtime(manifest)

@@ -190,12 +190,19 @@ def on_runner_artifact_ready(event):
 class TrainingCore(PluginService):
     plugin_id = 'training-core'
     plugin_name = 'Training Core'
-    version = '0.1.0'
+    version = '0.3.0'
     author = 'Tenon'
-    description = '训练任务核心：项目、实验、任务、数据集、环境管理'
+    description = '训练项目、实验、任务、数据集、环境、调度与 Agent 工具'
 
     def __init__(self, plugin_id: str = ''):
         super().__init__(plugin_id)
+
+    def resolve_handler(self, handler_name: str):
+        if handler_name == "build_agent_tool_module":
+            from .agent_optimizer.operations import build_module_spec
+
+            return build_module_spec
+        return super().resolve_handler(handler_name)
 
     def on_load(self):
         global _plugin_instance
@@ -207,26 +214,11 @@ class TrainingCore(PluginService):
         self._subscribe_training_notifications()
 
     def on_enable(self):
-        """启用后向宿主 Agent 注册训练工具模块（原 optimizer 插件工具）。"""
         Log.info(f"[{self.plugin_id}] 已启用")
-        try:
-            from .agent_optimizer.operations import build_module_spec
-
-            self.ctx.agent_tools.register(build_module_spec())
-            Log.info(f"[{self.plugin_id}] registered Agent tool module")
-        except Exception as exc:
-            # Agent 集成失败不应阻断插件自身能力。
-            Log.warning(f"[{self.plugin_id}] Agent tool module registration failed: {exc}")
 
     def on_disable(self):
         Log.info(f"[{self.plugin_id}] 已禁用")
         self._clear_publishers()
-        try:
-            from .agent_optimizer.definitions import MODULE_ID
-
-            self.ctx.agent_tools.unregister(MODULE_ID)
-        except Exception as exc:
-            Log.warning(f"[{self.plugin_id}] Agent tool module unregister failed: {exc}")
 
     def on_unload(self):
         global _plugin_instance
@@ -490,13 +482,6 @@ class TrainingCore(PluginService):
                 self.host_register_worker_handler(
                     'training_core.scheduler_apply_runner_running',
                     _apply_runner_running_shim,
-                )
-                # Agent 优化器并入 core（2026-12）：TensorBoard 事件扫描周期任务
-                from .agent_optimizer.services.tensorboard_scan import tensorboard_scan_handler
-
-                self.host_register_worker_handler(
-                    'training_core.agent_optimizer_tensorboard_scan',
-                    tensorboard_scan_handler,
                 )
             except PermissionError as exc:
                 Log.warning(f"[{self.plugin_id}] worker handler 注册被拒：{exc}")

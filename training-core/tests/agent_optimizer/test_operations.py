@@ -70,7 +70,7 @@ class TestPhase1aSecurityProperties:
         }:
             assert spec["required_permission"] == "plugin.training-core.training.scheduler.read"
         else:
-            assert spec["required_permission"] == "training.agent.observe"
+            assert spec["required_permission"] == "plugin.training-core.training.agent.observe"
 
 
 class TestPhase1bSecurityProperties:
@@ -88,7 +88,7 @@ class TestPhase1bSecurityProperties:
 
     @pytest.mark.parametrize("spec", ALL_PHASE_1B_SPECS, ids=lambda s: s["operation_id"])
     def test_required_permission_is_iterate(self, spec):
-        assert spec["required_permission"] == "training.agent.iterate"
+        assert spec["required_permission"] == "plugin.training-core.training.agent.iterate"
 
 
 class TestPhase4AnalysisSecurityProperties:
@@ -102,7 +102,7 @@ class TestPhase4AnalysisSecurityProperties:
 
     @pytest.mark.parametrize("spec", ALL_PHASE_4_ANALYSIS_SPECS, ids=lambda s: s["operation_id"])
     def test_required_permission_is_observe(self, spec):
-        assert spec["required_permission"] == "training.agent.observe"
+        assert spec["required_permission"] == "plugin.training-core.training.agent.observe"
 
 
 class TestPhase4WriteSecurityProperties:
@@ -116,7 +116,7 @@ class TestPhase4WriteSecurityProperties:
 
     @pytest.mark.parametrize("spec", ALL_PHASE_4_WRITE_SPECS, ids=lambda s: s["operation_id"])
     def test_required_permission_is_iterate(self, spec):
-        assert spec["required_permission"] == "training.agent.iterate"
+        assert spec["required_permission"] == "plugin.training-core.training.agent.iterate"
 
 
 class TestSpecCompleteness:

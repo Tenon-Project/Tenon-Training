@@ -4,7 +4,6 @@ import socket
 import subprocess
 import time
 import urllib.request
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -16,26 +15,26 @@ from test_http_api import _seed_enabled_plugin, _token_with_permissions, _user
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.skipif(os.getenv('TRAINING_PLACEMENT_BROWSER') != '1', reason='需要本地 Chromium 和 Vite')
 def test_cpu_and_distributed_placement_in_the_browser(request, settings):
-    from src.apps.group.manager.models import GroupAccessPolicy, NodeGroupMembership, Node_Group
+    from src.apps.group.manager.models import NodeGroupMembership, Node_Group
     from src.apps.install.api.install_state import mark_system_installed
     from src.apps.node_manager.models import Node, Node_BaseInfo, NodeInventorySnapshot
+    from src.apps.permission_manager.models import ResourceGrant
     from src.apps.plugin.core.database import PluginModelRegistry
     from src.util.passwordUtils import encrypt_password
 
     settings.STATIC_URL = '/static/'
-    settings.CACHES = {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}}
     settings.CHANNEL_LAYERS = {'default': {'BACKEND': 'channels.layers.InMemoryChannelLayer'}}
     live_server = request.getfixturevalue('live_server')
     _seed_enabled_plugin()
     mark_system_installed()
     username = 'placement-browser'
     password = uuid4().hex
-    _token_with_permissions(username, tuple(
+    _token_with_permissions(username, ('node.view', *(
         f'plugin.training-core.{permission}' for permission in (
             'project.read', 'experiment.read', 'job.read', 'job.submit', 'dataset.read',
             'env.read', 'code.read', 'repo.read', 'secret.read', 'training.scheduler.capacity.read',
         )
-    ))
+    )))
     user = _user(username)
     user.password, user.passwordSalt = encrypt_password(password)
     user.isNewUser = False
@@ -47,7 +46,10 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings):
         node=node, request_id=uuid4(), content_sha256='a' * 64, inventory={'cpu': {'model': 'Acceptance CPU'}},
     )
     NodeGroupMembership.objects.create(node=node, group=group)
-    GroupAccessPolicy.objects.create(group=group, user=user)
+    ResourceGrant.objects.create(
+        principal_type='user', principal_id=user.pk, scope_type='node_group',
+        scope_id=str(group.id), effect='allow', permission_codes=['node.view'],
+    )
     second = Node.objects.create(name='第二验收节点', token_hash=uuid4().hex, token_salt=uuid4().hex)
     Node_BaseInfo.objects.create(node=second, online=True, processor_count=16, memory_total=64 * 1024**3)
     NodeGroupMembership.objects.create(node=second, group=group)
@@ -80,7 +82,7 @@ def test_cpu_and_distributed_placement_in_the_browser(request, settings):
     with socket.socket() as address:
         address.bind(('127.0.0.1', 0))
         port = address.getsockname()[1]
-    frontend = Path(__file__).resolve().parents[4] / 'web_develop'
+    frontend = settings.BASE_DIR / 'web_develop'
     environment = {
         **os.environ, 'VITE_API_PROXY_TARGET': live_server.url,
         'PLACEMENT_BROWSER_FIXTURE': json.dumps({

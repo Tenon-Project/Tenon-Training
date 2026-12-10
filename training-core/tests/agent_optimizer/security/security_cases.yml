@@ -4,8 +4,14 @@ mappings:
     surfaces: [plugin, api, audit]
     entrypoints:
       - plugins/training-core/backend/agent_optimizer/adapters/training_write.py
-      - plugins/training-core/backend/agent_optimizer/adapters/scheduler.py
-      - plugins/training-core/backend/agent_optimizer/services/approval_callback.py
+      - plugins/training-core/backend/agent_optimizer/guard_handlers.py
       - plugins/training-core/backend/agent_optimizer/operations.py
     attack_types: [privilege_escalation, idor, authorization, replay, validation]
+    matrix_refs: [training_agent.approval_gated_resource_writes]
+  - test_id: plugins.training-core.tests.agent_optimizer.test_scheduler_tools
+    surfaces: [plugin, api, authorization]
+    entrypoints:
+      - plugins/training-core/backend/agent_optimizer/adapters/scheduler.py
+      - plugins/training-core/backend/agent_optimizer/guard_handlers.py
+    attack_types: [privilege_escalation, replay, validation]
     matrix_refs: [training_agent.approval_gated_resource_writes]

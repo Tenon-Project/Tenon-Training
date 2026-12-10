@@ -25,7 +25,6 @@ class PluginApiRegistrationTests(TestCase):
     """
 
     PLUGIN_PATHS: dict[str, str] = {
-        "training-agent-optimizer": "training/training-agent-optimizer/backend",
         "training-runner-docker": "training/training-runner-docker/backend",
         "training-runner-venv": "training/training-runner-venv/backend",
     }
@@ -36,6 +35,7 @@ class PluginApiRegistrationTests(TestCase):
         "training/training-core/backend/scheduler/hooks.py",
     )
     TRAINING_CORE_SCHEDULER_DIR = "training/training-core/backend/scheduler"
+    TRAINING_CORE_AGENT_DIR = "training/training-core/backend/agent_optimizer"
     TRAINING_CORE_SCHEDULER_REGISTRY = "training/training-core/backend/inprocess_api.py"
 
     @classmethod
@@ -117,21 +117,19 @@ class PluginApiRegistrationTests(TestCase):
         return names
 
     @classmethod
-    def _inprocess_core_calls(cls) -> set[str]:
-        """扫描调度器子包中的 ``call_training_core("training.x", ...)`` 调用。"""
-        scheduler_dir = cls._root() / cls.TRAINING_CORE_SCHEDULER_DIR
+    def _inprocess_core_calls(cls, directory: str, names: tuple[str, ...]) -> set[str]:
         called: set[str] = set()
-        pattern = r'call_training_core\(\s*["\'](training\.[^"\']+)["\']'
-        for root, _, files in os.walk(scheduler_dir):
-            for file in files:
-                if not file.endswith(".py"):
+        for path in (cls._root() / directory).rglob("*.py"):
+            parsed = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(parsed):
+                if not isinstance(node, ast.Call) or not node.args:
                     continue
-                path = os.path.join(root, file)
-                try:
-                    content = Path(path).read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                called.update(re.findall(pattern, content))
+                name = node.func.id if isinstance(node.func, ast.Name) else (
+                    node.func.attr if isinstance(node.func, ast.Attribute) else ""
+                )
+                argument = node.args[0]
+                if name in names and isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                    called.add(argument.value)
         return called
 
     def test_training_core_plugin_apis_are_declared(self) -> None:
@@ -151,7 +149,7 @@ class PluginApiRegistrationTests(TestCase):
     def test_scheduler_inprocess_core_calls_are_registered(self) -> None:
         """调度器子包的进程内 core 调用必须命中显式注册表。"""
         registry = self._inprocess_core_registry()
-        called = self._inprocess_core_calls()
+        called = self._inprocess_core_calls(self.TRAINING_CORE_SCHEDULER_DIR, ("call_training_core",))
         self.assertTrue(called, "调度器子包未找到 call_training_core 调用")
         missing = called - registry
         if missing:
@@ -159,23 +157,10 @@ class PluginApiRegistrationTests(TestCase):
                 f"调度器子包调用了未注册的 training-core 内部 API: {', '.join(sorted(missing))}"
             )
 
-    def test_training_agent_optimizer_calls_have_declarations(self) -> None:
-        """training-agent-optimizer 调用的 training-core API 都有声明。"""
-        agent_dir = self._root() / self.PLUGIN_PATHS["training-agent-optimizer"]
-        if not agent_dir.exists():
-            self.skipTest(f"{agent_dir} 不存在")
-        declared, _location = self._declared_core_apis()
-
-        calls = self._extract_plugin_api_calls(str(agent_dir))
-        called_from_agent = calls.get("training-core", set())
-
-        missing = called_from_agent - declared
-        if missing:
-            missing_list = ", ".join(sorted(missing))
-            self.fail(
-                f"training-agent-optimizer 调用了以下 training-core API，"
-                f"但 training-core 未声明对应的 @plugin_api: {missing_list}"
-            )
+    def test_agent_inprocess_core_calls_are_registered(self) -> None:
+        called = self._inprocess_core_calls(self.TRAINING_CORE_AGENT_DIR, ("call_core_api", "_call_core"))
+        self.assertTrue(called, "Agent 工具子包未找到进程内 core 调用")
+        self.assertEqual(called - self._inprocess_core_registry(), set())
 
     def test_all_plugin_api_calls_have_declarations(self) -> None:
         """所有插件调用的 training-core API 都有声明。"""
@@ -203,7 +188,8 @@ class PluginApiRegistrationTests(TestCase):
         有些 API 是公开接口，供外部使用。
         """
         declared, _location = self._declared_core_apis()
-        all_called = self._inprocess_core_calls()
+        all_called = self._inprocess_core_calls(self.TRAINING_CORE_SCHEDULER_DIR, ("call_training_core",))
+        all_called.update(self._inprocess_core_calls(self.TRAINING_CORE_AGENT_DIR, ("call_core_api", "_call_core")))
 
         for plugin_dir in self.PLUGIN_PATHS.values():
             plugin_path = self._root() / plugin_dir

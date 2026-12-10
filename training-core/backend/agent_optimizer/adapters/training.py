@@ -1,22 +1,18 @@
 """只读适配器：将只读操作 ID 路由到 training-core plugin_apis。
 
-每个接受 project_id 的操作都会与 actor_context["project_id"] 比对以防止
-跨项目 IDOR。对于不接受 project_id 的操作（describe_job / get_job_metrics /
-get_job_gpu_series），依赖 training-core 下游做项目成员资格校验，本层不再
-重复，但会在审计中记录 job_id 访问。
-
-安全策略：当 actor_context 缺失 project_id 时采用 fail-closed（拒绝），
-而非静默放行——避免上游漏传 project_id 导致跨项目保护失效。
+项目级只读操作（list_experiments / list_jobs / get_budget）把 ``project_id``
+透传给下游服务，由 ``training-core`` 的 ProjectAccessRepository 按最终用户
+做成员资格校验（list_jobs 还按可见项目裁剪）；本层不持有项目上下文，也不
+重复实现跨项目校验。describe_job / metrics / gpu_series 同样依赖下游对
+job_id 所属项目的成员校验与 IDOR 拒绝。
 """
 
 from __future__ import annotations
 
-from typing import Any
-
 from src.plugin_sdk import Log
 
 
-def _call_core(api_name: str, /, **kwargs):
+def _call_core(api_name: str, /, **kwargs: object) -> object:
     """进程内调用 core 领域 API（原跨插件 call_plugin_api 通道）。
 
     函数内导入：插件测试按 ``backend.inprocess_api.call_core_api`` 注入假实现，
@@ -27,54 +23,21 @@ def _call_core(api_name: str, /, **kwargs):
     return call_core_api(api_name, **kwargs)
 
 
-def _check_project_access(
-    args: dict,
-    actor_context: dict,
-    *,
-    project_id_key: str = "project_id",
-) -> dict | None:
-    """args.project_id 与 actor_context.project_id 不匹配时返回错误 dict。
-
-    安全策略（fail-closed）：
-    - 当 args 提供了 project_id 但 actor_context 缺失 project_id 时，拒绝
-      而非放行，避免上游漏传导致跨项目 IDOR。
-    - 当 args 未提供 project_id 时返回 None（不涉及跨项目访问）。
-
-    返回 None 表示访问通过。
-    """
-    req_project_id = str(args.get(project_id_key) or '')
-    ctx_project_id = str((actor_context or {}).get("project_id") or '')
-    if req_project_id:
-        if not ctx_project_id:
-            # fail-closed：上下文缺失 project_id 时拒绝，而非放行
-            return {
-                "success": False,
-                "error": "missing_actor_project_context",
-                "message": "actor_context 缺少 project_id，拒绝跨项目访问",
-            }
-        if req_project_id != ctx_project_id:
-            return {"success": False, "error": "cross_project_access_denied"}
-    return None
-
-
-def _api_error(operation_id: str, exc: Exception) -> dict:
-    Log.warning(f"[training-agent-optimizer] {operation_id} failed: {exc}")
+def _api_error(operation_id: str, exc: Exception) -> dict[str, object]:
+    Log.warning(f"[training-core/agent-optimizer] {operation_id} failed: {exc}")
     return {"success": False, "error": "training_core_error", "detail": str(exc)}
 
 
-# 本插件自身仍需要 project_id 做跨项目校验；下游 training-core 的身份载荷
-# 只接受纯身份字段（allowed_tools、permission_codes 等是 agent-core 的本地
-# 策略事实，转发过去会被判为非法身份载荷并让整条调用失败）。
+# 转发给下游 training-core 的身份载荷只接受纯身份字段：allowed_tools、
+# permission_codes 等项目上下文以外的策略事实会被判为非法身份载荷。
 _LOCAL_CONTEXT_FIELDS = ('user_id', 'username', 'is_superuser',
-                         'service_caller_plugin_id', 'project_id')
+                         'service_caller_plugin_id')
 
 
-def _resolve_actor(actor_context: Any) -> dict:
-    """收敛上游 actor_context：保留身份字段与本插件校验所需的 project_id。
+def _resolve_actor(actor_context: object) -> dict[str, object]:
+    """收敛上游 actor_context，只保留宿主已核实的身份字段。
 
-    非 dict 时返回空 dict（仅用于不依赖 actor 字段的兜底路径，调用方仍需做
-    权限校验）。收敛不会放宽授权：``_check_project_access`` 仍会比对
-    project_id，下游也仍会独立核对最终用户身份。
+    非 dict 时返回空 dict；下游服务仍会独立核对最终用户身份与资源归属。
     """
     if not isinstance(actor_context, dict):
         return {}
@@ -85,33 +48,33 @@ def _resolve_actor(actor_context: Any) -> dict:
     }
 
 
-def _identity_payload(actor: dict) -> dict:
+def _identity_payload(actor: dict[str, object]) -> dict[str, object]:
     """只保留跨插件身份字段：下游身份载荷不接受额外的本地策略键。"""
     return {
         key: actor[key]
         for key in _LOCAL_CONTEXT_FIELDS
-        if key in actor and key != 'project_id'
+        if key in actor
     }
 
 
 def execute_operation(
     operation_id: str,
-    args: dict,
-    actor_context: Any,
-    plugin: Any,
-) -> dict:
+    args: dict[str, object],
+    actor_context: object,
+    plugin: object,
+) -> dict[str, object]:
     """通过 training-core plugin_api 执行只读训练操作。
 
     Parameters
     ----------
-    operation_id : str
+    operation_id:
         PHASE_1A_READONLY_OPERATIONS 中的一个。
-    args : dict
+    args:
         来自 Agent 工具调用的已校验参数。
-    actor_context : dict
-        来自 agent-core 的冻结上下文（user_id, project_id, permission_codes 等）。
-    plugin : PluginService
-        training-agent-optimizer 插件实例，用于调用 plugin API。
+    actor_context:
+        来自宿主的冻结上下文（仅 user_id/username/is_superuser）。
+    plugin:
+        training-core 插件实例（保留以兼容调用约定）。
     """
     actor = _resolve_actor(actor_context)
 
@@ -135,7 +98,7 @@ def execute_operation(
         return _api_error(operation_id, exc)
 
 
-def _list_projects(plugin: Any, actor: dict) -> dict:
+def _list_projects(plugin: object, actor: dict[str, object]) -> dict[str, object]:
     result = _call_core(
         "training.project.list",
         actor_context=_identity_payload(actor),
@@ -143,10 +106,11 @@ def _list_projects(plugin: Any, actor: dict) -> dict:
     return {"success": True, "projects": result}
 
 
-def _list_experiments(plugin: Any, args: dict, actor: dict) -> dict:
-    access_err = _check_project_access(args, actor)
-    if access_err:
-        return access_err
+def _list_experiments(
+    plugin: object,
+    args: dict[str, object],
+    actor: dict[str, object],
+) -> dict[str, object]:
     result = _call_core(
         "training.experiment.list",
         actor_context=_identity_payload(actor),
@@ -155,11 +119,12 @@ def _list_experiments(plugin: Any, args: dict, actor: dict) -> dict:
     return {"success": True, "experiments": result}
 
 
-def _list_jobs(plugin: Any, args: dict, actor: dict) -> dict:
-    access_err = _check_project_access(args, actor)
-    if access_err:
-        return access_err
-    filters: dict[str, Any] = {
+def _list_jobs(
+    plugin: object,
+    args: dict[str, object],
+    actor: dict[str, object],
+) -> dict[str, object]:
+    filters: dict[str, object] = {
         "project_id": args["project_id"],
     }
     if args.get("state"):
@@ -178,9 +143,13 @@ def _list_jobs(plugin: Any, args: dict, actor: dict) -> dict:
     return {"success": True, "jobs": result}
 
 
-def _describe_job(plugin: Any, args: dict, actor: dict) -> dict:
+def _describe_job(
+    plugin: object,
+    args: dict[str, object],
+    actor: dict[str, object],
+) -> dict[str, object]:
     # describe_job 不接受 project_id 参数，依赖 training-core 的 job.get 下游
-    # 做项目成员资格校验（_C.user_is_project_member）。本层不再重复校验。
+    # 做项目成员资格校验。本层不再重复校验。
     job = _call_core(
         "training.job.get",
         actor_context=_identity_payload(actor),
@@ -191,13 +160,17 @@ def _describe_job(plugin: Any, args: dict, actor: dict) -> dict:
     return {"success": True, "job": job}
 
 
-def _get_job_metrics(plugin: Any, args: dict, actor: dict) -> dict:
+def _get_job_metrics(
+    plugin: object,
+    args: dict[str, object],
+    actor: dict[str, object],
+) -> dict[str, object]:
     """通过 training-core 的 training.job.metrics plugin_api 读取任务指标。
 
     training-core 暴露了 training.job.metrics API，本方法将 metric_name 和
     last_n 参数透传给下游做服务端过滤。
     """
-    kwargs: dict[str, Any] = {
+    kwargs: dict[str, object] = {
         "actor_context": _identity_payload(actor),
         "job_id": args["job_id"],
     }
@@ -209,11 +182,20 @@ def _get_job_metrics(plugin: Any, args: dict, actor: dict) -> dict:
         "training.job.metrics",
         **kwargs,
     )
-    metrics = result if isinstance(result, list) else (result or {}).get("metrics", [])
+    if isinstance(result, list):
+        metrics: object = result
+    elif isinstance(result, dict):
+        metrics = result.get("metrics", [])
+    else:
+        metrics = []
     return {"success": True, "metrics": metrics}
 
 
-def _get_job_gpu_series(plugin: Any, args: dict, actor: dict) -> dict:
+def _get_job_gpu_series(
+    plugin: object,
+    args: dict[str, object],
+    actor: dict[str, object],
+) -> dict[str, object]:
     result = _call_core(
         "training.job.gpu_series",
         actor_context=_identity_payload(actor),
@@ -224,10 +206,11 @@ def _get_job_gpu_series(plugin: Any, args: dict, actor: dict) -> dict:
     return {"success": True, "gpu_series": result}
 
 
-def _get_budget(plugin: Any, args: dict, actor: dict) -> dict:
-    access_err = _check_project_access(args, actor)
-    if access_err:
-        return access_err
+def _get_budget(
+    plugin: object,
+    args: dict[str, object],
+    actor: dict[str, object],
+) -> dict[str, object]:
     snapshot = _call_core(
         "training.budget.snapshot",
         actor_context=_identity_payload(actor),

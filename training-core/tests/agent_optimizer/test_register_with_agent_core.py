@@ -1,22 +1,8 @@
-"""训练 Agent 工具模块的注册契约（宿主系统服务模式）。
-
-历史：本文件原先测的是独立 optimizer 插件在 on_enable 里调用 agent-core
-插件的 register_operation_module。agent-core 已删除，正确通道是宿主的声明式
-系统服务 `agent_tools`（`self.ctx.agent_tools.register/unregister`）；
-2026-12 优化器并入 training-core 后，注册者与模块 ID 都是 training-core。
-
-现在要守的契约：
-- manifest 声明 `system_services.agent_tools` 的两个 operation，否则调用被拒
-- 不再依赖 agent-core，也不再声明它的 plugin.api 权限
-- `build_module_spec()` 产出 SDK 冻结声明，宿主可直接消费
-- 生命周期只经 `ctx.agent_tools`，不走插件间 API
-"""
+"""训练 Agent 工具的清单、加载与权限目录。"""
 
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -42,7 +28,14 @@ class TestManifestDeclaresAgentToolsService:
         operations = services.get("agent_tools")
         assert isinstance(operations, list) and operations
         names = {item["operation"] for item in operations}
-        assert names == {"module.register", "module.unregister"}
+        assert names == {"module.register"}
+
+    def test_manifest_selects_provider_and_hook(self, manifest):
+        assert manifest["agent_tools"] == [{
+            "module_id": "training-core",
+            "hook_name": "invoke_operation",
+            "provider": "build_agent_tool_module",
+        }]
 
     def test_every_grant_has_purpose(self, manifest):
         """系统服务授权必须写明用途（契约层强制，缺了加载就失败）。"""
@@ -100,74 +93,45 @@ class TestModuleSpecShape:
         assert exported == declared
 
 
-class TestLifecycleUsesSystemService:
-    """生命周期只经 ctx.agent_tools，不再走插件间 API。"""
+@pytest.mark.django_db(transaction=True)
+def test_loader_registers_tools_and_catalog_applies_grants():
+    from uuid import uuid4
 
-    def test_on_enable_registers_tool_module(self):
-        from backend import TrainingCore
+    from src.apps.agent.models import AgentOperationModule
+    from src.apps.agent.services.tool_catalog import available_tools
+    from src.apps.agent.tools.base import ToolContext
+    from src.apps.auth.service import invalidate
+    from src.apps.permission_manager.models import UserPermissionNode
+    from src.apps.permission_manager.services import PermissionSeedService
+    from src.apps.plugin.core.database import PluginModelRegistry
+    from src.apps.user_manager.models import User
 
-        registered: list[object] = []
+    stored = AgentOperationModule.objects.get(module_id="training-core")
+    assert stored.source_plugin_id == "training-core"
+    assert len(stored.operations) == 22
 
-        class _AgentTools:
-            def register(self, declaration):
-                registered.append(declaration)
-                return declaration
+    PermissionSeedService().sync_tables(apply_default_groups=False)
+    observer = User.objects.create(userName="training-observer", passwordSalt="observer-salt")
+    UserPermissionNode.objects.create(user=observer, node="agent.use")
+    UserPermissionNode.objects.create(user=observer, node="plugin.training-core.training.agent.observe")
+    invalidate(observer.pk)
+    tools = {tool.name: tool for tool in available_tools(observer, "full_access")}
+    assert {"training.list_jobs", "training.list_experiments", "training.get_budget"} <= tools.keys()
+    assert "training.adjust_job_priority" not in tools
 
-            def unregister(self, module_id):
-                return True
+    project_model = PluginModelRegistry.get("training-core", "Project")
+    member_model = PluginModelRegistry.get("training-core", "ProjectMember")
+    project = project_model.objects.create(
+        id=uuid4(), name="训练项目", owner_user_id=observer.pk,
+        budget_source_user_id=observer.pk, created_by_id=observer.pk,
+    )
+    member_model.objects.create(project_id=project.pk, user_id=observer.pk, role="owner")
+    context = ToolContext(user=observer, user_id=observer.pk, username=observer.userName)
+    experiments = tools["training.list_experiments"].handler
+    assert experiments({"project_id": str(project.pk)}, context)["experiments"] == []
+    assert experiments({"project_id": str(uuid4())}, context)["outcome"] == "failed"
 
-        class _Ctx:
-            agent_tools = _AgentTools()
-
-        plugin = SimpleNamespace(
-            plugin_id="training-core",
-            ctx=_Ctx(),
-            call_plugin_api=_forbidden("不得再调用插件间 API"),
-        )
-
-        TrainingCore.on_enable(plugin)
-
-        assert len(registered) == 1
-        assert registered[0].module_id == "training-core"
-
-    def test_on_disable_unregisters_tool_module(self):
-        from backend import TrainingCore
-
-        unregistered: list[str] = []
-
-        class _AgentTools:
-            def register(self, declaration):
-                return declaration
-
-            def unregister(self, module_id):
-                unregistered.append(module_id)
-                return True
-
-        class _Ctx:
-            agent_tools = _AgentTools()
-
-        plugin = SimpleNamespace(
-            plugin_id="training-core",
-            ctx=_Ctx(),
-            call_plugin_api=_forbidden("不得再调用插件间 API"),
-            _clear_publishers=_noop,
-        )
-
-        with patch.object(TrainingCore, "_clear_publishers", _noop):
-            TrainingCore.on_disable(plugin)
-
-        assert unregistered == ["training-core"]
-
-
-def _noop(*_args, **_kwargs):
-    """忽略调用的桩。"""
-    return None
-
-
-def _forbidden(message: str):
-    """返回一个一旦被调用就让测试失败的桩。"""
-
-    def fail(*_args, **_kwargs):
-        raise AssertionError(message)
-
-    return fail
+    UserPermissionNode.objects.create(user=observer, node="plugin.training-core.training.scheduler.admin")
+    invalidate(observer.pk)
+    names = {tool.name for tool in available_tools(observer, "full_access")}
+    assert "training.adjust_job_priority" in names

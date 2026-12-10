@@ -23,21 +23,23 @@ from .definitions import (
 RISK_READ = "read"
 RISK_WRITE = "write"
 CATEGORY_TRAINING = "training"
-REQUIRED_PERMISSION = "training.agent.observe"
-WRITE_PERMISSION = "training.agent.iterate"
-# 调度器域只读工具按调度器自己的读写权限门控（宿主按授予节点精确匹配）。
+REQUIRED_PERMISSION = "plugin.training-core.training.agent.observe"
+WRITE_PERMISSION = "plugin.training-core.training.agent.iterate"
+# 调度器域工具按调度器自己的读写权限门控（宿主按授予节点精确匹配）。
 SCHEDULER_READ_PERMISSION = "plugin.training-core.training.scheduler.read"
+# 队列管理写操作是系统级动作：请求人必须已获调度管理员权限，审批只是二次确认。
+SCHEDULER_ADMIN_PERMISSION = "plugin.training-core.training.scheduler.admin"
 
 
 def _op(
     operation_id: str,
     name: str,
     description: str,
-    parameters_schema: dict,
+    parameters_schema: dict[str, object],
     *,
     required_permission: str = REQUIRED_PERMISSION,
-) -> dict:
-    """Build a single operation spec dict compatible with agent-core."""
+) -> dict[str, object]:
+    """构造单条只读操作声明。"""
     return {
         "operation_id": operation_id,
         "name": name,
@@ -57,15 +59,17 @@ def _op_write(
     operation_id: str,
     name: str,
     description: str,
-    parameters_schema: dict,
-) -> dict:
+    parameters_schema: dict[str, object],
+    *,
+    required_permission: str = WRITE_PERMISSION,
+) -> dict[str, object]:
     return {
         "operation_id": operation_id,
         "name": name,
         "description": description,
         "parameters_schema": parameters_schema,
         "risk_level": RISK_WRITE,
-        "required_permission": WRITE_PERMISSION,
+        "required_permission": required_permission,
         "timeout_seconds": 60,
         "category": CATEGORY_TRAINING,
         "requires_approval": True,
@@ -571,6 +575,7 @@ def _requeue_job() -> dict:
             "required": ["job_id"],
             "additionalProperties": False,
         },
+        required_permission=SCHEDULER_ADMIN_PERMISSION,
     )
 
 
@@ -595,6 +600,7 @@ def _cancel_job_scheduler() -> dict:
             "required": ["job_id"],
             "additionalProperties": False,
         },
+        required_permission=SCHEDULER_ADMIN_PERMISSION,
     )
 
 
@@ -620,6 +626,7 @@ def _adjust_job_priority() -> dict:
             "required": ["job_id", "priority"],
             "additionalProperties": False,
         },
+        required_permission=SCHEDULER_ADMIN_PERMISSION,
     )
 
 
