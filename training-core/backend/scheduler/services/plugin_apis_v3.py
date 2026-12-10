@@ -20,8 +20,11 @@ from src.plugin_sdk import (
     PluginValidationError,
     PluginUnavailableError,
 )
+from src.plugin_sdk.data import DataTransaction
 from src.plugin_sdk.system.nodes import NodeDetail, NodeSummary
 
+from ...dtos import SCHEDULER_INTERNAL_IDENTITY, SchedulerServiceActor
+from ...exceptions import Conflict, NotFound
 from ..dtos import (
     ClusterCapacityDTO,
     GpuInventoryDTO,
@@ -332,15 +335,11 @@ def _capacity_actor(actor_context: object) -> dict[str, object]:
     return actor
 
 
-def _scheduler_service_actor(actor: Mapping[str, object]) -> dict[str, object]:
-    service_actor: dict[str, object] = {
-        "user_id": actor["user_id"],
-        "service_caller_plugin_id": "training-scheduler",
-    }
-    username = actor.get("username")
-    if username is not None:
-        service_actor["username"] = username
-    return service_actor
+def _scheduler_service_actor(actor: Mapping[str, object]) -> SchedulerServiceActor:
+    return SchedulerServiceActor(
+        user_id=int(actor["user_id"]),
+        username=str(actor.get("username", "")),
+    )
 
 
 class SchedulerPluginApiV3:
@@ -589,28 +588,31 @@ class SchedulerPluginApiV3:
             job_text = _strict_text(job_id, field_name="job_id")
         except ValueError as exc:
             raise PluginValidationError(str(exc)) from exc
+
+        def sync_job(transaction: DataTransaction) -> None:
+            self._call_training_core(
+                "training.job.update_state",
+                actor_context=_scheduler_service_actor(actor),
+                job_id=job_text,
+                new_state="queued",
+                runner_exec_handle="",
+                runner_kind="",
+                assigned_node_uuids=(),
+                assigned_gpu_alloc_ids=(),
+                transaction=transaction,
+            )
+
         try:
-            raw_result = self._repository.requeue_queue_entry(job_id=job_text)
-        except LookupError as exc:
+            raw_result = self._repository.requeue_queue_entry(job_id=job_text, sync_job=sync_job)
+        except (LookupError, NotFound) as exc:
             raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
-        except ValueError as exc:
-            # 状态机拒绝（如条目已结束）是调用方与资源当前状态的冲突，保持 4xx 语义。
+        except (Conflict, ValueError) as exc:
             raise PluginConflictError(str(exc) or "队列条目状态不允许重入队") from exc
         result = QueueRequeueResult(
             job_id=raw_result.job_id,
             previous_state=raw_result.previous_state,
             entry=raw_result.entry,
             released_allocations=raw_result.released_allocations,
-        )
-        self._call_training_core(
-            "training.job.update_state",
-            actor_context=_scheduler_service_actor(actor),
-            job_id=result.entry.job_id,
-            new_state="queued",
-            runner_exec_handle="",
-            runner_kind="",
-            assigned_node_uuids=(),
-            assigned_gpu_alloc_ids=(),
         )
         result_payload = {
             "job_id": result.entry.job_id,
@@ -1698,7 +1700,16 @@ def _live_service() -> SchedulerPluginApiV3:
 
     context = get_context()
 
-    def call_training_core(api_name: str, /, **kwargs):
+    def call_training_core(api_name: str, /, *, transaction: DataTransaction | None = None, **kwargs):
+        if transaction is not None:
+            from ...services.job_query import update_state
+
+            actor = kwargs.pop("actor_context")
+            if api_name != "training.job.update_state" or type(actor) is not SchedulerServiceActor:
+                raise PluginPermissionError("事务内训练状态更新需要调度服务身份")
+            return update_state(
+                caller_plugin_id=SCHEDULER_INTERNAL_IDENTITY, transaction=transaction, **kwargs,
+            )
         # 合并后调度器与 core 同进程：直调 core 服务函数，身份以
         # SCHEDULER_INTERNAL_IDENTITY 声明，由 core 认证层按受信内部身份授权。
         from .. import call_training_core as _in_process

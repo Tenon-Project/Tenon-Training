@@ -7,6 +7,56 @@ from unittest.mock import MagicMock
 import pytest
 
 
+def test_scheduler_job_transition_accepts_internal_actor_and_rejects_claimed_identity(monkeypatch):
+    from backend.exceptions import CrossPluginAuthzError
+    from backend.scheduler.services.plugin_apis_v3 import _scheduler_service_actor
+    from backend.services import job_query
+    from training_core_test_factories import sdk_call_context
+
+    update = MagicMock(return_value={"state": "queued"})
+    monkeypatch.setattr(job_query, "update_state", update)
+    claimed = {"user_id": 5, "service_caller_plugin_id": "training-scheduler"}
+    with sdk_call_context(caller_plugin_id="unrelated-plugin", actor_user_id=5):
+        with pytest.raises(CrossPluginAuthzError):
+            job_query.api_job_update_state("queue-job", "queued", actor_context=claimed)
+    with sdk_call_context(caller_plugin_id="guard", capability="plugin.guard", actor_user_id=5):
+        with pytest.raises(CrossPluginAuthzError):
+            job_query.api_job_update_state("queue-job", "queued", actor_context=claimed)
+        update.assert_not_called()
+        result = job_query.api_job_update_state(
+            "queue-job", "queued", actor_context=_scheduler_service_actor({"user_id": 5}),
+        )
+    assert result == {"state": "queued"}
+    update.assert_called_once()
+    assert update.call_args.kwargs["caller_plugin_id"] == "training-scheduler"
+
+
+def test_public_queue_write_api_checks_the_host_user_and_permission(monkeypatch):
+    from backend.scheduler import hooks
+    from backend.scheduler.services import plugin_apis_v3
+    from src.plugin_sdk.errors import PluginPermissionError
+    from training_core_test_factories import sdk_call_context
+
+    requeue = MagicMock()
+    plugin = _scheduler_admin(granted=False)
+    monkeypatch.setattr(hooks, "_require_plugin", lambda: plugin)
+    monkeypatch.setattr(plugin_apis_v3, "api_queue_requeue", requeue)
+    handler = hooks._plugin_api_4_scheduler_queue_requeue
+
+    with sdk_call_context(caller_plugin_id="unrelated-plugin", actor_user_id=5):
+        with pytest.raises(PluginPermissionError, match="身份不匹配"):
+            handler({"user_id": 7}, job_id="queue-job")
+        with pytest.raises(PluginPermissionError, match="缺少队列管理权限"):
+            handler({"user_id": 5, "is_superuser": True}, job_id="queue-job")
+        requeue.assert_not_called()
+        plugin.host_check_user_permission.return_value = True
+        handler({"user_id": 5}, job_id="queue-job")
+    requeue.assert_called_once_with(
+        {"user_id": 5, "permissions": ("training.scheduler.admin",)},
+        job_id="queue-job",
+    )
+
+
 def _scheduler_admin(*, granted: bool = True) -> MagicMock:
     plugin = MagicMock()
     plugin.host_check_user_permission.return_value = granted

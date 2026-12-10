@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.plugin_sdk.data import RecordDTO
+from src.plugin_sdk.data import DataTransaction, RecordDTO
 from src.plugin_sdk.system.nodes import NodeDetail, NodeSummary
 from src.plugin_sdk.testing import FakeHost
 from compute_test_helpers import compute_test_host
@@ -302,14 +302,10 @@ def _visible_nodes(*node_ids: str) -> tuple[NodeSummary, ...]:
     )
 
 
-def _service_actor(*, user_id: int = 7, username: str | None = None) -> dict[str, object]:
-    actor: dict[str, object] = {
-        "user_id": user_id,
-        "service_caller_plugin_id": "training-scheduler",
-    }
-    if username is not None:
-        actor["username"] = username
-    return actor
+def _service_actor(*, user_id: int = 7, username: str = ""):
+    from backend.dtos import SchedulerServiceActor
+
+    return SchedulerServiceActor(user_id=user_id, username=username)
 
 
 def test_v3_api_filters_queue_by_trusted_visible_job_ids() -> None:
@@ -471,7 +467,7 @@ def test_v3_api_adjusts_queue_priority_through_declared_repository() -> None:
     ]
 
 
-def test_v3_api_requeues_before_requesting_training_core_state_sync() -> None:
+def test_v3_api_syncs_training_core_state_in_the_queue_transaction() -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
 
@@ -481,6 +477,9 @@ def test_v3_api_requeues_before_requesting_training_core_state_sync() -> None:
     calls: list[tuple[str, dict[str, object], str]] = []
 
     def call_training_core(name: str, **kwargs: object) -> None:
+        transaction = kwargs.pop("transaction")
+        assert type(transaction) is DataTransaction
+        assert transaction.repository("QueueEntry") is not None
         current = repository.get_queue_entry_by_job("job-requeue")
         calls.append((name, dict(kwargs), current.state))
 
@@ -923,7 +922,7 @@ def test_v3_api_adjusts_out_of_range_priority_raises_validation_error() -> None:
 
 
 @pytest.mark.parametrize("operation", ("requeue", "cancel"))
-def test_v3_api_external_callback_failure_does_not_undo_local_commit_or_report_success(
+def test_v3_api_callback_failure_rolls_back_requeue_and_preserves_cancel_intent(
     operation: str,
 ) -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
@@ -933,6 +932,10 @@ def test_v3_api_external_callback_failure_does_not_undo_local_commit_or_report_s
     entry = repository.enqueue_queue_entry(job_id=f"job-{operation}-callback", priority=1)
     if operation == "requeue":
         repository.claim_queue_entry(entry.id)
+        device = repository.save_gpu_device(_device())
+        repository.reserve_gpu_allocation(
+            job_id=entry.job_id, gpu_device_id=device.id, mig_slice_id="",
+        )
 
     def fail_callback(_name: str, **_kwargs: object) -> None:
         raise RuntimeError("training-core unavailable")
@@ -947,7 +950,9 @@ def test_v3_api_external_callback_failure_does_not_undo_local_commit_or_report_s
 
     committed = repository.get_queue_entry_by_job(f"job-{operation}-callback")
     assert committed is not None
-    assert committed.state == ("waiting" if operation == "requeue" else "done")
+    assert committed.state == ("allocating" if operation == "requeue" else "done")
+    if operation == "requeue":
+        assert repository.list_job_gpu_allocations(entry.job_id)[0].state == "reserved"
 
 
 def test_v3_api_retries_pending_budget_settlement_after_callback_failure() -> None:

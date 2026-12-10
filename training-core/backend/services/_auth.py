@@ -29,7 +29,7 @@ from typing import Callable, Tuple
 from src.plugin_sdk.http import HttpRequest, JsonResponse
 from src.plugin_sdk.runtime import get_caller_plugin_id
 
-from ..dtos import ActorContext
+from ..dtos import ActorContext, SchedulerServiceActor, SCHEDULER_INTERNAL_IDENTITY
 from ..exceptions import (
     CrossPluginAuthzError,
     IDORError,
@@ -99,6 +99,8 @@ def _coerce_actor(value: object, *, allow_anonymous: bool = False) -> ActorConte
 
     if value is None and allow_anonymous:
         return ActorContext(user_id=0)
+    if type(value) is SchedulerServiceActor:
+        return value
     typed = type(value) is ActorContext
     if typed:
         user_id, username, claimed_superuser, service = (
@@ -182,6 +184,8 @@ def _is_authorized_service_actor(actor: ActorContext, *, allow_observer: bool = 
         OBSERVER_INTERNAL_IDENTITY,
     )
 
+    if type(actor) is SchedulerServiceActor:
+        return True
     if not actor.is_service_actor:
         return False
     trusted_caller = _current_caller_plugin_id()
@@ -281,14 +285,13 @@ def caller_required(*allowed_callers: str) -> Callable:
             trusted_caller = _current_caller_plugin_id()
             if trusted_caller in allowed_callers:
                 return func(*args, **kwargs)
-            from ..dtos import is_core_internal_service_identity
-
-            claimed = _claimed_service_identity(args, kwargs)
-            if (
-                claimed
-                and claimed in allowed_callers
-                and is_core_internal_service_identity(trusted_caller, claimed)
-            ):
+            actor = next(
+                (value for value in (
+                    kwargs.get('actor'), kwargs.get('actor_context'), args[0] if args else None,
+                ) if type(value) in (dict, ActorContext, SchedulerServiceActor)),
+                None,
+            )
+            if effective_service_caller(actor) in allowed_callers:
                 return func(*args, **kwargs)
             raise CrossPluginAuthzError(
                 caller_plugin_id=trusted_caller,
@@ -300,60 +303,26 @@ def caller_required(*allowed_callers: str) -> Callable:
     return decorator
 
 
-def _claimed_service_identity(args: tuple, kwargs: dict) -> str:
-    """提取 actor 参数声明的服务身份；未知类型一律返回空串。
-
-    actor 可能是第一位置参数（``api_settle``），也可能经 ``actor_context``
-    关键字传入（``api_job_update_state``）：按 关键字 actor → 关键字
-    actor_context → 第一位置参数 的顺序取第一个可识别的身份载荷。
-    """
-    from ..dtos import ActorContext
-
-    for value in (
-        kwargs.get('actor'),
-        kwargs.get('actor_context'),
-        args[0] if args else None,
-    ):
-        if type(value) is dict:
-            service = value.get('service_caller_plugin_id', '')
-            return str(service) if type(service) is str else ''
-        if type(value) is ActorContext:
-            return str(value.service_caller_plugin_id)
-    return ''
-
-
 def effective_service_caller(actor_context: object) -> str:
-    """返回当前调用的受信 caller 身份。
-
-    跨插件直调返回 invocation context 的 caller；合并后无调用上下文的
-    内进程直调返回 actor 声明的受信内部身份（声明无效或调用方不受信时
-    返回空串）。用于状态机语义归属（如 update_state 的 caller_plugin_id）。
-    """
+    """返回当前调用的受信服务身份。"""
     from ..dtos import is_core_internal_service_identity
 
+    if type(actor_context) is SchedulerServiceActor:
+        return SCHEDULER_INTERNAL_IDENTITY
     caller = _current_caller_plugin_id()
-    if caller:
-        return caller
-    claimed = _claimed_service_identity((), {'actor_context': actor_context})
-    if claimed and is_core_internal_service_identity('', claimed):
+    claimed = ''
+    if type(actor_context) is dict:
+        claimed = actor_context.get('service_caller_plugin_id', '')
+    elif type(actor_context) is ActorContext:
+        claimed = actor_context.service_caller_plugin_id
+    if type(claimed) is str and is_core_internal_service_identity(caller, claimed):
         return claimed
-    return ''
+    return caller
 
 
 def is_scheduler_service_call(actor) -> bool:
     """是否调度器服务调用（含合并后的内进程内部身份）。"""
-    from ..dtos import ActorContext, is_core_internal_service_identity, SCHEDULER_INTERNAL_IDENTITY, SCHEDULER_PLUGIN_ID
-
-    caller = _current_caller_plugin_id()
-    if caller == SCHEDULER_PLUGIN_ID:
-        return True
-    if type(actor) is not ActorContext:
-        return False
-    claimed = str(actor.service_caller_plugin_id or '')
-    return (
-        claimed == SCHEDULER_INTERNAL_IDENTITY
-        and is_core_internal_service_identity(caller, claimed)
-    )
+    return effective_service_caller(actor) == SCHEDULER_INTERNAL_IDENTITY
 
 
 __all__ = (

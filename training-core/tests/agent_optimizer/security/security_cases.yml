@@ -13,5 +13,7 @@ mappings:
     entrypoints:
       - plugins/training-core/backend/agent_optimizer/adapters/scheduler.py
       - plugins/training-core/backend/agent_optimizer/guard_handlers.py
+      - plugins/training-core/backend/services/_auth.py
+      - plugins/training-core/backend/scheduler/hooks.py
     attack_types: [privilege_escalation, replay, validation]
     matrix_refs: [training_agent.approval_gated_resource_writes]

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from types import MappingProxyType
-from typing import Mapping
+from typing import Callable, Mapping
 from unicodedata import category as unicode_category
 from uuid import UUID, uuid4
 
@@ -20,6 +20,7 @@ from src.plugin_sdk.data import (
     DataPredicate,
     DataQuery,
     DataSort,
+    DataTransaction,
     NamedQueryRequest,
     PageDTO,
     RecordDTO,
@@ -5563,7 +5564,9 @@ class SchedulerDataRepository:
                 entry=updated,
             )
 
-    def requeue_queue_entry(self, *, job_id: str) -> QueueRequeueResult:
+    def requeue_queue_entry(
+        self, *, job_id: str, sync_job: Callable[[DataTransaction], None] | None = None,
+    ) -> QueueRequeueResult:
         """原子释放未派发条目的活跃分配并重新入队。"""
 
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
@@ -5621,6 +5624,8 @@ class SchedulerDataRepository:
                 entry=committed,
                 released_allocations=released,
             )
+            if sync_job is not None:
+                sync_job(transaction)
         return result
 
     def retry_compensated_queue_entry(

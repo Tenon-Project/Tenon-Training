@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
+from src.plugin_sdk.errors import PluginPermissionError
 from src.plugin_sdk.hooks import (
     audit_action,
     event,
@@ -19,6 +20,7 @@ from src.plugin_sdk.hooks import (
     plugin_hook,
     scheduler_job,
 )
+from src.plugin_sdk.runtime import get_actor_user_id
 
 from .model_definitions import SCHEDULER_DATABASE_MODELS_BY_NAME
 
@@ -166,28 +168,51 @@ def _plugin_api_2_scheduler_queue_detailed_snapshot(*args, **kwargs):
     from .services.plugin_apis_v3 import api_queue_detailed_snapshot as _handler
     return _handler(*args, **kwargs)
 
+
+def _queue_admin_actor(actor_context: object) -> dict[str, object]:
+    user_id = get_actor_user_id()
+    if user_id is None:
+        raise PluginPermissionError("队列管理需要已认证的用户")
+    if actor_context is not None and (
+        not isinstance(actor_context, Mapping)
+        or type(actor_context.get("user_id")) is not int
+        or actor_context["user_id"] != user_id
+    ):
+        raise PluginPermissionError("队列管理用户身份不匹配")
+    if _require_plugin().host_check_user_permission(
+        user_id, "plugin.training-core.training.scheduler.admin",
+    ) is not True:
+        raise PluginPermissionError("缺少队列管理权限")
+    return {"user_id": user_id, "permissions": ("training.scheduler.admin",)}
+
+
 @plugin_api(name='scheduler.queue.adjust_priority', description='管理员调整队列条目优先级')
-def _plugin_api_3_scheduler_queue_adjust_priority(*args, **kwargs):
+def _plugin_api_3_scheduler_queue_adjust_priority(actor_context=None, *, job_id, priority):
     from .services.plugin_apis_v3 import api_queue_adjust_priority as _handler
-    return _handler(*args, **kwargs)
+    return _handler(_queue_admin_actor(actor_context), job_id=job_id, priority=priority)
 
 @plugin_api(name='scheduler.queue.requeue', description='管理员将异常队列条目重新入队并释放活跃分配')
-def _plugin_api_4_scheduler_queue_requeue(*args, **kwargs):
+def _plugin_api_4_scheduler_queue_requeue(actor_context=None, *, job_id):
     from .services.plugin_apis_v3 import api_queue_requeue as _handler
-    return _handler(*args, **kwargs)
+    return _handler(_queue_admin_actor(actor_context), job_id=job_id)
 
 @plugin_api(name='scheduler.queue.cancel', description='管理员取消异常队列条目并释放活跃分配')
-def _plugin_api_5_scheduler_queue_cancel(*args, **kwargs):
+def _plugin_api_5_scheduler_queue_cancel(actor_context=None, *, job_id):
     from .services.plugin_apis_v3 import api_queue_cancel as _handler
-    return _handler(*args, **kwargs)
+    return _handler(_queue_admin_actor(actor_context), job_id=job_id)
 
 @plugin_api(
     name='scheduler.queue.dispatch_reset',
     description='管理员清除 uncertain 派发缓存，使卡住的任务可重新派发',
 )
-def _plugin_api_scheduler_queue_dispatch_reset(*args, **kwargs):
+def _plugin_api_scheduler_queue_dispatch_reset(
+    actor_context=None, *, job_id, dispatch_id, runner_kind="", requeue=True,
+):
     from .services.plugin_apis_v3 import api_job_dispatch_reset as _handler
-    return _handler(*args, **kwargs)
+    return _handler(
+        _queue_admin_actor(actor_context),
+        job_id=job_id, dispatch_id=dispatch_id, runner_kind=runner_kind, requeue=requeue,
+    )
 
 @plugin_api(name='scheduler.alloc.list', description='列出当前活跃 GpuAllocation（可按 node_uuid 过滤）')
 def _plugin_api_6_scheduler_alloc_list(*args, **kwargs):

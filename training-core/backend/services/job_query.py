@@ -17,7 +17,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone as datetime_timezone
 from typing import Iterable, List, Optional, Tuple
 
-from src.plugin_sdk.data import DataFilter, DataQuery
+from src.plugin_sdk.data import DataFilter, DataQuery, DataTransaction
 from src.plugin_sdk.telemetry import TelemetryFilter, TelemetryTimeRange
 
 from ..dtos import (
@@ -312,6 +312,7 @@ def update_state(
     exit_code: Optional[int] = None,
     started_at_ts: object = None,
     finished_at_ts: object = None,
+    transaction: DataTransaction | None = None,
 ) -> TrainingJobDTO:
     if not is_scheduler_caller(caller_plugin_id) and not is_runner_caller(caller_plugin_id):
         raise CrossPluginAuthzError(
@@ -336,7 +337,7 @@ def update_state(
         else [str(allocation_id) for allocation_id in assigned_gpu_alloc_ids]
     )
 
-    repository = JobQueryRepository(_data())
+    repository = JobQueryRepository(_data() if transaction is None else transaction)
     job = repository.get(job_id)
     if job is None:
         raise NotFound('训练任务不存在')
@@ -389,6 +390,7 @@ def update_state(
     effective_exit_code = changes.get('exit_code', job.exit_code)
     return repository.transition(
         job, changes=changes, attempt_changes=attempt_changes,
+        transaction=transaction,
         event_payload={
             'job_id': job.id, 'project_id': job.project_id, 'old_state': job.state,
             'new_state': new_state, 'runner_kind': effective_runner_kind,

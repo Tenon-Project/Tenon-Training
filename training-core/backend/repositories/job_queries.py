@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from typing import Mapping
 
 from src.plugin_sdk.data import (
-    CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, RecordKey, UpdateRecord,
+    CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, DataTransaction, RecordKey, UpdateRecord,
 )
 
 from ..dtos import BudgetSnapshotDTO, ProjectDTO, TrainingJobDTO, UserPoolDTO
@@ -360,8 +361,10 @@ class JobQueryRepository:
     def transition(
         self, current: TrainingJobDTO, *, changes: Mapping[str, object],
         attempt_changes: Mapping[str, object], event_payload: Mapping[str, object],
+        transaction: DataTransaction | None = None,
     ) -> TrainingJobDTO:
-        with self.__data.transaction() as transaction:
+        scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
+        with scope as transaction:
             jobs = transaction.repository("TrainingJob")
             locked = self.get(current.id, repository=jobs)
             if locked is None:

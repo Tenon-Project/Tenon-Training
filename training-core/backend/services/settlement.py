@@ -6,7 +6,7 @@ from typing import Optional
 
 from src.plugin_sdk.time import system_now
 
-from ..dtos import ActorContext
+from ..dtos import ActorContext, SchedulerServiceActor
 from ._auth import caller_required, effective_service_caller
 from .workers_live_v3 import settlement_service_v3
 from ..repositories.settlement import ALLOWED_TERMINAL_OUTCOMES
@@ -71,6 +71,8 @@ def api_settle(
 def _coerce_actor_context(value: object) -> ActorContext:
     if type(value) is ActorContext:
         return value
+    if type(value) is SchedulerServiceActor:
+        return ActorContext(user_id=value.user_id, username=value.username)
     if type(value) is dict:
         user_id = value.get("user_id", 0)
         if type(user_id) is not int or user_id < 0:

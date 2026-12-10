@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Mapping, Optional, Tuple
@@ -368,6 +368,12 @@ OBSERVER_INTERNAL_IDENTITY = 'training-agent-optimizer'
 INTERNAL_SERVICE_IDENTITIES = frozenset(
     {SCHEDULER_INTERNAL_IDENTITY, OBSERVER_INTERNAL_IDENTITY}
 )
+
+
+@dataclass(frozen=True)
+class SchedulerServiceActor(ActorContext):
+    is_superuser: bool = field(default=False, init=False)
+    service_caller_plugin_id: str = field(default=SCHEDULER_INTERNAL_IDENTITY, init=False)
 
 
 def is_scheduler_caller(caller_plugin_id: str) -> bool:
