@@ -252,7 +252,7 @@ def normalized_manifest(manifest) -> dict:
 def test_manifest_loads_cleanly(manifest):
     assert manifest['id'] == 'training-core'
     assert manifest['name'] == 'Training Core'
-    assert manifest['version'] == '0.1.0'
+    assert manifest['version'] == '0.3.0'
     assert manifest.get('auto_enable') is False, (
         '训练核心默认不自动启用；管理员需显式启用'
     )
@@ -334,11 +334,26 @@ def test_scheduler_jobs_declared(normalized_manifest):
     assert 'approval-callback' not in ids
     guard_kinds = {item['id'] for item in (normalized_manifest.get('guard') or {}).get('kinds', [])}
     assert {'envpreset_delete', 'dataset_delete', 'project_delete', 'model_promotion'} <= guard_kinds
+    # 调度器并入后的周期任务：tick 是 5s 快速循环，其余 60/300s；不参与
+    # 「core 自有任务最小 30s」约束。
+    scheduler_job_intervals = {
+        'scheduling-tick': 5,
+        'gpu-inventory-refresh': 60,
+        'queue-wait-alert-scan': 300,
+        'gpu-low-utilization-alert-scan': 300,
+        'allocation-leak-scan': 300,
+        'queue-orphan-scan': 300,
+    }
+    by_id = {job['id']: job for job in jobs}
+    for job_id, interval in scheduler_job_intervals.items():
+        assert job_id in by_id, f'缺少调度器周期任务: {job_id}'
+        assert by_id[job_id]['schedule']['interval_seconds'] == interval
     for job in jobs:
         sched = job['schedule']
         # 目前只使用按间隔触发的任务，尚未启用 cron 表达式
         assert 'interval_seconds' in sched
-        assert sched['interval_seconds'] >= 30, '调度间隔不应小于 30s'
+        if job['id'] not in scheduler_job_intervals:
+            assert sched['interval_seconds'] >= 30, '调度间隔不应小于 30s'
         assert job['task_type'].startswith('training_core.'), (
             f'task_type 必须以 training_core. 开头: {job["task_type"]}'
         )
@@ -424,19 +439,19 @@ def test_frontend_menu_sections_match_training_center(manifest):
 
 
 def test_scheduler_facade_scoped_plugin_api_permissions_declared(manifest):
+    """调度器并入后为进程内直调：不得再为自调声明 scoped plugin.api 授权。"""
     perms = {p['permission'] for p in manifest.get('permissions') or []}
+    assert not {
+        perm for perm in perms
+        if perm.startswith('plugin.api:training-scheduler.')
+        or perm.startswith('plugin.api:training-agent-optimizer.')
+    }
+    assert not {
+        perm for perm in perms
+        if perm.startswith('plugin.api:training-core.') and perm != 'plugin.api:training-core'
+    }
+    # runner 的清理回放仍是真正的跨插件调用，授权必须保留
     required = {
-        'plugin.api:training-scheduler.scheduler.queue.detailed_snapshot',
-        'plugin.api:training-scheduler.scheduler.queue.adjust_priority',
-        'plugin.api:training-scheduler.scheduler.queue.requeue',
-        'plugin.api:training-scheduler.scheduler.queue.cancel',
-        'plugin.api:training-scheduler.scheduler.resource_pool.list',
-        'plugin.api:training-scheduler.scheduler.resource_pool.assignment_options',
-        'plugin.api:training-scheduler.scheduler.resource_pool.upsert',
-        'plugin.api:training-scheduler.scheduler.resource_pool.delete',
-        'plugin.api:training-scheduler.scheduler.resource_pool.capacity',
-        'plugin.api:training-scheduler.scheduler.resource_pool.allocations',
-        'plugin.api:training-scheduler.scheduler.gpu_device.set_state',
         'plugin.api:training-runner-docker.training.runner.cleanup.replay',
         'plugin.api:training-runner-venv.training.runner.cleanup.replay',
     }

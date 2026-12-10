@@ -21,11 +21,13 @@ from src.plugin_sdk.errors import PluginError
 # HookRegistry.collect() 会扫描子模块发现所有声明
 from . import hooks  # noqa: F401
 from . import scheduler  # noqa: F401
+from .agent_optimizer import hooks as _agent_optimizer_hooks  # noqa: F401
 
 if str(__package__ or "").startswith("plugins."):
     # Guard 装饰器依赖插件加载器注入的插件身份；测试把 backend 作为顶层包
     # 直接导入时不注册，避免把测试模块误判为独立的 Guard 归属。
     from . import guard_handlers  # noqa: F401
+    from .agent_optimizer import guard_handlers as _agent_optimizer_guard_handlers  # noqa: F401
 
 
 # 全局插件实例引用 — service 层通过此引用调用 ctx.object_storage / ctx.temp_storage 等需要插件凭证的 SDK API。
@@ -205,11 +207,26 @@ class TrainingCore(PluginService):
         self._subscribe_training_notifications()
 
     def on_enable(self):
+        """启用后向宿主 Agent 注册训练工具模块（原 optimizer 插件工具）。"""
         Log.info(f"[{self.plugin_id}] 已启用")
+        try:
+            from .agent_optimizer.operations import build_module_spec
+
+            self.ctx.agent_tools.register(build_module_spec())
+            Log.info(f"[{self.plugin_id}] registered Agent tool module")
+        except Exception as exc:
+            # Agent 集成失败不应阻断插件自身能力。
+            Log.warning(f"[{self.plugin_id}] Agent tool module registration failed: {exc}")
 
     def on_disable(self):
         Log.info(f"[{self.plugin_id}] 已禁用")
         self._clear_publishers()
+        try:
+            from .agent_optimizer.definitions import MODULE_ID
+
+            self.ctx.agent_tools.unregister(MODULE_ID)
+        except Exception as exc:
+            Log.warning(f"[{self.plugin_id}] Agent tool module unregister failed: {exc}")
 
     def on_unload(self):
         global _plugin_instance
@@ -473,6 +490,13 @@ class TrainingCore(PluginService):
                 self.host_register_worker_handler(
                     'training_core.scheduler_apply_runner_running',
                     _apply_runner_running_shim,
+                )
+                # Agent 优化器并入 core（2026-12）：TensorBoard 事件扫描周期任务
+                from .agent_optimizer.services.tensorboard_scan import tensorboard_scan_handler
+
+                self.host_register_worker_handler(
+                    'training_core.agent_optimizer_tensorboard_scan',
+                    tensorboard_scan_handler,
                 )
             except PermissionError as exc:
                 Log.warning(f"[{self.plugin_id}] worker handler 注册被拒：{exc}")

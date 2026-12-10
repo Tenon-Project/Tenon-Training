@@ -6,10 +6,9 @@
 
 | 插件 ID | 说明 |
 |---|---|
-| `training-core` | 训练核心领域模型（项目、实验、任务、数据集、环境预设）与调度器子包（排队、资源分配、GPU 资源池；原 `training-scheduler` 于 2026-12 并入） |
+| `training-core` | 训练核心领域模型（项目、实验、任务、数据集、环境预设）、调度器子包（排队、资源分配、GPU 资源池；原 `training-scheduler`）与 Agent 工具模块（观察、调度查看、审批门控写入；原 `training-agent-optimizer`），二者均于 2026-12 并入 |
 | `training-workspace` | 独立数据面工作区运行时（Agent / Gateway / code-server 集成） |
 | `training-cvat` | CVAT 数据集标注平台同步与导入集成 |
-| `training-agent-optimizer` | 基于 AI Agent 的训练参数与故障诊断优化器 |
 | `training-runner-docker` | 基于 Docker 容器的节点侧训练执行器 |
 | `training-runner-venv` | 基于 Python 虚拟环境的节点侧训练执行器 |
 

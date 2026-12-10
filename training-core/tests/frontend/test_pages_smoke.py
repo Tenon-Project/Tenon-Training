@@ -800,12 +800,17 @@ def test_project_detail_localizes_and_suppresses_raw_load_errors():
 
 
 def test_frontend_api_paths_are_centralized_in_endpoint_builder():
+    # 调度器页面并入后保留它自己的端点构建器；插件内所有 API 路径必须收敛在
+    # 这两个声明式端点模块里，页面与组件不得硬编码 /api/ 前缀。
+    endpoint_files = {
+        FRONTEND_DIR / 'composables' / 'trainingEndpoints.ts',
+        FRONTEND_DIR / 'composables' / 'schedulerEndpoints.ts',
+    }
     offenders = []
-    endpoint_file = FRONTEND_DIR / 'composables' / 'trainingEndpoints.ts'
     for path in FRONTEND_DIR.rglob('*'):
         if not path.is_file() or path.suffix not in {'.vue', '.ts'}:
             continue
-        if path == endpoint_file:
+        if path in endpoint_files:
             continue
         src = path.read_text(encoding='utf-8')
         if '/api/' in src or '/api/plugins/training-core' in src:

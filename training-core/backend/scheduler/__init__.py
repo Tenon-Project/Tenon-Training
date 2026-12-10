@@ -28,16 +28,6 @@ except ImportError:
     hooks = None
 
 
-_ACTOR_CONTEXT_APIS = frozenset({
-    'training.job.get',
-    'training.job.update_state',
-    'training.env.resolve',
-    'training.dataset.resolve',
-    'training.budget.settle',
-    'training.budget.snapshot',
-})
-
-
 def _require_plugin():
     """返回宿主加载的 training-core 插件实例（宿主端口入口）。"""
     from .. import _get_plugin
@@ -100,55 +90,18 @@ def _query_node_accelerator_telemetry(
     return tuple(snapshots)
 
 
-def _normalize_training_core_kwargs(api_name: str, kwargs: dict) -> dict:
-    """统一内部 API 调用的 actor_context 缺省值（无最终用户的 service 调用）。"""
-    if 'actor_context' not in kwargs:
-        if api_name in _ACTOR_CONTEXT_APIS:
-            from ..dtos import SCHEDULER_INTERNAL_IDENTITY
-
-            return dict(actor_context={
-                'user_id': 0,
-                'service_caller_plugin_id': SCHEDULER_INTERNAL_IDENTITY,
-            }, **kwargs)
-        return kwargs
-    if api_name not in _ACTOR_CONTEXT_APIS:
-        return {key: value for key, value in kwargs.items() if key != 'actor_context'}
-    return kwargs
-
-
 def call_training_core(api_name: str, /, payload: dict | None = None, **kwargs):
     """进程内调用 core 域 plugin API（原跨插件 call_plugin_api 通道）。
 
-    合并后不再经过宿主跨插件网关：直接调用 core 服务函数，身份以
-    ``SCHEDULER_INTERNAL_IDENTITY`` 声明，由 core 认证装饰器授权。
+    调度器侧的命名入口：注册表、actor_context 缺省与剥离规则统一由
+    ``backend.inprocess_api`` 维护，这里只保留调度器域的可替换测试缝
+    （测试按 ``backend.scheduler.call_training_core`` 注入假实现）。
     ``payload`` 供单载荷 API（dispatch ensure/commit）按位置传递，
     与宿主网关的 ``call_plugin_api(api, payload)`` 调用形状一致。
     """
-    normalized = _normalize_training_core_kwargs(str(api_name or ''), dict(kwargs))
-    from ..services import gang_executions, job_query, settlement, v3_scheduler_job_api
+    from ..inprocess_api import call_core_api
 
-    functions = {
-        'training.job.get': job_query.api_job_get,
-        'training.job.update_state': job_query.api_job_update_state,
-        'training.job.cancel': job_query.api_job_cancel,
-        'training.job.filter_visible': job_query.api_filter_visible_jobs,
-        'training.env.resolve': job_query.api_env_resolve,
-        'training.dataset.resolve': job_query.api_dataset_resolve,
-        'training.budget.snapshot': job_query.api_budget_snapshot,
-        'training.budget.settle': settlement.api_settle,
-        'training.job.dispatch.ensure.v3': v3_scheduler_job_api.ensure_dispatch_from_plugin_api,
-        'training.job.dispatch.commit.v3': v3_scheduler_job_api.commit_dispatch_from_plugin_api,
-        'training.job.gang.members.ensure': gang_executions.ensure_members,
-        'training.job.gang.network.record': gang_executions.record_network,
-    }
-    func = functions.get(str(api_name or ''))
-    if func is None:
-        raise ValueError(f"未知的 training-core 内部 API: {api_name}")
-    if payload is not None and normalized:
-        raise ValueError(f"training-core 内部 API 载荷与参数混用: {api_name}")
-    if payload is not None:
-        return func(dict(payload))
-    return func(**normalized)
+    return call_core_api(api_name, payload, **kwargs)
 
 
 def publish_scheduler_event(event_name: str, data):

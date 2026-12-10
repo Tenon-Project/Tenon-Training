@@ -13,7 +13,7 @@ from uuid import UUID
 from src.plugin_sdk.errors import PluginConflictError
 
 
-_PLUGIN_ID = "training-scheduler"
+_PLUGIN_ID = "training-core"
 _NAMESPACE = "gang-rendezvous"
 _MAX_LIFETIME = timedelta(days=7)
 _HEX_SECRET_PATTERN = r"[0-9a-f]{64}"
@@ -119,7 +119,7 @@ def _strict_utc_datetime(value: object, *, field_name: str) -> datetime:
 
 def _claim_token(gang_id: str) -> str:
     return sha256(
-        f"training-scheduler:gang-rendezvous:{gang_id}".encode("ascii")
+        f"{_PLUGIN_ID}:gang-rendezvous:{gang_id}".encode("ascii")
     ).hexdigest()
 
 

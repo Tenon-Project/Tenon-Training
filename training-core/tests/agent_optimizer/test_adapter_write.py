@@ -1,0 +1,606 @@
+"""Tests for the write adapter — approval-gated submit_job and kill_job."""
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from backend.agent_optimizer.adapters.training_write import execute_write_operation, execute_approved_operation
+
+
+def _approval(approval_id: str, status: str = "pending", reason: str = ""):
+    """构造审批 SDK 决策，避免测试依赖旧字典契约。"""
+    from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
+
+    return BusinessApprovalDecision(
+        approval_id=approval_id,
+        status=status,
+        reason=reason,
+    )
+
+
+@pytest.fixture
+def mock_plugin(monkeypatch):
+    """把进程内 core 直调缝替换为 mock；``call_plugin_api`` 是同一 mock 的别名。"""
+    plugin = MagicMock()
+    plugin.write_audit = MagicMock()
+    plugin.publish_event = MagicMock()
+    core_api = MagicMock()
+    monkeypatch.setattr('backend.inprocess_api.call_core_api', core_api)
+    plugin.call_plugin_api = core_api
+    return plugin
+
+
+@pytest.fixture
+def actor():
+    return {"user_id": 1, "project_id": "proj-10"}
+
+
+@pytest.fixture
+def rich_actor():
+    """agent-core operation toolset 实际下发的 8 键 actor。
+
+    其中 allowed_tools / permission_codes 等是本地上游策略事实；下游
+    training-core 的身份载荷只接受纯身份字段，转发前必须剥离。
+    """
+    return {
+        "user_id": 1,
+        "project_id": "proj-10",
+        "is_superuser": False,
+        "allowed_nodes": ["node-a"],
+        "allowed_node_groups": ["g1"],
+        "allowed_tools": ["training.submit_job"],
+        "blocked_tools": [],
+        "permission_codes": ["training.job.submit"],
+        "has_two_factor": True,
+        "approval_verified": True,
+    }
+
+
+class TestSubmitJobAutoApprove:
+    def test_auto_approve_within_threshold(self, mock_plugin, actor):
+        """阈值内且预算充足时自动批准提交。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},  # budget snapshot
+            {"id": "job-42", "name": "test-job"},  # submit result
+        ]
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 3.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is True
+        assert result["job"]["id"] == "job-42"
+        submit_call = mock_plugin.call_plugin_api.call_args_list[2]
+        assert submit_call[0][0] == "training.job.submit"
+        assert submit_call[1]["submitted_via"] == "agent"
+        assert submit_call[1]["submitted_by_user_id"] == 1
+
+    def test_rich_upstream_actor_is_reduced_to_identity_fields(
+        self, mock_plugin, rich_actor,
+    ):
+        """上游 8 键 actor 转发时必须剥离本地策略键，只保留身份字段。
+
+        training-core 对该载荷做"未知字段即拒绝"校验；若不剥离，
+        ``allowed_tools`` / ``permission_codes`` 会让整条写调用失败。
+        """
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},
+            {"id": "job-42", "name": "test-job"},
+        ]
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 3.0,
+             "experiment_id": "exp-1"},
+            rich_actor,
+            mock_plugin,
+        )
+        assert result["success"] is True
+
+        for call in mock_plugin.call_plugin_api.call_args_list:
+            forwarded = call[1]["actor_context"]
+            assert set(forwarded) <= {
+                "user_id", "username", "is_superuser", "service_caller_plugin_id",
+            }, f"转发给 training-core 的身份载荷含本地策略键: {sorted(forwarded)}"
+            assert forwarded["user_id"] == 1
+
+    def test_auto_approve_at_exact_threshold(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},
+            {"id": "job-43", "name": "boundary-job"},
+        ]
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is True
+
+    def test_auto_approve_rejected_when_budget_insufficient(self, mock_plugin, actor):
+        """阈值内但预算不足时拒绝并写审计/发事件。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "1.0"},  # 预算不足
+        ]
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 3.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "budget_exhausted"
+        mock_plugin.write_audit.assert_called_once()
+        mock_plugin.publish_event.assert_called_once()
+
+    def test_no_gpu_hours_but_has_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
+        """有阈值但未提供 estimated_gpu_hours 时走审批。"""
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-no-hours"))
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"
+        assert result["approval_id"] == "appr-no-hours"
+
+    def test_no_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-1"))
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 3.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"
+
+    def test_missing_project_id(self, mock_plugin, actor):
+        result = execute_write_operation(
+            "training.submit_job",
+            {"name": "test"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "missing_project_id"
+
+    def test_empty_name_rejected(self, mock_plugin, actor):
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "", "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "invalid_argument"
+
+    def test_negative_gpu_hours_rejected(self, mock_plugin, actor):
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": -5,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "invalid_argument"
+
+    def test_project_not_found(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.return_value = None
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-999", "name": "test", "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "project_not_found"
+
+
+class TestSubmitJobApprovalGate:
+    def test_beyond_threshold_requests_approval(self, mock_plugin, actor, monkeypatch):
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        calls = []
+        monkeypatch.setattr(approval_service, 'request', lambda request: calls.append(request) or _approval("appr-123"))
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"
+        assert result["approval_id"] == "appr-123"
+        assert calls[0].operation == "training.submit_job"
+        assert calls[0].resource_id == "proj-10"
+
+    def test_approval_service_error(self, mock_plugin, actor, monkeypatch):
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: (_ for _ in ()).throw(RuntimeError("approval service down")))
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "approval_service_error"
+
+    def test_approval_unavailable_returns_error(self, mock_plugin, actor, monkeypatch):
+        """审批服务不可用时返回错误而非 success。"""
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("", "unavailable", "service down"))
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "approval_unavailable"
+
+    def test_pending_context_preserved_for_callback(self, mock_plugin, actor, monkeypatch):
+        """审批请求应保存 pending_context 以便回调重放。"""
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "2.0"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        captured = {}
+        def _capture(request):
+            captured.update(request.pending_context)
+            return _approval("appr-ctx")
+        monkeypatch.setattr(approval_service, 'request', _capture)
+        execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0,
+             "experiment_id": "exp-1"},
+            actor,
+            mock_plugin,
+        )
+        assert captured["operation"] == "training.submit_job"
+        assert captured["args"]["name"] == "test"
+        assert captured["actor_context"]["user_id"] == 1
+
+
+class TestKillJobAutoApprove:
+    def test_auto_approve_when_agent_submitted_by_same_user(self, mock_plugin, actor):
+        # 项目访问校验通过
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 1, "version": 3, "project_id": "proj-10"},
+            {"id": "proj-10", "name": "test-proj"},  # project access check
+            {"state": "cancelled"},  # cancel result
+        ]
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is True
+        assert result["state"] == "cancelled"
+        kill_call = mock_plugin.call_plugin_api.call_args_list[2]
+        assert kill_call[0][0] == "training.job.cancel"
+        assert kill_call[1]["version_expected"] == 3
+
+    def test_kill_reflects_actual_state(self, mock_plugin, actor):
+        """cancel 返回的 state 应反映真实结果而非硬编码 cancelled。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 1, "version": 1, "project_id": "proj-10"},
+            {"id": "proj-10", "name": "test-proj"},  # project access check
+            {"state": "completed"},  # job 已完成
+        ]
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is True
+        assert result["state"] == "completed"
+
+    def test_requires_approval_when_different_user(self, mock_plugin, actor, monkeypatch):
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 99, "project_id": "proj-10"},
+            {"id": "proj-10", "name": "test-proj"},  # project access check passes
+        ]
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-456"))
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"
+
+    def test_requires_approval_when_not_agent_submitted(self, mock_plugin, actor, monkeypatch):
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "manual", "submitted_by_user_id": 1, "project_id": "proj-10"},
+            {"id": "proj-10", "name": "test-proj"},  # project access check passes
+        ]
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-789"))
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"
+
+    def test_missing_job_id(self, mock_plugin, actor):
+        result = execute_write_operation(
+            "training.kill_job",
+            {},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "missing_job_id"
+
+    def test_job_not_found(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.return_value = None
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-999"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "job_not_found"
+
+    def test_kill_project_access_denied(self, mock_plugin, actor):
+        """kill_job 时项目访问被拒应拒绝。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 1, "project_id": "proj-10"},
+            None,  # project access denied
+        ]
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["error"] == "project_access_denied"
+
+    def test_kill_no_project_id_fail_closed(self, mock_plugin, actor, monkeypatch):
+        """job 没有 project_id 时不能 fail-open。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 1, "project_id": None},
+        ]
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-np"))
+        result = execute_write_operation(
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+            mock_plugin,
+        )
+        # 没有 project_id 不能自动批准，应走审批
+        assert result["success"] is False
+
+
+class TestApprovalCallback:
+    def test_execute_approved_submit(self, mock_plugin, actor):
+        """审批通过后重放 submit_job — 预算仍需再次检查。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"pool_remaining_gpu_hours": "100.0"},  # budget snapshot for replay check
+            {"id": "job-cb", "name": "replayed"},   # submit result
+        ]
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 3.0, "experiment_id": "exp-1"},
+            actor,
+        )
+        assert result["success"] is True
+        assert result["job"]["id"] == "job-cb"
+
+    def test_execute_approved_submit_budget_exhausted(self, mock_plugin, actor):
+        """审批期间预算已耗尽时重放应拒绝。"""
+        mock_plugin.call_plugin_api.return_value = {"pool_remaining_gpu_hours": "0.5"}
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 5.0, "experiment_id": "exp-1"},
+            actor,
+        )
+        assert result["success"] is False
+        assert result["error"] == "budget_exhausted"
+
+    def test_execute_approved_kill(self, mock_plugin, actor):
+        """审批通过后重放 kill_job — 需校验项目访问权限。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 99, "version": 2, "project_id": "proj-10"},
+            {"id": "proj-10", "name": "test-proj"},  # project access check
+            {"state": "cancelled"},
+        ]
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+        )
+        assert result["success"] is True
+        assert result["state"] == "cancelled"
+
+    def test_execute_approved_kill_project_access_denied(self, mock_plugin, actor):
+        """审批重放 kill_job 时项目访问被拒应失败。"""
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "job-42", "submitted_via": "agent", "submitted_by_user_id": 99, "version": 2, "project_id": "proj-10"},
+            None,  # project access denied
+        ]
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.kill_job",
+            {"job_id": "job-42"},
+            actor,
+        )
+        assert result["success"] is False
+        assert result["error"] == "project_access_denied"
+
+    def test_execute_approved_kill_job_not_found(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.return_value = None
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.kill_job",
+            {"job_id": "job-404"},
+            actor,
+        )
+        assert result["success"] is False
+        assert result["error"] == "job_not_found"
+
+    def test_execute_approved_unknown_operation(self, mock_plugin, actor):
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.delete_secret",
+            {},
+            actor,
+        )
+        assert result["success"] is False
+
+
+class TestPhase4Writes:
+    @pytest.mark.parametrize(
+        "operation,args,plugin_api,success_field",
+        [
+            (
+                "training.modify_envpreset",
+                {"preset_id": "preset-1", "kind": "docker", "spec_json": {"framework": "torch"}},
+                "training.envpreset.modify",
+                "modified",
+            ),
+            ("training.delete_dataset", {"dataset_id": "dataset-1"}, "training.dataset.delete", "deleted"),
+            ("training.delete_project", {"project_id": "project-1"}, "training.project.delete", "deleted"),
+            ("training.delete_experiment", {"experiment_id": "experiment-1"}, "training.experiment.delete", "deleted"),
+            ("training.delete_envpreset", {"preset_id": "preset-1"}, "training.envpreset.delete", "deleted"),
+        ],
+    )
+    def test_pending_domain_approval_is_returned(
+        self, mock_plugin, actor, operation, args, plugin_api, success_field,
+    ):
+        mock_plugin.call_plugin_api.return_value = {
+            success_field: False,
+            "state": "pending_approval",
+            "approval_id": "approval-1",
+        }
+
+        result = execute_write_operation(operation, args, actor, mock_plugin)
+
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"
+        assert result["approval_id"] == "approval-1"
+        assert result["operation"] == operation
+        call = mock_plugin.call_plugin_api.call_args
+        assert call[0] == (plugin_api,)
+        assert call[1]["actor_context"]["user_id"] == 1
+        assert "project_id" not in call[1]["actor_context"]
+
+    @pytest.mark.parametrize(
+        "operation,args,result",
+        [
+            (
+                "training.modify_envpreset",
+                {"preset_id": "preset-1", "kind": "docker", "spec_json": {"framework": "torch"}},
+                {"modified": True, "state": "created", "approval_id": "approval-1", "version": {"id": "version-1"}},
+            ),
+            (
+                "training.delete_dataset",
+                {"dataset_id": "dataset-1"},
+                {"deleted": True, "state": "deleted", "approval_id": "approval-1", "dataset_id": "dataset-1"},
+            ),
+        ],
+    )
+    def test_domain_success_is_returned(self, mock_plugin, actor, operation, args, result):
+        mock_plugin.call_plugin_api.return_value = result
+
+        response = execute_write_operation(operation, args, actor, mock_plugin)
+
+        assert response["success"] is True
+        assert response["state"] == result["state"]
+        assert response["approval_id"] == "approval-1"
+
+    def test_approval_unavailable_is_not_reported_as_success(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.return_value = {
+            "deleted": False,
+            "state": "pending_approval_unavailable",
+            "approval_id": "",
+            "reason": "approval service unavailable",
+        }
+
+        result = execute_write_operation(
+            "training.delete_project", {"project_id": "project-1"}, actor, mock_plugin,
+        )
+
+        assert result["success"] is False
+        assert result["error"] == "approval_unavailable"
+
+    @pytest.mark.parametrize(
+        "operation,args,error",
+        [
+            ("training.delete_project", {}, "missing_project_id"),
+            ("training.delete_dataset", {}, "missing_dataset_id"),
+            ("training.delete_experiment", {}, "missing_experiment_id"),
+            ("training.delete_envpreset", {}, "missing_preset_id"),
+            ("training.modify_envpreset", {"preset_id": "p", "kind": "bad", "spec_json": {}}, "invalid_argument"),
+        ],
+    )
+    def test_invalid_phase4_arguments_fail_before_domain_call(
+        self, mock_plugin, actor, operation, args, error,
+    ):
+        result = execute_write_operation(operation, args, actor, mock_plugin)
+
+        assert result["success"] is False
+        assert result["error"] == error
+        mock_plugin.call_plugin_api.assert_not_called()
+
+
+class TestUnknownWriteOperation:
+    def test_unknown_operation_returns_error(self, mock_plugin, actor):
+        result = execute_write_operation(
+            "training.delete_secret",
+            {},
+            actor,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert "unknown write operation" in result["error"]
+
+
+class TestActorContextAsNonDict:
+    def test_non_dict_actor_handled(self, mock_plugin, monkeypatch):
+        """非 dict actor_context 在提交超阈值时走审批，不应崩溃。"""
+        mock_plugin.call_plugin_api.return_value = {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"}
+        import src.plugin_sdk.services.business_approval as approval_service
+        monkeypatch.setattr(approval_service, 'request', lambda _request: _approval("appr-000"))
+        result = execute_write_operation(
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "estimated_gpu_hours": 10.0,
+             "experiment_id": "exp-1"},
+            None,
+            mock_plugin,
+        )
+        assert result["success"] is False
+        assert result["status"] == "pending_approval"

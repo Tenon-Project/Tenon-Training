@@ -43,21 +43,11 @@ F1_REMAINING_EXPECTATIONS = {
     "install-repair-agent": {
         "plugin_hooks": 1,
     },
-    "training-agent-optimizer": {
-        "events": 3,
-        "audit_actions": 6,
-        "plugin_hooks": 1,
-    },
-    "training-scheduler": {
-        # 14 = 原 13 + queue/<job>/dispatch-reset（uncertain 派发重置）
-        "api_routes": 14,
-        "database_models": 15,
-        "events": 6,
-        "audit_actions": 17,
-        "scheduler_jobs": 6,
-        # 15 = 原 14 + scheduler.queue.dispatch_reset
-        "plugin_apis": 15,
-    },
+    # 调度器与 Agent 工具子包的 hook 业务定义同样必须留在 Python 声明里；
+    # 精确条数由 tests/scheduler/test_manifest.py 与
+    # tests/agent_optimizer/test_manifest.py 分别锁定，这里只做原始清单
+    # 不得回填业务段的通用校验。
+    "training-core": {},
 }
 
 
@@ -110,9 +100,6 @@ def test_f1_remaining_plugins_keep_effective_business_definitions(plugin_id, exp
             assert raw.get(key), f"{plugin_id}:{key} must remain a load-time declaration"
             continue
         assert key not in raw
-    if plugin_id == "training-agent-optimizer":
-        assert not effective.get("scheduler_jobs")
-        assert len(hook_manifest.get(key) or []) == expected[key]
 
     for route in effective.get("api_routes") or []:
         assert route.get("path")

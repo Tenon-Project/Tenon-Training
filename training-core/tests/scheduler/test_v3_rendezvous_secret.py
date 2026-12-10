@@ -50,10 +50,10 @@ class _SecretHost:
             self.claims[identity] = existing
             created = True
         return {
-            "plugin_id": "training-scheduler",
+            "plugin_id": "training-core",
             "namespace": namespace,
             "key": key,
-            "secret_ref": f"plugin-secret://training-scheduler/{namespace}/{key}",
+            "secret_ref": f"plugin-secret://training-core/{namespace}/{key}",
             "key_version": 1,
             "masked_value": "abc***def",
             "metadata": dict(existing["metadata"]),
@@ -71,10 +71,10 @@ class _SecretHost:
         if existing["revoked"]:
             raise KeyError("revoked")
         return SimpleNamespace(
-            plugin_id="training-scheduler",
+            plugin_id="training-core",
             namespace=namespace,
             key=key,
-            secret_ref=f"plugin-secret://training-scheduler/{namespace}/{key}",
+            secret_ref=f"plugin-secret://training-core/{namespace}/{key}",
             value=existing["value"],
             key_version=1,
             claim_token=existing["claim_token"],
@@ -133,7 +133,7 @@ def test_v3_gang_secret_claims_once_and_rebuilds_without_plaintext_repr():
     assert "claim_id=" not in repr(material)
     assert "claim_generation=" not in repr(material)
     assert material.secret_ref == (
-        f"plugin-secret://training-scheduler/gang-rendezvous/{gang_id}"
+        f"plugin-secret://training-core/gang-rendezvous/{gang_id}"
     )
     assert host.claim_calls[0][4]["metadata"] == {
         "gang_id": gang_id,
@@ -232,7 +232,7 @@ def test_v3_gang_secret_rejects_forged_resolve_payload():
     first = _ensure(host, gang_id=gang_id, root_job_id=str(uuid4()))
     original = host.host_resolve_secret
     host.host_resolve_secret = lambda namespace, key: SimpleNamespace(
-        plugin_id="training-scheduler",
+        plugin_id="training-core",
         namespace=namespace,
         key=key,
         secret_ref=first.secret_ref,

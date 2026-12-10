@@ -32,7 +32,7 @@ def terminal_event(step, state='failed', **overrides):
     payload = {'job_id': str(step.job_id), 'state': state, 'released_allocations': 1, 'actual_gpu_hours': '0.01'}
     payload.update(overrides)
     return PluginEvent(name='training.scheduler.job.completed' if state == 'completed' else 'training.scheduler.job.failed',
-        source_plugin='training-scheduler', data=payload)
+        source_plugin='training-core', data=payload)
 
 
 @pytest.mark.parametrize('state', ['completed', 'failed', 'cancelled', 'preempted'])

@@ -255,6 +255,7 @@ def _handle(callable_) -> JsonResponse:
 
 def list_queue(request: HttpRequest) -> JsonResponse:
     def run():
+        _check_query(request, frozenset())
         snapshot = _call_scheduler("scheduler.queue.detailed_snapshot", _actor_context(request))
         return json_response(_list_payload(
             snapshot.get("items", []),

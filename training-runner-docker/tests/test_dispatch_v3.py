@@ -188,7 +188,7 @@ def _payload() -> dict[str, object]:
         "actor_context": {
             "user_id": 42,
             "is_superuser": False,
-            "service_caller_plugin_id": "training-scheduler",
+            "service_caller_plugin_id": "training-core",
         },
     }
 
@@ -651,7 +651,7 @@ def test_v3_dispatch_atomic_claim_reports_in_progress_without_second_execution(
                 dispatch_runner_envelope_v3(
                     _Plugin(),
                     _payload(),
-                    trusted_caller_plugin_id="training-scheduler",
+                    trusted_caller_plugin_id="training-core",
                     invocation_actor_user_id=42,
                 )
             )
@@ -798,7 +798,7 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
                 "actor_context": {
                     "user_id": 42,
                     "is_superuser": False,
-                    "service_caller_plugin_id": "training-scheduler",
+                    "service_caller_plugin_id": "training-core",
                 },
                 "last_known_state": "running",
                 "exit_code": None,

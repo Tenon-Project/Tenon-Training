@@ -59,7 +59,7 @@ def test_cleanup_list_covers_every_registered_model() -> None:
 @pytest.mark.parametrize('table', ['TrainingGangExecution'])
 def test_gang_execution_is_cleaned_by_scheduler_suite(table: str) -> None:
     """scheduler 套件写入 core 的 gang 表，必须由 scheduler conftest 一并清理。"""
-    scheduler_conftest = PLUGIN_ROOT.parent / 'training-scheduler' / 'tests' / 'conftest.py'
+    scheduler_conftest = PLUGIN_ROOT / 'tests' / 'scheduler' / 'conftest.py'
     text = scheduler_conftest.read_text(encoding='utf-8')
     assert table in text, (
         f'{table} 由 scheduler 写入 training-core 表；scheduler conftest 未清理它时，'

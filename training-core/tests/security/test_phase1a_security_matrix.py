@@ -163,7 +163,7 @@ class TestIDORAcrossPlugins:
     def test_agent_session_project_mismatch_rejected(self, stack_ready):
         """Agent optimizer's adapter checks request.project_id vs actor_context.project_id;
         mismatch returns ``cross_project_access_denied`` (NOT executed)."""
-        adapter = _load_plugin_module('training-agent-optimizer', 'adapters/training')
+        adapter = _load_plugin_module('training-core', 'agent_optimizer/adapters/training')
         actor_context = {'user_id': 8020, 'project_id': 999}
         args = {'project_id': 1}
 
@@ -247,15 +247,24 @@ class TestApprovalGating:
     def test_agent_delete_project_uses_domain_approval(self, stack_ready, monkeypatch):
         """Agent project deletion is routed through training-core approval."""
         from unittest.mock import MagicMock
+        import importlib
 
-        hooks = _load_plugin_module('training-agent-optimizer', 'hooks')
+        hooks = _load_plugin_module('training-core', 'agent_optimizer/hooks')
+        write_adapter = importlib.import_module(
+            'plugins.training-core.backend.agent_optimizer.adapters.training_write'
+        )
         plugin = MagicMock()
-        plugin.call_plugin_api.return_value = {
-            'deleted': False,
-            'state': 'pending_approval',
-            'approval_id': 'approval-1',
-        }
+        captured: list[tuple] = []
         monkeypatch.setattr(hooks, 'get_plugin', lambda _plugin_id: plugin)
+        monkeypatch.setattr(
+            write_adapter,
+            '_call_core',
+            lambda api_name, **kwargs: captured.append((api_name, kwargs)) or {
+                'deleted': False,
+                'state': 'pending_approval',
+                'approval_id': 'approval-1',
+            },
+        )
         result = hooks.invoke_operation({
             'operation_id': 'training.delete_project',
             'args': {'project_id': '00000000-0000-4000-8000-000000000001'},
@@ -263,11 +272,11 @@ class TestApprovalGating:
         })
         assert result['success'] is False
         assert result['status'] == 'pending_approval'
-        assert plugin.call_plugin_api.call_args[0] == ('training-core', 'training.project.delete')
+        assert captured and captured[0][0] == 'training.project.delete'
 
     def test_agent_write_operation_routes_to_approval_adapter(self, stack_ready):
         """Registered writes reach the approval-gated adapter."""
-        hooks = _load_plugin_module('training-agent-optimizer', 'hooks')
+        hooks = _load_plugin_module('training-core', 'agent_optimizer/hooks')
         result = hooks.invoke_operation({
             'operation_id': 'training.submit_job',
             'args': {'project_id': '1', 'name': 'security-matrix'},

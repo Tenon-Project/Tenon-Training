@@ -56,7 +56,7 @@ def test_running_plan_and_history_keep_their_frozen_steps_after_edit():
             if key != 'step_id'} for step in original['steps']],
         edges=[{'from_step_key': 'source', 'to_step_key': 'branch'},
             {'from_step_key': 'branch', 'to_step_key': 'tail'}])
-    event = PluginEvent(name='training.scheduler.job.completed', source_plugin='training-scheduler',
+    event = PluginEvent(name='training.scheduler.job.completed', source_plugin='training-core',
         data={'job_id': str(steps['source'].job_id), 'state': 'completed',
             'released_allocations': 1, 'actual_gpu_hours': '0.01'})
     on_job_terminal(event)
@@ -72,7 +72,7 @@ def test_running_plan_and_history_keep_their_frozen_steps_after_edit():
     lineage = pipeline.get_pipeline_lineage(str(run.pipeline_id), run_id=str(run.id))
     assert {node['id'] for node in lineage['nodes']} == {str(step.pipeline_step_id) for step in steps.values()}
     F.get_model('TrainingJob').objects.filter(pk=job.pk).update(state='failed')
-    on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-scheduler',
+    on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-core',
         data={**event.data, 'job_id': str(job.pk), 'state': 'failed'}))
     steps['branch'].refresh_from_db()
     assert steps['branch'].state == 'pending' and steps['branch'].retry_attempt == 1
@@ -96,7 +96,7 @@ def test_conditions_and_output_contracts_are_frozen_for_the_run():
         contract_type='output', name='weights', required=False)
     assert pipeline.validate_contract_output(str(steps['source'].id), [])['valid'] is False
     assert pipeline.validate_contract_output(str(steps['source'].id), [{'name': 'weights'}])['valid'] is True
-    on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-scheduler',
+    on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-core',
         data={'job_id': str(steps['source'].job_id), 'state': 'completed',
             'released_allocations': 1, 'actual_gpu_hours': '0.01'}))
     run.refresh_from_db()
@@ -264,14 +264,14 @@ def test_allowed_custom_context_branch_retries_without_re_evaluating_its_conditi
     from src.plugin_sdk.events import PluginEvent
 
     run, steps = conditional_run('expr', 'params != "x"', legacy=False, retry_limit=2)
-    on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-scheduler',
+    on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-core',
         data={'job_id': str(steps['source'].job_id), 'state': 'completed',
             'released_allocations': 1, 'actual_gpu_hours': '0.01'}))
     steps['branch'].refresh_from_db()
     first_job = steps['branch'].job_id
     assert steps['branch'].state == 'running'
     F.get_model('TrainingJob').objects.filter(pk=first_job).update(state='failed')
-    on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-scheduler',
+    on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-core',
         data={'job_id': str(first_job), 'state': 'failed', 'released_allocations': 1, 'actual_gpu_hours': '0.01'}))
     pipeline.reconcile_stale_runs()
     steps['branch'].refresh_from_db()

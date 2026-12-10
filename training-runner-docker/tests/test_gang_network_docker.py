@@ -85,7 +85,7 @@ def test_runner_preflight_and_ddp_on_a_real_docker_network(monkeypatch):
     from backend.services import gang_network
 
     monkeypatch.setattr(gang_network, "get_actor_user_id", lambda **_: 11)
-    monkeypatch.setattr(gang_network, "get_caller_plugin_id", lambda: "training-scheduler")
+    monkeypatch.setattr(gang_network, "get_caller_plugin_id", lambda: "training-core")
     monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: object())
     gang = str(uuid4())
     expected_network = f"sm-training-{gang}"

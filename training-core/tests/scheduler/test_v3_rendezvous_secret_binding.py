@@ -46,10 +46,10 @@ class _SecretHost:
         }
         self.claims[identity] = existing
         return {
-            "plugin_id": "training-scheduler",
+            "plugin_id": "training-core",
             "namespace": namespace,
             "key": key,
-            "secret_ref": f"plugin-secret://training-scheduler/{namespace}/{key}",
+            "secret_ref": f"plugin-secret://training-core/{namespace}/{key}",
             "key_version": 1,
             "masked_value": "abc***def",
             "metadata": dict(existing["metadata"]),
@@ -68,10 +68,10 @@ class _SecretHost:
         if existing["revoked"]:
             raise KeyError("revoked")
         return SimpleNamespace(
-            plugin_id="training-scheduler",
+            plugin_id="training-core",
             namespace=namespace,
             key=key,
-            secret_ref=f"plugin-secret://training-scheduler/{namespace}/{key}",
+            secret_ref=f"plugin-secret://training-core/{namespace}/{key}",
             value=existing["value"],
             key_version=1,
             claim_token=existing["claim_token"],
@@ -104,7 +104,7 @@ class _SecretHost:
 
 
 def _host() -> FakeHost:
-    host = FakeHost(plugin_id="training-scheduler").declare_model(
+    host = FakeHost(plugin_id="training-core").declare_model(
         "GangSet",
         fields={
             "id": "uuid",
@@ -229,7 +229,7 @@ def _bind(repository, gang, root_job_id, claim_id, generation=1):
         gang_id=gang.id,
         root_job_id=root_job_id,
         secret_ref=(
-            "plugin-secret://training-scheduler/gang-rendezvous/"
+            "plugin-secret://training-core/gang-rendezvous/"
             f"{gang.id}"
         ),
         claim_id=claim_id,
@@ -659,7 +659,7 @@ def test_v3_claim_compensation_invalidates_binding_that_races_after_delete(monke
             gang_id=gang.id,
             root_job_id=root_job_id,
             secret_ref=(
-                "plugin-secret://training-scheduler/gang-rendezvous/"
+                "plugin-secret://training-core/gang-rendezvous/"
                 f"{gang.id}"
             ),
             claim_id=claim_id,

@@ -2485,7 +2485,7 @@ class GangRendezvousSecretBindingRecord:
             )
             secret_ref = fields["secret_ref"]
             expected_secret_ref = (
-                "plugin-secret://training-scheduler/gang-rendezvous/"
+                "plugin-secret://training-core/gang-rendezvous/"
                 f"{gang_id}"
             )
             if type(secret_ref) is not str or secret_ref != expected_secret_ref:
@@ -7224,7 +7224,7 @@ class SchedulerDataRepository:
             maximum=2**63 - 1,
         )
         expected_secret_ref = (
-            "plugin-secret://training-scheduler/gang-rendezvous/"
+            "plugin-secret://training-core/gang-rendezvous/"
             f"{gang_identity}"
         )
         if type(secret_ref) is not str or secret_ref != expected_secret_ref:

@@ -28,16 +28,6 @@ def _plugin_dir(plugin_id: str) -> Path:
 
 
 C1_PLUGIN_EXPECTATIONS = {
-    "training-scheduler": {
-        # 14 = 原 13 + queue/<job>/dispatch-reset（uncertain 派发重置）
-        "api_routes": 14,
-        "database_models": 15,
-        "audit_actions": 17,
-        "events": 6,
-        "scheduler_jobs": 6,
-        # 15 = 原 14 + scheduler.queue.dispatch_reset
-        "plugin_apis": 15,
-    },
     "test_plugin": {
         "api_routes": 6,
         "events": 6,
@@ -57,33 +47,6 @@ YAML_DECLARED_BUSINESS_FIELDS = frozenset({"database_models"})
 
 
 C1_REQUIRED_PERMISSIONS = {
-    "training-scheduler": {
-        "api.route",
-        "audit.define",
-        "audit.write",
-        "cache.read",
-        "cache.write",
-        "command.execute_node",
-        "database.read",
-        "database.write",
-        "event.publish",
-        "event.subscribe",
-        "node.info",
-        "permission.define",
-        "plugin.api",
-        "plugin.api:training-core.training.budget.settle",
-        "plugin.api:training-core.training.budget.snapshot",
-        "plugin.api:training-core.training.dataset.resolve",
-        "plugin.api:training-core.training.env.resolve",
-        "plugin.api:training-core.training.job.get",
-        "plugin.api:training-core.training.job.update_state",
-        "plugin.realtime.publish",
-        "plugin.scheduler.manage",
-        "plugin.scheduler.register",
-        "plugin.telemetry.read",
-        "worker.enqueue",
-        "worker.handler",
-    },
     "test_plugin": {
         "api.read",
         "api.route",
@@ -189,13 +152,34 @@ def test_c1_plugins_no_longer_import_legacy_sdk_or_base_plugin(plugin_id):
     assert not any(pattern in source for pattern in forbidden)
 
 
+def _scheduler_event_handler(effective: dict, event_name: str):
+    """在合并后的 core 有效清单里定位调度器子包声明的事件处理器。"""
+    for item in effective["events"]:
+        if item["name"] != event_name:
+            continue
+        handler = item["handler"]
+        if "scheduler" in str(getattr(handler, "__module__", "")):
+            return handler
+    raise AssertionError(f"未找到调度器声明的 {event_name} 处理器")
+
+
+def test_merged_training_core_exposes_scheduler_declarations():
+    """调度器并入后，其业务声明必须由 core 的 Hook 面完整承接。"""
+    _, effective = _effective_hook_manifest("training-core")
+
+    assert len(effective.get("database_models") or []) >= 115
+    assert len(effective.get("api_routes") or []) >= 14
+    assert len(effective.get("plugin_apis") or []) >= 30
+    assert len(effective.get("scheduler_jobs") or []) >= 16
+    assert len(effective.get("events") or []) >= 9
+    assert len(effective.get("audit_actions") or []) >= 24
+    for job_def in effective.get("scheduler_jobs") or []:
+        assert job_def.get("task_type", "").startswith("training_core.")
+
+
 def test_training_scheduler_event_hook_retries_once_then_succeeds():
-    _, effective = _effective_hook_manifest("training-scheduler")
-    handler = next(
-        item["handler"]
-        for item in effective["events"]
-        if item["name"] == "training.job.submitted"
-    )
+    _, effective = _effective_hook_manifest("training-core")
+    handler = _scheduler_event_handler(effective, "training.job.submitted")
     backend_module = sys.modules[handler.__module__]
 
     calls = 0
@@ -215,12 +199,8 @@ def test_training_scheduler_event_hook_retries_once_then_succeeds():
 
 
 def test_training_scheduler_event_hook_returns_structured_failure_after_retry():
-    _, effective = _effective_hook_manifest("training-scheduler")
-    handler = next(
-        item["handler"]
-        for item in effective["events"]
-        if item["name"] == "runner.exec.state_changed"
-    )
+    _, effective = _effective_hook_manifest("training-core")
+    handler = _scheduler_event_handler(effective, "runner.exec.state_changed")
     backend_module = sys.modules[handler.__module__]
 
     calls = 0

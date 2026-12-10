@@ -523,7 +523,7 @@ def test_rendezvous_secret_binding_database_enforces_gang_claim_and_idempotency_
         gang_id=gang_id,
         root_job_id=root_job_id,
         secret_ref=(
-            "plugin-secret://training-scheduler/gang-rendezvous/"
+            "plugin-secret://training-core/gang-rendezvous/"
             f"{gang_id}"
         ),
         claim_id=claim_id,
@@ -558,7 +558,7 @@ def test_rendezvous_secret_binding_database_enforces_gang_claim_and_idempotency_
                     **values,
                     root_job_id=uuid4(),
                     secret_ref=(
-                        "plugin-secret://training-scheduler/gang-rendezvous/"
+                        "plugin-secret://training-core/gang-rendezvous/"
                         f"{conflicting_gang_id}"
                     ),
                     claim_generation=1,
@@ -583,7 +583,7 @@ def test_rendezvous_secret_binding_real_gateway_recovers_and_rolls_back_release(
     )
     claim_id = str(uuid4())
     secret_ref = (
-        "plugin-secret://training-scheduler/gang-rendezvous/"
+        "plugin-secret://training-core/gang-rendezvous/"
         f"{gang.id}"
     )
     first = repository.bind_gang_rendezvous_secret_claim(
@@ -647,7 +647,7 @@ def test_rendezvous_secret_binding_real_gateway_invalidates_with_cas_and_replay(
         gang_id=gang.id,
         root_job_id=root_job_id,
         secret_ref=(
-            "plugin-secret://training-scheduler/gang-rendezvous/"
+            "plugin-secret://training-core/gang-rendezvous/"
             f"{gang.id}"
         ),
         claim_id=claim_id,

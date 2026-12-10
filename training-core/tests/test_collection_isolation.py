@@ -26,7 +26,9 @@ def test_plugin_test_paths_do_not_shadow_root_test_package() -> None:
             "--collect-only",
             "-q",
             "src/tests/unit/scripts/test_check_architecture.py",
-            "src/plugins/training/training-scheduler/tests/test_v3_dynamic_attribute_boundary.py",
+            # 合并后 core 主测试与调度器子包各有一个同名测试模块；两者与主仓
+            # 测试包同时收集时不得互相遮蔽。
+            "src/plugins/training/training-core/tests/scheduler/test_v3_dynamic_attribute_boundary.py",
             "src/plugins/training/training-core/tests/test_v3_dynamic_attribute_boundary.py",
         ],
         cwd=REPOSITORY_ROOT,

@@ -28,7 +28,7 @@ def _reset_runner_docker_seams():
     )
 
     invocation = create_invocation_context(
-        caller_plugin_id="training-scheduler",
+        caller_plugin_id="training-core",
         target_plugin_id="training-runner-docker",
         capability="plugin.api",
         callable_name="training.runner.dispatch.v3",

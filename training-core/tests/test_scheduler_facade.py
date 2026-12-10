@@ -145,6 +145,22 @@ def test_queue_facade_delegates_to_scheduler_service(monkeypatch):
     assert kwargs == {}
 
 
+def test_queue_facade_rejects_unknown_query_before_scheduler_call(monkeypatch):
+    scheduler = _FakeScheduler()
+    scheduler.install(monkeypatch)
+
+    response = facade.list_queue(_request(
+        query={"state": "waiting"},
+        permissions=("training.scheduler.read",),
+    ))
+
+    assert response.status_code == 400
+    body = _json(response)
+    assert body["status"] == 0
+    assert body["code"] == "training.scheduler.unknown_field"
+    assert scheduler.calls == []
+
+
 def test_resource_pool_upsert_rejects_unknown_fields_before_scheduler_call(monkeypatch):
     scheduler = _FakeScheduler()
     scheduler.install(monkeypatch)

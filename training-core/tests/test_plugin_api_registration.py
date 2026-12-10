@@ -36,7 +36,7 @@ class PluginApiRegistrationTests(TestCase):
         "training/training-core/backend/scheduler/hooks.py",
     )
     TRAINING_CORE_SCHEDULER_DIR = "training/training-core/backend/scheduler"
-    TRAINING_CORE_SCHEDULER_REGISTRY = "training/training-core/backend/scheduler/__init__.py"
+    TRAINING_CORE_SCHEDULER_REGISTRY = "training/training-core/backend/inprocess_api.py"
 
     @classmethod
     def _root(cls) -> Path:
@@ -108,22 +108,13 @@ class PluginApiRegistrationTests(TestCase):
 
     @classmethod
     def _inprocess_core_registry(cls) -> set[str]:
-        """从调度器包 ``call_training_core`` 的函数表提取已注册 API 名称。"""
+        """从进程内注册表（``backend/inprocess_api.py``）提取已注册 API 名称。"""
         registry_path = cls._root() / cls.TRAINING_CORE_SCHEDULER_REGISTRY
-        tree = ast.parse(registry_path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Assign):
-                continue
-            if not isinstance(node.value, ast.Dict):
-                continue
-            keys = {
-                key.value
-                for key in node.value.keys
-                if isinstance(key, ast.Constant) and isinstance(key.value, str)
-            }
-            if keys and all(name.startswith("training.") for name in keys):
-                return keys
-        raise AssertionError("调度器进程内 API 注册表未找到")
+        source = registry_path.read_text(encoding="utf-8")
+        names = set(re.findall(r"'(training\.[a-z0-9_.]+)':\s", source))
+        if not names:
+            raise AssertionError("进程内 API 注册表未找到")
+        return names
 
     @classmethod
     def _inprocess_core_calls(cls) -> set[str]:

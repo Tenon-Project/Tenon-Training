@@ -290,7 +290,7 @@ class TestConditionalEdge:
         if lost_event:
             pipeline.reconcile_stale_runs()
         else:
-            on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-scheduler',
+            on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-core',
                 data={'job_id': str(source.job_id), 'state': 'completed',
                     'released_allocations': 1, 'actual_gpu_hours': '0.01'}))
         target = get_model('PipelineStepRun').objects.get(pipeline_run_id=run['run_id'],

@@ -144,7 +144,8 @@ def test_scheduler_dispatch_api_rejects_untrusted_caller_before_data_access():
             capability="plugin.api",
             callable_name="training.job.dispatch.ensure.v3",
         )),
-        pytest.raises(PermissionError, match="training-scheduler"),
+        # 合并后派发 API 只接受 core 进程内调度器身份；runner 等外部调用方一律拒绝。
+        pytest.raises(PermissionError, match="core 进程内调度器调用"),
     ):
         ensure_dispatch_from_plugin_api(_payload(str(job.key.id), job.version))
 

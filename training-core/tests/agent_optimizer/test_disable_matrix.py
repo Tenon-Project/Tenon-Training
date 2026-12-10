@@ -1,0 +1,79 @@
+"""训练插件组合并后的依赖/禁用矩阵。
+
+原文件验证独立 ``training-agent-optimizer`` 插件（依赖 training-core 与
+agent-core）的禁用级联。优化器 2026-12 并入 training-core 后，这些场景已不
+存在；这里保留合并后仍需守住的三条边界：
+- 已退役插件（training-scheduler / training-agent-optimizer）不再出现在清单依赖里
+- 训练 runner 只依赖 training-core，不再依赖已删除插件
+- training-core 没有来自训练插件组的前置依赖，可自由启停
+
+宿主自身的依赖检查行为由 ``src/tests`` 的 plugin manager 用例覆盖，这里不
+重复造测试。
+"""
+
+from importlib import import_module
+from pathlib import Path
+
+import pytest
+import yaml
+from src.tests.base import BaseTestCase
+
+
+TRAINING_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _plugin_model():
+    return import_module("src.apps.plugin.models").Plugin
+
+
+def _manifest(plugin_id: str) -> dict:
+    path = TRAINING_ROOT / plugin_id / "plugin.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+class TestMergedDependencyMatrix(BaseTestCase):
+    """合并后训练插件组的依赖边界。"""
+
+    def setUp(self):
+        super().setUp()
+        self.Plugin = _plugin_model()
+
+    def test_retired_plugins_have_no_manifest(self):
+        for retired in ("training-scheduler", "training-agent-optimizer"):
+            assert not (TRAINING_ROOT / retired).exists(), f"{retired} 源码目录应已删除"
+
+    def test_core_has_no_training_group_dependencies(self):
+        """core 不再依赖任何训练插件，也不依赖已删除的 agent-core。"""
+        manifest = _manifest("training-core")
+        dep_ids = {
+            item["id"] for item in manifest.get("dependencies") or [] if isinstance(item, dict)
+        }
+        assert "training-scheduler" not in dep_ids
+        assert "training-agent-optimizer" not in dep_ids
+        assert "agent-core" not in dep_ids
+
+    def test_runner_docker_depends_only_on_core(self):
+        manifest = _manifest("training-runner-docker")
+        dep_ids = {
+            item["id"] for item in manifest.get("dependencies") or [] if isinstance(item, dict)
+        }
+        assert dep_ids == {"training-core"}
+
+    def test_runner_venv_depends_only_on_core(self):
+        manifest = _manifest("training-runner-venv")
+        dep_ids = {
+            item["id"] for item in manifest.get("dependencies") or [] if isinstance(item, dict)
+        }
+        assert dep_ids == {"training-core"}
+
+    def test_core_disable_is_not_blocked_by_retired_dependents(self):
+        self.Plugin.objects.update_or_create(
+            name="training-core",
+            defaults={
+                "status": "enabled",
+                "version": "0.3.0",
+                "manifest": {"id": "training-core", "version": "0.3.0"},
+            },
+        )
+        manager = import_module("src.apps.plugin.core.manager").plugin_manager
+        manager._assert_no_enabled_dependents("training-core")

@@ -26,8 +26,6 @@ import pytest
 
 PLUGIN_IDS = (
     'training-core',
-    'training-agent-optimizer',
-    'training-scheduler',
     'training-runner-docker',
     'training-runner-venv',
 )
@@ -35,12 +33,12 @@ PLUGIN_IDS = (
 # 各训练插件在 plugin.yaml 中声明的直接依赖，按启用顺序列出。
 # enable_dependencies=True 只按计划启用已满足的依赖，不会把 disabled 的依赖
 # 视为已满足；参数化用例之间会 teardown 卸载全部插件，因此需要显式重建链。
+# 原 training-scheduler / training-agent-optimizer 已并入 training-core，
+# runner 只依赖 core。
 PLUGIN_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     'training-core': (),
-    'training-scheduler': ('training-core',),
-    'training-runner-docker': ('training-core', 'training-scheduler'),
-    'training-runner-venv': ('training-core', 'training-scheduler'),
-    'training-agent-optimizer': ('training-core',),
+    'training-runner-docker': ('training-core',),
+    'training-runner-venv': ('training-core',),
 }
 
 
@@ -93,10 +91,8 @@ def prepared_training_plugins(db, monkeypatch):
     loader = PluginLoader()
     ordered_dirs = [
         'training-core',
-        'training-scheduler',
         'training-runner-docker',
         'training-runner-venv',
-        'training-agent-optimizer',
     ]
     # 内置插件根可能多嵌套一层分组目录，get_plugins_dir() 只给外置根；
     # 统一用共享定位器遍历全部插件根。
