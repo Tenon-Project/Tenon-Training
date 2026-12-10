@@ -160,21 +160,35 @@ class TestIDORAcrossPlugins:
                 new_state='allocating',
             )
 
-    def test_agent_session_project_mismatch_rejected(self, stack_ready):
-        """Agent optimizer's adapter checks request.project_id vs actor_context.project_id;
-        mismatch returns ``cross_project_access_denied`` (NOT executed)."""
-        adapter = _load_plugin_module('training-core', 'agent_optimizer/adapters/training')
-        actor_context = {'user_id': 8020, 'project_id': 999}
-        args = {'project_id': 1}
+    def test_agent_job_lookup_uses_actual_project_membership(self, stack_ready):
+        """Agent 可查询所在项目任务，且无法列出或读取其他项目的实际任务。"""
+        from src.apps.agent.tools.base import ToolContext
+        from src.apps.agent.tools.registry import find_tool
+        from src.apps.user_manager.models import User
 
-        class _PluginStub:
-            def call_plugin_api(self, *a, **kw):
-                raise AssertionError('must NOT reach plugin_api')
-
-        result = adapter.execute_operation(
-            'training.list_jobs', args, actor_context, _PluginStub(),
+        viewer = User.objects.create(userName="training-viewer", passwordSalt=uuid.uuid4().hex)
+        owner = User.objects.create(userName="training-other-owner", passwordSalt=uuid.uuid4().hex)
+        visible_project, visible_experiment, visible_environment = _factories(user_id=viewer.pk)
+        hidden_project, hidden_experiment, hidden_environment = _factories(user_id=owner.pk)
+        visible_job = _submit(
+            user_id=viewer.pk, project=visible_project, experiment=visible_experiment,
+            env_version=visible_environment,
         )
-        assert result == {'success': False, 'error': 'cross_project_access_denied'}
+        hidden_job = _submit(
+            user_id=owner.pk, project=hidden_project, experiment=hidden_experiment,
+            env_version=hidden_environment,
+        )
+
+        context = ToolContext(user=viewer, user_id=viewer.pk, username=viewer.userName)
+        list_jobs = find_tool("training.list_jobs").spec.handler
+        describe_job = find_tool("training.describe_job").spec.handler
+        visible = list_jobs({"project_id": str(visible_project.pk)}, context)
+        assert [job["id"] for job in visible["jobs"]] == [str(visible_job.job_id)]
+        hidden = list_jobs({"project_id": str(hidden_project.pk)}, context)
+        assert hidden == {"success": True, "jobs": []}
+        denied = describe_job({"job_id": str(hidden_job.job_id)}, context)
+        assert denied["outcome"] == "failed"
+        assert "job" not in denied
 
 
 @pytest.mark.django_db(transaction=True)

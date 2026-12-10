@@ -32,10 +32,6 @@ class WorkerHandlerRegistrationTests(TestCase):
                 "training/training-core/backend/scheduler/hooks.py",
             ),
         ),
-        "training-agent-optimizer": (
-            "training/training-agent-optimizer/backend/__init__.py",
-            ("training/training-agent-optimizer/backend/hooks.py",),
-        ),
         "training-runner-docker": (
             "training/training-runner-docker/backend/runner.py",
             ("training/training-runner-docker/backend/hooks.py",),
@@ -187,9 +183,17 @@ class WorkerHandlerRegistrationTests(TestCase):
             content,
         )
 
-    def test_training_agent_optimizer_scheduler_jobs_have_handlers(self) -> None:
-        """training-agent-optimizer 的所有 scheduler_job 声明都有对应的 worker handler 注册。"""
-        self._check_plugin_registration("training-agent-optimizer")
+    def test_tensorboard_scan_uses_training_core_handler(self) -> None:
+        """TensorBoard 扫描任务由 Training Core 调度和执行。"""
+        init_path, hooks_paths = self.PLUGIN_PATHS["training-core"]
+        base_dir = Path(__file__).resolve().parents[3]
+        declared = set().union(*(
+            self._extract_scheduler_job_task_types(str(base_dir / path), "training-core")
+            for path in hooks_paths
+        ))
+        handlers = self._extract_registered_task_types(str(base_dir / init_path), "training-core")
+        self.assertIn("training_core.tensorboard_scan", declared)
+        self.assertIn("training_core.tensorboard_scan", handlers)
 
     def test_training_runner_docker_scheduler_jobs_have_handlers(self) -> None:
         """training-runner-docker 的所有 scheduler_job 声明都有对应的 worker handler 注册。"""

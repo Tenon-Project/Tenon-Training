@@ -7,6 +7,7 @@ import sys
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import mldsa
 from cryptography.x509.oid import ExtendedKeyUsageOID
 import pytest
 
@@ -89,10 +90,13 @@ def test_acceptance_uses_distinct_ca_node_and_publisher_keys(tmp_path):
     assert server.not_valid_before_utc < datetime.now(timezone.utc) < server.not_valid_after_utc
     assert (server.not_valid_after_utc - server.not_valid_before_utc).days <= 3
     publisher = serialization.load_pem_private_key((tmp_path / 'publisher.key').read_bytes(), password=None)
-    public = serialization.load_pem_public_key((tmp_path / 'publisher.pub').read_bytes())
+    public = mldsa.MLDSA87PublicKey.from_public_bytes((tmp_path / 'publisher.pub').read_bytes())
     public.verify(publisher.sign(b'acceptance-bundle'), b'acceptance-bundle')
     assert node.public_key().public_numbers() != server.public_key().public_numbers()
-    assert not (tmp_path / 'ca.key').exists()
+    ca_key = serialization.load_pem_private_key((tmp_path / 'ca.key').read_bytes(), password=None)
+    assert ca_key.public_key().public_numbers() == ca.public_key().public_numbers()
+    assert ca_key.public_key().public_numbers() != node.public_key().public_numbers()
+    assert ca_key.public_key().public_numbers() != server.public_key().public_numbers()
     assert all(path.stat().st_mode & 0o077 == 0 for path in tmp_path.iterdir())
     ca_identifier = ca.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest
     for certificate in (node, server):
@@ -144,7 +148,9 @@ def test_ingress_mounts_separate_client_ca_without_node_or_publisher_keys(tmp_pa
     mounts = [value for value in options if value.startswith('type=bind,')]
     assert len(mounts) == 5
     assert any('dst=/cert/client-ca.pem,readonly' in value for value in mounts)
-    assert not any('node.key' in value or 'publisher.key' in value for value in mounts)
+    assert not any(
+        name in value for value in mounts for name in ('ca.key', 'node.key', 'publisher.key')
+    )
     configuration = ingress_configuration(state, client_ca_file='client-ca.pem')
     assert 'ssl_client_certificate /cert/client-ca.pem;' in configuration
     assert 'ssl_certificate /cert/server.pem;' in configuration
