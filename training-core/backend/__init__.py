@@ -20,6 +20,7 @@ from src.plugin_sdk.errors import PluginError
 # 导入 Hook 与 Guard 执行器声明模块，确保装饰器在模块加载时执行
 # HookRegistry.collect() 会扫描子模块发现所有声明
 from . import hooks  # noqa: F401
+from . import scheduler  # noqa: F401
 
 if str(__package__ or "").startswith("plugins."):
     # Guard 装饰器依赖插件加载器注入的插件身份；测试把 backend 作为顶层包
@@ -434,6 +435,44 @@ class TrainingCore(PluginService):
                 self.host_register_worker_handler(
                     'training_core.auto_reset_user_pools',
                     auto_reset_expired_user_pools,
+                )
+                # 调度器并入 core（2026-12）：原 training-scheduler 的 7 个周期
+                # 任务 handler 改由 core 实例注册。任务类型必须落在宿主允许的
+                # 插件命名空间（training-core./training_core.）内，旧的
+                # training_scheduler.* 前缀会被命名空间守卫拒绝。
+                from .scheduler import (
+                    _allocation_leak_shim,
+                    _apply_runner_running_shim,
+                    _low_gpu_utilization_shim,
+                    _queue_orphan_shim,
+                    _queue_wait_alerts_shim,
+                    _refresh_inventory_shim,
+                    _tick_shim,
+                )
+                self.host_register_worker_handler('training_core.scheduler_tick', _tick_shim)
+                self.host_register_worker_handler(
+                    'training_core.scheduler_refresh_inventory',
+                    _refresh_inventory_shim,
+                )
+                self.host_register_worker_handler(
+                    'training_core.scheduler_scan_queue_wait_alerts',
+                    _queue_wait_alerts_shim,
+                )
+                self.host_register_worker_handler(
+                    'training_core.scheduler_scan_low_gpu_utilization',
+                    _low_gpu_utilization_shim,
+                )
+                self.host_register_worker_handler(
+                    'training_core.scheduler_scan_allocation_leaks',
+                    _allocation_leak_shim,
+                )
+                self.host_register_worker_handler(
+                    'training_core.scheduler_scan_orphan_queue_entries',
+                    _queue_orphan_shim,
+                )
+                self.host_register_worker_handler(
+                    'training_core.scheduler_apply_runner_running',
+                    _apply_runner_running_shim,
                 )
             except PermissionError as exc:
                 Log.warning(f"[{self.plugin_id}] worker handler 注册被拒：{exc}")

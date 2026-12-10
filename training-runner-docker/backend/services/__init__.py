@@ -6,6 +6,6 @@
 ``DockerRunSpec``）或导入了上层 dataclass DTO（``JobSpecForRunner`` /
 ``ExecHandle``），必须延迟到 sandbox 解除拦截后再加载。
 
-参考 ``training-scheduler`` 中发现的相同模式
-（见 ``plugins/training-scheduler/backend/__init__.py`` 的 shim 注释）。
+参考调度器子包 ``training-core/backend/scheduler`` 中的相同模式
+（见 ``training-core/backend/scheduler/__init__.py`` 的 shim 注释）。
 """

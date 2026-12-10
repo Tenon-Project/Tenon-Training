@@ -7,7 +7,7 @@ from typing import Optional
 from src.plugin_sdk.time import system_now
 
 from ..dtos import ActorContext
-from ._auth import _current_caller_plugin_id, caller_required
+from ._auth import caller_required, effective_service_caller
 from .workers_live_v3 import settlement_service_v3
 from ..repositories.settlement import ALLOWED_TERMINAL_OUTCOMES
 
@@ -51,7 +51,7 @@ def api_settle(
 ) -> dict[str, object]:
     del idempotency_token
     result = SettlementService.settle(
-        caller_plugin_id=_current_caller_plugin_id(),
+        caller_plugin_id=effective_service_caller(actor_context),
         actor=_coerce_actor_context(actor_context),
         job_id=str(job_id),
         actual_gpu_hours=actual_gpu_hours,

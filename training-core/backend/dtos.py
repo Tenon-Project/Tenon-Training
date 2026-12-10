@@ -358,6 +358,17 @@ RUNNER_PLUGIN_PREFIX = 'training-runner-'
 # 携带最终用户身份发起，不走 observer 通道）。
 OBSERVER_PLUGIN_IDS = frozenset({'training-agent-optimizer'})
 
+# 调度器 / 优化器并入 training-core 后的内进程服务身份：内进程直调
+# （worker 线程无跨插件 invocation 上下文、或调用方即 core 本身）在 actor 的
+# service_caller_plugin_id 中携带这两个身份，宿主认证层仅在接受该身份时授权。
+# 身份值与合并前的插件 ID 保持一致，派发信封与 runner 侧校验不受影响。
+CORE_PLUGIN_ID = 'training-core'
+SCHEDULER_INTERNAL_IDENTITY = 'training-scheduler'
+OBSERVER_INTERNAL_IDENTITY = 'training-agent-optimizer'
+INTERNAL_SERVICE_IDENTITIES = frozenset(
+    {SCHEDULER_INTERNAL_IDENTITY, OBSERVER_INTERNAL_IDENTITY}
+)
+
 
 def is_scheduler_caller(caller_plugin_id: str) -> bool:
     return str(caller_plugin_id or '') == SCHEDULER_PLUGIN_ID
@@ -372,6 +383,35 @@ def is_observer_caller(caller_plugin_id: str) -> bool:
     """只读观测插件白名单：可以读取所有项目的任务/实验/项目元数据，
     但不能调用写路径（settle/update_state/submit/cancel）。"""
     return str(caller_plugin_id or '') in OBSERVER_PLUGIN_IDS
+
+
+def is_core_internal_service_identity(caller_plugin_id: str, claimed_identity: str) -> bool:
+    """合并后的内进程受信服务身份判定。
+
+    仅当调用方是 core 本身（``CORE_PLUGIN_ID``）或无调用上下文（worker 线程
+    纯内进程直调），且 actor 声明的身份属于 ``INTERNAL_SERVICE_IDENTITIES``
+    时成立。其他任何调用方声明这两个身份一律拒绝，防止第三方插件伪造
+    调度器/优化器服务身份。
+    """
+    caller = str(caller_plugin_id or '')
+    claimed = str(claimed_identity or '')
+    if caller not in (CORE_PLUGIN_ID, ''):
+        return False
+    return claimed in INTERNAL_SERVICE_IDENTITIES
+
+
+# 调度器/优化器并入 core 后，调度器域 API（派发 ensure/commit、gang 成员
+# 登记、状态机）在宿主侧的调用方表现为 core 本身（跨插件自调）或无调用
+# 上下文（worker 线程纯内进程直调）。这些入口原先只接受 training-scheduler
+# 插件身份；合并后以本集合判定「core 进程内部调用」，并保留旧调度器插件 ID
+# 以兼容迁移期测试夹具。第三方插件经宿主网关调用时调用方必为其自身插件
+# ID，不在集合内。
+CORE_PROCESS_CALLERS = frozenset({CORE_PLUGIN_ID, SCHEDULER_PLUGIN_ID, ''})
+
+
+def is_core_process_caller(caller_plugin_id: str) -> bool:
+    """是否 core 进程内部调用方（core 自调、无上下文或旧调度器身份）。"""
+    return str(caller_plugin_id or '') in CORE_PROCESS_CALLERS
 
 
 __all__ = (
@@ -393,7 +433,14 @@ __all__ = (
     'SCHEDULER_PLUGIN_ID',
     'RUNNER_PLUGIN_PREFIX',
     'OBSERVER_PLUGIN_IDS',
+    'CORE_PLUGIN_ID',
+    'SCHEDULER_INTERNAL_IDENTITY',
+    'OBSERVER_INTERNAL_IDENTITY',
+    'INTERNAL_SERVICE_IDENTITIES',
     'is_scheduler_caller',
     'is_runner_caller',
     'is_observer_caller',
+    'is_core_internal_service_identity',
+    'CORE_PROCESS_CALLERS',
+    'is_core_process_caller',
 )

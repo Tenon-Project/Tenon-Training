@@ -21,27 +21,28 @@ class WorkerHandlerRegistrationTests(TestCase):
     都有对应的 handler 注册，防止运行时 "no handler for task_type" 警告。
     """
 
-    # 插件目录 → (worker 注册入口文件路径, hooks 文件路径)
-    PLUGIN_PATHS: dict[str, tuple[str, str]] = {
+    # 插件目录 → (worker 注册入口文件路径, hooks 文件路径集合)
+    # 调度器子包 2026-12 并入 training-core：其 @scheduler_job 声明位于
+    # backend/scheduler/hooks.py，handler 由 core 的 backend/__init__.py 注册。
+    PLUGIN_PATHS: dict[str, tuple[str, tuple[str, ...]]] = {
         "training-core": (
             "training/training-core/backend/__init__.py",
-            "training/training-core/backend/hooks.py",
-        ),
-        "training-scheduler": (
-            "training/training-scheduler/backend/__init__.py",
-            "training/training-scheduler/backend/hooks.py",
+            (
+                "training/training-core/backend/hooks.py",
+                "training/training-core/backend/scheduler/hooks.py",
+            ),
         ),
         "training-agent-optimizer": (
             "training/training-agent-optimizer/backend/__init__.py",
-            "training/training-agent-optimizer/backend/hooks.py",
+            ("training/training-agent-optimizer/backend/hooks.py",),
         ),
         "training-runner-docker": (
             "training/training-runner-docker/backend/runner.py",
-            "training/training-runner-docker/backend/hooks.py",
+            ("training/training-runner-docker/backend/hooks.py",),
         ),
         "training-runner-venv": (
             "training/training-runner-venv/backend/runner.py",
-            "training/training-runner-venv/backend/hooks.py",
+            ("training/training-runner-venv/backend/hooks.py",),
         ),
     }
 
@@ -146,18 +147,20 @@ class WorkerHandlerRegistrationTests(TestCase):
         Args:
             plugin_id: 插件标识。
         """
-        init_path, hooks_path = self.PLUGIN_PATHS[plugin_id]
+        init_path, hooks_paths = self.PLUGIN_PATHS[plugin_id]
         base_dir = Path(__file__).resolve().parents[3]  # 插件测试目录 → 插件根目录
 
         init_full = base_dir / init_path
-        hooks_full = base_dir / hooks_path
-
         if not init_full.exists():
             self.skipTest(f"{init_path} 不存在，跳过 {plugin_id}")
-        if not hooks_full.exists():
-            self.skipTest(f"{hooks_path} 不存在，跳过 {plugin_id}")
 
-        declared = self._extract_scheduler_job_task_types(str(hooks_full), plugin_id)
+        declared: set[str] = set()
+        for hooks_path in hooks_paths:
+            hooks_full = base_dir / hooks_path
+            if not hooks_full.exists():
+                self.skipTest(f"{hooks_path} 不存在，跳过 {plugin_id}")
+            declared |= self._extract_scheduler_job_task_types(str(hooks_full), plugin_id)
+
         registered = self._extract_registered_task_types(str(init_full), plugin_id)
 
         missing = declared - registered
@@ -170,7 +173,7 @@ class WorkerHandlerRegistrationTests(TestCase):
             )
 
     def test_training_core_scheduler_jobs_have_handlers(self) -> None:
-        """training-core 的所有 scheduler_job 声明都有对应的 worker handler 注册。"""
+        """training-core（含调度器子包）的所有 scheduler_job 声明都有 handler 注册。"""
         self._check_plugin_registration("training-core")
 
     def test_training_core_budget_alert_uses_payload_handler(self) -> None:
@@ -183,10 +186,6 @@ class WorkerHandlerRegistrationTests(TestCase):
             "self.host_register_worker_handler(BUDGET_ALERT_SCAN_TASK_TYPE, scan_budget_alerts_handler)",
             content,
         )
-
-    def test_training_scheduler_scheduler_jobs_have_handlers(self) -> None:
-        """training-scheduler 的所有 scheduler_job 声明都有对应的 worker handler 注册。"""
-        self._check_plugin_registration("training-scheduler")
 
     def test_training_agent_optimizer_scheduler_jobs_have_handlers(self) -> None:
         """training-agent-optimizer 的所有 scheduler_job 声明都有对应的 worker handler 注册。"""

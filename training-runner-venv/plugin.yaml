@@ -54,8 +54,6 @@ i18n:
 dependencies:
   - id: training-core
     version: ">=0.1.0"
-  - id: training-scheduler
-    version: ">=0.1.0"
 
 # RunnerPort 跨插件契约：声明本插件能承接的 runner kind。manifest 是稳定声明
 # （UI 据此呈现可选 runner 列表）；运行时实际能力由 capabilities() 返回。

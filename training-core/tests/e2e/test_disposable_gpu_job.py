@@ -54,7 +54,7 @@ def gpu_stack():
 def test_real_cuda_job_completes_and_replay_does_not_duplicate_budget(gpu_stack):
     client, resources, jobs = gpu_stack
     completed = False
-    capacity = record(client.request('GET', '/api/plugins/training-scheduler/gpu-pools/acceptance-gpu/capacity').success())
+    capacity = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu/capacity').success())
     if type(capacity.get('idle_capacity')) is not int or capacity['idle_capacity'] < 1:
         pytest.fail('独立 GPU 资源池没有空闲设备；不能绕过调度检查使用既有推理占用的 GPU')
     project_path = '/api/plugins/training-core/projects/' + resources['project_id']
@@ -101,7 +101,7 @@ def test_real_cuda_job_completes_and_replay_does_not_duplicate_budget(gpu_stack)
 
 def test_busy_gpu_job_cancellation_releases_reservation_once(gpu_stack):
     client, resources, jobs = gpu_stack
-    capacity = record(client.request('GET', '/api/plugins/training-scheduler/gpu-pools/acceptance-gpu/capacity').success())
+    capacity = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu/capacity').success())
     if capacity.get('idle_capacity') != 0:
         pytest.skip('本场景要求真实 GPU 忙碌，不伪造设备状态')
     project_path = '/api/plugins/training-core/projects/' + resources['project_id']
@@ -130,7 +130,7 @@ def test_busy_gpu_job_cancellation_releases_reservation_once(gpu_stack):
         assert monotonic() < deadline, '排队取消后额度未归还'
         sleep(1)
     assert final['pool_used_gpu_hours'] == before['pool_used_gpu_hours']
-    queue = record(client.request('GET', '/api/plugins/training-scheduler/queue').success())
+    queue = record(client.request('GET', '/api/plugins/training-core/queue').success())
     assert all(row['job_id'] != job_id for row in queue['list'])
     assert record(client.request('GET', job_path).success())['state'] == 'cancelled'
 

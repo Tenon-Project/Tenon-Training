@@ -79,7 +79,7 @@ class SchedulerTerminalReceipt:
 
 
 def _terminal_receipt(value: object) -> SchedulerTerminalReceipt:
-    if type(value) is not PluginEvent or value.source_plugin != 'training-scheduler':
+    if type(value) is not PluginEvent or value.source_plugin != 'training-core':
         raise PermissionError('任务终态事件发布方无效')
     expected_states = {'training.scheduler.job.completed': {JobState.COMPLETED},
         'training.scheduler.job.failed': {JobState.FAILED, JobState.CANCELLED, JobState.PREEMPTED}}

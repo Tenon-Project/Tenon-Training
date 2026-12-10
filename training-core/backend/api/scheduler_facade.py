@@ -1,12 +1,14 @@
 """Training-core HTTP facade for scheduler-owned queue and GPU pool APIs.
 
-The frontend pages are registered by training-core, but queue/resource-pool
-business logic belongs to training-scheduler. These views keep the HTTP entry
-under /api/plugins/training-core/* while delegating every operation through
-the scheduler Plugin API boundary.
+The frontend pages are registered by training-core, and queue/resource-pool
+business logic lives in the scheduler subpackage (merged into core in
+2026-12). These views keep the HTTP entry under /api/plugins/training-core/*
+and dispatch in-process to the scheduler service functions, preserving the
+scheduler's own local permission checks.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, is_dataclass
 from typing import Any, Iterable, Mapping
 
@@ -19,18 +21,17 @@ from src.plugin_sdk import (
 )
 from src.plugin_sdk.http import HttpRequest, JsonResponse
 
-from .. import _require_plugin
-from ..exceptions import TrainingCoreError
+from ..exceptions import TrainingCoreError, UnknownFieldError
 from ._helpers import (
     error_response,
     from_exception,
+    has_request_body,
     json_response,
     paginated_payload,
     parse_request_body,
 )
 
 
-SCHEDULER_PLUGIN_ID = "training-scheduler"
 _SCHEDULER_LOCAL_PERMISSIONS = frozenset({
     "training.scheduler.read",
     "training.scheduler.capacity.read",
@@ -74,9 +75,76 @@ def _actor_context(request: HttpRequest) -> dict[str, Any]:
 
 
 def _bool_query(value: Any, *, default: bool = False) -> bool:
+    # 与调度器原 HTTP 层一致：未知布尔值一律 400，而不是静默按默认值处理。
     if value in (None, ""):
         return default
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+    if type(value) is not str:
+        raise SchedulerFacadeError("布尔查询参数无效", code="training.scheduler.invalid_param")
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise SchedulerFacadeError("布尔查询参数无效", code="training.scheduler.invalid_param")
+
+
+def _check_query(request: HttpRequest, allowed: frozenset[str]) -> None:
+    """拒绝未知查询参数与重复参数（与调度器原 HTTP 层契约一致）。"""
+    query = request.GET or {}
+    unknown = set(query) - set(allowed)
+    if unknown:
+        raise SchedulerFacadeError(
+            f"未知查询参数: {', '.join(sorted(unknown))}",
+            code="training.scheduler.unknown_field",
+        )
+    for name in sorted(allowed):
+        try:
+            values = query.getlist(name)
+        except AttributeError:
+            values = [query.get(name)]
+        if len([value for value in values if value is not None]) > 1:
+            raise SchedulerFacadeError(
+                f"{name} 只能出现一次",
+                code="training.scheduler.invalid_param",
+            )
+
+
+def _write_audit(actor: Mapping[str, Any], action: str, resource: str, payload: Mapping[str, Any]) -> None:
+    """落审计；资源类型与动作名沿用调度器原 HTTP 层，保证新旧审计连续可查。"""
+    from .. import _require_plugin
+
+    _require_plugin().write_audit(
+        int(actor["user_id"]),
+        action,
+        "TrainingScheduler",
+        json.dumps(
+            {"resource": resource, **dict(payload)},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ),
+    )
+
+
+def _parse_body(
+    request: HttpRequest,
+    *,
+    allowed: set[str],
+    required: set[str] | None = None,
+) -> dict:
+    """解析请求体；未知字段映射为调度器稳定错误码 ``training.scheduler.unknown_field``。
+
+    并入后路由由 core 的 facade 承接，调度器原 HTTP 契约（错误码、文案）保持
+    不变，避免前端按码分支失效。
+    """
+    try:
+        return parse_request_body(request, allowed=allowed, required=required or ())
+    except UnknownFieldError as exc:
+        raise SchedulerFacadeError(
+            f"未知字段: {', '.join(exc.fields)}",
+            code="training.scheduler.unknown_field",
+            status=400,
+        ) from exc
 
 
 def _parse_int(value: Any, field: str, *, default: int | None = None, minimum: int | None = None, maximum: int | None = None) -> int:
@@ -103,14 +171,13 @@ def _list_payload(items: Iterable[Any], *, total: int | None = None, page: int =
 
 
 def _call_scheduler(api_name: str, actor: Mapping[str, Any], **kwargs):
-    plugin = _require_plugin()
     # HTTP routes are authorized with the training-core-scoped permission
     # (for example ``plugin.training-core.training.scheduler.capacity.read``),
-    # while training-scheduler's public plugin API deliberately consumes its
-    # own local permission names.  Project only the explicitly declared
-    # scheduler permissions across this facade boundary.  The host invocation
-    # context still authenticates the caller plugin and final user; this is not
-    # a user-supplied permission grant.
+    # while the scheduler service functions deliberately consume their own
+    # local permission names.  Project only the explicitly declared
+    # scheduler permissions across this facade boundary.  The host request
+    # middleware still authenticates the final user; this is not a
+    # user-supplied permission grant.
     projected_permissions = list(actor.get("permissions", ()) or ())
     training_core_prefix = "plugin.training-core."
     for permission in tuple(projected_permissions):
@@ -124,7 +191,34 @@ def _call_scheduler(api_name: str, actor: Mapping[str, Any], **kwargs):
             projected_permissions.append(local_permission)
     scheduler_actor = dict(actor)
     scheduler_actor["permissions"] = tuple(projected_permissions)
-    return plugin.call_plugin_api(SCHEDULER_PLUGIN_ID, api_name, scheduler_actor, **kwargs)
+    # 调度器并入 core 后进程内直调（显式注册表查找，未知 API 一律拒绝）；
+    # 服务侧的载荷校验与本地权限判定照常执行。
+    from ..scheduler.services import plugin_apis_v3
+
+    functions = {
+        "scheduler.queue.detailed_snapshot": plugin_apis_v3.api_queue_detailed_snapshot,
+        "scheduler.queue.adjust_priority": plugin_apis_v3.api_queue_adjust_priority,
+        "scheduler.queue.requeue": plugin_apis_v3.api_queue_requeue,
+        "scheduler.queue.cancel": plugin_apis_v3.api_queue_cancel,
+        "scheduler.queue.dispatch_reset": plugin_apis_v3.api_job_dispatch_reset,
+        "scheduler.resource_pool.list": plugin_apis_v3.api_resource_pool_list,
+        "scheduler.resource_pool.upsert": plugin_apis_v3.api_resource_pool_upsert,
+        "scheduler.resource_pool.delete": plugin_apis_v3.api_resource_pool_delete,
+        "scheduler.resource_pool.capacity": plugin_apis_v3.api_resource_pool_capacity,
+        "scheduler.resource_pool.allocations": plugin_apis_v3.api_resource_pool_allocations,
+        "scheduler.cluster.capacity": plugin_apis_v3.api_cluster_capacity,
+        "scheduler.gpu_device.set_state": plugin_apis_v3.api_gpu_device_set_state,
+        "scheduler.gpu.inventory": plugin_apis_v3.api_gpu_inventory,
+        "scheduler.gpu.catalog": plugin_apis_v3.api_resource_pool_catalog,
+    }
+    func = functions.get(str(api_name or ""))
+    if func is None:
+        raise SchedulerFacadeError(
+            f"未注册的调度器内部 API: {api_name}",
+            code="training.scheduler.unavailable",
+            status=503,
+        )
+    return func(scheduler_actor, **kwargs)
 
 
 def _handle(callable_) -> JsonResponse:
@@ -135,8 +229,7 @@ def _handle(callable_) -> JsonResponse:
     except SchedulerFacadeError as exc:
         return error_response(exc.message, code=exc.code, status=exc.status)
     except PluginPermissionError:
-        # 跨插件边界把权限拒绝转成 SDK 类型化错误；边界会出于零信任原则净化
-        # 目标插件消息，这里使用本端固定的安全文案，保持 403 语义。
+        # 权限拒绝统一用固定安全文案，保持 403 语义。
         return error_response("权限不足", code="training.scheduler.permission_denied", status=403)
     except PermissionError as exc:
         return error_response(
@@ -145,8 +238,7 @@ def _handle(callable_) -> JsonResponse:
             status=403,
         )
     except PluginNotFoundError:
-        # 跨插件边界把仓储层 LookupError 转成 SDK 类型化错误；边界会出于零信任
-        # 原则净化目标插件消息，这里使用本端固定的安全文案，保持 404 语义。
+        # 仓储层 LookupError 转成固定文案，保持 404 语义。
         return error_response("队列条目不存在", code="training.scheduler.not_found", status=404)
     except PluginConflictError:
         # 状态机拒绝（条目已结束、仍有活跃分配等）是调用方与资源状态的冲突，保持 409 语义。
@@ -156,14 +248,7 @@ def _handle(callable_) -> JsonResponse:
     except PluginUnavailableError:
         return error_response("调度服务暂不可用", code="training.scheduler.unavailable", status=503)
     except ValueError as exc:
-        message = str(exc)
-        if "未加载" in message or "未注册 API" in message:
-            return error_response(
-                message or "training-scheduler 插件不可用",
-                code="training.scheduler.unavailable",
-                status=503,
-            )
-        return error_response(message, code="training.scheduler.validation_error", status=400)
+        return error_response(str(exc), code="training.scheduler.validation_error", status=400)
     except RuntimeError as exc:
         return error_response(str(exc), code="training.scheduler.facade_unavailable", status=503)
 
@@ -182,7 +267,7 @@ def list_queue(request: HttpRequest) -> JsonResponse:
 
 def adjust_queue_priority(request: HttpRequest, job_id) -> JsonResponse:
     def run():
-        body = parse_request_body(request, allowed={"priority"}, required={"priority"})
+        body = _parse_body(request, allowed={"priority"}, required={"priority"})
         return json_response(_call_scheduler(
             "scheduler.queue.adjust_priority",
             _actor_context(request),
@@ -216,7 +301,7 @@ def reset_job_dispatch(request: HttpRequest, job_id) -> JsonResponse:
     这是管理员显式承担风险的出口，重置后调度器会重新派发。
     """
     def run():
-        body = parse_request_body(
+        body = _parse_body(
             request,
             allowed={"dispatch_id", "requeue"},
             required={"dispatch_id"},
@@ -233,48 +318,117 @@ def reset_job_dispatch(request: HttpRequest, job_id) -> JsonResponse:
 
 
 def list_resource_pools(request: HttpRequest) -> JsonResponse:
-    return _handle(lambda: json_response(_list_payload(_call_scheduler(
-        "scheduler.resource_pool.list",
-        _actor_context(request),
-        include_disabled=_bool_query(_query_value(request, "include_disabled")),
-    ))))
+    def run():
+        _check_query(request, frozenset({"include_disabled"}))
+        return json_response(_list_payload(_call_scheduler(
+            "scheduler.resource_pool.list",
+            _actor_context(request),
+            include_disabled=_bool_query(_query_value(request, "include_disabled")),
+        )))
+
+    return _handle(run)
+
+
+def resource_pool_catalog(request: HttpRequest) -> JsonResponse:
+    """返回资源池目录的展示元数据；不接受任何查询参数。"""
+    def run():
+        _check_query(request, frozenset())
+        actor = _actor_context(request)
+        result = _call_scheduler("scheduler.gpu.catalog", actor)
+        _write_audit(
+            actor,
+            "scheduler.gpu_catalog.read",
+            "TrainingSchedulerGpuCatalog",
+            {"operation": "read"},
+        )
+        return json_response(result)
+
+    return _handle(run)
+
+
+def gpu_inventory(request: HttpRequest) -> JsonResponse:
+    """返回节点级 GPU 库存；不接受筛选参数，避免绕过宿主可见性边界。"""
+    def run():
+        if has_request_body(request):
+            raise SchedulerFacadeError("库存读取不接受请求体", code="training.scheduler.unknown_field")
+        _check_query(request, frozenset())
+        actor = _actor_context(request)
+        result = _call_scheduler("scheduler.gpu.inventory", actor)
+        _write_audit(
+            actor,
+            "scheduler.gpu_inventory.read",
+            "TrainingSchedulerGpuInventory",
+            {"operation": "read", "node_count": result.summary.node_count},
+        )
+        return json_response(result)
+
+    return _handle(run)
 
 
 def upsert_resource_pool(request: HttpRequest) -> JsonResponse:
     def run():
-        body = parse_request_body(
+        body = _parse_body(
             request,
             allowed={"slug", "name", "description", "enabled", "node_uuids", "devices"},
             required={"slug", "name"},
         )
-        return json_response(_call_scheduler(
+        enabled = body.get("enabled", True)
+        if type(enabled) is not bool:
+            raise SchedulerFacadeError("enabled 必须是布尔值", code="training.scheduler.validation_error")
+        actor = _actor_context(request)
+        result = _call_scheduler(
             "scheduler.resource_pool.upsert",
-            _actor_context(request),
-            slug=str(body.get("slug") or ""),
-            name=str(body.get("name") or ""),
-            description=str(body.get("description") or ""),
-            enabled=bool(body.get("enabled", True)),
+            actor,
+            # 不在 HTTP 层将 JSON 值强转为字符串；服务层的严格 parser
+            # 必须能识别 number/object/array 等畸形输入，而不是持久化其
+            # Python 文本表示。
+            slug=body.get("slug"),
+            name=body.get("name"),
+            description=body.get("description", ""),
+            enabled=enabled,
             node_uuids=body.get("node_uuids") or (),
             devices=body.get("devices") or (),
-        ))
+        )
+        _write_audit(
+            actor,
+            "scheduler.resource_pool.upsert",
+            "TrainingSchedulerGpuPool",
+            {
+                "pool_id": result.pool_id,
+                "slug": result.slug,
+                "node_member_count": len(result.node_uuids),
+                "device_member_count": len(result.devices),
+            },
+        )
+        return json_response(result)
 
     return _handle(run)
 
 
 def delete_resource_pool(request: HttpRequest, slug) -> JsonResponse:
     def run():
+        actor = _actor_context(request)
+        slug_text = str(slug)
         deleted = _call_scheduler(
             "scheduler.resource_pool.delete",
-            _actor_context(request),
-            slug=str(slug),
+            actor,
+            slug=slug_text,
         )
-        return json_response({"deleted": deleted, "slug": str(slug)})
+        if deleted:
+            _write_audit(
+                actor,
+                "scheduler.resource_pool.delete",
+                "TrainingSchedulerGpuPool",
+                {"slug": slug_text},
+            )
+        return json_response({"deleted": deleted, "slug": slug_text})
 
     return _handle(run)
 
 
 def resource_pool_capacity(request: HttpRequest, slug=None) -> JsonResponse:
     def run():
+        _check_query(request, frozenset())
         result = _call_scheduler(
             "scheduler.resource_pool.capacity",
             _actor_context(request),
@@ -379,6 +533,7 @@ def validate_visible_placement_nodes(request: HttpRequest, project_id: str, node
 
 def resource_pool_allocations(request: HttpRequest, slug) -> JsonResponse:
     def run():
+        _check_query(request, frozenset({"limit", "offset"}))
         limit = _parse_int(_query_value(request, "limit"), "limit", default=200, minimum=1, maximum=500)
         offset = _parse_int(_query_value(request, "offset"), "offset", default=0, minimum=0)
         result = _call_scheduler(
@@ -400,18 +555,44 @@ def resource_pool_allocations(request: HttpRequest, slug) -> JsonResponse:
 
 def set_gpu_device_state(request: HttpRequest) -> JsonResponse:
     def run():
-        body = parse_request_body(
+        body = _parse_body(
             request,
             allowed={"node_uuid", "accelerator_id", "state"},
             required={"node_uuid", "state"},
         )
-        return json_response(_call_scheduler(
+        node_uuid = body.get("node_uuid")
+        state = body.get("state")
+        accelerator_id = body.get("accelerator_id")
+        if type(node_uuid) is not str or type(state) is not str:
+            raise SchedulerFacadeError(
+                "node_uuid 和 state 必须是字符串",
+                code="training.scheduler.validation_error",
+            )
+        if accelerator_id is not None and type(accelerator_id) is not str:
+            raise SchedulerFacadeError(
+                "accelerator_id 必须是字符串或 null",
+                code="training.scheduler.validation_error",
+            )
+        actor = _actor_context(request)
+        result = _call_scheduler(
             "scheduler.gpu_device.set_state",
-            _actor_context(request),
-            node_uuid=str(body.get("node_uuid") or ""),
-            accelerator_id=body.get("accelerator_id"),
-            state=str(body.get("state") or ""),
-        ))
+            actor,
+            node_uuid=node_uuid,
+            accelerator_id=accelerator_id,
+            state=state,
+        )
+        _write_audit(
+            actor,
+            "scheduler.gpu_device.state_change",
+            "TrainingSchedulerGpuDevice",
+            {
+                "node_uuid": result["node_uuid"],
+                "accelerator_id": result["accelerator_id"],
+                "state": result["state"],
+                "affected": result["affected"],
+            },
+        )
+        return json_response(result)
 
     return _handle(run)
 
@@ -422,6 +603,8 @@ __all__ = (
     "requeue_job",
     "cancel_queue_entry",
     "list_resource_pools",
+    "resource_pool_catalog",
+    "gpu_inventory",
     "upsert_resource_pool",
     "delete_resource_pool",
     "resource_pool_capacity",

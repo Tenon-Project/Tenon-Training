@@ -134,7 +134,7 @@ def _remove_stale_probe(deps, node, name, gang_id):
 
 def prepare_network(plugin, payload):
     user_id = get_actor_user_id(default=None)
-    if get_caller_plugin_id() != "training-scheduler" or type(user_id) is not int or user_id <= 0:
+    if get_caller_plugin_id() != "training-core" or type(user_id) is not int or user_id <= 0:
         raise PermissionError("分布式网络预检需要可信的调度委托")
     if type(payload) is not dict or set(payload) != {"job_id", "gang_id", "nodes", "port"}:
         raise ValueError("分布式网络请求字段无效")
@@ -157,7 +157,7 @@ def prepare_network(plugin, payload):
 
     from ..event_handlers import _build_lifecycle_deps
     deps = _build_lifecycle_deps(plugin, {"user_id": user_id, "is_superuser": False,
-                                         "service_caller_plugin_id": "training-scheduler"})
+                                         "service_caller_plugin_id": "training-core"})
     name = f"sm-training-{gang_id}"
     network = None
     probes = []

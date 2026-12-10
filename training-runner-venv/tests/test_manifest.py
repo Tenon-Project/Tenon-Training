@@ -97,10 +97,11 @@ def test_dependencies_include_training_core(manifest):
     assert "training-core" in dep_ids
 
 
-def test_dependencies_include_training_scheduler(manifest):
+def test_dependencies_do_not_reference_retired_scheduler_plugin(manifest):
+    """调度器并入 training-core 后，runner 不得再依赖被删除的插件。"""
     deps = manifest.get("dependencies", [])
     dep_ids = [d["id"] if isinstance(d, dict) else d for d in deps]
-    assert "training-scheduler" in dep_ids
+    assert "training-scheduler" not in dep_ids
 
 
 def test_permissions_declared(manifest):

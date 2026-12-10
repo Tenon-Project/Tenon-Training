@@ -44,15 +44,15 @@ def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
     try:
         client.login(Account.parse(json.loads((path.parent / 'http-accounts.json').read_text())['apiadmin']))
         def inventory_node():
-            rows = record(client.request('GET', '/api/plugins/training-scheduler/gpu-inventory').success())['nodes']
+            rows = record(client.request('GET', '/api/plugins/training-core/gpu-inventory').success())['nodes']
             return next((row for row in rows if row['node_id'] == local_node), None)
         local = wait_for(lambda: inventory_node(), message='本机节点没有进入真实目录')
         assert local['total_gpus'] == 0 and local['devices'] == []
         wait_for(lambda: inventory_node()['status'] == 'online', message='本机节点未上线')
         pool = 'local-cpu-' + uuid4().hex[:12]
-        client.request('POST', '/api/plugins/training-scheduler/gpu-pools/upsert', body={
+        client.request('POST', '/api/plugins/training-core/gpu-pools/upsert', body={
             'slug': pool, 'name': '本机 CPU 隔离验收', 'node_uuids': [local_node]}).denied(400, 'training.scheduler.validation_error')
-        pools = record(client.request('GET', '/api/plugins/training-scheduler/gpu-pools').success())['list']
+        pools = record(client.request('GET', '/api/plugins/training-core/gpu-pools').success())['list']
         assert not any(row['slug'] == pool for row in pools)
         resources = json.loads((path.parent / 'gpu-topology-job.json').read_text())
         project_path = '/api/plugins/training-core/projects/' + resources['project_id']
@@ -66,7 +66,7 @@ def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
         sleep(6)
         current = record(client.request('GET', '/api/plugins/training-core/jobs/' + queued).success())
         assert current['state'] == 'queued' and current['assigned_node_uuids'] == []
-        allocated = record(client.request('GET', '/api/plugins/training-scheduler/gpu-pools/acceptance-gpu-topology/allocations').success())['list']
+        allocated = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu-topology/allocations').success())['list']
         assert not any(row['job_id'] == queued for row in allocated)
         for _ in range(2):
             assert record(client.request('POST', '/api/plugins/training-core/jobs/' + queued + '/cancel', body={}).success())['state'] == 'cancelled'
@@ -101,12 +101,12 @@ def test_local_cpu_outage_does_not_disrupt_remote_cuda_or_receive_gpu_jobs():
         def resources_released():
             current = record(client.request('GET', job_path).success())
             project = record(client.request('GET', project_path).success())
-            allocated = record(client.request('GET', '/api/plugins/training-scheduler/gpu-pools/acceptance-gpu-topology/allocations').success())['list']
+            allocated = record(client.request('GET', '/api/plugins/training-core/gpu-pools/acceptance-gpu-topology/allocations').success())['list']
             return (current['state'] == 'cancelled'
                 and Decimal(project['pool_reserved_gpu_hours']) == 0
                 and not any(row['job_id'] in jobs for row in allocated))
         wait_for(resources_released, message='双主机验收取消后 GPU 或预算未释放')
-        queue = record(client.request('GET', '/api/plugins/training-scheduler/queue').success())['list']
+        queue = record(client.request('GET', '/api/plugins/training-core/queue').success())['list']
         assert not any(row['job_id'] in jobs for row in queue)
     finally:
         networks = json.loads(docker('inspect', '--format', '{{json .NetworkSettings.Networks}}', container, environment=local_environment))

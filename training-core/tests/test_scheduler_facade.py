@@ -1,4 +1,10 @@
-"""Tests for training-core scheduler HTTP facade."""
+"""Tests for training-core scheduler HTTP facade.
+
+调度器 2026-12 并入 training-core 后，facade 改为进程内直调
+``backend/scheduler/services/plugin_apis_v3`` 的显式注册表（未知 API 拒绝）。
+测试通过替换该模块的函数捕获调用：actor（含权限投影）作为首个位置参数、
+业务参数以 kwargs 传递；审计走 ``backend._require_plugin``（函数内导入）。
+"""
 from __future__ import annotations
 
 import json
@@ -17,17 +23,66 @@ from src.plugin_sdk import (
 from backend.api import scheduler_facade as facade
 
 
-class _FakePlugin:
+_FACADE_API_FUNCTIONS = {
+    "scheduler.queue.detailed_snapshot": "api_queue_detailed_snapshot",
+    "scheduler.queue.adjust_priority": "api_queue_adjust_priority",
+    "scheduler.queue.requeue": "api_queue_requeue",
+    "scheduler.queue.cancel": "api_queue_cancel",
+    "scheduler.queue.dispatch_reset": "api_job_dispatch_reset",
+    "scheduler.resource_pool.list": "api_resource_pool_list",
+    "scheduler.resource_pool.upsert": "api_resource_pool_upsert",
+    "scheduler.resource_pool.delete": "api_resource_pool_delete",
+    "scheduler.resource_pool.capacity": "api_resource_pool_capacity",
+    "scheduler.resource_pool.allocations": "api_resource_pool_allocations",
+    "scheduler.cluster.capacity": "api_cluster_capacity",
+    "scheduler.gpu_device.set_state": "api_gpu_device_set_state",
+    "scheduler.gpu.inventory": "api_gpu_inventory",
+    "scheduler.gpu.catalog": "api_resource_pool_catalog",
+}
+
+
+class _FakeScheduler:
+    """替换 plugin_apis_v3 的服务函数并记录 (api_name, actor, kwargs)。"""
+
     def __init__(self, responses=None, error: Exception | None = None):
         self.responses = responses or {}
         self.error = error
-        self.calls = []
+        self.calls: list[tuple[str, dict, dict]] = []
 
-    def call_plugin_api(self, plugin_id: str, api_name: str, *args, **kwargs):
-        self.calls.append((plugin_id, api_name, args, kwargs))
-        if self.error is not None:
-            raise self.error
-        return self.responses.get(api_name, {})
+    def install(self, monkeypatch) -> None:
+        from backend.scheduler.services import plugin_apis_v3
+
+        for api_name, function_name in _FACADE_API_FUNCTIONS.items():
+            monkeypatch.setattr(
+                plugin_apis_v3,
+                function_name,
+                self._recorder(api_name),
+            )
+
+    def _recorder(self, api_name: str):
+        def handler(actor, **kwargs):
+            self.calls.append((api_name, dict(actor), dict(kwargs)))
+            if self.error is not None:
+                raise self.error
+            return self.responses.get(api_name, {})
+
+        return handler
+
+
+class _AuditSink:
+    def __init__(self) -> None:
+        self.records: list[tuple[int, str, str, str]] = []
+
+    def write_audit(self, user_id, action, resource, payload) -> None:
+        self.records.append((user_id, action, resource, payload))
+
+
+def _install_audit_sink(monkeypatch) -> _AuditSink:
+    import backend
+
+    sink = _AuditSink()
+    monkeypatch.setattr(backend, "_require_plugin", lambda: sink)
+    return sink
 
 
 def _request(*, data=None, query=None, permissions=()):
@@ -66,15 +121,15 @@ class _CapacityDTO:
     by_node: tuple[_CapacityNodeDTO, ...]
 
 
-def test_queue_facade_delegates_to_scheduler_plugin_api(monkeypatch):
-    plugin = _FakePlugin({
+def test_queue_facade_delegates_to_scheduler_service(monkeypatch):
+    scheduler = _FakeScheduler({
         "scheduler.queue.detailed_snapshot": {
             "items": [{"job_id": "job-1", "state": "waiting"}],
             "total": 1,
             "counts_by_state": {"waiting": 1},
         },
     })
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler.install(monkeypatch)
 
     response = facade.list_queue(_request(permissions=("training.scheduler.read",)))
 
@@ -83,17 +138,17 @@ def test_queue_facade_delegates_to_scheduler_plugin_api(monkeypatch):
     assert body["status"] == 1
     assert body["data"]["list"] == [{"job_id": "job-1", "state": "waiting"}]
     assert body["data"]["counts_by_state"] == {"waiting": 1}
-    plugin_id, api_name, args, kwargs = plugin.calls[0]
-    assert plugin_id == "training-scheduler"
+    api_name, actor, kwargs = scheduler.calls[0]
     assert api_name == "scheduler.queue.detailed_snapshot"
-    assert args[0]["user_id"] == 7
-    assert args[0]["permissions"] == ("training.scheduler.read",)
+    assert actor["user_id"] == 7
+    assert actor["permissions"] == ("training.scheduler.read",)
     assert kwargs == {}
 
 
 def test_resource_pool_upsert_rejects_unknown_fields_before_scheduler_call(monkeypatch):
-    plugin = _FakePlugin()
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler()
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
 
     response = facade.upsert_resource_pool(_request(data={
         "slug": "main",
@@ -104,17 +159,17 @@ def test_resource_pool_upsert_rejects_unknown_fields_before_scheduler_call(monke
     assert response.status_code == 400
     body = _json(response)
     assert body["status"] == 0
-    assert plugin.calls == []
+    assert scheduler.calls == []
 
 
 def test_resource_pool_allocations_preserves_pagination_contract(monkeypatch):
-    plugin = _FakePlugin({
+    scheduler = _FakeScheduler({
         "scheduler.resource_pool.allocations": {
             "items": [{"id": "alloc-1"}],
             "total": 3,
         },
     })
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler.install(monkeypatch)
 
     response = facade.resource_pool_allocations(
         _request(query={"limit": "2", "offset": "2"}, permissions=("training.scheduler.read",)),
@@ -126,16 +181,15 @@ def test_resource_pool_allocations_preserves_pagination_contract(monkeypatch):
     assert body["data"]["list"] == [{"id": "alloc-1"}]
     assert body["data"]["currentPage"] == 2
     assert body["data"]["maxPage"] == 2
-    _, api_name, _, kwargs = plugin.calls[0]
-    assert api_name == "scheduler.resource_pool.allocations"
+    _, _, kwargs = scheduler.calls[0]
     assert kwargs["slug"] == "main"
     assert kwargs["limit"] == 2
     assert kwargs["offset"] == 2
 
 
 def test_scheduler_permission_error_maps_to_stable_http_error(monkeypatch):
-    plugin = _FakePlugin(error=PermissionError("training.scheduler.admin permission required"))
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler(error=PermissionError("training.scheduler.admin permission required"))
+    scheduler.install(monkeypatch)
 
     response = facade.set_gpu_device_state(_request(data={
         "node_uuid": "node-1",
@@ -147,15 +201,16 @@ def test_scheduler_permission_error_maps_to_stable_http_error(monkeypatch):
     assert body["code"] == "training.scheduler.permission_denied"
 
 
-def test_scheduler_unavailable_maps_to_503(monkeypatch):
-    plugin = _FakePlugin(error=ValueError("目标插件 training-scheduler 未加载"))
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+def test_scheduler_runtime_failure_maps_to_503(monkeypatch):
+    """进程内直调时的运行时失败（原「目标插件未加载」）保持 503 语义。"""
+    scheduler = _FakeScheduler(error=RuntimeError("plugin runtime unavailable"))
+    scheduler.install(monkeypatch)
 
     response = facade.list_resource_pools(_request())
 
     assert response.status_code == 503
     body = _json(response)
-    assert body["code"] == "training.scheduler.unavailable"
+    assert body["code"] == "training.scheduler.facade_unavailable"
 
 
 @pytest.mark.parametrize(
@@ -200,9 +255,9 @@ def test_scheduler_typed_errors_map_to_stable_http_semantics(
     code: str,
     message: str,
 ):
-    """跨插件类型化错误映射为对应 4xx 语义，文案使用本端固定安全文案，目标插件原文不泄露。"""
-    plugin = _FakePlugin(error=error)
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    """调度服务类型化错误映射为对应 4xx 语义，文案使用本端固定安全文案，服务原文不泄露。"""
+    scheduler = _FakeScheduler(error=error)
+    scheduler.install(monkeypatch)
 
     response = facade.requeue_job(
         _request(permissions=("training.scheduler.admin",)),
@@ -219,7 +274,7 @@ def test_scheduler_typed_errors_map_to_stable_http_semantics(
 
 def test_cluster_capacity_preserves_scheduler_node_names(monkeypatch):
     """容量桥接必须保留调度器提供的展示名称，前端不得展示裸 UUID。"""
-    plugin = _FakePlugin({
+    scheduler = _FakeScheduler({
         "scheduler.cluster.capacity": {
             "total_gpus_by_vendor": {"nvidia": 8},
             "free_gpus_by_vendor": {"nvidia": 6},
@@ -245,7 +300,8 @@ def test_cluster_capacity_preserves_scheduler_node_names(monkeypatch):
             ],
         },
     })
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
 
     response = facade.cluster_capacity(_request(permissions=("training.scheduler.read",)))
 
@@ -258,8 +314,8 @@ def test_cluster_capacity_preserves_scheduler_node_names(monkeypatch):
 
 
 def test_cluster_capacity_accepts_typed_scheduler_dto(monkeypatch):
-    """跨插件 API 返回冻结 DTO 时，HTTP facade 仍需保留真实容量。"""
-    plugin = _FakePlugin({
+    """服务返回冻结 DTO 时，HTTP facade 仍需保留真实容量。"""
+    scheduler = _FakeScheduler({
         "scheduler.cluster.capacity": _CapacityDTO(
             total_gpus_by_vendor={"nvidia": 8},
             free_gpus_by_vendor={"nvidia": 6},
@@ -279,7 +335,8 @@ def test_cluster_capacity_accepts_typed_scheduler_dto(monkeypatch):
             ),),
         ),
     })
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
 
     response = facade.cluster_capacity(_request(permissions=("training.scheduler.read",)))
 
@@ -291,7 +348,7 @@ def test_cluster_capacity_accepts_typed_scheduler_dto(monkeypatch):
 
 def test_cluster_capacity_uses_safe_name_when_scheduler_name_is_empty(monkeypatch):
     """缺少展示名称时也不能把内部节点 UUID 泄露到 UI。"""
-    plugin = _FakePlugin({
+    scheduler = _FakeScheduler({
         "scheduler.cluster.capacity": {
             "total_gpus_by_vendor": {"nvidia": 1},
             "free_gpus_by_vendor": {"nvidia": 1},
@@ -302,7 +359,8 @@ def test_cluster_capacity_uses_safe_name_when_scheduler_name_is_empty(monkeypatc
             }],
         },
     })
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
 
     response = facade.cluster_capacity(_request(permissions=("training.scheduler.read",)))
 
@@ -314,17 +372,18 @@ def test_cluster_capacity_uses_safe_name_when_scheduler_name_is_empty(monkeypatc
 
 def test_cluster_capacity_projects_training_core_permission_for_scheduler_api(monkeypatch):
     """桥接层将本插件的容量权限投影为 scheduler 的本地 API 权限。"""
-    plugin = _FakePlugin({"scheduler.cluster.capacity": {}})
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler({"scheduler.cluster.capacity": {}})
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
 
     response = facade.cluster_capacity(_request(
         permissions=("plugin.training-core.training.scheduler.capacity.read",),
     ))
 
     assert response.status_code == 200
-    _, api_name, args, _ = plugin.calls[0]
+    api_name, actor, _ = scheduler.calls[0]
     assert api_name == "scheduler.cluster.capacity"
-    assert args[0]["permissions"] == (
+    assert actor["permissions"] == (
         "plugin.training-core.training.scheduler.capacity.read",
         "training.scheduler.capacity.read",
     )
@@ -334,7 +393,7 @@ def test_cluster_capacity_omits_pool_filter_when_project_has_no_default_pool(mon
     """项目未配置默认资源池时必须不携带过滤条件，否则调度器按空池返回零容量。"""
     from backend.services import project as project_service
 
-    plugin = _FakePlugin({
+    scheduler = _FakeScheduler({
         "scheduler.cluster.capacity": {
             "total_gpus_by_vendor": {"nvidia": 1},
             "free_gpus_by_vendor": {"nvidia": 1},
@@ -342,7 +401,8 @@ def test_cluster_capacity_omits_pool_filter_when_project_has_no_default_pool(mon
             "cpu_nodes": 2,
         },
     })
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
     monkeypatch.setattr(
         project_service,
         "get_project_for_user",
@@ -358,7 +418,7 @@ def test_cluster_capacity_omits_pool_filter_when_project_has_no_default_pool(mon
 
     assert response.status_code == 200
     assert _json(response)["data"]["cpu_nodes"] == 2
-    _, _, _, kwargs = plugin.calls[0]
+    _, _, kwargs = scheduler.calls[0]
     assert "project_pool_slug" not in kwargs
 
 
@@ -366,8 +426,9 @@ def test_cluster_capacity_forwards_configured_default_pool(monkeypatch):
     """项目配置了默认资源池时必须下发该 slug，容量范围收敛到项目池。"""
     from backend.services import project as project_service
 
-    plugin = _FakePlugin({"scheduler.cluster.capacity": {}})
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler({"scheduler.cluster.capacity": {}})
+    scheduler.install(monkeypatch)
+    _install_audit_sink(monkeypatch)
     monkeypatch.setattr(
         project_service,
         "get_project_for_user",
@@ -381,7 +442,7 @@ def test_cluster_capacity_forwards_configured_default_pool(monkeypatch):
         )
     )
 
-    assert plugin.calls[0][3]["project_pool_slug"] == "main-pool"
+    assert scheduler.calls[0][2]["project_pool_slug"] == "main-pool"
 
 
 def test_scheduler_local_permission_declaration_is_exact_triple():
@@ -394,9 +455,9 @@ def test_scheduler_local_permission_declaration_is_exact_triple():
 
 
 def test_scheduler_projection_only_projects_declared_local_permissions(monkeypatch):
-    """未在投影白名单显式声明的权限一律不得跨插件泄漏，即使同前缀/近名。"""
-    plugin = _FakePlugin({})
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    """未在投影白名单显式声明的权限一律不得跨层泄漏，即使同前缀/近名。"""
+    scheduler = _FakeScheduler({})
+    scheduler.install(monkeypatch)
     actor = {
         "user_id": 7,
         "username": "alice",
@@ -411,8 +472,8 @@ def test_scheduler_projection_only_projects_declared_local_permissions(monkeypat
 
     facade._call_scheduler("scheduler.cluster.capacity", actor)
 
-    _, _, args, _ = plugin.calls[0]
-    projected = args[0]["permissions"]
+    _, projected_actor, _ = scheduler.calls[0]
+    projected = projected_actor["permissions"]
     assert "training.scheduler.capacity.write" not in projected
     assert "training.scheduler.readz" not in projected
     assert "training.scheduler.read" not in projected
@@ -434,8 +495,8 @@ def test_scheduler_projection_only_projects_declared_local_permissions(monkeypat
 
 def test_scheduler_projection_covers_exactly_the_three_declared_permissions(monkeypatch):
     """三个显式声明的本地权限全部被投影，且各自恰好追加一次。"""
-    plugin = _FakePlugin({})
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler({})
+    scheduler.install(monkeypatch)
     actor = {
         "user_id": 7,
         "username": "alice",
@@ -449,9 +510,8 @@ def test_scheduler_projection_covers_exactly_the_three_declared_permissions(monk
 
     facade._call_scheduler("scheduler.cluster.capacity", actor)
 
-    _, _, args, _ = plugin.calls[0]
-    projected = args[0]["permissions"]
-    assert projected == (
+    _, projected_actor, _ = scheduler.calls[0]
+    assert projected_actor["permissions"] == (
         "plugin.training-core.training.scheduler.read",
         "plugin.training-core.training.scheduler.capacity.read",
         "plugin.training-core.training.scheduler.admin",
@@ -463,8 +523,8 @@ def test_scheduler_projection_covers_exactly_the_three_declared_permissions(monk
 
 def test_scheduler_projection_dedupes_when_local_permission_already_present(monkeypatch):
     """actor 已持有本地权限时不重复追加，也不重复追加同一条目。"""
-    plugin = _FakePlugin({})
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler({})
+    scheduler.install(monkeypatch)
     actor = {
         "user_id": 7,
         "username": "alice",
@@ -477,8 +537,8 @@ def test_scheduler_projection_dedupes_when_local_permission_already_present(monk
 
     facade._call_scheduler("scheduler.queue.detailed_snapshot", actor)
 
-    _, _, args, _ = plugin.calls[0]
-    assert args[0]["permissions"] == (
+    _, projected_actor, _ = scheduler.calls[0]
+    assert projected_actor["permissions"] == (
         "plugin.training-core.training.scheduler.read",
         "training.scheduler.read",
     )
@@ -486,8 +546,8 @@ def test_scheduler_projection_dedupes_when_local_permission_already_present(monk
 
 def test_scheduler_projection_without_training_core_permissions_is_unchanged(monkeypatch):
     """actor 完全不带 training-core 前缀权限时，投影结果与原权限逐位一致。"""
-    plugin = _FakePlugin({})
-    monkeypatch.setattr(facade, "_require_plugin", lambda: plugin)
+    scheduler = _FakeScheduler({})
+    scheduler.install(monkeypatch)
     actor = {
         "user_id": 7,
         "username": "alice",
@@ -497,5 +557,5 @@ def test_scheduler_projection_without_training_core_permissions_is_unchanged(mon
 
     facade._call_scheduler("scheduler.queue.detailed_snapshot", actor)
 
-    _, _, args, _ = plugin.calls[0]
-    assert args[0]["permissions"] == ("training.scheduler.admin", "other.permission.read")
+    _, projected_actor, _ = scheduler.calls[0]
+    assert projected_actor["permissions"] == ("training.scheduler.admin", "other.permission.read")

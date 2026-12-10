@@ -1,4 +1,4 @@
-"""Tests for scheduler_hooks — cross-plugin hook handlers consumed by training-core."""
+"""Tests for scheduler_hooks — 调度器域事件观测处理器（2026-12 调度器并入 core 后为进程内事件）。"""
 
 import uuid
 
@@ -190,7 +190,7 @@ class TestOnJobCompletedPipeline:
         job_id = str(PipelineStepRun.objects.get(pipeline_run_id=run['run_id'], pipeline_step_id=step_id).job_id)
         F.get_model('TrainingJob').objects.filter(pk=job_id).update(state='completed')
 
-        result = on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-scheduler', data={
+        result = on_job_terminal(PluginEvent(name='training.scheduler.job.completed', source_plugin='training-core', data={
             'job_id': job_id, 'state': 'completed', 'released_allocations': 1, 'actual_gpu_hours': '0.1'}))
         assert result == {'observed': True}
 
@@ -217,7 +217,7 @@ class TestOnJobFailedPipeline:
         job_id = str(PipelineStepRun.objects.get(pipeline_run_id=run['run_id'], pipeline_step_id=step_id).job_id)
         F.get_model('TrainingJob').objects.filter(pk=job_id).update(state='failed')
 
-        result = on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-scheduler', data={
+        result = on_job_terminal(PluginEvent(name='training.scheduler.job.failed', source_plugin='training-core', data={
             'job_id': job_id, 'state': 'failed', 'released_allocations': 1, 'actual_gpu_hours': '0.1'}))
         assert result == {'observed': True}
 

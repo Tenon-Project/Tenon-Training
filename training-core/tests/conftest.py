@@ -263,6 +263,14 @@ def _delete_training_core_rows():
         'DatasetCard', 'DatasetConfig', 'DatasetSplit', 'DatasetImportJob',
         'CodeBranch', 'CodeCommit',
         'GitAccessToken', 'GitSshKey',
+        # 调度器子包（原 training-scheduler，2026-12 并入）：子表先删，避免外键
+        # 残留让后续用例撞 QueueEntry.job_id / GpuDevice(node_uuid, accelerator_id)
+        # 等唯一约束。
+        'QueueEntry', 'GangMemberStateFact', 'GangMemberDispatchPlan',
+        'GangRendezvousSecretBinding', 'GangRendezvousPortLease',
+        'GpuAllocation', 'GangSet', 'GpuResourcePoolNode', 'GpuResourcePoolDevice',
+        'GpuDevice', 'GpuResourcePool', 'MaintenanceDrainLease',
+        'JobAllocationGuard', 'NodeComputeGuard', 'NodeComputeReservation',
     ]
     for name in model_names:
         model = PluginModelRegistry.get('training-core', name)

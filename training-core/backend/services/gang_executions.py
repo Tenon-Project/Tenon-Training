@@ -12,7 +12,6 @@ from ..repositories.job_queries import JobQueryRepository
 
 MODEL = "TrainingGangExecution"
 RUNNER = "training-runner-docker"
-SCHEDULER = "training-scheduler"
 ACTIVE_STATES = frozenset({"allocating", "dispatching", "running"})
 
 
@@ -36,7 +35,8 @@ def _matches_job(record, job):
 
 
 def ensure_members(payload):
-    if get_caller_plugin_id() != SCHEDULER:
+    from ..dtos import is_core_process_caller
+    if not is_core_process_caller(get_caller_plugin_id()):
         raise Forbidden("只有训练调度器可登记分布式成员")
     if type(payload) is not dict or set(payload) != {"job_id", "gang_id", "members"}:
         raise ValidationError("分布式成员请求字段无效")
@@ -77,17 +77,21 @@ def ensure_members(payload):
                 raise Conflict("分布式成员重放发生冲突")
 
     from .. import _require_plugin
+    from ..dtos import CORE_PLUGIN_ID
     plugin = _require_plugin()
+    # 委托凭证以宿主校验用的加载插件身份（training-core）签发：registry 的
+    # 委托验证将 caller 与实际发起 call_plugin_api_delegated 的插件 ID 比对，
+    # 调度器并入 core 后该身份即 training-core。
     references = {
         dispatch_id: plugin.host_issue_invocation_delegation(
-            caller_plugin_id=SCHEDULER, target_plugin_id=RUNNER, api_name="training.runner.dispatch.v3",
+            caller_plugin_id=CORE_PLUGIN_ID, target_plugin_id=RUNNER, api_name="training.runner.dispatch.v3",
             final_user_id=job.submitted_by_user_id, project_ids=(str(job.project_id),),
             purpose=f"training-dispatch:{dispatch_id}", expires_at=int(time()) + 300,
         ).reference
         for dispatch_id in members.values()
     }
     network_lease = plugin.host_issue_invocation_delegation(
-        caller_plugin_id=SCHEDULER, target_plugin_id=RUNNER, api_name="training.runner.gang.network.prepare",
+        caller_plugin_id=CORE_PLUGIN_ID, target_plugin_id=RUNNER, api_name="training.runner.gang.network.prepare",
         final_user_id=job.submitted_by_user_id, project_ids=(str(job.project_id),),
         purpose=f"training-network:{gang_id}", expires_at=int(time()) + 300,
     )
@@ -128,7 +132,8 @@ def network_members(*, job_id, gang_id):
 
 
 def record_network(*, job_id, gang_id, report):
-    if get_caller_plugin_id() != SCHEDULER:
+    from ..dtos import is_core_process_caller
+    if not is_core_process_caller(get_caller_plugin_id()):
         raise Forbidden("只有训练调度器可记录分布式网络结果")
     if (type(report) is not dict or set(report) != {"ready", "links", "port", "owner_node"}
             or type(report["ready"]) is not bool):

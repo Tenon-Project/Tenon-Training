@@ -165,21 +165,36 @@ def background_actor(user_id: int) -> ActorContext:
 def _is_authorized_service_actor(actor: ActorContext, *, allow_observer: bool = True) -> bool:
     """校验 service-actor 身份。
 
-    - 必须由可信 plugin invocation 上下文给出 caller_plugin_id；
-    - actor 自报的 service_caller_plugin_id 必须与 invocation 上下文一致；
+    - 跨插件直调必须由可信 plugin invocation 上下文给出 caller_plugin_id，
+      且与 actor 自报的 service_caller_plugin_id 一致；
     - 仅 training-scheduler / training-runner-* 可以走完整服务身份；
     - 当 ``allow_observer`` 为 True（默认）时，已注册的 observer 插件
-      也可获得只读 service 身份。
+      也可获得只读 service 身份；
+    - 调度器/优化器并入 core 后，内进程直调（调用方为 core 本身或无调用
+      上下文）以受信内部身份授权：调度器身份保留完整服务语义，优化器
+      身份遵循 observer 只读语义（受 ``allow_observer`` 约束）。
     """
-    from ..dtos import is_observer_caller, is_runner_caller, is_scheduler_caller
+    from ..dtos import (
+        is_core_internal_service_identity,
+        is_observer_caller,
+        is_runner_caller,
+        is_scheduler_caller,
+        OBSERVER_INTERNAL_IDENTITY,
+    )
 
     if not actor.is_service_actor:
         return False
     trusted_caller = _current_caller_plugin_id()
+    claimed = actor.service_caller_plugin_id
+    if trusted_caller and trusted_caller != claimed:
+        if not is_core_internal_service_identity(trusted_caller, claimed):
+            return False
+        return claimed != OBSERVER_INTERNAL_IDENTITY or allow_observer
     if not trusted_caller:
-        return False
-    if trusted_caller != actor.service_caller_plugin_id:
-        return False
+        # worker 线程等纯内进程直调没有跨插件调用上下文：仅接受受信内部身份。
+        if not is_core_internal_service_identity('', claimed):
+            return False
+        return claimed != OBSERVER_INTERNAL_IDENTITY or allow_observer
     if is_scheduler_caller(trusted_caller) or is_runner_caller(trusted_caller):
         return True
     if allow_observer and is_observer_caller(trusted_caller):
@@ -256,32 +271,97 @@ def caller_required(*allowed_callers: str) -> Callable:
     装饰器从 invocation context 获取可信的 caller_plugin_id 并验证，
     不要求被装饰函数接收 caller_plugin_id 参数。
     被装饰函数可通过 ``_current_caller_plugin_id()`` 获取已验证的 caller。
+
+    调度器/优化器并入 core 后的内进程直调（调用方为 core 本身或无调用
+    上下文）：第一参数 actor 携带的受信内部身份在允许列表内时同样放行。
     """
     def decorator(func: Callable) -> Callable:
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             trusted_caller = _current_caller_plugin_id()
-            if not trusted_caller:
-                raise CrossPluginAuthzError(
-                    caller_plugin_id='',
-                    required='调用方身份上下文',
-                )
-            if trusted_caller not in allowed_callers:
-                raise CrossPluginAuthzError(
-                    caller_plugin_id=trusted_caller,
-                    required=f'调用方须为 {", ".join(allowed_callers)} 之一',
-                )
-            return func(*args, **kwargs)
+            if trusted_caller in allowed_callers:
+                return func(*args, **kwargs)
+            from ..dtos import is_core_internal_service_identity
+
+            claimed = _claimed_service_identity(args, kwargs)
+            if (
+                claimed
+                and claimed in allowed_callers
+                and is_core_internal_service_identity(trusted_caller, claimed)
+            ):
+                return func(*args, **kwargs)
+            raise CrossPluginAuthzError(
+                caller_plugin_id=trusted_caller,
+                required=f'调用方须为 {", ".join(allowed_callers)} 之一',
+            )
         wrapper._caller_required = True
         wrapper._allowed_callers = allowed_callers
         return wrapper
     return decorator
 
 
+def _claimed_service_identity(args: tuple, kwargs: dict) -> str:
+    """提取 actor 参数声明的服务身份；未知类型一律返回空串。
+
+    actor 可能是第一位置参数（``api_settle``），也可能经 ``actor_context``
+    关键字传入（``api_job_update_state``）：按 关键字 actor → 关键字
+    actor_context → 第一位置参数 的顺序取第一个可识别的身份载荷。
+    """
+    from ..dtos import ActorContext
+
+    for value in (
+        kwargs.get('actor'),
+        kwargs.get('actor_context'),
+        args[0] if args else None,
+    ):
+        if type(value) is dict:
+            service = value.get('service_caller_plugin_id', '')
+            return str(service) if type(service) is str else ''
+        if type(value) is ActorContext:
+            return str(value.service_caller_plugin_id)
+    return ''
+
+
+def effective_service_caller(actor_context: object) -> str:
+    """返回当前调用的受信 caller 身份。
+
+    跨插件直调返回 invocation context 的 caller；合并后无调用上下文的
+    内进程直调返回 actor 声明的受信内部身份（声明无效或调用方不受信时
+    返回空串）。用于状态机语义归属（如 update_state 的 caller_plugin_id）。
+    """
+    from ..dtos import is_core_internal_service_identity
+
+    caller = _current_caller_plugin_id()
+    if caller:
+        return caller
+    claimed = _claimed_service_identity((), {'actor_context': actor_context})
+    if claimed and is_core_internal_service_identity('', claimed):
+        return claimed
+    return ''
+
+
+def is_scheduler_service_call(actor) -> bool:
+    """是否调度器服务调用（含合并后的内进程内部身份）。"""
+    from ..dtos import ActorContext, is_core_internal_service_identity, SCHEDULER_INTERNAL_IDENTITY, SCHEDULER_PLUGIN_ID
+
+    caller = _current_caller_plugin_id()
+    if caller == SCHEDULER_PLUGIN_ID:
+        return True
+    if type(actor) is not ActorContext:
+        return False
+    claimed = str(actor.service_caller_plugin_id or '')
+    return (
+        claimed == SCHEDULER_INTERNAL_IDENTITY
+        and is_core_internal_service_identity(caller, claimed)
+    )
+
+
 __all__ = (
     'auth_required',
     'actor_required',
     'caller_required',
+    'effective_service_caller',
+    'is_scheduler_service_call',
     '_coerce_actor',
     '_assert_actor_authorized',
     '_is_authorized_service_actor',

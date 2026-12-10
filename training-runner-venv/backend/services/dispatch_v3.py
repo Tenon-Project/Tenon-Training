@@ -264,7 +264,7 @@ def dispatch_runner_envelope_v3(
         payload,
         runner_kind=RUNNER_KIND,
         runner_plugin_id=RUNNER_PLUGIN_ID,
-        expected_caller_plugin_id="training-scheduler",
+        expected_caller_plugin_id="training-core",
         trusted_caller_plugin_id=trusted_caller_plugin_id,
         invocation_actor_user_id=invocation_actor_user_id,
         coerce_dtos=_coerce_dtos,

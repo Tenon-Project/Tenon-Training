@@ -5,12 +5,10 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Mapping
 
-from .. import _get_plugin
 from ..dtos import ActorContext
 from ..exceptions import UpstreamUnavailable, ValidationError
 
 
-_SCHEDULER_PLUGIN_ID = 'training-scheduler'
 _ASSIGNMENT_PERMISSION = 'training.scheduler.project_assignment'
 _OPTION_FIELDS = frozenset({
     'slug', 'name', 'enabled', 'accelerator_backend', 'vendor',
@@ -89,15 +87,13 @@ def list_resource_pool_assignment_options(
 
     该调用只能从项目服务进入；项目管理员和项目归属校验在调用方完成，
     Scheduler 不会因此向 Core 暴露节点、GPU UUID 或容量明细。
+    调度器并入 core 后改为进程内直调，权限语义不变：注入的
+    ``training.scheduler.project_assignment`` 仍只由本桥在 project.admin
+    校验通过后附加，服务侧的载荷校验与权限判定照常执行。
     """
-
-    plugin = _get_plugin()
-    if plugin is None:
-        raise UpstreamUnavailable('训练调度插件暂不可用')
     try:
-        raw = plugin.call_plugin_api(
-            _SCHEDULER_PLUGIN_ID,
-            'scheduler.resource_pool.assignment_options',
+        from .scheduler.services.plugin_apis_v3 import api_resource_pool_assignment_options
+        raw = api_resource_pool_assignment_options(
             _actor_payload(actor),
             include_disabled=False,
         )

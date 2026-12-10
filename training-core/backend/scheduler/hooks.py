@@ -1,0 +1,419 @@
+"""training-core 调度器子包 Hook 声明。
+
+本文件由 C1 旧 SDK 插件迁移生成，业务定义保留在本地装饰器中，
+由 HookRegistry.collect() 收集后覆盖 plugin.yaml 中对应业务段。
+调度器 2026-12 并入 core：HTTP 路由统一由 core 的
+``backend/api/scheduler_facade.py`` 承接，本文件不再声明 @route。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from src.plugin_sdk.hooks import (
+    audit_action,
+    event,
+    frontend_component,
+    model,
+    plugin_api,
+    plugin_hook,
+    scheduler_job,
+)
+
+from .model_definitions import SCHEDULER_DATABASE_MODELS_BY_NAME
+
+
+@frontend_component(
+    component_type='page',
+    name='SchedulerGpuPools',
+    entry='SchedulerGpuPools.vue',
+    route='/plugins/training-core/gpu-pools',
+    menu_title='GPU 资源池',
+    menu_title_key='training_scheduler.gpuPools.title',
+    menu_icon='mdi-memory',
+    menu_order=98,
+    required_permission='plugin.training-core.training.scheduler.read',
+    frontend_dependencies=['vue-router'],
+    menu_section='training',
+    menu_parent='training-core-resources',
+    menu_parent_title='训练资源管理',
+    menu_parent_title_key='navigation.training.resources',
+    menu_parent_icon='mdi-tune-vertical',
+    menu_parent_order=97,
+)
+def _frontend_scheduler_gpu_pools():
+    pass
+
+
+def _require_plugin():
+    # 合并后本包不再有独立插件身份：委托到 training-core 包级实例入口。
+    from . import _require_plugin as _package_require_plugin
+    return _package_require_plugin()
+
+
+def _safe_event_call(event_name: str, handler: Callable[..., object], *args, **kwargs) -> object:
+    """调用显式事件处理器，并对短暂失败做一次重试。"""
+    from src.plugin_sdk import Log
+    from src.plugin_sdk.security import safe_error
+
+    last_error = None
+    for attempt in range(1, 3):
+        try:
+            return handler(*args, **kwargs)
+        except Exception as exc:
+            last_error = exc
+            message = safe_error(exc)
+            if attempt == 1:
+                Log.warning(f"[training-core:scheduler] event {event_name} failed once, retrying: {message}")
+            else:
+                Log.error(f"[training-core:scheduler] event {event_name} failed after retry: {message}")
+    assert last_error is not None
+    raise last_error
+
+
+@event(name='training.job.submitted')
+def _event_1_training_job_submitted(*args, **kwargs):
+    _require_plugin()
+    from .services.live_events_v3 import handle_training_job_submitted
+    return _safe_event_call('training.job.submitted', handle_training_job_submitted, *args, **kwargs)
+
+@event(name='runner.exec.state_changed')
+def _event_2_runner_exec_state_changed(*args, **kwargs):
+    plugin = _require_plugin()
+    from .services.terminal_events_v3 import handle_runner_exec_state_changed_v3
+    return _safe_event_call('runner.exec.state_changed', handle_runner_exec_state_changed_v3, plugin, *args, **kwargs)
+
+@event(name='training.job.cancelled')
+def _event_3_training_job_cancelled(*args, **kwargs):
+    plugin = _require_plugin()
+    from .services.terminal_events_v3 import handle_training_job_cancelled_v3
+    return _safe_event_call('training.job.cancelled', handle_training_job_cancelled_v3, plugin, *args, **kwargs)
+
+@event(name='training.job.cancel_requested')
+def _event_4_training_job_cancel_requested(*args, **kwargs):
+    plugin = _require_plugin()
+    from .services.terminal_events_v3 import handle_training_job_cancelled_v3
+    return _safe_event_call('training.job.cancel_requested', handle_training_job_cancelled_v3, plugin, *args, **kwargs)
+
+@event(name='node.accelerator_inventory.updated')
+def _event_5_node_accelerator_inventory_updated(*args, **kwargs):
+    _require_plugin()
+    from .services.live_events_v3 import handle_node_accelerator_inventory_updated
+    return _safe_event_call(
+        'node.accelerator_inventory.updated',
+        handle_node_accelerator_inventory_updated,
+        *args,
+        **kwargs,
+    )
+
+
+@event(name='node.offline')
+def _event_6_node_offline(*args, **kwargs):
+    """节点离线时收回调度插件内的设备在线状态。"""
+    _require_plugin()
+    from .services.live_events_v3 import handle_node_offline_event
+    return _safe_event_call('node.offline', handle_node_offline_event, *args, **kwargs)
+
+
+@plugin_hook(name="node.maintenance.precheck")
+def _hook_node_maintenance_precheck(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_precheck
+    return handle_precheck(payload)
+
+
+@plugin_hook(name="node.system_operation.precheck")
+def _hook_node_system_operation_precheck(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_system_operation_precheck
+    return handle_system_operation_precheck(payload)
+
+
+@plugin_hook(name="node.system_operation.reserve")
+def _hook_node_system_operation_reserve(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_system_operation_reserve
+    return handle_system_operation_reserve(payload)
+
+
+@plugin_hook(name="node.system_operation.release")
+def _hook_node_system_operation_release(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_system_operation_release
+    return handle_system_operation_release(payload)
+
+
+@plugin_hook(name="node.maintenance.drain.request")
+def _hook_node_maintenance_drain_request(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_drain_request
+    return handle_drain_request(payload)
+
+
+@plugin_hook(name="node.maintenance.drain.status")
+def _hook_node_maintenance_drain_status(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_drain_status
+    return handle_drain_status(payload)
+
+
+@plugin_hook(name="node.maintenance.exited")
+def _hook_node_maintenance_exited(payload: object) -> dict[str, object]:
+    from .services.maintenance_drain_v3 import handle_exited
+    return handle_exited(payload)
+
+@plugin_api(name='scheduler.queue.snapshot', description='返回当前等待 / 分配中 / 已派发 队列快照（IDOR 按项目成员关系过滤）')
+def _plugin_api_1_scheduler_queue_snapshot(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_queue_snapshot as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.queue.detailed_snapshot', description='返回含排队位置、等待时间和未调度原因的队列快照')
+def _plugin_api_2_scheduler_queue_detailed_snapshot(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_queue_detailed_snapshot as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.queue.adjust_priority', description='管理员调整队列条目优先级')
+def _plugin_api_3_scheduler_queue_adjust_priority(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_queue_adjust_priority as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.queue.requeue', description='管理员将异常队列条目重新入队并释放活跃分配')
+def _plugin_api_4_scheduler_queue_requeue(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_queue_requeue as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.queue.cancel', description='管理员取消异常队列条目并释放活跃分配')
+def _plugin_api_5_scheduler_queue_cancel(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_queue_cancel as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(
+    name='scheduler.queue.dispatch_reset',
+    description='管理员清除 uncertain 派发缓存，使卡住的任务可重新派发',
+)
+def _plugin_api_scheduler_queue_dispatch_reset(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_job_dispatch_reset as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.alloc.list', description='列出当前活跃 GpuAllocation（可按 node_uuid 过滤）')
+def _plugin_api_6_scheduler_alloc_list(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_alloc_list as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.cluster.capacity', description='返回集群 GPU 总量 / 空闲量统计（按 vendor 分桶 + per-node 明细）')
+def _plugin_api_7_scheduler_cluster_capacity(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_cluster_capacity as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.resource_pool.upsert', description='创建或替换 GPU 资源池成员')
+def _plugin_api_8_scheduler_resource_pool_upsert(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_resource_pool_upsert as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.resource_pool.list', description='列出 GPU 资源池')
+def _plugin_api_9_scheduler_resource_pool_list(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_resource_pool_list as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.resource_pool.assignment_options', description='返回项目可绑定的资源池摘要')
+def _plugin_api_9a_scheduler_resource_pool_assignment_options(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_resource_pool_assignment_options as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.resource_pool.delete', description='删除 GPU 资源池')
+def _plugin_api_10_scheduler_resource_pool_delete(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_resource_pool_delete as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.resource_pool.capacity', description='查看 GPU 资源池容量和活跃分配统计')
+def _plugin_api_11_scheduler_resource_pool_capacity(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_resource_pool_capacity as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.resource_pool.allocations', description='查看指定 GPU 资源池活跃分配')
+def _plugin_api_12_scheduler_resource_pool_allocations(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_resource_pool_allocations as _handler
+    return _handler(*args, **kwargs)
+
+@plugin_api(name='scheduler.gpu_device.set_state', description='管理员 drain / online / offline 节点或单卡')
+def _plugin_api_13_scheduler_gpu_device_set_state(*args, **kwargs):
+    from .services.plugin_apis_v3 import api_gpu_device_set_state as _handler
+    return _handler(*args, **kwargs)
+
+@audit_action(action='scheduler.allocation.create', module='TrainingScheduler', description='GPU 分配预留')
+def _audit_1_scheduler_allocation_create():
+    pass
+
+@audit_action(action='scheduler.allocation.release', module='TrainingScheduler', description='GPU 分配释放')
+def _audit_2_scheduler_allocation_release():
+    pass
+
+@audit_action(action='scheduler.job.dispatch', module='TrainingScheduler', description='任务派发到 runner')
+def _audit_3_scheduler_job_dispatch():
+    pass
+
+@audit_action(action='scheduler.job.preempt', module='TrainingScheduler', description='任务被抢占')
+def _audit_4_scheduler_job_preempt():
+    pass
+
+@audit_action(action='scheduler.gpu_device.state_change', module='TrainingScheduler', description='GPU 设备状态变更(online/offline/drain)')
+def _audit_5_scheduler_gpu_device_state_change():
+    pass
+
+@audit_action(action='scheduler.gpu_catalog.read', module='TrainingScheduler', description='读取受控 GPU 资源目录')
+def _audit_5a_scheduler_gpu_catalog_read():
+    pass
+
+@audit_action(action='scheduler.gpu_inventory.read', module='TrainingScheduler', description='读取节点 GPU 库存快照')
+def _audit_5aa_scheduler_gpu_inventory_read() -> None:
+    """声明节点库存读取审计动作。"""
+    pass
+
+@audit_action(action='scheduler.resource_pool.upsert', module='TrainingScheduler', description='创建或更新 GPU 资源池')
+def _audit_5b_scheduler_resource_pool_upsert():
+    pass
+
+@audit_action(action='scheduler.resource_pool.delete', module='TrainingScheduler', description='删除 GPU 资源池')
+def _audit_5c_scheduler_resource_pool_delete():
+    pass
+
+@audit_action(action='scheduler.queue.adjust_priority', module='TrainingScheduler', description='用户调整队列条目优先级')
+def _audit_5d_scheduler_queue_adjust_priority():
+    pass
+
+@audit_action(action='scheduler.queue.requeue', module='TrainingScheduler', description='用户将队列条目重新入队')
+def _audit_5e_scheduler_queue_requeue():
+    pass
+
+@audit_action(action='scheduler.queue.cancel', module='TrainingScheduler', description='用户取消队列条目')
+def _audit_5f_scheduler_queue_cancel():
+    pass
+
+@audit_action(action='scheduler.allocation.leak_recovered', module='TrainingScheduler', description='孤立 GPU 分配泄漏恢复')
+def _audit_6_scheduler_allocation_leak_recovered():
+    pass
+
+@audit_action(action='scheduler.queue.orphan_recovered', module='TrainingScheduler', description='孤立队列条目恢复')
+def _audit_7_scheduler_queue_orphan_recovered():
+    pass
+
+@audit_action(action='scheduler.priority.aged', module='TrainingScheduler', description='优先级老化提升')
+def _audit_8_scheduler_priority_aged():
+    pass
+
+@audit_action(action='scheduler.fair_share.penalty_applied', module='TrainingScheduler', description='Fair Share 惩罚生效')
+def _audit_9_scheduler_fair_share_penalty_applied():
+    pass
+
+@audit_action(action='scheduler.backfill.dispatched', module='TrainingScheduler', description='Backfill 调度派发')
+def _audit_10_scheduler_backfill_dispatched():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GpuDevice'])
+def _model_gpudevice():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GpuAllocation'])
+def _model_gpuallocation():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['MaintenanceDrainLease'])
+def _model_maintenancedrainlease():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GpuResourcePool'])
+def _model_gpuresourcepool():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GpuResourcePoolNode'])
+def _model_gpuresourcepoolnode():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GpuResourcePoolDevice'])
+def _model_gpuresourcepooldevice():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GangSet'])
+def _model_gangset():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GangMemberDispatchPlan'])
+def _model_gangmemberdispatchplan():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GangMemberStateFact'])
+def _model_gangmemberstatefact():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GangRendezvousSecretBinding'])
+def _model_gangrendezvoussecretbinding():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['GangRendezvousPortLease'])
+def _model_gangrendezvousportlease():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['JobAllocationGuard'])
+def _model_joballocationguard():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['NodeComputeGuard'])
+def _model_nodecomputeguard():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['NodeComputeReservation'])
+def _model_nodecomputereservation():
+    pass
+
+@model(**SCHEDULER_DATABASE_MODELS_BY_NAME['QueueEntry'])
+def _model_queueentry():
+    pass
+
+@scheduler_job(**{'id': 'scheduling-tick',
+ 'schedule': {'interval_seconds': 5},
+ 'task_type': 'training_core.scheduler_tick',
+ 'payload': {},
+ 'single_instance': True})
+def _scheduler_job_1_scheduling_tick():
+    pass
+
+@scheduler_job(**{'id': 'gpu-inventory-refresh',
+ 'schedule': {'interval_seconds': 60},
+ 'task_type': 'training_core.scheduler_refresh_inventory',
+ 'payload': {},
+ 'single_instance': True})
+def _scheduler_job_2_gpu_inventory_refresh():
+    pass
+
+@scheduler_job(**{'id': 'queue-wait-alert-scan',
+ 'schedule': {'interval_seconds': 300},
+ 'task_type': 'training_core.scheduler_scan_queue_wait_alerts',
+ # include_allocating=True：allocating 卡死没有其它自动出口。core 对账器已不
+ # 回退带派发绑定的中间态，queue orphan 扫描只处理 job 缺失/终态，因此
+ # 「停在 allocating 且长时间无进展」只能靠这条告警暴露给运维。
+ 'payload': {'limit': 500, 'wait_threshold_seconds': 3600, 'include_allocating': True},
+ 'single_instance': True})
+def _scheduler_job_3_queue_wait_alert_scan():
+    pass
+
+@scheduler_job(**{'id': 'gpu-low-utilization-alert-scan',
+ 'schedule': {'interval_seconds': 300},
+ 'task_type': 'training_core.scheduler_scan_low_gpu_utilization',
+ 'payload': {'limit': 500,
+             'window_seconds': 900,
+             'min_runtime_seconds': 300,
+             'utilization_threshold': 10,
+             'min_samples': 1},
+ 'single_instance': True})
+def _scheduler_job_4_gpu_low_utilization_alert_scan():
+    pass
+
+@scheduler_job(**{'id': 'allocation-leak-scan',
+ 'schedule': {'interval_seconds': 300},
+ 'task_type': 'training_core.scheduler_scan_allocation_leaks',
+ 'payload': {'limit': 200},
+ 'single_instance': True})
+def _scheduler_job_5_allocation_leak_scan():
+    pass
+
+@scheduler_job(**{'id': 'queue-orphan-scan',
+ 'schedule': {'interval_seconds': 300},
+ 'task_type': 'training_core.scheduler_scan_orphan_queue_entries',
+ 'payload': {'limit': 200},
+ 'single_instance': True})
+def _scheduler_job_6_queue_orphan_scan():
+    pass

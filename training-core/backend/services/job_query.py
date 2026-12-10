@@ -57,6 +57,8 @@ from ._auth import (
     _assert_actor_authorized,
     _is_authorized_service_actor,
     _current_caller_plugin_id,
+    effective_service_caller,
+    is_scheduler_service_call,
 )
 
 
@@ -475,7 +477,7 @@ def api_job_get(actor, job_id):
     try:
         dto = get_job(actor, job_id)
     except NotFound:
-        if _current_caller_plugin_id() == 'training-scheduler':
+        if is_scheduler_service_call(actor):
             return None
         raise
     payload = _to_plain(dto)
@@ -489,7 +491,7 @@ def api_job_get(actor, job_id):
             experiment = get_experiment(actor, dto.experiment_id)
             payload['experiment_name'] = experiment.name
         payload.update(_job_reference_labels(dto))
-    if _current_caller_plugin_id() == 'training-scheduler':
+    if is_scheduler_service_call(actor):
         from .dataset import build_runner_dataset_refs
         from ..repositories.project_management import ProjectManagementRepository
 
@@ -667,7 +669,7 @@ def api_job_update_state(
     started_at_ts=None,
     finished_at_ts=None,
 ):
-    caller = _current_caller_plugin_id()
+    caller = effective_service_caller(actor_context)
     result = update_state(
         caller_plugin_id=caller,
         job_id=job_id,

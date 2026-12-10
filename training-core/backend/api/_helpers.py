@@ -67,7 +67,7 @@ def require_actor(request: HttpRequest) -> ActorContext:
 
 
 def _coerce(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
+    if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, Decimal):
         return str(value)

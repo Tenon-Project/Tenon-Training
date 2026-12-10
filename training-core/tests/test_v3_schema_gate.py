@@ -1996,6 +1996,23 @@ def test_v3_code_snapshot_commit_metadata_migration_is_exact_and_generator_is_id
     ('0067_auto_20261125_030750.py', '0066_auto_20261125_025805', [
         {'operation': 'create_model', 'model': 'DatasetImportJob'},
     ]),
+    ('0068_auto_20261210_142410.py', '0067_auto_20261125_030750', [
+        {'operation': 'create_model', 'model': 'GangMemberDispatchPlan'},
+        {'operation': 'create_model', 'model': 'GangMemberStateFact'},
+        {'operation': 'create_model', 'model': 'GangRendezvousPortLease'},
+        {'operation': 'create_model', 'model': 'GangRendezvousSecretBinding'},
+        {'operation': 'create_model', 'model': 'GangSet'},
+        {'operation': 'create_model', 'model': 'GpuAllocation'},
+        {'operation': 'create_model', 'model': 'GpuDevice'},
+        {'operation': 'create_model', 'model': 'GpuResourcePool'},
+        {'operation': 'create_model', 'model': 'GpuResourcePoolDevice'},
+        {'operation': 'create_model', 'model': 'GpuResourcePoolNode'},
+        {'operation': 'create_model', 'model': 'JobAllocationGuard'},
+        {'operation': 'create_model', 'model': 'MaintenanceDrainLease'},
+        {'operation': 'create_model', 'model': 'NodeComputeGuard'},
+        {'operation': 'create_model', 'model': 'NodeComputeReservation'},
+        {'operation': 'create_model', 'model': 'QueueEntry'},
+    ]),
 ])
 def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename, dependency, operations):
     from src.apps.plugin.core.database import normalize_database_models
@@ -2010,6 +2027,17 @@ def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename
     assert assignments['OPERATIONS'] == operations
     expected = {model['name']: model for model in normalize_database_models(DATABASE_MODELS)}
     number = int(filename[:4])
+    # 0068 起调度器子包（原 training-scheduler 插件，2026-12 并入 training-core）
+    # 的 15 张模型表由同一迁移链物化，快照必须包含它们的完整定义。
+    if number >= 68:
+        from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
+
+        expected.update(
+            {
+                model['name']: model
+                for model in normalize_database_models(SCHEDULER_DATABASE_MODELS)
+            }
+        )
     # 0059 删除了仅服务于已下线的外部存储核算 provider 协议的两张容量表。
     # 0059 之前的历史快照仍带有它们，按「历史版本重建」语义补回原定义；
     # 0059 及之后的快照已不含这两表，不能再补。

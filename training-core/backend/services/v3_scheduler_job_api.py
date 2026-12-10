@@ -94,15 +94,20 @@ def _response(value: object, *, delegation_reference: str = "") -> dict[str, obj
 
 
 def _dispatch(value: object, *, operation: str) -> dict[str, object]:
-    caller_plugin_id = get_caller_plugin_id()
-    if caller_plugin_id != _SCHEDULER_PLUGIN_ID:
+    from ..dtos import CORE_PLUGIN_ID, is_core_process_caller
+
+    raw_caller = get_caller_plugin_id()
+    if not is_core_process_caller(raw_caller):
         raise PermissionError(
-            "Scheduler dispatch API 仅允许 training-scheduler 调用"
+            "Scheduler dispatch API 仅允许 core 进程内调度器调用"
         )
+    # 状态机语义身份保持调度器（update_state 归因与内部校验）；委托凭证以
+    # 宿主校验用的加载插件身份（training-core）签发——registry 的委托验证
+    # 将 caller 与实际发起 call_plugin_api_delegated 的插件 ID 比对。
     request = _request(value)
     service = SchedulerJobStateV3Service(
         get_context().data,
-        caller_plugin_id=caller_plugin_id,
+        caller_plugin_id=_SCHEDULER_PLUGIN_ID,
     )
     if operation == "ensure":
         result = service.ensure_dispatch(request)
@@ -113,7 +118,7 @@ def _dispatch(value: object, *, operation: str) -> dict[str, object]:
         ):
             raise PermissionError("无法为派发任务建立可信最终用户委托")
         lease = _require_plugin().host_issue_invocation_delegation(
-            caller_plugin_id=_SCHEDULER_PLUGIN_ID,
+            caller_plugin_id=CORE_PLUGIN_ID,
             target_plugin_id=request.runner_plugin_id,
             api_name="training.runner.dispatch.v3",
             final_user_id=result.job.submitted_by_user_id,

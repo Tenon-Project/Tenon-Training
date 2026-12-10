@@ -67,7 +67,7 @@ def main() -> None:
         project_id = project['id']
         node = json.loads((directory / 'node.json').read_text())
         pool_slug = 'acceptance-gpu'
-        client.request('POST', '/api/plugins/training-scheduler/gpu-pools/upsert', body={
+        client.request('POST', '/api/plugins/training-core/gpu-pools/upsert', body={
             'slug': pool_slug, 'name': '验收GPU', 'node_uuids': [node['uuid']]}).success()
         client.request('POST', f'/api/plugins/training-core/projects/{project_id}/resource-pool',
             body={'slug': pool_slug}).success()

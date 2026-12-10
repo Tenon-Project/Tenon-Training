@@ -12,7 +12,7 @@ from .disposable_stack import read_state, network_for
 from .live_http import Account, ApiClient, record
 
 pytestmark = pytest.mark.e2e
-BASE = '/api/plugins/training-scheduler/gpu-pools'
+BASE = '/api/plugins/training-core/gpu-pools'
 
 
 @dataclass(frozen=True)

@@ -46,12 +46,23 @@ def _api_gang_network_record(*, job_id, gang_id, report):
 
 # API 路由 (api_routes) — 每个 handler 惰性导入实际 API 函数
 
-# Scheduler facade：队列与 GPU 池由 training-scheduler 插件拥有
+# Scheduler facade：队列、GPU 池与 GPU 库存（调度器 2026-12 并入 core，
+# 原 training-scheduler 的 HTTP 路由由本 facade 统一承接）
 
 @route(path="gpu-pools", methods=["GET"], required_permission="plugin.training-core.training.scheduler.read")
 def _r_gpu_pools_list(request, *a, **kw):
     from .api.scheduler_facade import list_resource_pools
     return list_resource_pools(request, *a, **kw)
+
+@route(path="gpu-inventory", methods=["GET"], required_permission="plugin.training-core.training.scheduler.read")
+def _r_gpu_inventory(request, *a, **kw):
+    from .api.scheduler_facade import gpu_inventory
+    return gpu_inventory(request, *a, **kw)
+
+@route(path="gpu-catalog", methods=["GET"], required_permission="plugin.training-core.training.scheduler.read")
+def _r_gpu_catalog(request, *a, **kw):
+    from .api.scheduler_facade import resource_pool_catalog
+    return resource_pool_catalog(request, *a, **kw)
 
 @route(path="gpu-pools", methods=["POST"], required_permission="plugin.training-core.training.scheduler.admin")
 @route(path="gpu-pools/upsert", methods=["POST"], required_permission="plugin.training-core.training.scheduler.admin")

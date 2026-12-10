@@ -1,11 +1,11 @@
 id: training-core
 group: training
 name: Training Core
-version: 0.1.0
+version: 0.2.0
 author: Tenon
 api_version: 2
 sdk_version: ^4.0
-description: 训练任务核心：项目、实验、任务、数据集（版本化）、环境预设（版本化）、归档、两层资源池
+description: 训练任务核心：项目、实验、任务、数据集（版本化）、环境预设（版本化）、归档、两层资源池、调度队列与 GPU 资源池（原 training-scheduler 并入）
 auto_enable: false
 test_placement: plugin_only
 icon:
@@ -15,10 +15,10 @@ icon:
 i18n:
   zh-CN:
     name: 训练任务核心
-    description: 训练项目、实验、任务、数据集、环境管理
+    description: 训练项目、实验、任务、数据集、环境管理与调度队列、GPU 资源池
   en:
     name: Training Core
-    description: Projects, experiments, jobs, datasets, env presets, archives
+    description: Projects, experiments, jobs, datasets, env presets, scheduling queue and GPU pools
 guard:
   kinds:
   - id: envpreset_delete
@@ -110,6 +110,23 @@ system_services:
       en: Generate a searchable job name from code commit
       datasets: null
       and training parameters: null
+  nodes:
+  - operation: visible.list
+    purpose:
+      zh-CN: 为资源池管理员显示受控节点选择项
+      en: Show controlled node choices to resource-pool administrators
+  - operation: inventory.online.list
+    purpose:
+      zh-CN: 后台枚举在线节点以刷新 GPU 库存
+      en: List online nodes for background GPU inventory refresh
+  - operation: detail.read
+    purpose:
+      zh-CN: 读取可见节点的最新心跳用于 GPU 库存页
+      en: Read the latest heartbeat of visible nodes for GPU inventory
+  - operation: count.read
+    purpose:
+      zh-CN: 读取全集群节点聚合数量以判断 CPU 任务是否还有可调度节点
+      en: Read aggregate cluster node counts to decide CPU dispatch availability
 permissions:
 - permission: plugin.guard.kind
   purpose:
@@ -347,81 +364,11 @@ permissions:
     en: Exposes /api/plugins/training-core/* endpoints
 - permission: plugin.api
   purpose:
-    zh-CN: 暴露 training.* plugin_api 供调度器/runner/Agent 调用
-    en: Expose training.* plugin_api for scheduler/runner/Agent
+    zh-CN: 暴露 training.* plugin_api 供 runner/Agent 调用
+    en: Expose training.* plugin_api for runner/Agent
   effect:
-    zh-CN: 注册 training.budget.settle / training.job.update_state 等跨插件 API
-    en: Register training.budget.settle / training.job.update_state cross-plugin APIs
-- permission: plugin.api:training-scheduler.scheduler.queue.detailed_snapshot
-  purpose:
-    zh-CN: 为本插件调度队列页面读取 scheduler 队列快照
-    en: Read scheduler queue snapshots for this plugin's queue page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的队列只读接口
-    en: Calls the training-scheduler queue read API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.queue.adjust_priority
-  purpose:
-    zh-CN: 为本插件调度队列页面调整队列优先级
-    en: Adjust queue priority from this plugin's queue page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的队列优先级接口
-    en: Calls the training-scheduler queue priority API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.queue.requeue
-  purpose:
-    zh-CN: 为本插件调度队列页面重新入队异常条目
-    en: Requeue scheduler entries from this plugin's queue page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的重新入队接口
-    en: Calls the training-scheduler requeue API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.queue.cancel
-  purpose:
-    zh-CN: 为本插件调度队列页面取消队列条目
-    en: Cancel queue entries from this plugin's queue page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的队列取消接口
-    en: Calls the training-scheduler queue cancel API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.resource_pool.list
-  purpose:
-    zh-CN: 为本插件 GPU 资源池页面读取 scheduler 资源池列表
-    en: Read scheduler resource pools for this plugin's GPU pool page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池列表接口
-    en: Calls the training-scheduler resource pool list API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.resource_pool.assignment_options
-  purpose:
-    zh-CN: 为项目管理员读取可绑定的资源池摘要
-    en: Read resource-pool summaries that project administrators may bind
-  effect:
-    zh-CN: 仅通过 Plugin API 读取资源池名称和调度能力摘要，不返回节点或 GPU 成员
-    en: Reads only resource-pool names and scheduling capability summaries, never node or GPU members
-- permission: plugin.api:training-scheduler.scheduler.resource_pool.upsert
-  purpose:
-    zh-CN: 为本插件 GPU 资源池页面创建或更新 scheduler 资源池
-    en: Create or update scheduler resource pools from this plugin's GPU pool page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池 upsert 接口
-    en: Calls the training-scheduler resource pool upsert API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.resource_pool.delete
-  purpose:
-    zh-CN: 为本插件 GPU 资源池页面删除 scheduler 资源池
-    en: Delete scheduler resource pools from this plugin's GPU pool page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池删除接口
-    en: Calls the training-scheduler resource pool delete API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.resource_pool.capacity
-  purpose:
-    zh-CN: 为本插件 GPU 资源池页面读取容量快照
-    en: Read scheduler resource pool capacity snapshots for this plugin's GPU pool page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池容量接口
-    en: Calls the training-scheduler resource pool capacity API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.cluster.capacity
-  purpose:
-    zh-CN: 为训练任务提交页读取集群与单节点 GPU 可用容量
-    en: Read cluster and per-node GPU capacity for the job submission page
-  effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的只读集群容量接口
-    en: Calls the training-scheduler read-only cluster capacity API through Plugin API
+    zh-CN: 注册 training.budget.settle / training.job.update_state 等跨插件 API；调度器并入后其内部调用改为进程内直调
+    en: Register training.budget.settle / training.job.update_state cross-plugin APIs; merged scheduler calls in-process
 - permission: plugin.api:training-workspace.workspace.quota.snapshot
   purpose:
     zh-CN: 为管理员用户额度页读取指定用户项目的 Runtime 与持久化存储使用量
@@ -475,20 +422,27 @@ permissions:
   effect:
     zh-CN: 只对受委托项目与操作返回实际成员版本进度
     en: Return actual member-version progress only for the delegated project and operation
-- permission: plugin.api:training-scheduler.scheduler.resource_pool.allocations
+- permission: plugin.api:training-runner-docker.training.runner.dispatch.v3
   purpose:
-    zh-CN: 为本插件 GPU 资源池页面读取活跃分配
-    en: Read scheduler active allocations for this plugin's GPU pool page
+    zh-CN: 向已选择的 Docker Runner 派发严格 V3 执行信封（并入的调度器派发链）
+    en: Dispatch a strict V3 execution envelope to the selected Docker Runner (merged scheduler dispatch)
   effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的资源池分配接口
-    en: Calls the training-scheduler resource pool allocation API through Plugin API
-- permission: plugin.api:training-scheduler.scheduler.gpu_device.set_state
+    zh-CN: 仅调用 Docker Runner 的 training.runner.dispatch.v3 API
+    en: Can only call the Docker Runner training.runner.dispatch.v3 API
+- permission: plugin.api:training-runner-docker.training.runner.gang.network.prepare
   purpose:
-    zh-CN: 为本插件 GPU 资源池页面调整节点或单卡调度状态
-    en: Update node or GPU scheduling state from this plugin's GPU pool page
+    zh-CN: 派发分布式任务前验证可达性和带宽
+    en: Verify connectivity and throughput before distributed dispatch
   effect:
-    zh-CN: 通过 Plugin API 调用 training-scheduler 的 GPU 状态接口
-    en: Calls the training-scheduler GPU state API through Plugin API
+    zh-CN: 仅探测本次任务内部网络和已选成员
+    en: Probes only the job's internal network and selected members
+- permission: plugin.api:training-runner-venv.training.runner.dispatch.v3
+  purpose:
+    zh-CN: 向已选择的 Venv Runner 派发严格 V3 执行信封（并入的调度器派发链）
+    en: Dispatch a strict V3 execution envelope to the selected Venv Runner (merged scheduler dispatch)
+  effect:
+    zh-CN: 仅调用 Venv Runner 的 training.runner.dispatch.v3 API
+    en: Can only call the Venv Runner training.runner.dispatch.v3 API
 - permission: plugin.api:training-runner-docker.training.runner.cleanup.replay
   purpose:
     zh-CN: 审批通过后重放 Docker Runner 的 cleanup 清理动作
@@ -526,11 +480,18 @@ permissions:
     en: Subscribe to non-hook events via the event bus
 - permission: command.execute_node
   purpose:
-    zh-CN: 在训练节点上执行 Shell 命令（TensorBoard 事件文件发现）
-    en: Execute shell commands on training nodes (TensorBoard event discovery)
+    zh-CN: 在训练节点上执行 Shell 命令（TensorBoard 事件文件发现、GPU 库存探测）
+    en: Execute shell commands on training nodes (TensorBoard event discovery, GPU inventory probing)
   effect:
-    zh-CN: 可通过 NodeCommandBus 在节点上执行 find/touch 等命令
-    en: Can execute find/touch commands on nodes via NodeCommandBus
+    zh-CN: 可通过 NodeCommandBus 在节点上执行 find/touch/nvidia-smi 等命令
+    en: Can execute find/touch/nvidia-smi commands on nodes via NodeCommandBus
+- permission: node.info
+  purpose:
+    zh-CN: 枚举在线节点并读取节点基础信息（GPU 库存与资源池选择）
+    en: Enumerate online nodes and read node metadata (GPU inventory and pool selection)
+  effect:
+    zh-CN: 可读取在线节点列表与节点基础信息
+    en: Can read the online node list and node metadata
 - permission: plugin.artifact.upload
   purpose:
     zh-CN: 请求节点将 TensorBoard 事件文件上传到 S3存储
@@ -1282,6 +1243,50 @@ permission_presets:
   - -plugin.training-core.tensorboard.admin
   - -plugin.training-core.artifact.delete
 cache_namespaces:
+- name: gang_secret
+  operations:
+  - get
+  - set
+  - delete
+  key_fields:
+  - name: gang_id
+    type: str
+    max_length: 128
+  default_ttl_seconds: 3600
+  max_ttl_seconds: 604800
+  max_value_bytes: 256
+  loss_tolerance: recoverable
+  recovery: recreate_on_gang_dispatch
+  sensitive: true
+- name: port_claim
+  operations:
+  - add
+  - delete
+  key_fields:
+  - name: port
+    type: int
+  default_ttl_seconds: 7200
+  max_ttl_seconds: 604800
+  max_value_bytes: 8
+  loss_tolerance: recoverable
+  recovery: expire_or_release_on_completion
+  sensitive: false
+- name: member_ready
+  operations:
+  - add
+  key_fields:
+  - name: gang_id
+    type: str
+    max_length: 128
+  - name: member_id
+    type: str
+    max_length: 128
+  default_ttl_seconds: 86400
+  max_ttl_seconds: 86400
+  max_value_bytes: 8
+  loss_tolerance: recoverable
+  recovery: replay_runner_state_event
+  sensitive: false
 - name: managed_repository_backfill
   operations:
   - get
@@ -1370,6 +1375,21 @@ telemetry_access:
 telemetry_write:
 - stream: metrics
 - stream: resource
+scheduling_strategy:
+  aging:
+    enabled: true
+    threshold_seconds: 300
+    boost_per_tick: 1
+    max_boost: 10
+  fair_share:
+    enabled: true
+    window_seconds: 3600
+    weight: 0.5
+    max_penalty: 20
+  backfill:
+    enabled: false
+    max_gpu_count: 2
+    priority_floor: -10
 docs:
   directory: docs/help
   group:
@@ -2636,6 +2656,36 @@ security_matrix:
   - 分卷在相同内容摘要间复用不重复打包
   - 版本删除时回收派生归档
   - 分发只含本项目版本文件
+- id: training_scheduler.gang_dispatch
+  area: training_scheduler
+  surface: distributed Docker dispatch and member state
+  required_permissions:
+  - plugin.api
+  - event.subscribe
+  must_cover:
+  - 派发委托与成员身份绑定
+  - 双向网络预检
+  - 端口及 GPU 数量正确
+  - 成员失败后等待其他成员停止才释放资源
+- id: training_scheduler.runner_event_identity
+  area: training_scheduler
+  surface: runner state events and persistent execution identity
+  required_permissions:
+  - event.subscribe
+  must_cover:
+  - 缺失执行类型不得清空持久绑定
+  - 执行类型与可信发布方必须一致
+  - 非 Runner 发布方不得驱动作业状态或结算
+  - 重复事件和连续监控保持执行归属
+- id: training_scheduler.inventory_presentation
+  area: training_scheduler
+  surface: GPU inventory filters and read-only node detail panels
+  required_permissions:
+  - training.scheduler.read
+  must_cover:
+  - 无读取权限不得取得库存，详情关闭和响应式切换不得派发设备维护或分配写请求
+  - 非空库存按内容容器宽度布局，清除搜索的空值不得导致页面崩溃
+  - 实际显存保留小数而不向上取整，缺失或非法显存不展示伪造零值
 host_slots:
 - slot_id: node.detail.tabs
   name: NodeDetailJobsTab

@@ -9,7 +9,7 @@
 设计注意（sandbox-deferred-import）：
 所有 services 子模块的 import 都在方法体内进行；on_load 期间 sandbox 会
 拦截 ``@dataclass`` 装饰器对类 ``__dict__`` 的写入，模块顶层不得加载任何
-含 dataclass 定义的子模块。参考 ``training-scheduler/backend/__init__.py``
+含 dataclass 定义的子模块。参考 ``training-core/backend/scheduler/__init__.py``
 中的 shim 模式。
 """
 from __future__ import annotations
