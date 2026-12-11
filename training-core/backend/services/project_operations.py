@@ -570,7 +570,7 @@ def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, obj
         elif int(status_counts.get('completed', 0)) > 0:
             project_status = 'completed'
         else:
-            project_status = 'stopped'
+            project_status = 'available'
         result[project_id] = {
             'member_count': int(counts.get('member_count', 0)),
             'experiment_count': int(counts.get('experiment_count', 0)),

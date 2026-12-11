@@ -1346,7 +1346,8 @@
       },
       "stopDialog": {
         "title": "停止训练任务",
-        "description": "系统将向运行环境发送停止信号并释放 GPU 资源。若进程未在超时时间内退出，将自动执行强制清理。"
+        "description": "系统将向运行环境发送停止信号并释放 GPU 资源。若进程未在超时时间内退出，将自动执行强制清理。",
+        "cpuDescription": "系统将向运行环境发送停止信号。若进程未在超时时间内退出，将自动执行强制清理。"
       },
       "archiveDialog": {
         "title": "从实验列表移除",
@@ -1621,6 +1622,7 @@
         "model": "GPU 型号",
         "memory": "单卡显存",
         "memoryValue": "{count} GB",
+        "lowGpuMemoryHint": "所选 GPU 单卡显存不超过 8 GiB。运行大型模型时可降低 batch 或图像尺寸，减少显存不足。",
         "unknownValue": "—",
         "unnamedNode": "在线 GPU 节点",
         "capacity": "空闲 / 总数",

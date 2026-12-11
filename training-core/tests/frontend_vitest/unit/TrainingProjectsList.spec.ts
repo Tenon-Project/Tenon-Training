@@ -14,7 +14,7 @@ const stubs = {
   VCard: { template: '<section><slot /></section>' },
   VChip: { template: '<span><slot /></span>' },
   VContainer: { template: '<main><slot /></main>' },
-  VDataTable: { props: ['items'], template: '<table><tbody><tr v-for="item in items" :key="item.id"><slot name="item.actions" :item="item"/></tr></tbody></table>' },
+  VDataTable: { props: ['items'], template: '<table><tbody><tr v-for="item in items" :key="item.id"><slot name="item.status" :item="item"/><slot name="item.actions" :item="item"/></tr></tbody></table>' },
   VIcon: { template: '<i><slot /></i>' },
   VMenu: { template: '<div><slot name="activator" :props="{}" /><slot /></div>' },
   VProgressLinear: { template: '<div />' },
@@ -45,6 +45,7 @@ async function mountProjects(get: ReturnType<typeof vi.fn>, post = vi.fn(), canW
             'training_core.projects.errors.loadFailedTitle': '无法加载训练项目',
             'training_core.projects.errors.loadFailedText': '项目列表服务暂时不可用，请重试。',
             'training_core.common.actions.retry': '重试',
+            'training_core.projects.status.available': '可用',
           }[key] ?? key),
         },
         pluginFrontendHost: {
@@ -58,6 +59,24 @@ async function mountProjects(get: ReturnType<typeof vi.fn>, post = vi.fn(), canW
 }
 
 describe('TrainingProjectsList', () => {
+  it('没有训练任务的项目显示为可用', async () => {
+    const wrapper = await mountProjects(vi.fn().mockResolvedValue({
+      status: 1,
+      data: {
+        currentPage: 1,
+        pageSize: 200,
+        maxPage: 1,
+        total: 1,
+        list: [{ id: 'available-project', name: '空闲项目' }],
+      },
+    }))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('可用')
+    expect(wrapper.text()).not.toContain('已暂停')
+    wrapper.unmount()
+  })
+
   it('创建权限撤销后旧表单事件不能继续派发', async () => {
     let allowed = true
     const post = vi.fn()

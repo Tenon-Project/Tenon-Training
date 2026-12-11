@@ -137,7 +137,7 @@ def test_project_list_summaries_superuser_role():
     row = summaries[str(project.id)]
     assert row['current_user_role'] == 'superuser'
     assert row['can_manage_project'] is True
-    assert row['project_status'] == 'stopped'
+    assert row['project_status'] == 'available'
 
 
 @pytest.mark.django_db(transaction=True)

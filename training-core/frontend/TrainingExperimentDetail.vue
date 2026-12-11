@@ -974,16 +974,24 @@ function diagnosisHint(item: TrainingJobListItem): string {
 /** 将后端状态映射为已声明的展示语义；未知状态不被伪装成成功。 */
 function statePresentation(state: string): StatePresentation {
   const normalized = String(state || '').toLowerCase()
-  if (completedJobStates.has(normalized)) {
-    return { color: 'success', icon: 'mdi-check-circle', label: t('training_core.experimentDetail.status.completed', '已完成') }
+  const states: Record<string, StatePresentation> = {
+    queued: { color: 'default', icon: 'mdi-clock-outline', label: t('training_core.jobStates.queued', '排队中') },
+    pending_approval: { color: 'warning', icon: 'mdi-clock-alert-outline', label: t('training_core.jobStates.pendingApproval', '等待审批') },
+    pending_approval_unavailable: { color: 'warning', icon: 'mdi-alert-circle-outline', label: t('training_core.jobStates.pendingApprovalUnavailable', '审批暂不可用') },
+    blocked_no_runner: { color: 'warning', icon: 'mdi-server-network-off', label: t('training_core.jobStates.blockedNoRunner', '等待可用运行环境') },
+    allocating: { color: 'info', icon: 'mdi-cog-outline', label: t('training_core.jobStates.allocating', '分配资源中') },
+    dispatching: { color: 'info', icon: 'mdi-send-outline', label: t('training_core.jobStates.dispatching', '派发中') },
+    running: { color: 'success', icon: 'mdi-play-circle-outline', label: t('training_core.jobStates.running', '运行中') },
+    completed: { color: 'success', icon: 'mdi-check-circle-outline', label: t('training_core.jobStates.completed', '已完成') },
+    failed: { color: 'error', icon: 'mdi-alert-circle-outline', label: t('training_core.jobStates.failed', '失败') },
+    cancelled: { color: 'default', icon: 'mdi-cancel', label: t('training_core.jobStates.cancelled', '已取消') },
+    preempted: { color: 'warning', icon: 'mdi-pause-circle-outline', label: t('training_core.jobStates.preempted', '被抢占') },
   }
-  if (failedJobStates.has(normalized)) {
-    return { color: 'error', icon: 'mdi-alert-circle', label: t('training_core.experimentDetail.status.failed', '失败或已取消') }
+  return states[normalized] || {
+    color: 'default',
+    icon: 'mdi-clock-outline',
+    label: t('training_core.jobStates.unknown', '未知状态'),
   }
-  if (activeJobStates.has(normalized)) {
-    return { color: normalized === 'running' ? 'success' : 'info', icon: 'mdi-play-circle', label: t('training_core.experimentDetail.status.running', '进行中') }
-  }
-  return { color: 'default', icon: 'mdi-clock-outline', label: t('training_core.experimentDetail.status.pending', '未开始') }
 }
 
 

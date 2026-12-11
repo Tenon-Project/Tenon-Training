@@ -307,8 +307,8 @@ interface TrainingProjectListItem {
   updated_at?: string | null
 }
 
-type ProjectStatus = 'running' | 'queued' | 'completed' | 'error' | 'stopped'
-type ProjectStatusFilter = 'all' | Exclude<ProjectStatus, 'stopped'>
+type ProjectStatus = 'available' | 'running' | 'queued' | 'completed' | 'error'
+type ProjectStatusFilter = 'all' | ProjectStatus
 
 interface ProjectJobStatusCounts {
   running: number
@@ -420,6 +420,7 @@ const pagedProjects = computed(() => {
 
 const statusOptions = computed<Array<{ title: string; value: ProjectStatusFilter }>>(() => [
   { title: t('training_core.projects.filters.all', '全部状态'), value: 'all' },
+  { title: t('training_core.projects.status.available'), value: 'available' },
   { title: t('training_core.projects.status.running'), value: 'running' },
   { title: t('training_core.projects.status.queued'), value: 'queued' },
   { title: t('training_core.projects.status.completed'), value: 'completed' },
@@ -442,13 +443,12 @@ function projectStatus(item: TrainingProjectListItem): ProjectStatus {
   if (item.project_status) return item.project_status
   if (item.runtime_status === 'running' || (item.running_job_count ?? 0) > 0) return 'running'
   if ((item.total_job_count ?? 0) > 0) return 'completed'
-  return 'stopped'
+  return 'available'
 }
 
 function statusLabel(item: TrainingProjectListItem): string {
   if (item.archived) return t('training_core.projects.status.archived', '已归档')
   if (item.over_committed) return t('training_core.projects.status.overCommitted', '资源额度超额')
-  if (projectStatus(item) === 'stopped') return t('training_core.projects.status.paused')
   return t(`training_core.projects.status.${projectStatus(item)}`)
 }
 
@@ -456,7 +456,7 @@ function statusColor(item: TrainingProjectListItem): string {
   if (item.archived) return 'default'
   if (item.over_committed) return 'warning'
   const colors: Record<ProjectStatus, string> = {
-    running: 'success', queued: 'warning', completed: 'secondary', error: 'error', stopped: 'default',
+    available: 'success', running: 'success', queued: 'warning', completed: 'secondary', error: 'error',
   }
   return colors[projectStatus(item)]
 }
@@ -465,8 +465,8 @@ function statusIcon(item: TrainingProjectListItem): string {
   if (item.archived) return 'mdi-pause-circle-outline'
   if (item.over_committed) return 'mdi-alert-circle-outline'
   const icons: Record<ProjectStatus, string> = {
-    running: 'mdi-play-circle-outline', queued: 'mdi-clock-outline', completed: 'mdi-check-circle-outline',
-    error: 'mdi-alert-circle-outline', stopped: 'mdi-pause-circle-outline',
+    available: 'mdi-check-circle-outline', running: 'mdi-play-circle-outline', queued: 'mdi-clock-outline',
+    completed: 'mdi-check-circle-outline', error: 'mdi-alert-circle-outline',
   }
   return icons[projectStatus(item)]
 }
@@ -1034,6 +1034,7 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   background: rgba(var(--v-theme-success), 0.12);
 }
 
+.training-projects__status--available,
 .training-projects__status--running {
   color: rgb(var(--v-theme-success));
   background: rgba(var(--v-theme-success), 0.12);
@@ -1052,11 +1053,6 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
 .training-projects__status--error {
   color: rgb(var(--v-theme-error));
   background: rgba(var(--v-theme-error), 0.12);
-}
-
-.training-projects__status--stopped {
-  color: rgba(var(--v-theme-on-surface), 0.62);
-  background: rgba(var(--v-theme-on-surface), 0.08);
 }
 
 .training-projects__status--over {
@@ -1138,6 +1134,7 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   background: #10b981;
 }
 
+.training-projects__meta-dot.training-projects__status--available,
 .training-projects__meta-dot.training-projects__status--running {
   background: #10b981;
 }
@@ -1152,10 +1149,6 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
 
 .training-projects__meta-dot.training-projects__status--error {
   background: #ef4444;
-}
-
-.training-projects__meta-dot.training-projects__status--stopped {
-  background: rgba(var(--v-theme-on-surface), 0.45);
 }
 
 .training-projects__meta-dot.training-projects__status--over {

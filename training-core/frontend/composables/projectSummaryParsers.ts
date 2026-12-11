@@ -63,15 +63,18 @@ export function parseProjectMembers(value: unknown): ProjectMemberPreview[] {
     users.add(id)
     const role = text(item.role)
     if (!['owner', 'admin', 'developer', 'viewer'].includes(role)) throw new Error('Invalid member role')
+    const username = text(item.username)
     let user: UserIdentitySnapshot | null = null
     if (item.user !== null && item.user !== undefined) {
       const identity = record(item.user)
       if (identity.id !== id) throw new Error('Invalid member identity scope')
-      user = { id, username: identity.username === undefined ? undefined : text(identity.username),
+      user = { id, username: identity.username === undefined ? username : (text(identity.username) || username),
         real_name: identity.real_name === undefined ? undefined : text(identity.real_name),
         display_name: identity.display_name === undefined ? undefined : text(identity.display_name),
         email: identity.email === undefined ? undefined : text(identity.email, 320), avatar: identity.avatar === undefined ? undefined : text(identity.avatar, 2048) }
+    } else {
+      user = { id, username }
     }
-    return { user_id: id, username: text(item.username), user, role, joined_at: timestamp(item.joined_at) }
+    return { user_id: id, username, user, role, joined_at: timestamp(item.joined_at) }
   })
 }

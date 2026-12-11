@@ -32,6 +32,15 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
     expect(component).toContain("const activeJobStates = new Set(['queued', 'allocating', 'dispatching', 'running'])")
   })
 
+  it('shows each task state consistently with the detail badge', () => {
+    const component = source()
+
+    expect(component).toContain("label: t('training_core.jobStates.allocating', '分配资源中')")
+    expect(component).toContain("label: t('training_core.jobStates.dispatching', '派发中')")
+    expect(component).toContain("label: t('training_core.jobStates.cancelled', '已取消')")
+    expect(component).not.toContain("label: t('training_core.experimentDetail.status.running', '进行中')")
+  })
+
   it('renders the readable resource labels the jobs endpoint already returns', () => {
     const component = source()
 

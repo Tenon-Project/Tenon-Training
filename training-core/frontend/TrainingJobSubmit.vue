@@ -158,6 +158,7 @@
                   <PluginCodeEditor
                     v-model="form.entrypoint"
                     class="training-job-submit__entrypoint-editor"
+                    :style="{ width: '100%', minWidth: '0' }"
                     language="shell"
                     :height="96"
                     :read-only="Boolean(selectedProfileId) || submitting"

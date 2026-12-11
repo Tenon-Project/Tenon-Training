@@ -483,7 +483,9 @@
       <v-card>
         <v-card-title>{{ t('training_core.jobDetail.stopDialog.title', '停止训练任务') }}</v-card-title>
         <v-card-text>
-          {{ t('training_core.jobDetail.stopDialog.description', '系统会向 Runner 发送停止信号并释放 GPU。若任务未在超时时间内退出，将进入强制清理流程。') }}
+          {{ isCpuJob
+            ? t('training_core.jobDetail.stopDialog.cpuDescription', '系统会向 Runner 发送停止信号。若任务未在超时时间内退出，将进入强制清理流程。')
+            : t('training_core.jobDetail.stopDialog.description', '系统会向 Runner 发送停止信号并释放 GPU。若任务未在超时时间内退出，将进入强制清理流程。') }}
         </v-card-text>
         <v-card-actions>
           <v-spacer />
@@ -881,6 +883,7 @@ const runDurationText = computed(() => {
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return emptyText
   return formatDuration(Math.round((endMs - startMs) / 1000))
 })
+const isCpuJob = computed(() => job.value?.gpu_request?.kind === 'cpu' || job.value?.gpu_request?.vendor === 'cpu')
 const gpuRequestLabel = computed(() => {
   const request = job.value?.gpu_request
   if (!request) return emptyText

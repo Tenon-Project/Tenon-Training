@@ -125,6 +125,7 @@ describe('ProjectOverview', () => {
     expect(wrapper.text()).toContain('代码与仓库')
     expect(wrapper.text()).toContain('暂无实验')
     expect(wrapper.text()).toContain('暂无训练任务')
+    expect(wrapper.find('.project-overview__design-card--job').text()).not.toContain('提交训练任务')
     expect(wrapper.text()).toContain('尚未创建代码仓库')
     expect(wrapper.text()).toContain('实验总数')
     expect(wrapper.text()).toContain('进行中实验')

@@ -76,6 +76,26 @@ describe('JobResourceSelector', () => {
     expect(wrapper.text()).not.toContain('node-a')
   })
 
+  it('shows a memory warning for a selected low-memory GPU', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'gpu', gpuCount: 1, vendor: 'nvidia', gpuModel: 'Tesla P4', minMemoryGb: 0 },
+        capacity: {
+          total_gpus_by_vendor: { nvidia: 1 },
+          free_gpus_by_vendor: { nvidia: 1 },
+          total_gpus: 1,
+          free_gpus_total: 1,
+          by_node: [{
+            devices: [{ vendor: 'nvidia', model: 'Tesla P4', memory_gb: 7.5, busy: false }],
+          }],
+        },
+      },
+      global: { stubs },
+    })
+
+    expect(wrapper.text()).toContain('所选 GPU 单卡显存不超过 8 GiB')
+  })
+
   it('retains aggregate inventory when node details are unavailable', () => {
     const wrapper = mount(JobResourceSelector, {
       props: {

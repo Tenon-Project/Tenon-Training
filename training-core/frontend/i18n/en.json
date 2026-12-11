@@ -1346,7 +1346,8 @@
       },
       "stopDialog": {
         "title": "Stop training job",
-        "description": "The system sends a stop signal to the execution environment and releases GPU resources. If the process does not exit within the timeout, forced cleanup follows."
+        "description": "The system sends a stop signal to the execution environment and releases GPU resources. If the process does not exit within the timeout, forced cleanup follows.",
+        "cpuDescription": "The system sends a stop signal to the execution environment. If the process does not exit within the timeout, forced cleanup follows."
       },
       "archiveDialog": {
         "title": "Remove from experiment list",
@@ -1621,6 +1622,7 @@
         "model": "GPU model",
         "memory": "VRAM per GPU",
         "memoryValue": "{count} GB",
+        "lowGpuMemoryHint": "The selected GPU has 8 GiB or less per card. For larger models, lower the batch size or image size to reduce the risk of running out of memory.",
         "unknownValue": "—",
         "unnamedNode": "Online GPU node",
         "capacity": "Free / total",

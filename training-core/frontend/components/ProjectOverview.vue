@@ -161,9 +161,6 @@
         <v-card-text v-else-if="!latestJob" class="project-overview__design-card-empty">
           <v-icon icon="mdi-play-circle-outline" size="28" aria-hidden="true" />
           <span>{{ jobEmptyMessage }}</span>
-          <v-btn v-if="props.jobReadState === 'available' && props.canSubmitJob" variant="tonal" color="primary" size="small" rounded="lg" prepend-icon="mdi-play-circle-outline" class="mt-1" @click="!props.loading && emit('submitJob')">
-            {{ t('training_core.projectDetail.hero.actions.submitJob', '提交训练任务') }}
-          </v-btn>
         </v-card-text>
         <v-card-text v-else class="project-overview__design-card-body">
           <div class="project-overview__design-card-name-row">

@@ -449,8 +449,9 @@ function formatTime(v: string | null | undefined): string {
 
 const ownerLabel = computed(() => {
   const owner = project.value?.created_by
-  if (!owner) return t('training_core.common.empty', '-')
-  return owner.display_name || owner.displayName || owner.real_name || owner.realName || owner.username || owner.userName || t('training_core.common.empty', '-')
+  const fallback = t('training_core.userIdentity.fallback', '未知用户')
+  if (!owner) return fallback
+  return owner.display_name || owner.displayName || owner.real_name || owner.realName || owner.username || owner.userName || fallback
 })
 
 function latestByTime<TItem extends { created_at?: string | null, updated_at?: string | null, submitted_at?: string | null }>(items: TItem[]): TItem | null {

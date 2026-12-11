@@ -92,6 +92,9 @@
     >
       {{ t('training_core.jobSubmit.resources.selectionUnavailable', '当前库存不足以满足所选 GPU 约束') }}
     </v-alert>
+    <v-alert v-if="lowGpuMemorySelection" type="info" density="compact" variant="tonal" class="job-resource-selector__alert">
+      {{ t('training_core.jobSubmit.resources.lowGpuMemoryHint', '所选 GPU 单卡显存不超过 8 GiB。运行大型模型时可降低 batch 或图像尺寸，减少显存不足。') }}
+    </v-alert>
 
     <div v-if="!isCpuMode" class="job-resource-selector__grid">
       <div class="job-resource-selector__field">
@@ -389,6 +392,18 @@ const nodeOptions = computed(() => props.capacity.by_node.flatMap(node => {
   }]
 }))
 const cpuNodes = computed(() => Math.max(0, Number(props.capacity.cpu_nodes || 0)))
+const lowGpuMemorySelection = computed(() => {
+  if (isCpuMode.value || !props.modelValue.vendor) return false
+  const memories = props.capacity.by_node.flatMap(node => {
+    if (props.modelValue.manualNodes && !selectedNodes.value.has(node.node_uuid)) return []
+    return (node.devices || [])
+      .filter(device => !device.busy
+        && device.vendor.toLowerCase() === props.modelValue.vendor.toLowerCase()
+        && (!props.modelValue.gpuModel || device.model === props.modelValue.gpuModel))
+      .map(device => Number(device.memory_gb))
+  }).filter(memory => Number.isFinite(memory) && memory > 0)
+  return memories.length > 0 && Math.min(...memories) <= 8
+})
 const vendorInventory = computed<VendorInventory[]>(() => {
   const vendors = new Set([
     ...Object.keys(props.capacity.total_gpus_by_vendor || {}),
