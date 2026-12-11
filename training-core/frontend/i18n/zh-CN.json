@@ -2221,6 +2221,10 @@
         "sampleCount": "{count} 条样本",
         "deleteTitle": "删除配置",
         "deleteBody": "将删除配置「{name}」及其全部切分。已提交的训练任务不受影响。",
+        "overwriteConfigTitle": "配置已存在",
+        "overwriteConfigBody": "已存在同名配置「{name}」（默认切分：{split}）。保存将更新该配置的默认切分设置，继续吗？",
+        "overwriteSplitTitle": "切分已存在",
+        "overwriteSplitBody": "配置「{config}」下已存在同名切分「{name}」（当前：{summary}）。保存将覆盖其版本绑定与路径模式，继续吗？",
         "fields": {
           "name": "配置名",
           "defaultSplit": "默认切分（可选）",
@@ -2269,6 +2273,7 @@
         "deleteTagTitle": "删除标签",
         "deleteTagConfirm": "确认删除标签 “{name}”？",
         "tagDeleted": "标签已删除",
+        "deletePendingApproval": "删除已提交审批，批准后将自动执行。",
         "headVersion": "最新提交"
       }
     },

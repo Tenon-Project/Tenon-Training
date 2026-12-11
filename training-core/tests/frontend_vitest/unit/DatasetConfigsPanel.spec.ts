@@ -21,6 +21,7 @@ async function render(configs: unknown[], post = vi.fn(async () => ({ status: 1,
     if (url.endsWith('/configs')) return { status: 1, data: { list: configs } }
     return { status: 1, data: {} }
   })
+  const confirm = vi.fn(async () => false)
   const wrapper = mount(defineComponent({
     render: () => h(components.VApp, null, {
       default: () => h(DatasetConfigsPanel, {
@@ -32,11 +33,11 @@ async function render(configs: unknown[], post = vi.fn(async () => ({ status: 1,
   }), {
     global: {
       plugins: [vuetify()],
-      provide: { httpClient: { get, post }, pluginFrontendHost: { notify: vi.fn() } },
+      provide: { httpClient: { get, post }, pluginFrontendHost: { notify: vi.fn(), confirm } },
     },
   })
   await flushPromises()
-  return { wrapper, get, post, panel: wrapper.getComponent(DatasetConfigsPanel) }
+  return { wrapper, get, post, confirm, panel: wrapper.getComponent(DatasetConfigsPanel) }
 }
 
 describe('数据集配置与切分面板', () => {
@@ -121,5 +122,69 @@ describe('数据集配置与切分面板', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('配置加载失败')
     wrapper.unmount()
+  })
+
+  it('同名切分提交前弹出覆盖确认：取消不发请求，确认后提交', async () => {
+    const ctx = await render([
+      {
+        id: CONFIG_ID,
+        name: 'default',
+        default_split: 'train',
+        created_at: null,
+        splits: [
+          { id: 'split-1', name: 'train', version_ref: VERSION_ID, file_patterns: ['train/'], sample_count: 3 },
+        ],
+      },
+    ])
+    const addSplit = ctx.wrapper.findAll('button').find(button => button.text().includes('新增切分'))
+    expect(addSplit).toBeTruthy()
+    await addSplit!.trigger('click')
+    await flushPromises()
+    const nameInput = ctx.wrapper.findAll('input').find(input => !input.attributes('readonly') && input.element.value === '')
+    expect(nameInput).toBeTruthy()
+    await nameInput!.setValue('train')
+    const saveButtons = ctx.wrapper.findAll('button').filter(button => button.text().includes('保存'))
+    expect(saveButtons.length).toBeGreaterThan(0)
+    const save = saveButtons[saveButtons.length - 1]
+    // confirm 默认 false：提交必须先走覆盖确认且不发请求
+    await save.trigger('click')
+    await flushPromises()
+    expect(ctx.confirm).toHaveBeenCalledTimes(1)
+    expect(ctx.post).not.toHaveBeenCalled()
+    // 确认后继续提交（upsert 覆盖语义）
+    ctx.confirm.mockResolvedValue(true)
+    await save.trigger('click')
+    await flushPromises()
+    expect(ctx.post).toHaveBeenCalledWith(
+      expect.stringContaining(`/datasets/${DATASET_ID}/configs/${CONFIG_ID}/splits/create`),
+      expect.objectContaining({ name: 'train' }),
+    )
+    ctx.wrapper.unmount()
+  })
+
+  it('同名配置提交前弹出覆盖确认，确认后按 upsert 提交', async () => {
+    const ctx = await render([
+      { id: CONFIG_ID, name: 'default', default_split: 'train', created_at: null, splits: [] },
+    ])
+    const createButton = ctx.wrapper.findAll('button').find(button => button.text().includes('新建配置'))
+    expect(createButton).toBeTruthy()
+    await createButton!.trigger('click')
+    await flushPromises()
+    const inputs = ctx.wrapper.findAll('input')
+    await inputs[0].setValue('default')
+    const saveButtons = ctx.wrapper.findAll('button').filter(button => button.text().includes('保存'))
+    const save = saveButtons[saveButtons.length - 1]
+    await save.trigger('click')
+    await flushPromises()
+    expect(ctx.confirm).toHaveBeenCalledTimes(1)
+    expect(ctx.post).not.toHaveBeenCalled()
+    ctx.confirm.mockResolvedValue(true)
+    await save.trigger('click')
+    await flushPromises()
+    expect(ctx.post).toHaveBeenCalledWith(
+      expect.stringContaining(`/datasets/${DATASET_ID}/configs/create`),
+      expect.objectContaining({ name: 'default' }),
+    )
+    ctx.wrapper.unmount()
   })
 })

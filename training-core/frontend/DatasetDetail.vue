@@ -902,15 +902,27 @@ async function load(): Promise<void> {
           { silent: true },
         ).catch(() => null)
       : Promise.resolve(null)
-    const [projectResp] = await Promise.all([projectRequest, loadVersions(detail)])
+    // 分支列表必须随详情一起重新拉取：面板内建/锁/删分支后 @changed 触发本函数，
+    // 若只重置为 [] 不重拉，tags Tab 分支区会一直停留在旧状态（甚至空列表），
+    // 概览的合并入口与分支计数也会随之失真。
+    const branchesRequest = apiCall<ListResponse<DatasetBranchSummary>>(
+      c => c.get<ListResponse<DatasetBranchSummary>>(trainingEndpoints.datasets.branches(targetDatasetId)),
+      { silent: true },
+    ).catch(() => null)
+    const [projectResp, , branchesResp] = await Promise.all([projectRequest, loadVersions(detail), branchesRequest])
     if (datasetId.value !== targetDatasetId) return
     projectName.value = typeof projectResp?.name === 'string' ? projectResp.name : ''
+    branches.value = Array.isArray(branchesResp?.list) ? branchesResp.list : []
+    if (!branches.value.some(branch => branch.id === selectedBranchId.value)) {
+      selectedBranchId.value = String(detail?.default_branch?.id || branches.value[0]?.id || '')
+    }
     await loadOverviewFiles()
     await Promise.all([loadThumbnails(), loadOverviewReadme(), loadConsumptionProfiles()])
   } catch {
     dataset.value = null
     projectName.value = ''
     tags.value = []
+    branches.value = []
     versions.value = []
     selectedVersionId.value = ''
     overviewFiles.value = []

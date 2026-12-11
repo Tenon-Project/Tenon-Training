@@ -111,6 +111,27 @@ def test_idempotency_token_forwarded(monkeypatch):
     assert captured['request'].idempotency_token == 'tok-xyz'
 
 
+def test_dataset_refs_operations_map_to_dataset_delete_kind(monkeypatch):
+    """标签/分支删除复用 dataset_delete Guard 类型（E39：kind 缺失时 gate 恒 unavailable）。"""
+    import src.plugin_sdk.services.business_approval as approval_service
+    captured = {}
+
+    def _request(request):
+        captured['kind'] = request.kind
+        return _decision('approved', 'A-REFS')
+
+    monkeypatch.setattr(approval_service, 'request', _request)
+
+    for operation in ('training.delete.dataset_tag', 'training.delete.dataset_branch'):
+        G.request_approval(
+            operation=operation,
+            resource_id='ref-1',
+            requester_user_id=5,
+            timeout_seconds=0,
+        )
+        assert captured['kind'] == 'dataset_delete'
+
+
 def test_pending_then_approved_via_polling(monkeypatch):
     import src.plugin_sdk.services.business_approval as approval_service
     state = {'n': 0}

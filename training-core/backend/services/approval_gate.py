@@ -28,6 +28,8 @@ _KIND_BY_OPERATION = {
     'training.delete.envpreset_version': 'envpreset_delete',
     'training.delete.dataset': 'dataset_delete',
     'training.delete.dataset_version': 'dataset_delete',
+    'training.delete.dataset_tag': 'dataset_delete',
+    'training.delete.dataset_branch': 'dataset_delete',
     'training.delete.project': 'project_delete',
     'training.delete.experiment': 'experiment_delete',
     'training.transfer_budget_source': 'project_budget_transfer',

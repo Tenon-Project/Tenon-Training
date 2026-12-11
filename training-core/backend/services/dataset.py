@@ -2596,6 +2596,8 @@ def replay_approved_delete(
     version_id: str,
     approval_id: str,
     actor_is_superuser: bool,
+    tag_id: str = '',
+    branch_id: str = '',
 ) -> dict:
     actor = ActorContext(user_id=requester_id, is_superuser=actor_is_superuser)
     repository = _repository()
@@ -2644,6 +2646,30 @@ def replay_approved_delete(
             return {'success': False, 'error': 'resource_project_mismatch'}
         _require_project_admin(actor, project_id)
         result = _delete_dataset_version_approved(actor, version_id, approval_id)
+        return {'success': True, **result}
+    if operation == 'training.delete.dataset_tag':
+        if not tag_id or subject_id != tag_id:
+            return {'success': False, 'error': 'subject_context_mismatch'}
+        tag = repository.get('DatasetTag', tag_id)
+        if tag is None:
+            return {'success': True, 'state': 'already_deleted', 'approval_id': approval_id, 'tag_id': tag_id}
+        ds = repository.get('Dataset', tag.dataset_id)
+        if ds is None or str(ds.project_id) != project_id:
+            return {'success': False, 'error': 'resource_project_mismatch'}
+        _require_project_admin(actor, project_id)
+        result = _delete_tag_approved(actor, tag_id)
+        return {'success': True, **result}
+    if operation == 'training.delete.dataset_branch':
+        if not branch_id or subject_id != branch_id:
+            return {'success': False, 'error': 'subject_context_mismatch'}
+        branch = repository.get('DatasetBranch', branch_id)
+        if branch is None:
+            return {'success': True, 'state': 'already_deleted', 'approval_id': approval_id, 'branch_id': branch_id}
+        ds = repository.get('Dataset', branch.dataset_id)
+        if ds is None or str(ds.project_id) != project_id:
+            return {'success': False, 'error': 'resource_project_mismatch'}
+        _require_project_admin(actor, project_id)
+        result = _delete_branch_approved(actor, branch_id)
         return {'success': True, **result}
     raise ValueError('审批操作不受支持')
 
@@ -3515,51 +3541,23 @@ def create_branch(
     return _branch_to_dict(branch)
 
 
-def delete_branch(actor: ActorContext, branch_id: str, *, approval_token: str = '') -> dict:
-    """删除指定分支。
+def _delete_branch_approved(actor: ActorContext, branch_id: str) -> dict:
+    """审批通过后执行分支删除：级联删除分支上的版本，并复核全部冲突条件。
 
-    - 不允许删除默认分支（main）；
-    - 不允许删除已锁定（is_locked=True）的分支；
-    - 需要项目管理员权限；
-    - 需要通过审批门控（与 delete_dataset_version 一致）；
-    - 删除前检查版本是否被 tag 引用、被其它分支的 parent_version_id 指向、
-      被活跃任务引用（H10 修复）；
-    - 删除该分支上的所有 DatasetVersion；
-    - 最后删除分支本身。
-
-    返回 {deleted: True, branch_id: ...}。
+    审批与执行之间存在时间差，main / 锁定 / 外部引用等条件必须在事务内重新校验。
     """
-    if not isinstance(actor, ActorContext) or actor.is_anonymous:
-        raise IDORError('未授权')
-    branch = _repository().get('DatasetBranch', branch_id)
-    if branch is None:
-        raise NotFound('分支不存在')
-
-    ds = _require_dataset_access(actor, branch.dataset_id)
-    _require_project_admin(actor, ds.project_id)
-
-    if branch.name == 'main':
-        raise Conflict('不允许删除默认分支 main')
-    if bool(branch.is_locked):
-        raise Conflict('分支已锁定，无法删除')
-
-    # 删除分支与删除数据集、删除版本走同一道审批门控
-    outcome, payload = _gate_decision(
-        operation='training.delete.dataset_branch',
-        resource_id=str(branch_id),
-        requester_user_id=actor.user_id,
-        reason=f'删除分支 {branch.name}',
-        token=approval_token or f'delete-branch:{branch_id}',
-        ctx={'branch_id': str(branch_id), 'dataset_id': _C.to_uuid_str(branch.dataset_id)},
-    )
-    if outcome != 'approved':
-        return payload
-
     with _data().transaction() as transaction_data:
         repository = _repository(transaction_data)
         branch = repository.get('DatasetBranch', branch_id)
         if branch is None:
             raise NotFound('分支不存在')
+        if branch.name == 'main':
+            raise Conflict('不允许删除默认分支 main')
+        if bool(branch.is_locked):
+            raise Conflict('分支已锁定，无法删除')
+        ds = repository.get('Dataset', branch.dataset_id)
+        if ds is None:
+            raise NotFound('Dataset 不存在')
         versions = repository.all(
             'DatasetVersion', (DataFilter('branch_id', 'eq', branch_id),),
             ordering=(DataSort('created_at'), DataSort('id')),
@@ -3599,6 +3597,50 @@ def delete_branch(actor: ActorContext, branch_id: str, *, approval_token: str = 
     _enqueue_external_import_gc(released_blob_hashes)
 
     return {'deleted': True, 'branch_id': _C.to_uuid_str(branch_id)}
+
+
+def delete_branch(actor: ActorContext, branch_id: str, *, approval_token: str = '') -> dict:
+    """删除指定分支。
+
+    - 不允许删除默认分支（main）；
+    - 不允许删除已锁定（is_locked=True）的分支；
+    - 需要项目管理员权限；
+    - 需要通过审批门控（与 delete_dataset_version 一致）；
+    - 删除前检查版本是否被 tag 引用、被其它分支的 parent_version_id 指向、
+      被活跃任务引用（H10 修复）；
+    - 删除该分支上的所有 DatasetVersion；
+    - 最后删除分支本身。
+
+    返回 {deleted: True, branch_id: ...}。
+    """
+    if not isinstance(actor, ActorContext) or actor.is_anonymous:
+        raise IDORError('未授权')
+    branch = _repository().get('DatasetBranch', branch_id)
+    if branch is None:
+        raise NotFound('分支不存在')
+
+    ds = _require_dataset_access(actor, branch.dataset_id)
+    _require_project_admin(actor, ds.project_id)
+
+    if branch.name == 'main':
+        raise Conflict('不允许删除默认分支 main')
+    if bool(branch.is_locked):
+        raise Conflict('分支已锁定，无法删除')
+
+    # 删除分支与删除数据集、删除版本走同一道审批门控
+    outcome, payload = _gate_decision(
+        operation='training.delete.dataset_branch',
+        resource_id=str(branch_id),
+        requester_user_id=actor.user_id,
+        reason=f'删除分支 {branch.name}',
+        token=approval_token or f'delete-branch:{branch_id}',
+        ctx={'branch_id': str(branch_id), 'dataset_id': _C.to_uuid_str(branch.dataset_id),
+             'project_id': _C.to_uuid_str(ds.project_id)},
+    )
+    if outcome != 'approved':
+        return payload
+
+    return _delete_branch_approved(actor, branch_id)
 
 
 def lock_branch(actor: ActorContext, branch_id: str, locked: bool = True) -> dict:
@@ -3665,6 +3707,19 @@ def create_tag(
     return _tag_to_dict(tag)
 
 
+def _delete_tag_approved(actor: ActorContext, tag_id: str) -> dict:
+    """审批通过后执行标签删除，事务内复核锁定状态。"""
+    with _data().transaction() as transaction_data:
+        repository = _repository(transaction_data)
+        tag = repository.get('DatasetTag', tag_id)
+        if tag is None:
+            raise NotFound('标签不存在')
+        if bool(tag.is_locked):
+            raise Conflict('标签已锁定，无法删除')
+        repository.delete(tag)
+    return {'deleted': True, 'tag_id': _C.to_uuid_str(tag_id)}
+
+
 def delete_tag(actor: ActorContext, tag_id: str, *, approval_token: str = '') -> dict:
     """删除指定标签。
 
@@ -3691,16 +3746,13 @@ def delete_tag(actor: ActorContext, tag_id: str, *, approval_token: str = '') ->
         requester_user_id=actor.user_id,
         reason=f'删除标签 {tag.name}',
         token=approval_token or f'delete-tag:{tag_id}',
-        ctx={'tag_id': str(tag_id), 'dataset_id': _C.to_uuid_str(tag.dataset_id)},
+        ctx={'tag_id': str(tag_id), 'dataset_id': _C.to_uuid_str(tag.dataset_id),
+             'project_id': _C.to_uuid_str(ds.project_id)},
     )
     if outcome != 'approved':
         return payload
 
-    current = _repository().get('DatasetTag', tag_id)
-    if current is None:
-        raise NotFound('标签不存在')
-    _repository().delete(current)
-    return {'deleted': True, 'tag_id': _C.to_uuid_str(tag_id)}
+    return _delete_tag_approved(actor, tag_id)
 
 
 def merge_branch(

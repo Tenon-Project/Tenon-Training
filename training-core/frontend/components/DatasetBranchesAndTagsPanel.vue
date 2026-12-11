@@ -297,6 +297,11 @@ interface VersionRow {
   version: string
 }
 
+interface DeleteResult {
+  deleted?: boolean
+  state?: string
+}
+
 const props = withDefaults(defineProps<{
   datasetId: string
   defaultBranchId?: string
@@ -318,7 +323,7 @@ const emit = defineEmits<{
   'browse-version': [versionId: string]
 }>()
 
-const { apiCall, confirm, showSuccess } = useTrainingApi()
+const { apiCall, confirm, showSuccess, showWarning } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 const branchDialog = ref(false)
@@ -392,7 +397,11 @@ async function removeBranch(branch: BranchRow): Promise<void> {
   if (!accepted) return
   busyBranchId.value = branch.id
   try {
-    await apiCall(c => c.post(trainingEndpoints.datasets.deleteBranch(props.datasetId, branch.id)))
+    const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteBranch(props.datasetId, branch.id)))
+    if (result && result.deleted === false) {
+      showWarning(t('training_core.datasetDetail.refs.deletePendingApproval', '删除已提交审批，批准后将自动执行。'))
+      return
+    }
     showSuccess(t('training_core.datasetDetail.refs.branchDeleted', '分支已删除'))
     emit('changed')
   } finally {
@@ -427,7 +436,11 @@ async function removeTag(tag: TagRow): Promise<void> {
   if (!accepted) return
   busyTagId.value = tag.id
   try {
-    await apiCall(c => c.post(trainingEndpoints.datasets.deleteTag(props.datasetId, tag.id)))
+    const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteTag(props.datasetId, tag.id)))
+    if (result && result.deleted === false) {
+      showWarning(t('training_core.datasetDetail.refs.deletePendingApproval', '删除已提交审批，批准后将自动执行。'))
+      return
+    }
     showSuccess(t('training_core.datasetDetail.refs.tagDeleted', '标签已删除'))
     emit('changed')
   } finally {

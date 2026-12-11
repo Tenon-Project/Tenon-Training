@@ -222,7 +222,7 @@ const props = defineProps<{
 const emit = defineEmits<{ (event: 'changed'): void }>()
 
 const { t } = useTrainingI18n()
-const { apiCall } = useTrainingApi()
+const { apiCall, confirm } = useTrainingApi()
 const configs = ref<DatasetConfigItem[]>([])
 const loading = ref(false)
 const saving = ref(false)
@@ -303,6 +303,19 @@ function openCreateSplit(config: DatasetConfigItem): void {
 async function submitConfig(): Promise<void> {
   const result = await configFormRef.value?.validate()
   if (result && !result.valid) return
+  // 后端为 upsert 语义：同名配置直接更新默认切分。覆盖前必须显式确认，避免误覆盖既有配置。
+  const existingConfig = configs.value.find(item => item.name === configDraft.value.name.trim())
+  if (existingConfig) {
+    const accepted = await confirm(
+      t('training_core.datasetDetail.configs.overwriteConfigTitle', '配置已存在'),
+      t('training_core.datasetDetail.configs.overwriteConfigBody', '已存在同名配置「{name}」（默认切分：{split}）。保存将更新该配置的默认切分设置，继续吗？', {
+        name: existingConfig.name,
+        split: existingConfig.default_split || '-',
+      }),
+      'warning',
+    )
+    if (!accepted) return
+  }
   saving.value = true
   dialogError.value = ''
   try {
@@ -329,6 +342,23 @@ async function submitConfig(): Promise<void> {
 async function submitSplit(): Promise<void> {
   const result = await splitFormRef.value?.validate()
   if (result && !result.valid) return
+  // 后端为 upsert 语义：同配置下同名切分会被直接覆盖（版本绑定与路径模式整体替换）。
+  // 覆盖是破坏性操作，提交前必须显式确认。
+  const trimmedName = splitDraft.value.name.trim()
+  const targetConfig = configs.value.find(item => item.id === splitConfigId.value)
+  const existingSplit = targetConfig?.splits.find(item => item.name === trimmedName)
+  if (existingSplit) {
+    const accepted = await confirm(
+      t('training_core.datasetDetail.configs.overwriteSplitTitle', '切分已存在'),
+      t('training_core.datasetDetail.configs.overwriteSplitBody', '配置「{config}」下已存在同名切分「{name}」（当前：{summary}）。保存将覆盖其版本绑定与路径模式，继续吗？', {
+        config: targetConfig?.name || '-',
+        name: trimmedName,
+        summary: splitSummary(existingSplit) || '-',
+      }),
+      'warning',
+    )
+    if (!accepted) return
+  }
   saving.value = true
   dialogError.value = ''
   try {

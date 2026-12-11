@@ -843,8 +843,12 @@ def delete_branch(request: HttpRequest, dataset_id, branch_id) -> JsonResponse:
     """POST /datasets/<id>/branches/<branch_id>/delete —— 删除分支。"""
     try:
         actor = H.require_actor(request)
-        dataset_service.delete_branch(actor, str(branch_id))
-        return H.json_response({'deleted': True})
+        body = {}
+        if H.has_request_body(request):
+            body = H.parse_request_body(request, allowed={'approval_token'})
+        token = str(body.get('approval_token') or '') if isinstance(body, dict) else ''
+        result = dataset_service.delete_branch(actor, str(branch_id), approval_token=token)
+        return H.json_response(result, status=200 if result.get('deleted') else 202)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -930,8 +934,12 @@ def delete_tag(request: HttpRequest, dataset_id, tag_id) -> JsonResponse:
     """POST /datasets/<id>/tags/<tag_id>/delete —— 删除标签。"""
     try:
         actor = H.require_actor(request)
-        dataset_service.delete_tag(actor, str(tag_id))
-        return H.json_response({'deleted': True})
+        body = {}
+        if H.has_request_body(request):
+            body = H.parse_request_body(request, allowed={'approval_token'})
+        token = str(body.get('approval_token') or '') if isinstance(body, dict) else ''
+        result = dataset_service.delete_tag(actor, str(tag_id), approval_token=token)
+        return H.json_response(result, status=200 if result.get('deleted') else 202)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

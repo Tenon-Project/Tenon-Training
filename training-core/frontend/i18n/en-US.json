@@ -2221,6 +2221,10 @@
         "sampleCount": "{count} samples",
         "deleteTitle": "Delete config",
         "deleteBody": "This deletes config \"{name}\" and all of its splits. Jobs already submitted are unaffected.",
+        "overwriteConfigTitle": "Config already exists",
+        "overwriteConfigBody": "A config named \"{name}\" already exists (default split: {split}). Saving will update its default split setting. Continue?",
+        "overwriteSplitTitle": "Split already exists",
+        "overwriteSplitBody": "Split \"{name}\" already exists in config \"{config}\" (current: {summary}). Saving will overwrite its version binding and path patterns. Continue?",
         "fields": {
           "name": "Config name",
           "defaultSplit": "Default split (optional)",
@@ -2269,6 +2273,7 @@
         "deleteTagTitle": "Delete Tag",
         "deleteTagConfirm": "Delete tag \"{name}\"?",
         "tagDeleted": "Tag deleted",
+        "deletePendingApproval": "Deletion submitted for approval; it will run automatically once approved.",
         "headVersion": "HEAD"
       }
     },

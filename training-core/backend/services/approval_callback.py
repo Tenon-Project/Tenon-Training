@@ -23,6 +23,8 @@ _ENVPRESET_DELETE_OPERATIONS = frozenset({
 _DATASET_DELETE_OPERATIONS = frozenset({
     "training.delete.dataset",
     "training.delete.dataset_version",
+    "training.delete.dataset_tag",
+    "training.delete.dataset_branch",
 })
 _PROJECT_DELETE_OPERATIONS = frozenset({"training.delete.project"})
 _EXPERIMENT_DELETE_OPERATIONS = frozenset({"training.delete.experiment"})
@@ -51,6 +53,8 @@ class DatasetDeleteApproval:
     project_id: str
     dataset_id: str
     version_id: str = ""
+    tag_id: str = ""
+    branch_id: str = ""
     actor_is_superuser: bool = False
 
 
@@ -167,17 +171,27 @@ def _parse_dataset_request(request: Mapping[str, object]) -> DatasetDeleteApprov
     context = request.get("pending_context")
     if not isinstance(context, Mapping):
         raise ValueError("审批上下文无效")
-    allowed = {"project_id", "dataset_id", "version_id", "actor_is_superuser"}
+    allowed = {"project_id", "dataset_id", "version_id", "tag_id", "branch_id", "actor_is_superuser"}
     if set(context) - allowed:
         raise ValueError("审批上下文包含未知字段")
 
     project_id = _uuid_text(context.get("project_id"), "project_id")
     dataset_id = _uuid_text(context.get("dataset_id"), "dataset_id")
     version_id = ""
+    tag_id = ""
+    branch_id = ""
     if operation == "training.delete.dataset_version":
         version_id = _uuid_text(context.get("version_id"), "version_id")
         if version_id != subject_id:
             raise ValueError("版本审批对象与上下文不一致")
+    elif operation == "training.delete.dataset_tag":
+        tag_id = _uuid_text(context.get("tag_id"), "tag_id")
+        if tag_id != subject_id:
+            raise ValueError("标签审批对象与上下文不一致")
+    elif operation == "training.delete.dataset_branch":
+        branch_id = _uuid_text(context.get("branch_id"), "branch_id")
+        if branch_id != subject_id:
+            raise ValueError("分支审批对象与上下文不一致")
     elif subject_id != dataset_id:
         raise ValueError("数据集审批对象与上下文不一致")
 
@@ -193,6 +207,8 @@ def _parse_dataset_request(request: Mapping[str, object]) -> DatasetDeleteApprov
         project_id=project_id,
         dataset_id=dataset_id,
         version_id=version_id,
+        tag_id=tag_id,
+        branch_id=branch_id,
         actor_is_superuser=actor_is_superuser,
     )
 
@@ -406,6 +422,8 @@ def replay_approved_dataset_delete(request: Mapping[str, object]) -> dict[str, o
         version_id=parsed.version_id,
         approval_id=parsed.approval_id,
         actor_is_superuser=parsed.actor_is_superuser,
+        tag_id=parsed.tag_id,
+        branch_id=parsed.branch_id,
     )
 
 
