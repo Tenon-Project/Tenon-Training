@@ -79,6 +79,10 @@ LINEAGE_EDGE_TYPES = frozenset({
 })
 MAX_LINEAGE_DEPTH = 10
 MAX_COLUMNS_PER_PROFILE = 500
+# Schema 推断发现 profile 未就绪时，以有界延迟重排本任务等待 profile
+# 可用（10s × 36 ≈ 6 分钟封顶），避免 no_profile 静默断链。
+SCHEMA_WAIT_DELAY_SECONDS = 10
+MAX_SCHEMA_WAIT_ATTEMPTS = 36
 PROFILE_SAMPLE_BYTES = 8 * 1024 * 1024  # 8MB 样本上限
 
 
@@ -141,7 +145,8 @@ def _resolve_dataset_with_access(actor: ActorContext, dataset_id: str):
     return dataset, is_service
 
 
-def _enqueue_task(task_type: str, payload: Dict[str, Any], idempotency_key: str) -> str:
+def _enqueue_task(task_type: str, payload: Dict[str, Any], idempotency_key: str,
+                  delay_seconds: int = 0) -> str:
     """投递 worker 任务，返回 task id 或空字符串。"""
     plugin = _get_plugin()
     if plugin is None:
@@ -150,6 +155,7 @@ def _enqueue_task(task_type: str, payload: Dict[str, Any], idempotency_key: str)
         return plugin.host_enqueue_task(
             'default', task_type, payload,
             idempotency_key=idempotency_key,
+            delay_seconds=delay_seconds,
         )
     except Exception as exc:
         Log.warning(f'[training-core/governance] enqueue {task_type} failed: {exc}')
@@ -520,19 +526,62 @@ def _infer_structured_columns(version_id: str, files) -> Tuple[List[Dict[str, An
     return columns[:MAX_COLUMNS_PER_PROFILE], schema_summary
 
 
+# CAS 对象流式下载的块大小（8 MiB，与其他大 IO 路径同口径）。
+CAS_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+
+
 def _download_file_by_blob_hash(version_id: str, blob_hash: str, file_type: str) -> Optional[str]:
-    """通过 blob_hash 从 CAS 下载文件到临时路径。"""
+    """通过 in-process 存储网关把 CAS 对象下载到临时路径。
+
+    宿主侧自消费（worker handler）走 ``head`` + ``read_range`` 分块读取：
+    网关使用对象存储内部端点（降级模式为本地文件系统）在进程内完成读取。
+    预签名公共 URL（``S3_PUBLIC_ENDPOINT``）面向节点 / 浏览器等外部消费方，
+    在 hairpin NAT 受限或公共端点与内网不通的部署里，宿主进程自消费会
+    urlopen 超时，导致结构化列推断被静默降级为空画像。
+    临时文件落在插件数据目录的 ``cas-download`` 子区（沙箱守卫放行区，
+    成功下载后由调用方读取并清理）。
+    """
     plugin = _get_plugin()
     if plugin is None:
         return None
-    from .dataset import _sdk_storage, _cas_object_key
+    from .dataset import _sdk_storage, _sdk_file_storage, _cas_object_key
     storage = _sdk_storage(plugin)
+    file_storage = _sdk_file_storage(plugin)
     cas_key = _cas_object_key(blob_hash)
     suffix = f'.{file_type}'
+    # 临时文件写插件数据目录子区（沙箱守卫放行区）：worker handler 在插件上下文
+    # 运行时，系统 /tmp 的 stat/open 探针会被守卫拒绝，tempfile.gettempdir() 直接
+    # 报「No usable temporary directory」。ensure_dir 走本地文件存储句柄
+    # （ctx.storage），对象读取走对象存储句柄（ctx.object_storage）。
+    temp_dir = file_storage.ensure_dir('cas-download')
+    fd, temp_path = tempfile.mkstemp(prefix='cas-object-', suffix=suffix, dir=str(temp_dir))
+    os.close(fd)
     try:
-        return storage.download_to_tempfile(cas_key, expires_seconds=600, suffix=suffix)
+        meta = storage.head(cas_key)
+        if meta is None:
+            raise FileNotFoundError(f'CAS 对象不存在: {cas_key}')
+        size = int(meta.size_bytes or 0)
+        offset = 0
+        with open(temp_path, 'wb') as handle:
+            while offset < size:
+                chunk = storage.read_range(
+                    cas_key,
+                    offset=offset,
+                    length=min(CAS_DOWNLOAD_CHUNK_BYTES, size - offset),
+                )
+                if not chunk:
+                    break
+                handle.write(chunk)
+                offset += len(chunk)
+        if offset != size:
+            raise IOError(f'CAS 对象读取不完整: {offset}/{size}')
+        return temp_path
     except Exception as exc:
         Log.warning(f'[training-core/governance] download CAS blob failed: {exc}')
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
         return None
 
 
@@ -558,31 +607,48 @@ def _infer_columns_from_file(local_path: str, file_type: str) -> List[Dict[str, 
             'dtype': str(col.dtype),
             'nullable': bool(col.isnull().any()),
             'missing_rate': round(float(col.isnull().sum() / max(len(col), 1)), 4),
-            'unique_count': int(col.nunique()),
         }
-        if col.dtype.kind in 'biufc':
-            col_info['min'] = float(col.min()) if not col.isnull().all() else None
-            col_info['max'] = float(col.max()) if not col.isnull().all() else None
-            col_info['mean'] = round(float(col.mean()), 4) if not col.isnull().all() else None
-            col_info['std'] = round(float(col.std()), 4) if not col.isnull().all() else None
-        elif col.dtype == object:
-            top_values = col.value_counts().head(5)
-            col_info['top_values'] = [
-                {'value': str(v), 'count': int(c)} for v, c in top_values.items()
-            ]
+        # 复合值列（list/dict，如元数据 JSON 的数组字段）不可哈希：
+        # nunique/value_counts 抛 TypeError「unhashable type: 'list'」，
+        # 降级为仅保留基础信息，不中断整体列推断。
+        try:
+            col_info['unique_count'] = int(col.nunique())
+            if col.dtype.kind in 'biufc':
+                col_info['min'] = float(col.min()) if not col.isnull().all() else None
+                col_info['max'] = float(col.max()) if not col.isnull().all() else None
+                col_info['mean'] = round(float(col.mean()), 4) if not col.isnull().all() else None
+                col_info['std'] = round(float(col.std()), 4) if not col.isnull().all() else None
+            elif col.dtype == object:
+                top_values = col.value_counts().head(5)
+                col_info['top_values'] = [
+                    {'value': str(v), 'count': int(c)} for v, c in top_values.items()
+                ]
+        except TypeError:
+            col_info['unhashable_values'] = True
         columns.append(col_info)
 
     return columns
 
 
-def _sync_schema_from_profile(profile) -> None:
-    """从画像推断结果同步生成 DatasetSchema（若不存在）。"""
+def _profile_columns(profile) -> list:
+    """解析画像行的列统计。
+
+    兼容数据层已归一化的 list/tuple 与 json 字符串；空或解析失败返回空
+    列表（空画像行由调用方跳过——历史降级链路的空 columns 行不应阻塞
+    schema 同步）。
+    """
     columns = profile.columns_json
     if isinstance(columns, str):
         try:
             columns = json.loads(columns) if columns else []
         except (json.JSONDecodeError, TypeError):
             columns = []
+    return list(columns) if columns else []
+
+
+def _sync_schema_from_profile(profile) -> None:
+    """从画像推断结果同步生成 DatasetSchema（若不存在）。"""
+    columns = _profile_columns(profile)
     if not columns:
         return
 
@@ -671,16 +737,48 @@ def infer_schema(actor: ActorContext, version_id: str) -> Dict[str, Any]:
     return {'status': 'pending'}
 
 
+def _ensure_profile_build_started(version_id: str) -> None:
+    """版本尚无 pending profile 时创建并投递构建任务。
+
+    schema 推断 handler 内调用：没有 pending 行时 profile 永远不会被构建，
+    schema 也就永远不会同步，「自动识别结构」会静默断链。与 build_profile
+    入口同一建行走同一幂等键；handler 上下文无用户，created_by_id 记 0。
+    """
+    version = DatasetRepository(_data()).get('DatasetVersion', version_id)
+    if version is None:
+        return
+    generation = str(uuid_mod.uuid4())
+    pending_hash = _compute_hash('pending', str(version.id), generation)
+    profile = _repository().create('DatasetProfile', {
+        'dataset_version_id': version.id, 'project_id': version.project_id,
+        'profile_hash': pending_hash, 'summary_json': {}, 'schema_summary_json': {},
+        'columns_json': [], 'status': 'pending', 'error_message': '',
+        'created_by_id': 0,
+    }, write_key=stable_key('dataset-profile', version.id, generation))
+    _enqueue_task(
+        DATASET_PROFILE_BUILD_TASK_TYPE,
+        {
+            'version_id': _C.to_uuid_str(version.id),
+            'profile_id': _C.to_uuid_str(profile.id),
+        },
+        idempotency_key=f'profile-build:{_C.to_uuid_str(version.id)}:{_C.to_uuid_str(profile.id)}',
+    )
+
+
 def dataset_schema_infer_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
     """worker handler: 推断数据集版本 Schema。
 
-    若已有 completed profile，直接从中同步；否则触发 profile 构建再同步。
+    已有 completed profile 时直接从中同步（columns 为空的空画像行会被
+    跳过——历史降级链路的产物，不应让 schema 永远为空）；profile 未就绪
+    （pending、缺失或全部为空画像）时以有界延迟重排本任务等待 profile 可用，
+    缺失 pending 行时先按 build_profile 入口同一路径创建并投递构建任务。
+    超过等待上限放弃并返回 no_profile，避免无限重排。
 
     Args:
-        payload: 包含 version_id。
+        payload: 包含 version_id 与 wait_attempts（重排计数）。
 
     Returns:
-        dict 包含 inferred 和 schema_id。
+        dict 包含 inferred / schema_id，或 deferred / no_profile。
     """
     payload = payload or {}
     version_id = str(payload.get('version_id') or '').strip()
@@ -692,18 +790,39 @@ def dataset_schema_infer_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
         DataFilter('status', 'eq', 'completed'),
     ), ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')))
 
-    if profile is None:
-        result = dataset_profile_build_handler({
-            'version_id': version_id,
-            'profile_id': '',
-        })
-        profile = _repository().first('DatasetProfile', (
-            DataFilter('dataset_version_id', 'eq', version_id),
-            DataFilter('status', 'eq', 'completed'),
-        ), ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')))
+    # 存在 completed 画像但列推断为空（历史降级链路的空画像行、或可选依赖
+    # 缺失/下载失败的产物）时，不能用空 columns 同步 schema，否则 schema
+    # 永远为空。视为未就绪，走等待/重建路径。
+    if profile is not None and not _profile_columns(profile):
+        profile = None
 
     if profile is None:
-        return {'inferred': False, 'reason': 'no_profile'}
+        wait_attempts = payload.get('wait_attempts')
+        wait_attempts = (
+            wait_attempts if type(wait_attempts) is int and wait_attempts >= 0 else 0
+        )
+        if wait_attempts >= MAX_SCHEMA_WAIT_ATTEMPTS:
+            return {
+                'inferred': False, 'reason': 'no_profile',
+                'wait_attempts': wait_attempts,
+            }
+
+        pending = _repository().first('DatasetProfile', (
+            DataFilter('dataset_version_id', 'eq', version_id),
+            DataFilter('status', 'eq', 'pending'),
+        ), ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')))
+        if pending is None:
+            _ensure_profile_build_started(version_id)
+        _enqueue_task(
+            DATASET_SCHEMA_INFER_TASK_TYPE,
+            {'version_id': version_id, 'wait_attempts': wait_attempts + 1},
+            idempotency_key=f'schema-infer-wait:{version_id}:{wait_attempts + 1}',
+            delay_seconds=SCHEMA_WAIT_DELAY_SECONDS,
+        )
+        return {
+            'inferred': False, 'deferred': True, 'reason': 'profile_not_ready',
+            'wait_attempts': wait_attempts + 1,
+        }
 
     _sync_schema_from_profile(profile)
     schema = _repository().first(

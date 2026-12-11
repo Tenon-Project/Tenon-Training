@@ -4133,6 +4133,8 @@
       "quality": {
         "title": "质量规则",
         "createRule": "创建规则",
+        "editRule": "编辑规则",
+        "saveRule": "保存规则",
         "runCheck": "运行检查",
         "results": "检查结果",
         "ruleName": "规则名称",
@@ -4209,6 +4211,7 @@
           "loadRulesFailed": "质量规则加载失败，请重试",
           "loadResultsFailed": "检查结果加载失败，请重试",
           "createFailed": "质量规则创建失败，请重试",
+          "updateFailed": "质量规则更新失败，请重试",
           "deleteFailed": "质量规则删除失败，请重试",
           "runCheckFailed": "质量检查提交失败，请重试"
         }
@@ -4296,7 +4299,8 @@
         "refresh": "刷新",
         "close": "关闭",
         "delete": "删除",
-        "update": "更新"
+        "update": "更新",
+        "edit": "编辑"
       },
       "deleteConfirm": {
         "title": "确认删除",

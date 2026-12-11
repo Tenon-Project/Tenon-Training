@@ -229,6 +229,252 @@ class TestSchema:
                 {'name': 'a', 'type': 'int', 'nullable': False},
             ])
 
+    @pytest.mark.django_db(transaction=True)
+    def test_schema_infer_handler_missing_profile_ensures_build(self):
+        """无任何 profile 时，推断 handler 必须创建 pending 行并延迟重排等待。
+
+        修复前该分支是死代码（内部触发构建传空 profile_id 被跳过），
+        任务直接 no_profile 结束且不重试，「自动识别结构」静默断链。
+        """
+        import uuid
+
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        result = _gov().dataset_schema_infer_handler({'version_id': str(version.id)})
+        assert result['deferred'] is True
+        assert result['reason'] == 'profile_not_ready'
+        assert result['wait_attempts'] == 1
+        DatasetProfile = F.get_model('DatasetProfile')
+        rows = DatasetProfile.objects.filter(dataset_version_id=version.id)
+        assert rows.count() == 1
+        assert rows.first().status == 'pending'
+
+    @pytest.mark.django_db(transaction=True)
+    def test_schema_infer_handler_pending_profile_defers_without_new_row(self):
+        """已有 pending profile 时推断 handler 只延迟重排，不重复创建 pending 行。"""
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        build = _gov().build_profile(F.actor(3001), str(version.id))
+        result = _gov().dataset_schema_infer_handler({'version_id': str(version.id)})
+        assert result['deferred'] is True
+        assert result['wait_attempts'] == 1
+        DatasetProfile = F.get_model('DatasetProfile')
+        rows = DatasetProfile.objects.filter(dataset_version_id=version.id)
+        assert rows.count() == 1
+        assert str(rows.first().id) == build['profile_id']
+
+    @pytest.mark.django_db(transaction=True)
+    def test_schema_infer_handler_completed_profile_syncs_schema(self):
+        """completed profile（columns 非空）存在时推断 handler 同步生成 schema。"""
+        import uuid
+
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        DatasetProfile = F.get_model('DatasetProfile')
+        profile_row = DatasetProfile.objects.create(
+            id=uuid.uuid4(), dataset_version_id=version.id, project_id=project.id,
+            profile_hash='e' * 64, summary_json={}, schema_summary_json={},
+            columns_json=[{'name': 'label', 'dtype': 'int64', 'nullable': False}],
+            status='completed', error_message='', created_by_id=3001,
+        )
+        result = _gov().dataset_schema_infer_handler({'version_id': str(version.id)})
+        assert result['inferred'] is True
+        assert result['schema_id']
+        schema = _gov().get_latest_schema(F.actor(3001), str(version.id))
+        assert schema is not None
+        # fields_json 经数据层归一化为 tuple，逐元素转 dict 后比对
+        assert [dict(f) for f in schema['fields_json']] == [
+            {'name': 'label', 'type': 'int64', 'nullable': False},
+        ]
+        assert schema['inferred'] is True
+        assert str(schema['source_profile_id']) == str(profile_row.id)
+
+    @pytest.mark.django_db(transaction=True)
+    def test_schema_infer_handler_empty_profile_triggers_rebuild(self):
+        """最新 completed 画像 columns 为空（历史降级产物）时不得同步空 schema，
+        应视为未就绪：延迟重排并触发重建，让修复后的下载链路重算列统计。"""
+        import uuid
+
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        DatasetProfile = F.get_model('DatasetProfile')
+        DatasetProfile.objects.create(
+            id=uuid.uuid4(), dataset_version_id=version.id, project_id=project.id,
+            profile_hash='d' * 64, summary_json={},
+            schema_summary_json={'reason': "unhashable type: 'list'", 'inferred': False},
+            columns_json=[], status='completed', error_message='', created_by_id=3001,
+        )
+        result = _gov().dataset_schema_infer_handler({'version_id': str(version.id)})
+        assert result['inferred'] is False
+        assert result['deferred'] is True
+        assert result['reason'] == 'profile_not_ready'
+        assert _gov().get_latest_schema(F.actor(3001), str(version.id)) is None
+        # 空画像行仍在，且应已投递重建（worker 入队在测试内为 no-op，
+        # 仅断言 handler 走向等待路径而非同步空 schema）
+        assert DatasetProfile.objects.filter(
+            dataset_version_id=version.id, status='completed',
+        ).count() == 1
+
+    @pytest.mark.django_db(transaction=True)
+    def test_schema_infer_handler_wait_cap_returns_no_profile(self):
+        """超过有界等待上限后放弃并返回 no_profile，不再无限重排。"""
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        result = _gov().dataset_schema_infer_handler({
+            'version_id': str(version.id),
+            'wait_attempts': _gov().MAX_SCHEMA_WAIT_ATTEMPTS,
+        })
+        assert result == {
+            'inferred': False, 'reason': 'no_profile',
+            'wait_attempts': _gov().MAX_SCHEMA_WAIT_ATTEMPTS,
+        }
+
+
+class TestCasDownload:
+    """worker 侧 CAS 对象下载回归（in-process 存储网关通道）。
+
+    历史缺陷：宿主侧自消费曾走预签名公共 URL（``S3_PUBLIC_ENDPOINT``），
+    容器 hairpin NAT 下不可达，urlopen 30 秒超时把结构化列推断静默降级，
+    画像 columns 永远为空。修复后走 in-process 网关 ``head`` + ``read_range``
+    分块读取（内部端点 / 降级本地文件系统均可用）。
+    """
+
+    class _FakeObjectStorage:
+        """head/read_range 的内存实现，模拟 in-process 网关通道。
+
+        刻意不提供 ``ensure_dir``：生产环境的对象句柄（``_ObjectStorageApi``）
+        没有该方法，临时目录必须来自文件句柄（``_StorageApi.ensure_dir``），
+        取错句柄会直接 AttributeError。
+        """
+
+        def __init__(self, data: bytes, *, missing: bool = False, short_read: bool = False) -> None:
+            self._data = data
+            self._missing = missing
+            self._short_read = short_read
+            self.range_calls: list[tuple[int, int]] = []
+
+        def head(self, key):
+            from types import SimpleNamespace
+
+            if self._missing:
+                return None
+            return SimpleNamespace(size_bytes=len(self._data))
+
+        def read_range(self, key, *, offset, length):
+            self.range_calls.append((offset, length))
+            if self._short_read and offset > 0:
+                return b''
+            return self._data[offset:offset + length]
+
+    class _FakeFileStorage:
+        """ensure_dir 的内存实现（插件数据目录子区）。"""
+
+        def ensure_dir(self, dirname: str = '') -> str:
+            import tempfile as _tempfile
+
+            return _tempfile.mkdtemp(prefix='fake-plugin-tmp-')
+
+    @staticmethod
+    def _bind(monkeypatch, data: bytes, *, missing: bool = False, short_read: bool = False):
+        """绑定假插件与两个存储句柄，返回假对象存储实例。"""
+        from types import SimpleNamespace
+
+        import backend.services.dataset as dataset_mod
+        gov = _gov()
+        storage = TestCasDownload._FakeObjectStorage(data, missing=missing, short_read=short_read)
+        file_storage = TestCasDownload._FakeFileStorage()
+        monkeypatch.setattr(gov, '_get_plugin', lambda: SimpleNamespace(id='training-core'))
+        monkeypatch.setattr(dataset_mod, '_sdk_storage', lambda plugin: storage)
+        monkeypatch.setattr(dataset_mod, '_sdk_file_storage', lambda plugin: file_storage)
+        return storage
+
+    def test_download_streams_object_in_chunks(self, monkeypatch):
+        """多块流式下载内容完整，块边界与声明块大小一致。"""
+        gov = _gov()
+        data = b'hello-cas-object-123'
+        storage = self._bind(monkeypatch, data)
+        monkeypatch.setattr(gov, 'CAS_DOWNLOAD_CHUNK_BYTES', 8)
+        path = gov._download_file_by_blob_hash('v1', 'f' * 64, 'json')
+        assert path is not None
+        try:
+            with open(path, 'rb') as handle:
+                assert handle.read() == data
+        finally:
+            import os as _os
+
+            _os.unlink(path)
+        assert storage.range_calls == [(0, 8), (8, 8), (16, 4)]
+
+    def test_download_missing_object_returns_none(self, monkeypatch):
+        """CAS 对象不存在时返回 None（降级空画像），不抛异常。"""
+        gov = _gov()
+        self._bind(monkeypatch, b'x', missing=True)
+        assert gov._download_file_by_blob_hash('v1', 'f' * 64, 'json') is None
+
+    def test_download_short_read_returns_none_and_cleans_up(self, monkeypatch):
+        """读取不完整时返回 None 并清理临时文件，不留残留。"""
+        import os as _os
+        import tempfile as _tempfile
+
+        gov = _gov()
+        # 4 字节块：10 字节对象需 3 次读，第 2 次（offset>0）返回空 → 短读
+        self._bind(monkeypatch, b'0123456789', short_read=True)
+        monkeypatch.setattr(gov, 'CAS_DOWNLOAD_CHUNK_BYTES', 4)
+        created: list[str] = []
+        original_mkstemp = _tempfile.mkstemp
+
+        def _mkstemp(*args, **kwargs):
+            fd, path = original_mkstemp(*args, **kwargs)
+            created.append(path)
+            return fd, path
+
+        monkeypatch.setattr(_tempfile, 'mkstemp', _mkstemp)
+        assert gov._download_file_by_blob_hash('v1', 'f' * 64, 'json') is None
+        assert created, '应已创建临时文件'
+        for path in created:
+            assert not _os.path.exists(path), f'临时文件未清理: {path}'
+
+
+class TestColumnInference:
+    """结构化列推断的健壮性回归。
+
+    历史缺陷：元数据 JSON（如 dataset_info.json 的 files 数组字段）经
+    ``pd.read_json(lines=True)`` 解析后含 list 值列，``nunique()`` 抛
+    ``TypeError: unhashable type: 'list'``，把整版画像的列推断打断成
+    空 columns + completed 假象。修复后复合值列降级为基础信息。
+    """
+
+    def test_unhashable_columns_degrade_to_basic_info(self):
+        """list 值列降级为 unhashable_values，不中断其他列统计。"""
+        import json as _json
+        import os as _os
+        import tempfile as _tempfile
+
+        gov = _gov()
+        payload = {
+            'dataset': 'a21',
+            'files': ['images/a.png', 'images/b.png'],
+            'size': 2,
+        }
+        fd, path = _tempfile.mkstemp(suffix='.json')
+        try:
+            with open(fd, 'w') as handle:
+                _json.dump(payload, handle)
+            columns = gov._infer_columns_from_file(path, 'json')
+        finally:
+            _os.unlink(path)
+        by_name = {col['name']: col for col in columns}
+        assert set(by_name) == {'dataset', 'files', 'size'}
+        # 复合值列：基础信息保留，统计字段缺失并显式标记
+        assert by_name['files']['unhashable_values'] is True
+        assert 'unique_count' not in by_name['files']
+        assert 'top_values' not in by_name['files']
+        # 普通列不受影响
+        assert by_name['size']['unique_count'] == 1
+        assert by_name['size']['min'] == 2.0
+        assert by_name['size']['max'] == 2.0
+        assert 'unhashable_values' not in by_name['dataset']
+
 
 class TestQualityRule:
     """质量规则 CRUD 测试。"""

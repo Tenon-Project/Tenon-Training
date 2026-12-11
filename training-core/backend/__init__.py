@@ -227,6 +227,24 @@ class TrainingCore(PluginService):
         _plugin_instance = None
 
     def _register_worker_handlers(self):
+        """注册全部 worker handler。
+
+        单个 handler 注册失败只记录失败清单并继续，避免一个失败点
+        （如第三方依赖 import 期副作用被沙箱拒绝）连带丢失后续全部
+        handler 且无告警。
+        """
+        failed: list = []
+
+        def _reg(task_type: str, handler, timeout_seconds: int | None = None) -> None:
+            try:
+                if timeout_seconds is None:
+                    self.host_register_worker_handler(task_type, handler)
+                else:
+                    self.host_register_worker_handler(task_type, handler, timeout_seconds=timeout_seconds)
+            except Exception as exc:
+                failed.append(task_type)
+                Log.error(f"[{self.plugin_id}] worker handler 注册失败 {task_type}: {type(exc).__name__}: {exc}")
+
         try:
             from .services.archive import archive_pending_handler
             from .services.archival import archive_job_handler, ARCHIVE_TASK_TYPE
@@ -292,13 +310,13 @@ class TrainingCore(PluginService):
             )
 
             try:
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.publish_outbox_events',
                     lambda payload: publish_outbox_events_handler_v3(self, payload),
                 )
                 from .services.job_naming import generate_job_name_handler
 
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.generate_job_name',
                     generate_job_name_handler,
                 )
@@ -310,183 +328,201 @@ class TrainingCore(PluginService):
                     reconcile as managed_repository_reconcile,
                     worker as managed_repository_worker,
                 )
-                self.host_register_worker_handler(MANAGED_REPOSITORY_TASK, lambda payload: managed_repository_worker(self, payload))
-                self.host_register_worker_handler(MANAGED_REPOSITORY_RECONCILE, lambda payload: managed_repository_reconcile(self, payload))
-                self.host_register_worker_handler(MANAGED_REPOSITORY_BACKFILL, lambda payload: managed_repository_backfill(self, payload))
+                _reg(MANAGED_REPOSITORY_TASK, lambda payload: managed_repository_worker(self, payload))
+                _reg(MANAGED_REPOSITORY_RECONCILE, lambda payload: managed_repository_reconcile(self, payload))
+                _reg(MANAGED_REPOSITORY_BACKFILL, lambda payload: managed_repository_backfill(self, payload))
                 from .services.managed_snapshot_sources import TASK_TYPE as MANAGED_SNAPSHOT_CLEANUP, reconcile as managed_snapshot_cleanup
-                self.host_register_worker_handler(MANAGED_SNAPSHOT_CLEANUP, lambda payload: managed_snapshot_cleanup(self, payload))
+                _reg(MANAGED_SNAPSHOT_CLEANUP, lambda payload: managed_snapshot_cleanup(self, payload))
                 from .services.code_commits import (
                     SYNC_TASK_TYPE as CODE_COMMIT_SYNC_TASK_TYPE,
                     sync_repository_task as code_commit_sync,
                 )
-                self.host_register_worker_handler(CODE_COMMIT_SYNC_TASK_TYPE, code_commit_sync)
+                _reg(CODE_COMMIT_SYNC_TASK_TYPE, code_commit_sync)
                 from .services.dataset_import import (
                     IMPORT_TASK_TYPE as DATASET_IMPORT_TASK_TYPE,
                     run_import_job as dataset_run_import_job,
                 )
                 # 外部数据集导入要下载数十秒到数分钟，必须由 Worker 承担，
                 # 否则 HTTP 调用会撞插件超时并留下 running 的孤儿作业。
-                self.host_register_worker_handler(
+                _reg(
                     DATASET_IMPORT_TASK_TYPE,
                     _cancellable_import_handler(self, dataset_run_import_job),
                     timeout_seconds=3600,
                 )
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.reconcile_job_states',
                     lambda payload: reconcile_job_states_handler_v3(self, payload),
                 )
-                self.host_register_worker_handler('training_core.archive_pending', archive_pending_handler)
-                self.host_register_worker_handler(ARCHIVE_TASK_TYPE, archive_job_handler)
-                self.host_register_worker_handler('training_core.tensorboard_scan', tensorboard_scan_handler)
-                self.host_register_worker_handler(
+                _reg('training_core.archive_pending', archive_pending_handler)
+                _reg(ARCHIVE_TASK_TYPE, archive_job_handler)
+                _reg('training_core.tensorboard_scan', tensorboard_scan_handler)
+                _reg(
                     TENSORBOARD_EVENT_PARSE_TASK_TYPE,
                     lambda payload: tensorboard_event_parse_handler_v3(self, payload),
                 )
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.tensorboard_session_sweep',
                     lambda payload: tensorboard_session_sweep_handler_v3(self, payload),
                 )
-                self.host_register_worker_handler(
+                _reg(
                     TENSORBOARD_SESSION_PREPARE_TASK_TYPE,
                     lambda payload: tensorboard_session_prepare_handler_v3(self, payload),
                 )
                 from .services.pipeline import pipeline_reconcile_handler
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.pipeline_reconcile',
                     pipeline_reconcile_handler,
                 )
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.materialize_unified_timeline',
                     materialize_unified_timeline_handler,
                 )
-                self.host_register_worker_handler(
+                _reg(
                     WHEELHOUSE_TASK_TYPE,
                     build_wheelhouse_handler,
                     timeout_seconds=3600,
                 )
-                self.host_register_worker_handler(DATASET_INDEX_TASK_TYPE, dataset_index_handler)
-                self.host_register_worker_handler(
+                _reg(DATASET_INDEX_TASK_TYPE, dataset_index_handler)
+                _reg(
                     RESERVED_DATASET_RECLAIM_TASK_TYPE,
                     reserved_dataset_reclaim_handler,
                 )
-                self.host_register_worker_handler(DATASET_UPLOAD_TASK_TYPE, dataset_upload_worker)
-                self.host_register_worker_handler(DATASET_UPLOAD_RECOVERY_TASK_TYPE, dataset_upload_recovery)
-                self.host_register_worker_handler(
+                _reg(DATASET_UPLOAD_TASK_TYPE, dataset_upload_worker)
+                _reg(DATASET_UPLOAD_RECOVERY_TASK_TYPE, dataset_upload_recovery)
+                _reg(
                     DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE,
                     dataset_external_import_gc_handler,
                 )
-                self.host_register_worker_handler(
+                _reg(
                     CODE_SNAPSHOT_MATERIALIZE_TASK_TYPE,
                     lambda payload: code_snapshot_materialize_handler_v3(self, payload),
                 )
-                self.host_register_worker_handler(
+                _reg(
                     CODE_UPLOAD_CLEANUP_TASK_TYPE,
                     cleanup_stale_code_uploads,
                 )
-                self.host_register_worker_handler(CODE_SNAPSHOT_RECOVERY_TASK_TYPE, reconcile_code_snapshots)
-                self.host_register_worker_handler(
+                _reg(CODE_SNAPSHOT_RECOVERY_TASK_TYPE, reconcile_code_snapshots)
+                _reg(
                     TRACKING_METRIC_WRITE_TASK_TYPE,
                     write_tracking_metrics,
                 )
-                self.host_register_worker_handler(
+                _reg(
                     RESOURCE_SAMPLE_TASK_TYPE,
                     write_resource_samples,
                 )
-                self.host_register_worker_handler(ARTIFACT_CLEANUP_TASK_TYPE, cleanup_artifacts_handler)
-                self.host_register_worker_handler(AUTO_RETRY_TASK_TYPE, scan_auto_retries_handler)
-                self.host_register_worker_handler(
+                _reg(ARTIFACT_CLEANUP_TASK_TYPE, cleanup_artifacts_handler)
+                _reg(AUTO_RETRY_TASK_TYPE, scan_auto_retries_handler)
+                _reg(
                     MATERIALIZE_OBSERVABILITY_TASK_TYPE,
                     materialize_job_observability_handler,
                 )
-                self.host_register_worker_handler(WEBHOOK_TASK_TYPE, deliver_webhook_handler)
-                self.host_register_worker_handler(BUDGET_ALERT_SCAN_TASK_TYPE, scan_budget_alerts_handler)
-                self.host_register_worker_handler(JOB_STALL_ALERT_SCAN_TASK_TYPE, scan_job_stall_alerts_handler)
-                self.host_register_worker_handler(
+                _reg(WEBHOOK_TASK_TYPE, deliver_webhook_handler)
+                _reg(BUDGET_ALERT_SCAN_TASK_TYPE, scan_budget_alerts_handler)
+                _reg(JOB_STALL_ALERT_SCAN_TASK_TYPE, scan_job_stall_alerts_handler)
+                _reg(
                     RETRY_EXHAUSTION_ALERT_SCAN_TASK_TYPE,
                     scan_retry_exhaustion_alerts_handler,
                 )
-                self.host_register_worker_handler(
+                _reg(
                     'training_core.scan_outbox_dead_letters',
                     scan_outbox_dead_letters_handler,
                 )
-                from .services.hpo import hpo_controller_tick_handler
-                self.host_register_worker_handler(
-                    'training_core.hpo_controller_tick',
-                    hpo_controller_tick_handler,
-                )
-                # 数据治理与 Lineage 的 worker handler
-                from .services.dataset_governance import (
-                    DATASET_PROFILE_BUILD_TASK_TYPE,
-                    dataset_profile_build_handler,
-                    DATASET_SCHEMA_INFER_TASK_TYPE,
-                    dataset_schema_infer_handler,
-                    DATASET_QUALITY_CHECK_TASK_TYPE,
-                    dataset_quality_check_handler,
-                    LINEAGE_MATERIALIZE_TASK_TYPE,
-                    materialize_lineage_handler,
-                )
-                self.host_register_worker_handler(
-                    DATASET_PROFILE_BUILD_TASK_TYPE,
-                    dataset_profile_build_handler,
-                )
-                self.host_register_worker_handler(
-                    DATASET_SCHEMA_INFER_TASK_TYPE,
-                    dataset_schema_infer_handler,
-                )
-                self.host_register_worker_handler(
-                    DATASET_QUALITY_CHECK_TASK_TYPE,
-                    dataset_quality_check_handler,
-                )
-                self.host_register_worker_handler(
-                    LINEAGE_MATERIALIZE_TASK_TYPE,
-                    materialize_lineage_handler,
-                )
-                self.host_register_worker_handler(
-                    'training_core.auto_reset_user_pools',
-                    auto_reset_expired_user_pools,
-                )
-                # 调度器并入 core（2026-12）：原 training-scheduler 的 7 个周期
-                # 任务 handler 改由 core 实例注册。任务类型必须落在宿主允许的
-                # 插件命名空间（training-core./training_core.）内，旧的
-                # training_scheduler.* 前缀会被命名空间守卫拒绝。
-                from .scheduler import (
-                    _allocation_leak_shim,
-                    _apply_runner_running_shim,
-                    _low_gpu_utilization_shim,
-                    _queue_orphan_shim,
-                    _queue_wait_alerts_shim,
-                    _refresh_inventory_shim,
-                    _tick_shim,
-                )
-                self.host_register_worker_handler('training_core.scheduler_tick', _tick_shim)
-                self.host_register_worker_handler(
-                    'training_core.scheduler_refresh_inventory',
-                    _refresh_inventory_shim,
-                )
-                self.host_register_worker_handler(
-                    'training_core.scheduler_scan_queue_wait_alerts',
-                    _queue_wait_alerts_shim,
-                )
-                self.host_register_worker_handler(
-                    'training_core.scheduler_scan_low_gpu_utilization',
-                    _low_gpu_utilization_shim,
-                )
-                self.host_register_worker_handler(
-                    'training_core.scheduler_scan_allocation_leaks',
-                    _allocation_leak_shim,
-                )
-                self.host_register_worker_handler(
-                    'training_core.scheduler_scan_orphan_queue_entries',
-                    _queue_orphan_shim,
-                )
-                self.host_register_worker_handler(
-                    'training_core.scheduler_apply_runner_running',
-                    _apply_runner_running_shim,
-                )
-            except PermissionError as exc:
-                Log.warning(f"[{self.plugin_id}] worker handler 注册被拒：{exc}")
+            except Exception as exc:
+                Log.error(f"[{self.plugin_id}] worker handler 注册失败（主块）: {exc}")
         except Exception as exc:
-            Log.error(f"[{self.plugin_id}] worker handler 注册失败: {exc}")
+            Log.error(f"[{self.plugin_id}] worker handler 注册失败（主块 import）: {exc}")
+
+        # hpo / 治理 / 调度器分组独立注册：主块 import 失败时仍要完成这些
+        # handler 的注册，避免单个失败点连带丢失后续全部 handler 且无告警。
+        try:
+            from .services.hpo import hpo_controller_tick_handler
+            _reg('training_core.hpo_controller_tick', hpo_controller_tick_handler)
+        except Exception as exc:
+            Log.error(f"[{self.plugin_id}] worker handler 注册失败（hpo）: {exc}")
+
+        try:
+            # 数据治理与 Lineage 的 worker handler
+            from .services.dataset_governance import (
+                DATASET_PROFILE_BUILD_TASK_TYPE,
+                dataset_profile_build_handler,
+                DATASET_SCHEMA_INFER_TASK_TYPE,
+                dataset_schema_infer_handler,
+                DATASET_QUALITY_CHECK_TASK_TYPE,
+                dataset_quality_check_handler,
+                LINEAGE_MATERIALIZE_TASK_TYPE,
+                materialize_lineage_handler,
+            )
+            from .services.project import auto_reset_expired_user_pools
+            _reg(
+                DATASET_PROFILE_BUILD_TASK_TYPE,
+                dataset_profile_build_handler,
+            )
+            _reg(
+                DATASET_SCHEMA_INFER_TASK_TYPE,
+                dataset_schema_infer_handler,
+            )
+            _reg(
+                DATASET_QUALITY_CHECK_TASK_TYPE,
+                dataset_quality_check_handler,
+            )
+            _reg(
+                LINEAGE_MATERIALIZE_TASK_TYPE,
+                materialize_lineage_handler,
+            )
+            _reg(
+                'training_core.auto_reset_user_pools',
+                auto_reset_expired_user_pools,
+            )
+        except Exception as exc:
+            Log.error(f"[{self.plugin_id}] worker handler 注册失败（治理/血缘/池重置）: {exc}")
+
+        try:
+            # 调度器并入 core（2026-12）：原 training-scheduler 的 7 个周期
+            # 任务 handler 改由 core 实例注册。任务类型必须落在宿主允许的
+            # 插件命名空间（training-core./training_core.）内，旧的
+            # training_scheduler.* 前缀会被命名空间守卫拒绝。
+            from .scheduler import (
+                _allocation_leak_shim,
+                _apply_runner_running_shim,
+                _low_gpu_utilization_shim,
+                _queue_orphan_shim,
+                _queue_wait_alerts_shim,
+                _refresh_inventory_shim,
+                _tick_shim,
+            )
+            _reg('training_core.scheduler_tick', _tick_shim)
+            _reg(
+                'training_core.scheduler_refresh_inventory',
+                _refresh_inventory_shim,
+            )
+            _reg(
+                'training_core.scheduler_scan_queue_wait_alerts',
+                _queue_wait_alerts_shim,
+            )
+            _reg(
+                'training_core.scheduler_scan_low_gpu_utilization',
+                _low_gpu_utilization_shim,
+            )
+            _reg(
+                'training_core.scheduler_scan_allocation_leaks',
+                _allocation_leak_shim,
+            )
+            _reg(
+                'training_core.scheduler_scan_orphan_queue_entries',
+                _queue_orphan_shim,
+            )
+            _reg(
+                'training_core.scheduler_apply_runner_running',
+                _apply_runner_running_shim,
+            )
+        except Exception as exc:
+            Log.error(f"[{self.plugin_id}] worker handler 注册失败（调度器 shim）: {exc}")
+
+        if failed:
+            Log.error(
+                f"[{self.plugin_id}] worker handler 注册不完整，缺失 {len(failed)} 个: "
+                + ', '.join(failed)
+            )
 
     def _subscribe_settled_for_archive(self):
         try:

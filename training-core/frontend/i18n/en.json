@@ -2221,6 +2221,10 @@
         "sampleCount": "{count} samples",
         "deleteTitle": "Delete config",
         "deleteBody": "This deletes config \"{name}\" and all of its splits. Jobs already submitted are unaffected.",
+        "overwriteConfigTitle": "Config already exists",
+        "overwriteConfigBody": "A config named \"{name}\" already exists (default split: {split}). Saving will update its default split setting. Continue?",
+        "overwriteSplitTitle": "Split already exists",
+        "overwriteSplitBody": "Split \"{name}\" already exists in config \"{config}\" (current: {summary}). Saving will overwrite its version binding and path patterns. Continue?",
         "fields": {
           "name": "Config name",
           "defaultSplit": "Default split (optional)",
@@ -2269,6 +2273,7 @@
         "deleteTagTitle": "Delete Tag",
         "deleteTagConfirm": "Delete tag \"{name}\"?",
         "tagDeleted": "Tag deleted",
+        "deletePendingApproval": "Deletion submitted for approval; it will run automatically once approved.",
         "headVersion": "HEAD"
       }
     },
@@ -4128,6 +4133,8 @@
       "quality": {
         "title": "Quality Rules",
         "createRule": "Create Rule",
+        "editRule": "Edit Rule",
+        "saveRule": "Save Rule",
         "runCheck": "Run Check",
         "results": "Results",
         "ruleName": "Rule Name",
@@ -4204,6 +4211,7 @@
           "loadRulesFailed": "Could not load quality rules. Try again.",
           "loadResultsFailed": "Could not load check results. Try again.",
           "createFailed": "Could not create the quality rule. Try again.",
+          "updateFailed": "Could not update the quality rule. Try again.",
           "deleteFailed": "Could not delete the quality rule. Try again.",
           "runCheckFailed": "Could not submit the quality check. Try again."
         }
@@ -4291,7 +4299,8 @@
         "refresh": "Refresh",
         "close": "Close",
         "delete": "Delete",
-        "update": "Update"
+        "update": "Update",
+        "edit": "Edit"
       },
       "deleteConfirm": {
         "title": "Confirm deletion",

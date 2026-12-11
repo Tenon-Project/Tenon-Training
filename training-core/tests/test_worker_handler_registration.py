@@ -12,6 +12,8 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest import TestCase
 
+import pytest
+
 
 class WorkerHandlerRegistrationTests(TestCase):
     """Worker handler 注册完整性测试。
@@ -128,8 +130,10 @@ class WorkerHandlerRegistrationTests(TestCase):
 
         task_types: set[str] = set()
 
-        # 匹配 host_register_worker_handler("...", ...) 或 host_register_worker_handler(CONSTANT, ...)
-        pattern = r'host_register_worker_handler\(\s*["\']?([^"\',]+)["\']?\s*,'
+        # 匹配 host_register_worker_handler("...", ...) / _reg("...", ...) 或常量引用。
+        # training-core 的注册入口使用 _reg 容错包装（单 handler 失败不中断其余注册），
+        # 其余插件仍直接调用 host_register_worker_handler。
+        pattern = r'(?:host_register_worker_handler|_reg)\(\s*["\']?([^"\',]+)["\']?\s*,'
         for match in re.finditer(pattern, content):
             raw = match.group(1).strip().strip("'\"")
             resolved = cls._resolve_task_type(raw, plugin_id)
@@ -179,7 +183,7 @@ class WorkerHandlerRegistrationTests(TestCase):
         content = init_path.read_text(encoding="utf-8")
 
         self.assertIn(
-            "self.host_register_worker_handler(BUDGET_ALERT_SCAN_TASK_TYPE, scan_budget_alerts_handler)",
+            "_reg(BUDGET_ALERT_SCAN_TASK_TYPE, scan_budget_alerts_handler)",
             content,
         )
 
@@ -251,12 +255,18 @@ class WorkerHandlerRuntimeTests(TestCase):
         self.assertIsNone(handler)
 
     def test_worker_runner_logs_warning_for_missing_handler(self) -> None:
-        """WorkerRunner 处理未知 task_type 时记录 warning 日志。"""
+        """WorkerRunner 处理未知 task_type 时记录 warning 并落显式错误结果。
+
+        无 handler 的任务必须 persist 终态结果（status=error, reason=no_handler），
+        否则任务被静默丢弃：无结果、无死信，UI 端永久轮询 pending
+        （E38：12 个治理/调度 handler 丢失后任务即被这样丢弃）。
+        """
         from unittest.mock import patch
         from src.apps.workers.runner import WorkerRunner
 
         runner = WorkerRunner("default", {}, poll_timeout=0)
-        with patch("src.apps.workers.runner.Log.warning") as mock_warning:
+        with patch("src.apps.workers.runner.Log.warning") as mock_warning, \
+                patch("src.apps.workers.task_queue.TaskQueue.set_result") as set_result:
             runner._process({
                 "task_id": "test-missing",
                 "task_type": "nonexistent.task.type",
@@ -265,6 +275,14 @@ class WorkerHandlerRuntimeTests(TestCase):
             mock_warning.assert_called_once()
             call_args = mock_warning.call_args[0][0]
             self.assertIn("no handler for task_type=nonexistent.task.type", call_args)
+            set_result.assert_called_once_with(
+                "test-missing",
+                {
+                    "status": "error",
+                    "reason": "no_handler",
+                    "task_type": "nonexistent.task.type",
+                },
+            )
 
     def test_worker_runner_processes_known_handler(self) -> None:
         """WorkerRunner 能正确处理已注册的 handler。"""
@@ -299,4 +317,47 @@ class WorkerHandlerRuntimeTests(TestCase):
         set_result.assert_called_once_with(
             "test-known",
             {"status": "ok", "result": {"ok": True}},
+        )
+
+
+@pytest.mark.django_db
+class TestWorkerHandlerRuntimeRegistrationE38:
+    """E38 回归：插件加载后，曾静默丢失的 task_type 必须全部在 worker 注册表。
+
+    E38 根因：numpy import 期写环境变量撞沙箱 env 守卫，注册块中途抛
+    PermissionError，hpo/治理/调度器 handler 整段丢失且无告警，worker 消费
+    到这些任务时只打 warning 直接丢弃。这里在插件经 conftest 正常加载后
+    直接检查宿主 worker 注册表，注册不完整即失败。
+    """
+
+    # E38 中整段丢失的 12 个 task_type + 同组 lineage（防御同组再次回归）。
+    # 名称以 backend/scheduler/hooks.py 的 @scheduler_job 声明为准：
+    # scan 族与 apply_runner_running 带 scheduler_ 前缀，lineage 不带。
+    E38_LOST_TASK_TYPES: tuple[str, ...] = (
+        'training_core.hpo_controller_tick',
+        'training_core.dataset_profile_build',
+        'training_core.dataset_schema_infer',
+        'training_core.dataset_quality_check',
+        'training_core.lineage_materialize',
+        'training_core.auto_reset_user_pools',
+        'training_core.scheduler_tick',
+        'training_core.scheduler_refresh_inventory',
+        'training_core.scheduler_scan_queue_wait_alerts',
+        'training_core.scheduler_scan_low_gpu_utilization',
+        'training_core.scheduler_scan_allocation_leaks',
+        'training_core.scheduler_scan_orphan_queue_entries',
+        'training_core.scheduler_apply_runner_running',
+    )
+
+    def test_e38_lost_task_types_registered_at_runtime(self):
+        """插件加载后 worker 注册表必须覆盖 E38 丢失的全部 task_type。"""
+        from src.apps.workers.task_queue import get_handler
+
+        missing = [
+            task_type for task_type in self.E38_LOST_TASK_TYPES
+            if get_handler(task_type) is None
+        ]
+        assert not missing, (
+            '插件加载后 worker 注册表缺失 task_type（疑似 E38 回归）: '
+            + ', '.join(missing)
         )

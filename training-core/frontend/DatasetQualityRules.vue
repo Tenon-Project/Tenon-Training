@@ -77,6 +77,7 @@
           {{ ruleTypeLabel(String(value)) }}
         </template>
         <template #[`item.actions`]="{ item }">
+          <v-btn v-if="canWrite" icon="mdi-pencil-outline" size="x-small" variant="text" color="primary" :aria-label="t('training_core.datasetGovernance.actions.edit', '编辑')" @click="requestEditRule(item)" />
           <v-btn v-if="canWrite" icon="mdi-delete-outline" size="x-small" variant="text" color="error" :aria-label="t('training_core.datasetGovernance.actions.delete', '删除')" @click="requestDeleteRule(item.id)" />
         </template>
       </v-data-table>
@@ -151,13 +152,13 @@
     <v-dialog v-model="showCreateDialog" max-width="540">
       <v-card class="gov-dialog">
         <v-card-title class="gov-dialog__header">
-          <span>{{ t('training_core.datasetGovernance.quality.createRule', '创建规则') }}</span>
+          <span>{{ editingRuleId ? t('training_core.datasetGovernance.quality.editRule', '编辑规则') : t('training_core.datasetGovernance.quality.createRule', '创建规则') }}</span>
           <v-btn icon="mdi-close" size="x-small" variant="text" @click="showCreateDialog = false" />
         </v-card-title>
         <v-card-text class="gov-dialog__body">
           <v-text-field v-model="newRule.name" :label="t('training_core.datasetGovernance.quality.ruleName', '规则名称')" variant="outlined" density="compact" hide-details="auto" required class="mb-3" />
           <div class="gov-dialog__row mb-3">
-            <v-select v-model="newRule.rule_type" :items="ruleTypes" item-title="title" item-value="value" :label="t('training_core.datasetGovernance.quality.ruleType', '规则类型')" variant="outlined" density="compact" hide-details="auto" required />
+            <v-select v-model="newRule.rule_type" :items="ruleTypes" item-title="title" item-value="value" :label="t('training_core.datasetGovernance.quality.ruleType', '规则类型')" :disabled="Boolean(editingRuleId)" variant="outlined" density="compact" hide-details="auto" required />
             <v-select v-model="newRule.severity" :items="severities" item-title="title" item-value="value" :label="t('training_core.datasetGovernance.quality.severity', '严重级别')" variant="outlined" density="compact" hide-details="auto" required />
           </div>
           <v-text-field v-if="newRule.rule_type === 'row_count_min'" v-model.number="config.minimumFileCount" type="number" min="0" :label="t('training_core.datasetGovernance.quality.config.minimumFileCount', '最少文件数')" variant="outlined" density="compact" hide-details="auto" required class="mb-3" />
@@ -184,7 +185,7 @@
         <v-card-actions class="gov-dialog__footer">
           <v-spacer />
           <v-btn variant="text" size="small" rounded="lg" @click="showCreateDialog = false">{{ t('training_core.datasetGovernance.actions.close', '关闭') }}</v-btn>
-          <v-btn color="primary" variant="flat" size="small" rounded="lg" :loading="creating" :disabled="!formValid" @click="createRule">{{ t('training_core.datasetGovernance.quality.createRule', '创建规则') }}</v-btn>
+          <v-btn color="primary" variant="flat" size="small" rounded="lg" :loading="creating" :disabled="!formValid" @click="submitRule">{{ editingRuleId ? t('training_core.datasetGovernance.quality.saveRule', '保存规则') : t('training_core.datasetGovernance.quality.createRule', '创建规则') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -277,6 +278,7 @@ const formError = ref('')
 const deleteDialog = ref(false)
 const deleting = ref(false)
 const pendingDeleteRuleId = ref('')
+const editingRuleId = ref('')
 
 const newRule = ref({ name: '', rule_type: 'row_count_min', severity: 'warning' })
 const config = ref({
@@ -357,6 +359,7 @@ function ruleConfigPayload(): Record<string, number | string> {
 }
 
 function resetRuleForm(): void {
+  editingRuleId.value = ''
   newRule.value = { name: '', rule_type: 'row_count_min', severity: 'warning' }
   config.value = { minimumFileCount: 0, maximumFileCount: 0, column: '', nullRatioThreshold: 0, expectedUnique: undefined, minimumValue: '', maximumValue: '' }
   formError.value = ''
@@ -422,7 +425,7 @@ async function loadResults(): Promise<void> {
   }
 }
 
-async function createRule(): Promise<void> {
+async function submitRule(): Promise<void> {
   if (!datasetId.value) return
   if (!formValid.value) {
     formError.value = t('training_core.datasetGovernance.quality.validation.invalidConfig', '请补全规则所需的参数。')
@@ -431,23 +434,54 @@ async function createRule(): Promise<void> {
   formError.value = ''
   creating.value = true
   try {
-    await apiCall(
-      c => c.post(trainingEndpoints.governance.createQualityRule(datasetId.value), {
+    if (editingRuleId.value) {
+      // 规则类型创建后不可变更，update 契约不收 rule_type
+      await apiCall(c => c.post(trainingEndpoints.governance.updateQualityRule(editingRuleId.value), {
+        name: newRule.value.name,
+        severity: newRule.value.severity,
+        config_json: ruleConfigPayload(),
+      }))
+      showSuccess(t('training_core.datasetGovernance.messages.ruleUpdated', '规则已更新'))
+    } else {
+      await apiCall(c => c.post(trainingEndpoints.governance.createQualityRule(datasetId.value), {
         name: newRule.value.name,
         rule_type: newRule.value.rule_type,
         severity: newRule.value.severity,
         config_json: ruleConfigPayload(),
-      }),
-    )
-    showSuccess(t('training_core.datasetGovernance.messages.ruleCreated', '规则已创建'))
+      }))
+      showSuccess(t('training_core.datasetGovernance.messages.ruleCreated', '规则已创建'))
+    }
     showCreateDialog.value = false
     resetRuleForm()
     void loadRules()
   } catch {
-    showError(t('training_core.datasetGovernance.quality.errors.createFailed', '质量规则创建失败，请重试'))
+    showError(editingRuleId.value
+      ? t('training_core.datasetGovernance.quality.errors.updateFailed', '质量规则更新失败，请重试')
+      : t('training_core.datasetGovernance.quality.errors.createFailed', '质量规则创建失败，请重试'))
   } finally {
     creating.value = false
   }
+}
+
+function requestEditRule(rule: QualityRule): void {
+  resetRuleForm()
+  editingRuleId.value = rule.id
+  newRule.value = { name: rule.name, rule_type: rule.rule_type, severity: rule.severity }
+  const cfg = rule.config_json || {}
+  config.value.column = String(cfg.column ?? '')
+  if (rule.rule_type === 'row_count_min') {
+    config.value.minimumFileCount = Number(cfg.min ?? 0)
+  } else if (rule.rule_type === 'row_count_max') {
+    config.value.maximumFileCount = Number(cfg.max ?? 0)
+  } else if (rule.rule_type === 'null_ratio_threshold') {
+    config.value.nullRatioThreshold = Number(cfg.threshold ?? 0)
+  } else if (rule.rule_type === 'unique_check') {
+    config.value.expectedUnique = cfg.expected_unique === undefined ? undefined : Number(cfg.expected_unique)
+  } else if (rule.rule_type === 'value_range') {
+    config.value.minimumValue = cfg.min === undefined ? '' : String(cfg.min)
+    config.value.maximumValue = cfg.max === undefined ? '' : String(cfg.max)
+  }
+  showCreateDialog.value = true
 }
 
 function requestDeleteRule(ruleId: string): void {

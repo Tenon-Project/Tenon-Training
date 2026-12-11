@@ -1483,10 +1483,20 @@ def _consume_pending_directory_index(version_id, manifest_object_key: str) -> in
 
 
 def _sdk_storage(plugin):
+    """获取插件上下文暴露的对象存储句柄（CAS 对象读写）。"""
     ctx = plugin.ctx or plugin.context
     storage = ctx.object_storage if ctx is not None else None
     if storage is None:
         raise RuntimeError('training-core plugin context does not expose object_storage')
+    return storage
+
+
+def _sdk_file_storage(plugin):
+    """获取插件上下文暴露的本地文件存储句柄（数据目录子区操作）。"""
+    ctx = plugin.ctx or plugin.context
+    storage = ctx.storage if ctx is not None else None
+    if storage is None:
+        raise RuntimeError('training-core plugin context does not expose storage')
     return storage
 
 

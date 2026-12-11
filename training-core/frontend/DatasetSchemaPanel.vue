@@ -146,6 +146,9 @@ let active = true
 let scopeEpoch = 0
 let readSerial = 0
 let refreshTimer: ReturnType<typeof setTimeout> | undefined
+// 识别提交后的有界轮询参数（3s × 120 次 ≈ 6 分钟，与后端有界等待上限对齐）。
+const INFER_POLL_INTERVAL_MS = 3000
+const INFER_POLL_MAX_ATTEMPTS = 120
 const captureScope = () => ({ dataset: datasetId.value, version: versionId.value, epoch: scopeEpoch })
 const isCurrent = (scope: ReturnType<typeof captureScope>) => active && scope.epoch === scopeEpoch && scope.dataset === datasetId.value && scope.version === versionId.value
 function clearRefreshTimer(): void {
@@ -208,7 +211,24 @@ async function inferSchema(): Promise<void> {
     if (!result || typeof result !== 'object' || Array.isArray(result) || Object.keys(result).length !== 1 || !('status' in result) || result.status !== 'pending') throw new Error('Schema inference unavailable')
     showSuccess(t('training_core.datasetGovernance.messages.schemaInferSubmitted', '数据结构识别已提交'))
     clearRefreshTimer()
-    refreshTimer = setTimeout(() => { refreshTimer = undefined; if (isCurrent(scope)) void loadSchema() }, 3000)
+    // 有界轮询等待识别结果：后端 profile 未就绪时有界重排（最长约 6 分钟），
+    // 前端按 3s 间隔轮询最多 120 次（6 分钟），schema 出现或加载失败即停。
+    let attempts = 0
+    const scheduleNext = () => {
+      const scope = captureScope()
+      if (!isCurrent(scope) || attempts >= INFER_POLL_MAX_ATTEMPTS) return
+      refreshTimer = setTimeout(() => {
+        refreshTimer = undefined
+        attempts += 1
+        void loadSchema().then(() => {
+          if (!isCurrent(scope)) return
+          const done = Boolean(schema.value?.fields_json?.length) || Boolean(loadError.value)
+          if (done) return
+          scheduleNext()
+        })
+      }, INFER_POLL_INTERVAL_MS)
+    }
+    scheduleNext()
   } catch {
     if (!isCurrent(scope)) return
     showError(t('training_core.datasetGovernance.schema.errors.inferFailed', '数据结构识别提交失败，请重试'))

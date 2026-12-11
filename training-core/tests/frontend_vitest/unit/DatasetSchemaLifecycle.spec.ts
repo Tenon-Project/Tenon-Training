@@ -65,4 +65,49 @@ describe('dataset schema request lifecycle', () => {
       expect(get).toHaveBeenCalledTimes(1)
     } finally { vi.useRealTimers() }
   })
+  it('keeps polling after inference until the schema appears, then stops', async () => {
+    vi.useFakeTimers()
+    try {
+      const found = { ...schema('version-1'), fields_json: [{ name: 'label', type: 'int64', nullable: false }] }
+      const get = vi.fn()
+        .mockResolvedValueOnce({ status: 1, data: null })   // 初始加载
+        .mockResolvedValueOnce({ status: 1, data: null })   // 轮询 1：未出现
+        .mockResolvedValue({ status: 1, data: found })      // 轮询 2：出现
+      const post = vi.fn().mockResolvedValue({ status: 1, data: { status: 'pending' } })
+      const wrapper = panel(get, post)
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '自动识别结构')?.trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      expect(get).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      expect(get).toHaveBeenCalledTimes(3)
+      expect(wrapper.findComponent({ name: 'VDataTable' }).props('items')).toEqual(found.fields_json)
+      // 终态后不再轮询
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      expect(get).toHaveBeenCalledTimes(3)
+      wrapper.unmount()
+    } finally { vi.useRealTimers() }
+  })
+  it('stops inference polling at the bounded attempt limit', async () => {
+    vi.useFakeTimers()
+    try {
+      const get = vi.fn().mockResolvedValue({ status: 1, data: null })
+      const post = vi.fn().mockResolvedValue({ status: 1, data: { status: 'pending' } })
+      const wrapper = panel(get, post)
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '自动识别结构')?.trigger('click')
+      await flushPromises()
+      for (let i = 0; i < 121; i++) {
+        await vi.advanceTimersByTimeAsync(3000)
+        await flushPromises()
+      }
+      // 初始加载 1 次 + 有界轮询 120 次封顶，第 121 次推进不再触发
+      expect(get).toHaveBeenCalledTimes(121)
+      wrapper.unmount()
+    } finally { vi.useRealTimers() }
+  })
 })

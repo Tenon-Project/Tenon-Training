@@ -105,7 +105,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
@@ -125,11 +125,12 @@ interface DatasetProfileColumn {
   dtype: string
   nullable: boolean
   missing_rate?: number
-  unique_count?: number
+  unique_count?: number | null
   min?: number | null
   max?: number | null
   mean?: number | null
   top_values?: Array<{ value: string; count: number }>
+  unhashable_values?: boolean
 }
 
 interface DatasetProfile {
@@ -238,6 +239,34 @@ async function loadProfile(): Promise<void> {
   }
 }
 
+// 提交构建后的有界轮询：构建是异步 worker 任务，单次 2s 延迟往往停在
+// pending，用户会误以为失败。这里按 2.5s 间隔轮询直到 profile 不再是
+// pending，最多 40 次（约 100s），到顶后停止并保留当前状态供手动刷新。
+const BUILD_POLL_INTERVAL_MS = 2500
+const BUILD_POLL_MAX_ATTEMPTS = 40
+let buildPollTimer: ReturnType<typeof setTimeout> | undefined
+let buildPollActive = false
+
+function stopBuildPoll(): void {
+  if (buildPollTimer !== undefined) clearTimeout(buildPollTimer)
+  buildPollTimer = undefined
+  buildPollActive = false
+}
+
+async function pollBuildProfile(attempt: number): Promise<void> {
+  if (!buildPollActive) return
+  await loadProfile()
+  const status = profile.value?.status
+  if (status !== 'pending' || attempt >= BUILD_POLL_MAX_ATTEMPTS) {
+    stopBuildPoll()
+    return
+  }
+  buildPollTimer = setTimeout(() => {
+    buildPollTimer = undefined
+    void pollBuildProfile(attempt + 1)
+  }, BUILD_POLL_INTERVAL_MS)
+}
+
 async function buildProfile(): Promise<void> {
   if (!datasetId.value || !versionId.value) return
   building.value = true
@@ -246,7 +275,9 @@ async function buildProfile(): Promise<void> {
       c => c.post(trainingEndpoints.governance.buildProfile(datasetId.value, versionId.value)),
     )
     showSuccess(t('training_core.datasetGovernance.messages.buildSubmitted', '画像构建已提交'))
-    setTimeout(() => void loadProfile(), 2000)
+    stopBuildPoll()
+    buildPollActive = true
+    void pollBuildProfile(1)
   } catch {
     showError(t('training_core.datasetGovernance.profile.errors.buildFailed', '画像构建提交失败，请重试'))
   } finally {
@@ -255,6 +286,7 @@ async function buildProfile(): Promise<void> {
 }
 
 onMounted(() => void loadProfile())
+onBeforeUnmount(() => stopBuildPoll())
 </script>
 
 <style scoped>

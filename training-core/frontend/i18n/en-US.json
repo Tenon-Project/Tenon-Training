@@ -4133,6 +4133,8 @@
       "quality": {
         "title": "Quality Rules",
         "createRule": "Create Rule",
+        "editRule": "Edit Rule",
+        "saveRule": "Save Rule",
         "runCheck": "Run Check",
         "results": "Results",
         "ruleName": "Rule Name",
@@ -4209,6 +4211,7 @@
           "loadRulesFailed": "Could not load quality rules. Try again.",
           "loadResultsFailed": "Could not load check results. Try again.",
           "createFailed": "Could not create the quality rule. Try again.",
+          "updateFailed": "Could not update the quality rule. Try again.",
           "deleteFailed": "Could not delete the quality rule. Try again.",
           "runCheckFailed": "Could not submit the quality check. Try again."
         }
@@ -4296,7 +4299,8 @@
         "refresh": "Refresh",
         "close": "Close",
         "delete": "Delete",
-        "update": "Update"
+        "update": "Update",
+        "edit": "Edit"
       },
       "deleteConfirm": {
         "title": "Confirm deletion",
