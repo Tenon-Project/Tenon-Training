@@ -79,7 +79,11 @@ def panel_proxy_cidrs(existing: str) -> str:
     return existing + ',' + str(address) + '/' + str(address.max_prefixlen)
 
 
-def container_environment(path: Path, state: dict) -> dict[str, str]:
+def container_environment(
+    path: Path,
+    state: dict,
+    gateway_internal_address: str | None = None,
+) -> dict[str, str]:
     network = network_for(path)
     source = environment_for(path, state)
     names = ('TRAINING_E2E_DISPOSABLE', 'DJANGO_SETTINGS_MODULE', 'DEBUG', 'SKIP_READY_DB_ACCESS',
@@ -107,7 +111,7 @@ def container_environment(path: Path, state: dict) -> dict[str, str]:
         # 和私有验收入口都可用；只指向验收 CA 会破坏 HF/ModelScope 等出口。
         'REQUESTS_CA_BUNDLE': '/usr/local/lib/python3.11/site-packages/certifi/cacert.pem',
         'TENON_GATEWAY_INTERNAL_SECRET': state['proxy_secret'],
-        'TENON_GATEWAY_INTERNAL_ADDR': f'{network.container_host}:19441'})
+        'TENON_GATEWAY_INTERNAL_ADDR': gateway_internal_address or f'{network.container_host}:19441'})
     # 宿主机代理栈（Surge/Clash）会把公网域名解析到 Fake-IP 保留段；只豁免
     # 显式登记的网段，回环/私网/元数据地址仍由出站校验拒绝。
     exempt_ips = os.environ.get('TENON_OUTBOUND_EXEMPT_IPS', '').strip()
@@ -122,6 +126,8 @@ def main() -> None:
     parser.add_argument('--state', type=Path, required=True)
     parser.add_argument('--image', default='tenon-worker:training-audit-20261029')
     parser.add_argument('--role', choices=('worker', 'scheduler', 'panel'), default='worker')
+    parser.add_argument('--gateway-internal-address')
+    parser.add_argument('--network')
     arguments = parser.parse_args()
     path = arguments.state.absolute()
     state = read_state(path)
@@ -145,7 +151,24 @@ def main() -> None:
     if re.fullmatch(r'sha256:[0-9a-f]{64}', image) is None:
         raise RuntimeError('Worker 镜像摘要非法')
     verify_image_source(image, Path(__file__).resolve().parents[6])
-    environment = container_environment(path, state)
+    gateway_internal_address = arguments.gateway_internal_address
+    if gateway_internal_address is not None:
+        host, separator, port_text = gateway_internal_address.rpartition(':')
+        if (not separator or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', host) is None
+                or not port_text.isdigit() or not 1 <= int(port_text) <= 65535):
+            raise ValueError('Gateway 内部地址必须为 host:port')
+    network_arguments = []
+    if arguments.network:
+        if arguments.role != 'panel':
+            raise ValueError('验收内部网络仅用于 Panel 接入 Gateway')
+        network_owner = docker(
+            'network', 'inspect', '--format', '{{index .Labels "' + OWNER_LABEL + '"}}',
+            arguments.network,
+        )
+        if network_owner != owner:
+            raise RuntimeError('Panel 内部网络不属于本轮验收')
+        network_arguments = ['--network', arguments.network]
+    environment = container_environment(path, state, gateway_internal_address)
     if arguments.role == 'panel':
         environment['NODE_MTLS_TRUSTED_PROXY_CIDRS'] = panel_proxy_cidrs(environment['NODE_MTLS_TRUSTED_PROXY_CIDRS'])
     media = path.parent / (arguments.role + '-media')
@@ -177,7 +200,8 @@ def main() -> None:
     client_environment.update(environment)
     docker('run', '--detach', '--pull=never', '--restart=always', '--name', name, '--label', f'{OWNER_LABEL}={owner}',
         '--memory=1536m', '--cpus=2', '--pids-limit=512', '--security-opt=no-new-privileges',
-        '--cap-drop=ALL', '--mount', f'type=bind,src={media},dst=/run/acceptance/media',
+        '--cap-drop=ALL', *network_arguments,
+        '--mount', f'type=bind,src={media},dst=/run/acceptance/media',
         *mounts, *env_arguments, *runtime_arguments, image, *command, environment=client_environment)
     receipt = path.parent / (arguments.role + '.json')
     temporary = receipt.with_suffix('.new')

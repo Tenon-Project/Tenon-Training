@@ -151,7 +151,11 @@ def main() -> None:
     from src.apps.install.services.seed import seed_admin_user
     from src.apps.install.services.system_sync import sync_system_state
     from src.apps.node_manager.models import Node
-    from src.apps.node_manager.services.node_lifecycle import CreateNodeCommand, NodeLifecycleService
+    from src.apps.node_manager.services.node_lifecycle import (
+        CreateNodeCommand,
+        NodeLifecycleService,
+        UpdateNodeCommand,
+    )
     from src.apps.setting.models import Settings
     from src.apps.user_manager.models import User
     from src.util.passwordUtils import encrypt_password
@@ -181,6 +185,21 @@ def main() -> None:
         tags=[], group_id=None, auth_enable=False, auth_method=None, auth_value=None,
         tls_client_cert_sha256=state['node_fingerprint']), creator=administrator,
         server_host=f'https://{state["address"]}:{network_for(directory / "state.json").node_tls_port}')
+    from disposable_node import ensure_spiffe_node_certificate
+    node_fingerprint = ensure_spiffe_node_certificate(directory / 'tls', node.node_uuid)
+    if node_fingerprint != state['node_fingerprint']:
+        NodeLifecycleService.update_node(UpdateNodeCommand(
+            node_uuid=node.node_uuid,
+            name=None,
+            description=None,
+            group_id=None,
+            group_provided=False,
+            tags=None,
+            auth_enable=None,
+            auth_method=None,
+            auth_value=None,
+            tls_client_cert_sha256=node_fingerprint,
+        ), actor_id=administrator.id)
     private_write(directory / 'accounts.json', json.dumps(accounts))
     private_write(directory / 'node.json', json.dumps({'uuid': node.node_uuid, 'name': node.node_name, 'token': node.token}))
 
