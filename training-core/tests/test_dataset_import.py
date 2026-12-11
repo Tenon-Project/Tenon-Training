@@ -544,3 +544,137 @@ def test_import_hf_blank_revision_uses_provider_default(monkeypatch, project):
     job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
     assert job.revision == 'main'
     assert stub.enqueued[-1]['payload']['revision'] == 'main'
+
+
+def test_worker_skips_cancelled_job_before_starting(monkeypatch, project):
+    """排队期间被取消的作业，worker 出队后不得做任何工作。
+
+    取消在入队后、出队前到达时，若 worker 仍发起远端清单请求、建容器、
+    下载，用户取消后系统还会继续占用带宽与存储。正确行为是立即按已取消
+    收敛，不产生任何副作用。
+    """
+    files = [{'path': 'a.csv', 'content': b'1'}]
+    stub = _wire_plugin(monkeypatch, files=files)
+    dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf',
+        repo_id='org/demo', revision='main', dataset_name='pre-cancelled',
+    )
+    task = stub.enqueued[-1]['payload']
+    dataset_import.cancel_import(
+        _actor(), project_id=str(project.id), job_id=str(task['job_id']),
+    )
+
+    with pytest.raises(Exception):
+        dataset_import.run_import_job(stub, task)
+
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+    assert job.state == 'cancelled'
+    # 没有任何传输调用、没有容器残留。
+    assert stub.transfer_calls == []
+    assert PluginModelRegistry.get('training-core', 'Dataset').objects.count() == 0
+
+
+def test_worker_marks_job_running_when_starting(monkeypatch, project):
+    """worker 出队执行必须把作业标为 running，列表才能显示「下载中」。
+
+    不标 running 时卡片在整个下载期间恒为「排队中 · 0/N 个文件 · 0%」，
+    用户无法区分排队与执行，也会误判取消入口不可用。
+    """
+    files = [{'path': 'a.csv', 'content': b'1'}]
+    stub = _wire_plugin(monkeypatch, files=files)
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    states: list[str] = []
+    default_transfer = stub.host_transfer_download
+
+    def _record_state(**kwargs):
+        job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+        states.append(str(job.state))
+        return default_transfer(**kwargs)
+
+    stub.host_transfer_download = _record_state
+
+    _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='running-mark')
+
+    # 下载开始那一刻作业必须已是 running。
+    assert states == ['running']
+    job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+    assert job.state == 'completed'
+
+
+def test_cancel_during_download_keeps_cancelled_terminal(monkeypatch, project):
+    """批下载期间到达的取消：随后该批失败，终态仍必须是 cancelled。
+
+    取消后下载失败若把作业覆盖为 failed，任务列表会从「已取消」翻回
+    「失败」，用户会认为取消没生效；失败明细已在 worker 日志，作业终态
+    应尊重用户意图。同时本次新建的空容器必须清理。
+    """
+    files = [
+        {'path': 'a.csv', 'content': b'1'},
+        {'path': 'b.csv', 'content': b'2'},
+    ]
+    stub = _wire_plugin(monkeypatch, files=files)
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    def _cancel_then_fail(**kwargs):
+        job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+        dataset_import.cancel_import(
+            _actor(), project_id=str(project.id), job_id=str(job.id),
+        )
+        return {
+            'outcomes': [{
+                'destination_key': kwargs['sources'][0]['destination_key'],
+                'state': 'failed', 'size_bytes': 0, 'sha256': '',
+                'attempts': 3, 'error': 'transfer_http_error',
+            }],
+            'bytes_written': 0,
+            'failed_count': 1,
+        }
+
+    stub.host_transfer_download = _cancel_then_fail
+
+    with pytest.raises(Exception):
+        _start_and_run(stub, project_id=project.id, repo_id='org/demo',
+                       dataset_name='cancelled-during')
+
+    job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+    assert job.state == 'cancelled'
+    assert job.error_message == '已取消'
+    # 空容器已清理。
+    assert PluginModelRegistry.get('training-core', 'Dataset').objects.count() == 0
+
+
+def test_cancel_after_successful_download_does_not_commit(monkeypatch, project):
+    """最后一批下载期间到达的取消：即使下载成功也不得提交版本。
+
+    批间检查只发生在批次开始前，取消落在批次执行窗口内时，下载全部
+    成功后若继续落 CAS / 提交版本，用户已取消的导入仍会生成数据集。
+    正确行为是丢弃中转对象、删除空容器，终态记为 cancelled。
+    """
+    files = [{'path': 'a.csv', 'content': b'1'}]
+    stub = _wire_plugin(monkeypatch, files=files)
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    default_transfer = stub.host_transfer_download
+
+    def _cancel_after_download(**kwargs):
+        job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+        dataset_import.cancel_import(
+            _actor(), project_id=str(project.id), job_id=str(job.id),
+        )
+        return default_transfer(**kwargs)
+
+    stub.host_transfer_download = _cancel_after_download
+
+    with pytest.raises(Exception):
+        _start_and_run(stub, project_id=project.id, repo_id='org/demo',
+                       dataset_name='cancelled-late')
+
+    job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+    assert job.state == 'cancelled'
+    # 版本未提交、容器已删、中转对象已清理。
+    assert PluginModelRegistry.get('training-core', 'Dataset').objects.count() == 0
+    assert PluginModelRegistry.get('training-core', 'DatasetVersion').objects.count() == 0
+    assert stub.objects == {}

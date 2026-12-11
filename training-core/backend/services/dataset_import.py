@@ -470,6 +470,7 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
 
     Raises:
         ValidationError: 载荷缺失关键字段。
+        ImportCancelled: 作业在开始前或执行期间被取消。
         UpstreamUnavailable: 下载失败。
     """
     job_id = str(task.get('job_id') or '').strip()
@@ -477,6 +478,13 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
     label = str(task.get('dataset_name') or '').strip()
     if not job_id or not project_id or not label:
         raise ValidationError('导入任务载荷缺少 job_id / project_id / dataset_name')
+    # 取消优先：排队期间用户已取消的，不再做任何工作（含建容器），直接按
+    # 已取消收敛终态，避免取消后仍发起远端请求、下载与落库。
+    if _is_cancelled(job_id):
+        raise ImportCancelled('导入已取消')
+    # 开始执行即标 running：任务列表里已出队在下载的作业必须显示「下载中」
+    # 而不是全程停在「排队中」；并发取消已写入时立即按取消收敛。
+    _mark_running(job_id)
     actor = ActorContext(
         user_id=int(task.get('actor_user_id') or 0), _is_service=True,
     )
@@ -534,6 +542,11 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
             outcomes.extend(batch_result.get('outcomes') or [])
             failed_count += int(batch_result.get('failed_count') or 0)
             _update_job(job_id, {'processed_files': min(offset + len(batch), len(sources))})
+        # 取消可能在最后一批下载期间到达：批间检查拦不到它，下载全部成功也
+        # 不能继续落 CAS / 提交版本，否则用户已取消的导入仍会生成数据集。
+        if _is_cancelled(job_id):
+            _discard_import_objects(plugin, [spec['destination_key'] for spec in sources])
+            raise ImportCancelled('导入已取消')
         result = {'outcomes': outcomes, 'failed_count': failed_count}
         if failed_count:
             # 逐文件给出可诊断原因：只说「N 个文件下载失败」时运维无法判断是
@@ -631,14 +644,15 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
             'reused': True,
         }
     except ImportCancelled:
-        # 取消是用户意图，不是故障：清理容器但终态记为 cancelled，
-        # 不写错误消息，也不让 worker 走重试。
-        if created_container and dataset_id:
-            _discard_empty_dataset(str(dataset_id))
-        _finish(job_id, state=_STATE_CANCELLED, dataset_id=str(dataset_id),
-                error_message='已取消')
+        _finish_cancelled(job_id, created_container, dataset_id)
         raise
     except Exception as exc:
+        # 下载期间到达的取消：用户意图优先，终态保持 cancelled，不得被
+        # failed 覆盖——否则任务列表会从「已取消」翻回「失败」，用户会认为
+        # 取消没生效；失败明细已在 worker 日志中。
+        if _is_cancelled(job_id):
+            _finish_cancelled(job_id, created_container, dataset_id)
+            raise
         # 导入彻底失败且容器是本次新建的，要删掉：否则列表里会留下一个没有
         # 任何版本的空数据集，用户能看到的只是一个打不开的残缺条目。
         if created_container and dataset_id:
@@ -677,6 +691,50 @@ def _is_cancelled(job_id: str) -> bool:
     """
     row = _store().get(key=RecordKey(job_id), select=('state',))
     return row is not None and str(row.fields.get('state') or '') == _STATE_CANCELLED
+
+
+def _mark_running(job_id: str) -> None:
+    """把作业标记为运行中。
+
+    只在仍处于排队态时流转：并发取消已写入 cancelled 时立即抛
+    ``ImportCancelled``，不再执行任何工作，也不覆盖终态；重放任务已
+    运行中则视为无操作。
+
+    Args:
+        job_id: 作业 ID。
+
+    Raises:
+        ImportCancelled: 作业已被取消。
+    """
+    row = _store().get(key=RecordKey(job_id), select=('state', 'version'))
+    if row is None:
+        return
+    state = str(row.fields.get('state') or '')
+    if state == _STATE_CANCELLED:
+        raise ImportCancelled('导入已取消')
+    if state != _STATE_QUEUED:
+        return
+    _store().update(
+        RecordKey(job_id), UpdateRecord({'state': _STATE_RUNNING}),
+        expected_version=getattr(row, 'version', None), select=('state', 'version'),
+    )
+
+
+def _finish_cancelled(job_id: str, created_container: bool, dataset_id: str) -> None:
+    """清理容器并把作业收敛到已取消终态。
+
+    取消是用户意图，不是故障：本次新建且仍无版本的容器要删掉，终态记为
+    cancelled，不让 worker 走重试。
+
+    Args:
+        job_id: 作业 ID。
+        created_container: 容器是否为本次导入新建。
+        dataset_id: 作业关联的数据集 ID（容器创建前取消时为空）。
+    """
+    if created_container and dataset_id:
+        _discard_empty_dataset(str(dataset_id))
+    _finish(job_id, state=_STATE_CANCELLED, dataset_id=str(dataset_id),
+            error_message='已取消')
 
 
 def _update_job(job_id: str, changes: dict[str, object]) -> None:
@@ -981,8 +1039,10 @@ def list_imports(actor: ActorContext, *, project_id: str) -> dict[str, object]:
 def cancel_import(actor: ActorContext, *, project_id: str, job_id: str) -> dict[str, object]:
     """取消一个排队中或运行中的导入作业。
 
-    Worker 每批下载后回读状态，看到 ``cancelled`` 即停止后续批次并清理中转
-    对象；已下载的分片由传输端按目标键管理，不额外保留。
+    端点只写 cancelled 终态。Worker 开始执行即标记 running，并在每批下载
+    前、最后一批结束后复核状态：看到 ``cancelled`` 即停止后续批次、清理
+    中转对象并收敛为已取消，且已取消终态不会被失败覆盖；已开始的单批
+    下载本身不可中断（宿主传输端口无取消令牌），最多继续到该批结束。
 
     Args:
         actor: 调用身份。
