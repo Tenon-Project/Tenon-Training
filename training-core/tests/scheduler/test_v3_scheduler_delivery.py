@@ -453,28 +453,31 @@ def test_v3_delivery_compensated_releases_gpu_reservation() -> None:
 def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from backend.services import scheduler_delivery_v3
-    from backend.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+    from backend.scheduler.services import scheduler_delivery_v3
+    from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
     from src.plugin_sdk.runner_dispatch import RunnerDispatchCompensatedError
 
     monkeypatch.setattr(scheduler_delivery_v3, "_COMPENSATED_RETRY_LIMIT", 1)
-    _host, repository, _candidate, outcome, batch = _prepared_batch()
+    host, repository, _candidate, outcome, batch = _prepared_batch()
     calls: list[tuple[str, dict[str, object]]] = []
 
-    def deliver_core(api_name: str, payload: dict[str, object]) -> object:
-        calls.append((api_name, payload))
+    def call_training_core(api_name: str, payload=None, **kwargs) -> object:
         if api_name.endswith("ensure.v3"):
             return _core_result(payload, phase="prepared")
+        assert payload is None
+        calls.append((api_name, kwargs))
         return {}
+
+    adapter = SchedulerHostAdapterV3(host, repository, call_training_core=call_training_core)
 
     def deliver_runner(*_args):
         raise RunnerDispatchCompensatedError("runner could not start")
 
-    result = deliver_prepared_single_entries(
+    result = scheduler_delivery_v3.deliver_prepared_single_entries(
         batch,
         repository,
         build_envelope=_build_envelope,
-        deliver_core=deliver_core,
+        deliver_core=adapter.deliver_core,
         deliver_runner=deliver_runner,
     )
 

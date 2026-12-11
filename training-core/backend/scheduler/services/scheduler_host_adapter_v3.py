@@ -533,9 +533,8 @@ class SchedulerHostAdapterV3:
         )
 
     def deliver_core(self, api_name: str, payload: dict[str, object]) -> object:
-        # 合并后调度器与 core 同进程：dispatch ensure/commit 走进程内直调，
-        # 载荷形状与宿主网关 call_plugin_api(api, payload) 保持一致；回调沿用
-        # 构造注入的 call_training_core，保持可替换的测试缝。
+        if api_name in {"training.job.update_state", "training.budget.settle"}:
+            return self._call_training_core(api_name, **payload)
         return self._call_training_core(api_name, dict(payload))
 
     def deliver_runner(
