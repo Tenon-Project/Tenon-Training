@@ -357,6 +357,20 @@ def test_scheduler_route_lazy_loads_enabled_plugin_when_runtime_is_cold():
     assert 'list' in body['data']
 
 
+def _make_scheduler_http_job(job_id: uuid.UUID, *, state: str):
+    owner = _user('scheduler-http-job-owner')
+    project = _model('Project').objects.create(
+        id=uuid.uuid4(), name='Training', owner_user_id=owner.id,
+        budget_source_user_id=owner.id, created_by_id=owner.id, version=1,
+    )
+    return _model('TrainingJob').objects.create(
+        id=job_id, experiment_id=uuid.uuid4(), project_id=project.id,
+        env_preset_version_id=uuid.uuid4(), name='Training', submitted_by_user_id=owner.id,
+        state=state, version=1, priority=1, entrypoint='train.py',
+        idempotency_key=uuid.uuid4().hex, runner_kind='docker', runner_exec_handle='active-run',
+    )
+
+
 def test_admin_requeue_releases_allocations_for_allocating_entry_via_real_pipeline():
     """重新入队 allocating 状态条目时释放活跃 GPU 分配并回退到 waiting。
 
@@ -368,6 +382,7 @@ def test_admin_requeue_releases_allocations_for_allocating_entry_via_real_pipeli
     GpuAllocation = _model('GpuAllocation')
     QueueEntry = _model('QueueEntry')
     job_id = uuid.uuid4()
+    job = _make_scheduler_http_job(job_id, state='allocating')
     dev = GpuDevice.objects.create(
         node_uuid='node-a',
         accelerator_id='gpu-0',
@@ -378,15 +393,7 @@ def test_admin_requeue_releases_allocations_for_allocating_entry_via_real_pipeli
     alloc = GpuAllocation.objects.create(gpu_device=dev, job_id=job_id, state=GpuAllocation.STATE_ACTIVE)
     QueueEntry.objects.create(job_id=job_id, state=QueueEntry.STATE_ALLOCATING, priority=1, attempts=2, last_error='stuck')
 
-    calls = []
-    plugin_apis = _runtime_plugin_apis()
-    plugin_apis.configure_plugin_apis(
-        call_training_core=lambda api_name, **kwargs: calls.append((api_name, kwargs)),
-    )
-    try:
-        resp = _post(Client(), f'/api/plugins/training-core/queue/{job_id}/requeue', {}, token)
-    finally:
-        plugin_apis.reset_plugin_apis()
+    resp = _post(Client(), f'/api/plugins/training-core/queue/{job_id}/requeue', {}, token)
 
     assert resp.status_code == 200, resp.content
     data = resp.json()['data']
@@ -399,22 +406,11 @@ def test_admin_requeue_releases_allocations_for_allocating_entry_via_real_pipeli
     assert entry.state == QueueEntry.STATE_WAITING
     assert entry.attempts == 0
     assert entry.last_error == ''
-    assert calls == [(
-        'training.job.update_state',
-        {
-            'actor_context': {
-                'user_id': _user('scheduler-http-admin').id,
-                'username': 'scheduler-http-admin',
-                'service_caller_plugin_id': 'training-scheduler',
-            },
-            'job_id': str(job_id),
-            'new_state': 'queued',
-            'runner_exec_handle': '',
-            'runner_kind': '',
-            'assigned_node_uuids': (),
-            'assigned_gpu_alloc_ids': (),
-        },
-    )]
+    job.refresh_from_db()
+    assert (job.state, job.runner_exec_handle, job.runner_kind) == ('queued', '', '')
+    event = _model('JobOutboxEvent').objects.get(aggregate_id=job_id, event_type='training.job.state_changed')
+    assert event.payload_json['new_state'] == 'queued'
+    assert event.payload_json['caller_plugin_id'] == 'training-scheduler'
 
 
 def test_admin_requeue_rejects_dispatched_entry_with_active_allocations_via_real_pipeline():
@@ -455,6 +451,7 @@ def test_admin_cancel_dispatched_entry_requests_core_cancel_as_scheduler_service
     GpuAllocation = _model('GpuAllocation')
     QueueEntry = _model('QueueEntry')
     job_id = uuid.uuid4()
+    job = _make_scheduler_http_job(job_id, state='running')
     dev = GpuDevice.objects.create(
         node_uuid='node-cancel-active',
         accelerator_id='gpu-0',
@@ -473,15 +470,7 @@ def test_admin_cancel_dispatched_entry_requests_core_cancel_as_scheduler_service
         priority=1,
         last_error='runner-stuck',
     )
-    calls = []
-    plugin_apis = _runtime_plugin_apis()
-    plugin_apis.configure_plugin_apis(
-        call_training_core=lambda api_name, **kwargs: calls.append((api_name, kwargs)),
-    )
-    try:
-        resp = _post(Client(), f'/api/plugins/training-core/queue/{job_id}/cancel', {}, token)
-    finally:
-        plugin_apis.reset_plugin_apis()
+    resp = _post(Client(), f'/api/plugins/training-core/queue/{job_id}/cancel', {}, token)
 
     assert resp.status_code == 200, resp.content
     data = resp.json()['data']
@@ -489,17 +478,11 @@ def test_admin_cancel_dispatched_entry_requests_core_cancel_as_scheduler_service
     assert data['training_core_action'] == 'cancel_requested'
     alloc.refresh_from_db()
     assert alloc.state == GpuAllocation.STATE_ACTIVE
-    assert calls == [(
-        'training.job.cancel',
-        {
-            'actor_context': {
-                'user_id': _user('scheduler-http-cancel-admin').id,
-                'username': 'scheduler-http-cancel-admin',
-                'service_caller_plugin_id': 'training-scheduler',
-            },
-            'job_id': str(job_id),
-        },
-    )]
+    job.refresh_from_db()
+    assert job.state == 'running'
+    event = _model('JobOutboxEvent').objects.get(aggregate_id=job_id, event_type='training.job.cancel_requested')
+    assert event.payload_json['cancelled_by_user_id'] == _user('scheduler-http-cancel-admin').id
+    assert event.payload_json['runner_exec_handle'] == job.runner_exec_handle
 
 
 def test_gpu_pool_upsert_rejects_unknown_fields_and_persists_valid_pool():
