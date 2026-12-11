@@ -163,15 +163,15 @@ def _schedule_compensated_retry(
     repository: SchedulerDataRepository,
     job_id: str,
     exc: BaseException,
+    deliver_core: Callable[[str, dict[str, object]], object],
 ) -> bool:
     """按次数上限决定补偿失败是否还能安全重试。
 
     重试次数用队列条目的 ``attempts`` 记录：退出 ``allocating`` 时保留计数，
-    下一轮重新领取继续累加。达到上限后不再退回，调用方按 ``uncertain``
-    处理，避免任务长期停在 allocating 并无限新建 attempt。
+    下一轮重新领取继续累加。达到上限后将训练任务落为失败终态并结束队列条目。
 
     Returns:
-        是否已成功退回等待队列并允许下一轮重试。
+        是否已成功安排重试，或已可靠地将任务收敛为失败终态。
     """
     try:
         outcome = repository.retry_compensated_queue_entry(
@@ -192,6 +192,43 @@ def _schedule_compensated_retry(
             f"limit={_COMPENSATED_RETRY_LIMIT} "
             f"error={type(exc).__name__}: {exc}"
         )
+    elif outcome.get("retry_exhausted"):
+        finished_at = int(datetime.now(timezone.utc).timestamp())
+        failure_reason = "Runner 派发连续补偿失败，已达到重试上限。"
+        try:
+            deliver_core("training.job.update_state", {
+                "actor_context": {"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
+                "job_id": job_id,
+                "new_state": "failed",
+                "failure_type": "dispatch_retry_exhausted",
+                "failure_reason": failure_reason,
+                "finished_at_ts": finished_at,
+            })
+            deliver_core("training.budget.settle", {
+                "actor_context": {"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
+                "job_id": job_id,
+                "actual_gpu_hours": "0",
+                "outcome": "failed",
+                "idempotency_token": f"dispatch-retry-exhausted:{job_id}",
+            })
+            repository.complete_terminal_queue_entry(
+                job_id=job_id,
+                last_error=failure_reason[:1_000],
+            )
+        except Exception as terminal_exc:
+            Log.error(
+                "[training-scheduler] 派发补偿重试耗尽后终态记账失败 "
+                f"job_id={job_id} error={type(terminal_exc).__name__}: {terminal_exc}"
+            )
+            return False
+        Log.error(
+            "[training-scheduler] 派发补偿重试次数已耗尽，任务已标记失败 "
+            f"job_id={job_id} attempts={outcome.get('attempts')} "
+            f"limit={_COMPENSATED_RETRY_LIMIT}"
+        )
+        return True
+    elif outcome.get("already_terminal"):
+        return True
     else:
         Log.error(
             "[training-scheduler] 派发补偿重试次数已耗尽，转为状态不确定 "
@@ -1059,7 +1096,7 @@ def deliver_prepared_single_entries(
             status = (
                 "compensated"
                 if _release_compensated_reservation(repository, prepared.job_id)
-                and _schedule_compensated_retry(repository, prepared.job_id, exc)
+                and _schedule_compensated_retry(repository, prepared.job_id, exc, deliver_core)
                 else "uncertain"
             )
         except RunnerDispatchUncertainError as exc:
@@ -1083,7 +1120,7 @@ def deliver_prepared_single_entries(
                 status = (
                     "compensated"
                     if _release_compensated_reservation(repository, prepared.job_id)
-                    and _schedule_compensated_retry(repository, prepared.job_id, exc)
+                    and _schedule_compensated_retry(repository, prepared.job_id, exc, deliver_core)
                     else "uncertain"
                 )
             else:

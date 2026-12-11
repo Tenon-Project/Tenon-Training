@@ -5686,10 +5686,20 @@ class SchedulerDataRepository:
             if entry is None:
                 raise LookupError("队列条目不存在")
             if entry.state == "done":
-                return {"retried": False, "attempts": entry.attempts, "terminal": True}
+                return {
+                    "retried": False,
+                    "attempts": entry.attempts,
+                    "terminal": True,
+                    "already_terminal": True,
+                }
             exhausted = entry.attempts >= limit
             if exhausted:
-                return {"retried": False, "attempts": entry.attempts, "terminal": False}
+                return {
+                    "retried": False,
+                    "attempts": entry.attempts,
+                    "terminal": True,
+                    "retry_exhausted": True,
+                }
             # 退回 waiting 前必须释放上一轮的 GPU 预留：预留生命周期绑定本轮
             # allocating，entry 一旦回到 waiting，下一轮 replay 会用新的
             # expected identity 比对，旧预留必然被判 stale（

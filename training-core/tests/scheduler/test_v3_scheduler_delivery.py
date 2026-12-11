@@ -450,6 +450,50 @@ def test_v3_delivery_compensated_releases_gpu_reservation() -> None:
     )
 
 
+def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.services import scheduler_delivery_v3
+    from backend.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+    from src.plugin_sdk.runner_dispatch import RunnerDispatchCompensatedError
+
+    monkeypatch.setattr(scheduler_delivery_v3, "_COMPENSATED_RETRY_LIMIT", 1)
+    _host, repository, _candidate, outcome, batch = _prepared_batch()
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def deliver_core(api_name: str, payload: dict[str, object]) -> object:
+        calls.append((api_name, payload))
+        if api_name.endswith("ensure.v3"):
+            return _core_result(payload, phase="prepared")
+        return {}
+
+    def deliver_runner(*_args):
+        raise RunnerDispatchCompensatedError("runner could not start")
+
+    result = deliver_prepared_single_entries(
+        batch,
+        repository,
+        build_envelope=_build_envelope,
+        deliver_core=deliver_core,
+        deliver_runner=deliver_runner,
+    )
+
+    queue_entry = repository.get_queue_entry_by_job(outcome.job_id)
+    assert result.items[0].status == "compensated"
+    assert queue_entry is not None
+    assert queue_entry.state == "done"
+    assert "达到重试上限" in queue_entry.last_error
+    assert "runner could not start" not in queue_entry.last_error
+    assert [item for item in repository.list_active_gpu_allocations(limit=50)
+            if item.job_id == outcome.job_id] == []
+    state_call = next(payload for name, payload in calls if name == "training.job.update_state")
+    settlement_call = next(payload for name, payload in calls if name == "training.budget.settle")
+    assert state_call["new_state"] == "failed"
+    assert state_call["failure_type"] == "dispatch_retry_exhausted"
+    assert settlement_call["outcome"] == "failed"
+    assert settlement_call["actual_gpu_hours"] == "0"
+
+
 def test_v3_delivery_wrapped_compensated_error_releases_gpu_reservation() -> None:
     """跨插件包装后的 compensated 语义同样要释放 GPU 预留。
 
