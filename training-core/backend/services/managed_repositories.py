@@ -173,7 +173,16 @@ def reconcile(plugin, payload: object) -> dict[str, int]:
             record = repository.retry(
                 failed.id, user_id=failed.execution_user_id, expected_version=failed.version,
             )
-        except Conflict:
+        except (Conflict, NotFound):
+            # 项目被删除/归档或行被并发流转：把孤儿失败行收敛为
+            # project_unavailable 终态，否则下一轮 rearm 会重选同一行——
+            # 项目缺失会让整轮周期 reconcile 崩进死信直至熔断，已归档则
+            # 让该行永远占据候选页。项目仍存活时 retire 抛 Conflict 放弃，
+            # 交回正常 rearm 流程。
+            try:
+                repository.retire_orphaned(failed.id, expected_version=failed.version)
+            except (Conflict, NotFound, ValidationError):
+                pass
             continue
         candidate = repository.get(record.id)
         if candidate is not None:

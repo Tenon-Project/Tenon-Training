@@ -70,11 +70,41 @@ describe('外部数据集导入对话框', () => {
       expect.objectContaining({
         provider: 'hf',
         repo_id: 'stanfordnlp/imdb',
-        revision: 'main',
+        // 分支/提交都留空时发空串，由后端按 provider 默认分支归一
+        //（HF=main、ModelScope=master）；前端不得替 provider 预设分支名。
+        revision: '',
         dataset_name: 'imdb',
       }),
     )
     expect(ctx.dialog.emitted('imported')).toHaveLength(1)
+    ctx.wrapper.unmount()
+  })
+
+  it('分支有值时提交按该分支发送 revision', async () => {
+    const ctx = await render()
+    const repoInput = ctx.wrapper.findAll('input').find(input =>
+      String(input.attributes('placeholder') || '').includes('squad'))
+    expect(repoInput).toBeTruthy()
+    await repoInput!.setValue('stanfordnlp/imdb')
+    await flushPromises()
+    // 手输分支经 Vuetify 失焦提交后写入 model；单测经 v-model 通道驱动同一
+    // 契约（DOM 焦点链由真实浏览器 E2E 覆盖），验证提交时 revision 跟随分支。
+    const branchCombo = ctx.wrapper.findAllComponents({ name: 'VAutocomplete' })[0]
+    branchCombo.vm.$emit('update:modelValue', 'dev')
+    await flushPromises()
+    const submitButton = ctx.wrapper.findAll('button').find(button => button.text().includes('开始导入'))
+    expect(submitButton).toBeTruthy()
+    await submitButton!.trigger('click')
+    await flushPromises()
+
+    expect(ctx.post).toHaveBeenCalledWith(
+      expect.stringContaining(`/projects/${PROJECT_ID}/dataset-imports/create`),
+      expect.objectContaining({
+        provider: 'hf',
+        repo_id: 'stanfordnlp/imdb',
+        revision: 'dev',
+      }),
+    )
     ctx.wrapper.unmount()
   })
 
@@ -93,9 +123,14 @@ describe('外部数据集导入对话框', () => {
     ctx.wrapper.unmount()
   })
 
-  it('导入失败时展示错误且不关闭对话框', async () => {
+  it('导入失败时展示业务错误文案且不关闭对话框', async () => {
+    // 模拟 axios 结构错误：裸 message 是传输层文案，对话框必须展示响应体业务 message。
+    const axiosLikeError = new Error('Request failed with status code 404')
+    axiosLikeError.response = {
+      data: { status: 0, code: 'training.not_found', message: 'ModelScope 数据集或修订不存在' },
+    }
     const ctx = await render(vi.fn(async () => {
-      throw new Error('导入失败')
+      throw axiosLikeError
     }))
     const repoInput = ctx.wrapper.findAll('input').find(input =>
       String(input.attributes('placeholder') || '').includes('squad'))
@@ -106,6 +141,8 @@ describe('外部数据集导入对话框', () => {
     await flushPromises()
 
     expect(ctx.dialog.emitted('imported')).toBeUndefined()
+    expect(ctx.wrapper.text()).toContain('ModelScope 数据集或修订不存在')
+    expect(ctx.wrapper.text()).not.toContain('Request failed with status code')
     ctx.wrapper.unmount()
   })
 

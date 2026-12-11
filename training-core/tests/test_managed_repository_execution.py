@@ -212,3 +212,79 @@ def test_recorded_remote_survives_failure_and_rearm_can_complete():
     second = worker(plugin, {'operation_id': record.id, 'generation': 2})
     assert second['state'] == 'completed'
     assert host.gateway.declared_v3_models['CodeRepository'].rows[0]['status'] == 'active'
+
+
+def _fail_with_provider_unavailable(host, repository, project_id, plugin):
+    """造一条冷却期已过、可被 rearm 选中的 provider_unavailable 失败行。"""
+    from datetime import datetime, timedelta, timezone
+
+    from backend.services.managed_repositories import worker
+
+    record, _ = repository.request(request(project_id))
+    plugin.error = PluginUnavailableError()
+    result = worker(plugin, {'operation_id': record.id, 'generation': 1})
+    assert result['state'] == 'failed' and result['error_code'] == 'provider_unavailable'
+    host.gateway.declared_v3_models['ManagedCodeRepositoryOperation'].rows[0]['updated_at'] = (
+        datetime.now(timezone.utc) - timedelta(minutes=10)
+    )
+    plugin.error = None
+    return record
+
+
+def test_reconcile_retires_orphaned_operation_when_project_deleted():
+    """项目被删除后，reconcile 必须把孤儿失败行收敛为终态而非崩进死信。
+
+    回归 E29：rearm 只捕 Conflict，`retry()` 对项目缺失抛 NotFound 会向上传播——
+    整轮周期 reconcile 每分钟崩溃进死信，连败打开熔断后连合法仓库的核对
+    也全部停摆。收敛后该行错误码不再是 provider_unavailable，下一轮不再
+    被重选，同一孤儿行不得重复收敛。
+    """
+    from src.plugin_sdk.data import RecordKey
+
+    from backend.services.managed_repositories import reconcile
+
+    host, repository, project_id = environment()
+    plugin = Plugin(host, repository)
+    record = _fail_with_provider_unavailable(host, repository, project_id, plugin)
+    project_row = host.context().data.repository('Project').get(key=RecordKey(project_id))
+    host.context().data.repository('Project').delete(RecordKey(project_id), expected_version=project_row.version)
+
+    assert reconcile(plugin, {}) == {'scheduled': 0, 'revived': 0}
+    retired = repository.get(record.id)
+    assert retired.state == 'failed' and retired.error_code == 'project_unavailable'
+    assert any(row['event_type'] == 'training.code_repository.failed'
+        for row in host.gateway.declared_v3_models['JobOutboxEvent'].rows)
+
+    # 第二轮：不再被重选、不再重复收敛，也不产生任何新任务。
+    plugin.tasks.clear()
+    assert reconcile(plugin, {}) == {'scheduled': 0, 'revived': 0}
+    assert not plugin.tasks
+    assert repository.get(record.id).error_code == 'project_unavailable'
+
+
+def test_reconcile_retires_orphaned_operation_when_project_archived():
+    """已归档项目同样不可复活：收敛到终态，而不是让该行永远占据 rearm 候选页。"""
+    from backend.services.managed_repositories import reconcile
+
+    host, repository, project_id = environment()
+    plugin = Plugin(host, repository)
+    record = _fail_with_provider_unavailable(host, repository, project_id, plugin)
+    host.gateway.declared_v3_models['Project'].rows[0]['archived'] = True
+
+    assert reconcile(plugin, {}) == {'scheduled': 0, 'revived': 0}
+    retired = repository.get(record.id)
+    assert retired.state == 'failed' and retired.error_code == 'project_unavailable'
+
+
+def test_reconcile_rearm_of_live_project_is_not_retired():
+    """项目仍存活：正常 rearm 复活，不得被 retire 路径误收敛。"""
+    from backend.services.managed_repositories import reconcile
+
+    host, repository, project_id = environment()
+    plugin = Plugin(host, repository)
+    record = _fail_with_provider_unavailable(host, repository, project_id, plugin)
+
+    assert reconcile(plugin, {}) == {'scheduled': 1, 'revived': 1}
+    revived = repository.get(record.id)
+    assert revived.state == 'queued' and revived.error_code == '' and revived.generation == 2
+    assert plugin.tasks[0][0][2] == {'operation_id': record.id, 'generation': 2}

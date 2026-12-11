@@ -313,3 +313,43 @@ class ManagedRepositoryRepository:
             result = ManagedRepositoryOperation.from_record(changed)
             self._event(transaction, result, 'training.code_repository.retry_requested')
             return result
+
+    def retire_orphaned(self, operation_id: str, *, expected_version: int) -> ManagedRepositoryOperation | None:
+        """把项目已消失的失败行收敛为 `project_unavailable` 终态。
+
+        rearm 候选集只选 `provider_unavailable`：项目被删除后指向它的失败行
+        每轮都会被重选，`retry()` 对项目缺失抛 `NotFound`、对已归档抛
+        `Conflict`，都复活不了它。项目缺失会让整轮周期 reconcile 崩溃进
+        死信直至熔断，已归档则让该行永远占据候选页。本方法在同一事务内
+        复核项目确实缺失或已归档才收敛；项目仍在时抛 `Conflict` 放弃，
+        交给正常 rearm 流程。行不删除，保留审计事实。
+
+        Args:
+            operation_id: 操作记录 ID。
+            expected_version: 调用方最近读到的版本号，不一致抛 Conflict。
+
+        Returns:
+            收敛后的记录；行已不存在时返回 None。
+        """
+        positive(expected_version)
+        with self._data.transaction() as transaction:
+            repository = transaction.repository('ManagedCodeRepositoryOperation')
+            row = repository.get(key=RecordKey(canonical_id(operation_id)))
+            if row is None:
+                return None
+            current = ManagedRepositoryOperation.from_record(row)
+            if current.state != 'failed' or current.version != expected_version:
+                raise Conflict(code='training.repository.operation_changed')
+            try:
+                self._project(transaction, current.project_id)
+            except NotFound:
+                pass
+            except Conflict:
+                # 已归档项目同样不可复活，收敛到同一终态。
+                pass
+            else:
+                raise Conflict(code='training.repository.operation_changed')
+            result = ManagedRepositoryOperation.from_record(repository.update(row.key,
+                UpdateRecord({'state': 'failed', 'error_code': 'project_unavailable'}), expected_version=row.version))
+            self._event(transaction, result, 'training.code_repository.failed')
+            return result

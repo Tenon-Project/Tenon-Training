@@ -55,7 +55,8 @@ def start_import(request: HttpRequest, project_id) -> JsonResponse:
             provider=parse_str(body['provider'], 'provider', max_length=16),
             repo_id=parse_str(body['repo_id'], 'repo_id', max_length=200),
             revision=parse_str(
-                body.get('revision', 'main'), 'revision', max_length=200,
+                body.get('revision') or '', 'revision',
+                max_length=200, allow_blank=True,
             ),
             dataset_name=parse_str(body['dataset_name'], 'dataset_name', max_length=200),
             version_label=parse_str(
@@ -147,7 +148,7 @@ def list_remote_commits(request: HttpRequest, project_id) -> JsonResponse:
             project_id=str(project_id),
             provider=parse_str(request.GET.get('provider', ''), 'provider', max_length=16),
             repo_id=parse_str(request.GET.get('repo_id', ''), 'repo_id', max_length=200),
-            revision=parse_str(request.GET.get('revision', '') or 'main', 'revision', max_length=200),
+            revision=parse_str(request.GET.get('revision') or '', 'revision', max_length=200, allow_blank=True),
         ))
     except TrainingCoreError as exc:
         return H.from_exception(exc)

@@ -508,3 +508,39 @@ def test_import_failure_lists_each_failed_file(monkeypatch, project):
     message = str(excinfo.value)
     assert 'bad.csv' in message, message
     assert 'HTTP 404' in message, message
+
+
+def test_import_modelscope_blank_revision_uses_provider_default(monkeypatch, project):
+    """ModelScope 空修订必须按 provider 默认分支 master 归一，不得硬编码回退 main。"""
+    files = [{'path': 'a.csv', 'content': b'1\n'}]
+    stub = _wire_plugin(monkeypatch, files=files, provider='modelscope')
+
+    dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='modelscope',
+        repo_id='org/demo', revision='', dataset_name='ms-blank',
+    )
+
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+    assert job.revision == 'master'
+    # Worker 载荷必须携带归一后的修订：worker 按它重新取清单，回退 main 会在
+    # ModelScope 上 404，作业永远失败。
+    assert stub.enqueued[-1]['payload']['revision'] == 'master'
+
+
+def test_import_hf_blank_revision_uses_provider_default(monkeypatch, project):
+    """HuggingFace 空修订按 provider 默认分支 main 归一（与既有行为一致）。"""
+    files = [{'path': 'a.csv', 'content': b'1\n'}]
+    stub = _wire_plugin(monkeypatch, files=files)
+
+    dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf',
+        repo_id='org/demo', revision='', dataset_name='hf-blank',
+    )
+
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    job = PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.first()
+    assert job.revision == 'main'
+    assert stub.enqueued[-1]['payload']['revision'] == 'main'

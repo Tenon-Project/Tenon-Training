@@ -43,7 +43,13 @@
             class="mt-4"
             @update:model-value="onBranchChange"
             @update:focused="onBranchFocus"
-          />
+          >
+            <!-- selection slot：单选组合框只有它（或 chips）才允许把自由输入的文本
+                 在失焦时提交为 model 值，否则手输分支会在失焦时被清空 -->
+            <template #selection="{ item }">
+              <span>{{ item?.title }}</span>
+            </template>
+          </v-autocomplete>
 
           <v-autocomplete
             v-model="draft.commit"
@@ -59,7 +65,12 @@
             :menu-props="{ maxHeight: 320 }"
             class="mt-4"
             @update:focused="onCommitFocus"
-          />
+          >
+            <!-- 同分支字段：允许手输完整 SHA（selection slot 使自由文本失焦时提交） -->
+            <template #selection="{ item }">
+              <span>{{ item?.title }}</span>
+            </template>
+          </v-autocomplete>
 
           <v-text-field
             v-model="draft.datasetName"
@@ -94,7 +105,7 @@
 import { computed, ref } from 'vue'
 
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
-import { useTrainingApi } from '../composables/useTrainingApi.ts'
+import { trainingApiErrorMessage, useTrainingApi } from '../composables/useTrainingApi.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import ProviderLogo from './ProviderLogo.vue'
 
@@ -146,7 +157,7 @@ const draft = ref<{
 const branchHint = computed(() => (
   revisionOptions.value.length
     ? t('training_core.datasetList.import.hints.branchPick', '选择分支或标签；留空使用默认分支')
-    : t('training_core.datasetList.import.hints.branch', '留空使用默认分支 main，也可手填')
+    : t('training_core.datasetList.import.hints.branch', '留空使用远端默认分支，也可手填')
 ))
 
 const commitHint = computed(() => (
@@ -195,7 +206,8 @@ async function loadCommits(): Promise<void> {
         params: {
           provider: draft.value.provider,
           repo_id: repoId,
-          revision: draft.value.branch.trim() || 'main',
+          // 空串由后端按 provider 默认分支归一，前端不预设分支名
+          revision: draft.value.branch.trim() || '',
         },
       }),
       { silent: true },
@@ -285,8 +297,10 @@ async function submit(): Promise<void> {
         {
           provider: draft.value.provider,
           repo_id: repoId,
-          // 选了具体提交就按提交导入，否则跟随分支最新。
-          revision: draft.value.commit.trim() || draft.value.branch.trim() || 'main',
+          // 选了具体提交就按提交导入，否则跟随分支最新；两者都留空时发空串，
+          // 由后端按 provider 默认分支归一（HF=main、ModelScope=master），
+          // 前端不得替 provider 预设分支名。
+          revision: draft.value.commit.trim() || draft.value.branch.trim() || '',
           dataset_name: draft.value.datasetName.trim() || deriveName(repoId),
           version_label: '',
         },
@@ -300,9 +314,11 @@ async function submit(): Promise<void> {
     revisionOptions.value = []
     commitOptions.value = []
   } catch (error) {
-    errorMessage.value = error instanceof Error
-      ? error.message
-      : t('training_core.datasetList.import.errors.failed', '导入失败')
+    // 复用插件统一错误提取：优先响应体业务 message（如「数据集或修订不存在」），
+    // 屏蔽「Request failed with status code 404」这类裸传输层文案。
+    errorMessage.value = trainingApiErrorMessage(
+      error, t('training_core.datasetList.import.errors.failed', '导入失败'),
+    )
   } finally {
     running.value = false
   }

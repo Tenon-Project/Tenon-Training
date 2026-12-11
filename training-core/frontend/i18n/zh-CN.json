@@ -2073,7 +2073,6 @@
         },
         "fields": {
           "repoId": "远端仓库",
-          "revision": "版本 / 分支 / 提交（可选）",
           "datasetName": "平台数据集名称",
           "branch": "分支 / 标签",
           "commit": "提交（可选）"
@@ -2085,11 +2084,9 @@
         "hints": {
           "hf": "HuggingFace 数据集 ID；单段写法表示官方组织下的数据集",
           "modelscope": "ModelScope 数据集 ID，格式为 组织/名称",
-          "revision": "留空使用默认分支 main",
           "datasetName": "留空使用远端仓库名",
-          "revisionPick": "选择分支或标签；留空使用默认分支",
           "branchPick": "选择分支或标签；留空使用默认分支",
-          "branch": "留空使用默认分支 main，也可手填",
+          "branch": "留空使用远端默认分支，也可手填",
           "commitPick": "选择具体提交可固定内容；留空取分支最新",
           "commit": "留空取分支最新；也可手填完整 SHA"
         },

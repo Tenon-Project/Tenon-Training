@@ -2054,7 +2054,6 @@
         },
         "fields": {
           "repoId": "Remote repository",
-          "revision": "Revision / branch / commit (optional)",
           "datasetName": "Platform dataset name",
           "branch": "Branch / tag",
           "commit": "Commit (optional)"
@@ -2066,9 +2065,7 @@
         "hints": {
           "hf": "Hugging Face dataset ID. A single segment means a dataset in the official organization.",
           "modelscope": "ModelScope dataset ID in organization/name form",
-          "revision": "Leave blank to use the default branch main",
           "datasetName": "Leave blank to reuse the remote repository name",
-          "revisionPick": "Pick a branch or tag; leave empty for the default branch",
           "branchPick": "Pick a branch or tag; empty uses the default branch",
           "branch": "Leave empty for the default branch, or type your own",
           "commitPick": "Pick a commit to pin content; empty takes the branch head",

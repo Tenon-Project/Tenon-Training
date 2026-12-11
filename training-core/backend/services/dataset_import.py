@@ -318,7 +318,7 @@ def start_import(
     project_id: str,
     provider: str,
     repo_id: str,
-    revision: str = 'main',
+    revision: str = '',
     dataset_name: str,
     version_label: str = '',
 ) -> dict[str, object]:
@@ -333,7 +333,7 @@ def start_import(
         project_id: 目标项目。
         provider: ``hf`` 或 ``modelscope``。
         repo_id: 远端仓库标识。
-        revision: 分支、标签或提交。
+        revision: 分支、标签或提交；空串表示使用 provider 默认分支。
         dataset_name: 新建数据集名称。
         version_label: 版本显示标签；为空时按内容哈希派生。
 
@@ -353,6 +353,11 @@ def start_import(
     tree = source.list_files(repo_id, revision)
     if not tree.files:
         raise ValidationError('远端数据集没有任何文件')
+    # 空修订表示「provider 默认分支」（HF=main，ModelScope=master）：清单已按
+    # 该默认分支取到，后续作业记录、幂等键与任务载荷必须使用 tree 上报的
+    # provider 默认分支归一，不能再回退成 'main'——否则 worker 按记录修订
+    # 重新取清单时会在 ModelScope 上 404。
+    revision = str(revision or '').strip() or str(tree.default_branch)
     # 文件数不设上限：散图数据集动辄数万小文件，真正该管的是可用空间。
     # 配额按清单总字节预估（此刻还没下载，无法判断 CAS 命中）。
     total_bytes = sum(item.size_bytes for item in tree.files)
@@ -365,7 +370,7 @@ def start_import(
     # 幂等键按「项目 + 远端仓库 + 修订 + 平台数据集名」去重。重复导入同一来源
     # 有两种语义：仍在进行则直接复用；已结束（完成或失败）则把原作业重置为
     # running 重新执行——既保住幂等键，又让失败重试不必换键。
-    existing = _job_for_key(str(project_id), str(repo_id), str(revision or 'main'))
+    existing = _job_for_key(str(project_id), str(repo_id), str(revision))
     if existing is not None:
         fields = _fields(existing)
         if (
@@ -391,7 +396,7 @@ def start_import(
             )
         except PluginConflictError:
             # 并发请求已经把这行重置并入队：直接读回现状，不重复入队。
-            concurrent = _job_for_key(str(project_id), str(repo_id), str(revision or 'main'))
+            concurrent = _job_for_key(str(project_id), str(repo_id), str(revision))
             if concurrent is None:
                 raise
             return _job_payload(_fields(concurrent), record_id=_record_id(concurrent))
@@ -402,7 +407,7 @@ def start_import(
                 'dataset_id': None,
                 'provider': source.provider,
                 'repo_id': str(repo_id),
-                'revision': str(revision or 'main'),
+                'revision': str(revision),
                 'resolved_revision': tree.resolved_revision,
                 'state': _STATE_QUEUED,
                 'total_files': len(tree.files),
@@ -415,7 +420,7 @@ def start_import(
         except PluginConflictError:
             # 并发请求抢先建了同一来源的作业：复用那一行而不是报 500，
             # 也不重复入队（对方已经入队）。
-            concurrent = _job_for_key(str(project_id), str(repo_id), str(revision or 'main'))
+            concurrent = _job_for_key(str(project_id), str(repo_id), str(revision))
             if concurrent is None:
                 raise
             concurrent_fields = _fields(concurrent)
@@ -433,7 +438,7 @@ def start_import(
             'project_id': str(project_id),
             'provider': source.provider,
             'repo_id': str(repo_id),
-            'revision': str(revision or 'main'),
+            'revision': str(revision),
             'dataset_name': label,
             'version_label': str(version_label or ''),
             'actor_user_id': actor.user_id,
@@ -477,7 +482,8 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
     )
     provider = str(task.get('provider') or 'hf')
     repo_id = str(task.get('repo_id') or '')
-    revision = str(task.get('revision') or 'main')
+    # 空修订交给 provider 按自身默认分支归一（新契约下载荷恒为归一后的非空值）。
+    revision = str(task.get('revision') or '').strip()
     version_label = str(task.get('version_label') or '')
     _require_member(actor, project_id)
     source = dataset_sources.build_source(provider, http=_http(plugin))
