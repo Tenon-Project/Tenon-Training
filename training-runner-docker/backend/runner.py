@@ -161,6 +161,7 @@ class TrainingRunnerDocker(PluginService):
             state=state,
             exit_code=exit_code,
             last_heartbeat=last_hb,
+            finished_at=result.get("finished_at"),
         )
 
     def collect_logs(self, exec_handle: ExecHandle, since_offset: int, stream: str = "stdout") -> LogChunk:

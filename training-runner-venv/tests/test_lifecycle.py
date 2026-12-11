@@ -272,9 +272,16 @@ def test_probe_returns_probe_result_dict(in_memory_cache):
     state_cache.save_exec_state("e1", {"node_uuid": "node-1", "process_id": "pid:1", "job_id": "job-1", "last_known_state": "running"})
     deps, _rec = _make_deps(
         command_responses=[{"request_id": "req-probe"}],
-        result_responses={"req-probe": [{"status": "completed", "result": {"state": "completed", "exit_code": 0, "last_heartbeat_ms": 123}}]},
+        result_responses={"req-probe": [{"status": "completed", "result": {"state": "completed", "exit_code": 0, "last_heartbeat_ms": 123, "finished_at": 1796830000.75}}]},
     )
-    assert do_probe("e1", deps) == {"state": "completed", "exit_code": 0, "last_heartbeat": 123}
+    expected = {
+        "state": "completed",
+        "exit_code": 0,
+        "last_heartbeat": 123,
+        "finished_at": 1796830000,
+    }
+    assert do_probe("e1", deps) == expected
+    assert do_probe("e1", deps) == expected
 
 
 def test_probe_returns_failed_workload_result_even_when_ok_is_false(in_memory_cache):
@@ -307,6 +314,7 @@ def test_probe_returns_failed_workload_result_even_when_ok_is_false(in_memory_ca
         "state": "failed",
         "exit_code": 7,
         "last_heartbeat": None,
+        "finished_at": None,
     }
 
 

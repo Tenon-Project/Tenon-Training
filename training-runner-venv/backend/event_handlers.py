@@ -315,7 +315,12 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             ),
             maybe_flush_buffers=flush_buffers,
             flush_terminal_buffers=flush_terminal_buffers,
-            save_state=lambda s, ec, _handle=handle_id: state_cache.update_exec_state(_handle, last_known_state=s, exit_code=ec),
+            save_state=lambda s, ec, finished_at, _handle=handle_id: state_cache.update_exec_state(
+                _handle,
+                last_known_state=s,
+                exit_code=ec,
+                finished_at=finished_at,
+            ),
         )
         try:
             outcome = poll_once(ctx, deps_mon)

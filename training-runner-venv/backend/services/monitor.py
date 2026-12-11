@@ -48,7 +48,7 @@ class MonitorDeps:
     flush_stdout: Callable[[bytes], None]
     flush_stderr: Callable[[bytes], None]
     maybe_flush_buffers: Callable[[], list]
-    save_state: Callable[[str, Optional[int]], None]
+    save_state: Callable[[str, Optional[int], Optional[int]], None]
     flush_terminal_buffers: Callable[[], list] | None = None
     clock: Callable[[], float] = time.monotonic
 
@@ -139,7 +139,7 @@ def _parse_probe_state(probe: dict) -> tuple[str, Optional[int]]:
     if isinstance(nested, dict):
         probe = nested
     elif probe.get("ok") is False:
-        return STATE_FAILED, None
+        return STATE_FAILED, _coerce_int(probe.get("exit_code"), None)
     raw = str(probe.get("state") or probe.get("status") or "").lower()
     exit_code = _coerce_int(probe.get("exit_code"), None)
     if raw in ("preparing", "created", "starting"):
@@ -206,7 +206,11 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps, new_state: str,
         Log.warning(f"[training-runner-venv] publish state_changed failed: {exc}")
         return False
     try:
-        deps.save_state(new_state, exit_code)
+        deps.save_state(
+            new_state,
+            exit_code,
+            ctx.terminal_finished_at or None,
+        )
     except Exception as exc:
         Log.warning(f"[training-runner-venv] save_state failed: {exc}")
     return True

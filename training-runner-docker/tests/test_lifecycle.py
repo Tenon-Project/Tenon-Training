@@ -1,6 +1,8 @@
 """Tests for backend.services.lifecycle — orchestration via mocked deps."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from _docker_helpers import make_allocation, make_job_spec
@@ -617,7 +619,15 @@ def test_probe_dispatches_inspect_for_running(in_memory_cache):
         ],
         result_responses={
             "req-create": [{"status": "completed", "result": {"container_id": "c-1"}}],
-            "req-inspect": [{"status": "completed", "result": {"state": "exited", "exit_code": 0}}],
+            "req-inspect": [{"status": "completed", "result": {
+                "State": {
+                    "Status": "exited",
+                    "ExitCode": 0,
+                    "FinishedAt": datetime.now(timezone.utc).isoformat(),
+                },
+                "state": "exited",
+                "exit_code": 0,
+            }}],
         },
     )
     exec_handle = _setup_launched(in_memory_cache, deps)
@@ -625,6 +635,7 @@ def test_probe_dispatches_inspect_for_running(in_memory_cache):
     result = do_probe(exec_handle.handle_id, deps)
     assert result["state"] == "completed"
     assert result["exit_code"] == 0
+    assert result["finished_at"] > 0
     assert rec["dispatch_calls"][0]["operation"] == "inspect"
 
 

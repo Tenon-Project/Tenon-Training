@@ -175,7 +175,7 @@ def _deps(events: list) -> MonitorDeps:
         flush_stdout=lambda data: None,
         flush_stderr=lambda data: None,
         maybe_flush_buffers=lambda: [],
-        save_state=lambda state, exit_code: None,
+        save_state=lambda state, exit_code, finished_at: None,
         clock=lambda: 10_000.0,
     )
 
@@ -213,7 +213,7 @@ def test_heartbeat_omits_resource_when_probe_lacks_fields() -> None:
         flush_stdout=lambda data: None,
         flush_stderr=lambda data: None,
         maybe_flush_buffers=lambda: [],
-        save_state=lambda state, exit_code: None,
+        save_state=lambda state, exit_code, finished_at: None,
         clock=lambda: 10_000.0,
     )
     ctx = MonitorContext(
@@ -235,14 +235,15 @@ def test_heartbeat_omits_resource_when_probe_lacks_fields() -> None:
 def test_terminal_state_clears_resource() -> None:
     """终态不再携带资源用量，避免把过期采样当成运行数据。"""
     events: list = []
+    saved: list[tuple[str, int | None, int | None]] = []
     deps = MonitorDeps(
-        venv_probe=lambda node, proc: {"status": "completed", "exit_code": 0},
+        venv_probe=lambda node, proc: {"status": "completed", "exit_code": 0, "finished_at": 9_999},
         venv_logs=lambda *args: {"stdout": b"", "stderr": b""},
         publish_event=lambda name, data: events.append((name, data)),
         flush_stdout=lambda data: None,
         flush_stderr=lambda data: None,
         maybe_flush_buffers=lambda: [],
-        save_state=lambda state, exit_code: None,
+        save_state=lambda state, exit_code, finished_at: saved.append((state, exit_code, finished_at)),
         clock=lambda: 10_000.0,
     )
     ctx = MonitorContext(
@@ -257,6 +258,9 @@ def test_terminal_state_clears_resource() -> None:
     poll_once(ctx, deps, heartbeat_interval_seconds=0)
 
     assert ctx.last_resource is None
+    terminal_event = next(data for name, data in events if name == "runner.exec.state_changed")
+    assert terminal_event["finished_at"] == 9_999
+    assert saved == [("completed", 0, 9_999)]
 
 
 def test_probe_state_unwraps_action_result_envelope() -> None:

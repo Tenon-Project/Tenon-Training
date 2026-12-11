@@ -151,10 +151,17 @@ def test_signal_probe_collect_logs_cleanup_positive_contract(runner_instance, in
     exec_handle = runner_instance.launch(prep)
     state_cache.append_node_output(exec_handle.handle_id, "stdout", b"log")
     runner_instance.signal(exec_handle, "TERM")
+    state_cache.update_exec_state(
+        exec_handle.handle_id,
+        last_known_state="completed",
+        exit_code=0,
+        finished_at=1_700_000_010,
+    )
     probe = runner_instance.probe(exec_handle)
     logs = runner_instance.collect_logs(exec_handle, 0)
     runner_instance.cleanup(exec_handle, retain_artifacts=False)
-    assert probe.state == "running"
+    assert probe.state == "completed"
+    assert probe.finished_at == 1_700_000_010
     assert logs.data == b"log"
     assert any("plugin:training-runner-venv:signal" in call["shell"] for call in rec["command_calls"])
     assert any("plugin:training-runner-venv:cleanup" in call["shell"] for call in rec["command_calls"])

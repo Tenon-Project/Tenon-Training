@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shlex
 import time
 import uuid
@@ -480,10 +481,14 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
         return {"state": "killed", "exit_code": 137, "last_heartbeat": None}
     last_state = str(exec_state.get("last_known_state") or "running")
     if last_state in ("completed", "failed", "killed"):
+        finished_at = exec_state.get("finished_at")
+        if type(finished_at) is not int or finished_at <= 0:
+            finished_at = None
         return {
             "state": last_state,
             "exit_code": exec_state.get("exit_code"),
             "last_heartbeat": exec_state.get("last_heartbeat_ms"),
+            "finished_at": finished_at,
         }
 
     actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
@@ -495,15 +500,37 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
     try:
         probe = _dispatch_and_wait(deps, actor, str(exec_state["node_uuid"]), NODE_VENV_PROBE, payload)
     except VenvDispatchError:
-        return {"state": last_state, "exit_code": None, "last_heartbeat": None}
+        return {
+            "state": last_state,
+            "exit_code": None,
+            "last_heartbeat": None,
+            "finished_at": None,
+        }
     state, exit_code = _parse_probe_state(probe or {})
+    observed_finished_at = probe.get("finished_at")
+    if (
+        type(observed_finished_at) in (int, float)
+        and math.isfinite(observed_finished_at)
+        and observed_finished_at > 0
+    ):
+        finished_at = int(observed_finished_at)
+    else:
+        finished_at = exec_state.get("finished_at")
+        if type(finished_at) is not int or finished_at <= 0:
+            finished_at = None
     state_cache.update_exec_state(
         exec_handle_id,
         last_known_state=state,
         exit_code=exit_code,
         last_heartbeat_ms=probe.get("last_heartbeat_ms") if isinstance(probe, dict) else None,
+        finished_at=finished_at,
     )
-    return {"state": state, "exit_code": exit_code, "last_heartbeat": probe.get("last_heartbeat_ms")}
+    return {
+        "state": state,
+        "exit_code": exit_code,
+        "last_heartbeat": probe.get("last_heartbeat_ms"),
+        "finished_at": finished_at,
+    }
 
 
 def do_collect_logs(exec_handle_id: str, since_offset: int, deps: LifecycleDeps, *, stream: str = "stdout") -> dict:

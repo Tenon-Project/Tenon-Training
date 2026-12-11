@@ -607,7 +607,7 @@ def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
 
 def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
     """读 cache → 必要时 inspect → 返回 {state, exit_code, last_heartbeat}."""
-    from .monitor import _parse_inspect_state
+    from .monitor import MonitorContext, _container_finished_at, _parse_inspect_state
 
     from . import state_cache
 
@@ -617,10 +617,14 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
 
     last_state = str(exec_state.get("last_known_state") or "running")
     if last_state in ("completed", "failed", "killed"):
+        finished_at = exec_state.get("finished_at")
+        if type(finished_at) is not int or finished_at <= 0:
+            finished_at = None
         return {
             "state": last_state,
             "exit_code": exec_state.get("exit_code"),
             "last_heartbeat": exec_state.get("last_heartbeat_ms"),
+            "finished_at": finished_at,
         }
 
     node_uuid = str(exec_state["node_uuid"])
@@ -633,15 +637,38 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
             {"container": container_id, "container_id": container_id},
         )
     except DockerDispatchError:
-        return {"state": last_state, "exit_code": None, "last_heartbeat": None}
+        return {
+            "state": last_state,
+            "exit_code": None,
+            "last_heartbeat": None,
+            "finished_at": None,
+        }
 
     state, exit_code = _parse_inspect_state(inspect or {})
+    finished_at = None
+    if state in {"completed", "failed", "killed"}:
+        finished_at = _container_finished_at(
+            inspect or {},
+            MonitorContext(
+                job_id=str(exec_state.get("job_id") or ""),
+                handle_id=exec_handle_id,
+                node_uuid=node_uuid,
+                container_id=container_id,
+                started_at_ms=int(exec_state.get("started_at_ms") or 0),
+            ),
+        )
     state_cache.update_exec_state(
         exec_handle_id,
         last_known_state=state,
         exit_code=exit_code,
+        finished_at=finished_at,
     )
-    return {"state": state, "exit_code": exit_code, "last_heartbeat": None}
+    return {
+        "state": state,
+        "exit_code": exit_code,
+        "last_heartbeat": None,
+        "finished_at": finished_at,
+    }
 
 
 def do_collect_logs(
