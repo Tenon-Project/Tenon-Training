@@ -92,7 +92,8 @@ def list_resource_pool_assignment_options(
     校验通过后附加，服务侧的载荷校验与权限判定照常执行。
     """
     try:
-        from .scheduler.services.plugin_apis_v3 import api_resource_pool_assignment_options
+        # 调度器并入 core 后位于 backend/scheduler/（从 backend/services/ 出发是 ..scheduler）
+        from ..scheduler.services.plugin_apis_v3 import api_resource_pool_assignment_options
         raw = api_resource_pool_assignment_options(
             _actor_payload(actor),
             include_disabled=False,

@@ -7,8 +7,29 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import asdict, is_dataclass
+from decimal import Decimal
 
 from src.plugin_sdk import guard
+
+
+def _json_safe(value: object) -> object:
+    """递归把执行结果转换为可 JSON 序列化结构。
+
+    Guard 会把 detail 写入 jsonb 字段；dataclass/Decimal 等对象必须
+    先转换，否则派发落库抛 TypeError 导致 at-least-once 无限重试。
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        return _json_safe(asdict(value))
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 def _context(ctx: guard.ExecuteContext) -> dict[str, object]:
@@ -19,7 +40,7 @@ def _context(ctx: guard.ExecuteContext) -> dict[str, object]:
 
 def _actor(ctx: guard.ExecuteContext):
     """按执行上下文恢复最终用户身份。"""
-    from ..dtos import ActorContext
+    from .dtos import ActorContext
 
     context = _context(ctx)
     user_id = ctx.actor_user_id
@@ -52,11 +73,13 @@ def _replay_request(ctx: guard.ExecuteContext) -> dict[str, object]:
 
 
 def _result(ok: bool, detail: Mapping[str, object] | None = None) -> guard.ExecuteResult:
-    """构造执行结果。"""
+    """构造执行结果；detail 统一转成可 JSON 序列化结构。"""
+    raw = dict(detail or {})
+    safe = {str(key): _json_safe(value) for key, value in raw.items()}
     return guard.ExecuteResult(
         ok=ok,
         status="succeeded" if ok else "failed",
-        detail=dict(detail or {}),
+        detail=safe,
     )
 
 

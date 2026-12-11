@@ -302,11 +302,14 @@ def update_user_pool(request: HttpRequest, user_id) -> JsonResponse:
         for policy_field in ('gpu_quotas', 'runtime_instance_quotas', 'storage_quotas'):
             if policy_field in body:
                 update_kwargs[policy_field] = body.get(policy_field)
-        result = project_service.update_user_pool(
+        target_user_id = parse_int(user_id, 'user_id', minimum=1)
+        project_service.update_user_pool(
             actor,
-            target_user_id=parse_int(user_id, 'user_id', minimum=1),
+            target_user_id=target_user_id,
             **update_kwargs,
         )
-        return H.json_response(result)
+        # 返回与 GET 详情同形状的富化结果（remaining/over_quota/近耗尽/用量比），
+        # 前端保存后按详情契约解析，薄响应会导致对话框误报失败。
+        return H.json_response(project_service.get_user_pool_status(actor, target_user_id))
     except TrainingCoreError as exc:
         return H.from_exception(exc)

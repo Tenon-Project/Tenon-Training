@@ -308,6 +308,10 @@ def transfer_budget_source(
         raise NotFound('项目不存在')
     _require_admin(repository, project, actor)
     if project.budget_source_user_id == int(new_user_id):
+        if approval_token:
+            # Guard 回放/幂等重试：目标已达成即视为成功（at-least-once 派发
+            # 会重放执行器，业务写入必须幂等）；交互路径仍拒绝无意义操作。
+            return project.to_dto()
         raise ValidationError('新预算源用户与当前相同')
     if repository.member(project_id, int(new_user_id)) is None:
         raise ValidationError('新预算源用户不是项目成员')
