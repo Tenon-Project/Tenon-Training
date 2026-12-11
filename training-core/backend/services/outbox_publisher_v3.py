@@ -17,8 +17,9 @@ from ..dtos import ActorContext
 from ..exceptions import Conflict, Forbidden, NotFound
 from .webhook_audit_event import WEBHOOK_AUDIT_EVENTS
 from ..managed_repository_contracts import AUDIT_EVENTS as MANAGED_REPOSITORY_AUDIT_EVENTS
+from ..scheduler.guard_execution import QUEUE_GUARD_AUDIT_EVENTS
 
-AUDIT_FACT_EVENTS = WEBHOOK_AUDIT_EVENTS | MANAGED_REPOSITORY_AUDIT_EVENTS
+AUDIT_FACT_EVENTS = WEBHOOK_AUDIT_EVENTS | MANAGED_REPOSITORY_AUDIT_EVENTS | QUEUE_GUARD_AUDIT_EVENTS
 
 
 @dataclass(frozen=True, slots=True)

@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -24,7 +23,7 @@ from src.plugin_sdk.data import DataTransaction
 from src.plugin_sdk.system.nodes import NodeDetail, NodeSummary
 
 from ...dtos import SCHEDULER_INTERNAL_IDENTITY, SchedulerServiceActor
-from ...exceptions import Conflict, NotFound
+from ...exceptions import Conflict, NotFound, OptimisticLockConflict
 from ..dtos import (
     ClusterCapacityDTO,
     GpuInventoryDTO,
@@ -52,6 +51,7 @@ from ..repositories import (
     ResourcePoolManagementSnapshot,
     SchedulerDataRepository,
 )
+from ..guard_execution import QueueGuardExecution, queue_audit_content as _audit_content
 from ._auth import (
     declare_scheduler_project_assignment_read,
     require_scheduler_admin,
@@ -111,16 +111,6 @@ def _discard_audit(
     _content: str,
 ) -> None:
     """未注入审计写入器时保持声明式 facade 无外部副作用。"""
-
-
-def _audit_content(payload: Mapping[str, object]) -> str:
-    """把操作结果序列化为紧凑审计内容；键排序保证同操作记录可比较。"""
-    return json.dumps(
-        {"resource": "queue_entry", **dict(payload)},
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
 
 
 def _strict_dispatch_id(value: object) -> str:
@@ -529,12 +519,29 @@ class SchedulerPluginApiV3:
                 metadata[job_id] = item
         return metadata
 
+    def _queue_write(
+        self, actor: Mapping[str, object], job_id: str, action: str,
+        apply: Callable[[DataTransaction | None], dict[str, object]],
+        execution: QueueGuardExecution | None,
+    ) -> dict[str, object]:
+        user_id = int(actor["user_id"])
+        if execution is not None:
+            if execution.actor_user_id != user_id:
+                raise PluginPermissionError("审批执行用户不匹配")
+            return self._repository.execute_guard_queue_action(
+                job_id=job_id, action=action, execution=execution, apply=apply,
+            )
+        result = apply(None)
+        self._write_audit(user_id, action, "TrainingScheduler", _audit_content(result))
+        return result
+
     def adjust_queue_priority(
         self,
         actor_context: Mapping[str, Any] | None,
         *,
         job_id: str,
         priority: int,
+        execution: QueueGuardExecution | None = None,
     ) -> dict[str, object]:
         actor = _admin_actor(actor_context)
         try:
@@ -548,40 +555,40 @@ class SchedulerPluginApiV3:
         except ValueError as exc:
             # 入参校验失败属于调用方错误，跨插件边界后必须保持 4xx 语义。
             raise PluginValidationError(str(exc)) from exc
-        try:
-            raw_adjustment = self._repository.adjust_queue_entry_priority(
-                job_id=job_text,
-                priority=priority_value,
+        def apply(transaction: DataTransaction | None) -> dict[str, object]:
+            try:
+                raw_adjustment = self._repository.adjust_queue_entry_priority(
+                    job_id=job_text, priority=priority_value, transaction=transaction,
+                )
+            except LookupError as exc:
+                raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
+            except ValueError as exc:
+                raise PluginConflictError(
+                    str(exc) or "队列条目状态不允许调整优先级", retryable=execution is None,
+                ) from exc
+            adjustment = QueuePriorityAdjustmentResult(
+                previous_priority=raw_adjustment.previous_priority,
+                entry=raw_adjustment.entry,
             )
-        except LookupError as exc:
-            raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
-        except ValueError as exc:
-            raise PluginConflictError(str(exc) or "队列条目状态不允许调整优先级") from exc
-        adjustment = QueuePriorityAdjustmentResult(
-            previous_priority=raw_adjustment.previous_priority,
-            entry=raw_adjustment.entry,
+            entry = adjustment.entry
+            if entry.job_id != job_text or entry.priority != priority_value:
+                raise ValueError("队列优先级更新结果无效")
+            return {
+                "job_id": entry.job_id,
+                "previous_priority": adjustment.previous_priority,
+                "new_priority": entry.priority,
+            }
+
+        return self._queue_write(
+            actor, job_text, "scheduler.queue.adjust_priority", apply, execution,
         )
-        entry = adjustment.entry
-        if entry.job_id != job_text or entry.priority != priority_value:
-            raise ValueError("队列优先级更新结果无效")
-        result = {
-            "job_id": entry.job_id,
-            "previous_priority": adjustment.previous_priority,
-            "new_priority": entry.priority,
-        }
-        self._write_audit(
-            int(actor["user_id"]),
-            "scheduler.queue.adjust_priority",
-            "TrainingScheduler",
-            _audit_content(result),
-        )
-        return result
 
     def requeue_queue_entry(
         self,
         actor_context: Mapping[str, Any] | None,
         *,
         job_id: str,
+        execution: QueueGuardExecution | None = None,
     ) -> dict[str, object]:
         actor = _admin_actor(actor_context)
         try:
@@ -602,32 +609,35 @@ class SchedulerPluginApiV3:
                 transaction=transaction,
             )
 
-        try:
-            raw_result = self._repository.requeue_queue_entry(job_id=job_text, sync_job=sync_job)
-        except (LookupError, NotFound) as exc:
-            raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
-        except (Conflict, ValueError) as exc:
-            raise PluginConflictError(str(exc) or "队列条目状态不允许重入队") from exc
-        result = QueueRequeueResult(
-            job_id=raw_result.job_id,
-            previous_state=raw_result.previous_state,
-            entry=raw_result.entry,
-            released_allocations=raw_result.released_allocations,
+        def apply(transaction: DataTransaction | None) -> dict[str, object]:
+            try:
+                raw_result = self._repository.requeue_queue_entry(
+                    job_id=job_text, sync_job=sync_job, transaction=transaction,
+                )
+            except (LookupError, NotFound) as exc:
+                raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
+            except (Conflict, ValueError) as exc:
+                raise PluginConflictError(
+                    str(exc) or "队列条目状态不允许重入队",
+                    retryable=execution is None or isinstance(exc, OptimisticLockConflict),
+                ) from exc
+            result = QueueRequeueResult(
+                job_id=raw_result.job_id,
+                previous_state=raw_result.previous_state,
+                entry=raw_result.entry,
+                released_allocations=raw_result.released_allocations,
+            )
+            return {
+                "job_id": result.entry.job_id,
+                "previous_state": result.previous_state,
+                "new_state": result.entry.state,
+                "released_allocations": result.released_allocations,
+                "training_core_state_sync_scheduled": True,
+            }
+
+        return self._queue_write(
+            actor, job_text, "scheduler.queue.requeue", apply, execution,
         )
-        result_payload = {
-            "job_id": result.entry.job_id,
-            "previous_state": result.previous_state,
-            "new_state": result.entry.state,
-            "released_allocations": result.released_allocations,
-            "training_core_state_sync_scheduled": True,
-        }
-        self._write_audit(
-            int(actor["user_id"]),
-            "scheduler.queue.requeue",
-            "TrainingScheduler",
-            _audit_content(result_payload),
-        )
-        return result_payload
 
     def reset_job_dispatch(
         self,
@@ -717,64 +727,70 @@ class SchedulerPluginApiV3:
         actor_context: Mapping[str, Any] | None,
         *,
         job_id: str,
+        execution: QueueGuardExecution | None = None,
     ) -> dict[str, object]:
         actor = _admin_actor(actor_context)
         try:
             job_text = _strict_text(job_id, field_name="job_id")
         except ValueError as exc:
             raise PluginValidationError(str(exc)) from exc
-        try:
-            raw_cancellation = self._repository.cancel_queue_entry(job_id=job_text)
-        except LookupError as exc:
-            raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
-        except ValueError as exc:
-            raise PluginConflictError(str(exc) or "队列条目状态不允许取消") from exc
-        cancellation = QueueCancellationResult(
-            job_id=raw_cancellation.job_id,
-            entry=raw_cancellation.entry,
-            previous_state=raw_cancellation.previous_state,
-            released_allocations=raw_cancellation.released_allocations,
-            request_runner_cancellation_after_commit=(
-                raw_cancellation.request_runner_cancellation_after_commit
-            ),
-            settle_budget_after_commit=raw_cancellation.settle_budget_after_commit,
-            already_done=raw_cancellation.already_done,
-        )
-        action = self._dispatch_cancel_intent(actor, cancellation)
-        if cancellation.already_done:
-            result_payload = {
-                "job_id": cancellation.entry.job_id,
-                "already_done": True,
-                "released_allocations": 0,
-                "training_core_action": action,
-            }
-        else:
-            result_payload = {
+        def apply(transaction: DataTransaction | None) -> dict[str, object]:
+            try:
+                raw_cancellation = self._repository.cancel_queue_entry(
+                    job_id=job_text, transaction=transaction,
+                )
+            except LookupError as exc:
+                raise PluginNotFoundError(str(exc) or "队列条目不存在") from exc
+            except ValueError as exc:
+                raise PluginConflictError(
+                    str(exc) or "队列条目状态不允许取消", retryable=execution is None,
+                ) from exc
+            cancellation = QueueCancellationResult(
+                job_id=raw_cancellation.job_id,
+                entry=raw_cancellation.entry,
+                previous_state=raw_cancellation.previous_state,
+                released_allocations=raw_cancellation.released_allocations,
+                request_runner_cancellation_after_commit=(
+                    raw_cancellation.request_runner_cancellation_after_commit
+                ),
+                settle_budget_after_commit=raw_cancellation.settle_budget_after_commit,
+                already_done=raw_cancellation.already_done,
+            )
+            action = self._dispatch_cancel_intent(actor, cancellation, transaction=transaction)
+            if cancellation.already_done:
+                return {
+                    "job_id": cancellation.entry.job_id,
+                    "already_done": True,
+                    "released_allocations": 0,
+                    "training_core_action": action,
+                }
+            return {
                 "job_id": cancellation.entry.job_id,
                 "previous_state": cancellation.previous_state,
                 "new_state": cancellation.entry.state,
                 "released_allocations": cancellation.released_allocations,
                 "training_core_action": action,
             }
-        self._write_audit(
-            int(actor["user_id"]),
-            "scheduler.queue.cancel",
-            "TrainingScheduler",
-            _audit_content(result_payload),
+
+        return self._queue_write(
+            actor, job_text, "scheduler.queue.cancel", apply, execution,
         )
-        return result_payload
 
     def _dispatch_cancel_intent(
         self,
         actor_context: dict[str, Any],
         cancellation: QueueCancellationResult,
+        *,
+        transaction: DataTransaction | None = None,
     ) -> str:
         service_actor = _scheduler_service_actor(actor_context)
+        shared = {"transaction": transaction} if transaction is not None else {}
         if cancellation.request_runner_cancellation_after_commit:
             self._call_training_core(
                 "training.job.cancel",
                 actor_context=service_actor,
                 job_id=cancellation.entry.job_id,
+                **shared,
             )
             return "cancel_requested"
         if cancellation.settle_budget_after_commit:
@@ -785,6 +801,7 @@ class SchedulerPluginApiV3:
                 actual_gpu_hours="0",
                 outcome="cancelled",
                 idempotency_token=f"queue-cancel:{cancellation.entry.job_id}",
+                **shared,
             )
             return "settle_cancelled"
         return "none"
@@ -1702,14 +1719,29 @@ def _live_service() -> SchedulerPluginApiV3:
 
     def call_training_core(api_name: str, /, *, transaction: DataTransaction | None = None, **kwargs):
         if transaction is not None:
+            from ...repositories.cancellation import CancellationUnitOfWork
+            from ...repositories.settlement import SettlementUnitOfWork
             from ...services.job_query import update_state
 
             actor = kwargs.pop("actor_context")
-            if api_name != "training.job.update_state" or type(actor) is not SchedulerServiceActor:
+            if type(actor) is not SchedulerServiceActor:
                 raise PluginPermissionError("事务内训练状态更新需要调度服务身份")
-            return update_state(
-                caller_plugin_id=SCHEDULER_INTERNAL_IDENTITY, transaction=transaction, **kwargs,
-            )
+            if api_name == "training.job.update_state":
+                return update_state(
+                    caller_plugin_id=SCHEDULER_INTERNAL_IDENTITY, transaction=transaction, **kwargs,
+                )
+            now = datetime.now(timezone.utc)
+            if api_name == "training.job.cancel":
+                return CancellationUnitOfWork(context.data).cancel(
+                    kwargs["job_id"], actor_user_id=actor.user_id, now=now, transaction=transaction,
+                )
+            if api_name == "training.budget.settle":
+                return SettlementUnitOfWork(context.data).settle(
+                    job_id=kwargs["job_id"], actual_gpu_hours=kwargs["actual_gpu_hours"],
+                    outcome=kwargs["outcome"], actor_user_id=actor.user_id,
+                    caller_plugin_id=SCHEDULER_INTERNAL_IDENTITY, now=now, transaction=transaction,
+                )
+            raise PluginPermissionError("不支持此调度事务操作")
         # 合并后调度器与 core 同进程：直调 core 服务函数，身份以
         # SCHEDULER_INTERNAL_IDENTITY 声明，由 core 认证层按受信内部身份授权。
         from .. import call_training_core as _in_process
@@ -1805,20 +1837,21 @@ def api_queue_detailed_snapshot(actor_context=None):
     return _live_service().list_queue(actor_context)
 
 
-def api_queue_adjust_priority(actor_context=None, *, job_id, priority):
+def api_queue_adjust_priority(actor_context=None, *, job_id, priority, execution=None):
     return _live_service().adjust_queue_priority(
         actor_context,
         job_id=job_id,
         priority=priority,
+        execution=execution,
     )
 
 
-def api_queue_requeue(actor_context=None, *, job_id):
-    return _live_service().requeue_queue_entry(actor_context, job_id=job_id)
+def api_queue_requeue(actor_context=None, *, job_id, execution=None):
+    return _live_service().requeue_queue_entry(actor_context, job_id=job_id, execution=execution)
 
 
-def api_queue_cancel(actor_context=None, *, job_id):
-    return _live_service().cancel_queue_entry(actor_context, job_id=job_id)
+def api_queue_cancel(actor_context=None, *, job_id, execution=None):
+    return _live_service().cancel_queue_entry(actor_context, job_id=job_id, execution=execution)
 
 
 def api_job_dispatch_reset(

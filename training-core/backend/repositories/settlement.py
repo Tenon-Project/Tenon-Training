@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
@@ -12,6 +13,7 @@ from src.plugin_sdk.data import (
     DataFilter,
     DataQuery,
     DataSort,
+    DataTransaction,
     PageDTO,
     RecordDTO,
     RecordKey,
@@ -175,6 +177,7 @@ class SettlementUnitOfWork:
     def settle(
         self, *, job_id: str, actual_gpu_hours: object, outcome: str,
         actor_user_id: int, caller_plugin_id: str, now: datetime,
+        transaction: DataTransaction | None = None,
     ) -> SettlementCommit:
         if outcome not in ALLOWED_TERMINAL_OUTCOMES:
             raise InvalidStateTransition(current="?", requested=outcome)
@@ -188,9 +191,11 @@ class SettlementUnitOfWork:
         try:
             return self._settle_once(
                 job_id=job_id, actual=actual, outcome=outcome, actor_user_id=actor_user_id,
-                caller_plugin_id=caller_plugin_id, now=now,
+                caller_plugin_id=caller_plugin_id, now=now, transaction=transaction,
             )
         except PluginConflictError:
+            if transaction is not None:
+                raise
             current = self._job(self.__data.repository("TrainingJob"), job_id)
             if current.fields["actual_gpu_hours"] is not None:
                 return SettlementCommit(self._existing(current), (), True)
@@ -199,8 +204,10 @@ class SettlementUnitOfWork:
     def _settle_once(
         self, *, job_id: str, actual: Decimal, outcome: str, actor_user_id: int,
         caller_plugin_id: str, now: datetime,
+        transaction: DataTransaction | None = None,
     ) -> SettlementCommit:
-        with self.__data.transaction() as transaction:
+        scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
+        with scope as transaction:
             jobs = transaction.repository("TrainingJob")
             outboxes = transaction.repository("JobOutboxEvent")
             job = self._job(jobs, job_id)

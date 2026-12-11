@@ -43,6 +43,7 @@ from ..dtos import ActorContext, SCHEDULER_PLUGIN_ID
 from ..repositories.reconciler import ReconcileCandidate
 from ..repositories.outbox_publisher import OutboxPublishRecord
 from ..repositories.project_secrets import ProjectSecretRepository
+from ..scheduler.guard_execution import QUEUE_GUARD_AUDIT_EVENTS, queue_audit_content
 
 
 _OUTBOX_AUDIT_MODULES = {
@@ -222,6 +223,12 @@ def _push_wheelhouse_terminal_event(plugin: object, record: OutboxPublishRecord)
 
 def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
     def consume(record: OutboxPublishRecord) -> None:
+        if record.event_type in QUEUE_GUARD_AUDIT_EVENTS:
+            plugin.write_audit(
+                record.payload["actor_user_id"], record.event_type, "TrainingScheduler",
+                queue_audit_content(record.payload["result"]),
+            )
+            return
         module = _OUTBOX_AUDIT_MODULES.get(record.event_type)
         if module:
             plugin.write_audit(

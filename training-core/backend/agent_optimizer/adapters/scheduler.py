@@ -18,8 +18,11 @@ from collections.abc import Mapping
 from typing import Protocol
 
 from src.plugin_sdk import Log
+from src.plugin_sdk.runtime import get_context
 
 from ...dtos import OBSERVER_INTERNAL_IDENTITY
+from ...scheduler.guard_execution import QUEUE_GUARD_ACTIONS, QueueGuardExecution, read_queue_guard_result
+from ...uuid_identifiers import canonical_uuid_text
 from ..operations import SCHEDULER_ADMIN_PERMISSION
 
 READ_PERMISSION = 'training.scheduler.read'
@@ -126,8 +129,20 @@ def execute_approved_scheduler_operation(
     operation: str,
     args: dict[str, object],
     actor_context: object,
+    *,
+    execution: QueueGuardExecution | None = None,
 ) -> dict[str, object]:
     """审批通过后重放调度器管理写操作（重放前再次校验管理员身份）。"""
+    job_id = canonical_uuid_text(str(args.get('job_id') or ''))
+    if not job_id:
+        return {'success': False, 'error': 'missing_job_id'}
+    action = QUEUE_GUARD_ACTIONS.get(operation)
+    if action is None:
+        return {'success': False, 'error': f'unknown approved operation: {operation}'}
+    if execution is not None:
+        result = read_queue_guard_result(get_context().data, execution, action=action, job_id=job_id)
+        if result is not None:
+            return {'success': True, 'operation': operation, 'result': result}
     denied = _require_scheduler_admin(plugin, actor_context)
     if denied is not None:
         return denied
@@ -139,20 +154,16 @@ def execute_approved_scheduler_operation(
         api_queue_requeue,
     )
 
-    job_id = str(args.get('job_id') or '')
-    if not job_id:
-        return {'success': False, 'error': 'missing_job_id'}
+    kwargs = {"execution": execution} if execution is not None else {}
     if operation == 'training.requeue_job':
-        result = api_queue_requeue(actor, job_id=job_id)
+        result = api_queue_requeue(actor, job_id=job_id, **kwargs)
     elif operation == 'training.cancel_job':
-        result = api_queue_cancel(actor, job_id=job_id)
-    elif operation == 'training.adjust_job_priority':
+        result = api_queue_cancel(actor, job_id=job_id, **kwargs)
+    else:
         priority = args.get('priority')
         if type(priority) is not int or not -1000 <= priority <= 1000:
             return {'success': False, 'error': 'invalid_priority'}
-        result = api_queue_adjust_priority(actor, job_id=job_id, priority=priority)
-    else:
-        return {'success': False, 'error': f'unknown approved operation: {operation}'}
+        result = api_queue_adjust_priority(actor, job_id=job_id, priority=priority, **kwargs)
     return {'success': True, 'operation': operation, 'result': _jsonable(result)}
 
 

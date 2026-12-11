@@ -15,11 +15,16 @@ from __future__ import annotations
 import hashlib
 import json as _json
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from src.plugin_sdk import Log
+from src.plugin_sdk.errors import PluginError
 
+from ...uuid_identifiers import canonical_uuid_text
 from ..definitions import MODULE_ID
+
+if TYPE_CHECKING:
+    from ...scheduler.guard_execution import QueueGuardExecution
 
 
 def _call_core(api_name: str, /, **kwargs):
@@ -142,14 +147,14 @@ def _request_scheduler_approval(
     denied = _require_scheduler_admin(plugin, actor)
     if denied is not None:
         return denied
-    job_id = str(args.get("job_id") or "")
+    job_id = canonical_uuid_text(str(args.get("job_id") or ""))
     if not job_id:
         return {"success": False, "error": "missing_job_id"}
     if operation == "training.adjust_job_priority":
         priority = args.get("priority")
         if type(priority) is not int or not -1000 <= priority <= 1000:
             return {"success": False, "error": "invalid_argument", "detail": "priority 必须是 -1000..1000 的整数"}
-    return _request_approval(plugin, args, actor, operation, job_id)
+    return _request_approval(plugin, {**args, "job_id": job_id}, actor, operation, job_id)
 
 
 def _submit_job(plugin: Any, args: dict, actor: dict) -> dict:
@@ -583,6 +588,8 @@ def execute_approved_operation(
     operation: str,
     args: dict,
     actor: dict,
+    *,
+    queue_execution: QueueGuardExecution | None = None,
 ) -> dict:
     """审批通过后重放操作。
 
@@ -621,7 +628,11 @@ def execute_approved_operation(
         if operation in _SCHEDULER_ADMIN_OPERATIONS:
             from .scheduler import execute_approved_scheduler_operation
 
-            return execute_approved_scheduler_operation(plugin, operation, args, actor)
+            return execute_approved_scheduler_operation(
+                plugin, operation, args, actor, execution=queue_execution,
+            )
         return {"success": False, "error": f"unknown approved operation: {operation}"}
     except Exception as exc:
+        if queue_execution is not None and isinstance(exc, PluginError) and exc.retryable:
+            raise
         return _api_error(operation, exc)

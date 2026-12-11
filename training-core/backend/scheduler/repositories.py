@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -29,6 +30,8 @@ from src.plugin_sdk.data import (
     UpdateRecord,
 )
 from src.plugin_sdk.errors import PluginConflictError
+
+from .guard_execution import QueueGuardExecution, read_queue_guard_result, record_queue_guard_result
 from src.plugin_sdk.runtime import get_context
 from src.plugin_sdk.time import parse_datetime_value
 from src.plugin_sdk.workload import ALLOWED_RUNNER_KINDS
@@ -5516,11 +5519,27 @@ class SchedulerDataRepository:
                 priority=updated.priority,
             )
 
+    def execute_guard_queue_action(
+        self, *, job_id: str, action: str, execution: QueueGuardExecution,
+        apply: Callable[[DataTransaction], dict[str, object]],
+    ) -> dict[str, object]:
+        with self.__data.transaction() as transaction:
+            self._acquire_job_allocation_guard(transaction, job_id)
+            previous = read_queue_guard_result(transaction, execution, action=action, job_id=job_id)
+            if previous is not None:
+                return previous
+            result = apply(transaction)
+            record_queue_guard_result(
+                transaction, execution, action=action, job_id=job_id, result=result,
+            )
+            return result
+
     def adjust_queue_entry_priority(
         self,
         *,
         job_id: str,
         priority: int,
+        transaction: DataTransaction | None = None,
     ) -> QueuePriorityAdjustmentResult:
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
         priority_value = _strict_terminal_int(
@@ -5529,7 +5548,8 @@ class SchedulerDataRepository:
             minimum=-1_000,
             maximum=1_000,
         )
-        with self.__data.transaction() as transaction:
+        scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
+        with scope as transaction:
             repository = self._repository("QueueEntry", transaction)
             entry = self._terminal_queue_entry_by_job(repository, job_text)
             if entry is None:
@@ -5566,12 +5586,16 @@ class SchedulerDataRepository:
 
     def requeue_queue_entry(
         self, *, job_id: str, sync_job: Callable[[DataTransaction], None] | None = None,
+        transaction: DataTransaction | None = None,
     ) -> QueueRequeueResult:
         """原子释放未派发条目的活跃分配并重新入队。"""
 
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
-        with self.__data.transaction() as transaction:
-            self._acquire_job_allocation_guard(transaction, job_text)
+        scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
+        with scope as active:
+            if transaction is None:
+                self._acquire_job_allocation_guard(active, job_text)
+            transaction = active
             repository = self._repository("QueueEntry", transaction)
             allocations = self._repository("GpuAllocation", transaction)
             entry = self._terminal_queue_entry_by_job(repository, job_text)
@@ -6198,7 +6222,9 @@ class SchedulerDataRepository:
             released_allocations=released,
         )
 
-    def cancel_queue_entry(self, *, job_id: str) -> QueueCancellationResult:
+    def cancel_queue_entry(
+        self, *, job_id: str, transaction: DataTransaction | None = None,
+    ) -> QueueCancellationResult:
         """原子取消一个队列条目，并返回提交后的明确副作用意图。
 
         已派发且仍持有活跃 GPU 的任务不能提前释放资源：它保持 dispatched，
@@ -6206,8 +6232,11 @@ class SchedulerDataRepository:
         分配并标记 done，随后由上层提交后结算预算。
         """
         job_text = _strict_terminal_identity(job_id, field_name="job_id")
-        with self.__data.transaction() as transaction:
-            self._acquire_job_allocation_guard(transaction, job_text)
+        scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
+        with scope as active:
+            if transaction is None:
+                self._acquire_job_allocation_guard(active, job_text)
+            transaction = active
             queues = self._repository("QueueEntry", transaction)
             allocations = self._repository("GpuAllocation", transaction)
             entry = self._terminal_queue_entry_by_job(queues, job_text)

@@ -8,7 +8,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from src.plugin_sdk import guard, get_plugin
+from src.plugin_sdk.errors import PluginError
 
+from ..scheduler.guard_execution import QUEUE_GUARD_ACTIONS, QueueGuardExecution
 from .adapters.training_write import execute_approved_operation
 
 
@@ -20,24 +22,37 @@ def _context(ctx: guard.ExecuteContext) -> dict[str, object]:
 
 def _execute(ctx: guard.ExecuteContext, operation: str) -> guard.ExecuteResult:
     """执行一条已批准的 Agent 写操作。"""
+    scheduler_execution: dict[str, QueueGuardExecution] = {}
     try:
         plugin = get_plugin("training-core")
         context = _context(ctx)
         args = context.get("args")
         actor = context.get("actor_context")
-        if not isinstance(actor, Mapping) or type(ctx.actor_user_id) is not int or actor.get("user_id") != ctx.actor_user_id:
+        if (
+            not isinstance(actor, Mapping)
+            or type(actor.get("user_id")) is not int
+            or type(ctx.actor_user_id) is not int
+            or actor["user_id"] != ctx.actor_user_id
+        ):
             return guard.ExecuteResult(
                 ok=False,
                 status="failed",
                 detail={"error": "approved_actor_mismatch"},
+            )
+        if operation in QUEUE_GUARD_ACTIONS:
+            scheduler_execution["queue_execution"] = QueueGuardExecution(
+                ctx.idempotency_key, ctx.payload_hash, ctx.actor_user_id,
             )
         result = execute_approved_operation(
             plugin,
             operation,
             dict(args) if isinstance(args, Mapping) else {},
             dict(actor),
+            **scheduler_execution,
         )
     except Exception as exc:
+        if scheduler_execution and isinstance(exc, PluginError) and exc.retryable:
+            raise
         return guard.ExecuteResult(
             ok=False,
             status="failed",

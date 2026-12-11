@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -11,6 +12,7 @@ from src.plugin_sdk.data import (
     DataClient,
     DataFilter,
     DataQuery,
+    DataTransaction,
     PageDTO,
     RecordDTO,
     RecordKey,
@@ -82,14 +84,21 @@ class CancellationUnitOfWork:
     def inspect(self, job_id: str) -> RecordDTO:
         return self._job(self.__data.repository("TrainingJob"), job_id)
 
-    def cancel(self, job_id: str, *, actor_user_id: int, now: datetime) -> CancellationResult:
+    def cancel(
+        self, job_id: str, *, actor_user_id: int, now: datetime,
+        transaction: DataTransaction | None = None,
+    ) -> CancellationResult:
         if type(actor_user_id) is not int or actor_user_id < 0:
             raise ValidationError("取消用户无效")
         if type(now) is not datetime or now.tzinfo is None:
             raise ValidationError("取消时间必须包含时区")
         try:
-            return self._cancel_once(job_id, actor_user_id=actor_user_id, now=now)
+            return self._cancel_once(
+                job_id, actor_user_id=actor_user_id, now=now, transaction=transaction,
+            )
         except PluginConflictError:
+            if transaction is not None:
+                raise
             replay = self.inspect(job_id)
             if str(replay.fields["state"]) in JobState.TERMINAL:
                 return CancellationResult(
@@ -101,8 +110,10 @@ class CancellationUnitOfWork:
 
     def _cancel_once(
         self, job_id: str, *, actor_user_id: int, now: datetime,
+        transaction: DataTransaction | None = None,
     ) -> CancellationResult:
-        with self.__data.transaction() as transaction:
+        scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
+        with scope as transaction:
             jobs = transaction.repository("TrainingJob")
             job = self._job(jobs, job_id)
             fields = job.fields

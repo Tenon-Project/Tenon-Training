@@ -101,12 +101,15 @@ def test_executor_fails_closed_when_plugin_unavailable(monkeypatch):
     ("adjust_job_priority", "api_queue_adjust_priority", {"priority": 10}),
 ])
 def test_scheduler_executor_rechecks_requester(operation, api_name, options, monkeypatch):
+    from backend.agent_optimizer.adapters import scheduler
     from backend.scheduler.services import plugin_apis_v3
 
     handlers = _handlers()
     plugin = MagicMock()
     plugin.host_check_user_permission.side_effect = [True, False]
     monkeypatch.setattr(handlers, "get_plugin", lambda plugin_id: plugin)
+    monkeypatch.setattr(scheduler, "get_context", MagicMock())
+    monkeypatch.setattr(scheduler, "read_queue_guard_result", lambda *args, **kwargs: None)
     api = MagicMock(return_value={"state": "updated"})
     monkeypatch.setattr(plugin_apis_v3, api_name, api)
 

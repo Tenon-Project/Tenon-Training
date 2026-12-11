@@ -8,6 +8,13 @@ mappings:
       - plugins/training-core/backend/agent_optimizer/operations.py
     attack_types: [privilege_escalation, idor, authorization, replay, validation]
     matrix_refs: [training_agent.approval_gated_resource_writes]
+  - test_id: plugins.training-core.tests.security.test_scheduler_guard_crash_replay
+    surfaces: [plugin, worker, authorization, database]
+    entrypoints:
+      - plugins/training-core/backend/agent_optimizer/guard_handlers.py
+      - plugins/training-core/backend/scheduler/guard_execution.py
+    attack_types: [replay, race_condition, recovery]
+    matrix_refs: [training_agent.approval_gated_resource_writes]
   - test_id: plugins.training-core.tests.agent_optimizer.test_scheduler_tools
     surfaces: [plugin, api, authorization]
     entrypoints:
