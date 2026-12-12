@@ -670,6 +670,7 @@ def api_job_update_state(
     exit_code=None,
     started_at_ts=None,
     finished_at_ts=None,
+    transaction=None,
 ):
     caller = effective_service_caller(actor_context)
     result = update_state(
@@ -687,6 +688,7 @@ def api_job_update_state(
         exit_code=exit_code,
         started_at_ts=started_at_ts,
         finished_at_ts=finished_at_ts,
+        transaction=transaction,
     )
     return _to_plain(result)
 

@@ -1526,6 +1526,15 @@ def _projection(
         raise TrainingJobDataContractViolation(
             "TrainingJob 派发绑定投影违反严格数据契约"
         )
+    # prepared 重放不写行，行内 state_changed_at 仍是首次 ensure 的旧时间戳；
+    # 派发失败补偿后队列条目重新领取会推进 transitioned_at（进而改变
+    # dispatch_id/exec_handle），若响应回显行内旧值，调度器侧的严格等值校验
+    # 每轮必失败，任务永久卡死在 allocating（实测三任务死锁且无任何日志）。
+    # 与 dispatch_id/exec_handle_id 的既有重放收敛口径一致：回显本次绑定
+    # 的时间戳，行值由 commit 阶段以同一 binding 时间戳落库对齐。
+    state_changed_at = (
+        request.transitioned_at if prepared_replay else record.state_changed_at
+    )
     return TrainingJobDispatchProjection(
         job_id=record.job_id,
         project_id=record.project_id,
@@ -1538,7 +1547,7 @@ def _projection(
         exec_handle_id=request.exec_handle_id,
         node_uuid=request.node_uuid,
         allocation_ids=request.allocation_ids,
-        state_changed_at=record.state_changed_at,
+        state_changed_at=state_changed_at,
         submitted_by_user_id=record.submitted_by_user_id,
     )
 

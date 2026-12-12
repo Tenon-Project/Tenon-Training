@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from unicodedata import category as unicode_category
 
 from src.plugin_sdk import Log
+from src.plugin_sdk.data import DataTransaction
 from src.plugin_sdk.runner_dispatch import (
     RunnerDispatchCompensatedError,
     RunnerDispatchInProgressError,
@@ -174,10 +175,28 @@ def _schedule_compensated_retry(
         是否已成功安排重试，或已可靠地将任务收敛为失败终态。
     """
     try:
+        def _reset_job_execution(active_transaction: DataTransaction) -> None:
+            # 补偿重试必须是完整 requeue：条目重新领取会推进派发 epoch
+            # （新 dispatch_id/执行句柄/时间戳），任务行若保留旧执行绑定，
+            # 下一轮 ensure 与 Runner prepare 的句柄比对必然冲突，任务会
+            # 永久卡在 allocating（实测三任务死锁且无任何日志）。与管理面
+            # requeue 的 sync_job 同语义，且必须与条目退回 waiting 同事务。
+            deliver_core("training.job.update_state", {
+                "actor_context": {"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
+                "job_id": job_id,
+                "new_state": "queued",
+                "runner_exec_handle": "",
+                "runner_kind": "",
+                "assigned_node_uuids": (),
+                "assigned_gpu_alloc_ids": (),
+                "transaction": active_transaction,
+            })
+
         outcome = repository.retry_compensated_queue_entry(
             job_id=job_id,
             error_message=f"{type(exc).__name__}: {exc}",
             retry_limit=_COMPENSATED_RETRY_LIMIT,
+            sync_job=_reset_job_execution,
         )
     except Exception as retry_exc:
         Log.error(
@@ -1041,7 +1060,15 @@ def deliver_prepared_single_entries(
                 callback_request=ensure_callback_request,
                 operation="ensure",
             )
-        except Exception:
+        except Exception as exc:
+            # core ensure 异常此前被静默吞掉：任务卡死在 allocating 时
+            # 没有任何日志可定位（实测三次派发失败后每 tick 重试、
+            # 无告警无痕迹）。与其余 delivery 阶段保持同口径留痕。
+            _log_delivery_exception(
+                phase="core_ensure",
+                job_id=prepared.job_id,
+                exc=exc,
+            )
             results.append(SchedulerDeliveryItem(
                 prepared.entry_id,
                 prepared.job_id,
@@ -1169,7 +1196,12 @@ def deliver_prepared_single_entries(
                     )
                     if _rebuild_receipt(committed_receipt) != receipt:
                         raise ValueError("core commit 前 Runner 回执重建不一致")
-                except Exception:
+                except Exception as exc:
+                    _log_delivery_exception(
+                        phase="core_commit",
+                        job_id=prepared.job_id,
+                        exc=exc,
+                    )
                     results.append(SchedulerDeliveryItem(
                         prepared.entry_id,
                         prepared.job_id,

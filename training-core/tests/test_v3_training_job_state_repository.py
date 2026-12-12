@@ -384,9 +384,23 @@ def test_ensure_after_core_prepare_replays_without_runner_or_outbox_access(
 
     assert replayed.phase == "prepared"
     assert replayed.replayed is True
-    assert replayed.job == prepared.job
     assert replayed.job.version == request.expected_job_version + 1
-    assert replayed.job.state_changed_at == request.transitioned_at
+    # 重放响应回显本次绑定的时间戳（调度器侧按请求 epoch 严格校验）。
+    # delta>0 即补偿重试形态：条目重新领取推进 ts，若回显行内旧值，
+    # 调度器校验每轮必失败，任务永久卡 allocating（实测三任务死锁）。
+    # 行本身不重写——下方数据操作序列断言（无 update）守护该目标。
+    assert replayed.job.state_changed_at == replay_request.transitioned_at
+    assert (
+        replayed.job.job_id,
+        replayed.job.dispatch_id,
+        replayed.job.exec_handle_id,
+        replayed.job.allocation_ids,
+    ) == (
+        prepared.job.job_id,
+        prepared.job.dispatch_id,
+        prepared.job.exec_handle_id,
+        prepared.job.allocation_ids,
+    )
     assert _data_operation_names(host, start) == [
         "data:_transaction:begin",
         "data:TrainingJob:list",
@@ -2032,6 +2046,12 @@ def test_prepared_replay_with_new_dispatch_id_commits_and_persists_the_new_handl
 
     replayed = service.ensure_dispatch(drifted)
     assert replayed.replayed is True
+    # 补偿重试回归：条目重新领取后绑定推进（新 dispatch_id/句柄/时间戳），
+    # prepared 重放必须回显本次绑定的时间戳；若回显行内首次 ensure 的旧值，
+    # 调度器侧按请求 epoch 的严格校验每轮必失败，任务永久卡 allocating
+    # （实测三任务死锁且无任何日志）。
+    assert replayed.job.state_changed_at == drifted.transitioned_at
+    assert replayed.job.exec_handle_id == second_handle
     committed = service.commit_dispatch(drifted)
 
     assert committed.replayed is False

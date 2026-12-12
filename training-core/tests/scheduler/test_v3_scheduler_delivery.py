@@ -149,6 +149,10 @@ def _core_result(
 
 
 def _deliver_core(api_name: str, payload: dict[str, object]) -> object:
+    if api_name == "training.job.update_state":
+        # 补偿重试 sync_job 的 requeue 载荷没有 ensure/commit 的
+        # project_id/expected_job_version 字段，这里仅确认调用并返回。
+        return {}
     return _core_result(
         payload,
         phase="prepared" if api_name.endswith("ensure.v3") else "committed",
@@ -495,6 +499,68 @@ def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     assert state_call["failure_type"] == "dispatch_retry_exhausted"
     assert settlement_call["outcome"] == "failed"
     assert settlement_call["actual_gpu_hours"] == "0"
+
+
+def test_v3_delivery_compensated_retry_resets_job_in_queue_transaction() -> None:
+    """补偿重试必须在条目退回 waiting 的同一事务内完整 requeue 任务。
+
+    条目重新领取会推进派发 epoch（新 dispatch_id/执行句柄/时间戳），任务行若
+    保留旧执行绑定，下一轮 ensure 的严格响应校验与 Runner prepare 的句柄
+    比对必然冲突，任务永久卡在 allocating（实测三任务死锁且无任何日志）。
+    语义与管理面 requeue 的 sync_job 一致：queued + 清空执行绑定。
+    """
+    from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+    from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
+    from src.plugin_sdk.data import DataTransaction
+    from src.plugin_sdk.runner_dispatch import RunnerDispatchCompensatedError
+
+    _host, repository, _candidate, outcome, batch = _prepared_batch()
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def call_training_core(api_name: str, payload=None, **kwargs) -> object:
+        if api_name.endswith("ensure.v3"):
+            return _core_result(payload, phase="prepared")
+        assert payload is None
+        if api_name == "training.job.update_state":
+            transaction = kwargs.pop("transaction")
+            assert type(transaction) is DataTransaction
+            # 必须与条目退回 waiting 同事务：回调执行时条目已是 waiting
+            current = repository.get_queue_entry_by_job(outcome.job_id)
+            calls.append((api_name, dict(kwargs, entry_state=current.state)))
+            return {}
+        calls.append((api_name, dict(kwargs)))
+        return {}
+
+    adapter = SchedulerHostAdapterV3(
+        _host, repository, call_training_core=call_training_core,
+    )
+
+    def deliver_runner(*_args):
+        raise RunnerDispatchCompensatedError("runner could not start")
+
+    result = deliver_prepared_single_entries(
+        batch,
+        repository,
+        build_envelope=_build_envelope,
+        deliver_core=adapter.deliver_core,
+        deliver_runner=deliver_runner,
+    )
+
+    assert result.items[0].status == "compensated"
+    queue_entry = repository.get_queue_entry_by_job(outcome.job_id)
+    assert queue_entry.state == "waiting"
+    # 与耗尽路径不同：重试保留 attempts 计数，供后续重新领取继续累加
+    assert queue_entry.attempts == 1
+    reset_calls = [payload for name, payload in calls if name == "training.job.update_state"]
+    assert len(reset_calls) == 1
+    payload = reset_calls[0]
+    assert payload["new_state"] == "queued"
+    assert payload["runner_exec_handle"] == ""
+    assert payload["runner_kind"] == ""
+    assert payload["assigned_node_uuids"] == ()
+    assert payload["assigned_gpu_alloc_ids"] == ()
+    assert payload["entry_state"] == "waiting"
+    assert "training.budget.settle" not in [name for name, _ in calls]
 
 
 def test_v3_delivery_wrapped_compensated_error_releases_gpu_reservation() -> None:
@@ -1840,6 +1906,7 @@ def test_v3_delivery_source_and_live_v2_boundary() -> None:
         "datetime",
             "unicodedata",
             "src.plugin_sdk",
+            "src.plugin_sdk.data",
             "src.plugin_sdk.runner_dispatch",
         "src.plugin_sdk.workload",
         "repositories",

@@ -600,3 +600,67 @@ def test_get_job_cross_project_denied():
 
     with pytest.raises(IDORError):
         get_job(F.actor(513), result.job_id)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_api_job_update_state_joins_caller_transaction():
+    """inprocess_api 入口必须透传调用方数据事务，且回滚语义随外层事务。
+
+    调度器补偿重试的 sync_job 经 deliver_core → call_core_api 链以
+    ``transaction=`` 参数加入队列条目事务；此前 ``api_job_update_state``
+    没有该参数，真实调用直接 TypeError（旧单测用假 call_training_core
+    掩盖了断链）。
+    """
+    F.make_user_pool(user_id=604, total=None)
+    project = F.make_project(owner_user_id=604, pool_total='100')
+    exp = F.make_experiment(project_id=project.id)
+    env = F.make_env_preset_version(project_id=project.id)
+    from backend import _get_plugin
+    from backend.services.job_query import api_job_update_state, get_job, update_state
+
+    spec = F.make_job_spec(project_id=project.id, experiment_id=exp.id, env_version_id=env.id)
+    from backend.services.submission import SubmissionService
+    job_id = SubmissionService.submit(F.actor(604), spec).job_id
+
+    # 真实补偿重试前状态：allocating 且已绑定执行句柄
+    update_state(
+        caller_plugin_id='training-scheduler', job_id=job_id, new_state='allocating',
+        runner_exec_handle='dispatch-h1', runner_kind='venv',
+        assigned_node_uuids=('node-x',),
+    )
+    actor_context = {'user_id': 0, 'service_caller_plugin_id': 'training-scheduler'}
+    data = _get_plugin().ctx.data
+
+    # 提交路径：同事务写入，commit 后落库
+    with data.transaction() as transaction:
+        result = api_job_update_state(
+            actor_context=actor_context, job_id=job_id, new_state='queued',
+            runner_exec_handle='', runner_kind='',
+            assigned_node_uuids=(), assigned_gpu_alloc_ids=(),
+            transaction=transaction,
+        )
+    assert result['state'] == 'queued'
+    # 清空执行绑定：DTO 把空句柄归一为 None
+    assert not result['runner_exec_handle']
+    assert not result['runner_kind']
+    committed = get_job(F.actor(604), job_id)
+    assert committed.state == 'queued' and not committed.runner_exec_handle
+
+    # 回滚路径：外层事务失败时任务行不得残留半 requeue 状态
+    update_state(
+        caller_plugin_id='training-scheduler', job_id=job_id, new_state='allocating',
+        runner_exec_handle='dispatch-h2', runner_kind='venv',
+        assigned_node_uuids=('node-x',),
+    )
+    with pytest.raises(RuntimeError, match='simulate'):
+        with data.transaction() as transaction:
+            api_job_update_state(
+                actor_context=actor_context, job_id=job_id, new_state='queued',
+                runner_exec_handle='', runner_kind='',
+                assigned_node_uuids=(), assigned_gpu_alloc_ids=(),
+                transaction=transaction,
+            )
+            raise RuntimeError('simulate outer transaction failure')
+    rolled_back = get_job(F.actor(604), job_id)
+    assert rolled_back.state == 'allocating'
+    assert rolled_back.runner_exec_handle == 'dispatch-h2'

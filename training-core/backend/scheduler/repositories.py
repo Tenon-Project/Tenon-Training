@@ -5658,6 +5658,7 @@ class SchedulerDataRepository:
         job_id: str,
         error_message: str,
         retry_limit: int,
+        sync_job: Callable[[DataTransaction], None] | None = None,
     ) -> dict[str, object]:
         """把已补偿的派发失败条目退回等待队列或判定为耗尽。
 
@@ -5666,10 +5667,17 @@ class SchedulerDataRepository:
         退回等待时保留并递增 ``attempts``，让下一轮重新领取能继续计数；一旦
         达到 *retry_limit* 就不再退回，交由调用方按 ``uncertain`` 处理。
 
+        退回等待时必须通过 ``sync_job`` 在同一事务内把任务执行绑定重置为
+        queued（清执行句柄/Runner/节点/分配）：条目重新领取会推进派发
+        epoch（新 dispatch_id/句柄/时间戳），任务行若保留旧绑定，下一轮
+        ensure 与 Runner prepare 的句柄比对必然冲突，任务永久卡在
+        allocating（实测三任务死锁）。语义与管理面 requeue 的 sync_job 一致。
+
         Args:
             job_id: 目标任务 ID。
             error_message: 本次补偿失败原因，写入条目可诊断字段。
             retry_limit: 允许的最大补偿重试次数。
+            sync_job: 同事务内的任务状态同步回调（core 侧执行绑定重置）。
 
         Returns:
             含 ``retried``、``attempts``、``terminal`` 的结果字典。
@@ -5722,6 +5730,8 @@ class SchedulerDataRepository:
             )
             if committed.state != "waiting" or committed.attempts != entry.attempts:
                 raise ValueError("队列补偿重试更新结果无效")
+            if sync_job is not None:
+                sync_job(transaction)
         return {
             "retried": True,
             "attempts": committed.attempts,
