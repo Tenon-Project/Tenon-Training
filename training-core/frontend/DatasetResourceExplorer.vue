@@ -243,8 +243,17 @@ function backToDatasetDetail(): void {
   void router.push(datasetDetailRoute.value)
 }
 const branchItems = computed(() => branches.value.map(branch => ({ id: branch.id, title: branch.name })))
+const defaultBranchId = computed(() => String(
+  dataset.value?.default_branch?.id
+    || branches.value.find(branch => branch.name === 'main')?.id
+    || '',
+))
+// Web 直传版本不绑定分支（branch_id 为空），归入默认分支展示，
+// 否则资源页版本下拉对 Web 上传数据集永远为空（E47）。
 const scopedVersions = computed(() => selectedBranchId.value
-  ? versions.value.filter(version => sameId(String(version.branch_id || ''), selectedBranchId.value))
+  ? versions.value.filter(version => version.branch_id
+    ? sameId(String(version.branch_id), selectedBranchId.value)
+    : sameId(selectedBranchId.value, defaultBranchId.value))
   : versions.value)
 const versionItems = computed(() => scopedVersions.value.map(v => ({
   id: String(v.id),
