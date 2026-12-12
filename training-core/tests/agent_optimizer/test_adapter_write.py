@@ -281,6 +281,216 @@ class TestSubmitJobApprovalGate:
         assert captured["actor_context"]["user_id"] == 1
 
 
+class TestSubmitJobPriorityNormalization:
+    """Agent 工具 priority 暴露 low/normal/high 档位，后端 JobSpec 需要 int。
+
+    回归：LLM 照 schema 传 "normal" 曾让 api_job_submit 的 int() 抛
+    ValueError，任务静默创建失败（E68）。归一收口在 _do_submit_job，
+    同时覆盖直连与审批重放两条路径。
+    """
+
+    def _auto_args(self, **extra):
+        base = {
+            "project_id": "proj-10", "name": "test",
+            "estimated_gpu_hours": 3.0, "experiment_id": "exp-1",
+        }
+        base.update(extra)
+        return base
+
+    def _auto_side_effects(self):
+        return [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},
+            {"id": "job-prio", "name": "test"},
+        ]
+
+    def _submit_kwargs(self, mock_plugin):
+        return mock_plugin.call_plugin_api.call_args_list[2][1]
+
+    def test_tier_normal_maps_to_zero(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        result = execute_write_operation(
+            "training.submit_job", self._auto_args(priority="normal"), actor, mock_plugin)
+        assert result["success"] is True
+        assert self._submit_kwargs(mock_plugin)["priority"] == 0
+
+    def test_tier_high_maps_to_1000(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority="high"), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == 1000
+
+    def test_tier_low_maps_to_minus_1000(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority="low"), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == -1000
+
+    def test_tier_is_case_insensitive(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority="HIGH"), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == 1000
+
+    def test_int_passthrough(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority=500), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == 500
+
+    def test_int_string_parsed(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority="250"), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == 250
+
+    def test_int_clamped_to_max(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority=99999), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == 1000
+
+    def test_int_clamped_to_min(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority=-99999), actor, mock_plugin)
+        assert self._submit_kwargs(mock_plugin)["priority"] == -1000
+
+    def test_none_dropped_from_submit(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._auto_side_effects()
+        execute_write_operation(
+            "training.submit_job", self._auto_args(priority=None), actor, mock_plugin)
+        assert "priority" not in self._submit_kwargs(mock_plugin)
+
+    def test_invalid_string_rejected_before_submit(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},
+        ]
+        result = execute_write_operation(
+            "training.submit_job", self._auto_args(priority="urgent"), actor, mock_plugin)
+        assert result["success"] is False
+        assert result["error"] == "invalid_argument"
+        # 未到达 training.job.submit，仅 project.get + budget 两次
+        assert len(mock_plugin.call_plugin_api.call_args_list) == 2
+
+    def test_bool_rejected(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},
+        ]
+        result = execute_write_operation(
+            "training.submit_job", self._auto_args(priority=True), actor, mock_plugin)
+        assert result["success"] is False
+        assert result["error"] == "invalid_argument"
+
+    def test_replay_path_also_normalizes(self, mock_plugin, actor):
+        """审批重放路径（execute_approved_operation）同样归一 priority。"""
+        mock_plugin.call_plugin_api.side_effect = [{"id": "job-replay"}]
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "experiment_id": "exp-1",
+             "priority": "normal"},
+            actor,
+        )
+        assert result["success"] is True
+        # 无 estimated_gpu_hours → 跳过预算复查，仅 1 次 submit 调用
+        assert mock_plugin.call_plugin_api.call_args_list[0][1]["priority"] == 0
+
+
+class TestSubmitJobIdempotencyKey:
+    """后端 JobSpec.idempotency_key 必填且唯一。
+
+    回归（E69）：Agent 提交路径此前从不给 JobSpec 设幂等键，审批执行到
+    submission_v3 时抛「idempotency_key 必填」静默失败。现由适配器注入：
+    LLM 显式键优先，否则按提交身份确定性派生，保证审批重放幂等收敛。
+    """
+
+    def _auto_args(self, **extra):
+        base = {
+            "project_id": "proj-10", "name": "test",
+            "estimated_gpu_hours": 3.0, "experiment_id": "exp-1",
+            "config": {"entrypoint": "train.py"},
+        }
+        base.update(extra)
+        return base
+
+    def _side_effects(self):
+        return [
+            {"id": "proj-10", "agent_auto_approve_threshold_gpu_hours": "5.0"},
+            {"pool_remaining_gpu_hours": "100.0"},
+            {"id": "job-idem"},
+        ]
+
+    def _submit_config(self, mock_plugin):
+        return mock_plugin.call_plugin_api.call_args_list[2][1]["config"]
+
+    def test_derived_key_injected_into_config(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._side_effects()
+        result = execute_write_operation(
+            "training.submit_job", self._auto_args(), actor, mock_plugin)
+        assert result["success"] is True
+        key = self._submit_config(mock_plugin)["idempotency_key"]
+        assert key.startswith("agent-sub:")
+        assert 1 <= len(key) <= 128
+
+    def test_derived_key_is_stable_for_same_submission(self, mock_plugin, actor):
+        """同一逻辑提交（含审批重放）派生同一键 → 幂等收敛。"""
+        from backend.agent_optimizer.adapters.training_write import _derive_idempotency_key
+        args = self._auto_args()
+        assert _derive_idempotency_key(args, actor) == _derive_idempotency_key(args, actor)
+
+    def test_derived_key_differs_for_different_name(self, mock_plugin, actor):
+        from backend.agent_optimizer.adapters.training_write import _derive_idempotency_key
+        a = self._auto_args(name="job-a")
+        b = self._auto_args(name="job-b")
+        assert _derive_idempotency_key(a, actor) != _derive_idempotency_key(b, actor)
+
+    def test_derived_key_differs_for_different_user(self, mock_plugin, actor):
+        from backend.agent_optimizer.adapters.training_write import _derive_idempotency_key
+        args = self._auto_args()
+        other = {**actor, "user_id": 99}
+        assert _derive_idempotency_key(args, actor) != _derive_idempotency_key(args, other)
+
+    def test_explicit_top_level_key_preferred(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._side_effects()
+        execute_write_operation(
+            "training.submit_job",
+            self._auto_args(idempotency_key="my-client-key-123"), actor, mock_plugin)
+        assert self._submit_config(mock_plugin)["idempotency_key"] == "my-client-key-123"
+
+    def test_explicit_config_key_preferred(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._side_effects()
+        execute_write_operation(
+            "training.submit_job",
+            self._auto_args(config={"entrypoint": "t.py", "idempotency_key": "cfg-key-xyz"}),
+            actor, mock_plugin)
+        assert self._submit_config(mock_plugin)["idempotency_key"] == "cfg-key-xyz"
+
+    def test_config_created_when_absent(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = self._side_effects()
+        args = self._auto_args()
+        del args["config"]
+        result = execute_write_operation(
+            "training.submit_job", args, actor, mock_plugin)
+        assert result["success"] is True
+        assert "idempotency_key" in self._submit_config(mock_plugin)
+
+    def test_replay_path_injects_key(self, mock_plugin, actor):
+        mock_plugin.call_plugin_api.side_effect = [{"id": "job-replay"}]
+        result = execute_approved_operation(
+            mock_plugin,
+            "training.submit_job",
+            {"project_id": "proj-10", "name": "test", "experiment_id": "exp-1",
+             "config": {"entrypoint": "t.py"}},
+            actor,
+        )
+        assert result["success"] is True
+        cfg = mock_plugin.call_plugin_api.call_args_list[0][1]["config"]
+        assert cfg["idempotency_key"].startswith("agent-sub:")
+
+
 class TestKillJobAutoApprove:
     def test_auto_approve_when_agent_submitted_by_same_user(self, mock_plugin, actor):
         # 项目访问校验通过

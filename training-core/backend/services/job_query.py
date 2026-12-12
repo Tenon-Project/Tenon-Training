@@ -1071,6 +1071,7 @@ def api_job_submit(
     spec = JobSpec(
         project_id=str(project_id),
         experiment_id=str(experiment_id) if experiment_id else '',
+        name=str(name or '').strip()[:200],
         env_preset_version_id=str(cfg.get('env_preset_version_id', '')),
         dataset_version_ids=tuple(cfg.get('dataset_version_ids', [])),
         entrypoint=str(cfg.get('entrypoint', name or 'train')),

@@ -272,7 +272,8 @@ def _submit_job() -> dict[str, object]:
                 },
                 "priority": {
                     "type": "string",
-                    "description": "优先级：low, normal, high",
+                    "enum": ["low", "normal", "high"],
+                    "description": "优先级档位：low（最低）、normal（默认）、high（最高），缺省按 normal",
                 },
                 "tags": {
                     "type": "array",

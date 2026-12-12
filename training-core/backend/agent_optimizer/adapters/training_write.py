@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json as _json
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, TYPE_CHECKING
 
@@ -86,6 +87,77 @@ def _to_decimal(value) -> Decimal | None:
         return Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return None
+
+
+# Agent 工具 schema 向 LLM 暴露 priority 为语义档位 low/normal/high，但后端
+# JobSpec.priority 是 int（默认 0，队列按 desc 出队，HTTP 契约区间 -1000..1000）。
+# 本适配器负责把语义档位映射为有界 int，避免 LLM 照 schema 传 "normal" 直接
+# 进入 api_job_submit 的 int() 而抛 ValueError 导致任务静默创建失败。
+_PRIORITY_TIER_TO_INT = {
+    "low": -1000,
+    "normal": 0,
+    "high": 1000,
+}
+_PRIORITY_MIN = -1000
+_PRIORITY_MAX = 1000
+
+
+def _normalize_priority(value: Any) -> int | None:
+    """将 Agent 语义优先级归一为有界 int，缺失时返回 None。
+
+    - int：原样保留并夹到 [-1000, 1000]
+    - 整值 float：取整后夹取
+    - str：low/normal/high（大小写不敏感）映射固定档位；否则按整数串解析
+    - 其它类型或无法解析：抛 ValueError（调用方转为 invalid_argument）
+
+    布尔是 int 的子类但语义非法，显式拒绝。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("priority 必须是整数或 low/normal/high")
+    if isinstance(value, int):
+        prio = value
+    elif isinstance(value, float) and value.is_integer():
+        prio = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        lowered = text.lower()
+        if lowered in _PRIORITY_TIER_TO_INT:
+            prio = _PRIORITY_TIER_TO_INT[lowered]
+        else:
+            try:
+                prio = int(text)
+            except ValueError:
+                raise ValueError("priority 必须是整数或 low/normal/high") from None
+    else:
+        raise ValueError("priority 必须是整数或 low/normal/high")
+    return max(_PRIORITY_MIN, min(_PRIORITY_MAX, prio))
+
+
+def _derive_idempotency_key(args: dict, actor: dict) -> str:
+    """为 Agent 提交派生稳定幂等键（≤128 字符）。
+
+    后端 JobSpec.idempotency_key 必填且唯一（幂等去重键）：同一键 + 同项目 +
+    同提交者 + 同提交指纹 → 返回既有任务（replayed），不会重复建任务。
+    审批重放由 Guard outbox at-least-once 驱动，若每次重放都生成新键就会重复建
+    任务，故此处按提交身份（项目/实验/名称/配置/归一后优先级/用户）确定性派生：
+    同一逻辑提交及其重试得到同一键 → 幂等收敛；内容不同则键不同、互不影响。
+    """
+    user_id = (actor or {}).get("user_id")
+    canonical = {
+        "project_id": args.get("project_id"),
+        "experiment_id": args.get("experiment_id"),
+        "name": args.get("name"),
+        "config": args.get("config"),
+        "priority": _normalize_priority(args.get("priority")),
+        "user_id": user_id,
+    }
+    encoded = _json.dumps(canonical, sort_keys=True, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    # "agent-sub:" 10 + user_id 至多 16 + ":" 1 + 44 = ≤71，远小于 128 上限。
+    return f"agent-sub:{user_id}:{digest[:44]}"
 
 
 def _require_project_access(plugin: Any, actor: dict, project_id: str) -> None:
@@ -235,6 +307,26 @@ def _do_submit_job(plugin: Any, args: dict, actor: dict) -> dict:
                 "estimated_gpu_hours", "priority", "tags"):
         if key in args:
             kwargs[key] = args[key]
+    # priority 归一：schema 暴露 low/normal/high，后端 JobSpec 需要 int。
+    # 在此收口同时覆盖直连与审批重放两条路径；非法值直接拒绝而非透传给 int()。
+    if "priority" in kwargs:
+        try:
+            normalized = _normalize_priority(kwargs["priority"])
+        except ValueError as exc:
+            return {"success": False, "error": "invalid_argument", "detail": str(exc)}
+        if normalized is None:
+            del kwargs["priority"]
+        else:
+            kwargs["priority"] = normalized
+    # idempotency_key 注入：后端 JobSpec 必填且唯一（幂等去重键）。
+    # LLM 显式提供的键（顶层参数或 config 内）优先；否则按提交身份确定性派生，
+    # 保证审批重放（outbox at-least-once 重试）幂等收敛、不重复建任务。
+    config = kwargs.get("config")
+    if not isinstance(config, dict):
+        config = dict(config) if isinstance(config, Mapping) else {}
+    explicit_key = str(args.get("idempotency_key") or config.get("idempotency_key") or "").strip()
+    config["idempotency_key"] = explicit_key or _derive_idempotency_key(args, actor)
+    kwargs["config"] = config
     kwargs["submitted_via"] = "agent"
     kwargs["submitted_by_user_id"] = actor.get("user_id")
 
