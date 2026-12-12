@@ -233,6 +233,8 @@
         "terminal": "Terminal command",
         "command": "SFTP command",
         "unavailableReasons": {
+          "preparingAssets": "Preparing the SFTP service. Try again shortly.",
+          "assetDownloadFailed": "The SFTP service could not download its components. Contact an administrator.",
           "disabled": "SFTP upload is disabled",
           "s3NotConfigured": "Object storage is not configured, so SFTP upload is unavailable",
           "s3Degraded": "Object storage is temporarily unavailable. Try again later",
@@ -1735,6 +1737,7 @@
       "summaryCpu": "CPU · single node · up to {runtime}"
     },
     "experimentDetail": {
+      "notStarted": "Not started",
       "eyebrow": "Experiment",
       "breadcrumbs": {
         "ariaLabel": "Experiment hierarchy",
@@ -2028,7 +2031,8 @@
         "emptyText": "Dataset creation or updates will appear here."
       },
       "errors": {
-        "load": "Failed to load datasets. Try again later."
+        "load": "Failed to load datasets. Try again later.",
+        "forbidden": "You don't have permission to access datasets in this project."
       },
       "confirm": {
         "delete": "Deleting dataset \"{name}\" requires approval. Submit the request?"
@@ -2055,6 +2059,7 @@
         "fields": {
           "repoId": "Remote repository",
           "datasetName": "Platform dataset name",
+          "versionLabel": "Version label (optional)",
           "branch": "Branch / tag",
           "commit": "Commit (optional)"
         },
@@ -2077,7 +2082,8 @@
           "projectMissing": "No project context available to import into"
         },
         "errors": {
-          "failed": "Import failed"
+          "failed": "Import failed",
+          "stalled": "The import has stopped progressing. Submit it again with the same source and dataset name."
         }
       },
       "sort": {
@@ -2184,6 +2190,7 @@
       },
       "errors": {
         "loadFailed": "Failed to load dataset details. Try again later.",
+        "forbidden": "You don't have permission to access this dataset.",
         "filesLoadFailed": "Failed to load the file index. Try again",
         "versionsLoadFailed": "Failed to load version history. Try again",
         "retry": "Retry"
@@ -2483,7 +2490,8 @@
     "datasetCompare": {
       "title": "Version Compare",
       "loading": "Loading dataset…",
-      "loadFailed": "Could not load the dataset."
+      "loadFailed": "Could not load the dataset.",
+      "loadFailedForbidden": "You don't have permission to access this dataset."
     },
     "datasetVersionDiff": {
       "fields": {
@@ -2827,6 +2835,13 @@
       }
     },
     "projectPool": {
+      "transfer": {
+        "title": "Transfer budget ownership",
+        "member": "New budget owner",
+        "pending": "Transfer requested. Awaiting approval or confirmation.",
+        "view": "View approvals",
+        "submit": "Request transfer"
+      },
       "title": "Resource Pool Configuration",
       "budgetSource": "Resource quota owner: {source}",
       "budgetSourceAdmin": "Administrator configuration",

@@ -12,7 +12,7 @@
     </v-alert>
     <v-alert v-else-if="loadState === 'error'" type="error" variant="tonal" class="mb-4">
       <div class="d-flex align-center ga-3 flex-wrap">
-        <span>{{ t('training_core.datasetCompare.loadFailed', '数据集读取失败。') }}</span>
+        <span>{{ loadErrorText }}</span>
         <v-btn size="small" variant="text" @click="reload">{{ t('training_core.common.actions.retry', '重试') }}</v-btn>
       </div>
     </v-alert>
@@ -28,7 +28,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useTrainingApi } from './composables/useTrainingApi.ts'
+import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import DatasetVersionDiff from './components/DatasetVersionDiff.vue'
@@ -49,6 +49,7 @@ interface DatasetDetailItem {
 const datasetProjectId = ref('')
 const datasetName = ref('')
 const loadState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const loadErrorText = ref('')
 const datasetId = computed(() => trainingRouteParam(route, 'datasetId'))
 const effectiveProjectId = computed(() => String(route.query.projectId || datasetProjectId.value || ''))
 const { goBack } = useTrainingPageBack({
@@ -63,6 +64,7 @@ const { goBack } = useTrainingPageBack({
 /** 加载数据集归属项目，确保无 projectId query 时仍能从后端事实源解析。 */
 async function loadDatasetProject(): Promise<void> {
   loadState.value = 'loading'
+  loadErrorText.value = t('training_core.datasetCompare.loadFailed', '数据集读取失败。')
   try {
     const dataset = await apiCall<DatasetDetailItem>(
       c => c.get(trainingEndpoints.datasets.detail(datasetId.value)),
@@ -77,8 +79,11 @@ async function loadDatasetProject(): Promise<void> {
       )
     }
     loadState.value = 'ready'
-  } catch {
+  } catch (err: unknown) {
     loadState.value = 'error'
+    if (trainingApiErrorStatus(err) === 403) {
+      loadErrorText.value = t('training_core.datasetCompare.loadFailedForbidden', '无权访问该数据集。')
+    }
   }
 }
 

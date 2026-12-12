@@ -489,7 +489,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useTrainingApi } from './composables/useTrainingApi.ts'
+import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadDatasetList } from './composables/loadDatasetList.ts'
@@ -724,10 +724,12 @@ async function load(): Promise<void> {
     if (requestSerial !== listRequestSerial) return
     datasets.value = items
     indexRefreshFailed.value = false
-  } catch {
+  } catch (err: unknown) {
     if (requestSerial !== listRequestSerial) return
     datasets.value = []
-    loadError.value = t('training_core.datasetList.errors.load', '数据集加载失败，请稍后重试。')
+    loadError.value = trainingApiErrorStatus(err) === 403
+      ? t('training_core.datasetList.errors.forbidden', '无权访问该项目的数据集。')
+      : t('training_core.datasetList.errors.load', '数据集加载失败，请稍后重试。')
   }
   finally { if (requestSerial === listRequestSerial) loading.value = false }
 }

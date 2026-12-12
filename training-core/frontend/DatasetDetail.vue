@@ -551,7 +551,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useTrainingApi } from './composables/useTrainingApi.ts'
+import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { datasetDetailTab as accessibleDatasetTab } from './utils/datasetDetailTab.ts'
@@ -918,7 +918,7 @@ async function load(): Promise<void> {
     }
     await loadOverviewFiles()
     await Promise.all([loadThumbnails(), loadOverviewReadme(), loadConsumptionProfiles()])
-  } catch {
+  } catch (err: unknown) {
     dataset.value = null
     projectName.value = ''
     tags.value = []
@@ -929,7 +929,9 @@ async function load(): Promise<void> {
     thumbnails.value = []
     overviewReadmeText.value = null
     consumptionProfiles.value = []
-    loadError.value = t('training_core.datasetDetail.errors.loadFailed', '数据集详情加载失败，请稍后重试')
+    loadError.value = trainingApiErrorStatus(err) === 403
+      ? t('training_core.datasetDetail.errors.forbidden', '无权访问该数据集。')
+      : t('training_core.datasetDetail.errors.loadFailed', '数据集详情加载失败，请稍后重试')
   } finally {
     loading.value = false
   }

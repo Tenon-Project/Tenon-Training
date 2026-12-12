@@ -233,6 +233,8 @@
         "terminal": "终端命令",
         "command": "SFTP 命令",
         "unavailableReasons": {
+          "preparingAssets": "正在准备 SFTP 服务组件，请稍后重试",
+          "assetDownloadFailed": "SFTP 服务组件下载失败，请联系管理员",
           "disabled": "SFTP 上传已停用",
           "s3NotConfigured": "对象存储未配置，暂不支持 SFTP 上传",
           "s3Degraded": "对象存储暂不可用，请稍后重试",
@@ -1735,6 +1737,7 @@
       "summaryCpu": "CPU · 单节点 · 最长 {runtime}"
     },
     "experimentDetail": {
+      "notStarted": "未开始",
       "eyebrow": "实验",
       "breadcrumbs": {
         "ariaLabel": "实验层级",
@@ -2028,7 +2031,8 @@
         "emptyText": "数据集创建或更新后会显示在这里。"
       },
       "errors": {
-        "load": "数据集加载失败，请稍后重试。"
+        "load": "数据集加载失败，请稍后重试。",
+        "forbidden": "无权访问该项目的数据集。"
       },
       "confirm": {
         "delete": "删除数据集 \"{name}\" 需要审批，确认提交？"
@@ -2074,6 +2078,7 @@
         "fields": {
           "repoId": "远端仓库",
           "datasetName": "平台数据集名称",
+          "versionLabel": "版本号（可选）",
           "branch": "分支 / 标签",
           "commit": "提交（可选）"
         },
@@ -2096,7 +2101,8 @@
           "projectMissing": "缺少项目上下文，无法导入"
         },
         "errors": {
-          "failed": "导入失败"
+          "failed": "导入失败",
+          "stalled": "导入长时间没有进展。可以使用相同的来源和名称重新提交。"
         }
       },
       "sort": {
@@ -2184,6 +2190,7 @@
       },
       "errors": {
         "loadFailed": "数据集详情加载失败，请稍后重试",
+        "forbidden": "无权访问该数据集。",
         "filesLoadFailed": "文件索引加载失败，请重试",
         "versionsLoadFailed": "版本历史加载失败，请重试",
         "retry": "重试"
@@ -2483,7 +2490,8 @@
     "datasetCompare": {
       "title": "版本对比",
       "loading": "正在读取数据集…",
-      "loadFailed": "数据集读取失败。"
+      "loadFailed": "数据集读取失败。",
+      "loadFailedForbidden": "无权访问该数据集。"
     },
     "datasetVersionDiff": {
       "fields": {
@@ -2827,6 +2835,13 @@
       }
     },
     "projectPool": {
+      "transfer": {
+        "title": "转移额度归属",
+        "member": "新额度归属成员",
+        "pending": "转移申请已提交，等待审批或确认。",
+        "view": "查看审批记录",
+        "submit": "提交转移申请"
+      },
       "title": "资源池配置",
       "budgetSource": "资源额度归属：{source}",
       "budgetSourceAdmin": "管理员配置",
