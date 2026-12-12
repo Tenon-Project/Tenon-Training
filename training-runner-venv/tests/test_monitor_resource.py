@@ -13,6 +13,8 @@ from backend.services.monitor import (
     MonitorContext,
     MonitorDeps,
     STATE_COMPLETED,
+    STATE_FAILED,
+    STATE_KILLED,
     STATE_RUNNING,
     _extract_probe_resource,
     _parse_probe_state,
@@ -272,3 +274,27 @@ def test_probe_state_unwraps_action_result_envelope() -> None:
     })
     assert state == STATE_COMPLETED
     assert exit_code == 0
+
+
+def test_probe_state_negative_exit_code_is_killed() -> None:
+    """E62：节点按 Python 惯例上报负数退出码（returncode = -信号号）。
+
+    被信号杀死属「终止」而非「运行失败」，必须归为 KILLED，使 Core 终态映射
+    （killed→cancelled）在事件链第 1 步原子落 cancelled，避免取消任务中途
+    短暂显示 failed 且无原因。
+    """
+    # SIGTERM（-15）：取消场景，必须归为 killed 而非 failed。
+    assert _parse_probe_state({"status": "exited", "exit_code": -15}) == (STATE_KILLED, -15)
+    # SIGKILL（-9）：同样是被信号杀死。
+    assert _parse_probe_state({"status": "exited", "exit_code": -9}) == (STATE_KILLED, -9)
+    # 兼容正数 wait-status 形式（143 = 128+15）。
+    assert _parse_probe_state({"status": "exited", "exit_code": 143}) == (STATE_KILLED, 143)
+    assert _parse_probe_state({"status": "exited", "exit_code": 137}) == (STATE_KILLED, 137)
+
+
+def test_probe_state_real_failure_stays_failed() -> None:
+    """回归守卫：非零非信号退出码（如 1/2）仍是真正的运行失败，不得误判为 killed。"""
+    assert _parse_probe_state({"status": "exited", "exit_code": 1}) == (STATE_FAILED, 1)
+    assert _parse_probe_state({"status": "exited", "exit_code": 2}) == (STATE_FAILED, 2)
+    # 退出码 0 仍是成功。
+    assert _parse_probe_state({"status": "exited", "exit_code": 0}) == (STATE_COMPLETED, 0)

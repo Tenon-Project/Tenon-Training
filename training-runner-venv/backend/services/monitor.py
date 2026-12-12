@@ -154,6 +154,12 @@ def _parse_probe_state(probe: dict) -> tuple[str, Optional[int]]:
             return STATE_COMPLETED, ec
         if ec in (137, 143):
             return STATE_KILLED, ec
+        # 节点按 Python 惯例上报负数退出码（returncode = -信号号，如 -15 = 被 SIGTERM）。
+        # 被信号杀死属「终止」而非「运行失败」：归为 KILLED，使 Core 终态映射
+        # （killed→cancelled）在事件链第 1 步原子落 cancelled，不依赖延迟的预算
+        # 结算纠偏，避免取消任务中途短暂显示 failed 且无原因（E62）。
+        if ec is not None and ec < 0:
+            return STATE_KILLED, ec
         return STATE_FAILED, ec
     if raw in ("failed", "error"):
         return STATE_FAILED, _coerce_int(exit_code, 1)
