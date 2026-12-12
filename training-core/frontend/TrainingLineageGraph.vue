@@ -31,6 +31,8 @@
         v-model="selectedDepth"
         :items="[1, 2, 3, 5]"
         :label="t('training_core.datasetGovernance.lineage.depth', '查询深度')"
+        :disabled="lineageScope === 'project'"
+        :title="lineageScope === 'project' ? t('training_core.datasetGovernance.lineage.depthProjectHint', '项目图展示全量血缘，查询深度仅对指定起始节点的范围生效') : undefined"
         variant="outlined"
         density="compact"
         style="max-width: 120px"

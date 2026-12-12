@@ -1562,6 +1562,73 @@ def materialize_lineage_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {'created': created, 'total': total}
 
 
+def _lineage_neighborhood(
+    project_id: str,
+    source_type: str,
+    source_id: str,
+    depth: int,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
+    """从源节点出发，按 depth 跳在上游与下游双向 BFS 展开血缘邻域。
+
+    Args:
+        project_id: 项目 ID（边按项目过滤，越项目节点不可达）。
+        source_type: 源节点类型。
+        source_id: 源节点 ID。
+        depth: 展开跳数（1 表示只取直接相邻边）。
+
+    Returns:
+        二元组（去重边 dict 列表、``type:id`` 键的节点 dict），源节点自身包含在节点中。
+    """
+    repository = _repository()
+    edges: List[Dict[str, Any]] = []
+    seen_edges: set = set()
+    nodes: Dict[str, Dict[str, Any]] = {
+        f'{source_type}:{source_id}': {'type': source_type, 'id': source_id},
+    }
+    visited: set = {f'{source_type}:{source_id}'}
+    queue: List[Tuple[str, str, int]] = [(source_type, source_id, 0)]
+    while queue:
+        node_type, node_id, current_depth = queue.pop(0)
+        if current_depth >= depth:
+            continue
+        direction_filters = (
+            ('out', (
+                DataFilter('project_id', 'eq', project_id),
+                DataFilter('source_type', 'eq', node_type),
+                DataFilter('source_id', 'eq', node_id),
+            )),
+            ('in', (
+                DataFilter('project_id', 'eq', project_id),
+                DataFilter('target_type', 'eq', node_type),
+                DataFilter('target_id', 'eq', node_id),
+            )),
+        )
+        for direction, filters in direction_filters:
+            for row in repository.all(
+                'TrainingLineageEdge', filters,
+                ordering=(DataSort('created_at', 'asc'), DataSort('id', 'asc')),
+            ):
+                edge_key = (
+                    str(row.project_id), row.source_type, str(row.source_id),
+                    row.target_type, str(row.target_id), row.edge_type,
+                )
+                if edge_key in seen_edges:
+                    continue
+                seen_edges.add(edge_key)
+                edges.append(lineage_edge_to_dict(row))
+                if direction == 'out':
+                    next_type, next_id = row.target_type, str(row.target_id)
+                else:
+                    next_type, next_id = row.source_type, str(row.source_id)
+                next_key = f'{next_type}:{next_id}'
+                if next_key not in nodes:
+                    nodes[next_key] = {'type': next_type, 'id': next_id}
+                if next_key not in visited:
+                    visited.add(next_key)
+                    queue.append((next_type, next_id, current_depth + 1))
+    return edges, nodes
+
+
 def get_lineage_graph(
     actor: ActorContext,
     project_id: str,
@@ -1575,9 +1642,9 @@ def get_lineage_graph(
     Args:
         actor: 认证上下文。
         project_id: 项目 ID。
-        source_type: 可选，起始节点类型。
+        source_type: 可选，起始节点类型；与 source_id 同时给出时按 depth 双向 BFS。
         source_id: 可选，起始节点 ID。
-        depth: 查询深度（最大 MAX_LINEAGE_DEPTH）。
+        depth: 查询深度（最大 MAX_LINEAGE_DEPTH）；无起始节点时返回全图，depth 仅回显。
 
     Returns:
         dict 包含 nodes 和 edges。
@@ -1587,12 +1654,14 @@ def get_lineage_graph(
         _require_project_member(actor, project_id)
 
     depth = min(max(depth, 1), MAX_LINEAGE_DEPTH)
-    filters = [DataFilter('project_id', 'eq', project_id)]
     if source_type and source_id:
-        filters.extend((
-            DataFilter('source_type', 'eq', source_type),
-            DataFilter('source_id', 'eq', source_id),
-        ))
+        edges, nodes = _lineage_neighborhood(project_id, source_type, source_id, depth)
+        return {
+            'nodes': list(nodes.values()),
+            'edges': edges,
+            'depth': depth,
+        }
+    filters = [DataFilter('project_id', 'eq', project_id)]
 
     edges = [
         lineage_edge_to_dict(row) for row in _repository().all(

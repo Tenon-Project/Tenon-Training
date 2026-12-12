@@ -4253,6 +4253,7 @@
         "nodes": "Nodes",
         "edges": "Edges",
         "depth": "Depth",
+        "depthProjectHint": "Project graph shows the full lineage; depth applies only to a source-scoped range",
         "sourceType": "Source Type",
         "sourceId": "Source ID",
         "scope": "Scope",

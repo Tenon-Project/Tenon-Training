@@ -899,3 +899,85 @@ class TestLineage:
         graph = _gov().get_model_lineage(F.actor(3001), str(rmv.id))
         assert len(graph['edges']) >= 1
         assert any(e['edge_type'] == 'registered_from' for e in graph['edges'])
+
+    @pytest.mark.django_db(transaction=True)
+    def test_get_lineage_graph_source_depth_bfs(self):
+        """项目图指定源节点时按 depth 双向 BFS 展开（E41：原先只取起始点直接相邻边且 depth 被忽略）。"""
+        import uuid as uuid_mod
+        project = _make_project()
+        version = _make_dataset_version(project.id)
+        TrackingRun = F.get_model('TrackingRun')
+        run = TrackingRun.objects.create(
+            id=uuid_mod.uuid4(), project_id=project.id,
+            experiment_id=uuid_mod.uuid4(), name='r-bfs',
+            status='finished', source='sdk', framework='pytorch',
+            created_by_user_id=3001, offline_resume_key=None,
+        )
+        TID = F.get_model('TrackingInputDataset')
+        TID.objects.create(
+            id=uuid_mod.uuid4(), run_id=run.id, project_id=project.id,
+            experiment_id=run.experiment_id, dataset_version_id=version.id, role='train',
+        )
+        TrainingArtifact = F.get_model('TrainingArtifact')
+        artifact = TrainingArtifact.objects.create(
+            id=uuid_mod.uuid4(), version=0, project_id=project.id,
+            experiment_id=run.experiment_id, job_id=uuid_mod.uuid4(),
+            artifact_type='model', name='best-bfs.pt',
+            object_key='plugin/training-core/artifacts/bfs/best.pt',
+            size_bytes=10, sha256='c' * 64, content_type='application/octet-stream',
+            source='job_output', metadata_json={}, created_by_user_id=3001,
+            created_by_plugin='training-core', deleted=False,
+        )
+        TAR = F.get_model('TrackingArtifactRef')
+        TAR.objects.create(
+            id=uuid_mod.uuid4(), run_id=run.id, project_id=project.id,
+            experiment_id=run.experiment_id, artifact_id=artifact.id,
+            kind='model', logical_path='output/best.pt', metadata_json={},
+        )
+        RegisteredModel = F.get_model('RegisteredModel')
+        RegisteredModelVersion = F.get_model('RegisteredModelVersion')
+        rm = RegisteredModel.objects.create(
+            id=uuid_mod.uuid4(), project_id=project.id, name='model-bfs',
+            owner_user_id=3001, visibility='project', archived=False,
+        )
+        rmv = RegisteredModelVersion.objects.create(
+            id=uuid_mod.uuid4(), registered_model_id=rm.id, version=1,
+            project_id=project.id, source_run_id=run.id, source_artifact_id=artifact.id,
+            status='approved', stage='dev', created_by_user_id=3001,
+        )
+        _gov().materialize_lineage_handler({'project_id': str(project.id)})
+        actor = F.actor(3001)
+
+        g1 = _gov().get_lineage_graph(
+            actor, str(project.id),
+            source_type='dataset_version', source_id=str(version.id), depth=1,
+        )
+        assert len(g1['edges']) == 1
+        assert g1['edges'][0]['edge_type'] == 'consumed_by'
+        assert {n['type'] for n in g1['nodes']} == {'dataset_version', 'tracking_run'}
+
+        g10 = _gov().get_lineage_graph(
+            actor, str(project.id),
+            source_type='dataset_version', source_id=str(version.id), depth=10,
+        )
+        assert len(g10['edges']) == 4
+        assert len(g10['nodes']) == 4
+        assert {n['type'] for n in g10['nodes']} == {
+            'dataset_version', 'tracking_run', 'training_artifact', 'registered_model_version',
+        }
+
+        g_model = _gov().get_lineage_graph(
+            actor, str(project.id),
+            source_type='registered_model_version', source_id=str(rmv.id), depth=1,
+        )
+        # 模型版本的上游邻域：run→model_version 与 artifact→model_version（registered_from）
+        assert len(g_model['edges']) == 2
+        assert all(e['edge_type'] == 'registered_from' for e in g_model['edges'])
+        assert {n['type'] for n in g_model['nodes']} == {
+            'registered_model_version', 'tracking_run', 'training_artifact',
+        }
+
+        # 无源节点时返回项目全图，depth 仅回显
+        full = _gov().get_lineage_graph(actor, str(project.id), depth=1)
+        assert len(full['edges']) == 4
+        assert full['depth'] == 1
