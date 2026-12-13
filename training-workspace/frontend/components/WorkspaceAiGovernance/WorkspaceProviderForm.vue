@@ -28,6 +28,10 @@ export interface ProviderFormSubmitPayload {
 }
 
 const NAME_PATTERN = /^[a-z][a-z0-9-]{1,62}$/
+// 显示名称放开 slug 限制（后端 inference_contract 同口径）：去除首尾空白后非空、无控制字符、≤63
+const DISPLAY_NAME_PATTERN = /^[^\x00-\x1f\x7f]{1,63}$/
+// base_url 放开 https 强制与 IP 限制（后端 _provider_url 同口径）：http/https 根地址
+const BASE_URL_PATTERN = /^https?:\/\/.+/
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const DEFAULT_TIMEOUT_SECONDS = 30
 const DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -134,16 +138,16 @@ function shouldShowError(field: string): boolean {
 
 const nameError = computed(() => {
   if (!shouldShowError('name')) return ''
-  return NAME_PATTERN.test(form.name.trim())
+  return DISPLAY_NAME_PATTERN.test(form.name.trim())
     ? ''
-    : t('training_workspace.governance.provider.validation.name', '名称须为 2~63 位小写字母、数字或连字符，且以小写字母开头')
+    : t('training_workspace.governance.provider.validation.name', '名称不能为空且不超过 63 个字符')
 })
 
 const baseUrlError = computed(() => {
   if (!shouldShowError('baseUrl')) return ''
-  return /^https:\/\/.+/.test(form.baseUrl.trim())
+  return BASE_URL_PATTERN.test(form.baseUrl.trim())
     ? ''
-    : t('training_workspace.governance.provider.validation.baseUrl', '请输入以 https:// 开头的有效地址')
+    : t('training_workspace.governance.provider.validation.baseUrl', '请输入有效的 API 根地址（http 或 https）')
 })
 
 const egressPolicyError = computed(() => {
@@ -184,8 +188,8 @@ function modelErrorAt(index: number): string {
 const formValid = computed(() => {
   const names = normalizedModelNames.value
   return (
-    NAME_PATTERN.test(form.name.trim())
-    && /^https:\/\/.+/.test(form.baseUrl.trim())
+    DISPLAY_NAME_PATTERN.test(form.name.trim())
+    && BASE_URL_PATTERN.test(form.baseUrl.trim())
     && NAME_PATTERN.test(form.egressPolicy.trim())
     && Number.isInteger(form.maxConcurrency)
     && form.maxConcurrency > 0
@@ -307,9 +311,9 @@ function submit(): void {
         <div class="mt-4">
           <v-text-field
             v-model="form.baseUrl"
-            :label="t('training_workspace.governance.provider.baseUrl', 'HTTPS Base URL')"
+            :label="t('training_workspace.governance.provider.baseUrl', 'Base URL')"
             :placeholder="t('training_workspace.governance.provider.baseUrlPlaceholder')"
-            :hint="t('training_workspace.governance.provider.baseUrlHint', '需以 https:// 开头的完整 API 根地址')"
+            :hint="t('training_workspace.governance.provider.baseUrlHint', '完整 API 根地址')"
             :error-messages="baseUrlError"
             persistent-hint
             variant="outlined"

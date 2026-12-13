@@ -5,7 +5,6 @@ separate SecretRefs and are intentionally absent from this module.
 """
 from __future__ import annotations
 
-import ipaddress
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -13,7 +12,11 @@ from typing import Mapping
 from urllib.parse import urlsplit
 
 
-_NAME = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+# 显示名称：放开 slug 限制（2026-12-13 用户裁决），仅保留最小边界——
+# 去除首尾空白后非空、无控制字符、长度有界，允许空格与中文；
+# 出站策略名（egress_policy）是网络策略标识符，仍保持 slug 格式。
+_DISPLAY_NAME = re.compile(r"[^\x00-\x1f\x7f]{1,63}")
+_EGRESS_NAME = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _EXTENSION = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\.[a-z0-9][a-z0-9-]{0,63}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -28,28 +31,40 @@ def _positive(value: object, field: str, maximum: int) -> int:
     return value
 
 
-def _name(value: object, field: str) -> str:
-    if type(value) is not str or _NAME.fullmatch(value) is None:
+def _display_name(value: object, field: str) -> str:
+    """校验提供方显示名称。
+
+    2026-12-13 用户裁决放开 slug 限制：允许空格与中文，仅保留最小边界——
+    去除首尾空白后非空、无控制字符、长度有界。
+    """
+    if type(value) is not str:
+        raise ValueError(f"{field} is invalid")
+    name = value.strip()
+    if _DISPLAY_NAME.fullmatch(name) is None:
+        raise ValueError(f"{field} is invalid")
+    return name
+
+
+def _egress_name(value: object, field: str) -> str:
+    if type(value) is not str or _EGRESS_NAME.fullmatch(value) is None:
         raise ValueError(f"{field} is invalid")
     return value
 
 
-def _https_url(value: object) -> str:
+def _provider_url(value: object) -> str:
+    """校验 provider 接入地址。
+
+    仅要求 http/https 根地址（无凭据、无 query/fragment、长度有界）；
+    http 与 IP/localhost 均允许（2026-12-13 用户裁决移除 https 强制与
+    IP 归属限制），出口安全由绑定的出站策略（egress_policy）统一管控。
+    """
     if type(value) is not str or len(value) > 500:
         raise ValueError("base_url is invalid")
     parts = urlsplit(value)
-    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
-        raise ValueError("base_url must be an https origin")
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
+        raise ValueError("base_url must be an http(s) origin")
     if parts.query or parts.fragment:
         raise ValueError("base_url must not contain query or fragment")
-    try:
-        ipaddress.ip_address(parts.hostname)
-    except ValueError:
-        pass
-    else:
-        raise ValueError("base_url must not use an IP address")
-    if parts.hostname.lower() == "localhost":
-        raise ValueError("base_url must not use localhost")
     return value.rstrip("/")
 
 
@@ -104,9 +119,9 @@ def parse_inference_provider(value: object) -> InferenceProviderSpec:
             "output_microunits_per_million": output_price,
         }
     return InferenceProviderSpec(
-        name=_name(value["name"], "provider name"), protocol=protocol,
-        base_url=_https_url(value["base_url"]),
-        egress_policy=_name(value["egress_policy"], "egress policy"),
+        name=_display_name(value["name"], "provider name"), protocol=protocol,
+        base_url=_provider_url(value["base_url"]),
+        egress_policy=_egress_name(value["egress_policy"], "egress policy"),
         timeout_seconds=_positive(value["timeout_seconds"], "timeout", 300),
         max_concurrency=_positive(value["max_concurrency"], "max concurrency", 10_000),
         max_request_bytes=_positive(value["max_request_bytes"], "max request bytes", _MAX_BYTES),

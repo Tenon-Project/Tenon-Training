@@ -220,8 +220,8 @@ describe('WorkspaceAiGovernance', () => {
     const formDialog = wrapper.findComponent(WorkspaceProviderForm)
     await formDialog.findAll('button').find(btn => btn.text() === '新增提供方')!.trigger('click')
     await flushPromises()
-    expect(formDialog.text()).toContain('名称须为 2~63 位小写字母')
-    expect(formDialog.text()).toContain('请输入以 https:// 开头的有效地址')
+    expect(formDialog.text()).toContain('名称不能为空且不超过 63 个字符')
+    expect(formDialog.text()).toContain('请输入有效的 API 根地址（http 或 https）')
   })
 
   it('saves a company API key and adds it to the provider pool in one step', async () => {
