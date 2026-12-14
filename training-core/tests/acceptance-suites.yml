@@ -5,6 +5,12 @@
 id: training-core
 title: Training 核心验收
 description: 训练项目 / 数据集 Web 直传 / 提交页契约 / 项目级 IDOR 浏览器验收
+# 套件级参数默认值（优先级最低：profile/env/CLI 可覆盖）。
+# 训练页面仅当 training-core 插件已启用时渲染；干净栈必须自带本参数，
+# 否则所有浏览器用例会等待页面 heading 超时（真实事件：未带本参数时
+# 5 例全灭，栈日志显示「无待启用插件」）。
+params:
+  plugins_to_enable: training-core
 phases:
   - kind: browser
     id: training_projects
