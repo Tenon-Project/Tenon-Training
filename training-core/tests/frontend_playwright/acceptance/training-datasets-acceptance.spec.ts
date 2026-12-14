@@ -1,6 +1,6 @@
 // @training-datasets 数据集浏览器验收：详情内数据集 tab / Web 直传新建数据集闭环。
 // 上传管线：reserve → 分片直传 → commit-upload（201 建版本）；成功标志为
-// 「数据集已上传」snackbar + 列表出现同名行。临时数据集按运行名命名，幂等复用。
+// 「数据集已上传」snackbar + 列表出现同名条目。临时数据集按运行名命名，幂等复用。
 import { Buffer } from 'node:buffer'
 import { expect, type Page } from '../../../../../../../web_develop/node_modules/@playwright/test'
 import { test } from './support/pageTiming'
@@ -12,12 +12,12 @@ const DS_NAME = `accds${runName.replace(/-/g, '').slice(0, 8)}`
 const DS_VERSION = 'v1.0.0'
 const SAMPLE_CSV = 'image,label\nsample-1,cat\nsample-2,dog\n'
 
-/** 数据集列表行（表格行含数据集名）。 */
+/** 数据集列表条目（含数据集名；兼容默认卡片视图与表格行两种视图契约）。 */
 function datasetRow(page: Page, name: string) {
-  return page.locator('table tbody tr', { hasText: name }).first()
+  return page.locator('.dataset-hub-card__name, table tbody tr', { hasText: name }).first()
 }
 
-/** 进入项目详情并切换到数据集 tab（等待列表就绪：空态或行）。 */
+/** 进入项目详情并切换到数据集 tab（等待列表就绪：空态或条目）。 */
 async function gotoDatasetsTab(page: Page): Promise<void> {
   const url = await ensureProjectUrl(page)
   await page.goto(url, { waitUntil: 'domcontentloaded' })
@@ -26,7 +26,7 @@ async function gotoDatasetsTab(page: Page): Promise<void> {
   await expect(async () => {
     const emptyVisible = await empty.isVisible().catch(() => false)
     expect(emptyVisible || (await datasetRow(page, DS_NAME).count()) > 0
-      || (await page.locator('table tbody tr').count()) > 0).toBeTruthy()
+      || (await page.locator('.dataset-hub-card__name, table tbody tr').count()) > 0).toBeTruthy()
   }).toPass({ timeout: 30_000 })
 }
 
