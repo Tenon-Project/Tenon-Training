@@ -2,7 +2,8 @@
 // 核心安全性质：非成员与不存在项目都不得泄露项目内容——
 // 详情页显示错误 alert（非成员=无权访问；不存在=项目不存在）或整体 404，
 // 且项目名等数据不渲染。详情页 tabs 在错误态仍渲染（禁用态），故不以其缺席作判据。
-import { expect, test } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { expect } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { test } from './support/pageTiming'
 import { loginAs } from './support/login'
 import { ensureProjectUrl, projectName } from './support/projects'
 

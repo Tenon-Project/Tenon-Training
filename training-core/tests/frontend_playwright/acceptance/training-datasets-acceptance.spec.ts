@@ -2,7 +2,8 @@
 // 上传管线：reserve → 分片直传 → commit-upload（201 建版本）；成功标志为
 // 「数据集已上传」snackbar + 列表出现同名行。临时数据集按运行名命名，幂等复用。
 import { Buffer } from 'node:buffer'
-import { expect, test, type Page } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { expect, type Page } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { test } from './support/pageTiming'
 import { loadParams } from './support/params'
 import { ensureProjectUrl } from './support/projects'
 

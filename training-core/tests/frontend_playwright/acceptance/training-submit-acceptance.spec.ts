@@ -3,7 +3,8 @@
 // 完整提交链（真实节点派发/容器/产物）由 live E2E 覆盖；本 spec 只锁页面契约，
 // 不点击提交（避免真实消耗节点资源）。
 // 需既有实验：参数 training_experiment_id 缺失时整阶段 SKIP（环境适配裁剪）。
-import { expect, test } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { expect } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { test } from './support/pageTiming'
 import { loadParams } from './support/params'
 import { loginAs } from './support/login'
 
