@@ -24,7 +24,8 @@ export async function gotoProjects(page: Page): Promise<void> {
 /** 按关键词过滤项目列表（客户端响应式过滤，填完即生效）。 */
 export async function searchProjects(page: Page, keyword: string): Promise<void> {
   const box = page.locator('[data-test="training-projects-search"]').first()
-  await box.waitFor({ state: 'visible', timeout: 20_000 })
+  // 插件页冷启动/高负载下列表请求可超 20s（页面高负载实测），窗口从宽
+  await box.waitFor({ state: 'visible', timeout: 60_000 })
   const input = (await box.locator('input').count()) > 0 ? box.locator('input').first() : box
   await input.fill(keyword)
   await page.waitForTimeout(500)
@@ -66,7 +67,8 @@ export async function ensureProjectUrl(page: Page): Promise<string> {
   if ((await projectRow(page, name).count()) === 0) {
     await createProject(page, name)
     await searchProjects(page, name)
-    await expect(projectRow(page, name)).toBeVisible({ timeout: 20_000 })
+    // 创建成功后组件自动 load() 重拉列表；高负载下重拉可超 20s
+    await expect(projectRow(page, name)).toBeVisible({ timeout: 60_000 })
   }
   await projectRow(page, name).click()
   await page.waitForURL(/\/plugins\/training-core\/projects\/[0-9a-f-]{36}/, { timeout: 30_000 })

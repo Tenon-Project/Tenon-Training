@@ -30,7 +30,8 @@ test.describe('@training-projects 训练项目', () => {
     if ((await projectRow(page, name).count()) === 0) {
       await createProject(page, name)
     }
-    await expect(projectRow(page, name)).toBeVisible({ timeout: 20_000 })
+    // 创建后组件自动重拉列表；高负载下重拉可超 20s
+    await expect(projectRow(page, name)).toBeVisible({ timeout: 60_000 })
     await projectRow(page, name).click()
     await page.waitForURL(/\/plugins\/training-core\/projects\/[0-9a-f-]{36}/, { timeout: 30_000 })
     // 详情 tabs：概览恒在；数据集/实验按 admin 权限应在
