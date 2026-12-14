@@ -1,0 +1,29 @@
+# Training 插件域验收套件（数据文件，由宿主 src.acceptance 经 --suite-file 载入）。
+# 阶段与 spec 的对应由 spec 内 @tag 注释与 grep 维护；
+# requires 参数缺失时整阶段 SKIP（记原因），同一套件在无既有实验的环境自动裁剪。
+# config 为相对仓库根的路径；testDir 锚定 acceptance/ 子目录，不收集存量 live spec。
+id: training-core
+title: Training 核心验收
+description: 训练项目 / 数据集 Web 直传 / 提交页契约 / 项目级 IDOR 浏览器验收
+phases:
+  - kind: browser
+    id: training_projects
+    title: 训练项目管理
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    grep: "@training-projects"
+  - kind: browser
+    id: training_datasets
+    title: 数据集创建与 Web 直传
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    grep: "@training-datasets"
+  - kind: browser
+    id: training_submit
+    title: 提交页契约（需既有实验）
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    grep: "@training-submit"
+    requires: [training_experiment_id]
+  - kind: browser
+    id: training_idor
+    title: 项目级 IDOR / 跨项目越权
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    grep: "@training-idor"
