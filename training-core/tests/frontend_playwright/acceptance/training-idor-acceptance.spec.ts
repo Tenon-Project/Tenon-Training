@@ -18,8 +18,11 @@ test.describe('@training-idor 项目 IDOR', () => {
   test('不存在项目详情显示「不存在」错误态', async ({ page }) => {
     await loginAs(page, 'admin')
     await page.goto(`/plugins/training-core/projects/${FAKE_UUID}`, { waitUntil: 'domcontentloaded' })
+    // 详情 API 在高负载下可超 30s（页面停「加载中」骨架屏，错误态未渲染；
+    // 真实事件：20261215-162651 轮本点在此超时失败，截图证实 spinner 仍转、
+    // 前两轮同代码通过）。预算放宽到 90s，断言语义不变（须出现错误文案）
     await expect(page.getByText(/项目不存在或已被删除|does not exist/i).first())
-      .toBeVisible({ timeout: 30_000 })
+      .toBeVisible({ timeout: 90_000 })
   })
 
   test('非成员访问他人项目被拒且不泄露项目内容', async ({ page }) => {
