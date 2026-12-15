@@ -198,9 +198,10 @@ describe('Training dataset frontend wiring', () => {
 
   it('loads file previews through presigned S3 URLs instead of proxying blobs through Django', () => {
     const source = readPluginSource('components/DatasetFileViewer.vue')
-    expect(source).toContain('resolvePresignedS3Target')
-    expect(source).toContain("const S3_PROXY_PREFIX = '/s3'")
-    expect(source).toContain("const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'")
+    const proxy = readPluginSource('composables/s3PresignedProxy.ts')
+    expect(source).toContain('proxyPresignedTarget(meta.presigned_url)')
+    expect(proxy).toContain("const S3_PROXY_PREFIX = '/s3'")
+    expect(proxy).toContain("const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'")
     expect(source).toContain('downloadBlobFromS3')
     expect(source).toContain('downloadBlobWithRefresh')
     expect(source).toContain('fetchPresignedFileMeta')

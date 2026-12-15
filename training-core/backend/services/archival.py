@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Optional
 
-from src.plugin_sdk import Log
 from src.plugin_sdk.events import PluginEvent
 
 from ..exceptions import NotFound, ValidationError
@@ -101,11 +100,8 @@ def on_job_settled(event_data: object) -> None:
         return
     plugin = _resolve_plugin()
     if plugin is None:
-        return
-    try:
-        enqueue_archive_on_settled(payload, plugin.host_enqueue_task)
-    except Exception as exc:
-        Log.warning(f"[training-core] archival enqueue failed: {exc}")
+        raise RuntimeError("训练归档服务不可用")
+    enqueue_archive_on_settled(payload, plugin.host_enqueue_task)
 
 
 __all__ = (

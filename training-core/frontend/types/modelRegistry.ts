@@ -22,6 +22,7 @@ export interface ModelVersion {
   status: string
   description: string
   object_key: string
+  object_status?: 'verified' | 'missing' | 'unknown' | null
   source_run_id?: string
   source_job_id?: string
   source_artifact_id?: string
@@ -79,15 +80,6 @@ export interface ModelRegistrySourceEnvironment {
   image: string
 }
 
-export interface ModelRegistrySourceCodeSnapshot {
-  id: string
-  source_kind: string
-  label: string
-  branch: string
-  ref: string
-  status: string
-}
-
 export interface ModelRegistryArtifact {
   id: string
   name: string
@@ -115,7 +107,6 @@ export interface ModelVersionContext {
     job: ModelRegistrySourceJob | null
     dataset: ModelRegistrySourceDataset | null
     environment: ModelRegistrySourceEnvironment | null
-    code_snapshot: ModelRegistrySourceCodeSnapshot | null
   }
   artifact: ModelRegistryArtifact | null
   evaluations: ModelRegistryEvaluation[]
@@ -128,7 +119,6 @@ export interface ModelRegistrySourceJobOption {
   experiment_id: string
   entrypoint: string
   env_preset_version_label: string
-  code_snapshot_label: string
   dataset_version_labels: string[]
   submitted_at?: string | null
 }

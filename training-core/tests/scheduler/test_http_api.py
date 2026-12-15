@@ -144,6 +144,28 @@ def _get(client: Client, path: str, token: str):
     return client.get(path, HTTP_AUTHORIZATION=f'Bearer {token}')
 
 
+def _create_with_sqlite_lock_retry(create):
+    """在 SQLite 共享缓存测试库上重试表级锁冲突的写入。
+
+    transaction=True 用例与其他测试共享同一进程内 SQLite 共享缓存连接，
+    偶发的跨连接表锁会抛出 "database table is locked"；这里只针对该错误
+    做有限重试，不吞其它数据库异常。
+    """
+    import time as _time
+    from django.db.utils import OperationalError
+
+    last_error: BaseException | None = None
+    for attempt in range(5):
+        try:
+            return create()
+        except OperationalError as exc:
+            if 'locked' not in str(exc).lower():
+                raise
+            last_error = exc
+            _time.sleep(0.05 * (attempt + 1))
+    raise last_error if last_error is not None else RuntimeError('unreachable')
+
+
 @pytest.mark.security
 def test_project_capacity_and_pinned_submission_respect_node_and_project_visibility():
     from hashlib import sha256
@@ -167,11 +189,19 @@ def test_project_capacity_and_pinned_submission_respect_node_and_project_visibil
     group = Node_Group.objects.create(name='placement-node-group')
     nodes = []
     for name in ('placement-visible', 'placement-hidden'):
-        node = Node.objects.create(name=name, token_hash=uuid.uuid4().hex, token_salt=uuid.uuid4().hex)
-        Node_BaseInfo.objects.create(node=node, online=True, processor_count=16, memory_total=64 * 1024**3)
-        NodeInventorySnapshot.objects.create(
-            node=node, request_id=uuid.uuid4(), content_sha256='a' * 64,
-            inventory={'cpu': {'model': 'Example CPU'}},
+        node = _create_with_sqlite_lock_retry(
+            lambda: Node.objects.create(name=name, token_hash=uuid.uuid4().hex, token_salt=uuid.uuid4().hex)
+        )
+        _create_with_sqlite_lock_retry(
+            lambda: Node_BaseInfo.objects.create(
+                node=node, online=True, processor_count=16, memory_total=64 * 1024**3,
+            )
+        )
+        _create_with_sqlite_lock_retry(
+            lambda: NodeInventorySnapshot.objects.create(
+                node=node, request_id=uuid.uuid4(), content_sha256='a' * 64,
+                inventory={'cpu': {'model': 'Example CPU'}},
+            )
         )
         nodes.append(node)
     visible, hidden = nodes

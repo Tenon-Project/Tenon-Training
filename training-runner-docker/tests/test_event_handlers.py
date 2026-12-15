@@ -522,6 +522,59 @@ def test_monitor_tick_unwraps_node_docker_result_shapes(in_memory_cache):
     }]
 
 
+def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cache):
+    """终态日志落盘失败时等待起点写入执行状态，超过宽限后沿用该起点放行结算。"""
+    from backend.event_handlers import _persist_secret_redactions, monitor_tick_handler
+    from backend.services import state_cache
+    from backend.services.monitor import TERMINAL_LOG_GRACE_SECONDS, add_active_exec, list_active_execs
+
+    class _LogOutagePlugin(_StubPlugin):
+        def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            if (resource, operation) == ("container", "inspect"):
+                return {"request_id": "req-inspect"}
+            if (resource, operation) == ("container", "logs"):
+                return {"request_id": "req-logs"}
+            raise AssertionError((resource, operation))
+
+        def host_get_node_operation_result(self, actor, request_id):
+            if request_id == "req-inspect":
+                return {"status": "completed", "result": {"ok": True, "data": {"State": {"Status": "exited", "ExitCode": 0, "OOMKilled": False}}}}
+            if request_id == "req-logs":
+                return {"status": "completed", "result": {"ok": True, "data": {
+                    "stdout_base64": base64.b64encode(b"training finished\n").decode(),
+                    "stderr_base64": "", "stdout_has_more": False, "stderr_has_more": False}}}
+            return {"status": "pending"}
+
+        def call_plugin_api(self, target_plugin_id, api_name, *args, **kwargs):
+            if api_name == "training.logs.store_chunk":
+                raise ConnectionError("log storage outage")
+            return super().call_plugin_api(target_plugin_id, api_name, *args, **kwargs)
+
+    handle_id = "exec-log-outage"
+    state_cache.save_exec_state(handle_id, {
+        "job_id": "job-1",
+        "node_uuid": "node-1",
+        "container_id": "container-1",
+        "actor_context": {"user_id": 99, "is_superuser": True},
+        "started_at_ms": 1000,
+        "last_known_state": "running",
+    })
+    add_active_exec(handle_id)
+    plugin = _LogOutagePlugin()
+    _persist_secret_redactions(plugin, handle_id, ())
+
+    assert monitor_tick_handler(plugin, {})["terminated"] == 0
+    since = state_cache.load_exec_state(handle_id)["terminal_log_failed_since_ms"]
+    assert since > 0 and handle_id in list_active_execs() and not plugin.published
+
+    state_cache.update_exec_state(
+        handle_id, terminal_log_failed_since_ms=since - TERMINAL_LOG_GRACE_SECONDS * 1000 - 1)
+    assert monitor_tick_handler(plugin, {})["terminated"] == 1
+    assert plugin.published[0][0] == "runner.exec.state_changed"
+    assert plugin.published[0][1]["logs_incomplete"] is True
+    assert handle_id not in list_active_execs()
+
+
 def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache):
     """Redis 全失后重建索引，脱敏材料缺失时不得推进执行终态。"""
     from backend.event_handlers import monitor_tick_handler
@@ -569,7 +622,7 @@ def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache
 
     assert stats == {
         "scanned": 1, "polled": 0, "terminated": 0,
-        "errors": 1, "recovered": 1,
+        "errors": 1, "recovered": 1, "runtime_limit_enforced": 0,
     }
     assert list_active_execs() == ["exec-recovered"]
     assert state_cache.load_exec_state("exec-recovered") == {
@@ -838,6 +891,32 @@ def test_monitor_tick_keeps_terminal_handle_when_cleanup_enqueue_fails(in_memory
     monitor_tick_handler(_EnqueueFailurePlugin(), {})
 
     assert handle_id in list_active_execs()
+
+
+def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch):
+    from unittest.mock import Mock
+    from backend import event_handlers
+    from backend.services import lifecycle, state_cache
+
+    plugin, deps = Mock(), Mock()
+    monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: deps)
+    monkeypatch.setattr(event_handlers, "_delete_secret_redactions", lambda *_: None)
+    cleaned = Mock(return_value=True)
+    monkeypatch.setattr(lifecycle, "do_cleanup", cleaned)
+    state_cache.save_exec_state("exec1", {
+        "job_id": "job-1", "node_uuid": "node1", "collect_artifacts": True,
+        "actor_context": {}, "last_known_state": "completed",
+    })
+    plugin.call_plugin_api.return_value = {"finished": True, "failed_required": ["best"]}
+    deps.get_node_operation_result.return_value = {
+        "status": "completed", "result": {"data": {"receipts": [{"index": 0, "status": "missing"}]}},
+    }
+    event_handlers.cleanup_task_handler(plugin, {
+        "exec_handle_id": "exec1", "collection_request_id": "request", "collection_transfer_id": "transfer",
+    })
+    cleaned.assert_called_once_with("exec1", True, deps)
+    assert plugin.call_plugin_api.call_args.args[1] == "training.artifacts.cleanup_done"
+    assert "best" in plugin.call_plugin_api.call_args.kwargs["reason"]
 
 
 def test_cleanup_task_handler_removes_container_workspace_and_state(in_memory_cache) -> None:

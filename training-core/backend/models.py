@@ -61,6 +61,46 @@ class SubmittedVia:
     ALL: Final[FrozenSet[str]] = frozenset({HUMAN, AGENT})
 
 
+# JobEnvNamespace —— 任务环境变量的命名约定，提交校验与试验参数下发共用
+class JobEnvNamespace:
+    """任务环境变量的保留前缀。
+
+    ``SM_`` 留给平台注入的系统变量（任务身份、工作区路径、tracking 等），Runner
+    会丢弃用户提交的同前缀变量，因此提交阶段直接拒绝。调参试验的超参数由
+    平台控制器经 ``SM_HPO_PARAM_`` 前缀下发，属于任务参数，不受此限。
+    """
+
+    RESERVED_PREFIX: Final = 'SM_'
+    HPO_PARAM_PREFIX: Final = 'SM_HPO_PARAM_'
+
+    @classmethod
+    def is_platform_owned(cls, name: str) -> bool:
+        """判断环境变量名是否落在平台 ``SM_`` 命名空间内（含调参超参数）。
+
+        Args:
+            name: 环境变量名。
+
+        Returns:
+            该变量名属于平台命名空间时返回 True。
+        """
+        return name.startswith(cls.RESERVED_PREFIX)
+
+    @classmethod
+    def is_reserved(cls, name: str) -> bool:
+        """判断环境变量名是否会被 Runner 当作平台保留变量而丢弃。
+
+        Runner 只放行系统变量与调参超参数两类 ``SM_`` 变量，其余占用该前缀的
+        变量在构建运行环境时被忽略，提交阶段应直接拒绝。
+
+        Args:
+            name: 环境变量名。
+
+        Returns:
+            该变量不会进入运行环境时返回 True。
+        """
+        return cls.is_platform_owned(name) and not name.startswith(cls.HPO_PARAM_PREFIX)
+
+
 # ProjectRole —— 项目级角色，决定成员在单个项目内能做什么
 class ProjectRole:
     OWNER: Final = 'owner'

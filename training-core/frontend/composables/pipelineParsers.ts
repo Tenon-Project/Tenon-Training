@@ -22,23 +22,44 @@ import type {
 
 type UnknownRecord = Record<string, unknown>
 
+export class PipelineContractError extends Error {
+  readonly fields: readonly string[]
+
+  constructor(message: string, fields: readonly string[] = []) {
+    super(message)
+    this.name = 'PipelineContractError'
+    this.fields = fields
+  }
+}
+
+export function isPipelineContractError(error: unknown): error is PipelineContractError {
+  return error instanceof PipelineContractError
+}
+
 function record(value: unknown, message: string): UnknownRecord {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(message)
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new PipelineContractError(message)
   return value as UnknownRecord
 }
 
 function keys(value: UnknownRecord, allowed: readonly string[], message: string): void {
   const allowedSet = new Set(allowed)
-  if (Object.keys(value).some(key => !allowedSet.has(key))) throw new Error(message)
+  const extra = Object.keys(value).filter(key => !allowedSet.has(key))
+  if (extra.length) throw new PipelineContractError(`${message}: ${extra.join(', ')}`, extra)
+}
+
+/** 返回不在 allowlist 中的键；用于后端契约漂移的降级告警（不阻断页面）。 */
+function unknownKeys(value: UnknownRecord, allowed: readonly string[]): string[] {
+  const allowedSet = new Set(allowed)
+  return Object.keys(value).filter(key => !allowedSet.has(key))
 }
 
 function requiredString(value: UnknownRecord, key: string, message: string): string {
-  if (typeof value[key] !== 'string' || !value[key]) throw new Error(message)
+  if (typeof value[key] !== 'string' || !value[key]) throw new PipelineContractError(message, [key])
   return value[key] as string
 }
 
 function nullableString(value: UnknownRecord, key: string, message: string): string | null {
-  if (value[key] !== null && typeof value[key] !== 'string') throw new Error(message)
+  if (value[key] !== null && typeof value[key] !== 'string') throw new PipelineContractError(message, [key])
   return value[key] as string | null
 }
 
@@ -86,18 +107,18 @@ function stringMap(value: unknown, message: string): Record<string, string> {
 
 function parseJobSpec(value: unknown): Record<string, unknown> {
   const item = record(value, '流水线步骤任务配置无效')
-  keys(item, [
-    'env_preset_version_id', 'code_snapshot_id', 'dataset_version_ids', 'entrypoint', 'args',
+  const specUnknown = unknownKeys(item, [
+    'env_preset_version_id', 'dataset_version_ids', 'entrypoint', 'args',
     'env_vars', 'secret_refs', 'working_dir', 'gpu_request', 'node_constraint', 'priority',
     'timeout_seconds', 'max_runtime_seconds', 'repro_bundle_input', 'retry_policy', 'outputs', 'inputs',
-  ], '流水线步骤任务配置包含未知字段')
+  ])
+  if (specUnknown.length > 0) {
+    // 后端契约漂移（如存量行的 code_snapshot_id）不应导致页面不可用：告警并忽略
+    console.warn(`[pipeline] 流水线步骤任务配置包含未知字段，已忽略: ${specUnknown.join(', ')}`)
+  }
   const result: PipelineJobSpec = {}
   const envPresetVersionId = optionalString(item, 'env_preset_version_id', '环境版本引用无效')
   if (envPresetVersionId !== undefined) result.env_preset_version_id = envPresetVersionId
-  if (item.code_snapshot_id !== undefined && item.code_snapshot_id !== null && typeof item.code_snapshot_id !== 'string') {
-    throw new Error('代码镜像引用无效')
-  }
-  if (item.code_snapshot_id !== undefined) result.code_snapshot_id = item.code_snapshot_id as string | null
   if (item.dataset_version_ids !== undefined) result.dataset_version_ids = stringList(item.dataset_version_ids, '数据集版本引用无效')
   const entrypoint = optionalString(item, 'entrypoint', '启动入口无效')
   if (entrypoint !== undefined) result.entrypoint = entrypoint
@@ -108,7 +129,7 @@ function parseJobSpec(value: unknown): Record<string, unknown> {
   if (workingDir !== undefined) result.working_dir = workingDir
   if (item.gpu_request !== undefined) {
     const gpu = record(item.gpu_request, 'GPU 请求无效')
-    keys(gpu, ['count', 'kind', 'vendor', 'min_memory_gb', 'mig_profile'], 'GPU 请求包含未知字段')
+    keys(gpu, ['count', 'kind', 'vendor', 'min_memory_gb', 'mig_profile', 'model'], 'GPU 请求包含未知字段')
     const request: PipelineGpuRequest = {
       count: optionalNumber(gpu, 'count', 'GPU 数量无效') ?? 1,
       kind: optionalString(gpu, 'kind', 'GPU 类型无效') || 'gpu',
@@ -117,6 +138,8 @@ function parseJobSpec(value: unknown): Record<string, unknown> {
     }
     const migProfile = optionalString(gpu, 'mig_profile', 'MIG 配置无效')
     if (migProfile !== undefined) request.mig_profile = migProfile
+    const model = optionalString(gpu, 'model', 'GPU 型号无效')
+    if (model !== undefined) request.model = model
     result.gpu_request = request
   }
   if (item.node_constraint !== undefined) result.node_constraint = record(item.node_constraint, '节点约束无效')
@@ -349,10 +372,14 @@ function parseRunReferenceList(value: unknown, label: string): { label: string; 
 
 function parseRunInputs(value: unknown): PipelineRunInputs {
   if (value === undefined) {
-    return { environments: [], datasets: [], code_snapshots: [], secrets: [], entrypoints: [], gpu_requests: [] }
+    return { environments: [], datasets: [], secrets: [], entrypoints: [], gpu_requests: [] }
   }
   const item = record(value, '流水线运行输入响应不可用')
-  keys(item, ['environments', 'datasets', 'code_snapshots', 'secrets', 'entrypoints', 'gpu_requests'], '流水线运行输入包含未知字段')
+  const runUnknown = unknownKeys(item, ['environments', 'datasets', 'secrets', 'entrypoints', 'gpu_requests'])
+  if (runUnknown.length > 0) {
+    // 后端契约漂移（如旧版响应的 code_snapshots）不应导致页面不可用：告警并忽略
+    console.warn(`[pipeline] 流水线运行输入包含未知字段，已忽略: ${runUnknown.join(', ')}`)
+  }
   if (!Array.isArray(item.entrypoints) || item.entrypoints.some(entry => typeof entry !== 'string')) {
     throw new Error('流水线运行入口响应不可用')
   }
@@ -370,7 +397,6 @@ function parseRunInputs(value: unknown): PipelineRunInputs {
   return {
     environments: parseRunReferenceList(item.environments, '流水线运行环境'),
     datasets: parseRunReferenceList(item.datasets, '流水线运行数据集'),
-    code_snapshots: parseRunReferenceList(item.code_snapshots, '流水线运行代码'),
     secrets: parseRunReferenceList(item.secrets, '流水线运行 Secret'),
     entrypoints: item.entrypoints,
     gpu_requests: gpuRequests,

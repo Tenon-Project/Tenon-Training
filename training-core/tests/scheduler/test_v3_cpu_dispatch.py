@@ -248,6 +248,41 @@ def test_v3_cpu_dispatch_ack_accepts_empty_allocations() -> None:
     assert current is not None and current.state == "dispatched"
 
 
+@pytest.mark.parametrize("cancel_requested", [True, False])
+def test_cpu_signal_exit_respects_dispatched_cancel_intent(cancel_requested: bool) -> None:
+    from backend.scheduler.services.scheduler_tick_v3 import acknowledge_single_entry_dispatch, prepare_single_entry_dispatch
+    from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
+    from test_v3_terminal_live_events import _core_seam, _plugin
+
+    host, repository, candidate = _waiting_dispatch_fixture(device_count=0)
+    prepared = prepare_single_entry_dispatch(
+        repository, candidate=candidate, resolve_job=_cpu_job,
+        resolve_runner=lambda job: _runner(job.job_id, runner_kind="venv"),
+    )
+    acknowledge_single_entry_dispatch(repository, intent=prepared.intent)
+    if cancel_requested:
+        repository.cancel_queue_entry(job_id="job-a")
+    calls, events = [], []
+    with _core_seam(calls):
+        result = handle_runner_exec_state_changed_v3(_plugin(host, calls, events), {
+            "handle_id": "handle-cpu", "job_id": "job-a", "runner_kind": "venv",
+            "state": "failed", "node_uuid": "node-a", "started_at": 100,
+            "finished_at": 200, "exit_code": -15,
+        })
+    target = "cancelled" if cancel_requested else "failed"
+    assert result["state"] == target
+    updates = [data for _, api, data in calls if api == "training.job.update_state"]
+    assert [data["new_state"] for data in updates] == ["running", target]
+    if cancel_requested:
+        assert updates[-1]["failure_type"] == "user_cancelled"
+        assert updates[-1]["failure_reason"] == "用户已取消训练任务"
+    assert updates[-1]["exit_code"] == -15
+    assert [data["outcome"] for _, api, data in calls if api == "training.budget.settle"] == [target]
+    entry = repository.get_queue_entry_by_job("job-a")
+    assert entry.state == "done" and entry.last_error == ""
+    assert events[-1][1]["state"] == target
+
+
 def test_v3_cpu_terminal_event_falls_back_to_runner_node_uuid() -> None:
     """CPU 任务零分配：终态节点归属取 Runner 事件上报的 node_uuid。"""
     from backend.scheduler.repositories import SchedulerDataRepository

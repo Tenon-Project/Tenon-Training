@@ -94,7 +94,7 @@ describe('WorkspaceRuntimeStatus', () => {
     })
 
     expect(wrapper.text()).toContain('当前用量已超出存储上限')
-    expect(wrapper.text()).toContain('新的启动、上传和快照已暂停')
+    expect(wrapper.text()).toContain('新的启动和上传已暂停')
     expect(wrapper.text()).toContain('不会即时返回 ENOSPC')
   })
 

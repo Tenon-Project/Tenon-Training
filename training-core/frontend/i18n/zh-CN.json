@@ -1,6 +1,7 @@
 {
   "training_core": {
     "artifactDelivery": {
+      "requiredFailed": "必需产物收集失败，请核对输出目录",
       "outputs": "发布产物",
       "inputs": "接收产物",
       "name": "产物名称",
@@ -10,7 +11,7 @@
       "remove": "移除产物规则",
       "addOutput": "添加产物",
       "addInput": "添加接收项",
-      "outputRoot": "文件路径相对于 SM_OUTPUT_DIR。",
+      "outputRoot": "路径相对于 SM_OUTPUT_DIR。目录名可用一个 *，须唯一匹配，如 run_*/best.pt。",
       "inputRoot": "接收路径相对于 SM_INPUT_DIR。",
       "source": "上游产物",
       "noInputSources": "先添加依赖，并在上游步骤发布产物。",
@@ -135,7 +136,8 @@
       "cancelled": "已取消",
       "preempted": "被抢占",
       "deleted": "已删除",
-      "unknown": "未知状态"
+      "unknown": "未知状态",
+      "pending": "等待中"
     },
     "credField": {
       "actions": {
@@ -461,6 +463,7 @@
         "approvalUnavailable": "审批暂不可用",
         "approved": "审批已通过",
         "denied": "审批已拒绝",
+        "expired": "确认已失效",
         "submitted": "已提交",
         "unknown": "未知状态"
       },
@@ -468,7 +471,8 @@
         "pendingTitle": "审批结果状态",
         "pendingDescription": "当前审批状态将在提交后更新。",
         "title": "审批结果状态：{state}",
-        "defaultDescription": "删除请求已提交，请等待审批结果。"
+        "defaultDescription": "删除请求已提交，请等待审批结果。",
+        "expiredDescription": "确认已失效，请重新提交删除申请。"
       }
     },
     "experimentForm": {
@@ -483,16 +487,10 @@
         "description": "请输入实验描述（可选）"
       },
       "hints": {
-        "description": "可选，最多 4096 字。",
-        "codeSource": "代码请在项目「代码」页选择分支与提交，提交时平台会自动生成代码镜像。"
+        "description": "可选，最多 4096 字。"
       },
       "validation": {
         "nameRequired": "实验名称必填"
-      },
-      "codeRef": {
-        "title": "关联代码镜像",
-        "toggle": "自动关联项目代码",
-        "commitLabel": "基线提交"
       }
     },
     "projectDetail": {
@@ -533,6 +531,9 @@
         "createdBy": "创建者",
         "createdAt": "创建时间",
         "agentThreshold": "Agent 自动审批阈值",
+        "thresholdHint": "按 GPU·小时计。留空关闭自动审批，填 0 仅允许零消耗申请自动通过。",
+        "thresholdInvalid": "请输入非负数，整数最多 12 位，小数最多 6 位。",
+        "thresholdSaved": "自动审批阈值已保存",
         "gpuHoursValue": "{hours} GPU·小时"
       },
       "tabs": {
@@ -1014,7 +1015,9 @@
           "human": "手动提交",
           "agent": "Agent 提交",
           "unknown": "系统默认"
-        }
+        },
+        "metricsHint": "需要查看训练 loss / accuracy 等标量曲线？",
+        "openMetricsTab": "查看训练指标"
       },
       "configuration": {
         "environment": "环境预设",
@@ -1022,13 +1025,11 @@
         "networkPassed": "已通过",
         "networkFailed": "未通过",
         "networkMeasurement": "{latency} ms · {bandwidth} Mbit/s",
-        "codeSnapshot": "代码镜像",
         "datasets": "数据集版本",
         "secrets": "密钥引用",
         "entrypoint": "入口命令",
         "notConfigured": "未配置",
         "environmentFallback": "环境版本",
-        "codeSnapshotFallback": "代码镜像",
         "datasetVersionFallback": "数据集版本",
         "secretReferenceFallback": "项目凭证引用",
         "priority": "优先级",
@@ -1074,7 +1075,13 @@
         "artifacts": "产出物",
         "checkpoints": "Checkpoint",
         "models": "模型",
-        "resources": "资源"
+        "resources": "资源",
+        "metrics": "训练指标"
+      },
+      "metrics": {
+        "openRun": "查看 Run 详情",
+        "empty": "暂无关联的训练指标记录，任务通过 Tracking SDK 上报指标后将在此展示训练曲线。",
+        "loadFailed": "训练指标加载失败，请重试"
       },
       "timeline": {
         "loadFailed": "无法加载诊断与阶段记录，请重试",
@@ -1190,8 +1197,8 @@
           "suggestion": "请返回实验页重新提交任务，并选择有效的数据集版本。"
         },
         "code_not_attached": {
-          "title": "未关联代码镜像",
-          "summary": "任务提交时缺少可用代码镜像，运行环境内未找到训练脚本。",
+          "title": "未找到训练代码",
+          "summary": "请检查项目代码和训练脚本路径。",
           "suggestion": "请先在项目「代码」页确认代码已提交，再重新提交训练任务。"
         },
         "disk_full": {
@@ -1226,6 +1233,11 @@
           "summary": "任务结束时未收到任何标准输出或错误日志。",
           "summaryRunning": "任务正在运行，暂未收到标准输出日志。",
           "suggestion": "若使用 Python 脚本训练，建议开启无缓冲输出（如 python -u），并检查启动命令是否有日志输出。"
+        },
+        "logs_incomplete": {
+          "title": "训练日志尾部未完整保存",
+          "summary": "任务结束时日志存储持续不可用，最后一段输出可能缺失；任务状态与资源结算不受影响。",
+          "suggestion": "如排障需要完整输出，请确认对象存储已恢复后重新运行任务。"
         },
         "timeout": {
           "title": "达到最大运行时长限制",
@@ -1280,7 +1292,9 @@
           "system": "系统",
           "sdk": "SDK",
           "unknown": "系统生成"
-        }
+        },
+        "objectVerified": "对象已验证",
+        "objectMissing": "对象缺失"
       },
       "checkpoints": {
         "empty": "暂无 Checkpoint",
@@ -1401,7 +1415,8 @@
         "cleanupReplayPending": "重新清理请求已提交审批",
         "cleanupReplayApprovalUnavailable": "审批服务暂不可用，诊断保持待处理",
         "cleanupReplayRequested": "已发起环境重新清理",
-        "cleanupReplayRecorded": "重新清理请求已记录"
+        "cleanupReplayRecorded": "重新清理请求已记录",
+        "artifactMissing": "存储对象缺失，请重新上传或重新生成产物"
       },
       "resourceCharts": {
         "interval": "采样粒度",
@@ -1453,25 +1468,43 @@
           "accelerator_series": "加速器占用",
           "task_series": "任务资源占用"
         }
+      },
+      "failure": {
+        "title": "任务执行失败",
+        "categoryLabel": "失败类别",
+        "emptyFallback": "未采集到具体错误输出，请查看日志排查（退出码：{exitCode}）。",
+        "types": {
+          "process_exit": "训练进程异常退出",
+          "oom": "内存或显存不足",
+          "timeout": "运行超时",
+          "dispatch_retry_exhausted": "派发重试耗尽",
+          "isolation_account_unavailable": "节点隔离账户不可用",
+          "entrypoint_missing": "入口脚本缺失",
+          "dependency_missing": "运行依赖缺失",
+          "unknown": "未知失败类型",
+          "dispatch_prepare_failed": "派发准备失败",
+          "disk_quota_unavailable": "节点磁盘配额不可用",
+          "disk_quota_conflict": "节点磁盘配额冲突",
+          "launch_argument_invalid": "启动参数无效",
+          "user_cancelled": "用户已取消"
+        }
       }
     },
     "jobSubmit": {
       "title": "提交训练任务",
-      "subtitle": "选择可复现的运行环境、代码镜像和可用 GPU 资源。",
+      "subtitle": "选择运行环境和计算资源。",
       "breadcrumb": "训练项目 / 实验 / 提交训练任务",
       "breadcrumbAriaLabel": "训练任务提交路径",
       "breadcrumbTrainingProjects": "训练项目",
       "breadcrumbSubmit": "提交训练任务",
       "selection": {
         "environment": "环境",
-        "codeSnapshot": "代码镜像",
         "datasets": "数据集",
         "pending": "待选择",
         "optional": "可选",
         "versionCount": "{count} 个版本",
         "edit": "修改",
         "editEnvironment": "修改环境",
-        "editCodeSnapshot": "修改代码镜像",
         "editDatasets": "修改数据集"
       },
       "versionLabel": "v{version}",
@@ -1494,7 +1527,6 @@
         "version": "环境版本",
         "entrypoint": "入口命令",
         "entrypointHint": "支持完整启动命令；换行或反斜杠续行将在提交时自动折叠为单条命令，附加键值对参数可在下方高级配置中补充。",
-        "codeSnapshot": "代码镜像",
         "secretRefs": "凭证引用",
         "gpuCount": "GPU 数量",
         "maxRuntime": "最大运行时长",
@@ -1509,7 +1541,6 @@
         "versionRequired": "请选择版本",
         "envPresetVersionRequired": "请选择环境预设版本",
         "entrypointRequired": "请输入入口命令",
-        "codeSnapshotRequired": "请选择代码镜像",
         "gpuVendorRequired": "请选择 GPU 厂商",
         "cpuUnavailable": "没有可调度 CPU 任务的在线节点",
         "entrypointTooLong": "规范化后的入口命令不能超过 500 个字符",
@@ -1517,38 +1548,6 @@
         "capacityLoading": "正在读取集群资源，请稍候",
         "capacityError": "无法读取集群资源，请稍后重试",
         "blockedTitle": "还不能提交，请先完成："
-      },
-      "codeSnapshots": {
-        "empty": "暂无可用代码镜像，请点「选提交」按分支与提交生成",
-        "upload": "上传包",
-        "git": "Git",
-        "pickCommit": "按分支与提交选择",
-        "pickCommitShort": "选提交"
-      },
-      "commitPicker": {
-        "title": "选择代码提交",
-        "subtitle": "选中提交后平台会自动生成不可变代码镜像，之后源仓库被强制推送也不影响本次训练。",
-        "confirm": "使用该提交",
-        "searchPlaceholder": "搜索提交说明或 SHA",
-        "defaultBranchSuffix": "（默认）",
-        "noMatch": "没有匹配的提交",
-        "empty": "该分支还没有提交",
-        "reuseNotice": "该提交已有代码镜像，将直接复用：{label}",
-        "existingSnapshot": "已就绪镜像",
-        "noRepository": "本项目还没有可用于选择提交的 Git 仓库。代码仓库开通完成后即可在这里选择分支与提交。",
-        "fields": {
-          "repository": "代码仓库",
-          "branch": "分支"
-        },
-        "errors": {
-          "repositories": "代码仓库加载失败",
-          "branches": "分支加载失败",
-          "commits": "提交加载失败",
-          "snapshot": "代码镜像创建失败",
-          "upstreamUnavailable": "代码平台暂时不可用，请联系管理员确认代码托管服务已启用",
-          "repositoryForbidden": "无权访问该仓库，或仓库已被归档",
-          "network": "网络连接失败，请稍后重试"
-        }
       },
       "datasets": {
         "title": "数据集版本（可选）",
@@ -1671,12 +1670,12 @@
         "matchingCapacity": "约束可用",
         "capacityValue": "{free} / {total} 可用",
         "readyHint": "配置完整，可提交训练任务。",
-        "cpuIncompleteHint": "请检查环境、代码镜像、入口命令和节点可用性。",
+        "cpuIncompleteHint": "请检查环境、入口命令和节点可用性。",
         "cpuCapacityValue": "{count} 台节点可用",
         "cpuNodesRequested": "需要 1 台节点",
         "cpuCapacityReadyHint": "任务将使用其中 1 台节点。",
         "cpuCapacityPendingHint": "当前没有可运行 CPU 任务的节点。",
-        "incompleteHint": "请先补全环境、代码镜像和可用 GPU 约束。",
+        "incompleteHint": "请先补全环境和可用 GPU 约束。",
         "capacityReady": "资源满足",
         "capacityPending": "调度检查",
         "capacityRequest": "{requested} / {free} 张空闲 GPU 将被请求",
@@ -1818,7 +1817,6 @@
       "meta": {
         "gitRepo": "Git 仓库",
         "gitCommit": "Git Commit",
-        "codeSnapshot": "代码镜像",
         "owner": "所有者",
         "createdBy": "创建者",
         "createdAt": "创建时间"
@@ -1882,8 +1880,8 @@
           "gpuRequest": "GPU 请求",
           "envVersion": "环境版本",
           "datasets": "数据集版本",
-          "codeSnapshot": "代码镜像",
-          "codeSnapshotConfigured": "已绑定代码镜像",
+          "commit": "代码提交",
+          "commitConfigured": "已记录提交",
           "envVersionConfigured": "已配置环境版本",
           "datasetsConfigured": "已配置 {count} 个数据集版本",
           "notConfigured": "未配置",
@@ -1892,6 +1890,7 @@
           "gpuRequestConfigured": "已配置 GPU 约束",
           "imageConfigured": "已配置运行镜像",
           "configured": "已配置",
+          "paramField": "参数 · {key}",
           "runnerDocker": "Docker",
           "runnerVenv": "Python venv",
           "runnerUnknown": "运行器",
@@ -2065,7 +2064,9 @@
         },
         "resultCount": "共 {total} 个文件，已处理 {done} 个",
         "progress": "{done} / {total} 个文件",
-        "intoDataset": "已生成数据集"
+        "intoDataset": "已生成数据集",
+        "resubmit": "重新提交",
+        "resubmitFailed": "重新提交失败，请重试"
       },
       "import": {
         "title": "从外部导入数据集",
@@ -2649,7 +2650,11 @@
         "uploadRequirements": "上传 requirements.txt",
         "requirements": "requirements.txt",
         "securityIsolation": "安全隔离",
-        "allowInsecureFallback": "缺少 systemd-run 时允许 setpriv 回退"
+        "envAllowlist": "允许传入的环境变量名（逗号分隔）",
+        "architectureRequired": "请填写目标节点架构",
+        "invalidAllowlist": "最多填写 64 个有效变量名，每个不超过 128 个字符",
+        "allowInsecureFallback": "缺少 systemd-run 时允许 setpriv 回退",
+        "venvPersistentHome": "为任务创建隔离持久家目录（需节点支持系统用户隔离）"
       },
       "placeholders": {
         "name": "请输入预设名称",
@@ -2693,7 +2698,8 @@
         "metadata": "随版本保存，用于在列表和详情中识别环境。",
         "environmentVariableNames": "仅登记名称，不填写密钥值。",
         "venv": "定义运行平台、Python 版本和 requirements.txt 内容。",
-        "insecureFallback": "默认关闭。仅项目管理员可启用，启用后将降级容器级资源隔离。"
+        "insecureFallback": "默认关闭。启用后只允许项目管理员或所有者保存，且节点无法提供 cgroup 级 CPU / 内存 / PID / 磁盘隔离；仅 Linux 节点支持 setpriv 回退，macOS 节点不生效。",
+        "venvPersistentHome": "默认开启。关闭后将跳过用户级持久家目录账户（panel-user-*）并改用任务临时目录；单任务级隔离账户（sm-work-*）仍需具备 root 权限的 Linux 节点。"
       },
       "actions": {
         "refreshImages": "刷新镜像",
@@ -3062,7 +3068,7 @@
       },
       "messages": {
         "priorityUpdated": "优先级已更新",
-        "invalidPriority": "优先级必须是数字",
+        "invalidPriority": "优先级必须是 -1000 到 1000 之间的整数",
         "requeued": "队列条目已重新入队",
         "cancelled": "队列条目已取消"
       },
@@ -3447,6 +3453,8 @@
       }
     },
     "runSearch": {
+      "failed": "搜索失败，请检查搜索条件后重试",
+      "saveFailed": "保存失败，请重试",
       "title": "运行搜索",
       "structuredMode": "结构化筛选",
       "dslMode": "兼容 DSL",
@@ -3537,6 +3545,7 @@
       "empty": "暂无报告",
       "formTitle": "报告标题",
       "formRuns": "选择对比运行（可选）",
+      "moreRuns": "加载更多运行记录",
       "formRunsHint": "只显示当前项目有权查看的运行名称",
       "formRunIds": "Run ID（逗号分隔）",
       "formRunIdsPlaceholder": "run-id-1, run-id-2",
@@ -3565,7 +3574,7 @@
     },
     "archives": {
       "title": "实验归档",
-      "empty": "暂无实验归档",
+      "empty": "暂无实验归档。任务结算后，系统会自动归档日志和运行摘要。",
       "detailTitle": "归档详情",
       "detailEmpty": "归档暂无可显示内容",
       "status": "归档状态",
@@ -3657,6 +3666,14 @@
       "exportAction": "导出 Markdown"
     },
     "modelRegistry": {
+      "aliasName": "别名",
+      "aliasVersion": "指向版本",
+      "stepUp": "二次验证",
+      "otp": "动态验证码",
+      "invalidOtp": "验证码无效，请重新输入",
+      "createAlias": "添加别名",
+      "editAlias": "编辑别名",
+      "saveAliasFailed": "保存别名失败，请刷新后重试",
       "breadcrumb": "训练管理 / 训练项目 / 模型注册",
       "breadcrumbRoot": "训练项目",
       "breadcrumbProjectFallback": "当前项目",
@@ -3820,8 +3837,6 @@
       "sourceDataset": "训练数据",
       "sourceEnvironment": "训练环境",
       "sourceEnvironmentMobile": "训练框架",
-      "sourceCodeSnapshot": "代码镜像",
-      "sourceCodeSnapshotMobile": "版本",
       "sourceArtifact": "来源制品",
       "sourceModelVersion": "来源模型版本",
       "sourceBound": "已关联",
@@ -3900,6 +3915,7 @@
       },
       "confirmPromotionTitle": "提交模型晋级请求",
       "confirmPromotion": "该模型版本将从当前阶段进入目标阶段，需要审批通过后才完成晋级。",
+      "confirmDirectTransition": "提交后立即生效。",
       "promotionConflictTitle": "晋级请求已结束",
       "promotionReason": "申请原因",
       "promotionReasonPlaceholder": "请说明晋级原因（可选）",
@@ -3907,6 +3923,11 @@
       "changeStage": "变更版本 {version} 的阶段"
     },
     "hpo": {
+      "advancedRuntime": "高级运行设置",
+      "workingDirectory": "工作目录（留空使用默认目录）",
+      "gpuVendor": "GPU 厂商（默认自动匹配）",
+      "gpuModel": "GPU 型号（可选）",
+      "vendorRequired": "指定型号时请同时填写厂商",
       "title": "超参搜索",
       "breadcrumb": "训练管理 / 超参搜索",
       "subtitle": "创建优化任务，探索最佳超参数组合。",
@@ -3944,7 +3965,7 @@
         "previous": "上一页",
         "next": "下一页",
         "moreVersions": "加载更多版本",
-        "startUnavailable": "任务配置不完整，请先配置训练环境和代码镜像。"
+        "startUnavailable": "请先配置训练环境。"
       },
       "entrypoint": "启动入口",
       "trialGpuCount": "每 Trial GPU 数量",
@@ -3970,6 +3991,7 @@
         "completed": "已完成",
         "failed": "失败",
         "cancelled": "已取消",
+        "budget_exhausted": "预算耗尽",
         "unknown": "未知状态"
       },
       "empty": "暂无 HPO Study",
@@ -4016,6 +4038,8 @@
         "description": "确定要取消「{name}」吗？取消后无法恢复。"
       },
       "detailPanel": {
+        "pendingRef": "审批编号：{id}，通过后可再次启动。",
+        "openGuard": "查看审批",
         "ariaLabel": "HPO Study 详情",
         "eyebrow": "优化任务详情",
         "createdAt": "创建时间：{value}",
@@ -4023,6 +4047,26 @@
         "progress": "Trial 进度",
         "bestObjective": "最佳 {value}",
         "currentTrial": "当前 Trial",
+        "failures": {
+          "gpu_ambiguous": "项目内有多种 GPU 型号，请在模板中指定厂商和型号。",
+          "gpu_unavailable": "没有符合条件的 GPU，请检查资源池、在线节点和显存要求。",
+          "project_missing": "所属项目不存在。",
+          "template_missing": "缺少任务模板。",
+          "prepare_failed": "任务准备失败，请检查模板及运行环境。",
+          "dispatch_prepare_failed": "派发准备失败，请检查资源配置。",
+          "dispatch_retry_exhausted": "多次派发失败，请检查节点和运行环境。",
+          "disk_quota_unavailable": "节点无法提供磁盘配额。",
+          "disk_quota_conflict": "磁盘配额与已有卷冲突。",
+          "infrastructure": "训练基础设施异常。",
+          "runner": "执行环境异常，请检查任务日志。",
+          "resource": "训练资源不可用。",
+          "user_code": "训练程序运行失败，请检查任务日志。",
+          "unknown": "未记录失败原因。",
+          "budget": "项目或用户配额不足，未能提交试验任务",
+          "metric_missing": "试验任务已完成但未上报目标指标",
+          "timeout": "试验任务运行超时",
+          "isolation_account_unavailable": "节点无权创建 Venv 隔离账户"
+        },
         "none": "—",
         "noActiveTrial": "当前没有运行中的 Trial",
         "concurrent": "最大并发",
@@ -4049,7 +4093,8 @@
         "noDistributionData": "暂无 Trial 状态数据",
         "parameterDistributionTitle": "已完成 Trial 参数分布",
         "parameterDistributionSubtitle": "展示已完成试验的参数分布",
-        "parameterDistributionAriaLabel": "已完成 Trial 参数平行坐标图"
+        "parameterDistributionAriaLabel": "已完成 Trial 参数平行坐标图",
+        "openTrialJob": "查看任务"
       },
       "trialsTitle": "Trial 列表",
       "trialNo": "编号",
@@ -4428,7 +4473,6 @@
         "notesTab": "注释",
         "stepName": "节点名称",
         "environment": "运行环境版本",
-        "codeSnapshot": "代码镜像",
         "datasetVersions": "输入数据集版本",
         "entrypoint": "入口脚本",
         "entrypointPlaceholder": "例如 train.py",
@@ -4501,7 +4545,16 @@
         "mobileRetryValue": "重试 {count} 次",
         "mobileRuntimeValue": "{value} 秒",
         "mobileSecretValue": "{count} 个引用",
-        "validationInProgress": "正在校验…"
+        "validationInProgress": "正在校验…",
+        "referencesLoadDetail": "以下辅助数据加载失败：{items}",
+        "referenceKinds": {
+          "conditionals": "条件分支配置",
+          "contracts": "步骤数据契约",
+          "envPresets": "环境预设",
+          "datasets": "数据集版本",
+          "secrets": "密钥引用",
+          "capacity": "集群容量"
+        }
       },
       "deleteSuccess": "流水线已删除",
       "deleteFailed": "流水线删除失败，请重试",
@@ -4509,6 +4562,7 @@
       "loadFailed": "流水线列表加载失败，请重试",
       "detailLoadFailed": "流水线详情加载失败，请重试",
       "runsLoadFailed": "运行记录加载失败，请重试",
+      "contractMismatchHint": "请联系管理员检查训练插件前后端版本是否一致。",
       "name": "名称",
       "description": "描述",
       "steps": "步骤",
@@ -4531,7 +4585,6 @@
       "inputHint": "展示当前步骤配置的输入引用",
       "datasetInput": "数据集版本",
       "environmentInput": "训练环境",
-      "codeInput": "代码镜像",
       "entrypointInput": "启动入口",
       "referenceCount": "{count} 个引用",
       "recentRuns": "最近运行",
@@ -4590,7 +4643,6 @@
         "inputs": "输入信息",
         "environment": "环境",
         "dataset": "数据集",
-        "code": "代码镜像",
         "secret": "Secret 引用",
         "resources": "资源请求",
         "entrypoint": "入口脚本",
@@ -4723,7 +4775,11 @@
         "stopped": "TensorBoard 会话已停止",
         "expired": "TensorBoard 会话已过期",
         "archived": "TensorBoard 会话已归档"
-      }
+      },
+      "retry": "重试",
+      "extend": "延长",
+      "retrySuccess": "已重新发起 TensorBoard 会话准备",
+      "extendSuccess": "会话有效期已延长"
     },
     "userQuota": {
       "breadcrumbAria": "用户额度路径",
@@ -4941,14 +4997,13 @@
         "workspace": "工作区持久卷"
       }
     },
+    "envSaveIncomplete": "环境预设未保存",
     "codeWorkspace": {
       "actions": {
         "edit": "在线编辑",
         "refresh": "刷新",
         "retry": "重试",
         "closeFile": "关闭文件预览",
-        "publishVersion": "发布为代码镜像",
-        "versionQueued": "代码镜像已加入队列",
         "refreshStatus": "刷新状态",
         "viewOperations": "创建记录",
         "copyCloneUrl": "复制克隆地址",
@@ -5009,8 +5064,7 @@
         "commitsFailed": "提交列表加载失败，请重试。",
         "treeFailed": "目录内容加载失败，请重试。",
         "fileFailed": "文件内容加载失败，请重试。",
-        "editorUnavailable": "编辑器入口当前不可用，请稍后重试。",
-        "versionCreateFailed": "代码镜像发布失败，请稍后重试。"
+        "editorUnavailable": "编辑器入口当前不可用，请稍后重试。"
       },
       "operations": {
         "title": "仓库创建记录",
@@ -5264,10 +5318,25 @@
     }
   },
   "training_scheduler": {
-    "sheet": { "close": "向下拖动或点击关闭", "expandTitle": "展开完整标题", "collapseTitle": "收起标题" },
-    "navigation": { "scheduler": "训练调度" },
-    "common": { "refresh": "刷新", "cancel": "取消", "save": "保存", "close": "关闭", "confirm": "确认操作" },
-    "errors": { "httpClientUnavailable": "HTTP 客户端未初始化", "requestFailed": "操作失败，请稍后重试" },
+    "sheet": {
+      "close": "向下拖动或点击关闭",
+      "expandTitle": "展开完整标题",
+      "collapseTitle": "收起标题"
+    },
+    "navigation": {
+      "scheduler": "训练调度"
+    },
+    "common": {
+      "refresh": "刷新",
+      "cancel": "取消",
+      "save": "保存",
+      "close": "关闭",
+      "confirm": "确认操作"
+    },
+    "errors": {
+      "httpClientUnavailable": "HTTP 客户端未初始化",
+      "requestFailed": "操作失败，请稍后重试"
+    },
     "gpuPools": {
       "eyebrow": "GPU 资源池",
       "title": "GPU 资源池",
@@ -5276,7 +5345,20 @@
       "emptyDescription": "按整机节点或指定 GPU 划分逻辑资源池，用于隔离调度与容量统计。",
       "sectionTitle": "资源池列表",
       "poolCount": "{count} 个资源池",
-      "actions": { "create": "新建资源池", "manage": "资源池管理", "edit": "编辑", "clone": "克隆", "delete": "删除", "allocations": "查看分配", "applyState": "应用状态", "filterPool": "筛选节点", "clearPoolFilter": "取消筛选", "setOnline": "设为在线", "setDrain": "暂停调度", "setOffline": "设为离线" },
+      "actions": {
+        "create": "新建资源池",
+        "manage": "资源池管理",
+        "edit": "编辑",
+        "clone": "克隆",
+        "delete": "删除",
+        "allocations": "查看分配",
+        "applyState": "应用状态",
+        "filterPool": "筛选节点",
+        "clearPoolFilter": "取消筛选",
+        "setOnline": "设为在线",
+        "setDrain": "暂停调度",
+        "setOffline": "设为离线"
+      },
       "batch": {
         "selectedCount": "已选 {count} 台节点（含 {gpuCount} 台 GPU 节点）",
         "addToPool": "批量加入资源池",
@@ -5285,48 +5367,220 @@
         "maintenance": "批量维护状态",
         "clearSelection": "取消选择",
         "selectTargetPool": "选择目标 GPU 资源池",
-        "noGpuSelected": "所选节点均无 GPU，无法加入资源池或变更 GPU 状态",
+        "noGpuSelected": "所选节点均无 GPU，无法变更 GPU 状态",
         "addedToPool": "已将 {count} 台 GPU 节点加入资源池“{pool}”",
         "removedFromPool": "已从资源池“{pool}”移出 {count} 台节点",
         "stateConfirm": "将所选 {count} 台 GPU 节点设为“{state}”？这会立即影响其调度状态。",
         "stateCompleted": "批量更新完成：成功 {succeeded} 台，共影响 {gpus} 张 GPU",
         "statePartial": "批量更新完成：成功 {succeeded} 台，失败 {failed} 台"
       },
-      "summary": { "aria": "资源池容量概览", "activeAllocations": "活跃分配 {count}", "emptyLabel": "容量概览" },
-      "headers": { "name": "资源池", "vendor": "厂商", "architecture": "架构", "inventory": "GPU 库存", "capacity": "空闲 / 总数", "available": "空闲", "allocations": "活跃分配", "members": "成员", "status": "状态" },
-      "status": { "enabled": "启用", "disabled": "停用" },
-      "deviceState": { "title": "设备维护状态", "action": "设备维护", "node": "节点", "device": "GPU（可选）", "state": "状态", "wholeNode": "整机全部 GPU", "nodeActions": "整机快速切换" },
-      "deviceStates": { "drain": "暂停调度", "online": "在线", "offline": "离线", "unknown": "状态未知" },
-      "nodeStates": { "online": "在线", "offline": "离线", "unknown": "状态未知" },
-      "labels": { "unnamedNode": "未命名节点", "unavailableNode": "不可用节点", "unknownGpu": "未知 GPU", "unavailableGpu": "不可用 GPU", "memoryUnknown": "显存未知", "memoryGb": "{value} GB", "noInventory": "暂无 GPU 库存", "noMembers": "暂无成员", "unknownVendor": "未知厂商", "unknownArchitecture": "未知架构", "allocatedJob": "训练任务", "systemReservation": "系统预留", "unknownPool": "未命名资源池", "nodeMemberCount": "{count} 台整机", "deviceMemberCount": "{count} 张 GPU", "availabilityRate": "可用率 {percent}%", "onlineNodes": "在线 {count}" },
-      "editor": { "createTitle": "新建 GPU 资源池", "editTitle": "编辑 GPU 资源池", "basicInfo": "基本信息", "memberSelection": "调度成员", "slug": "资源池标识", "slugHint": "仅支持字母、数字、下划线和短横线", "name": "名称", "description": "描述", "enabled": "启用调度", "memberRule": "成员需通过兼容性校验", "catalogUnavailable": "暂无可配置节点", "nodeMembers": "整机成员", "deviceMembers": "指定 GPU 成员", "selectedSummary": "已选 {nodes} 台整机、{devices} 张指定 GPU", "selectAllOnline": "全选在线 GPU 节点", "clearNodes": "清空整机", "addByModel": "按型号添加：{model} ({count})" },
-      "allocations": { "title": "活跃分配：{pool}", "empty": "当前资源池暂无活跃分配", "copyJobId": "复制任务 ID", "copied": "已复制" },
-      "allocationHeaders": { "job": "训练任务", "node": "节点", "device": "GPU", "vendor": "厂商", "state": "状态", "reservedAt": "保留时间" },
-      "messages": { "adminRequired": "需要调度管理员权限", "nameAndSlugRequired": "请填写资源池名称和标识", "memberRequired": "至少添加一台整机或一张指定 GPU", "saved": "GPU 资源池已保存", "deleted": "GPU 资源池已删除", "loadFailed": "无法加载 GPU 节点库存，请稍后重试。", "managementLoadFailed": "资源池维护数据暂时不可用。", "allocationsLoadFailed": "无法加载活跃分配，请重试。", "retry": "重试", "nodeRequired": "请选择节点", "stateUpdated": "状态已更新，影响 {count} 张 GPU" },
+      "summary": {
+        "aria": "资源池容量概览",
+        "activeAllocations": "活跃分配 {count}",
+        "emptyLabel": "容量概览"
+      },
+      "headers": {
+        "name": "资源池",
+        "vendor": "厂商",
+        "architecture": "架构",
+        "inventory": "GPU 库存",
+        "capacity": "空闲 / 总数",
+        "available": "空闲",
+        "allocations": "活跃分配",
+        "members": "成员",
+        "status": "状态"
+      },
+      "status": {
+        "enabled": "启用",
+        "disabled": "停用"
+      },
+      "deviceState": {
+        "title": "设备维护状态",
+        "action": "设备维护",
+        "node": "节点",
+        "device": "GPU（可选）",
+        "state": "状态",
+        "wholeNode": "整机全部 GPU",
+        "nodeActions": "整机快速切换"
+      },
+      "deviceStates": {
+        "drain": "暂停调度",
+        "online": "在线",
+        "offline": "离线",
+        "unknown": "状态未知"
+      },
+      "nodeStates": {
+        "online": "在线",
+        "offline": "离线",
+        "unknown": "状态未知"
+      },
+      "labels": {
+        "unnamedNode": "未命名节点",
+        "unavailableNode": "不可用节点",
+        "unknownGpu": "未知 GPU",
+        "unavailableGpu": "不可用 GPU",
+        "memoryUnknown": "显存未知",
+        "memoryGb": "{value} GB",
+        "noInventory": "暂无 GPU 库存",
+        "noMembers": "暂无成员",
+        "unknownVendor": "未知厂商",
+        "unknownArchitecture": "未知架构",
+        "allocatedJob": "训练任务",
+        "systemReservation": "系统预留",
+        "unknownPool": "未命名资源池",
+        "nodeMemberCount": "{count} 台整机",
+        "deviceMemberCount": "{count} 张 GPU",
+        "availabilityRate": "可用率 {percent}%",
+        "onlineNodes": "在线 {count}"
+      },
+      "editor": {
+        "createTitle": "新建 GPU 资源池",
+        "editTitle": "编辑 GPU 资源池",
+        "basicInfo": "基本信息",
+        "memberSelection": "调度成员",
+        "slug": "资源池标识",
+        "slugHint": "仅支持字母、数字、下划线和短横线",
+        "name": "名称",
+        "description": "描述",
+        "enabled": "启用调度",
+        "memberRule": "成员需通过兼容性校验",
+        "catalogUnavailable": "暂无可配置节点",
+        "nodeMembers": "整机成员",
+        "deviceMembers": "指定 GPU 成员",
+        "selectedSummary": "已选 {nodes} 台整机、{devices} 张指定 GPU",
+        "selectAllOnline": "全选在线 GPU 节点",
+        "clearNodes": "清空整机",
+        "addByModel": "按型号添加：{model} ({count})"
+      },
+      "allocations": {
+        "title": "活跃分配：{pool}",
+        "empty": "当前资源池暂无活跃分配",
+        "copyJobId": "复制任务 ID",
+        "copied": "已复制"
+      },
+      "allocationHeaders": {
+        "job": "训练任务",
+        "node": "节点",
+        "device": "GPU",
+        "vendor": "厂商",
+        "state": "状态",
+        "reservedAt": "保留时间"
+      },
+      "messages": {
+        "adminRequired": "需要调度管理员权限",
+        "nameAndSlugRequired": "请填写资源池名称和标识",
+        "memberRequired": "至少添加一台整机或一张指定 GPU",
+        "saved": "GPU 资源池已保存",
+        "deleted": "GPU 资源池已删除",
+        "loadFailed": "无法加载 GPU 节点库存，请稍后重试。",
+        "managementLoadFailed": "资源池维护数据暂时不可用。",
+        "allocationsLoadFailed": "无法加载活跃分配，请重试。",
+        "retry": "重试",
+        "nodeRequired": "请选择节点",
+        "stateUpdated": "状态已更新，影响 {count} 张 GPU"
+      },
       "inventory": {
-        "summary": { "aria": "GPU 库存概览", "nodes": "节点", "gpus": "GPU 总数", "idle": "空闲 GPU", "schedulable": "可调度节点" },
+        "summary": {
+          "aria": "GPU 库存概览",
+          "nodes": "节点",
+          "gpus": "GPU 总数",
+          "idle": "空闲 GPU",
+          "schedulable": "可调度节点"
+        },
         "lastSync": "最近同步：{time}",
         "title": "GPU 节点库存",
         "subtitle": "实时汇总节点 GPU 与分配状态",
         "badge": "{count} 个节点",
         "loading": "正在读取 GPU 节点库存…",
-        "quickFilters": { "all": "全部节点", "withGpu": "仅含 GPU", "schedulable": "可调度", "offline": "离线" },
-        "filters": { "aria": "GPU 库存筛选", "title": "节点库存", "count": "显示 {shown} / {total} 个节点", "search": "搜索节点、型号或 GPU 资源池", "status": "节点状态", "allStatuses": "全部状态", "vendor": "厂商", "allVendors": "全部厂商", "model": "GPU 型号", "allModels": "全部型号", "schedulability": "调度状态", "allSchedulability": "全部调度状态", "schedulable": "可调度", "unschedulable": "不可调度", "resourcePool": "GPU 资源池", "allResourcePools": "全部 GPU 资源池", "open": "筛选", "dialogTitle": "筛选 GPU 节点", "apply": "应用筛选" },
-        "headers": { "node": "节点", "status": "状态", "vendor": "厂商", "model": "GPU 型号", "spec": "GPU 规格", "memory": "单卡显存", "capacity": "空闲 / 总数", "schedulability": "调度状态", "resourcePool": "GPU 资源池", "heartbeat": "最新心跳" },
-        "actions": { "detail": "查看详情", "clearFilters": "清除筛选", "maintain": "维护状态" },
-        "labels": { "physicalNode": "物理节点", "noHeartbeat": "心跳时间未知", "unassignedPool": "未绑定 GPU 资源池", "unassignedShort": "未分配", "noGpuShort": "无 GPU", "idle": "空闲" },
-        "reasons": { "schedulable": "可调度", "node_offline": "节点不在线", "no_gpu": "未发现 GPU 库存", "no_idle_gpu": "暂无空闲 GPU", "unknown": "暂时无法判断" },
+        "quickFilters": {
+          "all": "全部节点",
+          "withGpu": "仅含 GPU",
+          "schedulable": "可调度",
+          "offline": "离线"
+        },
+        "filters": {
+          "aria": "GPU 库存筛选",
+          "title": "节点库存",
+          "count": "显示 {shown} / {total} 个节点",
+          "search": "搜索节点、型号或 GPU 资源池",
+          "status": "节点状态",
+          "allStatuses": "全部状态",
+          "vendor": "厂商",
+          "allVendors": "全部厂商",
+          "model": "GPU 型号",
+          "allModels": "全部型号",
+          "schedulability": "调度状态",
+          "allSchedulability": "全部调度状态",
+          "schedulable": "可调度",
+          "unschedulable": "不可调度",
+          "resourcePool": "GPU 资源池",
+          "allResourcePools": "全部 GPU 资源池",
+          "open": "筛选",
+          "dialogTitle": "筛选 GPU 节点",
+          "apply": "应用筛选"
+        },
+        "headers": {
+          "node": "节点",
+          "status": "状态",
+          "vendor": "厂商",
+          "model": "GPU 型号",
+          "spec": "GPU 规格",
+          "memory": "单卡显存",
+          "capacity": "空闲 / 总数",
+          "schedulability": "调度状态",
+          "resourcePool": "GPU 资源池",
+          "heartbeat": "最新心跳"
+        },
+        "actions": {
+          "detail": "查看详情",
+          "clearFilters": "清除筛选",
+          "maintain": "维护状态"
+        },
+        "labels": {
+          "physicalNode": "物理节点",
+          "noHeartbeat": "心跳时间未知",
+          "unassignedPool": "未绑定 GPU 资源池",
+          "unassignedShort": "未分配",
+          "noGpuShort": "无 GPU",
+          "idle": "空闲"
+        },
+        "reasons": {
+          "schedulable": "可调度",
+          "node_offline": "节点不在线",
+          "no_gpu": "未发现 GPU 库存",
+          "no_idle_gpu": "暂无空闲 GPU",
+          "unknown": "暂时无法判断"
+        },
         "guidance": {
           "node_offline": "节点当前离线，请检查节点主机连通性与 Agent 心跳状态。",
           "no_gpu": "节点未上报可用 GPU，将不参与 GPU 训练调度。",
           "no_idle_gpu": "节点 GPU 已全部占用，可等待任务释放或扩容至其他节点。",
           "unknown": "暂无法确认节点调度状态，请稍后刷新重试。"
         },
-        "empty": { "title": "暂无 GPU 节点库存", "description": "节点上线并上报 GPU 后显示", "noMatchTitle": "没有匹配的节点", "noMatchDescription": "请调整搜索词或状态筛选。" },
-        "drawer": { "eyebrow": "节点详情", "overview": "库存概览", "deviceGroups": "GPU 清单", "deviceStates": "单卡设备与维护状态", "noDevices": "暂无 GPU 设备记录" }
+        "empty": {
+          "title": "暂无 GPU 节点库存",
+          "description": "节点上线并上报 GPU 后显示",
+          "noMatchTitle": "没有匹配的节点",
+          "noMatchDescription": "请调整搜索词或状态筛选。"
+        },
+        "drawer": {
+          "eyebrow": "节点详情",
+          "overview": "库存概览",
+          "deviceGroups": "GPU 清单",
+          "deviceStates": "单卡设备与维护状态",
+          "noDevices": "暂无 GPU 设备记录"
+        }
       },
-      "management": { "eyebrow": "管理员工具", "title": "资源池管理", "description": "选择节点或 GPU 组建调度资源池" },
-      "confirm": { "delete": "删除 GPU 资源池“{name}”？", "deviceStateTitle": "确认设备维护状态", "deviceState": "将 {target} 设为“{state}”？这会立即影响其调度状态。" }
+      "management": {
+        "eyebrow": "管理员工具",
+        "title": "资源池管理",
+        "description": "选择节点或 GPU 组建调度资源池"
+      },
+      "confirm": {
+        "delete": "删除 GPU 资源池“{name}”？",
+        "deviceStateTitle": "确认设备维护状态",
+        "deviceState": "将 {target} 设为“{state}”？这会立即影响其调度状态。"
+      }
     }
   }
 }

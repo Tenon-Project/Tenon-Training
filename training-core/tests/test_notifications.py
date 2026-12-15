@@ -35,6 +35,77 @@ def declared_notification_data(monkeypatch, request):
     NotificationPortAdapter._issued_attempt_permits.clear()
 
 
+@pytest.mark.django_db(transaction=True)
+def test_retry_exhausted_outbox_replay_creates_one_alert_and_message(monkeypatch):
+    from backend import hooks
+    from backend.services import notifications
+    from backend.services.workers_live_v3 import outbox_publisher_service_v3
+    from src.apps.message.models import UserMessage
+    from src.plugin_sdk.data import CreateRecord
+    from src.plugin_sdk.events import PluginEvent
+
+    owner, _ = bootstrap_super_admin(username='notify-outbox-owner')
+    F.make_user_pool(user_id=owner.id, total=None)
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    job = _make_retry_exhausted_job(user_id=owner.id, project=project, retry_attempt=3)
+    plugin = F.bind_declared_worker_plugin(monkeypatch)
+    fake_host = _FakeWebhookHost()
+    monkeypatch.setattr(notifications, '_resolve_plugin', lambda: fake_host)
+    event_name = 'training.job.auto_retry_exhausted'
+    payload = {'project_id': str(project.id), 'job_id': str(job.id), 'retry_attempt': 3}
+
+    def publish(name, data):
+        assert name == event_name
+        return hooks._event_training_job_auto_retry_exhausted(
+            PluginEvent(name=name, source_plugin='training-core', data=data),
+        )
+
+    monkeypatch.setattr(plugin, 'publish_event_strict', publish, raising=False)
+    service = outbox_publisher_service_v3(plugin)
+    for index in range(2):
+        record = plugin.ctx.data.repository('JobOutboxEvent').create(CreateRecord({
+            'aggregate_id': str(job.id), 'project_id': str(project.id),
+            'event_type': event_name, 'payload_json': payload, 'published': False,
+        }), idempotency_key=f'notify:{job.id}:{index}')
+        assert service.publish_event(record.key.id)['published_count'] == 1
+    assert notifications._operations.repo().alert_fact(str(project.id), 'retry.exhausted', str(job.id))
+    assert UserMessage.objects.filter(user_id=owner.id).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_actionable_alerts_are_scoped_deduplicated_and_resolvable(monkeypatch):
+    from backend.scheduler import hooks
+    from backend.scheduler.services import live_events_v3
+    from backend.services import notifications, notification_operations
+
+    owner, _ = bootstrap_super_admin(username='notify-actionable-owner')
+    F.make_user_pool(user_id=owner.id, total=None)
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    job = _make_running_job(user_id=owner.id, project=project)
+    plugin = F.bind_declared_worker_plugin(monkeypatch)
+    monkeypatch.setattr(notifications, '_resolve_plugin', lambda: _FakeWebhookHost())
+    monkeypatch.setattr(hooks, '_require_plugin', lambda: plugin)
+    monkeypatch.setattr(live_events_v3, 'handle_node_offline_event', lambda data: {'node_uuid': data['uuid']})
+    Alert = F.get_model('TrainingAlertState')
+    hooks._event_6_node_offline({'uuid': 'other-node'})
+    assert not Alert.objects.filter(job_id=job.id).exists()
+    payload = {'project_id': str(project.id), 'job_id': str(job.id)}
+    for _ in range(2):
+        hooks._event_6_node_offline({'uuid': 'node-a'})
+        notifications.on_training_event('training.scheduler.queue.wait_overdue', payload)
+        notifications.on_training_event('training.job.state_changed', {**payload, 'new_state': 'failed'})
+    rows = list(Alert.objects.filter(project_id=project.id, job_id=job.id))
+    assert sorted(row.alert_type for row in rows) == ['job.failed', 'node.offline', 'queue.wait_overdue']
+    for row in rows:
+        assert row.status == 'active'
+        response = notification_operations.resolve_alert(
+            F.actor(owner.id, is_superuser=True), str(project.id), str(row.id),
+        )
+        assert response['status'] == 'resolved'
+    hooks._event_6_node_offline({'uuid': 'node-a'})
+    assert Alert.objects.filter(job_id=job.id, status='resolved').count() == 3
+
+
 class _FakeWebhookHost:
     def __init__(self):
         self.enqueued = []
@@ -180,8 +251,11 @@ def test_settled_notification_uses_job_name_and_compact_gpu_hours(monkeypatch):
     from backend.services import notifications
 
     monkeypatch.setattr(notifications, '_resolve_plugin', lambda: fake_host)
-    result = notifications.on_training_event(
-        'training.job.settled',
+    from backend import hooks
+    from backend.services import archival
+
+    monkeypatch.setattr(archival, '_resolve_plugin', lambda: fake_host)
+    result = hooks._event_training_job_settled(
         {
             'project_id': str(project.id),
             'job_id': str(job.id),
@@ -191,6 +265,8 @@ def test_settled_notification_uses_job_name_and_compact_gpu_hours(monkeypatch):
     )
 
     assert result['notified'] == 1
+    assert any(task == archival.ARCHIVE_TASK_TYPE and key == f'archive:{job.id}'
+               for _, task, _, key in fake_host.enqueued)
     assert fake_host.notifications[0][2] == (
         f'训练任务 train.py（UUID：{job.id}）已结算，'
         '实际消耗 0.014722 GPU·小时，退还 0.985278 GPU·小时。'
@@ -357,7 +433,7 @@ def test_scheduler_gpu_offline_event_sends_notifications_and_webhook(monkeypatch
     assert payload['webhook_id'] == webhook['id']
     assert payload['alert_type'] == 'node.offline'
     assert payload['job_id'] == 'job-node-1'
-    assert idempotency_key == f"training-webhook:{webhook['id']}:node.offline:job-node-1"
+    assert idempotency_key == f"training-webhook:{webhook['id']}:node.offline:job-node-1:node-a"
 
 
 @pytest.mark.django_db(transaction=True)

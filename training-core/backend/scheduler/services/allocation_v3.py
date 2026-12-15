@@ -22,6 +22,10 @@ from ..repositories import (
 class GpuCapacityUnavailable(RuntimeError):
     """当前声明式设备目录没有满足请求的同节点 GPU 组合。"""
 
+    def __init__(self, message: str = "", *, waiting_reason: str = "资源预留冲突，等待重新调度"):
+        super().__init__(message)
+        self.waiting_reason = waiting_reason
+
 
 # 可参与 GPU 分配的加速器运行时栈。这些后端提供 CUDA 兼容的设备寻址语义
 # （CUDA_VISIBLE_DEVICES 与 ``--gpus device=N``）；专用 NPU 栈（如 rknn、cann）
@@ -236,14 +240,14 @@ def _select_single_node_gpu_allocations(
             continue
         return node_uuid, tuple(candidates[:request.count])
 
-    raise GpuCapacityUnavailable(_capacity_shortage_reason(repository, request=request))
+    raise _capacity_shortage_reason(repository, request=request)
 
 
 def _capacity_shortage_reason(
     repository: SchedulerDataRepository,
     *,
     request: SingleNodeGpuAllocationRequest,
-) -> str:
+) -> GpuCapacityUnavailable:
     """区分「没有可用池」与「池内卡被占/型号不匹配」。
 
     两者对用户是完全不同的动作：前者要去配 GPU 资源池，后者只需等待。
@@ -255,19 +259,23 @@ def _capacity_shortage_reason(
     except Exception:
         pools = ()
     if not pools:
-        return "当前没有启用的 GPU 资源池，请先在训练设置中配置资源池"
+        return GpuCapacityUnavailable("当前没有启用的 GPU 资源池，请先在训练设置中配置资源池", waiting_reason="没有启用的 GPU 资源池")
     online_devices = tuple(repository.list_online_gpu_devices())
     if not online_devices:
-        return "没有在线 GPU 设备，请检查节点与加速器驱动状态"
+        return GpuCapacityUnavailable("没有在线 GPU 设备，请检查节点与加速器驱动状态", waiting_reason="没有在线 GPU 设备")
     busy_ids = frozenset(
         slot.id for slot in repository.list_online_gpu_capacity_slots() if slot.busy
     )
     idle = [device for device in online_devices if device.id not in busy_ids]
     if not idle:
-        return f"GPU 全部被占用（{len(online_devices)} 张均在使用），请等待资源释放"
-    return (
+        return GpuCapacityUnavailable(
+            f"GPU 全部被占用（{len(online_devices)} 张均在使用），请等待资源释放",
+            waiting_reason="GPU 正在使用中，等待资源释放",
+        )
+    return GpuCapacityUnavailable(
         f"没有满足请求的 GPU（请求 {request.count} 张 "
-        f"{request.vendor}，当前空闲 {len(idle)} 张但型号或单节点数量不匹配）"
+        f"{request.vendor}，当前空闲 {len(idle)} 张但型号或单节点数量不匹配）",
+        waiting_reason=f"单个节点上没有满足要求的 {request.count} 张 {request.model or request.vendor} GPU",
     )
 
 
@@ -559,7 +567,7 @@ def _select_single_node_cpu_node(
         if available is not None and node_uuid not in available:
             continue
         return node_uuid
-    raise GpuCapacityUnavailable("没有可调度 CPU 任务的在线节点")
+    raise GpuCapacityUnavailable("没有可调度 CPU 任务的在线节点", waiting_reason="没有可用的在线 CPU 节点")
 
 
 def _replayed_single_node_cpu_claim(

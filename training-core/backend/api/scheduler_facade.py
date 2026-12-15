@@ -13,6 +13,7 @@ from dataclasses import asdict, is_dataclass
 from typing import Any, Iterable, Mapping
 
 from src.plugin_sdk import (
+    Log,
     PluginConflictError,
     PluginNotFoundError,
     PluginPermissionError,
@@ -228,7 +229,8 @@ def _handle(callable_) -> JsonResponse:
         return from_exception(exc)
     except SchedulerFacadeError as exc:
         return error_response(exc.message, code=exc.code, status=exc.status)
-    except PluginPermissionError:
+    except PluginPermissionError as exc:
+        Log.warning(f"[training-scheduler] facade permission denied: {exc}")
         # 权限拒绝统一用固定安全文案，保持 403 语义。
         return error_response("权限不足", code="training.scheduler.permission_denied", status=403)
     except PermissionError as exc:
@@ -305,14 +307,14 @@ def reset_job_dispatch(request: HttpRequest, job_id) -> JsonResponse:
         body = _parse_body(
             request,
             allowed={"dispatch_id", "requeue"},
-            required={"dispatch_id"},
+            required=set(),
         )
         return json_response(_call_scheduler(
             "scheduler.queue.dispatch_reset",
             _actor_context(request),
             job_id=str(job_id),
-            dispatch_id=str(body.get("dispatch_id") or ""),
-            requeue=body.get("requeue") is not False,
+            dispatch_id=body.get("dispatch_id", ""),
+            requeue=body.get("requeue", True),
         ))
 
     return _handle(run)

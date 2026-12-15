@@ -63,6 +63,9 @@ class _ModelStoragePlugin:
     def __init__(self) -> None:
         self.presigned_requests: list[tuple[str, int]] = []
 
+    def host_storage_head(self, key: str) -> dict[str, str] | None:
+        return {'key': key} if key == 'models/m1/v1/model.bin' else None
+
     def host_storage_presigned_get(self, key: str, *, expires_seconds: int) -> str:
         """记录并返回测试预签名 URL。"""
         self.presigned_requests.append((str(key), int(expires_seconds)))
@@ -500,8 +503,9 @@ class TestModelVersion:
         model = svc.create_registered_model(F.actor(1001), str(project.id), name='m1')
         version = svc.create_model_version(F.actor(1001), str(project.id), model['id'])
 
-        with pytest.raises(_exc().ValidationError):
+        with pytest.raises(_exc().Conflict, match='未绑定可下载对象') as exc:
             svc.get_model_version_download_url(F.actor(1001), str(project.id), version['id'])
+        assert exc.value.code == 'training.model.object_unbound'
 
 
 @pytest.mark.usefixtures('confirmed_host_decision')

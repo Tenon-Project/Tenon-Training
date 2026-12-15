@@ -39,7 +39,6 @@ export interface WorkspaceDiagnosticOperation {
   result: {
     reason?: string
     job_id?: string
-    snapshot_id?: string
     forced_with_unsaved_risk?: boolean
   }
 }

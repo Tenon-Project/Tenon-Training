@@ -93,19 +93,45 @@ class RunSearchRepository:
             ordering=(DataSort("created_at"), DataSort("id")), select=fields,
             cap=MAX_SEARCH_RUNS,
         )
+        running_job_ids = tuple(sorted({
+            str(item.get("job_id") or "")
+            for _, item in rows
+            if str(item.get("status") or "") == "running" and str(item.get("job_id") or "")
+        }))
+        job_states = (
+            self._by_id("TrainingJob", project_id, running_job_ids, select=("state", "finished_at"))
+            if running_job_ids else {}
+        )
+        terminal_map = {
+            "completed": "finished",
+            "failed": "failed",
+            "cancelled": "cancelled",
+            "preempted": "killed",
+        }
         output = []
         for key, item in rows:
             tags = item.get("tags_json")
             if not isinstance(tags, Mapping):
                 raise ValueError("TrackingRun tags_json 无效")
+            job_id = str(item.get("job_id") or "")
+            status = str(item.get("status") or "")
+            ended_at = _datetime(item.get("ended_at"))
+            if status == "running" and job_id:
+                job_row = job_states.get(job_id)
+                if job_row is not None:
+                    reconciled = terminal_map.get(str(job_row.get("state") or ""))
+                    if reconciled:
+                        status = reconciled
+                        if ended_at is None:
+                            ended_at = _datetime(job_row.get("finished_at"))
             output.append(SearchRunRecord(
                 id=key, project_id=str(item["project_id"]),
                 experiment_id=str(item.get("experiment_id") or ""),
-                job_id=str(item.get("job_id") or ""), name=str(item.get("name") or ""),
-                status=str(item.get("status") or ""), source=str(item.get("source") or ""),
+                job_id=job_id, name=str(item.get("name") or ""),
+                status=status, source=str(item.get("source") or ""),
                 framework=str(item.get("framework") or ""),
                 created_by_user_id=int(item.get("created_by_user_id") or 0), tags=dict(tags),
-                started_at=_datetime(item.get("started_at")), ended_at=_datetime(item.get("ended_at")),
+                started_at=_datetime(item.get("started_at")), ended_at=ended_at,
                 created_at=_datetime(item.get("created_at")),
             ))
         return tuple(output)

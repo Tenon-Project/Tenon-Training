@@ -56,6 +56,9 @@ ENV_TRACKING_TOKEN_KEY = "SM_TRACKING_TOKEN"
 ENV_ASSIGNED_GPU_INDICES_KEY = "SM_ASSIGNED_GPU_INDICES"
 ENV_CUDA_VISIBLE_DEVICES_KEY = "CUDA_VISIBLE_DEVICES"
 ENV_WORKSPACE_ROOT_KEY = "SM_WORKSPACE_ROOT"
+# 调参试验的超参数由平台控制器按该前缀经任务环境变量下发，属于任务参数而非
+# 系统变量，不参与 SM_ 保留前缀的覆盖防护。
+ENV_HPO_PARAM_PREFIX = "SM_HPO_PARAM_"
 INTERNAL_SYSTEM_ENV_VARS_KEY = "_tenon_system_env_vars"
 INTERNAL_SYSTEM_ENV_KEYS = frozenset({
     ENV_TRACKING_URI_KEY,
@@ -277,7 +280,12 @@ def _resolve_process_argv(
     normalized_args = tuple(str(value) for value in args)
     if executable.lower().endswith('.py'):
         return ('python',), (executable, *command_args, *normalized_args)
-    return (executable,), (*command_args, *normalized_args)
+    argv = (*command_args, *normalized_args)
+    if executable.rsplit("/", 1)[-1] == "yolo" and any(
+        arg in {"train", "mode=train"} for arg in argv
+    ) and not any(arg.split("=", 1)[0].strip() in {"plots", "cfg"} for arg in argv):
+        argv += ("plots=False",)
+    return (executable,), argv
 
 def _resolve_image(job) -> Tuple[str, bool]:
     repro = job.repro_bundle or {}
@@ -318,6 +326,8 @@ def _build_env(job, gpu_indices: Tuple[int, ...]) -> Tuple[Tuple[str, str], ...]
     if gpu_indices:
         logical_indices = ','.join(str(index) for index in range(len(gpu_indices)))
         assigned_indices = ','.join(str(index) for index in gpu_indices)
+        out.append(("CUDA_DEVICE_ORDER", "PCI_BUS_ID"))
+        seen.add("CUDA_DEVICE_ORDER")
         out.append((ENV_CUDA_VISIBLE_DEVICES_KEY, logical_indices))
         out.append((ENV_ASSIGNED_GPU_INDICES_KEY, assigned_indices))
         seen.add(ENV_CUDA_VISIBLE_DEVICES_KEY)
@@ -331,7 +341,7 @@ def _build_env(job, gpu_indices: Tuple[int, ...]) -> Tuple[Tuple[str, str], ...]
 
     for key, value in job.env_vars:
         key_s = str(key)
-        if key_s.startswith("SM_"):
+        if key_s.startswith("SM_") and not key_s.startswith(ENV_HPO_PARAM_PREFIX):
             Log.warning(
                 f"[training-runner-docker] job {job.job_id} env_vars 试图覆盖 "
                 f"系统变量 {key_s}；忽略用户值"
@@ -440,11 +450,9 @@ def _safe_working_dir(
     恶意 working_dir 如 /workspace/checkpoints/../../../etc 仍可能指向敏感路径。
     调度契约用 ``/`` 表示未指定目录；有代码快照时应从只读代码挂载点启动。
     """
-    if not working_dir:
-        return CODE_CONTAINER_PATH if has_code_snapshot else ""
-    raw = str(working_dir)
-    if raw.strip() == '/' and has_code_snapshot:
-        return CODE_CONTAINER_PATH
+    raw = str(working_dir or "")
+    if raw.strip() in {"", "/"}:
+        return CODE_CONTAINER_PATH if has_code_snapshot else WORKSPACE_CONTAINER_PATH
     if "\0" in raw:
         raise ValueError("working_dir 包含空字节")
     if ".." in raw.split("/"):

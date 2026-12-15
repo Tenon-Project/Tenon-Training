@@ -33,11 +33,12 @@ function submitButton(page: Page) {
 
 /**
  * 等待登录提交的终态：离开 /login（直接成功）或 2FA 面板出现。
- * 统一 deadline 轮询两种终态——高负载下登录 POST 可达 20s+，固定探测
- * 窗口会把「面板出现得晚」误判成「无 2FA」，使后续等待落空。
+ * 统一 deadline 轮询两种终态——高负载下登录 POST 可达 20s+（宿主实测可
+ * 超 60s，见宿主域 auth.ts 同口径），固定探测窗口会把「面板出现得晚」
+ * 误判成「无 2FA」，使后续等待落空。预算 120s 与宿主域登录等待对齐。
  */
 async function waitForLoginOutcome(
-  page: Page, otpField: Locator, ms = 60_000,
+  page: Page, otpField: Locator, ms = 120_000,
 ): Promise<'done' | 'otp'> {
   const deadline = Date.now() + ms
   while (Date.now() < deadline) {
@@ -59,7 +60,7 @@ export async function loginAs(page: Page, role: AcceptanceRole = 'admin'): Promi
   const otpField = page.locator('.two-factor-panel .v-otp-input__field').first()
   const outcome = cred.probeTotp
     ? await waitForLoginOutcome(page, otpField)
-    : await page.waitForURL((u) => !String(u).includes('/login'), { timeout: 60_000 })
+    : await page.waitForURL((u) => !String(u).includes('/login'), { timeout: 120_000 })
         .then(() => 'done' as const)
   if (outcome !== 'otp') return
   const code = totpCodeOrNull()
@@ -70,5 +71,5 @@ export async function loginAs(page: Page, role: AcceptanceRole = 'admin'): Promi
   // 分段框 maxlength=1：整段 fill 会被截断，真实键入 + 组件按段自动前进
   await page.keyboard.type(code, { delay: 60 })
   await submitButton(page).click()
-  await page.waitForURL((u) => !String(u).includes('/login'), { timeout: 60_000 })
+  await page.waitForURL((u) => !String(u).includes('/login'), { timeout: 120_000 })
 }

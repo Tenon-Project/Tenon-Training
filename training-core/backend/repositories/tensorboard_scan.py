@@ -29,6 +29,9 @@ class TensorBoardScanJob:
     id: str
     submitted_by_user_id: int
     assigned_node_uuids: tuple[str, ...]
+    project_id: str
+    runner_kind: str
+    runner_exec_handle: str
 
     @classmethod
     def from_dto(cls, value: RecordDTO) -> "TensorBoardScanJob":
@@ -36,7 +39,7 @@ class TensorBoardScanJob:
             raise ValueError("TensorBoard scan job response is invalid")
         fields: Mapping[str, object] = value.fields
         if set(fields) != {
-            "state", "submitted_by_user_id", "assigned_node_uuids_json",
+            "state", "submitted_by_user_id", "assigned_node_uuids_json", "project_id", "runner_kind", "runner_exec_handle",
         } or fields["state"] != "running":
             raise ValueError("TensorBoard scan job fields are invalid")
         user_id = fields["submitted_by_user_id"]
@@ -52,6 +55,9 @@ class TensorBoardScanJob:
             id=_uuid(str(value.key.id), "job_id"),
             submitted_by_user_id=user_id,
             assigned_node_uuids=normalized_nodes,
+            project_id=_uuid(str(fields["project_id"]), "project_id"),
+            runner_kind=str(fields["runner_kind"] or ""),
+            runner_exec_handle=str(fields["runner_exec_handle"] or ""),
         )
 
 
@@ -71,7 +77,7 @@ class TensorBoardScanRepository:
             ordering=(DataSort("id"),),
             page=1,
             page_size=limit,
-            select=("state", "submitted_by_user_id", "assigned_node_uuids_json"),
+            select=("state", "submitted_by_user_id", "assigned_node_uuids_json", "project_id", "runner_kind", "runner_exec_handle"),
         ))
         if type(page) is not PageDTO or page.total != len(page.records) or page.total > limit:
             raise ValueError("TensorBoard running job scan exceeds hard limit")

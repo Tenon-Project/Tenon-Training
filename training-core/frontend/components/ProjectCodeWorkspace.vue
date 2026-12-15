@@ -10,17 +10,6 @@
     </v-alert>
 
     <template v-else-if="workspace.ready.value && actions.repository.value">
-      <v-alert
-        v-if="actions.publishError.value"
-        type="warning"
-        variant="tonal"
-        density="compact"
-        class="mb-3"
-        role="alert"
-      >
-        {{ actions.publishError.value }}
-      </v-alert>
-
       <v-alert v-if="workspace.branchesError.value" type="warning" variant="tonal" density="compact" class="mb-3" role="alert">
         <div class="project-code-workspace__alert">
           <span>{{ workspace.branchesError.value }}</span>
@@ -40,14 +29,11 @@
         :branches-loading="workspace.branchesLoading.value"
         :commits-loading="workspace.commitsLoading.value"
         :can-open-editor="actions.canOpenEditor.value && workspace.repository.value?.can_edit === true"
-        :can-publish="actions.canSubmitJob.value"
-        :publishing="actions.publishingCommit.value"
         :opening-editor="actions.openingEditor.value"
         :show-credential-entry="true"
         @select-branch="onSelectBranch"
         @select-commit="onSelectCommit"
         @edit="actions.openEditor(actions.repository.value?.id)"
-        @publish="onPublish"
         @open-credentials="openCredentials"
       />
 
@@ -185,11 +171,24 @@
       v-else-if="!workspace.loading.value && !workspace.errorMessage.value && provisioningStatus"
       :icon="provisioningStatus === 'provisioning_failed' ? 'mdi-alert-circle-outline' : 'mdi-progress-wrench'"
       :title="provisioningStatus === 'provisioning_failed'
-        ? t('training_core.codeWorkspace.operations.errors.provisioning_failed')
+        ? t(workspace.codePlatformUnavailable.value
+          ? 'training_core.codeWorkspace.operations.errors.provider_unavailable'
+          : 'training_core.codeWorkspace.operations.errors.provisioning_failed')
         : t('training_core.codeWorkspace.status.provisioning')"
       :description="provisioningStatus === 'provisioning' ? t('training_core.codeWorkspace.hints.provisioningDescription') : ''"
     >
       <template #actions>
+        <v-btn
+          v-if="actions.canManage.value && provisioningStatus === 'provisioning_failed'"
+          color="primary"
+          size="small"
+          rounded="lg"
+          :loading="retrying"
+          :disabled="retrying || workspace.loading.value"
+          @click="retryProvisioning"
+        >
+          {{ t('training_core.common.actions.retry') }}
+        </v-btn>
         <v-btn
           variant="tonal"
           size="small"
@@ -247,6 +246,7 @@
 
     <!-- 创建记录只作为异常诊断入口：正常流程下仓库由系统自动开通。 -->
     <CodeRepositoryOperationsDialog
+      v-if="active"
       v-model="operationsDialog"
       :project-id="projectId"
       @changed="onRepositoryChanged"
@@ -255,12 +255,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { formatTime } from '../composables/useFormatting.ts'
 import { useCodeWorkspace } from '../composables/useCodeWorkspace.ts'
+import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
+import { parseManagedRepositoryOperation, parseManagedRepositoryOperations } from '../composables/managedRepositoryParsers.ts'
 import { useCodeRepositoryActions } from '../composables/useCodeRepositoryActions.ts'
 import CodeRepositoryHeader from './code/CodeRepositoryHeader.vue'
 import CodeCommitList from './code/CodeCommitList.vue'
@@ -277,7 +279,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ changed: [projectId: string] }>()
 
 const { t } = useTrainingI18n()
-const { showSuccess } = useTrainingApi()
+const { apiCall, showSuccess, showError } = useTrainingApi()
 const router = useRouter()
 
 const projectIdRef = computed(() => props.projectId)
@@ -289,13 +291,17 @@ const actions = useCodeRepositoryActions({
   projectId: projectIdRef,
   active: activeRef,
   repositories: workspace.repositories,
-  onChanged: async () => {
-    emit('changed', props.projectId)
-    await workspace.load()
-  },
 })
 
 const operationsDialog = ref(false)
+const retrying = ref(false)
+let retrySerial = 0
+watch([activeRef, projectIdRef], () => {
+  ++retrySerial
+  retrying.value = false
+  operationsDialog.value = false
+}, { flush: 'sync' })
+
 const historyOpen = ref(false)
 const commitMessageExpanded = ref(false)
 const shaCopied = ref(false)
@@ -379,6 +385,36 @@ async function reloadCommits(): Promise<void> {
   if (branch) await workspace.selectBranch(branch)
 }
 
+async function retryProvisioning(): Promise<void> {
+  if (!props.active || !actions.canManage.value || retrying.value || provisioningStatus.value !== 'provisioning_failed') return
+  const project = props.projectId
+  const repository = workspace.provisioningRepository.value?.id
+  const serial = ++retrySerial
+  retrying.value = true
+  try {
+    const response = await apiCall<unknown>(client => client.get(trainingEndpoints.code.managedOperations(project, 1)), { silent: true })
+    if (serial !== retrySerial || !actions.canManage.value || provisioningStatus.value !== 'provisioning_failed'
+      || workspace.provisioningRepository.value?.id !== repository) return
+    const { list, total } = parseManagedRepositoryOperations(response, project, 1)
+    const candidates = list.filter(row => row.state === 'failed' && (!repository || row.repository_id === repository))
+    if (candidates.length !== 1 || total !== list.length) {
+      operationsDialog.value = true
+      return
+    }
+    const operation = candidates[0]
+    const result = await apiCall<unknown>(client => client.post(
+      trainingEndpoints.code.managedRetry(project, operation.id), { expected_version: operation.version },
+    ), { silent: true })
+    if (serial !== retrySerial) return
+    parseManagedRepositoryOperation(result, project, operation.id)
+    await onRepositoryChanged()
+  } catch {
+    if (serial === retrySerial) showError(t('training_core.codeWorkspace.operations.retryFailed'))
+  } finally {
+    if (serial === retrySerial) retrying.value = false
+  }
+}
+
 async function onRepositoryChanged(): Promise<void> {
   emit('changed', props.projectId)
   await workspace.load()
@@ -389,12 +425,6 @@ async function refreshAll(): Promise<void> {
   await workspace.load()
 }
 
-async function onPublish(commit: string): Promise<void> {
-  const repository = actions.repository.value
-  if (!repository || !commit) return
-  // publishCommit 内部已通过 onChanged 触发一次完整重载，这里不再重复。
-  await actions.publishCommit(repository.id, commit)
-}
 
 /** 打开 Git 访问凭据页，并带上当前项目以便新建令牌时预填。 */
 function openCredentials(): void {
@@ -410,6 +440,7 @@ async function retryFilePanel(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  ++retrySerial
   if (shaCopiedTimer) clearTimeout(shaCopiedTimer)
   workspace.dispose()
 })
@@ -570,7 +601,7 @@ defineExpose({
   background: rgb(var(--v-theme-surface));
   color: rgba(var(--v-theme-on-surface), 0.8);
   cursor: pointer;
-  transition: border-color 120ms ease, color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-code-workspace__commit-sha-btn:hover {
@@ -609,7 +640,7 @@ defineExpose({
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-code-workspace__history-btn:hover {

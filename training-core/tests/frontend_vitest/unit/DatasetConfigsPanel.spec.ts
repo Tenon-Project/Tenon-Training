@@ -97,6 +97,7 @@ describe('数据集配置与切分面板', () => {
     expect(ctx.post).toHaveBeenCalledWith(
       expect.stringContaining(`/datasets/${DATASET_ID}/configs/create`),
       expect.objectContaining({ name: 'default' }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
     ctx.wrapper.unmount()
   })
@@ -158,7 +159,27 @@ describe('数据集配置与切分面板', () => {
     expect(ctx.post).toHaveBeenCalledWith(
       expect.stringContaining(`/datasets/${DATASET_ID}/configs/${CONFIG_ID}/splits/create`),
       expect.objectContaining({ name: 'train' }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
+    ctx.wrapper.unmount()
+  })
+
+  it('覆盖确认期间修改配置名称后不提交未经确认的内容', async () => {
+    const ctx = await render([
+      { id: CONFIG_ID, name: 'default', default_split: 'train', created_at: null, splits: [] },
+    ])
+    let approve!: (value: boolean) => void
+    ctx.confirm.mockImplementationOnce(() => new Promise<boolean>(resolve => { approve = resolve }))
+    await ctx.wrapper.findAll('button').find(button => button.text().includes('新建配置'))!.trigger('click')
+    await flushPromises()
+    const name = ctx.wrapper.findAll('input')[0]
+    await name.setValue('default')
+    await ctx.wrapper.findAll('button').find(button => button.text().includes('保存'))!.trigger('click')
+    await flushPromises()
+    await name.setValue('other')
+    approve(true)
+    await flushPromises()
+    expect(ctx.post).not.toHaveBeenCalled()
     ctx.wrapper.unmount()
   })
 
@@ -184,6 +205,7 @@ describe('数据集配置与切分面板', () => {
     expect(ctx.post).toHaveBeenCalledWith(
       expect.stringContaining(`/datasets/${DATASET_ID}/configs/create`),
       expect.objectContaining({ name: 'default' }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
     ctx.wrapper.unmount()
   })

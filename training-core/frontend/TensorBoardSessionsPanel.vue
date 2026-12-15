@@ -38,9 +38,12 @@
             <span class="font-mono text-caption">{{ s.proxy_path }}</span>
           </v-list-item-title>
           <v-list-item-subtitle>
-            {{ t('training_core.tensorboardSessions.owner', '所有者') }}: {{ t('training_core.tensorboardSessions.ownerUnknown', '未知用户') }}
+            {{ t('training_core.tensorboardSessions.owner', '所有者') }}: {{ s.owner_name || t('training_core.tensorboardSessions.ownerUnknown', '未知用户') }}
             · {{ t('training_core.tensorboardSessions.expiresAt', '过期时间') }}: {{ formatTime(s.expires_at) }}
           </v-list-item-subtitle>
+          <div v-if="s.status === 'failed' && s.error_message" class="text-error text-caption mt-1">
+            {{ s.error_message }}
+          </div>
           <template #append>
             <v-btn
               size="x-small"
@@ -51,7 +54,33 @@
               {{ t('training_core.tensorboardSessions.accessInfo', '访问信息') }}
             </v-btn>
             <v-btn
+              v-if="canManage && ['failed', 'expired'].includes(s.status)"
+              :disabled="Boolean(stopping || extending)"
+              :loading="extending === s.id"
+              size="x-small"
+              variant="text"
+              color="primary"
+              data-test="tb-retry-session"
+              @click="extendSession(s.id, true)"
+            >
+              {{ t('training_core.tensorboardSessions.retry', '重试') }}
+            </v-btn>
+            <v-btn
               v-if="canManage && s.status === 'active'"
+              :disabled="Boolean(stopping || extending)"
+              :loading="extending === s.id"
+              size="x-small"
+              variant="text"
+              color="primary"
+              data-test="tb-extend-session"
+              @click="extendSession(s.id, false)"
+            >
+              {{ t('training_core.tensorboardSessions.extend', '延长') }}
+            </v-btn>
+            <v-btn
+              v-if="canManage && ['active', 'preparing'].includes(s.status)"
+              :disabled="Boolean(stopping || extending)"
+              :loading="stopping === s.id"
               size="x-small"
               variant="text"
               color="error"
@@ -64,22 +93,27 @@
       </v-list>
     </v-card-text>
 
-    <v-dialog v-model="proxyInfoDialog" max-width="1200">
+    <v-dialog :model-value="proxyInfoDialog" @update:model-value="!$event && closeProxyInfo()" max-width="1200">
       <v-card>
         <v-card-title>
           {{ t('training_core.tensorboardSessions.accessInfo', '访问信息') }}
         </v-card-title>
         <v-card-text v-if="proxyInfo">
           <v-alert
-            :type="proxyInfo.openable ? 'success' : 'info'"
+            :type="proxyInfo.openable ? 'success' : proxyInfo.status === 'failed' ? 'error' : 'info'"
             variant="tonal"
             class="mb-3"
           >
-            {{
-              proxyInfo.openable
-                ? t('training_core.tensorboardSessions.openable', '会话代理已就绪')
-                : proxyReasonText(proxyInfo.reason)
-            }}
+            <div>
+              {{
+                proxyInfo.openable
+                  ? t('training_core.tensorboardSessions.openable', '会话代理已就绪')
+                  : proxyReasonText(proxyInfo.reason)
+              }}
+            </div>
+            <div v-if="proxyInfo.error_message" class="text-caption mt-1">
+              {{ proxyInfo.error_message }}
+            </div>
           </v-alert>
           <v-list density="compact">
             <v-list-item>
@@ -119,6 +153,17 @@
         </v-card-text>
         <v-card-actions>
           <v-spacer />
+          <v-btn
+            v-if="canManage && proxyInfo && ['failed', 'expired'].includes(proxyInfo.status)"
+            variant="tonal"
+            color="primary"
+            :disabled="Boolean(stopping || extending)"
+            :loading="extending === proxyInfo.id"
+            data-test="tb-dialog-retry-session"
+            @click="extendSession(proxyInfo.id, true)"
+          >
+            {{ t('training_core.tensorboardSessions.retry', '重试') }}
+          </v-btn>
           <v-btn variant="text" @click="closeProxyInfo">
             {{ t('training_core.common.actions.close', '关闭') }}
           </v-btn>
@@ -170,10 +215,11 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { useTrainingPolling } from './composables/useTrainingPolling.ts'
 
 interface Session {
   id: string
@@ -182,7 +228,9 @@ interface Session {
   job_id: string | null
   proxy_path: string
   status: string
+  error_message?: string | null
   owner_user_id: number
+  owner_name?: string
   logdir_object_prefix: string
   expires_at: string | null
   last_accessed_at: string | null
@@ -226,16 +274,24 @@ const proxyInfoDialog = ref(false)
 const proxyInfo = ref<SessionProxyInfo | null>(null)
 const proxyFrameUrl = ref('')
 const creating = ref(false)
+const stopping = ref('')
+const extending = ref('')
+let generation = 0
+let proxySerial = 0
+let intent: { body: string; key: string } | undefined
 const createForm = ref({
   logdir_object_prefix: '',
   expires_seconds: 3600,
 })
 const formErrors = ref<Record<string, string>>({})
 
-async function load(): Promise<void> {
+async function load(options: { silent?: boolean } = {}): Promise<void> {
   if (sessionsController) return
-  sessionsLoading.value = true
-  sessionsError.value = ''
+  const silent = Boolean(options.silent)
+  if (!silent) {
+    sessionsLoading.value = true
+    sessionsError.value = ''
+  }
   const controller = new AbortController()
   sessionsController = controller
   const params: Record<string, string | number | boolean | null | undefined> = {}
@@ -249,15 +305,34 @@ async function load(): Promise<void> {
     if (controller.signal.aborted) return
     if (!Array.isArray(data)) throw new Error('Invalid TensorBoard session list')
     sessions.value = data
+    sessionsError.value = ''
+    sessionPolling.schedule(data.some(item => item.status === 'preparing'))
   } catch {
-    if (!controller.signal.aborted) sessionsError.value = t('training_core.tensorboardSessions.loadFailed')
+    sessionPolling.cancel()
+    if (!controller.signal.aborted && !silent) sessionsError.value = t('training_core.tensorboardSessions.loadFailed')
   } finally {
-    sessionsLoading.value = false
-    sessionsController = undefined
+    if (sessionsController === controller) {
+      if (!silent) sessionsLoading.value = false
+      sessionsController = undefined
+    }
   }
 }
 
+const sessionPolling = useTrainingPolling(
+  () => load({ silent: true }),
+  {
+    baseDelayMs: 3_000,
+    maxDelayMs: 15_000,
+    onInactive: () => {
+      sessionsController?.abort()
+      sessionsController = undefined
+    },
+  },
+)
+
 async function createSession() {
+  if (creating.value || !props.canManage) return
+  const scope = generation
   formErrors.value = {}
   creating.value = true
   try {
@@ -268,18 +343,27 @@ async function createSession() {
     if (props.runId) body.run_id = props.runId
     if (props.jobId) body.job_id = props.jobId
 
-    await apiCall(async (client) => {
-      return await client.post(
-        trainingEndpoints.tensorboardSessions.create(props.projectId),
-        body
-      )
-    })
+    const fingerprint = JSON.stringify(body)
+    if (intent?.body !== fingerprint) intent = { body: fingerprint, key: crypto.randomUUID() }
+    const headers = { 'Idempotency-Key': intent.key }
+    const result = await apiCall(client => client.post<Session>(
+      trainingEndpoints.tensorboardSessions.create(props.projectId), body, { headers },
+    ), { silent: true })
+    if (scope !== generation) return
+    if (!result?.id) throw new Error()
+    intent = undefined
+    if (result.status === 'failed') {
+      showError(t('training_core.tensorboardSessions.createFailed', '创建 TensorBoard 会话失败，请重试'))
+      await refresh()
+      return
+    }
     showSuccess(t('training_core.tensorboardSessions.createSuccess', '会话已创建'))
     openCreateDialog.value = false
-    createForm.value.logdir_object_prefix = ''
+    createForm.value.logdir_object_prefix = props.jobId ? `tb-events/${props.jobId}/` : ''
     createForm.value.expires_seconds = 3600
-    await load()
+    await refresh()
   } catch (err: unknown) {
+    if (scope !== generation) return
     if (err && typeof err === 'object' && 'response' in err) {
       const resp = (err as { response?: { data?: { message?: string; fields?: Record<string, string> } } }).response
       if (resp?.data?.fields) {
@@ -291,31 +375,78 @@ async function createSession() {
       showError(trainingApiErrorMessage(err, t('training_core.tensorboardSessions.createFailed', '创建 TensorBoard 会话失败，请重试')))
     }
   } finally {
-    creating.value = false
+    if (scope === generation) creating.value = false
+  }
+}
+
+function refresh() {
+  sessionPolling.reset()
+  sessionsController?.abort()
+  sessionsController = undefined
+  return load()
+}
+
+async function extendSession(sessionId: string, isRetry: boolean) {
+  if (extending.value || stopping.value || !props.canManage) return
+  const scope = generation
+  extending.value = sessionId
+  try {
+    const result = await apiCall(client => client.post<Session>(
+      trainingEndpoints.tensorboardSessions.extend(sessionId),
+      { expires_seconds: 3600 },
+    ), { silent: true })
+    if (scope !== generation) return
+    if (!result?.id) throw new Error()
+    showSuccess(
+      isRetry
+        ? t('training_core.tensorboardSessions.retrySuccess', '已重新发起 TensorBoard 会话准备')
+        : t('training_core.tensorboardSessions.extendSuccess', '会话有效期已延长'),
+    )
+    const reopenDialog = proxyInfoDialog.value && proxyInfo.value?.id === sessionId
+    await refresh()
+    if (reopenDialog && scope === generation) {
+      await showProxyInfo(sessionId)
+    }
+  } catch (err) {
+    if (scope === generation) {
+      showError(trainingApiErrorMessage(err, t('training_core.common.errors.unknown', '未知错误')))
+    }
+  } finally {
+    if (scope === generation) extending.value = ''
   }
 }
 
 async function stopSession(sessionId: string) {
-  if (!await confirm(
-    t('training_core.common.actions.confirm'),
-    t('training_core.tensorboardSessions.confirmStop', '确认停止此会话？'),
-  )) return
-  await apiCall(async (client) => {
-    return await client.post(trainingEndpoints.tensorboardSessions.stop(sessionId), {})
-  })
-  showSuccess(t('training_core.tensorboardSessions.stopSuccess', '会话已停止'))
-  await load()
+  if (stopping.value || !props.canManage) return
+  const scope = generation
+  stopping.value = sessionId
+  try {
+    if (!await confirm(t('training_core.common.actions.confirm'),
+      t('training_core.tensorboardSessions.confirmStop', '确认停止此会话？'))) return
+    if (scope !== generation || !props.canManage || !sessions.value.some(s => s.id === sessionId)) return
+    const result = await apiCall(client => client.post<Session>(trainingEndpoints.tensorboardSessions.stop(sessionId), {}), { silent: true })
+    if (scope !== generation) return
+    if (result?.id !== sessionId || result.status !== 'stopped') throw new Error()
+    closeProxyInfo()
+    showSuccess(t('training_core.tensorboardSessions.stopSuccess', '会话已停止'))
+    await refresh()
+  } catch (err) {
+    if (scope === generation) showError(trainingApiErrorMessage(err, t('training_core.common.errors.unknown', '未知错误')))
+  } finally {
+    if (scope === generation) stopping.value = ''
+  }
 }
 
 async function showProxyInfo(sessionId: string) {
-  proxyFrameUrl.value = ''
+  closeProxyInfo()
+  const serial = proxySerial
   const data = await apiCall(async (client) => {
     return await client.get(trainingEndpoints.tensorboardSessions.proxyInfo(sessionId))
   }).catch(() => {
     // error handled by apiCall
     return null
   })
-  if (!data || typeof data !== 'object') return
+  if (serial !== proxySerial || !data || typeof data !== 'object' || !('id' in data) || data.id !== sessionId) return
   proxyInfo.value = data as SessionProxyInfo
   proxyInfoDialog.value = true
   if (!proxyInfo.value.openable) return
@@ -325,10 +456,11 @@ async function showProxyInfo(sessionId: string) {
       {},
     )
   }).catch(() => null)
-  proxyFrameUrl.value = ticket?.proxy_url || ''
+  if (serial === proxySerial) proxyFrameUrl.value = ticket?.proxy_url || ''
 }
 
 function closeProxyInfo(): void {
+  ++proxySerial
   proxyInfoDialog.value = false
   proxyFrameUrl.value = ''
   proxyInfo.value = null
@@ -386,13 +518,24 @@ function formatTime(value: string | null): string {
   }
 }
 
-onMounted(() => {
-  if (props.jobId) {
-    createForm.value.logdir_object_prefix = `tb-events/${props.jobId}/`
-  }
-  load()
+watch(() => [props.projectId, props.runId, props.jobId], () => {
+  ++generation
+  sessionPolling.cancel()
+  closeProxyInfo()
+  sessions.value = []
+  intent = undefined
+  stopping.value = ''
+  creating.value = openCreateDialog.value = false
+  formErrors.value = {}
+  createForm.value = { logdir_object_prefix: props.jobId ? `tb-events/${props.jobId}/` : '', expires_seconds: 3600 }
+  void refresh()
+}, { immediate: true })
+onBeforeUnmount(() => {
+  ++generation
+  ++proxySerial
+  sessionPolling.cancel()
+  sessionsController?.abort()
 })
-onBeforeUnmount(() => sessionsController?.abort())
 </script>
 
 <style scoped>

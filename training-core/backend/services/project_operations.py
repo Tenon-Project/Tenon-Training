@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 import uuid
 from decimal import Decimal
 from typing import Mapping
@@ -11,7 +12,7 @@ from src.plugin_sdk.time import system_now
 
 from ..dtos import ActorContext
 from ..exceptions import (
-    Conflict, IDORError, InsufficientUserQuota, NotFound, ValidationError,
+    ApprovalPending, ApprovalRejected, Conflict, IDORError, InsufficientUserQuota, NotFound, ValidationError,
 )
 from ..models import ProjectRole
 from ..repositories.project_management import (
@@ -64,6 +65,27 @@ def _require_admin(repository, project, actor: ActorContext) -> str:
     return role
 
 
+def _agent_threshold(value) -> Decimal | None:
+    if value is None:
+        return None
+    threshold = facade._C.to_decimal(value)
+    if not threshold.is_finite() or threshold < 0 or threshold >= Decimal('1e12') or threshold.as_tuple().exponent < -6:
+        raise ValidationError('自动审批阈值应为非负数，整数最多 12 位，小数最多 6 位')
+    return threshold
+
+
+def _validated_project_name(value: object) -> str:
+    """校验并清理项目名，拒绝控制字符、格式字符与 HTML 标记符号。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError('项目名不能为空')
+    name = value.strip()
+    if len(name) > 200:
+        raise ValidationError('项目名长度不能超过 200')
+    if any(unicodedata.category(char).startswith('C') or char in '<>' for char in name):
+        raise ValidationError('项目名不能包含控制字符或 HTML 标签符号')
+    return name
+
+
 def create_project(
     actor: ActorContext, *, name: str, slug: str = '', description: str = '',
     pool_total_gpu_hours: Decimal = Decimal('0'),
@@ -71,23 +93,18 @@ def create_project(
     default_image: str = '', group_id: int | None = None, idempotency_key: str = '',
 ):
     facade._require_actor(actor)
-    if not name or not name.strip():
-        raise ValidationError('项目名不能为空')
+    clean_name = _validated_project_name(name)
     pool_total = facade._C.to_decimal(pool_total_gpu_hours)
     if pool_total < 0:
         raise ValidationError('pool_total_gpu_hours 不能为负')
-    threshold = None
-    if agent_auto_approve_threshold_gpu_hours is not None:
-        threshold = facade._C.to_decimal(agent_auto_approve_threshold_gpu_hours)
-        if threshold < 0:
-            raise ValidationError('agent_auto_approve_threshold 不能为负')
+    threshold = _agent_threshold(agent_auto_approve_threshold_gpu_hours)
     write_key = str(idempotency_key or '').strip() or f'project-create:{uuid.uuid4()}'
     try:
         value = repo().create_project(
             actor_user_id=actor.user_id, enforce_quota=not actor.is_superuser,
             idempotency_key=write_key,
             values={
-                'name': name.strip(), 'slug': slug, 'description': description,
+                'name': clean_name, 'slug': slug, 'description': description,
                 'owner_user_id': actor.user_id, 'group_id': group_id,
                 'budget_source_user_id': actor.user_id,
                 'pool_total_gpu_hours': pool_total,
@@ -110,6 +127,7 @@ def create_project(
 def update_project_meta(
     actor: ActorContext, project_id: str, *, name: str | None = None,
     description: str | None = None, default_image: str | None = None,
+    agent_auto_approve_threshold_gpu_hours=_UNSET, expected_agent_threshold=_UNSET,
 ):
     facade._require_actor(actor)
     repository = repo()
@@ -119,14 +137,35 @@ def update_project_meta(
     _require_admin(repository, project, actor)
     changes = {}
     if name is not None and name.strip():
-        changes['name'] = name.strip()
+        changes['name'] = _validated_project_name(name)
     if description is not None:
         changes['description'] = description
     if default_image is not None:
         changes['default_image'] = default_image
+    field = 'agent_auto_approve_threshold_gpu_hours'
+    if agent_auto_approve_threshold_gpu_hours is not _UNSET or expected_agent_threshold is not _UNSET:
+        if agent_auto_approve_threshold_gpu_hours is _UNSET or expected_agent_threshold is _UNSET:
+            raise ValidationError('修改自动审批阈值时需要同时提供原值和新值')
+        if project.archived:
+            raise Conflict('已归档项目不能修改自动审批阈值')
+        threshold = _agent_threshold(agent_auto_approve_threshold_gpu_hours)
+        previous = project.agent_auto_approve_threshold_gpu_hours
+        if previous != threshold:
+            if previous != _agent_threshold(expected_agent_threshold):
+                raise Conflict('自动审批阈值已变更，请刷新后重试')
+            changes[field] = str(threshold) if threshold is not None else None
     if changes:
         try:
-            project = repository.update_project(project, changes)
+            if field in changes:
+                project = repository.update_project_with_event(
+                    project, changes, event_type='training.project.agent_threshold.updated',
+                    event_generation=project.version,
+                    payload={'project_id': project.id, 'actor_user_id': actor.user_id,
+                             'previous_threshold': str(previous) if previous is not None else None,
+                             'threshold': changes[field]},
+                )
+            else:
+                project = repository.update_project(project, changes)
         except PluginConflictError as exc:
             raise Conflict('项目已被其他请求修改，请重试') from exc
     return project.to_dto()
@@ -331,9 +370,11 @@ def transfer_budget_source(
     if decision.unavailable:
         raise ValidationError('审批服务不可用，请稍后重试')
     if decision.denied:
-        raise IDORError(decision.reason or '预算源转移请求被审批拒绝')
+        raise ApprovalRejected(decision.reason or '预算源转移请求被审批拒绝')
     if decision.status == STATUS_PENDING:
-        raise ValidationError('需要审批确认')
+        raise ApprovalPending(decision.approval_id)
+    if not decision.approved:
+        raise Conflict('审批已结束，请重新发起预算源转移', code='training.approval_expired')
     user_pool = repository.user_pool(int(new_user_id))
     if user_pool is None:
         raise ValidationError('新预算源用户没有用户资源池')
@@ -626,6 +667,7 @@ def delete_project(
         pending_context={
             'project_id': str(project_id),
             'project_name': project.name,
+            'resource_name': project.name,
             'actor_is_superuser': actor.is_superuser,
         },
     )
@@ -635,7 +677,7 @@ def delete_project(
             'approval_id': decision.approval_id, 'reason': decision.reason,
         }
     if decision.denied:
-        raise IDORError(decision.reason or '删除请求被审批拒绝')
+        raise ApprovalRejected(decision.reason or '删除请求被审批拒绝')
     if decision.status == STATUS_PENDING:
         return {
             'deleted': False, 'state': 'pending_approval',

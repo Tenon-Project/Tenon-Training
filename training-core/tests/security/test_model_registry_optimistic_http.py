@@ -86,6 +86,9 @@ def test_model_registry_child_routes_resolve_project_scope() -> None:
         str(project.id),
         name='route-model',
     )
+    for invalid in ({'alias': 'candidate'}, {'alias': 'candidate', 'version_id': 'not-a-uuid'}):
+        response = post_json(Client(), f'/api/plugins/training-core/models/{model["id"]}/aliases/set', invalid, token=token)
+        assert response.status_code == 400, response.content
     version = model_registry.create_model_version(
         F.actor(user.id),
         str(project.id),

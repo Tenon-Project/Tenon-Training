@@ -20,7 +20,7 @@ import uuid as uuid_mod
 from typing import Iterable, Optional
 
 from src.plugin_sdk import Log
-from src.plugin_sdk.telemetry import TelemetryFilter, TelemetryTimeRange
+from src.plugin_sdk.telemetry import TelemetryFilter, TelemetryRow, TelemetryTimeRange
 
 from ..dtos import ActorContext
 from ..exceptions import IDORError, NotFound, ValidationError
@@ -120,12 +120,14 @@ def resource_series(
         node_series = _guarded_segment(
             degraded, SEGMENT_NODE,
             lambda: _node_series(
+                degraded,
                 actor, assigned_nodes, window_start, window_end,
                 interval_ms, client=client,
             ),
         )
         process_rows = _guarded_optional(
             lambda: _query_accelerator_process(
+                degraded,
                 actor, assigned_nodes, window_start, window_end, job_id_text,
                 interval_ms,
             ),
@@ -137,6 +139,7 @@ def resource_series(
             accelerator_series = _guarded_segment(
                 degraded, SEGMENT_ACCELERATOR,
                 lambda: _accelerator_series(
+                    degraded,
                     actor, assigned_nodes, window_start, window_end, interval_ms,
                 ),
             )
@@ -222,6 +225,8 @@ def _normalized_node_uuids(values: Iterable[object]) -> list[str]:
 
 
 def _telemetry_rows(
+    degraded: list[str],
+    segment: str,
     actor: ActorContext,
     super_table: str,
     filters: tuple[TelemetryFilter, ...],
@@ -248,6 +253,8 @@ def _telemetry_rows(
             end_ts=max(start_ts // 1000, (end_ts + 999) // 1000),
         ),
     )
+    if segment not in degraded and any(isinstance(row, TelemetryRow) and row.from_fallback for row in rows or ()):
+        degraded.append(segment)
     return [_telemetry_row_to_dict(row) for row in rows or ()]
 
 
@@ -269,6 +276,7 @@ def _bucket_rows(
 
 
 def _node_series(
+    degraded: list[str],
     actor: ActorContext,
     node_uuids: list[str],
     start_ts: int,
@@ -283,6 +291,7 @@ def _node_series(
     绝对值曲线而不是伪造百分比。
     """
     rows = _telemetry_rows(
+        degraded, SEGMENT_NODE,
         actor,
         'st_node_usage',
         (TelemetryFilter('node_uuid', 'in', tuple(node_uuids)),),
@@ -321,6 +330,7 @@ def _ratio_percent(used, total):
 
 
 def _accelerator_series(
+    degraded: list[str],
     actor: ActorContext,
     node_uuids: list[str],
     start_ts: int,
@@ -329,6 +339,7 @@ def _accelerator_series(
 ) -> list[dict]:
     """查询分配节点的整机加速器曲线，按设备分别成组。"""
     rows = _telemetry_rows(
+        degraded, SEGMENT_ACCELERATOR,
         actor,
         'st_node_accelerator',
         (TelemetryFilter('node_uuid', 'in', tuple(node_uuids)),),
@@ -377,6 +388,7 @@ def _accelerator_label(row: dict, accelerator_id: str) -> str:
 
 
 def _query_accelerator_process(
+    degraded: list[str],
     actor: ActorContext,
     node_uuids: list[str],
     start_ts: int,
@@ -394,6 +406,7 @@ def _query_accelerator_process(
         TelemetryFilter('job_id_hint', 'eq', job_id),
     )
     rows = _telemetry_rows(
+        degraded, SEGMENT_ACCELERATOR,
         actor, 'st_node_accelerator_process', filters, start_ts, end_ts,
     )
     grouped: dict[str, dict[int, list[dict]]] = {}
@@ -457,6 +470,7 @@ def _guarded_task_segment(
     """查询任务级容器 / 进程资源样本，返回曲线与归因粒度。"""
     try:
         points, sources = _task_series(
+            degraded,
             actor, job_id, start_ts, end_ts, interval_ms,
         )
     except Exception as exc:
@@ -471,6 +485,7 @@ def _guarded_task_segment(
 
 
 def _task_series(
+    degraded: list[str],
     actor: ActorContext,
     job_id: str,
     start_ts: int,
@@ -483,6 +498,7 @@ def _task_series(
     用于区分容器级与进程级归因。
     """
     rows = _telemetry_rows(
+        degraded, SEGMENT_TASK,
         actor,
         'st_plugin_metric',
         (

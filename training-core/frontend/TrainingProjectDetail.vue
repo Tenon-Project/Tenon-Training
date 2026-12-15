@@ -100,7 +100,6 @@
               :code-loading="summary.codeLoading.value"
               :member-read-state="memberReadState"
               :member-loading="summary.memberLoading.value"
-              :snapshots="snapshots"
               :repositories="repositories"
               :default-resource-pool="project?.default_resource_pool ?? null"
               :can-open-code="canOpenCode"
@@ -229,6 +228,26 @@
                 @resource-pool-updated="updateResourcePoolBinding"
                 @navigation-guard="guardSettingsNavigation = $event"
               />
+              <form v-if="canEditThreshold" class="d-flex align-start flex-wrap ga-3 mt-4" @submit.prevent="saveThreshold">
+                <v-text-field
+                  v-model="thresholdDraft" inputmode="decimal" variant="outlined" density="compact"
+                  :label="t('training_core.projectDetail.meta.agentThreshold')"
+                  :hint="t('training_core.projectDetail.meta.thresholdHint')" persistent-hint
+                  :error-messages="thresholdValid ? [] : [t('training_core.projectDetail.meta.thresholdInvalid')]"
+                  :disabled="savingThreshold || loadingProject" data-test="project-agent-threshold"
+                />
+                <v-btn type="submit" color="primary" :loading="savingThreshold"
+                  :disabled="!thresholdValid || loadingProject || !thresholdChanged" data-test="save-agent-threshold">
+                  {{ t('training_core.common.actions.save', '保存') }}
+                </v-btn>
+              </form>
+              <TrainingProjectPoolConfig
+                v-if="activeTab === 'settings' && canManageProject"
+                class="mt-4"
+                :key="projectId"
+                :project="project"
+                @updated="refreshProject"
+              />
             </section>
           </div>
         </v-window-item>
@@ -256,6 +275,7 @@
 </template>
 
 <script setup lang="ts">
+import TrainingProjectPoolConfig from './TrainingProjectPoolConfig.vue'
 import { ref, computed, defineAsyncComponent, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ProjectDetailHero from './components/ProjectDetailHero.vue'
@@ -293,10 +313,18 @@ interface TrainingProjectDetailItem {
   slug?: string
   description?: string
   owner_user_id?: number
+  budget_source_user_id?: number
+  budget_source_username?: string
+  over_committed?: boolean
+  pool_total_gpu_hours?: string
+  pool_used_gpu_hours?: string
+  pool_reserved_gpu_hours?: string
+  pool_remaining_gpu_hours?: string
   group_id?: number | null
   archived?: boolean
   job_status_counts: ProjectJobStatusCounts | null
   default_image?: string
+  agent_auto_approve_threshold_gpu_hours?: string | null
   default_resource_pool?: {
     slug: string
     name: string
@@ -331,7 +359,7 @@ interface DeleteProjectResult {
 
 const route = useRoute()
 const router = useRouter()
-const { apiCall, showSuccess, showError, hasPermission } = useTrainingApi()
+const { apiCall, showSuccess, showInfo, showError, hasPermission } = useTrainingApi()
 const { t } = useTrainingI18n()
 const { navigateToPluginPage } = useTrainingPluginNavigation(router)
 const projectId = computed(() => trainingRouteParam(route, 'projectId'))
@@ -347,7 +375,7 @@ const experimentTotal = computed(() => experimentPage.total.value ?? 0)
 
 const project = ref<TrainingProjectDetailItem | null>(null)
 const summary = useProjectSummary({ projectId, ready: computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value))) })
-const { repositories, snapshots, members: memberPreviews, codeState: codeReadState, memberState: memberReadState } = summary
+const { repositories, members: memberPreviews, codeState: codeReadState, memberState: memberReadState } = summary
 const datasetVersionCount = ref<number | null>(null)
 const datasetReadState = ref<'available' | 'forbidden' | 'error'>('forbidden')
 const activeTab = ref(normalizeProjectTab(route.query.tab))
@@ -372,6 +400,7 @@ const creatingExpLoading = ref(false)
 const confirmDelete = ref(false)
 const deleting = ref(false)
 const lastDeleteResult = ref<DeleteProjectResult | null>(null)
+let deleteApprovalToken = ''
 const loadError = ref('')
 let projectReadGeneration = 0
 let projectReadController: AbortController | null = null
@@ -668,6 +697,48 @@ async function loadOverviewResources(pid: string, current: () => boolean, expOpt
   }
 }
 
+const canEditThreshold = computed(() => canManageProject.value && canOpenCode.value && hasPermission('plugin.training-core.project.write'))
+const savedThreshold = computed(() => project.value?.agent_auto_approve_threshold_gpu_hours ?? null)
+const thresholdDraft = ref('')
+const savingThreshold = ref(false)
+const thresholdValid = computed(() => /^(?:\d{1,12}(?:\.\d{1,6})?)?$/.test(thresholdDraft.value.trim()))
+const thresholdChanged = computed(() => thresholdDraft.value.trim() !== (savedThreshold.value ?? ''))
+let thresholdGeneration = 0
+watch([projectId, savedThreshold, canEditThreshold], () => {
+  thresholdGeneration++
+  savingThreshold.value = false
+  thresholdDraft.value = canEditThreshold.value ? savedThreshold.value ?? '' : ''
+}, { immediate: true })
+
+async function saveThreshold(): Promise<void> {
+  if (!canEditThreshold.value || savingThreshold.value || loadingProject.value || !thresholdValid.value || !thresholdChanged.value) return
+  const id = projectId.value
+  const generation = ++thresholdGeneration
+  const current = () => !destroyed && generation === thresholdGeneration && id === projectId.value && canEditThreshold.value
+  const payload = {
+    agent_auto_approve_threshold_gpu_hours: thresholdDraft.value.trim() || null,
+    expected_agent_threshold: savedThreshold.value,
+  }
+  savingThreshold.value = true
+  try {
+    const result = await apiCall<TrainingProjectDetailItem>(c => c.post<TrainingProjectDetailItem>(
+      trainingEndpoints.projects.update(id), payload,
+    ), { silent: true })
+    if (!current() || !project.value) return
+    if (!result || !sameUuid(result.id, id) || result.agent_auto_approve_threshold_gpu_hours === undefined) {
+      showError(t('training_core.common.errors.unknown', '未知错误'))
+      return
+    }
+    project.value = { ...project.value, agent_auto_approve_threshold_gpu_hours: result.agent_auto_approve_threshold_gpu_hours }
+    thresholdDraft.value = result.agent_auto_approve_threshold_gpu_hours ?? ''
+    showSuccess(t('training_core.projectDetail.meta.thresholdSaved'))
+  } catch (error) {
+    if (current()) showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
+  } finally {
+    if (generation === thresholdGeneration) savingThreshold.value = false
+  }
+}
+
 function updateResourcePoolBinding(binding: ProjectResourcePoolBinding | null): void {
   if (!canManageProject.value || !canOpenCode.value || !project.value) return
   project.value = { ...project.value, default_resource_pool: binding }
@@ -719,15 +790,20 @@ async function onDelete() {
   const current = () => !destroyed && scope === writeScope && pid === projectId.value
   deleting.value = true
   try {
-    const resp = await apiCall<DeleteProjectResult>(c => c.post<DeleteProjectResult>(trainingEndpoints.projects.delete(pid), {}), { silent: true })
+    const payload = deleteApprovalToken ? { approval_token: deleteApprovalToken } : {}
+    const resp = await apiCall<DeleteProjectResult>(c => c.post<DeleteProjectResult>(trainingEndpoints.projects.delete(pid), payload), { silent: true })
     if (!current() || !hasPermission('plugin.training-core.project.admin') || !canManageProject.value || !canOpenCode.value) return
     lastDeleteResult.value = resp
     if (resp?.deleted) {
       showSuccess(t('training_core.projectDetail.messages.deleted', '项目已删除'))
       confirmDelete.value = false
       router.push('/plugins/training-core/projects')
+    } else if (resp?.state === 'expired' && resp.approval_id) {
+      deleteApprovalToken = `retry-delete-project:${resp.approval_id}`
+    } else if (resp?.state !== 'pending_approval') {
+      showError(resp?.state ? deleteStateLabel(resp.state) : t('training_core.common.errors.unknown', '未知错误'))
     } else {
-      showSuccess(t(
+      showInfo(t(
         'training_core.projectDetail.messages.deleteSubmitted',
         '删除请求已提交（{state}）',
         { state: deleteStateLabel(resp?.state) },
@@ -750,7 +826,7 @@ watch(projectId, () => {
   visitedPanels.value = new Set([activeTab.value])
   writeScope++; experimentIntent = null
   creatingExp.value = false; creatingExpLoading.value = false
-  confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null
+  confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null; deleteApprovalToken = ''
   expForm.value = defaultExpForm()
 }, { flush: 'sync' })
 onUnmounted(() => { destroyed = true; writeScope++; projectReadGeneration++; projectReadController?.abort() })
@@ -814,7 +890,7 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
   font-weight: 500;
   color: rgba(var(--v-theme-on-surface), 0.72);
   border-bottom: 2px solid transparent;
-  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-project-detail__tabs :deep(.v-tab:not(.v-tab--selected):hover) {

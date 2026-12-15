@@ -299,7 +299,7 @@ onBeforeUnmount(() => {
 
 .code-commit-list__item {
   border-left: 3px solid transparent;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .code-commit-list__item + .code-commit-list__item {
@@ -437,7 +437,7 @@ onBeforeUnmount(() => {
   background: rgba(var(--v-theme-on-surface), 0.04);
   color: rgb(var(--v-theme-primary));
   cursor: pointer;
-  transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .code-commit-list__sha-btn:hover {

@@ -13,7 +13,7 @@ from src.plugin_sdk.time import system_now
 
 from ..dtos import ActorContext, SubmissionResult
 from ..exceptions import IDORError, NotFound, ValidationError
-from ..models import JobState, SubmittedVia
+from ..models import JobEnvNamespace, JobState, SubmittedVia
 from ..repositories.code_snapshot_reads import CodeSnapshotReadRepository
 from ..repositories.checkpoint_visibility import CheckpointVisibilityRepository
 from ..repositories.dataset_version_reads import DatasetVersionReadRepository
@@ -34,6 +34,10 @@ from .submission_contracts import JobSpec
 
 _LINEAGE_KINDS = frozenset({"original", "retry", "clone"})
 _HASH_LENGTH = 64
+# venv 运行环境无条件放行的系统变量，须始终是 Runner 强制允许列表的子集。
+_VENV_UNCONDITIONAL_ENV_NAMES = frozenset({
+    "PATH", "PYTHONPATH", "HOME", "TMPDIR", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +102,16 @@ def _validate_spec(actor: ActorContext, spec: JobSpec) -> None:
         raise ValidationError("启用自动重试时 auto_retry_max_attempts 必须大于 0")
     if set(spec.auto_retry_failure_types) - {"infrastructure"}:
         raise ValidationError("自动重试仅支持 infrastructure 失败类型")
+    # 重试与克隆沿用原任务的环境变量，不因历史任务含保留前缀变量而无法再次提交。
+    if spec.lineage_kind == "original":
+        reserved_env_names = sorted(
+            str(name) for name in spec.env_vars if JobEnvNamespace.is_reserved(str(name))
+        )
+        if reserved_env_names:
+            raise ValidationError(
+                f"环境变量名不能使用系统保留前缀 {JobEnvNamespace.RESERVED_PREFIX}："
+                + "、".join(reserved_env_names)
+            )
     if spec.submitted_via == SubmittedVia.AGENT and not spec.max_runtime_seconds:
         raise ValidationError("Agent 提交的任务必须设置 max_runtime_seconds")
     if type(spec.max_runtime_seconds) is not int or not 0 <= spec.max_runtime_seconds <= 604800:
@@ -180,7 +194,7 @@ def _snapshot_descriptor(record) -> dict[str, str]:
         or any(char not in "0123456789abcdef" for char in record.content_hash)
         or not record.object_key
     ):
-        raise ValidationError("代码镜像元数据不完整")
+        raise ValidationError("项目代码不完整")
     return {
         "snapshot_id": record.id,
         "object_key": record.object_key,
@@ -244,6 +258,18 @@ class SubmissionV3Service:
         if runner_kind == "venv":
             from .wheelhouse import require_ready_dependencies
 
+            isolation = env_spec.get("isolation") or {}
+            allowed = isolation.get("env_allowlist", []) if isinstance(isolation, Mapping) else None
+            if not isinstance(allowed, (list, tuple)) or not all(isinstance(name, str) for name in allowed):
+                raise ValidationError("venv 环境变量允许列表无效")
+            # SM_ 前缀变量不参与对账：超参数由 Runner 并入允许列表，其余保留前缀
+            # 变量本就不会进入运行环境。
+            blocked = {
+                str(name) for name in spec.env_vars
+                if not str(name).startswith(JobEnvNamespace.RESERVED_PREFIX)
+            }.difference(allowed, _VENV_UNCONDITIONAL_ENV_NAMES)
+            if blocked:
+                raise ValidationError("请先在 venv 环境预设中允许以下变量：" + "、".join(sorted(blocked)))
             require_ready_dependencies(env_version.id, env_spec)
         if len(spec.node_constraint.get("node_uuids", ())) > 1:
             if runner_kind != "docker":
@@ -307,8 +333,11 @@ class SubmissionV3Service:
                 entrypoint=profile.entrypoint,
                 args=merge_consumption_profile_args(profile.args, spec.args),
             )
-        elif not str(spec.entrypoint or "").strip():
+        from ..serializers import validate_entrypoint
+        command = effective_spec.entrypoint
+        if not isinstance(command, str) or not command.strip():
             raise ValidationError("entrypoint 不能为空")
+        validate_entrypoint(command, "entrypoint")
 
         if ExperimentReadRepository(self.__data).get_for_project(
             spec.project_id, spec.experiment_id,
@@ -330,12 +359,24 @@ class SubmissionV3Service:
             digest_env_vars["__secret_bindings__"] = list(secret_bindings)
 
         code_snapshot: dict[str, str] = {}
+        copies = CodeSnapshotReadRepository(self.__data)
         if effective_spec.code_snapshot_id:
-            snapshot = CodeSnapshotReadRepository(self.__data).get_ready_for_project(
+            snapshot = copies.get_ready_for_project(
                 effective_spec.project_id, effective_spec.code_snapshot_id,
             )
             if snapshot is None:
-                raise NotFound("可用代码镜像不存在")
+                raise NotFound("项目代码不可用")
+        elif effective_spec.parent_job_id or effective_spec.source_workspace_id:
+            snapshot = None
+        else:
+            snapshot = copies.project_code(effective_spec.project_id)
+            if snapshot is not None:
+                if snapshot.status in {"pending", "running"}:
+                    raise ValidationError("项目代码正在准备，请稍后提交")
+                if snapshot.status != "ready":
+                    raise ValidationError("项目代码暂不可用")
+                effective_spec = replace(effective_spec, code_snapshot_id=snapshot.id)
+        if snapshot is not None:
             code_snapshot = _snapshot_descriptor(snapshot)
 
         repro_bundle: dict[str, object] = {
@@ -449,6 +490,10 @@ class SubmissionV3Service:
             job_values=job_values,
             outbox_payload=outbox_payload,
             idempotency_key=str(effective_spec.idempotency_key),
+            automatic_code_ref=(
+                str(spec.repro_bundle_input.get("git_commit_sha") or "")
+                if not spec.code_snapshot_id and snapshot is not None else None
+            ),
         ), outbox_payload=outbox_payload)
 
     def complete(

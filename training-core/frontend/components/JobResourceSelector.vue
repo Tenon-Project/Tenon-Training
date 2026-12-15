@@ -395,7 +395,7 @@ const cpuNodes = computed(() => Math.max(0, Number(props.capacity.cpu_nodes || 0
 const lowGpuMemorySelection = computed(() => {
   if (isCpuMode.value || !props.modelValue.vendor) return false
   const memories = props.capacity.by_node.flatMap(node => {
-    if (props.modelValue.manualNodes && !selectedNodes.value.has(node.node_uuid)) return []
+    if (props.modelValue.manualNodes && (!node.node_uuid || !selectedNodes.value.has(node.node_uuid))) return []
     return (node.devices || [])
       .filter(device => !device.busy
         && device.vendor.toLowerCase() === props.modelValue.vendor.toLowerCase()
@@ -620,7 +620,7 @@ function updateCompute(field: 'cpuCores' | 'memoryGib', value: string | number |
   color: rgb(var(--v-theme-on-surface));
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .job-resource-selector__tier:hover:not(:disabled) {

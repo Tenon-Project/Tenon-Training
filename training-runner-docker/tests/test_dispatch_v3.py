@@ -834,6 +834,8 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
         dispatch_runner_envelope_v3(_Plugin(), _payload())
 
     assert dispatch_runner_envelope_v3(_Plugin(), _payload()) == _receipt()
+    state_cache.delete_dispatch_state(DISPATCH_ID)
+    assert dispatch_runner_envelope_v3(_Plugin(), _payload()) == _receipt()
     assert calls == 1
 
 
@@ -1248,7 +1250,7 @@ def test_v3_docker_start_cleanup_port_exception_is_uncertain(
     assert operations[-1] == "remove"
 
 
-def test_v3_dispatch_cache_uses_atomic_declared_namespace_and_seven_day_ttl(
+def test_v3_dispatch_cache_bounds_claim_and_keeps_receipt_seven_days(
     in_memory_cache,
 ) -> None:
     from backend.services import state_cache
@@ -1277,7 +1279,7 @@ def test_v3_dispatch_cache_uses_atomic_declared_namespace_and_seven_day_ttl(
     assert all(
         namespace == "dispatch_state"
         and key == (("dispatch_id", DISPATCH_ID),)
-        and ttl == 7 * 24 * 60 * 60
+        and ttl == (3900 if '"claimed"' in _value else 7 * 24 * 60 * 60)
         for namespace, key, _value, ttl in in_memory_cache.set_calls
     )
 
@@ -1310,4 +1312,32 @@ def test_v3_dispatch_cache_rejects_unbounded_or_non_json_state(
                 "runner_plugin_id": PLUGIN_ID,
             },
         )
+    assert in_memory_cache.store == {}
+
+
+def test_e146_docker_nested_rpc_rejection_is_compensated_not_uncertain(
+    in_memory_cache,
+) -> None:
+    """E146 对齐: Docker create 返回双层信封内层 ok=False 时应按补偿失败而非 uncertain。"""
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    class _NestedRejectPlugin(_DefaultExecutorPlugin):
+        def host_get_node_operation_result(self, _actor, request_id):
+            operation = self._request_operations[request_id]
+            if operation == "create":
+                return {
+                    "status": "completed",
+                    "result": {
+                        "ok": True,
+                        "result": {"ok": False, "message": "invalid container command"},
+                    },
+                }
+            return super().host_get_node_operation_result(_actor, request_id)
+
+    plugin = _NestedRejectPlugin()
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchCompensatedError):
+            dispatch_runner_v3(_payload())
     assert in_memory_cache.store == {}

@@ -44,14 +44,21 @@ describe('Training DatasetUploadDialog', () => {
   })
 
   it('routes presigned S3 uploads through the same-origin proxy', () => {
-    expect(source).toContain("const S3_PROXY_PREFIX = '/s3'")
-    expect(source).toContain("const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'")
-    expect(source).toContain('resolvePresignedUploadTarget')
-    expect(source).toContain('proxyPresignedS3Url')
+    // 同源代理逻辑已抽到共享模块 s3PresignedProxy.ts（独立单测 s3PresignedProxy.spec.ts 覆盖改写细节）；
+    // dialog 侧仅保留响应形态解析（resolvePresignedUploadTarget/Headers）并调用共享改写函数。
+    const proxySource = fs.readFileSync(
+      path.resolve(__dirname, '../../../frontend/composables/s3PresignedProxy.ts'),
+      'utf8',
+    )
+    expect(source).toContain("from '../composables/s3PresignedProxy.ts'")
+    expect(source).toContain('proxyPresignedTarget')
     expect(source).toContain('sanitizePresignedHeaders')
-    expect(source).toContain('X-Amz-SignedHeaders')
-    expect(source).toContain('`${S3_PROXY_PREFIX}${pathAndQuery}`')
-    expect(source).toContain('parsed.search')
+    expect(source).toContain('resolvePresignedUploadTarget')
+    expect(proxySource).toContain("const S3_PROXY_PREFIX = '/s3'")
+    expect(proxySource).toContain("const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'")
+    expect(proxySource).toContain('`${S3_PROXY_PREFIX}${pathAndQuery}`')
+    expect(proxySource).toContain('parsed.search')
+    expect(proxySource).toContain('X-Amz-SignedHeaders')
   })
 
   it('hashes files before prepare so uploads can be deduplicated', () => {

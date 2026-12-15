@@ -1,7 +1,7 @@
 // @training-projects 训练项目浏览器验收：列表渲染/新建项目/详情 tabs/搜索空态。
 // 临时项目按运行名命名（跨轮幂等：存在即复用），随测试栈整体回收。
 import { expect } from '../../../../../../../web_develop/node_modules/@playwright/test'
-import { test } from './support/pageTiming'
+import { test } from './support/pointResult'
 import {
   createProject,
   gotoProjects,

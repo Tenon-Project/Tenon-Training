@@ -86,6 +86,20 @@ export function useTrainingApi() {
     }
   }
 
+  function withSilentErrorSuppression(client: TrainingHttpClient): TrainingHttpClient {
+    const suppress = (config?: TrainingRequestConfig): TrainingRequestConfig => ({
+      ...(config ?? {}),
+      suppressErrorToast: true,
+    })
+    return {
+      get: (url, config) => client.get(url, suppress(config)),
+      post: (url, data, config) => client.post(url, data, suppress(config)),
+      put: (url, data, config) => client.put(url, data, suppress(config)),
+      putPresigned: (url, body, options) => client.putPresigned(url, body, options),
+      delete: (url, config) => client.delete(url, suppress(config)),
+    }
+  }
+
   async function apiCall<T = unknown>(
     fn: (client: TrainingHttpClient) => Promise<T>,
     options: ApiCallOptions = {},
@@ -98,7 +112,8 @@ export function useTrainingApi() {
     }
     loading.value += 1
     try {
-      return unwrapTrainingApiPayload(await fn(httpClient)) as T
+      const client = options.silent ? withSilentErrorSuppression(httpClient) : httpClient
+      return unwrapTrainingApiPayload(await fn(client)) as T
     } catch (err: unknown) {
       if (!options.silent) {
         notify(

@@ -213,7 +213,7 @@ describe('EnvPresetEditDialog', () => {
     expect(wrapper.text()).toContain('Docker 容器')
     expect(wrapper.find('[role="dialog"]').attributes('data-persistent')).toBe('true')
     expect(findButtonByText(wrapper, '保存预设').attributes('disabled')).toBeDefined()
-    expect(get).toHaveBeenCalledWith('/api/plugins/training-core/projects/project-1/container-images?limit=100')
+    expect(get).toHaveBeenCalledWith('/api/plugins/training-core/projects/project-1/container-images?limit=100', expect.objectContaining({ suppressErrorToast: true }))
   })
 
   it('shows required validation after touched fields are cleared', async () => {
@@ -262,6 +262,8 @@ describe('EnvPresetEditDialog', () => {
     await wrapper.find('[data-test="env-preset-name"]').setValue('Python 训练环境')
     await findButtonByText(wrapper, 'Python venv').trigger('click')
     await wrapper.find('[data-test="env-preset-python-version"]').setValue('3.11')
+    await wrapper.find('[data-test="env-preset-architecture"]').setValue('x86_64')
+    await wrapper.find('[data-test="env-preset-env-allowlist"]').setValue('DATA_DIR, ASSETS_DIR, DATA_DIR')
     await wrapper.find('[data-test="env-preset-requirements"]').setValue('torch==2.2.2\ntransformers==4.41.2')
     await findButtonByText(wrapper, '保存预设').trigger('click')
     await settleAsyncWork()
@@ -271,6 +273,8 @@ describe('EnvPresetEditDialog', () => {
       name: 'Python 训练环境',
       spec_json: expect.objectContaining({
         python_version: '3.11',
+        architecture: 'x86_64',
+        isolation: { env_allowlist: ['DATA_DIR', 'ASSETS_DIR'] },
         requirements_text: 'torch==2.2.2\ntransformers==4.41.2',
       }),
     }), expect.objectContaining({

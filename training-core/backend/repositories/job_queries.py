@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Mapping
 
@@ -207,6 +207,14 @@ class JobPage:
     total: int
 
 
+_JOB_TERMINAL_TO_RUN_STATUS: dict[str, str] = {
+    "completed": "finished",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "preempted": "killed",
+}
+
+
 class JobQueryRepository:
     __slots__ = ("__data",)
 
@@ -392,6 +400,33 @@ class JobQueryRepository:
                     RecordKey(attempt.key.id), UpdateRecord(dict(attempt_changes)),
                     expected_version=attempt.version,
                 )
+            run_terminal_status = _JOB_TERMINAL_TO_RUN_STATUS.get(updated.state)
+            if run_terminal_status:
+                runs = transaction.repository("TrackingRun")
+                ended_at = updated.finished_at or datetime.now(timezone.utc)
+                while True:
+                    run_page = runs.list(DataQuery(
+                        filters=(
+                            DataFilter("job_id", "eq", locked.id),
+                            DataFilter("status", "eq", "running"),
+                        ),
+                        ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                        page_size=50,
+                        select=("status", "ended_at", "version"),
+                    ))
+                    if not run_page.records:
+                        break
+                    for run_record in run_page.records:
+                        runs.update(
+                            RecordKey(run_record.key.id),
+                            UpdateRecord({
+                                "status": run_terminal_status,
+                                "ended_at": run_record.fields.get("ended_at") or ended_at,
+                            }),
+                            expected_version=run_record.version,
+                        )
+                    if len(run_page.records) < 50:
+                        break
             transaction.repository("JobOutboxEvent").create(CreateRecord({
                 "aggregate_id": updated.id, "project_id": updated.project_id,
                 "event_type": "training.job.state_changed",

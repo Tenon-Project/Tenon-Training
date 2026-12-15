@@ -151,6 +151,19 @@ class SchedulerGpuDeviceOptionDTO:
 
 
 @dataclass(frozen=True)
+class GpuDeviceSpecDTO:
+    """服务侧设备规格最小摘要，不暴露节点与设备身份。
+
+    供 HPO 模板缺省 vendor 补全按派发分配边界（项目资源池 ∩ 在线设备）
+    读取；worker tick 等无最终用户身份的上下文可经服务身份调用。
+    """
+
+    vendor: str
+    model: str
+    memory_gb: float
+
+
+@dataclass(frozen=True)
 class ResourcePoolDTO:
     pool_id: str
     slug: str

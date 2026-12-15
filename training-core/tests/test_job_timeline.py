@@ -10,6 +10,20 @@ from django.utils import timezone as dj_timezone
 import training_core_test_factories as F
 
 
+def test_launch_failure_timeline_uses_job_diagnosis():
+    from types import SimpleNamespace
+    from backend.services.timeline import _event_to_timeline_item
+
+    event = SimpleNamespace(
+        id="event-1", created_at=dj_timezone.now(), event_type="training.job.state_changed",
+        payload_json={"new_state": "failed", "failure_type": "entrypoint_missing",
+                      "failure_reason": "训练入口文件不存在"},
+    )
+    item = _event_to_timeline_item(event)
+    assert item["error_code"] == "entrypoint_missing"
+    assert item["error_summary"] == "训练入口文件不存在"
+
+
 def test_long_log_source_keys_are_bounded_stable_and_do_not_collide_on_shared_prefix():
     from backend.services.timeline import _source_key_for_item
     prefix = 'job:log:0:jobs/' + 'x' * 200
@@ -125,6 +139,35 @@ def test_job_timeline_detects_faults_timeout_and_no_logs():
     timeline.job_timeline(F.actor(user_id), str(job.id))
     assert TrainingJobTimelineEvent.objects.filter(job_id=job.id).count() == row_count
     assert TrainingFailureDiagnosis.objects.filter(job_id=job.id, code='cuda_oom').count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_job_timeline_surfaces_incomplete_terminal_logs():
+    """日志未完整落盘的已完成任务，诊断须落库且重复读取不产生重复行。"""
+    user_id = 826
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id, state='completed', exit_code=0)
+    _add_event(job, payload={
+        'state': 'completed',
+        'caller_plugin_id': 'training-runner-docker',
+        'logs_incomplete': True,
+    })
+
+    from backend.services import timeline
+
+    result = timeline.job_timeline(F.actor(user_id), str(job.id))
+    by_code = {item['code']: item for item in result['diagnostics']}
+
+    assert by_code['logs_incomplete']['title'] == '训练日志尾部未完整保存'
+    assert by_code['logs_incomplete']['severity'] == 'warning'
+    assert 'nonzero_exit' not in by_code
+
+    TrainingFailureDiagnosis = F.get_model('TrainingFailureDiagnosis')
+    timeline.job_timeline(F.actor(user_id), str(job.id))
+    assert TrainingFailureDiagnosis.objects.filter(job_id=job.id, code='logs_incomplete').count() == 1
 
 
 @pytest.mark.django_db(transaction=True)
@@ -585,6 +628,37 @@ def test_diagnose_without_log_tail_only_reports_generic_exit():
     assert 'dataset_not_attached' not in codes
     assert 'code_not_attached' not in codes
     assert 'cuda_oom' not in codes
+
+
+def test_diagnose_reports_incomplete_logs_only_from_marked_runner_terminal_events():
+    """Runner 声明日志未完整落盘时诊断须说明尾部可能缺失，其余情况不得误报。"""
+    from types import SimpleNamespace
+
+    from backend.services.timeline import _diagnose
+
+    def event(event_type: str, payload: dict) -> SimpleNamespace:
+        return SimpleNamespace(
+            id='event-1', created_at=dj_timezone.now(), event_type=event_type, payload_json=payload,
+        )
+
+    job = SimpleNamespace(
+        state='completed', exit_code=0, started_at=None, finished_at=None, max_runtime_seconds=0,
+    )
+    marked = event('training.observed.runner.exec.state_changed', {'state': 'completed', 'logs_incomplete': True})
+    diagnostics = {item['code']: item for item in _diagnose(job, [marked], log_chunk_count=3)}
+
+    assert diagnostics['logs_incomplete']['severity'] == 'warning'
+    assert diagnostics['logs_incomplete']['requires_approval'] is False
+    assert diagnostics['logs_incomplete']['title'] == '训练日志尾部未完整保存'
+    assert 'nonzero_exit' not in diagnostics
+
+    for unmarked in (
+        event('training.observed.runner.exec.state_changed', {'state': 'completed'}),
+        event('training.observed.runner.exec.state_changed', {'state': 'completed', 'logs_incomplete': False}),
+        event('training.observed.runner.exec.state_changed', {'state': 'completed', 'logs_incomplete': 'true'}),
+        event('training.observed.runner.cleanup.completed', {'logs_incomplete': True}),
+    ):
+        assert 'logs_incomplete' not in {item['code'] for item in _diagnose(job, [unmarked], log_chunk_count=3)}
 
 
 def test_latest_dispatch_id_is_read_from_dispatch_events():

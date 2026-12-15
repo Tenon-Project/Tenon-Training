@@ -42,7 +42,7 @@ describe('JobSubmitSummary', () => {
 
     expect(wrapper.text()).toContain('可复现来源')
     expect(wrapper.text()).toContain('PyTorch · v1')
-    expect(wrapper.text()).toContain('Git / abcdef123456')
+    expect(wrapper.text()).toContain('1 个版本')
     expect(wrapper.text()).toContain('2 张 · NVIDIA')
     expect(wrapper.text()).toContain('4 / 6 可用')
     expect(wrapper.text()).toContain('可提交')
@@ -61,7 +61,7 @@ describe('JobSubmitSummary', () => {
 
     expect(wrapper.text()).toContain('待补全')
     expect(wrapper.text()).toContain('未限定')
-    expect(wrapper.text()).toContain('请先补全环境、代码镜像和可用 GPU 约束。')
+    expect(wrapper.text()).toContain('请先补全环境和可用 GPU 约束。')
   })
 
   it.each([0, 2])('reports CPU capacity with %s available nodes', cpuNodes => {
@@ -72,5 +72,26 @@ describe('JobSubmitSummary', () => {
     expect(wrapper.text()).toContain(cpuNodes ? '任务将使用其中 1 台节点。' : '当前没有可运行 CPU 任务的节点。')
     expect(wrapper.text()).not.toContain('GPU')
     expect(wrapper.findComponent({ name: 'VProgressLinear' }).exists()).toBe(false)
+  })
+
+  it('U-37: renders explicit submit blockers visibly in the summary sidebar even when capacity is satisfied', () => {
+    const wrapper = mountSummary({
+      environmentLabel: '待选择',
+      freeGpus: 4,
+      totalGpus: 6,
+      gpuCount: 1,
+      ready: false,
+      blockers: ['请选择运行环境', '请填写入口命令'],
+    })
+
+    expect(wrapper.text()).toContain('资源满足')
+    expect(wrapper.text()).toContain('还不能提交，请先完成：')
+    expect(wrapper.text()).toContain('请选择运行环境')
+    expect(wrapper.text()).toContain('请填写入口命令')
+    const blockersBox = wrapper.find('.training-job-submit-summary__blockers')
+    expect(blockersBox.exists()).toBe(true)
+    const submitBtn = wrapper.find('button[type="submit"]')
+    expect(submitBtn.attributes('disabled')).toBeDefined()
+    expect(submitBtn.attributes('aria-describedby')).toBe('training-job-submit-summary-blockers')
   })
 })

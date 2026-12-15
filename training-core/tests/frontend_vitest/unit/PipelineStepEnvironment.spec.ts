@@ -16,7 +16,7 @@ describe('pipeline environment selection', () => {
         stubs: {
           VTabs: { template: '<div><slot /></div>' }, VTab: true, VWindow: { template: '<div><slot /></div>' }, VWindowItem: { template: '<div><slot /></div>' },
           VTextField: { inheritAttrs: false, template: '<input />' }, VTextarea: { inheritAttrs: false, template: '<textarea />' },
-          VSelect: { name: 'VSelect', props: ['label'], template: '<div />' }, VAutocomplete: true,
+          VSelect: { name: 'VSelect', props: ['label', 'items', 'modelValue'], template: '<div />' }, VAutocomplete: true,
           VAlert: true, VIcon: true, VChip: true, VBtn: true, VRow: true, VCol: true,
         },
       },
@@ -26,6 +26,13 @@ describe('pipeline environment selection', () => {
     selector?.vm.$emit('update:modelValue', null)
     const emitted = wrapper.emitted('update:modelValue')?.[0]?.[0] as PipelineStep | undefined
     expect(emitted?.job_spec_json).toEqual({ entrypoint: 'train.py' })
+    await wrapper.setProps({
+      gpuVendors: [{ id: 'NVIDIA', label: 'NVIDIA (2)' }],
+      modelValue: { ...wrapper.props('modelValue'), job_spec_json: { gpu_request: { vendor: 'nvidia', count: 1, min_memory_gb: 0 } } },
+    })
+    const vendor = wrapper.findAllComponents({ name: 'VSelect' }).find(component => component.props('label') === 'training_core.pipelines.editor.gpuVendor')
+    expect(vendor?.props('items')).toEqual([{ id: 'nvidia', label: 'NVIDIA (2)' }])
+    expect(vendor?.props('modelValue')).toBe('nvidia')
     wrapper.unmount()
   })
 })

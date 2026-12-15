@@ -222,6 +222,21 @@
 
         <section v-else class="env-preset-dialog__section env-preset-dialog__surface-block" :aria-label="t('training_core.envPresetEdit.sections.venvAria', 'Python venv 配置')">
           <div class="env-preset-dialog__field">
+            <label for="env-preset-architecture">{{ t('training_core.envPresetEdit.fields.architecture', '目标架构') }} <span aria-hidden="true">*</span></label>
+            <v-text-field
+              id="env-preset-architecture"
+              v-model="form.venv.architecture"
+              required
+              :error-messages="!validArchitecture && (submitAttempted || form.venv.architecture.length > 0) ? [t('training_core.envPresetEdit.fields.architectureRequired', '请填写目标节点架构')] : []"
+              density="compact"
+              variant="outlined"
+              :placeholder="t('training_core.envPresetEdit.placeholders.architecture', '例如 x86_64')"
+              hide-details="auto"
+              :disabled="saving"
+              data-test="env-preset-architecture"
+            />
+          </div>
+          <div class="env-preset-dialog__field">
             <div class="env-preset-dialog__label-row">
               <label for="env-preset-requirements">{{ t('training_core.envPresetEdit.fields.requirements', 'requirements.txt') }} <span aria-hidden="true">*</span></label>
               <div class="env-preset-dialog__quick-chips">
@@ -304,19 +319,6 @@
                   />
                 </div>
                 <div class="env-preset-dialog__field">
-                  <label for="env-preset-architecture">{{ t('training_core.envPresetEdit.fields.architecture', '目标架构') }}</label>
-                  <v-text-field
-                    id="env-preset-architecture"
-                    v-model="form.venv.architecture"
-                    density="compact"
-                    variant="outlined"
-                    :placeholder="t('training_core.envPresetEdit.placeholders.architecture', '例如 x86_64')"
-                    hide-details="auto"
-                    :disabled="saving"
-                    data-test="env-preset-architecture"
-                  />
-                </div>
-                <div class="env-preset-dialog__field">
                   <label for="env-preset-cuda-version">{{ t('training_core.envPresetEdit.fields.cudaVersion', 'CUDA 版本') }}</label>
                   <v-text-field
                     id="env-preset-cuda-version"
@@ -333,6 +335,16 @@
 
               <div class="env-preset-dialog__isolation">
                 <label>{{ t('training_core.envPresetEdit.fields.securityIsolation', '安全隔离') }}</label>
+                <v-text-field
+                  v-model="form.venv.isolation.env_allowlist"
+                  data-test="env-preset-env-allowlist"
+                  :label="t('training_core.envPresetEdit.fields.envAllowlist', '允许传入的环境变量名（逗号分隔）')"
+                  :error-messages="allowlistErrors"
+                  density="compact"
+                  variant="outlined"
+                  hide-details="auto"
+                  :disabled="saving"
+                />
                 <v-checkbox
                   v-model="form.venv.isolation.allow_insecure_fallback"
                   density="compact"
@@ -342,7 +354,18 @@
                   data-test="env-preset-allow-insecure-fallback"
                 />
                 <p class="env-preset-dialog__helper">
-                  {{ t('training_core.envPresetEdit.hints.insecureFallback', '默认关闭。启用后只允许项目管理员或所有者保存，且节点无法提供 cgroup 级 CPU / 内存 / PID / 磁盘隔离。') }}
+                  {{ t('training_core.envPresetEdit.hints.insecureFallback', '默认关闭。启用后只允许项目管理员或所有者保存，且节点无法提供 cgroup 级 CPU / 内存 / PID / 磁盘隔离；仅 Linux 节点支持 setpriv 回退，macOS 节点不生效。') }}
+                </p>
+                <v-checkbox
+                  v-model="form.venv.venv_persistent_home"
+                  density="compact"
+                  hide-details="auto"
+                  :disabled="saving"
+                  :label="t('training_core.envPresetEdit.fields.venvPersistentHome', '为任务创建隔离持久家目录（需节点支持系统用户隔离）')"
+                  data-test="env-preset-venv-persistent-home"
+                />
+                <p class="env-preset-dialog__helper">
+                  {{ t('training_core.envPresetEdit.hints.venvPersistentHome', '默认开启。关闭后将跳过用户级持久家目录账户（panel-user-*）并改用任务临时目录；单任务级隔离账户（sm-work-*）仍需具备 root 权限的 Linux 节点。') }}
                 </p>
               </div>
             </template>
@@ -498,11 +521,13 @@ interface VenvEnvPresetSpec {
   platform?: string
   architecture?: string
   cuda_version?: string
+  venv_persistent_home?: boolean
   framework?: string
   description?: string
   environment_variable_names?: string[]
   isolation?: {
-    allow_insecure_fallback: true
+    env_allowlist?: string[]
+    allow_insecure_fallback?: true
   }
 }
 
@@ -530,7 +555,9 @@ interface EnvPresetForm {
     platform: string
     architecture: string
     cuda_version: string
+    venv_persistent_home: boolean
     isolation: {
+      env_allowlist: string
       allow_insecure_fallback: boolean
     }
   }
@@ -577,10 +604,19 @@ const form = ref<EnvPresetForm>({
     platform: 'linux',
     architecture: '',
     cuda_version: '',
+    venv_persistent_home: true,
     isolation: {
+      env_allowlist: '',
       allow_insecure_fallback: false,
     },
   },
+})
+const validArchitecture = computed(() => !['', 'any'].includes(form.value.venv.architecture.trim().toLowerCase()))
+const allowlistErrors = computed(() => {
+  const names = form.value.venv.isolation.env_allowlist
+  return invalidEnvironmentVariableNames(names).length || normalizedEnvironmentVariableNames(names).length > 64 || normalizedEnvironmentVariableNames(names).some(name => name.length > 128)
+    ? [t('training_core.envPresetEdit.fields.invalidAllowlist', '最多填写 64 个有效变量名，每个不超过 128 个字符')]
+    : []
 })
 const saving = ref(false)
 const loadingContainerImages = ref(false)
@@ -615,10 +651,11 @@ const configuredOptionalCount = computed(() => {
   if (form.value.metadata.description.trim()) count += 1
   if (form.value.metadata.environment_variable_names.trim()) count += 1
   if (form.value.kind === 'venv') {
-    if (form.value.venv.architecture.trim()) count += 1
+    if (form.value.venv.isolation.env_allowlist.trim()) count += 1
     if (form.value.venv.cuda_version.trim()) count += 1
     if (form.value.venv.platform.trim() && form.value.venv.platform.trim() !== 'linux') count += 1
     if (form.value.venv.isolation.allow_insecure_fallback) count += 1
+    if (form.value.venv.venv_persistent_home === false) count += 1
   }
   return count
 })
@@ -655,6 +692,7 @@ const canSave = computed(() => {
   if (props.mode === 'create' && !form.value.name?.trim()) return false
   if (form.value.kind === 'docker' && (!selectedContainerImage.value || !form.value.docker.image?.trim())) return false
   if (form.value.kind === 'venv') {
+    if (!validArchitecture.value || allowlistErrors.value.length) return false
     if (!form.value.venv.python_version?.trim()) return false
     if (!form.value.venv.requirements_text?.trim()) return false
   }
@@ -824,7 +862,9 @@ function createInitialForm(kind: EnvPresetKind, spec: Record<string, unknown>): 
       platform: readSpecString(spec, 'platform') || 'linux',
       architecture: readSpecString(spec, 'architecture'),
       cuda_version: readSpecString(spec, 'cuda_version'),
+      venv_persistent_home: spec?.venv_persistent_home !== false,
       isolation: {
+        env_allowlist: Array.isArray(isolationRecord.env_allowlist) ? isolationRecord.env_allowlist.join(', ') : '',
         allow_insecure_fallback: isolationRecord.allow_insecure_fallback === true,
       },
     },
@@ -852,8 +892,14 @@ function buildSpecJson(): EnvPresetSpecJson {
   if (form.value.venv.platform) spec.platform = form.value.venv.platform.trim()
   if (form.value.venv.architecture) spec.architecture = form.value.venv.architecture.trim()
   if (form.value.venv.cuda_version) spec.cuda_version = form.value.venv.cuda_version.trim()
-  if (form.value.venv.isolation.allow_insecure_fallback) {
-    spec.isolation = { allow_insecure_fallback: true }
+  if (form.value.venv.venv_persistent_home === false) spec.venv_persistent_home = false
+  const isolation = form.value.venv.isolation
+  const names = normalizedEnvironmentVariableNames(isolation.env_allowlist)
+  if (names.length || isolation.allow_insecure_fallback) {
+    spec.isolation = {
+      ...(names.length ? { env_allowlist: names } : {}),
+      ...(isolation.allow_insecure_fallback ? { allow_insecure_fallback: true as const } : {}),
+    }
   }
   return spec
 }

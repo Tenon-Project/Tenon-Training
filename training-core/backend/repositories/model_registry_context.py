@@ -11,7 +11,6 @@ import uuid
 from datetime import datetime
 
 from .artifacts import ArtifactRepository, ArtifactRecord, EvaluationRecord, ModelVersionRecord
-from .code_snapshot_reads import CodeSnapshotReadRepository
 from .datasets import DatasetRepository
 from .env_presets import EnvPresetRepository
 from .experiment_reads import ExperimentReadRepository
@@ -88,28 +87,6 @@ def _environment_context(
     }
 
 
-def _code_snapshot_context(data: object, project_id: str, snapshot_id: str | None) -> dict[str, object] | None:
-    if not snapshot_id:
-        return None
-    snapshot = CodeSnapshotReadRepository(data).get_ready_for_project(project_id, snapshot_id)
-    if snapshot is None:
-        return None
-    ref = _text(snapshot.ref)
-    branch = _text(snapshot.branch)
-    # Ready 快照的页面展示使用 ref/branch 语义，不把内部 commit hash 当作选择器回显。
-    if _HEX_COMMIT.fullmatch(ref):
-        ref = ""
-    label = " / ".join(item for item in (ref, branch) if item)
-    return {
-        "id": snapshot.id,
-        "source_kind": snapshot.source_kind,
-        "label": label or "Ready snapshot",
-        "branch": branch,
-        "ref": ref,
-        "status": snapshot.status,
-    }
-
-
 def _run_context(run: TrackingRunReadRecord | None) -> dict[str, object] | None:
     if run is None:
         return None
@@ -128,9 +105,9 @@ def _job_context(
     data: object,
     project_id: str,
     job: TrainingJobDTO | None,
-) -> tuple[dict[str, object] | None, dict[str, object] | None, dict[str, object] | None, dict[str, object] | None]:
+) -> tuple[dict[str, object] | None, dict[str, object] | None, dict[str, object] | None]:
     if job is None or not _same_project(job.project_id, project_id):
-        return None, None, None, None
+        return None, None, None
     experiment = ExperimentReadRepository(data).get_for_project(project_id, job.experiment_id)
     dataset_repository = DatasetRepository(data)
     dataset = _dataset_context(
@@ -141,7 +118,6 @@ def _job_context(
     environment = _environment_context(
         EnvPresetRepository(data), project_id, job.env_preset_version_id,
     )
-    code_snapshot = _code_snapshot_context(data, project_id, job.code_snapshot_id)
     return (
         {
             "id": job.id,
@@ -154,7 +130,6 @@ def _job_context(
         },
         dataset,
         environment,
-        code_snapshot,
     )
 
 
@@ -205,7 +180,7 @@ def build_model_version_context(row: object, data: object) -> dict[str, object]:
     job_repository = JobQueryRepository(data)
     source_job_id = row.source_job_id or (source_run.job_id if source_run is not None else None)
     source_job = job_repository.get(source_job_id) if source_job_id else None
-    job, job_dataset, job_environment, job_code = _job_context(data, project_id, source_job)
+    job, job_dataset, job_environment = _job_context(data, project_id, source_job)
 
     artifact_repository = ArtifactRepository(data)
     source_artifact = (
@@ -227,7 +202,6 @@ def build_model_version_context(row: object, data: object) -> dict[str, object]:
 
     dataset = job_dataset
     environment = job_environment
-    code_snapshot = job_code
     if legacy_version is not None:
         dataset = dataset or _dataset_context(
             DatasetRepository(data),
@@ -251,7 +225,6 @@ def build_model_version_context(row: object, data: object) -> dict[str, object]:
             "job": job,
             "dataset": dataset,
             "environment": environment,
-            "code_snapshot": code_snapshot,
         },
         "artifact": artifact,
         "evaluations": evaluations,

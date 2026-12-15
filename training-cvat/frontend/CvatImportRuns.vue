@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, watch } from 'vue'
 import { useDisplay } from 'vuetify'
+import { PluginStateView } from '@tenon/plugin-ui'
 import {
   cvatImportStatusMeta,
   cvatSourceLabel,
@@ -87,18 +88,34 @@ function onDetailOpen(value: boolean): void { if (!value) closeRun() }
       </div>
     </header>
 
-    <v-alert v-if="loadError" type="warning" variant="tonal" class="mb-4" role="alert">
-      <div class="font-weight-medium">{{ t('training_cvat.runs.loadError.title', '暂时无法读取导入记录') }}</div>
-      <div class="text-body-2 mb-3">{{ t('training_cvat.runs.loadError.description', '加载失败，请稍后重试') }}</div>
-      <v-btn variant="outlined" color="warning" prepend-icon="mdi-refresh" :loading="busy" @click="load">
-        {{ t('training_cvat.runs.loadError.retry', '重新加载') }}
-      </v-btn>
-    </v-alert>
+    <PluginStateView
+      :state="!loaded ? 'loading' : loadError && !runs.length ? 'error' : !runs.length ? 'empty' : 'ready'"
+      skeleton-variant="table-rows"
+      :skeleton-rows="5"
+      :columns="6"
+      :title="loadError ? t('training_cvat.runs.loadError.title', '暂时无法读取导入记录') : t('training_cvat.runs.empty.title', '还没有导入记录')"
+      :description="loadError ? t('training_cvat.runs.loadError.description', '加载失败，请稍后重试') : t('training_cvat.runs.empty.description', '选择 CVAT Project 或 Task 创建训练数据集版本。')"
+      :retry-text="t('training_cvat.runs.loadError.retry', '重新加载')"
+      @retry="load"
+    >
+      <template #empty>
+        <v-btn v-if="canWrite" color="primary" size="large" prepend-icon="mdi-plus" class="mt-3" :to="newImportUrl">
+          {{ t('training_cvat.runs.empty.action', '从 CVAT 导入第一个数据集') }}
+        </v-btn>
+        <div v-else class="text-body-2 text-medium-emphasis mt-2" role="note">
+          {{ t('training_cvat.runs.empty.readOnly', '你可以查看导入记录，但没有新建导入的权限。请联系当前项目管理员。') }}
+        </div>
+      </template>
 
-    <v-skeleton-loader v-if="!loaded" type="table" />
+      <v-alert v-if="loadError" type="warning" variant="tonal" class="mb-4" role="alert">
+        <div class="font-weight-medium">{{ t('training_cvat.runs.loadError.title', '暂时无法读取导入记录') }}</div>
+        <div class="text-body-2 mb-3">{{ t('training_cvat.runs.loadError.description', '加载失败，请稍后重试') }}</div>
+        <v-btn variant="outlined" color="warning" prepend-icon="mdi-refresh" :loading="busy" @click="load">
+          {{ t('training_cvat.runs.loadError.retry', '重新加载') }}
+        </v-btn>
+      </v-alert>
 
-    <template v-else>
-      <div v-if="!loadError || runs.length" class="cvat-runs__metrics mb-4">
+      <div class="cvat-runs__metrics mb-4">
         <v-card v-for="metric in metricCards" :key="metric.key" variant="outlined" class="cvat-runs__metric-card">
           <v-card-text>
             <div class="d-flex align-center justify-space-between ga-3">
@@ -110,53 +127,44 @@ function onDetailOpen(value: boolean): void { if (!value) closeRun() }
         </v-card>
       </div>
 
-      <div v-if="runs.length" class="cvat-runs__filters d-flex flex-wrap align-center ga-3 mb-4">
-          <v-text-field
-            v-model="search"
-            class="cvat-runs__search"
-            density="compact"
-            variant="outlined"
-            hide-details
-            clearable
-            maxlength="200"
-            prepend-inner-icon="mdi-magnify"
-            :label="t('training_cvat.runs.filters.search', '搜索导入记录')"
-            :placeholder="t('training_cvat.runs.filters.searchHint', '数据集、来源或模板')"
-          />
-          <v-select
-            v-model="statusFilter"
-            class="cvat-runs__status-filter"
-            density="compact"
-            variant="outlined"
-            hide-details
-            :items="statusFilterItems"
-            item-title="title"
-            item-value="value"
-            :label="t('training_cvat.runs.filters.status', '状态')"
-          />
+      <div class="cvat-runs__filters d-flex flex-wrap align-center ga-3 mb-4">
+        <v-text-field
+          v-model="search"
+          class="cvat-runs__search"
+          density="compact"
+          variant="outlined"
+          hide-details
+          clearable
+          maxlength="200"
+          prepend-inner-icon="mdi-magnify"
+          :label="t('training_cvat.runs.filters.search', '搜索导入记录')"
+          :placeholder="t('training_cvat.runs.filters.searchHint', '数据集、来源或模板')"
+        />
+        <v-select
+          v-model="statusFilter"
+          class="cvat-runs__status-filter"
+          density="compact"
+          variant="outlined"
+          hide-details
+          :items="statusFilterItems"
+          item-title="title"
+          item-value="value"
+          :label="t('training_cvat.runs.filters.status', '状态')"
+        />
       </div>
 
-      <v-card v-if="!runs.length && !loadError" variant="outlined" class="cvat-empty-card">
-      <v-card-text class="pa-8 text-center">
-        <v-icon icon="mdi-database-import-outline" color="primary" size="48" class="mb-3" />
-        <h2 class="text-h6 mb-2">{{ t('training_cvat.runs.empty.title', '还没有导入记录') }}</h2>
-        <p class="text-body-2 text-medium-emphasis mb-5">
-          {{ t('training_cvat.runs.empty.description', '选择 CVAT Project 或 Task 创建训练数据集版本。') }}
-        </p>
-        <v-btn v-if="canWrite" color="primary" size="large" prepend-icon="mdi-plus" :to="newImportUrl">
-          {{ t('training_cvat.runs.empty.action', '从 CVAT 导入第一个数据集') }}
-        </v-btn>
-        <div v-else class="text-body-2 text-medium-emphasis" role="note">
-          {{ t('training_cvat.runs.empty.readOnly', '你可以查看导入记录，但没有新建导入的权限。请联系当前项目管理员。') }}
-        </div>
-      </v-card-text>
-      </v-card>
-
-      <CvatImportRunTable v-else-if="runs.length" :items="filteredRuns" :busy="busy"
-        :page="navigation.state.page" :page-size="navigation.state.pageSize" :sort-by="navigation.sortBy.value"
-        @update:page="navigation.state.page = $event" @update:page-size="navigation.setPageSize"
-        @update:sort-by="navigation.setSort" @open="openRun" />
-    </template>
+      <CvatImportRunTable
+        :items="filteredRuns"
+        :busy="busy"
+        :page="navigation.state.page"
+        :page-size="navigation.state.pageSize"
+        :sort-by="navigation.sortBy.value"
+        @update:page="navigation.state.page = $event"
+        @update:page-size="navigation.setPageSize"
+        @update:sort-by="navigation.setSort"
+        @open="openRun"
+      />
+    </PluginStateView>
 
     <v-navigation-drawer
       v-if="selectedRun && !isNarrowPhone"

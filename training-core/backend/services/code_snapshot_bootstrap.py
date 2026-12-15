@@ -1,16 +1,4 @@
-"""代码仓库就绪后自动准备首个代码镜像。
-
-代码仓库由系统随项目自动开通（见 `auto_repository`）。但训练提交要求选择
-一个 `ready` 的代码镜像，否则用户必须先到代码页手动「发布为代码镜像」——
-这与「仓库自动无感管理」自相矛盾。
-
-本模块接在 `training.code_repository.ready` 事件之后（Outbox 事务外），
-为该仓库的默认分支建一次快照，使新项目创建后即可直接提交训练。
-
-幂等性：
-- 已有任意 `ready`/`pending`/`running` 快照时直接跳过，不重复建。
-- 入队键含仓库 id，重复投递同一事件不会产生第二个快照。
-"""
+"""仓库就绪后自动为项目保留默认分支的独立代码副本。"""
 from __future__ import annotations
 
 from collections.abc import Mapping

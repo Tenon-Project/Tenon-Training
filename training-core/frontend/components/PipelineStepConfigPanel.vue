@@ -79,21 +79,6 @@
             @update:model-value="updateEnvironment"
           />
 
-          <v-select
-            :model-value="jobSpec.code_snapshot_id || null"
-            :items="codeSnapshotOptions"
-            item-title="label"
-            item-value="id"
-            clearable
-            variant="outlined"
-            density="compact"
-            :label="t('training_core.pipelines.editor.codeSnapshot')"
-            :loading="loadingReferences"
-            :disabled="!canWrite"
-            hide-details
-            @update:model-value="updateJobSpec({ code_snapshot_id: nullableText($event) })"
-          />
-
           <v-autocomplete
             :model-value="jobSpec.dataset_version_ids || []"
             :items="datasetOptions"
@@ -330,7 +315,6 @@ const props = defineProps<{
   modelValue: PipelineStep | null
   contracts: PipelineStepContract[]
   environmentOptions: PipelineEditorOption[]
-  codeSnapshotOptions: PipelineEditorOption[]
   datasetOptions: PipelineEditorOption[]
   secretOptions: PipelineEditorOption[]
   gpuVendors: PipelineEditorOption[]
@@ -353,7 +337,7 @@ const mobileEditing = ref(false)
 const jobSpec = computed<PipelineJobSpec>(() => props.modelValue?.job_spec_json as PipelineJobSpec || {})
 const inputOptions = computed(() => (props.inputSources || []).flatMap(step =>
   ((step.job_spec_json as PipelineJobSpec).outputs || []).filter(output => output.name).map(output => {
-    const binding = { from_step_key: step.step_key, output_name: output.name, path: output.path }
+    const binding = { from_step_key: step.step_key, output_name: output.name, path: output.path.includes('*') ? output.path.split('/').pop()! : output.path }
     return { value: inputKey(binding), title: `${step.name} / ${output.name}`, binding }
   }),
 ))
@@ -382,12 +366,12 @@ function removeInput(index: number): void {
 const gpu = computed<PipelineGpuRequest>(() => ({
   count: typeof jobSpec.value.gpu_request?.count === 'number' ? jobSpec.value.gpu_request.count : 1,
   kind: typeof jobSpec.value.gpu_request?.kind === 'string' ? jobSpec.value.gpu_request.kind : 'gpu',
-  vendor: typeof jobSpec.value.gpu_request?.vendor === 'string' ? jobSpec.value.gpu_request.vendor : '',
+  vendor: typeof jobSpec.value.gpu_request?.vendor === 'string' ? jobSpec.value.gpu_request.vendor.trim().toLowerCase() : '',
   min_memory_gb: typeof jobSpec.value.gpu_request?.min_memory_gb === 'number' ? jobSpec.value.gpu_request.min_memory_gb : 0,
   mig_profile: typeof jobSpec.value.gpu_request?.mig_profile === 'string' ? jobSpec.value.gpu_request.mig_profile : undefined,
 }))
 const gpuVendorOptions = computed(() => {
-  const options = [...props.gpuVendors]
+  const options = props.gpuVendors.map(option => ({ ...option, id: option.id.trim().toLowerCase() }))
   if (gpu.value.vendor && !options.some(option => option.id === gpu.value.vendor)) {
     options.push({ id: gpu.value.vendor, label: t('training_core.pipelines.editor.currentVendor') })
   }
@@ -398,7 +382,6 @@ const inputContracts = computed(() => props.contracts.filter(contract => contrac
 const outputContracts = computed(() => props.contracts.filter(contract => contract.contract_type === 'output'))
 const referenceLabels = computed(() => new Map([
   ...props.environmentOptions.map(option => [option.id, option.label] as const),
-  ...props.codeSnapshotOptions.map(option => [option.id, option.label] as const),
   ...props.datasetOptions.map(option => [option.id, option.label] as const),
   ...props.secretOptions.map(option => [option.id, option.label] as const),
 ]))
@@ -419,7 +402,6 @@ const mobileSummaryRows = computed(() => {
     : t('training_core.pipelines.editor.mobileUnset')
   return [
     { key: 'environment', label: t('training_core.pipelines.editor.environment'), value: referenceValue(jobSpec.value.env_preset_version_id), muted: !jobSpec.value.env_preset_version_id },
-    { key: 'codeSnapshot', label: t('training_core.pipelines.editor.codeSnapshot'), value: referenceValue(jobSpec.value.code_snapshot_id), muted: !jobSpec.value.code_snapshot_id },
     { key: 'datasetVersions', label: t('training_core.pipelines.editor.datasetVersions'), value: datasetValues.join('、') || t('training_core.pipelines.editor.mobileNone'), muted: !datasetValues.length },
     { key: 'entrypoint', label: t('training_core.pipelines.editor.entrypoint'), value: jobSpec.value.entrypoint || t('training_core.pipelines.editor.mobileUnset'), muted: !jobSpec.value.entrypoint },
     { key: 'resourceConfig', label: t('training_core.pipelines.editor.resourceConfig'), value: resourceValue, muted: !gpu.value.vendor },
@@ -432,7 +414,6 @@ const mobileSummaryRows = computed(() => {
 const isConfigured = computed(() => Boolean(
   props.modelValue
   && jobSpec.value.env_preset_version_id
-  && jobSpec.value.code_snapshot_id
   && jobSpec.value.entrypoint
   && gpu.value.vendor,
 ))

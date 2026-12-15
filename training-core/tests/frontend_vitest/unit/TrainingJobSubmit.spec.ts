@@ -15,7 +15,7 @@ const Field = defineComponent({
 })
 const slot = { template: '<div><slot /><slot name="title" /><slot name="text" /></div>' }
 
-async function setup(post: ReturnType<typeof vi.fn>) {
+async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unknown>) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/plugins/training-core/projects', component: { template: '<div />' } },
     { path: '/plugins/training-core/projects/:projectId', component: { template: '<div />' } },
@@ -28,9 +28,9 @@ async function setup(post: ReturnType<typeof vi.fn>) {
     let data: unknown = { list: [] }
     if (url.endsWith('/experiments/experiment-1')) data = { id: 'experiment-1', project_id: 'project-1' }
     else if (url.endsWith('/projects/project-1')) data = { id: 'project-1', name: '训练项目' }
-    else if (url.endsWith('/env-presets')) data = { list: [{ id: 'preset-1', name: 'PyTorch' }] }
-    else if (url.endsWith('/env-presets/preset-1/versions')) data = { list: [{ id: 'version-1', version: 1 }] }
-    else if (url.includes('/code-snapshots')) data = { list: [{ id: 'abcdef01-0000-4000-8000-000000000001', source_kind: 'upload', status: 'ready' }] }
+    else if (url.endsWith('/env-presets')) data = { list: [{ id: 'preset-1', name: 'PyTorch' }, { id: 'preset-2', name: 'CPU' }] }
+    else if (url.endsWith('/env-presets/preset-1/versions')) data = firstVersions ? await firstVersions : { list: [{ id: 'version-1', version: 1 }] }
+    else if (url.endsWith('/env-presets/preset-2/versions')) data = { list: [{ id: 'version-2', version: 2 }] }
     else if (url.includes('cluster-capacity')) data = {
       total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 1 }, total_gpus: 1, free_gpus_total: 1, by_node: [],
     }
@@ -42,16 +42,16 @@ async function setup(post: ReturnType<typeof vi.fn>) {
       VContainer: slot, VCard: slot, VCardText: slot, VCardTitle: slot, VRow: slot, VCol: slot,
       VAlert: slot, VExpansionPanels: slot, VExpansionPanel: slot, VExpansionPanelTitle: slot,
       VExpansionPanelText: slot, VBtnToggle: slot, VSwitch: true, VIcon: true, VChip: slot, VDivider: true,
+      VSkeletonLoader: true,
       VForm: { template: '<form><slot /></form>' },
-      VBtn: { template: '<button type="button"><slot /></button>' },
+      VBtn: { props: ['disabled', 'type'], template: '<button :type="type || \'button\'" :disabled="disabled"><slot /></button>' },
       // 禁用按钮的阻塞原因用 v-tooltip 呈现；测试环境没有 Vuetify 实例，
       // 用透传 slot 的 stub 保持模板可渲染。
-      VTooltip: slot,
+      VTooltip: { props: ['disabled'], template: '<div class="v-tooltip-stub" :data-disabled="String(Boolean(disabled))"><slot name="activator" :props="{}" /><slot /></div>' },
       VTextField: Field, VTextarea: Field, PluginCodeEditor: Field, VSelect: Select, VAutocomplete: Select,
       JobResourceSelector: true, JobSubmitSummary: true, KeyValueEditor: true,
       // 「按分支与提交选择」是独立对话框，本 spec 只覆盖提交意图与表单，
       // 内部依赖真实 Vuetify 对话框不在此渲染。
-      CodeCommitPickerDialog: true,
     },
   } })
   await flushPromises()
@@ -63,7 +63,20 @@ async function setup(post: ReturnType<typeof vi.fn>) {
 afterEach(() => { vi.useRealTimers() })
 
 describe('TrainingJobSubmit submission intent', () => {
-  it('reuses the accepted intent before navigation instead of creating another job', async () => {
+  it('ignores a late version list from the previous preset', async () => {
+    let resolve!: (data: unknown) => void
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
+    const wrapper = await setup(post, new Promise(done => { resolve = done }))
+    await wrapper.get('select[aria-label="环境预设"]').setValue('preset-2')
+    await flushPromises()
+    resolve({ list: [{ id: 'version-1', version: 1 }] })
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    expect(post.mock.calls[0][1].env_preset_version_id).toBe('version-2')
+    wrapper.unmount()
+  })
+
+  it('leaves the submit route immediately after acceptance and ignores repeat submission', async () => {
     vi.useFakeTimers()
     const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
     const wrapper = await setup(post)
@@ -71,11 +84,10 @@ describe('TrainingJobSubmit submission intent', () => {
     await flushPromises()
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(post).toHaveBeenCalledTimes(2)
+    expect(post).toHaveBeenCalledTimes(1)
     const first = post.mock.calls[0][1]
     expect(first.idempotency_key).toMatch(/^ui-job-[0-9a-f-]{36}$/)
-    expect(post.mock.calls[1][1].idempotency_key).toBe(first.idempotency_key)
-    expect(first.code_snapshot_id).toBe('abcdef01-0000-4000-8000-000000000001')
+    expect(first).not.toHaveProperty('code_snapshot_id')
     wrapper.unmount()
   })
 
@@ -118,6 +130,45 @@ describe('TrainingJobSubmit submission intent', () => {
     await crumbs[1].trigger('click')
     await flushPromises()
     expect(wrapper.vm.$route.path).toBe('/plugins/training-core/projects/project-1')
+    wrapper.unmount()
+  })
+
+  it('U-37: displays visible submit blockers when required fields are empty and passes them to JobSubmitSummary', async () => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
+    const wrapper = await setup(post)
+    // 清空入口命令，验证未满足条件时的可见阻塞说明与禁用按钮
+    await wrapper.get('input[aria-label="入口命令"]').setValue('')
+    await flushPromises()
+
+    const submitBtn = wrapper.get('button.training-job-submit__actions-submit')
+    expect(submitBtn.attributes('disabled')).toBeDefined()
+    const inlineBlockers = wrapper.find('.training-job-submit__actions-blockers')
+    expect(inlineBlockers.exists()).toBe(true)
+    expect(inlineBlockers.text()).toContain('请填写入口命令')
+    const tooltipBlockers = wrapper.find('.training-job-submit__blocker-list')
+    expect(tooltipBlockers.text()).toContain('请填写入口命令')
+    const summaryStub = wrapper.findComponent({ name: 'JobSubmitSummary' })
+    expect(summaryStub.props('ready')).toBe(false)
+    expect(summaryStub.props('blockers')).toContain('请填写入口命令')
+    wrapper.unmount()
+  })
+
+  it('U-37: preserves user inputs when job submission fails', async () => {
+    const post = vi.fn().mockRejectedValue(new Error('后端配额不足'))
+    const wrapper = await setup(post)
+    const nameInput = wrapper.get('input[aria-label="任务名称（可选）"]')
+    const entryInput = wrapper.get('input[aria-label="入口命令"]')
+    await nameInput.setValue('exp-run-preserve')
+    await entryInput.setValue('train_custom.py --epochs 3')
+    await flushPromises()
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('后端配额不足')
+    expect((nameInput.element as HTMLInputElement).value).toBe('exp-run-preserve')
+    expect((entryInput.element as HTMLInputElement).value).toBe('train_custom.py --epochs 3')
     wrapper.unmount()
   })
 })

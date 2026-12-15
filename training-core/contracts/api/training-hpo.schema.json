@@ -151,7 +151,6 @@
       "additionalProperties": false,
       "properties": {
         "env_preset_version_id": { "$ref": "#/$defs/uuid" },
-        "code_snapshot_id": { "$ref": "#/$defs/uuid" },
         "dataset_version_ids": {
           "type": "array",
           "maxItems": 500,
@@ -279,6 +278,7 @@
         "rung": { "type": "integer", "minimum": 0 },
         "pruned": { "type": "boolean" },
         "failure_type": { "type": "string" },
+        "failure_code": { "type": "string", "maxLength": 64 },
         "created_at": { "$ref": "#/$defs/nullable_datetime" },
         "updated_at": { "$ref": "#/$defs/nullable_datetime" }
       }

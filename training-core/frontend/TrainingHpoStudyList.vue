@@ -85,6 +85,9 @@
           <template #[`item.created_at`]="{ item }">
             <span class="training-hpo__date">{{ formatDateTime(item.created_at) }}</span>
           </template>
+          <template #loading>
+            <v-skeleton-loader type="table-row@5" />
+          </template>
           <template #no-data>
             <div v-if="!loading && !loadError" class="training-hpo__empty">
               <v-icon size="28" class="mb-2">mdi-tune-variant</v-icon>
@@ -95,7 +98,7 @@
         </v-data-table>
 
         <div class="training-hpo__mobile-list">
-          <div v-if="loading" class="training-hpo__empty"><v-progress-circular indeterminate size="22" color="primary" /></div>
+          <div v-if="loading" class="pa-2"><v-skeleton-loader type="list-item-two-line@4" /></div>
           <div v-else-if="!loadError && !filteredItems.length" class="training-hpo__empty">
             <v-icon size="28" class="mb-2">mdi-tune-variant</v-icon>
             <strong>{{ search || stateFilter !== 'all' ? t('training_core.hpo.noMatches', '没有匹配的优化任务') : t('training_core.hpo.empty', '暂无 HPO Study') }}</strong>
@@ -167,13 +170,13 @@
 
     <HpoCreateDialog v-if="canWrite" v-model="showCreate" :project-id="props.projectId"
       :experiments="experiments" :experiments-loading="experimentsLoading" :experiments-error="experimentsError"
-      :creating="creating" :error="createError" :can-write="canWrite" :can-read-environment="hasPermission('plugin.training-core.env.read')" :can-read-snapshots="hasPermission('plugin.training-core.project.read')" :reset-version="formResetVersion" @submit="create" @retry-experiments="loadExperiments" />
+      :creating="creating" :error="createError" :can-write="canWrite" :can-read-environment="hasPermission('plugin.training-core.env.read')" :reset-version="formResetVersion" @submit="create" @retry-experiments="loadExperiments" />
   </v-container>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { trainingApiErrorCode, useTrainingApi } from './composables/useTrainingApi.ts'
+import { trainingApiErrorCode, trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useHpoStudyCatalog } from './composables/useHpoStudyCatalog.ts'
 import { useHpoStudyDetails } from './composables/useHpoStudyDetails.ts'
 import { useHpoExperimentOptions } from './composables/useHpoExperimentOptions.ts'
@@ -188,7 +191,7 @@ import HpoCreateDialog from './components/HpoCreateDialog.vue'
 import type { HpoStudy, HpoCreatePayload } from './types/hpo.ts'
 
 const props = defineProps<{ projectId: string }>()
-const { apiCall, showSuccess, showError, hasPermission, confirm } = useTrainingApi()
+const { apiCall, showSuccess, showInfo, showError, hasPermission, confirm } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 const catalog = useHpoStudyCatalog(computed(() => props.projectId))
@@ -225,7 +228,7 @@ let mobileMediaQuery: MediaQueryList | null = null
 const formResetVersion = ref(0)
 const stateOptions = computed(() => [
   { title: t('training_core.hpo.stateAll', '全部状态'), value: 'all' },
-  ...['draft', 'pending_approval', 'running', 'paused', 'completed', 'failed', 'cancelled'].map(value => ({ title: stateLabel(value), value })),
+  ...['draft', 'pending_approval', 'running', 'paused', 'completed', 'failed', 'cancelled', 'budget_exhausted'].map(value => ({ title: stateLabel(value), value })),
 ])
 const filteredItems = computed(() => {
   const query = (search.value || '').trim().toLowerCase()
@@ -317,11 +320,23 @@ async function runStudyAction(action: string, item: HpoStudy, request: () => Pro
     if (selectedStudy.value?.id === updated.id) {
       await detail.load(updated)
     }
+    if (props.projectId !== project) return
+    if (updated.state === 'pending_approval') {
+      showInfo(t('training_core.jobStates.pendingApproval', '等待审批'))
+      return
+    }
     showSuccess(t(`training_core.hpo.${action}Success`, t('training_core.hpo.actionSuccess', 'Study 状态已更新')))
   } catch (error: unknown) {
     if (props.projectId !== project) return
-    actionError.value = trainingApiErrorCode(error) === 'training.hpo.executor_not_member'
+    const code = trainingApiErrorCode(error)
+    actionError.value = code === 'training.hpo.approval_unavailable'
+      ? t('training_core.jobStates.pendingApprovalUnavailable', '审批暂不可用')
+      : code === 'training.hpo.approval_expired'
+      ? t('training_core.modelRegistry.promotionStates.expired', '已过期')
+      : code === 'training.hpo.executor_not_member'
       ? t('training_core.hpo.errors.executorNotMember')
+      : code === 'training.validation_error' || code === 'training.not_found'
+      ? trainingApiErrorMessage(error, t('training_core.hpo.errors.actionFailed'))
       : t('training_core.hpo.errors.actionFailed', 'Study 操作失败，请重试')
     actionErrorStudyId.value = item.id
     showError(actionError.value)
@@ -337,7 +352,7 @@ function stateColor(state: string): string {
   if (state === 'running') return 'info'
   if (state === 'completed') return 'success'
   if (state === 'failed' || state === 'cancelled') return 'error'
-  if (state === 'paused') return 'warning'
+  if (state === 'paused' || state === 'budget_exhausted') return 'warning'
   return 'default'
 }
 function stateLabel(state: string): string { return t(`training_core.hpo.states.${state}`, t('training_core.hpo.states.unknown', '未知状态')) }

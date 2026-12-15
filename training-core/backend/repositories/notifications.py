@@ -406,6 +406,23 @@ class NotificationRepository:
             for record in (UserPoolRecord.from_dto(value) for value in page.records)
         }
 
+    def active_jobs_on_node(self, node_uuid: str):
+        jobs = self.__data.repository("TrainingJob")
+        page = 1
+        while True:
+            result = jobs.list(DataQuery(
+                filters=(DataFilter("state", "in", ("allocating", "dispatching", "running")),),
+                ordering=(DataSort("id"),), page=page, page_size=500,
+                select=("project_id", "assigned_node_uuids_json", "name"),
+            ))
+            for row in result.records:
+                nodes = row.fields["assigned_node_uuids_json"]
+                if isinstance(nodes, (tuple, list)) and node_uuid in nodes:
+                    yield str(row.fields["project_id"]), str(row.key.id), row.fields["name"]
+            if page * 500 >= result.total or not result.records:
+                return
+            page += 1
+
     def running_jobs(self, *, started_before: datetime, limit: int):
         rows = []
         page_number = 1

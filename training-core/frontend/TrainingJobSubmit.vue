@@ -53,19 +53,6 @@
             @click="focusSection('training-job-submit-runtime-source')"
           >{{ t('training_core.jobSubmit.selection.edit', '修改') }}</v-btn>
         </div>
-        <div class="training-job-submit__selection-item" :class="{ 'training-job-submit__selection-item--ready': Boolean(form.codeSnapshotId) }">
-          <v-icon :icon="form.codeSnapshotId ? 'mdi-check-circle' : 'mdi-circle-outline'" />
-          <span>{{ t('training_core.jobSubmit.selection.codeSnapshot', '代码镜像') }}</span><strong>{{ selectedSnapshotLabel }}</strong>
-          <v-btn
-            type="button"
-            class="training-job-submit__selection-edit"
-            size="small"
-            variant="text"
-            append-icon="mdi-chevron-right"
-            :aria-label="t('training_core.jobSubmit.selection.editCodeSnapshot', '修改代码镜像')"
-            @click="focusSection('training-job-submit-runtime-source')"
-          >{{ t('training_core.jobSubmit.selection.edit', '修改') }}</v-btn>
-        </div>
         <div class="training-job-submit__selection-item" :class="{ 'training-job-submit__selection-item--ready': form.selectedDatasetVersionIds.length > 0 }">
           <v-icon :icon="form.selectedDatasetVersionIds.length ? 'mdi-check-circle' : 'mdi-circle-outline'" />
           <span>{{ t('training_core.jobSubmit.selection.datasets', '数据集') }}</span><strong>{{ datasetSelectionLabel }}</strong>
@@ -114,7 +101,12 @@
               </div>
             </v-card-title>
             <v-card-text>
-              <JobResourceSelector v-model="resourceSelection" :capacity="clusterCapacity" :loading="loadingCapacity" :resource-error="resourceError" />
+              <v-skeleton-loader
+                v-if="loadingCapacity && !clusterCapacity.total_gpus && !clusterCapacity.cpu_nodes && !clusterCapacity.by_node.length"
+                type="chip@3, list-item-two-line"
+                data-test="job-submit-resource-skeleton"
+              />
+              <JobResourceSelector v-else v-model="resourceSelection" :capacity="clusterCapacity" :loading="loadingCapacity" :resource-error="resourceError" />
             </v-card-text>
           </v-card>
 
@@ -386,32 +378,6 @@
                     :rules="[v => !!v || t('training_core.jobSubmit.validation.versionRequired', '请选择版本')]"
                   />
                 </v-col>
-                <v-col cols="12" md="6">
-                  <div class="training-job-submit__snapshot-field">
-                    <v-autocomplete
-                      v-model="form.codeSnapshotId"
-                      :items="codeSnapshotOptions"
-                      item-title="label"
-                      item-value="id"
-                      :label="t('training_core.jobSubmit.fields.codeSnapshot', '代码镜像')"
-                      :placeholder="t('training_core.jobSubmit.codeSnapshots.empty', '暂无可用代码镜像')"
-                      :rules="[v => !!v || t('training_core.jobSubmit.validation.codeSnapshotRequired', '请选择代码镜像')]"
-                      density="comfortable"
-                      variant="outlined"
-                      hide-details="auto"
-                      required
-                    />
-                    <v-btn
-                      size="small"
-                      variant="tonal"
-                      prepend-icon="mdi-source-branch"
-                      :title="t('training_core.jobSubmit.codeSnapshots.pickCommit', '按分支与提交选择')"
-                      :disabled="!projectId"
-                      class="training-job-submit__snapshot-pick"
-                      @click="commitPickerOpen = true"
-                    >{{ t('training_core.jobSubmit.codeSnapshots.pickCommitShort', '选提交') }}</v-btn>
-                  </div>
-                </v-col>
                 <v-col cols="12">
                   <v-autocomplete
                     v-model="form.selectedDatasetVersionIds"
@@ -475,7 +441,6 @@
             :project-label="projectLabel"
             :experiment-label="experimentLabel"
             :environment-label="selectedEnvironmentLabel"
-            :snapshot-label="selectedSnapshotLabel"
             :dataset-label="datasetSelectionLabel"
             :resource-kind="resourceSelection.kind"
             :gpu-count="totalGpuCount"
@@ -497,6 +462,7 @@
             :priority-label="selectedPriorityLabel"
             :secret-count="form.selectedSecretRefs.length"
             :ready="canSubmit"
+            :blockers="submitBlockers"
             :loading-capacity="loadingCapacity"
             :submitting="submitting"
           />
@@ -504,7 +470,18 @@
       </div>
 
       <div class="training-job-submit__actions">
-        <div class="text-caption text-medium-emphasis">{{ submitSummary }}</div>
+        <div class="training-job-submit__actions-status">
+          <div class="text-caption text-medium-emphasis">{{ submitSummary }}</div>
+          <div
+            v-if="!canSubmit && submitBlockers.length"
+            class="training-job-submit__actions-blockers text-caption text-warning"
+            role="status"
+            aria-live="polite"
+          >
+            {{ t('training_core.jobSubmit.validation.blockedTitle', '还不能提交，请先完成：') }}
+            {{ submitBlockers.join('；') }}
+          </div>
+        </div>
         <div class="training-job-submit__actions-buttons d-flex align-center ga-2">
           <v-btn
             type="button"
@@ -546,13 +523,6 @@
       </div>
     </v-form>
 
-    <CodeCommitPickerDialog
-      v-if="projectId"
-      v-model="commitPickerOpen"
-      :project-id="projectId"
-      :existing-snapshots="codeSnapshotItems"
-      @selected="onCommitSelected"
-    />
   </v-container>
 </template>
 
@@ -561,7 +531,6 @@ import { ref, shallowRef, computed, nextTick, onBeforeUnmount, onMounted, watch 
 import { useRoute, useRouter } from 'vue-router'
 import { PluginCodeEditor } from '@tenon/plugin-ui'
 import JobResourceSelector from './components/JobResourceSelector.vue'
-import CodeCommitPickerDialog from './components/CodeCommitPickerDialog.vue'
 import type { ClusterCapacitySnapshot, JobResourceSelection } from './types/jobResources.ts'
 import JobSubmitSummary from './components/JobSubmitSummary.vue'
 import { matchesCompute, matchingGpuCapacity, matchingNodeGpuCapacity } from './composables/matchingGpuCapacity.ts'
@@ -578,7 +547,7 @@ import { resolveDatasetVersionPrefill } from './utils/datasetVersionDeepLink.ts'
 
 const route = useRoute()
 const router = useRouter()
-const { apiCall, showSuccess } = useTrainingApi()
+const { apiCall, showSuccess, showWarning, showInfo } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 type RuntimeUnit = 'hour' | 'day' | 'unlimited'
@@ -651,24 +620,6 @@ interface DatasetConsumptionProfileResponse {
   list?: DatasetConsumptionProfile[]
 }
 
-interface CodeSnapshotItem {
-  id: string
-  source_kind: string
-  commit_sha?: string | null
-  commit_subject?: string | null
-  ref?: string | null
-  status: string
-}
-
-interface CodeSnapshotOption {
-  id: string
-  label: string
-}
-
-interface CodeSnapshotListResponse {
-  list?: CodeSnapshotItem[]
-}
-
 interface ListResponse<TItem> {
   list?: TItem[]
 }
@@ -676,7 +627,6 @@ interface ListResponse<TItem> {
 interface JobSubmitFormState {
   envPresetId: string | null
   envPresetVersionId: string | null
-  codeSnapshotId: string | null
   /** 可选的用户可见任务名；留空时由后端自动生成。 */
   name: string
   entrypoint: string
@@ -705,7 +655,6 @@ interface SubmitJobPayload {
   entrypoint?: string
   dataset_consumption_profile_id?: string
   env_preset_version_id: string
-  code_snapshot_id: string
   dataset_version_ids: string[]
   gpu_request: {
     count: number
@@ -734,6 +683,7 @@ interface SubmitJobPayload {
 }
 
 interface SubmitJobResponse {
+  state?: string
   job_id?: string
 }
 
@@ -761,9 +711,6 @@ const retryingReferences = ref(false)
 const profiles = ref<DatasetConsumptionProfile[]>([])
 const selectedProfileId = shallowRef('')
 const secretOptions = ref<SecretOption[]>([])
-const codeSnapshotOptions = ref<CodeSnapshotOption[]>([])
-const codeSnapshotItems = ref<CodeSnapshotItem[]>([])
-const commitPickerOpen = ref(false)
 const clusterCapacity = ref<ClusterCapacitySnapshot>({
   total_gpus_by_vendor: {},
   free_gpus_by_vendor: {},
@@ -795,7 +742,6 @@ const priorityOptions = computed<SelectOption[]>(() => [
 const form = ref<JobSubmitFormState>({
   envPresetId: null,
   envPresetVersionId: null,
-  codeSnapshotId: null,
   name: '',
   entrypoint: 'train.py',
   selectedDatasetVersionIds: [],
@@ -819,7 +765,7 @@ const { goBack } = useTrainingPageBack({
     return '/plugins/training-core/projects'
   },
 })
-const sourceReady = computed(() => Boolean(form.value.envPresetVersionId && form.value.codeSnapshotId))
+const sourceReady = computed(() => Boolean(form.value.envPresetVersionId))
 const projectLabel = computed(() => project.value?.name || t('training_core.jobSubmit.selection.pending', '待选择'))
 const experimentLabel = computed(() => experiment.value?.name || t('training_core.jobSubmit.selection.pending', '待选择'))
 const selectedProfile = computed(() => (
@@ -932,9 +878,6 @@ const submitBlockers = computed<string[]>(() => {
   if (!form.value.envPresetVersionId) {
     blockers.push(t('training_core.jobSubmit.validation.envPresetRequired', '请选择运行环境'))
   }
-  if (!form.value.codeSnapshotId) {
-    blockers.push(t('training_core.jobSubmit.validation.codeSnapshotRequired', '请选择代码镜像'))
-  }
   // 消费模板描述「如何读取数据集」，没有数据集时它无从生效，后端会拒绝。
   if (selectedProfileId.value && form.value.selectedDatasetVersionIds.length === 0) {
     blockers.push(t('training_core.jobSubmit.validation.datasetRequired', '已选数据消费模板，请同时选择数据集版本'))
@@ -988,10 +931,6 @@ const selectedEnvironmentLabel = computed(() => {
   return preset && version
     ? `${preset.name} · ${version.label}`
     : t('training_core.jobSubmit.selection.pending', '待选择')
-})
-const selectedSnapshotLabel = computed(() => {
-  return codeSnapshotOptions.value.find(item => item.id === form.value.codeSnapshotId)?.label
-    || t('training_core.jobSubmit.selection.pending', '待选择')
 })
 const datasetSelectionLabel = computed(() => form.value.selectedDatasetVersionIds.length
   ? t('training_core.jobSubmit.selection.versionCount', '{count} 个版本', { count: form.value.selectedDatasetVersionIds.length })
@@ -1083,18 +1022,26 @@ async function loadPresets(): Promise<void> {
   }
 }
 
+let versionRequest: AbortController | undefined
+
 /** 切换环境预设时加载项目作用域版本，并在只有一个版本时自动选中。 */
 async function onPresetChange(presetId: string | null): Promise<void> {
+  versionRequest?.abort()
+  loadingVersions.value = false
   form.value.envPresetVersionId = null
   envVersions.value = []
   if (!presetId) return
+  versionRequest = new AbortController()
+  const { signal } = versionRequest
+  const pid = projectId.value
+  const current = () => !signal.aborted && pid === projectId.value && presetId === form.value.envPresetId
   loadingVersions.value = true
   try {
-    const pid = projectId.value
     const resp = await apiCall<ListResponse<Omit<EnvPresetVersionItem, 'label'>>>(
-      c => c.get<ListResponse<Omit<EnvPresetVersionItem, 'label'>>>(trainingEndpoints.projects.envPresetVersions(pid, presetId)),
+      c => c.get<ListResponse<Omit<EnvPresetVersionItem, 'label'>>>(trainingEndpoints.projects.envPresetVersions(pid, presetId), { signal }),
       { silent: true },
     )
+    if (!current()) return
     if (resp === null) throw new Error('preset-versions')
     const items = resp?.list ?? []
     envVersions.value = items.map((item, index) => ({
@@ -1107,17 +1054,23 @@ async function onPresetChange(presetId: string | null): Promise<void> {
       form.value.envPresetVersionId = envVersions.value[0].id
     }
   } catch (error) {
-    // 版本列表不可用时保留未选择状态，禁止把不可验证的版本提交给后端。
+    if (!current()) return
     envVersions.value = []
     markReferenceLoadFailed(error)
   } finally {
-    loadingVersions.value = false
+    if (current()) loadingVersions.value = false
   }
 }
 
 /** 加载项目数据集及其版本，提交时只传 dataset_version_ids。 */
 let datasetReferenceSerial = 0
-onBeforeUnmount(() => { ++datasetReferenceSerial })
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+  versionRequest?.abort()
+  ++datasetReferenceSerial
+  ++profileRequestVersion
+})
 async function loadDatasets(): Promise<void> {
   const serial = ++datasetReferenceSerial
   const pid = projectId.value
@@ -1164,9 +1117,10 @@ async function loadProfilesForSelectedVersions(): Promise<void> {
   const requestVersion = ++profileRequestVersion
   const selectedIds = new Set(form.value.selectedDatasetVersionIds)
   const selectedVersions = datasetVersionOptions.value.filter(item => selectedIds.has(item.id))
+  profiles.value = []
+  selectedProfileId.value = ''
   if (selectedVersions.length === 0) {
-    profiles.value = []
-    selectedProfileId.value = ''
+    loadingProfiles.value = false
     return
   }
   loadingProfiles.value = true
@@ -1228,69 +1182,16 @@ async function loadSecrets(): Promise<void> {
   }
 }
 
-/**
- * 加载当前项目可用的代码提交。
- *
- * 用户只看到「分支 / 短 SHA」，代码镜像仍是后台机制：选中提交后由后端
- * 按 commit 生成不可变归档。默认选中最新一条，避免每次提交都要手选。
- */
-function snapshotReference(item: CodeSnapshotItem): string {
-  const reference = item.ref?.trim() || item.id.slice(0, 8)
-  return reference && !/^[0-9a-f]{7,64}$/i.test(reference)
-    ? reference
-    : reference.slice(0, 8)
-}
-
-function snapshotLabel(item: CodeSnapshotItem): string {
-  const reference = snapshotReference(item)
-  const subject = item.commit_subject?.trim()
-  return subject ? `${reference} · ${subject.slice(0, 60)}` : reference
-}
-
-async function loadCodeSnapshots(): Promise<void> {
-  const pid = projectId.value
-  if (!pid) return
-  try {
-    const response = await apiCall<CodeSnapshotListResponse>(
-      client => client.get<CodeSnapshotListResponse>(trainingEndpoints.code.snapshots(pid)),
-      { silent: true },
-    )
-    if (response === null) throw new Error('snapshots')
-    const snapshotItems = response ? (response.list || []) : []
-    const snapshots = snapshotItems.filter(item => item.status === 'ready')
-    codeSnapshotItems.value = snapshots
-    codeSnapshotOptions.value = snapshots.map(item => ({ id: item.id, label: snapshotLabel(item) }))
-    if (codeSnapshotOptions.value.length && !form.value.codeSnapshotId) {
-      // 默认使用列表首条（后端按创建时间倒序），只读展示时用户无需操作。
-      form.value.codeSnapshotId = codeSnapshotOptions.value[0].id
-    }
-  } catch (error) {
-    codeSnapshotOptions.value = []
-    markReferenceLoadFailed(error)
-  }
-}
-
-/**
- * 采用「分支 + 提交」选择结果。
- *
- * 镜像由后端按提交 SHA 去重创建，这里只需把新镜像插到选项首位并选中，
- * 用户不必等待物化完成即可继续填写表单（提交时由队列门控等待就绪）。
- */
-function onCommitSelected(payload: { snapshotId: string; commitSha: string; branch: string; label: string }): void {
-  const existing = codeSnapshotOptions.value.find(option => option.id === payload.snapshotId)
-  if (!existing) {
-    codeSnapshotOptions.value = [{ id: payload.snapshotId, label: payload.label }, ...codeSnapshotOptions.value]
-  }
-  form.value.codeSnapshotId = payload.snapshotId
-}
-
 async function retryReferences(): Promise<void> {
   if (retryingReferences.value) return
   retryingReferences.value = true
   referenceLoadError.value = ''
   referencePermissionDenied.value = false
   try {
-    await Promise.all([loadPresets(), loadDatasets(), loadSecrets(), loadCodeSnapshots(), loadClusterCapacity()])
+    await Promise.all([loadPresets(), loadDatasets(), loadSecrets(), loadClusterCapacity()])
+    if (!disposed && form.value.envPresetId && !form.value.envPresetVersionId && !loadingVersions.value) {
+      await onPresetChange(form.value.envPresetId)
+    }
   } finally {
     retryingReferences.value = false
   }
@@ -1447,10 +1348,6 @@ async function submit(): Promise<void> {
     submitError.value = t('training_core.jobSubmit.validation.entrypointTooLong', '规范化后的入口命令不能超过 500 个字符')
     return
   }
-  if (!form.value.codeSnapshotId) {
-    submitError.value = t('training_core.jobSubmit.validation.codeSnapshotRequired', '请选择代码镜像')
-    return
-  }
   if (resourceError.value || loadingCapacity.value) {
     submitError.value = resourceError.value
     return
@@ -1478,7 +1375,6 @@ async function submit(): Promise<void> {
       name: form.value.name.trim() || undefined,
       dataset_consumption_profile_id: selectedProfileId.value || undefined,
       env_preset_version_id: form.value.envPresetVersionId,
-      code_snapshot_id: form.value.codeSnapshotId,
       dataset_version_ids: form.value.selectedDatasetVersionIds,
       gpu_request: resourceSelection.value.kind === 'cpu'
         ? {
@@ -1530,7 +1426,7 @@ async function submit(): Promise<void> {
       payload.entrypoint = normalizedEntrypoint
       payload.args = buildArgs(form.value.args)
     }
-    const fingerprint = JSON.stringify({ ...payload, idempotency_key: '' })
+    const fingerprint = JSON.stringify({ expId, ...payload, idempotency_key: '' })
     if (!submitIntent || submitIntent.fingerprint !== fingerprint) {
       submitIntent = { fingerprint, key: 'ui-job-' + crypto.randomUUID() }
     }
@@ -1540,12 +1436,16 @@ async function submit(): Promise<void> {
       c => c.post<SubmitJobResponse>(trainingEndpoints.experiments.submitJob(expId), payload),
     )
     const jobId = resp?.job_id
-    showSuccess(t('training_core.jobSubmit.messages.submitted', '任务已提交'))
-    if (jobId) {
-      setTimeout(() => router.replace(`/plugins/training-core/jobs/${jobId}`), 600)
-    } else {
-      void goBack()
+    if (!jobId || typeof jobId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(jobId)) {
+      submitError.value = t('training_core.jobSubmit.errors.submitFailed', '提交失败')
+      return
     }
+    if (trainingRouteParam(route, 'experimentId') !== expId || disposed) return
+    if (resp.state === 'pending_approval_unavailable') showWarning(t('training_core.jobStates.pendingApprovalUnavailable', '审批暂不可用'))
+    else if (resp.state === 'pending_approval') showInfo(t('training_core.jobStates.pendingApproval', '等待审批'))
+    else if (resp.state === 'blocked_no_runner') showWarning(t('training_core.jobStates.blockedNoRunner', '等待可用运行环境'))
+    else showSuccess(t('training_core.jobSubmit.messages.submitted', '任务已提交'))
+    await router.replace(`/plugins/training-core/jobs/${jobId}`)
   } catch (err: unknown) {
     submitError.value = trainingApiErrorMessage(err, t('training_core.jobSubmit.errors.submitFailed', '提交失败'))
   } finally {
@@ -1555,29 +1455,13 @@ async function submit(): Promise<void> {
 
 onMounted(async () => {
   await loadExperiment()
-  await Promise.all([loadPresets(), loadDatasets(), loadSecrets(), loadCodeSnapshots(), loadClusterCapacity()])
+  await Promise.all([loadPresets(), loadDatasets(), loadSecrets(), loadClusterCapacity()])
 })
 </script>
 
 <style scoped>
 .training-job-submit :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
   border-radius: var(--sm-radius, 8px) !important;
-}
-
-.training-job-submit__snapshot-field {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.training-job-submit__snapshot-field > :first-child {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.training-job-submit__snapshot-pick {
-  flex: 0 0 auto;
-  margin-top: 2px;
 }
 
 .training-job-submit__header {
@@ -1774,7 +1658,7 @@ onMounted(async () => {
   cursor: pointer;
   font: inherit;
   padding: 0;
-  transition: color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-job-submit__crumb-link:hover {

@@ -41,6 +41,7 @@ PREP_TTL_SECONDS = 60 * 60
 EXEC_TTL_SECONDS = 7 * 24 * 60 * 60
 LOG_OFFSET_TTL_SECONDS = 7 * 24 * 60 * 60
 ACTIVE_EXECS_TTL_SECONDS = 7 * 24 * 60 * 60
+DISPATCH_CLAIM_TTL_SECONDS = 3900
 DISPATCH_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 DISPATCH_STATE_MAX_BYTES = 16_384
 
@@ -104,7 +105,7 @@ def claim_dispatch_state(dispatch_id: str, state: dict) -> bool:
     return _namespace("dispatch_state").add(
         key=_dispatch_key(dispatch_id),
         value=_dumps_dispatch_state(state),
-        ttl_seconds=DISPATCH_STATE_TTL_SECONDS,
+        ttl_seconds=DISPATCH_CLAIM_TTL_SECONDS,
     )
 
 
@@ -258,8 +259,17 @@ def _dumps_dispatch_state(value: dict) -> str:
     expected_fields = set(_DISPATCH_BASE_FIELDS)
     if status == "completed":
         expected_fields.add("receipt")
-    if status not in {"claimed", "completed", "uncertain"} or set(value) != expected_fields:
+    optional_fields = {"error"} if status == "uncertain" else set()
+    keys = set(value)
+    if (
+        status not in {"claimed", "completed", "uncertain"}
+        or not expected_fields.issubset(keys)
+        or not keys.issubset(expected_fields | optional_fields)
+    ):
         raise ValueError("dispatch state 字段集合或状态无效")
+    if status == "uncertain" and "error" in value:
+        if type(value["error"]) is not str or len(value["error"]) > 240:
+            raise ValueError("dispatch state error 字段无效")
     if (
         type(value["request_digest"]) is not str
         or _DIGEST_RE.fullmatch(value["request_digest"]) is None

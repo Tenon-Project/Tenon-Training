@@ -188,15 +188,25 @@ class ArchiveRepository:
         if type(limit) is not int or not 1 <= limit <= _MAX_SCAN_SIZE:
             raise ValueError("归档扫描上限必须在 1 到 200 之间")
         with self.__data.transaction() as transaction:
-            jobs = transaction.repository("TrainingJob").list(DataQuery(
-                filters=(DataFilter("state", "in", _TERMINAL_STATES),),
-                ordering=(DataSort("id"),),
-                page=1,
-                page_size=limit,
-                select=tuple(sorted(_JOB_FIELDS)),
-            ))
-            if type(jobs) is not PageDTO or jobs.total != len(jobs.records) or jobs.total > limit:
-                raise ValueError("归档候选快照超过声明上限")
+            def read_page(page: int) -> PageDTO:
+                jobs = transaction.repository("TrainingJob").list(DataQuery(
+                    filters=(DataFilter("state", "in", _TERMINAL_STATES),),
+                    ordering=(DataSort("id"),),
+                    page=page,
+                    page_size=limit,
+                    select=tuple(sorted(_JOB_FIELDS)),
+                ))
+                if (type(jobs) is not PageDTO or jobs.page != page or jobs.page_size != limit
+                        or len(jobs.records) != min(limit, max(0, jobs.total - (page - 1) * limit))):
+                    raise ValueError("归档候选分页响应无效")
+                return jobs
+
+            jobs = read_page(1)
+            pages = (jobs.total + limit - 1) // limit
+            if pages > 1:
+                page = 1 + (int(now.timestamp()) // 300) % pages
+                if page != 1:
+                    jobs = read_page(page)
             candidates = tuple(ArchiveCandidate.from_dto(item) for item in jobs.records)
             archives = transaction.repository("ExperimentArchive")
             outbox = transaction.repository("JobOutboxEvent")

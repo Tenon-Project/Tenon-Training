@@ -5,10 +5,13 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from src.plugin_sdk import Log
 from src.plugin_sdk.events import PluginEvent
 from src.plugin_sdk.time import system_now
 
-from ..repositories import SchedulerDataRepository
+from ...dtos import SchedulerServiceActor
+from ...repositories.job_queries import JobQueryRepository
+from ..repositories import CANCEL_RUNNER_REQUESTED_MARKER, SchedulerDataRepository
 from .cancellation_v3 import JobCancellationRequest, request_job_or_gang_cancellation
 from .completion_v3 import TerminalJobCompletion, complete_terminal_job
 
@@ -38,6 +41,9 @@ _RUNNER_FIELDS = frozenset({
     # 拒绝会让整条终态事件失效，任务状态永远停在派发态。
     "stdout_tail",
     "stderr_tail",
+    # 终态日志未完整落盘：runner 等待日志存储超过宽限后放行结算时置为 True，
+    # 调度侧同样只放行不消费，由时间线诊断向用户呈现。
+    "logs_incomplete",
 })
 _CANCEL_FIELDS = frozenset({
     "job_id",
@@ -289,6 +295,8 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
         expected_kind = {'training-runner-docker': 'docker', 'training-runner-venv': 'venv'}.get(value.source_plugin)
         if expected_kind is None or (kind is not None and kind != expected_kind):
             raise ValueError('runner_kind 与可信事件发布方不一致')
+    if "logs_incomplete" in data and type(data["logs_incomplete"]) is not bool:
+        raise ValueError('logs_incomplete 无效')
     if data.get("gang_id"):
         return _handle_gang_runner_state(plugin, data)
     job_id = _identity(data.get("job_id"), field_name="job_id")
@@ -373,6 +381,18 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
     actual_gpu_hours = Decimal(len(allocations)) * Decimal(duration) / Decimal(3600)
     target = _TERMINAL_MAP[state]
     normalized = dict(data)
+    entry = repository.get_queue_entry_by_job(job_id)
+    if entry and entry.state == "done" and not allocations:
+        job = JobQueryRepository(plugin.ctx.data).get(job_id)
+        handle = data.get("handle_id") or data.get("exec_handle") or data.get("runner_exec_handle")
+        if (job and job.actual_gpu_hours is not None and job.state in _TERMINAL_MAP.values()
+                and handle and handle == job.runner_exec_handle and kind == job.runner_kind):
+            return {"job_id": job_id, "state": job.state, "terminal": True,
+                    "released_allocations": 0, "already_done": True}
+    if (target in {"failed", "cancelled"} and entry and entry.state == "dispatched"
+            and entry.last_error == CANCEL_RUNNER_REQUESTED_MARKER):
+        target = "cancelled"
+        normalized.update(error="", failure_type="user_cancelled", failure_reason="用户已取消训练任务")
     normalized["started_at"] = started_at
     normalized["finished_at"] = finished_at
     _push_terminal_state(
@@ -384,21 +404,23 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
         assigned_node_uuids=assigned_nodes,
         assigned_gpu_alloc_ids=assigned_allocations,
     )
-    _core_call(
+    settlement = _core_call(
         plugin,
         "training.budget.settle",
-        actor_context=actor,
+        actor_context=SchedulerServiceActor(user_id=0),
         job_id=job_id,
         actual_gpu_hours=str(actual_gpu_hours),
         outcome=target,
         idempotency_token=f"settle:{job_id}:{finished_at}",
     )
+    if isinstance(settlement, dict) and settlement.get("final_state") == "cancelled":
+        target = "cancelled"
     completed = complete_terminal_job(
         repository,
         completion=TerminalJobCompletion(
             job_id=job_id,
             state=target,
-            last_error=str(data.get("error") or data.get("failure_reason") or "")[:1_000],
+            last_error="" if target == "cancelled" else str(data.get("error") or data.get("failure_reason") or "")[:1_000],
         ),
     )
     event_name = "training.scheduler.job.completed" if target == "completed" else "training.scheduler.job.failed"

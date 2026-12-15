@@ -12,9 +12,19 @@ const study: HpoStudy = {
 }
 function harness(canWrite = false, mobile = true) {
   return mount(HpoStudyDetailPanel, { props: { study, trials: [], loading: false, trialsLoading: false, actionBusy: false, canWrite, mobile },
-    global: { stubs: { VBtn: { props: ['disabled', 'title'], emits: ['click'], template: '<button :disabled="disabled" :title="title" @click="$emit(\'click\')"><slot /></button>' }, VChip: { template: '<span><slot /></span>' }, VProgressLinear: true, VIcon: true } } })
+    global: { stubs: { PluginChart: true, VTable: { template: '<table><slot /></table>' }, VBtn: { props: ['disabled', 'title'], emits: ['click'], template: '<button :disabled="disabled" :title="title" @click="$emit(\'click\')"><slot /></button>' }, VChip: { template: '<span><slot /></span>' }, VProgressLinear: true, VIcon: true } } })
 }
 describe('HPO共用详情面板', () => {
+  it('失败原因优先展示已知错误码，旧数据回退到分类', async () => {
+    const wrapper = harness()
+    const trial = { id: 't', study_id: study.id, project_id: study.project_id, trial_no: 1, state: 'failed', params: {}, failure_type: 'runner' }
+    await wrapper.setProps({ trials: [{ ...trial, failure_code: 'gpu_ambiguous' }] })
+    expect(wrapper.text()).toContain('training_core.hpo.detailPanel.failures.gpu_ambiguous')
+    await wrapper.setProps({ trials: [{ ...trial, failure_code: 'private-error' }] })
+    expect(wrapper.text()).toContain('training_core.hpo.detailPanel.failures.runner')
+    expect(wrapper.text()).not.toContain('private-error')
+    wrapper.unmount()
+  })
   it.each([0, false, 'adam'])('固定超参数值%s显示为实值', async val => {
     const wrapper = harness()
     await wrapper.setProps({ study: { ...study, search_space: { fixed: { type: 'const', val } } } })

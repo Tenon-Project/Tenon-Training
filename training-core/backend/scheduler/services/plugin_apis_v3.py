@@ -26,6 +26,7 @@ from ...dtos import SCHEDULER_INTERNAL_IDENTITY, SchedulerServiceActor
 from ...exceptions import Conflict, NotFound, OptimisticLockConflict
 from ..dtos import (
     ClusterCapacityDTO,
+    GpuDeviceSpecDTO,
     GpuInventoryDTO,
     GpuInventoryDeviceDTO,
     GpuInventoryNodeDTO,
@@ -52,6 +53,7 @@ from ..repositories import (
     SchedulerDataRepository,
 )
 from ..guard_execution import QueueGuardExecution, queue_audit_content as _audit_content
+from .allocation_v3 import is_gpu_allocatable_backend
 from ._auth import (
     declare_scheduler_project_assignment_read,
     require_scheduler_admin,
@@ -95,6 +97,8 @@ def _unscheduled_reason(entry: QueueEntryRecord) -> str:
         return "正在分配 GPU 资源"
     if entry.state == "ready":
         return "资源已就绪，等待派发"
+    if entry.state == "waiting" and entry.last_error.startswith("capacity:"):
+        return entry.last_error.removeprefix("capacity:")
     if entry.attempts > 0 and entry.last_error:
         return f"重试中（第 {entry.attempts} 次）：{entry.last_error[:120]}"
     return "排队等待资源（按优先级 + 提交顺序）"
@@ -644,7 +648,7 @@ class SchedulerPluginApiV3:
         actor_context: Mapping[str, Any] | None,
         *,
         job_id: str,
-        dispatch_id: str,
+        dispatch_id: str = "",
         runner_kind: str = "",
         requeue: bool = True,
     ) -> dict[str, object]:
@@ -657,7 +661,8 @@ class SchedulerPluginApiV3:
         Args:
             actor_context: 调用者上下文（必须为调度管理员）。
             job_id: 任务 ID。
-            dispatch_id: uncertain 记录里的派发标识（64 位十六进制）。
+            dispatch_id: uncertain 记录里的派发标识（64 位十六进制）；为空时
+                自动尝试从任务的 ``runner_exec_handle`` 解析。
             runner_kind: ``docker`` / ``venv``；为空时两个 runner 都尝试。
             requeue: 清除成功后是否立即重新入队。
 
@@ -665,12 +670,44 @@ class SchedulerPluginApiV3:
             含 cleared / requeued / runner 清理结果的操作摘要。
         """
         actor = _admin_actor(actor_context)
+        if type(runner_kind) is not str or runner_kind not in {"", "docker", "venv"}:
+            raise PluginValidationError("runner_kind 无效")
+        if type(requeue) is not bool:
+            raise PluginValidationError("requeue 必须是布尔值")
         try:
             job_text = _strict_text(job_id, field_name="job_id")
-            dispatch_text = _strict_dispatch_id(dispatch_id)
+            if dispatch_id == "":
+                resolved_dispatch_id = ""
+                try:
+                    raw_job = self._call_training_core(
+                        "training.job.get",
+                        actor_context={"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
+                        job_id=job_text,
+                    )
+                except Exception:
+                    raw_job = None
+                if isinstance(raw_job, Mapping):
+                    handle = str(raw_job.get("runner_exec_handle") or "").strip()
+                    if handle.startswith("dispatch-"):
+                        resolved_dispatch_id = handle[len("dispatch-"):]
+                    if runner_kind == "":
+                        candidate_kind = str(raw_job.get("runner_kind") or "").strip()
+                        if candidate_kind in {"docker", "venv"}:
+                            runner_kind = candidate_kind
+                dispatch_text = _strict_dispatch_id(resolved_dispatch_id)
+            else:
+                dispatch_text = _strict_dispatch_id(dispatch_id)
         except ValueError as exc:
             raise PluginValidationError(str(exc)) from exc
-
+        self._write_audit(
+            int(actor["user_id"]),
+            "scheduler.queue.dispatch_reset",
+            "TrainingScheduler",
+            _audit_content({
+                "phase": "requested", "job_id": job_text, "dispatch_id": dispatch_text,
+                "runner_kind": runner_kind, "requeue": requeue,
+            }),
+        )
         runner_plugins = (
             [f"training-runner-{runner_kind}"] if runner_kind in {"docker", "venv"}
             else ["training-runner-docker", "training-runner-venv"]
@@ -689,7 +726,13 @@ class SchedulerPluginApiV3:
                         "actor_user_id": int(actor["user_id"]),
                     },
                 )
-            except Exception:  # noqa: BLE001 - 未安装该 runner 属正常情况
+            except PluginNotFoundError:
+                continue
+            except Exception as exc:  # noqa: BLE001 - 单个 runner 失败不应中断其它 runner 清理
+                Log.warning(
+                    f"[training-scheduler] runner dispatch reset failed "
+                    f"plugin={plugin_id}: {type(exc).__name__}"
+                )
                 continue
             if isinstance(response, Mapping) and response.get("cleared"):
                 cleared_by.append(plugin_id)
@@ -707,6 +750,13 @@ class SchedulerPluginApiV3:
         elif requeue:
             requeue_result = {"skipped": "dispatch_cache_not_found"}
 
+        if cleared_by:
+            try:
+                from ...services.timeline import clear_dispatch_uncertain_diagnosis
+                clear_dispatch_uncertain_diagnosis(job_text)
+            except Exception:
+                pass
+
         payload = {
             "job_id": job_text,
             "dispatch_id": dispatch_text,
@@ -718,7 +768,7 @@ class SchedulerPluginApiV3:
             int(actor["user_id"]),
             "scheduler.queue.dispatch_reset",
             "TrainingScheduler",
-            _audit_content(payload),
+            _audit_content({"phase": "result", **payload}),
         )
         return payload
 
@@ -946,6 +996,51 @@ class SchedulerPluginApiV3:
         # CPU 容量跟着可见节点走：项目池里的节点若对调用者不可见，既不能出现在
         # by_node 里，也不能计入 cpu_nodes，否则等于用数量旁路可见性边界。
         return ClusterCapacityDTO(total_by_vendor, free_by_vendor, tuple(by_node), len(by_node))
+
+    def project_pool_gpu_specs(
+        self,
+        actor_context: Mapping[str, Any] | None,
+        *,
+        pool_slug: str = "",
+    ) -> tuple[GpuDeviceSpecDTO, ...]:
+        """按服务身份读取项目作用域 GPU 设备规格摘要。
+
+        数据边界与派发分配一致：池 slug 非空时取项目默认资源池的在线
+        GPU 设备，未配置池时取全部在线设备（与派发载荷的节点边界同源）。
+        与最终用户作用域的容量快照不同，本路径不查询节点可见性端口，
+        因此 worker tick 等无最终用户身份的上下文可以调用；权限边界仍为
+        ``training.scheduler.capacity.read``。只返回 (vendor, model, 显存)
+        去重摘要，不暴露节点、设备 UUID 或容量明细。
+        """
+        _capacity_actor(actor_context)
+        allowed = None
+        slug = str(pool_slug or "").strip()
+        if slug:
+            pool = self._repository.get_resource_pool_by_slug(slug)
+            if pool is None or not pool.enabled:
+                return ()
+            allowed = {
+                _node_lookup_key(node_id)
+                for node_id, _ in self._repository.list_resource_pool_nodes(pool.id)
+            }
+        specs: list[GpuDeviceSpecDTO] = []
+        seen: set[tuple[str, str]] = set()
+        for device in self._repository.list_online_gpu_devices():
+            if allowed is not None and _node_lookup_key(device.node_uuid) not in allowed:
+                continue
+            # 与派发候选选择同口径：专用加速器栈（NPU 等）不参与 CUDA 语义。
+            if not is_gpu_allocatable_backend(device.accelerator_backend):
+                continue
+            key = (device.vendor, device.model)
+            if key in seen:
+                continue
+            seen.add(key)
+            specs.append(GpuDeviceSpecDTO(
+                vendor=device.vendor,
+                model=device.model,
+                memory_gb=device.total_memory_bytes / (1024 ** 3),
+            ))
+        return tuple(sorted(specs, key=lambda item: (item.vendor.casefold(), item.model.casefold())))
 
     def gpu_inventory(
         self,
@@ -1855,7 +1950,7 @@ def api_queue_cancel(actor_context=None, *, job_id, execution=None):
 
 
 def api_job_dispatch_reset(
-    actor_context=None, *, job_id, dispatch_id, runner_kind="", requeue=True,
+    actor_context=None, *, job_id, dispatch_id="", runner_kind="", requeue=True,
 ):
     """清除 uncertain 派发缓存，必要时重新入队。
 
@@ -1886,6 +1981,11 @@ def api_cluster_capacity(actor_context=None, *, project_pool_slug=None, project_
         project_pool_slug=project_pool_slug,
         project_scoped=project_scoped,
     )
+
+
+def api_project_pool_gpu_specs(actor_context: Mapping[str, object] | None = None, *, pool_slug: str = ""):
+    """按服务身份读取项目作用域 GPU 设备规格摘要（HPO 模板补全数据源）。"""
+    return _live_service().project_pool_gpu_specs(actor_context, pool_slug=pool_slug)
 
 
 def api_gpu_inventory(actor_context: Mapping[str, object] | None = None) -> GpuInventoryDTO:
@@ -1960,6 +2060,7 @@ __all__ = (
     "api_cluster_capacity",
     "api_gpu_inventory",
     "api_gpu_device_set_state",
+    "api_project_pool_gpu_specs",
     "api_queue_adjust_priority",
     "api_queue_cancel",
     "api_queue_detailed_snapshot",

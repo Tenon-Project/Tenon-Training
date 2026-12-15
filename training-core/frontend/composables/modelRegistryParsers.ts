@@ -61,10 +61,9 @@ const SOURCE_RUN_KEYS = new Set(['id', 'name', 'status', 'framework', 'source', 
 const SOURCE_JOB_KEYS = new Set(['id', 'state', 'experiment_id', 'experiment_name', 'entrypoint', 'submitted_at'])
 const SOURCE_DATASET_KEYS = new Set(['id', 'dataset_id', 'name', 'version', 'content_hash'])
 const SOURCE_ENVIRONMENT_KEYS = new Set(['id', 'preset_id', 'name', 'version', 'kind', 'image'])
-const SOURCE_CODE_KEYS = new Set(['id', 'source_kind', 'label', 'branch', 'ref', 'status'])
 const ARTIFACT_KEYS = new Set(['id', 'name', 'artifact_type', 'size_bytes', 'sha256', 'content_type', 'status', 'created_at'])
 const EVALUATION_KEYS = new Set(['id', 'evaluator', 'dataset_version_id', 'metrics', 'status', 'summary', 'created_at'])
-const SOURCE_KEYS = new Set(['run', 'job', 'dataset', 'environment', 'code_snapshot'])
+const SOURCE_KEYS = new Set(['run', 'job', 'dataset', 'environment'])
 const CONTEXT_KEYS = new Set(['source', 'artifact', 'evaluations'])
 const LATEST_VERSION_KEYS = new Set(['version', 'stage', 'status', 'source_run_name', 'metrics'])
 
@@ -96,12 +95,6 @@ function isSourceEnvironment(value: unknown): boolean {
     typeof value.kind === 'string' && typeof value.image === 'string'
 }
 
-function isSourceCodeSnapshot(value: unknown): boolean {
-  if (!isRecord(value) || !hasOnlyKnownKeys(value, SOURCE_CODE_KEYS)) return false
-  return typeof value.id === 'string' && typeof value.source_kind === 'string' && typeof value.label === 'string' &&
-    typeof value.branch === 'string' && typeof value.ref === 'string' && typeof value.status === 'string'
-}
-
 function isModelRegistryArtifact(value: unknown): boolean {
   if (!isRecord(value) || !hasOnlyKnownKeys(value, ARTIFACT_KEYS)) return false
   return typeof value.id === 'string' && typeof value.name === 'string' && typeof value.artifact_type === 'string' &&
@@ -126,7 +119,6 @@ function isModelVersionContext(value: unknown): value is ModelVersionContext {
     isOptionalNullableRecord(value.source, 'job') && (value.source.job === null || isSourceJob(value.source.job)) &&
     isOptionalNullableRecord(value.source, 'dataset') && (value.source.dataset === null || isSourceDataset(value.source.dataset)) &&
     isOptionalNullableRecord(value.source, 'environment') && (value.source.environment === null || isSourceEnvironment(value.source.environment)) &&
-    isOptionalNullableRecord(value.source, 'code_snapshot') && (value.source.code_snapshot === null || isSourceCodeSnapshot(value.source.code_snapshot)) &&
     (value.artifact === null || isModelRegistryArtifact(value.artifact)) &&
     Array.isArray(value.evaluations) && value.evaluations.every(isModelRegistryEvaluation)
   )
@@ -207,7 +199,7 @@ export function parseModelRegistrySourceJobs(value: unknown): ModelRegistrySourc
     if (
       typeof record.id !== 'string' || typeof record.state !== 'string' ||
       typeof record.experiment_id !== 'string' || typeof record.entrypoint !== 'string' ||
-      typeof record.env_preset_version_label !== 'string' || typeof record.code_snapshot_label !== 'string'
+      typeof record.env_preset_version_label !== 'string'
     ) throw new Error('来源任务数据不可用')
     return {
       id: record.id,
@@ -215,7 +207,6 @@ export function parseModelRegistrySourceJobs(value: unknown): ModelRegistrySourc
       experiment_id: record.experiment_id,
       entrypoint: record.entrypoint,
       env_preset_version_label: record.env_preset_version_label,
-      code_snapshot_label: record.code_snapshot_label,
       dataset_version_labels: parseStringList(record.dataset_version_labels),
       submitted_at: record.submitted_at === null || typeof record.submitted_at === 'string'
         ? record.submitted_at
@@ -371,7 +362,7 @@ export function parsePromotionOrVersion(value: unknown): ModelVersion | Promotio
   throw new Error('invalid model transition response')
 }
 
-export type TransitionOutcomeKind = 'stage-updated' | 'promotion-submitted' | 'promotion-already-rejected'
+export type TransitionOutcomeKind = 'stage-updated' | 'promotion-submitted' | 'promotion-already-rejected' | 'promotion-expired' | 'promotion-unavailable'
 
 // 直接阶段转换返回版本对象；高风险转换（staging→prod）返回晋级请求。
 // 后端按幂等键 upsert 晋级请求：对“已拒绝”的请求再次触发同一转换时，
@@ -379,6 +370,9 @@ export type TransitionOutcomeKind = 'stage-updated' | 'promotion-submitted' | 'p
 export function classifyTransitionResponse(value: unknown): TransitionOutcomeKind {
   const parsed = parsePromotionOrVersion(value)
   if (isPromotionRequest(parsed)) {
+    if (parsed.state === 'approved') return 'stage-updated'
+    if (parsed.state === 'expired') return 'promotion-expired'
+    if (parsed.state === 'unavailable') return 'promotion-unavailable'
     return parsed.state === 'rejected' ? 'promotion-already-rejected' : 'promotion-submitted'
   }
   return 'stage-updated'

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import re
 
 from src.plugin_sdk import Log
 from src.plugin_sdk.runner_dispatch import (
@@ -10,6 +11,7 @@ from src.plugin_sdk.runner_dispatch import (
     RunnerDispatchCompensatedError,
     RunnerDispatchInProgressError,
     RunnerDispatchUncertainError,
+    RunnerDispatchValidationError,
     dispatch_runner_envelope_v3 as dispatch_exact_envelope,
 )
 from src.plugin_sdk.workload import RunnerDispatchReceipt
@@ -19,6 +21,34 @@ from . import state_cache
 
 RUNNER_KIND = "docker"
 RUNNER_PLUGIN_ID = "training-runner-docker"
+
+
+class RunnerLaunchArgumentError(RunnerDispatchValidationError):
+    """Docker 启动参数或构建规格校验失败。"""
+
+
+_CREDENTIAL_PATTERNS = (
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"(?i)\b(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=[^&\s\"']+"),
+    re.compile(r"(?i)\b(?:token|password|passwd|secret|apikey|api_key|sig|signature)=[^&\s\"']+"),
+    re.compile(r"(https?://[^\s?\"']+)\?[^\s\"']+"),
+)
+
+
+def _scrub_error_detail(exc: BaseException, redactions: tuple[str, ...] = ()) -> str:
+    text = str(exc or "").strip()
+    for secret in redactions:
+        if isinstance(secret, str) and secret and secret in text:
+            text = text.replace(secret, "[REDACTED]")
+    text = _CREDENTIAL_PATTERNS[0].sub("Bearer [REDACTED]", text)
+    text = _CREDENTIAL_PATTERNS[1].sub("[REDACTED_QUERY]", text)
+    text = _CREDENTIAL_PATTERNS[2].sub("[REDACTED_SECRET]", text)
+    text = _CREDENTIAL_PATTERNS[3].sub(r"\1?[REDACTED]", text)
+    cleaned = "".join(
+        " " if (ord(ch) < 32 or 127 <= ord(ch) <= 159) else ch
+        for ch in text
+    ).strip()
+    return cleaned[:240]
 
 
 def _log_dispatch_failure(*, phase: str, dispatch_id: str, exc: Exception) -> None:
@@ -62,6 +92,7 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
 
     deterministic_handle = f"dispatch-{dispatch_id}"
     prepare_stage = "secret_env"
+    redactions: tuple[str, ...] = ()
     try:
         assignment = allocation_payload["assignments"][0]
         rendezvous = assignment["rendezvous"]
@@ -145,6 +176,8 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             exc=exc,
         )
         _cleanup_compensated_redactions(plugin, deterministic_handle)
+        if isinstance(exc, ValueError):
+            raise RunnerLaunchArgumentError("Docker 启动参数无效") from None
         raise RunnerDispatchCompensatedError("Docker dispatch 已补偿失败") from None
 
     try:
@@ -162,7 +195,10 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             dispatch_id=dispatch_id,
             exc=exc,
         )
-        raise RunnerDispatchUncertainError("Docker dispatch 不确定") from None
+        detail = _scrub_error_detail(exc, redactions)
+        raise RunnerDispatchUncertainError(
+            f"Docker dispatch 不确定: {detail}" if detail else "Docker dispatch 不确定"
+        ) from None
     except DockerDispatchError as exc:
         _log_dispatch_failure(
             phase="launch_compensated",

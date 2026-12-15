@@ -21,12 +21,14 @@ from __future__ import annotations
 import json
 import math
 import random as _random
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import optuna
 
 from ..exceptions import ValidationError
+from ..models import JobEnvNamespace
 
 
 STRATEGIES = frozenset({'random', 'grid', 'asha'})
@@ -38,6 +40,8 @@ MAX_CATEGORICAL_VALS = 100
 MAX_GRID_TOTAL = 1000
 MAX_TRIALS_LIMIT = 500
 MAX_CONCURRENT_LIMIT = 20
+MAX_HPO_PARAM_NAME_LENGTH = 64
+_HPO_PARAM_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]*$')
 
 
 @dataclass
@@ -80,8 +84,25 @@ class HparamSpec:
                 raise ValidationError(f'超参数 {name!r} categorical 类型需要 vals（1-{MAX_CATEGORICAL_VALS} 项）')
 
 
+def hpo_param_env_name(name: str) -> str:
+    """把超参数名映射为下发给试验任务的环境变量名。
+
+    Args:
+        name: 搜索空间中的超参数名。
+
+    Returns:
+        形如 ``SM_HPO_PARAM_<大写名称>`` 的环境变量名，连字符统一为下划线。
+    """
+    return f'{JobEnvNamespace.HPO_PARAM_PREFIX}{str(name).upper().replace("-", "_")}'
+
+
 def validate_search_space(space: dict[str, Any]) -> dict[str, HparamSpec]:
-    """校验搜索空间 JSON，返回 HparamSpec 字典。"""
+    """校验搜索空间 JSON，返回 HparamSpec 字典。
+
+    超参数会按名称映射为试验任务的环境变量，因此参数名必须是合法的环境
+    变量名片段，且映射后不得重名——否则试验要么在节点侧以「环境变量名非法」
+    失败，要么两个参数互相覆盖。
+    """
     if not isinstance(space, dict):
         raise ValidationError('search_space 必须是对象')
     if not space:
@@ -89,11 +110,20 @@ def validate_search_space(space: dict[str, Any]) -> dict[str, HparamSpec]:
     if len(space) > MAX_SEARCH_SPACE_KEYS:
         raise ValidationError(f'search_space 参数数不能超过 {MAX_SEARCH_SPACE_KEYS}')
     out: dict[str, HparamSpec] = {}
+    env_names: dict[str, str] = {}
     for name, raw in space.items():
-        if not isinstance(name, str) or not name:
-            raise ValidationError('search_space 参数名必须是非空字符串')
-        if len(name) > 160:
+        if not isinstance(name, str) or not _HPO_PARAM_NAME_RE.fullmatch(name):
+            raise ValidationError(
+                f'search_space 参数名只能包含字母、数字、下划线和连字符，且以字母或下划线开头: {name!r}'
+            )
+        if len(name) > MAX_HPO_PARAM_NAME_LENGTH:
             raise ValidationError(f'参数名过长: {name!r}')
+        env_name = hpo_param_env_name(name)
+        if env_name in env_names:
+            raise ValidationError(
+                f'参数 {name!r} 与参数 {env_names[env_name]!r} 对应同一个环境变量 {env_name}'
+            )
+        env_names[env_name] = name
         if not isinstance(raw, dict):
             raise ValidationError(f'参数 {name!r} 必须是对象')
         allowed_keys = {'type', 'minval', 'maxval', 'base', 'count', 'vals', 'val'}
@@ -462,6 +492,10 @@ class RandomSearcher(BaseSearcher):
             return [self._ask_action()]
         return []
 
+    def on_trial_failed(self, trial_id: str, failure_type: str) -> list[Action]:
+        super().on_trial_failed(trial_id, failure_type)
+        return [self._ask_action()] if not self.force_done and self.created_trials < self.max_trials else []
+
     def snapshot(self) -> dict[str, Any]:
         return super().snapshot()
 
@@ -531,6 +565,10 @@ class GridSearcher(BaseSearcher):
         if self.remaining:
             return [self._ask_grid_action()]
         return []
+
+    def on_trial_failed(self, trial_id: str, failure_type: str) -> list[Action]:
+        super().on_trial_failed(trial_id, failure_type)
+        return [self._ask_grid_action()] if not self.force_done and self.remaining else []
 
     def snapshot(self) -> dict[str, Any]:
         s = super().snapshot()

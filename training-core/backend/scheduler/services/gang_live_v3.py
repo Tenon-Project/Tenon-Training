@@ -208,12 +208,11 @@ def dispatch_waiting_gangs_v3(
         if len(constrained) < 2:
             continue
         stats["gangs"] = int(stats["gangs"]) + 1
-        timeout = _exact_int(
-            raw_payload.get("timeout_seconds") or raw_payload.get("max_runtime_seconds") or 7 * 24 * 3600,
-            field_name="gang timeout",
-            minimum=1,
-            maximum=7 * 24 * 3600,
+        limits = (
+            _exact_int(raw_payload.get(field, 0), field_name=field, minimum=0, maximum=7 * 24 * 3600)
+            for field in ("timeout_seconds", "max_runtime_seconds")
         )
+        timeout = min((seconds for seconds in limits if seconds), default=7 * 24 * 3600)
         claim = repository.claim_gang_rendezvous_port(
             owner_job_id=candidate.job_id,
             now=current_time,
@@ -237,6 +236,7 @@ def dispatch_waiting_gangs_v3(
                     generation=claim.lease.generation,
                     released_at=current_time,
                 )
+                repository.record_capacity_wait(candidate, "capacity:可用节点暂时无法同时满足多节点任务的资源要求")
                 stats["no_capacity"] = int(stats["no_capacity"]) + 1
                 continue
             if outcome.status == "no_runner":

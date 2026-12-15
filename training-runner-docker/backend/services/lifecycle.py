@@ -361,6 +361,8 @@ def do_launch(
         "job_id": job_id,
         "project_id": project_id,
         "started_at_ms": started_at_ms,
+        # 运行时长上限由 monitor 看门狗执行并跨重启保留。
+        "timeout_seconds": _nonnegative_int(spec_payload.get("timeout_seconds")),
         "actor_context": actor,
         # V3 dispatch returns to the scheduler before Core commits allocating ->
         # dispatching.  Keep the monitor projection at preparing so its first
@@ -1131,10 +1133,21 @@ def _dispatch_and_wait(
                 # HostOpsPortAdapter.get_node_operation_result），这里两种都要
                 # 当作失败，并保留 message —— 丢掉它会让现场只剩
                 # 「unexpected status」。
-                if status == "failed" or payload_result.get("ok") is False:
+                inner_payload = payload_result.get("result")
+                inner_rejected = (
+                    isinstance(inner_payload, dict)
+                    and inner_payload.get("ok") is False
+                )
+                if status == "failed" or payload_result.get("ok") is False or inner_rejected:
                     reason = (
-                        payload_result.get("message")
+                        (
+                            (inner_payload.get("message") or inner_payload.get("error"))
+                            if isinstance(inner_payload, dict)
+                            else None
+                        )
+                        or payload_result.get("message")
                         or payload_result.get("error")
+                        or result.get("error")
                         or payload_result
                     )
                     # 并非所有失败都是「确定性拒绝」：节点断连、请求超时这类
@@ -1142,7 +1155,11 @@ def _dispatch_and_wait(
                     # 把它们当拒绝会让上层按「可安全重试」处理，重试再建一次
                     # → 孤儿容器 + GPU 双占（实测 7 个孤儿容器）。只有节点
                     # 明确给出的业务拒绝才能确认没有残留资源。
-                    if _is_transport_level_docker_failure(payload_result):
+                    if (
+                        _is_transport_level_docker_failure(result)
+                        or _is_transport_level_docker_failure(payload_result)
+                        or (isinstance(inner_payload, dict) and _is_transport_level_docker_failure(inner_payload))
+                    ):
                         raise DockerDispatchUncertainError(
                             f"docker {resource}.{operation} 传输级失败: {reason}"
                         )
@@ -1306,6 +1323,13 @@ def _verify_image_digest_on_node(spec, deps: LifecycleDeps) -> None:
         raise DockerDispatchError(
             f"image digest {spec.image} no longer pullable on node {spec.node_uuid}: {exc}"
         ) from exc
+
+
+def _nonnegative_int(value: object) -> int:
+    """把输入归一为非负整数，非法时返回 0（表示不限制）。"""
+    if type(value) is int and value >= 0:
+        return value
+    return 0
 
 
 __all__ = [

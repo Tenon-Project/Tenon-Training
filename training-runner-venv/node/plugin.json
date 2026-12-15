@@ -39,7 +39,7 @@
       "critical": true,
       "protocol_version": 12,
       "channel": "command",
-      "timeout_seconds": 60
+      "timeout_seconds": 600
     },
     {
       "name": "signal",
@@ -63,7 +63,8 @@
       "direction": "panel_to_node",
       "critical": true,
       "protocol_version": 6,
-      "channel": "command"
+      "channel": "command",
+      "timeout_seconds": 600
     },
     {
       "name": "collect",

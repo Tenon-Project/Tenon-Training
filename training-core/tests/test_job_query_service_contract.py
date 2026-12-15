@@ -89,7 +89,7 @@ def test_job_get_projects_safe_reference_labels_without_exposing_ids():
         )
 
     assert result['env_preset_version_label'].endswith('v1')
-    assert result['code_snapshot_label'] == 'Ready 版本 · release-fixture / main'
+    assert 'code_snapshot_label' not in result
     assert result['dataset_version_labels'][0].endswith('v7')
     assert 'env_preset_version_id' in result
     assert str(env_version.id) not in result['env_preset_version_label']

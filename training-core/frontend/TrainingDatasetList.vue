@@ -195,9 +195,13 @@
 
     <div v-if="filteredDatasets.length || loading" class="training-datasets__content">
       <section v-if="viewMode === 'cards'" class="training-datasets__hub-grid" aria-live="polite">
-        <template v-if="loading && !filteredDatasets.length">
-          <v-skeleton-loader v-for="n in 6" :key="n" type="article" class="dataset-hub-card-skeleton" />
-        </template>
+        <PluginStateView
+          v-if="loading && !filteredDatasets.length"
+          state="loading"
+          skeleton-variant="cards"
+          :skeleton-rows="6"
+          style="grid-column: 1 / -1;"
+        />
         <article
           v-for="(item, index) in filteredDatasets"
           :key="datasetEntryKey(item, index)"
@@ -253,7 +257,7 @@
         <v-data-table
           :items="filteredDatasets"
           :headers="headers"
-          :loading="loading"
+          :loading="loading && filteredDatasets.length === 0"
           :items-per-page="datasetPageSize"
           density="comfortable"
           item-value="id"
@@ -265,6 +269,9 @@
           :class="['custom-datasets-table', 'sm-list-table', { 'custom-datasets-table--compact': compactDesktop }]"
           :style="{ '--dataset-actions-width': canWrite ? '184px' : '128px' }"
         >
+        <template #loading>
+          <PluginStateView state="loading" skeleton-variant="table-rows" :skeleton-rows="5" :columns="headers.length + 1" />
+        </template>
         <template #[`item.name`]="{ item }">
           <div class="d-flex align-center py-2 dataset-name-cell">
             <div class="dataset-icon-box me-3">
@@ -489,6 +496,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { PluginStateView } from '@tenon/plugin-ui'
 import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
@@ -1035,7 +1043,7 @@ watch(() => route.path, (n, o) => {
   border: 1px solid rgba(var(--v-theme-on-surface), 0.12);
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
-  transition: border-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .dataset-hub-card:hover {
@@ -1426,7 +1434,7 @@ watch(() => route.path, (n, o) => {
 .dataset-name-text {
   font-size: 0.95rem;
   color: rgb(var(--v-theme-on-surface));
-  transition: color 0.2s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 :deep(tr:hover) .dataset-name-text {

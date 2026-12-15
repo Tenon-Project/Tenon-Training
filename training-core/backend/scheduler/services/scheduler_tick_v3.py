@@ -637,7 +637,8 @@ def prepare_single_entry_dispatch(
             expected_entry_state=current.state,
             expected_entry_version=current.version,
         )
-    except GpuCapacityUnavailable:
+    except GpuCapacityUnavailable as exc:
+        repository.record_capacity_wait(current, "capacity:" + exc.waiting_reason)
         return SingleEntryDispatchOutcome(
             current.id,
             current.job_id,

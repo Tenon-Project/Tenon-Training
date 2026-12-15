@@ -259,7 +259,10 @@ class JobObservabilityRepository:
                 page_size=500, select=_DIAG_FIELDS,
             ))
             for value in active.records:
-                if str(value.fields["code"]) in codes:
+                code = str(value.fields["code"])
+                if code in codes:
+                    continue
+                if code == "dispatch_uncertain" and str(job.state or "") in {"allocating", "dispatching"}:
                     continue
                 repository.update(
                     RecordKey(value.key.id), UpdateRecord({"resolved_at": now}),
@@ -267,6 +270,70 @@ class JobObservabilityRepository:
                 )
                 resolved += 1
         return {"created": created, "updated": updated, "resolved": resolved, "codes": codes}
+
+    def upsert_dispatch_uncertain_diagnosis(
+        self,
+        *,
+        job_id: str,
+        project_id: str,
+        summary: str,
+        suggestion: str,
+    ) -> None:
+        """为派发进入 uncertain 状态的任务幂等写入或刷新持久化诊断，不改动任务版本。"""
+        code = "dispatch_uncertain"
+        values = {
+            "job_id": str(job_id),
+            "code": code,
+            "project_id": str(project_id),
+            "title": "派发状态不确定",
+            "severity": "warning",
+            "summary": str(summary or "")[:1000],
+            "suggestion": str(suggestion or "")[:1000],
+            "requires_approval": False,
+            "source": "dispatch",
+            "resolved_at": None,
+        }
+        with self.__data.transaction() as transaction:
+            repository = transaction.repository("TrainingFailureDiagnosis")
+            current = self._one(repository, (
+                DataFilter("job_id", "eq", str(job_id)), DataFilter("code", "eq", code),
+            ), _DIAG_FIELDS)
+            if current is None:
+                repository.create(
+                    CreateRecord(values),
+                    idempotency_key=f"diagnosis:{job_id}:{code}",
+                    select=_DIAG_FIELDS,
+                )
+                return
+            changes = {
+                key: value for key, value in values.items()
+                if current.fields.get(key) != value
+            }
+            if changes:
+                repository.update(
+                    RecordKey(current.key.id),
+                    UpdateRecord(changes),
+                    expected_version=current.version,
+                    select=_DIAG_FIELDS,
+                )
+
+    def resolve_dispatch_uncertain_diagnosis(self, job_id: str, *, now: datetime) -> None:
+        """在管理员重置 uncertain 派发后标记对应诊断为已解决。"""
+        with self.__data.transaction() as transaction:
+            repository = transaction.repository("TrainingFailureDiagnosis")
+            current = self._one(repository, (
+                DataFilter("job_id", "eq", str(job_id)),
+                DataFilter("code", "eq", "dispatch_uncertain"),
+                DataFilter("resolved_at", "is_null", True),
+            ), _DIAG_FIELDS)
+            if current is None:
+                return
+            repository.update(
+                RecordKey(current.key.id),
+                UpdateRecord({"resolved_at": now}),
+                expected_version=current.version,
+                select=_DIAG_FIELDS,
+            )
 
     def diagnosis_counts(self, job_ids: tuple[str, ...]) -> tuple[DiagnosisCount, ...]:
         if not job_ids:

@@ -96,6 +96,15 @@ def _path(value: object, label: str) -> str:
     return value
 
 
+def _output_path(value: object, label: str) -> str:
+    if type(value) is str and "*" in value:
+        if value.count("*") != 1 or "*" in value.split("/")[-1]:
+            raise ValidationError(f'{label} 只允许在单层输出目录中使用一个通配符')
+        _path(value.replace("*", "x"), label)
+        return value
+    return _path(value, label)
+
+
 def _require_distinct_paths(paths: list[str], field: str) -> None:
     all_paths = set(paths)
     if len(all_paths) != len(paths) or any(
@@ -120,7 +129,7 @@ def parse_artifact_outputs(value: object) -> tuple[ArtifactOutput, ...]:
         required = item.get('required', True)
         if type(required) is not bool:
             raise ValidationError(f'{label}.required 必须是布尔值')
-        outputs.append(ArtifactOutput(name, _path(item['path'], f'{label}.path'), kind, required))
+        outputs.append(ArtifactOutput(name, _output_path(item['path'], f'{label}.path'), kind, required))
     _require_distinct_paths([output.path for output in outputs], 'outputs')
     return tuple(outputs)
 

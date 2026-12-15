@@ -35,6 +35,39 @@ def _operations():
     return project_operations
 
 
+@pytest.mark.django_db(transaction=True)
+def test_project_threshold_update_clear_and_replay():
+    from decimal import Decimal
+    from backend.exceptions import Conflict, IDORError, ValidationError
+
+    F.make_user_pool(user_id=730, total=None)
+    project = F.make_project(owner_user_id=730)
+    F.add_member(project.id, 731, role='developer')
+    operations = _operations()
+    pid = str(project.id)
+
+    def change(before, after, user=730):
+        return operations.update_project_meta(
+            F.actor(user), pid, agent_auto_approve_threshold_gpu_hours=after,
+            expected_agent_threshold=before,
+        ).agent_auto_approve_threshold_gpu_hours
+
+    with pytest.raises(IDORError):
+        change(None, 5, 731)
+    for invalid in (-1, Decimal('0.0000001'), Decimal('1e12')):
+        with pytest.raises(ValidationError):
+            change(None, invalid)
+    assert change(None, 5) == 5
+    version = operations.repo().project(pid).version
+    assert change(None, 5) == 5
+    assert operations.repo().project(pid).version == version
+    with pytest.raises(Conflict):
+        change(None, 10)
+    assert operations.update_project_meta(F.actor(730), pid, name='updated').agent_auto_approve_threshold_gpu_hours == 5
+    assert change(5, 0) == 0
+    assert change(0, None) is None
+
+
 def test_scheduler_contract_rejects_unknown_fields_and_invalid_types():
     from backend.exceptions import ValidationError
     from backend.services.scheduler_contract import _parse_options

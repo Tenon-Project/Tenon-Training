@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
+
 from src.plugin_sdk import Log
 from src.plugin_sdk.runner_dispatch import (
     DispatchExecutor,
     RunnerDispatchCompensatedError,
     RunnerDispatchInProgressError,
     RunnerDispatchUncertainError,
+    RunnerDispatchValidationError,
     dispatch_runner_envelope_v3 as dispatch_exact_envelope,
 )
 from src.plugin_sdk.workload import RunnerDispatchReceipt
@@ -17,6 +20,70 @@ from . import state_cache
 
 RUNNER_KIND = "venv"
 RUNNER_PLUGIN_ID = "training-runner-venv"
+
+
+class RunnerEntrypointMissingError(RunnerDispatchCompensatedError):
+    """工作区入口或虚拟环境命令不存在。"""
+
+
+class RunnerLaunchArgumentError(RunnerDispatchValidationError):
+    """启动参数无效。"""
+
+
+class RunnerDependencyMissingError(RunnerDispatchCompensatedError):
+    """启动依赖缺失。"""
+
+
+class RunnerQuotaConflictError(RunnerDispatchCompensatedError):
+    """已有配额卷不能调整到请求的容量。"""
+
+
+class RunnerQuotaUnavailableError(RunnerDispatchCompensatedError):
+    """节点无法执行工作目录容量限制。"""
+
+
+class RunnerIsolationAccountUnavailableError(RunnerDispatchCompensatedError):
+    """节点无法为本次执行创建隔离账户。"""
+
+
+_VALIDATION_ERROR_MARKERS = (
+    "训练启动参数无效",
+    "环境准备参数无效",
+    "payload 解析失败",
+    "must be a safe relative path",
+    "entrypoint 无法解析",
+    "entrypoint 不能为空",
+    "args must be a string array",
+    "env key is invalid",
+    "working_dir 含不安全路径片段",
+    "working_dir must be a safe relative path",
+)
+_CREDENTIAL_PATTERNS = (
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"(?i)\b(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=[^&\s\"']+"),
+    re.compile(r"(?i)\b(?:token|password|passwd|secret|apikey|api_key|sig|signature)=[^&\s\"']+"),
+    re.compile(r"(https?://[^\s?\"']+)\?[^\s\"']+"),
+)
+
+
+def _is_validation_error_text(text: str) -> bool:
+    return any(marker in text for marker in _VALIDATION_ERROR_MARKERS)
+
+
+def _safe_error_detail(exc: BaseException, redactions: tuple[str, ...] = ()) -> str:
+    text = str(exc or "").strip()
+    for secret in redactions:
+        if isinstance(secret, str) and secret and secret in text:
+            text = text.replace(secret, "[REDACTED]")
+    text = _CREDENTIAL_PATTERNS[0].sub("Bearer [REDACTED]", text)
+    text = _CREDENTIAL_PATTERNS[1].sub("[REDACTED_QUERY]", text)
+    text = _CREDENTIAL_PATTERNS[2].sub("[REDACTED_SECRET]", text)
+    text = _CREDENTIAL_PATTERNS[3].sub(r"\1?[REDACTED]", text)
+    cleaned = "".join(
+        " " if (ord(ch) < 32 or 127 <= ord(ch) <= 159) else ch
+        for ch in text
+    ).strip()
+    return cleaned[:240]
 
 
 def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
@@ -44,16 +111,19 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
     )
 
     deterministic_handle = f"dispatch-{dispatch_id}"
+    redactions: tuple[str, ...] = ()
     try:
         job_payload, secret_redactions = _inject_secret_env_vars(
             plugin,
             job_payload,
         )
+        redactions = tuple(secret_redactions)
         job_payload, tracking_redactions = _inject_tracking_env_vars(
             plugin,
             job_payload,
             runner_kind=RUNNER_KIND,
         )
+        redactions = tuple(secret_redactions) + tuple(tracking_redactions)
         repro = job_payload.get("repro_bundle") or {}
         artifact_redactions = ()
         # 代码镜像与制品输入是两条独立诉求：只绑定了代码镜像（没有声明任何
@@ -74,9 +144,9 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             if response.get("code_repo_ref"):
                 job_payload["code_repo_ref"] = response["code_repo_ref"]
                 artifact_redactions += (response["code_repo_ref"]["presigned_url"],)
+        redactions = tuple(secret_redactions) + tuple(tracking_redactions) + artifact_redactions
         job, allocation = _coerce_dtos(job_payload, allocation_payload)
         deps = _build_lifecycle_deps(plugin, actor)
-        redactions = tuple(secret_redactions) + tuple(tracking_redactions) + artifact_redactions
         _persist_secret_redactions(plugin, deterministic_handle, redactions)
         prep = do_prepare(
             job,
@@ -88,16 +158,20 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
         )
     except Exception as exc:
         # prepare 失败发生在任何外部执行资源创建之前，按可补偿处理；但必须记录
-        # 并保留 cause，否则只剩「Venv dispatch 已补偿失败」而无法定位。
-        # 此处不能用局部 job（可能尚未构造），job_id 直接取自请求载荷。
-        # 与同文件的 launch 未预期异常同用 error：两者都会让本次派发被补偿、
-        # 任务回 waiting 并累计 attempts，属于需要运维介入的失败。
+        # 并保留脱敏后的原因，避免密钥进入日志或异常文本。
+        safe_detail = _safe_error_detail(exc, redactions)
         Log.error(
             f"[training-runner-venv] prepare 失败 job={job_payload.get('job_id')} "
-            f"handle={deterministic_handle}: {type(exc).__name__}: {exc}"
+            f"handle={deterministic_handle}: {type(exc).__name__}: {safe_detail}"
         )
         _cleanup_compensated_redactions(plugin, deterministic_handle)
-        raise RunnerDispatchCompensatedError("Venv dispatch 已补偿失败") from exc
+        if isinstance(exc, VenvDispatchError) and "节点缺少 CAP_SYS_ADMIN" in str(exc):
+            raise RunnerQuotaUnavailableError("节点无法挂载磁盘配额卷") from None
+        if isinstance(exc, ValueError) or (
+            isinstance(exc, VenvDispatchError) and _is_validation_error_text(str(exc))
+        ):
+            raise RunnerLaunchArgumentError(safe_detail or "训练启动参数无效") from None
+        raise RunnerDispatchCompensatedError("Venv dispatch 已补偿失败") from None
 
     try:
         execution = do_launch(
@@ -106,27 +180,45 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             exec_handle_id=deterministic_handle,
         )
     except VenvDispatchUncertainError as exc:
+        detail = _safe_error_detail(exc, redactions)
         Log.warning(
             f"[training-runner-venv] launch 结果不确定 job={job.job_id} "
-            f"handle={deterministic_handle}: {exc}"
+            f"handle={deterministic_handle}: {detail}"
         )
-        raise RunnerDispatchUncertainError("Venv dispatch 不确定") from exc
+        raise RunnerDispatchUncertainError(
+            f"Venv dispatch 不确定: {detail}" if detail else "Venv dispatch 不确定"
+        ) from None
     except VenvDispatchError as exc:
+        detail = _safe_error_detail(exc, redactions)
         Log.warning(
             f"[training-runner-venv] launch 明确失败 job={job.job_id} "
-            f"handle={deterministic_handle}: {exc}"
+            f"handle={deterministic_handle}: {detail}"
         )
         _cleanup_compensated_redactions(plugin, deterministic_handle)
-        raise RunnerDispatchCompensatedError("Venv dispatch 已补偿失败") from exc
+        if "节点无权创建 Venv 隔离账户" in str(exc) or "创建系统账户失败: 需要以 root/Administrator 运行" in str(exc):
+            raise RunnerIsolationAccountUnavailableError("节点无权创建 Venv 隔离账户") from None
+        if "节点缺少 CAP_SYS_ADMIN" in str(exc):
+            raise RunnerQuotaUnavailableError("节点无法挂载磁盘配额卷") from None
+        if any(marker in str(exc) for marker in (
+            "配额卷不支持自动缩容", "配额卷不支持自动扩容", "扩容需要节点安装 e2fsprogs",
+            "已有配额卷的容量不可在线修改",
+        )):
+            raise RunnerQuotaConflictError("已有配额卷与请求容量不兼容") from None
+        if "FileNotFoundError: workspace/" in str(exc) or "训练入口文件不存在" in str(exc):
+            raise RunnerEntrypointMissingError("训练入口文件不存在") from None
+        if _is_validation_error_text(str(exc)):
+            raise RunnerLaunchArgumentError(detail or "训练启动参数无效") from None
+        if "ModuleNotFoundError:" in str(exc):
+            raise RunnerDependencyMissingError("训练启动依赖缺失") from None
+        raise RunnerDispatchCompensatedError("Venv dispatch 已补偿失败") from None
     except Exception as exc:
-        # 未预期异常同样可能留下已启动的进程，仍按「不确定」处理；但必须记录
-        # 并保留原始异常，否则真实故障（路径解析、Runtime Port 拒绝等）会被
-        # 完全吞掉，只剩一句无法定位的「Venv dispatch 不确定」。
+        # 未预期异常同样可能留下已启动的进程，仍按「不确定」处理；记录脱敏摘要。
+        detail = _safe_error_detail(exc, redactions)
         Log.error(
             f"[training-runner-venv] launch 未预期异常 job={job.job_id} "
-            f"handle={deterministic_handle}: {type(exc).__name__}: {exc}"
+            f"handle={deterministic_handle}: {type(exc).__name__}: {detail}"
         )
-        raise RunnerDispatchUncertainError("Venv dispatch 不确定") from exc
+        raise RunnerDispatchUncertainError("Venv dispatch 不确定") from None
     return RunnerDispatchReceipt(
         dispatch_id=dispatch_id,
         job_id=job.job_id,

@@ -255,6 +255,7 @@ def test_signal_dispatches_term(in_memory_cache):
     assert "TERM" in rec["command_calls"][-1]["shell"]
     payload = _command_payload(rec["command_calls"][-1]["shell"])
     assert payload["job_id"] == "job-abc-001"
+    assert payload["request_id"] != exec_handle.handle_id
 
 
 def test_signal_terminal_is_idempotent(in_memory_cache):
@@ -351,8 +352,9 @@ def test_cleanup_removes_active_exec_and_state(in_memory_cache):
     assert state_cache.load_exec_state("e1") is None
     assert "true" in rec["command_calls"][-1]["shell"].lower()
     payload = _command_payload(rec["command_calls"][-1]["shell"])
+    request_id = payload.pop("request_id")
+    assert request_id and request_id != "e1"
     assert payload == {
-        "request_id": "e1",
         "job_id": "job-1",
         "retain_artifacts": True,
     }
@@ -368,7 +370,12 @@ def test_cleanup_removes_active_exec_and_state(in_memory_cache):
     assert cleanup_events[0]["retain_artifacts"] is True
 
 
-def test_cleanup_dispatch_failure_publishes_failed_event(in_memory_cache):
+@pytest.mark.parametrize("response", [
+    {"request_id": "req-clean"},
+    {"ok": False, "message": "permission denied"},
+    {"status": "failed", "error": "permission denied"},
+])
+def test_cleanup_dispatch_failure_publishes_failed_event(in_memory_cache, response):
     from backend.services import state_cache
     from backend.services.lifecycle import do_cleanup
     from backend.services.monitor import add_active_exec
@@ -381,14 +388,14 @@ def test_cleanup_dispatch_failure_publishes_failed_event(in_memory_cache):
     })
     add_active_exec("e1")
     deps, rec = _make_deps(
-        command_responses=[{"request_id": "req-clean"}],
+        command_responses=[response],
         result_responses={
             "req-clean": [{"status": "failed", "error": "permission denied"}],
         },
     )
 
-    do_cleanup("e1", retain_artifacts=False, deps=deps)
-
+    assert do_cleanup("e1", retain_artifacts=False, deps=deps) is False
+    assert not any(name == "runner.cleanup.completed" for name, _ in rec["published"])
     assert state_cache.load_exec_state("e1") is None
     cleanup_events = [
         payload
@@ -436,8 +443,9 @@ def test_replay_cleanup_uses_failed_event_payload_without_exec_state(in_memory_c
 
     assert result["replayed"] is True
     payload = _command_payload(rec["command_calls"][-1]["shell"])
+    request_id = payload.pop("request_id")
+    assert request_id and request_id != "exec-1"
     assert payload == {
-        "request_id": "exec-1",
         "job_id": "job-1",
         "retain_artifacts": False,
     }

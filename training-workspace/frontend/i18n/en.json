@@ -41,7 +41,7 @@
       "unsavedWarning": "Save or commit changes before stopping; unflushed content cannot be guaranteed to recover.",
       "processes": "{terminals} terminals · {tasks} tasks",
       "debug": "· Debug session running",
-      "overLimit": "Current usage exceeds the storage limit; new starts, uploads, and snapshots are paused. Named volumes do not immediately return ENOSPC; clean up files or contact an administrator to expand storage.",
+      "overLimit": "Current usage exceeds the storage limit; new starts and uploads are paused. Named volumes do not immediately return ENOSPC; clean up files or contact an administrator to expand storage.",
       "stale": "Storage usage is pending update and will refresh on the next preflight check.",
       "storage": {
         "label": "Storage",
@@ -443,9 +443,7 @@
       },
       "result": {
         "job": "Training job: ",
-        "snapshot": "Code version: ",
         "jobAvailable": "Training job linked",
-        "snapshotAvailable": "Code version created",
         "unsavedRisk": "This forced stop may have left unsaved content.",
         "operationFailed": "operation_failed",
         "reason": "Reason: ",

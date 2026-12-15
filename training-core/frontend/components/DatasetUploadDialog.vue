@@ -293,6 +293,7 @@ import DatasetGitPushCredentials from './DatasetGitPushCredentials.vue'
 import { useTrainingPolling } from '../composables/useTrainingPolling.ts'
 import { groupUploadFiles, runDatasetUploadPipeline } from '../composables/datasetUploadPipeline.ts'
 import { DatasetHashWorkerPool } from '../composables/datasetHashWorkerPool.ts'
+import { proxyPresignedTarget, signedHeaderNames, sanitizePresignedHeaders } from '../composables/s3PresignedProxy.ts'
 
 type UploadType = 'web' | 'sftp' | 'git'
 type WebSourceMode = 'file' | 'directory'
@@ -470,8 +471,6 @@ interface BrowserFile extends File {
   webkitRelativePath: string
 }
 
-const S3_PROXY_PREFIX = '/s3'
-const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'
 const GIT_VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 const HASH_CHUNK_SIZE_BYTES = 4 * 1024 * 1024
 const HASH_CONCURRENCY = 2
@@ -533,7 +532,7 @@ function mergeTicket(value: unknown, datasetId: string): UploadTicket {
 
 const effectiveProjectId = computed(() => props.projectId)
 
-const form = ref({ name: '', version: 'v1' })
+const form = ref({ name: '', version: props.mode === 'new-version' ? '' : 'v1' })
 const uploadType = ref<UploadType>('web')
 const webSourceMode = ref<WebSourceMode>('file')
 const ticket = ref<UploadTicket | null>(null)
@@ -757,6 +756,9 @@ const sftpUnavailableText = computed(() => {
     binary_missing: t('training_core.datasetUpload.sftp.unavailableReasons.binaryMissing', 'SFTP 服务组件未安装，请联系管理员'),
     unsupported_arch: t('training_core.datasetUpload.sftp.unavailableReasons.unsupportedArch', '当前平台暂不支持内置 SFTP 服务，请联系管理员'),
     starting: t('training_core.datasetUpload.sftp.unavailableReasons.starting', 'SFTP 服务正在启动，请稍后重试'),
+    preparing_assets: t('training_core.datasetUpload.sftp.unavailableReasons.preparingAssets', '正在准备 SFTP 服务组件，请稍后重试'),
+    download_failed: t('training_core.datasetUpload.sftp.unavailableReasons.assetDownloadFailed', 'SFTP 服务组件下载失败，请联系管理员'),
+    download_timeout: t('training_core.datasetUpload.sftp.unavailableReasons.assetDownloadFailed', 'SFTP 服务组件下载失败，请联系管理员'),
     process_exited: t('training_core.datasetUpload.sftp.unavailableReasons.failed', 'SFTP 服务启动失败，请联系管理员'),
     permission_pending: t('training_core.datasetUpload.sftp.unavailableReasons.permissionPending', 'SFTP 上传能力待管理员审批'),
   }
@@ -827,7 +829,7 @@ function resetState(): void {
   cancelAvailabilityCheck()
   gitPushPolling.cancel()
   reservedDatasets.clear()
-  form.value = { name: '', version: 'v1' }
+  form.value = { name: '', version: props.mode === 'new-version' ? '' : 'v1' }
   uploadType.value = 'web'
   webSourceMode.value = 'file'
   ticket.value = null
@@ -1803,51 +1805,9 @@ function resolvePresignedUrl(value: unknown): string {
 
 function resolvePresignedUploadTarget(value: unknown): PresignedUploadTarget {
   const rawUrl = resolvePresignedUrl(value)
-  const proxied = proxyPresignedS3Url(rawUrl)
+  const target = proxyPresignedTarget(rawUrl)
   const headers = sanitizePresignedHeaders(resolvePresignedHeaders(value), rawUrl)
-  if (!proxied.signedHost) return { url: proxied.url, headers }
-  return {
-    url: proxied.url,
-    headers: { ...headers, [S3_SIGNED_HOST_HEADER]: proxied.signedHost },
-  }
-}
-
-function proxyPresignedS3Url(rawUrl: string): { url: string; signedHost: string } {
-  if (!/^https?:\/\//i.test(rawUrl)) return { url: rawUrl, signedHost: '' }
-  let parsed: URL
-  try {
-    parsed = new URL(rawUrl)
-  } catch {
-    return { url: rawUrl, signedHost: '' }
-  }
-  if (!parsed.host) return { url: rawUrl, signedHost: '' }
-  const pathAndQuery = `${parsed.pathname}${parsed.search}`
-  if (parsed.pathname.startsWith(`${S3_PROXY_PREFIX}/`)) {
-    return { url: pathAndQuery, signedHost: parsed.host }
-  }
-  return {
-    url: `${S3_PROXY_PREFIX}${pathAndQuery}`,
-    signedHost: parsed.host,
-  }
-}
-
-function sanitizePresignedHeaders(headers: Record<string, string>, rawUrl: string): Record<string, string> {
-  const signedHeaders = signedHeaderNames(rawUrl)
-  return Object.entries(headers).reduce<Record<string, string>>((acc, [name, value]) => {
-    const normalized = name.toLowerCase()
-    if (normalized.startsWith('x-amz-') && !signedHeaders.has(normalized)) return acc
-    acc[name] = value
-    return acc
-  }, {})
-}
-
-function signedHeaderNames(rawUrl: string): Set<string> {
-  try {
-    const signed = new URL(rawUrl).searchParams.get('X-Amz-SignedHeaders') || ''
-    return new Set(signed.split(';').map(item => item.trim().toLowerCase()).filter(Boolean))
-  } catch {
-    return new Set()
-  }
+  return { url: target.url, headers: { ...headers, ...target.headers } }
 }
 
 function resolvePresignedHeaders(value: unknown): Record<string, string> {
@@ -2179,7 +2139,7 @@ async function commitSftp(datasetId: string): Promise<void> {
   border: 1px dashed rgba(var(--v-border-color), 0.5);
   border-radius: 8px;
   cursor: pointer;
-  transition: all 0.15s;
+  transition: transform var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1)), opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
   text-align: center;
 }
 

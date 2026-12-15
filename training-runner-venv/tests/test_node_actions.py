@@ -9,6 +9,17 @@ from backend.node_actions import handle_output, handle_state_changed
 from backend.services import state_cache
 
 
+def test_output_cursor_survives_window_rollover(monkeypatch):
+    monkeypatch.setattr(state_cache, "OUTPUT_MAX_BYTES", 6)
+    state_cache.append_node_output("req", "stdout", b"abcdef")
+    state_cache.append_node_output("req", "stdout", b"gh")
+    assert state_cache.read_node_output("req", "stdout", 6) == b"gh"
+    assert state_cache.read_node_output("req", "stdout", 8) == b""
+    state_cache.append_node_output("req", "stdout", b"ijklmnop")
+    assert state_cache.output_window("req", "stdout") == (10, b"klmnop")
+    assert state_cache.read_node_output("req", "stdout", 8) == b"klmnop"
+
+
 class _Cache:
     """插件测试用的声明式缓存命名空间工厂。"""
 

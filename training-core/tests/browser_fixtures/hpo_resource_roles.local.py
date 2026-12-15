@@ -91,12 +91,11 @@ elif sys.argv[1] == 'check':
     tokens['reader'] = login(json.loads(Path(__file__).with_name('p15_reader_recovery.json.local').read_text()))
     results = []
     _, baseline = request(BASE, tokens['writer'])
-    template = {'env_preset_version_id': 'ebe89841-ae3a-5d95-a95e-98b1baca5941', 'code_snapshot_id': '80116844-f8e3-5a78-962b-20d584c80668', 'entrypoint': 'python train.py', 'gpu_request': {'count': 1, 'kind': 'gpu'}}
+    template = {'env_preset_version_id': 'ebe89841-ae3a-5d95-a95e-98b1baca5941', 'entrypoint': 'python train.py', 'gpu_request': {'count': 1, 'kind': 'gpu'}}
     payload = {'name': 'UI验收-P15-拒绝配置-1014', 'experiment_id': EXPERIMENT, 'search_space': {'lr': {'type': 'double', 'minval': 0.0001, 'maxval': 0.1}}, 'job_template': template}
     cases = [
         ('writer-list', 'writer', BASE, None, 200),
         ('writer-environments', 'writer', f'/api/plugins/training-core/projects/{PROJECT}/env-presets', None, 200),
-        ('writer-snapshots', 'writer', f'/api/plugins/training-core/code-snapshots?project_id={PROJECT}', None, 200),
         ('noenv-environments', 'noenv', f'/api/plugins/training-core/projects/{PROJECT}/env-presets', None, 403),
         ('reader-create', 'reader', BASE + '/create', payload, 403),
         ('noperm-list', 'noperm', BASE, None, 403),

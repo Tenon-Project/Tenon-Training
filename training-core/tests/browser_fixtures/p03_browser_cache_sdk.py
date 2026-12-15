@@ -8,7 +8,6 @@ import os
 import uuid
 import zipfile
 
-from src.plugin_sdk.cache_namespace import CacheKey
 from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, RecordKey
 
 
@@ -61,13 +60,12 @@ def main() -> None:
         raise RuntimeError('Fixture reader membership is missing')
     upload_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'training-uiux:upload:' + args.nonce))
     snapshot_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'training-uiux:snapshot:' + args.nonce))
-    queue = 'uiux-code-preview-' + args.nonce[:12]
     source = f'code-uploads/{PROJECT_ID}/{upload_id}/source.zip'
     content = archive_bytes()
     digest = hashlib.sha256(content).hexdigest()
     receipt = {
         'project_id': PROJECT_ID, 'upload_id': upload_id, 'snapshot_id': snapshot_id,
-        'source_key': source, 'sha256': digest, 'size_bytes': len(content), 'queue': queue,
+        'source_key': source, 'sha256': digest, 'size_bytes': len(content),
     }
 
     def matching_snapshot():
@@ -123,10 +121,6 @@ def main() -> None:
             raise
         return {'created': True, **receipt}
 
-    def cache_key(path):
-        suffix = hashlib.sha256(path.encode()).hexdigest() if path else 'tree'
-        return f'code-uploads/{PROJECT_ID}/{upload_id}/browser/{snapshot_id}/{digest}/{suffix}.json'
-
     print(json.dumps({'ready': True, **receipt}), flush=True)
     import sys
     for line in sys.stdin:
@@ -136,29 +130,6 @@ def main() -> None:
                 return
             if command == {'action': 'create'}:
                 result = create()
-            elif command == {'action': 'queue'}:
-                if matching_snapshot() is None:
-                    raise RuntimeError('Fixture is missing')
-                tasks = []
-                for path in ('', *FILES):
-                    if context.object_storage.head(cache_key(path)) is not None:
-                        continue
-                    fingerprint = hashlib.sha256(f'{snapshot_id}:{digest}:{path}'.encode()).hexdigest()
-                    acquired = context.cache.namespace('code_browser_build').add(
-                        key=CacheKey({'fingerprint': fingerprint}), value='1', ttl_seconds=300,
-                    )
-                    if not acquired:
-                        continue
-                    task_id = context.workers.enqueue(
-                        queue, 'training_core.code_snapshot.materialize',
-                        {'snapshot_id': snapshot_id, 'preview_path': path},
-                        idempotency_key=f'uiux-preview:{fingerprint}:{uuid.uuid4().hex}',
-                    )
-                    tasks.append({'path': path, 'task_id': str(task_id)})
-                result = {'queued': tasks, 'queue': queue}
-            elif command == {'action': 'inspect'}:
-                result = {'snapshot_present': matching_snapshot() is not None,
-                          'cached': {path: context.object_storage.head(cache_key(path)) is not None for path in ('', *FILES)}}
             else:
                 raise ValueError('Unknown command')
             print(json.dumps(result, ensure_ascii=False), flush=True)

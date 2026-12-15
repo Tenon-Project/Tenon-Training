@@ -213,7 +213,7 @@ def set_card(
         _store('DatasetCard').update(
             RecordKey(_record_id(row)),
             UpdateRecord(now_fields),
-            expected_version=getattr(row, 'version', None),
+            expected_version=row.version,
             select=_CARD_FIELDS,
         )
     else:
@@ -335,9 +335,10 @@ def upsert_config(
             _store('DatasetConfig').update(
                 RecordKey(_record_id(row)),
                 UpdateRecord({'default_split': str(default_split or '')[:100]}),
-                expected_version=getattr(row, 'version', None),
+                expected_version=row.version,
                 select=_CONFIG_FIELDS,
             )
+            dataset_service.audit_metadata_change(actor, project_id, dataset_id, 'config.update', _record_id(row))
         return {
             'id': _record_id(row),
             'name': label,
@@ -357,6 +358,8 @@ def upsert_config(
         'default_split': str(default_split or '')[:100],
         'created_by_id': actor.user_id,
     }), idempotency_key=f'dataset-config:{dataset_id}:{label}', select=_CONFIG_FIELDS)
+    if created.created:
+        dataset_service.audit_metadata_change(actor, project_id, dataset_id, 'config.create', _record_id(created))
     return {
         'id': _record_id(created),
         'name': label,
@@ -424,12 +427,14 @@ def upsert_split(
     }
     if rows:
         row = rows[0]
-        _store('DatasetSplit').update(
-            RecordKey(_record_id(row)),
-            UpdateRecord(payload),
-            expected_version=getattr(row, 'version', None),
-            select=_SPLIT_FIELDS,
-        )
+        if any(_fields(row).get(key) != value for key, value in payload.items()):
+            _store('DatasetSplit').update(
+                RecordKey(_record_id(row)),
+                UpdateRecord(payload),
+                expected_version=row.version,
+                select=_SPLIT_FIELDS,
+            )
+            dataset_service.audit_metadata_change(actor, project_id, dataset_id, 'split.update', _record_id(row))
         return {'id': _record_id(row), 'name': label, **payload}
     existing = _store('DatasetSplit').list(DataQuery(
         filters=(DataFilter('config_id', 'eq', str(config_id)),),
@@ -445,6 +450,8 @@ def upsert_split(
         'name': label,
         **payload,
     }), idempotency_key=f'dataset-split:{config_id}:{label}', select=_SPLIT_FIELDS)
+    if created.created:
+        dataset_service.audit_metadata_change(actor, project_id, dataset_id, 'split.create', _record_id(created))
     return {'id': _record_id(created), 'name': label, **payload}
 
 
@@ -475,20 +482,18 @@ def delete_config(actor: ActorContext, dataset_id: str, config_id: str) -> dict[
     )).records
     if not rows:
         raise NotFound('配置不存在')
-    splits = _store('DatasetSplit').list(DataQuery(
-        filters=(DataFilter('config_id', 'eq', str(config_id)),),
-        page_size=_MAX_SPLITS,
-        select=('id', 'version'),
-    )).records
-    for split in splits:
-        _store('DatasetSplit').delete(
-            RecordKey(_record_id(split)),
-            expected_version=getattr(split, 'version', None),
+    with dataset_service._data().transaction() as data:
+        splits = data.repository('DatasetSplit').list(DataQuery(
+            filters=(DataFilter('config_id', 'eq', str(config_id)),),
+            page_size=_MAX_SPLITS,
+            select=('id', 'version'),
+        )).records
+        for split in splits:
+            data.repository('DatasetSplit').delete(RecordKey(_record_id(split)), expected_version=split.version)
+        data.repository('DatasetConfig').delete(
+            RecordKey(_record_id(rows[0])), expected_version=rows[0].version,
         )
-    _store('DatasetConfig').delete(
-        RecordKey(_record_id(rows[0])),
-        expected_version=getattr(rows[0], 'version', None),
-    )
+    dataset_service.audit_metadata_change(actor, project_id, dataset_id, 'config.delete', config_id)
     return {'deleted': True, 'config_id': str(config_id)}
 
 

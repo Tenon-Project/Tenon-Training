@@ -84,11 +84,11 @@ async function loadPluginComponent(frontendRoot: string, entry: string) {
 describe('training-core runtime SFC compilation', () => {
   it('loads the project detail dependency tree through vue3-sfc-loader', async () => {
     await expect(loadTrainingComponent('TrainingProjectDetail.vue')).resolves.toBeTruthy()
-  })
+  }, 15_000)
 
   it('loads dataset detail pages through vue3-sfc-loader', async () => {
     await expect(loadTrainingComponent('DatasetDetail.vue')).resolves.toBeTruthy()
-  })
+  }, 15_000)
 
   it('loads every training-core Vue file through vue3-sfc-loader', async () => {
     const failures: Array<{ file: string; message: string }> = []

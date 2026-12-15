@@ -205,6 +205,15 @@ def api_prepare_runner_artifacts(*, job_id: str, exec_handle_id: str, node_uuid:
     return {'transfer_id': transfer_id, 'files': files, 'working_dir': job.working_dir}
 
 
+def _finish_result(outputs, results: dict) -> dict:
+    failed = [output.name for output in outputs
+              if output.required and results.get(output.name, {}).get('status') != 'ready']
+    response = {'finished': True, 'failed_required': failed}
+    if failed:
+        response['failed_paths'] = [output.path for output in outputs if output.name in failed]
+    return response
+
+
 @caller_required(*RUNNERS)
 def api_finish_runner_artifacts(
     *, job_id: str, exec_handle_id: str, node_uuid: str, transfer_id: str, receipts: list,
@@ -216,9 +225,9 @@ def api_finish_runner_artifacts(
     current = attempt.fields['artifact_delivery_json'] if attempt is not None else {}
     if not transfer_id or current.get('transfer_id') != transfer_id:
         raise Forbidden('产物上传凭据与执行不匹配')
-    if 'results' in current:
-        return {'finished': True}
     outputs = parse_artifact_outputs(job.repro_bundle.get('artifact_outputs', []))
+    if 'results' in current:
+        return _finish_result(outputs, current['results'])
     if type(receipts) is not list or len(receipts) != len(outputs):
         raise ValidationError('产物回执数量不匹配')
     for index, receipt in enumerate(receipts):
@@ -297,7 +306,7 @@ def api_finish_runner_artifacts(
         advance_linked_pipeline_for_job(str(job.id), {'state': job.state, 'exit_code': job.exit_code})
     except Exception as exc:
         Log.warning(f'流水线产物就绪后推进失败 job={job.id} error={type(exc).__name__}')
-    return {'finished': True}
+    return _finish_result(outputs, results)
 
 
 @caller_required(*RUNNERS)

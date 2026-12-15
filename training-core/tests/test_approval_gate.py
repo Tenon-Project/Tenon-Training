@@ -33,6 +33,39 @@ def test_unavailable_when_call_raises(monkeypatch):
     assert 'boom' in result.reason
 
 
+def test_cancelled_delete_confirmation_is_renewable_across_resources(monkeypatch):
+    import src.plugin_sdk.services.business_approval as approval_service
+
+    monkeypatch.setattr(approval_service, 'request', lambda intent: BusinessApprovalDecision(
+        approval_id='old', status='denied', source_status='cancelled',
+    ))
+    for resource in ('dataset', 'dataset_tag', 'dataset_branch', 'dataset_version', 'envpreset', 'envpreset_version'):
+        result = G.request_approval(operation=f'training.delete.{resource}', resource_id='res', requester_user_id=42)
+        assert result.status == G.STATUS_EXPIRED
+
+
+def test_expired_delete_can_be_renewed_without_changing_rejection_semantics(monkeypatch):
+    import src.plugin_sdk.services.business_approval as approval_service
+
+    def request(intent):
+        if intent.idempotency_token == 'retry-delete-experiment:old':
+            return _decision('pending', 'new')
+        return BusinessApprovalDecision(approval_id='old', status='denied', source_status='expired')
+
+    monkeypatch.setattr(approval_service, 'request', request)
+    args = dict(operation='training.delete.experiment', resource_id='exp-1', requester_user_id=42)
+    expired = G.request_approval(**args, idempotency_token='delete-experiment:exp-1')
+    assert expired.status == G.STATUS_EXPIRED
+    renewed = G.request_approval(**args, idempotency_token=f'retry-delete-experiment:{expired.approval_id}')
+    assert renewed.pending and renewed.approval_id != expired.approval_id
+    dataset = dict(operation='training.delete.dataset', resource_id='ds-1', requester_user_id=42)
+    assert G.request_approval(**dataset).status == G.STATUS_EXPIRED
+    monkeypatch.setattr(approval_service, 'request', lambda intent: BusinessApprovalDecision(
+        approval_id='rejected', status='denied', source_status='rejected',
+    ))
+    assert G.request_approval(**dataset).denied
+
+
 def test_terminal_approved_returned_immediately(monkeypatch):
     import src.plugin_sdk.services.business_approval as approval_service
     monkeypatch.setattr(

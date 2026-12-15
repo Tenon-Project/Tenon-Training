@@ -615,7 +615,7 @@ async function applyBatch(): Promise<void> {
   padding: 12px 14px;
   border: 1px solid rgba(var(--v-border-color), 0.14);
   border-radius: var(--sm-radius, 8px);
-  transition: opacity 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .batch-user-quota-dialog__section.is-disabled {

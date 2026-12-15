@@ -159,7 +159,7 @@ function formatIdleTimeout(value: number | undefined): string {
     </div>
 
     <v-alert v-if="storageOverLimit" type="error" density="compact" variant="tonal" class="mb-2">
-      {{ t('training_workspace.runtime_status.overLimit', '当前用量已超出存储上限，新的启动、上传和快照已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。') }}
+      {{ t('training_workspace.runtime_status.overLimit', '当前用量已超出存储上限，新的启动和上传已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。') }}
     </v-alert>
 
     <v-alert

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 import uuid as uuid_mod
 from collections.abc import Sequence
 from datetime import datetime
@@ -289,11 +290,12 @@ def _event_error(payload: Mapping[str, object], *, is_error_event: bool = False)
     """提取事件载荷中的错误信息，避免把正常状态值误当作错误码返回。"""
     raw_code = payload.get('error_code')
     if not raw_code and is_error_event:
-        raw_code = payload.get('reason') or payload.get('status')
+        raw_code = payload.get('failure_type') or payload.get('reason') or payload.get('status')
     code = str(raw_code or '')
     summary = str(
         payload.get('error_summary')
         or payload.get('error_message')
+        or (payload.get('failure_reason') if is_error_event else '')
         or (payload.get('message') if is_error_event else '')
         or payload.get('stderr_tail')
         or ''
@@ -444,18 +446,24 @@ def _event_text(event: object) -> str:
     return '\n'.join(parts)
 
 
-def _latest_dispatch_id(events: list[object]) -> str:
-    """从派发事件里取最近一次的 dispatch_id。
+def _dispatch_id_from_exec_handle(handle: object) -> str:
+    """从 ``dispatch-<64hex>`` 执行句柄中提取 dispatch_id。"""
+    text = str(handle or '').strip()
+    if not text.startswith('dispatch-'):
+        return ''
+    candidate = text[len('dispatch-'):]
+    if len(candidate) == 64 and all(ch in '0123456789abcdef' for ch in candidate):
+        return candidate
+    return ''
 
-    ``dispatch_id`` 不在 TrainingJob 表上：它是派发绑定的派生标识，只随
-    ``training.job.dispatch_committed.v3`` 事件落库。管理面在重置 uncertain
-    派发缓存时需要它来定位 runner 侧的缓存条目。
 
-    Args:
-        events: 该任务的观察事件（已按时间排序）。
+def _latest_dispatch_id(events: list[object], job: object | None = None) -> str:
+    """从派发事件或任务执行句柄里取最近一次的 dispatch_id。
 
-    Returns:
-        最近一次的 dispatch_id；无派发记录时返回空串。
+    ``training.job.dispatch_committed.v3`` 仅在 Runner 返回回执并提交后才落库；
+    若派发在 Runner 侧进入 ``uncertain``，此时 ``ensure.v3`` 已将
+    ``dispatch-<64hex>`` 写入 ``job.runner_exec_handle``，必须回退读取该句柄，
+    否则管理面永远拿不到 dispatch_id，重置按钮不可达。
     """
     latest = ''
     for event in events:
@@ -465,9 +473,68 @@ def _latest_dispatch_id(events: list[object]) -> str:
         if not isinstance(payload, dict):
             continue
         candidate = str(payload.get('dispatch_id') or '').strip()
-        if len(candidate) == 64:
+        if len(candidate) == 64 and all(ch in '0123456789abcdef' for ch in candidate):
             latest = candidate
-    return latest
+    if latest:
+        return latest
+    if job is not None:
+        return _dispatch_id_from_exec_handle(job.runner_exec_handle)
+    return ''
+
+
+_DIAGNOSIS_REDACT_PATTERNS = (
+    re.compile(r'(?i)\bBearer\s+\S+'),
+    re.compile(r'(?i)\b(?:X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=[^&\s"\']+'),
+    re.compile(r'(?i)\b(?:token|password|passwd|secret|apikey|api_key|sig|signature)=[^&\s"\']+'),
+    re.compile(r'(https?://[^\s?"\']+)\?[^\s"\']+'),
+)
+
+
+def _redact_diagnostic_reason(reason: object) -> str:
+    """对写入数据库诊断表的错误原因执行通用凭据与签名查询串脱敏。"""
+    text = str(reason or '').strip()
+    text = _DIAGNOSIS_REDACT_PATTERNS[0].sub('Bearer [REDACTED]', text)
+    text = _DIAGNOSIS_REDACT_PATTERNS[1].sub('[REDACTED_QUERY]', text)
+    text = _DIAGNOSIS_REDACT_PATTERNS[2].sub('[REDACTED_SECRET]', text)
+    text = _DIAGNOSIS_REDACT_PATTERNS[3].sub(r'\1?[REDACTED]', text)
+    return ''.join(
+        ' ' if (ord(ch) < 32 or 127 <= ord(ch) <= 159) else ch
+        for ch in text
+    ).strip()[:400]
+
+
+def record_dispatch_uncertain_diagnosis(
+    *,
+    job_id: str,
+    project_id: str,
+    dispatch_id: str,
+    reason: str,
+) -> None:
+    """将 uncertain 派发原因持久化为故障诊断，便于在任务详情页展示与排障。"""
+    cleaned = _redact_diagnostic_reason(reason)
+    summary = (
+        f'最近一次派发（{dispatch_id[:12]}）进入状态不确定：{cleaned}'
+        if cleaned and dispatch_id
+        else (f'最近一次派发进入状态不确定：{cleaned}' if cleaned else '最近一次派发结果不确定，系统已锁定自动重放。')
+    )
+    suggestion = '请确认目标节点无残留进程或容器后，使用任务详情页或管理接口的「重置派发并重新排队」功能恢复，或取消任务并修正配置后重新提交。'
+    try:
+        _repository().upsert_dispatch_uncertain_diagnosis(
+            job_id=str(job_id),
+            project_id=str(project_id),
+            summary=summary,
+            suggestion=suggestion,
+        )
+    except Exception as exc:
+        Log.warning(f'[training-core/timeline] record dispatch_uncertain diagnosis failed job={job_id}: {exc}')
+
+
+def clear_dispatch_uncertain_diagnosis(job_id: str) -> None:
+    """在派发重置后关闭 uncertain 诊断项。"""
+    try:
+        _repository().resolve_dispatch_uncertain_diagnosis(str(job_id), now=system_now())
+    except Exception as exc:
+        Log.warning(f'[training-core/timeline] clear dispatch_uncertain diagnosis failed job={job_id}: {exc}')
 
 
 def _log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chunks: int = 4) -> str:
@@ -505,7 +572,7 @@ def _log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chunks: 
         if not key:
             continue
         # SDK 的 read(max_bytes=N) 在「对象大于 N」时直接拒绝而非返回前 N 字节，
-        # 所以上限必须按分片实际大小给（分片本身按 64 KiB flush，有界），
+        # 所以上限必须按分片实际大小给（分片本身按 SDK 关键字参数上限的一半刷盘，有界），
         # 再在本地截尾拿最后 N 字节。
         chunk_size = int(chunk.byte_size or 0)
         read_limit = max(_LOG_TAIL_READ_BYTES, chunk_size) if chunk_size > 0 else _LOG_TAIL_READ_BYTES
@@ -519,6 +586,24 @@ def _log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chunks: 
         elif raw:
             parts.append(str(raw)[-_LOG_TAIL_READ_BYTES:])
     return '\n'.join(parts)
+
+
+def _has_incomplete_logs(events: list[object]) -> bool:
+    """判断任务事件里是否有 Runner 声明日志未完整落盘的终态事件。
+
+    Args:
+        events: 该任务的全部观察事件。
+
+    Returns:
+        存在带 ``logs_incomplete`` 标记的 Runner 终态事件时返回 True。
+    """
+    for event in events:
+        if event.event_type != 'training.observed.runner.exec.state_changed':
+            continue
+        payload = _json_value(event.payload_json, {})
+        if isinstance(payload, dict) and payload.get('logs_incomplete') is True:
+            return True
+    return False
 
 
 def _diagnose(job: object, events: list[object], *, log_chunk_count: int,
@@ -569,6 +654,15 @@ def _diagnose(job: object, events: list[object], *, log_chunk_count: int,
             'severity': 'error',
             'summary': _nonzero_exit_summary(job.exit_code),
             'suggestion': '请打开「日志」查看报错详情，检查入口命令、代码逻辑与依赖环境后再重试。',
+            'requires_approval': False,
+        })
+    if _has_incomplete_logs(events):
+        diagnostics.append({
+            'code': 'logs_incomplete',
+            'title': '训练日志尾部未完整保存',
+            'severity': 'warning',
+            'summary': '任务结束时日志存储持续不可用，最后一段输出可能缺失；任务状态与资源结算不受影响。',
+            'suggestion': '如排障需要完整输出，请确认对象存储已恢复后重新运行任务。',
             'requires_approval': False,
         })
     if log_chunk_count == 0 and job.state in ('running', 'failed', 'completed'):
@@ -1212,6 +1306,17 @@ def job_timeline(actor: ActorContext, job_id: str) -> dict:
         )
     ]
     active_diagnostics = persisted_diagnostics + computed_diagnostics
+    if job.state == 'queued':
+        from .job_query import job_waiting_reasons
+
+        reason = job_waiting_reasons((job,)).get(str(job.id))
+        if reason:
+            for item in items:
+                if item['phase'] == 'queue':
+                    item['waiting_reason'] = reason
+                    item['status'] = 'running'
+                    item['ended_at'] = None
+                    item['duration_seconds'] = None
     return {
         'job_id': str(job.id),
         'project_id': str(job.project_id),
@@ -1224,17 +1329,19 @@ def job_timeline(actor: ActorContext, job_id: str) -> dict:
             'has_runner_exec_handle': bool(job.runner_exec_handle),
             'assigned_node_uuids': list(job.assigned_node_uuids_json),
             # 最近一次派发的标识；管理员重置 uncertain 派发缓存时需要它。
-            'dispatch_id': _latest_dispatch_id(events),
+            'dispatch_id': _latest_dispatch_id(events, job=job),
         },
     }
 
 
 __all__ = (
     'MATERIALIZE_OBSERVABILITY_TASK_TYPE',
+    'clear_dispatch_uncertain_diagnosis',
     'enqueue_job_observability_materialization',
     'job_timeline',
     'materialize_job_observability',
     'materialize_job_observability_handler',
+    'record_dispatch_uncertain_diagnosis',
     'replay_runner_cleanup_for_diagnosis',
     'resolve_job_diagnosis',
 )

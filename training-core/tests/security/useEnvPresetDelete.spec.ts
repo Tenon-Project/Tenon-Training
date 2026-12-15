@@ -11,7 +11,7 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-function harness(confirm: ReturnType<typeof vi.fn>, post = vi.fn().mockResolvedValue({ deleted: false })) {
+function harness(confirm: ReturnType<typeof vi.fn>, post = vi.fn().mockResolvedValue({ deleted: true })) {
   const projectId = ref(item.project_id)
   const presets = ref([item])
   const canDelete = ref(true)

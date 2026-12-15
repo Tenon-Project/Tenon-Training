@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+from dataclasses import replace
 
 from src.plugin_sdk.time import parse_datetime_value
 
@@ -170,7 +171,7 @@ def telemetry_rows_to_gpu_indices(rows: object) -> dict[str, int]:
     return {key: latest[key][1] for key in sorted(latest)}
 
 
-def nvidia_smi_to_items(node_uuid: str, raw: object) -> tuple[GpuInventoryItem, ...]:
+def nvidia_smi_to_items(node_uuid: str, raw: object, *, use_uuid: bool = False) -> tuple[GpuInventoryItem, ...]:
     if type(raw) is not str:
         raise TypeError("nvidia-smi 输出必须是精确字符串")
     if not raw.strip():
@@ -182,11 +183,11 @@ def nvidia_smi_to_items(node_uuid: str, raw: object) -> tuple[GpuInventoryItem, 
             continue
         items.append(_item(
             node_uuid,
-            accelerator_id=f"gpu-{values[0]}",
+            accelerator_id=values[1] if use_uuid and values[1] else f"gpu-{values[0]}",
             # 该函数只解析 nvidia-smi 输出，厂商因此是确定的。
             vendor="NVIDIA",
             model=values[2] or "unknown",
-            memory=f"{values[3]} MiB",
+            memory=0 if values[3].lower() in {"", "n/a", "[n/a]", "[not supported]"} else f"{values[3]} MiB",
         ))
     identities = tuple(item.accelerator_id for item in items)
     if len(identities) != len(set(identities)):
@@ -242,6 +243,19 @@ def refresh_inventory_handler_v3(plugin: object, payload: object = None) -> dict
         items = telemetry_rows_to_items(node_uuid, rows)
         if not items:
             items = nvidia_smi_to_items(node_uuid, _run_nvidia_smi(plugin, node_uuid))
+        elif any(not item.total_memory_bytes for item in items):
+            output = _run_nvidia_smi(plugin, node_uuid)
+            by_id = {
+                item.accelerator_id: item.total_memory_bytes
+                for use_uuid in (False, True)
+                for item in nvidia_smi_to_items(node_uuid, output, use_uuid=use_uuid)
+                if item.total_memory_bytes
+            }
+            items = tuple(
+                replace(item, total_memory_bytes=by_id[item.accelerator_id])
+                if not item.total_memory_bytes and item.accelerator_id in by_id else item
+                for item in items
+            )
         snapshots[node_uuid] = items
     result = refresh_inventory(
         SchedulerDataRepository(plugin.ctx.data),

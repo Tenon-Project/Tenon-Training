@@ -1,0 +1,5586 @@
+{
+  "training_core": {
+    "artifactDelivery": {
+      "requiredFailed": "必需產物收集失敗，請核對輸出目錄",
+      "outputs": "釋出產物",
+      "inputs": "接收產物",
+      "name": "產物名稱",
+      "path": "相對檔案路徑",
+      "type": "型別",
+      "required": "必需產物",
+      "remove": "移除產物規則",
+      "addOutput": "新增產物",
+      "addInput": "新增接收項",
+      "outputRoot": "路徑相對於 SM_OUTPUT_DIR。目錄名可用一個 *，須唯一匹配，如 run_*/best.pt。",
+      "inputRoot": "接收路徑相對於 SM_INPUT_DIR。",
+      "source": "上游產物",
+      "noInputSources": "先新增依賴，並在上游步驟釋出產物。",
+      "contracts": "步驟契約",
+      "sourceNotDependency": "{name} 無法接收產物，{source} 不是它的直接依賴。",
+      "outputNotDeclared": "步驟 {source} 未宣告產物 {output}。",
+      "types": {
+        "model": "模型",
+        "checkpoint": "Checkpoint",
+        "metric": "評估結果",
+        "archive": "歸檔",
+        "other": "其他"
+      },
+      "status": {
+        "pending": "待收集",
+        "uploading": "上傳中",
+        "ready": "已就緒",
+        "missing": "檔案缺失",
+        "failed": "收集失敗",
+        "skipped": "未收集"
+      }
+    },
+    "common": {
+      "empty": "-",
+      "unset": "未設定",
+      "loading": "載入中...",
+      "actions": {
+        "actions": "操作",
+        "back": "返回",
+        "cancel": "取消",
+        "close": "關閉",
+        "copy": "複製",
+        "confirm": "確認",
+        "refresh": "重新整理",
+        "reset": "重置",
+        "retry": "重試",
+        "save": "儲存",
+        "done": "完成",
+        "copied": "已複製",
+        "delete": "刪除"
+      },
+      "errors": {
+        "httpClientMissing": "HTTP 客戶端未初始化",
+        "unknown": "未知錯誤"
+      },
+      "confirmAction": "確認操作",
+      "listSeparator": "、"
+    },
+    "userIdentity": {
+      "fallback": "未知使用者"
+    },
+    "log": {
+      "title": "日誌",
+      "previewTitle": "日誌（最新 {count} 行）",
+      "realtime": "實時",
+      "ended": "已結束",
+      "reconnecting": "正在重連",
+      "emptyFinished": "暫無日誌記錄",
+      "clearedWindow": "已清空當前視窗",
+      "windowNotice": "僅顯示最近 {count} 行日誌，匯出內容限於當前視窗。",
+      "disconnected": "斷開",
+      "lineUnit": "行",
+      "export": "匯出日誌",
+      "copy": "複製",
+      "copied": "已複製",
+      "openFull": "開啟完整日誌",
+      "resume": "繼續",
+      "pause": "暫停",
+      "clear": "清空",
+      "waiting": "等待日誌輸出...",
+      "disabled": "日誌暫未啟用",
+      "errors": {
+        "missingContext": "缺少 jobId 或 httpClient",
+        "historyFailed": "歷史日誌載入失敗，請重試。",
+        "ticketFailed": "無法連線實時日誌，請稍後重試。",
+        "copyFailed": "複製失敗，請重試。",
+        "maxReconnect": "日誌連線失敗，已達到最大重試次數"
+      },
+      "messages": {
+        "ticketUnavailable": "實時日誌暫不可用，請稍後重試。",
+        "connectFailed": "[日誌] 實時日誌連線失敗，請稍後重試或重新整理任務詳情"
+      }
+    },
+    "nodeDetailJobs": {
+      "title": "執行中的訓練任務",
+      "count": "{count} 個",
+      "loading": "載入中...",
+      "empty": "該節點上沒有執行中的訓練任務",
+      "labels": {
+        "job": "訓練任務 {number}"
+      },
+      "actions": {
+        "refresh": "重新整理"
+      },
+      "headers": {
+        "job": "訓練任務",
+        "state": "狀態",
+        "submittedBy": "提交人",
+        "startedAt": "開始時間"
+      }
+    },
+    "budgetSnapshot": {
+      "title": "額度概覽",
+      "overCommitted": "已超額",
+      "committed": "已用 + 預留中",
+      "occupiedPercent": "{percent}% 佔用",
+      "remaining": "剩餘 {hours}",
+      "used": "已使用",
+      "reserved": "預留中"
+    },
+    "jobStates": {
+      "queued": "排隊中",
+      "pendingApproval": "等待審批",
+      "pendingApprovalUnavailable": "審批暫不可用",
+      "blockedNoRunner": "等待可用執行環境",
+      "allocating": "分配資源中",
+      "scheduled": "已排程",
+      "dispatching": "派發中",
+      "running": "執行中",
+      "completed": "已完成",
+      "failed": "失敗",
+      "cancelled": "已取消",
+      "preempted": "被搶佔",
+      "deleted": "已刪除",
+      "unknown": "未知狀態",
+      "pending": "等待中"
+    },
+    "credField": {
+      "actions": {
+        "show": "顯示",
+        "hide": "隱藏",
+        "copy": "複製",
+        "copied": "已複製",
+        "copyFailed": "複製失敗"
+      }
+    },
+    "datasetUpload": {
+      "resumeSelection": "重新選擇原檔案或目錄，已完成分塊會自動跳過。",
+      "title": {
+        "create": "新建資料集",
+        "newVersion": "新版本 - {name}"
+      },
+      "currentDataset": "當前資料集",
+      "fields": {
+        "name": "資料集名稱",
+        "dataset": "資料集",
+        "version": "版本號",
+        "sourceType": "來源型別",
+        "externalFileName": "目標檔名"
+      },
+      "placeholders": {
+        "name": "請輸入資料集名稱",
+        "version": "請輸入版本號（如：v1.0.0）"
+      },
+      "sections": {
+        "uploadMethod": "上傳方式"
+      },
+      "methods": {
+        "web": "Web 直傳",
+        "sftp": "SFTP",
+        "git": "Git"
+      },
+      "source": {
+        "file": "檔案",
+        "directory": "目錄"
+      },
+      "dropzone": {
+        "file": "點選或拖拽檔案到此",
+        "directory": "點選選擇本地目錄，或拖拽目錄/檔案到此",
+        "selectedDirectory": "{count} 個檔案，目錄上傳",
+        "selectedFile": "已選擇檔案"
+      },
+      "selectedCount": "已選擇 {count} 個檔案",
+      "external": {
+        "title": {
+          "git": "Git 資料包直傳"
+        },
+        "hint": {
+          "git": "使用臨時憑證將歸檔檔案上傳至物件儲存。"
+        }
+      },
+      "gitPush": {
+        "title": "Git 直接推送",
+        "intro": "填寫版本號後簽發短期推送憑證，在本地倉庫執行 git push 即可，無需任何 S3 配置。",
+        "issueAction": "簽發推送憑證",
+        "issuing": "正在簽發 Git 推送憑證",
+        "issueFailed": "簽發 Git 推送憑證失敗",
+        "issued": "已簽發臨時推送憑證",
+        "expiresIn": "有效期剩餘 {time}",
+        "expired": "臨時推送憑證已過期",
+        "expiredRefresh": "憑證已過期，請先重新整理憑證",
+        "refresh": "重新整理憑證",
+        "commandTitle": "推送命令",
+        "copy": "複製命令",
+        "copied": "已複製",
+        "copyFailed": "複製失敗，請手動選擇命令",
+        "waiting": "等待客戶端推送",
+        "uploading": "正在接收 {size}",
+        "received": "服務端已接收",
+        "receivedWithCommit": "服務端已接收（{commit}）",
+        "hint": "在本地倉庫執行以上命令；推送完成後返回此處點選“確認上傳完成”。",
+        "limits": "單個版本上限 {size}。",
+        "versionInvalid": "版本號僅支援字母、數字、點、下劃線和短橫線",
+        "notReceived": "尚未收到 Git 推送，請確認推送命令已成功完成"
+      },
+      "sftp": {
+        "title": "SFTP 直傳",
+        "intro": "生成臨時賬號後，用 FileZilla、WinSCP 或終端連線並上傳資料集檔案或目錄。",
+        "generate": "生成 SFTP 連線資訊",
+        "issuing": "正在生成臨時 SFTP 賬號",
+        "waiting": "等待透過 SFTP 客戶端上傳檔案",
+        "indexing": "正在整理已上傳檔案",
+        "issued": "臨時 SFTP 賬號已簽發",
+        "expired": "臨時 SFTP 賬號已過期",
+        "remaining": "剩餘 {time}",
+        "refresh": "重新整理憑證",
+        "username": "臨時使用者名稱",
+        "password": "臨時密碼",
+        "hint": "使用 FileZilla、WinSCP 或終端連線後，直接將資料集檔案或資料夾拖入根目錄即可，上傳完成後點選下方確認。",
+        "limits": "單檔案不超過 1 GiB，單次最多 50000 個檔案。",
+        "terminal": "終端命令",
+        "command": "SFTP 命令",
+        "unavailableReasons": {
+          "preparingAssets": "正在準備 SFTP 服務元件，請稍後重試",
+          "assetDownloadFailed": "SFTP 服務元件下載失敗，請聯絡管理員",
+          "disabled": "SFTP 上傳已停用",
+          "s3NotConfigured": "物件儲存未配置，暫不支援 SFTP 上傳",
+          "s3Degraded": "物件儲存暫不可用，請稍後重試",
+          "binaryMissing": "SFTP 服務元件未安裝，請聯絡管理員",
+          "unsupportedArch": "當前平臺暫不支援內建 SFTP 服務，請聯絡管理員",
+          "starting": "SFTP 服務正在啟動，請稍後重試",
+          "failed": "SFTP 服務啟動失敗，請聯絡管理員",
+          "permissionPending": "SFTP 上傳能力待管理員審批",
+          "generic": "SFTP 上傳暫不可用"
+        }
+      },
+      "credentialNotice": "使用上方資訊透過客戶端上傳檔案，完成後返回此處確認。",
+      "credentials": {
+        "destinationTitle": "上傳目標",
+        "accessTitle": "臨時訪問憑證",
+        "accessHint": "僅在上傳時使用",
+        "endpoint": "Endpoint",
+        "bucket": "Bucket",
+        "accessKey": "Access Key",
+        "secretKey": "Secret Key",
+        "sessionToken": "Session Token",
+        "s3Uri": "S3 URI",
+        "repoUrl": "倉庫地址",
+        "branch": "分支",
+        "host": "主機",
+        "port": "埠",
+        "username": "使用者名稱",
+        "password": "密碼",
+        "targetObject": "目標物件",
+        "targetPath": "目標路徑"
+      },
+      "actions": {
+        "uploadAndSubmit": "上傳並提交",
+        "next": "下一步：獲取上傳憑證",
+        "confirm": "確認上傳完成"
+      },
+      "validation": {
+        "nameRequired": "名稱必填",
+        "versionRequired": "版本號必填",
+        "nameConflict": "名稱已存在",
+        "versionConflict": "版本號已存在",
+        "checkFailed": "無法檢查名稱和版本，請重新檢查",
+        "recheck": "重新檢查"
+      },
+      "status": {
+        "preparing": "準備上傳",
+        "issuing": "獲取上傳憑證",
+        "waitingExternal": "等待客戶端直傳完成",
+        "hashingFiles": "計算檔案 Hash",
+        "generatingManifest": "生成目錄清單",
+        "hashingFile": "計算 Hash {current}/{total}: {path}",
+        "dedupe": "秒傳 {current}/{total}: {path}",
+        "preparingChunks": "準備分塊 {current}/{total}: {path}",
+        "uploadingChunk": "上傳分塊 {current}/{total}: {path}",
+        "refreshingChunk": "臨時上傳憑證續簽 {current}/{total}: {path}",
+        "processingFiles": "處理檔案 {current}/{total}",
+        "uploadingFiles": "上傳檔案 {current}/{total}"
+      },
+      "errors": {
+        "invalidFileName": "檔名不合法",
+        "projectMissing": "專案 ID 缺失，無法建立資料集",
+        "datasetMissing": "無法定位資料集 ID",
+        "uploadFailed": "上傳失敗，請重試",
+        "prepareExternalFailed": "簽發上傳賬號失敗: {message}",
+        "sessionExpired": "上傳會話已失效",
+        "fileSpecMissing": "檔案清單缺失: {path}",
+        "chunkRefreshFailed": "分塊續簽失敗: {path}#{index}",
+        "wasmExportsIncomplete": "內建 WASM Hash 模組匯出不完整",
+        "workerHashFailed": "Worker Hash 失敗",
+        "invalidSha256": "WASM 返回的 sha256 非法",
+        "uploadUrlMissing": "上傳地址缺失",
+        "network": "網路錯誤",
+        "idsMissing": "專案 ID 或資料集 ID 缺失",
+        "uploadSessionMissing": "上傳會話缺失。請重新選擇檔案並重試。",
+        "commitFailed": "版本提交失敗。請檢查版本號和檔案內容後重試。"
+      }
+    },
+    "projects": {
+      "eyebrow": "訓練系統",
+      "title": "訓練專案",
+      "breadcrumb": "訓練管理 / 訓練專案",
+      "searchPlaceholder": "搜尋專案名稱或描述",
+      "fields": {
+        "status": "狀態"
+      },
+      "list": {
+        "title": "專案列表",
+        "count": "（共 {count} 項）"
+      },
+      "actions": {
+        "refresh": "重新整理",
+        "create": "新建專案",
+        "createFirst": "新建第一個專案",
+        "reset": "重置",
+        "open": "檢視詳情",
+        "more": "更多",
+        "delete": "刪除專案"
+      },
+      "headers": {
+        "name": "專案名稱/描述",
+        "description": "描述",
+        "owner": "所有者",
+        "defaultImage": "預設環境",
+        "defaultPool": "預設資源池",
+        "status": "狀態",
+        "updatedAt": "更新時間",
+        "memberCount": "成員數",
+        "experimentCount": "實驗數",
+        "runningJobs": "執行中作業",
+        "activeTasks": "活躍任務",
+        "actions": "操作"
+      },
+      "resource": {
+        "used": "已用",
+        "reserved": "預留",
+        "remaining": "剩餘",
+        "gpuHours": "{hours} GPU·小時"
+      },
+      "quota": {
+        "unassigned": "未分配"
+      },
+      "filters": {
+        "all": "全部狀態"
+      },
+      "myQuota": {
+        "title": "我的月度 GPU 額度",
+        "used": "已使用",
+        "reserved": "已預留",
+        "remaining": "剩餘",
+        "nearExhausted": "即將耗盡"
+      },
+      "status": {
+        "overCommitted": "資源額度超額",
+        "healthy": "健康",
+        "available": "可用",
+        "running": "執行中",
+        "queued": "排隊中",
+        "completed": "已完成",
+        "error": "異常",
+        "stopped": "已停止",
+        "paused": "已暫停",
+        "archived": "已歸檔"
+      },
+      "empty": {
+        "noMatchTitle": "沒有找到匹配的專案",
+        "noProjectsTitle": "還沒有訓練專案",
+        "noMatchText": "換個關鍵詞試試",
+        "noProjectsText": "新建一個專案開始管理你的訓練任務"
+      },
+      "messages": {
+        "created": "專案已建立",
+        "deleted": "專案已刪除"
+      },
+      "errors": {
+        "loadFailedTitle": "無法載入訓練專案",
+        "loadFailedText": "專案列表服務暫時不可用，請重試。"
+      },
+      "time": {
+        "justNow": "剛剛",
+        "minutesAgo": "{n} 分鐘前",
+        "hoursAgo": "{n} 小時前",
+        "daysAgo": "{n} 天前"
+      },
+      "mobile": {
+        "experiments": "{n} 個實驗",
+        "tasks": "{n} 個任務",
+        "prevPage": "上一頁",
+        "nextPage": "下一頁",
+        "pageInfo": "{page} / {total}"
+      }
+    },
+    "projectForm": {
+      "title": "新建訓練專案",
+      "subtitle": "配置專案基礎資訊、資源配額與預設執行引數。",
+      "fields": {
+        "name": "專案名稱",
+        "slug": "專案標識（可選）",
+        "quota": "GPU 配額（GPU·小時）",
+        "autoApproveThreshold": "自動審批閾值（可選）",
+        "defaultImage": "預設映象（可選）",
+        "groupId": "節點組 ID（可選）",
+        "description": "專案描述"
+      },
+      "placeholders": {
+        "name": "請輸入專案名稱",
+        "slug": "小寫字母、數字、短橫線",
+        "quota": "請輸入配額，如 780",
+        "autoApproveThreshold": "請輸入閾值，如 300",
+        "groupId": "請輸入節點組 ID",
+        "description": "請輸入專案描述（可選）",
+        "defaultImage": "映象引用，例如 pytorch/pytorch:2.0-cuda11.8"
+      },
+      "hints": {
+        "slug": "留空時由系統自動生成；建立後不建議變更。",
+        "quota": "可用範圍：0 及以上，0 表示暫不分配 GPU·小時。",
+        "autoApproveThreshold": "申請的 GPU·小時小於或等於閾值時可自動透過。",
+        "description": "可選，最多 4096 字。"
+      },
+      "warnings": {
+        "zeroQuota": "配額為 0 時無法提交訓練任務，請在專案建立後及時分配 GPU·小時。"
+      },
+      "validation": {
+        "nameRequired": "專案名稱必填",
+        "quotaRequired": "GPU 配額必填",
+        "quotaNonNegative": "配額不能為負",
+        "thresholdNonNegative": "自動審批閾值不能為負",
+        "groupIdPositiveInteger": "節點組 ID 必須為正整數"
+      }
+    },
+    "projectDelete": {
+      "title": "刪除訓練專案",
+      "subtitle": "刪除申請需經審批透過後生效。",
+      "warning": "刪除後將同時清理關聯的實驗、資料集和環境，需審批後生效。",
+      "defaultProjectName": "當前訓練專案",
+      "fields": {
+        "project": "專案"
+      },
+      "actions": {
+        "submit": "提交刪除"
+      },
+      "states": {
+        "deleted": "已刪除",
+        "pendingApproval": "等待審批",
+        "approvalUnavailable": "審批暫不可用",
+        "approved": "審批已透過",
+        "denied": "審批已拒絕",
+        "expired": "確認已失效",
+        "submitted": "已提交",
+        "unknown": "未知狀態"
+      },
+      "result": {
+        "pendingTitle": "審批結果狀態",
+        "pendingDescription": "當前審批狀態將在提交後更新。",
+        "title": "審批結果狀態：{state}",
+        "defaultDescription": "刪除請求已提交，請等待審批結果。",
+        "expiredDescription": "確認已失效，請重新提交刪除申請。"
+      }
+    },
+    "experimentForm": {
+      "title": "新建實驗",
+      "subtitle": "組織並對比同一目標下的多次訓練任務",
+      "fields": {
+        "name": "實驗名稱",
+        "description": "實驗描述"
+      },
+      "placeholders": {
+        "name": "請輸入實驗名稱",
+        "description": "請輸入實驗描述（可選）"
+      },
+      "hints": {
+        "description": "可選，最多 4096 字。"
+      },
+      "validation": {
+        "nameRequired": "實驗名稱必填"
+      }
+    },
+    "projectDetail": {
+      "tools": {
+        "label": "更多專案功能",
+        "openFailed": "頁面暫時無法開啟，請重試"
+      },
+      "eyebrow": "訓練專案",
+      "actions": {
+        "codeManager": "程式碼管理",
+        "refresh": "重新整理",
+        "deleteProject": "刪除專案"
+      },
+      "hero": {
+        "backAria": "返回訓練專案列表",
+        "fallbackName": "專案詳情",
+        "defaultDescription": "集中管理專案中的實驗、訓練任務、資料與環境。",
+        "owner": "負責人",
+        "actions": {
+          "editCode": "編輯程式碼",
+          "submitJob": "提交訓練任務",
+          "projectSettings": "專案設定"
+        },
+        "members": "成員",
+        "memberCount": "{count} 名成員",
+        "projectStatus": "專案狀態"
+      },
+      "states": {
+        "available": "可用",
+        "archived": "已歸檔",
+        "running": "執行中",
+        "queued": "排隊中",
+        "error": "異常"
+      },
+      "meta": {
+        "defaultImage": "預設映象",
+        "notSet": "未設定",
+        "createdBy": "建立者",
+        "createdAt": "建立時間",
+        "agentThreshold": "Agent 自動審批閾值",
+        "thresholdHint": "按 GPU·小時計。留空關閉自動審批，填 0 僅允許零消耗申請自動透過。",
+        "thresholdInvalid": "請輸入非負數，整數最多 12 位，小數最多 6 位。",
+        "thresholdSaved": "自動審批閾值已儲存",
+        "gpuHoursValue": "{hours} GPU·小時"
+      },
+      "tabs": {
+        "overview": "概覽",
+        "experiments": "實驗",
+        "jobs": "訓練任務",
+        "datasets": "資料集",
+        "envPresets": "環境預設",
+        "code": "程式碼",
+        "members": "成員",
+        "pool": "配額",
+        "notifications": "通知",
+        "secrets": "金鑰",
+        "settings": "設定",
+        "workspace": "工作區"
+      },
+      "common": {
+        "actions": "操作",
+        "delete": "刪除"
+      },
+      "resourcePool": {
+        "title": "預設資源池",
+        "subtitle": "選擇訓練任務預設使用的資源池。",
+        "field": "資源池",
+        "unset": "未繫結資源池",
+        "save": "儲存資源池",
+        "empty": "當前沒有可繫結的資源池，請先在訓練排程中配置資源池。",
+        "messages": {
+          "saved": "預設資源池已儲存"
+        },
+        "errors": {
+          "loadFailed": "資源池列表載入失敗，請稍後重試",
+          "saveFailed": "預設資源池未儲存，請重試。"
+        },
+        "currentBinding": "當前繫結"
+      },
+      "experiments": {
+        "title": "實驗列表",
+        "empty": "還沒有實驗",
+        "actions": {
+          "create": "新建實驗",
+          "createFirst": "建立第一個實驗"
+        },
+        "headers": {
+          "name": "名稱",
+          "description": "描述",
+          "createdBy": "建立者",
+          "createdAt": "建立時間"
+        },
+        "messages": {
+          "created": "實驗已建立"
+        }
+      },
+      "jobs": {
+        "title": "訓練任務",
+        "empty": "暫無訓練任務",
+        "fallbackName": "未命名訓練任務",
+        "headers": {
+          "name": "任務",
+          "state": "狀態",
+          "createdAt": "建立時間",
+          "updatedAt": "更新時間"
+        }
+      },
+      "overview": {
+        "title": "專案摘要",
+        "statsAria": "專案概覽統計",
+        "updatedAt": "更新於 {time}",
+        "createdAt": "建立於 {time}",
+        "actions": {
+          "view": "檢視"
+        },
+        "stats": {
+          "experiments": {
+            "label": "實驗",
+            "note": "專案中的實驗",
+            "noPermission": "暫無讀取許可權",
+            "loadFailed": "載入失敗"
+          },
+          "jobs": {
+            "label": "訓練任務",
+            "note": "已提交的任務",
+            "noPermission": "暫無讀取許可權",
+            "loadFailed": "載入失敗",
+            "incomplete": "任務資料不完整",
+            "source": "按最新任務狀態統計"
+          },
+          "datasets": {
+            "label": "資料集",
+            "note": "專案已關聯的資料集",
+            "noPermission": "暫無讀取許可權",
+            "loadFailed": "載入失敗"
+          },
+          "environments": {
+            "label": "環境",
+            "note": "可用環境預設"
+          },
+          "mobile": {
+            "total": "總計",
+            "experiments": "實驗數",
+            "jobs": "訓練任務",
+            "datasets": "資料集版本",
+            "members": "成員"
+          },
+          "runningExperiments": {
+            "label": "進行中實驗"
+          },
+          "completedExperiments": {
+            "label": "已完成實驗"
+          }
+        },
+        "latestExperiment": {
+          "title": "最近實驗",
+          "noDescription": "未填寫實驗說明",
+          "empty": "暫無實驗",
+          "viewAll": "檢視全部實驗",
+          "fields": {
+            "creator": "建立者",
+            "createdAt": "建立時間",
+            "description": "實驗說明",
+            "dataset": "資料集版本"
+          },
+          "noPermission": "暫無實驗讀取許可權",
+          "loadFailed": "暫時無法載入實驗，請重新整理或稍後重試。",
+          "open": "檢視實驗詳情"
+        },
+        "latestJob": {
+          "title": "最近訓練任務",
+          "fallbackName": "未命名訓練任務",
+          "state": "當前狀態：{state}",
+          "unknownState": "未知",
+          "empty": "暫無訓練任務",
+          "noPermission": "暫無訓練任務讀取許可權",
+          "loadFailed": "暫時無法載入訓練任務，請重新整理或稍後重試。",
+          "viewAll": "檢視全部任務",
+          "fields": {
+            "experiment": "實驗",
+            "startedAt": "開始時間",
+            "dataset": "資料集版本",
+            "updatedAt": "最近更新"
+          },
+          "open": "檢視訓練詳情"
+        },
+        "code": {
+          "empty": "程式碼倉庫正在自動準備",
+          "snapshotHint": "程式碼提交與檔案請在內碼表檢視。",
+          "hint": "程式碼倉庫隨專案自動開通，稍後重新整理即可瀏覽程式碼。",
+          "openAria": "開啟內碼表",
+          "noPermission": "暫無程式碼讀取許可權",
+          "loadFailed": "程式碼倉庫載入失敗，請重試",
+          "fields": {
+            "repository": "倉庫地址",
+            "defaultBranch": "預設分支",
+            "latestCommit": "最新提交"
+          },
+          "noRepository": "程式碼倉庫正在自動準備",
+          "noCommit": "暫無提交",
+          "title": "程式碼倉庫"
+        },
+        "ariaLabel": "專案概覽",
+        "cardsAria": "專案最新資訊",
+        "resourcePoolWarning": {
+          "title": "未配置預設資源池",
+          "description": "當前專案未配置預設資源池，提交訓練任務時需要手動選擇資源。",
+          "configure": "配置資源池"
+        },
+        "identity": {
+          "unknown": "未知使用者"
+        },
+        "relative": {
+          "justNow": "剛剛",
+          "minutes": "{value} 分鐘前",
+          "hours": "{value} 小時前",
+          "days": "{value} 天前"
+        },
+        "members": {
+          "loadFailed": "成員資訊載入失敗，請重試。",
+          "noPermission": "暫無成員資訊讀取許可權"
+        }
+      },
+      "notifications": {
+        "title": "我的通知偏好",
+        "enabled": "啟用通知",
+        "channelsLabel": "渠道",
+        "rateLimit": "頻率限制（秒）",
+        "alertTypes": "告警型別",
+        "quietStart": "靜默開始",
+        "quietEnd": "靜默結束",
+        "channels": {
+          "site": "站內通知",
+          "webhook": "Webhook"
+        },
+        "messages": {
+          "saved": "通知偏好已儲存"
+        },
+        "errors": {
+          "saveFailed": "通知偏好未儲存，請重試。",
+          "timeInvalid": "請輸入有效時間（HH:mm）",
+          "rateInvalid": "請輸入 60–86400 之間的整數"
+        },
+        "timePlaceholder": "HH:mm",
+        "sections": {
+          "delivery": "通知渠道與觸發事件",
+          "schedule": "限流與免打擾時段"
+        },
+        "unitSeconds": "秒",
+        "unsavedBadge": "未儲存"
+      },
+      "webhooks": {
+        "title": "專案 Webhook",
+        "form": {
+          "name": "名稱",
+          "url": "HTTPS URL",
+          "events": "事件",
+          "enabled": "建立後啟用",
+          "eventsHint": "留空則訂閱全部告警事件",
+          "subtitle": "將訓練異常與狀態變更實時推送至外部協作群",
+          "namePlaceholder": "例如：飛書訓練告警群",
+          "enabledHint": "開啟後將在匹配事件發生時立即推送"
+        },
+        "actions": {
+          "create": "新增 Webhook",
+          "add": "新增",
+          "details": "Webhook 詳情",
+          "enable": "啟用 Webhook",
+          "disable": "停用 Webhook"
+        },
+        "headers": {
+          "name": "名稱",
+          "url": "URL",
+          "events": "事件",
+          "enabled": "啟用",
+          "lastDelivered": "最近投遞",
+          "failureCount": "失敗次數",
+          "dlqAt": "轉入失敗佇列時間",
+          "error": "錯誤"
+        },
+        "errors": {
+          "noPermission": "當前賬號無專案 Webhook 管理許可權",
+          "loadFailed": "Webhook 載入失敗，請重試。",
+          "writeFailed": "Webhook 操作未完成，請重試。",
+          "urlInvalid": "請輸入不含賬戶憑證的有效 HTTPS 地址",
+          "nameInvalid": "請輸入 1–120 個字元的名稱"
+        },
+        "messages": {
+          "created": "Webhook 已建立",
+          "deleted": "Webhook 已刪除"
+        },
+        "empty": "暫無 Webhook",
+        "allEvents": "全部事件",
+        "states": {
+          "enabled": "已啟用",
+          "disabled": "已停用"
+        },
+        "confirm": {
+          "title": "刪除 Webhook",
+          "description": "確認刪除“{name}”？刪除後將停止向此地址投遞事件。"
+        },
+        "providers": {
+          "feishu": "飛書",
+          "feishuName": "飛書告警機器人",
+          "wecom": "企業微信",
+          "wecomName": "企業微信告警機器人",
+          "dingtalk": "釘釘",
+          "dingtalkName": "釘釘告警機器人",
+          "slackName": "Slack 告警通知",
+          "discordName": "Discord 告警通知"
+        },
+        "eventPresets": {
+          "critical": "僅失敗與異常",
+          "lifecycle": "完成與失敗",
+          "all": "全部事件"
+        }
+      },
+      "settings": {
+        "navigation": "設定分組",
+        "resources": "資源與排程",
+        "notifications": "通知偏好",
+        "integrations": "整合與憑據",
+        "unsavedTitle": "放棄未儲存的修改？",
+        "unsavedDescription": "離開當前設定後，未儲存的通知偏好修改將丟失。"
+      },
+      "secrets": {
+        "title": "專案金鑰",
+        "form": {
+          "name": "名稱",
+          "value": "值",
+          "description": "描述",
+          "valueHint": "儲存後將加密儲存，不支援再次檢視明文",
+          "subtitle": "加密儲存訓練任務所需的令牌或憑據",
+          "referencePreview": "環境預設與任務中將透過環境變數名引用：",
+          "valuePlaceholder": "貼上或輸入金鑰明文",
+          "expiresPreset": "有效期",
+          "descriptionPlaceholder": "說明該憑據的用途或來源（可選）"
+        },
+        "actions": {
+          "create": "新增 Secret",
+          "add": "新增",
+          "details": "Secret 詳情",
+          "copyReference": "複製引用"
+        },
+        "maskedUnavailable": "已脫敏",
+        "headers": {
+          "name": "名稱",
+          "description": "描述",
+          "maskedValue": "脫敏值",
+          "expiresAt": "過期時間",
+          "updatedAt": "更新時間"
+        },
+        "errors": {
+          "noPermission": "當前賬號無專案 Secret 檢視許可權",
+          "loadFailed": "Secret 列表載入失敗，請重試。",
+          "writeFailed": "Secret 操作未完成，請重試。",
+          "nameInvalid": "名稱僅支援字母、數字、點、下劃線和短橫線，長度 1–160",
+          "valueInvalid": "請輸入非空 Secret 值（UTF-8 最多 64 KiB）",
+          "descriptionInvalid": "說明不能超過 500 個字元",
+          "copyFailed": "引用複製失敗，請重試。"
+        },
+        "empty": "暫無專案 Secret",
+        "referenceConfigured": "引用已配置",
+        "confirm": {
+          "title": "刪除 Secret",
+          "description": "確認刪除“{name}”？依賴此引用的後續操作將無法使用該 Secret。"
+        },
+        "messages": {
+          "created": "Secret 已建立",
+          "deleted": "Secret 已刪除",
+          "copied": "Secret 引用已複製"
+        },
+        "presets": {
+          "hfToken": "Hugging Face Hub 訪問令牌",
+          "wandbApiKey": "Weights & Biases 實驗追蹤金鑰",
+          "openaiApiKey": "OpenAI 相容介面金鑰",
+          "ngcApiKey": "NVIDIA NGC 映象與模型金鑰",
+          "gitToken": "Git 倉庫訪問令牌"
+        },
+        "expiry": {
+          "never": "永不過期",
+          "days30": "30 天后過期",
+          "days90": "90 天后過期",
+          "days180": "180 天后過期",
+          "days365": "1 年後過期"
+        }
+      },
+      "messages": {
+        "loadFailed": "專案載入失敗",
+        "deleted": "專案已刪除",
+        "deleteSubmitted": "刪除請求已提交（{state}）",
+        "forbidden": "當前賬號無權訪問此專案",
+        "notFound": "專案不存在或已被刪除",
+        "serviceUnavailable": "訓練服務暫時不可用，請稍後重試"
+      },
+      "workspace": {
+        "navigationUnavailable": "編輯會話入口暫時不可用",
+        "navigationFailed": "開啟編輯會話失敗，請稍後重試"
+      }
+    },
+    "projectMembers": {
+      "loadFailed": "成員列表載入失敗，請重試。",
+      "title": "專案成員",
+      "count": "{count} 人",
+      "loading": "載入中...",
+      "empty": "還沒有專案成員",
+      "emptyFilter": "沒有找到匹配的成員",
+      "userFallback": "使用者 #{id}",
+      "headers": {
+        "user": "使用者",
+        "role": "角色",
+        "joinedAt": "加入時間",
+        "actions": "操作"
+      },
+      "actions": {
+        "addMember": "新增成員",
+        "add": "新增",
+        "clearSearch": "清除搜尋",
+        "changeRoleFor": "修改 {name} 的角色",
+        "removeWithName": "移除 {name}",
+        "addCount": "新增 {count} 人"
+      },
+      "roles": {
+        "owner": "所有者",
+        "admin": "管理員",
+        "developer": "開發者",
+        "viewer": "檢視者",
+        "unknown": "未知角色"
+      },
+      "addDialog": {
+        "title": "新增專案成員",
+        "searchLabel": "搜尋使用者",
+        "searchPlaceholder": "輸入使用者名稱搜尋",
+        "roleLabel": "角色",
+        "noCandidates": "暫無可新增的使用者",
+        "loadingCandidates": "正在載入可新增使用者...",
+        "candidatesAvailable": "可直接下拉選擇，當前可選 {count} 位未加入使用者",
+        "noMatchingCandidates": "未找到匹配的使用者，請嘗試其他關鍵字",
+        "allUsersJoined": "當前所有活躍使用者均已是專案成員"
+      },
+      "confirm": {
+        "remove": "移除成員 {name}？"
+      },
+      "messages": {
+        "added": "成員已新增",
+        "addedCount": "已新增 {count} 名成員",
+        "roleUpdated": "角色已更新",
+        "removed": "成員已移除"
+      },
+      "searchPlaceholder": "搜尋成員...",
+      "roleHints": {
+        "owner": "擁有專案全部管理與刪除許可權",
+        "admin": "可管理成員、資源池、Webhook 與金鑰",
+        "developer": "可建立實驗、提交訓練任務、管理資料集與程式碼",
+        "viewer": "僅可檢視專案實驗、任務、資料集與程式碼"
+      }
+    },
+    "jobDetail": {
+      "title": "訓練任務",
+      "breadcrumbLabel": "訓練任務路徑",
+      "breadcrumbs": {
+        "training": "訓練專案",
+        "projectFallback": "專案",
+        "experimentFallback": "實驗",
+        "detail": "任務詳情"
+      },
+      "header": {
+        "duration": "執行時長"
+      },
+      "loadErrorTitle": "無法檢視訓練任務",
+      "loadFailed": "訓練任務載入失敗，請稍後重試",
+      "accessDenied": "你沒有許可權檢視該訓練任務",
+      "notFound": "訓練任務不存在或已被移除",
+      "archived": "已歸檔",
+      "lifecycleLabel": "任務生命週期",
+      "actions": {
+        "retry": "重試",
+        "retryPage": "重試",
+        "clone": "克隆",
+        "cancel": "取消",
+        "stop": "停止任務",
+        "confirmStop": "確認停止",
+        "more": "更多操作",
+        "moreLabel": "更多",
+        "noMoreActions": "當前沒有可用操作",
+        "archive": "從實驗列表移除",
+        "download": "下載",
+        "delete": "刪除",
+        "markLatest": "標記為最新",
+        "markBest": "標記為最佳",
+        "resolveDiagnosis": "標記已處理",
+        "replayCleanup": "重新清理",
+        "viewLogs": "檢視日誌"
+      },
+      "cards": {
+        "execution": "執行資訊",
+        "resources": "資源使用",
+        "summary": "執行摘要",
+        "details": "詳細資訊",
+        "configuration": "配置資訊",
+        "scheduling": "排程與資源分配",
+        "recentEvents": "最近事件"
+      },
+      "resources": {
+        "gpuHours": "GPU·小時",
+        "submittedBy": "提交人",
+        "exitCode": "退出碼",
+        "exitReason": "結束原因",
+        "state": "任務狀態",
+        "gpu": "GPU 請求",
+        "nodes": "執行節點",
+        "priority": "優先順序",
+        "estimatedGpuHours": "預計 GPU·小時",
+        "actualGpuHours": "實際 GPU·小時",
+        "project": "專案",
+        "experiment": "實驗",
+        "scheduleState": "排程狀態",
+        "launchMode": "提交方式",
+        "startTime": "開始時間",
+        "duration": "執行時長",
+        "launchModes": {
+          "human": "手動提交",
+          "agent": "Agent 提交",
+          "unknown": "系統預設"
+        },
+        "metricsHint": "需要檢視訓練 loss / accuracy 等純量曲線？",
+        "openMetricsTab": "檢視訓練指標"
+      },
+      "configuration": {
+        "environment": "環境預設",
+        "networkPreflight": "網路預檢",
+        "networkPassed": "已透過",
+        "networkFailed": "未透過",
+        "networkMeasurement": "{latency} ms · {bandwidth} Mbit/s",
+        "datasets": "資料集版本",
+        "secrets": "金鑰引用",
+        "entrypoint": "入口命令",
+        "notConfigured": "未配置",
+        "environmentFallback": "環境版本",
+        "datasetVersionFallback": "資料集版本",
+        "secretReferenceFallback": "專案憑證引用",
+        "priority": "優先順序",
+        "gpu": "GPU 請求",
+        "cpuRequest": "僅使用 CPU（單節點）"
+      },
+      "exit": {
+        "success": "0（正常結束）",
+        "sigkill": "137（程序被強制終止）",
+        "sigsegv": "139（記憶體段錯誤）",
+        "sigterm": "143（收到終止訊號）",
+        "permission": "126（無執行許可權）",
+        "notFound": "127（命令未找到）",
+        "nonzero": "{code}（異常退出）",
+        "failureType": "失敗型別：{type}",
+        "failureTypes": {
+          "userCode": "訓練程式碼",
+          "resource": "資源或排程",
+          "runner": "執行器",
+          "budget": "資源額度",
+          "infrastructure": "基礎設施",
+          "unknown": "其他原因"
+        },
+        "cancelled": "任務收到停止請求後結束",
+        "preempted": "任務因資源搶佔而結束",
+        "unknownSignal": "Runner 未返回明確原因，程序可能被訊號或強制清理終止",
+        "unknownFailure": "任務失敗，但 Runner 未上報具體原因"
+      },
+      "details": {
+        "entrypoint": "入口命令",
+        "submittedAt": "提交時間",
+        "lineage": "來源",
+        "checkpoint": "Checkpoint",
+        "checkpointConfigured": "已配置恢復 Checkpoint",
+        "startedAt": "開始時間",
+        "finishedAt": "結束時間",
+        "nodes": "執行節點"
+      },
+      "tabs": {
+        "overview": "概覽",
+        "logs": "日誌",
+        "timeline": "診斷",
+        "artifacts": "產出物",
+        "checkpoints": "Checkpoint",
+        "models": "模型",
+        "resources": "資源",
+        "metrics": "訓練指標"
+      },
+      "metrics": {
+        "openRun": "檢視 Run 詳情",
+        "empty": "暫無關聯的訓練指標記錄，任務透過 Tracking SDK 上報指標後將在此展示訓練曲線。",
+        "loadFailed": "訓練指標載入失敗，請重試"
+      },
+      "timeline": {
+        "loadFailed": "無法載入診斷與階段記錄，請重試",
+        "unifiedHelp": "執行事件將 SDK、TensorBoard、排程器、執行環境、節點監控和 Checkpoint 按時間合併展示，便於按步驟、節點和 Rank 排查異常。",
+        "stageHistoryTitle": "階段記錄",
+        "events": "事件",
+        "logChunks": "日誌記錄",
+        "logs": "日誌輸出",
+        "logsCollected": "已採集",
+        "logsEmpty": "暫無輸出",
+        "runner": "執行環境",
+        "runnerActive": "執行中",
+        "runnerBound": "已啟動執行",
+        "runnerUnbound": "未啟動執行",
+        "nodes": "執行節點",
+        "nodeCount": "{count} 臺節點",
+        "nodeUnassigned": "暫未分配",
+        "requiresApproval": "需審批",
+        "noDiagnostics": "未發現異常特徵",
+        "empty": "暫無階段記錄",
+        "stateTransition": "狀態更新：{state}",
+        "exitCodeNote": "退出碼 {code}",
+        "phases": {
+          "submit": "任務提交",
+          "queue": "排隊等待",
+          "run": "訓練執行",
+          "settle": "資源核算",
+          "stop": "任務結束",
+          "terminated": "異常終止"
+        },
+        "actors": {
+          "scheduler": "資源排程器",
+          "runner": "執行環境",
+          "agent": "Agent",
+          "system": "系統服務"
+        },
+        "statuses": {
+          "completed": "已完成",
+          "running": "執行中",
+          "pending": "待核算",
+          "error": "異常",
+          "cancelled": "已取消",
+          "preempted": "被搶佔",
+          "failed": "失敗"
+        },
+        "eventsMap": {
+          "submitted": "任務提交",
+          "stateChanged": "任務狀態變更",
+          "cancelled": "任務取消",
+          "settled": "資源核算完成",
+          "archiveCompleted": "歸檔清理",
+          "logChunk": "日誌採集",
+          "diagnosisResolved": "診斷已處理",
+          "cleanupReplayRequested": "重新清理請求",
+          "gpuAllocated": "分配計算資源",
+          "jobDispatched": "派發至節點",
+          "runnerStateChanged": "執行環境狀態變更",
+          "runnerCleanupCompleted": "環境清理完成",
+          "runnerCleanupFailed": "環境清理失敗",
+          "unknown": "執行事件",
+          "archivePending": "等待歸檔"
+        },
+        "headers": {
+          "phase": "階段",
+          "status": "狀態",
+          "startedAt": "開始時間",
+          "endedAt": "結束時間",
+          "duration": "耗時",
+          "actor": "觸發來源",
+          "error": "說明"
+        }
+      },
+      "diagnostics": {
+        "fallbackTitle": "執行異常提示",
+        "cuda_oom": {
+          "title": "GPU 視訊記憶體不足",
+          "summary": "訓練過程中 GPU 視訊記憶體耗盡（CUDA Out of Memory），導致程序中斷。",
+          "suggestion": "建議調小批大小（batch size）、開啟梯度累積，或更換視訊記憶體更大的 GPU 後重試。"
+        },
+        "nccl_timeout": {
+          "title": "多卡通訊超時",
+          "summary": "分散式訓練節點或 GPU 之間的集合通訊（NCCL）響應超時。",
+          "suggestion": "請檢查多機網路連線、各節點線上狀態及分散式通訊環境變數配置。"
+        },
+        "gpu_xid": {
+          "title": "GPU 硬體或驅動異常",
+          "summary": "執行節點上報了 GPU 硬體或驅動錯誤（Xid）。",
+          "suggestion": "請聯絡管理員檢查該節點的 GPU 驅動與硬體狀態，必要時更換執行節點後重試。"
+        },
+        "node_offline": {
+          "title": "執行節點離線",
+          "summary": "任務執行期間所在計算節點與控制面斷開連線。",
+          "suggestion": "請檢查節點網路與線上狀態，待節點恢復或改派其他可用節點後重試。"
+        },
+        "image_pull_failed": {
+          "title": "容器映象拉取失敗",
+          "summary": "計算節點無法下載該任務所需的執行環境映象。",
+          "suggestion": "請檢查環境預設中的映象地址、映象倉庫訪問憑證及節點網路連線。"
+        },
+        "pip_install_failed": {
+          "title": "Python 依賴安裝失敗",
+          "summary": "啟動訓練前安裝 Python 依賴包時出錯。",
+          "suggestion": "請開啟「日誌」檢視報錯的依賴包名，檢查版本相容性或改用預構建環境。"
+        },
+        "dataset_missing": {
+          "title": "未找到資料集檔案",
+          "summary": "訓練環境內未能讀取到指定的資料集目錄或檔案。",
+          "suggestion": "請檢查任務關聯的資料集版本是否正確，並核對程式碼中的資料讀取路徑。"
+        },
+        "dataset_not_attached": {
+          "title": "未關聯資料集版本",
+          "summary": "任務提交時未選擇資料集版本，訓練指令碼找不到輸入資料。",
+          "suggestion": "請返回實驗頁重新提交任務，並選擇有效的資料集版本。"
+        },
+        "code_not_attached": {
+          "title": "未找到訓練程式碼",
+          "summary": "請檢查專案程式碼和訓練指令碼路徑。",
+          "suggestion": "請先在專案「程式碼」頁確認程式碼已提交，再重新提交訓練任務。"
+        },
+        "disk_full": {
+          "title": "節點磁碟空間不足",
+          "summary": "執行節點剩餘儲存空間不足，無法繼續寫入檔案。",
+          "suggestion": "請清理多餘輸出檔案，或聯絡管理員擴容節點磁碟空間後重試。"
+        },
+        "permission_denied": {
+          "title": "檔案或資源許可權不足",
+          "summary": "訓練程序訪問工作目錄、資料集或金鑰時被拒絕。",
+          "suggestion": "請檢查工作目錄讀寫許可權、執行使用者配置及專案金鑰與資料集授權。"
+        },
+        "container_exit": {
+          "title": "執行容器或程序異常中斷",
+          "summary": "承載訓練任務的容器或程序意外終止。",
+          "suggestion": "請開啟「日誌」檢視退出前的輸出內容，確認入口命令與引數無誤後重試。"
+        },
+        "nonzero_exit": {
+          "title": "訓練程序異常退出",
+          "summary": "訓練命令未正常完成，程序退出碼為 {code}。",
+          "summarySigkill": "訓練程序被系統強制終止（退出碼 137，通常因記憶體超限或收到 SIGKILL 訊號）。",
+          "summarySigsegv": "訓練程序發生記憶體段錯誤並異常終止（退出碼 139，SIGSEGV）。",
+          "summarySigterm": "訓練程序收到終止訊號後退出（退出碼 143，SIGTERM）。",
+          "summaryPermission": "啟動命令無執行許可權（退出碼 126，請檢查指令碼可執行許可權）。",
+          "summaryNotFound": "未找到啟動命令或指令碼（退出碼 127，請檢查入口命令路徑）。",
+          "summaryFallback": "訓練命令在執行過程中報錯並退出。",
+          "suggestion": "請開啟「日誌」檢視報錯詳情，檢查入口命令、程式碼邏輯與依賴環境後再重試。"
+        },
+        "no_logs": {
+          "title": "未採集到訓練日誌",
+          "titleRunning": "暫未收到訓練日誌",
+          "summary": "任務結束時未收到任何標準輸出或錯誤日誌。",
+          "summaryRunning": "任務正在執行，暫未收到標準輸出日誌。",
+          "suggestion": "若使用 Python 指令碼訓練，建議開啟無緩衝輸出（如 python -u），並檢查啟動命令是否有日誌輸出。"
+        },
+        "logs_incomplete": {
+          "title": "訓練日誌尾部未完整儲存",
+          "summary": "任務結束時日誌儲存持續不可用，最後一段輸出可能缺失；任務狀態與資源結算不受影響。",
+          "suggestion": "如排障需要完整輸出，請確認物件儲存已恢復後重新執行任務。"
+        },
+        "timeout": {
+          "title": "達到最大執行時長限制",
+          "summary": "任務已執行 {duration}，達到設定的時長上限（{limit}）。",
+          "suggestion": "如需延長訓練時間，可在右上角「更多操作 → 克隆」中調大最大執行時長後重新提交。"
+        },
+        "runner_cleanup_failed": {
+          "title": "執行環境清理未完成",
+          "summary": "任務結束後未能徹底回收節點上的容器、程序或臨時工作目錄。",
+          "suggestion": "請專案管理員確認節點容器與程序狀態後，點選「重新清理」或手動回收殘留資源。"
+        },
+        "dispatchReset": {
+          "title": "派發狀態不確定",
+          "hint": "上一次派發可能已啟動執行資源，系統已鎖定自動重放。確認節點上沒有殘留容器或程序後，可在此重置並重新排隊。",
+          "action": "重置派發並重新排隊",
+          "done": "已清除派發快取並重新排隊",
+          "failed": "重置失敗，請稍後重試"
+        }
+      },
+      "results": {
+        "accessDenied": "無權讀取此類結果",
+        "notFound": "此任務的結果已不可用"
+      },
+      "artifacts": {
+        "declaredOutputs": "預期輸出產物",
+        "retryCollection": "重新收集",
+        "retrySubmitted": "已提交重新收集，稍後重新整理檢視結果",
+        "empty": "暫無產出物",
+        "loadFailed": "無法載入產出物，請重試",
+        "headers": {
+          "name": "名稱",
+          "type": "型別",
+          "size": "大小",
+          "hash": "雜湊",
+          "source": "來源",
+          "actions": "操作"
+        },
+        "types": {
+          "checkpoint": "Checkpoint",
+          "model": "模型",
+          "metric": "指標",
+          "log": "日誌",
+          "tensorboard": "TensorBoard",
+          "archive": "歸檔",
+          "other": "其他",
+          "unknown": "產出物"
+        },
+        "sources": {
+          "runner": "Runner",
+          "agent": "Agent",
+          "user": "使用者上傳",
+          "system": "系統",
+          "sdk": "SDK",
+          "unknown": "系統生成"
+        },
+        "objectVerified": "物件已驗證",
+        "objectMissing": "物件缺失"
+      },
+      "checkpoints": {
+        "empty": "暫無 Checkpoint",
+        "loadFailed": "無法載入 Checkpoint，請重試",
+        "headers": {
+          "step": "Step",
+          "metric": "指標",
+          "policy": "策略",
+          "object": "物件",
+          "mark": "標記"
+        },
+        "latest": "最新",
+        "best": "最佳",
+        "policies": {
+          "keep": "保留",
+          "latest_only": "僅保留最新",
+          "best_only": "僅保留最佳",
+          "ttl": "按時限保留",
+          "delete": "刪除",
+          "unknown": "保留策略"
+        }
+      },
+      "models": {
+        "empty": "暫無模型版本",
+        "loadFailed": "無法載入模型版本，請重試",
+        "headers": {
+          "version": "版本",
+          "status": "狀態",
+          "approval": "審批",
+          "createdAt": "建立時間"
+        },
+        "statuses": {
+          "draft": "草稿",
+          "pending_approval": "待審批",
+          "approved": "已批准",
+          "published": "已釋出",
+          "rejected": "已拒絕",
+          "archived": "已歸檔",
+          "unknown": "未知狀態"
+        },
+        "approvalStates": {
+          "not_required": "無需審批",
+          "pending": "待審批",
+          "approved": "已批准",
+          "rejected": "已拒絕",
+          "unknown": "審批狀態"
+        }
+      },
+      "clone": {
+        "title": "克隆訓練任務",
+        "entrypoint": "入口命令",
+        "gpuCount": "GPU 數量",
+        "priority": "優先順序",
+        "maxRuntimeSeconds": "最大執行時長（秒）",
+        "resumeCheckpoint": "從 Checkpoint 恢復（可選）",
+        "submit": "提交克隆",
+        "validation": {
+          "entrypoint": "請輸入不超過 500 個字元的入口命令",
+          "gpuCount": "GPU 數量須為 1–4096 的整數",
+          "priority": "優先順序須為 -1000–1000 的整數",
+          "runtime": "最大執行時長鬚為 0–604800 秒之間的整數",
+          "checkpoint": "請選擇當前任務可讀取的 Checkpoint，或清除選擇",
+          "source": "原任務的 GPU 約束不完整，請從實驗提交頁建立任務"
+        }
+      },
+      "stopDialog": {
+        "title": "停止訓練任務",
+        "description": "系統將向執行環境傳送停止訊號並釋放 GPU 資源。若程序未在超時時間內退出，將自動執行強制清理。",
+        "cpuDescription": "系統將向執行環境傳送停止訊號。若程序未在超時時間內退出，將自動執行強制清理。"
+      },
+      "archiveDialog": {
+        "title": "從實驗列表移除",
+        "description": "任務會從實驗預設列表中隱藏，但日誌、指標、產物、Checkpoint 和審計記錄仍會保留，可透過直接連結繼續檢視。"
+      },
+      "lineage": {
+        "retry": "第 {attempt} 次重試",
+        "clone": "克隆自歷史任務",
+        "original": "原始提交"
+      },
+      "duration": {
+        "lessThanOneSecond": "< 1 秒",
+        "seconds": "{seconds} 秒",
+        "minutesSeconds": "{minutes} 分 {seconds} 秒",
+        "minutes": "{minutes} 分",
+        "hoursMinutes": "{hours} 小時 {minutes} 分",
+        "hours": "{hours} 小時"
+      },
+      "steps": {
+        "queued": "排隊",
+        "allocating": "排程",
+        "dispatching": "派發",
+        "running": "執行",
+        "completed": "完成"
+      },
+      "confirm": {
+        "deleteArtifact": "確認刪除產出物「{name}」？此操作不可恢復。",
+        "cancel": "確認取消該訓練任務？執行中的任務將傳送停止訊號並釋放 GPU 資源。",
+        "resolveDiagnosis": "確認將診斷「{title}」標記為已處理？這隻會關閉當前提示，不會自動清理節點上的容器、程序或檔案。",
+        "replayCleanup": "確認重新清理執行環境？審批透過後將再次清理節點上的殘留容器、程序和臨時工作目錄。"
+      },
+      "messages": {
+        "cancelRequested": "已傳送停止請求",
+        "archived": "任務已從實驗預設列表移除",
+        "retryCreated": "已建立重試任務",
+        "cloneCreated": "已建立克隆任務",
+        "cancelFailed": "停止請求失敗，請重試",
+        "archiveFailed": "歸檔操作失敗，請重試",
+        "retryFailed": "無法確認重試結果，請重試",
+        "cloneFailed": "無法確認克隆結果，請重試",
+        "navigationFailed": "操作已完成，但無法開啟目標頁面",
+        "artifactDeleted": "已刪除產出物",
+        "artifactDeleteFailed": "刪除產出物失敗，請重試",
+        "artifactDownloadFailed": "無法下載產出物，請重試",
+        "checkpointMarkFailed": "Checkpoint 標記失敗，請重試",
+        "markedLatest": "已標記為最新 Checkpoint",
+        "markedBest": "已標記為最佳 Checkpoint",
+        "diagnosisResolved": "已標記為已處理",
+        "cleanupReplayPending": "重新清理請求已提交審批",
+        "cleanupReplayApprovalUnavailable": "審批服務暫不可用，診斷保持待處理",
+        "cleanupReplayRequested": "已發起環境重新清理",
+        "cleanupReplayRecorded": "重新清理請求已記錄",
+        "artifactMissing": "儲存物件缺失，請重新上傳或重新產生產物"
+      },
+      "resourceCharts": {
+        "interval": "取樣粒度",
+        "refresh": "重新整理",
+        "emptyRunning": "任務執行中，正在等待第一批資源取樣",
+        "emptyCpu": "該 CPU 任務暫無資源取樣，請確認任務已分配到節點且取樣未過保留期",
+        "empty": "該任務沒有可用的資源取樣，可能未在受管節點上執行或取樣資料已過保留期",
+        "errors": {
+          "loadFailed": "無法載入資源曲線，請重試"
+        },
+        "ranges": {
+          "1h": "近 1 小時",
+          "6h": "近 6 小時",
+          "24h": "近 24 小時",
+          "all": "全部"
+        },
+        "intervals": {
+          "1m": "1 分鐘",
+          "5m": "5 分鐘"
+        },
+        "precision": {
+          "process": "程序級歸因",
+          "container": "容器級歸因",
+          "node": "節點整機",
+          "none": "暫無資料"
+        },
+        "node": {
+          "title": "節點資源佔用",
+          "hint": "節點級取樣粒度受系統設定中的儲存間隔限制",
+          "cpu": "CPU 使用率",
+          "memory": "記憶體使用率",
+          "empty": "暫無節點資源取樣"
+        },
+        "task": {
+          "title": "任務資源佔用",
+          "cpu": "CPU 使用率",
+          "memory": "記憶體使用率",
+          "empty": "任務執行後出現容器/程序級取樣"
+        },
+        "accelerator": {
+          "title": "加速器佔用",
+          "utilization": "利用率",
+          "memory": "視訊記憶體使用率",
+          "empty": "暫無加速器取樣"
+        },
+        "degradedHint": "部分曲線暫時不可用：{segments}",
+        "degraded": {
+          "node_series": "節點資源佔用",
+          "accelerator_series": "加速器佔用",
+          "task_series": "任務資源佔用"
+        }
+      },
+      "failure": {
+        "title": "任務執行失敗",
+        "categoryLabel": "失敗類別",
+        "emptyFallback": "未採集到具體錯誤輸出，請檢視日誌排查（退出碼：{exitCode}）。",
+        "types": {
+          "process_exit": "訓練程序異常退出",
+          "oom": "記憶體或顯存不足",
+          "timeout": "執行逾時",
+          "dispatch_retry_exhausted": "派發重試耗盡",
+          "isolation_account_unavailable": "節點隔離帳戶不可用",
+          "entrypoint_missing": "入口腳本缺失",
+          "dependency_missing": "執行依賴缺失",
+          "unknown": "未知失敗類型",
+          "dispatch_prepare_failed": "派發準備失敗",
+          "disk_quota_unavailable": "節點磁碟配額不可用",
+          "disk_quota_conflict": "節點磁碟配額衝突",
+          "launch_argument_invalid": "啟動參數無效",
+          "user_cancelled": "使用者已取消"
+        }
+      }
+    },
+    "jobSubmit": {
+      "title": "提交訓練任務",
+      "subtitle": "選擇執行環境和計算資源。",
+      "breadcrumb": "訓練專案 / 實驗 / 提交訓練任務",
+      "breadcrumbAriaLabel": "訓練任務提交路徑",
+      "breadcrumbTrainingProjects": "訓練專案",
+      "breadcrumbSubmit": "提交訓練任務",
+      "selection": {
+        "environment": "環境",
+        "datasets": "資料集",
+        "pending": "待選擇",
+        "optional": "可選",
+        "versionCount": "{count} 個版本",
+        "edit": "修改",
+        "editEnvironment": "修改環境",
+        "editDatasets": "修改資料集"
+      },
+      "versionLabel": "v{version}",
+      "unnamedVersion": "未命名版本 {number}",
+      "sections": {
+        "environment": "環境",
+        "codeData": "程式碼 & 資料",
+        "resources": "資源與時限",
+        "resourceSelection": "選擇資源",
+        "runConfig": "執行配置",
+        "runConfigHint": "入口命令、優先順序和執行時限會隨任務規格一起提交。",
+        "runtimeSource": "執行來源",
+        "runtimeSourceHint": "固定環境、程式碼和資料版本，確保任務可復現。",
+        "resourcesHint": "容量來自當前線上節點和排程庫存。",
+        "advanced": "高階執行配置",
+        "advancedHint": "大多數任務無需修改；展開後可配置引數、環境變數和憑證引用。"
+      },
+      "fields": {
+        "envPreset": "環境預設",
+        "version": "環境版本",
+        "entrypoint": "入口命令",
+        "entrypointHint": "支援完整啟動命令；換行或反斜槓續行將在提交時自動摺疊為單條命令，附加鍵值對引數可在下方高階配置中補充。",
+        "secretRefs": "憑證引用",
+        "gpuCount": "GPU 數量",
+        "maxRuntime": "最大執行時長",
+        "priority": "優先順序",
+        "priorityHint": "僅影響同一排程佇列中的相對順序。",
+        "entrypointPlaceholder": "train.py",
+        "jobName": "任務名稱（可選）",
+        "jobNamePlaceholder": "留空自動生成"
+      },
+      "validation": {
+        "envPresetRequired": "請選擇環境預設",
+        "versionRequired": "請選擇版本",
+        "envPresetVersionRequired": "請選擇環境預設版本",
+        "entrypointRequired": "請輸入入口命令",
+        "gpuVendorRequired": "請選擇 GPU 廠商",
+        "cpuUnavailable": "沒有可排程 CPU 任務的線上節點",
+        "entrypointTooLong": "規範化後的入口命令不能超過 500 個字元",
+        "datasetRequired": "已選資料消費模板，請同時選擇資料集版本",
+        "capacityLoading": "正在讀取叢集資源，請稍候",
+        "capacityError": "無法讀取叢集資源，請稍後重試",
+        "blockedTitle": "還不能提交，請先完成："
+      },
+      "datasets": {
+        "title": "資料集版本（可選）",
+        "placeholder": "搜尋並選擇資料集版本",
+        "empty": "暫無資料集，可跳過此步",
+        "unnamedDataset": "未命名資料集",
+        "unnamedVersion": "未命名版本 {number}",
+        "profileArgsReadOnly": "啟動引數已由所選資料消費模板鎖定。",
+        "consumptionProfile": "資料消費模板（可選）",
+        "consumptionProfileHint": "命令和引數由所選模板設定，可在下方預覽。",
+        "entrypointPreview": "模板入口命令",
+        "argsPreview": "模板引數"
+      },
+      "advanced": {
+        "args": "啟動引數",
+        "envVars": "環境變數",
+        "argsSummary": "啟動引數 · {count} 項",
+        "envSummary": "環境變數 · {count} 項",
+        "argName": "引數",
+        "argValue": "值",
+        "envName": "變數名",
+        "envValue": "值",
+        "noArgs": "未配置啟動引數",
+        "noEnvVars": "未配置額外環境變數",
+        "argKeyPlaceholder": "--batch-size",
+        "argValuePlaceholder": "32",
+        "envKeyPlaceholder": "OMP_NUM_THREADS",
+        "envValuePlaceholder": "8"
+      },
+      "credentials": {
+        "summary": "憑證引用 · {count} 項",
+        "description": "憑證只以引用方式注入任務，頁面和任務規格不會讀取或顯示金鑰明文。",
+        "label": "專案憑證引用",
+        "placeholder": "搜尋專案憑證",
+        "empty": "專案內暫無可用憑證"
+      },
+      "resources": {
+        "modeTitle": "執行拓撲",
+        "singleNode": "單機",
+        "multiNode": "多機",
+        "singleNodeDescription": "排程器會在單臺機器上選擇滿足數量要求的 GPU。",
+        "multiNodeDescription": "面向 DDP 等分散式訓練，所選節點必須同時具備足夠空閒 GPU。",
+        "noCapacity": "當前沒有可排程的 GPU，請稍後重試或聯絡管理員。",
+        "unavailableSummary": "暫無可用 GPU",
+        "vendor": "GPU 廠商",
+        "manualNodes": "指定節點",
+        "nodes": "參與訓練的節點",
+        "cpuModel": "CPU 型號",
+        "cpuCount": "vCPU",
+        "ram": "記憶體",
+        "nodeGpuCount": "GPU 卡數",
+        "nodeGpuCountLabel": "{node} 的 GPU 卡數",
+        "nodeSelectionUnavailable": "請選擇滿足規格的節點。",
+        "distributedDockerRequired": "多節點任務需要 Docker 執行環境。",
+        "distributedNodeLimit": "分散式任務最多可選 8 個節點。",
+        "unsupportedCompute": "當前執行環境不支援 CPU 和記憶體限額。",
+        "invalidCompute": "請輸入 1 至 {cores} vCPU 和 1 至 {memory} GiB 記憶體。",
+        "computePerNode": "每節點規格",
+        "gpuModel": "GPU 型號",
+        "anyGpuModel": "不限型號",
+        "vendorHint": "選擇 GPU 廠商",
+        "vendorOption": "{vendor} · 可用 {count}",
+        "minMemory": "最低視訊記憶體 GiB（可選）",
+        "minMemoryHint": "留空表示不限制最低視訊記憶體",
+        "inventoryAria": "GPU 庫存",
+        "vendorInventory": "{vendor}：可用 {free} / 共 {total}",
+        "matchingFreeTotal": "滿足約束的可用 GPU",
+        "schedulerPlacementHint": "排程器會根據廠商、卡數、最低視訊記憶體和實際容量自動放置任務。",
+        "nodeCapacityAria": "節點容量",
+        "nodeCapacity": "節點容量",
+        "nodeCapacityHint": "僅展示當前線上節點的脫敏容量；提交時仍由排程器自動放置，不固定節點。",
+        "node": "節點",
+        "model": "GPU 型號",
+        "memory": "單卡視訊記憶體",
+        "memoryValue": "{count} GB",
+        "lowGpuMemoryHint": "所選 GPU 單卡視訊記憶體不超過 8 GiB。執行大型模型時可降低 batch 或影象尺寸，減少視訊記憶體不足。",
+        "unknownValue": "—",
+        "unnamedNode": "線上 GPU 節點",
+        "capacity": "空閒 / 總數",
+        "vendorCapacity": "{vendor} {free} / {total}",
+        "selectionUnavailable": "當前庫存不足以滿足所選 GPU 約束",
+        "gpuPerNode": "每臺節點 GPU 數",
+        "freeTotal": "叢集空閒",
+        "maxPerNode": "單機最多 {count} 張空閒卡",
+        "nodesHint": "至少選擇 2 臺節點，每臺節點分配相同數量的 GPU。",
+        "nodesRequired": "多機訓練至少選擇 2 臺可用節點",
+        "freeCards": "空閒 {count}",
+        "clusterSummary": "共 {nodes} 臺節點、每臺 {perNode} 張 GPU，總計 {total} 張 GPU。",
+        "capacitySummaryTitle": "容量摘要",
+        "capacitySummary": "可用 GPU",
+        "totalLabel": "總計",
+        "gpuCountOption": "{count} 張",
+        "kindLabel": "資源型別",
+        "gpuOption": "GPU",
+        "cpuOption": "CPU",
+        "cpuSummary": "CPU 任務 · 單節點執行槽（不佔用 GPU 裝置）",
+        "cpuNodesUnavailable": "沒有可排程 CPU 任務的線上節點，請稍後重試或聯絡管理員。",
+        "cpuCapacitySummary": "可用 CPU 節點",
+        "cpuUnavailableSummary": "暫無可排程 CPU 任務的線上節點",
+        "gpuDesc": "按廠商、卡數與視訊記憶體約束自動排程空閒 GPU 裝置",
+        "switchToCpu": "改用 CPU 執行",
+        "vendorPlaceholder": "選擇 GPU 廠商",
+        "minMemoryPlaceholder": "不限"
+      },
+      "summary": "{gpus} 張 GPU · 最長 {runtime}",
+      "submissionSummary": {
+        "title": "提交摘要",
+        "ariaLabel": "訓練任務提交摘要",
+        "ready": "可提交",
+        "incomplete": "待補全",
+        "reproducibility": "可復現來源",
+        "project": "專案",
+        "experiment": "實驗",
+        "credentials": "憑證引用",
+        "credentialCount": "{count} 項",
+        "resources": "資源檢查",
+        "gpuRequest": "{count} 張 · {vendor}",
+        "minMemoryValue": "{count} GiB",
+        "noMinMemory": "未限定",
+        "matchingCapacity": "約束可用",
+        "capacityValue": "{free} / {total} 可用",
+        "readyHint": "配置完整，可提交訓練任務。",
+        "cpuIncompleteHint": "請檢查環境、入口命令和節點可用性。",
+        "cpuCapacityValue": "{count} 臺節點可用",
+        "cpuNodesRequested": "需要 1 臺節點",
+        "cpuCapacityReadyHint": "任務將使用其中 1 臺節點。",
+        "cpuCapacityPendingHint": "當前沒有可執行 CPU 任務的節點。",
+        "incompleteHint": "請先補全環境和可用 GPU 約束。",
+        "capacityReady": "資源滿足",
+        "capacityPending": "排程檢查",
+        "capacityRequest": "{requested} / {free} 張空閒 GPU 將被請求",
+        "capacityUnavailable": "當前空閒 {free} 張 GPU",
+        "capacityReadyHint": "當前可用 GPU 滿足任務需求。",
+        "capacityPendingHint": "當前沒有單個節點滿足所選 GPU 規格。",
+        "capacityLoading": "正在讀取當前容量…",
+        "capacityProgressAria": "GPU 請求佔用當前空閒容量",
+        "cpuRequest": "CPU · 單節點",
+        "cpuKind": "資源型別"
+      },
+      "actions": {
+        "addArg": "新增引數",
+        "removeArg": "刪除引數",
+        "addEnvVar": "新增變數",
+        "removeEnvVar": "刪除變數",
+        "submit": "提交任務",
+        "closeSourceDetails": "收起執行來源詳情"
+      },
+      "budget": {
+        "estimated": "預估消耗",
+        "projectRemaining": "專案剩餘",
+        "userRemaining": "個人剩餘"
+      },
+      "retry": {
+        "infrastructure": "基礎設施失敗自動重試",
+        "maxAttempts": "最大重試次數",
+        "backoffSeconds": "重試間隔秒數"
+      },
+      "runtime": {
+        "oneHour": "1 小時",
+        "sixHours": "6 小時",
+        "twelveHours": "12 小時",
+        "oneDay": "24 小時",
+        "threeDays": "3 天",
+        "sevenDays": "7 天",
+        "unlimited": "不限",
+        "hours": "小時",
+        "days": "天",
+        "hourCount": "{count} 小時",
+        "dayCount": "{count} 天"
+      },
+      "priority": {
+        "normal": "普通",
+        "high": "高",
+        "urgent": "緊急"
+      },
+      "errors": {
+        "missingExperimentId": "實驗 ID 缺失",
+        "experimentLoadFailed": "無法載入實驗資訊: {message}",
+        "submitFailed": "提交失敗",
+        "referenceLoadFailed": "部分提交選項暫時無法載入，請重試。",
+        "referencePermissionDenied": "部分提交選項需要更高許可權，請聯絡管理員。"
+      },
+      "messages": {
+        "submitted": "任務已提交"
+      },
+      "summaryCpu": "CPU · 單節點 · 最長 {runtime}"
+    },
+    "experimentDetail": {
+      "notStarted": "未開始",
+      "eyebrow": "實驗",
+      "breadcrumbs": {
+        "ariaLabel": "實驗層級",
+        "projects": "訓練專案",
+        "experiment": "實驗"
+      },
+      "actions": {
+        "back": "返回",
+        "refresh": "重新整理",
+        "submitJob": "提交訓練任務",
+        "submitFirstJob": "提交第一個任務",
+        "deleteExperiment": "刪除實驗",
+        "compare": "更新對比",
+        "openRunTracking": "開啟實驗記錄"
+      },
+      "tabs": {
+        "overview": "概覽",
+        "jobs": "訓練任務",
+        "tracking": "實驗記錄",
+        "reports": "報告"
+      },
+      "status": {
+        "pending": "未開始",
+        "running": "進行中",
+        "completed": "已完成",
+        "failed": "失敗或已取消",
+        "attention": "存在異常任務"
+      },
+      "overview": {
+        "recentJobs": "最近訓練任務",
+        "viewAllJobs": "檢視全部任務",
+        "noJobs": "尚無訓練任務",
+        "activity": "最新動態",
+        "viewAll": "檢視全部",
+        "noActivity": "任務產生後將在此顯示狀態變化。",
+        "gpuFallback": "GPU",
+        "minimumMemory": "≥ {memory} GB",
+        "headers": {
+          "task": "任務名稱",
+          "gpu": "GPU 請求",
+          "entrypoint": "入口",
+          "envPreset": "環境預設",
+          "envShort": "環境",
+          "dataset": "資料集版本",
+          "datasetShort": "資料集",
+          "gpuShort": "GPU",
+          "started": "開始時間",
+          "updated": "最近更新",
+          "time": "時間"
+        },
+        "resourceConfigured": {
+          "env": "已配置",
+          "dataset": "{count} 個資料集版本"
+        },
+        "metrics": {
+          "ariaLabel": "實驗任務統計",
+          "total": "總任務數",
+          "active": "進行中",
+          "completed": "已完成",
+          "failed": "失敗/取消"
+        },
+        "jobReadUnavailable": "當前賬號無權讀取訓練任務，因此不顯示任務統計、狀態和動態。",
+        "diagnosisAvailable": "診斷可用",
+        "diagnosisAvailableCount": "診斷可用 · {count} 項"
+      },
+      "reports": {
+        "title": "實驗報告",
+        "description": "檢視和管理基於實驗與執行記錄生成的報告。",
+        "open": "開啟報告工作區",
+        "listTitle": "本實驗報告",
+        "count": "{count} 份",
+        "emptyTitle": "還沒有實驗報告",
+        "emptyDescription": "基於當前實驗的執行記錄和指標生成快照報告，可直接在此預覽或匯出 Markdown。",
+        "exportMarkdown": "匯出 Markdown",
+        "noPreview": "選擇上方報告即可檢視詳細內容",
+        "deleted": "報告已刪除"
+      },
+      "meta": {
+        "gitRepo": "Git 倉庫",
+        "gitCommit": "Git Commit",
+        "owner": "所有者",
+        "createdBy": "建立者",
+        "createdAt": "建立時間"
+      },
+      "analysis": {
+        "title": "實驗分析",
+        "metricFilter": "指標過濾",
+        "metricFilterPlaceholder": "例如 loss,accuracy",
+        "selectedCount": "已選擇 {count}/{max} 個任務",
+        "selectedHint": "在下方勾選需要對比的任務，或在「訓練任務」列表勾選後跳轉對比（最多 {max} 個）",
+        "pickerTitle": "選擇對比任務",
+        "pickerSearchPlaceholder": "篩選任務名或狀態",
+        "selectRecent": "一鍵選擇最近任務",
+        "clearSelection": "清空",
+        "goToJobsTab": "前往任務列表",
+        "pickerEmpty": "當前實驗暫無訓練任務，提交任務後即可在此對比指標曲線。",
+        "compareSelectedJobs": "去對比已選 ({count})",
+        "compareReadyHint": "已選 {count} 個任務，點選下方按鈕生成對比分析。",
+        "compareHint": "按已勾選任務重新生成排行、曲線、差異和 Checkpoint 建議",
+        "loading": "分析中...",
+        "emptyHint": "選擇任務後生成指標曲線、引數差異和最佳 checkpoint 建議",
+        "bestJobs": "最佳任務",
+        "lowerBetter": "越低越好",
+        "higherBetter": "越高越好",
+        "noRankings": "暫無可排名指標",
+        "anomalies": "異常標記",
+        "noAnomalies": "暫無異常",
+        "metricCurves": "指標曲線",
+        "pointCount": "{count} 個取樣點",
+        "noMetricPoints": "該指標暫無可繪製的數值樣本",
+        "noMetricCurves": "暫無指標曲線",
+        "diffFields": "差異欄位",
+        "noDiffs": "所選任務關鍵引數一致",
+        "checkpointRecommendations": "Checkpoint 推薦",
+        "checkpointStep": "step {step}",
+        "bestCheckpoint": "最佳",
+        "latestCheckpoint": "最新",
+        "metricRange": "範圍 {min} - {max}",
+        "field": "欄位",
+        "job": "任務",
+        "checkpoint": "Checkpoint",
+        "metric": "指標",
+        "object": "檔案",
+        "openCheckpoint": "開啟任務 Checkpoint",
+        "jobLabel": "任務 {number} · {name}",
+        "anomalyTypes": {
+          "noMetrics": "無指標資料",
+          "failedJob": "任務失敗",
+          "missingCheckpoint": "無 Checkpoint",
+          "unknown": "其他異常"
+        },
+        "anomalyDescriptions": {
+          "noMetrics": "任務沒有可用於對比的指標取樣，可能尚未上報或訓練提前結束。",
+          "failedJob": "任務以失敗狀態結束，開啟任務詳情可檢視退出原因、日誌和診斷。",
+          "missingCheckpoint": "任務尚未登記可恢復的 Checkpoint。",
+          "unknown": "開啟任務詳情檢視該異常的上下文。"
+        },
+        "diffLabels": {
+          "entrypoint": "入口命令",
+          "args": "啟動引數",
+          "gpuRequest": "GPU 請求",
+          "envVersion": "環境版本",
+          "datasets": "資料集版本",
+          "commit": "程式碼提交",
+          "commitConfigured": "已記錄提交",
+          "envVersionConfigured": "已配置環境版本",
+          "datasetsConfigured": "已配置 {count} 個資料集版本",
+          "notConfigured": "未配置",
+          "unknown": "其他配置項",
+          "argsConfigured": "已配置啟動引數",
+          "gpuRequestConfigured": "已配置 GPU 約束",
+          "imageConfigured": "已配置執行映象",
+          "configured": "已配置",
+          "paramField": "引數 · {key}",
+          "runnerDocker": "Docker",
+          "runnerVenv": "Python venv",
+          "runnerUnknown": "執行器",
+          "image": "映象摘要",
+          "runner": "執行器",
+          "runtime": "最大執行時長"
+        },
+        "jobReadUnavailable": "需要訓練任務讀取許可權才能比較任務指標。",
+        "loadFailed": "實驗分析載入失敗，請重試"
+      },
+      "jobs": {
+        "title": "訓練任務",
+        "count": "{count} 個",
+        "filteredCount": "{visible}/{total} 個",
+        "search": "搜尋任務",
+        "searchPlaceholder": "入口、狀態或提交人",
+        "fallbackName": "未命名訓練任務",
+        "empty": "還沒有訓練任務",
+        "headers": {
+          "state": "狀態",
+          "submittedBy": "提交人",
+          "estimatedGpuHours": "預估 GPU·h",
+          "submittedAt": "提交時間",
+          "actions": "操作",
+          "task": "任務"
+        },
+        "actions": {
+          "open": "檢視詳情",
+          "archive": "從列表移除"
+        },
+        "archiveDialog": {
+          "title": "從實驗列表移除任務",
+          "description": "僅隱藏任務記錄，日誌、指標、產物和審計仍會保留。"
+        },
+        "messages": {
+          "archived": "任務已從實驗預設列表移除"
+        },
+        "compareSelection": "納入對比",
+        "selectForComparison": "選擇 {name} 進行對比"
+      },
+      "confirm": {
+        "delete": "確定刪除實驗 \"{name}\"？此操作不可恢復。"
+      },
+      "messages": {
+        "deleted": "實驗已刪除",
+        "deleteSubmitted": "刪除請求已提交（{state}）"
+      },
+      "errors": {
+        "forbidden": "當前賬號無權訪問此實驗",
+        "notFound": "實驗不存在或已被刪除",
+        "serviceUnavailable": "訓練服務暫時不可用，請稍後重試",
+        "actionFailed": "操作失敗，請稍後重試",
+        "loadFailed": "實驗載入失敗，請重試"
+      }
+    },
+    "datasetList": {
+      "title": "資料集",
+      "subtitle": "管理訓練資料版本與治理狀態。",
+      "searchPlaceholder": "搜尋資料集名稱...",
+      "actions": {
+        "resumeUpload": "繼續上傳",
+        "refresh": "重新整理",
+        "upload": "上傳資料",
+        "create": "新建資料集",
+        "import": "從外部匯入",
+        "more": "更多操作",
+        "viewDetail": "檢視詳情",
+        "browseFiles": "瀏覽檔案",
+        "compareVersions": "版本對比",
+        "governance": "資料治理",
+        "newVersion": "上傳新版本",
+        "copyVersionId": "複製最新版本 ID",
+        "delete": "刪除",
+        "clearFilters": "清除篩選",
+        "filters": "篩選"
+      },
+      "headers": {
+        "name": "名稱",
+        "status": "狀態",
+        "createdAt": "建立時間",
+        "defaultBranch": "預設分支",
+        "latestVersion": "最新版本",
+        "dataVolume": "資料量",
+        "governance": "資料結構 / 統計",
+        "quality": "質量狀態",
+        "referencedJobs": "被任務引用",
+        "updatedAt": "最近更新"
+      },
+      "filters": {
+        "status": "狀態",
+        "governance": "治理狀態",
+        "recent": "最近更新",
+        "all": "全部狀態",
+        "allGovernance": "全部治理狀態",
+        "allRecent": "全部時間",
+        "recent24h": "最近 24 小時",
+        "recent7d": "最近 7 天",
+        "recent30d": "最近 30 天"
+      },
+      "status": {
+        "archived": "已歸檔",
+        "available": "可用",
+        "indexing": "索引中"
+      },
+      "governance": {
+        "schema": "資料結構",
+        "profile": "資料統計",
+        "passed": "質量透過",
+        "attention": "需要關注",
+        "pending": "待檢查",
+        "unconfigured": "未配置",
+        "unavailable": "不可用"
+      },
+      "units": {
+        "versions": "個版本",
+        "files": "個檔案"
+      },
+      "tooltips": {
+        "resourceExplorer": "資源管理器",
+        "newVersion": "新增新版本",
+        "delete": "刪除資料集",
+        "copyLatestVersion": "複製最新版本 ID",
+        "collapseVersions": "收起版本歷史",
+        "expandVersions": "展開版本歷史"
+      },
+      "empty": {
+        "noMatchTitle": "未找到匹配的資料集",
+        "noMatchText": "嘗試更換關鍵詞重新搜尋",
+        "noDataTitle": "還沒有資料集",
+        "noDataText": "資料集承載訓練所需的資料，可以透過 SFTP / Git / Web 上傳"
+      },
+      "recentActivity": {
+        "title": "最近動態",
+        "source": "按資料集更新時間排序",
+        "updated": "資料集已更新",
+        "emptyTitle": "暫無最近動態",
+        "emptyText": "資料集建立或更新後會顯示在這裡。"
+      },
+      "errors": {
+        "load": "資料集載入失敗，請稍後重試。",
+        "forbidden": "無權訪問該專案的資料集。"
+      },
+      "confirm": {
+        "delete": "刪除資料集 \"{name}\" 需要審批，確認提交？"
+      },
+      "messages": {
+        "uploaded": "資料集已上傳",
+        "deleted": "資料集已刪除",
+        "deleteSubmitted": "刪除請求已提交",
+        "versionIdCopied": "已複製最新版本 ID",
+        "copyFailed": "無法複製版本 ID，請重試",
+        "deleteFailed": "提交刪除請求失敗，請重試",
+        "indexDelayed": "檔案索引尚未完成，請重新整理重試",
+        "imported": "匯入完成，共 {count} 個檔案",
+        "importStarted": "匯入任務已提交，下載完成後會出現在列表中（共 {count} 個檔案）"
+      },
+      "importJobs": {
+        "title": "匯入任務",
+        "empty": "還沒有匯入任務",
+        "cancel": "取消",
+        "cancelFailed": "取消失敗，請重試",
+        "loadFailed": "匯入任務載入失敗",
+        "filesUnit": "個檔案",
+        "commit": "提交",
+        "states": {
+          "queued": "排隊中",
+          "running": "下載中",
+          "completed": "已完成",
+          "failed": "失敗",
+          "cancelled": "已取消"
+        },
+        "resultCount": "共 {total} 個檔案，已處理 {done} 個",
+        "progress": "{done} / {total} 個檔案",
+        "intoDataset": "已生成資料集",
+        "resubmit": "重新提交",
+        "resubmitFailed": "重新提交失敗，請重試"
+      },
+      "import": {
+        "title": "從外部匯入資料集",
+        "submit": "開始匯入",
+        "running": "正在匯入，請保持頁面開啟…",
+        "providers": {
+          "hf": "HuggingFace",
+          "modelscope": "ModelScope"
+        },
+        "fields": {
+          "repoId": "遠端倉庫",
+          "datasetName": "平臺資料集名稱",
+          "versionLabel": "版本號（可選）",
+          "branch": "分支 / 標籤",
+          "commit": "提交（可選）"
+        },
+        "placeholders": {
+          "hf": "例如 squad 或 stanfordnlp/imdb",
+          "modelscope": "例如 modelscope/clue"
+        },
+        "hints": {
+          "hf": "HuggingFace 資料集 ID；單段寫法表示官方組織下的資料集",
+          "modelscope": "ModelScope 資料集 ID，格式為 組織/名稱",
+          "datasetName": "留空使用遠端倉庫名",
+          "branchPick": "選擇分支或標籤；留空使用預設分支",
+          "branch": "留空使用遠端預設分支，也可手填",
+          "commitPick": "選擇具體提交可固定內容；留空取分支最新",
+          "commit": "留空取分支最新；也可手填完整 SHA"
+        },
+        "validation": {
+          "repoRequired": "請填寫遠端倉庫",
+          "repoInvalid": "倉庫標識只能包含字母、數字、點、橫線和下劃線",
+          "projectMissing": "缺少專案上下文，無法匯入"
+        },
+        "errors": {
+          "failed": "匯入失敗",
+          "stalled": "匯入長時間沒有進展。可以使用相同的來源和名稱重新提交。"
+        }
+      },
+      "sort": {
+        "label": "排序",
+        "updatedAt": "最近更新",
+        "versionCount": "最多版本",
+        "sizeBytes": "體積最大",
+        "referencedJobs": "最多引用",
+        "name": "名稱 A-Z"
+      },
+      "viewModes": {
+        "cards": "Hub 卡片",
+        "table": "列表檢視"
+      }
+    },
+    "datasetDetail": {
+      "title": "資料集詳情",
+      "breadcrumbAria": "當前位置",
+      "breadcrumb": {
+        "project": "訓練專案",
+        "dataset": "資料集"
+      },
+      "latestVersion": "最新版本",
+      "loading": "正在載入資料集詳情...",
+      "actions": {
+        "uploadData": "上傳資料",
+        "uploadVersion": "上傳版本",
+        "uploadFirstVersion": "上傳首個版本",
+        "merge": "合併",
+        "mergeDisabledHint": "至少需要兩個分支且已有版本才能合併",
+        "more": "更多",
+        "browseFiles": "檢視檔案",
+        "viewAllFiles": "檢視全部檔案",
+        "viewLineage": "檢視關聯",
+        "governance": "資料治理",
+        "copyVersionId": "複製最新版本 ID",
+        "copiedVersionId": "已複製最新版本 ID",
+        "copiedDatasetId": "已複製資料集 ID"
+      },
+      "tabs": {
+        "overview": "概覽",
+        "versions": "分支與版本",
+        "schema": "資料結構",
+        "profile": "資料統計",
+        "quality": "質量",
+        "slices": "資料切片",
+        "governance": "資料治理",
+        "tags": "標籤",
+        "files": "檔案與預覽",
+        "configs": "配置與切分"
+      },
+      "stats": {
+        "noVersion": "暫無版本",
+        "fileCount": "檔案數",
+        "totalSize": "版本總大小",
+        "sampleCount": "樣本數",
+        "sampleCountUnavailable": "未統計",
+        "sampleCountUnavailableHint": "需要完成資料畫像",
+        "sampleCountUploadHint": "上傳版本後統計",
+        "sampleCountUnit": "個樣本"
+      },
+      "overview": {
+        "emptyTitle": "當前資料集還沒有版本",
+        "emptyDescription": "上傳檔案或目錄建立首個不可變版本後，即可瀏覽檔案、統計樣本並配置質量規則。",
+        "filesTitle": "檔案瀏覽",
+        "fileUnit": "個已索引檔案",
+        "binary": "二進位制檔案",
+        "loadingFiles": "正在載入檔案索引...",
+        "noFiles": "當前版本暫無檔案索引",
+        "versionsSubtitle": "資料版本及內容校驗雜湊。",
+        "tagsSubtitle": "用於標記可複用的資料集版本。",
+        "totalSize": "版本總大小 {size}"
+      },
+      "sections": {
+        "versions": "版本",
+        "tags": "標籤",
+        "governance": "資料治理"
+      },
+      "fields": {
+        "branch": "分支",
+        "version": "版本"
+      },
+      "governance": {
+        "needVersion": "請選擇一個資料集版本後檢視治理詳情"
+      },
+      "errors": {
+        "loadFailed": "資料集詳情載入失敗，請稍後重試",
+        "forbidden": "無權訪問該資料集。",
+        "filesLoadFailed": "檔案索引載入失敗，請重試",
+        "versionsLoadFailed": "版本歷史載入失敗，請重試",
+        "retry": "重試"
+      },
+      "card": {
+        "title": "Dataset Card / 資料說明",
+        "loadingReadme": "正在載入說明文件...",
+        "emptyReadme": "該 README 檔案為空",
+        "noReadmeHint": "當前版本未包含 README.md。在資料目錄根路徑新增 README.md（支援 Hugging Face YAML 後設資料頭與 Markdown）後，將自動展示在此處。",
+        "openFile": "開啟檔案",
+        "copyCode": "複製程式碼",
+        "copyMarkdown": "複製內容"
+      },
+      "files": {
+        "goToFile": "跳轉到檔案 / 按路徑篩選...",
+        "openStandalone": "獨立瀏覽器",
+        "commitCount": "{count} 個版本",
+        "noVersion": "當前分支尚未包含版本，上傳首個版本後即可在此瀏覽與預覽資料檔案。",
+        "noSearchMatch": "當前篩選條件下未找到匹配檔案",
+        "backToFolder": "返回目錄"
+      },
+      "sidebar": {
+        "about": "關於此資料集",
+        "useDataset": "在訓練中使用",
+        "copySnippet": "複製",
+        "manageRefs": "管理"
+      },
+      "configs": {
+        "title": "配置與切分",
+        "newConfig": "新建配置",
+        "newSplit": "新增切分",
+        "empty": "還沒有配置。配置用於把同一資料集拆成 train / validation / test 等切分，訓練時按配置選擇。",
+        "noSplits": "該配置還沒有切分",
+        "defaultSplit": "預設 {name}",
+        "sampleCount": "{count} 條樣本",
+        "deleteTitle": "刪除配置",
+        "deleteBody": "將刪除配置「{name}」及其全部切分。已提交的訓練任務不受影響。",
+        "overwriteConfigTitle": "配置已存在",
+        "overwriteConfigBody": "已存在同名配置「{name}」（預設切分：{split}）。儲存將更新該配置的預設切分設定，繼續嗎？",
+        "overwriteSplitTitle": "切分已存在",
+        "overwriteSplitBody": "配置「{config}」下已存在同名切分「{name}」（當前：{summary}）。儲存將覆蓋其版本繫結與路徑模式，繼續嗎？",
+        "fields": {
+          "name": "配置名",
+          "defaultSplit": "預設切分（可選）",
+          "splitName": "切分名",
+          "version": "匹配檔案來自哪個版本",
+          "patterns": "路徑字首或通配模式"
+        },
+        "hints": {
+          "defaultSplit": "訓練時未指定切分則使用該切分",
+          "splitName": "常用：train、validation、test",
+          "version": "切分需要繫結具體版本，因為目錄結構會隨版本變化",
+          "patterns": "例如 train/ 或 images/*.jpg；回車新增多條"
+        },
+        "validation": {
+          "required": "必填"
+        },
+        "errors": {
+          "load": "配置載入失敗",
+          "save": "儲存失敗",
+          "delete": "刪除失敗"
+        }
+      },
+      "refs": {
+        "branchesTitle": "分支",
+        "newBranch": "新建分支",
+        "branchName": "分支名稱",
+        "baseVersion": "基於版本",
+        "defaultBranch": "預設",
+        "locked": "已鎖定",
+        "lock": "鎖定",
+        "unlock": "解鎖",
+        "browseBranch": "瀏覽分支",
+        "noBranches": "暫無分支記錄",
+        "branchCreated": "分支已建立",
+        "branchLocked": "分支已鎖定",
+        "branchUnlocked": "分支已解鎖",
+        "deleteBranchTitle": "刪除分支",
+        "deleteBranchConfirm": "確認刪除分支 “{name}”？不可恢復，版本事實本身保留。",
+        "branchDeleted": "分支已刪除",
+        "newTag": "新建標籤",
+        "tagName": "標籤名稱",
+        "targetVersion": "目標版本",
+        "tagMessage": "說明",
+        "lockTag": "鎖定標籤（防止誤刪）",
+        "tagCreated": "標籤已建立",
+        "deleteTagTitle": "刪除標籤",
+        "deleteTagConfirm": "確認刪除標籤 “{name}”？",
+        "tagDeleted": "標籤已刪除",
+        "deletePendingApproval": "刪除已提交審批，批准後將自動執行。",
+        "headVersion": "最新提交"
+      }
+    },
+    "datasetVersionHistory": {
+      "ariaLabel": "版本歷史",
+      "title": "版本歷史",
+      "loading": "正在載入版本...",
+      "empty": "此資料集還沒有版本",
+      "headers": {
+        "version": "版本",
+        "createdAt": "建立時間",
+        "createdBy": "建立者",
+        "fileCount": "檔案數",
+        "actions": "操作",
+        "sampleCount": "樣本數"
+      },
+      "latest": "最新",
+      "actions": {
+        "browseFiles": "瀏覽檔案",
+        "compare": "對比"
+      },
+      "compareDisabledHint": "至少需要兩個版本才能對比",
+      "viewAll": "檢視全部版本",
+      "sampleCountUnavailable": "未統計"
+    },
+    "datasetResourceExplorer": {
+      "entryCount": "共 {count} 項",
+      "title": "資料集資源管理器",
+      "datasetFallback": "資料集",
+      "fileCount": "{count} 個檔案",
+      "breadcrumb": {
+        "datasets": "資料集"
+      },
+      "fields": {
+        "branch": "分支",
+        "version": "版本"
+      },
+      "unnamedVersion": "未命名版本",
+      "actions": {
+        "download": "下載",
+        "openWindow": "在新視窗檢視",
+        "copyPath": "複製路徑",
+        "backToDetail": "返回資料集詳情",
+        "refresh": "重新整理",
+        "parentDirectory": "上級目錄",
+        "parentDirectoryShort": "..",
+        "desktopPreview": "檔案詳情",
+        "closePreview": "關閉檔案詳情",
+        "mobilePreview": "檔案詳情"
+      },
+      "sections": {
+        "tree": "目錄",
+        "files": "檔案",
+        "preview": "檔案詳情"
+      },
+      "table": {
+        "ariaLabel": "當前目錄檔案",
+        "name": "名稱",
+        "type": "型別",
+        "size": "大小",
+        "indexedAt": "索引時間"
+      },
+      "search": "搜尋當前版本檔案",
+      "folder": "資料夾",
+      "loading": "正在載入檔案...",
+      "empty": {
+        "selectFile": "從左側目錄或檔案列表選擇檔案",
+        "files": "當前版本暫無可瀏覽檔案"
+      },
+      "metadata": {
+        "path": "路徑",
+        "type": "MIME",
+        "size": "大小",
+        "sha256": "SHA-256",
+        "indexedAt": "索引時間",
+        "symlink": "連結",
+        "yes": "是",
+        "no": "否",
+        "unknownMime": "application/octet-stream",
+        "binary": "二進位制檔案"
+      },
+      "messages": {
+        "pathCopied": "已複製檔案路徑"
+      },
+      "errors": {
+        "loadFailed": "檔案索引載入失敗，請稍後重試",
+        "copyFailed": "無法複製檔案路徑，請重試"
+      },
+      "versionFallback": "未命名版本"
+    },
+    "datasetBranchSelector": {
+      "label": "分支",
+      "empty": "暫無分支（預設直接提交）",
+      "defaultHead": "預設主線"
+    },
+    "datasetFileTree": {
+      "parentDirectory": "上一級",
+      "loading": "載入檔案列表...",
+      "summary": "{count} 個檔案，共 {size}",
+      "empty": {
+        "currentDir": "當前目錄暫無檔案",
+        "root": "暫無檔案，或索引仍在後臺生成"
+      },
+      "item": {
+        "folder": "資料夾",
+        "imagePreview": "{size} · 圖片預覽：點選檔案"
+      },
+      "errors": {
+        "loadFailed": "檔案索引載入失敗，請重試。"
+      }
+    },
+    "datasetTags": {
+      "empty": "暫無標籤"
+    },
+    "datasetMerge": {
+      "title": "合併資料集分支",
+      "description": "分支合併會在後端完成衝突校驗，並生成新的資料集版本。",
+      "fields": {
+        "sourceBranch": "來源分支",
+        "targetBranch": "目標分支",
+        "version": "新版本號",
+        "allowConflicts": "允許衝突時以來源分支覆蓋目標分支"
+      },
+      "hints": {
+        "version": "合併成功後在目標分支建立的新資料集版本號"
+      },
+      "actions": {
+        "merge": "合併"
+      },
+      "validation": {
+        "branchRequired": "請選擇來源分支和目標分支",
+        "branchDifferent": "來源分支和目標分支不能相同",
+        "versionRequired": "新版本號必填"
+      },
+      "messages": {
+        "merged": "資料集分支已合併"
+      }
+    },
+    "datasetFileViewer": {
+      "textTruncated": "僅預覽前 256 KiB，下載可檢視完整檔案",
+      "loading": "載入檔案內容...",
+      "binaryUnavailable": "無法預覽此檔案（二進位制格式）",
+      "actions": {
+        "download": "下載",
+        "downloadFile": "下載檔案",
+        "copyContent": "複製內容"
+      },
+      "errors": {
+        "imageLoadFailed": "圖片載入失敗",
+        "tooLargeOrUnindexed": "檔案過大或尚未索引，無法線上預覽",
+        "unavailable": "檔案內容不可用",
+        "pluginUnavailable": "儲存服務暫不可用",
+        "notFound": "檔案未找到或不可用",
+        "forbidden": "沒有許可權訪問此檔案",
+        "s3Forbidden": "物件儲存拒絕訪問，請稍後重試",
+        "s3NotFound": "檔案不存在或訪問連結已過期",
+        "loadFailed": "載入檔案失敗",
+        "s3RequestFailed": "讀取儲存檔案失敗"
+      },
+      "modes": {
+        "preview": "預覽",
+        "raw": "原始碼",
+        "table": "表格"
+      },
+      "tabular": {
+        "summary": "{rows} 行 · {cols} 列",
+        "truncated": "僅展示前 {rows} 行、前 {cols} 列樣例"
+      }
+    },
+    "datasetVersions": {
+      "title": "版本歷史 ({count})",
+      "loading": "正在載入版本資料...",
+      "empty": "此資料集還沒有版本資料",
+      "headers": {
+        "version": "版本",
+        "branch": "分支",
+        "size": "大小",
+        "fileCount": "檔案數",
+        "contentHash": "內容雜湊",
+        "createdAt": "建立時間",
+        "createdBy": "建立者",
+        "actions": "操作"
+      },
+      "tooltips": {
+        "copyHash": "複製完整 Hash",
+        "browseFiles": "瀏覽檔案",
+        "compare": "版本對比",
+        "compareDisabled": "至少需要兩個版本才能對比",
+        "delete": "刪除版本"
+      },
+      "dialogs": {
+        "browseTitle": "檔案瀏覽 - {version}",
+        "compareTitle": "版本對比"
+      },
+      "confirm": {
+        "delete": "刪除版本 \"{version}\" 需要審批，確認提交？"
+      },
+      "messages": {
+        "deleted": "版本已刪除",
+        "deleteSubmitted": "刪除請求已提交",
+        "hashCopied": "已複製 Hash 到剪貼簿"
+      },
+      "errors": {
+        "loadFailed": "版本列表載入失敗，請重試。"
+      }
+    },
+    "datasetCompare": {
+      "title": "版本對比",
+      "loading": "正在讀取資料集…",
+      "loadFailed": "資料集讀取失敗。",
+      "loadFailedForbidden": "無權訪問該資料集。"
+    },
+    "datasetVersionDiff": {
+      "fields": {
+        "baseVersion": "基準版本 (base)",
+        "compareVersion": "對比版本 (compare)"
+      },
+      "actions": {
+        "compare": "對比"
+      },
+      "summary": {
+        "added": "新增",
+        "removed": "刪除",
+        "modified": "修改",
+        "unchanged": "不變"
+      },
+      "empty": {
+        "selectFile": "選擇左側檔案檢視 diff",
+        "selectVersions": "選擇兩個版本並點選“對比”"
+      },
+      "messages": {
+        "fileRemoved": "檔案已在新版本中刪除",
+        "fileAdded": "新增檔案",
+        "noDiff": "(無差異)"
+      },
+      "loading": {
+        "diff": "載入 diff...",
+        "compare": "正在對比..."
+      },
+      "labels": {
+        "hashCompare": "Hash 對比"
+      },
+      "changeLabels": {
+        "added": "新增 · {size}",
+        "removed": "刪除 · {size}",
+        "modified": "修改 · {fromSize} -> {toSize}"
+      },
+      "errors": {
+        "missingHash": "缺少檔案雜湊，無法生成 diff",
+        "binary": "二進位制檔案，無法生成行級 diff",
+        "tooLarge": "檔案過大，無法生成行級 diff",
+        "unavailable": "無法生成 diff",
+        "loadFailed": "載入 diff 失敗"
+      },
+      "versionFallback": "未命名版本"
+    },
+    "envPresetList": {
+      "eyebrow": "訓練資源",
+      "breadcrumbAria": "當前位置",
+      "title": "環境預設",
+      "subtitle": "管理訓練任務使用的執行環境版本。",
+      "actions": {
+        "refresh": "重新整理",
+        "create": "新建預設",
+        "newVersion": "新版本",
+        "more": "更多預設操作",
+        "delete": "刪除",
+        "resetFilters": "重置",
+        "search": "搜尋",
+        "openFilters": "開啟篩選",
+        "filter": "篩選",
+        "collapseDetails": "收起詳情",
+        "expandDetails": "展開詳情"
+      },
+      "headers": {
+        "name": "名稱",
+        "presetName": "預設名稱",
+        "latestVersion": "最新版本",
+        "versionCount": "版本數",
+        "status": "狀態",
+        "updatedAt": "更新時間",
+        "actions": "操作",
+        "cuda": "CUDA",
+        "python": "Python",
+        "jobCount": "引用任務",
+        "framework": "框架",
+        "imageSource": "映象來源",
+        "imageSourceReadable": "映象來源（可讀）"
+      },
+      "status": {
+        "archived": "已歸檔",
+        "available": "可用"
+      },
+      "filters": {
+        "searchLabel": "搜尋環境預設",
+        "searchPlaceholder": "按預設名稱搜尋",
+        "frameworkLabel": "框架",
+        "frameworkAll": "全部框架",
+        "statusLabel": "狀態",
+        "status": {
+          "all": "全部狀態",
+          "available": "可用",
+          "archived": "已歸檔"
+        },
+        "mobileTitle": "篩選環境預設"
+      },
+      "references": "{count} 個引用",
+      "empty": {
+        "title": "還沒有環境預設",
+        "description": "環境預設描述訓練所需的執行環境（Docker 映象或 venv 包列表）。",
+        "filteredTitle": "沒有匹配的環境預設",
+        "filteredDescription": "請調整搜尋條件或重置篩選。"
+      },
+      "pagination": {
+        "pageSummary": "第 {page} / {maxPage} 頁",
+        "aria": "環境預設分頁"
+      },
+      "errors": {
+        "load": "環境預設載入失敗，請稍後重試。",
+        "linkUnavailable": "連結中的環境預設無法在當前專案中驗證，請從列表重新選擇。"
+      },
+      "confirm": {
+        "delete": "刪除環境預設 \"{name}\" 需要審批，確認提交？"
+      },
+      "messages": {
+        "saved": "環境預設已儲存",
+        "deleted": "環境預設已刪除",
+        "deleteSubmitted": "刪除請求已提交",
+        "deleteFailed": "提交刪除請求失敗，請重試"
+      },
+      "kind": {
+        "docker": "Docker 映象",
+        "venv": "Python venv"
+      },
+      "imageSources": {
+        "manual": "手動上傳",
+        "publicPull": "公網拉取",
+        "dockerPush": "Docker Push",
+        "dockerBuild": "Docker Build"
+      }
+    },
+    "envPresetEdit": {
+      "title": {
+        "create": "新建環境預設",
+        "newVersion": "新版本 - {name}"
+      },
+      "subtitle": {
+        "create": "配置訓練執行環境和預設依賴",
+        "newVersion": "為當前環境預設追加新的執行環境版本"
+      },
+      "currentPreset": "當前環境預設",
+      "fields": {
+        "name": "預設名稱",
+        "preset": "環境預設",
+        "kind": "執行環境型別",
+        "containerImageManager": "容器映象管理",
+        "dockerImage": "Docker 映象引用",
+        "runtime": "執行時",
+        "framework": "訓練框架",
+        "description": "版本說明",
+        "environmentVariableNames": "環境變數名稱",
+        "pythonVersion": "Python 版本",
+        "architecture": "目標架構",
+        "platform": "目標平臺",
+        "cudaVersion": "CUDA 版本",
+        "uploadRequirements": "上傳 requirements.txt",
+        "requirements": "requirements.txt",
+        "securityIsolation": "安全隔離",
+        "envAllowlist": "允許傳入的環境變數名（逗號分隔）",
+        "architectureRequired": "請填寫目標節點架構",
+        "invalidAllowlist": "最多填寫 64 個有效變數名，每個不超過 128 個字元",
+        "allowInsecureFallback": "缺少 systemd-run 時允許 setpriv 回退",
+        "venvPersistentHome": "為任務建立隔離持久家目錄（需節點支援系統使用者隔離）"
+      },
+      "placeholders": {
+        "name": "請輸入預設名稱",
+        "dockerImage": "選擇映象後自動填充",
+        "runtime": "例如 nvidia",
+        "pythonVersion": "例如 3.11",
+        "architecture": "例如 x86_64",
+        "platform": "例如 linux",
+        "cudaVersion": "例如 12.4",
+        "requirements": "torch==2.2.2\ntransformers==4.41.2",
+        "description": "說明適用任務、主要依賴或執行注意事項",
+        "environmentVariableNames": "每行填寫一個名稱，例如 HF_HOME",
+        "framework": "選擇訓練框架（可選）"
+      },
+      "unknownArchitecture": "未知架構",
+      "kinds": {
+        "docker": "Docker 容器",
+        "venv": "Python venv"
+      },
+      "frameworks": {
+        "pytorch": "PyTorch",
+        "tensorflow": "TensorFlow",
+        "jax": "JAX",
+        "mindspore": "MindSpore",
+        "other": "其他"
+      },
+      "sections": {
+        "dockerAria": "Docker 配置",
+        "containerImage": "容器映象",
+        "venvAria": "Python venv 配置",
+        "metadataAria": "版本後設資料",
+        "metadata": "版本後設資料",
+        "basic": "基本配置",
+        "advanced": "高階與可選配置",
+        "optionalSummary": "已填寫 {count} 項",
+        "optionalHint": "環境變數、說明與平臺選項"
+      },
+      "hints": {
+        "containerImage": "從已釋出的映象中選擇。",
+        "dockerImageReadonly": "根據所選映象自動填充",
+        "metadata": "隨版本儲存，用於在列表和詳情中識別環境。",
+        "environmentVariableNames": "僅登記名稱，不填寫金鑰值。",
+        "venv": "定義執行平臺、Python 版本和 requirements.txt 內容。",
+        "insecureFallback": "預設關閉。啟用後僅允許專案管理員或擁有者儲存，且節點無法提供 cgroup 級 CPU / 記憶體 / PID / 磁碟隔離；僅 Linux 節點支援 setpriv 回退，macOS 節點不生效。",
+        "venvPersistentHome": "預設開啟。關閉後將跳過使用者級持久家目錄帳戶（panel-user-*）並改用任務暫存目錄；單任務級隔離帳戶（sm-work-*）仍需具備 root 權限的 Linux 節點。"
+      },
+      "actions": {
+        "refreshImages": "重新整理映象",
+        "buildImage": "構建新映象",
+        "retryImages": "重試",
+        "save": "儲存預設"
+      },
+      "empty": {
+        "images": "暫無可用的已釋出映象，請先在容器映象管理中完成釋出。"
+      },
+      "errors": {
+        "imagesLoad": "映象目錄載入失敗，請重試。"
+      },
+      "validation": {
+        "nameRequired": "名稱必填",
+        "imageRequired": "請選擇已釋出映象",
+        "pythonVersionRequired": "Python 版本必填",
+        "requirementsRequired": "requirements.txt 必填",
+        "environmentVariableNamesInvalid": "環境變數名稱只能包含字母、數字和下劃線，且不能以數字開頭"
+      },
+      "references": {
+        "projectSecrets": "引用專案 Secret",
+        "commonEnvVars": "常用環境變數"
+      }
+    },
+    "envPresetVersions": {
+      "loading": "載入版本...",
+      "empty": "此預設還沒有版本",
+      "emptyDescription": "暫無版本說明",
+      "emptyEnvironmentVariables": "未宣告環境變數名稱",
+      "eyebrow": "環境預設詳情",
+      "referencedWarning": "已被 {count} 個訓練任務引用。版本不可編輯，如需修改請建立併發布新版本。",
+      "immutableHint": "環境預設版本不可編輯。若要調整配置，請釋出新版本；被訓練任務引用的版本無法刪除。",
+      "versionLabel": "v{version}",
+      "requirementsSummary": "已配置 {count} 條 requirements.txt 依賴",
+      "aria": {
+        "label": "環境預設版本詳情",
+        "versionList": "版本列表"
+      },
+      "placeholder": {
+        "selectPreset": "從列表中選擇一個環境預設以檢視版本詳情"
+      },
+      "sections": {
+        "versions": "版本",
+        "basicInfo": "基本資訊",
+        "selectedVersion": "當前檢視",
+        "description": "版本說明",
+        "environmentVariables": "環境變數",
+        "imageInfo": "映象資訊"
+      },
+      "fields": {
+        "framework": "訓練框架",
+        "imageSource": "映象來源",
+        "containerImage": "容器映象",
+        "imageDigest": "映象 digest",
+        "runtime": "執行時",
+        "pythonVersion": "Python 版本",
+        "platform": "目標平臺",
+        "architecture": "目標架構",
+        "cudaVersion": "CUDA 版本",
+        "createdAt": "建立時間",
+        "requirements": "依賴"
+      },
+      "actions": {
+        "publishVersion": "釋出新版本",
+        "copy": "複製此版本",
+        "retry": "重試",
+        "buildWheelhouse": "構建 wheel 快取",
+        "delete": "刪除版本",
+        "more": "更多版本操作",
+        "loadMore": "載入更多版本",
+        "copyImageReference": "複製映象引用",
+        "latest": "返回最新版本",
+        "viewBuildLog": "構建日誌"
+      },
+      "kinds": {
+        "docker": "Docker 容器",
+        "venv": "Python venv",
+        "unknown": "未知執行環境"
+      },
+      "imageSources": {
+        "manual": "手動上傳",
+        "publicPull": "公網拉取",
+        "dockerPush": "Docker Push",
+        "dockerBuild": "Docker Build"
+      },
+      "errors": {
+        "load": "版本載入失敗，請重試。",
+        "linkUnavailable": "連結中的版本不在當前可見版本頁中，請從版本列表重新選擇。"
+      },
+      "wheelhouse": {
+        "ready": "已快取",
+        "building": "構建中",
+        "pending": "等待中",
+        "failed": "失敗",
+        "notBuilt": "未構建"
+      },
+      "confirm": {
+        "delete": "刪除版本 \"{version}\" 需要審批，確認提交？"
+      },
+      "messages": {
+        "deleted": "版本已刪除",
+        "deleteSubmitted": "刪除請求已提交",
+        "buildSubmitted": "wheel 快取構建已提交",
+        "deleteFailed": "提交刪除請求失敗，請重試",
+        "buildFailed": "提交 wheel 快取構建失敗，請重試",
+        "imageReferenceCopied": "映象引用已複製",
+        "imageReferenceCopyFailed": "複製映象引用失敗，請重試"
+      }
+    },
+    "wheelhouseLog": {
+      "title": "構建日誌",
+      "truncated": "日誌超出上限，僅顯示最新部分。",
+      "status": {
+        "succeeded": "構建完成",
+        "failed": "構建失敗",
+        "unavailable": "不可用",
+        "streaming": "實時接收中",
+        "reconnecting": "連線中斷，正在重連",
+        "closed": "已結束",
+        "disconnected": "實時連線已斷開",
+        "connecting": "連線中",
+        "idle": "等待日誌"
+      },
+      "actions": {
+        "export": "匯出日誌",
+        "copy": "複製",
+        "copied": "已複製"
+      },
+      "empty": {
+        "finished": "構建已結束，沒有產生日誌輸出。",
+        "waiting": "等待構建輸出..."
+      },
+      "errors": {
+        "historyFailed": "讀取構建日誌失敗，請重試。",
+        "buildFailed": "構建失敗，請檢查下方日誌。",
+        "denied": "你沒有檢視該構建日誌的許可權。",
+        "missing": "該版本還沒有 wheel 快取構建記錄。"
+      }
+    },
+    "projectPool": {
+      "transfer": {
+        "title": "轉移額度歸屬",
+        "member": "新額度歸屬成員",
+        "pending": "轉移申請已提交，等待審批或確認。",
+        "view": "檢視審批記錄",
+        "submit": "提交轉移申請"
+      },
+      "title": "資源池配置",
+      "budgetSource": "資源額度歸屬：{source}",
+      "budgetSourceAdmin": "管理員配置",
+      "alerts": {
+        "overCommittedTitle": "專案池已超額",
+        "overCommittedBody": "已用 + 預留超過總額度，當前無法提交新任務；執行中任務不受影響。建議提高額度或等待執行中任務結束。",
+        "rejected": "新配額低於已使用 + 預留中額度，後端會拒絕儲存。請將配額調至至少 {minimum} GPU·h。",
+        "willOverCommit": "新配額低於已使用 + 預留（{hours} GPU·h），將使專案進入「超額」狀態",
+        "willOverCommitShort": "此調整將觸發超額標記",
+        "cleared": "新配額可覆蓋已用 + 預留，將解除超額狀態。"
+      },
+      "metrics": {
+        "ariaLabel": "資源池用量",
+        "used": "已使用",
+        "reserved": "預留中",
+        "remaining": "剩餘"
+      },
+      "form": {
+        "totalLabel": "池配額（GPU·小時）"
+      },
+      "actions": {
+        "reset": "重置",
+        "confirm": "確認"
+      },
+      "confirm": {
+        "title": "確認調整配額",
+        "previous": "原配額",
+        "next": "新配額",
+        "unlimited": "無限制"
+      },
+      "validation": {
+        "required": "配額必填",
+        "nonNegative": "配額不能為負"
+      },
+      "hint": {
+        "committed": "當前已用+預留：{hours} GPU·h",
+        "default": "調整專案可用 GPU 資源總量"
+      },
+      "messages": {
+        "updated": "配額已更新（已審計）"
+      }
+    },
+    "userPools": {
+      "title": "使用者資源池",
+      "empty": "暫無使用者資源池",
+      "actions": {
+        "refresh": "重新整理",
+        "retry": "重試",
+        "editQuota": "編輯額度",
+        "resetQuota": "重置月度配額"
+      },
+      "headers": {
+        "username": "使用者名稱",
+        "monthlyQuota": "月度額度",
+        "used": "已使用",
+        "reserved": "已預留",
+        "remaining": "剩餘",
+        "status": "狀態",
+        "cpuCores": "CPU 核數",
+        "cpuModel": "處理器型號",
+        "memoryGb": "記憶體",
+        "storageGb": "儲存",
+        "runnerKind": "Runner",
+        "actions": "操作"
+      },
+      "status": {
+        "unlimited": "無限額",
+        "limited": "有限額",
+        "notLimited": "不限制",
+        "unknownUser": "未命名使用者",
+        "unknownRunner": "未知執行環境"
+      },
+      "edit": {
+        "title": "編輯使用者額度",
+        "targetUser": "使用者 {user}",
+        "unlimited": "無限額",
+        "monthlyQuota": "月度 GPU 小時額度",
+        "quotaHint": "必須不低於已使用與已預留之和",
+        "resourceLimits": "資源限制",
+        "cpuCoresLimit": "CPU 核數上限",
+        "cpuModelLimit": "處理器型號",
+        "memoryGbLimit": "記憶體上限 (GB)",
+        "storageGbLimit": "儲存上限 (GB)",
+        "runnerKindLimit": "Runner 型別限制",
+        "runnerAny": "不限制",
+        "runnerDocker": "Docker",
+        "runnerVenv": "Venv"
+      },
+      "confirm": {
+        "reset": "確定重置使用者 {user} 的月度配額？"
+      },
+      "messages": {
+        "invalidQuota": "請輸入非負額度，或開啟無限額",
+        "invalidResourceLimit": "資源限制必須為空或非負數字",
+        "loadFailed": "無法載入使用者資源池，請重試。",
+        "operationFailed": "儲存使用者額度失敗，請重試。",
+        "updated": "使用者額度已更新",
+        "reset": "配額已重置"
+      }
+    },
+    "queue": {
+      "eyebrow": "訓練資源",
+      "title": "排程佇列",
+      "description": "檢視等待、排程與執行中的訓練任務。",
+      "breadcrumb": "訓練中心",
+      "snapshotNote": "以下為排程快照，資料可能有延遲，不作為實時執行指標。",
+      "empty": "暫無排程佇列條目",
+      "emptyFiltered": "沒有符合當前篩選條件的佇列條目",
+      "jobFallback": "未命名訓練任務",
+      "filters": {
+        "label": "佇列篩選",
+        "search": "搜尋任務入口點或專案",
+        "project": "專案",
+        "state": "狀態",
+        "priority": "優先順序",
+        "allProjects": "全部專案",
+        "allStates": "全部狀態",
+        "allPriorities": "全部優先順序",
+        "positivePriority": "高於 0",
+        "zeroPriority": "等於 0",
+        "negativePriority": "低於 0",
+        "open": "篩選",
+        "close": "收起篩選"
+      },
+      "labels": {
+        "estimated": "預計"
+      },
+      "summary": {
+        "total": "合計",
+        "waiting": "等待中",
+        "preparing": "準備中",
+        "running": "執行中",
+        "attention": "需關注"
+      },
+      "actions": {
+        "refresh": "重新整理",
+        "retry": "重試",
+        "clearFilters": "清除篩選",
+        "viewDetail": "檢視詳情",
+        "closeDetail": "關閉詳情",
+        "viewDetailAria": "檢視佇列條目詳情",
+        "priority": "優先順序",
+        "updatePriority": "更新優先順序",
+        "requeue": "重入隊",
+        "cancel": "取消",
+        "confirmCancel": "確認取消排隊"
+      },
+      "headers": {
+        "job": "任務",
+        "project": "專案 / 實驗",
+        "state": "狀態",
+        "position": "順序",
+        "priority": "優先順序",
+        "requestGpu": "請求 GPU",
+        "wait": "等待時長",
+        "estimatedWait": "預計等待",
+        "reason": "未排程原因",
+        "attempts": "嘗試",
+        "submittedAt": "提交時間"
+      },
+      "states": {
+        "waiting": "等待中",
+        "allocating": "準備中",
+        "ready": "準備中",
+        "dispatched": "執行中",
+        "unknown": "未知狀態"
+      },
+      "duration": {
+        "seconds": "{seconds} 秒",
+        "minutesSeconds": "{minutes} 分 {seconds} 秒",
+        "minutes": "{minutes} 分",
+        "hoursMinutes": "{hours} 小時 {minutes} 分",
+        "hours": "{hours} 小時"
+      },
+      "detail": {
+        "eyebrow": "佇列任務",
+        "scheduling": "排程說明",
+        "noReason": "暫無排程說明",
+        "resources": "資源請求",
+        "gpu": "請求 GPU",
+        "nodes": "已分配節點",
+        "nodeCount": "{count} 個節點",
+        "visibleCapacity": "可見 GPU 容量",
+        "capacityLegend": "空閒 / 總數",
+        "noPools": "暫無可見資源池",
+        "events": "事件軌跡",
+        "event": "佇列事件",
+        "noEvents": "暫無可用事件",
+        "jobUnavailable": "任務詳情暫不可用，以下僅展示佇列快照。"
+      },
+      "errors": {
+        "loadFailed": "排程佇列載入失敗，請重試。",
+        "forbidden": "當前賬號沒有檢視排程佇列的許可權，請聯絡排程管理員開通排程檢視許可權。",
+        "serviceUnavailable": "排程服務暫時不可用，請稍後重試。",
+        "capacityLoadFailed": "可見 GPU 容量暫時無法載入，請重試。"
+      },
+      "prompt": {
+        "priority": "輸入新的優先順序"
+      },
+      "dialogs": {
+        "priority": {
+          "title": "調整佇列優先順序",
+          "description": "設定“{jobTitle}”的佇列優先順序。數值越大越優先。"
+        },
+        "requeue": {
+          "title": "重新入隊",
+          "description": "將“{jobTitle}”重新入隊，並重新執行資源匹配。"
+        },
+        "cancel": {
+          "title": "取消排程任務",
+          "description": "取消“{jobTitle}”的排程佇列條目。"
+        }
+      },
+      "confirm": {
+        "requeue": "確認重新入隊嗎？",
+        "cancel": "確認取消排程佇列條目嗎？",
+        "cancel_warning": "取消後任務不會繼續參與排程。"
+      },
+      "messages": {
+        "priorityUpdated": "優先順序已更新",
+        "invalidPriority": "優先順序必須是 -1000 到 1000 之間的整數",
+        "requeued": "佇列條目已重新入隊",
+        "cancelled": "佇列條目已取消"
+      },
+      "fields": {
+        "priority": "優先順序"
+      }
+    },
+    "alerts": {
+      "title": "告警中心",
+      "subtitle": "檢視專案中的訓練告警，並處理仍處於活躍狀態的告警。",
+      "unknownProject": "未命名專案",
+      "listTitle": "告警列表",
+      "listAria": "告警列表",
+      "total": "共 {count} 條",
+      "actions": {
+        "refresh": "重新整理",
+        "retry": "重試",
+        "viewDetail": "檢視詳情",
+        "resolve": "手動解決",
+        "resetFilters": "重置"
+      },
+      "filters": {
+        "project": "專案",
+        "status": "狀態",
+        "level": "級別",
+        "type": "型別",
+        "search": "搜尋",
+        "searchPlaceholder": "搜尋告警標題或摘要"
+      },
+      "status": {
+        "active": "活躍",
+        "resolved": "已解決",
+        "unknown": "未知狀態"
+      },
+      "levels": {
+        "info": "Info",
+        "warning": "Warning",
+        "error": "Error",
+        "success": "Success",
+        "unknown": "未知級別"
+      },
+      "headers": {
+        "level": "級別",
+        "status": "狀態",
+        "type": "型別",
+        "title": "標題",
+        "lastSeen": "最後出現",
+        "actions": "操作"
+      },
+      "empty": {
+        "selectProject": "請選擇一個專案檢視告警。",
+        "loadProjects": "無法載入可訪問專案。請重試。",
+        "loadAlerts": "告警載入失敗，請稍後重試。",
+        "noProjectsTitle": "暫無可訪問訓練專案",
+        "noProjectsDescription": "建立專案或加入專案後，可在這裡檢視告警。",
+        "noRecords": "暫無告警記錄",
+        "filtered": "沒有匹配當前篩選條件的告警。"
+      },
+      "detail": {
+        "aria": "告警詳情",
+        "emptyTitle": "選擇一條告警檢視詳情",
+        "emptyDescription": "選擇告警以檢視狀態與時間詳情。",
+        "type": "告警型別",
+        "entityId": "實體 ID",
+        "status": "狀態",
+        "firstSeen": "首次出現",
+        "lastSeen": "最後出現",
+        "resolvedAt": "解決時間",
+        "job": "關聯任務",
+        "content": "詳情",
+        "payload": "Payload"
+      },
+      "pagination": {
+        "pageSummary": "第 {page} / {maxPage} 頁",
+        "aria": "告警分頁"
+      },
+      "types": {
+        "unknown": "未知告警型別",
+        "gpuLowUtilization": "GPU 低利用率",
+        "jobSubmitted": "任務提交",
+        "jobStarted": "任務啟動",
+        "jobCompleted": "任務完成",
+        "jobFailed": "任務失敗",
+        "jobCancelled": "任務取消",
+        "jobSettled": "任務資源狀態更新",
+        "jobDiagnosisUpdated": "任務診斷更新",
+        "jobNoLogs": "無日誌",
+        "jobMetricsStalled": "指標停滯",
+        "queueWaitOverdue": "排隊超時",
+        "gangSchedulingFailed": "Gang 排程失敗",
+        "nodeOffline": "節點離線",
+        "nodeDrained": "節點 drained",
+        "retryExhausted": "重試耗盡",
+        "projectNearExhausted": "專案資源額度即將耗盡",
+        "projectOverCommitted": "專案資源額度已超額",
+        "userNearExhausted": "使用者資源額度即將耗盡",
+        "userOverQuota": "使用者資源額度已超額"
+      },
+      "confirm": {
+        "resolve": "確定手動解決告警「{title}」？"
+      },
+      "messages": {
+        "resolved": "告警已解決"
+      },
+      "summary": {
+        "aria": "告警統計",
+        "active": "活躍告警",
+        "resolved": "已解決",
+        "error": "錯誤級別",
+        "total": "全部告警"
+      },
+      "errors": {
+        "loadSummary": "告警統計載入失敗，請重試。",
+        "resolveFailed": "告警解決失敗，請重試。"
+      }
+    },
+    "gpuPools": {
+      "eyebrow": "訓練資源",
+      "title": "GPU 資源池",
+      "empty": "暫無資源池",
+      "summary": {
+        "active": "活躍 {count}",
+        "capacity": "容量快照"
+      },
+      "actions": {
+        "refresh": "重新整理",
+        "create": "新建資源池",
+        "apply": "應用",
+        "edit": "編輯",
+        "delete": "刪除"
+      },
+      "headers": {
+        "name": "名稱",
+        "architecture": "架構",
+        "totalCapacity": "總容量",
+        "idle": "空閒",
+        "activeAllocations": "活躍分配",
+        "members": "成員",
+        "enabled": "啟用"
+      },
+      "allocationHeaders": {
+        "job": "任務",
+        "node": "節點",
+        "state": "狀態",
+        "reservedAt": "保留時間"
+      },
+      "deviceState": {
+        "title": "節點/GPU 狀態",
+        "nodeUuid": "節點 UUID",
+        "gpuId": "GPU ID（留空為整機）",
+        "state": "狀態"
+      },
+      "deviceStates": {
+        "drain": "Drain",
+        "online": "Online",
+        "offline": "Offline"
+      },
+      "status": {
+        "enabled": "啟用",
+        "disabled": "禁用"
+      },
+      "editor": {
+        "createTitle": "新建資源池",
+        "editTitle": "編輯資源池",
+        "slug": "資源池標識",
+        "slugHint": "用於 API 和排程引用，僅支援字母、數字、下劃線和短橫線",
+        "name": "名稱",
+        "description": "描述",
+        "enabled": "啟用排程",
+        "homogeneousRule": "同一資源池只能包含同一 GPU 廠商、架構、代際和 SDK family 的成員，儲存時會由排程器校驗。",
+        "nodeMembers": "整機成員",
+        "nodeHint": "搜尋節點 UUID，回車可新增新節點",
+        "deviceMembers": "指定 GPU 成員",
+        "deviceHint": "搜尋 node_uuid,accelerator_id，回車可新增新 GPU"
+      },
+      "allocations": {
+        "title": "活躍分配：{pool}"
+      },
+      "messages": {
+        "memberRequired": "至少新增一臺整機或一張指定 GPU",
+        "saved": "資源池已儲存",
+        "deleted": "資源池已刪除",
+        "adminRequired": "需要排程管理員許可權",
+        "nodeRequired": "請填寫節點 UUID",
+        "stateUpdated": "狀態已更新，影響 {count} 張 GPU"
+      },
+      "confirm": {
+        "delete": "刪除 GPU 資源池 \"{name}\"？"
+      }
+    },
+    "runList": {
+      "title": "實驗記錄",
+      "subtitle": "檢視執行記錄並對比指標曲線。",
+      "empty": "暫無實驗記錄",
+      "emptyHint": "執行記錄會在系統或開發指令碼寫入後顯示在這裡。",
+      "emptyFiltered": "沒有符合當前篩選條件的記錄",
+      "emptyFilteredHint": "可以清除篩選後重新檢視本實驗的執行記錄。",
+      "context": {
+        "experiment": "實驗",
+        "currentExperiment": "當前實驗"
+      },
+      "toolbar": {
+        "search": "搜尋記錄名稱或標籤",
+        "searchPlaceholder": "例如 baseline 或 lr=0.001",
+        "compareMode": "對比模式"
+      },
+      "aria": {
+        "toolbar": "記錄工具欄",
+        "filters": "記錄篩選",
+        "list": "執行記錄列表",
+        "detailDrawer": "記錄詳情側欄"
+      },
+      "listCount": "共 {count} 條記錄",
+      "unnamed": "未命名記錄",
+      "actions": {
+        "back": "返回實驗",
+        "refresh": "重新整理",
+        "open": "開啟記錄詳情"
+      },
+      "filters": {
+        "status": "狀態",
+        "framework": "框架",
+        "reset": "重置"
+      },
+      "headers": {
+        "name": "記錄名稱",
+        "status": "狀態",
+        "framework": "框架",
+        "source": "來源",
+        "tags": "標籤",
+        "startedAt": "開始時間",
+        "duration": "時長",
+        "actions": "操作",
+        "task": "任務",
+        "datasetVersion": "資料集版本",
+        "environmentVersion": "環境版本",
+        "latestMetric": "最新指標"
+      },
+      "selection": {
+        "selected": "已選 {count}",
+        "selectAll": "選擇當前列表中的記錄",
+        "selectRun": "選擇 {name}",
+        "limit": "最多同時選擇 12 條記錄"
+      },
+      "pagination": {
+        "showing": "顯示 {from}-{to} / {total} 條",
+        "pageSize": "每頁",
+        "aria": "記錄列表分頁"
+      },
+      "duration": {
+        "hms": "{hours} 小時 {minutes} 分",
+        "ms": "{minutes} 分 {seconds} 秒"
+      },
+      "comparison": {
+        "title": "執行對比",
+        "titleCount": "比較 {count} 條記錄",
+        "readOnly": "只讀對比，資料來自實驗追蹤服務",
+        "clear": "清空對比",
+        "selectHint": "選擇至少 2 條記錄開始對比",
+        "selectDescription": "對比所選執行的引數、標籤與指標。",
+        "params": "引數差異",
+        "fields": "項",
+        "parameter": "引數",
+        "tags": "標籤",
+        "metrics": "歷史指標對比",
+        "summary": "指標摘要",
+        "metric": "指標",
+        "best": "最佳",
+        "minimize": "越低越好",
+        "maximize": "越高越好",
+        "openRun": "檢視記錄詳情",
+        "loadFailed": "無法載入執行對比，請重試",
+        "noPoints": "該指標暫無可繪製的數值樣本"
+      },
+      "statuses": {
+        "running": "執行中",
+        "finished": "已完成",
+        "failed": "失敗",
+        "cancelled": "已取消",
+        "killed": "已終止",
+        "unknown": "未知狀態"
+      },
+      "frameworks": {
+        "pytorch": "PyTorch",
+        "tensorflow": "TensorFlow",
+        "sklearn": "scikit-learn",
+        "hfTrainer": "Hugging Face Trainer",
+        "lightning": "PyTorch Lightning",
+        "rllib": "Ray RLlib",
+        "yolo": "YOLO"
+      },
+      "errors": {
+        "experimentUnavailable": "無法載入實驗資訊",
+        "loadFailed": "無法載入實驗記錄，請稍後重試"
+      },
+      "lineage": {
+        "datasetVersion": "{name} · {version}",
+        "additionalDatasets": "{label} +{count}",
+        "environmentVersion": "{name} v{version}",
+        "latestMetric": "{name}: {value}"
+      }
+    },
+    "runDetail": {
+      "noArtifacts": "未關聯產物",
+      "noInputDatasets": "未關聯輸入資料集",
+      "title": "記錄詳情",
+      "actions": {
+        "back": "返回",
+        "refresh": "重新整理"
+      },
+      "meta": "後設資料",
+      "source": "來源",
+      "framework": "框架",
+      "job": "關聯任務",
+      "attempt": "執行嘗試",
+      "startedAt": "開始時間",
+      "endedAt": "結束時間",
+      "params": "引數",
+      "tags": "標籤",
+      "metricSummary": "最新 {value} @ step {step} · 共 {count} 樣本",
+      "unnamed": "未命名記錄",
+      "rank": "Rank {rank}",
+      "openLinkedJob": "開啟關聯訓練任務",
+      "attemptSummary": "第 {attempt} 次 · {runner} · {state}",
+      "exitCode": "退出碼：{code}",
+      "artifact": "未命名產物",
+      "datasetVersion": "資料集版本",
+      "datasetVersionUnavailable": "未提供切片資訊",
+      "runnerKinds": {
+        "docker": "Docker",
+        "venv": "Python venv",
+        "unknown": "執行環境"
+      },
+      "datasetRoles": {
+        "train": "訓練",
+        "validation": "驗證",
+        "val": "驗證",
+        "test": "測試",
+        "inference": "推理",
+        "unknown": "資料用途"
+      },
+      "sources": {
+        "sdk": "SDK",
+        "runner": "Runner",
+        "manual": "手動記錄",
+        "framework": "框架",
+        "framework_epoch": "框架 Epoch",
+        "framework_eval": "框架評估",
+        "framework_final": "框架最終結果",
+        "tensorboard": "TensorBoard",
+        "log_parser": "日誌解析器",
+        "unknown": "系統記錄"
+      },
+      "artifactKinds": {
+        "checkpoint": "Checkpoint",
+        "model": "模型",
+        "metric": "指標",
+        "log": "日誌",
+        "tensorboard": "TensorBoard",
+        "archive": "歸檔",
+        "other": "其他",
+        "unknown": "產物"
+      },
+      "tabs": {
+        "metrics": "指標",
+        "params": "引數與標籤",
+        "artifacts": "產物",
+        "datasets": "輸入資料集"
+      },
+      "errors": {
+        "loadFailed": "無法載入 Run 詳情，請重試"
+      }
+    },
+    "runMetrics": {
+      "metric": "指標",
+      "rank": "Rank",
+      "smooth": "平滑",
+      "allRanks": "全部",
+      "empty": "暫無指標資料",
+      "errors": {
+        "loadFailed": "無法載入指標資料，請重試"
+      }
+    },
+    "runSearch": {
+      "failed": "搜尋失敗，請檢查搜尋條件後重試",
+      "saveFailed": "儲存失敗，請重試",
+      "title": "執行搜尋",
+      "structuredMode": "結構化篩選",
+      "dslMode": "相容 DSL",
+      "moreFilters": "更多過濾條件",
+      "hideAdvancedFilters": "收起高階過濾",
+      "searchAction": "搜尋",
+      "experimentSelect": "實驗",
+      "experimentId": "實驗 ID",
+      "unnamedExperiment": "未命名實驗 {number}",
+      "statuses": "狀態（逗號分隔）",
+      "frameworks": "框架（逗號分隔）",
+      "names": "執行名稱（逗號分隔）",
+      "filterKey": "鍵名",
+      "filterValue": "值",
+      "operator": "運算子",
+      "aggregation": "聚合",
+      "metricName": "指標名",
+      "paramFilters": "引數過濾",
+      "metricFilters": "指標過濾",
+      "tags": "標籤過濾",
+      "addFilter": "新增過濾條件",
+      "likeHint": "like 僅支援 * 和 ? 萬用字元，不執行原始正則",
+      "datasetFilters": "資料集過濾",
+      "datasetVersionSelect": "資料集版本",
+      "versionFallback": "版本 {number}",
+      "datasetVersionIds": "資料集版本 ID（逗號分隔）",
+      "datasetRoles": "資料角色（逗號分隔）",
+      "datasetSliceRefs": "切片引用（逗號分隔）",
+      "modelFilters": "模型過濾",
+      "modelVersionSelect": "模型版本",
+      "registeredModelSelect": "註冊模型",
+      "unnamedModel": "未命名模型 {number}",
+      "modelVersionIds": "模型版本 ID（逗號分隔）",
+      "registeredModelIds": "註冊模型 ID（逗號分隔）",
+      "modelStages": "模型階段",
+      "duplicateFilter": "過濾鍵重複: {key}",
+      "invalidMetricValue": "指標 {key} 必須是數值",
+      "experimentsLoadFailed": "實驗篩選項載入失敗",
+      "datasetsLoadFailed": "資料集篩選項載入失敗",
+      "datasetVersionsLoadFailed": "部分資料集版本篩選項載入失敗",
+      "modelsLoadFailed": "模型篩選項載入失敗",
+      "modelVersionsLoadFailed": "部分模型版本篩選項載入失敗",
+      "queryLabel": "搜尋 DSL",
+      "queryPlaceholder": "status = \"running\" and param.lr > 0.001",
+      "queryHint": "支援欄位: status, framework, source, name, tag.<key>, param.<key>, metric.<name>.min/max/last",
+      "empty": "輸入搜尋條件後點選搜尋",
+      "total": "共",
+      "runs": "條",
+      "savedViews": "儲存檢視",
+      "compare": "對比",
+      "compareTitle": "執行對比",
+      "runName": "名稱",
+      "unnamedRun": "未命名執行 {number}",
+      "params": "引數對比",
+      "paramKey": "引數",
+      "metrics": "指標排名",
+      "savedViewsTitle": "儲存的搜尋檢視",
+      "noQuery": "無搜尋條件",
+      "noSavedViews": "暫無儲存檢視",
+      "viewName": "檢視名稱",
+      "shared": "共享給專案成員",
+      "saveView": "儲存當前搜尋",
+      "comparisonSets": "對比集",
+      "comparisonSetsTitle": "儲存的執行對比集",
+      "noComparisonSets": "暫無對比集",
+      "comparisonSetName": "對比集名稱",
+      "saveComparisonSet": "儲存當前對比",
+      "visualize": "視覺化",
+      "visualizeTitle": "執行視覺化資料",
+      "selectedRuns": "已選執行",
+      "matchingRuns": "匹配執行",
+      "countRuns": "統計數量",
+      "parallelCoordinates": "平行座標",
+      "xAxis": "X 軸",
+      "yAxis": "Y 軸",
+      "colorBy": "顏色維度",
+      "scatter": "散點圖",
+      "visualizeNeedRuns": "請選擇至少兩個執行，或先執行搜尋後使用當前頁結果",
+      "parallelPreview": "平行座標資料預覽",
+      "scatterPreview": "散點資料預覽"
+    },
+    "reports": {
+      "title": "實驗報告",
+      "generate": "生成報告",
+      "generateTitle": "生成實驗報告",
+      "detailTitle": "報告詳情",
+      "detailEmpty": "報告暫無可顯示內容",
+      "empty": "暫無報告",
+      "formTitle": "報告標題",
+      "formRuns": "選擇對比執行（可選）",
+      "moreRuns": "載入更多執行記錄",
+      "formRunsHint": "只顯示當前專案有權檢視的執行名稱",
+      "formRunIds": "Run ID（逗號分隔）",
+      "formRunIdsPlaceholder": "run-id-1, run-id-2",
+      "formMetricNames": "指標名（逗號分隔，可選）",
+      "formMaxPoints": "每條曲線最大點數",
+      "headers": {
+        "title": "標題",
+        "size": "大小",
+        "createdAt": "生成時間"
+      },
+      "actions": {
+        "view": "檢視報告",
+        "delete": "刪除報告"
+      },
+      "errors": {
+        "loadFailed": "無法載入實驗報告，請稍後重試",
+        "runsLoadFailed": "無法載入可對比的執行，請稍後重試",
+        "detailLoadFailed": "無法載入報告內容，請重試",
+        "deleteFailed": "刪除報告失敗，請重試",
+        "generateFailed": "生成報告失敗，請重試"
+      },
+      "confirmDeleteTitle": "刪除實驗報告",
+      "confirmDelete": "刪除後報告內容將無法恢復，是否繼續？",
+      "selectedUnavailable": "所選報告不在當前可見列表中。",
+      "maxPointsInvalid": "曲線點數必須是 1–200 之間的整數。"
+    },
+    "archives": {
+      "title": "實驗歸檔",
+      "empty": "暫無實驗歸檔。任務結算後，系統會自動歸檔日誌和執行摘要。",
+      "detailTitle": "歸檔詳情",
+      "detailEmpty": "歸檔暫無可顯示內容",
+      "status": "歸檔狀態",
+      "completed": "已完成",
+      "objectKey": "物件 Key",
+      "size": "大小",
+      "archivedAt": "歸檔時間",
+      "actions": {
+        "view": "檢視歸檔"
+      },
+      "errors": {
+        "loadFailed": "無法載入實驗歸檔，請稍後重試",
+        "detailLoadFailed": "無法載入歸檔詳情，請重試"
+      }
+    },
+    "reportWorkspace": {
+      "breadcrumb": "訓練專案 / 實驗報告",
+      "breadcrumbWithExperiment": "訓練專案 / {experiment} / 實驗報告",
+      "generatedStatus": "已生成",
+      "readOnlyLabel": "只讀報告快照",
+      "readOnlyToolbar": "只讀編輯工具欄",
+      "bodyFormat": "正文",
+      "toolbar": {
+        "bold": "加粗",
+        "italic": "斜體",
+        "underline": "下劃線",
+        "bulletedList": "專案符號列表",
+        "numberedList": "編號列表",
+        "align": "對齊",
+        "link": "連結",
+        "image": "圖片",
+        "table": "表格",
+        "quote": "引用",
+        "fullscreen": "全屏"
+      },
+      "rawAction": "檢視原始 Markdown",
+      "switchReport": "切換報告",
+      "outline": "報告大綱",
+      "emptyTitle": "還沒有實驗報告",
+      "emptyDescription": "報告會從當前專案授權的實驗、Run 和指標快照生成。",
+      "snapshotInvalid": "報告快照結構無法解析，請檢視原始介面內容或稍後重試。",
+      "attributes": "報告屬性",
+      "reportTitle": "報告名稱",
+      "status": "報告狀態",
+      "visibility": "可見範圍",
+      "projectMembers": "專案授權成員",
+      "includedRuns": "包含執行",
+      "noRuns": "沒有儲存 Run 對比。",
+      "checksum": "校驗摘要",
+      "generatedAt": "生成時間",
+      "format": "格式",
+      "size": "大小",
+      "experimentSection": "實驗資訊",
+      "experimentName": "實驗名稱",
+      "projectScope": "當前專案報告",
+      "source": "資料來源",
+      "trackingSnapshot": "實驗記錄快照",
+      "reportGenerator": "Training Core 報告生成器",
+      "metricCount": "對比指標",
+      "comparisonSection": "執行對比",
+      "comparisonHint": "以下內容來自報告生成時儲存的 Run、引數、標籤和指標快照。",
+      "metric": "指標",
+      "bestRun": "最佳執行",
+      "noComparison": "該報告沒有儲存 Run 對比資料。",
+      "chartsSection": "訓練曲線",
+      "chartPoints": "取自最新指標記錄",
+      "noMetricPoints": "該指標暫無可繪製的數值樣本",
+      "noCharts": "暫無可繪製的指標曲線。",
+      "parametersSection": "引數與標籤",
+      "parameters": "引數",
+      "tags": "標籤",
+      "noParameters": "該報告沒有儲存引數或標籤對比資料。",
+      "resultSection": "結果摘要",
+      "bestMetricFact": "{metric} 的最佳 Run 為 {run}，末值 {value}。",
+      "noResultFacts": "該報告沒有可結構化展示的指標結果，仍可檢視原始 Markdown。",
+      "rawSection": "原始內容",
+      "overviewWithMetrics": "本報告儲存了 {runs} 條記錄的 {metrics} 項指標對比，可用於回看生成時的訓練結果。",
+      "overviewWithoutMetrics": "本報告由 Training Core 根據當前專案授權資料生成，正文與結構化快照均為只讀。",
+      "notAvailable": "—",
+      "sections": {
+        "summary": "摘要",
+        "experiment": "實驗資訊",
+        "comparison": "執行對比",
+        "charts": "訓練曲線",
+        "parameters": "引數與標籤",
+        "result": "結果摘要",
+        "raw": "原始內容"
+      },
+      "exportAction": "匯出 Markdown"
+    },
+    "modelRegistry": {
+      "aliasName": "別名",
+      "aliasVersion": "指向版本",
+      "stepUp": "二次驗證",
+      "otp": "動態驗證碼",
+      "invalidOtp": "驗證碼無效，請重新輸入",
+      "createAlias": "新增別名",
+      "editAlias": "編輯別名",
+      "saveAliasFailed": "儲存別名失敗，請重新整理後重試",
+      "breadcrumb": "訓練管理 / 訓練專案 / 模型註冊",
+      "breadcrumbRoot": "訓練專案",
+      "breadcrumbProjectFallback": "當前專案",
+      "breadcrumbCurrent": "模型註冊",
+      "title": "模型註冊",
+      "titleTablet": "註冊模型",
+      "subtitle": "管理、版本化和追溯機器學習模型製品",
+      "subtitleDesktop": "從訓練製品登記可追溯模型版本",
+      "create": "註冊模型",
+      "createTitle": "註冊新模型",
+      "formName": "模型名稱",
+      "formDescription": "描述",
+      "archived": "已歸檔",
+      "active": "活躍",
+      "promotionRequests": "模型晉級審批",
+      "noPromotionRequests": "暫無晉級請求",
+      "transition": "階段轉換",
+      "reason": "原因",
+      "requester": "申請人",
+      "approve": "批准",
+      "reject": "拒絕",
+      "rejectedByReviewer": "審批人拒絕",
+      "empty": "暫無註冊模型",
+      "modelName": "模型名稱",
+      "taskType": "任務型別",
+      "latestVersion": "最新版本",
+      "updatedAt": "更新時間",
+      "version": "版本",
+      "stage": "階段",
+      "status": "狀態",
+      "createdAt": "建立時間",
+      "aliases": "別名",
+      "addVersion": "新增版本",
+      "createVersionTitle": "建立模型版本",
+      "formVersionDesc": "版本描述",
+      "sourceSection": "來源繫結（可選）",
+      "sourceSectionHint": "可關聯訓練任務、執行記錄或模型產物。",
+      "sourceOptional": "不繫結來源",
+      "sourceJobFallback": "專案內訓練任務",
+      "sourceRunFallback": "專案內實驗記錄",
+      "sourcePreview": "已選擇任務的可追溯上下文",
+      "sourceArtifactNeedsJob": "先選擇來源訓練任務",
+      "noVersions": "暫無版本",
+      "versionDetails": "版本詳情",
+      "downloadVersion": "下載製品",
+      "versionPanelTitle": "模型版本 v{version}",
+      "objectKey": "物件鍵",
+      "description": "描述",
+      "signature": "模型簽名",
+      "signatureInputs": "Inputs JSON",
+      "signatureOutputs": "Outputs JSON",
+      "signatureParams": "Params JSON",
+      "examplesArtifactId": "示例 Artifact ID",
+      "modelCard": "模型卡片",
+      "modelCardBody": "Body Markdown",
+      "modelCardRisks": "Risks JSON",
+      "modelCardIntendedUse": "Intended Use JSON",
+      "modelCardLimitations": "Limitations JSON",
+      "signatureSaved": "模型簽名已儲存",
+      "cardSaved": "模型卡片已儲存",
+      "jsonArrayRequired": "{field} 必須是 JSON 陣列",
+      "jsonObjectArrayRequired": "{field} 的每一項必須是物件",
+      "jsonObjectRequired": "{field} 必須是 JSON 物件",
+      "search": "搜尋模型名稱或負責人",
+      "noSearchResults": "沒有匹配的模型",
+      "filters": {
+        "stage": "按階段篩選",
+        "all": "全部階段"
+      },
+      "visibility": "可見範圍",
+      "visibilityOptions": {
+        "private": "僅建立者可見",
+        "project": "專案成員可見",
+        "public": "公開",
+        "unknown": "未知可見範圍"
+      },
+      "actions": {
+        "open": "開啟模型詳情",
+        "delete": "刪除模型",
+        "close": "關閉模型詳情",
+        "collapse": "收起模型詳情",
+        "closeVersion": "關閉版本詳情",
+        "removeField": "移除欄位"
+      },
+      "selectModelTitle": "選擇一個模型",
+      "selectModelHint": "從列表開啟右側詳情面板，檢視版本和生命週期。",
+      "lifecycle": "生命週期",
+      "versions": "版本列表",
+      "versionHistory": "版本歷史",
+      "versionUnavailable": "版本不可用",
+      "stageOptions": {
+        "none": "草稿",
+        "dev": "開發",
+        "staging": "預釋出",
+        "prod": "生產",
+        "archived": "已歸檔",
+        "unknown": "未知階段"
+      },
+      "stageDescriptions": {
+        "none": "草稿",
+        "dev": "開發中",
+        "staging": "測試中",
+        "prod": "生產中",
+        "archived": "已歸檔"
+      },
+      "statusOptions": {
+        "draft": "草稿",
+        "pending_review": "待稽核",
+        "approved": "已批准",
+        "rejected": "已拒絕",
+        "archived": "已歸檔",
+        "unknown": "未知狀態"
+      },
+      "promotionStates": {
+        "pending": "待審批",
+        "approved": "已批准",
+        "rejected": "已拒絕",
+        "expired": "已過期",
+        "unavailable": "不可用",
+        "unknown": "未知審批狀態"
+      },
+      "noActions": "無可用操作",
+      "noAliases": "暫無別名",
+      "downloadAvailable": "該版本已繫結可下載製品",
+      "exampleArtifactLinked": "已關聯示例製品",
+      "signatureHint": "使用欄位行描述輸入、輸出和引數；不要求編輯原始 JSON。",
+      "inputs": "輸入欄位",
+      "outputs": "輸出欄位",
+      "parameters": "引數",
+      "fieldName": "欄位名",
+      "dtype": "資料型別",
+      "shape": "形狀（逗號分隔，* 表示動態）",
+      "parameterName": "引數名",
+      "parameterValue": "引數值",
+      "addField": "新增欄位",
+      "addParameter": "新增引數",
+      "addEntry": "新增條目",
+      "risks": "風險",
+      "intendedUse": "預期用途",
+      "limitations": "限制",
+      "structuredValue": "結構化值（由 SDK 管理）",
+      "input": "輸入",
+      "output": "輸出",
+      "invalidShape": "形狀必須是非負整數或動態維度",
+      "fieldNameRequired": "{kind}欄位名不能為空",
+      "paramNameRequired": "引數名不能為空",
+      "intendedUseNameRequired": "預期用途名稱不能為空",
+      "signatureInvalid": "模型簽名欄位無效",
+      "cardInvalid": "模型卡片欄位無效",
+      "formDescriptionHint": "補充模型用途或訓練來源說明，不要填寫內部 ID。",
+      "formVersionHint": "關聯訓練產物來源，無需手動填寫內部 ID。",
+      "versionSourceHint": "來源繫結是可選的；選擇專案內訓練任務、執行記錄或製品後，詳情會顯示可追溯資訊。",
+      "versionInformation": "版本資訊",
+      "provenance": "來源資訊（可追溯）",
+      "provenanceMobile": "來源（Provenance）",
+      "sourceRun": "來源 Run",
+      "sourceRunMobile": "來源任務",
+      "primaryMetrics": "主要指標",
+      "sourceJob": "來源訓練任務",
+      "sourceJobMobile": "來源任務",
+      "sourceDataset": "訓練資料",
+      "sourceEnvironment": "訓練環境",
+      "sourceEnvironmentMobile": "訓練框架",
+      "sourceArtifact": "來源製品",
+      "sourceModelVersion": "來源模型版本",
+      "sourceBound": "已關聯",
+      "sourceNotBound": "未關聯",
+      "lineageRecorded": "已記錄關聯資訊",
+      "lineageNotRecorded": "暫無關聯資訊",
+      "modelArtifact": "模型製品",
+      "modelArtifactMobile": "模型產物",
+      "artifactReady": "已繫結模型製品",
+      "artifactNotBound": "尚未繫結模型製品",
+      "artifactVerified": "已校驗",
+      "artifactName": "模型檔案",
+      "artifactSourceHint": "訓練產物生成後顯示下載入口",
+      "evaluation": "評估（驗證集）",
+      "evaluationMobile": "驗證指標（驗證集）",
+      "noEvaluations": "暫無驗證集評估指標",
+      "evaluationStatus": "評估狀態",
+      "owner": "負責人",
+      "registeredAt": "註冊時間",
+      "registeredOn": "註冊於",
+      "sourceOpen": "開啟來源任務",
+      "promoteToProduction": "晉級到生產",
+      "rollbackToDraft": "回退到草稿",
+      "promoteCompact": "晉級",
+      "rollbackCompact": "回退",
+      "downloadCompact": "下載",
+      "sourceOpenCompact": "開啟來源任務",
+      "modelCardSummary": "模型卡（摘要）",
+      "modelCardSummaryMobile": "模型卡（Model Card）",
+      "noModelCard": "暫無模型卡摘要",
+      "approvalAudit": "審批與審計",
+      "noApprovalAudit": "暫無該模型的審批記錄",
+      "validation": {
+        "nameRequired": "模型名稱不能為空"
+      },
+      "messages": {
+        "created": "模型已註冊",
+        "deleted": "模型已刪除",
+        "versionCreated": "模型版本已建立",
+        "stageUpdated": "模型階段已更新",
+        "promotionSubmitted": "晉級請求已提交審批",
+        "signatureSaved": "模型簽名已儲存",
+        "cardSaved": "模型卡片已儲存",
+        "promotionAlreadyRejected": "該晉級請求已被拒絕，未提交新的晉級請求",
+        "promotionApproved": "晉級已批准，模型階段已更新",
+        "promotionRejected": "該晉級請求已被拒絕",
+        "reviewRecorded": "審批意見已記錄，等待其他審批人處理"
+      },
+      "confirmDeleteTitle": "刪除模型",
+      "confirmDelete": "刪除後模型及其版本、別名和後設資料將無法恢復，是否繼續？",
+      "confirmDeleteAliasTitle": "刪除模型別名",
+      "confirmDeleteAlias": "刪除該別名後不會刪除模型版本，是否繼續？",
+      "confirmApproveTitle": "批准模型晉級",
+      "confirmApprove": "批准後模型階段將按請求更新，是否繼續？",
+      "confirmRejectTitle": "拒絕模型晉級",
+      "confirmReject": "拒絕後該晉級請求將結束，是否繼續？",
+      "errors": {
+        "loadFailed": "無法載入模型登錄檔，請稍後重試",
+        "promotionsLoadFailed": "無法載入晉級請求，請稍後重試",
+        "versionsLoadFailed": "無法載入模型版本，請稍後重試",
+        "versionDetailLoadFailed": "無法載入模型版本詳情，請稍後重試",
+        "aliasesLoadFailed": "無法載入模型別名，請稍後重試",
+        "createFailed": "模型註冊失敗，請檢查輸入後重試",
+        "createVersionFailed": "模型版本建立失敗，請稍後重試",
+        "deleteFailed": "模型刪除失敗，請稍後重試",
+        "deleteAliasFailed": "模型別名刪除失敗，請稍後重試",
+        "downloadFailed": "模型製品下載準備失敗，請稍後重試",
+        "saveSignatureFailed": "模型簽名儲存失敗，請重新整理後重試",
+        "saveCardFailed": "模型卡片儲存失敗，請重新整理後重試",
+        "approveFailed": "晉級批准失敗，請重新整理後重試",
+        "rejectFailed": "晉級拒絕失敗，請重新整理後重試",
+        "approvalConflict": "審批狀態或模型階段已變化，請重新整理後重試",
+        "approvalUnavailable": "審批服務暫不可用，請稍後重試",
+        "sourcesLoadFailed": "來源任務與 Run 載入失敗，仍可建立未關聯版本",
+        "sourceArtifactsLoadFailed": "來源製品載入失敗，請稍後重試"
+      },
+      "confirmPromotionTitle": "提交模型晉級請求",
+      "confirmPromotion": "該模型版本將從當前階段進入目標階段，需要審批透過後才完成晉級。",
+      "confirmDirectTransition": "提交後立即生效。",
+      "promotionConflictTitle": "晉級請求已結束",
+      "promotionReason": "申請原因",
+      "promotionReasonPlaceholder": "請說明晉級原因（可選）",
+      "promotionResubmit": "重新提交晉級請求",
+      "changeStage": "變更版本 {version} 的階段"
+    },
+    "hpo": {
+      "advancedRuntime": "高階執行設定",
+      "workingDirectory": "工作目錄（留空使用預設目錄）",
+      "gpuVendor": "GPU 廠商（預設自動匹配）",
+      "gpuModel": "GPU 型號（可選）",
+      "vendorRequired": "指定型號時請同時填寫廠商",
+      "title": "超參搜尋",
+      "breadcrumb": "訓練管理 / 超參搜尋",
+      "subtitle": "建立最佳化任務，探索最佳超引數組合。",
+      "create": "建立 Study",
+      "createTitle": "建立 HPO Study",
+      "formName": "Study 名稱",
+      "formExperiment": "實驗",
+      "noExperiments": "請先在專案中建立實驗，再建立 HPO Study。",
+      "formStrategy": "搜尋策略",
+      "formObjective": "最佳化指標",
+      "formDirection": "方向",
+      "formMaxTrials": "最大 Trial 數",
+      "formMaxConcurrent": "最大併發",
+      "searchSpace": "搜尋空間",
+      "parameterName": "引數名",
+      "parameterType": "型別",
+      "parameterValues": "範圍或候選值",
+      "minimum": "最小值",
+      "maximum": "最大值",
+      "addParameter": "新增引數",
+      "removeParameter": "移除引數",
+      "parameterTypes": {
+        "const": "固定值",
+        "double": "連續值",
+        "log": "對數連續值",
+        "int": "整數",
+        "categorical": "離散值"
+      },
+      "jobConfiguration": "任務配置",
+      "resources": {
+        "referenceConfigured": "已配置",
+        "permissionRequired": "讀取訓練配置需要環境和專案資訊訪問許可權。",
+        "noEnvironment": "暫無可用環境預設。",
+        "loadFailed": "訓練配置載入失敗，請重試。",
+        "previous": "上一頁",
+        "next": "下一頁",
+        "moreVersions": "載入更多版本",
+        "startUnavailable": "請先配置訓練環境。"
+      },
+      "entrypoint": "啟動入口",
+      "trialGpuCount": "每 Trial GPU 數量",
+      "strategies": {
+        "random": "隨機",
+        "grid": "網格",
+        "asha": "ASHA",
+        "unknown": "搜尋策略"
+      },
+      "directions": {
+        "minimize": "最小化",
+        "maximize": "最大化",
+        "unknown": "最佳化方向"
+      },
+      "states": {
+        "draft": "草稿",
+        "pending_approval": "待審批",
+        "pending": "待提交",
+        "submitted": "已提交",
+        "pruned": "已剪枝",
+        "running": "執行中",
+        "paused": "已暫停",
+        "completed": "已完成",
+        "failed": "失敗",
+        "cancelled": "已取消",
+        "budget_exhausted": "預算耗盡",
+        "unknown": "未知狀態"
+      },
+      "empty": "暫無 HPO Study",
+      "emptyHint": "建立搜尋任務後，試驗記錄與最優結果將顯示在此處。",
+      "noMatches": "沒有匹配的最佳化任務",
+      "noMatchesHint": "請調整搜尋或狀態篩選條件。",
+      "listTitle": "最佳化任務列表",
+      "listSummary": "共 {count} 個 Study",
+      "searchPlaceholder": "搜尋 Study 名稱",
+      "stateFilter": "狀態篩選",
+      "stateAll": "全部狀態",
+      "studyName": "名稱",
+      "strategy": "策略",
+      "objective": "指標",
+      "direction": "方向",
+      "progress": "進度",
+      "best": "最佳值",
+      "createdAt": "建立時間",
+      "trials": "Trial 數",
+      "state": "狀態",
+      "task": "任務",
+      "start": "啟動",
+      "pause": "暫停",
+      "cancel": "取消",
+      "detail": "詳情",
+      "startSuccess": "Study 已啟動",
+      "pauseSuccess": "Study 已暫停",
+      "cancelSuccess": "Study 已取消",
+      "actionSuccess": "Study 狀態已更新",
+      "ashaRungs": "Rung 數",
+      "ashaDivisor": "淘汰因子",
+      "ashaInterval": "Rung 間隔",
+      "errors": {
+        "loadFailed": "無法載入 HPO Study，請重試",
+        "experimentsLoadFailed": "實驗列表載入失敗，請重試",
+        "createFailed": "建立 HPO Study 失敗，請檢查欄位後重試",
+        "detailLoadFailed": "Study 詳情載入失敗，請重試",
+        "trialsLoadFailed": "Trial 列表載入失敗，請重試",
+        "actionFailed": "Study 操作失敗，請重試",
+        "executorNotMember": "Study 建立者必須加入專案後才能啟動。"
+      },
+      "cancelConfirm": {
+        "title": "取消 HPO Study",
+        "description": "確定要取消「{name}」嗎？取消後無法恢復。"
+      },
+      "detailPanel": {
+        "pendingRef": "審批編號：{id}，透過後可再次啟動。",
+        "openGuard": "檢視審批",
+        "ariaLabel": "HPO Study 詳情",
+        "eyebrow": "最佳化任務詳情",
+        "createdAt": "建立時間：{value}",
+        "objective": "指標：{value}",
+        "progress": "Trial 進度",
+        "bestObjective": "最佳 {value}",
+        "currentTrial": "當前 Trial",
+        "failures": {
+          "gpu_ambiguous": "專案內有多種 GPU 型號，請在模板中指定廠商和型號。",
+          "gpu_unavailable": "沒有符合條件的 GPU，請檢查資源池、線上節點和視訊記憶體要求。",
+          "project_missing": "所屬專案不存在。",
+          "template_missing": "缺少任務模板。",
+          "prepare_failed": "任務準備失敗，請檢查模板及執行環境。",
+          "dispatch_prepare_failed": "派發準備失敗，請檢查資源配置。",
+          "dispatch_retry_exhausted": "多次派發失敗，請檢查節點和執行環境。",
+          "disk_quota_unavailable": "節點無法提供磁碟配額。",
+          "disk_quota_conflict": "磁碟配額與已有卷衝突。",
+          "infrastructure": "訓練基礎設施異常。",
+          "runner": "執行環境異常，請檢查任務日誌。",
+          "resource": "訓練資源不可用。",
+          "user_code": "訓練程式執行失敗，請檢查任務日誌。",
+          "unknown": "未記錄失敗原因。",
+          "budget": "專案或使用者配額不足，未能提交試驗任務",
+          "metric_missing": "試驗任務已完成但未上報目標指標",
+          "timeout": "試驗任務執行逾時",
+          "isolation_account_unavailable": "節點無權建立 Venv 隔離帳戶"
+        },
+        "none": "—",
+        "noActiveTrial": "當前沒有執行中的 Trial",
+        "concurrent": "最大併發",
+        "concurrentHint": "最大並行數",
+        "strategy": "策略：{value}",
+        "direction": "方向：{value}",
+        "noSearchSpace": "尚未配置搜尋空間",
+        "unset": "未設定",
+        "asha": "Rung / 因子 / 間隔",
+        "trialsSummary": "共 {count} 個 Trial",
+        "loadingTrials": "正在載入 Trial…",
+        "trendTitle": "指標趨勢 · {value}",
+        "trendSubtitle": "按試驗目標值繪製",
+        "trendAriaLabel": "Trial 目標值趨勢圖",
+        "noTrendData": "至少需要兩個已完成試驗才能顯示趨勢",
+        "noBestTrial": "暫無最佳 Trial",
+        "trialLabel": "Trial {no}",
+        "retry": "重試",
+        "hideAllTrials": "收起 Trial",
+        "showAllTrials": "檢視全部 Trial（共 {count} 條）",
+        "distributionTitle": "Trial 分佈",
+        "distributionSubtitle": "按試驗狀態統計",
+        "distributionAriaLabel": "Trial 狀態分佈圖",
+        "noDistributionData": "暫無 Trial 狀態資料",
+        "parameterDistributionTitle": "已完成 Trial 引數分佈",
+        "parameterDistributionSubtitle": "展示已完成試驗的引數分佈",
+        "parameterDistributionAriaLabel": "已完成 Trial 引數平行座標圖",
+        "openTrialJob": "檢視任務"
+      },
+      "trialsTitle": "Trial 列表",
+      "trialNo": "編號",
+      "params": "引數",
+      "objectiveValue": "目標值",
+      "rung": "Rung",
+      "pruned": "已剪枝",
+      "noTrials": "暫無 Trial",
+      "targetMetric": "目標指標",
+      "trialsProgress": "Trials 完成 / 總數",
+      "updatedAt": "更新時間",
+      "validation": {
+        "integerRange": "請輸入 {min}–{max} 範圍內的整數",
+        "concurrentLimit": "併發數不能超過 Trial 數量",
+        "parameterName": "引數名須為 1–160 個字元",
+        "duplicateParameter": "引數名不能重複",
+        "range": "請填寫有效範圍，最小值不能大於最大值",
+        "choices": "請填寫 1–100 個候選值，以逗號分隔"
+      }
+    },
+    "datasetGovernance": {
+      "title": "資料治理",
+      "currentVersion": "當前版本",
+      "versionScope": "版本：{version}",
+      "profile": {
+        "title": "資料畫像",
+        "build": "構建畫像",
+        "rebuild": "重新構建",
+        "status": {
+          "pending": "構建中",
+          "completed": "已完成",
+          "failed": "失敗",
+          "unknown": "未知狀態"
+        },
+        "summary": "統計摘要",
+        "columns": "列統計",
+        "fileCount": "檔案數",
+        "totalSize": "總大小",
+        "mimeType": "MIME 型別",
+        "headers": {
+          "name": "名稱",
+          "type": "型別",
+          "nullable": "可為空",
+          "missing": "缺失率",
+          "unique": "唯一值"
+        },
+        "empty": {
+          "title": "無畫像",
+          "text": "點選「構建畫像」開始分析資料集版本",
+          "readonlyText": "當前賬號只有檢視許可權，暫無畫像時請聯絡專案管理員處理"
+        },
+        "loading": "正在載入畫像...",
+        "actions": {
+          "retry": "重試"
+        },
+        "errors": {
+          "loadFailed": "資料畫像載入失敗，請重試",
+          "buildFailed": "畫像構建提交失敗，請重試"
+        }
+      },
+      "schema": {
+        "title": "資料結構",
+        "infer": "自動識別結構",
+        "set": "設定資料結構",
+        "inferred": "自動識別",
+        "manual": "手動設定",
+        "hash": "結構摘要",
+        "fields": {
+          "title": "欄位定義",
+          "hint": "使用結構化欄位編輯器設定名稱、型別和可空性。",
+          "name": "欄位名",
+          "type": "型別",
+          "nullable": "可為空",
+          "add": "新增欄位",
+          "remove": "刪除欄位",
+          "invalid": "請填寫唯一的欄位名和型別。"
+        },
+        "fieldName": "欄位名",
+        "fieldType": "型別",
+        "nullable": "可空",
+        "empty": {
+          "title": "暫無資料結構",
+          "text": "點選「自動識別結構」自動分析，或手動設定",
+          "readonlyText": "當前賬號只有檢視許可權，暫無資料結構時請聯絡專案管理員處理"
+        },
+        "loading": "正在載入資料結構...",
+        "actions": {
+          "retry": "重試"
+        },
+        "errors": {
+          "loadFailed": "資料結構載入失敗，請重試",
+          "inferFailed": "結構識別提交失敗，請重試",
+          "setFailed": "資料結構儲存失敗，請重試"
+        }
+      },
+      "quality": {
+        "title": "質量規則",
+        "createRule": "建立規則",
+        "editRule": "編輯規則",
+        "saveRule": "儲存規則",
+        "runCheck": "執行檢查",
+        "results": "檢查結果",
+        "ruleName": "規則名稱",
+        "ruleType": "規則型別",
+        "severity": "嚴重級別",
+        "enabled": "啟用",
+        "passed": "透過",
+        "failed": "失敗",
+        "actualValue": "實際值",
+        "expectedValue": "期望值",
+        "headers": {
+          "name": "名稱",
+          "type": "型別",
+          "severity": "嚴重級別",
+          "enabled": "啟用",
+          "passed": "透過",
+          "actual": "實際值",
+          "expected": "期望值",
+          "message": "說明",
+          "checkedAt": "檢查時間"
+        },
+        "states": {
+          "enabled": "已啟用",
+          "disabled": "已停用"
+        },
+        "ruleTypes": {
+          "rowCountMin": "最少檔案數",
+          "rowCountMax": "最多檔案數",
+          "nullRatioThreshold": "缺失率閾值",
+          "uniqueCheck": "唯一值檢查",
+          "valueRange": "數值範圍",
+          "schemaMatch": "存在資料結構",
+          "custom": "自定義規則",
+          "unknown": "未知規則型別"
+        },
+        "severities": {
+          "info": "提示",
+          "warning": "警告",
+          "error": "錯誤",
+          "blocker": "阻斷",
+          "unknown": "未知級別"
+        },
+        "config": {
+          "minimumFileCount": "最少檔案數",
+          "minimumFileCountHint": "檢查版本中的檔案數不少於此值。",
+          "maximumFileCount": "最多檔案數",
+          "maximumFileCountHint": "檢查版本中的檔案數不超過此值。",
+          "column": "列名",
+          "nullRatioThreshold": "最大缺失率",
+          "nullRatioThresholdHint": "輸入 0 到 1 之間的小數，例如 0.05 表示 5%。",
+          "expectedUnique": "期望唯一值數量",
+          "expectedUniqueHint": "留空時僅檢查該列存在唯一值。",
+          "minimumValue": "最小允許值",
+          "maximumValue": "最大允許值",
+          "schemaMatchHint": "此規則檢查版本是否已有資料結構，無需額外引數。",
+          "customHint": "由系統內建規則執行校驗。"
+        },
+        "validation": {
+          "invalidConfig": "請補全規則所需的引數。"
+        },
+        "empty": {
+          "title": "無質量規則",
+          "text": "建立規則以自動化資料質量檢查",
+          "resultsTitle": "暫無檢查結果",
+          "resultsText": "執行檢查後，結果會顯示在這裡。"
+        },
+        "loading": "正在載入質量規則...",
+        "actions": {
+          "retryRules": "重試",
+          "retryResults": "重試"
+        },
+        "loadingResults": "正在載入檢查結果...",
+        "errors": {
+          "loadRulesFailed": "質量規則載入失敗，請重試",
+          "loadResultsFailed": "檢查結果載入失敗，請重試",
+          "createFailed": "質量規則建立失敗，請重試",
+          "updateFailed": "質量規則更新失敗，請重試",
+          "deleteFailed": "質量規則刪除失敗，請重試",
+          "runCheckFailed": "質量檢查提交失敗，請重試"
+        }
+      },
+      "slice": {
+        "title": "資料切片",
+        "create": "建立切片",
+        "filterExpr": "過濾表示式",
+        "pathPrefix": "路徑字首",
+        "pathPrefixHint": "只填寫要包含的目錄字首，例如 train/；留空表示全部檔案。",
+        "filterAll": "全部檔案",
+        "filterPathPrefix": "路徑字首：{value}",
+        "filterConfigured": "已配置過濾條件",
+        "sampleCount": "樣本數",
+        "headers": {
+          "name": "名稱",
+          "filter": "過濾條件",
+          "samples": "樣本數",
+          "hash": "內容雜湊",
+          "created": "建立時間"
+        },
+        "empty": {
+          "title": "無切片",
+          "text": "建立命名切片以標記資料子集",
+          "readonlyText": "當前賬號只有檢視許可權，暫無切片時請聯絡專案管理員處理"
+        },
+        "loading": "正在載入切片...",
+        "actions": {
+          "retry": "重試"
+        },
+        "errors": {
+          "loadFailed": "資料切片載入失敗，請重試",
+          "createFailed": "切片建立失敗，請重試",
+          "deleteFailed": "切片刪除失敗，請重試"
+        }
+      },
+      "lineage": {
+        "title": "資料關聯",
+        "nodes": "節點",
+        "edges": "關係",
+        "depth": "查詢深度",
+        "depthProjectHint": "專案圖展示全量血緣，查詢深度僅對指定起始節點的範圍生效",
+        "sourceType": "起始節點型別",
+        "sourceId": "起始節點 ID",
+        "scope": "範圍",
+        "projectScope": "專案圖",
+        "datasetVersionScope": "資料集版本",
+        "modelVersionScope": "模型版本",
+        "datasetVersionId": "資料集版本 ID",
+        "modelVersionId": "模型版本 ID",
+        "projectContext": "當前專案範圍",
+        "sourceBound": "已從詳情頁選擇 {source}",
+        "sourceRequired": "請從對應的資料集或模型詳情頁開啟資料關聯",
+        "nodeOrdinal": "{label} #{number}",
+        "metadataSummary": "{count} 項後設資料",
+        "source": "來源",
+        "edge": "關係",
+        "target": "目標",
+        "metadata": "後設資料",
+        "created": "建立時間",
+        "datasetVersion": "資料集版本",
+        "trackingRun": "實驗記錄",
+        "artifact": "訓練產物",
+        "modelVersion": "模型版本",
+        "unknownNode": "關聯節點",
+        "unknownEdge": "關聯關係",
+        "edgeTypes": {
+          "consumedBy": "被使用",
+          "producedBy": "產出",
+          "registeredFrom": "註冊來源",
+          "derivedFrom": "派生來源"
+        },
+        "empty": {
+          "title": "暫無資料關聯",
+          "text": "實驗記錄寫入後將自動生成關聯關係"
+        },
+        "loading": "正在載入關聯圖...",
+        "actions": {
+          "retry": "重試"
+        },
+        "errors": {
+          "loadFailed": "資料關聯載入失敗，請重試"
+        }
+      },
+      "actions": {
+        "refresh": "重新整理",
+        "close": "關閉",
+        "delete": "刪除",
+        "update": "更新",
+        "edit": "編輯"
+      },
+      "deleteConfirm": {
+        "title": "確認刪除",
+        "text": "刪除後不可恢復，確認繼續嗎？",
+        "cancel": "取消",
+        "confirm": "刪除"
+      },
+      "messages": {
+        "buildSubmitted": "畫像構建已提交",
+        "schemaInferSubmitted": "結構識別已提交",
+        "qualityCheckSubmitted": "質量檢查已提交",
+        "sliceCreated": "切片已建立",
+        "sliceDeleted": "切片已刪除",
+        "ruleCreated": "規則已建立",
+        "ruleUpdated": "規則已更新",
+        "ruleDeleted": "規則已刪除",
+        "schemaSet": "資料結構已設定"
+      }
+    },
+    "pipelines": {
+      "title": "流水線",
+      "breadcrumb": "訓練專案 / 流水線",
+      "subtitle": "編排資料準備、訓練、評估與模型登記流程。",
+      "create": "建立流水線",
+      "noPipelines": "暫無流水線",
+      "emptyHint": "建立流水線後，步驟、執行記錄與校驗結果將顯示在此處。",
+      "searchPlaceholder": "搜尋流水線名稱或描述",
+      "stateFilter": "狀態",
+      "stateAll": "全部狀態",
+      "running": "執行中",
+      "triggerAll": "全部觸發方式",
+      "invalid": "無效",
+      "valid": "有效",
+      "version": "版本",
+      "versionValue": "v{value}",
+      "stepCount": "節點數",
+      "stepCountValue": "{count} 個節點",
+      "triggerMode": "觸發方式",
+      "manual": "手動",
+      "latestRun": "最近執行",
+      "result": "最近結果",
+      "owner": "負責人",
+      "ownerAll": "全部負責人",
+      "updatedAt": "更新時間",
+      "updatedValue": "更新於 {value}",
+      "none": "—",
+      "noDescription": "無描述",
+      "noMatches": "沒有匹配的流水線",
+      "noMatchesHint": "調整搜尋或狀態篩選後重試。",
+      "tableAriaLabel": "流水線列表",
+      "listSummary": "共 {count} 條流水線",
+      "createdAt": "建立",
+      "run": "執行",
+      "delete": "刪除",
+      "detail": "詳情",
+      "detailAriaLabel": "流水線詳情",
+      "detailEyebrow": "流水線詳情",
+      "edit": "編輯",
+      "deleteTitle": "刪除流水線",
+      "confirmDelete": "確定刪除流水線“{name}”嗎？",
+      "createSuccess": "流水線已建立",
+      "createFailed": "流水線建立失敗，請檢查欄位後重試",
+      "runTriggered": "執行已觸發",
+      "runFailed": "執行觸發失敗，請重試",
+      "editor": {
+        "loading": "正在載入流水線編輯器...",
+        "loadFailedTitle": "無法開啟流水線",
+        "breadcrumbAria": "流水線編輯路徑",
+        "breadcrumbTraining": "訓練專案",
+        "projectFallback": "當前專案",
+        "breadcrumbEdit": "編輯",
+        "untitled": "未命名流水線",
+        "savedAt": "已儲存 {value}",
+        "unsaved": "有未儲存修改",
+        "subtitle": "編排訓練步驟與依賴關係，儲存後生成新版本。",
+        "validate": "校驗",
+        "saveVersion": "儲存版本",
+        "referencesLoadWarning": "部分專案引用載入失敗；不可驗證的引用不會被偽裝成可用選項。",
+        "canvasTab": "畫布",
+        "nodesTab": "節點",
+        "validationTab": "校驗",
+        "libraryAria": "流水線節點庫",
+        "libraryTitle": "節點庫",
+        "libraryHint": "僅顯示當前契約支援的節點",
+        "librarySearch": "搜尋節點",
+        "libraryTasks": "任務節點",
+        "taskNode": "訓練任務",
+        "taskNodeHint": "使用現有 JobSpec 執行",
+        "libraryControl": "流程控制",
+        "conditionalNode": "條件分支",
+        "conditionalNodeHint": "根據上游步驟執行狀態決定後續分支",
+        "libraryFooter": "點選節點加入草稿，儲存後才會寫入流水線。",
+        "readOnlyLibrary": "當前賬號只讀，不能新增節點。",
+        "canvasAria": "流水線畫布",
+        "canvasTitle": "流程拓撲",
+        "addDependency": "新增依賴",
+        "removeNode": "移除選中節點",
+        "selectNode": "選擇節點 {name}",
+        "unconfiguredNode": "待配置",
+        "emptyCanvasTitle": "畫布暫無步驟",
+        "emptyCanvasHint": "從左側節點庫新增步驟",
+        "canvasHint": "節點和依賴先儲存在草稿中，點選“儲存版本”後才提交到服務端。",
+        "readOnlyCanvasHint": "當前賬號只讀；節點配置和拓撲僅可檢視。",
+        "configAria": "節點配置",
+        "selectedReady": "配置完整",
+        "selectedNeedsConfig": "待補配置",
+        "configTab": "配置",
+        "advancedTab": "高階設定",
+        "notesTab": "註釋",
+        "stepName": "節點名稱",
+        "environment": "執行環境版本",
+        "datasetVersions": "輸入資料集版本",
+        "entrypoint": "入口指令碼",
+        "entrypointPlaceholder": "例如 train.py",
+        "resourceConfig": "GPU 請求",
+        "resourceConfigHint": "僅使用廠商、卡數和最低視訊記憶體約束；排程器負責實際放置。",
+        "gpuVendor": "GPU 廠商",
+        "gpuCount": "GPU 數量",
+        "minMemory": "最低視訊記憶體 GiB",
+        "timeout": "最大執行秒數",
+        "secretRefs": "Secret 引用",
+        "secretHint": "只選擇引用名，不讀取或回顯明文。",
+        "priority": "佇列優先順序",
+        "workingDirectory": "工作目錄",
+        "args": "啟動引數",
+        "envVars": "環境變數",
+        "inputContracts": "輸入契約",
+        "outputContracts": "輸出契約",
+        "outputsAria": "節點輸出契約",
+        "outputsTitle": "輸出產物",
+        "outputsHint": "展示當前步驟已儲存的輸出項。",
+        "noOutputs": "暫無輸出契約",
+        "currentVendor": "當前已儲存廠商",
+        "gpuVendorOption": "{vendor} · 可用 {count}",
+        "selectStepTitle": "選擇一個節點",
+        "selectStepHint": "點選畫布中的節點以編輯配置。",
+        "validationAria": "流水線校驗結果",
+        "validationTitle": "校驗結果",
+        "validationHint": "檢查步驟連線關係與資源配置。",
+        "validateAgain": "重新校驗",
+        "warningCount": "個警告",
+        "errorCount": "個錯誤",
+        "noIssues": "未發現拓撲錯誤",
+        "notChecked": "尚未完成校驗",
+        "validationNoSteps": "流水線至少需要一個步驟。",
+        "validationDuplicateStep": "步驟標識不能重複。",
+        "validationEdgeTarget": "依賴邊引用了不存在的步驟。",
+        "validationSelfEdge": "不允許步驟依賴自身。",
+        "validationCycle": "流水線存在迴圈依賴。",
+        "validationStepIncomplete": "節點“{name}”仍缺少：{fields}。",
+        "validationUnknownIssue": "校驗返回了未識別的問題：{code}。",
+        "validationRequestFailed": "無法完成服務端校驗，請檢查網路後重試。",
+        "newTaskName": "訓練任務 {number}",
+        "removeNodeTitle": "移除節點",
+        "removeNodeText": "確定從當前草稿移除“{name}”嗎？儲存後才會提交。",
+        "edgeInvalid": "請選擇兩個不同的步驟。",
+        "edgeDuplicate": "這條依賴邊已經存在。",
+        "saveNodeBeforeContract": "請先儲存新增節點，再新增契約。",
+        "conditionalInvalid": "請選擇兩個不同的步驟。",
+        "saveNodeBeforeConditional": "請先儲存新增節點，再新增條件分支。",
+        "saveBlockedByValidation": "請先修復校驗錯誤，再儲存版本。",
+        "saveSuccess": "流水線版本已儲存",
+        "saveFailed": "流水線版本儲存失敗，請重試",
+        "pipelineForbidden": "你沒有許可權檢視該流水線。",
+        "pipelineNotFound": "該流水線不存在或已被刪除。",
+        "savedValidationFailed": "已儲存的流水線尚未透過校驗，請重新校驗。",
+        "canvasToolbarAria": "畫布工具欄",
+        "fitCanvas": "適應畫布",
+        "zoomControlsAria": "畫布縮放",
+        "zoomIn": "放大畫布",
+        "zoomOut": "縮小畫布",
+        "mobileEditDone": "完成",
+        "mobileSummaryAria": "節點配置摘要",
+        "mobileEditField": "編輯{field}",
+        "stepDescription": "節點說明",
+        "notesHint": "儲存版本後保留節點說明。",
+        "mobileUnset": "未配置",
+        "mobileConfiguredReference": "已配置引用",
+        "mobileGpuValue": "{vendor} · {count} 張卡 · 最低視訊記憶體 {memory} GiB",
+        "mobileNone": "暫無",
+        "mobileRetryValue": "重試 {count} 次",
+        "mobileRuntimeValue": "{value} 秒",
+        "mobileSecretValue": "{count} 個引用",
+        "validationInProgress": "正在校驗…",
+        "referencesLoadDetail": "以下輔助資料載入失敗：{items}",
+        "referenceKinds": {
+          "conditionals": "條件分支設定",
+          "contracts": "步驟資料契約",
+          "envPresets": "環境預設",
+          "datasets": "資料集版本",
+          "secrets": "金鑰引用",
+          "capacity": "叢集容量"
+        }
+      },
+      "deleteSuccess": "流水線已刪除",
+      "deleteFailed": "流水線刪除失敗，請重試",
+      "retry": "重試",
+      "loadFailed": "流水線列表載入失敗，請重試",
+      "detailLoadFailed": "流水線詳情載入失敗，請重試",
+      "runsLoadFailed": "執行記錄載入失敗，請重試",
+      "contractMismatchHint": "請聯絡管理員檢查訓練外掛前後端版本是否一致。",
+      "name": "名稱",
+      "description": "描述",
+      "steps": "步驟",
+      "defaultStepName": "訓練",
+      "stepName": "步驟名",
+      "stepKeyInput": "步驟標識",
+      "retryLimit": "重試次數",
+      "retrySummary": "重試：{count}",
+      "addStep": "新增步驟",
+      "removeStep": "移除步驟",
+      "edges": "依賴邊",
+      "addEdge": "新增邊",
+      "removeEdge": "移除依賴邊",
+      "dagGraph": "DAG 圖",
+      "noSteps": "暫無步驟",
+      "noEdges": "無依賴邊",
+      "flowTitle": "流程拓撲",
+      "flowHint": "{steps} 個步驟 · {edges} 條依賴邊",
+      "inputTitle": "輸入配置",
+      "inputHint": "展示當前步驟配置的輸入引用",
+      "datasetInput": "資料集版本",
+      "environmentInput": "訓練環境",
+      "entrypointInput": "啟動入口",
+      "referenceCount": "{count} 個引用",
+      "recentRuns": "最近執行",
+      "recentRunsHint": "共 {count} 條記錄",
+      "viewAllRuns": "檢視全部執行",
+      "runNumber": "執行",
+      "runNumberValue": "第 {value} 次",
+      "duration": "耗時",
+      "seconds": "{count} 秒",
+      "minutes": "{count} 分鐘",
+      "noRuns": "暫無執行記錄",
+      "invalidHint": "流水線未透過 DAG 校驗，暫不能執行",
+      "contracts": "契約",
+      "conditionals": "條件分支",
+      "selectStep": "請選擇一個步驟",
+      "addContract": "新增契約",
+      "contractType": "型別",
+      "contractInput": "輸入",
+      "contractOutput": "輸出",
+      "contractName": "名稱",
+      "artifactPattern": "產物位置模式",
+      "noArtifactPattern": "未設定產物位置模式",
+      "schemaJson": "結構定義 JSON",
+      "required": "必需",
+      "contractSaved": "契約已儲存",
+      "addConditional": "新增條件",
+      "fromStep": "源步驟",
+      "toStep": "目標步驟",
+      "conditionType": "條件型別",
+      "conditionExpr": "條件表示式",
+      "condExpr": "表示式",
+      "condAlways": "總是執行",
+      "condOnSuccess": "成功時",
+      "condOnFailure": "失敗時",
+      "conditionalUnknown": "未知條件",
+      "unknownStep": "未命名步驟",
+      "alwaysTrue": "總是執行",
+      "conditionalSaved": "條件已儲存",
+      "runPage": {
+        "loading": "正在載入執行詳情...",
+        "loadFailed": "無法載入流水線執行詳情，請重試。",
+        "back": "返回",
+        "detail": "執行詳情",
+        "versionValue": "流水線版本 v{value}",
+        "rerun": "重新執行",
+        "refresh": "重新整理",
+        "lifecycleAria": "流水線執行生命週期",
+        "tabs": {
+          "overview": "概覽",
+          "steps": "節點",
+          "logs": "日誌",
+          "events": "事件",
+          "artifacts": "產物"
+        },
+        "executionOverview": "執行概覽",
+        "inputs": "輸入資訊",
+        "environment": "環境",
+        "dataset": "資料集",
+        "secret": "Secret 引用",
+        "resources": "資源請求",
+        "entrypoint": "入口指令碼",
+        "realtimeLogs": "實時訓練日誌",
+        "realtime": "實時",
+        "openLogs": "開啟完整日誌",
+        "noLogs": "暫無實時日誌",
+        "noJobForLogs": "步驟尚未建立訓練任務",
+        "duration": "耗時",
+        "triggerMode": "觸發方式",
+        "eventTimeline": "事件時間線",
+        "noEvents": "暫無事件",
+        "stepExecution": "節點執行詳情",
+        "output": "輸出產物",
+        "artifacts": "執行產物",
+        "noArtifacts": "暫無執行產物",
+        "artifactsHint": "任務完成併產生可持久化輸出後，產物會顯示在這裡。",
+        "noResource": "暫無資源請求",
+        "started": "流水線執行已啟動",
+        "stepStarted": "節點“{name}”開始執行",
+        "stepFinished": "節點“{name}”執行結束",
+        "finished": "流水線執行已結束",
+        "seconds": "{value} 秒",
+        "minutesSeconds": "{minutes} 分 {seconds} 秒",
+        "minutes": "{value} 分鐘",
+        "gpuValue": "{vendor} · {count} 卡 · 最低 {memory} GiB",
+        "anyVendor": "任意廠商",
+        "confirmRerun": "確定重新執行“{name}”嗎？",
+        "rerunSuccess": "已建立新的執行",
+        "retryLineage": "重試",
+        "moreActions": "更多操作",
+        "stepLifecycle": "訓練節點生命週期",
+        "runSummary": "執行摘要",
+        "viewErrorDetail": "檢視詳情",
+        "stepErrorTitle": "步驟錯誤詳情",
+        "sizeValue": "{value} {unit}",
+        "pollingUnavailable": "實時狀態暫時不可用，頁面保留最近一次資料。請點選重新整理重試。",
+        "runNotFound": "該執行不存在或已被刪除。",
+        "runForbidden": "你沒有許可權訪問該執行。",
+        "lineageLoadFailed": "執行關聯暫時無法載入，請重試。"
+      },
+      "runDetail": "流水線執行詳情",
+      "cancelRun": "取消執行",
+      "pipelineName": "流水線",
+      "runId": "執行 ID",
+      "triggeredBy": "觸發者",
+      "startedAt": "開始時間",
+      "finishedAt": "結束時間",
+      "stepRuns": "步驟執行狀態",
+      "stepKey": "步驟 Key",
+      "state": "狀態",
+      "jobId": "關聯任務",
+      "attempt": "嘗試",
+      "cacheHit": "快取命中",
+      "noStepRuns": "暫無步驟執行記錄",
+      "lineage": "資料關聯",
+      "connections": "連線",
+      "noLineage": "暫無關聯資料",
+      "confirmCancel": "確認取消此執行？",
+      "cancelSuccess": "執行已取消",
+      "pipelineVersion": "流水線版本",
+      "runLoadFailed": "無法載入流水線執行詳情，請重試。",
+      "jobCreated": "已建立",
+      "noJob": "尚未建立",
+      "states": {
+        "pending": "等待執行",
+        "waitingDeps": "等待依賴",
+        "dispatching": "正在排程",
+        "running": "執行中",
+        "completed": "已完成",
+        "failed": "失敗",
+        "cancelled": "已取消",
+        "skipped": "已跳過",
+        "unknown": "未知狀態"
+      },
+      "pendingConfig": "待配置",
+      "runDialogTitle": "觸發執行",
+      "runDialogDescription": "選擇本次執行歸屬的實驗，步驟任務與指標將記錄到該實驗下。",
+      "runExperimentLabel": "實驗",
+      "runExperimentPlaceholder": "選擇實驗",
+      "runExperimentRequired": "請選擇實驗",
+      "runExperimentsEmpty": "專案中暫無實驗，請先建立實驗再觸發執行。",
+      "invalidDetailLink": "連結中的流水線無法在當前專案中驗證，請從列表重新選擇。",
+      "runExperimentsLoadFailed": "實驗列表載入失敗，請重試",
+      "triggerManual": "手動",
+      "pendingConfigHint": "請先補齊每個步驟的環境、程式碼、入口和 GPU 請求",
+      "filtersLabel": "篩選流水線",
+      "resetFilters": "重置篩選",
+      "actions": {
+        "more": "更多操作"
+      }
+    },
+    "sheet": {
+      "close": "向下拖動或點選關閉",
+      "expandTitle": "展開完整標題",
+      "collapseTitle": "收起標題"
+    },
+    "tensorboardSessions": {
+      "title": "TensorBoard 會話",
+      "create": "建立會話",
+      "noSessions": "暫無 TensorBoard 會話",
+      "loadFailed": "會話讀取失敗，請重試。",
+      "owner": "所有者",
+      "ownerUnknown": "未知使用者",
+      "expiresAt": "過期時間",
+      "accessInfo": "訪問資訊",
+      "stop": "停止",
+      "openable": "會話代理已就緒",
+      "proxyPath": "代理路徑",
+      "eventFiles": "事件檔案",
+      "metricsIngested": "已攝取指標",
+      "accessMode": "訪問模式",
+      "embeddedAccess": "嵌入 TensorBoard 代理",
+      "ingestedMetrics": "使用實驗追蹤指標檢視",
+      "embeddedTitle": "TensorBoard 訓練指標",
+      "logdirPrefix": "日誌目錄字首",
+      "extendSeconds": "延長秒數",
+      "createSuccess": "會話已建立",
+      "createFailed": "建立 TensorBoard 會話失敗，請重試",
+      "confirmStop": "確認停止此會話？",
+      "stopSuccess": "會話已停止",
+      "proxyNotReady": "未檢測到可用 TensorBoard 反向代理，請使用已採集的實驗追蹤指標檢視資料",
+      "status": "狀態",
+      "proxyReasons": {
+        "proxy_not_configured": "當前系統未配置 TensorBoard 反向代理，請使用已採集的實驗追蹤指標檢視資料",
+        "preparing": "正在下載事件檔案並啟動 TensorBoard",
+        "failed": "TensorBoard 會話啟動失敗，請檢視會話錯誤並重試",
+        "service_not_running": "TensorBoard 本地服務未執行",
+        "ready": "TensorBoard 代理已就緒",
+        "stopped": "TensorBoard 會話已停止",
+        "expired": "TensorBoard 會話已過期",
+        "archived": "TensorBoard 會話已歸檔"
+      },
+      "retry": "重試",
+      "extend": "延長",
+      "retrySuccess": "已重新發起 TensorBoard 工作階段準備",
+      "extendSuccess": "工作階段有效期限已延長"
+    },
+    "userQuota": {
+      "breadcrumbAria": "使用者額度路徑",
+      "breadcrumbSystem": "訓練中心",
+      "breadcrumbUsers": "訓練資源管理",
+      "title": "使用者額度",
+      "subtitle": "檢視選定使用者在專案中的資源額度與實際佔用。",
+      "actions": {
+        "refresh": "重新整理",
+        "retry": "重試",
+        "editQuota": "調整額度",
+        "resetCycle": "重置月度用量",
+        "configure": "配置限額",
+        "inspectDetail": "檢視明細",
+        "batchConfigure": "批次配置額度",
+        "batchReset": "批次重置月度用量",
+        "copyFromUser": "從已有使用者匯入",
+        "clearSelection": "取消選擇"
+      },
+      "tabs": {
+        "scope": "按使用者與專案",
+        "directory": "全部使用者配額"
+      },
+      "monthly": {
+        "title": "月度 GPU·h 算力池",
+        "total": "月度總額度",
+        "used": "已使用",
+        "reserved": "已預留",
+        "remaining": "剩餘可用",
+        "lastReset": "上次重置：{time}",
+        "neverReset": "尚未手動重置",
+        "unitGpuHours": "GPU·h",
+        "overQuota": "已超額",
+        "nearExhausted": "接近耗盡",
+        "normal": "正常",
+        "unlimited": "無限額",
+        "unconfigured": "未配置",
+        "globalLimits": "全域性硬體與環境約束",
+        "noHardwareLimits": "CPU / 記憶體 / 儲存 / Runner 均不限制",
+        "cpuCores": "CPU ≤ {count} 核",
+        "cpuModel": "處理器：{model}",
+        "memoryGb": "記憶體 ≤ {value} GB",
+        "storageGb": "儲存 ≤ {value} GB",
+        "runnerKind": "Runner：{kind}"
+      },
+      "directory": {
+        "searchPlaceholder": "搜尋使用者名稱或使用者 ID",
+        "filterAll": "全部",
+        "filterLimited": "有限額",
+        "filterUnlimited": "無限額",
+        "filterWarning": "超額 / 預警",
+        "filterUnconfigured": "未配置",
+        "headers": {
+          "user": "使用者",
+          "monthlyBudget": "月度 GPU·h（已用+預留 / 額度）",
+          "concurrencyLimits": "併發與例項上限",
+          "hardwareLimits": "硬體與環境約束",
+          "status": "狀態",
+          "actions": "操作"
+        },
+        "noConcurrencyLimits": "不限制",
+        "gpuCardsShort": "GPU卡 ≤ {count}",
+        "runtimeShort": "例項 ≤ {count}",
+        "trainingShort": "訓練併發 ≤ {count}",
+        "workspaceShort": "工作區併發 ≤ {count}",
+        "empty": "沒有匹配的使用者配額記錄",
+        "kpiTotal": "總使用者數",
+        "kpiLimited": "已設限額",
+        "kpiUnlimited": "無限額 / 未配置",
+        "kpiWarning": "超額 / 預警",
+        "selectUnconfigured": "選中未配置",
+        "selectWarning": "選中預警使用者",
+        "selectedCount": "已選 {count} 位使用者"
+      },
+      "edit": {
+        "title": "調整使用者額度：{user}",
+        "sectionMonthly": "月度 GPU 小時預算",
+        "sectionConcurrency": "專案併發與例項上限",
+        "sectionHardware": "計算規格與執行環境限制",
+        "sectionGranular": "按規格細分配額（可選）",
+        "blankUnlimitedHint": "留空表示不限制，填 0 表示禁止使用",
+        "committedNotice": "當前月度已用 {used} GPU·h + 已預留 {reserved} GPU·h，新限額不可低於 {min} GPU·h。",
+        "gpuCardsLimit": "GPU 卡數上限",
+        "runtimeInstancesLimit": "執行例項上限",
+        "trainingConcurrencyLimit": "訓練併發上限",
+        "workspaceConcurrencyLimit": "工作區併發上限",
+        "gpuRules": "GPU 型號限額",
+        "runtimeRules": "執行例項型別限額",
+        "storageRules": "持久化儲存型別限額",
+        "addRule": "新增規則",
+        "importInventory": "從叢集庫存匯入",
+        "vendorPlaceholder": "例如 nvidia",
+        "modelPlaceholder": "例如 H100",
+        "memoryGib": "視訊記憶體 (GiB)",
+        "cardLimit": "卡數上限",
+        "instanceType": "例項型別",
+        "instanceTypePlaceholder": "例如 code-server",
+        "instanceLimit": "例項上限",
+        "storageType": "儲存型別",
+        "quotaGib": "配額 (GiB)",
+        "confirmResetTitle": "確認重置月度用量",
+        "confirmResetBody": "確定將使用者 {user} 本週期已用 GPU 小時數歸零？（進行中任務的預留額度會繼續保留）",
+        "errors": {
+          "nonNegativeInt": "{field} 必須留空或填寫非負整數",
+          "nonNegativeNumber": "{field} 必須留空或填寫非負數字",
+          "committedFloor": "月度 GPU 小時額度不能低於已使用與已預留之和（{min} GPU·h）",
+          "gpuFieldsRequired": "GPU 型號限額的廠商、型號、視訊記憶體與卡數上限必填",
+          "duplicateGpu": "存在重複的 GPU 型號（廠商 + 型號 + 視訊記憶體）規則",
+          "runtimeFieldsRequired": "執行例項限額的型別與上限必填",
+          "duplicateRuntime": "存在重複的執行例項型別規則",
+          "storageFieldsRequired": "持久化儲存限額的型別與容量必填",
+          "duplicateStorage": "存在重複的儲存型別規則"
+        }
+      },
+      "batch": {
+        "title": "批次配置使用者額度（已選 {count} 位使用者）",
+        "subtitle": "僅勾選需要批次修改的配置模組，未勾選模組將保持每位使用者原有設定不變。",
+        "applyMonthly": "覆蓋月度 GPU·h 預算",
+        "applyConcurrency": "覆蓋專案併發與例項上限",
+        "applyHardware": "覆蓋計算規格與執行環境限制",
+        "applyGranular": "覆蓋按規格細分配額（GPU / 例項 / 儲存規則）",
+        "noSectionSelected": "請至少勾選一個需要批次更新的配置模組",
+        "presetsTitle": "快捷模板",
+        "presetBasic": "基礎開發者 (100h / 2卡)",
+        "presetResearch": "主力研究員 (500h / 8卡)",
+        "presetUnlimited": "全部設為不限",
+        "copyPlaceholder": "從已配置使用者載入策略（可選）",
+        "copyLoaded": "已載入使用者 {user} 的配額配置，可微調後批次應用",
+        "copySelectedTitle": "批次複製已有使用者策略",
+        "confirmResetTitle": "確認批次重置月度用量",
+        "confirmResetBody": "將所選 {count} 位已配置使用者的本週期已用 GPU 小時數歸零？（進行中任務的預留額度會繼續保留）",
+        "noConfiguredReset": "所選使用者中暫無已配置月度額度的賬戶",
+        "applyingProgress": "正在批次更新配額（{done} / {total}）…",
+        "completed": "批次更新完成：成功 {succeeded} 位使用者",
+        "partialFailed": "批次更新完成：成功 {succeeded} 位，失敗 {failed} 位",
+        "resetCompleted": "批次重置完成：成功 {succeeded} 位使用者",
+        "resetPartialFailed": "批次重置完成：成功 {succeeded} 位，失敗 {failed} 位",
+        "failedUsersLabel": "以下使用者更新失敗（其餘已生效）：",
+        "applyAction": "應用到 {count} 位使用者",
+        "close": "關閉"
+      },
+      "selector": {
+        "aria": "使用者額度範圍",
+        "userLabel": "使用者",
+        "userPlaceholder": "選擇使用者",
+        "projectLabel": "專案",
+        "projectPlaceholder": "選擇專案"
+      },
+      "messages": {
+        "catalogFailed": "無法載入使用者和專案目錄，請重試。",
+        "overviewFailed": "無法載入配額資訊，請重試。"
+      },
+      "states": {
+        "loading": "正在載入額度資料。"
+      },
+      "empty": {
+        "title": "暫無可檢視的使用者專案",
+        "hint": "當前沒有可用的活動使用者專案範圍。",
+        "detail": "暫無可展示的額度明細。",
+        "gpuDetail": "當前專案暫未配置 GPU 型號明細或無裝置庫存。",
+        "runtimeDetail": "當前專案暫無執行例項額度或活躍例項。",
+        "storageDetail": "當前專案暫無持久化儲存使用記錄。"
+      },
+      "notes": {
+        "sourceUnavailable": "{sources} 資料暫不可用，— 表示暫無有效統計資料。",
+        "gpuModelInventory": "型號僅作資源清單資訊，不作為排程承諾。"
+      },
+      "summary": {
+        "aria": "額度摘要",
+        "quota": "額度",
+        "used": "已用",
+        "remaining": "剩餘",
+        "unlimited": "不限",
+        "gpuCards": "GPU 卡數",
+        "runtimeInstances": "執行例項",
+        "trainingConcurrency": "訓練併發",
+        "workspaceConcurrency": "工作區併發",
+        "persistentStorage": "持久化儲存"
+      },
+      "sections": {
+        "gpu": "GPU 配額與庫存",
+        "inventoryBadge": "庫存資訊",
+        "runtime": "執行例項額度",
+        "runtimeHint": "僅統計當前專案下仍處於活動狀態的例項。",
+        "storage": "持久化儲存額度",
+        "storageHint": "按工作區儲存型別彙總使用量。"
+      },
+      "headers": {
+        "vendor": "廠商",
+        "model": "型號",
+        "memory": "單卡視訊記憶體",
+        "inventory": "空閒 / 總數",
+        "quota": "額度",
+        "used": "已用",
+        "remaining": "剩餘",
+        "type": "例項型別",
+        "storageType": "儲存型別"
+      },
+      "sources": {
+        "jobs": "訓練任務",
+        "scheduler": "GPU 排程器",
+        "workspace": "開發工作區",
+        "separator": "、"
+      },
+      "units": {
+        "bytes": "B",
+        "kib": "KiB",
+        "mib": "MiB",
+        "gib": "GiB",
+        "tib": "TiB"
+      },
+      "types": {
+        "nodeLocal": "節點本地卷",
+        "shared": "共享持久卷",
+        "workspace": "工作區持久卷"
+      }
+    },
+    "envSaveIncomplete": "環境預設未儲存",
+    "codeWorkspace": {
+      "actions": {
+        "edit": "線上編輯",
+        "refresh": "重新整理",
+        "retry": "重試",
+        "closeFile": "關閉檔案預覽",
+        "refreshStatus": "重新整理狀態",
+        "viewOperations": "建立記錄",
+        "copyCloneUrl": "複製克隆地址",
+        "cloneUrlCopied": "已複製克隆地址",
+        "copyContent": "複製內容",
+        "contentCopied": "已複製檔案內容",
+        "backToFiles": "返回目錄",
+        "copySha": "複製完整提交 SHA",
+        "shaCopied": "已複製提交 SHA",
+        "toggleWrap": "自動換行",
+        "downloadFile": "下載檔案",
+        "manageCredentials": "訪問憑據"
+      },
+      "status": {
+        "provisioning": "正在建立倉庫"
+      },
+      "fields": {
+        "branch": "分支",
+        "path": "檔案路徑",
+        "branchesCount": "{count} 個分支",
+        "repository": "程式碼倉庫"
+      },
+      "commit": {
+        "title": "提交歷史",
+        "empty": "該分支還沒有提交",
+        "noSubject": "（無提交說明）",
+        "headers": {
+          "subject": "提交說明",
+          "commit": "提交",
+          "author": "作者",
+          "time": "時間"
+        },
+        "searchPlaceholder": "篩選提交說明或 SHA...",
+        "count": "{count} 次提交",
+        "toggleDetail": "展開提交詳情",
+        "historicalBadge": "歷史提交",
+        "backToLatest": "回到最新",
+        "emptyFilter": "沒有匹配的提交記錄",
+        "latestBadge": "最新",
+        "currentBadge": "當前瀏覽"
+      },
+      "state": {
+        "loading": "正在讀取倉庫內容…",
+        "emptyDirectory": "該目錄沒有檔案",
+        "binary": "該檔案不是可讀文字，頁面不展示內容。",
+        "truncated": "檔案較大，僅展示部分內容。"
+      },
+      "empty": {
+        "autoProvisionTitle": "程式碼倉庫正在自動準備",
+        "autoProvisionDescription": "程式碼倉庫隨專案自動建立，稍後重新整理即可瀏覽分支、提交與檔案；長時間未就緒可在「建立記錄」中檢視原因。"
+      },
+      "hints": {
+        "provisioningDescription": "程式碼倉庫正在建立中，完成後即可瀏覽分支與提交。"
+      },
+      "errors": {
+        "loadFailed": "程式碼倉庫載入失敗，請重試。",
+        "branchesFailed": "分支列表載入失敗，請重試。",
+        "commitsFailed": "提交列表載入失敗，請重試。",
+        "treeFailed": "目錄內容載入失敗，請重試。",
+        "fileFailed": "檔案內容載入失敗，請重試。",
+        "editorUnavailable": "編輯器入口當前不可用，請稍後重試。"
+      },
+      "operations": {
+        "title": "倉庫建立記錄",
+        "empty": "暫無建立記錄",
+        "progress": "第 {count} 次嘗試 · 最近進展 {time}",
+        "loadFailed": "建立記錄載入失敗，請重試。",
+        "retryFailed": "重試提交失敗，請稍後重試。",
+        "states": {
+          "queued": "排隊中",
+          "running": "建立中",
+          "syncing": "同步許可權中",
+          "completed": "已建立",
+          "failed": "建立失敗"
+        },
+        "errors": {
+          "permission_denied": "無權建立倉庫",
+          "provider_unavailable": "程式碼平臺暫不可用",
+          "provisioning_failed": "倉庫建立失敗，請重試。",
+          "retry_exhausted": "建立超時，請重試。",
+          "project_unavailable": "專案已不可用",
+          "storage_limit": "倉庫資源額度不足"
+        }
+      },
+      "readme": {
+        "loading": "正在載入說明文件...",
+        "openFile": "檢視原始檔"
+      },
+      "files": {
+        "title": "檔案",
+        "lines": "{count} 行",
+        "sidebar": "檔案樹",
+        "previewMode": "預覽",
+        "rawMode": "原始碼",
+        "filterPlaceholder": "篩選檔案...",
+        "emptyFilter": "當前目錄沒有匹配的檔案",
+        "clearFilter": "清除篩選",
+        "parentDir": "上級目錄",
+        "folderType": "資料夾",
+        "summaryBoth": "{dirs} 個目錄 · {files} 個檔案 · {size}",
+        "summaryDirs": "{dirs} 個目錄",
+        "summaryFiles": "{files} 個檔案 · {size}",
+        "headers": {
+          "name": "名稱",
+          "type": "型別",
+          "size": "大小"
+        }
+      }
+    },
+    "gitCredentials": {
+      "title": "Git 訪問憑據",
+      "subtitle": "用於從本地克隆與推送程式碼。平臺不展示底層程式碼託管服務，憑據只在本頁管理。",
+      "headers": {
+        "actions": "操作"
+      },
+      "actions": {
+        "refresh": "重新整理",
+        "retry": "重試",
+        "copy": "複製",
+        "copied": "已複製",
+        "cancel": "取消",
+        "confirm": "確認"
+      },
+      "tokens": {
+        "title": "訪問令牌（HTTPS）",
+        "hint": "克隆時把令牌作為密碼使用。明文只在建立後顯示一次。",
+        "create": "新建令牌",
+        "createTitle": "新建訪問令牌",
+        "createdOnce": "令牌已建立，請立即複製；離開本頁後無法再次檢視。",
+        "headers": {
+          "name": "名稱",
+          "scope": "許可權",
+          "prefix": "字首",
+          "expires": "過期"
+        },
+        "scopeRead": "只讀",
+        "scopeWrite": "讀寫",
+        "revoke": "吊銷",
+        "empty": "還沒有訪問令牌。建立一個即可在本地克隆與推送。",
+        "nameLabel": "名稱",
+        "scopeLabel": "許可權",
+        "ttlLabel": "有效天數",
+        "projectLabel": "專案"
+      },
+      "sshKeys": {
+        "title": "SSH 公鑰",
+        "hint": "登記公鑰後可用 SSH 地址克隆，私鑰始終只儲存在你自己的機器上。",
+        "add": "新增公鑰",
+        "addTitle": "新增 SSH 公鑰",
+        "headers": {
+          "title": "名稱",
+          "fingerprint": "指紋",
+          "created": "新增時間"
+        },
+        "remove": "刪除",
+        "empty": "還沒有 SSH 公鑰。",
+        "titleLabel": "名稱",
+        "keyLabel": "公鑰內容"
+      },
+      "errors": {
+        "required": "此項必填",
+        "loadFailed": "憑據載入失敗，請重試",
+        "createFailed": "建立失敗，請重試",
+        "revokeFailed": "吊銷失敗，請重試",
+        "keyCreateFailed": "公鑰新增失敗，請檢查格式",
+        "keyDeleteFailed": "刪除失敗，請重試",
+        "copyFailed": "複製失敗，請手動選擇文字"
+      },
+      "clone": {
+        "title": "克隆地址",
+        "hint": "用下面的地址克隆；密碼處填訪問令牌，SSH 地址使用已登記的私鑰。",
+        "managed": "平臺託管",
+        "test": "測試連通性",
+        "testFailed": "連通性測試失敗"
+      }
+    }
+  },
+  "trackingSdkGuide": {
+    "title": "實驗追蹤接入指南",
+    "loading": "正在讀取接入資訊…",
+    "loadFailed": "接入資訊讀取失敗。",
+    "note": "Runner 會自動注入 SM_* 環境變數並簽發短期 token，無需手動配置憑證。請勿在日誌或前端暴露 token。",
+    "install": "安裝",
+    "envVars": "Runner 注入的環境變數",
+    "snippets": "框架接入示例"
+  },
+  "tensorboardSessions": {
+    "title": "TensorBoard 會話",
+    "create": "建立會話",
+    "sessionId": "會話 ID",
+    "proxyPath": "代理路徑",
+    "status": "狀態",
+    "owner": "所有者",
+    "ownerUnknown": "未知使用者",
+    "expiresAt": "過期時間",
+    "lastAccessedAt": "最近訪問",
+    "logdirPrefix": "日誌目錄字首",
+    "stop": "停止",
+    "accessInfo": "訪問資訊",
+    "eventFiles": "事件檔案",
+    "metricsIngested": "已攝取指標",
+    "accessMode": "訪問模式",
+    "ingestedMetrics": "使用實驗追蹤指標檢視",
+    "embeddedAccess": "嵌入 TensorBoard 代理",
+    "embeddedTitle": "TensorBoard 訓練指標",
+    "openable": "會話代理已就緒",
+    "proxyNotReady": "未檢測到可用 TensorBoard 反向代理，請使用已採集的實驗追蹤指標檢視資料",
+    "proxyReasons": {
+      "proxy_not_configured": "當前系統未配置 TensorBoard 反向代理，請使用已採集的實驗追蹤指標檢視資料",
+      "preparing": "正在下載事件檔案並啟動 TensorBoard",
+      "failed": "TensorBoard 會話啟動失敗，請檢視會話錯誤並重試",
+      "service_not_running": "TensorBoard 本地服務未執行",
+      "ready": "TensorBoard 代理已就緒",
+      "stopped": "TensorBoard 會話已停止",
+      "expired": "TensorBoard 會話已過期",
+      "archived": "TensorBoard 會話已歸檔"
+    },
+    "extend": "延長",
+    "extendSeconds": "延長秒數",
+    "touch": "訪問",
+    "preparing": "準備中",
+    "active": "活躍",
+    "failed": "失敗",
+    "stopped": "已停止",
+    "expired": "已過期",
+    "archived": "已歸檔",
+    "noSessions": "暫無 TensorBoard 會話",
+    "confirmStop": "確認停止此會話？",
+    "createSuccess": "會話已建立",
+    "stopSuccess": "會話已停止",
+    "extendSuccess": "會話已延長",
+    "stopForbidden": "只有會話所有者或管理員可停止會話",
+    "extendForbidden": "只有會話所有者或管理員可延長會話",
+    "invalidPrefix": "日誌目錄字首非法",
+    "expiresTooShort": "過期時間不能小於 60 秒",
+    "expiresTooLong": "過期時間不能超過 24 小時"
+  },
+  "unifiedTimeline": {
+    "loadFailed": "執行事件載入失敗，請重試。",
+    "title": "執行事件",
+    "source": "來源",
+    "eventType": "事件型別",
+    "label": "標籤",
+    "status": "狀態",
+    "step": "Step",
+    "wallTime": "時間",
+    "actor": "觸發來源",
+    "node": "節點",
+    "nodeReference": "節點 {index}",
+    "nodeUnknown": "節點",
+    "summary": {
+      "title": "分佈摘要",
+      "bySource": "按來源",
+      "byStatus": "按狀態",
+      "firstWallTime": "最早事件",
+      "lastWallTime": "最晚事件"
+    },
+    "filterSource": "按來源篩選",
+    "filterStatus": "按狀態篩選",
+    "filterNode": "按節點篩選",
+    "filterRank": "按 Rank 篩選",
+    "clearFilters": "重置篩選",
+    "loadMore": "載入更多",
+    "noEvents": "暫無執行事件",
+    "noEventsHint": "SDK、執行環境或排程器上報事件後，會在這裡按時間順序展示。",
+    "total": "總計",
+    "sourceUnknown": "系統事件",
+    "eventTypeUnknown": "執行事件",
+    "eventTypes": {
+      "runStarted": "訓練記錄已開始",
+      "runEnded": "訓練記錄已結束",
+      "tensorboardEventParsed": "TensorBoard 指標已解析",
+      "jobSubmitted": "任務已提交",
+      "jobStateChanged": "任務狀態更新",
+      "jobCancelled": "任務已取消",
+      "jobSettled": "資源用量核算完成",
+      "archiveCompleted": "歸檔清理完成",
+      "archivePending": "等待歸檔清理",
+      "gpuAllocated": "已分配計算資源",
+      "jobDispatched": "已派發至執行節點",
+      "runnerStateChanged": "執行環境狀態更新",
+      "runnerCleanupCompleted": "執行環境清理完成",
+      "runnerCleanupFailed": "執行環境清理失敗",
+      "cleanupReplayRequested": "已請求重新清理環境",
+      "logChunk": "日誌採集記錄"
+    },
+    "sources": {
+      "sdk": "SDK",
+      "tensorboard": "TensorBoard",
+      "runner": "執行環境",
+      "scheduler": "排程器",
+      "telemetry": "資源監控",
+      "checkpoint": "Checkpoint"
+    },
+    "statuses": {
+      "info": "資訊",
+      "success": "成功",
+      "warning": "警告",
+      "error": "錯誤",
+      "critical": "嚴重"
+    }
+  },
+  "navigation": {
+    "training": {
+      "operations": "訓練管理",
+      "projects": "訓練專案",
+      "queue": "排程佇列",
+      "alerts": "告警中心",
+      "resources": "訓練資源管理",
+      "userQuota": "使用者額度",
+      "lineage": "資料關聯"
+    }
+  },
+  "training_scheduler": {
+    "sheet": {
+      "close": "向下拖動或點選關閉",
+      "expandTitle": "展開完整標題",
+      "collapseTitle": "收起標題"
+    },
+    "navigation": {
+      "scheduler": "訓練排程"
+    },
+    "common": {
+      "refresh": "重新整理",
+      "cancel": "取消",
+      "save": "儲存",
+      "close": "關閉",
+      "confirm": "確認操作"
+    },
+    "errors": {
+      "httpClientUnavailable": "HTTP 客戶端未初始化",
+      "requestFailed": "操作失敗，請稍後重試"
+    },
+    "gpuPools": {
+      "eyebrow": "GPU 資源池",
+      "title": "GPU 資源池",
+      "subtitle": "檢視節點 GPU 庫存與排程狀態",
+      "empty": "尚未配置 GPU 資源池",
+      "emptyDescription": "按整機節點或指定 GPU 劃分邏輯資源池，用於隔離排程與容量統計。",
+      "sectionTitle": "資源池列表",
+      "poolCount": "{count} 個資源池",
+      "actions": {
+        "create": "新建資源池",
+        "manage": "資源池管理",
+        "edit": "編輯",
+        "clone": "克隆",
+        "delete": "刪除",
+        "allocations": "檢視分配",
+        "applyState": "應用狀態",
+        "filterPool": "篩選節點",
+        "clearPoolFilter": "取消篩選",
+        "setOnline": "設為線上",
+        "setDrain": "暫停排程",
+        "setOffline": "設為離線"
+      },
+      "batch": {
+        "selectedCount": "已選 {count} 臺節點（含 {gpuCount} 臺 GPU 節點）",
+        "addToPool": "批次加入資源池",
+        "removeFromPool": "批次移出資源池",
+        "createPoolFromSelection": "新建資源池",
+        "maintenance": "批次維護狀態",
+        "clearSelection": "取消選擇",
+        "selectTargetPool": "選擇目標 GPU 資源池",
+        "noGpuSelected": "所選節點均無 GPU，無法變更 GPU 狀態",
+        "addedToPool": "已將 {count} 臺 GPU 節點加入資源池“{pool}”",
+        "removedFromPool": "已從資源池“{pool}”移出 {count} 臺節點",
+        "stateConfirm": "將所選 {count} 臺 GPU 節點設為“{state}”？這會立即影響其排程狀態。",
+        "stateCompleted": "批次更新完成：成功 {succeeded} 臺，共影響 {gpus} 張 GPU",
+        "statePartial": "批次更新完成：成功 {succeeded} 臺，失敗 {failed} 臺"
+      },
+      "summary": {
+        "aria": "資源池容量概覽",
+        "activeAllocations": "活躍分配 {count}",
+        "emptyLabel": "容量概覽"
+      },
+      "headers": {
+        "name": "資源池",
+        "vendor": "廠商",
+        "architecture": "架構",
+        "inventory": "GPU 庫存",
+        "capacity": "空閒 / 總數",
+        "available": "空閒",
+        "allocations": "活躍分配",
+        "members": "成員",
+        "status": "狀態"
+      },
+      "status": {
+        "enabled": "啟用",
+        "disabled": "停用"
+      },
+      "deviceState": {
+        "title": "裝置維護狀態",
+        "action": "裝置維護",
+        "node": "節點",
+        "device": "GPU（可選）",
+        "state": "狀態",
+        "wholeNode": "整機全部 GPU",
+        "nodeActions": "整機快速切換"
+      },
+      "deviceStates": {
+        "drain": "暫停排程",
+        "online": "線上",
+        "offline": "離線",
+        "unknown": "狀態未知"
+      },
+      "nodeStates": {
+        "online": "線上",
+        "offline": "離線",
+        "unknown": "狀態未知"
+      },
+      "labels": {
+        "unnamedNode": "未命名節點",
+        "unavailableNode": "不可用節點",
+        "unknownGpu": "未知 GPU",
+        "unavailableGpu": "不可用 GPU",
+        "memoryUnknown": "視訊記憶體未知",
+        "memoryGb": "{value} GB",
+        "noInventory": "暫無 GPU 庫存",
+        "noMembers": "暫無成員",
+        "unknownVendor": "未知廠商",
+        "unknownArchitecture": "未知架構",
+        "allocatedJob": "訓練任務",
+        "systemReservation": "系統預留",
+        "unknownPool": "未命名資源池",
+        "nodeMemberCount": "{count} 臺整機",
+        "deviceMemberCount": "{count} 張 GPU",
+        "availabilityRate": "可用率 {percent}%",
+        "onlineNodes": "線上 {count}"
+      },
+      "editor": {
+        "createTitle": "新建 GPU 資源池",
+        "editTitle": "編輯 GPU 資源池",
+        "basicInfo": "基本資訊",
+        "memberSelection": "排程成員",
+        "slug": "資源池標識",
+        "slugHint": "僅支援字母、數字、下劃線和短橫線",
+        "name": "名稱",
+        "description": "描述",
+        "enabled": "啟用排程",
+        "memberRule": "成員需透過相容性校驗",
+        "catalogUnavailable": "暫無可配置節點",
+        "nodeMembers": "整機成員",
+        "deviceMembers": "指定 GPU 成員",
+        "selectedSummary": "已選 {nodes} 臺整機、{devices} 張指定 GPU",
+        "selectAllOnline": "全選線上 GPU 節點",
+        "clearNodes": "清空整機",
+        "addByModel": "按型號新增：{model} ({count})"
+      },
+      "allocations": {
+        "title": "活躍分配：{pool}",
+        "empty": "當前資源池暫無活躍分配",
+        "copyJobId": "複製任務 ID",
+        "copied": "已複製"
+      },
+      "allocationHeaders": {
+        "job": "訓練任務",
+        "node": "節點",
+        "device": "GPU",
+        "vendor": "廠商",
+        "state": "狀態",
+        "reservedAt": "保留時間"
+      },
+      "messages": {
+        "adminRequired": "需要排程管理員許可權",
+        "nameAndSlugRequired": "請填寫資源池名稱和標識",
+        "memberRequired": "至少新增一臺整機或一張指定 GPU",
+        "saved": "GPU 資源池已儲存",
+        "deleted": "GPU 資源池已刪除",
+        "loadFailed": "無法載入 GPU 節點庫存，請稍後重試。",
+        "managementLoadFailed": "資源池維護資料暫時不可用。",
+        "allocationsLoadFailed": "無法載入活躍分配，請重試。",
+        "retry": "重試",
+        "nodeRequired": "請選擇節點",
+        "stateUpdated": "狀態已更新，影響 {count} 張 GPU"
+      },
+      "inventory": {
+        "summary": {
+          "aria": "GPU 庫存概覽",
+          "nodes": "節點",
+          "gpus": "GPU 總數",
+          "idle": "空閒 GPU",
+          "schedulable": "可排程節點"
+        },
+        "lastSync": "最近同步：{time}",
+        "title": "GPU 節點庫存",
+        "subtitle": "實時彙總節點 GPU 與分配狀態",
+        "badge": "{count} 個節點",
+        "loading": "正在讀取 GPU 節點庫存…",
+        "quickFilters": {
+          "all": "全部節點",
+          "withGpu": "僅含 GPU",
+          "schedulable": "可排程",
+          "offline": "離線"
+        },
+        "filters": {
+          "aria": "GPU 庫存篩選",
+          "title": "節點庫存",
+          "count": "顯示 {shown} / {total} 個節點",
+          "search": "搜尋節點、型號或 GPU 資源池",
+          "status": "節點狀態",
+          "allStatuses": "全部狀態",
+          "vendor": "廠商",
+          "allVendors": "全部廠商",
+          "model": "GPU 型號",
+          "allModels": "全部型號",
+          "schedulability": "排程狀態",
+          "allSchedulability": "全部排程狀態",
+          "schedulable": "可排程",
+          "unschedulable": "不可排程",
+          "resourcePool": "GPU 資源池",
+          "allResourcePools": "全部 GPU 資源池",
+          "open": "篩選",
+          "dialogTitle": "篩選 GPU 節點",
+          "apply": "應用篩選"
+        },
+        "headers": {
+          "node": "節點",
+          "status": "狀態",
+          "vendor": "廠商",
+          "model": "GPU 型號",
+          "spec": "GPU 規格",
+          "memory": "單卡視訊記憶體",
+          "capacity": "空閒 / 總數",
+          "schedulability": "排程狀態",
+          "resourcePool": "GPU 資源池",
+          "heartbeat": "最新心跳"
+        },
+        "actions": {
+          "detail": "檢視詳情",
+          "clearFilters": "清除篩選",
+          "maintain": "維護狀態"
+        },
+        "labels": {
+          "physicalNode": "物理節點",
+          "noHeartbeat": "心跳時間未知",
+          "unassignedPool": "未繫結 GPU 資源池",
+          "unassignedShort": "未分配",
+          "noGpuShort": "無 GPU",
+          "idle": "空閒"
+        },
+        "reasons": {
+          "schedulable": "可排程",
+          "node_offline": "節點不線上",
+          "no_gpu": "未發現 GPU 庫存",
+          "no_idle_gpu": "暫無空閒 GPU",
+          "unknown": "暫時無法判斷"
+        },
+        "guidance": {
+          "node_offline": "節點當前離線，請檢查節點主機連通性與 Agent 心跳狀態。",
+          "no_gpu": "節點未上報可用 GPU，將不參與 GPU 訓練排程。",
+          "no_idle_gpu": "節點 GPU 已全部佔用，可等待任務釋放或擴容至其他節點。",
+          "unknown": "暫無法確認節點排程狀態，請稍後重新整理重試。"
+        },
+        "empty": {
+          "title": "暫無 GPU 節點庫存",
+          "description": "節點上線並上報 GPU 後顯示",
+          "noMatchTitle": "沒有匹配的節點",
+          "noMatchDescription": "請調整搜尋詞或狀態篩選。"
+        },
+        "drawer": {
+          "eyebrow": "節點詳情",
+          "overview": "庫存概覽",
+          "deviceGroups": "GPU 清單",
+          "deviceStates": "單卡裝置與維護狀態",
+          "noDevices": "暫無 GPU 裝置記錄"
+        }
+      },
+      "management": {
+        "eyebrow": "管理員工具",
+        "title": "資源池管理",
+        "description": "選擇節點或 GPU 組建排程資源池"
+      },
+      "confirm": {
+        "delete": "刪除 GPU 資源池“{name}”？",
+        "deviceStateTitle": "確認裝置維護狀態",
+        "deviceState": "將 {target} 設為“{state}”？這會立即影響其排程狀態。"
+      }
+    }
+  }
+}

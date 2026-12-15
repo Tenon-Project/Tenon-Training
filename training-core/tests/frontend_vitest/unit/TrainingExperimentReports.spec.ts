@@ -36,6 +36,7 @@ vi.mock('vue-router', async () => {
 })
 
 import TrainingExperimentReports from '../../../frontend/TrainingExperimentReports.vue'
+import ExperimentReportsPanel from '../../../frontend/components/ExperimentReportsPanel.vue'
 
 const stubs = {
   VAlert: { template: '<aside class="alert"><slot /><slot name="append" /></aside>' },
@@ -59,8 +60,13 @@ const stubs = {
   VListItemSubtitle: { template: '<small><slot /></small>' },
   VListItemTitle: { template: '<strong><slot /></strong>' },
   VMenu: { template: '<div><slot name="activator" :props="{}" /><slot /></div>' },
+  VPagination: {
+    props: ['modelValue', 'length'],
+    emits: ['update:modelValue'],
+    template: `<button class="archive-next" @click="$emit('update:modelValue', 2)">{{ modelValue }}/{{ length }}</button>`,
+  },
   VProgressLinear: { template: '<div class="progress" />' },
-  VSelect: { template: '<select />' },
+  VSelect: { props: ['items'], template: '<select><option v-for="item in items" :key="item.value">{{ item.title }}</option></select>' },
   VSpacer: { template: '<span />' },
   VTextField: {
     inheritAttrs: false,
@@ -133,6 +139,27 @@ function mountReports(get: ReturnType<typeof vi.fn>, canWrite = false, post = vi
 }
 
 describe('TrainingExperimentReports', () => {
+  it('scopes comparison options to the experiment and clears them when tracking access changes', async () => {
+    const row = { id: 'r1', name: 'Run 1', status: 'completed', framework: 'torch', experiment_id: 'exp1' }
+    const get = vi.fn()
+      .mockResolvedValueOnce({ list: [], total: 0, page: 1, page_size: 200 })
+      .mockResolvedValueOnce({ list: [row, { ...row, id: 'r2', experiment_id: 'exp2' }], maxPage: 2 })
+    const wrapper = mount(ExperimentReportsPanel, {
+      props: { projectId: 'p1', experimentId: 'exp1', experimentName: 'Trial', active: true, canWrite: true, canReadTracking: true },
+      global: { provide: { pluginSDK: { i18n: translate }, httpClient: { get }, pluginFrontendHost: { notify: vi.fn() } }, stubs },
+    })
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '生成报告')!.trigger('click')
+    await flushPromises()
+    expect(get.mock.calls.at(-1)?.[0]).toContain('experiment_id=exp1')
+    expect(wrapper.findAll('option').map(option => option.text())).toEqual(['Run 1'])
+    expect(wrapper.find('[data-test="report-load-runs"]').exists()).toBe(true)
+    await wrapper.setProps({ canReadTracking: false })
+    expect(wrapper.findAll('option')).toHaveLength(0)
+    expect(wrapper.find('[data-test="report-load-runs"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('does not request a report outside the authorized list and explains the fallback', async () => {
     mockRouteQuery = { reportId: 'foreign-report' }
     const get = vi.fn((url: string) => Promise.resolve(url.includes('/reports?') ? [report()]
@@ -256,6 +283,7 @@ describe('TrainingExperimentReports', () => {
       expect(listUrl).toContain('limit=200')
       expect(listUrl).toContain(`experiment_id=${normalizedExperimentId}`)
       expect(listUrl).not.toContain(`experiment_id=${rawExperimentId}`)
+      expect(get.mock.calls.find(([url]) => url.includes('/tracking/runs'))?.[0]).toContain(`experiment_id=${normalizedExperimentId}`)
     } finally {
       mockRouteQuery = {}
     }
@@ -285,6 +313,73 @@ describe('TrainingExperimentReports', () => {
 
     expect(wrapper.find('.alert').text()).toContain('无法加载实验归档，请稍后重试')
     expect(wrapper.text()).not.toContain('暂无实验归档')
+  })
+
+  it('rejects details from another project', async () => {
+    const get = vi.fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ list: [] })
+      .mockResolvedValueOnce({ list: [archive()] })
+      .mockResolvedValueOnce({ ...archive(), project_id: 'project-2' })
+    const wrapper = mountReports(get)
+    await flushPromises()
+    await wrapper.get('.training-reports__archive-item').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('无法加载归档详情')
+  })
+
+  it('preserves run options on failed pagination and deduplicates retries', async () => {
+    const row = { id: 'r1', name: 'Run 1', status: 'completed', framework: 'torch' }
+    const get = vi.fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ list: [row], maxPage: 2 })
+      .mockResolvedValueOnce({ list: [] })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ list: [row, { ...row, id: 'r2', name: 'Run 2' }], maxPage: 2 })
+    const wrapper = mountReports(get, true)
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '生成报告')!.trigger('click')
+    const more = '[data-test="report-load-runs"]'
+    await wrapper.get(more).trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('option').map(el => el.text())).toEqual(['Run 1'])
+    await wrapper.get(more).trigger('click')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(expect.stringContaining('offset=200'))
+    expect(wrapper.findAll('option').map(el => el.text())).toEqual(['Run 1', 'Run 2'])
+    expect(wrapper.find(more).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('loads older archives and returns to the last page if the list shrinks', async () => {
+    const get = vi.fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ list: [] })
+      .mockResolvedValueOnce({ list: [archive()], currentPage: 1, maxPage: 2 })
+      .mockResolvedValueOnce({ list: [{ ...archive(), bundle_size_bytes: 512 }], currentPage: 2, maxPage: 2 })
+      .mockResolvedValueOnce({ list: [], currentPage: 1, maxPage: 1 })
+      .mockResolvedValueOnce({ list: [archive()], currentPage: 1, maxPage: 1 })
+    const wrapper = mountReports(get)
+    await flushPromises()
+    await wrapper.get('.archive-next').trigger('click')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(expect.stringContaining('archives?page=2&pageSize=50'))
+    expect(wrapper.get('.training-reports__archive-item').text()).toContain('512 B')
+    await wrapper.get('.archive-next').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.archive-next').exists()).toBe(false)
+    expect(wrapper.get('.training-reports__archive-item').text()).toContain('256 B')
+    wrapper.unmount()
+  })
+
+  it('rejects archive summaries from a different project', async () => {
+    const get = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce({ list: [] })
+      .mockResolvedValueOnce({ list: [{ ...archive(), project_id: 'project-2' }] })
+    const wrapper = mountReports(get)
+    await flushPromises()
+    expect(wrapper.find('.training-reports__archive-item').exists()).toBe(false)
+    expect(wrapper.text()).toContain('无法加载实验归档')
+    wrapper.unmount()
   })
 
   it('renders archive data only from the typed list payload', async () => {

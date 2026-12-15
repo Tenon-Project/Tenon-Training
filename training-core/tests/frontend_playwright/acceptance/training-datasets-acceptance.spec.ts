@@ -3,13 +3,12 @@
 // 「数据集已上传」snackbar + 列表出现同名条目。临时数据集按运行名命名，幂等复用。
 import { Buffer } from 'node:buffer'
 import { expect, type Page } from '../../../../../../../web_develop/node_modules/@playwright/test'
-import { test } from './support/pageTiming'
-import { loadParams } from './support/params'
+import { test } from './support/pointResult'
+import { DATASET_VERSION, datasetName } from './support/datasets'
 import { ensureProjectUrl } from './support/projects'
 
-const runName = String(loadParams()['run_name'] || 'smtest')
-const DS_NAME = `accds${runName.replace(/-/g, '').slice(0, 8)}`
-const DS_VERSION = 'v1.0.0'
+const DS_NAME = datasetName()
+const DS_VERSION = DATASET_VERSION
 const SAMPLE_CSV = 'image,label\nsample-1,cat\nsample-2,dog\n'
 
 /** 数据集列表条目（含数据集名；兼容默认卡片视图与表格行两种视图契约）。 */
@@ -21,13 +20,23 @@ function datasetRow(page: Page, name: string) {
 async function gotoDatasetsTab(page: Page): Promise<void> {
   const url = await ensureProjectUrl(page)
   await page.goto(url, { waitUntil: 'domcontentloaded' })
-  await page.getByRole('tab', { name: /数据集|Datasets/ }).first().click()
+  const tab = page.getByRole('tab', { name: /数据集|Datasets/ }).first()
+  // 项目详情数据拉取在高负载下可超 30s（页面停在 skeleton 骨架屏，tab 未
+  // 渲染），直接 .click() 会先撞上默认 30s actionTimeout（真实事件：
+  // training_datasets_tab 失败而紧随其后的同页用例正常）。显式等待 tab
+  // 出现再点击，预算放宽到 90s
+  await expect(tab).toBeVisible({ timeout: 90_000 })
+  await tab.click()
   const empty = page.getByText(/还没有数据集|No datasets yet/).first()
+  // 列表数据拉取在高负载下可超 30s（页面停「加载中」骨架屏，tab 已切到但
+  // 列表未渲染；真实事件：20261215-153611 轮 training_datasets_upload 在此
+  // toPass 超时失败，截图证实 tab 正常、列表骨架屏）。预算放宽到 90s，
+  // 与上方 tab 等待同口径
   await expect(async () => {
     const emptyVisible = await empty.isVisible().catch(() => false)
     expect(emptyVisible || (await datasetRow(page, DS_NAME).count()) > 0
       || (await page.locator('.dataset-hub-card__name, table tbody tr').count()) > 0).toBeTruthy()
-  }).toPass({ timeout: 30_000 })
+  }).toPass({ timeout: 90_000 })
 }
 
 test.describe('@training-datasets 数据集', () => {

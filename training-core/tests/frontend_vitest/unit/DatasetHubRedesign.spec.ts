@@ -227,7 +227,7 @@ describe('Dataset Hub Redesign Components', () => {
     confirmMock.mockResolvedValueOnce(true)
     await deleteBtns[deleteBtns.length - 1].trigger('click')
     await flushPromises()
-    expect(apiPostMock).toHaveBeenCalledWith(expect.stringContaining('/branches/b-dev/delete'))
+    expect(apiPostMock).toHaveBeenCalledWith(expect.stringContaining('/branches/b-dev/delete'), {})
     adminWrapper.unmount()
   })
 

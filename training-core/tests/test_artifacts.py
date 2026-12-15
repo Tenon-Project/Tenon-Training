@@ -112,6 +112,9 @@ def test_artifact_download_url_uses_presigned_get_and_bounds_expiry(monkeypatch)
     calls = []
 
     class _Storage:
+        def head(self, key: str):
+            return {'key': key} if key == artifact.object_key else None
+
         def presigned_get(self, key: str, *, expires_seconds: int):
             calls.append((key, expires_seconds))
             return f'https://s3.test/{key}?expires={expires_seconds}'

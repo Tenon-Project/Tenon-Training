@@ -128,8 +128,6 @@ def _validate_definition(
         missing: list[str] = []
         if not spec.get('env_preset_version_id'):
             missing.append('environment')
-        if not spec.get('code_snapshot_id'):
-            missing.append('code_snapshot')
         if not spec.get('entrypoint'):
             missing.append('entrypoint')
         gpu = spec.get('gpu_request')
@@ -237,6 +235,9 @@ def create_pipeline(
             })
     except PluginConflictError as exc:
         raise Conflict('流水线创建冲突') from exc
+    facade._emit_pipeline_audit(
+        'training.pipeline.created', actor_user_id, f'流水线已创建: {pipeline.name}',
+    )
     return {
         'pipeline_id': pipeline.id, 'name': pipeline.name, 'is_valid': valid,
         'validation_error': error or None, 'step_count': len(step_map),
@@ -266,7 +267,7 @@ def validate_pipeline_definition(
         current_steps = repository.steps(pipeline.id)
         steps = [{
             'name': step.name, 'step_key': step.step_key, 'description': step.description,
-            'job_spec_json': step.job_spec_json, 'retry_limit': step.retry_limit,
+            'job_spec_json': {key: value for key, value in step.job_spec_json.items() if key != 'code_snapshot_id'}, 'retry_limit': step.retry_limit,
             'order_index': step.order_index,
         } for step in current_steps]
     if edges is None:
@@ -295,7 +296,6 @@ def _step_is_ready_to_run(step) -> bool:
     gpu = spec.get('gpu_request')
     return bool(
         spec.get('env_preset_version_id')
-        and spec.get('code_snapshot_id')
         and spec.get('entrypoint')
         and isinstance(gpu, ABCMapping)
         and gpu.get('vendor')
@@ -347,7 +347,7 @@ def _serialize_pipeline(repository: PipelineRepository, pipeline) -> dict:
         'owner_name': owner_name,
         'steps': [{
             'step_id': step.id, 'step_key': step.step_key, 'name': step.name,
-            'description': step.description, 'job_spec_json': step.job_spec_json,
+            'description': step.description, 'job_spec_json': {key: value for key, value in step.job_spec_json.items() if key != 'code_snapshot_id'},
             'retry_limit': step.retry_limit, 'order_index': step.order_index,
         } for step in steps],
         'edges': [{
@@ -649,7 +649,6 @@ def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
     Resolve only the references that belong to this project and expose labels,
     never raw UUIDs, host Secret refs, or Secret values.
     """
-    from ..repositories.code_snapshot_reads import CodeSnapshotReadRepository
     from ..repositories.datasets import DatasetRepository
     from ..repositories.env_presets import EnvPresetRepository
     from ..repositories.project_secrets import ProjectSecretRepository
@@ -660,7 +659,6 @@ def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
     secret_repository = ProjectSecretRepository(client)
     environments: list[dict[str, str]] = []
     datasets: list[dict[str, str]] = []
-    code_snapshots: list[dict[str, str]] = []
     secrets: list[dict[str, str]] = []
     entrypoints: list[str] = []
     gpu_requests: list[dict[str, object]] = []
@@ -679,19 +677,6 @@ def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
                 if version and preset and version.project_id == project_id and preset.project_id == project_id:
                     append_unique(environments, {
                         'label': f'{preset.name} v{version.version}', 'step_name': step.name,
-                    })
-            except (TypeError, ValueError, KeyError, NotFound):
-                pass
-
-        snapshot_id = str(spec.get('code_snapshot_id') or '').strip()
-        if snapshot_id:
-            try:
-                snapshot = CodeSnapshotReadRepository(client).get_ready_for_project(project_id, snapshot_id)
-                if snapshot is not None:
-                    location = snapshot.ref.strip() or snapshot.branch.strip()
-                    append_unique(code_snapshots, {
-                        'label': f'Ready · {location}' if location else 'Ready 代码镜像',
-                        'step_name': step.name,
                     })
             except (TypeError, ValueError, KeyError, NotFound):
                 pass
@@ -747,7 +732,6 @@ def _pipeline_input_summary(project_id: str, steps) -> dict[str, object]:
     return {
         'environments': environments,
         'datasets': datasets,
-        'code_snapshots': code_snapshots,
         'secrets': secrets,
         'entrypoints': entrypoints,
         'gpu_requests': gpu_requests,
@@ -1182,7 +1166,7 @@ def delete_pipeline(
     except PluginConflictError as exc:
         raise Conflict('流水线删除发生并发冲突，请重试') from exc
     facade._emit_pipeline_audit(
-        'training.pipeline.updated', actor_user_id, f'流水线已删除: {pipeline.name}',
+        'training.pipeline.deleted', actor_user_id, f'流水线已删除: {pipeline.name}',
     )
     return {'deleted': True, 'pipeline_id': pipeline.id}
 

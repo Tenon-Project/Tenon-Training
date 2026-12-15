@@ -10,7 +10,25 @@
       <th class="text-end">{{ t('training_core.jobDetail.artifacts.headers.actions') }}</th>
     </tr></thead>
     <tbody><tr v-for="item in items" :key="item.id">
-      <td class="artifact-name-cell">{{ item.name || objectName(item.object_key) }}</td>
+      <td class="artifact-name-cell">
+        <div>{{ item.name || objectName(item.object_key) }}</div>
+        <v-chip
+          v-if="item.object_status === 'verified'"
+          size="x-small"
+          variant="tonal"
+          color="success"
+          class="mt-1"
+          data-test="artifact-object-verified"
+        >{{ t('training_core.jobDetail.artifacts.objectVerified', '对象已验证') }}</v-chip>
+        <v-chip
+          v-else-if="item.object_status === 'missing'"
+          size="x-small"
+          variant="tonal"
+          color="error"
+          class="mt-1"
+          data-test="artifact-object-missing"
+        >{{ t('training_core.jobDetail.artifacts.objectMissing', '对象缺失') }}</v-chip>
+      </td>
       <td><v-chip size="small" variant="tonal" color="primary">{{ artifactTypeLabel(item.artifact_type) }}</v-chip></td>
       <td class="job-result-table__mono">{{ formatBytes(item.size_bytes) }}</td>
       <td>
@@ -32,7 +50,7 @@
       </td>
       <td>{{ artifactSourceLabel(item.source) }}</td>
       <td><div class="job-result-table__actions">
-        <v-btn icon="mdi-download" size="small" variant="text" color="default" rounded="lg" :loading="downloadingId === item.id" :disabled="busy" :title="t('training_core.jobDetail.actions.download')" :aria-label="t('training_core.jobDetail.actions.download')" @click="emit('download', item.id)" />
+        <v-btn icon="mdi-download" size="small" variant="text" color="default" rounded="lg" :loading="downloadingId === item.id" :disabled="busy || item.object_status === 'missing'" :title="item.object_status === 'missing' ? t('training_core.jobDetail.artifacts.objectMissing', '对象缺失') : t('training_core.jobDetail.actions.download')" :aria-label="t('training_core.jobDetail.actions.download')" @click="emit('download', item.id)" />
         <v-btn v-if="canDelete" icon="mdi-delete-outline" size="small" variant="text" color="error" rounded="lg" :loading="deletingId === item.id" :disabled="busy" :title="t('training_core.jobDetail.actions.delete')" :aria-label="t('training_core.jobDetail.actions.delete')" @click="emit('delete', item.id)" />
       </div></td>
     </tr></tbody>

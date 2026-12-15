@@ -408,7 +408,7 @@ class TensorBoardSessionRepository:
             current = self.get(session_id, repository=sessions)
             if current is None:
                 raise NotFound("TensorBoardSession 不存在")
-            if current.status in {"active", "stopped", "expired", "archived"}:
+            if current.status in {"active", "failed", "stopped", "expired", "archived"}:
                 return "terminal", current
             if (
                 current.prepare_claim_token and current.prepare_claim_token != token

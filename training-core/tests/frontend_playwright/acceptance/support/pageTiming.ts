@@ -23,6 +23,10 @@ export type PageLoadEntry = {
 
 const timingFile: string | undefined = process.env.ACCEPTANCE_PAGE_TIMING_FILE
 
+// Playwright 1.61 类型契约：goto 首参只收 string（不收 URL），waitUntil
+// 是字面量联合（非宽泛 string）
+type WaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit'
+
 export const test = base.extend({
   page: async ({ page }, use, testInfo) => {
     if (!timingFile) {
@@ -41,15 +45,15 @@ export const test = base.extend({
       })
     }
     const originalGoto = page.goto.bind(page)
-    page.goto = ((url: string | URL, options?: { waitUntil?: string }) => {
+    page.goto = ((url: string, options?: { waitUntil?: WaitUntil }) => {
       const started = Date.now()
       return originalGoto(url, options).then((response) => {
-        record(String(url), options?.waitUntil ?? 'load', started)
+        record(url, options?.waitUntil ?? 'load', started)
         return response
       })
     }) as Page['goto']
     const originalReload = page.reload.bind(page)
-    page.reload = ((options?: { waitUntil?: string }) => {
+    page.reload = ((options?: { waitUntil?: WaitUntil }) => {
       const started = Date.now()
       return originalReload(options).then((response) => {
         record(page.url(), options?.waitUntil ?? 'load', started)

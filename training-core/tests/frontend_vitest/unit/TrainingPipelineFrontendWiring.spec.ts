@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import PipelineEditorCanvas from '../../../frontend/components/PipelineEditorCanvas.vue'
 import {
   parsePipelineDetail,
@@ -15,7 +15,6 @@ import {
 import { buildPipelineRunLifecycleItems, selectActivePipelineJobId } from '../../../frontend/composables/pipelineRunPresentation.ts'
 import {
   parsePipelineCapacity,
-  parsePipelineCodeSnapshotList,
   parsePipelineDatasetList,
   parsePipelineDatasetVersionList,
   parsePipelinePresetList,
@@ -58,7 +57,7 @@ const detail = {
       step_key: 'evaluate',
       name: 'Evaluate',
       description: '',
-      job_spec_json: { code_snapshot_id: 'snapshot-1' },
+      job_spec_json: { entrypoint: 'train.py' },
       retry_limit: 0,
       order_index: 1,
     },
@@ -260,7 +259,7 @@ describe('Training pipeline frontend contract', () => {
     })).toThrow('流水线入口派发任务无效')
   })
 
-  it('rejects unknown fields instead of rendering an untrusted false-empty state', () => {
+  it('rejects unknown envelope fields while step job specs degrade unknown fields (E142)', () => {
     expect(() => parsePipelineList({ list: [{ ...listItem, unexpected: 'value' }] })).toThrow()
     expect(() => parsePipelineDetail({ ...detail, extra: true })).toThrow()
     expect(() => parsePipelineRuns({ list: [{
@@ -268,9 +267,18 @@ describe('Training pipeline frontend contract', () => {
       experiment_id: null, state: 'completed', started_at: null, finished_at: null,
       created_at: null, internal_job_id: 'job-1',
     }] })).toThrow()
+    // 步骤任务配置为契约变更面：存量行可能携带 code_snapshot_id 等旧字段，
+    // 未知字段降级告警不再单点阻断页面；字段类型错误仍拒绝。
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => { /* 契约变更告警不在测试输出 */ })
     expect(() => parsePipelineDetail({
       ...detail,
       steps: [{ ...detail.steps[0], job_spec_json: { unexpected: true } }],
+    })).not.toThrow()
+    expect(String(warnSpy.mock.calls[0]?.[0])).toContain('unexpected')
+    warnSpy.mockRestore()
+    expect(() => parsePipelineDetail({
+      ...detail,
+      steps: [{ ...detail.steps[0], job_spec_json: { entrypoint: 42 } }],
     })).toThrow()
   })
 
@@ -313,7 +321,6 @@ describe('Training pipeline frontend contract', () => {
       inputs: {
         environments: [{ label: 'PyTorch CUDA 12.4 v3', step_name: 'Train' }],
         datasets: [{ label: 'animals v3', step_name: 'Train' }],
-        code_snapshots: [{ label: 'Ready · main', step_name: 'Train' }],
         secrets: [{ label: 'hf-token-readonly', step_name: 'Train' }],
         entrypoints: ['python train.py'],
         gpu_requests: [{ count: 1, vendor: 'NVIDIA', min_memory_gb: 24, step_name: 'Train' }],
@@ -439,18 +446,6 @@ describe('Training pipeline frontend contract', () => {
       }],
       maxPage: 1, currentPage: 1,
     }, dataset)[0].label).toBe('animals / v3')
-
-    expect(parsePipelineCodeSnapshotList({
-      list: [{
-        id: 'snapshot-1', project_id: 'project-1', repository_id: 'repo-1',
-        upload_package_id: null, source_kind: 'git', commit_sha: 'sha-1',
-        commit_subject: '', commit_author: '', committed_at: null,
-        content_hash: 'hash-1', object_key: 'object-1', size_bytes: 12,
-        branch: 'main', ref: 'main', archive_format: 'tar.gz', status: 'ready',
-        created_at: null, error_message: '',
-      }],
-      maxPage: 1, currentPage: 1,
-    })).toEqual([{ id: 'snapshot-1', label: 'Git / main' }])
 
     expect(parsePipelineSecretList({
       list: [{

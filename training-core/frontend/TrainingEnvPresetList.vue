@@ -479,7 +479,7 @@ const props = withDefaults(defineProps<{ active?: boolean; embedded?: boolean }>
 
 const route = useRoute()
 const router = useRouter()
-const { showSuccess, hasPermission } = useTrainingApi()
+const { showSuccess, showInfo, showWarning, hasPermission } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 const emptyText = '-'
@@ -643,7 +643,18 @@ function openCopyVersion(payload: CopyVersionPayload): void {
   }
 }
 
-function onSaved(): void {
+function onSaved(result: { state?: string; id?: string | number } | null): void {
+  if (result?.state === 'pending_approval') {
+    showInfo(t('training_core.jobStates.pendingApproval', '等待审批'))
+    editDialog.value.show = false
+    return
+  }
+  if (!result?.id || (result.state && result.state !== 'created')) {
+    showWarning(result?.state === 'pending_approval_unavailable'
+      ? t('training_core.jobStates.pendingApprovalUnavailable', '审批暂不可用')
+      : t('training_core.envSaveIncomplete', '环境预设未保存'))
+    return
+  }
   showSuccess(t('training_core.envPresetList.messages.saved', '环境预设已保存'))
   editDialog.value.show = false
   versionsRefreshKey.value += 1
@@ -859,7 +870,7 @@ watch(projectId, (nextProjectId, previousProjectId) => {
   color: rgba(var(--v-theme-on-surface), 0.64);
   font: inherit;
   cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-envpresets__crumb-link:hover {

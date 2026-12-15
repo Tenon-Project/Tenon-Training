@@ -190,7 +190,7 @@ const option = computed(() => {
   return {
     animation: false,
     aria: { enabled: true },
-    grid: { top: 12, right: 16, bottom: 8, left: 8, containLabel: true },
+    grid: { top: 12, right: 48, bottom: 8, left: 8, containLabel: true },
     tooltip: {
       trigger: 'axis',
       confine: true,

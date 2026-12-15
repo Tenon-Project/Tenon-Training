@@ -217,6 +217,23 @@ def test_finish_records_missing_receipt_as_status_not_error(monkeypatch) -> None
     assert delivery.output_results(dto)[0]['status'] == 'missing'
 
 
+def test_required_missing_is_reported_on_replay(monkeypatch):
+    job, handle, node_uuid = _runner_job(outputs=[
+        ('best', 'weights/best.pt', 'model', True),
+        ('metrics', 'results.csv', 'metric', False),
+    ])
+    delivery = _wire(monkeypatch, _Storage())
+    binding = dict(job_id=str(job.id), exec_handle_id=handle, node_uuid=node_uuid)
+    plan = delivery.api_prepare_runner_artifacts(**binding)
+    for _ in range(2):
+        result = delivery.api_finish_runner_artifacts(
+            **binding, transfer_id=plan['transfer_id'],
+            receipts=[{'index': i, 'status': 'missing'} for i in range(2)],
+        )
+        assert result['failed_required'] == ['best']
+        assert result['failed_paths'] == [plan['files'][0]['path']]
+
+
 def test_finish_is_idempotent_on_replay(monkeypatch) -> None:
     """重复 finish 必须幂等，不能重复登记产物。"""
     job, handle, node_uuid = _runner_job(

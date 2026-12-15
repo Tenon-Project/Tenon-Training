@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Optional
+from typing import Mapping, Optional
 
 from src.plugin_sdk.errors import PluginConflictError, PluginValidationError
 
 from ..dtos import ActorContext, ExperimentDTO
 from .. import _get_plugin
-from ..exceptions import IDORError, NotFound, ValidationError
+from ..exceptions import ApprovalRejected, IDORError, NotFound, ValidationError
 from ..repositories.experiments import (
     AnalysisJobRecord,
     ExperimentDraft,
@@ -249,7 +249,11 @@ def _rankings(latest_metrics: dict[str, dict[str, str]], jobs: list[AnalysisJobR
     return {"by_metric": by_metric, "by_gpu_hours": by_gpu_hours}
 
 
-def _diffs(jobs: list[AnalysisJobRecord]) -> list[dict]:
+def _diffs(
+    jobs: list[AnalysisJobRecord],
+    *,
+    params_by_job: Mapping[str, Mapping[str, str]] | None = None,
+) -> list[dict]:
     fields = (
         ("entrypoint", lambda job: job.entrypoint),
         ("args", lambda job: list(job.args)),
@@ -266,6 +270,16 @@ def _diffs(jobs: list[AnalysisJobRecord]) -> list[dict]:
         values = {job.id: getter(job) for job in jobs}
         if len({json.dumps(value, ensure_ascii=False, sort_keys=True, default=str) for value in values.values()}) > 1:
             result.append({"field": name, "values": values})
+    if params_by_job:
+        param_keys = sorted({
+            key
+            for job in jobs
+            for key in (params_by_job.get(job.id) or ())
+        })
+        for key in param_keys:
+            values = {job.id: (params_by_job.get(job.id) or {}).get(key) for job in jobs}
+            if len({json.dumps(value, ensure_ascii=False, sort_keys=True, default=str) for value in values.values()}) > 1:
+                result.append({"field": f"param.{key}", "values": values})
     return result
 
 
@@ -311,6 +325,7 @@ def experiment_analysis(
     } for job in jobs for name, points in sorted(metrics_by_job.get(job.id, {}).items())]
     latest_metrics = _latest_metric_values(metrics_by_job)
     checkpoint_rows = repository.checkpoint_recommendations(selected_job_ids)
+    params_by_job = repository.list_tracking_params(selected_job_ids, project_id=exp.project_id)
     checkpoints = {
         job_id: {
             "checkpoint_id": checkpoint.id, "artifact_id": checkpoint.artifact_id,
@@ -318,6 +333,8 @@ def experiment_analysis(
             "metric_value": str(checkpoint.metric_value) if checkpoint.metric_value is not None else None,
             "is_best": checkpoint.is_best, "is_latest": checkpoint.is_latest,
             "object_key": artifact.object_key,
+            "name": artifact.name,
+            "logical_path": artifact.logical_path,
         }
         for job_id, (checkpoint, artifact) in checkpoint_rows.items()
     }
@@ -346,7 +363,7 @@ def experiment_analysis(
     return {
         "experiment": {"id": exp.id, "project_id": exp.project_id, "name": exp.name},
         "selected_job_ids": list(selected_job_ids), "job_summaries": summaries,
-        "metric_series": metric_series, "diffs": _diffs(jobs),
+        "metric_series": metric_series, "diffs": _diffs(jobs, params_by_job=params_by_job),
         "rankings": _rankings(latest_metrics, jobs),
         "checkpoint_recommendations": checkpoints, "anomalies": anomalies,
         "limits": {"max_jobs": MAX_COMPARE_JOBS, "max_points_per_series": max_points},
@@ -372,6 +389,7 @@ def delete_experiment(
         idempotency_token=approval_token or f"delete-experiment:{experiment_id}",
         pending_context={
             "experiment_id": str(experiment_id),
+            "resource_name": exp.name,
             "project_id": exp.project_id,
             "actor_is_superuser": actor.is_superuser,
         },
@@ -379,7 +397,7 @@ def delete_experiment(
     if decision.unavailable:
         return {"deleted": False, "state": "pending_approval_unavailable", "approval_id": decision.approval_id, "reason": decision.reason}
     if decision.denied:
-        raise IDORError(decision.reason or "删除请求被审批拒绝")
+        raise ApprovalRejected(decision.reason or "删除请求被审批拒绝")
     if decision.status == STATUS_PENDING:
         return {"deleted": False, "state": "pending_approval", "approval_id": decision.approval_id}
     if not decision.approved:

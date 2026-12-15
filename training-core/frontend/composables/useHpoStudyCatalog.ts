@@ -50,7 +50,7 @@ export function useHpoStudyCatalog(projectId: Ref<string>) {
         for (const item of next) {
           const id = canonicalUuid(item.id)
           if (!sameUuid(item.project_id, project) || ids.has(id)
-            || !['draft', 'pending_approval', 'running', 'paused', 'completed', 'failed', 'cancelled'].includes(item.state)
+            || !['draft', 'pending_approval', 'running', 'paused', 'completed', 'failed', 'cancelled', 'budget_exhausted'].includes(item.state)
             || !['random', 'grid', 'asha'].includes(item.strategy)
             || !['minimize', 'maximize'].includes(item.direction)) throw new Error('HPO catalog unavailable')
           ids.add(id)

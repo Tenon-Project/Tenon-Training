@@ -15,7 +15,7 @@
     <v-alert v-if="loadError" type="error" variant="tonal" class="mb-4">
       <div class="d-flex align-center justify-space-between ga-3 flex-wrap">
         <span>{{ loadError }}</span>
-        <v-btn variant="text" color="error" :loading="loading" @click="load">{{ t('training_core.pipelines.retry', '重试') }}</v-btn>
+        <v-btn v-if="loadErrorRetryable" variant="text" color="error" :loading="loading" @click="load">{{ t('training_core.pipelines.retry', '重试') }}</v-btn>
       </div>
     </v-alert>
     <v-alert v-if="actionError" type="error" variant="tonal" class="mb-4">{{ actionError }}</v-alert>
@@ -25,9 +25,8 @@
       <PipelineListToolbar v-model:search="search" v-model:state="stateFilter" v-model:trigger="triggerFilter" v-model:owner="ownerFilter"
         :state-options="stateOptions" :trigger-options="triggerOptions" :owner-options="ownerOptions" :loading="loading" @refresh="load" />
 
-      <div v-if="loading" class="training-pipeline-list__loading" role="status">
-        <v-progress-circular indeterminate color="primary" size="28" />
-        <span>{{ t('training_core.common.loading', '加载中') }}</span>
+      <div v-if="loading" class="training-pipeline-list__loading pa-4" role="status">
+        <v-skeleton-loader type="table-row@5" class="w-100" />
       </div>
       <div v-else-if="!filteredPipelines.length" class="training-pipeline-list__empty">
         <v-icon icon="mdi-source-branch" size="38" />
@@ -128,6 +127,8 @@
         :runs-loading="runsLoading"
         :error="detailError"
         :runs-error="runsError"
+        :error-retryable="detailErrorRetryable"
+        :runs-error-retryable="runsErrorRetryable"
         :action-busy="actionBusyId !== ''"
         :can-write="canWrite"
         :can-run="canRun"
@@ -151,6 +152,8 @@
         :runs-loading="runsLoading"
         :error="detailError"
         :runs-error="runsError"
+        :error-retryable="detailErrorRetryable"
+        :runs-error-retryable="runsErrorRetryable"
         :action-busy="actionBusyId !== ''"
         :can-write="canWrite"
         :can-run="canRun"
@@ -238,18 +241,19 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, toRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { formatDateTime } from './composables/useFormatting.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
-import { parsePipelineList, parsePipelineRunTrigger } from './composables/pipelineParsers.ts'
+import { isPipelineContractError, parsePipelineList, parsePipelineRunTrigger } from './composables/pipelineParsers.ts'
 import PipelineDetailPanel from './components/PipelineDetailPanel.vue'
 import PipelineRowActions from './components/PipelineRowActions.vue'
 import PipelineListToolbar from './components/PipelineListToolbar.vue'
 import { usePipelineListNavigation } from './composables/usePipelineListNavigation.ts'
 import { usePipelineListDetails } from './composables/usePipelineListDetails.ts'
+import { sameUuid } from './utils/uuid.ts'
 import type { PipelineListItem } from './types/pipeline.ts'
 
 interface PipelineListResponse { list?: unknown; maxPage?: number; currentPage?: number }
@@ -274,9 +278,15 @@ const ownerFilter = ref('all')
 const selectedItem = ref<PipelineListItem | null>(null)
 const detailDrawer = ref(false)
 const pipelineDetails = usePipelineListDetails(apiCall, () => selectedItem.value ? { pipelineId: selectedItem.value.pipeline_id, projectId: props.projectId } : null, {
-  detail: () => t('training_core.pipelines.detailLoadFailed'), runs: () => t('training_core.pipelines.runsLoadFailed'),
+  detail: () => t('training_core.pipelines.detailLoadFailed'),
+  runs: () => t('training_core.pipelines.runsLoadFailed'),
+  contractHint: () => t('training_core.pipelines.contractMismatchHint', '请联系管理员检查训练插件前后端版本是否一致。'),
 })
-const { detail: selectedPipeline, detailLoading, detailError, runs, runsLoading, runsError } = pipelineDetails
+const {
+  detail: selectedPipeline, detailLoading, detailError, detailErrorRetryable,
+  runs, runsLoading, runsError, runsErrorRetryable,
+} = pipelineDetails
+const loadErrorRetryable = ref(true)
 const actionBusyId = ref('')
 const showCreate = ref(false)
 const creating = ref(false)
@@ -334,19 +344,38 @@ function updateMobileDetailViewport(): void {
   detailDrawer.value = !mobileDetailSheet.value && selectedItem.value !== null
 }
 
+let scope = 0
+let listSerial = 0
+let experimentSerial = 0
+
 async function load(): Promise<void> {
+  const serial = ++listSerial
   listLoaded.value = false
   loading.value = true
   loadError.value = ''
+  loadErrorRetryable.value = true
   try {
     const data = await apiCall<PipelineListResponse>(client => client.get<PipelineListResponse>(trainingEndpoints.pipelines.list(props.projectId)), { silent: true })
-    pipelines.value = parsePipelineList(data)
-  } catch {
+    if (serial !== listSerial) return
+    const rows = parsePipelineList(data)
+    if (rows.some(row => !sameUuid(row.project_id, props.projectId))) throw new Error('pipeline-project-mismatch')
+    pipelines.value = rows
+  } catch (reason: unknown) {
+    if (serial !== listSerial) return
     pipelines.value = []
-    loadError.value = t('training_core.pipelines.loadFailed', '流水线列表加载失败，请重试')
+    if (isPipelineContractError(reason)) {
+      const hint = t('training_core.pipelines.contractMismatchHint', '请联系管理员检查训练插件前后端版本是否一致。')
+      loadError.value = `${reason.message}（${hint}）`
+      loadErrorRetryable.value = false
+    } else {
+      loadError.value = t('training_core.pipelines.loadFailed', '流水线列表加载失败，请重试')
+      loadErrorRetryable.value = true
+    }
   } finally {
-    loading.value = false
-    listLoaded.value = true
+    if (serial === listSerial) {
+      loading.value = false
+      listLoaded.value = true
+    }
   }
 }
 
@@ -404,16 +433,18 @@ function parseExperimentOptions(value: unknown): ExperimentOption[] {
 }
 
 async function loadRunExperiments(): Promise<void> {
+  const serial = ++experimentSerial
   runExperimentsLoading.value = true
   runExperimentsError.value = ''
   try {
     const response = await apiCall<unknown>(client => client.get<unknown>(trainingEndpoints.projects.experiments(props.projectId)), { silent: true })
-    runExperiments.value = parseExperimentOptions(response)
+    if (serial === experimentSerial) runExperiments.value = parseExperimentOptions(response)
   } catch {
+    if (serial !== experimentSerial) return
     runExperiments.value = []
     runExperimentsError.value = t('training_core.pipelines.runExperimentsLoadFailed', '实验列表加载失败，请重试')
   } finally {
-    runExperimentsLoading.value = false
+    if (serial === experimentSerial) runExperimentsLoading.value = false
   }
 }
 
@@ -429,50 +460,63 @@ function openRunDialog(item: PipelineListItem): void {
 }
 
 function closeRunDialog(): void {
+  ++experimentSerial
   runDialogOpen.value = false
   runTarget.value = null
 }
 
 async function confirmRun(): Promise<void> {
   const item = runTarget.value
-  if (!item || !runExperimentId.value || runSubmitting.value) return
+  if (!item || !runDialogOpen.value || !canRun.value || !sameUuid(item.project_id, props.projectId)
+    || !runExperiments.value.some(option => option.id === runExperimentId.value) || runSubmitting.value || actionBusyId.value) return
+  const generation = scope
   runSubmitting.value = true
   actionBusyId.value = `run:${item.pipeline_id}`
   actionError.value = ''
   try {
     const response = await apiCall<unknown>(client => client.post(trainingEndpoints.pipelines.run(item.pipeline_id), { experiment_id: runExperimentId.value }), { silent: true })
+    if (generation !== scope) return
     if (response === null) throw new Error('pipeline-run-trigger-failed')
     const trigger = parsePipelineRunTrigger(response)
+    if (!sameUuid(trigger.pipeline_id, item.pipeline_id)) throw new Error('pipeline-run-mismatch')
     closeRunDialog()
     showSuccess(t('training_core.pipelines.runTriggered', '运行已触发'))
     await load()
     if (selectedItem.value?.pipeline_id === item.pipeline_id) await pipelineDetails.loadRuns()
-    await router.push(`/plugins/training-core/pipeline-runs/${trigger.run_id}`)
+    if (generation === scope) await router.push(`/plugins/training-core/pipeline-runs/${encodeURIComponent(trigger.run_id)}`)
   } catch {
+    if (generation !== scope) return
     actionError.value = t('training_core.pipelines.runFailed', '运行触发失败，请重试')
     showError(actionError.value)
   } finally {
-    runSubmitting.value = false
-    actionBusyId.value = ''
+    if (generation === scope) {
+      runSubmitting.value = false
+      actionBusyId.value = ''
+    }
   }
 }
 
 async function deletePipeline(item: PipelineListItem): Promise<void> {
   if (!canWrite.value || actionBusyId.value) return
+  const generation = scope
   const accepted = await confirm(t('training_core.pipelines.deleteTitle', '删除流水线'), t('training_core.pipelines.confirmDelete', { name: item.name }), 'warning')
-  if (!accepted) return
+  if (!accepted || generation !== scope || !canWrite.value || actionBusyId.value
+    || !pipelines.value.some(row => row.pipeline_id === item.pipeline_id && sameUuid(row.project_id, props.projectId))) return
   actionBusyId.value = `delete:${item.pipeline_id}`
   actionError.value = ''
   try {
-    await apiCall(client => client.post(trainingEndpoints.pipelines.delete(item.pipeline_id), {}), { silent: true })
+    const result = await apiCall<{ deleted: boolean; pipeline_id: string }>(client => client.post(trainingEndpoints.pipelines.delete(item.pipeline_id), {}), { silent: true })
+    if (generation !== scope) return
+    if (!result?.deleted || !sameUuid(result.pipeline_id, item.pipeline_id)) throw new Error('pipeline-delete-failed')
     showSuccess(t('training_core.pipelines.deleteSuccess', '流水线已删除'))
     if (selectedItem.value?.pipeline_id === item.pipeline_id) closePipeline()
     await load()
   } catch {
+    if (generation !== scope) return
     actionError.value = t('training_core.pipelines.deleteFailed', '流水线删除失败，请重试')
     showError(actionError.value)
   } finally {
-    actionBusyId.value = ''
+    if (generation === scope) actionBusyId.value = ''
   }
 }
 
@@ -480,23 +524,27 @@ function openCreate(): void { form.value = createInitialForm(); formErrors.value
 
 async function createPipeline(): Promise<void> {
   if (!canCreate.value || creating.value) return
+  const generation = scope
   creating.value = true
   formErrors.value = {}
   createError.value = ''
   try {
-    await apiCall(client => client.post(trainingEndpoints.pipelines.create(props.projectId), {
+    const result = await apiCall<{ pipeline_id: string }>(client => client.post(trainingEndpoints.pipelines.create(props.projectId), {
       name: form.value.name.trim(),
       description: form.value.description.trim(),
       steps: form.value.steps.map(step => ({ step_key: step.step_key.trim(), name: step.name.trim(), retry_limit: step.retry_limit, order_index: step.order_index })),
       edges: form.value.edges.map(edge => ({ from_step_key: edge.from_step_key.trim(), to_step_key: edge.to_step_key.trim() })),
     }), { silent: true })
+    if (generation !== scope) return
+    if (!result?.pipeline_id) throw new Error('pipeline-create-failed')
     showCreate.value = false
     showSuccess(t('training_core.pipelines.createSuccess', '流水线已创建'))
     await load()
   } catch {
+    if (generation !== scope) return
     createError.value = t('training_core.pipelines.createFailed', '流水线创建失败，请检查字段后重试')
   } finally {
-    creating.value = false
+    if (generation === scope) creating.value = false
   }
 }
 
@@ -542,7 +590,19 @@ onMounted(() => {
   mobileMediaQuery?.addEventListener('change', updateMobileDetailViewport)
   void load()
 })
+watch(() => props.projectId, () => {
+  ++scope
+  clearPipeline()
+  closeRunDialog()
+  pipelines.value = []
+  actionBusyId.value = actionError.value = ''
+  showCreate.value = creating.value = runSubmitting.value = false
+  void load()
+})
 onBeforeUnmount(() => {
+  ++scope
+  ++listSerial
+  ++experimentSerial
   pipelineDetails.clear()
   mobileMediaQuery?.removeEventListener('change', updateMobileDetailViewport)
 })

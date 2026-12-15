@@ -20,7 +20,7 @@ def test_missing_resources_refused_before_approval_and_state_write(monkeypatch: 
     environment = F.make_env_preset_version(project_id=project.id)
     calls: list[str] = []
     monkeypatch.setattr(hpo, '_request_study_start_approval', lambda *args: calls.append('approval'))
-    for index, template in enumerate(({'entrypoint':'train.py'}, {'entrypoint':'train.py','env_preset_version_id':str(environment.id)})):
+    for index, template in enumerate(({'entrypoint': 'train.py'}, {'entrypoint': 'train.py', 'args': ['--fast']})):
         study = hpo.create_study(F.actor(2001), str(project.id), experiment_id=str(experiment.id), name=f'incomplete-{index}', search_space={'lr':{'type':'const','val':0.1}}, job_template=template)
         row = F.get_model('HpoStudy').objects.get(id=study['id']); before = row.version
         with pytest.raises(ValidationError): hpo.start_study(F.actor(2001), str(project.id), study['id'])

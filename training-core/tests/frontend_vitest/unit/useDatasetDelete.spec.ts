@@ -16,7 +16,7 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-function harness(confirm: ReturnType<typeof vi.fn>, post = vi.fn().mockResolvedValue({ deleted: false })) {
+function harness(confirm: ReturnType<typeof vi.fn>, post = vi.fn().mockResolvedValue({ deleted: true })) {
   const projectId = ref(item.project_id)
   const datasets = ref([item])
   const canWrite = ref(true)
@@ -44,6 +44,18 @@ describe('数据集删除确认与作用域边界', () => {
     expect(ctx.post.mock.calls[0][1]).toEqual({})
     expect(ctx.reload).toHaveBeenCalledTimes(1)
     expect(ctx.operation.deletingDatasetId.value).toBe('')
+    ctx.wrapper.unmount()
+  })
+  it('确认过期后再次确认才重提，服务不可用时不刷新', async () => {
+    const post = vi.fn().mockResolvedValueOnce({ deleted: false, state: 'expired', approval_id: 'old' })
+      .mockResolvedValueOnce({ deleted: false, state: 'pending_approval_unavailable' })
+    const ctx = harness(vi.fn().mockResolvedValue(true), post)
+    await ctx.operation.onDelete(item)
+    expect(post).toHaveBeenCalledTimes(1)
+    await ctx.operation.onDelete(item)
+    expect(post.mock.calls[1][1]).toEqual({ approval_token: 'retry-delete:old' })
+    expect(ctx.notify).toHaveBeenLastCalledWith('审批暂不可用', 'warning')
+    expect(ctx.reload).not.toHaveBeenCalled()
     ctx.wrapper.unmount()
   })
   it('取消后释放锁，允许重新确认且不发POST', async () => {

@@ -221,6 +221,7 @@ describe('EnvPresetVersions', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/plugins/training-core/env-presets/preset-1/versions/version-2/wheelhouse/build',
       { force: true },
+      expect.objectContaining({ suppressErrorToast: true }),
     )
 
     resolvePost({ status: 1, data: { status: 'pending' } })

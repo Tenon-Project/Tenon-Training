@@ -1,7 +1,8 @@
-# Training 插件域验收套件（数据文件，由宿主 src.acceptance 经 --suite-file 载入）。
-# 阶段与 spec 的对应由 spec 内 @tag 注释与 grep 维护；
-# requires 参数缺失时整阶段 SKIP（记原因），同一套件在无既有实验的环境自动裁剪。
-# config 为相对仓库根的路径；testDir 锚定 acceptance/ 子目录，不收集存量 live spec。
+# Training 插件域验收套件（数据文件，由宿主 src.acceptance 按双根约定发现，
+# 经 acceptance run --suite training-core 直接引用；一个浏览器点 = 一条
+# Playwright 用例，运行前 --list 对账，标题漂移即报错）。
+# requires 参数缺失时该点 SKIP（记原因，环境适配）；produces 为运行期产出
+# （自动依赖边来源）；depends 为显式前置（非参数流依赖）。
 id: training-core
 title: Training 核心验收
 description: 训练项目 / 数据集 Web 直传 / 提交页契约 / 项目级 IDOR 浏览器验收
@@ -11,25 +12,87 @@ description: 训练项目 / 数据集 Web 直传 / 提交页契约 / 项目级 I
 # 5 例全灭，栈日志显示「无待启用插件」）。
 params:
   plugins_to_enable: training-core
-phases:
-  - kind: browser
-    id: training_projects
-    title: 训练项目管理
+# 套件声明的运行期参数：版本 UUID 由版本回读点运行期产出（produces），
+# 参数流回读点消费（requires）——二者构成自动依赖边，UUID 不经硬编码。
+param_declarations:
+  dataset_version_id:
+    kind: str
+    description: 运行名数据集的已上传版本 UUID（版本回读点产出）
+points:
+  - id: training_projects_list
+    kind: browser
+    title: 训练项目列表渲染
     config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
-    grep: "@training-projects"
-  - kind: browser
-    id: training_datasets
-    title: 数据集创建与 Web 直传
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-projects-acceptance.spec.ts
+    test_title: 项目列表页渲染（admin）
+  - id: training_projects_create
+    kind: browser
+    title: 新建项目并进入详情
     config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
-    grep: "@training-datasets"
-  - kind: browser
-    id: training_submit
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-projects-acceptance.spec.ts
+    test_title: 新建项目并进入详情（tabs 渲染）
+  - id: training_projects_search
+    kind: browser
+    title: 项目搜索空态
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-projects-acceptance.spec.ts
+    test_title: 搜索无匹配显示无结果空态并可重置
+  - id: training_datasets_tab
+    kind: browser
+    title: 数据集 tab 渲染
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-datasets-acceptance.spec.ts
+    test_title: 数据集 tab 渲染（嵌入项目详情）
+  - id: training_datasets_upload
+    kind: browser
+    title: 数据集 Web 直传闭环
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-datasets-acceptance.spec.ts
+    test_title: Web 直传新建数据集闭环（文件 → 上传并提交 → 列表可见）
+  - id: training_dataset_version
+    kind: browser
+    title: 数据集版本 API 回读
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-dataset-lifecycle.spec.ts
+    test_title: 数据集版本 API 回读（上传后产出版本 UUID）
+    depends: [training_datasets_upload]
+    produces: [dataset_version_id]
+  - id: training_dataset_version_flow
+    kind: browser
+    title: 数据集版本参数流回读
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-dataset-lifecycle.spec.ts
+    test_title: 数据集版本参数流回读（消费产出版本 UUID）
+    requires: [dataset_version_id]
+  - id: training_submit
+    kind: browser
     title: 提交页契约（需既有实验）
     config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
-    grep: "@training-submit"
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-submit-acceptance.spec.ts
+    test_title: 提交页渲染（环境预设/入口命令/提交按钮）
     requires: [training_experiment_id]
-  - kind: browser
-    id: training_idor
-    title: 项目级 IDOR / 跨项目越权
+  - id: training_submit_prefill
+    kind: browser
+    title: 提交页数据集版本深链预勾选
     config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
-    grep: "@training-idor"
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-submit-acceptance.spec.ts
+    test_title: 提交页数据集版本深链预勾选（消费产出版本 UUID）
+    requires: [training_experiment_id, dataset_version_id]
+  - id: training_idor_missing
+    kind: browser
+    title: 不存在项目错误态
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-idor-acceptance.spec.ts
+    test_title: 不存在项目详情显示「不存在」错误态
+  - id: training_idor_cross_project
+    kind: browser
+    title: 跨项目越权拒绝
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-idor-acceptance.spec.ts
+    test_title: 非成员访问他人项目被拒且不泄露项目内容
+  - id: training_idor_api_sampling
+    kind: browser
+    title: IDOR API 越权抽样
+    config: src/plugins/training/training-core/tests/frontend_playwright/acceptance/playwright.config.ts
+    spec: src/plugins/training/training-core/tests/frontend_playwright/acceptance/training-idor-acceptance.spec.ts
+    test_title: API 越权抽样（非成员直调项目资源接口不泄露数据）

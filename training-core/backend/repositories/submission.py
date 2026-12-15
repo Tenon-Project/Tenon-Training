@@ -213,6 +213,18 @@ class SubmissionWrite:
     job_values: Mapping[str, object]
     outbox_payload: Mapping[str, object]
     idempotency_key: str
+    automatic_code_ref: str | None = None
+
+    def intent_fingerprint(self) -> str:
+        if self.automatic_code_ref is None:
+            return _submission_fingerprint(self.job_values)
+        values = dict(self.job_values)
+        values["code_snapshot_id"] = None
+        bundle = dict(values["repro_bundle_json"])
+        bundle.pop("code_snapshot", None)
+        bundle["git_commit_sha"] = self.automatic_code_ref
+        values["repro_bundle_json"] = bundle
+        return _submission_fingerprint(values)
 
 
 def _constraint_decimal(values: Mapping[str, object], keys: tuple[str, ...]) -> Decimal | None:
@@ -276,7 +288,7 @@ class SubmissionUnitOfWork:
             raise IDORError("幂等键不属于当前提交者或项目")
         fingerprint = existing.fields['repro_bundle_json'].get(SUBMISSION_INTENT_FIELD)
         if fingerprint is not None:
-            if fingerprint != _submission_fingerprint(write.job_values):
+            if fingerprint != write.intent_fingerprint():
                 raise Conflict('幂等键已被不同提交请求使用')
         else:
             expected = {key: value for key, value in write.job_values.items() if key not in _RUNTIME_FIELDS}
@@ -372,7 +384,7 @@ class SubmissionUnitOfWork:
         # 避免纯 +0 写入空耗记录版本。
         job_values = dict(write.job_values)
         job_values['repro_bundle_json'] = {
-            **dict(job_values['repro_bundle_json']), SUBMISSION_INTENT_FIELD: _submission_fingerprint(write.job_values),
+            **dict(job_values['repro_bundle_json']), SUBMISSION_INTENT_FIELD: write.intent_fingerprint(),
         }
         job = jobs.create(
             CreateRecord(job_values),

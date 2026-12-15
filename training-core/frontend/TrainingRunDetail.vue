@@ -315,14 +315,17 @@ function goBack() {
 }
 
 function statusColor(status: string): string {
-  if (status === 'finished') return 'success'
+  if (status === 'finished' || status === 'completed') return 'success'
   if (status === 'running') return 'info'
   if (status === 'failed' || status === 'killed') return 'error'
-  if (status === 'cancelled') return 'warning'
+  if (status === 'cancelled' || status === 'preempted') return 'warning'
   return 'default'
 }
 
 function statusLabel(status: string): string {
+  if (status === 'completed') return t('training_core.jobStates.completed', '已完成')
+  if (status === 'pending') return t('training_core.jobStates.pending', '等待中')
+  if (status === 'preempted') return t('training_core.jobStates.preempted', '已抢占')
   const labels: Record<string, string> = {
     running: '运行中',
     finished: '已完成',

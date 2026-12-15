@@ -618,7 +618,7 @@ def test_v3_allocating_replay_returns_same_logical_intent_without_second_allocat
     assert len(repository.list_job_gpu_allocations("job-a")) == 1
 
 
-def test_v3_no_capacity_keeps_waiting_entry_unchanged() -> None:
+def test_v3_no_capacity_records_reason_without_spending_attempts() -> None:
     from backend.scheduler.services.scheduler_tick_v3 import prepare_single_entry_dispatch
 
     _host, repository, candidate = _waiting_dispatch_fixture(device_count=0)
@@ -634,11 +634,20 @@ def test_v3_no_capacity_keeps_waiting_entry_unchanged() -> None:
     assert outcome.reservation_retained is False
     current = repository.get_queue_entry_by_job("job-a")
     assert current is not None
+    from types import SimpleNamespace
+    from backend.services.job_query import job_waiting_reasons
+    from backend.scheduler.services.plugin_apis_v3 import _unscheduled_reason
+
+    assert current.last_error.startswith("capacity:")
+    jobs = [SimpleNamespace(id="job-a", state="queued"), SimpleNamespace(id="job-b", state="running")]
+    assert job_waiting_reasons(jobs, data=_host.context().data) == {"job-a": _unscheduled_reason(current)}
     assert (current.state, current.attempts, current.version) == (
         "waiting",
         0,
-        candidate.version,
+        candidate.version + 1,
     )
+    repository.record_capacity_wait(candidate, "capacity:过期快照")
+    assert repository.get_queue_entry_by_job("job-a") == current
 
 
 def test_v3_no_runner_blocks_waiting_entry_after_strict_local_commit() -> None:

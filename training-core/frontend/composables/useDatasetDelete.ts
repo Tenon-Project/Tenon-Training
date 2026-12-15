@@ -1,4 +1,5 @@
 import { onUnmounted, ref, type Ref } from 'vue'
+import { useDeleteApproval } from './useDeleteApproval.ts'
 import { useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
 import { trainingEndpoints } from './trainingEndpoints.ts'
@@ -18,6 +19,7 @@ export function useDatasetDelete(options: {
   reload: () => Promise<void>
 }) {
   const { apiCall, confirm, showSuccess, showError } = useTrainingApi()
+  const approval = useDeleteApproval()
   const { t } = useTrainingI18n()
   const deletingDatasetId = ref('')
   let destroyed = false
@@ -34,13 +36,11 @@ export function useDatasetDelete(options: {
         t('training_core.datasetList.confirm.delete', '删除数据集 "{name}" 需要审批，确认提交？', { name: item.name }))) return
       if (!current() || !options.canWrite.value || !exists()) return
       const response = await apiCall<DeleteDatasetResponse>(client => client.post(
-        trainingEndpoints.datasets.delete(item.id), {},
+        trainingEndpoints.datasets.delete(item.id), approval.payload(item.id),
       ), { silent: true })
       if (!current()) return
-      if (!response) throw new Error('Dataset deletion response unavailable')
-      showSuccess(response.deleted
-        ? t('training_core.datasetList.messages.deleted', '数据集已删除')
-        : t('training_core.datasetList.messages.deleteSubmitted', '删除请求已提交'))
+      if (!approval.completed(item.id, response)) return
+      showSuccess(t('training_core.datasetList.messages.deleted', '数据集已删除'))
       await options.reload()
     } catch {
       if (current()) showError(t('training_core.datasetList.messages.deleteFailed', '提交删除请求失败，请重试'))

@@ -28,11 +28,13 @@ def parse_job_template(value: object) -> dict[str, object]:
             raise ValidationError(f'job_template.{key} 必须是数组')
     if 'env_vars' in value and not isinstance(value['env_vars'], dict):
         raise ValidationError('job_template.env_vars 必须是对象')
-    for key, maximum in (
-        ('entrypoint', 500), ('working_dir', 500),
-    ):
-        if key in value:
-            result[key] = parse_str(value[key], f'job_template.{key}', max_length=maximum)
+    if 'entrypoint' in value:
+        from ..serializers import validate_entrypoint
+        result['entrypoint'] = validate_entrypoint(value['entrypoint'], 'job_template.entrypoint')
+    # working_dir 允许空串：空值与各 runner 的默认工作区契约对齐（venv 归一
+    # workspace 相对路径、docker 用 /workspace）；非空值仍按文本校验。
+    if 'working_dir' in value:
+        result['working_dir'] = parse_str(value['working_dir'], 'job_template.working_dir', max_length=500, allow_blank=True)
     if 'env_preset_version_id' in value:
         result['env_preset_version_id'] = parse_uuid(value['env_preset_version_id'], 'job_template.env_preset_version_id')
     if 'code_snapshot_id' in value:

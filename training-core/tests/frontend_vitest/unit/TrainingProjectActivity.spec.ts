@@ -216,8 +216,8 @@ describe('项目活动父页真实读取状态接线', () => {
     await flushPromises(); expect(state.get).not.toHaveBeenCalled()
     wrapper.getComponent({ name: 'ProjectCodeWorkspace' }).vm.$emit('changed', projectId)
     await flushPromises()
-    expect(state.get).toHaveBeenCalledTimes(2)
-    expect(state.get.mock.calls.every(([url]) => url.includes('code-repositories') || url.includes('code-snapshots'))).toBe(true)
+    expect(state.get).toHaveBeenCalledTimes(1)
+    expect(state.get.mock.calls.every(([url]) => url.includes('code-repositories'))).toBe(true)
     wrapper.unmount()
   })
   it('keeps the code panel mounted during same-project refresh and refreshes it once', async () => {

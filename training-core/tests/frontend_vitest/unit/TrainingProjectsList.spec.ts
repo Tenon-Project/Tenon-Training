@@ -190,7 +190,10 @@ describe('TrainingProjectsList', () => {
     form.vm.$emit('submit')
     form.vm.$emit('submit')
     expect(post).toHaveBeenCalledTimes(1)
-    expect(post.mock.calls[0][2]).toEqual({ headers: { 'Idempotency-Key': expect.any(String) } })
+    expect(post.mock.calls[0][2]).toMatchObject({
+      headers: { 'Idempotency-Key': expect.any(String) },
+      suppressErrorToast: true,
+    })
     finish({ status: 1, data: { id: 'created' } })
     await flushPromises()
     wrapper.unmount()

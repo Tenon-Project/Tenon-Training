@@ -531,6 +531,11 @@ const promotionSubmitting = ref(false)
 const promotionDialogReason = ref('')
 const promotionDialogConflict = ref('')
 const promotionTarget = ref<PromotionTarget | null>(null)
+const promotionNeedsApproval = computed(() => {
+  const target = promotionTarget.value
+  return (target?.version.stage === 'staging' && target.toStage === 'prod')
+    || (target?.version.stage === 'prod' && target.toStage === 'archived')
+})
 
 function openPromotionDialog(target: PromotionTarget, conflictMessage = ''): void {
   promotionTarget.value = target
@@ -569,10 +574,14 @@ async function submitPromotion(): Promise<void> {
     )
     const outcome = classifyTransitionResponse(response)
     showPromotionDialog.value = false
-    if (outcome === 'promotion-already-rejected') {
+    if (outcome === 'promotion-unavailable') {
+      showWarning(t('training_core.modelRegistry.errors.approvalUnavailable'))
+    } else if (outcome === 'promotion-expired') {
+      showWarning(t('training_core.modelRegistry.errors.approvalConflict'))
+    } else if (outcome === 'promotion-already-rejected') {
       showWarning(t('training_core.modelRegistry.messages.promotionAlreadyRejected'))
     } else if (outcome === 'promotion-submitted') {
-      showSuccess(t('training_core.modelRegistry.messages.promotionSubmitted'))
+      showInfo(t('training_core.modelRegistry.messages.promotionSubmitted'))
     } else {
       showSuccess(t('training_core.modelRegistry.messages.stageUpdated'))
     }
@@ -642,11 +651,11 @@ async function downloadVersion(version: ModelVersion): Promise<void> {
     const response = await apiCall<unknown>(client => client.post<unknown>(
       trainingEndpoints.modelVersions.downloadUrl(version.id),
       { expires_seconds: 600 },
-    ))
+    ), { silent: true })
     const download = parseDownloadUrlResponse(response)
     window.open(download.download_url, '_blank', 'noopener,noreferrer')
-  } catch {
-    showError(t('training_core.modelRegistry.errors.downloadFailed'))
+  } catch (error: unknown) {
+    showError(trainingApiErrorMessage(error, t('training_core.modelRegistry.errors.downloadFailed')))
   }
 }
 
@@ -664,6 +673,37 @@ async function deleteModel(model: RegisteredModel): Promise<void> {
   }
 }
 
+const aliasEditor = ref<{ modelId: string; original?: ModelAlias; name: string; versionId: string } | null>(null)
+const savingAlias = ref(false)
+
+function openAliasEditor(alias?: ModelAlias): void {
+  if (!canWrite.value || !selectedModel.value || savingAlias.value) return
+  aliasEditor.value = {
+    modelId: selectedModel.value.id, original: alias, name: alias?.alias || '',
+    versionId: alias?.version_id || selectedVersion.value?.id || versions.value[0]?.id || '',
+  }
+}
+
+async function saveAlias(): Promise<void> {
+  const editor = aliasEditor.value
+  if (!editor || !canWrite.value || savingAlias.value || selectedModel.value?.id !== editor.modelId) return
+  const name = editor.name.trim()
+  if (!name || !versions.value.some(version => version.id === editor.versionId)) return
+  savingAlias.value = true
+  try {
+    await apiCall(client => client.post(trainingEndpoints.modelAliases.set(editor.modelId), {
+      alias: name, version_id: editor.versionId,
+      ...(editor.original ? { expected_updated_at: editor.original.updated_at } : {}),
+    }), { silent: true })
+    aliasEditor.value = null
+    if (selectedModel.value?.id === editor.modelId) await loadAliases()
+  } catch (error: unknown) {
+    showError(trainingApiErrorMessage(error, t('training_core.modelRegistry.saveAliasFailed', '保存别名失败，请刷新后重试')))
+  } finally {
+    savingAlias.value = false
+  }
+}
+
 async function deleteAlias(alias: ModelAlias): Promise<void> {
   if (!canAdmin.value || !selectedModel.value) return
   const approved = await confirm(t('training_core.modelRegistry.confirmDeleteAliasTitle'), t('training_core.modelRegistry.confirmDeleteAlias'), 'warning')
@@ -677,21 +717,44 @@ async function deleteAlias(alias: ModelAlias): Promise<void> {
 }
 
 const approvingPromotionId = ref<string | null>(null)
+const challenge = shallowRef<{ request: PromotionRequest; approve: boolean } | null>(null)
+const challengeToken = ref('')
 
-async function approvePromotion(request: PromotionRequest): Promise<void> {
+function reviewChallenge(error: unknown, request: PromotionRequest, approve: boolean): boolean {
+  const code = trainingApiErrorCode(error)
+  if (code !== 'training.model.step_up_required' && code !== 'training.model.step_up_invalid') return false
+  challengeToken.value = ''
+  challenge.value = { request, approve }
+  if (code === 'training.model.step_up_invalid') showError(t('training_core.modelRegistry.invalidOtp', '验证码无效，请重新输入'))
+  return true
+}
+
+async function submitChallenge(): Promise<void> {
+  const target = challenge.value
+  const token = challengeToken.value.trim()
+  if (!target || !token || approvingPromotionId.value || rejectPromotionSubmitting.value) return
+  challengeToken.value = ''
+  challenge.value = null
+  if (target.approve) await approvePromotion(target.request, token)
+  else if (rejectPromotionTarget.value?.request.id === target.request.id) await submitRejectPromotion(token)
+}
+
+async function approvePromotion(request: PromotionRequest, token = ''): Promise<void> {
   if (!canAdmin.value || approvingPromotionId.value || rejectPromotionSubmitting.value) return
   approvingPromotionId.value = request.id
   try {
-    const approved = await confirm(t('training_core.modelRegistry.confirmApproveTitle'), t('training_core.modelRegistry.confirmApprove'), 'warning')
+    const approved = token || await confirm(t('training_core.modelRegistry.confirmApproveTitle'), t('training_core.modelRegistry.confirmApprove'), 'warning')
     if (!approved) return
-    await apiCall(client => client.post(trainingEndpoints.promotionRequests.approve(request.id), { expected_updated_at: request.updated_at }), { silent: true })
+    await apiCall(client => client.post(trainingEndpoints.promotionRequests.approve(request.id), {
+      expected_updated_at: request.updated_at, ...(token ? { step_up_token: token, step_up_method: 'totp' } : {}),
+    }), { silent: true })
     await loadPromotionRequests()
     if (selectedModel.value) await loadVersions(selectedModel.value.id)
     // 批准会改变模型版本阶段，主列表的 latest version 摘要必须同步刷新。
     await load()
     showSuccess(t('training_core.modelRegistry.messages.promotionApproved'))
   } catch (error: unknown) {
-    await handlePromotionReviewError(error, 'approveFailed')
+    if (!reviewChallenge(error, request, true)) await handlePromotionReviewError(error, 'approveFailed')
   } finally {
     approvingPromotionId.value = null
   }
@@ -727,12 +790,15 @@ function openRejectPromotionDialog(request: PromotionRequest): void {
   showRejectPromotionDialog.value = true
 }
 
-async function submitRejectPromotion(): Promise<void> {
+async function submitRejectPromotion(token = ''): Promise<void> {
   const target = rejectPromotionTarget.value
   if (!target || rejectPromotionSubmitting.value) return
   rejectPromotionSubmitting.value = true
   try {
-    await apiCall(client => client.post(trainingEndpoints.promotionRequests.reject(target.request.id), { reason: rejectPromotionReason.value.trim(), expected_updated_at: target.request.updated_at }), { silent: true })
+    await apiCall(client => client.post(trainingEndpoints.promotionRequests.reject(target.request.id), {
+      reason: rejectPromotionReason.value.trim(), expected_updated_at: target.request.updated_at,
+      ...(token ? { step_up_token: token, step_up_method: 'totp' } : {}),
+    }), { silent: true })
     showRejectPromotionDialog.value = false
     await loadPromotionRequests()
     if (selectedModel.value) await loadVersions(selectedModel.value.id)
@@ -740,7 +806,7 @@ async function submitRejectPromotion(): Promise<void> {
     showSuccess(t('training_core.modelRegistry.messages.promotionRejected'))
   } catch (error: unknown) {
     // 提交失败保留对话框与已填原因，便于用户直接重试。
-    await handlePromotionReviewError(error, 'rejectFailed')
+    if (!reviewChallenge(error, target.request, false)) await handlePromotionReviewError(error, 'rejectFailed')
   } finally {
     rejectPromotionSubmitting.value = false
   }
@@ -871,6 +937,7 @@ onBeforeUnmount(() => {
           @transition-stage="transitionStage"
           @download-version="downloadVersion"
           @delete-alias="deleteAlias"
+          @edit-alias="openAliasEditor"
           @save-signature="saveSignature"
           @save-card="saveCard"
         />
@@ -998,7 +1065,6 @@ onBeforeUnmount(() => {
             <div>{{ t('training_core.modelRegistry.sourcePreview') }}</div>
             <div class="text-caption mt-1">
               {{ selectedSourceJob.env_preset_version_label || t('training_core.modelRegistry.sourceNotBound') }} ·
-              {{ selectedSourceJob.code_snapshot_label || t('training_core.modelRegistry.sourceNotBound') }} ·
               {{ selectedSourceJob.dataset_version_labels.join(', ') || t('training_core.modelRegistry.sourceNotBound') }}
             </div>
           </v-alert>
@@ -1019,7 +1085,7 @@ onBeforeUnmount(() => {
           <div class="text-body-2 mb-3">
             {{ promotionTarget ? stageLabel(promotionTarget.version.stage) : '' }} → {{ promotionTarget ? stageLabel(promotionTarget.toStage) : '' }}
           </div>
-          <div class="text-body-2 text-medium-emphasis mb-3">{{ t('training_core.modelRegistry.confirmPromotion') }}</div>
+          <div class="text-body-2 text-medium-emphasis mb-3">{{ promotionNeedsApproval ? t('training_core.modelRegistry.confirmPromotion') : t('training_core.modelRegistry.confirmDirectTransition') }}</div>
           <v-alert v-if="promotionDialogConflict" type="warning" variant="tonal" density="compact" class="mb-3">
             <div class="text-subtitle-2 font-weight-medium">{{ t('training_core.modelRegistry.promotionConflictTitle') }}</div>
             <div class="text-body-2 mt-1">{{ promotionDialogConflict }}</div>
@@ -1034,6 +1100,25 @@ onBeforeUnmount(() => {
       </v-card>
     </v-dialog>
 
+    <v-dialog
+      :model-value="Boolean(aliasEditor)"
+      max-width="480"
+      persistent
+      @update:model-value="val => { if (!val && !savingAlias) aliasEditor = null }"
+    >
+      <v-card v-if="aliasEditor">
+        <v-card-title>{{ t('training_core.modelRegistry.aliases') }}</v-card-title>
+        <v-card-text>
+          <v-text-field v-model="aliasEditor.name" :readonly="!!aliasEditor.original" :label="t('training_core.modelRegistry.aliasName', '别名')" />
+          <v-select v-model="aliasEditor.versionId" :items="versions.map(v => ({ title: 'v' + v.version, value: v.id }))" :label="t('training_core.modelRegistry.aliasVersion', '指向版本')" />
+        </v-card-text>
+        <v-card-actions>
+          <v-btn :disabled="savingAlias" @click="aliasEditor = null">{{ t('training_core.common.actions.cancel') }}</v-btn>
+          <v-btn color="primary" :loading="savingAlias" :disabled="!aliasEditor.name.trim() || !aliasEditor.versionId" @click="saveAlias">{{ t('training_core.common.actions.save', '保存') }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <v-dialog v-model="showRejectPromotionDialog" max-width="520" persistent>
       <v-card>
         <v-card-title data-test="reject-promotion-dialog-title">{{ t('training_core.modelRegistry.confirmRejectTitle') }}</v-card-title>
@@ -1044,7 +1129,24 @@ onBeforeUnmount(() => {
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" :disabled="rejectPromotionSubmitting" data-test="reject-promotion-dialog-cancel" @click="closeRejectPromotionDialog">{{ t('training_core.common.actions.cancel') }}</v-btn>
-          <v-btn color="error" variant="flat" :loading="rejectPromotionSubmitting" data-test="reject-promotion-dialog-submit" @click="submitRejectPromotion">{{ t('training_core.modelRegistry.confirmReject') }}</v-btn>
+          <v-btn color="error" variant="flat" :loading="rejectPromotionSubmitting" data-test="reject-promotion-dialog-submit" @click="submitRejectPromotion()">{{ t('training_core.modelRegistry.confirmReject') }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+    <v-dialog
+      :model-value="Boolean(challenge)"
+      max-width="420"
+      persistent
+      @update:model-value="val => { if (!val) { challenge = null; challengeToken = '' } }"
+    >
+      <v-card v-if="challenge">
+        <v-card-title>{{ t('training_core.modelRegistry.stepUp', '二次验证') }}</v-card-title>
+        <v-card-text>
+          <v-text-field v-model="challengeToken" autocomplete="one-time-code" inputmode="numeric" type="password" autofocus :label="t('training_core.modelRegistry.otp', '动态验证码')" @keyup.enter="submitChallenge" />
+        </v-card-text>
+        <v-card-actions>
+          <v-btn @click="challenge = null; challengeToken = ''">{{ t('training_core.common.actions.cancel') }}</v-btn>
+          <v-btn color="primary" :disabled="!challengeToken.trim()" data-test="promotion-step-up-submit" @click="submitChallenge">{{ t('training_core.common.actions.confirm') }}</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

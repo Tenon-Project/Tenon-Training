@@ -510,6 +510,12 @@ def _r_ds_import_cancel(request, *a, **kw):
     from .api.dataset_import import cancel_import
     return cancel_import(request, *a, **kw)
 
+@route(path="projects/<uuid:project_id>/dataset-imports/<uuid:job_id>/resubmit", methods=["POST"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_import_resubmit(request, *a, **kw):
+    """原地重新提交已失败、已取消或已卡死的外部数据集导入作业。"""
+    from .api.dataset_import import resubmit_import
+    return resubmit_import(request, *a, **kw)
+
 @route(path="projects/<uuid:project_id>/dataset-imports/revisions", methods=["GET"], required_permission="plugin.training-core.dataset.read")
 def _r_ds_import_revisions(request, *a, **kw):
     """列出远端仓库可选的分支与标签。"""
@@ -731,18 +737,6 @@ def _r_managed_repository_retry(request, *args, **kwargs):
     from .api.managed_repositories import retry
     return retry(request, *args, **kwargs)
 
-@route(path="code-repositories/<uuid:repository_id>/snapshot", methods=["POST"], required_permission="plugin.training-core.job.submit")
-def _r_code_repository_snapshot(request, *a, **kw):
-    """异步创建仓库快照。"""
-    from .api.code_delivery import create_repository_snapshot
-    return create_repository_snapshot(request, *a, **kw)
-
-@route(path="code-repositories/<uuid:repository_id>/commit-snapshot", methods=["POST"], required_permission="plugin.training-core.job.submit")
-def _r_code_repository_commit_snapshot(request, *a, **kw):
-    """按提交 SHA 确保代码镜像存在。"""
-    from .api.code_delivery import ensure_commit_snapshot
-    return ensure_commit_snapshot(request, *a, **kw)
-
 @route(path="code-repositories/<uuid:repository_id>/branches", methods=["GET"], required_permission="plugin.training-core.project.read")
 def _r_code_repository_branches(request, *a, **kw):
     """列出仓库分支。"""
@@ -820,30 +814,6 @@ def _r_code_repository_file(request, *a, **kw):
     """读取仓库单个文件内容。"""
     from .api.code_refs import read_repository_file
     return read_repository_file(request, *a, **kw)
-
-@route(path="code-snapshots", methods=["GET"], required_permission="plugin.training-core.project.read")
-def _r_code_snapshots(request, *a, **kw):
-    """列出项目代码快照。"""
-    from .api.code_delivery import list_code_snapshots
-    return list_code_snapshots(request, *a, **kw)
-
-@route(path="code-snapshots/<uuid:snapshot_id>/files", methods=["GET"], required_permission="plugin.training-core.project.read")
-def _r_code_snapshot_files(request, *a, **kw):
-    """浏览 Ready 代码快照的归档目录和只读文件预览。"""
-    from .api.code_delivery import browse_code_snapshot_files
-    return browse_code_snapshot_files(request, *a, **kw)
-
-@route(path="code-uploads", methods=["POST"], required_permission="plugin.training-core.job.submit")
-def _r_code_uploads(request, *a, **kw):
-    """签发代码包直传地址。"""
-    from .api.code_delivery import create_upload_package
-    return create_upload_package(request, *a, **kw)
-
-@route(path="code-uploads/<uuid:upload_id>/complete", methods=["POST"], required_permission="plugin.training-core.job.submit")
-def _r_code_upload_complete(request, *a, **kw):
-    """确认代码包直传完成。"""
-    from .api.code_delivery import complete_upload_package
-    return complete_upload_package(request, *a, **kw)
 
 @route(path="experiments/<uuid:experiment_id>/jobs/submit", methods=["POST"], required_permission="plugin.training-core.job.submit")
 def _r_job_submit(request, *a, **kw):
@@ -2552,6 +2522,62 @@ def _hook_job_dispatched(*args, **kwargs):
     from .services.scheduler_hooks import on_job_dispatched
     return on_job_dispatched(*args, **kwargs)
 
+@event(name="training.job.state_changed")
+def _event_training_job_state_changed(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.job.state_changed", value)
+
+
+@event(name="training.job.settled")
+def _event_training_job_settled(value):
+    from .services.notifications import on_training_event
+    from .services.archival import on_job_settled
+    on_job_settled(value)
+    return on_training_event("training.job.settled", value)
+
+
+@event(name="training.job.diagnosis.updated")
+def _event_training_job_diagnosis_updated(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.job.diagnosis.updated", value)
+
+
+@event(name="training.job.auto_retry_exhausted")
+def _event_training_job_auto_retry_exhausted(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.job.auto_retry_exhausted", value)
+
+
+@event(name="training.scheduler.queue.wait_overdue")
+def _event_training_scheduler_queue_wait_overdue(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.scheduler.queue.wait_overdue", value)
+
+
+@event(name="training.scheduler.gang.scheduling_failed")
+def _event_training_scheduler_gang_scheduling_failed(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.scheduler.gang.scheduling_failed", value)
+
+
+@event(name="training.scheduler.gpu.low_utilization")
+def _event_training_scheduler_gpu_low_utilization(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.scheduler.gpu.low_utilization", value)
+
+
+@event(name="training.scheduler.gpu.low_utilization_recovered")
+def _event_training_scheduler_gpu_low_utilization_recovered(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.scheduler.gpu.low_utilization_recovered", value)
+
+
+@event(name="training.scheduler.gpu_device.state_changed")
+def _event_training_scheduler_gpu_device_state_changed(value):
+    from .services.notifications import on_training_event
+    return on_training_event("training.scheduler.gpu_device.state_changed", value)
+
+
 @event(name="training.scheduler.job.completed")
 def _event_job_completed(value):
     from .services.scheduler_hooks import on_job_terminal
@@ -2624,6 +2650,11 @@ def _evt_log_chunk(*args, **kwargs):
 
 
 # 审计动作（audit_actions）：纯声明，无业务逻辑
+@audit_action(action="training.project.agent_threshold.updated", module="TrainingProjects")
+def _audit_project_agent_threshold_updated():
+    pass
+
+
 @audit_action(action="training.project.created", module="TrainingProjects")
 def _audit_project_created(): pass
 
@@ -2701,6 +2732,9 @@ def _audit_pipeline_created(): pass
 
 @audit_action(action="training.pipeline.updated", module="TrainingPipelines")
 def _audit_pipeline_updated(): pass
+
+@audit_action(action="training.pipeline.deleted", module="TrainingPipelines")
+def _audit_pipeline_deleted(): pass
 
 @audit_action(action="training.pipeline.run_started", module="TrainingPipelines")
 def _audit_pipeline_run_started(): pass
@@ -2818,6 +2852,9 @@ def _audit_dataset_git_push_completed(): pass
 
 @audit_action(action="training.dataset.deleted", module="TrainingDatasets")
 def _audit_dataset_deleted(): pass
+
+@audit_action(action="training.dataset.metadata.changed", module="TrainingDatasets")
+def _audit_dataset_metadata_changed(): pass
 
 # 数据治理审计动作
 

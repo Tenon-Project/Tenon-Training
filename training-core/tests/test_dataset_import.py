@@ -9,7 +9,7 @@ import pytest
 
 import training_core_test_factories as F
 from backend.dtos import ActorContext
-from backend.exceptions import NotFound, ValidationError
+from backend.exceptions import NotFound, UpstreamUnavailable, ValidationError
 from backend.services import dataset as dataset_service
 from backend.services import dataset_import
 
@@ -281,6 +281,71 @@ def test_start_import_returns_queued_without_downloading(monkeypatch, project):
     assert stub.transfer_calls == [], 'HTTP 侧不得发起下载'
     assert stub.enqueued and stub.enqueued[0]['payload']['dataset_name'] == 'queued-only'
 
+
+def test_enqueue_failure_is_visible_and_the_job_can_be_retried(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    enqueue = stub.host_enqueue_task
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError('queue unavailable')
+
+    request = dict(project_id=str(project.id), provider='hf', repo_id='org/demo', dataset_name='retry-enqueue')
+    stub.host_enqueue_task = unavailable
+    with pytest.raises(UpstreamUnavailable, match='投递失败'):
+        dataset_import.start_import(_actor(), **request)
+    failed = dataset_import.list_imports(_actor(), project_id=str(project.id))['list'][0]
+    assert failed['state'] == 'failed'
+    stub.host_enqueue_task = enqueue
+    retried = dataset_import.start_import(_actor(), **request)
+    assert retried['job']['id'] == failed['id']
+    assert retried['state'] == 'queued'
+
+
+def test_worker_preflight_failure_is_terminal_and_an_old_delivery_cannot_retry(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    request = dict(project_id=str(project.id), provider='hf', repo_id='org/demo', dataset_name='retry-preflight')
+    queued = dataset_import.start_import(_actor(), **request)
+    first = stub.enqueued[-1]['payload']
+
+    def unavailable(**kwargs):
+        raise UpstreamUnavailable('remote listing unavailable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stub, 'host_authenticated_http_request', unavailable)
+        with pytest.raises(UpstreamUnavailable):
+            dataset_import.run_import_job(stub, first)
+    assert dataset_import._job(queued['job']['id'])['state'] == 'failed'
+    dataset_import.start_import(_actor(), **request)
+    second = stub.enqueued[-1]['payload']
+    assert dataset_import.run_import_job(stub, first)['state'] == 'skipped'
+    assert stub.transfer_calls == []
+    assert dataset_import.run_import_job(stub, second)['job']['state'] == 'completed'
+    assert dataset_import.run_import_job(stub, second)['state'] == 'skipped'
+
+
+def test_cancel_during_manifest_write_prevents_version_commit(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    service = dataset_import.dataset_service
+    write_manifest = service._write_directory_manifest
+    queued = dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf', repo_id='org/demo', dataset_name='cancel-before-commit',
+    )
+    job_id = queued['job']['id']
+
+    def write_and_cancel(*args, **kwargs):
+        manifest = write_manifest(*args, **kwargs)
+        dataset_import.cancel_import(_actor(), project_id=str(project.id), job_id=job_id)
+        return manifest
+
+    monkeypatch.setattr(service, '_write_directory_manifest', write_and_cancel)
+    with pytest.raises(dataset_import.ImportCancelled):
+        dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert dataset_import._job(job_id)['state'] == 'cancelled'
+    assert PluginModelRegistry.get('training-core', 'DatasetVersion').objects.count() == 0
+    assert PluginModelRegistry.get('training-core', 'Dataset').objects.count() == 0
+
 def test_import_passes_size_and_digest_hints(monkeypatch, project):
     """传给宿主传输端口的来源必须带大小提示，便于调度与校验。"""
     files = [{'path': 'a.csv', 'content': b'1,2\n'}]
@@ -416,11 +481,6 @@ def test_list_imports_returns_jobs(monkeypatch, project):
 
 
 def test_reimport_same_source_reuses_job_row(monkeypatch, project):
-    """同一来源重复导入必须复用同一作业行。
-
-    幂等键为「项目 + 远端仓库 + 修订」；重试若换键，同一来源的作业会无限
-    累积，用户也无法从作业列表读出真实的最新状态。
-    """
     files = [{'path': 'a.csv', 'content': b'1'}]
     _wire_plugin(monkeypatch, files=files)
     from src.apps.plugin.core.database import PluginModelRegistry
@@ -432,6 +492,38 @@ def test_reimport_same_source_reuses_job_row(monkeypatch, project):
         )
 
     assert PluginModelRegistry.get('training-core', 'DatasetImportJob').objects.count() == 1
+
+
+def test_same_source_different_names_create_independent_jobs(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    first = dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf',
+        repo_id='org/demo', revision='main', dataset_name='first',
+    )
+    second = dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf',
+        repo_id='org/demo', revision='main', dataset_name='second', version_label='validated',
+    )
+    assert first['job']['id'] != second['job']['id']
+    assert [task['payload']['dataset_name'] for task in stub.enqueued] == ['first', 'second']
+    result = dataset_import.run_import_job(stub, stub.enqueued[1]['payload'])
+    assert result['version'] == 'validated'
+
+
+def test_same_dataset_accepts_new_revision_from_its_source(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    initial = _start_and_run(
+        stub, project_id=project.id, repo_id='org/demo', revision='main', dataset_name='versions',
+    )
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'2'}])
+    next_job = dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf',
+        repo_id='org/demo', revision='v2', dataset_name='versions', version_label='reviewed',
+    )
+    latest = dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert latest['dataset_id'] == initial['dataset_id']
+    assert latest['version'] == 'reviewed'
+    assert next_job['job']['id'] != initial['job']['id']
 
 
 def test_import_rejects_when_storage_quota_exceeded(monkeypatch, project):
@@ -466,10 +558,10 @@ def test_import_reports_progress_before_completion(monkeypatch, project):
     seen: list[int] = []
     original = dataset_import._update_job
 
-    def _spy(job_id, values):
+    def _spy(job_id, version, values, **kwargs):
         if 'processed_files' in values:
             seen.append(int(values['processed_files'] or 0))
-        return original(job_id, values)
+        return original(job_id, version, values, **kwargs)
 
     monkeypatch.setattr(dataset_import, '_update_job', _spy)
     _start_and_run(stub, project_id=project.id, repo_id='org/progress', dataset_name='progress')

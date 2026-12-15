@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, toRef, watch } from 'vue'
 import { useDisplay } from 'vuetify'
+import { PluginStateView } from '@tenon/plugin-ui'
 import WorkspacePolicyDialog from './components/WorkspacePolicyDialog.vue'
 import type { WorkspacePolicySubmit } from './components/WorkspacePolicyDialog.vue'
 import WorkspaceDiagnosticsDialog from './components/WorkspaceDiagnosticsDialog.vue'
@@ -117,6 +118,7 @@ const canWrite = computed(() => hasPermission('plugin.manage'))
 
 let destroyed = false
 let refreshInFlight = false
+let refreshSerial = 0
 const lifecyclePolling = useWorkspacePolling(() => refresh(true), {
   baseDelayMs: 1_000,
   maxDelayMs: 15_000,
@@ -211,14 +213,16 @@ function operationPayload(workspace: Workspace, kind: string) {
   }
 }
 
-async function refresh(silent = false) {
-  if (refreshInFlight) return
+async function refresh(silent = false, supersede = false) {
+  if (destroyed || (refreshInFlight && !supersede)) return
+  const serial = ++refreshSerial
   refreshInFlight = true
   try {
     const catalog = parseWorkspaceCatalog(await apiCall<unknown>(
       client => client.get(workspaceEndpoints.adminWorkspaces()),
       true,
     ))
+    if (serial !== refreshSerial || destroyed) return
     projects.value = catalog.projects || []
     if (projectFilter.value !== 'all' && !projects.value.some(project => sameWorkspaceUuid(project.id, projectFilter.value))) {
       projectFilter.value = 'all'
@@ -237,6 +241,7 @@ async function refresh(silent = false) {
       await details.refresh()
     }
   } catch (error) {
+    if (serial !== refreshSerial || destroyed) return
     loadForbidden.value = workspaceErrorStatus(error) === 403
     if (loadForbidden.value) rows.value = []
     loadError.value = loadForbidden.value
@@ -244,9 +249,11 @@ async function refresh(silent = false) {
       : t('training_workspace.manager.loadError', '无法加载编辑会话，请重试')
     if (!silent) notify(loadError.value, 'error')
   } finally {
-    refreshInFlight = false
-    initialLoaded.value = true
-    scheduleRefresh()
+    if (serial === refreshSerial && !destroyed) {
+      refreshInFlight = false
+      initialLoaded.value = true
+      scheduleRefresh()
+    }
   }
 }
 
@@ -257,6 +264,7 @@ function scheduleRefresh() {
 }
 
 async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind) {
+  if (destroyed || operatingIds.value.has(workspace.id)) return
   operationFailure.value = null
   operatingIds.value = new Set([...operatingIds.value, workspace.id])
   const endpoint = kind === 'start'
@@ -269,7 +277,7 @@ async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind)
     const notificationKey = kind === 'start' ? 'startSubmitted' : kind === 'stop' ? 'stopSubmitted' : 'reclaimSubmitted'
     const notificationFallback = kind === 'start' ? '启动请求已提交' : kind === 'stop' ? '停止请求已提交' : '回收请求已提交'
     notify(t(`training_workspace.manager.notifications.${notificationKey}`, notificationFallback), 'success')
-    await refresh(true)
+    await refresh(true, true)
   } catch (error) {
     operationFailure.value = {
       workspaceId: workspace.id,
@@ -291,7 +299,7 @@ async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind)
 async function retryFailedOperation() {
   const failure = operationFailure.value
   if (!failure) return
-  await refresh(true)
+  await refresh(true, true)
   if (loadError.value) return
   const currentWorkspace = rows.value.find(item => item.id === failure.workspaceId)
   if (!currentWorkspace) {
@@ -370,7 +378,7 @@ async function submitResize(value: { diskBytes: number; diskInodes: number; reas
     ))
     resizeDialog.value = false
     notify(t('training_workspace.manager.notifications.storageUpdated', '存储配额已更新'), 'success')
-    await refresh(true)
+    await refresh(true, true)
   } finally {
     resizing.value = false
   }
@@ -400,7 +408,7 @@ async function submitPolicy(value: WorkspacePolicySubmit) {
     ), true)
     policyDialog.value = false
     notify(t('training_workspace.manager.notifications.policyUpdated', '运行策略已更新'), 'success')
-    await refresh(true)
+    await refresh(true, true)
   } catch (error) {
     policyError.value = t(workspacePolicyFailureKey(error), '策略调整未完成，请重试。')
   } finally {
@@ -554,36 +562,33 @@ onUnmounted(() => {
       <v-btn variant="text" @click="navigation.close()">{{ t('training_workspace.manager.actions.close', '关闭') }}</v-btn>
     </v-alert>
 
-    <v-skeleton-loader
-      v-if="!initialLoaded && busy"
-      :aria-label="t('training_workspace.manager.loading', '正在加载编辑会话')"
-      type="article, article"
-    />
-    <v-alert v-else-if="loadError" type="error" variant="tonal">
-      <div class="d-flex flex-wrap align-center ga-2">
-        <span>{{ loadError }}</span>
-        <v-spacer />
-        <v-btn v-if="!loadForbidden" variant="text" @click="refresh()">{{ t('training_workspace.manager.actions.retry', '重试') }}</v-btn>
-      </div>
-    </v-alert>
-    <v-alert v-else-if="!rows.length && !busy" type="info" variant="tonal">
-      {{ t('training_workspace.manager.empty', '还没有私有编辑会话。') }}
-    </v-alert>
-
-    <WorkspaceSessionTable
-      v-else
-      v-model:page="listPage"
-      :items="filteredRows"
-      :loading="busy"
-      :can-write="canWrite"
-      :compact-mobile="compactMobile"
-      :tablet="tablet"
-      :items-per-page="itemsPerPage"
-      :presentation="presentation"
-      @update:page-size="updatePageSize"
-      @refresh="refresh()"
-      @action="handleSessionAction"
-    />
+    <PluginStateView
+      :state="!initialLoaded && busy ? 'loading' : loadError ? 'error' : !rows.length && !busy ? 'empty' : 'ready'"
+      skeleton-variant="table-rows"
+      :skeleton-rows="5"
+      :columns="6"
+      :title="loadError ? t('training_workspace.manager.loadError', '加载失败') : t('training_workspace.manager.empty', '还没有私有编辑会话。')"
+      :description="loadError || ''"
+      :retry-text="t('training_workspace.manager.actions.retry', '重试')"
+      @retry="refresh()"
+    >
+      <template v-if="loadForbidden" #error>
+        <span class="text-body-2 text-medium-emphasis">{{ loadError }}</span>
+      </template>
+      <WorkspaceSessionTable
+        v-model:page="listPage"
+        :items="filteredRows"
+        :loading="busy && rows.length === 0"
+        :can-write="canWrite"
+        :compact-mobile="compactMobile"
+        :tablet="tablet"
+        :items-per-page="itemsPerPage"
+        :presentation="presentation"
+        @update:page-size="updatePageSize"
+        @refresh="refresh()"
+        @action="handleSessionAction"
+      />
+    </PluginStateView>
 
     <v-card v-if="rows.length" variant="tonal" color="info" class="workspace-manager__help-card mt-4">
       <div class="d-flex align-start ga-3">

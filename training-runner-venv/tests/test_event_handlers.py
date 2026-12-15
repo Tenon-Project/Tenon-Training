@@ -1,5 +1,32 @@
 from __future__ import annotations
 
+
+def test_collect_retries_failed_rpc_and_consumes_inline_receipt(in_memory_cache, monkeypatch):
+    from unittest.mock import Mock
+    from backend import event_handlers
+    from backend.services import lifecycle, state_cache
+
+    plugin, deps = Mock(), Mock()
+    monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: deps)
+    monkeypatch.setattr(event_handlers, "_delete_secret_redactions", lambda *_: None)
+    monkeypatch.setattr(lifecycle, "do_cleanup", Mock(return_value=True))
+    state_cache.save_exec_state("exec1", {
+        "job_id": "job-1", "node_uuid": "node1", "collect_artifacts": True,
+        "actor_context": {}, "last_known_state": "completed",
+    })
+    plan = {"files": [{"path": "best.pt"}], "transfer_id": "t", "working_dir": ""}
+    plugin.call_plugin_api.side_effect = [plan, plan, {"finished": True}, {}]
+    deps.dispatch_node_action.side_effect = [
+        {"request_id": "t-0", "status": "failed", "result": {"ok": False}},
+        {"request_id": "t-1", "status": "completed", "result": {"result": {"receipts": []}}},
+    ]
+    event_handlers.cleanup_task_handler(plugin, {"exec_handle_id": "exec1"})
+    retry = plugin.host_enqueue_task.call_args.args[2]
+    assert retry["collection_request_id"] is None and "未返回有效上传回执" in retry["collection_error"]
+    event_handlers.cleanup_task_handler(plugin, retry)
+    deps.get_node_operation_result.assert_not_called()
+    assert deps.dispatch_node_action.call_args.args[-1]["request_id"] == "t-1"
+    assert plugin.call_plugin_api.call_args_list[2].args[1] == "training.artifacts.finish"
 import base64
 import hashlib
 from dataclasses import asdict
@@ -128,6 +155,67 @@ class _StubPlugin(SecretStore):
         if key == "tracking_uri":
             return "https://panel.example.test"
         return default
+
+
+def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch):
+    from unittest.mock import Mock
+    from backend import event_handlers
+    from backend.services import lifecycle, state_cache
+
+    plugin, deps = Mock(), Mock()
+    monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: deps)
+    monkeypatch.setattr(event_handlers, "_delete_secret_redactions", lambda *_: None)
+    cleaned = Mock(return_value=True)
+    monkeypatch.setattr(lifecycle, "do_cleanup", cleaned)
+    state_cache.save_exec_state("exec1", {
+        "job_id": "job-1", "node_uuid": "node1", "collect_artifacts": True,
+        "actor_context": {}, "last_known_state": "completed",
+    })
+    plugin.call_plugin_api.return_value = {"finished": True, "failed_required": ["best"]}
+    deps.get_node_operation_result.return_value = {
+        "status": "completed", "result": {"result": {"receipts": [{"index": 0, "status": "missing"}]}},
+    }
+    event_handlers.cleanup_task_handler(plugin, {
+        "exec_handle_id": "exec1", "collection_request_id": "request", "collection_transfer_id": "transfer",
+    })
+    cleaned.assert_called_once_with("exec1", True, deps)
+    assert plugin.call_plugin_api.call_args.args[1] == "training.artifacts.cleanup_done"
+    assert "best" in plugin.call_plugin_api.call_args.kwargs["reason"]
+
+
+def test_collect_consumes_rpc_receipts_before_cleanup(in_memory_cache, monkeypatch):
+    from unittest.mock import Mock
+    from backend import event_handlers
+    from backend.services import lifecycle, state_cache
+
+    plugin = Mock()
+    deps = Mock()
+    monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: deps)
+    monkeypatch.setattr(event_handlers, "_delete_secret_redactions", lambda *_: None)
+    cleaned = Mock(return_value=True)
+    monkeypatch.setattr(lifecycle, "do_cleanup", cleaned)
+    state_cache.save_exec_state("exec1", {
+        "job_id": "job-1", "node_uuid": "node1", "collect_artifacts": True,
+        "actor_context": {}, "last_known_state": "completed",
+    })
+    plugin.call_plugin_api.return_value = {
+        "files": [{"path": "outputs/model/best.pt"}], "transfer_id": "transfer1", "working_dir": "",
+    }
+    deps.dispatch_node_action.return_value = {"request_id": "transfer1-0"}
+    event_handlers.cleanup_task_handler(plugin, {"exec_handle_id": "exec1"})
+    cleaned.assert_not_called()
+    sent = deps.dispatch_node_action.call_args.args[-1]
+    assert sent["request_id"] == "transfer1-0"
+    assert sent["directory"] == "workspace/outputs"
+    assert sent["files"] == [{"path": "model/best.pt"}]
+    receipts = [{"index": 0, "status": "uploaded", "sha256": "a" * 64, "size_bytes": 20}]
+    deps.get_node_operation_result.return_value = {
+        "status": "completed", "result": {"ok": True, "result": {"receipts": receipts}},
+    }
+    event_handlers.cleanup_task_handler(plugin, plugin.host_enqueue_task.call_args.args[2])
+    assert plugin.call_plugin_api.call_args_list[1].args[1] == "training.artifacts.finish"
+    assert plugin.call_plugin_api.call_args_list[1].kwargs["receipts"] == receipts
+    cleaned.assert_called_once_with("exec1", False, deps)
 
 
 def test_dispatched_event_filtered_by_runner_kind(in_memory_cache):
@@ -403,7 +491,7 @@ def test_monitor_tick_recovers_active_process_after_cache_loss(in_memory_cache):
 
     assert stats == {
         "scanned": 1, "polled": 0, "terminated": 0,
-        "errors": 1, "recovered": 1,
+        "errors": 1, "recovered": 1, "runtime_limit_enforced": 0,
     }
     assert list_active_execs() == ["exec-recovered"]
     assert state_cache.load_exec_state("exec-recovered") == {

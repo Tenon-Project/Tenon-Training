@@ -111,4 +111,5 @@ def test_reference_pages_report_load_failure(component: str, endpoint_marker: st
     assert endpoint_marker in source, f'{component} 应调用 {endpoint_marker}'
     assert 'loadState' in source, f'{component} 缺少加载状态'
     assert "'error'" in source, f'{component} 缺少错误状态'
-    assert 'try {' in source and 'catch {' in source, f'{component} 必须捕获请求失败'
+    assert 'try {' in source and re.search(r'\bcatch\s*(?:\([^)]*\)\s*)?\{', source), f'{component} 必须捕获请求失败'
+    assert "loadState.value = 'error'" in source

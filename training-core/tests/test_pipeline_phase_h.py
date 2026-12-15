@@ -403,6 +403,32 @@ class TestPipelineCRUD:
         with pytest.raises(NotFound):
             delete_pipeline(1, pipeline_id=str(__import__('uuid').uuid4()))
 
+    def test_pipeline_create_and_delete_emit_dedicated_audit_actions(self, monkeypatch):
+        """E143：create/delete 使用独立审计 action，delete 不复用 updated。"""
+        from backend.services import pipeline as pipeline_service
+        from backend.services.pipeline import create_pipeline, delete_pipeline
+
+        actions: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            pipeline_service, '_emit_pipeline_audit',
+            lambda action, user_id, content: actions.append((action, str(content))),
+        )
+        project, _, env = make_dispatch_ready_project(1)
+        result = create_pipeline(
+            1, project_id=str(project.id), name='audit-p',
+            steps=[{'step_key': 'a', 'name': 'A', 'job_spec_json': _spec(env)}],
+        )
+
+        delete_pipeline(1, pipeline_id=result['pipeline_id'])
+
+        created = [item for item in actions if item[0] == 'training.pipeline.created']
+        deleted = [item for item in actions if item[0] == 'training.pipeline.deleted']
+        assert len(created) == 1 and 'audit-p' in created[0][1]
+        assert len(deleted) == 1 and 'audit-p' in deleted[0][1]
+        assert not any(
+            '删除' in content for action, content in actions if action == 'training.pipeline.updated'
+        )
+
 
 @pytest.mark.django_db(transaction=True, reset_sequences=True)
 class TestPipelineRunsList:

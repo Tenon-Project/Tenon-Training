@@ -17,7 +17,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone as datetime_timezone
 from typing import Iterable, List, Optional, Tuple
 
-from src.plugin_sdk.data import DataFilter, DataQuery, DataTransaction
+from src.plugin_sdk.data import DataFilter, DataPredicate, DataQuery, DataTransaction
 from src.plugin_sdk.telemetry import TelemetryFilter, TelemetryTimeRange
 
 from ..dtos import (
@@ -528,11 +528,31 @@ def api_job_get(actor, job_id):
 _DIAGNOSIS_SEVERITY_RANK = {'error': 3, 'warning': 2, 'info': 1}
 
 
+def job_waiting_reasons(items: Iterable[TrainingJobDTO], *, data=None) -> dict[str, str]:
+    reasons = {}
+    waiting = tuple(str(job.id) for job in items if job.state == JobState.QUEUED)
+    for start in range(0, len(waiting), 20):
+        ids = waiting[start:start + 20]
+        page = _data(data).repository("QueueEntry").list(DataQuery(
+            filters=(DataFilter("state", "eq", "waiting"),),
+            predicate=DataPredicate.any_of(*(DataFilter("job_id", "eq", key) for key in ids)),
+            page_size=len(ids),
+        ))
+        for row in page.records:
+            job_id = str(row.fields["job_id"])
+            reason = str(row.fields.get("last_error") or "")
+            if job_id in ids and reason.startswith("capacity:"):
+                reasons[job_id] = reason.removeprefix("capacity:")
+    return reasons
+
+
 def job_diagnosis_summaries(jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[str, dict[str, object]]:
     items = tuple(jobs)
     summaries = {str(job.id): {
         'diagnosis_available': False, 'diagnosis_count': 0, 'diagnosis_severity': None,
     } for job in items}
+    for job_id, reason in job_waiting_reasons(items, data=data).items():
+        summaries[job_id]["waiting_reason"] = reason
     terminal = {str(job.id): job for job in items if job.state in JobState.TERMINAL}
     if not terminal:
         return summaries
@@ -564,7 +584,6 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
     project_id = str(dto.project_id)
     result: dict[str, object] = {
         'env_preset_version_label': None,
-        'code_snapshot_label': None,
         'dataset_version_labels': [],
         'secret_ref_labels': [],
     }
@@ -575,22 +594,6 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
             preset = EnvPresetRepository(client).get_preset(env_version.preset_id)
             if preset is not None and preset.project_id == project_id:
                 result['env_preset_version_label'] = f'{preset.name} v{env_version.version}'
-    except (TypeError, ValueError, KeyError, NotFound):
-        pass
-
-    try:
-        snapshot = CodeSnapshotReadRepository(client).get_ready_for_project(
-            project_id, dto.code_snapshot_id,
-        ) if dto.code_snapshot_id else None
-        if snapshot is not None:
-            ref = snapshot.ref.strip()
-            branch = snapshot.branch.strip()
-            location = ref if ref and ref == branch else ' / '.join(
-                item for item in (ref, branch) if item
-            )
-            result['code_snapshot_label'] = (
-                f'Ready 版本 · {location}' if location else 'Ready 代码镜像'
-            )
     except (TypeError, ValueError, KeyError, NotFound):
         pass
 
@@ -1055,13 +1058,15 @@ def api_job_submit(
     require_workspace_continuation(actor, str(project_id), write=True)
     if submitted_via not in SubmittedVia.ALL:
         submitted_via = SubmittedVia.AGENT
-    if workspace_id and _current_caller_plugin_id() != 'training-workspace':
+    cfg = config or {}
+    if (workspace_id or 'code_snapshot_id' in cfg) and (
+        not workspace_id or _current_caller_plugin_id() != 'training-workspace'
+    ):
         raise CrossPluginAuthzError(
             caller_plugin_id=_current_caller_plugin_id(),
             required='workspace_id 仅允许 training-workspace 设置',
         )
 
-    cfg = config or {}
     # gpu_count: 显式传入0保留（CPU-only任务），缺省为1
     raw_gpu_count = cfg.get('gpu_count')
     gpu_count = int(raw_gpu_count) if raw_gpu_count is not None else 1

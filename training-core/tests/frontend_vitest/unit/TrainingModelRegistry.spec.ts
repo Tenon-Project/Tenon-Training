@@ -173,6 +173,9 @@ describe('modelRegistryParsers', () => {
   it('classifies transition responses so a rejected idempotent replay is not reported as submitted', () => {
     expect(classifyTransitionResponse({ ...version })).toBe('stage-updated')
     expect(classifyTransitionResponse({ ...promotion })).toBe('promotion-submitted')
+    expect(classifyTransitionResponse({ ...promotion, state: 'approved' })).toBe('stage-updated')
+    expect(classifyTransitionResponse({ ...promotion, state: 'expired' })).toBe('promotion-expired')
+    expect(classifyTransitionResponse({ ...promotion, state: 'unavailable' })).toBe('promotion-unavailable')
     expect(classifyTransitionResponse({ ...promotion, state: 'rejected' })).toBe('promotion-already-rejected')
     expect(() => classifyTransitionResponse({ id: 'promotion-1' })).toThrow()
   })
@@ -491,6 +494,30 @@ describe('promotion lifecycle UI', () => {
     await flushPromises()
     const host = wrapper.vm.$.appContext.provides.pluginFrontendHost
     expect(host.notify).toHaveBeenCalledExactlyOnceWith(`training_core.modelRegistry.errors.${key}`, 'error')
+  })
+
+  it('retries only the confirmed request with a one-time code', async () => {
+    const get = vi.fn().mockResolvedValueOnce({ name: '测试项目' })
+      .mockResolvedValueOnce([model]).mockResolvedValueOnce([promotion])
+      .mockResolvedValueOnce([]).mockResolvedValueOnce([model])
+    const post = vi.fn().mockRejectedValueOnce({
+      response: { status: 403, data: { code: 'training.model.step_up_required' } },
+    }).mockResolvedValueOnce({ ...promotion, state: 'approved' })
+    const wrapper = mountPromotion(get, post)
+    await flushPromises()
+    await wrapper.find('[data-test="approve-promotion"]').trigger('click')
+    await flushPromises()
+    expect(post.mock.calls[0][1]).not.toHaveProperty('step_up_token')
+    const field = wrapper.getComponent('input[autocomplete="one-time-code"]')
+    field.vm.$emit('update:modelValue', '123456')
+    await flushPromises()
+    await wrapper.get('[data-test="promotion-step-up-submit"]').trigger('click')
+    await flushPromises()
+    expect(post.mock.calls[1][0]).toBe(post.mock.calls[0][0])
+    expect(post.mock.calls[1][1]).toEqual({
+      expected_updated_at: promotion.updated_at, step_up_method: 'totp', step_up_token: '123456',
+    })
+    expect(wrapper.find('[data-test="promotion-step-up-submit"]').exists()).toBe(false)
   })
 
   it('refreshes the main registry list after approving so the latest stage chip updates', async () => {

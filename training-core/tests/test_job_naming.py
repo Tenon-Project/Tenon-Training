@@ -103,7 +103,7 @@ def test_llm_unavailable_keeps_placeholder_without_error(monkeypatch, failure):
     )
     result = generate_job_name_handler({'job_id': 'b' * 32})
     assert result['updated'] is False
-    assert result['reason'] == 'generation_unavailable'
+    assert result == {'updated': False, 'reason': 'generation_unavailable'}
     assert called == []
 
 
@@ -248,6 +248,24 @@ def test_apply_generated_name_only_when_still_auto(monkeypatch):
     assert apply_generated_name(result.job_id, 'AI 生成的名字') is True
     job = F.get_model('TrainingJob').objects.get(id=result.job_id)
     assert job.name == 'AI 生成的名字'
+    from backend.services import job_naming
+    from unittest.mock import Mock
+
+    plugin = Mock()
+    monkeypatch.setattr(job_naming, '_plugin', lambda: plugin)
+    payload = {'job_id': str(result.job_id), 'name': '延迟名称', 'attempt': 0}
+    for state in ('allocating', 'dispatching'):
+        F.get_model('TrainingJob').objects.filter(id=job.id).update(state=state)
+        assert job_naming.apply_job_name_handler(payload)['reason'] == 'deferred'
+        payload = plugin.host_enqueue_task.call_args.args[2]
+        version = job.version
+        job.refresh_from_db()
+        assert job.version == version and job.name == 'AI 生成的名字'
+    F.get_model('TrainingJob').objects.filter(id=job.id).update(state='running')
+    assert job_naming.apply_job_name_handler(payload)['updated'] is True
+    job.refresh_from_db()
+    assert job.name == '延迟名称'
+    assert not plugin.ctx.llm.text.called
 
     # 模拟用户在生成期间改名：来源变成 user 后不得再被覆盖。
     F.get_model('TrainingJob').objects.filter(id=result.job_id).update(

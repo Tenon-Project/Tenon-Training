@@ -57,6 +57,18 @@ def test_archive_job_reports_unavailable_plugin(monkeypatch) -> None:
     }
 
 
+def test_settled_enqueue_failure_reaches_outbox_for_retry(monkeypatch) -> None:
+    import pytest
+    from backend.services import archival
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(archival, "_resolve_plugin", lambda: SimpleNamespace(host_enqueue_task=unavailable))
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        archival.on_job_settled({"job_id": "job-1"})
+
+
 def test_on_job_settled_enqueues_exact_archive_task(monkeypatch) -> None:
     from backend.services import archival
 

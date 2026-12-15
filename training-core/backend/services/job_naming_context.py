@@ -115,7 +115,7 @@ def _dataset_labels(project_id: str, dataset_version_ids: list[object]) -> str:
     return '、'.join(labels)
 
 
-def apply_generated_name(job_id: str, name: str) -> bool:
+def apply_generated_name(job_id: str, name: str) -> bool | None:
     """把生成的名称写回任务，仅当名称来源仍为自动。
 
     条件更新把并发保护放在数据层：用户在生成期间手动改名（``name_source``
@@ -126,9 +126,10 @@ def apply_generated_name(job_id: str, name: str) -> bool:
         name: 生成的名称。
 
     Returns:
-        是否真正写入。
+        已写入返回 True，用户命名返回 False，派发中或版本冲突返回 None。
     """
     from src.plugin_sdk.data import DataFilter, DataQuery, RecordKey, UpdateRecord
+    from src.plugin_sdk.errors import PluginConflictError
 
     repository = _data().repository('TrainingJob')
     page = repository.list(DataQuery(
@@ -141,9 +142,17 @@ def apply_generated_name(job_id: str, name: str) -> bool:
     if not page.records:
         return False
     record = page.records[0]
-    repository.update(
-        RecordKey(record.key.id),
-        UpdateRecord({'name': str(name)[:200]}),
-        expected_version=record.version,
-    )
+    if record.fields['state'] in {'allocating', 'dispatching'}:
+        return None
+    name = name[:200]
+    if record.fields['name'] == name:
+        return True
+    try:
+        repository.update(
+            RecordKey(record.key.id),
+            UpdateRecord({'name': name}),
+            expected_version=record.version,
+        )
+    except PluginConflictError:
+        return None
     return True

@@ -134,6 +134,43 @@ def test_v3_preparation_consumes_planned_candidates_in_order() -> None:
     assert data_names.count("data:_transaction:commit") == 2
 
 
+def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once() -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+    from backend.scheduler.services.scheduler_planning_v3 import SchedulerPlanningConfig, plan_scheduler_cycle
+    from backend.scheduler.services.scheduler_preparation_v3 import prepare_planned_single_entries
+
+    host = _host_with_allocation_relation()
+    repository = SchedulerDataRepository(host.context().data)
+    entry = repository.enqueue_queue_entry(job_id="invalid-vendor", priority=10)
+    repository.save_gpu_device({**_device(), "accelerator_id": "gpu-0"})
+    calls = []
+
+    def invalid_job(job_id):
+        raise ValueError("gpu vendor 无效")
+
+    for attempt in range(1, 6):
+        planning = plan_scheduler_cycle(
+            repository, now=entry.submitted_at,
+            config=SchedulerPlanningConfig(aging=None, fair_share=None, dispatch_limit=1, waiting_scan_limit=1),
+            resolve_fair_share_job_identity=lambda _: None, resolve_candidate_identity=lambda _: None,
+        )
+        batch = prepare_planned_single_entries(
+            planning, repository, resolve_job=invalid_job, resolve_runner=lambda _: pytest.fail("unexpected runner"),
+        )
+        assert batch.failures[0].entry.attempts == attempt
+        deliver_prepared_single_entries(
+            batch, repository, build_envelope=lambda _: pytest.fail("unexpected build"),
+            deliver_core=lambda name, payload: calls.append((name, payload)),
+            deliver_runner=lambda *_: pytest.fail("unexpected launch"),
+        )
+        if attempt < 5:
+            assert not calls
+    assert [name for name, _ in calls] == ["training.job.update_state", "training.budget.settle"]
+    assert calls[0][1]["new_state"] == "failed"
+    assert repository.get_queue_entry_by_job("invalid-vendor").state == "done"
+
+
 def test_v3_preparation_records_ordinary_failure_and_continues() -> None:
     """单候选普通异常应写入固定失败码，并继续后续规划候选。"""
 

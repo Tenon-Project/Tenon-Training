@@ -150,7 +150,7 @@ function markerIcon(index: number, fallback: string): string {
   border-radius: 50%;
   background: rgb(var(--v-theme-surface));
   color: rgba(var(--v-theme-on-surface), 0.45);
-  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-job-lifecycle__marker--done,

@@ -28,6 +28,22 @@ def _bind_hpo_declared_data(monkeypatch: pytest.MonkeyPatch):
     return plugin
 
 
+@pytest.fixture(autouse=True)
+def _gpu_inventory_stub(monkeypatch: pytest.MonkeyPatch):
+    """E129：测试库无真实 GPU 库存，固定为唯一设备规格。
+
+    submit_trial_job 的 vendor 补全路径查不到设备会显式失败，固定为
+    唯一 (nvidia, Tesla P4) 后提交类用例走补全路径且可断言填充值。
+    """
+    from backend.services import scheduler_contract
+    from backend.services.scheduler_contract import GpuDeviceSpecOption
+
+    monkeypatch.setattr(
+        scheduler_contract, 'list_gpu_device_specs',
+        lambda actor, project_pool_slug='': (GpuDeviceSpecOption(vendor='nvidia', model='Tesla P4', memory_gb=7.5),),
+    )
+
+
 def _hpo():
     """获取 HPO 服务模块。"""
     from backend.services import hpo
@@ -41,14 +57,14 @@ def _exc():
 
 
 def _make_full_study(*, max_trials=3, max_concurrent=1, max_gpu_hours='0', strategy='random',
-                     search_space=None):
+                     search_space=None, working_dir='/workspace'):
     """创建完整的 Study（含项目、实验、环境预设、用户池）。"""
     F.make_user_pool(user_id=301, total='100')
     project = F.make_project(owner_user_id=301, pool_total='100', threshold='100')
     exp = F.make_experiment(project_id=project.id, created_by_id=301)
     env = F.make_env_preset_version(project_id=project.id, created_by_id=301)
     space = search_space or {'lr': {'type': 'double', 'minval': 0.001, 'maxval': 0.1}}
-    job_template = {
+    job_template: dict[str, object] = {
         'entrypoint': 'train.py',
         'args': [],
         'gpu_request': {'count': 1, 'kind': 'gpu'},
@@ -56,9 +72,10 @@ def _make_full_study(*, max_trials=3, max_concurrent=1, max_gpu_hours='0', strat
         'code_snapshot_id': F.make_hpo_job_template(project_id=project.id, created_by_id=301, environment_id=str(env.id))['code_snapshot_id'],
         'dataset_version_ids': [],
         'env_vars': {},
-        'working_dir': '/workspace',
         'max_runtime_seconds': 3600,
     }
+    if working_dir is not None:
+        job_template['working_dir'] = working_dir
     hpo = _hpo()
     study = hpo.create_study(
         F.actor(301), str(project.id),
@@ -75,6 +92,7 @@ def _make_full_study(*, max_trials=3, max_concurrent=1, max_gpu_hours='0', strat
     )
     return {
         'study': study,
+        'job_template': job_template,
         'project': project,
         'experiment': exp,
         'env': env,
@@ -107,6 +125,30 @@ class TestTrialJobSubmission:
         assert listed[0]['best_trial_no'] == int(trial.trial_no)
 
     @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_study_pins_project_code_and_finishes_after_failed_replacement(self):
+        setup = _make_full_study(max_trials=2, max_concurrent=1, working_dir=None)
+        study_id = setup["study"]["id"]
+        Study, Trial, Job = (F.get_model(name) for name in ("HpoStudy", "HpoTrial", "TrainingJob"))
+        template = dict(setup["job_template"])
+        code_id = template.pop("code_snapshot_id")
+        F.get_model("CodeSnapshot").objects.filter(id=code_id).update(source_kind="git")
+        Study.objects.filter(id=study_id).update(job_template_json=template)
+        hpo = _hpo()
+        started = hpo.start_study(setup["actor"], str(setup["project"].id), study_id)
+        assert "code_snapshot_id" not in started["job_template"]
+        assert Study.objects.get(id=study_id).job_template_json["code_snapshot_id"] == code_id
+        for count in (1, 2):
+            hpo.hpo_controller_tick_handler()
+            trials = Trial.objects.filter(study_id=study_id)
+            assert trials.count() == count
+            trial = trials.exclude(state="failed").get()
+            assert str(Job.objects.get(id=trial.job_id).code_snapshot_id) == code_id
+            Job.objects.filter(id=trial.job_id).update(state="failed", failure_type="dispatch_prepare_failed")
+        hpo.hpo_controller_tick_handler()
+        assert Study.objects.get(id=study_id).state == "failed"
+        assert Trial.objects.filter(study_id=study_id, failure_type="runner").count() == 2
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
     def test_tick_submits_pending_trial_as_job(self):
         """controller tick 应将 pending 状态的 trial 转为 TrainingJob。"""
         setup = _make_full_study(max_trials=1, max_concurrent=1)
@@ -130,8 +172,158 @@ class TestTrialJobSubmission:
 
         job = TrainingJob.objects.get(id=trials[0].job_id)
         assert str(job.project_id) == str(setup['project'].id)
-        assert str(job.code_snapshot_id) == setup['study']['job_template']['code_snapshot_id']
-        assert str(job.env_preset_version_id) == setup['study']['job_template']['env_preset_version_id']
+        assert str(job.code_snapshot_id) == setup['job_template']['code_snapshot_id']
+        assert str(job.env_preset_version_id) == setup['job_template']['env_preset_version_id']
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_missing_gpu_vendor_completed_from_unique_device(self):
+        """E129：模板缺 vendor 时按唯一可见设备自动补全 vendor/model。"""
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        assert trial is not None and trial.job_id is not None
+        job = TrainingJob.objects.get(id=trial.job_id)
+        gpu = job.gpu_request_json or {}
+        assert gpu.get('vendor') == 'nvidia'
+        assert gpu.get('model') == 'Tesla P4'
+        assert gpu.get('count') == 1
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_pool_slug_passed_to_spec_bridge(self, monkeypatch):
+        """E129：补全数据源与派发载荷同口径，项目默认资源池 slug 传给库存桥。"""
+        from types import SimpleNamespace
+
+        from backend.services import hpo_controller
+        from backend.services import scheduler_contract
+        from backend.services.scheduler_contract import GpuDeviceSpecOption
+
+        captured: dict[str, object] = {}
+
+        def fake_specs(actor, *, project_pool_slug: str = ''):
+            captured['project_pool_slug'] = project_pool_slug
+            return (GpuDeviceSpecOption(vendor='nvidia', model='Tesla P4', memory_gb=7.5),)
+
+        class _PoolProjectRepo:
+            def __init__(self, data):
+                pass
+
+            def project(self, project_id: str):
+                return SimpleNamespace(default_resource_pool_slug='p4-pool')
+
+        monkeypatch.setattr(scheduler_contract, 'list_gpu_device_specs', fake_specs)
+        monkeypatch.setattr(hpo_controller, 'ProjectManagementRepository', _PoolProjectRepo)
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        assert trial is not None and trial.job_id is not None
+        job = TrainingJob.objects.get(id=trial.job_id)
+        assert (job.gpu_request_json or {}).get('vendor') == 'nvidia'
+        assert captured == {'project_pool_slug': 'p4-pool'}
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_missing_project_fails_trial(self, monkeypatch):
+        """E129：补全时所属项目行缺失 → trial 快速失败，不派发。"""
+        from backend.services import hpo_controller
+
+        class _MissingProjectRepo:
+            def __init__(self, data):
+                pass
+
+            def project(self, project_id: str):
+                return None
+
+        monkeypatch.setattr(hpo_controller, 'ProjectManagementRepository', _MissingProjectRepo)
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        assert trial is not None
+        assert trial.state == 'failed'
+        assert trial.failure_type == 'runner'
+        assert trial.failure_code == 'project_missing'
+        assert hpo.list_trials(setup['actor'], str(setup['project'].id), setup['study']['id'])[0]['failure_code'] == 'project_missing'
+        assert TrainingJob.objects.filter(project_id=setup['project'].id).count() == 0
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_missing_gpu_vendor_with_multiple_models_fails_trial(self, monkeypatch):
+        """E129：多种 GPU 型号且模板未显式 vendor → trial 快速失败，不派发。"""
+        from backend.services import scheduler_contract
+        from backend.services.scheduler_contract import GpuDeviceSpecOption
+
+        monkeypatch.setattr(scheduler_contract, 'list_gpu_device_specs', lambda actor, project_pool_slug='': (
+            GpuDeviceSpecOption(vendor='nvidia', model='Tesla P4', memory_gb=7.5),
+            GpuDeviceSpecOption(vendor='nvidia', model='Tesla V100', memory_gb=16.0),
+        ))
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        assert trial is not None
+        assert trial.state == 'failed'
+        assert trial.failure_type == 'runner'
+        assert trial.failure_code == 'gpu_ambiguous'
+        assert hpo.list_trials(setup['actor'], str(setup['project'].id), setup['study']['id'])[0]['failure_code'] == 'gpu_ambiguous'
+        assert TrainingJob.objects.filter(project_id=setup['project'].id).count() == 0
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_missing_gpu_vendor_without_devices_fails_trial(self, monkeypatch):
+        """E129：无可见 GPU 设备 → trial 快速失败，不派发。"""
+        from backend.services import scheduler_contract
+
+        monkeypatch.setattr(scheduler_contract, 'list_gpu_device_specs', lambda actor, project_pool_slug='': ())
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        assert trial is not None
+        assert trial.state == 'failed'
+        assert trial.failure_type == 'runner'
+        assert trial.failure_code == 'gpu_unavailable'
+        assert hpo.list_trials(setup['actor'], str(setup['project'].id), setup['study']['id'])[0]['failure_code'] == 'gpu_unavailable'
+        assert TrainingJob.objects.filter(project_id=setup['project'].id).count() == 0
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_default_working_dir_is_blank(self):
+        """E132/E135：模板未设 working_dir 时 job 为空串，由 runner 归一化默认工作区。"""
+        setup = _make_full_study(max_trials=1, max_concurrent=1, working_dir=None)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        assert trial is not None and trial.job_id is not None
+        job = TrainingJob.objects.get(id=trial.job_id)
+        assert job.working_dir == ''
 
     @pytest.mark.django_db(transaction=True, reset_sequences=True)
     def test_controller_persists_claim_before_processing_outside_transaction(self, monkeypatch):
@@ -288,23 +480,126 @@ class TestBudgetControl:
         assert study_result.get('budget_exceeded') is False
 
     @pytest.mark.django_db(transaction=True, reset_sequences=True)
-    def test_budget_exceeded_completes_study(self):
-        """超预算时应将 Study 标记为 completed。"""
-        # 设一个极小的 budget，使第一次提交的 trial 就超限
-        setup = _make_full_study(max_trials=5, max_concurrent=1, max_gpu_hours='0.0001')
+    def test_budget_gate_blocks_new_trials_and_keeps_study_running(self):
+        """E140：预算用尽后拒绝提交新 trial，且存在活跃 trial 时 study 保持 running（不强杀、不假完成）。"""
+        setup = _make_full_study(max_trials=5, max_concurrent=1, max_gpu_hours='1')
         hpo = _hpo()
         HpoStudy = F.get_model('HpoStudy')
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
 
         hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()  # tick1：创建 trial 1 并提交
+        trials = HpoTrial.objects.filter(study_id=setup['study']['id'])
+        assert trials.count() == 1
+        job = TrainingJob.objects.get(id=trials.first().job_id)
+        TrainingJob.objects.filter(id=job.id).update(estimated_gpu_hours=Decimal('1'))
 
-        # 第一次 tick：创建 trial + 提交（会预留 GPU 小时）
-        hpo.hpo_controller_tick_handler()
-        # 第二次 tick：提交 trial 后 budget 检查应触发
-        hpo.hpo_controller_tick_handler()
-
+        hpo.hpo_controller_tick_handler()  # tick2：预算门控命中，trial 仍活跃
         study = HpoStudy.objects.get(id=setup['study']['id'])
-        # 超预算后 Study 应完成
+        assert study.state == 'running'
+        # 预算门控拒绝提交 trial 2
+        assert HpoTrial.objects.filter(study_id=setup['study']['id']).count() == 1
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_budget_drain_failed_trial_ends_budget_exhausted(self):
+        """E140：预算用尽且无成功 trial 时 study 收敛为 budget_exhausted（不再假 completed）。"""
+        setup = _make_full_study(max_trials=5, max_concurrent=1, max_gpu_hours='1')
+        hpo = _hpo()
+        HpoStudy = F.get_model('HpoStudy')
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        job = TrainingJob.objects.get(id=trial.job_id)
+        TrainingJob.objects.filter(id=job.id).update(
+            estimated_gpu_hours=Decimal('1'), state='failed',
+        )
+
+        hpo.hpo_controller_tick_handler()  # tick2：trial 同步失败；无活跃 trial → 终态
+        study = HpoStudy.objects.get(id=setup['study']['id'])
+        assert study.state == 'budget_exhausted'
+        trial = HpoTrial.objects.get(id=trial.id)
+        assert trial.state == 'failed'
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_budget_drain_completed_trial_records_objective_and_completes(self):
+        """E140：预算用尽但 trial 成功时 objective 正常落库，study 收敛为 completed。"""
+        setup = _make_full_study(max_trials=5, max_concurrent=1, max_gpu_hours='1')
+        hpo = _hpo()
+        HpoStudy = F.get_model('HpoStudy')
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+        TrackingRun = F.get_model('TrackingRun')
+        TrackingMetricSample = F.get_model('TrackingMetricSample')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        job = TrainingJob.objects.get(id=trial.job_id)
+        TrainingJob.objects.filter(id=job.id).update(
+            estimated_gpu_hours=Decimal('1'), state='completed',
+        )
+        run = TrackingRun.objects.create(
+            id=uuid.uuid4(),
+            project_id=setup['project'].id,
+            experiment_id=setup['experiment'].id,
+            job_id=job.id,
+            name='budget-drain-run',
+            status='running',
+            source='sdk',
+            framework='pytorch',
+            created_by_user_id=301,
+            offline_resume_key=None,
+        )
+        TrackingMetricSample.objects.create(
+            id=uuid.uuid4(),
+            run_id=run.id,
+            project_id=setup['project'].id,
+            experiment_id=setup['experiment'].id,
+            job_id=job.id,
+            name='loss',
+            step=0,
+            value_decimal=Decimal('0.5'),
+        )
+
+        hpo.hpo_controller_tick_handler()  # tick2：job completed + 观测 → trial 完成；无活跃 → 终态
+        study = HpoStudy.objects.get(id=setup['study']['id'])
         assert study.state == 'completed'
+        trial = HpoTrial.objects.get(id=trial.id)
+        assert trial.state == 'completed'
+        assert trial.objective_value is not None
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_settle_active_trials_cancels_trial_and_job(self, monkeypatch: pytest.MonkeyPatch):
+        """E140 方向②：study 终态时活跃 trial 与 job 同步终结，不留孤儿 running/submitted。"""
+        setup = _make_full_study(max_trials=2, max_concurrent=1)
+        hpo = _hpo()
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+        from backend.services import hpo_controller
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        job = TrainingJob.objects.get(id=trial.job_id)
+        HpoTrial.objects.filter(id=trial.id).update(state='running')
+
+        cancelled: dict[str, object] = {}
+
+        def _fake_cancel(actor, job_id):
+            cancelled[str(job_id)] = actor
+
+        monkeypatch.setattr(hpo_controller, 'cancel_job', _fake_cancel)
+        study = hpo_controller.repository().study_by_id(setup['study']['id'])
+        assert study is not None
+        hpo_controller.settle_active_trials(study)
+
+        assert str(job.id) in cancelled
+        trial = HpoTrial.objects.get(id=trial.id)
+        assert trial.state == 'cancelled'
 
     @pytest.mark.django_db(transaction=True, reset_sequences=True)
     def test_budget_check_excludes_cancelled_trials(self):
@@ -330,6 +625,105 @@ class TestBudgetControl:
         study = HpoStudy.objects.get(id=setup['study']['id'])
         exceeded = _check_budget_exceeded(study, HpoTrial)
         assert exceeded is False
+
+
+class TestTerminalConvergence:
+    """E134 终态收敛：全部 trial 失败且无活跃时 study 落 failed（不再假 completed）。"""
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_all_trials_failed_converges_to_failed(self):
+        """无成功 trial 且全部终态时，study 收敛为 failed。"""
+        setup = _make_full_study(max_trials=2, max_concurrent=1)
+        hpo = _hpo()
+        HpoStudy = F.get_model('HpoStudy')
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()  # tick1：创建 trial 1 并提交
+        trials = HpoTrial.objects.filter(study_id=setup['study']['id']).order_by('trial_no')
+        trial1 = trials.first()
+        TrainingJob.objects.filter(id=trial1.job_id).update(state='failed')
+
+        hpo.hpo_controller_tick_handler()  # tick2：trial1 failed → 补样 trial2
+        assert HpoTrial.objects.filter(study_id=setup['study']['id']).count() == 2
+        trial2 = HpoTrial.objects.filter(study_id=setup['study']['id']).order_by('trial_no').last()
+        TrainingJob.objects.filter(id=trial2.job_id).update(state='failed')
+
+        hpo.hpo_controller_tick_handler()  # tick3：全部失败 → 终态
+        study = HpoStudy.objects.get(id=setup['study']['id'])
+        assert study.state == 'failed'
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_one_success_among_failures_converges_to_completed(self):
+        """存在成功 trial 时，即使其余失败，study 仍收敛为 completed。"""
+        setup = _make_full_study(max_trials=2, max_concurrent=1)
+        hpo = _hpo()
+        HpoStudy = F.get_model('HpoStudy')
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+        TrackingRun = F.get_model('TrackingRun')
+        TrackingMetricSample = F.get_model('TrackingMetricSample')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+        trials = HpoTrial.objects.filter(study_id=setup['study']['id']).order_by('trial_no')
+        trial1 = trials.first()
+        job1 = TrainingJob.objects.get(id=trial1.job_id)
+        TrainingJob.objects.filter(id=job1.id).update(state='completed')
+        run = TrackingRun.objects.create(
+            id=uuid.uuid4(),
+            project_id=setup['project'].id,
+            experiment_id=setup['experiment'].id,
+            job_id=job1.id,
+            name='terminal-run',
+            status='running',
+            source='sdk',
+            framework='pytorch',
+            created_by_user_id=301,
+            offline_resume_key=None,
+        )
+        TrackingMetricSample.objects.create(
+            id=uuid.uuid4(),
+            run_id=run.id,
+            project_id=setup['project'].id,
+            experiment_id=setup['experiment'].id,
+            job_id=job1.id,
+            name='loss',
+            step=0,
+            value_decimal=Decimal('0.5'),
+        )
+
+        hpo.hpo_controller_tick_handler()  # tick2：trial1 completed → 补样 trial2
+        trial2 = HpoTrial.objects.filter(study_id=setup['study']['id']).order_by('trial_no').last()
+        TrainingJob.objects.filter(id=trial2.job_id).update(state='failed')
+
+        hpo.hpo_controller_tick_handler()  # tick3：有成功 → completed
+        study = HpoStudy.objects.get(id=setup['study']['id'])
+        assert study.state == 'completed'
+
+    @pytest.mark.django_db(transaction=True, reset_sequences=True)
+    def test_platform_dispatch_failure_classifies_runner_not_cancelled(self):
+        """E132：平台侧派发失败（dispatch_retry_exhausted）落 failed/runner，不记 cancelled。"""
+        setup = _make_full_study(max_trials=1, max_concurrent=1)
+        hpo = _hpo()
+        HpoStudy = F.get_model('HpoStudy')
+        HpoTrial = F.get_model('HpoTrial')
+        TrainingJob = F.get_model('TrainingJob')
+
+        hpo.start_study(setup['actor'], str(setup['project'].id), setup['study']['id'])
+        hpo.hpo_controller_tick_handler()
+        trial = HpoTrial.objects.filter(study_id=setup['study']['id']).first()
+        TrainingJob.objects.filter(id=trial.job_id).update(
+            state='failed', failure_type='dispatch_retry_exhausted',
+        )
+
+        hpo.hpo_controller_tick_handler()
+        trial = HpoTrial.objects.get(id=trial.id)
+        assert trial.state == 'failed'
+        assert trial.failure_type == 'runner'
+        study = HpoStudy.objects.get(id=setup['study']['id'])
+        assert study.state == 'failed'
 
 
 class TestConcurrencyControl:

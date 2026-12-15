@@ -126,7 +126,7 @@ function mountPage(canManage: boolean, options: {
       provide: {
         httpClient: { get, post: options.post || vi.fn() },
         pluginFrontendHost: {
-          hasPermission: (permission: string) => canManage && permission === 'plugin.training-scheduler.training.scheduler.admin',
+          hasPermission: (permission: string) => canManage && permission === 'plugin.training-core.training.scheduler.admin',
           notify: vi.fn(),
           confirm: options.confirm || vi.fn(async () => true),
         },
@@ -220,7 +220,9 @@ describe('SchedulerGpuPools', () => {
     await flushPromises()
     const members = wrapper.get('select[aria-label="整机成员"]')
     expect(members.text()).toContain('gpu-node-a')
-    expect(members.text()).not.toContain('cpu-node-b')
+    expect(members.text()).toContain('cpu-node-b')
+    expect(members.get('option[value="node-b"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('select[aria-label="指定 GPU 成员"]').text()).not.toContain('cpu-node-b')
   })
 
   it('confirms a destructive device-state change and suppresses duplicate clicks while confirmation is pending', async () => {

@@ -1,3 +1,26 @@
+import { sameUuid } from './uuid.ts'
+
+export interface ReportRun {
+  id: string
+  name: string
+  status: string
+  framework: string
+}
+
+export function mergeReportRuns(previous: ReportRun[], rows: unknown[], experimentId: string): ReportRun[] {
+  const runs = new Map(previous.map(run => [run.id, run]))
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.id !== 'string' || typeof row.name !== 'string'
+      || typeof row.status !== 'string' || typeof row.framework !== 'string') {
+      throw new Error('Training run response unavailable')
+    }
+    if (experimentId && row.experiment_id != null &&
+      (typeof row.experiment_id !== 'string' || !sameUuid(row.experiment_id, experimentId))) continue
+    runs.set(row.id, { id: row.id, name: row.name, status: row.status, framework: row.framework })
+  }
+  return [...runs.values()]
+}
+
 export interface ExperimentReportRecord {
   id: string
   project_id: string

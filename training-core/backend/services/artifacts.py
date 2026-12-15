@@ -344,6 +344,19 @@ def evaluation_to_response(row) -> dict:
     }
 
 
+def probe_stored_object_status(object_key: str) -> str:
+    """检查对象存储中产物是否存在，返回 verified / missing / unknown。"""
+    key = str(object_key or '').strip()
+    if not key:
+        return 'missing'
+    try:
+        storage = _artifact_storage()
+        metadata = storage.head(key)
+        return 'verified' if metadata is not None else 'missing'
+    except Exception:
+        return 'unknown'
+
+
 def list_artifacts(actor: ActorContext, job_id: str) -> list[dict]:
     """列出任务产出物。
 
@@ -359,12 +372,17 @@ def list_artifacts(actor: ActorContext, job_id: str) -> list[dict]:
         产出物响应列表，不含日志分片。
     """
     job = _authorize_job(actor, job_id)
-    rows = _repository().artifacts_for_job(job.id)
-    return [
-        artifact_to_response(row)
-        for row in rows
-        if row.artifact_type != 'log'
-    ]
+    rows = [row for row in _repository().artifacts_for_job(job.id) if row.artifact_type != 'log']
+    items: list[dict] = []
+    for index, row in enumerate(rows):
+        payload = artifact_to_response(row)
+        payload['object_status'] = (
+            probe_stored_object_status(row.object_key)
+            if index < 20
+            else ('unknown' if row.object_key else 'missing')
+        )
+        items.append(payload)
+    return items
 
 
 def _artifact_visible(actor: ActorContext, artifact_id: str):
@@ -383,10 +401,27 @@ def _artifact_storage():
     return _sdk_storage(plugin)
 
 
+def require_stored_object(object_key: str, *, size_bytes: int = 0, sha256: str = '') -> None:
+    """签发下载链接或手动登记前校验对象，避免把悬空地址交给用户。"""
+    from src.plugin_sdk.errors import PluginUnavailableError
+    storage = _artifact_storage()
+    try:
+        metadata = storage.head(object_key)
+        if metadata is None:
+            raise NotFound('存储对象缺失，请重新上传或重新生成产物', code='training.artifact.object_missing')
+        if size_bytes and metadata.size_bytes != size_bytes:
+            raise ValidationError('产物大小与存储对象不一致')
+        if sha256 and storage.sha256(object_key) != sha256:
+            raise ValidationError('产物校验值与存储对象不一致')
+    except (PluginUnavailableError, OSError, RuntimeError) as exc:
+        raise TrainingCoreError('暂时无法校验存储对象', code='training.storage_unavailable', http_status=503) from exc
+
+
 def get_artifact_download_url(actor: ActorContext, artifact_id: str, *, expires_seconds: int = 600) -> dict:
     artifact = _artifact_visible(actor, artifact_id)
     expires = _validate_download_expires(expires_seconds)
     object_key = _validate_object_key(artifact.object_key)
+    require_stored_object(object_key)
     url = _artifact_storage().presigned_get(object_key, expires_seconds=expires)
     if not isinstance(url, str) or not url:
         raise TrainingCoreError('对象存储未返回有效下载地址', code='training.storage_unavailable', http_status=503)
@@ -491,6 +526,7 @@ def register_artifact(
     metadata: Optional[dict] = None,
     checkpoint: Optional[dict] = None,
     created_by_plugin: str = '',
+    verify_object: bool = False,
     transaction=None,
 ) -> dict:
     job = _authorize_job(actor, job_id)
@@ -499,6 +535,8 @@ def register_artifact(
     object_key = _validate_object_key(object_key)
     size_bytes = _validate_size(size_bytes)
     sha256 = _validate_sha256(sha256)
+    if verify_object:
+        require_stored_object(object_key, size_bytes=size_bytes, sha256=sha256)
     if not isinstance(metadata or {}, dict):
         raise ValidationError('metadata 必须是 JSON 对象')
     metadata_payload = dict(metadata or {})

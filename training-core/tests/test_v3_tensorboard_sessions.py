@@ -214,6 +214,19 @@ def _activate(host: FakeHost, session_id: str) -> None:
     )
 
 
+def test_session_list_displays_authorized_owner_summary(monkeypatch) -> None:
+    from backend.dtos import ActorContext
+
+    host, project_id, job_id, run_id = _fixture()
+    service = _service(host, _Ports())
+    _create(service, project_id, job_id, run_id)
+    monkeypatch.setattr("backend.services.identity.user_summary_map", lambda ids: {
+        user_id: {"display_name": "测试用户"} for user_id in ids
+    })
+    rows = service.list(ActorContext(user_id=7), project_id=project_id)["items"]
+    assert rows[0]["owner_name"] == "测试用户"
+
+
 def test_v3_tensorboard_session_create_replay_binding_and_idor() -> None:
     from backend.dtos import ActorContext
     from backend.exceptions import IDORError
@@ -446,3 +459,36 @@ def test_v3_tensorboard_session_repository_binding_accepts_uuid_format_variants(
         repository.require_binding(
             project_id.replace("-", ""), run_id=run_id, job_id=str(other_job.key.id),
         )
+
+
+def test_v3_tensorboard_prepare_failure_does_not_bounce_back_to_preparing_on_retry() -> None:
+    """U-28：prepare 失败写入 failed 后，Worker 重试不得把会话重新翻回 preparing。"""
+    from backend.services.tensorboard_prepare_v3 import (
+        TensorBoardPrepareDependencies, TensorBoardPrepareV3Service,
+    )
+
+    host, project_id, job_id, _run_id = _fixture()
+    created = _create(_service(host, _Ports()), project_id, job_id)
+    ports = _PreparePorts({})
+
+    def failing_start(_service_id: str, _logdir: str, _proxy_path: str) -> bool:
+        return False
+
+    worker = TensorBoardPrepareV3Service(host.context().data, TensorBoardPrepareDependencies(
+        now=lambda: NOW, storage_list=ports.storage_list, storage_read=ports.storage_read,
+        ensure_data_dir=ports.ensure_data_dir, write_file=ports.write_file,
+        start_runtime=failing_start, stop_runtime=ports.stop,
+    ))
+
+    with pytest.raises(RuntimeError, match="TensorBoard 本地服务未进入运行态"):
+        worker.prepare(created["id"])
+
+    row = host.gateway.declared_v3_models["TensorBoardSession"].rows[0]
+    assert row["status"] == "failed"
+    assert "未进入运行态" in row["error_message"]
+
+    # 模拟 Worker 重试同一任务：claim_prepare 识别 failed 为终态，不再翻回 preparing
+    retry_result = worker.prepare(created["id"])
+    assert retry_result["status"] == "terminal"
+    assert row["status"] == "failed"
+    assert "未进入运行态" in row["error_message"]

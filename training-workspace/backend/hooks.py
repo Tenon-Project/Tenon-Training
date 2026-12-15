@@ -608,6 +608,21 @@ def _audit_workspace_resized():
     return None
 
 
+@audit_action("training.workspace.stop_notice_dispatched", module="TrainingWorkspace")
+def _audit_workspace_stop_notice_dispatched():
+    return None
+
+
+@audit_action("training.workspace.stop_notice_skipped", module="TrainingWorkspace")
+def _audit_workspace_stop_notice_skipped():
+    return None
+
+
+@audit_action("training.workspace.stop_notice_failed", module="TrainingWorkspace")
+def _audit_workspace_stop_notice_failed():
+    return None
+
+
 @audit_action("training.workspace.policy_updated", module="TrainingWorkspace")
 def _audit_workspace_policy_updated():
     return None
@@ -673,6 +688,11 @@ def _audit_workspace_inference_platform_credential_saved():
 
 @audit_action("training.workspace.inference.user_credential_saved", module="WorkspaceInferenceCredential")
 def _audit_workspace_inference_user_credential_saved():
+    return None
+
+
+@audit_action("training.workspace.inference.user_credential_revoked", module="WorkspaceInferenceCredential")
+def _audit_workspace_inference_user_credential_revoked():
     return None
 
 

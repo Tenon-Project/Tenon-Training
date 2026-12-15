@@ -107,6 +107,19 @@ def cancel_import(request: HttpRequest, project_id, job_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def resubmit_import(request: HttpRequest, project_id, job_id) -> JsonResponse:
+    """原地重置并重新提交已失败、已取消或已卡死的外部数据集导入作业。"""
+    try:
+        actor = H.require_actor(request)
+        _reject_unknown_query(request, set())
+        H.parse_request_body(request, allowed=set())
+        return H.json_response(service.resubmit_import(
+            actor, project_id=str(project_id), job_id=str(job_id),
+        ))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def list_remote_revisions(request: HttpRequest, project_id) -> JsonResponse:
     """列出远端仓库可选的修订。
 
@@ -159,5 +172,6 @@ __all__ = (
     'list_imports',
     'list_remote_commits',
     'list_remote_revisions',
+    'resubmit_import',
     'start_import',
 )

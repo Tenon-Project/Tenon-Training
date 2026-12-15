@@ -210,8 +210,7 @@
       </v-alert>
 
       <div v-if="(catalogLoading && !catalog) || overviewLoading" class="training-user-quota__loading" role="status" aria-live="polite">
-        <v-progress-circular indeterminate color="primary" size="32" />
-        <span>{{ t('training_core.userQuota.states.loading') }}</span>
+        <v-skeleton-loader type="card, table-row-divider@4" class="w-100" />
       </div>
 
       <section v-else-if="!userItems.length" class="training-user-quota__empty" role="status">
@@ -1602,7 +1601,7 @@ onMounted(() => {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-user-quota__segment.is-active {
@@ -1798,7 +1797,7 @@ onMounted(() => {
   height: 100%;
   border-radius: inherit;
   background: rgb(var(--v-theme-primary));
-  transition: width 0.25s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-user-quota__progress-bar.is-warning {
@@ -1966,7 +1965,7 @@ onMounted(() => {
   background: rgb(var(--v-theme-surface));
   text-align: start;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-user-quota__dir-kpi:hover {

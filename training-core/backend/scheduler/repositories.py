@@ -4510,6 +4510,19 @@ class SchedulerDataRepository:
             )
         return QueueEntryRecord.from_dto(updated)
 
+    def record_capacity_wait(self, candidate: SingleEntryDispatchCandidate, reason: str) -> None:
+        if candidate.state != "waiting" or candidate.attempts or candidate.last_error == reason:
+            return
+        if candidate.last_error and not candidate.last_error.startswith("capacity:"):
+            return
+        try:
+            self._repository("QueueEntry").update(
+                _record_key(candidate.id), UpdateRecord({"last_error": reason}),
+                expected_version=candidate.version,
+            )
+        except PluginConflictError:
+            return
+
     def claim_queue_entry(self, entry_id: object) -> QueueEntryRecord:
         with self.__data.transaction() as transaction:
             repository = self._repository("QueueEntry", transaction)

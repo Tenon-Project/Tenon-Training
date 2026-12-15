@@ -34,6 +34,40 @@ def test_v3_inventory_live_parsers_preserve_telemetry_and_command_contracts() ->
     assert command[0].total_memory_bytes == 143771 * 1024**2
 
 
+def test_unknown_memory_on_one_gpu_does_not_discard_sibling_gpus():
+    from backend.scheduler.services.inventory_live_v3 import nvidia_smi_to_items
+
+    output = "0, GPU-p4, Tesla P4, [N/A]\n" + "".join(
+        f"{idx}, GPU-v100-{idx}, Tesla V100-SXM2-16GB, 16160\n" for idx in range(1, 5)
+    )
+    devices = nvidia_smi_to_items("node-a", output, use_uuid=True)
+    assert [item.total_memory_bytes for item in devices] == [0] + [16160 * 1024**2] * 4
+
+
+def test_inventory_refresh_fills_missing_memory_by_gpu_uuid(monkeypatch) -> None:
+    from backend.scheduler.services import inventory_live_v3 as inventory
+
+    rows = [
+        {"accelerator_id": "GPU-p4", "name": "Tesla P4", "memory_total": None},
+        {"accelerator_id": "other-npu", "memory_total": None},
+    ]
+    monkeypatch.setattr("backend.scheduler._query_node_accelerator_telemetry", lambda *_: rows)
+    monkeypatch.setattr(inventory, "_run_nvidia_smi", lambda *_: "0, GPU-p4, Tesla P4, 7680\n")
+    monkeypatch.setattr(inventory, "SchedulerDataRepository", lambda _: None)
+    def refresh(_repo, *, online_node_uuids, snapshots: dict):
+        assert online_node_uuids == ("node-a",)
+        devices = {item.accelerator_id: item.total_memory_bytes for item in snapshots["node-a"]}
+        assert devices == {"GPU-p4": 7680 * 1024 ** 2, "other-npu": 0}
+        return SimpleNamespace(nodes=1, created=2, updated=0, offlined=0, stale_nodes_offlined=0)
+
+    monkeypatch.setattr(inventory, "refresh_inventory", refresh)
+    plugin = SimpleNamespace(
+        ctx=SimpleNamespace(data=None),
+        get_inventory_nodes=lambda: [SimpleNamespace(node_id="node-a", status="online")],
+    )
+    assert inventory.refresh_inventory_handler_v3(plugin)["nodes"] == 1
+
+
 def test_v3_inventory_live_rejects_duplicate_or_malformed_host_data() -> None:
     from backend.scheduler.services.inventory_live_v3 import telemetry_rows_to_items
 

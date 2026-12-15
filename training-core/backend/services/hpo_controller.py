@@ -13,11 +13,13 @@ from src.plugin_sdk.errors import PluginConflictError
 
 from .. import _get_plugin
 from ..dtos import ActorContext
+from ..exceptions import ValidationError
 from ..models import SubmittedVia
 from ..repositories.hpo import HpoRepository, HpoStudyRecord, HpoTrialRecord
+from ..repositories.project_management import ProjectManagementRepository
 from .hpo_searchers import (
     BaseSearcher, CreateTrialAction, ShutdownAction, StopTrialAction,
-    create_searcher, restore_searcher, sample_all, validate_search_space,
+    create_searcher, hpo_param_env_name, restore_searcher, sample_all, validate_search_space,
 )
 from .submission import JobSpec, cancel_job, submission_service
 
@@ -25,6 +27,7 @@ from .submission import JobSpec, cancel_job, submission_service
 logger = logging.getLogger(__name__)
 ACTIVE_TRIAL_STATES = ("pending", "submitted", "running")
 TERMINAL_TRIAL_STATES = frozenset({"completed", "pruned", "failed", "cancelled"})
+TERMINAL_STUDY_STATES = frozenset({"completed", "failed", "cancelled", "budget_exhausted"})
 CLAIM_TIMEOUT = timedelta(minutes=5)
 
 
@@ -40,10 +43,12 @@ def controller_tick(
     for candidate in repo.running_studies():
         tick_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc)
+        claimed: HpoStudyRecord | None = None
         try:
             study = repo.claim_study(
                 candidate.id, claim_id=tick_id, now=now, stale_before=now - CLAIM_TIMEOUT,
             )
+            claimed = study
             if study is None:
                 continue
             result = processor(study, None, None)
@@ -53,7 +58,7 @@ def controller_tick(
                 study_id=study.id, claim_id=tick_id, tick_id=tick_id,
                 result=result, snapshot=snapshot, state=state,
             )
-            if state == "completed":
+            if state in ("completed", "budget_exhausted"):
                 from .hpo import _emit_hpo_audit
 
                 _emit_hpo_audit(
@@ -62,7 +67,7 @@ def controller_tick(
                         user_id=study.created_by_user_id,
                         service_caller_plugin_id="training-core", _is_service=True,
                     ),
-                    f"study_id={study.id} project_id={study.project_id} reason=controller",
+                    f"study_id={study.id} project_id={study.project_id} reason=controller state={state}",
                 )
             results.append({"study_id": study.id, "result": result})
         except Exception as exc:
@@ -79,6 +84,14 @@ def controller_tick(
             except PluginConflictError:
                 logger.warning("HPO controller failure claim was superseded study=%s", candidate.id)
                 continue
+            if claimed is not None:
+                try:
+                    settle_active_trials(claimed)
+                except Exception:
+                    logger.debug(
+                        "HPO settle on tick failure skipped study=%s",
+                        candidate.id, exc_info=True,
+                    )
             results.append({"study_id": candidate.id, "error": error})
     return {"processed": len(results), "studies": results}
 
@@ -105,6 +118,8 @@ def process_study_tick(study: HpoStudyRecord) -> dict[str, Any]:
         ) or final_state
 
     for trial in repo.trials(study.id, states=("pending",)):
+        if repo.budget_exceeded(study):
+            break
         submit_trial_job(study, trial)
 
     actions_taken: list[str] = []
@@ -125,12 +140,31 @@ def process_study_tick(study: HpoStudyRecord) -> dict[str, Any]:
                 actions = searcher.on_trial_completed(
                     trial.id, float(metric_value), step=metric_step,
                 )
+            else:
+                trial = repo.update_trial(
+                    trial,
+                    state="failed",
+                    failure_type="user_code",
+                    failure_code="metric_missing",
+                )
+                actions = searcher.on_trial_failed(trial.id, "metric_missing")
         elif job_state in {"failed", "cancelled", "preempted", "killed", "error", "timeout"}:
             failure_type = classify_trial_failure(job_state)
+            reason = repo.job_failure_type(trial.job_id) if job_state in {"failed", "error"} else ""
+            if reason in {
+                "infrastructure", "dispatch_prepare_failed", "dispatch_retry_exhausted",
+                "disk_quota_unavailable", "disk_quota_conflict",
+                "isolation_account_unavailable", "runner",
+            }:
+                failure_type = "runner"
             trial = repo.update_trial(
                 trial,
-                state="failed" if failure_type == "user_code" else "cancelled",
+                state="failed" if job_state in {"failed", "error"} else "cancelled",
                 failure_type=failure_type,
+                failure_code=(
+                    reason if failure_type == "runner"
+                    else ("timeout" if job_state == "timeout" else failure_type)
+                ),
             )
             actions = searcher.on_trial_failed(trial.id, job_state)
         elif job_state == "running":
@@ -150,11 +184,22 @@ def process_study_tick(study: HpoStudyRecord) -> dict[str, Any]:
     budget_exceeded = repo.budget_exceeded(study)
     active_count = len(repo.trials(study.id, states=ACTIVE_TRIAL_STATES))
     if budget_exceeded:
+        # 提交前预算检查：停止提交新 trial，不强杀运行中 trial（等其自然结算，
+        # 结算时 objective 指标可正常落库）；无活跃 trial 后收敛终态，
+        # 有成功 trial 记 completed，否则记 budget_exhausted。
+        # 预算门控期间不走 is_done 收敛（force_done 会使 is_done 恒真），
+        # 终态决策仅由本分支做出。
         searcher.force_done = True
-        final_state = "completed"
         actions_taken.append("budget_exceeded")
-    if searcher.is_done() and final_state == "running":
-        final_state = "completed"
+        if active_count == 0 and final_state == "running":
+            has_success = any(trial.state == "completed" for trial in repo.trials(study.id))
+            final_state = "completed" if has_success else "budget_exhausted"
+    elif not active_count and final_state == "running":
+        trials = repo.trials(study.id)
+        if searcher.is_done() or (trials and all(t.state in TERMINAL_TRIAL_STATES for t in trials)):
+            final_state = "completed" if any(t.state == "completed" for t in trials) else "failed"
+    if final_state in TERMINAL_STUDY_STATES and final_state != study.state:
+        settle_active_trials(study)
 
     snapshot = searcher.snapshot()
     return {
@@ -182,6 +227,9 @@ def execute_actions(
     while pending_actions:
         action = pending_actions.pop(0)
         if isinstance(action, CreateTrialAction):
+            # 提交前预算检查：预算已占用即拒绝新 trial 提交（不影响运行中 trial）
+            if repo.budget_exceeded(study):
+                continue
             params = action.params or sample_all(space, rng)
             trials = repo.trials(study.id)
             next_no = max((trial.trial_no for trial in trials), default=0) + 1
@@ -215,6 +263,25 @@ def execute_actions(
     return final_state
 
 
+def settle_active_trials(study: HpoStudyRecord) -> None:
+    """Study 进入终态时同步终结活跃 trial，避免孤儿 running/submitted trial 及其 job。"""
+    repo = repository()
+    for trial in repo.trials(study.id, states=ACTIVE_TRIAL_STATES):
+        if trial.job_id:
+            actor = ActorContext(
+                user_id=study.created_by_user_id, username="hpo-controller",
+                is_superuser=False,
+            )
+            try:
+                cancel_job(actor, trial.job_id)
+            except Exception as exc:
+                logger.warning(
+                    "HPO study settle cancel trial job failed trial=%s error=%s",
+                    trial.id, type(exc).__name__,
+                )
+        repo.update_trial(trial, state="cancelled", failure_type="resource")
+
+
 def create_trial_job(
     study: HpoStudyRecord, params: dict[str, Any], trial_no: int,
 ) -> HpoTrialRecord | None:
@@ -238,6 +305,55 @@ def create_and_submit_trial_job(
     return repository().trial(trial.id)
 
 
+class TrialPreparationError(ValidationError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.failure_code = code
+
+
+def _complete_trial_gpu_request(gpu: dict[str, object], study: HpoStudyRecord) -> dict[str, object]:
+    """HPO 模板缺省 vendor 时按项目作用域 GPU 设备摘要补全 vendor/model。
+
+    UI 提交链的完整 gpu spec 由用户在提交页选择后带回；HPO 模板常只有
+    {count, kind}，派发准备又强制要求 vendor，缺省会退化为派发层无限重试。
+    设备清单与派发载荷同口径：按项目默认资源池收窄（job_query 注入
+    ``default_resource_pool_slug`` 的同一数据源），池未配置时取调用者可见
+    的项目作用域容量。唯一 (vendor, model) 时静默补全；多型号或无设备时
+    显式 4xx 失败（fail fast），由 submit_trial_job 的失败分支把 trial 落
+    failed（failure_type=runner）。
+    """
+    vendor = str(gpu.get("vendor") or "").strip()
+    if vendor:
+        return gpu
+    if str(gpu.get("kind", "gpu")).strip().lower() != "gpu":
+        return gpu
+    from .scheduler_contract import list_gpu_device_specs
+
+    actor = ActorContext(
+        user_id=study.created_by_user_id, username="hpo-controller", is_superuser=False,
+    )
+    project = ProjectManagementRepository(_get_plugin().ctx.data).project(study.project_id)
+    if project is None:
+        raise TrialPreparationError("project_missing", "所属项目不存在")
+    pool_slug = str(project.default_resource_pool_slug or '').strip()
+    options = list_gpu_device_specs(actor, project_pool_slug=pool_slug)
+    minimum_gb = gpu.get("min_memory_gb")
+    candidates = [
+        option for option in options
+        if not (type(minimum_gb) is int and option.memory_gb < minimum_gb)
+    ]
+    if not candidates:
+        raise TrialPreparationError(
+            "gpu_unavailable",
+            'HPO 模板缺少可用 GPU 设备：请确认项目默认资源池、节点在线及显存要求',
+        )
+    distinct = {(option.vendor, option.model) for option in candidates}
+    if len(distinct) != 1:
+        raise TrialPreparationError("gpu_ambiguous", "项目内存在多种 GPU 型号，请在模板中指定厂商和型号")
+    (filled_vendor, filled_model), = distinct
+    return {**gpu, "vendor": filled_vendor, "model": filled_model}
+
+
 def submit_trial_job(study: HpoStudyRecord, trial: HpoTrialRecord) -> None:
     repo = repository()
     current = repo.trial(trial.id)
@@ -245,12 +361,12 @@ def submit_trial_job(study: HpoStudyRecord, trial: HpoTrialRecord) -> None:
         return
     template = dict(study.job_template_json)
     if not template:
-        repo.update_trial(current, state="failed", failure_type="runner")
+        repo.update_trial(current, state="failed", failure_type="runner", failure_code="template_missing")
         return
     try:
         env_vars = dict(template.get("env_vars") or {})
         for key, value in current.params_json.items():
-            env_vars[f'SM_HPO_PARAM_{str(key).upper().replace("-", "_")}'] = str(value)
+            env_vars[hpo_param_env_name(str(key))] = str(value)
         spec = JobSpec(
             project_id=study.project_id, experiment_id=study.experiment_id,
             env_preset_version_id=str(template.get("env_preset_version_id", "")),
@@ -259,8 +375,11 @@ def submit_trial_job(study: HpoStudyRecord, trial: HpoTrialRecord) -> None:
             entrypoint=str(template.get("entrypoint", "train.py")),
             args=tuple(template.get("args") or ()), env_vars=env_vars,
             secret_refs=tuple(str(value) for value in template.get("secret_refs") or ()),
-            working_dir=str(template.get("working_dir", "/workspace")),
-            gpu_request=template.get("gpu_request") or {"count": 1, "kind": "gpu"},
+            # working_dir 默认空串，由各 runner 归一化自身合法默认工作区
+            # （venv 归一 workspace 相对路径、docker 用 /workspace），不在此硬编码
+            # 对 venv runner 非法的 /workspace 默认值。
+            working_dir=str(template.get("working_dir", "")),
+            gpu_request=_complete_trial_gpu_request(dict(template.get("gpu_request") or {"count": 1, "kind": "gpu"}), study),
             node_constraint=dict(template.get("node_constraint") or {}),
             priority=int(template.get("priority", 0) or 0),
             timeout_seconds=int(template.get("timeout_seconds", 0) or 0),
@@ -284,7 +403,13 @@ def submit_trial_job(study: HpoStudyRecord, trial: HpoTrialRecord) -> None:
         )
         refreshed = repo.trial(current.id)
         if refreshed is not None and refreshed.state == "pending":
-            repo.update_trial(refreshed, state="failed", failure_type="runner")
+            if isinstance(exc, TrialPreparationError):
+                code = exc.failure_code
+            elif type(exc).__name__ in {"InsufficientProjectQuota", "InsufficientUserQuota"}:
+                code = "budget"
+            else:
+                code = "prepare_failed"
+            repo.update_trial(refreshed, state="failed", failure_type="runner", failure_code=code)
         return
     updated, submitted = repo.submit_and_link_trial(current, prepared)
     service.complete(prepared, submitted)
@@ -313,7 +438,9 @@ def get_trial_observation(
 
 
 __all__ = (
+    "ACTIVE_TRIAL_STATES", "TERMINAL_STUDY_STATES", "TERMINAL_TRIAL_STATES",
     "check_budget_exceeded", "classify_trial_failure", "controller_tick",
     "create_and_submit_trial_job", "create_trial_job", "execute_actions",
-    "get_job_state", "get_trial_observation", "process_study_tick", "submit_trial_job",
+    "get_job_state", "get_trial_observation", "process_study_tick", "settle_active_trials",
+    "submit_trial_job",
 )

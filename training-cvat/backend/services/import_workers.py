@@ -265,12 +265,38 @@ def _finalize_tree_payload(row: CvatImportRunRecord, imported) -> dict[str, obje
     }
     template = _resolved_template(row)
     paths = {str(item.path) for item in imported.entries}
-    if row.source_kind == "task" and template.id.startswith("ultralytics-yolo-") and {"data.yaml", "train.txt"} <= paths:
-        path_line = b"path: .\n"
+    has_lowercase_train = "train.txt" in paths
+    has_capitalized_train = "Train.txt" in paths
+    if (
+        row.source_kind == "task"
+        and template.id.startswith("ultralytics-yolo-")
+        and "data.yaml" in paths
+        and (has_lowercase_train or has_capitalized_train)
+    ):
+        train_source_path = "train.txt" if has_lowercase_train else "Train.txt"
         append_text = b"\nval: train.txt\n"
         old_image_prefix = b"data/images/"
         new_image_prefix = b"./images/"
         image_count = sum(1 for item in imported.entries if str(item.path).startswith("images/"))
+        path_line = b"path: .\n"
+        if has_lowercase_train:
+            data_replacements = [{
+                "old_text_base64": base64.b64encode(path_line).decode("ascii"),
+                "new_text_base64": "",
+            }]
+            data_size_delta = -len(path_line)
+        else:
+            data_replacements = [
+                {
+                    "old_text_base64": base64.b64encode(b"Train: Train.txt").decode("ascii"),
+                    "new_text_base64": base64.b64encode(b"train: train.txt").decode("ascii"),
+                },
+                {
+                    "old_text_base64": base64.b64encode(path_line).decode("ascii"),
+                    "new_text_base64": "",
+                },
+            ]
+            data_size_delta = -len(path_line)
         total_size_bytes = int(imported.total_size_bytes)
         for index, item in enumerate(imported.entries):
             item_path = str(item.path)
@@ -279,15 +305,12 @@ def _finalize_tree_payload(row: CvatImportRunRecord, imported) -> dict[str, obje
                     "path": "data.yaml",
                     "source_sha256": str(item.sha256),
                     "source_object_key": str(item.object_key),
-                    "text_replacements": [{
-                        "old_text_base64": base64.b64encode(path_line).decode("ascii"),
-                        "new_text_base64": "",
-                    }],
+                    "text_replacements": data_replacements,
                     "append_text_base64": base64.b64encode(append_text).decode("ascii"),
                     "mime_type": "text/yaml",
                 }
-                total_size_bytes += len(append_text) - len(path_line)
-            elif item_path == "train.txt":
+                total_size_bytes += data_size_delta + len(append_text)
+            elif item_path == train_source_path:
                 entries[index] = {
                     "path": "train.txt",
                     "source_sha256": str(item.sha256),

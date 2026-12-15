@@ -4,10 +4,6 @@
 因此 LogBuffer 不带锁。每个 worker 周期 tick 持有 buffer 实例（短生命周期），
 追加 + 检查阈值 + flush 都同步执行。
 
-阈值（默认）：
-- ``FLUSH_BYTES_THRESHOLD = 100 * 1024``  （100 KB）
-- ``FLUSH_INTERVAL_SECONDS = 10``
-
 flush_fn(stream, offset, data) -> object_key
 """
 from __future__ import annotations
@@ -16,7 +12,9 @@ import time
 from typing import Callable, Optional
 
 
-FLUSH_BYTES_THRESHOLD = 64 * 1024
+from src.plugin_sdk.validation import MAX_KWARGS_SERIALIZED_BYTES
+
+FLUSH_BYTES_THRESHOLD = MAX_KWARGS_SERIALIZED_BYTES // 2
 FLUSH_INTERVAL_SECONDS = 10
 
 
@@ -45,7 +43,7 @@ class LogBuffer:
         self.job_id = job_id
         self.stream = stream
         self._flush_fn = flush_fn
-        self._flush_bytes_threshold = flush_bytes_threshold
+        self._flush_bytes_threshold = min(flush_bytes_threshold, FLUSH_BYTES_THRESHOLD)
         self._flush_interval_seconds = flush_interval_seconds
         self._clock = clock
         self._buffer = bytearray()
@@ -118,7 +116,10 @@ class LogBuffer:
         return self._commit_flush(data_bytes, cutoff)
 
     def _prepare_flush(self, *, force: bool) -> Optional[dict]:
-        cutoff = min(len(self._buffer), FLUSH_BYTES_THRESHOLD)
+        cutoff = min(len(self._buffer), self._flush_bytes_threshold)
+        if cutoff < 4 and self._buffer[0] >= 0xC2:
+            width = 2 if self._buffer[0] < 0xE0 else 3 if self._buffer[0] < 0xF0 else 4
+            cutoff = min(len(self._buffer), max(width, cutoff))
         data_bytes = bytes(self._buffer[:cutoff])
         if not (force and cutoff == len(self._buffer)):
             try:

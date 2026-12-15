@@ -8,8 +8,8 @@ const experiment = '94802e79-a693-4351-9603-b4a8975eaca1'
 const pass = { template: '<div><slot /></div>' }
 function harness(canWrite = true) {
   return mount(HpoCreateDialog, { props: { modelValue: true, projectId: project, experiments: [{ id: experiment, name: '图像分类' }],
-    experimentsLoading: false, experimentsError: '', creating: false, error: '', canWrite, canReadEnvironment: true, canReadSnapshots: true, resetVersion: 0 }, global: { provide: { pluginSDK: { i18n: (key: string) => key === 'training_core.common.actions.retry' ? zhCN.training_core.common.actions.retry : key } }, stubs: {
-    HpoTemplateResources: { emits: ['selection', 'available'], mounted() { this.$emit('selection', { environment: '6e4b9ec0-9a2d-435c-bcff-3b086f14c0e9', snapshot: '8b2d1a97-c101-4c52-a8dd-4b1e3b6f2100' }); this.$emit('available', true) }, template: '<div />' },
+    experimentsLoading: false, experimentsError: '', creating: false, error: '', canWrite, canReadEnvironment: true, resetVersion: 0 }, global: { provide: { pluginSDK: { i18n: (key: string) => key === 'training_core.common.actions.retry' ? zhCN.training_core.common.actions.retry : key } }, stubs: {
+    HpoTemplateResources: { emits: ['selection', 'available'], mounted() { this.$emit('selection', { environment: '6e4b9ec0-9a2d-435c-bcff-3b086f14c0e9' }); this.$emit('available', true) }, template: '<div />' },
     VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' }, VCard: pass, VCardTitle: pass, VCardText: pass, VCardActions: pass, VSpacer: pass, VAlert: pass, VTable: { template: '<table><slot /></table>' },
     VTextField: { props: ['modelValue', 'label', 'type'], emits: ['update:modelValue'], template: '<input :aria-label="label" :value="modelValue" @input="$emit(\'update:modelValue\', type === \'number\' ? Number($event.target.value) : $event.target.value)" />' },
     VSelect: { props: ['modelValue', 'label', 'items'], emits: ['update:modelValue'], template: '<select :aria-label="label" :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option v-for="item in items" :value="typeof item === \'object\' ? item.value : item">{{ typeof item === \'object\' ? item.title : item }}</option></select>' },
@@ -23,6 +23,19 @@ async function valid(wrapper: ReturnType<typeof harness>) {
 function confirm(wrapper: ReturnType<typeof harness>) { return wrapper.findAll('button').find(item => item.text() === '确认')! }
 
 describe('HPO结构化创建表单', () => {
+  it('keeps runtime defaults optional and sends an explicit GPU pair and working directory', async () => {
+    const wrapper = harness()
+    await valid(wrapper)
+    const inputs = wrapper.findAll('details input')
+    await inputs[0].setValue('workspace/train')
+    await inputs[2].setValue('Tesla P4')
+    expect(confirm(wrapper).attributes('disabled')).toBeDefined()
+    await inputs[1].setValue('nvidia')
+    await confirm(wrapper).trigger('click')
+    expect(wrapper.emitted('submit')?.[0]?.[0]).toMatchObject({
+      job_template: { working_dir: 'workspace/train', gpu_request: { vendor: 'nvidia', model: 'Tesla P4' } },
+    })
+  })
   it('实验失败可在当前表单重试，参数草稿保留且加载时禁用重试', async () => {
     const wrapper = harness()
     await valid(wrapper)
@@ -119,7 +132,7 @@ describe('HPO结构化创建表单', () => {
     await confirm(wrapper).trigger('click')
     expect(wrapper.emitted('submit')?.[0][0]).toEqual({ experiment_id: experiment, name: '学习率实验', strategy: 'random', objective_metric: 'loss', direction: 'minimize',
       max_trials: 10, max_concurrent_trials: 1, search_space: { learning_rate: { type: 'double', minval: 0.0001, maxval: 0.1 } },
-      job_template: { entrypoint: 'python train.py', env_preset_version_id: '6e4b9ec0-9a2d-435c-bcff-3b086f14c0e9', code_snapshot_id: '8b2d1a97-c101-4c52-a8dd-4b1e3b6f2100', gpu_request: { count: 1, kind: 'gpu' } }, asha_num_rungs: 3, asha_divisor: 4, asha_rung_interval: 100 })
+      job_template: { entrypoint: 'python train.py', env_preset_version_id: '6e4b9ec0-9a2d-435c-bcff-3b086f14c0e9', gpu_request: { count: 1, kind: 'gpu' } }, asha_num_rungs: 3, asha_divisor: 4, asha_rung_interval: 100 })
     wrapper.unmount()
   })
   it('只读身份或未知实验不能提交', async () => {

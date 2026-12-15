@@ -8,6 +8,7 @@
 import { trainingEndpoints } from './trainingEndpoints.ts'
 import type { TrainingHttpClient } from './useTrainingApi.ts'
 import { unwrapTrainingApiPayload } from './useTrainingApi.ts'
+import { proxyPresignedTarget } from './s3PresignedProxy.ts'
 
 export interface DatasetFilePreviewMeta {
   mode: 'presigned'
@@ -21,9 +22,6 @@ export interface DatasetFileBlobResult {
   mimeType: string
   sizeBytes: number
 }
-
-const S3_PROXY_PREFIX = '/s3'
-const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
@@ -55,21 +53,6 @@ export function normalizePresignedFileMeta(value: unknown): DatasetFilePreviewMe
     presigned_url: readString(value.presigned_url),
     size_bytes: readNonNegativeNumber(value.size_bytes),
     mime_type: readString(value.mime_type),
-  }
-}
-
-/** 将 S3存储 预签名 URL 转换为当前面板可访问的反向代理 URL。 */
-function resolveProxyTarget(rawUrl: string): { url: string; headers: Record<string, string> } {
-  if (!/^https?:\/\//i.test(rawUrl)) return { url: rawUrl, headers: {} }
-  try {
-    const parsed = new URL(rawUrl)
-    const pathAndQuery = `${parsed.pathname}${parsed.search}`
-    if (parsed.pathname.startsWith(`${S3_PROXY_PREFIX}/`)) {
-      return { url: pathAndQuery, headers: { [S3_SIGNED_HOST_HEADER]: parsed.host } }
-    }
-    return { url: `${S3_PROXY_PREFIX}${pathAndQuery}`, headers: { [S3_SIGNED_HOST_HEADER]: parsed.host } }
-  } catch {
-    return { url: rawUrl, headers: {} }
   }
 }
 
@@ -113,7 +96,7 @@ export async function fetchDatasetFileBlob(
   let meta = normalizePresignedFileMeta(await requestMeta())
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
-      const target = resolveProxyTarget(meta.presigned_url)
+      const target = proxyPresignedTarget(meta.presigned_url)
       const blob = await downloadBlob(target.url, target.headers)
       return { blob, mimeType: meta.mime_type, sizeBytes: meta.size_bytes }
     } catch (err) {

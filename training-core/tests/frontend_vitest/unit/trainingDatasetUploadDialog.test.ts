@@ -350,7 +350,7 @@ describe('DatasetUploadDialog', () => {
 
     expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/sftp-commit'), expect.objectContaining({
       version: 'v2',
-    }))
+    }), expect.objectContaining({ suppressErrorToast: true }))
     expect(committed).toHaveBeenCalledWith(expect.objectContaining({ id: 'version-1' }))
   })
 
@@ -454,8 +454,8 @@ describe('DatasetUploadDialog', () => {
     await findButtonByText(wrapper, '上传并提交').trigger('click')
     await settleAsyncWork()
 
-    expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/prepare-directory-upload'), expect.any(Object))
-    expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/complete-directory-upload'), expect.any(Object))
+    expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/prepare-directory-upload'), expect.any(Object), expect.objectContaining({ suppressErrorToast: true }))
+    expect(post).toHaveBeenCalledWith(expect.stringContaining('/versions/complete-directory-upload'), expect.any(Object), expect.objectContaining({ suppressErrorToast: true }))
     expect(committed).toHaveBeenCalledWith(expect.objectContaining({ id: 'version-1' }))
   })
 

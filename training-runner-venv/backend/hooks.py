@@ -1,5 +1,6 @@
 """Hook declarations for the venv training runner."""
 
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -24,6 +25,36 @@ def on_scheduler_job_dispatched(event_payload):
 @event("training.scheduler.job.cancel_requested")
 def on_scheduler_job_cancel_requested(event_payload):
     return _plugin().on_scheduler_job_cancel_requested(event_payload)
+
+
+@plugin_api(name="training.runner.tensorboard.collect", description="读取当前执行的 TensorBoard 事件文件")
+def collect_tensorboard(payload: object) -> dict:
+    from .services import state_cache
+    from .services.lifecycle import NODE_VENV_COLLECT
+    from uuid import uuid4
+
+    if get_caller_plugin_id() != "training-core":
+        raise PermissionError("调用来源无效")
+    if not isinstance(payload, Mapping) or set(payload) != {"job_id", "node_uuid", "handle", "files"}:
+        raise ValueError("事件收集参数无效")
+    execution = state_cache.load_exec_state(payload["handle"])
+    if not execution or execution["job_id"] != payload["job_id"] or execution["node_uuid"] != payload["node_uuid"]:
+        raise PermissionError("任务执行与节点不匹配")
+    files = payload["files"]
+    if type(files) is not list or len(files) > 1:
+        raise ValueError("事件文件参数无效")
+    for item in files:
+        path = item["path"]
+        if not path.split("/")[-1].startswith("events.out.tfevents.") or "*" in path or ".." in path.split("/"):
+            raise ValueError("事件文件路径无效")
+    response = _plugin().host_dispatch_node_action(
+        execution["actor_context"], execution["node_uuid"], NODE_VENV_COLLECT,
+        {"request_id": uuid4().hex, "job_id": execution["job_id"], "directory": "workspace/tb-logs", "files": files},
+    )
+    if response.get("status") != "completed":
+        raise RuntimeError("节点未完成事件收集")
+    result = response["result"]
+    return {"files": result.get("result", result)["receipts"]}
 
 
 @plugin_api(

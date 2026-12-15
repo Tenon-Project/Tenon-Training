@@ -44,7 +44,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useWorkspaceApi } from './composables/useWorkspaceApi.ts'
 import { useWorkspaceI18n } from './composables/useWorkspaceI18n.ts'
 import { workspaceEndpoints } from './composables/workspaceEndpoints.ts'
@@ -86,6 +86,7 @@ const workspaces = ref<WorkspaceProjection[]>([])
 const privateWorkspace = ref<WorkspaceProjection | null>(null)
 const isAdmin = computed(() => hasPermission('plugin.manage'))
 const canReadSummary = computed(() => isAdmin.value || hasPermission('plugin.training-workspace.workspace.write'))
+let request: AbortController | undefined
 
 const runningCount = computed(() => workspaces.value.filter(item => item.state === 'running' || item.state === 'idle').length)
 const summaryLabel = computed(() => {
@@ -109,22 +110,28 @@ const stateTone = computed<StateTone>(() => {
 })
 
 async function loadSummary(): Promise<void> {
+  request?.abort()
+  const projectId = props.projectId
+  workspaces.value = []
+  privateWorkspace.value = null
   if (!canReadSummary.value) {
     loadingState.value = 'unavailable'
-    workspaces.value = []
-    privateWorkspace.value = null
     return
   }
+  const controller = new AbortController()
+  request = controller
   loadingState.value = 'loading'
   try {
     if (isAdmin.value) {
-      const result = await apiCall<WorkspaceCollection>(client => client.get(workspaceEndpoints.workspaces(props.projectId)), true)
+      const result = await apiCall<WorkspaceCollection>(client => client.get(workspaceEndpoints.workspaces(projectId), { signal: controller.signal }), true)
+      if (controller.signal.aborted) return
       const parsed = parseWorkspaceCollection(result)
       if (!parsed) throw new Error('workspace summary response is invalid')
       workspaces.value = parsed
       privateWorkspace.value = null
     } else {
-      const result = await apiCall<PrivateEditorProjection>(client => client.get(workspaceEndpoints.privateEditor(props.projectId)), true)
+      const result = await apiCall<PrivateEditorProjection>(client => client.get(workspaceEndpoints.privateEditor(projectId), { signal: controller.signal }), true)
+      if (controller.signal.aborted) return
       const parsed = parsePrivateEditor(result)
       if (parsed === undefined) throw new Error('private editor response is invalid')
       privateWorkspace.value = parsed
@@ -132,6 +139,7 @@ async function loadSummary(): Promise<void> {
     }
     loadingState.value = 'ready'
   } catch {
+    if (controller.signal.aborted) return
     workspaces.value = []
     privateWorkspace.value = null
     loadingState.value = 'error'
@@ -198,13 +206,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-onMounted(() => {
+watch([() => props.projectId, canReadSummary, isAdmin], () => {
   void loadSummary()
-})
-
-watch(() => props.projectId, () => {
-  void loadSummary()
-})
+}, { immediate: true, flush: 'sync' })
+onBeforeUnmount(() => request?.abort())
 </script>
 
 <style scoped>

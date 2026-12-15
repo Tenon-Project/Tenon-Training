@@ -11,6 +11,53 @@ from src.plugin_sdk.testing import FakeHost
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.parametrize("status", ["pending", "running", "failed"])
+def test_unavailable_project_code_does_not_start_a_job_without_code(status: str) -> None:
+    from uuid import uuid4
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+
+    host = _host()
+    facts = _facts(host)
+    host.context().data.repository("CodeSnapshot").create(CreateRecord({
+        "project_id": facts[0], "source_kind": "git", "status": status, "created_by_id": 7,
+    }), idempotency_key=str(uuid4()))
+    with pytest.raises(ValidationError, match="项目代码"):
+        _service(host, []).submit(ActorContext(user_id=7), _spec(*facts))
+    assert not host.gateway.declared_v3_models["TrainingJob"].rows
+
+
+def test_project_code_is_bound_internally_and_replay_keeps_original_copy() -> None:
+    from uuid import uuid4
+    from backend.dtos import ActorContext
+
+    host = _host()
+    facts = _facts(host)
+    spec = _spec(*facts)
+    service = _service(host, [])
+    actor = ActorContext(user_id=7)
+    copies = host.context().data.repository("CodeSnapshot")
+
+    def add_copy(project_id, source, digest):
+        return copies.create(CreateRecord({
+            "project_id": project_id, "source_kind": source, "status": "ready",
+            "commit_sha": digest * 40, "content_hash": digest * 64,
+            "object_key": "internal/" + digest, "archive_format": "tar.gz",
+            "created_by_id": 7, "size_bytes": 1,
+        }), idempotency_key=str(uuid4()))
+
+    original = add_copy(facts[0], "git", "a")
+    add_copy(str(uuid4()), "git", "b")
+    add_copy(facts[0], "upload", "c")
+    first = service.submit(actor, spec)
+    assert first.repro_bundle["code_snapshot"]["snapshot_id"] == str(original.key.id)
+    add_copy(facts[0], "git", "d")
+    replay = service.submit(actor, spec)
+    assert replay.job_id == first.job_id
+    assert replay.repro_bundle["code_snapshot"] == first.repro_bundle["code_snapshot"]
+    assert host.gateway.declared_v3_models["TrainingJob"].rows[0]["code_snapshot_id"] == str(original.key.id)
+
+
 def _declare_simple(
     host: FakeHost,
     name: str,
@@ -28,6 +75,7 @@ def _declare_simple(
         readable_fields=readable,
         writable_fields=writable,
         filters=filters,
+        ordering=("created_at", "id") if name == "CodeSnapshot" else (),
         version_field="",
         auto_now_add_fields=auto_now_add_fields,
     )
@@ -113,7 +161,7 @@ def _host() -> FakeHost:
         "content_hash": "str", "object_key": "str", "size_bytes": "int",
         "branch": "str", "ref": "str", "archive_format": "str", "status": "str",
         "created_by_id": "int", "created_at": "datetime", "updated_at": "datetime",
-    }, filters={"id": ("eq",), "project_id": ("eq",), "status": ("eq",)},
+    }, filters={"id": ("eq",), "project_id": ("eq",), "status": ("eq",), "source_kind": ("eq",)},
         auto_now_add_fields=("created_at", "updated_at"))
 
     job_values = {
@@ -167,7 +215,7 @@ def _host() -> FakeHost:
     return host
 
 
-def _facts(host: FakeHost) -> tuple[str, str, str, str]:
+def _facts(host: FakeHost, *, env_spec=None) -> tuple[str, str, str, str]:
     data = host.context().data
     project = data.repository("Project").create(CreateRecord({
         "owner_user_id": 7, "budget_source_user_id": 7,
@@ -182,7 +230,7 @@ def _facts(host: FakeHost) -> tuple[str, str, str, str]:
     }), idempotency_key="pool")
     env = data.repository("EnvPresetVersion").create(CreateRecord({
         "preset_id": project_id, "project_id": project_id, "version": 1, "kind": "docker",
-        "spec_json": {"kind": "docker", "image_digest": "sha256:image", "packages": ["torch==2"]},
+        "spec_json": env_spec or {"kind": "docker", "image_digest": "sha256:image", "packages": ["torch==2"]},
         "created_by_id": 7,
     }), idempotency_key="env")
     experiment = data.repository("Experiment").create(CreateRecord({
@@ -221,6 +269,32 @@ def _service(host: FakeHost, published: list[dict[str, object]]):
         validate_secret_bindings=lambda _actor, _project, values: tuple(dict(value) for value in values),
         publish=lambda payload: published.append(payload),
     ))
+
+
+def test_venv_unlisted_variable_rejected_before_reservation() -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+
+    host = _host()
+    facts = _facts(host, env_spec={"kind": "venv", "isolation": {"env_allowlist": ["DATA_DIR"]}})
+    spec = replace(_spec(*facts), env_vars={"DATA_DIR": "allowed", "ASSETS_DIR": "private-value"})
+    with pytest.raises(ValidationError, match="ASSETS_DIR") as error:
+        _service(host, []).submit(ActorContext(user_id=7), spec)
+    assert "private-value" not in str(error.value)
+    assert "DATA_DIR" not in str(error.value)
+    assert not host.gateway.declared_v3_models["TrainingJob"].rows
+
+
+@pytest.mark.parametrize("entrypoint", ["python\ntrain.py", "python\x7ftrain.py", " train.py", "x" * 501])
+def test_invalid_command_rejected_before_job_creation(entrypoint: str) -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+
+    host = _host()
+    spec = replace(_spec(*_facts(host)), entrypoint=entrypoint)
+    with pytest.raises(ValidationError, match="entrypoint"):
+        _service(host, []).submit(ActorContext(user_id=7), spec)
+    assert not host.gateway.declared_v3_models["TrainingJob"].rows
 
 
 def test_v3_submission_service_composes_declared_reads_and_atomic_write() -> None:
@@ -262,3 +336,54 @@ def test_v3_submission_service_fails_closed_for_membership_and_missing_key() -> 
     with pytest.raises(ValidationError, match="idempotency_key"):
         service.submit(ActorContext(user_id=7), replace(spec, idempotency_key=None))
     assert host.gateway.declared_v3_models["TrainingJob"].rows == []
+
+
+def test_hpo_params_bypass_venv_allowlist_check(monkeypatch) -> None:
+    """调参试验的超参数不经预设允许列表即可提交，其余未声明变量仍被拦下。"""
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+    from backend.services import wheelhouse
+
+    class DependenciesReached(Exception):
+        pass
+
+    def reach_dependencies(*_args: object, **_kwargs: object) -> None:
+        raise DependenciesReached
+
+    monkeypatch.setattr(wheelhouse, "require_ready_dependencies", reach_dependencies)
+    host = _host()
+    facts = _facts(host, env_spec={"kind": "venv", "isolation": {"env_allowlist": ["DATA_DIR"]}})
+
+    trial = replace(_spec(*facts), env_vars={"DATA_DIR": "allowed", "SM_HPO_PARAM_LR": "0.01"})
+    with pytest.raises(DependenciesReached):
+        _service(host, []).submit(ActorContext(user_id=7), trial)
+
+    plain = replace(_spec(*facts), env_vars={"SM_HPO_PARAM_LR": "0.01", "UNLISTED": "x"})
+    with pytest.raises(ValidationError, match="UNLISTED"):
+        _service(host, []).submit(ActorContext(user_id=7), plain)
+
+
+def test_reserved_env_prefix_is_rejected_on_first_submission_only() -> None:
+    """系统保留前缀的环境变量在首次提交时被明确拒绝；重试与克隆沿用原任务配置不受限。"""
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+
+    host = _host()
+    service = _service(host, [])
+    first = replace(
+        _spec(*_facts(host)), env_vars={"SM_WORKSPACE_ROOT": "/elsewhere", "SM_LEGACY": "1"},
+    )
+
+    with pytest.raises(ValidationError, match="SM_LEGACY、SM_WORKSPACE_ROOT") as error:
+        service.submit(ActorContext(user_id=7), first)
+    assert "/elsewhere" not in str(error.value)
+
+    for lineage in ("retry", "clone"):
+        service.submit(ActorContext(user_id=7), replace(
+            first, idempotency_key=f"{lineage}-1", lineage_kind=lineage,
+        ))
+    legacy_values = [
+        row["env_vars_json"]["SM_LEGACY"]
+        for row in host.gateway.declared_v3_models["TrainingJob"].rows
+    ]
+    assert legacy_values == ["1", "1"]

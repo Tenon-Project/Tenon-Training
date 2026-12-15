@@ -52,6 +52,7 @@ def _display_name(summary: object) -> str:
     return str(
         summary.get('userName')
         or summary.get('username')
+        or summary.get('display_name')
         or summary.get('realName')
         or summary.get('real_name')
         or ''

@@ -261,7 +261,7 @@ def create_preset_version(request: HttpRequest, preset_id) -> JsonResponse:
         )
         kind = parse_str(body['kind'], 'kind', max_length=20)
         spec_json = parse_json_object(body['spec_json'], 'spec_json')
-        dto = envpreset_service.create_env_preset_version(
+        result = envpreset_service.request_env_preset_version(
             actor,
             preset_id=str(preset_id),
             kind=kind,
@@ -269,7 +269,9 @@ def create_preset_version(request: HttpRequest, preset_id) -> JsonResponse:
             idempotency_key=str(request.headers.get('Idempotency-Key') or '').strip(),
             data=get_context().data,
         )
-        return H.json_response(_version_to_response(dto, actor), status=201)
+        if not result['modified']:
+            return H.json_response(result, status=202)
+        return H.json_response(_version_to_response(result['version'], actor), status=201)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

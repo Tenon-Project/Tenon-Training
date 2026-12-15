@@ -153,3 +153,64 @@ def test_job_list_filters_by_experiment_id():
 
     assert total == 1
     assert rows[0].id == str(job_a.id)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_experiment_analysis_includes_tracking_param_diffs_and_checkpoint_logical_path():
+    user_id = 814
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    # 两个任务静态配置完全一致，仅 TrackingParam (seed / carrier) 不同（U-26）
+    job_a = _make_job(project=project, exp=exp, env=env, user_id=user_id, entrypoint='train.py', gpu_count=1)
+    job_b = _make_job(project=project, exp=exp, env=env, user_id=user_id, entrypoint='train.py', gpu_count=1)
+    TrackingRun = F.get_model('TrackingRun')
+    TrackingParam = F.get_model('TrackingParam')
+    run_a = TrackingRun.objects.create(
+        id=uuid.uuid4(), project_id=project.id, experiment_id=exp.id, job_id=job_a.id,
+        name='run-a', status='finished', source='sdk', created_by_user_id=user_id,
+        tags_json={}, offline_resume_key=f'u26-a-{uuid.uuid4().hex}',
+    )
+    run_b = TrackingRun.objects.create(
+        id=uuid.uuid4(), project_id=project.id, experiment_id=exp.id, job_id=job_b.id,
+        name='run-b', status='finished', source='sdk', created_by_user_id=user_id,
+        tags_json={}, offline_resume_key=f'u26-b-{uuid.uuid4().hex}',
+    )
+    for run, seed, carrier in ((run_a, '42', 'v4'), (run_b, '7', 'v5')):
+        TrackingParam.objects.create(
+            id=uuid.uuid4(), run_id=run.id, project_id=project.id, experiment_id=exp.id,
+            key='seed', value_text=seed, value_type='int', source='sdk',
+        )
+        TrackingParam.objects.create(
+            id=uuid.uuid4(), run_id=run.id, project_id=project.id, experiment_id=exp.id,
+            key='carrier', value_text=carrier, value_type='str', source='sdk',
+        )
+        TrackingParam.objects.create(
+            id=uuid.uuid4(), run_id=run.id, project_id=project.id, experiment_id=exp.id,
+            key='epochs', value_text='10', value_type='int', source='sdk',
+        )
+    # Checkpoint 携带逻辑路径与名称（U-27）
+    artifact = F.make_artifact(
+        job=job_a,
+        object_key=f'jobs/{job_a.id}/verified/abc123/{"f" * 64}',
+        created_by_user_id=user_id,
+    )
+    artifact.name = 'best.pt'
+    artifact.metadata_json = {'logical_path': 'outputs/weights/best.pt'}
+    artifact.save(update_fields=['name', 'metadata_json'])
+    F.make_checkpoint(artifact=artifact, step=5, is_best=True)
+
+    from backend.services import experiment
+
+    result = experiment.experiment_analysis(
+        F.actor(user_id), str(exp.id), job_ids=[str(job_a.id), str(job_b.id)],
+    )
+    diffs_by_field = {item['field']: item['values'] for item in result['diffs']}
+    assert diffs_by_field['param.seed'] == {str(job_a.id): '42', str(job_b.id): '7'}
+    assert diffs_by_field['param.carrier'] == {str(job_a.id): 'v4', str(job_b.id): 'v5'}
+    assert 'param.epochs' not in diffs_by_field
+
+    rec = result['checkpoint_recommendations'][str(job_a.id)]
+    assert rec['name'] == 'best.pt'
+    assert rec['logical_path'] == 'outputs/weights/best.pt'

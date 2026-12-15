@@ -445,6 +445,26 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     expect(runningMenu).not.toContain('回收会话')
   })
 
+  it('启动后刷新不会被先前在途的列表请求吞掉', async () => {
+    const { wrapper, get } = mountManager()
+    await flushPromises()
+    let resolve!: (value: unknown) => void
+    get.mockReturnValueOnce(new Promise(done => { resolve = done }))
+    const table = wrapper.findComponent(WorkspaceSessionTable)
+    table.vm.$emit('refresh')
+    await flushPromises()
+    const before = get.mock.calls.length
+    const start = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
+      .findAll('button').find(button => button.text().trim() === '启动')
+    await start!.trigger('click')
+    await flushPromises()
+    expect(get.mock.calls.length).toBeGreaterThan(before)
+    resolve({ items: [] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('liuying-vision-lab')
+    wrapper.unmount()
+  })
+
   it('从菜单提交带版本号与幂等键的启动操作', async () => {
     const post = vi.fn(async () => ({ workspace: makeWorkspace() }))
     const { wrapper } = mountManager({ post })
@@ -634,7 +654,8 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     const { wrapper } = mountManager({ get })
     await flushPromises()
 
-    expect(wrapper.get('[aria-label="正在加载编辑会话"]').exists()).toBe(true)
+    expect(wrapper.get('[role="status"][aria-busy="true"]').exists()).toBe(true)
+    expect(wrapper.findAll('.tenon-skeleton-block').length).toBeGreaterThan(0)
   })
 
   it('空数据展示空态提示', async () => {

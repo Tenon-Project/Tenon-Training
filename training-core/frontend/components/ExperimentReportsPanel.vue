@@ -175,6 +175,8 @@
       :generate-error="generateError"
       :runs-error="runsError"
       :runs-loading="runsLoading"
+      :has-more-runs="hasMoreRuns"
+      @load-runs="loadRuns(true)"
       @submit="generate"
     />
   </v-card>
@@ -191,6 +193,8 @@ import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { useReportExport } from '../composables/useReportExport.ts'
 import { loadReportCatalog } from '../composables/loadReportCatalog.ts'
 import {
+  mergeReportRuns,
+  type ReportRun,
   parseReportRecord,
   parseReportSnapshot,
   type ExperimentReportRecord,
@@ -198,13 +202,6 @@ import {
 } from '../utils/experimentReport.ts'
 import { sameUuid } from '../utils/uuid.ts'
 
-interface RunItem {
-  id: string
-  name: string
-  status: string
-  framework: string
-  experiment_id?: string
-}
 
 const props = defineProps<{
   projectId: string
@@ -234,7 +231,9 @@ const deleting = ref(false)
 
 const runsLoading = ref(false)
 const runsError = ref('')
-const availableRuns = ref<RunItem[]>([])
+const availableRuns = ref<ReportRun[]>([])
+const runsPage = ref(0)
+const hasMoreRuns = ref(false)
 const selectedRunIds = ref<string[]>([])
 const showGenerate = ref(false)
 const generating = ref(false)
@@ -292,6 +291,8 @@ function resetState(): void {
   snapshotError.value = ''
   deleting.value = false
   runsLoading.value = false
+  runsPage.value = 0
+  hasMoreRuns.value = false
   runsError.value = ''
   availableRuns.value = []
   selectedRunIds.value = []
@@ -391,7 +392,9 @@ async function retryDetail(): Promise<void> {
   if (currentReport.value) await loadReportDetail(currentReport.value.id)
 }
 
-async function loadRuns(): Promise<void> {
+async function loadRuns(append = false): Promise<void> {
+  if (append && runsLoading.value) return
+  const page = append ? runsPage.value + 1 : 1
   if (!props.canReadTracking || !props.projectId || destroyed) {
     availableRuns.value = []
     runsError.value = ''
@@ -406,18 +409,25 @@ async function loadRuns(): Promise<void> {
   runsError.value = ''
   try {
     const response = await apiCall<unknown>(
-      client => client.get<unknown>(trainingEndpoints.tracking.runs(props.projectId, { limit: 200 }), { signal: controller.signal }),
+      client => client.get<unknown>(trainingEndpoints.tracking.runs(props.projectId, {
+        limit: 200, offset: (page - 1) * 200, experiment_id: experimentId,
+      }), { signal: controller.signal }),
       { silent: true },
     )
     if (destroyed || serial !== runsSerial) return
     if (!isRecord(response) || !Array.isArray(response.list)) {
       throw new Error('Training run list response unavailable')
     }
-    const parsed = response.list.map(parseRunItem)
-    availableRuns.value = parsed.filter(run => !run.experiment_id || sameUuid(run.experiment_id, experimentId))
+    availableRuns.value = mergeReportRuns(append ? availableRuns.value : [], response.list, experimentId)
+    runsPage.value = page
+    hasMoreRuns.value = typeof response.maxPage === 'number' && response.maxPage > page
   } catch {
     if (destroyed || serial !== runsSerial) return
-    availableRuns.value = []
+    if (!append) {
+      availableRuns.value = []
+      runsPage.value = 0
+      hasMoreRuns.value = false
+    }
     runsError.value = t('training_core.reports.errors.runsLoadFailed', '无法加载可对比的运行，请稍后重试')
   } finally {
     if (!destroyed && serial === runsSerial) runsLoading.value = false
@@ -552,24 +562,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseRunItem(value: unknown): RunItem {
-  if (
-    !isRecord(value)
-    || typeof value.id !== 'string'
-    || typeof value.name !== 'string'
-    || typeof value.status !== 'string'
-    || typeof value.framework !== 'string'
-  ) {
-    throw new Error('Training run response unavailable')
+watch(() => props.canReadTracking, allowed => {
+  if (allowed) {
+    if (showGenerate.value) void loadRuns()
+    return
   }
-  return {
-    id: value.id,
-    name: value.name,
-    status: value.status,
-    framework: value.framework,
-    experiment_id: typeof value.experiment_id === 'string' ? value.experiment_id : undefined,
-  }
-}
+  runsController?.abort()
+  ++runsSerial
+  runsPage.value = 0
+  hasMoreRuns.value = false
+  availableRuns.value = []
+  selectedRunIds.value = []
+  runsLoading.value = false
+  runsError.value = ''
+}, { flush: 'sync' })
 
 watch(
   [() => props.projectId, () => props.experimentId],
@@ -658,7 +664,7 @@ onBeforeUnmount(() => {
   color: rgb(var(--v-theme-on-surface));
   text-align: start;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .experiment-reports-panel__report-item:hover {

@@ -364,6 +364,32 @@ def test_create_project_auto_created_user_pool_defaults_to_zero_quota():
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize('bad_name', ['bad\u0001name', 'bad<script>', 'bad\nname', 'bad\u200bname'])
+def test_project_name_rejects_control_and_markup_characters(bad_name):
+    from backend.exceptions import ValidationError
+    from backend.services.project import create_project, update_project_meta
+
+    with pytest.raises(ValidationError, match='控制字符'):
+        create_project(F.actor(210), name=bad_name, pool_total_gpu_hours=Decimal('0'))
+
+    project = F.make_project(owner_user_id=210, pool_total='100')
+    with pytest.raises(ValidationError, match='控制字符'):
+        update_project_meta(F.actor(210), str(project.id), name=bad_name)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_project_name_accepts_cjk_and_spaces():
+    from backend.services.project import create_project
+
+    dto = create_project(
+        F.actor(211),
+        name='训练项目 2026 验收',
+        pool_total_gpu_hours=Decimal('0'),
+    )
+    assert dto.name == '训练项目 2026 验收'
+
+
+@pytest.mark.django_db(transaction=True)
 def test_missing_user_pool_status_is_zero_quota_not_implicit_unlimited():
     from backend.services.project import get_user_pool_status
 

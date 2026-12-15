@@ -64,6 +64,12 @@ describe('HPO目录读取生命周期', () => {
     expect(ctx.notify).not.toHaveBeenCalled()
     ctx.wrapper.unmount()
   })
+  it('接受 budget_exhausted 新终态行（E140）', async () => {
+    const ctx = harness(vi.fn().mockResolvedValue([{ ...study(), state: 'budget_exhausted' }]))
+    expect(await ctx.catalog.load()).toBe(true)
+    expect(ctx.catalog.items.value[0].state).toBe('budget_exhausted')
+    ctx.wrapper.unmount()
+  })
   it('读取失败清除可操作上下文，重试恢复，不回显内部错误', async () => {
     const ctx = harness(vi.fn().mockResolvedValueOnce([study()]).mockRejectedValueOnce(new Error('secret=private')).mockResolvedValueOnce([study()]))
     await ctx.catalog.load(); await ctx.catalog.load()

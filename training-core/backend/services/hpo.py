@@ -27,7 +27,7 @@ from src.plugin_sdk.errors import PluginConflictError
 
 from .. import _get_plugin
 from ..dtos import ActorContext
-from ..exceptions import Conflict, HpoExecutorNotMember, IDORError, NotFound, ValidationError
+from ..exceptions import Conflict, HpoExecutorNotMember, IDORError, NotFound, UpstreamUnavailable, ValidationError
 from ..repositories.hpo import HpoRepository, HpoStudyRecord, HpoTrialRecord
 from ..schemas.hpo import parse_job_template
 from ..repositories.env_preset_version_reads import EnvPresetVersionReadRepository
@@ -72,7 +72,8 @@ def _emit_hpo_audit(action: str, actor: ActorContext, content: str) -> None:
         logger.warning(f'[training-core/hpo] 审计写入失败 action={action}: {exc}')
 
 STUDY_STATES = frozenset({
-    'draft', 'pending_approval', 'running', 'paused', 'completed', 'failed', 'cancelled',
+    'draft', 'pending_approval', 'running', 'paused', 'completed', 'failed',
+    'cancelled', 'budget_exhausted',
 })
 TRIAL_STATES = frozenset({
     'pending', 'submitted', 'running', 'completed', 'pruned', 'failed', 'cancelled',
@@ -152,8 +153,12 @@ def _request_study_start_approval(
     )
     if decision.denied:
         raise IDORError(decision.reason or 'HPO Study 启动审批被拒绝')
-    if decision.status in (STATUS_PENDING, STATUS_UNAVAILABLE):
+    if decision.status == STATUS_UNAVAILABLE:
+        raise UpstreamUnavailable('审批服务暂不可用', code='training.hpo.approval_unavailable')
+    if decision.status == STATUS_PENDING:
         return False, decision.approval_id
+    if not decision.approved:
+        raise Conflict('HPO Study 启动审批已失效', code='training.hpo.approval_expired')
     return True, decision.approval_id
 
 
@@ -201,8 +206,10 @@ def _study_to_response(row: object, repository: HpoRepository | None = None) -> 
         'max_concurrent_trials': int(row.max_concurrent_trials or 1),
         'max_total_gpu_hours': str(_C.maybe_decimal(row.max_total_gpu_hours) or Decimal('0')),
         'state': row.state or 'draft',
+        **({'approval_id': row.approval_id} if row.state == 'pending_approval' and row.approval_id else {}),
         'search_space': _C._json_value(row.search_space_json, {}),
-        'job_template': _C._json_value(row.job_template_json, {}),
+        'job_template': {key: value for key, value in _C._json_value(row.job_template_json, {}).items()
+                         if key != 'code_snapshot_id'},
         'asha_num_rungs': int(row.asha_num_rungs or 1),
         'asha_divisor': int(row.asha_divisor or 4),
         'asha_rung_interval': int(row.asha_rung_interval or 100),
@@ -228,6 +235,7 @@ def _trial_to_response(row: object) -> dict[str, object]:
         'rung': int(row.rung or 0),
         'pruned': bool(row.pruned),
         'failure_type': row.failure_type or '',
+        'failure_code': row.failure_code or '',
         'created_at': row.created_at.isoformat() if row.created_at else None,
         'updated_at': row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -345,7 +353,7 @@ def create_study(
 
 
 def _validate_template_references(actor: ActorContext, project_id: str, value: object, *, require_environment: bool = False) -> dict[str, object]:
-    """校验任务模板的项目内环境版本与Ready快照，启动必须有两项引用。"""
+    """校验任务模板中的项目资源。"""
     template = parse_job_template(value)
     environment = str(template.get('env_preset_version_id') or '')
     if require_environment and not environment:
@@ -354,10 +362,16 @@ def _validate_template_references(actor: ActorContext, project_id: str, value: o
     if environment and EnvPresetVersionReadRepository(data).get_for_project(project_id, environment) is None:
         raise NotFound('项目内训练环境版本不存在')
     snapshot = str(template.get('code_snapshot_id') or '')
-    if require_environment and not snapshot:
-        raise ValidationError('启动前必须配置Ready代码镜像')
     if snapshot and CodeSnapshotReadRepository(data).get_ready_for_project(project_id, snapshot) is None:
-        raise NotFound('项目内Ready代码镜像不存在')
+        raise NotFound('项目代码不可用')
+    if require_environment and not snapshot:
+        code = CodeSnapshotReadRepository(data).project_code(project_id)
+        if code is not None:
+            if code.status in {'pending', 'running'}:
+                raise ValidationError('项目代码正在准备，请稍后启动')
+            if code.status != 'ready':
+                raise ValidationError('项目代码暂不可用')
+            template['code_snapshot_id'] = code.id
     datasets = template.get('dataset_version_ids')
     if isinstance(datasets, list) and datasets:
         try:
@@ -399,22 +413,23 @@ def start_study(
         raise NotFound('HPO Study 不存在')
     if row.state not in ('draft', 'pending_approval', 'paused'):
         raise Conflict(f'Study 状态为 {row.state}，无法启动')
-    _validate_template_references(actor, project_id, row.job_template_json, require_environment=True)
+    template = _validate_template_references(actor, project_id, row.job_template_json, require_environment=True)
     try:
         ProjectAccessRepository(_get_plugin().ctx.data).require_member(project_id, user_id=row.created_by_user_id)
     except PermissionError as exc:
         raise HpoExecutorNotMember(str(exc)) from exc
     allowed, approval_id = _request_study_start_approval(actor, row, approval_token)
     if not allowed:
-        row = _repository().update_study_state(row, state='pending_approval')
+        row = _repository().update_study_state(
+            row, state='pending_approval', approval_id=approval_id, job_template=template,
+        )
         response = _study_to_response(row)
-        response['approval_id'] = approval_id
         _emit_hpo_audit(
             'training.hpo.study.started', actor,
             f'study_id={row.id} project_id={project_id} state=pending_approval approval_id={approval_id}',
         )
         return response
-    row = _repository().update_study_state(row, state='running')
+    row = _repository().update_study_state(row, state='running', job_template=template)
     _emit_hpo_audit(
         'training.hpo.study.started', actor,
         f'study_id={row.id} project_id={project_id}',
@@ -445,7 +460,7 @@ def cancel_study(actor: ActorContext, project_id: str, study_id: str) -> dict[st
     row = repository.study(project_id, study_id)
     if row is None:
         raise NotFound('HPO Study 不存在')
-    if row.state in ('completed', 'cancelled', 'failed'):
+    if row.state in ('completed', 'cancelled', 'failed', 'budget_exhausted'):
         return _study_to_response(row)
     active_trials = repository.trials(study_id, states=('pending', 'submitted', 'running'))
     cancelled_trials: list[HpoTrialRecord] = []

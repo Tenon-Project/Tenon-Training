@@ -329,7 +329,7 @@ def parse_repro_bundle(value: Any) -> dict:
 
 
 PIPELINE_JOB_SPEC_ALLOWED = {
-    'env_preset_version_id', 'code_snapshot_id', 'dataset_version_ids', 'entrypoint', 'args',
+    'env_preset_version_id', 'dataset_version_ids', 'entrypoint', 'args',
     'env_vars', 'secret_refs', 'working_dir', 'gpu_request', 'node_constraint', 'priority',
     'timeout_seconds', 'max_runtime_seconds', 'repro_bundle_input', 'retry_policy',
     'outputs', 'inputs',
@@ -368,6 +368,17 @@ def parse_pipeline_gpu_request(value: Any) -> dict:
     return result
 
 
+def validate_entrypoint(value: Any, field: str, *, allow_blank: bool = False) -> str:
+    """校验单行训练入口命令（E131：拒绝换行、控制字符与首尾空白）。"""
+    text = parse_str(value, field, max_length=500, allow_blank=allow_blank)
+    if text and (
+        text != text.strip()
+        or any(ord(character) < 32 or ord(character) == 127 for character in text)
+    ):
+        raise ValidationError(f'{field} 不能含换行/控制符或首尾空白（派发信封仅接受单行命令）')
+    return text
+
+
 def parse_pipeline_job_spec(value: Any) -> dict:
     """Normalize the persisted pipeline step job spec.
 
@@ -385,19 +396,14 @@ def parse_pipeline_job_spec(value: Any) -> dict:
             obj['env_preset_version_id'], 'job_spec_json.env_preset_version_id',
             max_length=64,
         )
-    if 'code_snapshot_id' in obj:
-        code_snapshot_id = obj['code_snapshot_id']
-        if code_snapshot_id is not None:
-            code_snapshot_id = parse_str(code_snapshot_id, 'job_spec_json.code_snapshot_id', max_length=64)
-        result['code_snapshot_id'] = code_snapshot_id
     if 'dataset_version_ids' in obj:
         result['dataset_version_ids'] = parse_str_list(
             obj['dataset_version_ids'], 'job_spec_json.dataset_version_ids',
             item_max_length=64,
         )
     if 'entrypoint' in obj:
-        result['entrypoint'] = parse_str(
-            obj['entrypoint'], 'job_spec_json.entrypoint', max_length=500, allow_blank=True,
+        result['entrypoint'] = validate_entrypoint(
+            obj['entrypoint'], 'job_spec_json.entrypoint', allow_blank=True,
         )
     if 'args' in obj:
         result['args'] = parse_str_list(obj['args'], 'job_spec_json.args', item_max_length=2048)

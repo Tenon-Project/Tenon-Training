@@ -4,9 +4,8 @@
     class="training-pipeline-editor pa-0"
     :class="`training-pipeline-editor--mobile-tab-${mobileTab}`"
   >
-    <div v-if="loading && !pipeline" class="training-pipeline-editor__loading" role="status">
-      <v-progress-circular indeterminate color="primary" />
-      <span>{{ t('training_core.pipelines.editor.loading') }}</span>
+    <div v-if="loading && !pipeline" class="training-pipeline-editor__loading pa-4" role="status">
+      <v-skeleton-loader type="heading, divider, image" class="w-100" />
     </div>
 
     <section v-else-if="loadError" class="training-pipeline-editor__state">
@@ -73,9 +72,14 @@
       <v-alert v-if="actionError" type="error" variant="tonal" density="compact" closable class="mb-4" @click:close="actionError = ''">
         {{ actionError }}
       </v-alert>
-      <v-alert v-if="referencesWarning || supportingDataWarning" type="warning" variant="tonal" density="compact" class="mb-4">
+      <v-alert v-if="referencesWarning || supportingDataWarning" type="warning" variant="tonal" density="compact" class="mb-4" data-test="pipeline-references-warning">
         <div class="d-flex align-center justify-space-between flex-wrap ga-3">
-          <span>{{ t('training_core.pipelines.editor.referencesLoadWarning') }}</span>
+          <div>
+            <div>{{ t('training_core.pipelines.editor.referencesLoadWarning') }}</div>
+            <div v-if="failedReferenceSummary" class="text-caption mt-1">
+              {{ t('training_core.pipelines.editor.referencesLoadDetail', '以下辅助数据加载失败：{items}', { items: failedReferenceSummary }) }}
+            </div>
+          </div>
           <v-btn variant="text" color="warning" :loading="retryingSupportingData" @click="retrySupportingData">
             {{ t('training_core.common.actions.retry') }}
           </v-btn>
@@ -112,7 +116,6 @@
             :contracts="contracts"
             :input-sources="selectedInputSources"
             :environment-options="environmentOptions"
-            :code-snapshot-options="codeSnapshotOptions"
             :dataset-options="datasetOptions"
             :secret-options="secretOptions"
             :gpu-vendors="gpuVendors"
@@ -212,7 +215,6 @@ import { sameUuid as canonicalSameId } from './utils/uuid.ts'
 import { formatDateTime } from './composables/useFormatting.ts'
 import {
   parsePipelineCapacity,
-  parsePipelineCodeSnapshotList,
   parsePipelineDatasetVersionList,
   parsePipelinePresetList,
   parsePipelinePresetVersionList,
@@ -262,7 +264,7 @@ const { t } = useTrainingI18n()
 const { apiCall, confirm, hasPermission, showSuccess } = useTrainingApi()
 
 const editorResource = usePipelineEditorResource(apiCall, () => props.pipelineId)
-const { pipeline, error: loadError } = editorResource
+const { pipeline, error: loadError, errorDetail: loadErrorDetail } = editorResource
 const projectName = ref('')
 const draftName = ref('')
 const draftDescription = ref('')
@@ -279,11 +281,30 @@ const running = ref(false)
 const loadErrorMessage = computed(() => {
   if (loadError.value === 'forbidden') return t('training_core.pipelines.editor.pipelineForbidden')
   if (loadError.value === 'notFound') return t('training_core.pipelines.editor.pipelineNotFound')
+  if (loadError.value === 'contract') {
+    const hint = t('training_core.pipelines.contractMismatchHint', '请联系管理员检查训练插件前后端版本是否一致。')
+    return loadErrorDetail.value ? `${loadErrorDetail.value}（${hint}）` : hint
+  }
   return t('training_core.pipelines.detailLoadFailed')
 })
 const actionError = ref('')
 const referencesWarning = ref(false)
 const supportingDataWarning = ref(false)
+const failedReferenceKinds = ref<string[]>([])
+const failedSupportingKinds = ref<string[]>([])
+const failedReferenceSummary = computed(() => {
+  const keys = Array.from(new Set([...failedReferenceKinds.value, ...failedSupportingKinds.value]))
+  if (!keys.length) return ''
+  const labels: Record<string, string> = {
+    conditionals: t('training_core.pipelines.editor.referenceKinds.conditionals', '条件分支配置'),
+    contracts: t('training_core.pipelines.editor.referenceKinds.contracts', '步骤数据契约'),
+    envPresets: t('training_core.pipelines.editor.referenceKinds.envPresets', '环境预设'),
+    datasets: t('training_core.pipelines.editor.referenceKinds.datasets', '数据集版本'),
+    secrets: t('training_core.pipelines.editor.referenceKinds.secrets', '密钥引用'),
+    capacity: t('training_core.pipelines.editor.referenceKinds.capacity', '集群容量'),
+  }
+  return keys.map(key => labels[key] || key).join('、')
+})
 const retryingSupportingData = ref(false)
 const loadingReferences = ref(false)
 const loadingCapacity = ref(false)
@@ -296,7 +317,6 @@ const draftValidation = usePipelineDraftValidation(apiCall, () => (
 const { errors: serverValidationErrors, warnings: serverValidationWarnings } = draftValidation
 
 const environmentOptions = ref<PipelineEditorOption[]>([])
-const codeSnapshotOptions = ref<PipelineEditorOption[]>([])
 const datasetOptions = ref<PipelineEditorOption[]>([])
 const secretOptions = ref<PipelineEditorOption[]>([])
 const gpuVendors = ref<PipelineEditorOption[]>([])
@@ -328,7 +348,6 @@ const draftReadyToRun = computed(() => Boolean(
     const gpu = spec.gpu_request
     return Boolean(
       spec.env_preset_version_id
-      && spec.code_snapshot_id
       && spec.entrypoint
       && gpu
       && typeof gpu === 'object'
@@ -423,7 +442,6 @@ const validationWarnings = computed(() => {
     const spec = step.job_spec_json as PipelineJobSpec
     const missing: string[] = []
     if (!spec.env_preset_version_id) missing.push(t('training_core.pipelines.editor.environment'))
-    if (!spec.code_snapshot_id) missing.push(t('training_core.pipelines.editor.codeSnapshot'))
     if (!spec.entrypoint) missing.push(t('training_core.pipelines.editor.entrypoint'))
     if (!spec.gpu_request || !spec.gpu_request.vendor) missing.push(t('training_core.pipelines.editor.resourceConfig'))
     if (missing.length) {
@@ -462,7 +480,6 @@ function formatValidationIssue(issue: PipelineValidationIssue): string {
     case 'step_incomplete': {
       const labels: Record<string, string> = {
         environment: t('training_core.pipelines.editor.environment'),
-        code_snapshot: t('training_core.pipelines.editor.codeSnapshot'),
         entrypoint: t('training_core.pipelines.editor.entrypoint'),
         gpu: t('training_core.pipelines.editor.resourceConfig'),
       }
@@ -511,8 +528,13 @@ async function loadConditionals(pipelineId: string): Promise<void> {
   try {
     const response = await apiCall<unknown>(client => client.get(trainingEndpoints.pipelines.conditionals(pipelineId)), { silent: true })
     conditionals.value = parsePipelineConditionals(response)
+    failedSupportingKinds.value = failedSupportingKinds.value.filter(k => k !== 'conditionals')
+    supportingDataWarning.value = failedSupportingKinds.value.length > 0
   } catch {
     conditionals.value = []
+    if (!failedSupportingKinds.value.includes('conditionals')) {
+      failedSupportingKinds.value = [...failedSupportingKinds.value, 'conditionals']
+    }
     supportingDataWarning.value = true
   }
 }
@@ -522,8 +544,13 @@ async function loadContracts(stepId: string): Promise<void> {
   try {
     const response = await apiCall<unknown>(client => client.get(trainingEndpoints.pipelines.contracts(pipeline.value?.pipeline_id || '', stepId)), { silent: true })
     contracts.value = parsePipelineContracts(response)
+    failedSupportingKinds.value = failedSupportingKinds.value.filter(k => k !== 'contracts')
+    supportingDataWarning.value = failedSupportingKinds.value.length > 0
   } catch {
     contracts.value = []
+    if (!failedSupportingKinds.value.includes('contracts')) {
+      failedSupportingKinds.value = [...failedSupportingKinds.value, 'contracts']
+    }
     supportingDataWarning.value = true
   }
 }
@@ -539,23 +566,25 @@ async function loadReferences(projectId: string): Promise<void> {
   loadingReferences.value = true
   loadingCapacity.value = true
   referencesWarning.value = false
-  const [presetResponse, datasetResponse, snapshotResponse, secretResponse, capacityResponse] = await Promise.all([
+  failedReferenceKinds.value = []
+  const failedKinds = new Set<string>()
+  const [presetResponse, datasetResponse, secretResponse, capacityResponse] = await Promise.all([
     apiCall<unknown>(client => client.get(trainingEndpoints.projects.envPresets(projectId)), { silent: true }).catch(() => null),
     loadProjectDatasetReferences(apiCall, projectId, () => serial === referenceRequestSerial).catch(() => null),
-    apiCall<unknown>(client => client.get(trainingEndpoints.code.snapshots(projectId)), { silent: true }).catch(() => null),
     apiCall<unknown>(client => client.get(trainingEndpoints.projects.secrets(projectId)), { silent: true }).catch(() => null),
     apiCall<unknown>(client => client.get(trainingEndpoints.clusterCapacity.get()), { silent: true }).catch(() => null),
   ])
   if (serial !== referenceRequestSerial) return
-  if (!presetResponse || !datasetResponse || !snapshotResponse || !secretResponse || !capacityResponse) {
-    referencesWarning.value = true
-  }
+  if (!presetResponse) failedKinds.add('envPresets')
+  if (!datasetResponse) failedKinds.add('datasets')
+  if (!secretResponse) failedKinds.add('secrets')
+  if (!capacityResponse) failedKinds.add('capacity')
   try {
     const presets = parsePipelinePresetList(presetResponse)
     const versionGroups = await Promise.all(presets.map(async preset => {
       const response = await apiCall<unknown>(client => client.get(trainingEndpoints.projects.envPresetVersions(projectId, preset.id)), { silent: true }).catch(() => null)
       if (!response) {
-        referencesWarning.value = true
+        failedKinds.add('envPresets')
         return []
       }
       return parsePipelinePresetVersionList(response, preset)
@@ -564,7 +593,7 @@ async function loadReferences(projectId: string): Promise<void> {
     environmentOptions.value = versionGroups.flat()
   } catch {
     environmentOptions.value = []
-    referencesWarning.value = true
+    failedKinds.add('envPresets')
   }
   try {
     if (!datasetResponse) throw new Error('Dataset references unavailable')
@@ -574,19 +603,13 @@ async function loadReferences(projectId: string): Promise<void> {
     datasetOptions.value = versionGroups.flat()
   } catch {
     datasetOptions.value = []
-    referencesWarning.value = true
-  }
-  try {
-    codeSnapshotOptions.value = snapshotResponse ? parsePipelineCodeSnapshotList(snapshotResponse) : []
-  } catch {
-    codeSnapshotOptions.value = []
-    referencesWarning.value = true
+    failedKinds.add('datasets')
   }
   try {
     secretOptions.value = secretResponse ? parsePipelineSecretList(secretResponse) : []
   } catch {
     secretOptions.value = []
-    referencesWarning.value = true
+    failedKinds.add('secrets')
   }
   try {
     const capacity = capacityResponse ? parsePipelineCapacity(capacityResponse) : null
@@ -599,8 +622,10 @@ async function loadReferences(projectId: string): Promise<void> {
   } catch {
     gpuVendors.value = []
     gpuMaximum.value = 1
-    referencesWarning.value = true
+    failedKinds.add('capacity')
   }
+  failedReferenceKinds.value = Array.from(failedKinds)
+  referencesWarning.value = failedReferenceKinds.value.length > 0
   loadingReferences.value = false
   loadingCapacity.value = false
 }
@@ -610,6 +635,8 @@ async function retrySupportingData(): Promise<void> {
   retryingSupportingData.value = true
   referencesWarning.value = false
   supportingDataWarning.value = false
+  failedReferenceKinds.value = []
+  failedSupportingKinds.value = []
   try {
     await Promise.all([
       loadConditionals(pipeline.value.pipeline_id),

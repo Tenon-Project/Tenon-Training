@@ -20,7 +20,7 @@ def load_test_module(name: str) -> ModuleType:
     """加载 ``tests/<name>.py`` 并缓存，重复调用返回同一模块对象。
 
     Args:
-        name: 不含 ``.py`` 的模块文件名，例如 ``test_code_snapshot_browser``。
+        name: 不含 ``.py`` 的模块文件名，例如 ``test_code_delivery``。
 
     Returns:
         已执行的测试模块对象。

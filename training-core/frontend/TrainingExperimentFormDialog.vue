@@ -65,48 +65,6 @@
           />
         </div>
 
-        <section
-          v-if="projectRepositories.length > 0"
-          class="training-experiment-form__code-ref"
-          data-test="training-experiment-code-source"
-        >
-          <div class="training-experiment-form__code-ref-header">
-            <div class="training-experiment-form__code-ref-title">
-              <v-icon icon="mdi-source-branch" size="16" color="primary" />
-              <span>{{ t('training_core.experimentForm.codeRef.title', '关联项目代码镜像') }}</span>
-            </div>
-            <v-switch
-              v-model="linkCodeReference"
-              density="compact"
-              color="primary"
-              hide-details
-              :disabled="submitting"
-              :aria-label="t('training_core.experimentForm.codeRef.toggle', '自动关联项目代码')"
-              @update:model-value="onToggleCodeReference"
-            />
-          </div>
-          <div v-if="linkCodeReference" class="training-experiment-form__code-ref-body">
-            <div class="training-experiment-form__code-ref-repo">
-              <span class="training-experiment-form__code-ref-repo-name">{{ selectedRepository?.name || '' }}</span>
-              <code v-if="selectedRepository?.repo_url" class="training-experiment-form__code-ref-url">{{ selectedRepository.repo_url }}</code>
-            </div>
-            <v-select
-              v-if="commitOptions.length > 0"
-              :model-value="form.git_commit_sha || ''"
-              :items="commitOptions"
-              item-title="title"
-              item-value="value"
-              density="compact"
-              variant="outlined"
-              hide-details="auto"
-              :loading="loadingCommits"
-              :disabled="submitting"
-              :label="t('training_core.experimentForm.codeRef.commitLabel', '基线提交')"
-              data-test="training-experiment-code-commit"
-              @update:model-value="updateField('git_commit_sha', $event)"
-            />
-          </div>
-        </section>
       </v-card-text>
 
       <v-divider />
@@ -141,8 +99,6 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useTrainingApi } from './composables/useTrainingApi.ts'
-import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 
 interface TrainingExperimentFormModel {
@@ -150,20 +106,6 @@ interface TrainingExperimentFormModel {
   description: string
   git_repo?: string
   git_commit_sha?: string
-}
-
-interface ProjectCodeRepoItem {
-  id: string
-  name?: string
-  repo_url?: string
-  default_branch?: string
-  is_managed?: boolean
-}
-
-interface ProjectCommitItem {
-  sha?: string
-  short_sha?: string
-  message?: string
 }
 
 const props = defineProps<{
@@ -180,7 +122,6 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useTrainingI18n()
-const { apiCall } = useTrainingApi()
 const form = computed(() => props.form)
 const touched = ref<Record<'name' | 'description' | 'git_repo' | 'git_commit_sha', boolean>>({
   name: false,
@@ -188,28 +129,6 @@ const touched = ref<Record<'name' | 'description' | 'git_repo' | 'git_commit_sha
   git_repo: false,
   git_commit_sha: false,
 })
-const projectRepositories = ref<ProjectCodeRepoItem[]>([])
-const recentCommits = ref<ProjectCommitItem[]>([])
-const loadingCommits = ref(false)
-const linkCodeReference = ref(true)
-
-const selectedRepository = computed<ProjectCodeRepoItem | null>(() => {
-  if (projectRepositories.value.length === 0) return null
-  return projectRepositories.value.find((item) => item.is_managed) || projectRepositories.value[0] || null
-})
-
-const commitOptions = computed(() => recentCommits.value
-  .filter((item) => typeof item.sha === 'string' && item.sha.trim().length > 0)
-  .map((item) => {
-    const sha = String(item.sha).trim()
-    const shortSha = (item.short_sha || sha.slice(0, 7)).trim()
-    const summary = String(item.message || '').split('\n')[0]?.trim() || ''
-    return {
-      title: summary ? `${shortSha} · ${summary}` : shortSha,
-      value: sha,
-    }
-  }))
-
 const nameError = computed(() => {
   if (!form.value.name?.trim()) return t('training_core.experimentForm.validation.nameRequired', '实验名称必填')
   return ''
@@ -225,71 +144,7 @@ watch(() => props.modelValue, (open) => {
     git_repo: false,
     git_commit_sha: false,
   }
-  linkCodeReference.value = true
-  void loadProjectCodeContext()
 }, { immediate: true })
-
-async function loadProjectCodeContext(): Promise<void> {
-  const pid = (props.projectId || '').trim()
-  if (!pid) {
-    projectRepositories.value = []
-    recentCommits.value = []
-    return
-  }
-  try {
-    const resp = await apiCall<{ list?: ProjectCodeRepoItem[] }>(
-      c => c.get<{ list?: ProjectCodeRepoItem[] }>(trainingEndpoints.code.repositories(pid)),
-      { silent: true },
-    )
-    const repos = Array.isArray(resp?.list) ? resp.list : []
-    projectRepositories.value = repos
-    const repo = repos.find((item) => item.is_managed) || repos[0] || null
-    if (!repo?.id) {
-      recentCommits.value = []
-      return
-    }
-    loadingCommits.value = true
-    const commitResp = await apiCall<{ list?: ProjectCommitItem[] }>(
-      c => c.get<{ list?: ProjectCommitItem[] }>(
-        trainingEndpoints.code.commits(repo.id, pid, { branch: repo.default_branch || 'main', limit: 10 }),
-      ),
-      { silent: true },
-    )
-    const commits = Array.isArray(commitResp?.list) ? commitResp.list : []
-    recentCommits.value = commits
-    if (linkCodeReference.value && props.modelValue) {
-      applyCodeReference(repo, commits[0]?.sha || '')
-    }
-  } catch {
-    projectRepositories.value = []
-    recentCommits.value = []
-  } finally {
-    loadingCommits.value = false
-  }
-}
-
-function applyCodeReference(repo: ProjectCodeRepoItem | null, commitSha: string): void {
-  if (!repo) return
-  emit('update:form', {
-    ...form.value,
-    git_repo: (repo.repo_url || repo.name || '').trim(),
-    git_commit_sha: commitSha.trim(),
-  })
-}
-
-function onToggleCodeReference(enabled: unknown): void {
-  const active = Boolean(enabled)
-  linkCodeReference.value = active
-  if (!active) {
-    emit('update:form', {
-      ...form.value,
-      git_repo: '',
-      git_commit_sha: '',
-    })
-    return
-  }
-  applyCodeReference(selectedRepository.value, recentCommits.value[0]?.sha || '')
-}
 
 /** 将输入组件回传值规范化为字符串。 */
 function normalizeValue(value: unknown): string {
@@ -387,57 +242,6 @@ function submit(): void {
   flex-direction: column;
   gap: 14px;
   padding: 16px 18px;
-}
-
-.training-experiment-form__code-ref {
-  display: grid;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: var(--sm-radius, 8px);
-  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
-  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 22%, rgb(var(--v-theme-surface)));
-}
-
-.training-experiment-form__code-ref-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.training-experiment-form__code-ref-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
-  color: rgba(var(--v-theme-on-surface), 0.88);
-}
-
-.training-experiment-form__code-ref-body {
-  display: grid;
-  gap: 10px;
-}
-
-.training-experiment-form__code-ref-repo {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.training-experiment-form__code-ref-repo-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: rgb(var(--v-theme-on-surface));
-}
-
-.training-experiment-form__code-ref-url {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
-  color: rgba(var(--v-theme-on-surface), 0.62);
-  overflow-wrap: anywhere;
 }
 
 .training-experiment-form__field {

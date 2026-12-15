@@ -1,13 +1,14 @@
 import { ref } from 'vue'
 import { trainingApiErrorStatus, type useTrainingApi } from './useTrainingApi.ts'
 import { trainingEndpoints } from './trainingEndpoints.ts'
-import { parsePipelineDetail } from './pipelineParsers.ts'
+import { isPipelineContractError, parsePipelineDetail } from './pipelineParsers.ts'
 import { sameUuid } from '../utils/uuid.ts'
 import type { PipelineDetail } from '../types/pipeline.ts'
 
 export function usePipelineEditorResource(apiCall: ReturnType<typeof useTrainingApi>['apiCall'], getId: () => string) {
   const pipeline = ref<PipelineDetail | null>(null)
-  const error = ref<'forbidden' | 'notFound' | 'failed' | null>(null)
+  const error = ref<'forbidden' | 'notFound' | 'contract' | 'failed' | null>(null)
+  const errorDetail = ref('')
   const pending = ref(false)
   let serial = 0
   let controller: AbortController | null = null
@@ -17,7 +18,7 @@ export function usePipelineEditorResource(apiCall: ReturnType<typeof useTraining
     serial++
     controller?.abort(); controller = null
     if (timeout !== null) clearTimeout(timeout)
-    timeout = null; pending.value = false; pipeline.value = null; error.value = null
+    timeout = null; pending.value = false; pipeline.value = null; error.value = null; errorDetail.value = ''
   }
   async function load(): Promise<PipelineDetail | null> {
     const id = getId()
@@ -40,7 +41,16 @@ export function usePipelineEditorResource(apiCall: ReturnType<typeof useTraining
     } catch (reason: unknown) {
       if (current()) {
         const status = trainingApiErrorStatus(reason)
-        error.value = status === 403 ? 'forbidden' : status === 404 ? 'notFound' : 'failed'
+        if (status === 403) {
+          error.value = 'forbidden'
+        } else if (status === 404) {
+          error.value = 'notFound'
+        } else if (isPipelineContractError(reason)) {
+          error.value = 'contract'
+          errorDetail.value = reason.message
+        } else {
+          error.value = 'failed'
+        }
       }
       return null
     } finally {
@@ -50,5 +60,5 @@ export function usePipelineEditorResource(apiCall: ReturnType<typeof useTraining
       }
     }
   }
-  return { pipeline, error, pending, load, clear }
+  return { pipeline, error, errorDetail, pending, load, clear }
 }

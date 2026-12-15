@@ -103,7 +103,69 @@ def list_resource_pool_assignment_options(
     return _parse_options(raw)
 
 
+_GPU_READ_PERMISSION = 'training.scheduler.capacity.read'
+_DEVICE_FIELDS = frozenset({'vendor', 'model', 'memory_gb'})
+
+
+@dataclass(frozen=True, slots=True)
+class GpuDeviceSpecOption:
+    """调用者可见 GPU 设备的（厂商, 型号, 单卡显存）最小摘要。
+
+    用于 HPO 模板缺省 vendor 时按设备摘要补全，不暴露节点、设备 UUID 或容量明细。
+    """
+
+    vendor: str
+    model: str
+    memory_gb: float
+
+
+def list_gpu_device_specs(
+    actor: ActorContext,
+    *,
+    project_pool_slug: str = '',
+) -> tuple[GpuDeviceSpecOption, ...]:
+    """读取 GPU 设备的去重 (vendor, model) 规格摘要。
+
+    仅 HPO trial 派发路径进入。数据源与派发载荷对齐（job_query 注入
+    ``default_resource_pool_slug`` 的同一口径）：项目默认资源池 slug 非空时
+    收窄到池内节点，为空时取全部在线设备。数据源走调度器服务身份容量读
+    （不查询最终用户可见性端口），worker tick 等无最终用户身份的上下文
+    可调用；权限边界为 ``training.scheduler.capacity.read``。
+    """
+    payload = {
+        'user_id': int(actor.user_id),
+        'username': str(actor.username or ''),
+        'is_superuser': bool(actor.is_superuser),
+        'permissions': (_GPU_READ_PERMISSION,),
+    }
+    try:
+        from ..scheduler.services.plugin_apis_v3 import api_project_pool_gpu_specs
+        raw = api_project_pool_gpu_specs(payload, pool_slug=project_pool_slug or '')
+    except (PermissionError, RuntimeError, ValueError) as exc:
+        raise UpstreamUnavailable('GPU 设备清单暂不可用') from exc
+    options: list[GpuDeviceSpecOption] = []
+    seen: set[tuple[str, str]] = set()
+    if not isinstance(raw, (tuple, list)):
+        raise ValidationError('Scheduler GPU 库存返回类型无效')
+    for device in raw:
+        data = asdict(device) if is_dataclass(device) else (dict(device) if isinstance(device, Mapping) else None)
+        if data is None or not set(data) >= _DEVICE_FIELDS:
+            raise ValidationError('Scheduler GPU 库存设备字段无效')
+        vendor = str(data['vendor']).strip()
+        model = str(data['model']).strip()
+        memory = data['memory_gb']
+        if not vendor or type(memory) not in {int, float} or memory < 0:
+            continue
+        if (vendor, model) in seen:
+            continue
+        seen.add((vendor, model))
+        options.append(GpuDeviceSpecOption(vendor=vendor, model=model, memory_gb=float(memory)))
+    return tuple(sorted(options, key=lambda item: (item.vendor.casefold(), item.model.casefold())))
+
+
 __all__ = (
     'ResourcePoolAssignmentOption',
+    'GpuDeviceSpecOption',
     'list_resource_pool_assignment_options',
+    'list_gpu_device_specs',
 )

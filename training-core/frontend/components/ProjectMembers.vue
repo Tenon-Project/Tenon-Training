@@ -247,13 +247,14 @@
               multiple
               chips
               closable-chips
+              hide-selected
+              no-filter
               :placeholder="t('training_core.projectMembers.addDialog.searchPlaceholder', '点击选择或输入用户名 / 邮箱搜索')"
               :no-data-text="searching ? t('training_core.common.loading', '加载中...') : t('training_core.projectMembers.addDialog.noCandidates', '暂无可添加的用户')"
               density="compact"
               variant="outlined"
               hide-details="auto"
               required
-              no-filter
               :clearable="addForm.users.length > 0"
             >
               <template #item="{ props: itemProps, item }">
@@ -564,6 +565,9 @@ function onSearch(q: string | null): void {
     return user.username.trim().toLowerCase() === normalizedQuery
       || user.label.trim().toLowerCase() === normalizedQuery
   })) return
+  searchRequestSequence += 1
+  searchResults.value = []
+  searching.value = true
   searchTimer = setTimeout(() => { void loadMemberCandidates(query) }, 300)
 }
 
@@ -832,7 +836,7 @@ watch(addDialog, (opened) => {
 }
 
 .project-members__row {
-  transition: background-color 0.14s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-members__row:hover {
@@ -895,7 +899,7 @@ watch(addDialog, (opened) => {
   font-weight: 600;
   letter-spacing: 0;
   line-height: 1.2;
-  transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-members__role-select:hover :deep(.v-field:not(.v-field--disabled)) {
@@ -977,7 +981,7 @@ watch(addDialog, (opened) => {
 
 .project-members__remove-btn {
   opacity: 0.78;
-  transition: opacity 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-members__row:hover .project-members__remove-btn,
@@ -1215,7 +1219,7 @@ watch(addDialog, (opened) => {
   color: rgb(var(--v-theme-on-surface));
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-members__role-card:hover {

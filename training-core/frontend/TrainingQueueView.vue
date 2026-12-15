@@ -414,6 +414,8 @@
             <v-text-field
               v-if="pendingAction === 'priority'"
               v-model.number="pendingPriority"
+              min="-1000"
+              max="1000"
               type="number"
               step="1"
               :label="t('training_core.queue.fields.priority', '优先级')"
@@ -1121,8 +1123,8 @@ async function confirmAction() {
   const action = pendingAction.value
   if (!item || !action || actionSubmitting.value || !canManageQueue.value) return
   const priority = Number(pendingPriority.value)
-  if (action === 'priority' && !Number.isFinite(priority)) {
-    priorityError.value = t('training_core.queue.messages.invalidPriority', '优先级必须是数字')
+  if (action === 'priority' && (!String(pendingPriority.value ?? '').trim() || !Number.isInteger(priority) || Math.abs(priority) > 1000)) {
+    priorityError.value = t('training_core.queue.messages.invalidPriority', '优先级必须是 -1000 到 1000 之间的整数')
     return
   }
   actionSubmitting.value = true
@@ -1130,13 +1132,13 @@ async function confirmAction() {
   try {
     if (action === 'priority') {
       const payload: QueuePriorityPayload = { priority }
-      await apiCall(client => client.post(trainingEndpoints.queue.priority(jobKey(item)), payload))
+      if (await apiCall(client => client.post(trainingEndpoints.queue.priority(jobKey(item)), payload)) == null) return
       showSuccess(t('training_core.queue.messages.priorityUpdated', '优先级已更新'))
     } else if (action === 'requeue') {
-      await apiCall(client => client.post(trainingEndpoints.queue.requeue(jobKey(item)), {}))
+      if (await apiCall(client => client.post(trainingEndpoints.queue.requeue(jobKey(item)), {})) == null) return
       showSuccess(t('training_core.queue.messages.requeued', '队列条目已重新入队'))
     } else {
-      await apiCall(client => client.post(trainingEndpoints.queue.cancel(jobKey(item)), {}))
+      if (await apiCall(client => client.post(trainingEndpoints.queue.cancel(jobKey(item)), {})) == null) return
       showSuccess(t('training_core.queue.messages.cancelled', '队列条目已取消'))
     }
     completed = true
@@ -1332,7 +1334,7 @@ onBeforeUnmount(() => {
 }
 
 .training-queue-view__table :deep(tbody tr) {
-  transition: background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-queue-view__table :deep(tbody tr:hover) {
@@ -1499,7 +1501,7 @@ onBeforeUnmount(() => {
 
 .training-queue-view__mobile-card {
   cursor: pointer;
-  transition: border-color 120ms ease, box-shadow 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-queue-view__mobile-card:hover,

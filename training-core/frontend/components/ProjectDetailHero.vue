@@ -173,7 +173,7 @@ const memberTotal = computed(() => props.memberReadState === 'available' && prop
   color: rgba(var(--v-theme-on-surface), 0.62);
   font: inherit;
   cursor: pointer;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-detail-hero__crumb-link:hover {

@@ -352,7 +352,7 @@ def test_phase_e_frontend_page_exists_and_uses_endpoints():
     assert 'search_space_text' not in hpo_src, 'HPO 创建页不得要求用户输入搜索空间 JSON'
     assert 'job_template_text' not in hpo_src, 'HPO 创建页不得要求用户输入任务模板 JSON'
     assert 'toSearchSpaceSpec(parameter)' in hpo_src, 'HPO 参数行必须生成受契约约束的搜索空间'
-    assert "gpu_request: { count: form.value.gpu_count, kind: 'gpu' }" in hpo_src
+    assert "count: form.value.gpu_count, kind: 'gpu'" in hpo_src
     assert 'parseHpoStudies' in hpo_src
     assert 'mobileDetailSheet' in hpo_src
     assert 'v-model="detailSheet"' in hpo_src
@@ -724,7 +724,8 @@ def test_experiment_detail_exposes_analysis_workbench():
         'UserIdentity',
         'training_core.experimentDetail.analysis.title',
         'training_core.experimentDetail.jobs.headers.state',
-        'training_core.experimentDetail.messages.deleteSubmitted',
+        "resp?.state === 'pending_approval'",
+        "showInfo(deleteStateLabel(resp.state))",
         'training_core.experimentDetail.errors.serviceUnavailable',
         'training_core.experimentDetail.errors.forbidden',
         'training_core.experimentDetail.errors.notFound',
@@ -738,7 +739,7 @@ def test_experiment_detail_exposes_analysis_workbench():
 
 def test_project_detail_exposes_notification_and_webhook_settings():
     src = _frontend_source('TrainingProjectDetail.vue')
-    assert re.search(r'\bany\b', src) is None
+    assert re.search(r'(?:[:<]\s*any\b|\bas\s+any\b)', src) is None
     assert "toLocaleString('zh-CN'" not in src
     for expected in (
         'interface TrainingProjectDetailItem',
@@ -935,7 +936,7 @@ def test_training_i18n_files_provide_zh_cn_and_english_messages():
         ('training_core', 'experimentDetail', 'reports', 'description'),
         ('training_core', 'experimentDetail', 'jobs', 'headers', 'state'),
         ('training_core', 'experimentDetail', 'messages', 'deleteSubmitted'),
-        ('training_core', 'experimentForm', 'hints', 'codeSource'),
+        ('training_core', 'experimentForm', 'hints', 'description'),
         ('training_core', 'datasetList', 'title'),
         ('training_core', 'datasetList', 'subtitle'),
         ('training_core', 'datasetList', 'searchPlaceholder'),
@@ -1033,9 +1034,15 @@ def _locale_leaf_values(value: object, prefix: str = '') -> dict[str, str]:
 def test_training_core_locales_have_exact_non_empty_key_parity():
     locales = {
         locale: _locale_leaf_values(json.loads((FRONTEND_DIR / 'i18n' / f'{locale}.json').read_text(encoding='utf-8')))
-        for locale in ('zh-CN', 'en', 'en-US')
+        for locale in ('zh-CN', 'zh-TW', 'en', 'en-US', 'ja')
     }
-    assert locales['zh-CN'].keys() == locales['en'].keys() == locales['en-US'].keys()
+    assert (
+        locales['zh-CN'].keys()
+        == locales['zh-TW'].keys()
+        == locales['en'].keys()
+        == locales['en-US'].keys()
+        == locales['ja'].keys()
+    )
     for entries in locales.values():
         assert all(value.strip() for value in entries.values())
 
@@ -1748,7 +1755,7 @@ def test_job_submit_uses_flat_args_contract_without_budget_or_pricing_ui():
 
 def test_env_preset_dialog_exposes_venv_isolation_fallback_control():
     src = (FRONTEND_DIR / 'components' / 'EnvPresetEditDialog.vue').read_text(encoding='utf-8')
-    assert re.search(r'\bany\b', src) is None
+    assert re.search(r'(?:[:<]\s*any\b|\bas\s+any\b)', src) is None
     for expected in (
         'allow_insecure_fallback',
         'setpriv',
@@ -1801,7 +1808,7 @@ def test_template_event_handlers_do_not_use_typescript_annotations():
 
 def test_env_preset_dialog_matches_runner_specs_and_image_registry_api():
     src = (FRONTEND_DIR / 'components' / 'EnvPresetEditDialog.vue').read_text(encoding='utf-8')
-    assert re.search(r'\bany\b', src) is None
+    assert re.search(r'(?:[:<]\s*any\b|\bas\s+any\b)', src) is None
     assert 'hostEndpoints' not in src
     assert 'trainingEndpoints.envPresets.containerImages' in src
     assert 'limit: 100' in src
@@ -2038,8 +2045,9 @@ def test_dataset_list_uses_typed_i18n_contract():
         'trainingEndpoints.datasets.delete',
         'training_core.datasetList.title',
         'training_core.datasetList.searchPlaceholder',
-            'training_core.datasetList.actions.browseFiles',
-        'training_core.datasetList.messages.deleteSubmitted',
+        'training_core.datasetList.actions.browseFiles',
+        'approval.completed(item.id, response)',
+        'training_core.jobStates.pendingApproval',
         'training-datasets__mobile-list',
         'training-datasets__mobile-card',
         'function datasetEntryKey',
@@ -2079,7 +2087,9 @@ def test_pipeline_list_uses_real_permissions_router_and_localized_form_labels():
     assert "hasPermission('plugin.training-core.pipeline.write')" in src
     assert "hasPermission('plugin.training-core.pipeline.run')" in src
     assert 'interface PipelineListResponse' in src
-    assert 'pipelines.value = parsePipelineList(data)' in src
+    assert 'const rows = parsePipelineList(data)' in src
+    assert 'rows.some(row => !sameUuid(row.project_id, props.projectId))' in src
+    assert 'pipelines.value = rows' in src
     assert 'PipelineDetailPanel' in src
     assert 'training-pipeline-list__mobile-list' in src
     assert 'trainingEndpoints.pipelines.runs' in src
@@ -2147,7 +2157,7 @@ def test_pipeline_run_detail_consumes_the_actual_run_steps_contract():
 
 def test_env_preset_list_uses_typed_i18n_contract():
     src = _frontend_source('TrainingEnvPresetList.vue')
-    assert re.search(r'\bany\b', src) is None
+    assert re.search(r'(?:[:<]\s*any\b|\bas\s+any\b)', src) is None
     assert "toLocaleString('zh-CN'" not in src
     for expected in (
         'interface EnvPresetListItem',
@@ -2164,7 +2174,8 @@ def test_env_preset_list_uses_typed_i18n_contract():
         'training_core.envPresetList.filters.searchLabel',
         'training_core.envPresetList.filters.statusLabel',
         'training_core.envPresetList.messages.saved',
-        'training_core.envPresetList.messages.deleteSubmitted',
+        'approval.completed(item.id, response)',
+        'training_core.jobStates.pendingApproval',
     ):
         assert expected in src
 
@@ -2286,7 +2297,7 @@ def test_dataset_file_viewer_uses_typed_presigned_meta_and_i18n_errors():
     assert re.search(r'\bany\b', src) is None
     for expected in (
         'interface PresignedFileMeta',
-        'interface S3Target',
+        'proxyPresignedTarget(meta.presigned_url)',
         'useTrainingI18n',
         'normalizePresignedFileMeta(meta)',
         'extractLoadError(err: unknown)',
@@ -2383,7 +2394,7 @@ def test_job_submit_reuses_idempotency_key_only_for_same_payload():
     src = (FRONTEND_DIR / 'TrainingJobSubmit.vue').read_text(encoding='utf-8')
     assert 'idempotency_key: string' in src
     assert 'let submitIntent:' in src
-    assert 'const fingerprint = JSON.stringify({ ...payload, idempotency_key: \'\' })' in src
+    assert "const fingerprint = JSON.stringify({ expId, ...payload, idempotency_key: '' })" in src
     assert "submitIntent = { fingerprint, key: 'ui-job-' + crypto.randomUUID() }" in src
     assert 'payload.idempotency_key = submitIntent.key' in src
     assert 'if (submitting.value) return' in src

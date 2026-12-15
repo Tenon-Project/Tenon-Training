@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, ref } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -8,12 +8,12 @@ import DatasetImportJobsPanel from '../../../frontend/components/DatasetImportJo
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())
 
-function render(jobs: unknown[], { canWrite = true } = {}) {
-  const get = vi.fn(async () => ({ status: 1, data: { list: jobs } }))
+function render(jobs: unknown[], { canWrite = true, get = vi.fn(async () => ({ status: 1, data: { list: jobs } })) } = {}) {
+  const projectId = ref('project-1')
   const post = vi.fn(async () => ({ status: 1, data: {} }))
   const wrapper = mount(defineComponent({
     render: () => h(components.VApp, null, {
-      default: () => h(DatasetImportJobsPanel, { projectId: 'project-1', canWrite }),
+      default: () => h(DatasetImportJobsPanel, { projectId: projectId.value, canWrite }),
     }),
   }), {
     global: {
@@ -21,10 +21,29 @@ function render(jobs: unknown[], { canWrite = true } = {}) {
       provide: { httpClient: { get, post }, pluginFrontendHost: { notify: vi.fn() } },
     },
   })
-  return { wrapper, get, post }
+  return { wrapper, get, post, projectId }
 }
 
 describe('导入任务面板', () => {
+  it('切换项目后丢弃上一项目晚到的记录', async () => {
+    const oldJob = { id: 'old', provider: 'hf', repo_id: 'org/old', state: 'completed' }
+    const newJob = { id: 'new', provider: 'hf', repo_id: 'org/new', state: 'completed' }
+    const response = (job: typeof oldJob) => ({ status: 1, data: { list: [job] } })
+    let finishOld!: (value: ReturnType<typeof response>) => void
+    const get = vi.fn().mockResolvedValue(response(newJob))
+    get.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    const { wrapper, projectId } = render([], { get })
+
+    projectId.value = 'project-2'
+    await flushPromises()
+    finishOld(response(oldJob))
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('org/new')
+    expect(wrapper.text()).not.toContain('org/old')
+    wrapper.unmount()
+  })
+
   it('列出任务的仓库、状态与进度', async () => {
     const { wrapper } = render([
       {

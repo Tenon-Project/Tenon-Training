@@ -137,6 +137,7 @@ const stubs = {
   VIcon: { template: '<i><slot /></i>' },
   VProgressCircular: { template: '<i />' },
   VProgressLinear: passThrough,
+  VSkeletonLoader: { template: '<div />' },
   VSelect: defineComponent({
     inheritAttrs: false,
     props: {
@@ -299,6 +300,7 @@ describe('TrainingUserPools', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/plugins/training-core/pools/users/7/update',
       expect.objectContaining({ total_gpu_hours_per_month: '250', gpu_cards_limit: 2 }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
   })
 
@@ -327,7 +329,7 @@ describe('TrainingUserPools', () => {
     await flushPromises()
 
     expect(confirm).toHaveBeenCalledTimes(1)
-    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/7/reset', {})
+    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/7/reset', {}, expect.objectContaining({ suppressErrorToast: true }))
   })
 
   it('batch configures only selected sections for selected unconfigured users', async () => {
@@ -357,6 +359,7 @@ describe('TrainingUserPools', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/plugins/training-core/pools/users/8/update',
       expect.objectContaining({ cpu_cores_limit: 32 }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
     const sentPayload = post.mock.calls[0][1] as Record<string, unknown>
     expect(sentPayload).not.toHaveProperty('total_gpu_hours_per_month')
@@ -384,8 +387,8 @@ describe('TrainingUserPools', () => {
     await applyBtn.trigger('click')
     await flushPromises()
 
-    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/7/update', expect.objectContaining({ total_gpu_hours_per_month: '500', gpu_cards_limit: 8 }))
-    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/8/update', expect.objectContaining({ total_gpu_hours_per_month: '500', gpu_cards_limit: 8 }))
+    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/7/update', expect.objectContaining({ total_gpu_hours_per_month: '500', gpu_cards_limit: 8 }), expect.objectContaining({ suppressErrorToast: true }))
+    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/8/update', expect.objectContaining({ total_gpu_hours_per_month: '500', gpu_cards_limit: 8 }), expect.objectContaining({ suppressErrorToast: true }))
 
     await selectAllCheckbox.setValue(true)
     await flushPromises()
@@ -394,7 +397,7 @@ describe('TrainingUserPools', () => {
     await flushPromises()
 
     expect(confirm).toHaveBeenCalledTimes(1)
-    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/7/reset', {})
+    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/pools/users/7/reset', {}, expect.objectContaining({ suppressErrorToast: true }))
     expect(post).not.toHaveBeenCalledWith('/api/plugins/training-core/pools/users/8/reset', {})
   })
 })

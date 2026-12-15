@@ -11,11 +11,12 @@ import tempfile
 import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Iterable, List, Optional, Tuple
 
 from src.plugin_sdk import Log
-from src.plugin_sdk.data import CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, NamedQueryRequest, RelationFilter
+from src.plugin_sdk.data import CreateRecord, DataFilter, DataPredicate, DataQuery, DataSort, DataTransaction, NamedQueryRequest, RelationFilter
 from src.plugin_sdk.errors import (
     PluginConflictError,
     PluginPermissionError,
@@ -24,7 +25,7 @@ from src.plugin_sdk.errors import (
 )
 
 from ..dtos import ActorContext, DatasetListSummaryDTO, DatasetUploadFileSpec, DatasetVersionDTO, DatasetVersionPageDTO
-from ..exceptions import Conflict, Forbidden, IDORError, NotFound, UpstreamUnavailable, ValidationError
+from ..exceptions import ApprovalRejected, Conflict, Forbidden, IDORError, NotFound, UpstreamUnavailable, ValidationError
 from ..repositories.datasets import DatasetRecord, DatasetRepository, stable_key
 from ..models import JobState, ProjectRole
 from ..repositories.project_management import ProjectManagementRepository
@@ -515,6 +516,7 @@ def create_dataset_version(
     total_size_bytes: int = 0,
     source_uri: Optional[str] = None,
     branch_id: Optional[str] = None,
+    before_write: Callable[[DataTransaction], None] | None = None,
 ) -> DatasetVersionDTO:
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
@@ -531,6 +533,8 @@ def create_dataset_version(
     manifest_object_key = _validate_manifest_reference(ds.project_id, manifest_object_key)
     try:
         with _data().transaction() as transaction_data:
+            if before_write is not None:
+                before_write(transaction_data)
             repository = _repository(transaction_data)
             ds = repository.get('Dataset', dataset_id)
             if ds is None:
@@ -551,7 +555,10 @@ def create_dataset_version(
                 'created_by_id': actor.user_id,
             }, write_key=stable_key('dataset-version', dataset_id, version))
             if not dsv.created:
-                raise Conflict('Dataset 版本号或 content_hash 已存在')
+                raise Conflict(
+                    f'上传内容与版本「{dsv.version}」完全相同，未创建新版本',
+                    code='training.dataset_content_exists',
+                )
             if branch_obj is not None:
                 repository.update(branch_obj, {'head_version_id': dsv.id})
             repository.emit_event(
@@ -563,7 +570,16 @@ def create_dataset_version(
                 },
             )
     except PluginConflictError as exc:
-        raise Conflict('Dataset 版本号或 content_hash 已存在') from exc
+        duplicate = _repository().first('DatasetVersion', (
+            DataFilter('dataset_id', 'eq', dataset_id),
+            DataFilter('content_hash', 'eq', content_hash),
+        ))
+        if duplicate is not None:
+            raise Conflict(
+                f'上传内容与版本「{duplicate.version}」完全相同，未创建新版本',
+                code='training.dataset_content_exists',
+            ) from exc
+        raise Conflict(f'版本号「{version}」已存在，请使用其他版本号', code='training.dataset_version_exists') from exc
     if manifest_object_key:
         _enqueue_dataset_index(dsv.id, manifest_object_key)
 
@@ -2470,7 +2486,7 @@ def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, 
     if decision.unavailable:
         return ('unavailable', {'deleted': False, 'state': 'pending_approval_unavailable', 'approval_id': decision.approval_id, 'reason': decision.reason})
     if decision.denied:
-        raise IDORError(decision.reason or '删除请求被审批拒绝')
+        raise ApprovalRejected(decision.reason or '删除请求被审批拒绝')
     if decision.status == STATUS_PENDING:
         return ('pending', {'deleted': False, 'state': 'pending_approval', 'approval_id': decision.approval_id})
     if not decision.approved:
@@ -2561,6 +2577,7 @@ def delete_dataset(actor: ActorContext, dataset_id: str, *, approval_token: str 
         token=approval_token or f'delete-dataset:{dataset_id}',
         ctx={
             'dataset_id': str(dataset_id),
+            'resource_name': ds.name,
             'project_id': str(ds.project_id),
             'actor_is_superuser': bool(actor.is_superuser),
         },
@@ -2586,6 +2603,7 @@ def delete_dataset_version(actor: ActorContext, version_id: str, *, approval_tok
         token=approval_token or f'delete-dataset-version:{version_id}',
         ctx={
             'version_id': str(version_id),
+            'resource_name': version.version,
             'dataset_id': str(version.dataset_id),
             'project_id': str(version.project_id),
             'actor_is_superuser': bool(actor.is_superuser),
@@ -3461,6 +3479,16 @@ def _branch_to_dict(branch) -> dict:
     }
 
 
+def audit_metadata_change(actor: ActorContext, project_id: str, dataset_id: str,
+                          operation: str, resource_id: str) -> None:
+    from .dataset_governance import _emit_governance_audit
+
+    _emit_governance_audit(
+        'training.dataset.metadata.changed', actor,
+        f'{operation} project={project_id} dataset={dataset_id} resource={resource_id}',
+    )
+
+
 def _tag_to_dict(tag) -> dict:
     """将 DatasetTag 实例序列化为字典。"""
     return {
@@ -3499,7 +3527,7 @@ def create_branch(
 
     返回新建分支的字典表示。
     """
-    _require_dataset_access(actor, dataset_id)
+    ds = _require_dataset_access(actor, dataset_id)
     norm_name = (name or '').strip()
     if not norm_name:
         raise ValidationError('分支名称不能为空')
@@ -3548,6 +3576,7 @@ def create_branch(
             f'renamed from "{first_branch_original_name}" to "main" (default branch)'
         )
 
+    audit_metadata_change(actor, ds.project_id, dataset_id, 'branch.create', branch.id)
     return _branch_to_dict(branch)
 
 
@@ -3605,7 +3634,7 @@ def _delete_branch_approved(actor: ActorContext, branch_id: str) -> dict:
             repository.delete(version)
         repository.delete(branch)
     _enqueue_external_import_gc(released_blob_hashes)
-
+    audit_metadata_change(actor, ds.project_id, ds.id, 'branch.delete', branch_id)
     return {'deleted': True, 'branch_id': _C.to_uuid_str(branch_id)}
 
 
@@ -3644,7 +3673,7 @@ def delete_branch(actor: ActorContext, branch_id: str, *, approval_token: str = 
         requester_user_id=actor.user_id,
         reason=f'删除分支 {branch.name}',
         token=approval_token or f'delete-branch:{branch_id}',
-        ctx={'branch_id': str(branch_id), 'dataset_id': _C.to_uuid_str(branch.dataset_id),
+        ctx={'branch_id': str(branch_id), 'dataset_id': _C.to_uuid_str(branch.dataset_id), 'resource_name': branch.name,
              'project_id': _C.to_uuid_str(ds.project_id)},
     )
     if outcome != 'approved':
@@ -3666,7 +3695,9 @@ def lock_branch(actor: ActorContext, branch_id: str, locked: bool = True) -> dic
         raise NotFound('分支不存在')
     ds = _require_dataset_access(actor, branch.dataset_id)
     _require_project_admin(actor, ds.project_id)
-    branch = _repository().update(branch, {'is_locked': bool(locked)})
+    if branch.is_locked != locked:
+        branch = _repository().update(branch, {'is_locked': bool(locked)})
+        audit_metadata_change(actor, ds.project_id, ds.id, 'branch.lock' if locked else 'branch.unlock', branch.id)
     return _branch_to_dict(branch)
 
 
@@ -3693,7 +3724,7 @@ def create_tag(
     - 校验标签名称在该 Dataset 内唯一；
     - 返回新建标签的字典表示。
     """
-    _require_dataset_access(actor, dataset_id)
+    ds = _require_dataset_access(actor, dataset_id)
     norm_name = (name or '').strip()
     if not norm_name:
         raise ValidationError('标签名称不能为空')
@@ -3712,8 +3743,9 @@ def create_tag(
         if not tag.created:
             raise Conflict(f'标签名称已存在: {norm_name}')
     except PluginConflictError as exc:
-        raise Conflict('标签创建冲突') from exc
+        raise Conflict(f'标签名称已存在: {norm_name}') from exc
 
+    audit_metadata_change(actor, ds.project_id, dataset_id, 'tag.create', tag.id)
     return _tag_to_dict(tag)
 
 
@@ -3726,7 +3758,11 @@ def _delete_tag_approved(actor: ActorContext, tag_id: str) -> dict:
             raise NotFound('标签不存在')
         if bool(tag.is_locked):
             raise Conflict('标签已锁定，无法删除')
+        ds = repository.get('Dataset', tag.dataset_id)
+        if ds is None:
+            raise NotFound('Dataset 不存在')
         repository.delete(tag)
+    audit_metadata_change(actor, ds.project_id, ds.id, 'tag.delete', tag_id)
     return {'deleted': True, 'tag_id': _C.to_uuid_str(tag_id)}
 
 
@@ -3756,7 +3792,7 @@ def delete_tag(actor: ActorContext, tag_id: str, *, approval_token: str = '') ->
         requester_user_id=actor.user_id,
         reason=f'删除标签 {tag.name}',
         token=approval_token or f'delete-tag:{tag_id}',
-        ctx={'tag_id': str(tag_id), 'dataset_id': _C.to_uuid_str(tag.dataset_id),
+        ctx={'tag_id': str(tag_id), 'dataset_id': _C.to_uuid_str(tag.dataset_id), 'resource_name': tag.name,
              'project_id': _C.to_uuid_str(ds.project_id)},
     )
     if outcome != 'approved':

@@ -34,7 +34,6 @@ function operationResult(value: unknown): WorkspaceOperationResult {
   const raw = record(value)
   const result: WorkspaceOperationResult = {}
   if (raw.job_id !== undefined) result.job_id = identity(raw.job_id)
-  if (raw.snapshot_id !== undefined) result.snapshot_id = identity(raw.snapshot_id)
   if (raw.job_state !== undefined) result.job_state = text(raw.job_state)
   if (raw.reason !== undefined) result.reason = text(raw.reason)
   if (raw.forced_with_unsaved_risk !== undefined) {

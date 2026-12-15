@@ -77,10 +77,9 @@ def _dto_to_response(
         'max_runtime_seconds': dto.max_runtime_seconds,
         'env_preset_version_id': dto.env_preset_version_id,
         'env_preset_version_label': reference_labels['env_preset_version_label'],
-        'code_snapshot_id': dto.code_snapshot_id,
-        'code_snapshot_label': reference_labels['code_snapshot_label'],
         'dataset_version_ids': list(dto.dataset_version_ids),
         'dataset_version_labels': reference_labels['dataset_version_labels'],
+        'waiting_reason': diagnosis_summary.get('waiting_reason'),
         'diagnosis_available': diagnosis_summary['diagnosis_available'],
         'diagnosis_count': diagnosis_summary['diagnosis_count'],
         'diagnosis_severity': diagnosis_summary['diagnosis_severity'],
@@ -91,7 +90,7 @@ def _dto_to_response(
         'secret_ref_labels': reference_labels['secret_ref_labels'],
         'working_dir': dto.working_dir,
         'timeout_seconds': dto.timeout_seconds,
-        'repro_bundle': dto.repro_bundle,
+        'repro_bundle': {key: value for key, value in dto.repro_bundle.items() if key != 'code_snapshot'},
         'assigned_node_uuids': list(dto.assigned_node_uuids),
         'assigned_nodes': [
             node_summaries.get(node_uuid, {'uuid': node_uuid, 'name': node_uuid, 'online': False})
@@ -119,13 +118,12 @@ def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
                 'env_preset_version_id', 'dataset_version_ids', 'entrypoint', 'args', 'env_vars', 'working_dir',
                 'gpu_request', 'node_constraint', 'priority', 'timeout_seconds', 'max_runtime_seconds',
                 'repro_bundle', 'idempotency_key', 'submitted_via', 'agent_session_id', 'secret_refs',
-                'retry_policy', 'code_snapshot_id', 'name',
+                'retry_policy', 'name',
                 'dataset_consumption_profile_id', 'outputs',
             },
             required={'env_preset_version_id', 'gpu_request', 'max_runtime_seconds', 'repro_bundle'},
         )
         env_preset_version_id = parse_str(body['env_preset_version_id'], 'env_preset_version_id', max_length=36)
-        code_snapshot_id = parse_optional_uuid(body.get('code_snapshot_id'), 'code_snapshot_id')
         dataset_version_ids = tuple(parse_uuid_list(body.get('dataset_version_ids', []), 'dataset_version_ids'))
         dataset_consumption_profile_id = parse_optional_uuid(
             body.get('dataset_consumption_profile_id'),
@@ -176,7 +174,6 @@ def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
             auto_retry_max_attempts=retry_policy['max_attempts'],
             auto_retry_backoff_seconds=retry_policy['backoff_seconds'],
             auto_retry_failure_types=tuple(retry_policy['failure_types']),
-            code_snapshot_id=code_snapshot_id,
             dataset_consumption_profile_id=dataset_consumption_profile_id,
             outputs=parse_artifact_outputs(body.get('outputs', [])),
         )
@@ -186,7 +183,7 @@ def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
             'state': result.state,
             'reserved_gpu_hours': str(result.reserved_gpu_hours),
             'estimated_gpu_hours': str(result.estimated_gpu_hours),
-            'repro_bundle': result.repro_bundle,
+            'repro_bundle': {key: value for key, value in result.repro_bundle.items() if key != 'code_snapshot'},
             'submitted_at': result.submitted_at.isoformat() if result.submitted_at else None,
             'idempotency_replay': result.idempotency_replay,
         }, status=200 if result.idempotency_replay else 201)
@@ -222,7 +219,7 @@ def retry_job(request: HttpRequest, job_id) -> JsonResponse:
             'state': result.state,
             'reserved_gpu_hours': str(result.reserved_gpu_hours),
             'estimated_gpu_hours': str(result.estimated_gpu_hours),
-            'repro_bundle': result.repro_bundle,
+            'repro_bundle': {key: value for key, value in result.repro_bundle.items() if key != 'code_snapshot'},
             'submitted_at': result.submitted_at.isoformat() if result.submitted_at else None,
             'idempotency_replay': result.idempotency_replay,
         }, status=200 if result.idempotency_replay else 201)
@@ -250,7 +247,7 @@ def clone_job(request: HttpRequest, job_id) -> JsonResponse:
             'state': result.state,
             'reserved_gpu_hours': str(result.reserved_gpu_hours),
             'estimated_gpu_hours': str(result.estimated_gpu_hours),
-            'repro_bundle': result.repro_bundle,
+            'repro_bundle': {key: value for key, value in result.repro_bundle.items() if key != 'code_snapshot'},
             'submitted_at': result.submitted_at.isoformat() if result.submitted_at else None,
             'idempotency_replay': result.idempotency_replay,
         }, status=200 if result.idempotency_replay else 201)
@@ -469,7 +466,6 @@ def _parse_resubmit_overrides(body: dict, *, allow_spec_changes: bool = False) -
         'node_constraint': parse_job_node_constraint(body['node_constraint']) if 'node_constraint' in body else None,
         'dataset_version_ids': tuple(parse_uuid_list(body.get('dataset_version_ids', []), 'dataset_version_ids')) if 'dataset_version_ids' in body else None,
         'env_preset_version_id': parse_optional_uuid(body.get('env_preset_version_id'), 'env_preset_version_id') if 'env_preset_version_id' in body else None,
-        'code_snapshot_id': parse_optional_uuid(body.get('code_snapshot_id'), 'code_snapshot_id') if 'code_snapshot_id' in body else None,
     }
     overrides.update(optional_spec)
     return {k: v for k, v in overrides.items() if v is not None}

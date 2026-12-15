@@ -183,7 +183,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
@@ -226,6 +226,8 @@ const { apiCall, confirm } = useTrainingApi()
 const configs = ref<DatasetConfigItem[]>([])
 const loading = ref(false)
 const saving = ref(false)
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
 const loadError = ref('')
 const dialogError = ref('')
 const deletingId = ref('')
@@ -301,8 +303,13 @@ function openCreateSplit(config: DatasetConfigItem): void {
 
 /** 提交配置。 */
 async function submitConfig(): Promise<void> {
+  if (saving.value || !props.canWrite || !configDialog.value) return
+  const datasetId = props.datasetId
+  const draft = JSON.stringify(configDraft.value)
+  const current = () => !disposed && props.canWrite && configDialog.value && datasetId === props.datasetId
+    && draft === JSON.stringify(configDraft.value) && !saving.value
   const result = await configFormRef.value?.validate()
-  if (result && !result.valid) return
+  if (!current() || (result && !result.valid)) return
   // 后端为 upsert 语义：同名配置直接更新默认切分。覆盖前必须显式确认，避免误覆盖既有配置。
   const existingConfig = configs.value.find(item => item.name === configDraft.value.name.trim())
   if (existingConfig) {
@@ -314,7 +321,7 @@ async function submitConfig(): Promise<void> {
       }),
       'warning',
     )
-    if (!accepted) return
+    if (!accepted || !current()) return
   }
   saving.value = true
   dialogError.value = ''
@@ -326,6 +333,7 @@ async function submitConfig(): Promise<void> {
       }),
       { silent: true },
     )
+    if (disposed || datasetId !== props.datasetId) return
     configDialog.value = false
     await load()
     emit('changed')
@@ -340,8 +348,13 @@ async function submitConfig(): Promise<void> {
 
 /** 提交切分。 */
 async function submitSplit(): Promise<void> {
+  if (saving.value || !props.canWrite || !splitDialog.value) return
+  const datasetId = props.datasetId
+  const draft = JSON.stringify(splitDraft.value)
+  const current = () => !disposed && props.canWrite && splitDialog.value && datasetId === props.datasetId
+    && draft === JSON.stringify(splitDraft.value) && !saving.value
   const result = await splitFormRef.value?.validate()
-  if (result && !result.valid) return
+  if (!current() || (result && !result.valid)) return
   // 后端为 upsert 语义：同配置下同名切分会被直接覆盖（版本绑定与路径模式整体替换）。
   // 覆盖是破坏性操作，提交前必须显式确认。
   const trimmedName = splitDraft.value.name.trim()
@@ -357,7 +370,7 @@ async function submitSplit(): Promise<void> {
       }),
       'warning',
     )
-    if (!accepted) return
+    if (!accepted || !current()) return
   }
   saving.value = true
   dialogError.value = ''
@@ -370,6 +383,7 @@ async function submitSplit(): Promise<void> {
       }),
       { silent: true },
     )
+    if (disposed || datasetId !== props.datasetId) return
     splitDialog.value = false
     await load()
     emit('changed')
@@ -391,7 +405,7 @@ function askDelete(config: DatasetConfigItem): void {
 /** 确认删除配置。 */
 async function confirmDelete(): Promise<void> {
   const target = pendingDelete.value
-  if (!target) return
+  if (!target || saving.value || !props.canWrite) return
   saving.value = true
   deletingId.value = target.id
   try {

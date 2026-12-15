@@ -81,18 +81,35 @@
           <code>{{ job.resolved_revision.slice(0, 12) }}</code>
         </p>
 
-        <p v-if="job.error_message" class="import-card__error">{{ job.error_message }}</p>
+        <p v-if="job.stalled" class="import-card__error">
+          {{ t('training_core.datasetList.import.errors.stalled', '导入长时间没有进展。可以使用相同的来源和名称重新提交。') }}
+        </p>
+        <p v-else-if="job.error_message" class="import-card__error">{{ job.error_message }}</p>
 
         <footer class="import-card__foot">
-          <v-btn
-            v-if="canWrite && isActive(job.state)"
-            size="x-small"
-            variant="text"
-            color="error"
-            prepend-icon="mdi-close"
-            :loading="cancellingId === job.id"
-            @click="cancel(job)"
-          >{{ t('training_core.datasetList.importJobs.cancel', '取消') }}</v-btn>
+          <div v-if="canWrite && (isActive(job.state) || job.stalled || job.state === 'failed' || job.state === 'cancelled')" class="d-flex align-center ga-1">
+            <v-btn
+              v-if="job.stalled || job.state === 'failed' || job.state === 'cancelled'"
+              size="x-small"
+              variant="text"
+              color="primary"
+              prepend-icon="mdi-refresh"
+              :loading="resubmittingId === job.id"
+              :disabled="Boolean(cancellingId || resubmittingId)"
+              data-test="import-job-resubmit"
+              @click="resubmit(job)"
+            >{{ t('training_core.datasetList.importJobs.resubmit', '重新提交') }}</v-btn>
+            <v-btn
+              v-if="isActive(job.state)"
+              size="x-small"
+              variant="text"
+              color="error"
+              prepend-icon="mdi-close"
+              :loading="cancellingId === job.id"
+              :disabled="Boolean(cancellingId || resubmittingId)"
+              @click="cancel(job)"
+            >{{ t('training_core.datasetList.importJobs.cancel', '取消') }}</v-btn>
+          </div>
           <span v-else-if="job.state === 'completed' && job.dataset_id" class="import-card__done">
             <v-icon size="13" color="success">mdi-check-circle-outline</v-icon>
             {{ t('training_core.datasetList.importJobs.intoDataset', '已生成数据集') }}
@@ -107,9 +124,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
-import { useTrainingApi } from '../composables/useTrainingApi.ts'
+import { useTrainingApi, trainingApiErrorMessage } from '../composables/useTrainingApi.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import ProviderLogo from './ProviderLogo.vue'
+import { useTrainingPolling } from '../composables/useTrainingPolling.ts'
 
 interface ImportJob {
   id: string
@@ -123,6 +141,7 @@ interface ImportJob {
   total_bytes: number
   dataset_id?: string
   error_message?: string
+  stalled?: boolean
 }
 
 const props = defineProps<{ projectId: string; canWrite: boolean }>()
@@ -133,7 +152,9 @@ const jobs = ref<ImportJob[]>([])
 const loading = ref(false)
 const loadError = ref('')
 const cancellingId = ref('')
-let timer: ReturnType<typeof setInterval> | null = null
+const resubmittingId = ref('')
+let request: AbortController | undefined
+const polling = useTrainingPolling(load)
 
 const ACTIVE_STATES = new Set(['queued', 'running'])
 
@@ -180,62 +201,79 @@ function formatSize(bytes: number | undefined): string {
 }
 
 async function load(): Promise<void> {
-  if (!props.projectId) return
+  const projectId = props.projectId
+  if (!projectId) return
+  request?.abort()
+  const controller = new AbortController()
+  request = controller
   loading.value = true
   loadError.value = ''
   try {
     const response = await apiCall<{ list?: ImportJob[] }>(
-      client => client.get(trainingEndpoints.datasets.datasetImports(props.projectId)),
+      client => client.get(trainingEndpoints.datasets.datasetImports(projectId), { signal: controller.signal }),
       { silent: true },
     )
-    jobs.value = Array.isArray(response?.list) ? response.list : []
+    if (!controller.signal.aborted) jobs.value = Array.isArray(response?.list) ? response.list : []
   } catch {
-    loadError.value = t('training_core.datasetList.importJobs.loadFailed', '导入任务加载失败')
+    if (!controller.signal.aborted) loadError.value = t('training_core.datasetList.importJobs.loadFailed', '导入任务加载失败')
   } finally {
-    loading.value = false
+    if (!controller.signal.aborted) {
+      loading.value = false
+      polling.schedule(jobs.value.some(job => isActive(job.state) && !job.stalled))
+    }
   }
 }
 
 async function cancel(job: ImportJob): Promise<void> {
-  if (!props.canWrite || cancellingId.value) return
+  if (!props.canWrite || cancellingId.value || resubmittingId.value) return
+  const projectId = props.projectId
   cancellingId.value = job.id
   try {
     await apiCall(client => client.post(
-      trainingEndpoints.datasets.cancelDatasetImport(props.projectId, job.id), {},
+      trainingEndpoints.datasets.cancelDatasetImport(projectId, job.id), {},
     ), { silent: true })
-    await load()
+    if (projectId === props.projectId) await load()
   } catch {
-    loadError.value = t('training_core.datasetList.importJobs.cancelFailed', '取消失败，请重试')
+    if (projectId === props.projectId) loadError.value = t('training_core.datasetList.importJobs.cancelFailed', '取消失败，请重试')
   } finally {
     cancellingId.value = ''
   }
 }
 
-function hasActive(): boolean {
-  return jobs.value.some(job => isActive(job.state))
-}
-
-function stopTimer(): void {
-  if (timer !== null) {
-    clearInterval(timer)
-    timer = null
+async function resubmit(job: ImportJob): Promise<void> {
+  if (!props.canWrite || resubmittingId.value || cancellingId.value) return
+  const projectId = props.projectId
+  resubmittingId.value = job.id
+  loadError.value = ''
+  try {
+    await apiCall(client => client.post(
+      trainingEndpoints.datasets.resubmitDatasetImport(projectId, job.id),
+      {},
+    ), { silent: true })
+    if (projectId === props.projectId) await load()
+  } catch (error) {
+    if (projectId === props.projectId) {
+      loadError.value = trainingApiErrorMessage(
+        error, t('training_core.datasetList.importJobs.resubmitFailed', '重新提交失败，请重试'),
+      )
+    }
+  } finally {
+    resubmittingId.value = ''
   }
 }
 
-function syncTimer(): void {
-  // 只在有进行中任务时轮询：终态任务不会变，空转请求纯属浪费。
-  if (hasActive() && timer === null) {
-    timer = setInterval(() => { void load() }, 3000)
-  } else if (!hasActive()) {
-    stopTimer()
-  }
-}
-
-watch(jobs, syncTimer, { deep: false })
-watch(() => props.projectId, () => { void load() })
+watch(() => props.projectId, () => {
+  request?.abort()
+  polling.cancel()
+  polling.reset()
+  jobs.value = []
+  loading.value = false
+  loadError.value = ''
+  void load()
+}, { flush: 'sync' })
 
 onMounted(() => { void load() })
-onBeforeUnmount(stopTimer)
+onBeforeUnmount(() => request?.abort())
 
 defineExpose({ refresh: load })
 </script>

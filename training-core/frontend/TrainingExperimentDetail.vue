@@ -457,7 +457,7 @@
                     <v-chip v-else-if="row.recommended_checkpoint?.is_latest" size="x-small" color="primary" variant="tonal" class="ms-1">{{ t('training_core.experimentDetail.analysis.latestCheckpoint', '最新') }}</v-chip>
                   </td>
                   <td>{{ checkpointMetric(row.recommended_checkpoint) }}</td>
-                  <td class="training-experiment-detail__object-key" :title="row.recommended_checkpoint?.object_key || ''">{{ shortObjectKey(row.recommended_checkpoint?.object_key) }}</td>
+                  <td class="training-experiment-detail__object-key" :title="checkpointObjectTitle(row.recommended_checkpoint)">{{ checkpointObjectLabel(row.recommended_checkpoint) }}</td>
                   <td class="text-end"><v-btn icon="mdi-open-in-new" size="small" variant="text" :title="t('training_core.experimentDetail.analysis.openCheckpoint', '打开任务 Checkpoint')" @click.stop="goJobCheckpoint(row.id)" /></td>
                   </tr>
               </tbody>
@@ -580,14 +580,14 @@ import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 
 const route = useRoute()
 const router = useRouter()
-const { apiCall, confirm, showSuccess, showError, hasPermission } = useTrainingApi()
+const { apiCall, confirm, showSuccess, showInfo, showError, hasPermission } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 type MetricDirection = 'minimize' | 'maximize' | string
 
 
 interface ExperimentSourceMetadata {
-  key: 'repository' | 'snapshot'
+  key: 'repository'
   icon: string
   label: string
   value: string
@@ -633,6 +633,8 @@ interface RecommendedCheckpoint {
   is_best?: boolean
   is_latest?: boolean
   object_key?: string | null
+  name?: string | null
+  logical_path?: string | null
 }
 
 interface ExperimentJobSummary {
@@ -755,7 +757,8 @@ const experimentStatus = computed<StatePresentation>(() => {
   }
   if (stateCounts.value.active > 0) return statePresentation('running')
   if (stateCounts.value.completed > 0) return statePresentation('completed')
-  return statePresentation('pending')
+  if (jobs.value.length > 0) return statePresentation(jobs.value[0].state)
+  return { color: 'default', icon: 'mdi-clock-outline', label: t('training_core.experimentDetail.notStarted', '未开始') }
 })
 const overviewMetrics = computed<OverviewMetric[]>(() => [
   {
@@ -779,7 +782,6 @@ const sourceMetadata = computed<ExperimentSourceMetadata[]>(() => {
   const metadata: ExperimentSourceMetadata[] = []
   const repository = exp.value?.git_repo?.trim() || ''
   const repositoryName = repositoryDisplayName(repository)
-  const snapshot = exp.value?.git_commit_sha?.trim() || ''
   if (repositoryName) {
     metadata.push({
       key: 'repository',
@@ -787,15 +789,6 @@ const sourceMetadata = computed<ExperimentSourceMetadata[]>(() => {
       label: t('training_core.experimentDetail.meta.gitRepo', 'Git 仓库'),
       value: repositoryName,
       fullValue: repositoryName,
-    })
-  }
-  if (snapshot) {
-    metadata.push({
-      key: 'snapshot',
-      icon: 'mdi-source-commit',
-      label: t('training_core.experimentDetail.meta.codeSnapshot', '代码镜像'),
-      value: snapshotLabel(snapshot),
-      fullValue: snapshot,
     })
   }
   return metadata
@@ -852,14 +845,6 @@ function jobDisplayName(item: TrainingJobListItem): string {
   if (name) return name
   const entrypoint = item.entrypoint?.trim()
   return entrypoint || t('training_core.experimentDetail.jobs.fallbackName', '未命名训练任务')
-}
-
-/** 只压缩真实仓库地址的展示文本，完整地址保留在 title 中。 */
-/** Ready 快照可能是短 ref，也可能是长 commit；不把长 hash 撑开页头。 */
-function snapshotLabel(value: string): string {
-  const normalized = value.trim()
-  if (normalized.length <= 16) return normalized
-  return `${normalized.slice(0, 8)}…${normalized.slice(-4)}`
 }
 
 function jobLabelById(jobId: string | null | undefined): string {
@@ -1017,13 +1002,17 @@ function metricSourcePriority(name: string): number {
 
 /** 返回差异字段业务名称。 */
 function diffFieldLabel(field: string): string {
+  if (field.startsWith('param.')) {
+    const key = field.slice('param.'.length)
+    return t('training_core.experimentDetail.analysis.diffLabels.paramField', '参数 · {key}', { key })
+  }
   const labels: Record<string, string> = {
     entrypoint: t('training_core.experimentDetail.analysis.diffLabels.entrypoint', '入口命令'),
     args: t('training_core.experimentDetail.analysis.diffLabels.args', '启动参数'),
     gpu_request: t('training_core.experimentDetail.analysis.diffLabels.gpuRequest', 'GPU 请求'),
     env_preset_version_id: t('training_core.experimentDetail.analysis.diffLabels.envVersion', '环境版本'),
     dataset_version_ids: t('training_core.experimentDetail.analysis.diffLabels.datasets', '数据集版本'),
-    git_commit_sha: t('training_core.experimentDetail.analysis.diffLabels.codeSnapshot', '代码镜像'),
+    git_commit_sha: t('training_core.experimentDetail.analysis.diffLabels.commit', '代码提交'),
     image_digest: t('training_core.experimentDetail.analysis.diffLabels.image', '镜像摘要'),
     runner_kind: t('training_core.experimentDetail.analysis.diffLabels.runner', 'Runner'),
     max_runtime_seconds: t('training_core.experimentDetail.analysis.diffLabels.runtime', '最大运行时长'),
@@ -1033,7 +1022,9 @@ function diffFieldLabel(field: string): string {
 
 /** 返回完整差异值，用于 title 提示。 */
 function fullDiffValue(field: string, value: unknown): string {
-  if (field === 'git_commit_sha') return t('training_core.experimentDetail.analysis.diffLabels.codeSnapshotConfigured', '已绑定 Ready 快照')
+  if (value === null || value === undefined || value === '') return emptyText
+  if (field.startsWith('param.')) return String(value)
+  if (field === 'git_commit_sha') return t('training_core.experimentDetail.analysis.diffLabels.commitConfigured', '已记录提交')
   if (field === 'env_preset_version_id') return t('training_core.experimentDetail.analysis.diffLabels.envVersionConfigured', '已配置环境版本')
   if (field === 'dataset_version_ids') {
     const count = Array.isArray(value) ? value.length : value ? 1 : 0
@@ -1042,17 +1033,21 @@ function fullDiffValue(field: string, value: unknown): string {
       : t('training_core.experimentDetail.analysis.diffLabels.notConfigured', '未配置')
   }
   if (field === 'entrypoint' && typeof value === 'string') return value
-  if (field === 'args') return t('training_core.experimentDetail.analysis.diffLabels.argsConfigured', '已配置启动参数')
+  if (field === 'args') {
+    if (Array.isArray(value)) return value.length ? value.map(item => String(item)).join(' ') : emptyText
+    return t('training_core.experimentDetail.analysis.diffLabels.argsConfigured', '已配置启动参数')
+  }
   if (field === 'gpu_request') return t('training_core.experimentDetail.analysis.diffLabels.gpuRequestConfigured', '已配置 GPU 约束')
   if (field === 'image_digest') return t('training_core.experimentDetail.analysis.diffLabels.imageConfigured', '已配置运行镜像')
   if (field === 'runner_kind') return runnerKindLabel(value)
-  return t('training_core.experimentDetail.analysis.diffLabels.configured', '已配置')
+  return typeof value === 'object' ? t('training_core.experimentDetail.analysis.diffLabels.configured', '已配置') : String(value)
 }
 
 /** 对内部标识做短展示，并保留完整值到悬浮提示。 */
 function formatDiffValue(field: string, value: unknown): string {
   if (value === null || value === undefined || value === '') return emptyText
-  if (field === 'git_commit_sha') return t('training_core.experimentDetail.analysis.diffLabels.codeSnapshotConfigured', '已绑定 Ready 快照')
+  if (field.startsWith('param.')) return shortInternalValue(String(value))
+  if (field === 'git_commit_sha') return t('training_core.experimentDetail.analysis.diffLabels.commitConfigured', '已记录提交')
   if (field === 'env_preset_version_id') return t('training_core.experimentDetail.analysis.diffLabels.envVersionConfigured', '已配置环境版本')
   if (field === 'dataset_version_ids') {
     const count = Array.isArray(value) ? value.length : value ? 1 : 0
@@ -1060,7 +1055,10 @@ function formatDiffValue(field: string, value: unknown): string {
       ? t('training_core.experimentDetail.analysis.diffLabels.datasetsConfigured', '已配置 {count} 个数据集版本', { count })
       : t('training_core.experimentDetail.analysis.diffLabels.notConfigured', '未配置')
   }
-  if (field === 'args') return t('training_core.experimentDetail.analysis.diffLabels.argsConfigured', '已配置启动参数')
+  if (field === 'args') {
+    if (Array.isArray(value)) return value.length ? shortInternalValue(value.map(item => String(item)).join(' ')) : emptyText
+    return t('training_core.experimentDetail.analysis.diffLabels.argsConfigured', '已配置启动参数')
+  }
   if (field === 'gpu_request') return t('training_core.experimentDetail.analysis.diffLabels.gpuRequestConfigured', '已配置 GPU 约束')
   if (field === 'image_digest') return t('training_core.experimentDetail.analysis.diffLabels.imageConfigured', '已配置运行镜像')
   if (field === 'runner_kind') return runnerKindLabel(value)
@@ -1099,6 +1097,25 @@ function checkpointMetric(checkpoint?: RecommendedCheckpoint | null): string {
 function shortObjectKey(value?: string | null): string {
   const parts = String(value || '').split('/').filter(Boolean)
   return parts.at(-1) || emptyText
+}
+
+function checkpointObjectLabel(checkpoint?: RecommendedCheckpoint | null): string {
+  if (!checkpoint) return emptyText
+  const logical = String(checkpoint.logical_path || '').trim()
+  if (logical) return logical
+  const name = String(checkpoint.name || '').trim()
+  if (name) return name
+  return shortObjectKey(checkpoint.object_key)
+}
+
+function checkpointObjectTitle(checkpoint?: RecommendedCheckpoint | null): string {
+  if (!checkpoint) return ''
+  const parts = [
+    String(checkpoint.logical_path || '').trim(),
+    String(checkpoint.name || '').trim(),
+    String(checkpoint.object_key || '').trim(),
+  ].filter(Boolean)
+  return Array.from(new Set(parts)).join(' · ')
 }
 
 /** 将分析异常代码转换为用户可读标签。 */
@@ -1200,6 +1217,7 @@ function goSubmit(): void {
 }
 
 const deleting = ref(false)
+let deleteApprovalToken = ''
 
 function deleteStateLabel(state: string | null | undefined): string {
   const labels: Record<string, { key: string; fallback: string }> = {
@@ -1231,15 +1249,24 @@ async function onDelete(): Promise<void> {
       t('training_core.experimentDetail.confirm.delete', '确定删除实验 "{name}"？此操作不可恢复。', { name }),
     )) return
     if (!current() || !canWriteExperiment.value || loading.value || !exp.value || !sameUuid(exp.value.id, id)) return
+    const payload = deleteApprovalToken ? { approval_token: deleteApprovalToken } : undefined
     const resp = await apiCall<DeleteExperimentResponse>(
-      c => c.post<DeleteExperimentResponse>(trainingEndpoints.experiments.delete(id)),
+      c => c.post<DeleteExperimentResponse>(trainingEndpoints.experiments.delete(id), payload),
       { silent: true },
     )
     if (!current()) return
-    showSuccess(resp?.deleted
-      ? t('training_core.experimentDetail.messages.deleted', '实验已删除')
-      : t('training_core.experimentDetail.messages.deleteSubmitted', '删除请求已提交（{state}）', { state: deleteStateLabel(resp?.state) }))
-    void goBack({ forceFallback: Boolean(resp?.deleted), replace: Boolean(resp?.deleted) })
+    if (resp?.state === 'expired' && resp.approval_id) {
+      deleteApprovalToken = `retry-delete-experiment:${resp.approval_id}`
+      showError(t('training_core.projectDelete.result.expiredDescription', '确认已失效，请重新提交删除申请。'))
+      return
+    }
+    if (!resp?.deleted) {
+      if (resp?.state === 'pending_approval') showInfo(deleteStateLabel(resp.state))
+      else showError(resp?.state ? deleteStateLabel(resp.state) : t('training_core.common.errors.unknown', '未知错误'))
+      return
+    }
+    showSuccess(t('training_core.experimentDetail.messages.deleted', '实验已删除'))
+    void goBack({ forceFallback: true, replace: true })
   } catch (err: unknown) {
     if (current()) showError(errorMessage(err))
   } finally {
@@ -1274,6 +1301,7 @@ watch(activeTab, tab => {
 watch([canReadJobs, canReadTracking, canReadReports], restoreTab)
 watch(expId, () => {
   scopeGeneration++
+  deleteApprovalToken = ''
   selectedJobIds.value = []; metricFilter.value = ''; analysisJobSearch.value = ''; restoreTab()
   archiveDialog.value = false
   void load()
@@ -1315,7 +1343,7 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
   background: transparent;
   cursor: pointer;
   font: inherit;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-experiment-detail__breadcrumb-link:hover,
@@ -1359,7 +1387,7 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
   font-weight: 500;
   letter-spacing: 0;
   text-transform: none;
-  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-experiment-detail__tabs :deep(.v-tab:not(.v-tab--selected):hover) {
@@ -1555,7 +1583,7 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
 }
 
 .training-experiment-detail__overview-table :deep(tbody tr) {
-  transition: background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-experiment-detail__overview-table :deep(tbody tr:hover) {
@@ -1734,7 +1762,7 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
   font-size: 0.8125rem;
   text-align: start;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-experiment-detail__picker-item:hover:not(:disabled) {

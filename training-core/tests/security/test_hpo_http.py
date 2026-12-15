@@ -67,13 +67,15 @@ def test_hpo_routes_validate_state_and_enforce_project_scope(
     )
     assert wrong_type.status_code == 400, wrong_type.content
 
+    template = F.make_hpo_job_template(project_id=project.id, created_by_id=owner.id)
+    template.pop('code_snapshot_id', None)
     created_response = post_json(
         Client(), f'{base}/create',
         {
             'experiment_id': str(experiment.id), 'name': 'http-study',
             'max_trials': 2, 'max_concurrent_trials': 1,
             'search_space': {'lr': {'type': 'const', 'val': 0.1}},
-            'job_template': F.make_hpo_job_template(project_id=project.id, created_by_id=owner.id),
+            'job_template': template,
         },
         token=owner_token,
     )

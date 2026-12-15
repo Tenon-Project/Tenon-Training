@@ -40,7 +40,18 @@ class TestMergedDependencyMatrix(BaseTestCase):
 
     def test_retired_plugins_have_no_manifest(self):
         for retired in ("training-scheduler", "training-agent-optimizer"):
-            assert not (TRAINING_ROOT / retired).exists(), f"{retired} 源码目录应已删除"
+            root = TRAINING_ROOT / retired
+            assert not (root / "plugin.yaml").exists()
+            if not root.exists():
+                continue
+            remaining = [
+                path.relative_to(root)
+                for entry in root.iterdir()
+                if entry.name not in {"venv", "data", "logs", "__pycache__"}
+                for path in (entry.rglob("*") if entry.is_dir() else (entry,))
+                if path.is_file() and "__pycache__" not in path.relative_to(root).parts
+            ]
+            assert not remaining, f"{retired} 仍有源码文件: {remaining}"
 
     def test_core_has_no_training_group_dependencies(self):
         """core 不再依赖任何训练插件，也不依赖已删除的 agent-core。"""

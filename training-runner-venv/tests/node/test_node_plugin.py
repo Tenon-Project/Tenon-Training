@@ -50,6 +50,36 @@ def _load_handler_module():
     return module
 
 
+def test_signal_ack_is_independent_of_process_exit():
+    from unittest.mock import AsyncMock
+    module = _load_handler_module()
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    runtime = AsyncMock()
+    plugin.set_runtime(runtime)
+    plugin._send_state = AsyncMock()
+    payload = {"job_id": "job-1", "request_id": "signal-1", "pid": 42, "signal": "TERM"}
+    result = asyncio.run(plugin.handle_signal(payload))
+    assert result["status"] == "signalled" and result["ok"]
+    runtime.signal_process.side_effect = RuntimeError("signal rejected")
+    with pytest.raises(RuntimeError, match="signal rejected"):
+        asyncio.run(plugin.handle_signal(payload))
+
+
+def test_collect_returns_upload_receipts():
+    from unittest.mock import AsyncMock
+    module = _load_handler_module()
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    runtime = AsyncMock()
+    receipts = [{"index": 0, "status": "missing"}]
+    runtime.upload_files.return_value = receipts
+    plugin.set_runtime(runtime)
+    plugin._send_state = AsyncMock()
+    result = asyncio.run(plugin.handle_collect({
+        "job_id": "job-1", "request_id": "transfer1-0", "directory": "workspace/outputs", "files": [],
+    }))
+    assert result == {"receipts": receipts}
+
+
 def test_manifest_owns_all_runtime_actions() -> None:
     """Venv action 必须全部由节点插件 manifest 声明。"""
     manifest = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -71,6 +101,21 @@ def test_manifest_owns_all_runtime_actions() -> None:
     for name in ("state_changed", "output"):
         assert actions[name]["direction"] == "node_to_panel"
         assert "handler" not in actions[name]
+
+
+def test_action_deadlines_cover_panel_and_node():
+    import yaml
+    from backend.services.lifecycle import _DISPATCH_TIMEOUT_BY_ACTION
+
+    panel = yaml.safe_load((PLUGIN_ROOT.parent / "plugin.yaml").read_text(encoding="utf-8"))
+    node = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+    deadlines = {action["name"]: action.get("timeout_seconds", 30) for action in panel["node_actions"]}
+    limits = {action["name"]: action.get("timeout_seconds", 30) for action in node["node_actions"]}
+    for name in ("prepare", "launch", "collect"):
+        assert 30 < deadlines[name] <= limits[name]
+    for key, seconds in _DISPATCH_TIMEOUT_BY_ACTION.items():
+        assert deadlines[key.split(":")[-1]] == seconds
+    assert deadlines["prepare"] + deadlines["launch"] < panel["runtime"]["execution_timeout_seconds"]
 
 
 def test_manifest_keeps_sandbox_enabled() -> None:
@@ -236,6 +281,39 @@ def test_launch_resolves_venv_python_without_script_argument() -> None:
     )
 
 
+def test_missing_entry_releases_prepared_workload() -> None:
+    module = _load_handler_module()
+    cleaned = []
+
+    class Runtime:
+        def read_json(self, *args):
+            return {"cache_id": "cache-1"}
+
+        def write_json(self, *args):
+            pass
+
+        def exists(self, *args):
+            return False
+
+        async def cleanup_workload(self, job_id, retain_paths):
+            cleaned.append((job_id, retain_paths))
+
+    async def state(*args, **kwargs):
+        assert args[2] == "failed"
+
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(Runtime())
+    plugin._send_state = state
+    with pytest.raises(FileNotFoundError, match="训练入口文件不存在"):
+        asyncio.run(plugin.handle_launch({
+            "request_id": "request-1", "job_id": "job-1",
+            "entrypoint": "nonexistent/entry.py", "args": [], "env": [],
+            "working_dir": "workspace", "gpu_indices": [], "timeout_seconds": 60,
+            "isolation": {"mode": "restricted"},
+        }))
+    assert cleaned == [("job-1", ())]
+
+
 def test_launch_rejects_missing_workspace_script_by_bare_name() -> None:
     """裸名既不在工作区也不是 venv console script 时必须显式失败。"""
     module = _load_handler_module()
@@ -279,7 +357,8 @@ def test_launch_accepts_owned_windows_workspace_paths(root: str) -> None:
         module._expand_workspace_args(("${SM_WORKSPACE_ROOT}",), "relative/workspace")
 
 
-def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
+@pytest.mark.parametrize("indices", [[], [2, 4]])
+def test_launch_forces_private_home_and_tmp_inside_owned_workspace(indices) -> None:
     """降权工作负载不得回落到共享 /tmp 或不可写的系统 HOME。"""
     module = _load_handler_module()
     launches: list[dict[str, object]] = []
@@ -315,14 +394,16 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
     result = asyncio.run(plugin.handle_launch({
         "request_id": "request-1",
         "job_id": "job-1",
-        "entrypoint": "yolo",
-        "args": [],
+        "entrypoint": 'yolo detect train "data=${SM_WORKSPACE_ROOT}/data set/config.yaml" model=/workspace/net.pt',
+        "args": ["save=/workspace/out", "literal=$HOME"],
         "env": [
             {"key": "HOME", "value": "/home/untrusted"},
             {"key": "TMPDIR", "value": "/tmp/shared"},
+            {"key": "SM_ASSIGNED_GPU_INDICES", "value": "9"},
+            {"key": "CUDA_DEVICE_ORDER", "value": "FASTEST_FIRST"},
         ],
         "working_dir": "workspace",
-        "gpu_indices": [],
+        "gpu_indices": indices,
         "timeout_seconds": 60,
         "isolation": {"mode": "restricted"},
     }))
@@ -331,6 +412,20 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
     # 事件可能被宿主丢弃，不能作为唯一回传通道。
     assert result == {"ok": True, "pid": 1234}
 
+    assert launches[0]["argv"][2:] == (
+        "detect", "train", "data=/owned/workload/job-1/workspace/data set/config.yaml",
+        "model=/owned/workload/job-1/workspace/net.pt", "save=/owned/workload/job-1/workspace/out", "literal=$HOME",
+    )
+    assert launches[0]["env"]["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    allowed = set(launches[0]["isolation"]["env_allowlist"])
+    assert {"CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES", "YOLO_CONFIG_DIR", "MPLCONFIGDIR"} <= allowed
+    assert launches[0]["env"]["YOLO_CONFIG_DIR"] == "/owned/workload/job-1/workspace"
+    assert launches[0]["env"]["CUDA_VISIBLE_DEVICES"] == ("2,4" if indices else "")
+    if indices:
+        assert launches[0]["env"]["SM_ASSIGNED_GPU_INDICES"] == "2,4"
+        assert "SM_ASSIGNED_GPU_INDICES" in launches[0]["isolation"]["env_allowlist"]
+    else:
+        assert "SM_ASSIGNED_GPU_INDICES" not in launches[0]["env"]
     assert launches[0]["env"]["HOME"] == "/owned/workload/job-1/workspace"
     assert launches[0]["env"]["TMPDIR"] == "/owned/workload/job-1/workspace"
     # 与 docker runner 同一契约：入口脚本用 SM_WORKSPACE_ROOT 定位可写工作区。
@@ -342,7 +437,11 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace() -> None:
     assert launches[0]["event_context"]["request_id"] == "request-1"
 
 
-def test_launch_failure_is_returned_to_panel_instead_of_swallowed() -> None:
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("launch exploded", "launch exploded"),
+    ("创建系统账户失败: 需要以 root/Administrator 运行", "改选支持创建隔离账户的节点"),
+])
+def test_launch_failure_is_returned_to_panel_instead_of_swallowed(reason, expected) -> None:
     """启动失败必须让动作 RPC 失败，不能只发一条会被丢弃的异步事件。"""
     module = _load_handler_module()
     states: list[str] = []
@@ -361,7 +460,7 @@ def test_launch_failure_is_returned_to_panel_instead_of_swallowed() -> None:
             return f"/owned/{scope}/{resource_id}/{relative}".rstrip("/")
 
         async def start_process(self, **_kwargs):
-            raise RuntimeError("launch exploded")
+            raise RuntimeError(reason)
 
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
     plugin.set_runtime(Runtime())
@@ -371,7 +470,7 @@ def test_launch_failure_is_returned_to_panel_instead_of_swallowed() -> None:
         states.append(status)
 
     plugin._send_state = state
-    with pytest.raises(RuntimeError, match="launch exploded"):
+    with pytest.raises(RuntimeError, match=expected):
         asyncio.run(plugin.handle_launch({
             "request_id": "request-1",
             "job_id": "job-1",
@@ -436,6 +535,7 @@ def test_prepare_uses_venv_safe_temporary_cache_id() -> None:
     assert all(len(resource_id) <= 128 for resource_id in cache_ids)
     assert process_argv
     assert process_argv[0][1:4] == ("-m", "venv", "--copies")
+    assert process_argv[0][-1] == "/owned/cache/" + "a" * 64
 
 
 def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
@@ -989,7 +1089,11 @@ def test_cleanup_keeps_reference_recoverable_after_real_workspace_removal(
         plugin.set_runtime(port)
         plugin._send_state = state
         payload = {"request_id": "cleanup-1", "job_id": "job-1", "retain_artifacts": False}
-        await plugin.handle_cleanup(payload)
+        if fail_first_release:
+            with pytest.raises(RuntimeError, match="reference store unavailable"):
+                await plugin.handle_cleanup(payload)
+        else:
+            await plugin.handle_cleanup(payload)
         assert not port.exists("workload", "job-1", "runtime.json")
         if fail_first_release:
             assert states == ["failed"]
@@ -1081,3 +1185,35 @@ def test_probe_returns_terminal_state_synchronously() -> None:
         "exit_code": 0,
         "finished_at": 1796830000,
     }
+
+
+def test_e146_handle_launch_parse_failure_returns_concrete_validation_message() -> None:
+    """E146: entrypoint 含反斜杠被 _relative_path 拒绝时，返回体必须带具体错误原因。"""
+    module = _load_handler_module()
+    sent: list[tuple[str, dict]] = []
+
+    class _Plugin:
+        async def _send_state(self, request_id, job_id, status, phase, **extra):
+            sent.append((status, {"request_id": request_id, "job_id": job_id, "phase": phase, **extra}))
+
+    plugin = _Plugin()
+    plugin._send_parse_failure = module.TrainingRunnerVenvNodePlugin._send_parse_failure.__get__(plugin)
+
+    result = asyncio.run(module.TrainingRunnerVenvNodePlugin.handle_launch(
+        plugin,
+        {
+            "request_id": "req-e146",
+            "job_id": "job-1",
+            "entrypoint": r"python -c 'import sys; sys.stderr.write(\"boom\n\")'",
+            "args": [],
+            "env": [],
+            "working_dir": "workspace",
+            "gpu_indices": [],
+            "timeout_seconds": 60,
+            "isolation": {"mode": "restricted"},
+        },
+    ))
+    assert result["ok"] is False
+    assert "训练启动参数无效" in result["message"]
+    assert "entrypoint must be a safe relative path" in result["message"]
+    assert sent[0][0] == "failed"

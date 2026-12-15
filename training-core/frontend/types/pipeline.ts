@@ -36,11 +36,11 @@ export interface PipelineGpuRequest {
   vendor: string
   min_memory_gb: number
   mig_profile?: string
+  model?: string
 }
 
 export interface PipelineJobSpec {
   env_preset_version_id?: string
-  code_snapshot_id?: string | null
   dataset_version_ids?: string[]
   entrypoint?: string
   args?: string[]
@@ -157,7 +157,6 @@ export interface PipelineRunGpuRequest {
 export interface PipelineRunInputs {
   environments: PipelineRunReference[]
   datasets: PipelineRunReference[]
-  code_snapshots: PipelineRunReference[]
   secrets: PipelineRunReference[]
   entrypoints: string[]
   gpu_requests: PipelineRunGpuRequest[]

@@ -54,6 +54,7 @@ _OUTBOX_AUDIT_MODULES = {
     'training.code_repository.failed': 'TrainingProjects',
     'training.code_repository.retry_requested': 'TrainingProjects',
     "training.project.created": "TrainingProjects",
+    "training.project.agent_threshold.updated": "TrainingProjects",
     "training.project.deleted": "TrainingProjects",
     "training.project.member.added": "TrainingProjects",
     "training.project.member.removed": "TrainingProjects",
@@ -241,6 +242,11 @@ def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
             # 构建终态的兜底推送：worker 内正常路径已推过一次，这里覆盖
             # worker 崩溃 / 构建记录被新的缓存维度取代等异常路径。
             _push_wheelhouse_terminal_event(plugin, record)
+            return
+        if record.event_type == 'training.archive.pending':
+            from .archival_v3 import enqueue_archive_on_settled
+
+            enqueue_archive_on_settled(dict(record.payload), plugin.host_enqueue_task)
             return
         if record.event_type == 'training.code_repository.ready':
             # 仓库就绪后自动准备首个代码镜像：仓库是系统随项目自动开通的，
@@ -451,18 +457,7 @@ def tensorboard_session_sweep_handler_v3(plugin: object, value: object) -> dict[
 
 def code_snapshot_materialize_handler_v3(plugin: object, value: object) -> dict[str, object]:
     from .managed_snapshot_sources import resolve as resolve_managed, finish as finish_managed
-    payload = _payload(value, allowed=frozenset({"snapshot_id", "preview_path"}))
-    preview_path = payload.get("preview_path", "")
-    if not isinstance(preview_path, str):
-        raise ValueError("preview_path 必须是字符串")
-    if preview_path:
-        from .code_snapshot_browser import _safe_archive_path
-
-        preview_path = _safe_archive_path(preview_path)
-    if "preview_path" in payload:
-        from .code_snapshot_browser_cache import build_snapshot_browser_cache
-
-        return build_snapshot_browser_cache(str(payload.get("snapshot_id") or ""), preview_path)
+    payload = _payload(value, allowed=frozenset({"snapshot_id"}))
     secrets = ProjectSecretRepository(plugin.ctx.data)
 
     def resolve_credential(project_id: str, secret_ref: str) -> CredentialBinding:
@@ -526,16 +521,7 @@ def code_snapshot_materialize_handler_v3(plugin: object, value: object) -> dict[
             finish_managed_source=lambda claim: finish_managed(plugin, claim),
         ),
     )
-    result = service.materialize({"snapshot_id": payload.get("snapshot_id")}, now=system_now())
-    if result.get("status") == "ready":
-        from .code_snapshot_browser_cache import build_snapshot_browser_cache
-
-        try:
-            browser = build_snapshot_browser_cache(str(result["snapshot_id"]), preview_path)
-            result["browser_status"] = browser["status"]
-        except Exception:
-            result["browser_status"] = "failed"
-    return result
+    return service.materialize({"snapshot_id": payload.get("snapshot_id")}, now=system_now())
 
 
 def archive_job_handler_v3(plugin: object, value: object) -> dict[str, object]:

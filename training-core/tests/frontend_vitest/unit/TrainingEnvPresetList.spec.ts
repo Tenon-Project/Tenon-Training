@@ -35,7 +35,7 @@ const stubs = {
       return () => h('button', {
         type: 'button',
         'data-test': 'env-preset-dialog-saved',
-        onClick: () => emit('saved'),
+        onClick: () => emit('saved', { id: 'version-2' }),
       }, 'saved')
     },
   }),
@@ -143,6 +143,7 @@ async function mountPage(permissions: readonly string[], framework = 'PyTorch') 
   await router.push('/plugins/training-core/projects/project-1/env-presets')
   await router.isReady()
   const get = vi.fn((url: string) => responseFor(url, framework))
+  const notify = vi.fn()
   const wrapper = mount(TrainingEnvPresetList, {
     global: {
       plugins: [router],
@@ -151,7 +152,7 @@ async function mountPage(permissions: readonly string[], framework = 'PyTorch') 
         pluginSDK: { i18n: (key: string) => key },
         pluginFrontendHost: {
           hasPermission: (permission: string) => permissions.includes(permission),
-          notify: vi.fn(),
+          notify,
           confirm: vi.fn().mockResolvedValue(false),
         },
       },
@@ -159,7 +160,7 @@ async function mountPage(permissions: readonly string[], framework = 'PyTorch') 
     },
   })
   await flushPromises()
-  return { get, wrapper, router }
+  return { get, wrapper, router, notify }
 }
 
 function buttonWithText(wrapper: ReturnType<typeof mount>, text: string) {
@@ -265,6 +266,15 @@ describe('TrainingEnvPresetList', () => {
     await flushPromises()
     expect(wrapper.find('[data-test="env-preset-detail-drawer"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="env-preset-detail"]').text()).toContain('PyTorch CUDA')
+  })
+
+  it.each([['pending_approval', 'info'], ['pending_approval_unavailable', 'warning']])('reports %s without refreshing versions', async (state, level) => {
+    const { wrapper, get, notify } = await mountPage(['plugin.training-core.env.write'])
+    get.mockClear()
+    wrapper.getComponent(stubs.EnvPresetEditDialog).vm.$emit('saved', { state })
+    await flushPromises()
+    expect(notify).toHaveBeenCalledWith(expect.any(String), level)
+    expect(get).not.toHaveBeenCalled()
   })
 
   it('refreshes the selected version drawer after the version editor saves', async () => {

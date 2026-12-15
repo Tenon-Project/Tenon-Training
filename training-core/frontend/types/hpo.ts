@@ -17,7 +17,12 @@ export interface HpoCreatePayload {
   max_trials: number
   max_concurrent_trials: number
   search_space: Record<string, HpoSearchSpaceSpec>
-  job_template: { entrypoint: string; env_preset_version_id: string; code_snapshot_id: string; gpu_request: { count: number; kind: 'gpu' } }
+  job_template: {
+    entrypoint: string
+    working_dir?: string
+    env_preset_version_id: string
+    gpu_request: { count: number; kind: 'gpu'; vendor?: string; model?: string }
+  }
   asha_num_rungs: number
   asha_divisor: number
   asha_rung_interval: number
@@ -62,6 +67,7 @@ export interface HpoTrial {
   rung?: number
   pruned?: boolean
   failure_type?: string
+  failure_code?: string
   created_at?: string | null
   updated_at?: string | null
 }

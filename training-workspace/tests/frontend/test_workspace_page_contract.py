@@ -160,7 +160,8 @@ def test_workspace_manager_uses_responsive_detail_drawers_without_exposing_inter
     assert "key: 'session_id'" not in source
     assert "workspace-manager__session-id" not in source
     assert "jobAvailable" in drawer
-    assert "snapshotAvailable" in drawer
+    assert "snapshotAvailable" not in drawer
+    assert "snapshot_id" not in drawer
     assert "actor: operation.actor_user_id" not in source
     assert "用户 #{id}" not in source
     assert "owner_user_id })" not in source

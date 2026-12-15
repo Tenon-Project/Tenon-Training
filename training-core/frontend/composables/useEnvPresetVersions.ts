@@ -2,6 +2,7 @@ import { computed, onUnmounted, ref, watch, type Ref } from 'vue'
 import type { EnvPresetVersionItem } from '../types/envPresetVersions.ts'
 import { sameUuid, canonicalUuid } from '../utils/uuid.ts'
 import { trainingEndpoints } from './trainingEndpoints.ts'
+import { useDeleteApproval } from './useDeleteApproval.ts'
 import { useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
 
@@ -18,6 +19,7 @@ export function useEnvPresetVersions(options: {
   onBuildSubmitted?: (row: EnvPresetVersionItem) => void
 }) {
   const { apiCall, confirm, showSuccess, showError } = useTrainingApi()
+  const approval = useDeleteApproval()
   const { t } = useTrainingI18n()
   const versions = ref<EnvPresetVersionItem[]>([])
   const selectedVersionId = ref('')
@@ -107,10 +109,11 @@ export function useEnvPresetVersions(options: {
     try {
       if (!await confirm(t('training_core.common.confirmAction', '确认操作'), t('training_core.envPresetVersions.confirm.delete', '删除版本 "{version}" 需要审批，确认提交？', { version: t('training_core.envPresetVersions.versionLabel', 'v{version}', { version: row.version }) }))) return
       if (!current() || !currentResource(row) || !options.canDelete.value) return
-      const result = await apiCall<DeleteResponse>(client => client.post(trainingEndpoints.envPresets.deleteVersion(preset, row.id), {}), { silent: true })
+      const result = await apiCall<DeleteResponse>(client => client.post(trainingEndpoints.envPresets.deleteVersion(preset, row.id), approval.payload(row.id)), { silent: true })
       if (!current()) return
       if (!result || (result.deleted !== undefined && typeof result.deleted !== 'boolean') || (result.version_id && !sameUuid(result.version_id, row.id))) throw new Error('Version deletion response invalid')
-      showSuccess(result.deleted ? t('training_core.envPresetVersions.messages.deleted', '版本已删除') : t('training_core.envPresetVersions.messages.deleteSubmitted', '删除请求已提交'))
+      if (!approval.completed(row.id, result)) return
+      showSuccess(t('training_core.envPresetVersions.messages.deleted', '版本已删除'))
       const project = options.projectId.value
       const reload = load()
       const reloadGeneration = serial

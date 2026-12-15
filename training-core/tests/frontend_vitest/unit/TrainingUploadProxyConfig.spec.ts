@@ -17,11 +17,14 @@ describe('Training upload proxy config', () => {
   // （web_develop presignedUpload.ts、nginx、本测试三方共用），不属于
   // 本次 minio→S3 改名范围，刻意保留。
   it('keeps Vite S3 upload proxy on the same origin', () => {
-    expect(viteConfig).toContain("'/minio'")
+    for (const prefix of ['/s3', '/minio']) {
+      expect(viteConfig).toContain(`'${prefix}': s3Proxy('${prefix}')`)
+    }
     expect(viteConfig).toContain("target: minioProxyTarget")
-    expect(viteConfig).toContain("path.replace(/^\\/minio/, '')")
+    expect(viteConfig).toContain("path.replace(new RegExp('^' + prefix), '')")
     expect(viteConfig).toContain("proxyReq.setHeader('Host', signedHost)")
-    expect(viteConfig).toContain("proxyReq.removeHeader(minioSignedHostHeader)")
+    expect(viteConfig).toContain("['x-s3-presigned-host', 'x-minio-presigned-host']")
+    expect(viteConfig).toContain("s3SignedHostHeaders.forEach((name) => proxyReq.removeHeader(name))")
     expect(viteConfig).toContain("proxyReq.removeHeader('authorization')")
   })
 

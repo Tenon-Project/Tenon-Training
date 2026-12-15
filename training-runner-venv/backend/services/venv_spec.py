@@ -16,6 +16,9 @@ ENV_TRACKING_URI_KEY = "SM_TRACKING_URI"
 ENV_RUN_ID_KEY = "SM_RUN_ID"
 ENV_ATTEMPT_ID_KEY = "SM_ATTEMPT_ID"
 ENV_TRACKING_TOKEN_KEY = "SM_TRACKING_TOKEN"
+# 调参试验的超参数由平台控制器按该前缀经任务环境变量下发，属于任务参数而非
+# 系统变量，不参与 SM_ 保留前缀的覆盖防护。
+ENV_HPO_PARAM_PREFIX = "SM_HPO_PARAM_"
 INTERNAL_SYSTEM_ENV_VARS_KEY = "_tenon_system_env_vars"
 INTERNAL_SYSTEM_ENV_KEYS = frozenset({
     ENV_TRACKING_URI_KEY,
@@ -29,6 +32,7 @@ MANDATORY_ENV_ALLOWLIST = (
     "HOME",
     "TMPDIR",
     "CUDA_VISIBLE_DEVICES",
+    "CUDA_DEVICE_ORDER",
     ENV_JOB_ID_KEY,
     ENV_WORKLOAD_ID_KEY,
     ENV_COMPAT_JOB_ID_KEY,
@@ -353,7 +357,7 @@ def _build_env(job) -> Tuple[Tuple[str, str], ...]:
         seen.add(key)
     for key, value in job.env_vars:
         key_s = str(key)
-        if key_s.startswith("SM_"):
+        if key_s.startswith("SM_") and not key_s.startswith(ENV_HPO_PARAM_PREFIX):
             Log.warning(
                 f"[training-runner-venv] job {job.job_id} env_vars 试图覆盖系统变量 {key_s}; 忽略"
             )
@@ -393,6 +397,11 @@ def _build_isolation(job) -> VenvIsolationSpec:
     )
     if allow_insecure_fallback:
         _require_insecure_fallback_approval(raw, str(job.job_id))
+    # 超参数按任务动态产生，预设无法逐个声明，这里按任务实际携带的名字放行。
+    allowlist = _env_allowlist(raw.get("env_allowlist"))
+    hpo_names = tuple(
+        name for name in _hpo_param_env_names(job) if name not in allowlist
+    )
     return VenvIsolationSpec(
         mode=mode,
         run_as_user=str(raw.get("run_as_user") or "tenon-training").strip(),
@@ -400,11 +409,26 @@ def _build_isolation(job) -> VenvIsolationSpec:
         memory_limit_mb=_bounded_int(raw.get("memory_limit_mb"), 8192, minimum=128, maximum=1048576),
         pids_limit=_bounded_int(raw.get("pids_limit"), 512, minimum=16, maximum=131072),
         disk_limit_mb=_bounded_int(raw.get("disk_limit_mb"), 10240, minimum=128, maximum=10485760),
-        env_allowlist=_env_allowlist(raw.get("env_allowlist")),
+        env_allowlist=allowlist + hpo_names,
         cleanup_policy=str(raw.get("cleanup_policy") or "remove_workdir").strip() or "remove_workdir",
         job_id=str(job.job_id),
         allow_insecure_fallback=allow_insecure_fallback,
     )
+
+
+def _hpo_param_env_names(job) -> Tuple[str, ...]:
+    """取出任务环境变量里由调参控制器注入的超参数名。
+
+    Args:
+        job: 待构造运行规格的任务。
+
+    Returns:
+        以 ``ENV_HPO_PARAM_PREFIX`` 开头的环境变量名，按名称排序且去重。
+    """
+    return tuple(sorted({
+        str(key) for key, _value in job.env_vars
+        if str(key).startswith(ENV_HPO_PARAM_PREFIX)
+    }))
 
 
 def _require_insecure_fallback_approval(raw: Mapping, job_id: str) -> None:
@@ -487,8 +511,10 @@ def _safe_working_dir(job_id: str, requested: str) -> str:
     if not _SAFE_JOB_ID_RE.fullmatch(str(job_id)):
         raise ValueError(f"job_id 含路径不安全字符: {job_id!r}")
     value = str(requested or "").strip()
-    if not value or value == "/":
+    if not value or value in {"/", "/workspace"}:
         return "workspace"
+    if value.startswith("/workspace/"):
+        value = value[1:]
     if (
         "\x00" in value
         or "\\" in value

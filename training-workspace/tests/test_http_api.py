@@ -209,6 +209,29 @@ def test_http_project_catalog_rejects_query_parameters(monkeypatch):
     assert response.status_code == 400
 
 
+def test_personal_credential_revocation_audits_only_credential_id(monkeypatch):
+    from backend.api import _helpers as H
+    from backend.api.inference import revoke_user_credential
+
+    credential_id = str(uuid.uuid4())
+    calls = []
+
+    def revoke(actor, **kwargs):
+        assert actor.user_id == 101 and not actor.is_superuser
+        assert kwargs == {"credential_id": credential_id, "expected_version": 2}
+        return {"id": credential_id, "state": "revoked"}
+
+    def audit(user_id, action, module, content):
+        calls.append((user_id, action, module, json.loads(content)))
+
+    monkeypatch.setattr(H, "inference_service", lambda: SimpleNamespace(revoke_user_credential=revoke))
+    monkeypatch.setattr(H, "plugin_service", lambda: SimpleNamespace(write_audit=audit))
+    response = revoke_user_credential(_request("DELETE", {"expected_version": 2}, user_id=101), credential_id)
+    assert response.status_code == 200
+    assert calls == [(101, "training.workspace.inference.user_credential_revoked",
+                      "WorkspaceInferenceCredential", {"credential_id": credential_id})]
+
+
 def test_platform_credential_list_is_admin_only_and_never_returns_secret_ref(monkeypatch):
     from backend.api import _helpers as H
     from backend.api.inference import list_platform_credentials

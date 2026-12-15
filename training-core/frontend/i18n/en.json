@@ -1,6 +1,7 @@
 {
   "training_core": {
     "artifactDelivery": {
+      "requiredFailed": "Required artifacts could not be collected. Check the output directory.",
       "outputs": "Publish artifacts",
       "inputs": "Receive artifacts",
       "name": "Artifact name",
@@ -10,7 +11,7 @@
       "remove": "Remove artifact rule",
       "addOutput": "Add artifact",
       "addInput": "Add input",
-      "outputRoot": "Paths are relative to SM_OUTPUT_DIR.",
+      "outputRoot": "Paths are relative to SM_OUTPUT_DIR. A single * may match one unique directory, e.g. run_*/best.pt.",
       "inputRoot": "Paths are relative to SM_INPUT_DIR.",
       "source": "Upstream artifact",
       "noInputSources": "Add a dependency, then publish an artifact in its upstream step.",
@@ -135,7 +136,8 @@
       "cancelled": "Cancelled",
       "preempted": "Preempted",
       "deleted": "Deleted",
-      "unknown": "Unknown status"
+      "unknown": "Unknown status",
+      "pending": "Pending"
     },
     "credField": {
       "actions": {
@@ -461,6 +463,7 @@
         "approvalUnavailable": "Approval Unavailable",
         "approved": "Approved",
         "denied": "Denied",
+        "expired": "Confirmation expired",
         "submitted": "Submitted",
         "unknown": "Unknown status"
       },
@@ -468,7 +471,8 @@
         "pendingTitle": "Approval Result Status",
         "pendingDescription": "The approval status will update after submission.",
         "title": "Approval Result Status: {state}",
-        "defaultDescription": "Delete request submitted. Wait for the approval result."
+        "defaultDescription": "Delete request submitted. Wait for the approval result.",
+        "expiredDescription": "The confirmation expired. Submit the deletion request again."
       }
     },
     "experimentForm": {
@@ -483,16 +487,10 @@
         "description": "Enter experiment description (optional)"
       },
       "hints": {
-        "description": "Optional, up to 4096 characters.",
-        "codeSource": "Manage code on the project code page and submit training from a Ready snapshot."
+        "description": "Optional, up to 4096 characters."
       },
       "validation": {
         "nameRequired": "Experiment name is required"
-      },
-      "codeRef": {
-        "title": "Link Project Code Revision",
-        "toggle": "Auto-link project repository",
-        "commitLabel": "Baseline Commit"
       }
     },
     "projectDetail": {
@@ -533,6 +531,9 @@
         "createdBy": "Created By",
         "createdAt": "Created",
         "agentThreshold": "Agent Auto-Approval Threshold",
+        "thresholdHint": "In GPU hours. Leave blank to disable automatic approval. Zero allows only requests with no GPU usage.",
+        "thresholdInvalid": "Enter a non-negative number with up to 12 whole digits and 6 decimal places.",
+        "thresholdSaved": "Automatic approval threshold saved",
         "gpuHoursValue": "{hours} GPU hours"
       },
       "tabs": {
@@ -1014,7 +1015,9 @@
           "human": "Manual submission",
           "agent": "Agent submission",
           "unknown": "System default"
-        }
+        },
+        "metricsHint": "Looking for training loss / accuracy scalar curves?",
+        "openMetricsTab": "View Training Metrics"
       },
       "configuration": {
         "environment": "Environment preset",
@@ -1022,13 +1025,11 @@
         "networkPassed": "Passed",
         "networkFailed": "Failed",
         "networkMeasurement": "{latency} ms · {bandwidth} Mbit/s",
-        "codeSnapshot": "Code image",
         "datasets": "Dataset versions",
         "secrets": "Secret references",
         "entrypoint": "Entrypoint",
         "notConfigured": "Not configured",
         "environmentFallback": "Environment version",
-        "codeSnapshotFallback": "Code image",
         "datasetVersionFallback": "Dataset version",
         "secretReferenceFallback": "Project credential reference",
         "priority": "Priority",
@@ -1074,7 +1075,13 @@
         "artifacts": "Artifacts",
         "checkpoints": "Checkpoints",
         "models": "Models",
-        "resources": "Resources"
+        "resources": "Resources",
+        "metrics": "Metrics"
+      },
+      "metrics": {
+        "openRun": "View Run Detail",
+        "empty": "No linked training metrics yet. Metrics reported via the Tracking SDK will appear here.",
+        "loadFailed": "Failed to load training metrics. Please retry."
       },
       "timeline": {
         "loadFailed": "Unable to load diagnostics and stage history. Please retry.",
@@ -1190,8 +1197,8 @@
           "suggestion": "Submit a new job from the experiment page and select a valid dataset version."
         },
         "code_not_attached": {
-          "title": "No Code Image Attached",
-          "summary": "No code image was available when submitting the job, so the training script is missing in the execution environment.",
+          "title": "Training code not found",
+          "summary": "Check the project code and training script path.",
           "suggestion": "Confirm your code is committed on the project Code tab, then submit the job again."
         },
         "disk_full": {
@@ -1226,6 +1233,11 @@
           "summary": "No standard output or error logs were captured before the job ended.",
           "summaryRunning": "The job is running, but no standard output logs have been received yet.",
           "suggestion": "For Python scripts, enable unbuffered output (e.g. python -u) and verify that the launch command produces output."
+        },
+        "logs_incomplete": {
+          "title": "End of Training Logs Not Fully Saved",
+          "summary": "Log storage stayed unavailable while the job was finishing, so the last part of the output may be missing. Job status and resource settlement are unaffected.",
+          "suggestion": "If you need the full output for troubleshooting, confirm that object storage has recovered and run the job again."
         },
         "timeout": {
           "title": "Maximum Runtime Reached",
@@ -1280,7 +1292,9 @@
           "system": "System",
           "sdk": "SDK",
           "unknown": "System generated"
-        }
+        },
+        "objectVerified": "Verified",
+        "objectMissing": "Missing"
       },
       "checkpoints": {
         "empty": "No checkpoints",
@@ -1401,7 +1415,8 @@
         "cleanupReplayPending": "Cleanup request submitted for approval",
         "cleanupReplayApprovalUnavailable": "Approval service unavailable; diagnostic remains pending",
         "cleanupReplayRequested": "Environment cleanup started",
-        "cleanupReplayRecorded": "Cleanup request recorded"
+        "cleanupReplayRecorded": "Cleanup request recorded",
+        "artifactMissing": "Stored artifact object is missing. Please re-upload or regenerate the artifact."
       },
       "resourceCharts": {
         "interval": "Interval",
@@ -1453,25 +1468,43 @@
           "accelerator_series": "accelerator usage",
           "task_series": "task resource usage"
         }
+      },
+      "failure": {
+        "title": "Job Failed",
+        "categoryLabel": "Failure Category",
+        "emptyFallback": "No detailed error output was captured. Check logs for details (Exit code: {exitCode}).",
+        "types": {
+          "process_exit": "Training process exited abnormally",
+          "oom": "Out of memory (RAM/VRAM)",
+          "timeout": "Execution timed out",
+          "dispatch_retry_exhausted": "Dispatch retries exhausted",
+          "isolation_account_unavailable": "Node isolation account unavailable",
+          "entrypoint_missing": "Entrypoint script missing",
+          "dependency_missing": "Runtime dependency missing",
+          "unknown": "Unknown failure",
+          "dispatch_prepare_failed": "Dispatch preparation failed",
+          "disk_quota_unavailable": "Node disk quota unavailable",
+          "disk_quota_conflict": "Node disk quota conflict",
+          "launch_argument_invalid": "Invalid launch arguments",
+          "user_cancelled": "Cancelled by user"
+        }
       }
     },
     "jobSubmit": {
       "title": "Submit Training Job",
-      "subtitle": "Choose a reproducible environment, code revision, and available GPU capacity.",
+      "subtitle": "Choose an environment and compute resources.",
       "breadcrumb": "Training Project / Experiment / Submit Training Job",
       "breadcrumbAriaLabel": "Training job submission path",
       "breadcrumbTrainingProjects": "Training Projects",
       "breadcrumbSubmit": "Submit Training Job",
       "selection": {
         "environment": "Environment",
-        "codeSnapshot": "Code Image",
         "datasets": "Dataset",
         "pending": "Pending selection",
         "optional": "Optional",
         "versionCount": "{count} versions",
         "edit": "Edit",
         "editEnvironment": "Edit environment",
-        "editCodeSnapshot": "Edit code image",
         "editDatasets": "Edit datasets"
       },
       "versionLabel": "v{version}",
@@ -1494,7 +1527,6 @@
         "version": "Version",
         "entrypoint": "Entrypoint",
         "entrypointHint": "Supports full launch commands; line breaks and backslash continuations are folded into a single command on submit. Extra key-value args can also be configured below.",
-        "codeSnapshot": "Code Image",
         "secretRefs": "Secret References",
         "gpuCount": "GPU Count",
         "maxRuntime": "Max Runtime",
@@ -1509,7 +1541,6 @@
         "versionRequired": "Select a version",
         "envPresetVersionRequired": "Select an environment preset version",
         "entrypointRequired": "Enter an entrypoint",
-        "codeSnapshotRequired": "Select a code image",
         "gpuVendorRequired": "Select a GPU vendor",
         "cpuUnavailable": "No online nodes available for CPU jobs",
         "entrypointTooLong": "Normalized entrypoint command must not exceed 500 characters",
@@ -1517,38 +1548,6 @@
         "capacityLoading": "Reading cluster resources, please wait",
         "capacityError": "Unable to read cluster resources, please retry later",
         "blockedTitle": "Cannot submit yet. Complete the following first:"
-      },
-      "codeSnapshots": {
-        "empty": "No code images available. Use \"Pick commit\" to create one from a branch and commit.",
-        "upload": "Upload Package",
-        "git": "Git",
-        "pickCommit": "Pick by branch and commit",
-        "pickCommitShort": "Pick commit"
-      },
-      "commitPicker": {
-        "title": "Pick a code commit",
-        "subtitle": "Choosing a commit makes the platform build an immutable code image, so later force-pushes to the source cannot change this run.",
-        "confirm": "Use this commit",
-        "searchPlaceholder": "Search commit message or SHA",
-        "defaultBranchSuffix": " (default)",
-        "noMatch": "No matching commits",
-        "empty": "This branch has no commits yet",
-        "reuseNotice": "A code image already exists for this commit and will be reused: {label}",
-        "existingSnapshot": "Image already ready",
-        "noRepository": "This project has no Git repository to pick commits from yet. Branch and commit picking becomes available once code repository provisioning finishes.",
-        "fields": {
-          "repository": "Code repository",
-          "branch": "Branch"
-        },
-        "errors": {
-          "repositories": "Could not load repositories",
-          "branches": "Could not load branches",
-          "commits": "Could not load commits",
-          "snapshot": "Could not create the code image",
-          "upstreamUnavailable": "The code platform is unavailable. Ask an administrator to confirm the code hosting service is enabled.",
-          "repositoryForbidden": "No access to this repository, or it has been archived.",
-          "network": "Network request failed. Please retry."
-        }
       },
       "datasets": {
         "title": "Dataset Versions (optional)",
@@ -1671,12 +1670,12 @@
         "matchingCapacity": "Matching capacity",
         "capacityValue": "{free} / {total} available",
         "readyHint": "Configuration is complete and ready to submit.",
-        "cpuIncompleteHint": "Check the environment, code image, entry command, and node availability.",
+        "cpuIncompleteHint": "Check the environment, entrypoint and node availability.",
         "cpuCapacityValue": "{count} nodes available",
         "cpuNodesRequested": "1 node required",
         "cpuCapacityReadyHint": "The job will use one of these nodes.",
         "cpuCapacityPendingHint": "No nodes are available for CPU jobs.",
-        "incompleteHint": "Complete the environment, code image, and available GPU constraints first.",
+        "incompleteHint": "Check the environment and GPU requirements.",
         "capacityReady": "Resources available",
         "capacityPending": "Scheduler check",
         "capacityRequest": "{requested} / {free} free GPUs will be requested",
@@ -1818,7 +1817,6 @@
       "meta": {
         "gitRepo": "Git Repo",
         "gitCommit": "Git Commit",
-        "codeSnapshot": "Code Image",
         "owner": "Owner",
         "createdBy": "Created By",
         "createdAt": "Created At"
@@ -1882,8 +1880,8 @@
           "gpuRequest": "GPU request",
           "envVersion": "Environment version",
           "datasets": "Dataset versions",
-          "codeSnapshot": "Code image",
-          "codeSnapshotConfigured": "Code image attached",
+          "commit": "Code commit",
+          "commitConfigured": "Commit recorded",
           "envVersionConfigured": "Environment version configured",
           "datasetsConfigured": "{count} dataset versions configured",
           "notConfigured": "Not configured",
@@ -1892,6 +1890,7 @@
           "gpuRequestConfigured": "GPU constraints configured",
           "imageConfigured": "Runtime image configured",
           "configured": "Configured",
+          "paramField": "Param · {key}",
           "runnerDocker": "Docker",
           "runnerVenv": "Python venv",
           "runnerUnknown": "Runner",
@@ -2115,7 +2114,9 @@
         },
         "resultCount": "{done} of {total} files processed",
         "progress": "{done} / {total} files",
-        "intoDataset": "Dataset created"
+        "intoDataset": "Dataset created",
+        "resubmit": "Resubmit",
+        "resubmitFailed": "Resubmit failed, please retry"
       }
     },
     "datasetDetail": {
@@ -2649,7 +2650,11 @@
         "uploadRequirements": "Upload requirements.txt",
         "requirements": "requirements.txt",
         "securityIsolation": "Security Isolation",
-        "allowInsecureFallback": "Allow setpriv fallback when systemd-run is missing"
+        "envAllowlist": "Allowed environment variable names (comma-separated)",
+        "architectureRequired": "Enter the target node architecture",
+        "invalidAllowlist": "Enter up to 64 valid variable names, each at most 128 characters",
+        "allowInsecureFallback": "Allow setpriv fallback when systemd-run is missing",
+        "venvPersistentHome": "Create isolated persistent home directory (requires node user isolation)"
       },
       "placeholders": {
         "name": "Enter preset name",
@@ -2693,7 +2698,8 @@
         "metadata": "Saved with this version to help identify the environment.",
         "environmentVariableNames": "Register names only; do not enter secret values.",
         "venv": "Define the runtime platform, Python version, and requirements.txt content.",
-        "insecureFallback": "Disabled by default. Only project admins can enable this; enabling it downgrades cgroup resource isolation."
+        "insecureFallback": "Disabled by default. Only project admins/owners can save when enabled, without cgroup CPU/memory/PID/disk isolation. Supported on Linux nodes only (no effect on macOS).",
+        "venvPersistentHome": "Enabled by default. Disabling skips the per-user persistent home/cache account (panel-user-*) and uses a temporary per-job directory; per-workload isolation (sm-work-*) still requires a root-capable Linux node."
       },
       "actions": {
         "refreshImages": "Refresh Images",
@@ -3062,7 +3068,7 @@
       },
       "messages": {
         "priorityUpdated": "Priority updated",
-        "invalidPriority": "Priority must be numeric",
+        "invalidPriority": "Priority must be an integer between -1000 and 1000",
         "requeued": "Queue entry requeued",
         "cancelled": "Queue entry cancelled"
       },
@@ -3447,6 +3453,8 @@
       }
     },
     "runSearch": {
+      "failed": "Search failed. Check your filters and try again.",
+      "saveFailed": "Save failed. Try again.",
       "title": "Run Search",
       "structuredMode": "Structured filters",
       "dslMode": "Legacy DSL",
@@ -3537,6 +3545,7 @@
       "empty": "No reports",
       "formTitle": "Report title",
       "formRuns": "Runs to compare (optional)",
+      "moreRuns": "Load more runs",
       "formRunsHint": "Only runs visible in the current project are listed",
       "formRunIds": "Run IDs (comma-separated)",
       "formRunIdsPlaceholder": "run-id-1, run-id-2",
@@ -3565,7 +3574,7 @@
     },
     "archives": {
       "title": "Experiment Archives",
-      "empty": "No experiment archives",
+      "empty": "No experiment archives yet. Logs and run summaries are archived automatically after job settlement.",
       "detailTitle": "Archive Detail",
       "detailEmpty": "No archive content to display",
       "status": "Archive status",
@@ -3657,6 +3666,14 @@
       "exportAction": "Export Markdown"
     },
     "modelRegistry": {
+      "aliasName": "Alias",
+      "aliasVersion": "Target version",
+      "stepUp": "Verify your identity",
+      "otp": "Authenticator code",
+      "invalidOtp": "Invalid code. Try again.",
+      "createAlias": "Add alias",
+      "editAlias": "Edit alias",
+      "saveAliasFailed": "Could not save alias. Refresh and try again.",
       "breadcrumb": "Training / Projects / Model Registry",
       "breadcrumbRoot": "Training projects",
       "breadcrumbProjectFallback": "Current project",
@@ -3820,8 +3837,6 @@
       "sourceDataset": "Training dataset",
       "sourceEnvironment": "Training environment",
       "sourceEnvironmentMobile": "Training framework",
-      "sourceCodeSnapshot": "Code image",
-      "sourceCodeSnapshotMobile": "Snapshot",
       "sourceArtifact": "Source artifact",
       "sourceModelVersion": "Source model version",
       "sourceBound": "Linked",
@@ -3900,6 +3915,7 @@
       },
       "confirmPromotionTitle": "Submit model promotion request",
       "confirmPromotion": "The model version will move from its current stage to the target stage after approval.",
+      "confirmDirectTransition": "This change takes effect immediately.",
       "promotionConflictTitle": "Promotion request already closed",
       "promotionReason": "Reason",
       "promotionReasonPlaceholder": "Explain the promotion reason (optional)",
@@ -3907,6 +3923,11 @@
       "changeStage": "Change the stage of version {version}"
     },
     "hpo": {
+      "advancedRuntime": "Advanced runtime settings",
+      "workingDirectory": "Working directory (optional)",
+      "gpuVendor": "GPU vendor (auto by default)",
+      "gpuModel": "GPU model (optional)",
+      "vendorRequired": "Specify a vendor for this GPU model.",
       "title": "Hyperparameter Search",
       "breadcrumb": "Training / Hyperparameter Search",
       "subtitle": "Create optimization studies to explore better hyperparameter combinations.",
@@ -3944,7 +3965,7 @@
         "previous": "Previous page",
         "next": "Next page",
         "moreVersions": "Load more versions",
-        "startUnavailable": "Job configuration is incomplete. Configure an environment and code image first."
+        "startUnavailable": "Configure the training environment first."
       },
       "entrypoint": "Entrypoint",
       "trialGpuCount": "GPU count per trial",
@@ -3970,6 +3991,7 @@
         "completed": "Completed",
         "failed": "Failed",
         "cancelled": "Cancelled",
+        "budget_exhausted": "Budget exhausted",
         "unknown": "Unknown status"
       },
       "empty": "No HPO studies",
@@ -4016,6 +4038,8 @@
         "description": "Cancel “{name}”? This cannot be undone."
       },
       "detailPanel": {
+        "pendingRef": "Approval {id} is pending. Start again once approved.",
+        "openGuard": "View approvals",
         "ariaLabel": "HPO study details",
         "eyebrow": "Optimization study details",
         "createdAt": "Created {value}",
@@ -4023,6 +4047,26 @@
         "progress": "Trial progress",
         "bestObjective": "Best {value}",
         "currentTrial": "Current trial",
+        "failures": {
+          "gpu_ambiguous": "Multiple GPU models are available. Specify a vendor and model in the template.",
+          "gpu_unavailable": "No matching GPU. Check the pool, online nodes and memory requirement.",
+          "project_missing": "Project not found.",
+          "template_missing": "Missing job template.",
+          "prepare_failed": "Job preparation failed. Check the template and runtime.",
+          "dispatch_prepare_failed": "Dispatch preparation failed. Check resource settings.",
+          "dispatch_retry_exhausted": "Dispatch retries exhausted. Check the node and runtime.",
+          "disk_quota_unavailable": "Disk quota unavailable on this node.",
+          "disk_quota_conflict": "Disk quota conflicts with the existing volume.",
+          "infrastructure": "Training infrastructure failed.",
+          "runner": "Runner failed. Check the job logs.",
+          "resource": "Training resources unavailable.",
+          "user_code": "Training program failed. Check the job logs.",
+          "unknown": "No failure reason recorded.",
+          "budget": "Insufficient project or user quota to submit trial",
+          "metric_missing": "Trial job completed without reporting the objective metric",
+          "timeout": "Trial job timed out",
+          "isolation_account_unavailable": "Node cannot create venv isolation account"
+        },
         "none": "—",
         "noActiveTrial": "No trial is currently running",
         "concurrent": "Max concurrency",
@@ -4049,7 +4093,8 @@
         "noDistributionData": "No trial state data",
         "parameterDistributionTitle": "Completed trial parameters",
         "parameterDistributionSubtitle": "Parameter distribution of completed trials",
-        "parameterDistributionAriaLabel": "Completed trial parameter parallel coordinates chart"
+        "parameterDistributionAriaLabel": "Completed trial parameter parallel coordinates chart",
+        "openTrialJob": "View Job"
       },
       "trialsTitle": "Trials",
       "trialNo": "No.",
@@ -4428,7 +4473,6 @@
         "notesTab": "Notes",
         "stepName": "Node name",
         "environment": "Runtime environment version",
-        "codeSnapshot": "Code image",
         "datasetVersions": "Input dataset versions",
         "entrypoint": "Entrypoint",
         "entrypointPlaceholder": "For example train.py",
@@ -4501,7 +4545,16 @@
         "mobileRetryValue": "Retry {count} time(s)",
         "mobileRuntimeValue": "{value} seconds",
         "mobileSecretValue": "{count} reference(s)",
-        "validationInProgress": "Validating…"
+        "validationInProgress": "Validating…",
+        "referencesLoadDetail": "Failed to load supporting data: {items}",
+        "referenceKinds": {
+          "conditionals": "Conditionals",
+          "contracts": "Step contracts",
+          "envPresets": "Environment presets",
+          "datasets": "Dataset versions",
+          "secrets": "Secrets",
+          "capacity": "Cluster capacity"
+        }
       },
       "deleteSuccess": "Pipeline deleted",
       "deleteFailed": "Failed to delete the pipeline. Try again.",
@@ -4509,6 +4562,7 @@
       "loadFailed": "Failed to load pipelines. Try again.",
       "detailLoadFailed": "Failed to load pipeline details. Try again.",
       "runsLoadFailed": "Failed to load pipeline runs. Try again.",
+      "contractMismatchHint": "Contact an administrator to verify that the training plugin frontend and backend versions match.",
       "name": "Name",
       "description": "Description",
       "steps": "Steps",
@@ -4531,7 +4585,6 @@
       "inputHint": "Input references configured for this step",
       "datasetInput": "Dataset versions",
       "environmentInput": "Training environments",
-      "codeInput": "Code images",
       "entrypointInput": "Entrypoint",
       "referenceCount": "{count} references",
       "recentRuns": "Recent runs",
@@ -4590,7 +4643,6 @@
         "inputs": "Inputs",
         "environment": "Environment",
         "dataset": "Dataset",
-        "code": "Code image",
         "secret": "Secret reference",
         "resources": "Resource request",
         "entrypoint": "Entrypoint",
@@ -4723,7 +4775,11 @@
         "stopped": "The TensorBoard session is stopped.",
         "expired": "The TensorBoard session has expired.",
         "archived": "The TensorBoard session is archived."
-      }
+      },
+      "retry": "Retry",
+      "extend": "Extend",
+      "retrySuccess": "TensorBoard session preparation re-queued",
+      "extendSuccess": "Session expiration extended"
     },
     "userQuota": {
       "breadcrumbAria": "User quota path",
@@ -4941,14 +4997,13 @@
         "workspace": "Workspace persistent volume"
       }
     },
+    "envSaveIncomplete": "Environment preset was not saved",
     "codeWorkspace": {
       "actions": {
         "edit": "Edit online",
         "refresh": "Refresh",
         "retry": "Retry",
         "closeFile": "Close file preview",
-        "publishVersion": "Publish as code image",
-        "versionQueued": "Code image queued",
         "refreshStatus": "Refresh status",
         "viewOperations": "Creation records",
         "copyCloneUrl": "Copy clone URL",
@@ -5009,8 +5064,7 @@
         "commitsFailed": "Could not load commits. Please retry.",
         "treeFailed": "Could not load directory content. Please retry.",
         "fileFailed": "Could not load the file. Please retry.",
-        "editorUnavailable": "The editor entry is currently unavailable. Please retry later.",
-        "versionCreateFailed": "Could not publish the code image. Please retry later."
+        "editorUnavailable": "The editor entry is currently unavailable. Please retry later."
       },
       "operations": {
         "title": "Repository creation records",
@@ -5264,10 +5318,25 @@
     }
   },
   "training_scheduler": {
-    "sheet": { "close": "Drag down or click to close", "expandTitle": "Show full title", "collapseTitle": "Collapse title" },
-    "navigation": { "scheduler": "Training scheduler" },
-    "common": { "refresh": "Refresh", "cancel": "Cancel", "save": "Save", "close": "Close", "confirm": "Confirm action" },
-    "errors": { "httpClientUnavailable": "HTTP client is unavailable", "requestFailed": "The operation failed. Please try again." },
+    "sheet": {
+      "close": "Drag down or click to close",
+      "expandTitle": "Show full title",
+      "collapseTitle": "Collapse title"
+    },
+    "navigation": {
+      "scheduler": "Training scheduler"
+    },
+    "common": {
+      "refresh": "Refresh",
+      "cancel": "Cancel",
+      "save": "Save",
+      "close": "Close",
+      "confirm": "Confirm action"
+    },
+    "errors": {
+      "httpClientUnavailable": "HTTP client is unavailable",
+      "requestFailed": "The operation failed. Please try again."
+    },
     "gpuPools": {
       "eyebrow": "GPU Resource Pools",
       "title": "GPU Resource Pools",
@@ -5276,7 +5345,20 @@
       "emptyDescription": "Group whole nodes or specific GPUs into logical scheduling pools and track utilization.",
       "sectionTitle": "Resource Pools",
       "poolCount": "{count} pools",
-      "actions": { "create": "Create pool", "manage": "Manage pools", "edit": "Edit", "clone": "Clone", "delete": "Delete", "allocations": "Allocations", "applyState": "Apply state", "filterPool": "Filter nodes", "clearPoolFilter": "Clear filter", "setOnline": "Set online", "setDrain": "Pause scheduling", "setOffline": "Set offline" },
+      "actions": {
+        "create": "Create pool",
+        "manage": "Manage pools",
+        "edit": "Edit",
+        "clone": "Clone",
+        "delete": "Delete",
+        "allocations": "Allocations",
+        "applyState": "Apply state",
+        "filterPool": "Filter nodes",
+        "clearPoolFilter": "Clear filter",
+        "setOnline": "Set online",
+        "setDrain": "Pause scheduling",
+        "setOffline": "Set offline"
+      },
       "batch": {
         "selectedCount": "{count} nodes selected ({gpuCount} with GPUs)",
         "addToPool": "Add to pool",
@@ -5292,41 +5374,213 @@
         "stateCompleted": "Updated {succeeded} nodes ({gpus} GPUs affected)",
         "statePartial": "Completed: {succeeded} succeeded, {failed} failed"
       },
-      "summary": { "aria": "Resource pool capacity overview", "activeAllocations": "{count} active allocations", "emptyLabel": "Capacity overview" },
-      "headers": { "name": "Pool", "vendor": "Vendor", "architecture": "Architecture", "inventory": "GPU inventory", "capacity": "Idle / total", "available": "Available", "allocations": "Active allocations", "members": "Members", "status": "Status" },
-      "status": { "enabled": "Enabled", "disabled": "Disabled" },
-      "deviceState": { "title": "Device maintenance state", "action": "Device maintenance", "node": "Node", "device": "GPU (optional)", "state": "State", "wholeNode": "All GPUs on node", "nodeActions": "Quick node actions" },
-      "deviceStates": { "drain": "Pause scheduling", "online": "Online", "offline": "Offline", "unknown": "Unknown state" },
-      "nodeStates": { "online": "Online", "offline": "Offline", "unknown": "Unknown state" },
-      "labels": { "unnamedNode": "Unnamed node", "unavailableNode": "Unavailable node", "unknownGpu": "Unknown GPU", "unavailableGpu": "Unavailable GPU", "memoryUnknown": "Unknown memory", "memoryGb": "{value} GB", "noInventory": "No GPU inventory", "noMembers": "No members", "unknownVendor": "Unknown vendor", "unknownArchitecture": "Unknown architecture", "allocatedJob": "Training job", "systemReservation": "System reservation", "unknownPool": "Unnamed resource pool", "nodeMemberCount": "{count} nodes", "deviceMemberCount": "{count} GPUs", "availabilityRate": "{percent}% idle", "onlineNodes": "{count} online" },
-      "editor": { "createTitle": "Create GPU resource pool", "editTitle": "Edit GPU resource pool", "basicInfo": "Basic info", "memberSelection": "Pool members", "slug": "Pool identifier", "slugHint": "Letters, digits, underscores, and hyphens only", "name": "Name", "description": "Description", "enabled": "Enable scheduling", "memberRule": "Members must pass compatibility validation.", "catalogUnavailable": "No configurable nodes available.", "nodeMembers": "Whole-node members", "deviceMembers": "Specific GPU members", "selectedSummary": "{nodes} whole nodes and {devices} specific GPUs selected", "selectAllOnline": "Select online GPU nodes", "clearNodes": "Clear nodes", "addByModel": "Add {model} ({count})" },
-      "allocations": { "title": "Active allocations: {pool}", "empty": "No active allocations in this pool", "copyJobId": "Copy job ID", "copied": "Copied" },
-      "allocationHeaders": { "job": "Training job", "node": "Node", "device": "GPU", "vendor": "Vendor", "state": "State", "reservedAt": "Reserved at" },
-      "messages": { "adminRequired": "Scheduler administrator permission is required", "nameAndSlugRequired": "Enter a pool name and identifier", "memberRequired": "Add at least one whole node or one specific GPU", "saved": "GPU resource pool saved", "deleted": "GPU resource pool deleted", "loadFailed": "GPU node inventory could not be loaded. Try again later.", "managementLoadFailed": "Resource-pool management data is temporarily unavailable.", "allocationsLoadFailed": "Active allocations could not be loaded. Try again.", "retry": "Retry", "nodeRequired": "Select a node", "stateUpdated": "State updated; {count} GPUs affected" },
+      "summary": {
+        "aria": "Resource pool capacity overview",
+        "activeAllocations": "{count} active allocations",
+        "emptyLabel": "Capacity overview"
+      },
+      "headers": {
+        "name": "Pool",
+        "vendor": "Vendor",
+        "architecture": "Architecture",
+        "inventory": "GPU inventory",
+        "capacity": "Idle / total",
+        "available": "Available",
+        "allocations": "Active allocations",
+        "members": "Members",
+        "status": "Status"
+      },
+      "status": {
+        "enabled": "Enabled",
+        "disabled": "Disabled"
+      },
+      "deviceState": {
+        "title": "Device maintenance state",
+        "action": "Device maintenance",
+        "node": "Node",
+        "device": "GPU (optional)",
+        "state": "State",
+        "wholeNode": "All GPUs on node",
+        "nodeActions": "Quick node actions"
+      },
+      "deviceStates": {
+        "drain": "Pause scheduling",
+        "online": "Online",
+        "offline": "Offline",
+        "unknown": "Unknown state"
+      },
+      "nodeStates": {
+        "online": "Online",
+        "offline": "Offline",
+        "unknown": "Unknown state"
+      },
+      "labels": {
+        "unnamedNode": "Unnamed node",
+        "unavailableNode": "Unavailable node",
+        "unknownGpu": "Unknown GPU",
+        "unavailableGpu": "Unavailable GPU",
+        "memoryUnknown": "Unknown memory",
+        "memoryGb": "{value} GB",
+        "noInventory": "No GPU inventory",
+        "noMembers": "No members",
+        "unknownVendor": "Unknown vendor",
+        "unknownArchitecture": "Unknown architecture",
+        "allocatedJob": "Training job",
+        "systemReservation": "System reservation",
+        "unknownPool": "Unnamed resource pool",
+        "nodeMemberCount": "{count} nodes",
+        "deviceMemberCount": "{count} GPUs",
+        "availabilityRate": "{percent}% idle",
+        "onlineNodes": "{count} online"
+      },
+      "editor": {
+        "createTitle": "Create GPU resource pool",
+        "editTitle": "Edit GPU resource pool",
+        "basicInfo": "Basic info",
+        "memberSelection": "Pool members",
+        "slug": "Pool identifier",
+        "slugHint": "Letters, digits, underscores, and hyphens only",
+        "name": "Name",
+        "description": "Description",
+        "enabled": "Enable scheduling",
+        "memberRule": "Members must pass compatibility validation.",
+        "catalogUnavailable": "No configurable nodes available.",
+        "nodeMembers": "Whole-node members",
+        "deviceMembers": "Specific GPU members",
+        "selectedSummary": "{nodes} whole nodes and {devices} specific GPUs selected",
+        "selectAllOnline": "Select online GPU nodes",
+        "clearNodes": "Clear nodes",
+        "addByModel": "Add {model} ({count})"
+      },
+      "allocations": {
+        "title": "Active allocations: {pool}",
+        "empty": "No active allocations in this pool",
+        "copyJobId": "Copy job ID",
+        "copied": "Copied"
+      },
+      "allocationHeaders": {
+        "job": "Training job",
+        "node": "Node",
+        "device": "GPU",
+        "vendor": "Vendor",
+        "state": "State",
+        "reservedAt": "Reserved at"
+      },
+      "messages": {
+        "adminRequired": "Scheduler administrator permission is required",
+        "nameAndSlugRequired": "Enter a pool name and identifier",
+        "memberRequired": "Add at least one whole node or one specific GPU",
+        "saved": "GPU resource pool saved",
+        "deleted": "GPU resource pool deleted",
+        "loadFailed": "GPU node inventory could not be loaded. Try again later.",
+        "managementLoadFailed": "Resource-pool management data is temporarily unavailable.",
+        "allocationsLoadFailed": "Active allocations could not be loaded. Try again.",
+        "retry": "Retry",
+        "nodeRequired": "Select a node",
+        "stateUpdated": "State updated; {count} GPUs affected"
+      },
       "inventory": {
-        "summary": { "aria": "GPU inventory overview", "nodes": "Nodes", "gpus": "Total GPUs", "idle": "Idle GPUs", "schedulable": "Schedulable nodes" },
+        "summary": {
+          "aria": "GPU inventory overview",
+          "nodes": "Nodes",
+          "gpus": "Total GPUs",
+          "idle": "Idle GPUs",
+          "schedulable": "Schedulable nodes"
+        },
         "lastSync": "Last sync: {time}",
         "title": "GPU node inventory",
         "subtitle": "Live node GPU and allocation summary.",
         "badge": "{count} nodes",
         "loading": "Reading GPU node inventory…",
-        "quickFilters": { "all": "All nodes", "withGpu": "With GPUs", "schedulable": "Schedulable", "offline": "Offline" },
-        "filters": { "aria": "GPU inventory filters", "title": "Node inventory", "count": "Showing {shown} / {total} nodes", "search": "Search nodes, models, or GPU resource pool", "status": "Node status", "allStatuses": "All statuses", "vendor": "Vendor", "allVendors": "All vendors", "model": "GPU model", "allModels": "All models", "schedulability": "Scheduling status", "allSchedulability": "All scheduling states", "schedulable": "Schedulable", "unschedulable": "Not schedulable", "resourcePool": "GPU resource pool", "allResourcePools": "All GPU resource pools", "open": "Filters", "dialogTitle": "Filter GPU nodes", "apply": "Apply filters" },
-        "headers": { "node": "Node", "status": "Status", "vendor": "Vendor", "model": "GPU model", "spec": "GPU spec", "memory": "Per-GPU memory", "capacity": "Idle / total", "schedulability": "Scheduling", "resourcePool": "GPU resource pool", "heartbeat": "Latest heartbeat" },
-        "actions": { "detail": "View details", "clearFilters": "Clear filters", "maintain": "Maintain state" },
-        "labels": { "physicalNode": "Physical node", "noHeartbeat": "Heartbeat time unavailable", "unassignedPool": "No GPU resource pool", "unassignedShort": "Unassigned", "noGpuShort": "No GPU", "idle": "idle" },
-        "reasons": { "schedulable": "Schedulable", "node_offline": "Node is offline", "no_gpu": "No GPU inventory", "no_idle_gpu": "No idle GPU", "unknown": "Unable to determine" },
+        "quickFilters": {
+          "all": "All nodes",
+          "withGpu": "With GPUs",
+          "schedulable": "Schedulable",
+          "offline": "Offline"
+        },
+        "filters": {
+          "aria": "GPU inventory filters",
+          "title": "Node inventory",
+          "count": "Showing {shown} / {total} nodes",
+          "search": "Search nodes, models, or GPU resource pool",
+          "status": "Node status",
+          "allStatuses": "All statuses",
+          "vendor": "Vendor",
+          "allVendors": "All vendors",
+          "model": "GPU model",
+          "allModels": "All models",
+          "schedulability": "Scheduling status",
+          "allSchedulability": "All scheduling states",
+          "schedulable": "Schedulable",
+          "unschedulable": "Not schedulable",
+          "resourcePool": "GPU resource pool",
+          "allResourcePools": "All GPU resource pools",
+          "open": "Filters",
+          "dialogTitle": "Filter GPU nodes",
+          "apply": "Apply filters"
+        },
+        "headers": {
+          "node": "Node",
+          "status": "Status",
+          "vendor": "Vendor",
+          "model": "GPU model",
+          "spec": "GPU spec",
+          "memory": "Per-GPU memory",
+          "capacity": "Idle / total",
+          "schedulability": "Scheduling",
+          "resourcePool": "GPU resource pool",
+          "heartbeat": "Latest heartbeat"
+        },
+        "actions": {
+          "detail": "View details",
+          "clearFilters": "Clear filters",
+          "maintain": "Maintain state"
+        },
+        "labels": {
+          "physicalNode": "Physical node",
+          "noHeartbeat": "Heartbeat time unavailable",
+          "unassignedPool": "No GPU resource pool",
+          "unassignedShort": "Unassigned",
+          "noGpuShort": "No GPU",
+          "idle": "idle"
+        },
+        "reasons": {
+          "schedulable": "Schedulable",
+          "node_offline": "Node is offline",
+          "no_gpu": "No GPU inventory",
+          "no_idle_gpu": "No idle GPU",
+          "unknown": "Unable to determine"
+        },
         "guidance": {
           "node_offline": "Node is currently offline. Check host connectivity and node agent heartbeat.",
           "no_gpu": "No GPU devices reported on this node; excluded from GPU scheduling.",
           "no_idle_gpu": "All GPUs on this node are allocated. Wait for completion or schedule elsewhere.",
           "unknown": "Scheduling eligibility is currently indeterminate. Refresh to check again."
         },
-        "empty": { "title": "No GPU node inventory", "description": "Shown after nodes come online and report GPUs.", "noMatchTitle": "No matching nodes", "noMatchDescription": "Adjust the search or status filter." },
-        "drawer": { "eyebrow": "Node details", "overview": "Inventory overview", "deviceGroups": "GPU inventory", "deviceStates": "Devices & maintenance state", "noDevices": "No GPU device record" }
+        "empty": {
+          "title": "No GPU node inventory",
+          "description": "Shown after nodes come online and report GPUs.",
+          "noMatchTitle": "No matching nodes",
+          "noMatchDescription": "Adjust the search or status filter."
+        },
+        "drawer": {
+          "eyebrow": "Node details",
+          "overview": "Inventory overview",
+          "deviceGroups": "GPU inventory",
+          "deviceStates": "Devices & maintenance state",
+          "noDevices": "No GPU device record"
+        }
       },
-      "management": { "eyebrow": "Administrator tools", "title": "Resource-pool management", "description": "Select nodes or GPUs to form resource pools." },
-      "confirm": { "delete": "Delete GPU resource pool “{name}”?", "deviceStateTitle": "Confirm device maintenance state", "deviceState": "Set {target} to “{state}”? This immediately affects scheduling." }
+      "management": {
+        "eyebrow": "Administrator tools",
+        "title": "Resource-pool management",
+        "description": "Select nodes or GPUs to form resource pools."
+      },
+      "confirm": {
+        "delete": "Delete GPU resource pool “{name}”?",
+        "deviceStateTitle": "Confirm device maintenance state",
+        "deviceState": "Set {target} to “{state}”? This immediately affects scheduling."
+      }
     }
   }
 }

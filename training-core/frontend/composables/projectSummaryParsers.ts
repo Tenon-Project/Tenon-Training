@@ -1,5 +1,5 @@
 import type { UserIdentitySnapshot } from '../components/UserIdentity.vue'
-import { parseCodeRepositoryList, parseCodeSnapshotList } from './codeDeliveryParsers.ts'
+import { parseCodeRepositoryList } from './codeDeliveryParsers.ts'
 import { canonicalUuid, sameUuid } from '../utils/uuid.ts'
 
 export interface ProjectJobStatusCounts { running: number; queued: number; completed: number; error: number }
@@ -43,15 +43,8 @@ function collection<T extends { id: string; project_id: string }>(rows: T[], pro
   }
   return rows
 }
-export function parseProjectCodeSummary(repositories: unknown, snapshots: unknown, projectId: string) {
-  const repoRows = collection(parseCodeRepositoryList(repositories), projectId)
-  const snapshotRows = collection(parseCodeSnapshotList(snapshots), projectId)
-  for (const snapshot of snapshotRows) {
-    if ((snapshot.repository_id !== null && !uuid(snapshot.repository_id)) || !Number.isSafeInteger(snapshot.size_bytes) || snapshot.size_bytes < 0
-      || !['pending', 'running', 'ready', 'failed'].includes(snapshot.status)) throw new Error('Invalid snapshot summary')
-    timestamp(snapshot.created_at)
-  }
-  return { repositories: repoRows, snapshots: snapshotRows }
+export function parseProjectRepositories(repositories: unknown, projectId: string) {
+  return collection(parseCodeRepositoryList(repositories), projectId)
 }
 export function parseProjectMembers(value: unknown): ProjectMemberPreview[] {
   const payload = record(value)

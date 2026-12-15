@@ -14,7 +14,6 @@ from zipfile import ZipFile
 import pytest
 import training_core_test_factories as F
 from src.plugin_sdk.data import RepositoryClient
-from test_code_snapshot_browser import _BrowserStoragePlugin
 
 
 def _load_fixture_loader():
@@ -49,9 +48,7 @@ def sdk_driver(monkeypatch):
 
     F.bind_declared_worker_plugin(monkeypatch)
     project = F.make_project(owner_user_id=fixture.READER_ID)
-    plugin = F.bind_declared_data_context(F.bind_sdk_context(_BrowserStoragePlugin()))
-    plugin.ctx.cache = plugin.cache_host.context().cache
-    plugin.ctx.workers = SimpleNamespace(enqueue=plugin.host_enqueue_task)
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(SimpleNamespace(objects={})))
     adapter = SimpleNamespace(_bound_sdk_context=lambda: plugin.ctx)
     monkeypatch.setattr(startup, 'load_plugins_once', lambda: None)
     monkeypatch.setattr(startup.plugin_hot_reload_monitor, 'stop', lambda: None)
@@ -159,22 +156,3 @@ def test_peer_committed_source_is_not_deleted_on_late_transaction_failure(monkey
     assert len(sdk_driver.objects) == 1
     assert F.get_model('CodeSnapshot').objects.count() == 1
     assert F.get_model('CodeUploadPackage').objects.count() == 1
-
-
-@pytest.mark.django_db(transaction=True)
-def test_queue_coalesces_lease_and_rebuild_uses_fresh_idempotency(monkeypatch, capsys, sdk_driver):
-    def commands():
-        yield '{"action":"create"}\n'
-        yield '{"action":"queue"}\n'
-        yield '{"action":"queue"}\n'
-        sdk_driver.cache_host.clear_cache()
-        yield '{"action":"queue"}\n'
-
-    rows = run_commands(monkeypatch, capsys, commands())
-    assert len(rows[2]['queued']) == len(rows[4]['queued']) == 5
-    assert rows[3]['queued'] == []
-    assert len(sdk_driver.queued) == 10
-    keys = [item['idempotency_key'] for item in sdk_driver.queued]
-    assert len(set(keys)) == 10
-    assert all(len(key) <= 128 for key in keys)
-    assert all(item['queue'].startswith('uiux-code-preview-') for item in sdk_driver.queued)

@@ -270,7 +270,7 @@ def test_v3_archive_scanner_rolls_back_all_outbox_rows_on_mid_batch_failure() ->
     assert host.gateway.declared_v3_models["JobOutboxEvent"].rows == []
 
 
-def test_v3_archive_scanner_rejects_over_limit_snapshot_without_writes() -> None:
+def test_v3_archive_scanner_rotates_bounded_pages() -> None:
     from backend.repositories.archive import ArchiveRepository
 
     host = _host()
@@ -278,10 +278,13 @@ def test_v3_archive_scanner_rejects_over_limit_snapshot_without_writes() -> None
     for _ in range(201):
         _job(host, project_id)
 
-    with pytest.raises(ValueError, match="超过声明上限"):
-        ArchiveRepository(host.context().data).enqueue_pending(now=NOW)
+    from datetime import timedelta
 
-    assert host.gateway.declared_v3_models["JobOutboxEvent"].rows == []
+    repo = ArchiveRepository(host.context().data)
+    scans = [repo.enqueue_pending(now=NOW + timedelta(minutes=offset)) for offset in (0, 5)]
+    assert sorted(result["scanned"] for result in scans) == [1, 200]
+    assert sum(result["enqueued"] for result in scans) == 201
+    assert len({row["aggregate_id"] for row in host.gateway.declared_v3_models["JobOutboxEvent"].rows}) == 201
 
 
 @pytest.mark.parametrize("payload", (None, [], {"limit": 1}))

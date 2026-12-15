@@ -259,6 +259,38 @@ def handle_scheduler_job_cancel_requested(plugin, event_payload: Any) -> None:
         )
 
 
+def _terminal_log_failed_since_ms(exec_state: Mapping[str, object]) -> int:
+    """读取执行状态里记录的终态日志失败起点。
+
+    Args:
+        exec_state: 执行状态缓存中的当前记录。
+
+    Returns:
+        失败起点的墙钟毫秒；未记录或记录非法时返回 0。
+    """
+    value = exec_state.get("terminal_log_failed_since_ms")
+    return value if type(value) is int and value > 0 else 0
+
+
+def _positive_int_field(exec_state: Mapping[str, object], name: str) -> int:
+    """读取执行状态里的正整数时间点字段，缺失或非法时返回 0。"""
+    value = exec_state.get(name)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _timeout_seconds(exec_state: Mapping[str, object]) -> int:
+    """读取执行的运行时长上限（秒）；旧执行状态没有该字段时从启动规格回退。"""
+    value = exec_state.get("timeout_seconds")
+    if type(value) is int and value >= 0:
+        return value
+    spec = exec_state.get("spec")
+    if isinstance(spec, Mapping):
+        value = spec.get("timeout_seconds")
+        if type(value) is int and value >= 0:
+            return value
+    return 0
+
+
 def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> dict:
     """Worker handler — 从 Core 权威执行投影分页取回 handle 并逐个 poll。"""
     from .services import state_cache
@@ -281,7 +313,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
     recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="docker")
     stats = {
         "scanned": len(handles), "polled": 0, "terminated": 0,
-        "errors": 0, "recovered": recovered,
+        "errors": 0, "recovered": recovered, "runtime_limit_enforced": 0,
     }
 
     for handle_id in handles:
@@ -423,6 +455,12 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             last_state=last_state,
             stdout_offset_local=stdout_buf.offset + stdout_buf.pending_bytes,
             stderr_offset_local=stderr_buf.offset + stderr_buf.pending_bytes,
+            terminal_log_failed_since_ms=_terminal_log_failed_since_ms(exec_state),
+            timeout_seconds=_timeout_seconds(exec_state),
+            runtime_limit_requested_ms=_positive_int_field(
+                exec_state, "runtime_limit_requested_ms"),
+            runtime_kill_requested_ms=_positive_int_field(
+                exec_state, "runtime_kill_requested_ms"),
         )
         def publish_monitored_event(name, data, _handle=handle_id):
             gang_id = exec_state.get("gang_id")
@@ -437,6 +475,11 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                     job_id=job_id, handle=_handle, resource_id=container_id,
                 )
             return result
+
+        def request_termination(signal, _handle=handle_id, _deps=deps_local):
+            """运行时长上限到期后停止或强制终止容器。"""
+            from .services.lifecycle import do_signal
+            do_signal(_handle, signal, _deps)
 
         deps_mon = MonitorDeps(
             docker_inspect=inspect_call,
@@ -454,12 +497,28 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             save_state=lambda s, _handle=handle_id: state_cache.update_exec_state(
                 _handle, last_known_state=s,
             ),
+            request_termination=request_termination,
             write_audit=_build_audit_writer(plugin, actor),
         )
 
         try:
             outcome = poll_once(ctx, deps_mon)
             stats["polled"] += 1
+            if ctx.terminal_log_failed_since_ms != _terminal_log_failed_since_ms(exec_state):
+                state_cache.update_exec_state(
+                    handle_id, terminal_log_failed_since_ms=ctx.terminal_log_failed_since_ms)
+            # 看门狗的终止请求时间点必须落盘：下一 tick 以及 Panel 重启后的恢复
+            # 都据此推进到强制终止与结算，而不是每轮重新请求优雅终止。
+            if ctx.runtime_limit_requested_ms != _positive_int_field(
+                    exec_state, "runtime_limit_requested_ms"):
+                state_cache.update_exec_state(
+                    handle_id, runtime_limit_requested_ms=ctx.runtime_limit_requested_ms)
+            if ctx.runtime_kill_requested_ms != _positive_int_field(
+                    exec_state, "runtime_kill_requested_ms"):
+                state_cache.update_exec_state(
+                    handle_id, runtime_kill_requested_ms=ctx.runtime_kill_requested_ms)
+            if outcome.get("runtime_limit_enforced") is True:
+                stats["runtime_limit_enforced"] += 1
             if outcome.get("terminal_committed") is True:
                 stats["terminated"] += 1
                 # A1 修复：进程进入终态时强制刷出缓冲区里的尾部日志。
@@ -688,8 +747,13 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                 if receipt["status"] in {"pending", "running"}:
                     pending = True
                 elif receipt["status"] == "completed":
-                    plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
+                    finish = plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
                         transfer_id=transfer_id, receipts=receipt["result"]["data"]["receipts"])
+                    if finish.get("failed_required"):
+                        collection_failed = True
+                        retain_artifacts = True
+                        collection_error = ("必需产物收集失败：" + "、".join(finish.get("failed_paths") or finish["failed_required"]))[:500]
+                        Log.warning(f"job={execution['job_id']} {collection_error}")
                 else:
                     raise RuntimeError(
                         f"节点产物上传失败: {str(receipt.get('error') or '')[:300]}".strip()

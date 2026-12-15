@@ -215,10 +215,18 @@ class TensorBoardSessionV3Service:
             raise ValidationError("TensorBoardSession 状态非法")
         run = _canonical_uuid(run_id, field="run_id", nullable=True)
         job = _canonical_uuid(job_id, field="job_id", nullable=True)
+        rows = list(self.__repository.list_for_project(
+            project, run_id=run, job_id=job, status=status, limit=limit,
+        ))
+        from .identity import user_summary_map
+
+        try:
+            owners = user_summary_map(row.owner_user_id for row in rows)
+        except Exception:
+            owners = {}
         return {"items": [
-            _response(row) for row in self.__repository.list_for_project(
-                project, run_id=run, job_id=job, status=status, limit=limit,
-            )
+            {**_response(row), "owner_name": owners.get(row.owner_user_id, {}).get("display_name", "")}
+            for row in rows
         ]}
 
     def touch(self, actor: ActorContext, session_id: str) -> dict[str, object]:

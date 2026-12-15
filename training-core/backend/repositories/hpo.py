@@ -15,14 +15,14 @@ from src.plugin_sdk.errors import PluginConflictError
 
 _STUDY_FIELDS = (
     "project_id", "experiment_id", "name", "strategy", "objective_metric", "direction",
-    "max_trials", "max_concurrent_trials", "max_total_gpu_hours", "state",
+    "max_trials", "max_concurrent_trials", "max_total_gpu_hours", "state", "approval_id",
     "search_space_json", "job_template_json", "asha_num_rungs", "asha_divisor",
     "asha_rung_interval", "created_by_user_id", "created_at", "updated_at",
     "controller_claim_id", "controller_claimed_at", "version", "idempotency_key",
 )
 _TRIAL_FIELDS = (
     "study_id", "project_id", "trial_no", "params_json", "state", "job_id",
-    "objective_value", "rung", "pruned", "failure_type", "idempotency_key",
+    "objective_value", "rung", "pruned", "failure_type", "failure_code", "idempotency_key",
     "created_at", "updated_at", "version", "write_idempotency_key",
 )
 _SNAPSHOT_FIELDS = (
@@ -95,6 +95,7 @@ class HpoStudyRecord:
     controller_claim_id: str
     controller_claimed_at: datetime | None
     version: int
+    approval_id: str = ""
 
     @classmethod
     def from_dto(cls, value) -> "HpoStudyRecord":
@@ -115,7 +116,7 @@ class HpoStudyRecord:
             int(fields["asha_divisor"]), int(fields["asha_rung_interval"]),
             int(fields["created_by_user_id"]), _time(fields["created_at"]),
             _time(fields["updated_at"]), str(fields["controller_claim_id"] or ""),
-            _time(fields["controller_claimed_at"]), value.version,
+            _time(fields["controller_claimed_at"]), value.version, str(fields["approval_id"] or ""),
         )
 
 
@@ -132,6 +133,7 @@ class HpoTrialRecord:
     rung: int
     pruned: bool
     failure_type: str
+    failure_code: str
     idempotency_key: str
     created_at: datetime | None
     updated_at: datetime | None
@@ -151,6 +153,7 @@ class HpoTrialRecord:
             str(fields["job_id"]) if fields["job_id"] else None,
             Decimal(str(objective)) if objective is not None else None,
             int(fields["rung"]), fields["pruned"], str(fields["failure_type"] or ""),
+            str(fields["failure_code"] or ""),
             str(fields["idempotency_key"] or ""), _time(fields["created_at"]),
             _time(fields["updated_at"]), value.version,
         )
@@ -289,10 +292,13 @@ class HpoRepository:
         raise PluginConflictError("HPO Study 并发创建失败")
 
     def update_study_state(
-        self, study: HpoStudyRecord, *, state: str,
+        self, study: HpoStudyRecord, *, state: str, approval_id: str = "",
+        job_template: dict[str, object] | None = None,
         claim_id: str | None = None, claimed_at: datetime | None = None,
     ) -> HpoStudyRecord:
-        changes: dict[str, object] = {"state": state}
+        changes: dict[str, object] = {"state": state, "approval_id": approval_id}
+        if job_template is not None:
+            changes["job_template_json"] = job_template
         if claim_id is not None:
             changes["controller_claim_id"] = claim_id
             changes["controller_claimed_at"] = claimed_at
@@ -355,7 +361,7 @@ class HpoRepository:
                 "study_id": study.id, "project_id": study.project_id,
                 "trial_no": trial_no, "params_json": dict(params), "state": "pending",
                 "job_id": None, "objective_value": None, "rung": 0, "pruned": False,
-                "failure_type": "", "idempotency_key": business_key,
+                "failure_type": "", "failure_code": "", "idempotency_key": business_key,
             }),
             idempotency_key=_key("hpo-trial-write", study.id, trial_no),
             select=_TRIAL_FIELDS,
@@ -446,6 +452,12 @@ class HpoRepository:
                 }), expected_version=study.version, select=_STUDY_FIELDS,
             )
             return HpoStudyRecord.from_dto(updated)
+
+    def job_failure_type(self, job_id: str) -> str:
+        value = self.__data.repository("TrainingJob").get(
+            key=RecordKey(job_id), select=("failure_type",),
+        )
+        return "" if value is None else str(value.fields["failure_type"] or "")
 
     def job_state(self, job_id: str) -> str | None:
         value = self.__data.repository("TrainingJob").get(

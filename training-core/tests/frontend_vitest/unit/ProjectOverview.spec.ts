@@ -155,7 +155,6 @@ describe('ProjectOverview', () => {
     })
 
     expect(wrapper.text()).toContain('image-classification')
-    expect(wrapper.text()).toContain('abcdef1 · 初始训练脚本')
     expect(wrapper.text()).toContain('图像分类')
     expect(wrapper.text()).toContain('images:v2')
     expect(wrapper.text()).toContain('运行中')

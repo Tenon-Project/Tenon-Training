@@ -104,7 +104,7 @@ def schedule_job_name_generation(plugin, job_id: str) -> None:
         )
     except Exception as exc:
         # 入队失败不影响任务本身：占位名依然可读。
-        Log.warning(f'[training-core] 任务名生成入队失败 job={safe_id}: {type(exc).__name__}: {exc}')
+        Log.warning(f'[training-core] 任务名生成入队失败 job={safe_id}: {type(exc).__name__}')
 
 
 def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object]:
@@ -116,7 +116,10 @@ def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object
     Returns:
         执行结果摘要，供 worker 日志记录。
     """
-    from .job_naming_context import apply_generated_name, collect_name_context
+    from .job_naming_context import collect_name_context
+
+    if set(payload) - {'job_id'}:
+        raise ValueError('任务命名参数无效')
 
     job_id = str(payload.get('job_id') or '').strip()
     if not job_id:
@@ -125,7 +128,7 @@ def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object
     try:
         context = collect_name_context(job_id)
     except Exception as exc:  # noqa: BLE001 - 读上下文失败不应让 worker 重试到死信
-        Log.warning(f'[training-core] 任务名上下文读取失败 job={job_id}: {type(exc).__name__}: {exc}')
+        Log.warning(f'[training-core] 任务名上下文读取失败 job={job_id}: {type(exc).__name__}')
         return {'updated': False, 'reason': 'context_unavailable'}
     if context is None:
         return {'updated': False, 'reason': 'job_not_found_or_user_named'}
@@ -144,17 +147,41 @@ def generate_job_name_handler(payload: Mapping[str, object]) -> dict[str, object
     except Exception as exc:  # noqa: BLE001 - LLM 通道异常按不可用处理
         Log.debug(
             f'[training-core] 任务名生成通道异常 job={job_id}: '
-            f'{type(exc).__name__}: {str(exc)[:300]}'
+            f'{type(exc).__name__}'
         )
         return {'updated': False, 'reason': 'generation_unavailable'}
     if not result.ok or not result.text.strip():
         # 静默降级：保留占位名，不重试、不告警给用户。
-        Log.debug(f'[training-core] 任务名生成跳过 job={job_id}: {result.error}')
-        return {'updated': False, 'reason': 'generation_unavailable', 'error': result.error}
+        Log.debug(f'[training-core] 任务名生成跳过 job={job_id}')
+        return {'updated': False, 'reason': 'generation_unavailable'}
 
+    return apply_job_name_handler({'job_id': job_id, 'name': result.text.strip()[:200], 'attempt': 0})
+
+
+def apply_job_name_handler(payload: Mapping[str, object]) -> dict[str, object]:
+    from .job_naming_context import apply_generated_name
+
+    job_id, name, attempt = payload.get('job_id'), payload.get('name'), payload.get('attempt')
+    if (
+        set(payload) != {'job_id', 'name', 'attempt'}
+        or type(job_id) is not str or not job_id.strip() or len(job_id) > 128
+        or type(name) is not str or not name.strip() or len(name) > 200
+        or type(attempt) is not int or not 0 <= attempt <= 120
+    ):
+        raise ValueError('任务名称回写参数无效')
     try:
-        updated = apply_generated_name(job_id, result.text.strip())
+        updated = apply_generated_name(job_id, name)
+        if updated is None:
+            if attempt == 120:
+                return {'updated': False, 'reason': 'write_timeout'}
+            _plugin().host_enqueue_task(
+                'default', 'training_core.apply_job_name',
+                {'job_id': job_id, 'name': name, 'attempt': attempt + 1},
+                delay_seconds=30,
+                idempotency_key=f'training-core:apply-name:{job_id}:{attempt + 1}',
+            )
+            return {'updated': False, 'reason': 'deferred'}
     except Exception as exc:  # noqa: BLE001 - 回写失败只影响名称
-        Log.warning(f'[training-core] 任务名写回失败 job={job_id}: {type(exc).__name__}: {exc}')
+        Log.warning(f'[training-core] 任务名写回失败 job={job_id}: {type(exc).__name__}')
         return {'updated': False, 'reason': 'write_failed'}
-    return {'updated': updated, 'length': len(result.text)}
+    return {'updated': updated, 'length': len(name)}

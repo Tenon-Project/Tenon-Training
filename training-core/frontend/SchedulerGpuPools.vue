@@ -227,8 +227,7 @@ const stateOptions = computed(() => [
 ])
 const selectableNodeOptions = computed<NodeOption[]>(() => catalogNodes.value.map(node => ({ title: nodeLabelFromNode(node), value: node.node_id })).sort((left, right) => left.title.localeCompare(right.title)))
 const nodeOptions = computed<NodeOption[]>(() => {
-  const nodesWithGpu = new Set(catalogDevices.value.map(device => device.node_id))
-  const options = selectableNodeOptions.value.filter(option => nodesWithGpu.has(option.value))
+  const options = [...selectableNodeOptions.value]
   const knownIds = new Set(options.map(option => option.value))
   for (const nodeId of pools.value.flatMap(pool => [...pool.node_uuids, ...pool.devices.map(device => device.node_uuid)])) {
     if (knownIds.has(nodeId)) continue
@@ -254,6 +253,10 @@ const selectedNodes = computed<GpuInventoryNode[]>(() => {
   return nodes.value.filter(node => idSet.has(node.node_id))
 })
 const selectedGpuNodeIds = computed<string[]>(() => selectedNodes.value.filter(hasGpuDevices).map(node => node.node_id))
+const selectedPoolNodeIds = computed(() => {
+  const selected = new Set(selectedNodeIds.value)
+  return selectableNodeOptions.value.filter(node => selected.has(node.value)).map(node => node.value)
+})
 const poolTargetOptions = computed(() => pools.value.map(pool => ({ title: `${pool.name || pool.slug} (${pool.slug})`, value: pool.slug })))
 const catalogGpuModels = computed(() => {
   const counts = new Map<string, number>()
@@ -532,20 +535,13 @@ function clearNodeSelection(): void {
 }
 function createPoolFromSelection(): void {
   if (!requireSchedulerAdmin()) return
-  if (!selectedGpuNodeIds.value.length) {
-    notify(t('training_scheduler.gpuPools.batch.noGpuSelected', '所选节点均无 GPU，无法加入资源池或变更 GPU 状态'), 'warning')
-    return
-  }
-  openCreate(selectedGpuNodeIds.value)
+  if (selectedPoolNodeIds.value.length) openCreate(selectedPoolNodeIds.value)
 }
 function openBatchPoolDialog(action: 'add' | 'remove'): void {
   if (!requireSchedulerAdmin()) return
-  if (action === 'add' && !selectedGpuNodeIds.value.length) {
-    notify(t('training_scheduler.gpuPools.batch.noGpuSelected', '所选节点均无 GPU，无法加入资源池或变更 GPU 状态'), 'warning')
-    return
-  }
+  if (action === 'add' && !selectedPoolNodeIds.value.length) return
   if (!pools.value.length) {
-    if (action === 'add') openCreate(selectedGpuNodeIds.value)
+    if (action === 'add') openCreate(selectedPoolNodeIds.value)
     return
   }
   batchPoolAction.value = action
@@ -580,14 +576,14 @@ async function applyBatchPoolMembership(): Promise<void> {
   let nextDevices: Array<{ node_uuid: string; accelerator_id: string }> = []
   let changedCount = 0
   if (batchPoolAction.value === 'add') {
-    const gpuIds = selectedGpuNodeIds.value
-    if (!gpuIds.length) {
-      notify(t('training_scheduler.gpuPools.batch.noGpuSelected', '所选节点均无 GPU，无法加入资源池或变更 GPU 状态'), 'warning')
+    const existingSet = new Set(pool.node_uuids)
+    const additions = selectedPoolNodeIds.value.filter(id => !existingSet.has(id))
+    if (!additions.length) {
+      batchPoolDialogOpen.value = false
       return
     }
-    const existingSet = new Set(pool.node_uuids)
-    changedCount = gpuIds.filter(id => !existingSet.has(id)).length || gpuIds.length
-    nextNodeUuids = normalizeNodeMembers([...pool.node_uuids, ...gpuIds])
+    changedCount = additions.length
+    nextNodeUuids = normalizeNodeMembers([...pool.node_uuids, ...additions])
     nextDevices = pool.devices.map(device => ({ node_uuid: device.node_uuid, accelerator_id: device.accelerator_id }))
   } else {
     const removeSet = new Set(selectedNodeIds.value)
@@ -631,7 +627,7 @@ async function applyBatchDeviceState(targetState: DeviceState): Promise<void> {
   if (batchBusy.value || !requireSchedulerAdmin()) return
   const targets = selectedGpuNodeIds.value
   if (!targets.length) {
-    notify(t('training_scheduler.gpuPools.batch.noGpuSelected', '所选节点均无 GPU，无法加入资源池或变更 GPU 状态'), 'warning')
+    notify(t('training_scheduler.gpuPools.batch.noGpuSelected', '所选节点均无 GPU，无法变更 GPU 状态'), 'warning')
     return
   }
   if (targetState === 'drain' || targetState === 'offline') {
@@ -1507,7 +1503,7 @@ onMounted(() => { void load() })
   border: 1px solid rgba(var(--v-border-color), 0.16);
   border-radius: var(--sm-radius, 8px);
   background: rgba(var(--v-theme-surface-variant), 0.22);
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .scheduler-gpu-pools__pool-item:hover {
@@ -1648,7 +1644,7 @@ onMounted(() => { void load() })
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .scheduler-gpu-pools__segment-btn.is-active {

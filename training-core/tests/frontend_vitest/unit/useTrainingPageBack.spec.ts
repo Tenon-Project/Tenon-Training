@@ -184,7 +184,8 @@ describe('useTrainingPageBack', () => {
             project_id: 'p1',
             experiment_id: 'exp-1',
             submitted_by_user_id: 1,
-            state: 'running',
+            state: 'completed',
+            artifact_outputs: [{ name: 'best', path: 'weights/best.pt', type: 'model', required: true, status: 'missing' }],
             entrypoint: 'train.py',
             gpu_request: { count: 1, kind: 'gpu', vendor: 'nvidia', min_memory_gb: 0 },
             priority: 0,
@@ -225,10 +226,13 @@ describe('useTrainingPageBack', () => {
             template: '<header><button class="job-back-btn" @click="$emit(\'back\')">back</button></header>',
           },
           JobLifecycleRail: true,
+          JobDeclaredOutputs: true,
           JobArtifactsTable: true,
           JobCheckpointsTable: true,
           LogTail: true,
           JobResourceCharts: true,
+          RunMetricPanel: true,
+          VSkeletonLoader: true,
           UserIdentity: true,
           UnifiedTimelinePanel: true,
         },
@@ -236,6 +240,8 @@ describe('useTrainingPageBack', () => {
     })
 
     await flushPromises()
+    expect(wrapper.text()).toContain('必需产物收集失败')
+    expect(wrapper.text()).toContain('weights/best.pt')
     const tabs = wrapper.findComponent({ name: 'VTabs' })
     tabs.vm.$emit('update:modelValue', 'logs')
     await flushPromises()

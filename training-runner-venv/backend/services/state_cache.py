@@ -43,6 +43,7 @@ LOG_OFFSET_TTL_SECONDS = 7 * 24 * 60 * 60
 ACTIVE_EXECS_TTL_SECONDS = 7 * 24 * 60 * 60
 OUTPUT_TTL_SECONDS = 60 * 60
 OUTPUT_MAX_BYTES = 256 * 1024
+DISPATCH_CLAIM_TTL_SECONDS = 3900
 DISPATCH_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
 DISPATCH_STATE_MAX_BYTES = 16_384
 
@@ -112,7 +113,7 @@ def claim_dispatch_state(dispatch_id: str, state: dict) -> bool:
     return _namespace("dispatch_state").add(
         key=_dispatch_key(dispatch_id),
         value=_dumps_dispatch_state(state),
-        ttl_seconds=DISPATCH_STATE_TTL_SECONDS,
+        ttl_seconds=DISPATCH_CLAIM_TTL_SECONDS,
     )
 
 
@@ -210,33 +211,33 @@ def append_node_output(request_id: str, stream: str, payload: bytes) -> int:
         raise ValueError("payload 必须是 bytes")
     namespace = _namespace("node_output")
     key = _output_key(request_id, stream)
-    raw = namespace.get(key=key, default=None)
-    existing = b""
-    if isinstance(raw, str) and raw:
-        try:
-            existing = base64.b64decode(raw, validate=True)
-        except (ValueError, TypeError):
-            existing = b""
+    base, existing = output_window(request_id, stream)
+    end = base + len(existing) + len(payload)
     combined = (existing + payload)[-OUTPUT_MAX_BYTES:]
     namespace.set(
         key=key,
-        value=base64.b64encode(combined).decode("ascii"),
+        value=f"{end - len(combined)}:" + base64.b64encode(combined).decode("ascii"),
         ttl_seconds=OUTPUT_TTL_SECONDS,
     )
     return len(combined)
 
 
+def output_window(request_id: str, stream: str) -> tuple[int, bytes]:
+    raw = _namespace("node_output").get(key=_output_key(request_id, stream), default=None)
+    if not isinstance(raw, str) or not raw:
+        return 0, b""
+    prefix, _, encoded = raw.rpartition(":")
+    try:
+        return int(prefix or 0), base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return 0, b""
+
+
 def read_node_output(request_id: str, stream: str, offset: int = 0) -> bytes:
     if not isinstance(offset, int) or offset < 0:
         raise ValueError("offset 必须 >= 0")
-    raw = _namespace("node_output").get(key=_output_key(request_id, stream), default=None)
-    if not isinstance(raw, str) or not raw:
-        return b""
-    try:
-        payload = base64.b64decode(raw, validate=True)
-    except (ValueError, TypeError):
-        return b""
-    return payload[offset:]
+    base, payload = output_window(request_id, stream)
+    return payload[max(0, offset - base):]
 
 
 def add_active_exec(handle_id: str) -> None:
@@ -298,8 +299,17 @@ def _dumps_dispatch_state(value: dict) -> str:
     expected_fields = set(_DISPATCH_BASE_FIELDS)
     if status == "completed":
         expected_fields.add("receipt")
-    if status not in {"claimed", "completed", "uncertain"} or set(value) != expected_fields:
+    optional_fields = {"error"} if status == "uncertain" else set()
+    keys = set(value)
+    if (
+        status not in {"claimed", "completed", "uncertain"}
+        or not expected_fields.issubset(keys)
+        or not keys.issubset(expected_fields | optional_fields)
+    ):
         raise ValueError("dispatch state 字段集合或状态无效")
+    if status == "uncertain" and "error" in value:
+        if type(value["error"]) is not str or len(value["error"]) > 240:
+            raise ValueError("dispatch state error 字段无效")
     if (
         type(value["request_digest"]) is not str
         or _DIGEST_RE.fullmatch(value["request_digest"]) is None
@@ -352,7 +362,7 @@ __all__ = [
     "save_prep_state", "load_prep_state", "delete_prep_state",
     "save_exec_state", "load_exec_state", "delete_exec_state", "update_exec_state",
     "save_log_offset", "load_log_offset", "delete_log_offsets",
-    "append_node_output", "read_node_output",
+    "append_node_output", "read_node_output", "output_window",
     "add_active_exec", "remove_active_exec", "list_active_execs", "replace_active_execs",
     "clear_active_execs",
     "configure_cache_namespace", "reset_cache_namespace",

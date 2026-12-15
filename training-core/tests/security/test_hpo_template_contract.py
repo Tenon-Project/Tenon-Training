@@ -19,6 +19,9 @@ from training_core_test_security import bootstrap_plain_user, grant_permissions,
     {'priority': True}, {'priority': 1.5}, {'timeout_seconds': -1},
     {'gpu_request': {'count': 1.5}}, {'gpu_request': {'min_memory_gb': True}},
     {'gpu_request': {'mig_profile': 1}}, {'entrypoint': ''},
+    # E131：entrypoint 与派发信封 _text 同口径前置拒绝（换行/控制符/首尾空白）
+    {'entrypoint': 'train.py\n--lr 0.1'}, {'entrypoint': ' train.py'},
+    {'entrypoint': 'train.py\x07'}, {'entrypoint': 'train.py '},
     {'env_preset_version_id': 'invalid'}, {'repro_bundle_input': {'seed': 1.5}},
 ])
 def test_invalid_template_rejected(template: dict[str, object]) -> None:
@@ -41,6 +44,21 @@ def test_valid_template_preserves_draft_and_copies_nested_fields() -> None:
     assert parsed['gpu_request'] is not source['gpu_request']
     assert parsed['env_vars'] is not source['env_vars']
     assert parse_job_template({}) == {}
+
+
+def test_working_dir_blank_and_root_accepted() -> None:
+    """E135：working_dir 空串（各 runner 默认工作区）与 '/'（venv 特例）均接受。"""
+    from backend.schemas.hpo import parse_job_template
+    assert parse_job_template({'working_dir': ''}) == {'working_dir': ''}
+    assert parse_job_template({'working_dir': '/'}) == {'working_dir': '/'}
+    assert parse_job_template({'working_dir': 'workspace/sub'})['working_dir'] == 'workspace/sub'
+
+
+def test_entrypoint_single_line_command_accepted() -> None:
+    """E131：单行完整启动命令（含内部空白）合法。"""
+    from backend.schemas.hpo import parse_job_template
+    parsed = parse_job_template({'entrypoint': 'python train.py --lr 0.1; print("ok")'})
+    assert parsed['entrypoint'] == 'python train.py --lr 0.1; print("ok")'
 
 
 @pytest.mark.django_db(transaction=True)

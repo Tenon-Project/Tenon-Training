@@ -81,7 +81,7 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
 }
 .experiment-job-table :deep(tbody tr) {
   cursor: pointer;
-  transition: background-color 0.14s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 .experiment-job-table :deep(tbody tr:hover) {
   background: rgba(var(--v-theme-primary), 0.045);

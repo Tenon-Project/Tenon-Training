@@ -162,15 +162,17 @@ def test_delete_tag_unavailable_degraded_state():
 
 
 @pytest.mark.django_db(transaction=True)
-def test_delete_tag_denied_raises_idor():
+def test_delete_tag_denied_reports_approval_rejection():
     project = F.make_project(owner_user_id=1005)
     dsv = F.make_dataset_version(project_id=project.id, created_by_id=1005)
     tag = _make_tag(dsv.dataset_id, dsv.id, created_by_id=1005)
-    from backend.exceptions import IDORError
+    from backend.exceptions import ApprovalRejected
     from backend.services.dataset import delete_tag
     with _stub_gate(_decision('denied', reason='not allowed')):
-        with pytest.raises(IDORError):
+        with pytest.raises(ApprovalRejected) as rejected:
             delete_tag(F.actor(1005), str(tag.id))
+    assert rejected.value.code == 'training.approval_rejected'
+    assert rejected.value.http_status == 403
     Tag = F.get_model('DatasetTag')
     assert Tag.objects.filter(id=tag.id).exists()
 

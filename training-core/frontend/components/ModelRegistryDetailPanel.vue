@@ -44,6 +44,7 @@ const emit = defineEmits<{
   transitionStage: [version: ModelVersion, stage: string]
   downloadVersion: [version: ModelVersion]
   deleteAlias: [alias: ModelAlias]
+  editAlias: [alias?: ModelAlias]
   saveSignature: [payload: {
     inputs: TensorSpec[]
     outputs: TensorSpec[]
@@ -125,7 +126,6 @@ const datasetDisplay = computed(() => {
   const dataset = sourceContext.value?.dataset
   return dataset ? `${dataset.name} · ${dataset.version}` : ''
 })
-const codeSnapshotDisplay = computed(() => sourceContext.value?.code_snapshot?.label || '')
 
 interface ProvenanceRow {
   key: 'run' | 'job' | 'dataset' | 'environment' | 'code'
@@ -162,13 +162,6 @@ const provenanceRows = computed<ProvenanceRow[]>(() => {
       label: t('training_core.modelRegistry.sourceEnvironment'),
       mobileLabel: t('training_core.modelRegistry.sourceEnvironmentMobile'),
       value: environmentDisplay.value || t('training_core.modelRegistry.sourceNotBound'),
-    },
-    {
-      key: 'code',
-      icon: 'mdi-code-tags',
-      label: t('training_core.modelRegistry.sourceCodeSnapshot'),
-      mobileLabel: t('training_core.modelRegistry.sourceCodeSnapshotMobile'),
-      value: codeSnapshotDisplay.value || t('training_core.modelRegistry.sourceNotBound'),
     },
   ]
 })
@@ -692,7 +685,7 @@ function saveCardForm(): void {
                 </div>
               </div>
               <v-btn
-                v-if="selectedVersion.object_key"
+                v-if="selectedVersion.object_key || selectedVersion.source_artifact_id"
                 icon="mdi-download-outline"
                 variant="text"
                 size="small"
@@ -829,7 +822,7 @@ function saveCardForm(): void {
               <span class="model-registry-detail-panel__action-compact">{{ t('training_core.modelRegistry.rollbackCompact') }}</span>
             </v-btn>
             <v-btn
-              v-if="selectedVersion.object_key"
+              v-if="selectedVersion.object_key || selectedVersion.source_artifact_id"
               variant="outlined"
               prepend-icon="mdi-download-outline"
               @click="emit('downloadVersion', selectedVersion)"
@@ -926,17 +919,28 @@ function saveCardForm(): void {
       <div class="d-flex align-center mt-5 mb-2">
         <h3 class="text-subtitle-1">{{ t('training_core.modelRegistry.aliases') }}</h3>
         <v-spacer />
+        <v-btn v-if="canWrite" :disabled="!versions.length" size="small" variant="text" prepend-icon="mdi-plus" @click="emit('editAlias')">{{ t('training_core.modelRegistry.createAlias', '添加别名') }}</v-btn>
         <v-btn size="small" variant="text" prepend-icon="mdi-refresh" @click="emit('loadAliases')">{{ t('training_core.common.actions.refresh') }}</v-btn>
       </div>
       <div v-if="aliases.length" class="d-flex flex-wrap ga-2">
-        <v-chip v-for="alias in aliases" :key="alias.id" size="small" variant="tonal" :closable="canAdmin" @click:close="emit('deleteAlias', alias)">
+        <v-chip v-for="alias in aliases" :key="alias.id" size="small" variant="tonal">
           {{ alias.alias }} → {{ getVersionNumber(alias.version_id) }}
+          <v-btn v-if="canWrite" icon="mdi-pencil" size="x-small" variant="text" :aria-label="t('training_core.modelRegistry.editAlias', '编辑别名')" @click.stop="emit('editAlias', alias)" />
+          <v-btn v-if="canAdmin" icon="mdi-close" size="x-small" variant="text" :aria-label="t('training_core.modelRegistry.confirmDeleteAliasTitle')" @click.stop="emit('deleteAlias', alias)" />
         </v-chip>
       </div>
       <div v-else class="text-body-2 text-medium-emphasis">{{ t('training_core.modelRegistry.noAliases') }}</div>
     </section>
 
-    <div v-if="currentVersion?.object_key" class="model-registry-detail-panel__download-availability text-caption text-medium-emphasis mt-4">
+    <div v-if="currentVersion?.object_status === 'verified'" class="model-registry-detail-panel__download-availability d-flex align-center ga-2 text-caption text-success mt-4" data-test="model-version-object-verified">
+      <v-chip size="x-small" variant="tonal" color="success">{{ t('training_core.jobDetail.artifacts.objectVerified', '对象已验证') }}</v-chip>
+      <span>{{ t('training_core.modelRegistry.downloadAvailable') }}</span>
+    </div>
+    <div v-else-if="currentVersion?.object_status === 'missing'" class="model-registry-detail-panel__download-availability d-flex align-center ga-2 text-caption text-error mt-4" data-test="model-version-object-missing">
+      <v-chip size="x-small" variant="tonal" color="error">{{ t('training_core.jobDetail.artifacts.objectMissing', '对象缺失') }}</v-chip>
+      <span>{{ t('training_core.jobDetail.messages.artifactMissing', '存储对象缺失，请重新上传或重新生成产物') }}</span>
+    </div>
+    <div v-else-if="currentVersion?.object_key || currentVersion?.source_artifact_id" class="model-registry-detail-panel__download-availability text-caption text-medium-emphasis mt-4">
       {{ t('training_core.modelRegistry.downloadAvailable') }}
     </div>
   </div>

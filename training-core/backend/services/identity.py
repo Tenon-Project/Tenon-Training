@@ -11,7 +11,7 @@ def _normalize_user_summary(user_id: int, raw: object) -> dict[str, object]:
     email = str(source.get('email') or '').strip()
     # 宿主可能因最终用户权限而不返回跨用户摘要。此时不能把内部数值
     # user_id 当作可见名称回显给前端；由各页面的 i18n fallback 呈现中性名称。
-    display_name = real_name or username or email
+    display_name = str(source.get('display_name') or '').strip() or real_name or username or email
     return {
         'id': int(user_id),
         'username': username,

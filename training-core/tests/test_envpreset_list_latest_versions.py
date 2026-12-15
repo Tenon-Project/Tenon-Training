@@ -29,6 +29,38 @@ def _declared_plugin(monkeypatch):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_version_http_waits_for_approval_before_writing(monkeypatch):
+    from backend.services import envpreset
+    from src.plugin_sdk.services import business_approval
+
+    user, token = bootstrap_super_admin(username='preset-approval-http')
+    F.make_user_pool(user_id=user.id, total=None)
+    project = F.make_project(owner_user_id=user.id, pool_total='100')
+    initial = envpreset.create_env_preset(
+        F.actor(user.id), project_id=str(project.id), name='approval', kind='docker',
+        spec_json={'image': 'r:1'}, idempotency_key='initial',
+    )
+    versions = F.get_model('EnvPresetVersion').objects.filter(preset_id=initial.preset_id)
+    client = Client()
+    for status, expected in [('pending', 202), ('unavailable', 202), ('approved', 201), ('approved', 201)]:
+        monkeypatch.setattr(business_approval, 'request',
+                            lambda intent: business_approval.BusinessApprovalDecision(status=status, approval_id='approval'))
+        response = client.post(
+            f'/api/plugins/training-core/env-presets/{initial.preset_id}/versions/create',
+            {'kind': 'docker', 'spec_json': {'image': 'r:2'}}, content_type='application/json',
+            HTTP_AUTHORIZATION=f'Bearer {token}', HTTP_IDEMPOTENCY_KEY='publish-v2',
+        )
+        assert response.status_code == expected, response.content
+        body = response.json()['data']
+        if expected == 202:
+            assert body['state'] == ('pending_approval' if status == 'pending' else 'pending_approval_unavailable')
+            assert versions.count() == 1
+        else:
+            assert body['version'] == 2
+            assert versions.count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
 def test_list_presets_attaches_latest_version_per_preset():
     F.make_user_pool(user_id=501, total=None)
     project = F.make_project(owner_user_id=501, pool_total='100')

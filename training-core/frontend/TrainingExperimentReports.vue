@@ -141,6 +141,8 @@
         </button>
       </div>
       <p v-else class="training-reports__side-empty">{{ t('training_core.archives.empty', '暂无实验归档') }}</p>
+      <v-pagination v-if="archivePages > 1" :model-value="archivePage" :length="archivePages"
+        :total-visible="3" density="compact" :disabled="archiveLoading" @update:model-value="loadArchivePage" />
     </section>
 
     <section v-else-if="currentReport" class="training-reports__workspace">
@@ -237,6 +239,8 @@
               </button>
             </div>
             <p v-else class="training-reports__side-empty">{{ t('training_core.archives.empty', '暂无实验归档') }}</p>
+            <v-pagination v-if="archivePages > 1" :model-value="archivePage" :length="archivePages"
+              :total-visible="3" density="compact" :disabled="archiveLoading" @update:model-value="loadArchivePage" />
           </section>
         </aside>
       </div>
@@ -277,6 +281,8 @@
       :generate-error="generateError"
       :runs-error="runsError"
       :runs-loading="runsLoading"
+      :has-more-runs="hasMoreRuns"
+      @load-runs="loadRuns(true)"
       @submit="generate"
     />
   </v-container>
@@ -297,6 +303,8 @@ import { loadReportCatalog } from './composables/loadReportCatalog.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 import {
   parseArchiveListResponse,
+  mergeReportRuns,
+  type ReportRun,
   parseReportRecord,
   parseReportSnapshot,
   type ExperimentArchiveRecord,
@@ -304,12 +312,7 @@ import {
   type ReportSnapshot,
 } from './utils/experimentReport.ts'
 
-interface RunItem {
-  id: string
-  name: string
-  status: string
-  framework: string
-}
+import { sameUuid } from './utils/uuid.ts'
 
 interface ReportSection {
   id: string
@@ -338,6 +341,8 @@ const snapshotError = ref('')
 const deleting = ref(false)
 const activeSection = ref('report-summary')
 const archiveLoading = ref(false)
+const archivePage = ref(1)
+const archivePages = ref(0)
 const archives = ref<ExperimentArchiveRecord[]>([])
 const archiveError = ref('')
 const currentArchive = ref<ExperimentArchiveRecord | null>(null)
@@ -345,8 +350,10 @@ const showArchive = ref(false)
 const archiveDetailLoading = ref(false)
 const archiveDetailError = ref('')
 const runsLoading = ref(false)
+const runsPage = ref(0)
+const hasMoreRuns = ref(false)
 const runsError = ref('')
-const availableRuns = ref<RunItem[]>([])
+const availableRuns = ref<ReportRun[]>([])
 const selectedRunIds = ref<string[]>([])
 const showGenerate = ref(false)
 const generating = ref(false)
@@ -458,18 +465,28 @@ async function retryReport(): Promise<void> {
 }
 
 let reportRunsRequestSerial = 0
-async function loadRuns(): Promise<void> {
+async function loadRuns(append = false): Promise<void> {
+  if (append && runsLoading.value) return
+  const page = append ? runsPage.value + 1 : 1
   const requestSerial = ++reportRunsRequestSerial
   runsLoading.value = true
   runsError.value = ''
   try {
-    const response = await apiCall<unknown>(c => c.get<unknown>(trainingEndpoints.tracking.runs(props.projectId, { limit: 200 })), { silent: true })
+    const response = await apiCall<unknown>(c => c.get<unknown>(trainingEndpoints.tracking.runs(props.projectId, {
+      limit: 200, offset: (page - 1) * 200, experiment_id: experimentId.value || undefined,
+    })), { silent: true })
     if (requestSerial !== reportRunsRequestSerial) return
     if (!isRecord(response) || !Array.isArray(response.list)) throw new Error('Training run list response unavailable')
-    availableRuns.value = response.list.map(parseRunItem)
+    availableRuns.value = mergeReportRuns(append ? availableRuns.value : [], response.list, experimentId.value)
+    runsPage.value = page
+    hasMoreRuns.value = typeof response.maxPage === 'number' && response.maxPage > page
   } catch {
     if (requestSerial !== reportRunsRequestSerial) return
-    availableRuns.value = []
+    if (!append) {
+      availableRuns.value = []
+      runsPage.value = 0
+      hasMoreRuns.value = false
+    }
     runsError.value = t('training_core.reports.errors.runsLoadFailed', '无法加载可对比的运行，请稍后重试')
   } finally {
     if (requestSerial === reportRunsRequestSerial) runsLoading.value = false
@@ -477,14 +494,31 @@ async function loadRuns(): Promise<void> {
 }
 
 let reportArchivesRequestSerial = 0
-async function loadArchives(): Promise<void> {
+let archiveDetailSerial = 0
+let reportScope = 0
+function loadArchives(): Promise<void> {
+  return loadArchivePage(1)
+}
+
+async function loadArchivePage(page: number): Promise<void> {
   const requestSerial = ++reportArchivesRequestSerial
+  const projectId = props.projectId
   archiveLoading.value = true
   archiveError.value = ''
   try {
-    const response = await apiCall<unknown>(c => c.get<unknown>(trainingEndpoints.archives.list(props.projectId)), { silent: true })
+    const response = await apiCall<unknown>(c => c.get<unknown>(
+      trainingEndpoints.archives.list(projectId, { page, pageSize: 50 }),
+    ), { silent: true })
     if (requestSerial !== reportArchivesRequestSerial) return
-    archives.value = parseArchiveListResponse(response)
+    const rows = parseArchiveListResponse(response)
+    if (!isRecord(response) || rows.some(row => !sameUuid(row.project_id, projectId))) throw new Error('Invalid archive list')
+    const pages = response.maxPage ?? (rows.length ? 1 : 0)
+    if (typeof pages !== 'number' || !Number.isSafeInteger(pages) || pages < 0) throw new Error('Invalid archive pagination')
+    if (page > 1 && page > pages) return await loadArchivePage(Math.max(1, pages))
+    if (response.currentPage !== undefined && response.currentPage !== page) throw new Error('Unexpected archive page')
+    archives.value = rows
+    archivePage.value = page
+    archivePages.value = pages
   } catch {
     if (requestSerial !== reportArchivesRequestSerial) return
     archives.value = []
@@ -502,16 +536,20 @@ async function openArchive(archive: ExperimentArchiveRecord): Promise<void> {
 }
 
 async function loadArchiveDetail(archiveId: string): Promise<void> {
+  const serial = ++archiveDetailSerial
   archiveDetailLoading.value = true
   archiveDetailError.value = ''
   try {
     const response = await apiCall<unknown>(c => c.get<unknown>(trainingEndpoints.archives.detail(archiveId)), { silent: true })
+    if (serial !== archiveDetailSerial || !showArchive.value) return
     const parsed = parseArchiveListResponse({ list: [response] })[0]
+    if (!parsed || !sameUuid(parsed.id, archiveId) || !sameUuid(parsed.project_id, props.projectId)) throw new Error('Invalid archive')
     currentArchive.value = parsed
   } catch {
+    if (serial !== archiveDetailSerial) return
     archiveDetailError.value = t('training_core.archives.errors.detailLoadFailed', '无法加载归档详情，请重试')
   } finally {
-    archiveDetailLoading.value = false
+    if (serial === archiveDetailSerial) archiveDetailLoading.value = false
   }
 }
 
@@ -521,21 +559,25 @@ async function retryArchive(): Promise<void> {
 
 async function deleteReport(report: ExperimentReportRecord): Promise<void> {
   if (!canWrite.value || deleting.value) return
+  const scope = reportScope
   const approved = await confirm(
     t('training_core.reports.confirmDeleteTitle', '删除实验报告'),
     t('training_core.reports.confirmDelete', '删除后报告内容将无法恢复，是否继续？'),
     'warning',
   )
-  if (!approved) return
+  if (!approved || scope !== reportScope || deleting.value || !canWrite.value) return
   deleting.value = true
   try {
-    await apiCall(c => c.post(trainingEndpoints.reports.delete(props.projectId, report.id), {}))
+    const result = await apiCall<unknown>(c => c.post(trainingEndpoints.reports.delete(props.projectId, report.id), {}))
+    if (scope !== reportScope) return
+    if (!isRecord(result) || result.deleted !== true) throw new Error('Report deletion failed')
     if (reportSelection.selectedId.value === report.id) await reportSelection.close()
-    await load()
+    if (scope === reportScope) await load()
   } catch {
+    if (scope !== reportScope) return
     loadError.value = t('training_core.reports.errors.deleteFailed', '删除报告失败，请重试')
   } finally {
-    deleting.value = false
+    if (scope === reportScope) deleting.value = false
   }
 }
 
@@ -548,6 +590,7 @@ function openGenerateDialog(): void {
 
 async function generate(): Promise<void> {
   if (!canWrite.value || generating.value || !genForm.value.title.trim() || maxPointErrors.value.length > 0) return
+  const scope = reportScope
   generating.value = true
   generateError.value = ''
   try {
@@ -569,16 +612,18 @@ async function generate(): Promise<void> {
       payload,
       { headers: { 'Idempotency-Key': generationKey } },
     ))
+    if (scope !== reportScope) return
     const created = parseReportRecord(response)
     showGenerate.value = false
     genForm.value = { title: '', metric_names_text: '', max_points: 200 }
     selectedRunIds.value = []
     await load()
-    if (items.value.some(item => item.id === created.id)) await selectReport(created.id)
+    if (scope === reportScope && items.value.some(item => item.id === created.id)) await selectReport(created.id)
   } catch {
+    if (scope !== reportScope) return
     generateError.value = t('training_core.reports.errors.generateFailed', '生成报告失败，请重试')
   } finally {
-    generating.value = false
+    if (scope === reportScope) generating.value = false
   }
 }
 
@@ -634,14 +679,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseRunItem(value: unknown): RunItem {
-  if (!isRecord(value) || typeof value.id !== 'string' || typeof value.name !== 'string'
-    || typeof value.status !== 'string' || typeof value.framework !== 'string') {
-    throw new Error('Training run response unavailable')
-  }
-  return { id: value.id, name: value.name, status: value.status, framework: value.framework }
-}
-
 watch(() => route.query.reportId, () => {
   const selectedId = reportSelection.selectedId.value || items.value[0]?.id
   if (selectedId && currentReport.value?.id !== selectedId) void selectReport(selectedId, false)
@@ -650,11 +687,22 @@ watch([() => props.projectId, experimentId], () => {
   ++reportDetailRequestSerial
   ++reportRunsRequestSerial
   ++reportArchivesRequestSerial
+  ++archiveDetailSerial
+  ++reportScope
+  generating.value = false
+  deleting.value = false
+  archiveDetailLoading.value = false
   items.value = []
   currentReport.value = null
   currentSnapshot.value = null
   archives.value = []
+  archivePage.value = 1
+  archivePages.value = 0
   availableRuns.value = []
+  runsPage.value = 0
+  hasMoreRuns.value = false
+  runsLoading.value = false
+  runsError.value = ''
   currentArchive.value = null
   showArchive.value = false
   showGenerate.value = false
@@ -664,7 +712,7 @@ watch([() => props.projectId, experimentId], () => {
   genForm.value = { title: '', metric_names_text: '', max_points: 200 }
   void load()
 }, { flush: 'sync' })
-onBeforeUnmount(() => { ++reportListRequestSerial; ++reportDetailRequestSerial; ++reportRunsRequestSerial; ++reportArchivesRequestSerial })
+onBeforeUnmount(() => { ++reportScope; ++archiveDetailSerial; ++reportListRequestSerial; ++reportDetailRequestSerial; ++reportRunsRequestSerial; ++reportArchivesRequestSerial })
 onMounted(load)
 </script>
 

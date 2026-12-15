@@ -1,8 +1,7 @@
 <template>
   <v-container fluid class="training-pipeline-run-detail pa-0">
-    <div v-if="loading && !run" class="training-pipeline-run-detail__loading" role="status">
-      <v-progress-circular indeterminate color="primary" size="32" />
-      <span>{{ t('training_core.pipelines.runPage.loading', '正在加载运行详情...') }}</span>
+    <div v-if="loading && !run" class="training-pipeline-run-detail__loading pa-4" role="status">
+      <v-skeleton-loader type="heading, divider, list-item-two-line@4" class="w-100" />
     </div>
     <v-alert v-else-if="pageError" type="error" variant="tonal" class="mb-4">
       <div class="d-flex align-center justify-space-between flex-wrap ga-3">
@@ -222,7 +221,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import LogTail from './components/LogTail.vue'
 import PipelineRunEventTimeline from './components/PipelineRunEventTimeline.vue'
-import { parsePipelineLineage, parsePipelineRunDetail, parsePipelineRunTrigger } from './composables/pipelineParsers.ts'
+import { isPipelineContractError, parsePipelineLineage, parsePipelineRunDetail, parsePipelineRunTrigger } from './composables/pipelineParsers.ts'
 import { buildPipelineRunLifecycleItems, selectActivePipelineJobId } from './composables/pipelineRunPresentation.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
@@ -282,7 +281,6 @@ const lifecycleItems = computed(() => buildPipelineRunLifecycleItems(stepRuns.va
 const inputGroups = computed<Array<{ key: string; label: string; items: PipelineRunReference[] }>>(() => [
   { key: 'environment', label: t('training_core.pipelines.runPage.environment', '环境'), items: run.value?.inputs?.environments || [] },
   { key: 'dataset', label: t('training_core.pipelines.runPage.dataset', '数据集'), items: run.value?.inputs?.datasets || [] },
-  { key: 'code', label: t('training_core.pipelines.runPage.code', '代码镜像'), items: run.value?.inputs?.code_snapshots || [] },
 ])
 
 interface RunEvent { id: string; label: string; time: string | null; icon: string }
@@ -426,6 +424,10 @@ async function loadRun(options: { fromPolling?: boolean } = {}): Promise<void> {
         pageErrorRetryable.value = false
       } else if (status === 403) {
         pageError.value = t('training_core.pipelines.runPage.runForbidden', '你没有权限访问该运行。')
+        pageErrorRetryable.value = false
+      } else if (isPipelineContractError(err)) {
+        const hint = t('training_core.pipelines.contractMismatchHint', '请联系管理员检查训练插件前后端版本是否一致。')
+        pageError.value = `${err.message}（${hint}）`
         pageErrorRetryable.value = false
       } else {
         pageError.value = t('training_core.pipelines.runPage.loadFailed', '无法加载流水线运行详情，请重试。')

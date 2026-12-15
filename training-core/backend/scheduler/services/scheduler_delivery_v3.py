@@ -132,7 +132,18 @@ def _format_exception(exc: BaseException) -> str:
     return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
 
 
-def _is_compensated_dispatch_failure(exc: BaseException) -> bool:
+_PERMANENT_LAUNCH_FAILURES = {
+    "RunnerQuotaConflictError": ("disk_quota_conflict", "节点现有配额卷与环境容量不兼容。请保留原配额、迁移到新目录，或检查节点扩容工具。"),
+    "RunnerQuotaUnavailableError": ("disk_quota_unavailable", "节点缺少 CAP_SYS_ADMIN，无法挂载磁盘配额卷。请配置文件系统项目配额或改选节点。"),
+    "RunnerIsolationAccountUnavailableError": ("isolation_account_unavailable", "节点无权创建 Venv 隔离账户。请改选支持创建隔离账户的节点，或联系管理员检查节点服务权限。"),
+    "RunnerEntrypointMissingError": ("entrypoint_missing", "FileNotFoundError：训练入口文件不存在或环境中未安装对应命令，请检查代码版本、工作目录和启动命令。"),
+    "RunnerDependencyMissingError": ("dependency_missing", "ModuleNotFoundError：训练启动依赖缺失，请检查所选环境及依赖配置。"),
+    "RunnerLaunchArgumentError": ("launch_argument_invalid", "训练启动参数无效，请检查启动命令、相对路径和参数格式。"),
+    "RunnerDispatchValidationError": ("launch_argument_invalid", "训练启动参数无效，请检查启动命令、相对路径和参数格式。"),
+}
+
+
+def _compensated_dispatch_type(exc: BaseException) -> str:
     """判断异常是否代表「已补偿、可安全重试」的派发失败。
 
     异常跨插件边界时会被宿主包装成 ``PluginExecutionError``，原始类型名只
@@ -146,18 +157,37 @@ def _is_compensated_dispatch_failure(exc: BaseException) -> bool:
     """
     compensated_types = {
         "RunnerDispatchCompensatedError",
+        *_PERMANENT_LAUNCH_FAILURES,
     }
     current: BaseException | None = exc
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         if type(current).__name__ in compensated_types:
-            return True
+            return type(current).__name__
         error_type = getattr(current, "error_type", None)
         if isinstance(error_type, str) and error_type in compensated_types:
-            return True
+            return error_type
         current = current.__cause__ or current.__context__
-    return False
+    return ""
+
+
+def _fail_invalid_dispatch(repository, deliver_core, job_id: str, reason: str) -> None:
+    """在 Runner 尚未启动时结清失败任务；账务未确认前不删除队列记录。"""
+    actor = {"user_id": 0, "service_caller_plugin_id": "training-scheduler"}
+    try:
+        deliver_core("training.job.update_state", {
+            "actor_context": dict(actor), "job_id": job_id,
+            "new_state": "failed", "failure_type": "dispatch_prepare_failed",
+            "failure_reason": reason, "finished_at_ts": int(datetime.now(timezone.utc).timestamp()),
+        })
+        deliver_core("training.budget.settle", {
+            "actor_context": dict(actor), "job_id": job_id, "actual_gpu_hours": "0",
+            "outcome": "failed", "idempotency_token": f"dispatch-prepare-failed:{job_id}",
+        })
+        repository.complete_terminal_queue_entry(job_id=job_id, last_error=reason)
+    except Exception as exc:
+        Log.error(f"[training-scheduler] 派发准备失败后记账未完成 job_id={job_id} error={type(exc).__name__}: {exc}")
 
 
 def _schedule_compensated_retry(
@@ -174,6 +204,8 @@ def _schedule_compensated_retry(
     Returns:
         是否已成功安排重试，或已可靠地将任务收敛为失败终态。
     """
+    error_type = _compensated_dispatch_type(exc)
+    permanent = _PERMANENT_LAUNCH_FAILURES.get(error_type)
     try:
         def _reset_job_execution(active_transaction: DataTransaction) -> None:
             # 补偿重试必须是完整 requeue：条目重新领取会推进派发 epoch
@@ -195,7 +227,7 @@ def _schedule_compensated_retry(
         outcome = repository.retry_compensated_queue_entry(
             job_id=job_id,
             error_message=f"{type(exc).__name__}: {exc}",
-            retry_limit=_COMPENSATED_RETRY_LIMIT,
+            retry_limit=1 if permanent else _COMPENSATED_RETRY_LIMIT,
             sync_job=_reset_job_execution,
         )
     except Exception as retry_exc:
@@ -213,13 +245,13 @@ def _schedule_compensated_retry(
         )
     elif outcome.get("retry_exhausted"):
         finished_at = int(datetime.now(timezone.utc).timestamp())
-        failure_reason = "Runner 派发连续补偿失败，已达到重试上限。"
+        failure_type, failure_reason = permanent or ("dispatch_retry_exhausted", "Runner 派发连续补偿失败，已达到重试上限。")
         try:
             deliver_core("training.job.update_state", {
                 "actor_context": {"user_id": 0, "service_caller_plugin_id": "training-scheduler"},
                 "job_id": job_id,
                 "new_state": "failed",
-                "failure_type": "dispatch_retry_exhausted",
+                "failure_type": failure_type,
                 "failure_reason": failure_reason,
                 "finished_at_ts": finished_at,
             })
@@ -241,7 +273,7 @@ def _schedule_compensated_retry(
             )
             return False
         Log.error(
-            "[training-scheduler] 派发补偿重试次数已耗尽，任务已标记失败 "
+            f"[training-scheduler] 派发失败，任务已标记失败 failure_type={failure_type} "
             f"job_id={job_id} attempts={outcome.get('attempts')} "
             f"limit={_COMPENSATED_RETRY_LIMIT}"
         )
@@ -1002,6 +1034,11 @@ def deliver_prepared_single_entries(
     results: list[SchedulerDeliveryItem] = []
     for prepared in prepared_items:
         if type(prepared) is SchedulerPreparationFailure:
+            if prepared.entry.attempts >= _COMPENSATED_RETRY_LIMIT:
+                _fail_invalid_dispatch(
+                    repository, deliver_core, prepared.candidate.job_id,
+                    "派发准备已达到重试上限，请检查 GPU 厂商、型号和任务配置。",
+                )
             results.append(SchedulerDeliveryItem(
                 prepared.candidate.id,
                 prepared.candidate.job_id,
@@ -1025,6 +1062,41 @@ def deliver_prepared_single_entries(
         callback_intent = _rebuild_intent(intent)
         try:
             built_envelope = build_envelope(callback_intent)
+        except ValueError as exc:
+            Log.error(
+                "[training-scheduler] Runner 信封构建参数校验失败 "
+                f"job_id={prepared.job_id} error={type(exc).__name__}: {exc}"
+            )
+            reason = (
+                "启动命令无效，请使用不含控制符和首尾空白的单行命令。"
+                if str(exc).startswith(("entrypoint ", "job_spec entrypoint "))
+                else f"Runner 派发参数校验失败：{exc}"
+            )
+            _fail_invalid_dispatch(repository, deliver_core, prepared.job_id, reason)
+            results.append(SchedulerDeliveryItem(
+                prepared.entry_id,
+                prepared.job_id,
+                prepared.status,
+                "build_failed",
+                None,
+                None,
+            ))
+            continue
+        except Exception as exc:
+            Log.error(
+                "[training-scheduler] Runner 信封构建失败 "
+                f"job_id={prepared.job_id} error={type(exc).__name__}: {exc}"
+            )
+            results.append(SchedulerDeliveryItem(
+                prepared.entry_id,
+                prepared.job_id,
+                prepared.status,
+                "build_failed",
+                None,
+                None,
+            ))
+            continue
+        try:
             if _rebuild_intent(callback_intent) != intent:
                 raise ValueError("envelope builder 篡改了 delivery intent")
             envelope, _payload = _envelope_payload(
@@ -1033,7 +1105,7 @@ def deliver_prepared_single_entries(
             )
         except Exception as exc:
             Log.error(
-                "[training-scheduler] Runner 信封构建失败 "
+                "[training-scheduler] Runner 信封绑定校验失败 "
                 f"job_id={prepared.job_id} error={type(exc).__name__}: {exc}"
             )
             results.append(SchedulerDeliveryItem(
@@ -1143,7 +1215,7 @@ def deliver_prepared_single_entries(
             # 包装成 PluginExecutionError，原始类型名只留在 error_type 里。
             # 不按 error_type 还原，RunnerDispatchCompensatedError 的「可安全
             # 重试」语义就丢了，任务会按 uncertain 永久锁死。
-            if _is_compensated_dispatch_failure(exc):
+            if _compensated_dispatch_type(exc):
                 status = (
                     "compensated"
                     if _release_compensated_reservation(repository, prepared.job_id)

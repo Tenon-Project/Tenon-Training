@@ -43,6 +43,21 @@ describe('TensorBoard会话读取状态', () => {
     wrapper.unmount()
   })
 
+  it('切换任务后只展示当前会话和所有者', async () => {
+    let resolve!: (value: unknown) => void
+    const get = vi.fn().mockReturnValueOnce(new Promise(done => { resolve = done }))
+      .mockResolvedValueOnce([{ id: 'new', status: 'active', proxy_path: 'new-path', owner_name: '开发者' }])
+    const { wrapper } = harness(get)
+    await wrapper.setProps({ runId: 'run-b' })
+    await flushPromises()
+    resolve([{ id: 'old', status: 'active', proxy_path: 'old-path' }])
+    await flushPromises()
+    expect(wrapper.text()).toContain('开发者')
+    expect(wrapper.text()).toContain('new-path')
+    expect(wrapper.text()).not.toContain('old-path')
+    wrapper.unmount()
+  })
+
   it('网络失败显示本地错误，实际重试后恢复空态', async () => {
     const get = vi.fn().mockRejectedValueOnce(new Error('private upstream error')).mockResolvedValueOnce([])
     const { wrapper, notify } = harness(get)

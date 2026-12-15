@@ -15,6 +15,7 @@ from src.plugin_sdk.errors import PluginConflictError
 
 from ..dtos import ActorContext
 from ..exceptions import Conflict, IDORError, NotFound, ValidationError
+from ..models import JobEnvNamespace
 from ..repositories.project_access import ProjectAccessRepository
 from ..repositories.project_authorization import ProjectAuthorizationRepository
 from ..repositories.project_secrets import (
@@ -570,6 +571,10 @@ class ProjectSecretV3Service:
             secret_name = _name(raw["secret_ref"])
             if not _ENV_NAME_RE.fullmatch(env_name) or env_name in env_names:
                 raise ValidationError("secret_bindings.env_name 非法或重复")
+            if JobEnvNamespace.is_platform_owned(env_name):
+                raise ValidationError(
+                    f"Secret 不能绑定到系统保留前缀 {JobEnvNamespace.RESERVED_PREFIX} 的环境变量: {env_name}"
+                )
             env_names.add(env_name)
             secret_names.append(secret_name)
             normalized.append({"env_name": env_name, "secret_ref": secret_name})

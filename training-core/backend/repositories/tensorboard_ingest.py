@@ -267,6 +267,8 @@ class TensorBoardIngestRepository:
             "run_id": current.fields["run_id"] or values["run_id"],
             "attempt_id": current.fields["attempt_id"] or values["attempt_id"],
         }
+        if all(current.fields[key] == value for key, value in update.items() if key != "uploaded_at"):
+            return current.id, False
         repository.update(RecordKey(current.id), UpdateRecord(update), expected_version=current.version,
                           select=tuple(sorted(_EVENT_FIELDS)))
         return current.id, False

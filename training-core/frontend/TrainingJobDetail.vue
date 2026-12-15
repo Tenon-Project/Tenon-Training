@@ -1,6 +1,8 @@
 <template>
   <v-container fluid class="training-job-detail">
-    <v-progress-linear v-if="pageLoading" indeterminate color="primary" rounded />
+    <div v-if="pageLoading && !job" class="pa-2" role="status">
+      <v-skeleton-loader type="heading, divider, article, table-row@3" />
+    </div>
     <v-alert
       v-else-if="pageError"
       type="warning"
@@ -25,6 +27,10 @@
       </template>
     </v-alert>
     <template v-else-if="job">
+    <v-alert v-if="failedRequiredOutputs.length" type="warning" variant="tonal" class="mb-3">
+      {{ t('training_core.artifactDelivery.requiredFailed', '必需产物收集失败，请核对输出目录') }}
+      <ul><li v-for="path in failedRequiredOutputs" :key="path">{{ path }}</li></ul>
+    </v-alert>
     <nav class="training-job-detail__breadcrumbs" :aria-label="t('training_core.jobDetail.breadcrumbLabel', '训练任务路径')">
       <button
         type="button"
@@ -70,6 +76,7 @@
       <v-tab :rounded="0" :ripple="false" value="overview"><v-icon start size="17">mdi-view-dashboard-outline</v-icon>{{ t('training_core.jobDetail.tabs.overview', '概览') }}</v-tab>
       <v-tab :rounded="0" :ripple="false" value="logs"><v-icon start size="17">mdi-console-line</v-icon>{{ t('training_core.jobDetail.tabs.logs', '日志') }}</v-tab>
       <v-tab :rounded="0" :ripple="false" data-help-id="training.job.resources" value="resources"><v-icon start size="17">mdi-chart-areaspline</v-icon>{{ t('training_core.jobDetail.tabs.resources', '资源') }}</v-tab>
+      <v-tab v-if="canReadTracking" :rounded="0" :ripple="false" value="metrics"><v-icon start size="17">mdi-chart-line</v-icon>{{ t('training_core.jobDetail.tabs.metrics', '训练指标') }}</v-tab>
       <v-tab :rounded="0" :ripple="false" data-help-id="training.job.diagnostics" value="timeline">
         <v-icon start size="17">mdi-timeline-clock-outline</v-icon>
         {{ t('training_core.jobDetail.tabs.timeline', '诊断') }}
@@ -91,6 +98,25 @@
       <v-window-item value="overview" :transition="false" :reverse-transition="false">
         <div class="training-job-detail__overview-grid">
           <div class="training-job-detail__overview-main">
+            <v-alert
+              v-if="showJobFailureSummary"
+              type="error"
+              variant="tonal"
+              density="comfortable"
+              rounded="lg"
+              class="mb-3"
+              data-test="job-failure-summary"
+            >
+              <template #title>
+                <div class="d-flex align-center flex-wrap ga-2">
+                  <span>{{ failureTypeLabel }}</span>
+                  <v-chip v-if="exitSummary !== emptyText" size="x-small" variant="tonal" color="error">
+                    {{ t('training_core.jobDetail.resources.exitCode', '退出码') }}: {{ exitSummary }}
+                  </v-chip>
+                </div>
+              </template>
+              <div class="text-body-2">{{ failureSummaryText }}</div>
+            </v-alert>
             <v-card variant="outlined" class="training-job-detail__surface-card">
               <v-card-title class="training-job-detail__card-heading">
                 <span class="training-job-detail__card-heading-title">
@@ -105,28 +131,6 @@
                   <div class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-package-variant-closed" size="18" />{{ t('training_core.jobDetail.configuration.environment', '环境预设') }}</dt>
                     <dd :class="{ 'training-job-detail__muted': !job.env_preset_version_id }">{{ configuredRef(job.env_preset_version_id, job.env_preset_version_label, 'environment') }}</dd>
-                  </div>
-                  <div class="training-job-detail__config-row">
-                    <dt><v-icon icon="mdi-source-commit" size="18" />{{ t('training_core.jobDetail.configuration.codeSnapshot', '代码镜像') }}</dt>
-                    <dd>
-                      <div v-if="codeSnapshotSummary.configured" class="training-job-detail__code-ref">
-                        <span>{{ codeSnapshotSummary.label }}</span>
-                        <template v-if="codeSnapshotSummary.commitHash">
-                          <code class="training-job-detail__sha-chip" :title="codeSnapshotSummary.commitHash">{{ codeSnapshotSummary.commitHash.slice(0, 8) }}</code>
-                          <v-btn
-                            :icon="copiedOverviewKey === 'codeSha' ? 'mdi-check' : 'mdi-content-copy'"
-                            size="x-small"
-                            variant="text"
-                            :color="copiedOverviewKey === 'codeSha' ? 'success' : 'default'"
-                            rounded="lg"
-                            :title="copiedOverviewKey === 'codeSha' ? t('training_core.log.copied', '已复制') : t('training_core.log.copy', '复制')"
-                            :aria-label="copiedOverviewKey === 'codeSha' ? t('training_core.log.copied', '已复制') : t('training_core.log.copy', '复制')"
-                            @click="copyOverviewValue('codeSha', codeSnapshotSummary.commitHash)"
-                          />
-                        </template>
-                      </div>
-                      <span v-else class="training-job-detail__muted">{{ codeSnapshotSummary.label }}</span>
-                    </dd>
                   </div>
                   <div class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-database-outline" size="18" />{{ t('training_core.jobDetail.configuration.datasets', '数据集版本') }}</dt>
@@ -264,7 +268,7 @@
                 <div v-if="dispatchResetError" class="text-body-2 text-error mt-1">{{ dispatchResetError }}</div>
               </div>
               <v-btn
-                v-if="canAdminProject"
+                v-if="canAdminScheduler"
                 size="small"
                 variant="tonal"
                 color="warning"
@@ -362,6 +366,30 @@
               <div v-if="diag.suggestion" class="training-job-detail__diagnostic-suggestion">{{ diag.suggestion }}</div>
             </v-alert>
           </div>
+          <v-alert
+            v-else-if="showJobFailureSummary && !timelineLoading"
+            type="error"
+            variant="tonal"
+            density="comfortable"
+            rounded="lg"
+            class="mb-4"
+            data-test="job-diagnostics-failure-fallback"
+          >
+            <template #title>
+              <div class="d-flex align-center justify-space-between flex-wrap ga-2">
+                <span>{{ failureTypeLabel }}</span>
+                <v-btn
+                  size="small"
+                  variant="flat"
+                  color="error"
+                  rounded="lg"
+                  prepend-icon="mdi-console-line"
+                  @click="openLogsTab"
+                >{{ t('training_core.jobDetail.actions.viewLogs', '查看日志') }}</v-btn>
+              </div>
+            </template>
+            <div class="text-body-2">{{ failureSummaryText }}</div>
+          </v-alert>
 
           <div v-if="visibleTimelineItems.length" class="training-job-detail__table-frame">
             <div class="training-job-detail__card-heading training-job-detail__card-heading--compact training-job-detail__table-heading">
@@ -471,11 +499,52 @@
         </div>
       </v-window-item>
       <v-window-item value="resources" :transition="false" :reverse-transition="false">
+        <div
+          v-if="canReadTracking"
+          class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3 text-body-2 text-medium-emphasis"
+          data-test="resources-to-metrics-hint"
+        >
+          <span>{{ t('training_core.jobDetail.resources.metricsHint', '需要查看训练 loss / accuracy 等标量曲线？') }}</span>
+          <v-btn
+            size="small"
+            variant="tonal"
+            color="primary"
+            prepend-icon="mdi-chart-line"
+            @click="activeTab = 'metrics'"
+          >
+            {{ t('training_core.jobDetail.resources.openMetricsTab', '查看训练指标') }}
+          </v-btn>
+        </div>
         <JobResourceCharts
           :job-id="jobId"
           :job-state="job.state"
           :cpu-only="job.gpu_request?.kind === 'cpu' || job.gpu_request?.vendor === 'cpu'"
         />
+      </v-window-item>
+      <v-window-item v-if="canReadTracking" value="metrics" :transition="false" :reverse-transition="false">
+        <v-progress-linear v-if="linkedRunLoading" height="2" indeterminate color="primary" :aria-label="t('training_core.common.loading', '加载中...')" class="mb-3" />
+        <v-alert v-if="linkedRunError" type="warning" variant="tonal" density="compact" rounded="lg" class="mb-3">
+          {{ t('training_core.jobDetail.metrics.loadFailed', '训练指标加载失败，请重试') }}
+          <template #append><v-btn color="warning" rounded="lg" size="small" variant="text" :loading="linkedRunLoading" @click="loadLinkedRun">{{ t('training_core.common.actions.retry', '重试') }}</v-btn></template>
+        </v-alert>
+        <template v-else-if="linkedRunId">
+          <div class="d-flex align-center justify-end mb-2">
+            <v-btn
+              size="small"
+              variant="text"
+              color="primary"
+              append-icon="mdi-open-in-new"
+              @click="router.push(`/plugins/training-core/runs/${encodeURIComponent(linkedRunId)}`)"
+            >
+              {{ t('training_core.jobDetail.metrics.openRun', '查看 Run 详情') }}
+            </v-btn>
+          </div>
+          <RunMetricPanel :run-id="linkedRunId" />
+        </template>
+        <div v-else-if="!linkedRunLoading" class="training-job-detail__results-empty">
+          <div class="training-job-detail__empty-icon"><v-icon icon="mdi-chart-line" size="22" /></div>
+          <span>{{ t('training_core.jobDetail.metrics.empty', '暂无关联的训练指标记录，任务通过 Tracking SDK 上报指标后将在此展示训练曲线。') }}</span>
+        </div>
       </v-window-item>
     </v-window>
 
@@ -566,6 +635,7 @@ import JobCheckpointsTable from './components/JobCheckpointsTable.vue'
 import type { JobArtifactItem as ArtifactItem, JobCheckpointItem as CheckpointItem } from './types/jobResults.ts'
 import LogTail from './components/LogTail.vue'
 import JobResourceCharts from './components/JobResourceCharts.vue'
+import RunMetricPanel from './RunMetricPanel.vue'
 import UserIdentity, { type UserIdentitySnapshot } from './components/UserIdentity.vue'
 import {
   DIAGNOSTIC_LOG_CODES,
@@ -588,7 +658,7 @@ import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 
 const route = useRoute()
 const router = useRouter()
-const { apiCall, confirm, showSuccess, hasPermission } = useTrainingApi()
+const { apiCall, confirm, showSuccess, showWarning, showInfo, hasPermission } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 type TrainingJobState = 'queued' | 'allocating' | 'dispatching' | 'running' | 'completed' | 'failed' | 'cancelled' | 'preempted' | 'pending_approval' | 'blocked_no_runner' | 'pending_approval_unavailable'
@@ -628,6 +698,7 @@ interface TrainingJobDetailItem {
   failure_reason?: string | null
   resume_checkpoint_id?: string | null
   state: TrainingJobState | string
+  waiting_reason?: string | null
   priority?: number | string | null
   version?: number | string | null
   gpu_request?: TrainingGpuRequest | null
@@ -640,8 +711,6 @@ interface TrainingJobDetailItem {
   env_preset_version_label?: string | null
   dataset_version_ids?: string[]
   dataset_version_labels?: Array<string | null>
-  code_snapshot_label?: string | null
-  code_snapshot_id?: string | null
   name?: string | null
   entrypoint?: string | null
   args?: string[]
@@ -834,12 +903,21 @@ const canReadArtifacts = computed(() => hasPermission('plugin.training-core.arti
 const canWriteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.write'))
 const canDeleteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.delete'))
 const retryArtifactCollectionBusy = ref(false)
+const failedRequiredOutputs = computed(() => (job.value?.artifact_outputs ?? [])
+  .filter(output => output.required && ['missing', 'failed'].includes(output.status))
+  .map(output => output.path))
 const canRetryArtifactCollection = computed(() => (
   canWriteArtifacts.value
   && job.value?.state === 'completed'
   && Boolean(job.value.artifact_outputs?.some(output => output.status === 'failed' || output.status === 'missing'))
 ))
 const canReadModels = computed(() => hasPermission('plugin.training-core.model.read'))
+const canReadTracking = computed(() => hasPermission('plugin.training-core.tracking.read'))
+const linkedRunId = ref('')
+const linkedRunLoading = ref(false)
+const linkedRunError = ref(false)
+let linkedRunSerial = 0
+let linkedRunController: AbortController | null = null
 const { downloadingArtifactId, deletingArtifactId, markingCheckpointId, busy: artifactActionBusy,
   onDeleteArtifact, onDownloadArtifact, onMarkCheckpoint } = useJobArtifactActions({
   jobId: computed(() => job.value?.id || ''), projectId: computed(() => job.value?.project_id || ''),
@@ -848,6 +926,7 @@ const { downloadingArtifactId, deletingArtifactId, markingCheckpointId, busy: ar
 })
 const activeTab = ref(routeTab())
 const canAdminProject = computed(() => hasPermission('plugin.training-core.project.admin'))
+const canAdminScheduler = computed(() => hasPermission('plugin.training-core.training.scheduler.admin'))
 const { stopDialog, archiveDialog, cloneDialog, cancelling, archiving, retrying, cloning, cloneForm, cloneErrors,
   busy: lifecycleBusy, canStop, canArchive, canRetry, requestStop, requestArchive, openCloneDialog,
   onCancel, onArchive, onRetry, onClone } = useJobLifecycleActions({
@@ -964,6 +1043,38 @@ const exitSummary = computed(() => {
   if (exitCode === 127) return t('training_core.jobDetail.exit.notFound', '127（命令未找到）')
   return t('training_core.jobDetail.exit.nonzero', '{code}（异常退出）', { code: String(job.value.exit_code) })
 })
+const showJobFailureSummary = computed(() => Boolean(
+  job.value && job.value.state === 'failed',
+))
+const failureTypeLabel = computed(() => {
+  const rawType = String(job.value?.failure_type || '').trim().toLowerCase()
+  const labels: Record<string, { key: string; fallback: string }> = {
+    process_exit: { key: 'process_exit', fallback: '训练进程异常退出' },
+    oom: { key: 'oom', fallback: '内存或显存不足' },
+    timeout: { key: 'timeout', fallback: '运行超时' },
+    dispatch_prepare_failed: { key: 'dispatch_prepare_failed', fallback: '派发准备失败' },
+    dispatch_retry_exhausted: { key: 'dispatch_retry_exhausted', fallback: '派发重试耗尽' },
+    disk_quota_unavailable: { key: 'disk_quota_unavailable', fallback: '节点磁盘配额不可用' },
+    disk_quota_conflict: { key: 'disk_quota_conflict', fallback: '节点磁盘配额冲突' },
+    launch_argument_invalid: { key: 'launch_argument_invalid', fallback: '启动参数无效' },
+    isolation_account_unavailable: { key: 'isolation_account_unavailable', fallback: '节点隔离账户不可用' },
+    entrypoint_missing: { key: 'entrypoint_missing', fallback: '入口脚本缺失' },
+    dependency_missing: { key: 'dependency_missing', fallback: '运行依赖缺失' },
+    user_cancelled: { key: 'user_cancelled', fallback: '用户已取消' },
+  }
+  const matched = labels[rawType]
+  if (matched) return t(`training_core.jobDetail.failure.types.${matched.key}`, matched.fallback)
+  return t('training_core.jobDetail.failure.title', '任务执行失败')
+})
+const failureSummaryText = computed(() => {
+  const reason = String(job.value?.failure_reason || '').trim()
+  if (reason) return reason
+  return t(
+    'training_core.jobDetail.failure.emptyFallback',
+    '未采集到具体错误输出，请查看日志排查（退出码：{exitCode}）。',
+    { exitCode: exitSummary.value },
+  )
+})
 
 const timelineSteps = computed<TimelineStep[]>(() => {
   const currentState = String(job.value?.state || 'queued')
@@ -999,7 +1110,7 @@ const timelineSteps = computed<TimelineStep[]>(() => {
       state: 'queued',
       label: t('training_core.jobDetail.steps.queued', '排队'),
       icon: 'mdi-clock-outline',
-      detail: queuedDetail === emptyText ? '' : queuedDetail,
+      detail: (currentState === 'queued' && job.value?.waiting_reason) || (queuedDetail === emptyText ? '' : queuedDetail),
       reached: true,
     },
     {
@@ -1046,14 +1157,14 @@ function timelineDetail(phases: string[], eventPrefixes: string[] = []): string 
 function configuredRef(
   value: string | null | undefined,
   label: string | null | undefined,
-  kind: 'environment' | 'codeSnapshot',
+  kind: 'environment',
 ): string {
   if (!String(value || '').trim()) return t('training_core.jobDetail.configuration.notConfigured', '未配置')
   const resolved = String(label || '').trim()
   if (resolved) return resolved
   return t(
     `training_core.jobDetail.configuration.${kind}Fallback`,
-    kind === 'environment' ? '环境版本' : '代码镜像',
+    '环境版本',
   )
 }
 
@@ -1129,35 +1240,6 @@ async function resetDispatch(): Promise<void> {
     dispatchResetBusy.value = false
   }
 }
-
-const codeSnapshotSummary = computed(() => {
-  const rawId = String(job.value?.code_snapshot_id || '').trim()
-  if (!rawId) {
-    return {
-      configured: false,
-      label: t('training_core.jobDetail.configuration.notConfigured', '未配置'),
-      commitHash: '',
-    }
-  }
-  const rawResolved = configuredRef(job.value?.code_snapshot_id, job.value?.code_snapshot_label, 'codeSnapshot')
-  const resolved = rawResolved.replace(/^Ready\s*快照\s*[·•]\s*/i, '').trim() || rawResolved
-  const match = resolved.match(/^(.*?)\s*[·•]\s*([0-9a-f]{12,40})$/i)
-  if (match) {
-    return {
-      configured: true,
-      label: match[1].trim(),
-      commitHash: match[2],
-    }
-  }
-  if (/^[0-9a-f]{12,40}$/i.test(resolved)) {
-    return {
-      configured: true,
-      label: t('training_core.jobDetail.configuration.codeSnapshotFallback', '代码镜像'),
-      commitHash: resolved,
-    }
-  }
-  return { configured: true, label: resolved, commitHash: '' }
-})
 
 function openLogsTab(): void {
   activeTab.value = 'logs'
@@ -1235,8 +1317,8 @@ function presentDiagnostic(item: DiagnosticItem): PresentedDiagnostic {
       suggestion: t('training_core.jobDetail.diagnostics.dataset_not_attached.suggestion', '请返回实验页重新提交任务，并选择有效的数据集版本。'),
     },
     code_not_attached: {
-      title: t('training_core.jobDetail.diagnostics.code_not_attached.title', '未关联代码镜像'),
-      summary: t('training_core.jobDetail.diagnostics.code_not_attached.summary', '任务提交时缺少可用代码镜像，运行环境内未找到训练脚本。'),
+      title: t('training_core.jobDetail.diagnostics.code_not_attached.title', '未找到训练代码'),
+      summary: t('training_core.jobDetail.diagnostics.code_not_attached.summary', '任务提交时缺少可用项目代码，运行环境内未找到训练脚本。'),
       suggestion: t('training_core.jobDetail.diagnostics.code_not_attached.suggestion', '请先在项目「代码」页确认代码已提交，再重新提交训练任务。'),
     },
     disk_full: {
@@ -1267,6 +1349,11 @@ function presentDiagnostic(item: DiagnosticItem): PresentedDiagnostic {
         ? t('training_core.jobDetail.diagnostics.no_logs.summaryRunning', '任务正在运行，暂未收到标准输出日志。')
         : t('training_core.jobDetail.diagnostics.no_logs.summary', '任务结束时未收到任何标准输出或错误日志。'),
       suggestion: t('training_core.jobDetail.diagnostics.no_logs.suggestion', '若使用 Python 脚本训练，建议开启无缓冲输出（如 python -u），并检查启动命令是否有日志输出。'),
+    },
+    logs_incomplete: {
+      title: t('training_core.jobDetail.diagnostics.logs_incomplete.title', '训练日志尾部未完整保存'),
+      summary: t('training_core.jobDetail.diagnostics.logs_incomplete.summary', '任务结束时日志存储持续不可用，最后一段输出可能缺失；任务状态与资源结算不受影响。'),
+      suggestion: t('training_core.jobDetail.diagnostics.logs_incomplete.suggestion', '如排障需要完整输出，请确认对象存储已恢复后重新运行任务。'),
     },
   }
 
@@ -1712,6 +1799,51 @@ function clearJobData(): void {
   checkpointResults.reset()
   modelResults.reset()
   timelineRead.reset()
+  linkedRunController?.abort()
+  linkedRunController = null
+  linkedRunSerial += 1
+  linkedRunId.value = ''
+  linkedRunLoading.value = false
+  linkedRunError.value = false
+}
+
+async function loadLinkedRun(): Promise<void> {
+  if (!canReadTracking.value || !job.value?.project_id || !job.value?.id) return
+  linkedRunController?.abort()
+  const controller = new AbortController()
+  linkedRunController = controller
+  const serial = ++linkedRunSerial
+  linkedRunLoading.value = true
+  linkedRunError.value = false
+  try {
+    const resp = await apiCall<unknown>(
+      c => c.get<unknown>(
+        trainingEndpoints.tracking.runs(job.value!.project_id, { job_id: job.value!.id, limit: 1 }),
+        { signal: controller.signal },
+      ),
+      { silent: true },
+    )
+    if (serial !== linkedRunSerial || controller.signal.aborted) return
+    const list = Array.isArray(resp)
+      ? resp
+      : (resp && typeof resp === 'object' && Array.isArray((resp as { list?: unknown }).list)
+          ? (resp as { list: unknown[] }).list
+          : (resp && typeof resp === 'object' && Array.isArray((resp as { items?: unknown }).items)
+              ? (resp as { items: unknown[] }).items
+              : []))
+    const first = list[0]
+    linkedRunId.value = first && typeof first === 'object' && typeof (first as { id?: unknown }).id === 'string'
+      ? (first as { id: string }).id
+      : ''
+  } catch {
+    if (serial !== linkedRunSerial || controller.signal.aborted) return
+    linkedRunError.value = true
+  } finally {
+    if (serial === linkedRunSerial) {
+      linkedRunLoading.value = false
+      if (linkedRunController === controller) linkedRunController = null
+    }
+  }
 }
 
 /** 读取面包屑所需的项目/实验名称；关联读取失败不影响任务详情本身。 */
@@ -1881,9 +2013,9 @@ async function onReplayCleanup(item: DiagnosticItem): Promise<void> {
       }),
     )
     if (resp?.state === 'pending_approval') {
-      showSuccess(t('training_core.jobDetail.messages.cleanupReplayPending', '清理重放已提交审批'))
+      showInfo(t('training_core.jobDetail.messages.cleanupReplayPending', '清理重放已提交审批'))
     } else if (resp?.state === 'pending_approval_unavailable') {
-      showSuccess(t('training_core.jobDetail.messages.cleanupReplayApprovalUnavailable', '审批服务暂不可用，已保持诊断待处理'))
+      showWarning(t('training_core.jobDetail.messages.cleanupReplayApprovalUnavailable', '审批服务暂不可用，已保持诊断待处理'))
     } else if (resp?.replayed) {
       showSuccess(t('training_core.jobDetail.messages.cleanupReplayRequested', '已请求 Runner 重放清理'))
     } else {
@@ -1902,7 +2034,8 @@ function routeTab(): string {
   const requested = String(value || '')
   if ((requested === 'artifacts' || requested === 'checkpoints') && !canReadArtifacts.value) return 'overview'
   if (requested === 'models' && !canReadModels.value) return 'overview'
-  return ['overview', 'logs', 'resources', 'timeline', 'artifacts', 'checkpoints', 'models'].includes(requested) ? requested : 'overview'
+  if (requested === 'metrics' && !canReadTracking.value) return 'overview'
+  return ['overview', 'logs', 'resources', 'metrics', 'timeline', 'artifacts', 'checkpoints', 'models'].includes(requested) ? requested : 'overview'
 }
 
 onMounted(() => {
@@ -1918,11 +2051,19 @@ watch(() => route.query.tab, () => {
   activeTab.value = routeTab()
 })
 watch(activeTab, value => {
+  if (value === 'metrics' && job.value?.project_id && !linkedRunId.value && !linkedRunLoading.value) {
+    void loadLinkedRun()
+  }
   if (value === routeTab()) return
   const query = { ...route.query }
   if (value === 'overview') delete query.tab
   else query.tab = value
   void router.push({ query, hash: route.hash })
+})
+watch(() => job.value?.id, id => {
+  if (id && activeTab.value === 'metrics' && !linkedRunId.value && !linkedRunLoading.value) {
+    void loadLinkedRun()
+  }
 })
 </script>
 
@@ -1952,7 +2093,7 @@ watch(activeTab, value => {
   color: rgba(var(--v-theme-on-surface), 0.62);
   font: inherit;
   cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-job-detail__crumb-link:hover {
@@ -2005,7 +2146,7 @@ watch(activeTab, value => {
   letter-spacing: 0;
   min-width: 0;
   padding-inline: 14px;
-  transition: color 140ms ease, background-color 140ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-job-detail__tabs :deep(.v-tab:hover) {
@@ -2192,7 +2333,7 @@ watch(activeTab, value => {
   min-height: 40px;
   padding: 9px 18px;
   border-bottom: 1px solid rgba(var(--v-border-color), 0.12);
-  transition: background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-job-detail__config-row:hover {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -23,6 +24,152 @@ DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
 # 载荷，不带尾部时所有基于 stderr 关键词的规则都无法命中，用户只能看到
 # 泛化的 nonzero_exit。
 LOG_TAIL_MAX_BYTES = 2048
+
+# 终态日志落盘失败的宽限秒数：宽限内不提交终态、逐 tick 重试，保证终态日志
+# 先于终态事件落盘；持续失败超过宽限才放行结算，避免确定性故障让任务永久
+# 停留在运行态并占住资源分配。
+TERMINAL_LOG_GRACE_SECONDS = 60
+
+# 短任务/失败任务进入终态时尚未收到任何异步 PUSH 输出时的短宽限秒数：
+# 节点侧 output 推送与 probe RPC 走不同异步通道，终态同 tick 立即清理会丢弃
+# 迟到的日志输出（E141）；在宽限内延迟提交与清理，收到输出立即推进。
+TERMINAL_EMPTY_LOG_GRACE_SECONDS = 5
+_SHORT_JOB_EMPTY_LOG_WINDOW_MS = 300_000
+
+# 运行时长上限看门狗：到期后先请求优雅终止，宽限内未退出再强制终止；强制终止后
+# 仍未观察到终态（节点失联或进程无法结束）时按超时失败结算，避免任务永久停留
+# 在运行态并占住资源分配。
+RUNTIME_LIMIT_KILL_GRACE_SECONDS = 30
+RUNTIME_LIMIT_KILL_RETRY_SECONDS = 120
+RUNTIME_LIMIT_FAILURE_TYPE = "timeout"
+PROCESS_LOST_FAILURE_TYPE = "infrastructure"
+PROCESS_LOST_FAILURE_REASON = "训练进程已丢失（节点重启或进程不存在），无法确认训练结果"
+
+
+def _wait_for_terminal_logs(ctx: MonitorContext) -> bool:
+    """判断已进入终态的执行是否应继续等待日志落盘。
+
+    宽限内返回 True，调用方保持执行活跃并在下个 tick 重试；超过宽限返回
+    False 并记录告警，由调用方标记日志不完整后照常提交终态。
+
+    Args:
+        ctx: 当前执行的监控上下文，失败起点记录在其上并跨 tick 保留。
+
+    Returns:
+        是否应继续等待日志落盘而不提交终态。
+    """
+    now_ms = int(time.time() * 1000)
+    if ctx.terminal_log_failed_since_ms <= 0:
+        ctx.terminal_log_failed_since_ms = now_ms
+    if now_ms - ctx.terminal_log_failed_since_ms < TERMINAL_LOG_GRACE_SECONDS * 1000:
+        return True
+    Log.warning(
+        f"[training-runner-venv] terminal log persistence failed beyond grace "
+        f"job={ctx.job_id}: settling with incomplete logs"
+    )
+    return False
+
+
+def _wait_for_empty_terminal_logs(ctx: MonitorContext, grace_seconds: int) -> bool:
+    """短任务或失败任务进入终态时尚未捕获任何日志时，在短宽限内等待迟到 PUSH 输出。"""
+    if grace_seconds <= 0:
+        return False
+    now_ms = int(time.time() * 1000)
+    if ctx.terminal_empty_log_since_ms <= 0:
+        ctx.terminal_empty_log_since_ms = now_ms
+        return True
+    if now_ms - ctx.terminal_empty_log_since_ms < grace_seconds * 1000:
+        return True
+    ctx.terminal_empty_log_since_ms = 0
+    return False
+
+
+def _runtime_limit_decision(ctx: MonitorContext, now_ms: int) -> str:
+    """按已持续时间决定本轮终止信号。"""
+    if ctx.timeout_seconds <= 0 or ctx.started_at_ms <= 0:
+        return "none"
+    if now_ms < ctx.started_at_ms + ctx.timeout_seconds * 1000:
+        return "none"
+    if ctx.runtime_limit_requested_ms <= 0:
+        ctx.runtime_limit_requested_ms = now_ms
+        return "term"
+    if ctx.runtime_kill_requested_ms > 0:
+        if now_ms - ctx.runtime_kill_requested_ms >= RUNTIME_LIMIT_KILL_RETRY_SECONDS * 1000:
+            ctx.runtime_kill_requested_ms = now_ms
+            return "kill"
+        return "none"
+    if now_ms - ctx.runtime_limit_requested_ms >= RUNTIME_LIMIT_KILL_GRACE_SECONDS * 1000:
+        ctx.runtime_kill_requested_ms = now_ms
+        return "kill"
+    return "none"
+
+
+def _request_termination(ctx: MonitorContext, deps: MonitorDeps, signal: str) -> bool:
+    """向执行发送终止信号；未接入终止能力或发送失败时返回 False，不中断轮询。"""
+    if deps.request_termination is None:
+        return False
+    try:
+        deps.request_termination(signal)
+    except Exception as exc:
+        Log.warning(
+            f"[training-runner-venv] runtime limit {signal} failed "
+            f"job={ctx.job_id}: {type(exc).__name__}"
+        )
+        return False
+    return True
+
+
+def _probe_reported_timeout(probe: Mapping[str, object]) -> bool:
+    """判断节点是否上报了「进程因运行超时被终止」。"""
+    nested = probe.get("result")
+    source = nested if isinstance(nested, dict) else probe
+    return str(source.get("state") or source.get("status") or "").lower() == "timeout"
+
+
+def _probe_reports_process_lost(probe: Mapping[str, object]) -> bool:
+    """判断节点是否无法再追踪此前启动的进程（重启后内存态丢失或进程已消失）。"""
+    nested = probe.get("result")
+    source = nested if isinstance(nested, dict) else probe
+    raw = str(source.get("state") or source.get("status") or "").lower()
+    return raw in ("lost", "missing", "unknown", "not_found")
+
+
+def _runtime_limit_reason(ctx: MonitorContext) -> str:
+    return f"任务超过运行时长上限（{ctx.timeout_seconds} 秒），已终止"
+
+
+def _apply_runtime_limit(
+    ctx: MonitorContext, deps: MonitorDeps, probe: Mapping[str, object], new_state: str,
+) -> tuple[str, bool]:
+    """执行运行时长上限看门狗并归一终态分类。
+
+    进程仍在运行时按时间推进终止请求；已观察到终态时，节点上报的超时以及看门狗
+    请求终止后的非零退出都归为超时失败。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖。
+        probe: 本次探测结果。
+        new_state: 解析探测结果得到的原始状态。
+
+    Returns:
+        (归一后的状态, 是否按超时终止)。
+    """
+    if new_state in (STATE_RUNNING, STATE_PAUSED):
+        action = _runtime_limit_decision(ctx, int(time.time() * 1000))
+        if action == "term":
+            _request_termination(ctx, deps, "TERM")
+        elif action == "kill":
+            _request_termination(ctx, deps, "KILL")
+        return new_state, False
+    timed_out = _probe_reported_timeout(probe) or (
+        ctx.runtime_limit_requested_ms > 0
+        and new_state in TERMINAL_STATES and new_state != STATE_COMPLETED
+    )
+    if not timed_out or new_state == STATE_COMPLETED:
+        return new_state, False
+    # 超时终止属于失败而非取消：不能按 killed 上报，否则 Core 会落成「已取消」。
+    return STATE_FAILED, True
 
 
 def add_active_exec(handle_id: str) -> None:
@@ -51,6 +198,8 @@ class MonitorDeps:
     save_state: Callable[[str, Optional[int], Optional[int]], None]
     flush_terminal_buffers: Callable[[], list] | None = None
     clock: Callable[[], float] = time.monotonic
+    # 运行时长上限到期后请求终止（"TERM" / "KILL"）；缺失时看门狗只结算不终止。
+    request_termination: Callable[[str], None] | None = None
 
 
 @dataclass
@@ -65,11 +214,27 @@ class MonitorContext:
     stdout_offset_local: int = 0
     stderr_offset_local: int = 0
     terminal_finished_at: int = 0
+    # 终态日志首次落盘失败的墙钟毫秒；0 表示未处于失败等待，跨 tick 经执行状态缓存保留。
+    terminal_log_failed_since_ms: int = 0
+    # 终态首次观察到零字节输出的墙钟毫秒；0 表示未处于迟到输出宽限等待。
+    terminal_empty_log_since_ms: int = 0
     # 最近一次 probe 得到的进程资源用量，随心跳上报；无可用采样时为空。
     last_resource: dict | None = None
+    # 运行时长上限（秒）；0 表示不限制。
+    timeout_seconds: int = 0
+    # 因超出运行时长上限首次请求终止、随后请求强制终止的墙钟毫秒；0 表示尚未发生。
+    # 两个时间点跨 tick 经执行状态缓存保留，Panel 重启后看门狗不从头计时。
+    runtime_limit_requested_ms: int = 0
+    runtime_kill_requested_ms: int = 0
 
 
-def poll_once(ctx: MonitorContext, deps: MonitorDeps, *, heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS) -> dict:
+def poll_once(
+    ctx: MonitorContext,
+    deps: MonitorDeps,
+    *,
+    heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    empty_log_grace_seconds: int = 0,
+) -> dict:
     outcome = {"state": ctx.last_state, "exit_code": None, "transitions": [], "log_flush_results": [], "heartbeat_emitted": False, "terminal_committed": False}
     try:
         probe = deps.venv_probe(ctx.node_uuid, ctx.process_id) or {}
@@ -77,6 +242,8 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps, *, heartbeat_interval_seco
         Log.warning(f"[training-runner-venv] probe failed for process={ctx.process_id}: {exc}")
         return outcome
     new_state, exit_code = _parse_probe_state(probe)
+    lost = _probe_reports_process_lost(probe)
+    new_state, timed_out = _apply_runtime_limit(ctx, deps, probe, new_state)
     outcome["state"] = new_state
     outcome["exit_code"] = exit_code
     ctx.last_resource = _extract_probe_resource(probe) if new_state == STATE_RUNNING else None
@@ -92,10 +259,30 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps, *, heartbeat_interval_seco
     except Exception as exc:
         Log.warning(f"[training-runner-venv] logs fetch failed for process={ctx.process_id}: {exc}")
         if new_state in TERMINAL_STATES:
-            return outcome
+            if _wait_for_terminal_logs(ctx):
+                return outcome
+            outcome["logs_incomplete"] = True
         logs = {}
     stdout_data = _as_bytes(logs.get("stdout"))
     stderr_data = _as_bytes(logs.get("stderr"))
+    stdout_tail_bytes = _as_bytes(logs.get("stdout_tail"))
+    stderr_tail_bytes = _as_bytes(logs.get("stderr_tail"))
+    has_captured_logs = bool(
+        ctx.stdout_offset_local > 0
+        or ctx.stderr_offset_local > 0
+        or stdout_data
+        or stderr_data
+        or stdout_tail_bytes
+        or stderr_tail_bytes
+    )
+    if new_state in TERMINAL_STATES and empty_log_grace_seconds > 0 and not outcome.get("logs_incomplete"):
+        if has_captured_logs:
+            ctx.terminal_empty_log_since_ms = 0
+        else:
+            now_ms = int(time.time() * 1000)
+            is_short_job = ctx.started_at_ms > 0 and 0 <= now_ms - ctx.started_at_ms <= _SHORT_JOB_EMPTY_LOG_WINDOW_MS
+            if (new_state == STATE_FAILED or is_short_job or ctx.terminal_empty_log_since_ms > 0) and _wait_for_empty_terminal_logs(ctx, empty_log_grace_seconds):
+                return outcome
     if stdout_data:
         deps.flush_stdout(stdout_data)
         ctx.stdout_offset_local += len(stdout_data)
@@ -106,10 +293,15 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps, *, heartbeat_interval_seco
         flush = deps.flush_terminal_buffers if new_state in TERMINAL_STATES and deps.flush_terminal_buffers is not None else deps.maybe_flush_buffers
         flush_results = flush() or []
     except Exception as exc:
-        Log.warning(f"[training-runner-venv] log buffer flush failed: {exc}")
+        Log.warning(f"[training-runner-venv] log buffer flush failed job={ctx.job_id}: {type(exc).__name__}")
         if new_state in TERMINAL_STATES:
-            return outcome
+            if _wait_for_terminal_logs(ctx):
+                return outcome
+            outcome["logs_incomplete"] = True
         flush_results = []
+    else:
+        if new_state in TERMINAL_STATES:
+            ctx.terminal_log_failed_since_ms = 0
     outcome["log_flush_results"] = list(flush_results)
     for item in flush_results:
         if item:
@@ -118,10 +310,21 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps, *, heartbeat_interval_seco
     if new_state != ctx.last_state or new_state in TERMINAL_STATES:
         outcome["transitions"].append((ctx.last_state, new_state))
         if _emit_state_changed(ctx, deps, new_state, exit_code,
-                stdout_tail=_log_tail_text(stdout_data) if new_state in TERMINAL_STATES else '',
-                stderr_tail=_log_tail_text(stderr_data) if new_state in TERMINAL_STATES else ''):
+                stdout_tail=_log_tail_text(_as_bytes(logs.get("stdout_tail")) or stdout_data) if new_state in TERMINAL_STATES else '',
+                stderr_tail=_log_tail_text(_as_bytes(logs.get("stderr_tail")) or stderr_data) if new_state in TERMINAL_STATES else '',
+                logs_incomplete=bool(outcome.get("logs_incomplete")),
+                failure_type=(
+                    RUNTIME_LIMIT_FAILURE_TYPE if timed_out
+                    else PROCESS_LOST_FAILURE_TYPE if lost else ''
+                ),
+                failure_reason=(
+                    _runtime_limit_reason(ctx) if timed_out
+                    else PROCESS_LOST_FAILURE_REASON if lost else ''
+                )):
             ctx.last_state = new_state
             outcome["terminal_committed"] = new_state in TERMINAL_STATES
+    if timed_out:
+        outcome["runtime_limit_enforced"] = True
     now = deps.clock()
     if new_state == STATE_RUNNING and now - ctx.last_heartbeat_ts >= heartbeat_interval_seconds:
         _emit_heartbeat(ctx, deps)
@@ -163,6 +366,12 @@ def _parse_probe_state(probe: dict) -> tuple[str, Optional[int]]:
         return STATE_FAILED, ec
     if raw in ("failed", "error"):
         return STATE_FAILED, _coerce_int(exit_code, 1)
+    # 节点宿主按任务时限终止进程后上报 timeout；不识别该状态会落回 preparing，
+    # 进程已被终止而任务在 Panel 侧永远停在运行态。
+    if raw == "timeout":
+        return STATE_FAILED, _coerce_int(exit_code, 137)
+    if raw in ("lost", "missing", "unknown", "not_found"):
+        return STATE_FAILED, None
     if raw in ("killed", "cancelled", "terminated"):
         return STATE_KILLED, _coerce_int(exit_code, 137)
     return STATE_PREPARING, None
@@ -186,7 +395,9 @@ def _log_tail_text(data: bytes) -> str:
 
 
 def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps, new_state: str,
-                        exit_code, *, stdout_tail: str = '', stderr_tail: str = '') -> bool:
+                        exit_code, *, stdout_tail: str = '', stderr_tail: str = '',
+                        logs_incomplete: bool = False, failure_type: str = '',
+                        failure_reason: str = '') -> bool:
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
@@ -206,6 +417,19 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps, new_state: str,
             payload["stdout_tail"] = stdout_tail
         if stderr_tail:
             payload["stderr_tail"] = stderr_tail
+        if logs_incomplete:
+            payload["logs_incomplete"] = True
+        if failure_type:
+            # 超时终止必须带明确的失败类型：既用于任务失败原因，也让时间线按
+            # timeout 而不是「异常退出」归因。error 与 failure_reason 同文，
+            # 保证队列条目的 last_error 与任务失败原因一致。
+            payload["failure_type"] = failure_type
+            payload["failure_reason"] = failure_reason
+            payload["error"] = failure_reason
+        elif new_state == STATE_FAILED:
+            payload["failure_type"] = "process_exit"
+            reason = (stderr_tail or stdout_tail).strip() or f"训练进程异常退出（退出码：{exit_code}）"
+            payload["failure_reason"] = reason[-1000:]
     try:
         deps.publish_event("runner.exec.state_changed", payload)
     except Exception as exc:
@@ -327,5 +551,11 @@ __all__ = [
     "remove_active_exec",
     "list_active_execs",
     "reset_registry",
+    "_apply_runtime_limit",
     "_parse_probe_state",
+    "_probe_reported_timeout",
+    "_runtime_limit_decision",
+    "RUNTIME_LIMIT_KILL_GRACE_SECONDS",
+    "RUNTIME_LIMIT_KILL_RETRY_SECONDS",
+    "RUNTIME_LIMIT_FAILURE_TYPE",
 ]

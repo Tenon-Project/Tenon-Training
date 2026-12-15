@@ -298,3 +298,37 @@ def test_probe_state_real_failure_stays_failed() -> None:
     assert _parse_probe_state({"status": "exited", "exit_code": 2}) == (STATE_FAILED, 2)
     # 退出码 0 仍是成功。
     assert _parse_probe_state({"status": "exited", "exit_code": 0}) == (STATE_COMPLETED, 0)
+
+
+def test_probe_state_lost_process_reports_infrastructure_failure() -> None:
+    """E147：节点重启后进程丢失必须失败结算，不得按 completed exit 0 假成功。"""
+    assert _parse_probe_state({"status": "lost"}) == (STATE_FAILED, None)
+
+    events: list[tuple[str, dict]] = []
+    saved: list[tuple[str, int | None, int | None]] = []
+    deps = MonitorDeps(
+        venv_probe=lambda node, proc: {"status": "lost", "exit_code": None},
+        venv_logs=lambda *args: {"stdout": b"", "stderr": b""},
+        publish_event=lambda name, data: events.append((name, data)),
+        flush_stdout=lambda data: None,
+        flush_stderr=lambda data: None,
+        maybe_flush_buffers=lambda: [],
+        save_state=lambda state, exit_code, finished_at: saved.append((state, exit_code, finished_at)),
+        clock=lambda: 10_000.0,
+    )
+    ctx = MonitorContext(
+        job_id="job-lost",
+        handle_id="handle-lost",
+        node_uuid="node-1",
+        process_id="pid:123",
+        started_at_ms=1_000_000,
+        last_state=STATE_RUNNING,
+    )
+    poll_once(ctx, deps, heartbeat_interval_seconds=0)
+
+    terminal_event = next(data for name, data in events if name == "runner.exec.state_changed")
+    assert terminal_event["state"] == STATE_FAILED
+    assert terminal_event["failure_type"] == "infrastructure"
+    assert "丢失" in terminal_event["failure_reason"]
+    assert terminal_event["exit_code"] is None
+    assert saved[0][0] == STATE_FAILED

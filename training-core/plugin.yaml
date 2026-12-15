@@ -169,6 +169,10 @@ system_services:
     purpose:
       zh-CN: 展示训练项目与任务中的用户摘要
       en: Display user summaries in training projects and jobs
+  - operation: display_names.read
+    purpose:
+      zh-CN: 展示最终用户有权查看的项目成员和记录创建者的显示名
+      en: Display names of members and record authors in projects visible to the final user
   - operation: visible.list
     purpose:
       zh-CN: 列出最终用户可见的训练项目候选成员
@@ -513,6 +517,20 @@ permissions:
   effect:
     zh-CN: 仅调用 Venv Runner 的 training.runner.dispatch.v3 API
     en: Can only call the Venv Runner training.runner.dispatch.v3 API
+- permission: plugin.api:training-runner-docker.training.runner.tensorboard.collect
+  purpose:
+    zh-CN: 收集 docker 任务的 TensorBoard 事件
+    en: Collect TensorBoard events for docker jobs
+  effect:
+    zh-CN: 只读取当前任务工作目录中的事件文件
+    en: Read event files within the current job workspace
+- permission: plugin.api:training-runner-venv.training.runner.tensorboard.collect
+  purpose:
+    zh-CN: 收集 venv 任务的 TensorBoard 事件
+    en: Collect TensorBoard events for venv jobs
+  effect:
+    zh-CN: 只读取当前任务工作目录中的事件文件
+    en: Read event files within the current job workspace
 - permission: plugin.api:training-runner-docker.training.runner.cleanup.replay
   purpose:
     zh-CN: 审批通过后重放 Docker Runner 的 cleanup 清理动作
@@ -527,6 +545,20 @@ permissions:
   effect:
     zh-CN: 仅按已记录的 cleanup failed 事件载荷重放进程/工作目录清理
     en: Replays process and workspace cleanup only from recorded cleanup-failed event payloads
+- permission: plugin.api:training-runner-docker.training.runner.dispatch.reset
+  purpose:
+    zh-CN: 管理员重置 Docker 任务派发状态时清除 Runner 的不确定缓存
+    en: Clear Docker runner uncertain dispatch cache when an administrator resets dispatch state
+  effect:
+    zh-CN: 仅调用 Docker Runner 的 training.runner.dispatch.reset API
+    en: Can only call the Docker Runner training.runner.dispatch.reset API
+- permission: plugin.api:training-runner-venv.training.runner.dispatch.reset
+  purpose:
+    zh-CN: 管理员重置 Venv 任务派发状态时清除 Runner 的不确定缓存
+    en: Clear Venv runner uncertain dispatch cache when an administrator resets dispatch state
+  effect:
+    zh-CN: 仅调用 Venv Runner 的 training.runner.dispatch.reset API
+    en: Can only call the Venv Runner training.runner.dispatch.reset API
 - permission: plugin.hook
   purpose:
     zh-CN: 订阅调度器/runner/审批事件以驱动状态机
@@ -1424,19 +1456,6 @@ cache_namespaces:
   loss_tolerance: acceptable
   recovery: refetch_branch_commit_and_tree_list_from_scm_provider
   sensitive: false
-- name: code_browser_build
-  operations:
-  - add
-  key_fields:
-  - name: fingerprint
-    type: str
-    max_length: 64
-  default_ttl_seconds: 300
-  max_ttl_seconds: 300
-  max_value_bytes: 8
-  loss_tolerance: acceptable
-  recovery: rebuild_immutable_browser_index_after_lease_expiry_or_cache_loss
-  sensitive: false
 - name: notification_rate_limit
   operations:
   - add
@@ -2182,6 +2201,9 @@ security_matrix:
   - 下载经宿主传输端口且并发分段受平台上限约束
   - 认证Token不出现在响应日志与审计
   - 失败时作业标记失败并保留原因
+  - 投递失败和下载前异常均收敛到失败状态
+  - 已完成或过期的投递不能再次修改作业
+  - 取消与数据集版本提交互斥
   - 导入结果与手工上传数据集结构一致
 - id: training_code.commit_summary
   area: training_code
@@ -2210,25 +2232,14 @@ security_matrix:
   - 网络未知结果显式重试同一上传ID且不再次PUT
   - 排队在数据事务外执行
   - 重复请求不创建额外快照
-- id: training_code.browser_read_model
+- id: training_code.internal_copy
   area: training_code
-  surface: authorized archive browser read models and bounded worker preparation
+  surface: automatic project code binding
   required_permissions:
-  - plugin.training-core.project.read
-  - plugin.storage.read
-  - plugin.storage.write
-  - worker.enqueue
-  - cache.write
+  - plugin.training-core.job.submit
   must_cover:
-  - 成员和Ready范围在缓存读取前校验
-  - HTTP不读散列或解压源码归档
-  - Worker只读索引不触发Git物化
-  - 损坏JSON身份路径字段类型时间戳或超限对象可受限重建
-  - 缓存失败不伪装空目录
-  - 声明式原子租约合并并发入队
-  - 入队失败租约到期和协调缓存丢失可恢复
-  - 预览大小链接路径及目录数量受限
-  - 无固定轮询且三语准备状态一致
+  - 禁止通过 HTTP 列出、浏览、创建或上传代码副本
+  - 仅绑定所属项目已就绪的代码，重放沿用原任务
 - id: training_project.tab_retention
   area: training_project
   surface: project tab data and code selection lifecycle

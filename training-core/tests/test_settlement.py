@@ -182,8 +182,8 @@ def test_settle_preserves_accepted_cancel_intent_when_runner_reports_failed():
     job = TrainingJob.objects.get(id=job_id)
     assert job.state == 'cancelled'
     assert job.exit_code == 137
-    assert job.failure_type == ''
-    assert job.failure_reason == ''
+    assert job.failure_type == 'user_cancelled'
+    assert job.failure_reason == '用户已取消训练任务'
     correction = JobOutboxEvent.objects.filter(
         aggregate_id=job_id,
         event_type='training.job.state_changed',
@@ -373,6 +373,55 @@ def test_settle_decrements_user_pool_used_and_reserved():
     user_pool = F.get_model('UserResourcePool').objects.get(user_id=110)
     assert user_pool.reserved_this_cycle == Decimal('0.000000')
     assert user_pool.used_this_cycle == Decimal('11.500000')
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(('kind', 'cancel'), [('venv', True), ('venv', False), ('docker', False)])
+def test_runner_terminal_event_settles_once_and_acknowledges_replay(
+    _bound_settlement_plugin, monkeypatch, kind, cancel,
+):
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
+    from src.plugin_sdk.events import PluginEvent
+
+    project, job_id = _make_job_ready_for_settle(user_id=117)
+    plugin = _bound_settlement_plugin
+    events = []
+    monkeypatch.setattr(plugin, 'publish_event', lambda name, body: events.append((name, body)), raising=False)
+    jobs = F.get_model('TrainingJob').objects
+    jobs.filter(id=job_id).update(state='running', runner_kind=kind, runner_exec_handle='terminal-handle')
+    attempt = _make_running_attempt(project=project, job_id=job_id)
+    repository = SchedulerDataRepository(plugin.ctx.data)
+    entry = repository.enqueue_queue_entry(job_id=job_id, priority=1)
+    repository.claim_queue_entry(entry.id)
+    repository.mark_queue_entry_dispatched(entry.id)
+    if cancel:
+        repository.cancel_queue_entry(job_id=job_id)
+    source = 'training-runner-' + kind
+    event = PluginEvent(name='runner.exec.state_changed', source_plugin=source, data={
+        'job_id': job_id, 'runner_kind': kind, 'handle_id': 'terminal-handle',
+        'state': 'failed' if cancel else 'completed', 'exit_code': -15 if cancel else 0,
+        'started_at': 1700000000, 'finished_at': 1700000060,
+    })
+    with F.sdk_call_context(caller_plugin_id=source, target_plugin_id='training-core',
+                            capability='plugin.api', callable_name='runner.exec.state_changed'):
+        first = handle_runner_exec_state_changed_v3(plugin, event)
+        replay = handle_runner_exec_state_changed_v3(plugin, event)
+    expected = 'cancelled' if cancel else 'completed'
+    assert first['state'] == replay['state'] == expected
+    assert replay['already_done'] and len(events) == 1
+    job = jobs.get(id=job_id)
+    attempt.refresh_from_db()
+    assert job.state == attempt.state == expected
+    assert job.actual_gpu_hours == 0
+    if cancel:
+        assert job.failure_type == attempt.failure_type == 'user_cancelled'
+        assert job.failure_reason == attempt.failure_reason == '用户已取消训练任务'
+    assert repository.get_queue_entry_by_job(job_id).state == 'done'
+    outbox = F.get_model('JobOutboxEvent').objects.filter(aggregate_id=job_id)
+    assert outbox.filter(event_type='training.job.settled').count() == 1
+    states = [row.payload_json['new_state'] for row in outbox.filter(event_type='training.job.state_changed')]
+    assert states.count(expected) == 1 and 'failed' not in states
 
 
 @pytest.mark.django_db(transaction=True)

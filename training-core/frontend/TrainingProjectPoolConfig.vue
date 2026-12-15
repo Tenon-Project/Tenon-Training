@@ -88,6 +88,9 @@
       <v-divider v-if="!readOnly" />
 
       <div v-if="!readOnly" class="training-pool-config__actions">
+        <v-btn variant="text" @click="openTransfer">
+          {{ t('training_core.projectPool.transfer.title', '转移额度归属') }}
+        </v-btn>
         <v-btn
           variant="outlined"
           :disabled="!isDirty || saving"
@@ -106,6 +109,15 @@
           {{ t('training_core.common.actions.save', '保存') }}
         </v-btn>
       </div>
+      <v-alert v-if="pendingTransferId" type="info" variant="tonal">
+        {{ t('training_core.projectPool.transfer.pending', '转移申请已提交，等待审批或确认。') }}
+        <v-btn
+          variant="text"
+          :to="{ name: 'guardCenter' }"
+        >
+          {{ t('training_core.projectPool.transfer.view', '查看审批记录') }}
+        </v-btn>
+      </v-alert>
     </v-card-text>
 
     <v-dialog v-if="!readOnly" v-model="confirmDialog" max-width="480">
@@ -171,11 +183,32 @@
         </v-card-actions>
       </v-card>
     </v-dialog>
+    <v-dialog v-if="!readOnly" v-model="transferDialog" max-width="480" :persistent="transferring">
+      <v-card>
+        <v-card-title>{{ t('training_core.projectPool.transfer.title', '转移额度归属') }}</v-card-title>
+        <v-card-text>
+          <v-select
+            v-model="transferTarget"
+            :items="transferCandidates"
+            :loading="loadingMembers"
+            :disabled="transferring"
+            :label="t('training_core.projectPool.transfer.member', '新额度归属成员')"
+          />
+        </v-card-text>
+        <v-card-actions>
+          <v-spacer />
+          <v-btn :disabled="transferring" @click="transferDialog = false">{{ t('training_core.common.actions.cancel', '取消') }}</v-btn>
+          <v-btn color="primary" :loading="transferring" :disabled="!transferTarget || loadingMembers" @click="transferBudgetSource">
+            {{ t('training_core.projectPool.transfer.submit', '提交转移申请') }}
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-card>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
@@ -233,11 +266,100 @@ const saving = ref(false)
 const confirmDialog = ref(false)
 const preview = ref<ProjectPoolPreview | null>(null)
 let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewRequest: AbortController | undefined
+const transferDialog = ref(false)
+const transferTarget = ref<number | null>(null)
+const transferCandidates = ref<{ title: string; value: number }[]>([])
+const loadingMembers = ref(false)
+const transferring = ref(false)
+const pendingTransferId = ref('')
+let projectScope = 0
+let memberRequest: AbortController | undefined
+let transferIntent: { target: number; token: string } | undefined
+
+async function openTransfer() {
+  if (props.readOnly || !projectId.value || transferring.value) return
+  memberRequest?.abort()
+  const controller = new AbortController()
+  memberRequest = controller
+  transferTarget.value = null
+  transferIntent = undefined
+  transferCandidates.value = []
+  transferDialog.value = true
+  loadingMembers.value = true
+  type Member = { user_id: number; username?: string; user?: { display_name?: string } }
+  try {
+    const response = await apiCall<{ list: Member[] }>(client => client.get(
+      trainingEndpoints.projects.members(projectId.value), { signal: controller.signal },
+    ))
+    if (controller.signal.aborted) return
+    transferCandidates.value = (response?.list ?? []).flatMap(member => {
+      const title = member.user?.display_name || member.username
+      return title && member.user_id !== Number(props.project?.budget_source_user_id)
+        ? [{ title, value: member.user_id }]
+        : []
+    })
+  } catch {
+    if (!controller.signal.aborted) transferCandidates.value = []
+  } finally {
+    if (!controller.signal.aborted) loadingMembers.value = false
+  }
+}
+
+async function transferBudgetSource() {
+  const target = transferTarget.value
+  if (transferring.value || !target || props.readOnly || !transferDialog.value || loadingMembers.value
+    || !transferCandidates.value.some(member => member.value === target)) return
+  const scope = projectScope
+  if (transferIntent?.target !== target) {
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('')
+    transferIntent = { target, token }
+  }
+  const approvalToken = transferIntent.token
+  transferring.value = true
+  try {
+    const response = await apiCall<{ id?: string; state?: string; approval_id?: string }>(client => client.post(
+      trainingEndpoints.projects.transferBudgetSource(projectId.value),
+      { new_user_id: target, approval_token: approvalToken },
+    ))
+    if (scope !== projectScope || !response) return
+    if (response.state === 'pending_approval' && response.approval_id) {
+      pendingTransferId.value = response.approval_id
+    } else if (response.id === projectId.value) {
+      pendingTransferId.value = ''
+      emit('updated')
+    } else return
+    transferDialog.value = false
+  } catch {
+    return
+  } finally {
+    if (scope === projectScope) transferring.value = false
+  }
+}
+
+function clearProjectActions() {
+  ++projectScope
+  memberRequest?.abort()
+  clearPreview()
+  transferIntent = undefined
+  transferTarget.value = null
+  transferCandidates.value = []
+  pendingTransferId.value = ''
+  loadingMembers.value = false
+  transferring.value = false
+  saving.value = false
+  transferDialog.value = false
+  confirmDialog.value = false
+}
+
+onBeforeUnmount(clearProjectActions)
 
 const projectId = computed(() => {
   const id = props.project?.id
   return id === undefined || id === null || id === '' ? '' : String(id)
 })
+
+watch([projectId, () => props.readOnly], clearProjectActions, { flush: 'sync' })
 
 const budgetSourceText = computed(() => {
   if (props.project?.budget_source_username) return props.project.budget_source_username
@@ -309,24 +431,32 @@ function formatHours(v: GpuHourInput): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(1)
 }
 
-function onInput() {
+function clearPreview() {
   if (previewTimer) clearTimeout(previewTimer)
+  previewRequest?.abort()
+  preview.value = null
+}
+
+function onInput() {
+  clearPreview()
   if (!projectId.value || !isDirty.value || !isValid.value) {
-    preview.value = null
     return
   }
   previewTimer = setTimeout(fetchPreview, 300)
 }
 
 async function fetchPreview() {
+  const controller = new AbortController()
+  previewRequest = controller
   try {
     const resp = await apiCall<ProjectPoolPreview>(c => c.post<ProjectPoolPreview>(
       trainingEndpoints.projects.poolPreview(projectId.value),
       { pool_total_gpu_hours: poolTotal.value },
+      { signal: controller.signal },
     ), { silent: true })
-    preview.value = resp
+    if (!controller.signal.aborted) preview.value = resp
   } catch {
-    preview.value = null
+    if (!controller.signal.aborted) preview.value = null
   }
 }
 
@@ -336,34 +466,36 @@ watch(() => props.project, (p: TrainingProjectPoolProject | null) => {
     : String(p.pool_total_gpu_hours)
   poolTotal.value = v
   originalTotal.value = v
-  preview.value = null
+  clearPreview()
 }, { immediate: true })
 
 function reset() {
   poolTotal.value = originalTotal.value
-  preview.value = null
+  clearPreview()
 }
 
 async function save() {
-  if (!projectId.value || !canSave.value) return
+  if (props.readOnly || !projectId.value || !confirmDialog.value || !isDirty.value || !canSave.value || !isValid.value || saving.value) return
+  const scope = projectScope
   saving.value = true
   try {
     const payload: ProjectPoolUpdatePayload = {
       pool_total_gpu_hours: poolTotal.value,
     }
-    await apiCall<TrainingProjectPoolProject>(c => c.post<TrainingProjectPoolProject>(
+    const result = await apiCall<TrainingProjectPoolProject>(c => c.post<TrainingProjectPoolProject>(
       trainingEndpoints.projects.poolUpdate(projectId.value),
       payload,
     ))
-    originalTotal.value = poolTotal.value
+    if (scope !== projectScope || String(result?.id) !== projectId.value) return
+    originalTotal.value = payload.pool_total_gpu_hours
     showSuccess(t('training_core.projectPool.messages.updated', '配额已更新（已审计）'))
     confirmDialog.value = false
-    preview.value = null
+    clearPreview()
     emit('updated')
   } catch {
     /* API 组合器已统一展示错误，这里只负责恢复保存态。 */
   } finally {
-    saving.value = false
+    if (scope === projectScope) saving.value = false
   }
 }
 </script>

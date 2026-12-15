@@ -38,6 +38,11 @@ def _context(ctx: guard.ExecuteContext) -> dict[str, object]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
+def _resource_name(payload: Mapping[str, object]) -> str:
+    context = payload.get("context")
+    return str(context.get("resource_name") or "") if isinstance(context, Mapping) else ""
+
+
 def _actor(ctx: guard.ExecuteContext):
     """按执行上下文恢复最终用户身份。"""
     from .dtos import ActorContext
@@ -60,6 +65,7 @@ def _token(ctx: guard.ExecuteContext) -> str:
 def _replay_request(ctx: guard.ExecuteContext) -> dict[str, object]:
     """把 Guard 执行上下文还原为审批重放函数使用的公开结构。"""
     context = _context(ctx)
+    context.pop("resource_name", None)
     return {
         "approval_id": ctx.guard_id,
         "subject_type": str(ctx.payload.get("operation") or ""),
@@ -94,7 +100,7 @@ def _failed(error: str, exc: Exception | None = None) -> guard.ExecuteResult:
 @guard.summary("envpreset_delete")
 def _summary_envpreset_delete(payload: Mapping[str, object]) -> str:
     """摘要。"""
-    return f"删除环境预设：{payload.get('resource_id')}"
+    return f"删除环境预设 {_resource_name(payload)}".strip()
 
 
 @guard.executor("envpreset_delete")
@@ -130,7 +136,12 @@ def _execute_envpreset_modify(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 @guard.summary("dataset_delete")
 def _summary_dataset_delete(payload: Mapping[str, object]) -> str:
     """摘要。"""
-    return f"删除数据集：{payload.get('resource_id')}"
+    label = {
+        "training.delete.dataset_version": "数据集版本",
+        "training.delete.dataset_branch": "数据集分支",
+        "training.delete.dataset_tag": "数据集标签",
+    }.get(str(payload.get("operation")), "数据集")
+    return f"删除{label} {_resource_name(payload)}".strip()
 
 
 @guard.executor("dataset_delete")
@@ -148,7 +159,7 @@ def _execute_dataset_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 @guard.summary("project_delete")
 def _summary_project_delete(payload: Mapping[str, object]) -> str:
     """摘要。"""
-    return f"删除训练项目：{payload.get('resource_id')}"
+    return f"删除训练项目 {_resource_name(payload)}".strip()
 
 
 @guard.executor("project_delete")
@@ -166,7 +177,7 @@ def _execute_project_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 @guard.summary("experiment_delete")
 def _summary_experiment_delete(payload: Mapping[str, object]) -> str:
     """摘要。"""
-    return f"删除实验：{payload.get('resource_id')}"
+    return f"删除实验 {_resource_name(payload)}".strip()
 
 
 @guard.executor("experiment_delete")
@@ -282,4 +293,4 @@ def _execute_hpo_study_start(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
         )
     except Exception as exc:
         return _failed("hpo_study_start_failed", exc)
-    return _result(True, {"state": "running", "study": result})
+    return _result(result.get("state") == "running", {"state": result.get("state"), "study": result})

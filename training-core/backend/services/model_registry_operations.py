@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import uuid
 
+from src.plugin_sdk import Log
 from src.plugin_sdk.errors import PluginConflictError, PluginPermissionError, PluginUnavailableError, PluginNotFoundError
 from src.plugin_sdk.runtime import get_actor_user_id
 from src.plugin_sdk.services.business_approval import BusinessApprovalDecision
 
 from ..dtos import ActorContext
-from ..exceptions import Conflict, IDORError, NotFound, ValidationError, UpstreamUnavailable
+from ..exceptions import Conflict, Forbidden, IDORError, NotFound, ValidationError, UpstreamUnavailable
 from ..repositories.artifacts import ArtifactRepository
 from ..repositories.job_queries import JobQueryRepository
 from ..repositories.model_registry import ModelRegistryRepository, ModelPromotionRecord
@@ -33,6 +34,7 @@ def repo() -> ModelRegistryRepository:
 
 def _review_promotion_approval(
     promotion: ModelPromotionRecord, *, decision: str, actor_user_id: int, reason: str = '', submit_pending: bool = True,
+    step_up_token: str = '', step_up_method: str = 'totp',
 ) -> BusinessApprovalDecision:
     """通过 Guard 业务审批处理模型晋级，禁止继承或替换其他审批人身份。"""
     if decision not in {'approved', 'rejected'} or get_actor_user_id(default=None) != actor_user_id:
@@ -55,7 +57,7 @@ def _review_promotion_approval(
             or str(context.get('project_id') or promotion.project_id) != promotion.project_id
             or str(context.get('version_id') or promotion.version_id) != promotion.version_id
         ):
-            raise PluginPermissionError('审批绑定与晋级对象不一致')
+            raise IDORError('审批绑定与晋级对象不一致')
         if not submit_pending:
             return _promotion_decision(result, actor_user_id)
         if result.pending:
@@ -63,9 +65,23 @@ def _review_promotion_approval(
                 promotion.approval_id,
                 approved=decision == 'approved',
                 note=reason,
+                **({'step_up_token': step_up_token, 'step_up_method': step_up_method} if step_up_token else {}),
             )
     except PluginPermissionError as error:
-        raise IDORError() from error
+        message = str(error)
+        Log.warning(
+            f"[training-core] model promotion approval permission denied "
+            f"promotion_id={promotion.id} approval_id={promotion.approval_id} "
+            f"actor={actor_user_id}: {message}"
+        )
+        if message == '当前用户不在本阶段审批人范围内':
+            raise IDORError(message) from error
+        if message in {'该审批需要二次验证', '二次验证失败'}:
+            code = 'step_up_required' if message == '该审批需要二次验证' else 'step_up_invalid'
+            raise Forbidden(message, code=f'training.model.{code}') from error
+        if message == '审批绑定已损坏':
+            raise Conflict('审批绑定已损坏，请重新申请', code='training.model.approval_conflict') from error
+        raise Forbidden('当前账号无法处理此审批', code='training.model.approval_denied') from error
     except PluginConflictError as error:
         raise Conflict(code='training.model.approval_conflict') from error
     except (PluginUnavailableError, PluginNotFoundError, ValueError, TypeError, RuntimeError) as error:
@@ -331,6 +347,21 @@ def _validate_source_references(
     return run_id, job_id, artifact_id, legacy_version_id
 
 
+def _version_object_key(project_id: str, job_id: str | None, artifact_id: str | None, supplied: str) -> str:
+    """从可见的源产物解析下载对象，禁止用别的对象冒充该产物。"""
+    from .artifacts import _validate_object_key
+    if not artifact_id:
+        return _validate_object_key(supplied) if supplied else ''
+    artifact = ArtifactRepository(facade._get_plugin().ctx.data).artifact(artifact_id)
+    if artifact is None or not _same_reference(artifact.project_id, project_id):
+        raise NotFound('来源产物不可用')
+    if job_id and not _same_reference(artifact.job_id, job_id):
+        raise IDORError('来源产物与任务不匹配')
+    if supplied and supplied != artifact.object_key:
+        raise ValidationError('object_key 与来源产物不匹配')
+    return _validate_object_key(artifact.object_key) if artifact.object_key else ''
+
+
 def create_model_version(
     actor: ActorContext, project_id: str, model_id: str, *, source_run_id=None,
     source_job_id=None, source_artifact_id=None, source_model_version_id=None,
@@ -350,6 +381,7 @@ def create_model_version(
             source_model_version_id=source_model_version_id,
         )
     )
+    object_key = _version_object_key(project_id, source_job_id, source_artifact_id, object_key)
     try:
         row, replay = repo().create_version(model_id, project_id, {
             'source_run_id': source_run_id or None, 'source_job_id': source_job_id or None,
@@ -384,21 +416,27 @@ def list_model_versions(actor, project_id, model_id, *, stage=None, status=None)
 
 def get_model_version(actor, project_id, version_id):
     row = visible_version(actor, project_id, version_id)
+    from .artifacts import probe_stored_object_status
+    safe_key = _version_object_key(project_id, row.source_job_id, row.source_artifact_id, row.object_key)
+    object_status = probe_stored_object_status(safe_key) if safe_key else 'missing'
     return {
         **facade._version_to_response(row),
+        'object_status': object_status,
         'context': build_model_version_context(row, facade._get_plugin().ctx.data),
     }
 
 
 def get_model_version_download_url(actor, project_id, version_id, *, expires_seconds=900):
     row = visible_version(actor, project_id, version_id)
-    from .artifacts import _artifact_storage, _validate_download_expires, _validate_object_key
+    from .artifacts import _artifact_storage, _validate_download_expires, require_stored_object
     expires = _validate_download_expires(expires_seconds)
-    safe_key = _validate_object_key(row.object_key)
+    safe_key = _version_object_key(project_id, row.source_job_id, row.source_artifact_id, row.object_key)
     if not safe_key:
-        raise NotFound('模型版本未绑定可下载对象')
+        raise Conflict('模型版本未绑定可下载对象', code='training.model.object_unbound')
+    require_stored_object(safe_key)
     return {
         **facade._version_to_response(row),
+        'object_key': safe_key,
         'download_url': _artifact_storage().presigned_get(safe_key, expires_seconds=expires),
         'expires_seconds': expires,
     }
@@ -520,6 +558,9 @@ def set_alias(
 ):
     facade._authorize_project(actor, project_id)
     alias_clean = facade._validate_alias(alias)
+    version_id = _source_identifier(version_id, 'version_id')
+    if not version_id:
+        raise ValidationError('version_id 为必填字段')
     current = repo().alias(model_id, project_id, alias_clean)
     if current is not None:
         facade._assert_expected_updated_at(current, expected_updated_at)
@@ -638,13 +679,17 @@ def get_promotion_request(actor, project_id, request_id):
 
 def approve_promotion_request(
     actor, project_id, request_id, *, expected_updated_at=None,
+    step_up_token: str = '', step_up_method: str = 'totp',
 ):
     facade._authorize_project(actor, project_id)
     row = repo().promotion(request_id, project_id)
     if row is None:
         raise NotFound('晋级请求不存在')
     facade._assert_expected_updated_at(row, expected_updated_at)
-    decision = _review_promotion_approval(row, decision='approved', actor_user_id=actor.user_id)
+    decision = _review_promotion_approval(
+        row, decision='approved', actor_user_id=actor.user_id,
+        **({'step_up_token': step_up_token, 'step_up_method': step_up_method} if step_up_token else {}),
+    )
     try:
         result = repo().resolve_promotion(
             row, state='approved', actor_user_id=decision.resolved_by_user_id, promote=True,
@@ -663,13 +708,17 @@ def approve_promotion_request(
 
 def reject_promotion_request(
     actor, project_id, request_id, *, reason='', expected_updated_at=None,
+    step_up_token: str = '', step_up_method: str = 'totp',
 ):
     facade._authorize_project(actor, project_id)
     row = repo().promotion(request_id, project_id)
     if row is None:
         raise NotFound('晋级请求不存在')
     facade._assert_expected_updated_at(row, expected_updated_at)
-    decision = _review_promotion_approval(row, decision='rejected', actor_user_id=actor.user_id, reason=reason)
+    decision = _review_promotion_approval(
+        row, decision='rejected', actor_user_id=actor.user_id, reason=reason,
+        **({'step_up_token': step_up_token, 'step_up_method': step_up_method} if step_up_token else {}),
+    )
     try:
         result = repo().resolve_promotion(
             row, state='rejected', actor_user_id=decision.resolved_by_user_id,

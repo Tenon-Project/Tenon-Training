@@ -750,7 +750,7 @@ async function gitLsFiles(repositoryRoot: string): Promise<Buffer[]> {
       throw new Error('Git submodules must be materialized before submission');
     }
     if (stat.isSymbolicLink()) {
-      throw new Error('Symbolic links cannot be included in a training code snapshot');
+      throw new Error('Training code cannot contain symbolic links');
     }
     if (!stat.isFile()) {
       throw new Error('Git source contains an unsupported file type');
@@ -959,7 +959,7 @@ function completedUpload(value: unknown): string {
     throw new Error('Code upload completion response is invalid');
   }
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  if (!uuid.test(value.snapshot_id)) throw new Error('Code snapshot ID is invalid');
+  if (!uuid.test(value.snapshot_id)) throw new Error('Workspace code is unavailable');
   return value.snapshot_id;
 }
 
@@ -1338,90 +1338,6 @@ function submissionRepository(dirty: DirtySummary): GitRepositorySummary {
   return repository;
 }
 
-/**
- * 判断工作区是否有需要提交并推送的改动。
- *
- * 只有「干净且已推送」的仓库可以直接用 HEAD commit 提交训练；
- * 其余情况先走 `commitAndPushRepository` 自动提交。
- */
-function needsCommit(repository: GitRepositorySummary): boolean {
-  return (
-    repository.working_tree_changes > 0 ||
-    repository.index_changes > 0 ||
-    repository.merge_changes > 0 ||
-    repository.untracked_changes > 0
-  );
-}
-
-/**
- * 为提交训练自动生成提交说明。
- *
- * 说明里带提交意图前缀，便于在代码页的提交历史里区分人工提交与系统提交。
- */
-function submissionCommitMessage(submissionId: string): string {
-  return `chore(training): 提交工作区改动 ${submissionId.slice(0, 8)}`;
-}
-
-/**
- * 在工作区仓库内执行 `git add --all`、`git commit` 与 `git push`。
- *
- * 依赖容器 entrypoint 已导出的 `GIT_SSH` / `GIT_SSH_VARIANT` 与已配置的
- * 分支 upstream，因此这里不拼接任何 SSH 参数。
- * 返回推送后的 HEAD commit SHA。
- */
-async function commitAndPushRepository(
-  repository: GitRepositorySummary,
-  submissionId: string,
-): Promise<string> {
-  const repositories = await getGitRepositories();
-  if (repositories.length !== 1) {
-    throw new Error('Git repository changed during submission');
-  }
-  const live = repositories[0];
-  const root = await archiveRepositoryRoot(live);
-  const relativeRoot = vscode.workspace.asRelativePath(live.rootUri, false).slice(0, MAX_SUMMARY_TEXT);
-  if (relativeRoot !== repository.root) {
-    throw new Error('Git repository changed during submission');
-  }
-
-  await runCaptured(GIT_BINARY, ['add', '--all'], root, MAX_PROCESS_STDERR_BYTES);
-  try {
-    await runCaptured(
-      GIT_BINARY,
-      ['commit', '--no-verify', '-m', submissionCommitMessage(submissionId)],
-      root,
-      MAX_PROCESS_STDERR_BYTES,
-    );
-  } catch (error) {
-    // `git commit` 在没有实际改动时会以非零退出；此时只要暂存区为空就继续推送。
-    const staged = await runCaptured(
-      GIT_BINARY,
-      ['diff', '--cached', '--name-only'],
-      root,
-      MAX_PROCESS_STDERR_BYTES,
-    );
-    if (staged.toString('utf8').trim()) throw error;
-  }
-
-  const branch = String(live.state?.HEAD?.name || repository.branch || '');
-  if (!branch) throw new Error('Workspace Git branch is unavailable');
-  try {
-    await runCaptured(GIT_BINARY, ['push', 'origin', `HEAD:refs/heads/${branch}`], root, MAX_PROCESS_STDERR_BYTES);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `推送代码失败，请先在终端里同步远端更新后重试。${message ? ` (${message.slice(0, 200)})` : ''}`,
-    );
-  }
-
-  const head = await runCaptured(GIT_BINARY, ['rev-parse', 'HEAD'], root, MAX_PROCESS_STDERR_BYTES);
-  const commit = head.toString('utf8').trim().toLowerCase();
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
-    throw new Error('Workspace Git commit is invalid after push');
-  }
-  return commit;
-}
-
 function isCleanAndPushed(repository: GitRepositorySummary): boolean {
   return repository.has_upstream === true &&
     repository.ahead === 0 &&
@@ -1443,48 +1359,35 @@ async function createDirtySnapshot(
   if (currentRoot !== summary.root) throw new Error('Git repository changed during submission');
   const repositoryRoot = await archiveRepositoryRoot(repository);
   const files = await gitLsFiles(repositoryRoot);
-  return vscode.window.withProgress(
-    {
-      location: vscode.ProgressLocation.Notification,
-      title: 'Preparing workspace code snapshot',
-      cancellable: false,
-    },
-    async (progress) => {
-      progress.report({message: 'Calculating archive hash'});
-      const descriptor = await measureArchive(repositoryRoot, files);
-      progress.report({message: 'Requesting direct upload'});
-      const prepared = preparedUpload(
-        await sendIpc(
-          'action',
-          {
-            name: 'prepare_snapshot_upload',
-            input: {
-              source_filename: `workspace-code-${submissionId}.tar.gz`,
-              size_bytes: descriptor.sizeBytes,
-              content_hash: descriptor.contentHash,
-            },
-          },
-          30_000,
-        ),
-        descriptor,
-      );
-      progress.report({message: 'Uploading directly to object storage'});
-      await uploadArchive(repositoryRoot, files, descriptor, prepared.uploadUrl);
-      const currentFiles = await gitLsFiles(repositoryRoot);
-      if (!sameGitFiles(files, currentFiles)) {
-        throw new Error('Workspace files changed while the snapshot was uploaded');
-      }
-      progress.report({message: 'Finalizing code snapshot'});
-      return completedUpload(await sendIpc(
-        'action',
-        {
-          name: 'complete_snapshot_upload',
-          input: {upload_id: prepared.uploadId},
+  const descriptor = await measureArchive(repositoryRoot, files);
+  const prepared = preparedUpload(
+    await sendIpc(
+      'action',
+      {
+        name: 'prepare_snapshot_upload',
+        input: {
+          source_filename: `workspace-code-${submissionId}.tar.gz`,
+          size_bytes: descriptor.sizeBytes,
+          content_hash: descriptor.contentHash,
         },
-        30_000,
-      ));
-    },
+      },
+      30_000,
+    ),
+    descriptor,
   );
+  await uploadArchive(repositoryRoot, files, descriptor, prepared.uploadUrl);
+  const currentFiles = await gitLsFiles(repositoryRoot);
+  if (!sameGitFiles(files, currentFiles)) {
+    throw new Error('Workspace files changed during submission');
+  }
+  return completedUpload(await sendIpc(
+    'action',
+    {
+      name: 'complete_snapshot_upload',
+      input: {upload_id: prepared.uploadId},
+    },
+    30_000,
+  ));
 }
 
 async function submitTraining(options: unknown): Promise<unknown> {
@@ -1527,23 +1430,11 @@ async function submitTraining(options: unknown): Promise<unknown> {
   } catch {
     throw new Error('Workspace documents could not be saved');
   }
-  let dirty = await getDirtySummary();
-  let repository = submissionRepository(dirty);
-  let snapshotId = '';
-  if (!isCleanAndPushed(repository)) {
-    if (needsCommit(repository)) {
-      // 脏工作区：先自动提交并推送，再按干净 commit 提交训练。
-      await commitAndPushRepository(repository, normalizedOptions.submission_id);
-      dirty = await getDirtySummary();
-      repository = submissionRepository(dirty);
-    }
-    if (isCleanAndPushed(repository)) {
-      snapshotId = '';
-    } else {
-      // 已提交但尚未推送（例如远端有更新导致推送失败）：回退到上传包通道。
-      snapshotId = await createDirtySnapshot(dirty, normalizedOptions.submission_id);
-    }
-  }
+  const dirty = await getDirtySummary();
+  const repository = submissionRepository(dirty);
+  const snapshotId = isCleanAndPushed(repository)
+    ? ''
+    : await createDirtySnapshot(dirty, normalizedOptions.submission_id);
   const operation = submittedOperation(await sendIpc(
     'action',
     {

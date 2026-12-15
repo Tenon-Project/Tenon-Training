@@ -8,7 +8,9 @@ import TrainingProjectDetail from '../../../frontend/TrainingProjectDetail.vue'
 const first = 'a0050000-0000-4000-8000-000000000001'
 const second = 'a0050000-0000-4000-8000-000000000002'
 
-async function render() {
+async function render(manage = false) {
+  const post = vi.fn(async (_url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }) =>
+    ({ status: 1, data: { id: first, agent_auto_approve_threshold_gpu_hours: data.agent_auto_approve_threshold_gpu_hours } }))
   const counts = { dataset: 0, environment: 0, removed: 0 }
   const allowed = ref(true)
   const Dataset = defineComponent({ name: 'TrainingDatasetList', setup() {
@@ -26,21 +28,52 @@ async function render() {
   await router.isReady()
   const get = vi.fn(async (url: string) => {
     const projectId = url.includes(second) ? second : first
-    if (url.endsWith(`/projects/${projectId}`)) return { status: 1, data: { id: projectId, name: projectId } }
+    if (url.endsWith(`/projects/${projectId}`)) return { status: 1, data: { id: projectId, name: projectId, can_manage_project: manage } }
     return { status: 1, data: { list: [], total: 0, currentPage: 1, maxPage: 0, pageSize: 200 } }
   })
   const wrapper = mount(TrainingProjectDetail, { global: {
     plugins: [router, createVuetify()],
-    provide: { httpClient: { get }, pluginFrontendHost: { hasPermission: (permission: string) =>
+    provide: { httpClient: { get, post }, pluginFrontendHost: { hasPermission: (permission: string) =>
+      (manage && ['plugin.training-core.project.admin', 'plugin.training-core.project.write'].includes(permission)) ||
       permission === 'plugin.training-core.project.read' || permission === 'plugin.training-core.env.read' || (allowed.value && permission === 'plugin.training-core.dataset.read') } },
     stubs: { ProjectDetailHero: true, ProjectOverview: true, ProjectToolsMenu: true, ProjectActivityTable: true,
-      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: true, ProjectMembers: true, ProjectCodeWorkspace: true },
+      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: true, TrainingProjectPoolConfig: true, ProjectMembers: true, ProjectCodeWorkspace: true },
   } })
   await flushPromises()
-  return { wrapper, router, counts, allowed }
+  return { wrapper, router, counts, allowed, post }
 }
 
 describe('项目 Tab 缓存与作用域', () => {
+  it('管理员可以把自动审批阈值改为零或清空', async () => {
+    const { wrapper, router, post } = await render(true)
+    await router.push({ query: { tab: 'settings' } })
+    await flushPromises()
+    const field = wrapper.get('[data-test="project-agent-threshold"] input')
+    const submit = () => wrapper.get('[data-test="save-agent-threshold"]').element.closest('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await field.setValue('-1')
+    submit()
+    expect(post).not.toHaveBeenCalled()
+    await field.setValue('0')
+    submit()
+    submit()
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith(expect.stringContaining(first + '/update'), { expected_agent_threshold: null, agent_auto_approve_threshold_gpu_hours: '0' }, expect.objectContaining({ suppressErrorToast: true }))
+    await field.setValue('')
+    submit()
+    await flushPromises()
+    expect(post).toHaveBeenLastCalledWith(expect.any(String), { expected_agent_threshold: '0', agent_auto_approve_threshold_gpu_hours: null }, expect.objectContaining({ suppressErrorToast: true }))
+    wrapper.unmount()
+  })
+
+  it('只读用户看不到自动审批编辑框', async () => {
+    const { wrapper, router } = await render()
+    await router.push({ query: { tab: 'settings' } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="project-agent-threshold"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('首次访问再挂载，往返不销毁列表或丢弃筛选输入', async () => {
     const { wrapper, router, counts } = await render()
     expect(counts).toEqual({ dataset: 1, environment: 0, removed: 0 })

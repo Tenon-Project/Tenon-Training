@@ -61,20 +61,6 @@
       </v-btn>
 
       <v-btn
-        v-if="canPublish"
-        class="code-repository-header__secondary-btn"
-        variant="outlined"
-        size="small"
-        rounded="lg"
-        prepend-icon="mdi-tag-plus-outline"
-        :loading="publishing === selectedCommit"
-        :disabled="!selectedCommit || Boolean(publishing)"
-        @click="emit('publish', selectedCommit)"
-      >
-        {{ t('training_core.codeWorkspace.actions.publishVersion') }}
-      </v-btn>
-
-      <v-btn
         v-if="canOpenEditor"
         class="code-repository-header__primary-btn"
         color="primary"
@@ -111,8 +97,6 @@ const props = withDefaults(defineProps<{
   branchesLoading?: boolean
   commitsLoading?: boolean
   canOpenEditor?: boolean
-  canPublish?: boolean
-  publishing?: string
   openingEditor?: boolean
   showCredentialEntry?: boolean
 }>(), {
@@ -120,8 +104,6 @@ const props = withDefaults(defineProps<{
   branchesLoading: false,
   commitsLoading: false,
   canOpenEditor: false,
-  canPublish: false,
-  publishing: '',
   openingEditor: false,
   showCredentialEntry: false,
 })
@@ -130,7 +112,6 @@ const emit = defineEmits<{
   selectBranch: [branch: string]
   selectCommit: [sha: string]
   edit: []
-  publish: [commit: string]
   openCredentials: []
 }>()
 
@@ -276,7 +257,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   cursor: pointer;
-  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .code-repository-header__clone:hover {

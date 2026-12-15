@@ -41,7 +41,7 @@
       <v-btn icon="mdi-refresh" variant="text" :loading="loading" @click="loadGraph" />
     </div>
 
-    <v-progress-circular v-if="loading" indeterminate class="ma-4" />
+    <v-skeleton-loader v-if="loading" type="card, table-row-divider@4" class="my-4" />
     <v-alert v-else-if="loadError" type="error" variant="tonal" class="mb-4" role="alert">
       <div class="d-flex flex-wrap align-center justify-space-between ga-3">
         <span>{{ loadError }}</span>

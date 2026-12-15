@@ -21,6 +21,15 @@ def _required_expected_updated_at(body: dict[str, object]) -> str:
     return value
 
 
+def _review_credentials(body: dict[str, object]) -> dict[str, str]:
+    """仅转交本次决策的验证码，不写入审批记录。"""
+    token = body.get('step_up_token', '')
+    method = body.get('step_up_method', 'totp')
+    if not isinstance(token, str) or len(token) > 128 or method != 'totp':
+        raise ValidationError('二次验证参数无效')
+    return {'step_up_token': token.strip(), 'step_up_method': method} if token else {}
+
+
 def list_models(request: HttpRequest, project_id) -> JsonResponse:
     """列出项目内注册模型。"""
     try:
@@ -222,6 +231,7 @@ def set_alias(request: HttpRequest, model_id) -> JsonResponse:
         body = H.parse_request_body(
             request,
             allowed=('alias', 'version_id', 'expected_updated_at'),
+            required={'alias', 'version_id'},
         )
         existing_alias = next(
             (
@@ -238,7 +248,7 @@ def set_alias(request: HttpRequest, model_id) -> JsonResponse:
             model_registry.set_alias(
                 actor, str(project_id), str(model_id),
                 alias=body.get('alias', ''),
-                version_id=body.get('version_id', ''),
+                version_id=body['version_id'],
                 expected_updated_at=expected_updated_at,
             )
         )
@@ -391,11 +401,12 @@ def approve_promotion(request: HttpRequest, request_id) -> JsonResponse:
         project_id = model_registry.resolve_promotion_project_id(actor, str(request_id))
         body = H.parse_request_body(
             request,
-            allowed=('expected_updated_at',),
+            allowed=('expected_updated_at', 'step_up_token', 'step_up_method'),
         )
         return H.json_response(
             model_registry.approve_promotion_request(
                 actor, str(project_id), str(request_id),
+                **_review_credentials(body),
                 expected_updated_at=_required_expected_updated_at(body),
             )
         )
@@ -410,11 +421,12 @@ def reject_promotion(request: HttpRequest, request_id) -> JsonResponse:
         project_id = model_registry.resolve_promotion_project_id(actor, str(request_id))
         body = H.parse_request_body(
             request,
-            allowed=('reason', 'expected_updated_at'),
+            allowed=('reason', 'expected_updated_at', 'step_up_token', 'step_up_method'),
         )
         return H.json_response(
             model_registry.reject_promotion_request(
                 actor, str(project_id), str(request_id),
+                **_review_credentials(body),
                 reason=body.get('reason', ''),
                 expected_updated_at=_required_expected_updated_at(body),
             )

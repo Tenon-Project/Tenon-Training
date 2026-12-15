@@ -41,7 +41,7 @@ ALERT_TYPES = {
 }
 CHANNELS = {'site', 'webhook'}
 RECOVERABLE_ALERT_TYPES = {'gpu.low_utilization'}
-ONE_SHOT_ALERT_TYPES = {'retry.exhausted'}
+ONE_SHOT_ALERT_TYPES = {'retry.exhausted', 'queue.wait_overdue', 'job.failed', 'node.offline'}
 NEAR_EXHAUST_RATIO = Decimal('0.1')
 
 
@@ -162,6 +162,14 @@ update_webhook = _operations.update_webhook
 delete_webhook = _operations.delete_webhook
 
 
+def notify_node_offline(node_uuid: str) -> None:
+    for project_id, job_id, name in _operations.repo().active_jobs_on_node(node_uuid):
+        on_training_event('training.scheduler.gpu_device.state_changed', {
+            'project_id': project_id, 'job_id': job_id, 'job_name': name,
+            'node_uuid': node_uuid, 'state': 'offline', 'scope': 'node',
+        })
+
+
 def on_training_event(event_type: str, event_data) -> dict:
     payload = _hydrate_job_display_name(_event_payload(event_data))
     alert = _alert_from_event(event_type, payload)
@@ -209,7 +217,11 @@ def _record_alert_once(alert: dict, *, entity_id: str) -> bool:
         'title': str(alert.get('title') or '')[:200],
         'content': str(alert.get('content') or ''),
         'level': str(alert.get('level') or 'warning')[:16],
-        'payload_json': dict(alert.get('payload') or {}),
+        'payload_json': dict(alert.get('payload') or {}) if alert['alert_type'] == 'retry.exhausted' else {
+            key: value for key, value in (alert.get('payload') or {}).items()
+            if key in {'project_id', 'job_id', 'node_uuid', 'accelerator_id', 'state', 'new_state',
+                       'wait_seconds', 'threshold_seconds', 'retry_attempt', 'max_retry_attempts'}
+        },
         'resolved_at': None,
     }
     try:
@@ -646,10 +658,10 @@ def _budget_user_alert(project, user_pool) -> Optional[dict]:
 
 
 def _event_payload(event_data) -> dict:
-    if isinstance(event_data, dict):
+    if isinstance(event_data, Mapping):
         return dict(event_data)
     payload = event_data.data
-    if isinstance(payload, dict):
+    if isinstance(payload, Mapping):
         return dict(payload)
     return {}
 
@@ -769,6 +781,8 @@ def _alert_from_event(event_type: str, payload: Mapping[str, object]) -> Optiona
         'job_id': job_id,
         'payload': dict(payload),
     }
+    if alert_type == 'node.offline' and payload.get('node_uuid'):
+        alert['entity_id'] = f"{job_id}:{payload['node_uuid']}"
     if alert_type == 'gpu.low_utilization':
         alert['entity_id'] = str(payload.get('allocation_id') or job_id)
     if bool(payload.get('resolved')):
@@ -829,6 +843,8 @@ def _alert_content(alert_type: str, payload: Mapping[str, object]) -> str:
                 f"{payload.get('average_utilization') or 0}%，"
                 f"低于阈值 {payload.get('threshold') or '?'}%。"
             )
+    elif alert_type == 'node.offline' and payload.get('scope') == 'node':
+        parts.append(f"所在节点 {payload.get('node_uuid')} 已离线。")
     elif alert_type in ('node.offline', 'node.drained'):
         parts.append(
             f"关联设备 {payload.get('node_uuid') or '?'}"
@@ -1138,12 +1154,16 @@ def _record_webhook_delivery_failure(webhook, payload: Mapping[str, object], *, 
     retry_payload = dict(payload or {})
     retry_payload['attempt'] = next_attempt
     retry_payload['max_attempts'] = max_attempts
+    retry_entity = str(retry_payload.get('job_id') or '')
+    event_payload = retry_payload.get('event_payload')
+    if retry_payload.get('alert_type') == 'node.offline' and isinstance(event_payload, Mapping) and event_payload.get('node_uuid'):
+        retry_entity = f"{retry_entity}:{event_payload['node_uuid']}"
     try:
         plugin.host_enqueue_task(
             'default',
             WEBHOOK_TASK_TYPE,
             retry_payload,
-            idempotency_key=f"training-webhook-retry:{webhook.id}:{retry_payload.get('alert_type') or ''}:{retry_payload.get('job_id') or ''}:{next_attempt}",
+            idempotency_key=f"training-webhook-retry:{webhook.id}:{retry_payload.get('alert_type') or ''}:{retry_entity}:{next_attempt}",
         )
     except Exception as exc:
         enqueue_error = str(exc)[:500]

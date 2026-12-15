@@ -110,7 +110,6 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
     expect(component).toContain('const sourceMetadata = computed<ExperimentSourceMetadata[]>')
     expect(component).toContain('repositoryDisplayName(repository)')
     expect(component).not.toContain('fullValue: repository,')
-    expect(component).toContain('snapshotLabel(snapshot)')
     expect(component).not.toContain("git_commit_sha: 'main'")
   })
 })

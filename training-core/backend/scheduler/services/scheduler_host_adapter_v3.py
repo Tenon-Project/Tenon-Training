@@ -162,7 +162,12 @@ class SchedulerHostAdapterV3:
         value = payload.get("working_dir", "")
         if value == "":
             return "/"
-        return _text(value, field_name="working_dir", maximum=500)
+        text = _text(value, field_name="working_dir", maximum=500)
+        if text.startswith("/"):
+            return text
+        if text == "workspace" or text.startswith("workspace/"):
+            return f"/{text}"
+        return f"/workspace/{text}"
 
     @staticmethod
     def _node_constraint(payload: Mapping[str, object]) -> tuple[str, ...]:
@@ -254,23 +259,86 @@ class SchedulerHostAdapterV3:
             _text(compute.get("cpu_model", ""), field_name="cpu_model", maximum=256, allow_empty=True),
         )
 
+    @staticmethod
+    def _normalize_arch(value: object) -> str:
+        raw = str(value or "").strip().lower()
+        return {
+            "amd64": "x86_64",
+            "x64": "x86_64",
+            "x86-64": "x86_64",
+            "arm64": "aarch64",
+            "arm64v8": "aarch64",
+        }.get(raw, raw)
+
+    @staticmethod
+    def _normalize_platform(value: object) -> str:
+        raw = str(value or "").strip().lower()
+        if raw.startswith("linux"):
+            return "linux"
+        if raw in {"darwin", "macos", "osx"} or raw.startswith("darwin") or raw.startswith("mac"):
+            return "darwin"
+        if raw.startswith("win"):
+            return "windows"
+        return raw
+
+    def _filter_venv_compatible_nodes(
+        self,
+        online: tuple[str, ...],
+        catalog: Mapping[str, object],
+        env_spec: Mapping[str, object] | None,
+    ) -> tuple[str, ...]:
+        if not env_spec or env_spec.get("kind") != "venv":
+            return online
+        target_arch = self._normalize_arch(env_spec.get("architecture") or env_spec.get("arch"))
+        target_platform = self._normalize_platform(env_spec.get("platform"))
+        filtered = list(online)
+        if target_arch and target_arch != "any":
+            matched_arch = [
+                node_id for node_id in filtered
+                if not catalog[node_id].architecture
+                or self._normalize_arch(catalog[node_id].architecture) == target_arch
+            ]
+            if not matched_arch:
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+
+                raise JobNotDispatchableError(f"没有匹配环境架构 ({target_arch}) 的在线节点")
+            filtered = matched_arch
+        if target_platform and target_platform != "any":
+            matched_platform = [
+                node_id for node_id in filtered
+                if not catalog[node_id].os_family
+                or self._normalize_platform(catalog[node_id].os_family) == target_platform
+            ]
+            if not matched_platform:
+                from .scheduler_preparation_v3 import JobNotDispatchableError
+
+                raise JobNotDispatchableError(f"没有匹配环境平台 ({target_platform}) 的在线节点")
+            filtered = matched_platform
+        return tuple(filtered)
+
     def _placement(
-        self, payload: Mapping[str, object], constrained: tuple[str, ...],
+        self,
+        payload: Mapping[str, object],
+        constrained: tuple[str, ...],
+        *,
+        env_spec: Mapping[str, object] | None = None,
     ) -> tuple[tuple[str, ...], ComputePlacement | None]:
         compute = self._compute_request(payload)
+        catalog = self._online_catalog()
         if compute is None:
-            online = self._project_online_nodes(payload, constrained)
+            online = self._project_online_nodes(payload, constrained, catalog)
             if not online:
                 # 没有任何在线节点时同样属于可恢复的等待状态（节点上线后即可派发），
                 # 不能让空 tuple 变成后续 dataclass 校验的 TypeError。
                 from .scheduler_preparation_v3 import JobNotDispatchableError
 
                 raise JobNotDispatchableError("当前没有在线节点可供派发")
+            online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
             self._require_constrained_online(constrained, online)
             return online, None
         request, model = compute
-        catalog = self._online_catalog()
         online = self._project_online_nodes(payload, constrained, catalog)
+        online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
         self._require_constrained_online(constrained, online)
         limits = tuple(
             (node_id, ComputeResources(catalog[node_id].cpu_count, catalog[node_id].memory_bytes))
@@ -352,7 +420,7 @@ class SchedulerHostAdapterV3:
                 )
         env = self._env_spec(payload)
         runner_kind = payload.get("runner_kind") or env["kind"]
-        online_nodes, compute = self._placement(payload, constrained_nodes)
+        online_nodes, compute = self._placement(payload, constrained_nodes, env_spec=env)
         return AuthoritativeSingleNodeJob(
             job_id=resolved_job_id,
             project_id=project_id,
@@ -481,7 +549,7 @@ class SchedulerHostAdapterV3:
             minimum=0,
             maximum=7 * 24 * 3600,
         )
-        effective_timeout = timeout_seconds or max_runtime_seconds or 7 * 24 * 3600
+        effective_timeout = min((s for s in (timeout_seconds, max_runtime_seconds) if s), default=7 * 24 * 3600)
         # 提交人既进 job_spec（Runner 据此派生节点侧持久用户），也进信封的
         # actor_context（宿主侧授权）。只解析一次，保证两处同源。
         actor_user_id = _exact_int(
@@ -513,6 +581,10 @@ class SchedulerHostAdapterV3:
             service_endpoints=tuple(dict(item) for item in service_endpoints),
             submitted_by_user_id=actor_user_id,
         )
+        gpu = self._gpu_request(payload)
+        expected = 0 if gpu.get("kind") == "cpu" else gpu["count"]
+        if len(intent.allocations) != expected:
+            raise ValueError("Runner GPU 分配数与任务请求不一致")
         bindings: list[RunnerGpuIndexBinding] = []
         for allocation in intent.allocations:
             device = self._repository.get_gpu_device(allocation.gpu_device_id)
@@ -544,13 +616,37 @@ class SchedulerHostAdapterV3:
         delegation_reference: str,
         payload: dict[str, object],
     ) -> object:
-        return self._plugin.call_plugin_api_delegated(
-            plugin_id,
-            api_name,
-            delegation_reference,
-            f"training-dispatch:{payload.get('dispatch_id', '')}",
-            dict(payload),
-        )
+        try:
+            return self._plugin.call_plugin_api_delegated(
+                plugin_id,
+                api_name,
+                delegation_reference,
+                f"training-dispatch:{payload.get('dispatch_id', '')}",
+                dict(payload),
+            )
+        except Exception as exc:
+            try:
+                raw_error_type = exc.error_type
+            except AttributeError:
+                raw_error_type = None
+            error_type = raw_error_type if isinstance(raw_error_type, str) and raw_error_type else type(exc).__name__
+            if error_type == "RunnerDispatchUncertainError":
+                job_spec = payload.get("job_spec")
+                project_id = str(job_spec.get("project_id") or "") if isinstance(job_spec, dict) else ""
+                job_id = str(payload.get("job_id") or "")
+                dispatch_id = str(payload.get("dispatch_id") or "")
+                if job_id and project_id:
+                    try:
+                        from ...services.timeline import record_dispatch_uncertain_diagnosis
+                        record_dispatch_uncertain_diagnosis(
+                            job_id=job_id,
+                            project_id=project_id,
+                            dispatch_id=dispatch_id,
+                            reason=str(exc),
+                        )
+                    except Exception:
+                        pass
+            raise
 
 
 __all__ = ("SchedulerHostAdapterV3",)

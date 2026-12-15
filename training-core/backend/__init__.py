@@ -111,6 +111,14 @@ def get_user_summaries(user_ids: Iterable[int]) -> dict[int, dict]:
         summary = summaries.get(user_id)
         if isinstance(summary, dict):
             result[user_id] = dict(summary)
+    missing = tuple(user_id for user_id in normalized_ids if not result.get(user_id))
+    try:
+        for start in range(0, len(missing), 500):
+            response = plugin.ctx.users.get_display_names(user_ids=missing[start:start + 500])
+            for row in response.users:
+                result[row.user_id] = {'display_name': row.display_name}
+    except (AttributeError, PluginError):
+        pass
     return result
 
 
@@ -207,11 +215,9 @@ class TrainingCore(PluginService):
     def on_load(self):
         global _plugin_instance
         _plugin_instance = self
-        Log.info(f"[{self.plugin_id}] 加载：注册 worker handler + outbox publisher + 归档订阅")
+        Log.info(f"[{self.plugin_id}] 加载：注册 worker handler + outbox publisher")
         self._register_worker_handlers()
         self._wire_submit_publisher()
-        self._subscribe_settled_for_archive()
-        self._subscribe_training_notifications()
 
     def on_enable(self):
         Log.info(f"[{self.plugin_id}] 已启用")
@@ -314,7 +320,9 @@ class TrainingCore(PluginService):
                     'training_core.publish_outbox_events',
                     lambda payload: publish_outbox_events_handler_v3(self, payload),
                 )
-                from .services.job_naming import generate_job_name_handler
+                from .services.job_naming import apply_job_name_handler, generate_job_name_handler
+
+                _reg('training_core.apply_job_name', apply_job_name_handler)
 
                 _reg(
                     'training_core.generate_job_name',
@@ -490,7 +498,7 @@ class TrainingCore(PluginService):
                 _refresh_inventory_shim,
                 _tick_shim,
             )
-            _reg('training_core.scheduler_tick', _tick_shim)
+            _reg('training_core.scheduler_tick', _tick_shim, timeout_seconds=3600)
             _reg(
                 'training_core.scheduler_refresh_inventory',
                 _refresh_inventory_shim,
@@ -523,42 +531,6 @@ class TrainingCore(PluginService):
                 f"[{self.plugin_id}] worker handler 注册不完整，缺失 {len(failed)} 个: "
                 + ', '.join(failed)
             )
-
-    def _subscribe_settled_for_archive(self):
-        try:
-            from .services.archival import on_job_settled
-            try:
-                self.subscribe_event('training.job.settled', on_job_settled)
-            except PermissionError as exc:
-                Log.warning(f"[{self.plugin_id}] training.job.settled 订阅被拒：{exc}")
-        except Exception as exc:
-            Log.warning(f"[{self.plugin_id}] training.job.settled 订阅安装失败: {exc}")
-
-    def _subscribe_training_notifications(self):
-        try:
-            from .services.notifications import on_training_event
-            for event_name in (
-                'training.job.submitted',
-                'training.job.state_changed',
-                'training.job.cancelled',
-                'training.job.settled',
-                'training.job.diagnosis.updated',
-                'training.job.auto_retry_exhausted',
-                'training.scheduler.queue.wait_overdue',
-                'training.scheduler.gang.scheduling_failed',
-                'training.scheduler.gpu.low_utilization',
-                'training.scheduler.gpu.low_utilization_recovered',
-                'training.scheduler.gpu_device.state_changed',
-            ):
-                try:
-                    self.subscribe_event(
-                        event_name,
-                        lambda event_data, _event_name=event_name: on_training_event(_event_name, event_data),
-                    )
-                except PermissionError as exc:
-                    Log.warning(f"[{self.plugin_id}] {event_name} 通知订阅被拒：{exc}")
-        except Exception as exc:
-            Log.warning(f"[{self.plugin_id}] 训练通知订阅安装失败: {exc}")
 
     def _wire_submit_publisher(self):
         try:

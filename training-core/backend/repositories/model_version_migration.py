@@ -113,13 +113,29 @@ class ModelVersionMigrationRepository:
                 ordering=(DataSort("version", "desc"), DataSort("id", "desc")), page_size=1,
             ))
             next_version = int(latest.records[0].fields["version"]) + 1 if latest.records else 1
+            resolved_object_key = ""
+            if legacy.artifact_id:
+                art_page = transaction.repository("TrainingArtifact").list(DataQuery(
+                    filters=(
+                        DataFilter("id", "eq", legacy.artifact_id),
+                        DataFilter("project_id", "eq", legacy.project_id),
+                    ),
+                    page_size=1,
+                    select=("project_id", "job_id", "object_key"),
+                ))
+                artifact = art_page.records[0] if art_page.records else None
+                if (
+                    artifact is not None
+                    and (not legacy.job_id or str(artifact.fields.get("job_id") or "") == legacy.job_id)
+                ):
+                    resolved_object_key = str(artifact.fields.get("object_key") or "").strip()
             versions.create(CreateRecord({
                 "registered_model_id": registered_model_id,
                 "project_id": legacy.project_id, "version": next_version,
                 "source_run_id": None, "source_job_id": legacy.job_id or None,
                 "source_artifact_id": legacy.artifact_id or None,
                 "source_model_version_id": legacy.id, "status": "draft", "stage": "none",
-                "description": legacy.version_name, "object_key": "",
+                "description": legacy.version_name, "object_key": resolved_object_key,
                 "lineage_json": {
                     "metrics": dict(legacy.metrics), "metadata": dict(legacy.metadata),
                     "dataset_version_ids": list(legacy.dataset_version_ids),

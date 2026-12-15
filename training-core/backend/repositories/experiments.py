@@ -175,6 +175,8 @@ class ArtifactRecord:
     id: str
     job_id: str
     object_key: str
+    name: str = ""
+    logical_path: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +278,52 @@ class ExperimentRepository:
             page += 1
         return tuple(result)
 
+    def list_tracking_params(
+        self, job_ids: tuple[str, ...], *, project_id: str = "",
+    ) -> dict[str, dict[str, str]]:
+        if not job_ids:
+            return {}
+        run_filters = [DataFilter("job_id", "in", job_ids)]
+        if project_id:
+            run_filters.append(DataFilter("project_id", "eq", project_id))
+        runs_page = self.__data.repository("TrackingRun").list(DataQuery(
+            filters=tuple(run_filters),
+            ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+            page_size=500,
+            select=("id", "job_id", "project_id"),
+        ))
+        latest_run_by_job: dict[str, str] = {}
+        run_to_job: dict[str, str] = {}
+        for item in runs_page.records:
+            job_id = str(item.fields.get("job_id") or "")
+            if not job_id or job_id in latest_run_by_job:
+                continue
+            run_id = str(item.key.id)
+            latest_run_by_job[job_id] = run_id
+            run_to_job[run_id] = job_id
+        if not run_to_job:
+            return {}
+        params_by_job: dict[str, dict[str, str]] = {job_id: {} for job_id in latest_run_by_job}
+        page = 1
+        while True:
+            batch = self.__data.repository("TrackingParam").list(DataQuery(
+                filters=(DataFilter("run_id", "in", tuple(run_to_job)),),
+                ordering=(DataSort("key"), DataSort("id")),
+                page=page,
+                page_size=500,
+                select=("run_id", "key", "value_text"),
+            ))
+            for item in batch.records:
+                run_id = str(item.fields.get("run_id") or "")
+                job_id = run_to_job.get(run_id)
+                key = str(item.fields.get("key") or "").strip()
+                if job_id and key:
+                    params_by_job.setdefault(job_id, {})[key] = str(item.fields.get("value_text") or "")
+            if page * batch.page_size >= batch.total:
+                break
+            page += 1
+        return params_by_job
+
     def checkpoint_recommendations(
         self, job_ids: tuple[str, ...],
     ) -> dict[str, tuple[CheckpointRecord, ArtifactRecord]]:
@@ -283,15 +331,21 @@ class ExperimentRepository:
             return {}
         artifacts_page = self.__data.repository("TrainingArtifact").list(DataQuery(
             filters=(DataFilter("job_id", "in", job_ids), DataFilter("deleted", "eq", False)),
-            page_size=500, select=("id", "job_id", "object_key", "deleted"),
+            page_size=500, select=("id", "job_id", "name", "object_key", "metadata_json", "deleted"),
         ))
-        artifacts = {
-            str(item.key.id): ArtifactRecord(
+        artifacts = {}
+        for item in artifacts_page.records:
+            metadata = item.fields.get("metadata_json")
+            logical_path = (
+                str(metadata.get("logical_path") or "").strip()
+                if isinstance(metadata, Mapping) else ""
+            )
+            artifacts[str(item.key.id)] = ArtifactRecord(
                 id=str(item.key.id), job_id=str(item.fields["job_id"]),
                 object_key=str(item.fields["object_key"]),
+                name=str(item.fields.get("name") or "").strip(),
+                logical_path=logical_path,
             )
-            for item in artifacts_page.records
-        }
         if not artifacts:
             return {}
         checkpoints_page = self.__data.repository("Checkpoint").list(DataQuery(

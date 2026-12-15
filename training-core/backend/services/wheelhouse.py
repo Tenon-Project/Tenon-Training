@@ -108,6 +108,10 @@ def ensure_wheelhouse_build(
     spec = normalize_venv_spec(version.spec or {})
     if _has_legacy_venv_archive(spec):
         raise ValidationError('venv_archive_url 是旧式整包分发；wheel 缓存模式请使用 requirements')
+    if str(spec.get('requirements_url') or '').strip():
+        raise ValidationError('requirements_url 不能用于服务端 wheel 缓存；请上传/粘贴 requirements 内容')
+    if str(spec.get('architecture') or '').strip().lower() in {'', 'any'}:
+        raise ValidationError('请填写 venv 目标节点架构，例如 x86_64 或 aarch64')
 
     requirements_text, requirements_key, requirements_sha = _materialize_requirements(actor, version, spec)
     cache_key = build_cache_key(
@@ -296,15 +300,19 @@ def require_ready_dependencies(env_preset_version_id: str, env_spec: Mapping) ->
         return
     if not str(spec.get('requirements_text') or spec.get('requirements_object_key') or '').strip():
         raise PluginValidationError('venv 环境缺少依赖声明，请先在环境预设中补充 requirements')
+    target = str(spec.get('architecture') or spec.get('arch') or '').strip().lower()
+    if target in {'', 'any'}:
+        raise PluginValidationError('请在 venv 环境预设中指定目标节点架构并重新构建依赖缓存')
     rows = _repository().list_for_version(str(env_preset_version_id))
     if any(
         str(row.status or '') == WHEELHOUSE_STATUS_READY
+        and str(row.architecture or '').strip().lower() == target
         and str(row.requirements_object_key or '').strip()
         for row in rows
     ):
         return
     raise PluginValidationError(
-        'venv 依赖缓存尚未就绪，请先在环境预设的版本中完成 wheel 缓存构建后再提交',
+        f'venv 依赖缓存尚未就绪，请先为目标架构 {target} 构建 wheel 缓存再提交',
     )
 
 
@@ -321,14 +329,17 @@ def enrich_spec_for_runner(
     """
 
     spec = _spec_dict(spec_json)
-    if version.kind != 'venv':
+    if version.kind != 'venv' or _has_legacy_venv_archive(spec) or spec.get('venv_archive_object_key'):
         return spec
+    architecture = str(architecture or spec.get('architecture') or spec.get('arch') or '').strip().lower()
     ready = (
         ready_wheelhouse_for_architecture(version, architecture)
         if architecture
         else latest_ready_wheelhouse_for_version(version)
     )
     requirements_source = ready or latest_requirements_build_for_version(version)
+    if architecture and requirements_source and str(requirements_source.architecture).strip().lower() != architecture:
+        raise ValidationError(f'没有适用于 {architecture} 的 venv 依赖缓存')
     if requirements_source is None:
         return spec
     urls = presign_wheelhouse(requirements_source, absolute=True)

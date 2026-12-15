@@ -153,8 +153,8 @@ class SettlementUnitOfWork:
             return
         values = {
             "state": outcome,
-            "failure_type": "" if outcome == JobState.CANCELLED else failure_type,
-            "failure_reason": "" if outcome == JobState.CANCELLED else failure_reason,
+            "failure_type": failure_type,
+            "failure_reason": failure_reason,
             "exit_code": exit_code,
             "finished_at": attempt.fields["finished_at"] or now,
         }
@@ -162,6 +162,47 @@ class SettlementUnitOfWork:
             RecordKey(attempt.key.id), UpdateRecord(values),
             expected_version=attempt.version, select=tuple(sorted(_ATTEMPT_FIELDS)),
         )
+
+    @classmethod
+    def _sync_tracking_runs(
+        cls, repository, job_id: str, *, outcome: str, now: datetime,
+        cancel_corrected: bool = False,
+    ) -> None:
+        target_status = {
+            JobState.COMPLETED: "finished",
+            JobState.FAILED: "failed",
+            JobState.CANCELLED: "cancelled",
+            JobState.PREEMPTED: "killed",
+        }.get(outcome)
+        if not target_status:
+            return
+        allowed_from = ("running", "failed") if cancel_corrected else ("running",)
+        page_no = 1
+        while True:
+            page = repository.list(DataQuery(
+                filters=(DataFilter("job_id", "eq", job_id),),
+                ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                page=page_no,
+                page_size=50,
+                select=("status", "ended_at", "version"),
+            ))
+            if not page.records:
+                break
+            for record in page.records:
+                if str(record.fields.get("status") or "") not in allowed_from:
+                    continue
+                repository.update(
+                    RecordKey(record.key.id),
+                    UpdateRecord({
+                        "status": target_status,
+                        "ended_at": record.fields.get("ended_at") or now,
+                    }),
+                    expected_version=record.version,
+                    select=("status", "ended_at", "version"),
+                )
+            if len(page.records) < 50:
+                break
+            page_no += 1
 
     @staticmethod
     def _event(repository, *, job_id: str, project_id: str, event_type: str,
@@ -218,7 +259,8 @@ class SettlementUnitOfWork:
                 if cancel_intent and job.fields["state"] != JobState.CANCELLED:
                     corrected = jobs.update(
                         RecordKey(job_id), UpdateRecord({
-                            "state": JobState.CANCELLED, "failure_type": "", "failure_reason": "",
+                            "state": JobState.CANCELLED, "failure_type": "user_cancelled",
+                            "failure_reason": "用户已取消训练任务",
                             "finished_at": job.fields["finished_at"] or now,
                         }), expected_version=job.version, select=tuple(sorted(_JOB_FIELDS)),
                     )
@@ -240,6 +282,10 @@ class SettlementUnitOfWork:
                     failure_type=str(job.fields["failure_type"] or ""),
                     failure_reason=str(job.fields["failure_reason"] or ""),
                     exit_code=job.fields["exit_code"],
+                )
+                self._sync_tracking_runs(
+                    transaction.repository("TrackingRun"), job_id, outcome=effective, now=now,
+                    cancel_corrected=cancel_intent,
                 )
                 return SettlementCommit(self._existing(job, final_state=effective), tuple(event_ids), True)
 
@@ -285,8 +331,12 @@ class SettlementUnitOfWork:
                 )
 
             old_state = str(job.fields["state"])
-            failure_type = "" if effective == JobState.CANCELLED else str(job.fields["failure_type"] or "")
-            failure_reason = "" if effective == JobState.CANCELLED else str(job.fields["failure_reason"] or "")
+            failure_type = str(job.fields["failure_type"] or "")
+            failure_reason = str(job.fields["failure_reason"] or "")
+            if effective == JobState.CANCELLED:
+                by_user = cancel_intent or failure_type == "user_cancelled"
+                failure_type = "user_cancelled" if by_user else ""
+                failure_reason = "用户已取消训练任务" if by_user else ""
             updated = jobs.update(
                 RecordKey(job_id), UpdateRecord({
                     "actual_gpu_hours": actual, "state": effective,
@@ -299,6 +349,10 @@ class SettlementUnitOfWork:
                 transaction.repository("TrainingJobAttempt"), job_id, outcome=effective, now=now,
                 failure_type=failure_type, failure_reason=failure_reason,
                 exit_code=updated.fields["exit_code"],
+            )
+            self._sync_tracking_runs(
+                transaction.repository("TrackingRun"), job_id, outcome=effective, now=now,
+                cancel_corrected=cancel_intent,
             )
 
             refund = max(reserved - actual, Decimal("0"))

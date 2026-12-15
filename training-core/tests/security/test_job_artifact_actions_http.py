@@ -4,6 +4,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from django.test import Client
@@ -21,6 +22,12 @@ class StorageStub:
 
     unavailable: bool = False
     removed: list[str] = field(default_factory=list)
+    missing: bool = False
+
+    def get_s3_object_info(self, key: str) -> SimpleNamespace | None:
+        if self.missing:
+            return None
+        return SimpleNamespace(size=5, etag='test', content_type='application/octet-stream')
 
     def presigned_get_object(self, bucket_name: str, key: str, *, expires: timedelta) -> str:
         """返回既有下载响应契约使用的短期地址。"""
@@ -137,6 +144,18 @@ def test_artifact_actions_enforce_roles_scope_and_missing_resources(artifact_cas
         assert missing.status_code == 404 and missing.json()['code'] == 'training.not_found'
     assert not F.get_model('TrainingArtifact').objects.get(id=case.artifact).deleted
     assert F.get_model('Checkpoint').objects.get(id=case.checkpoint).is_best is False
+
+
+def test_missing_object_fails_before_presigning_or_registering(artifact_case: ArtifactCase) -> None:
+    case = artifact_case
+    case.storage.missing = True
+    for path, payload in (
+        (f'artifacts/{case.artifact}/download-url', {}),
+        (f'jobs/{case.job}/artifacts/register', {'artifact_type': 'model', 'object_key': f'jobs/{case.job}/missing'}),
+    ):
+        response = post_json(Client(), f'/api/plugins/training-core/{path}', payload, token=case.admin)
+        assert response.status_code == 404, response.content
+        assert response.json()['code'] == 'training.artifact.object_missing'
 
 
 def test_artifact_actions_validate_fields_and_are_idempotent(artifact_case: ArtifactCase) -> None:

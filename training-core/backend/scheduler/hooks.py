@@ -77,7 +77,10 @@ def _safe_event_call(event_name: str, handler: Callable[..., object], *args, **k
 def _event_1_training_job_submitted(*args, **kwargs):
     _require_plugin()
     from .services.live_events_v3 import handle_training_job_submitted
-    return _safe_event_call('training.job.submitted', handle_training_job_submitted, *args, **kwargs)
+    result = _safe_event_call('training.job.submitted', handle_training_job_submitted, *args, **kwargs)
+    from ..services.notifications import on_training_event
+    on_training_event('training.job.submitted', *args, **kwargs)
+    return result
 
 @event(name='runner.exec.state_changed')
 def _event_2_runner_exec_state_changed(*args, **kwargs):
@@ -89,7 +92,10 @@ def _event_2_runner_exec_state_changed(*args, **kwargs):
 def _event_3_training_job_cancelled(*args, **kwargs):
     plugin = _require_plugin()
     from .services.terminal_events_v3 import handle_training_job_cancelled_v3
-    return _safe_event_call('training.job.cancelled', handle_training_job_cancelled_v3, plugin, *args, **kwargs)
+    result = _safe_event_call('training.job.cancelled', handle_training_job_cancelled_v3, plugin, *args, **kwargs)
+    from ..services.notifications import on_training_event
+    on_training_event('training.job.cancelled', *args, **kwargs)
+    return result
 
 @event(name='training.job.cancel_requested')
 def _event_4_training_job_cancel_requested(*args, **kwargs):
@@ -114,7 +120,10 @@ def _event_6_node_offline(*args, **kwargs):
     """节点离线时收回调度插件内的设备在线状态。"""
     _require_plugin()
     from .services.live_events_v3 import handle_node_offline_event
-    return _safe_event_call('node.offline', handle_node_offline_event, *args, **kwargs)
+    from ..services.notifications import notify_node_offline
+    result = _safe_event_call('node.offline', handle_node_offline_event, *args, **kwargs)
+    notify_node_offline(result['node_uuid'])
+    return result
 
 
 @plugin_hook(name="node.maintenance.precheck")
@@ -206,7 +215,7 @@ def _plugin_api_5_scheduler_queue_cancel(actor_context=None, *, job_id):
     description='管理员清除 uncertain 派发缓存，使卡住的任务可重新派发',
 )
 def _plugin_api_scheduler_queue_dispatch_reset(
-    actor_context=None, *, job_id, dispatch_id, runner_kind="", requeue=True,
+    actor_context=None, *, job_id, dispatch_id="", runner_kind="", requeue=True,
 ):
     from .services.plugin_apis_v3 import api_job_dispatch_reset as _handler
     return _handler(
@@ -302,6 +311,10 @@ def _audit_5d_scheduler_queue_adjust_priority():
 
 @audit_action(action='scheduler.queue.requeue', module='TrainingScheduler', description='用户将队列条目重新入队')
 def _audit_5e_scheduler_queue_requeue():
+    pass
+
+@audit_action(action='scheduler.queue.dispatch_reset', module='TrainingScheduler', description='管理员重置任务派发状态')
+def _audit_scheduler_queue_dispatch_reset():
     pass
 
 @audit_action(action='scheduler.queue.cancel', module='TrainingScheduler', description='用户取消队列条目')

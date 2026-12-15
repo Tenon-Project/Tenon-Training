@@ -81,6 +81,15 @@
             density="comfortable"
             class="mt-4"
           />
+          <v-text-field
+            v-model="draft.versionLabel"
+            name="version_label"
+            :label="t('training_core.datasetList.import.fields.versionLabel', '版本号（可选）')"
+            maxlength="100"
+            variant="outlined"
+            density="comfortable"
+            class="mt-4"
+          />
         </v-form>
 
         <v-alert v-if="errorMessage" type="error" variant="tonal" density="compact" class="mt-4">{{ errorMessage }}</v-alert>
@@ -146,12 +155,14 @@ const draft = ref<{
   branch: string
   commit: string
   datasetName: string
+  versionLabel: string
 }>({
   provider: 'hf',
   repo_id: '',
   branch: '',
   commit: '',
   datasetName: '',
+  versionLabel: '',
 })
 
 const branchHint = computed(() => (
@@ -302,7 +313,7 @@ async function submit(): Promise<void> {
           // 前端不得替 provider 预设分支名。
           revision: draft.value.commit.trim() || draft.value.branch.trim() || '',
           dataset_name: draft.value.datasetName.trim() || deriveName(repoId),
-          version_label: '',
+          version_label: draft.value.versionLabel.trim(),
         },
       ),
       { silent: true },
@@ -310,7 +321,7 @@ async function submit(): Promise<void> {
     if (response === null) throw new Error(t('training_core.datasetList.import.errors.failed', '导入失败'))
     emit('imported', response ?? {})
     visible.value = false
-    draft.value = { provider: 'hf', repo_id: '', branch: '', commit: '', datasetName: '' }
+    draft.value = { provider: 'hf', repo_id: '', branch: '', commit: '', datasetName: '', versionLabel: '' }
     revisionOptions.value = []
     commitOptions.value = []
   } catch (error) {

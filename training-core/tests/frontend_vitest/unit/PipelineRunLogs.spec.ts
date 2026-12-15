@@ -12,7 +12,7 @@ async function render(state: string, stepState: string, query = '', retryLimit: 
     run_id: 'run-1', pipeline_id: 'pipeline-1', project_id: 'project-1', pipeline_name: '训练流程',
     pipeline_version: 1, experiment_id: null, state, started_at: null, finished_at: null,
     created_at: null, updated_at: null, triggered_by: '', trigger_mode: 'manual', error_message: '', duration_seconds: 1,
-    inputs: { environments: [], datasets: [], code_snapshots: [], secrets: [], entrypoints: [], gpu_requests: [] },
+    inputs: { environments: [], datasets: [], secrets: [], entrypoints: [], gpu_requests: [] },
     steps: [{ step_run_id: 'step-run-1', step_id: 'step-1', step_key: 'train', step_name: '训练',
       job_id: 'job-1', state: stepState, retry_attempt: 0, retry_limit: retryLimit,
       started_at: null, finished_at: null, error_message: '', duration_seconds: 1 }],

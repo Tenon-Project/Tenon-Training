@@ -47,6 +47,7 @@ describe('Dataset detail branches loading', () => {
           VSpacer: true,
           VAlert: true,
           VProgressCircular: true,
+          VSkeletonLoader: true,
           VAvatar: { template: '<div><slot /></div>' },
           VTooltip: { template: '<div class="v-tooltip-stub"><slot name="activator" :props="{}" /><slot /></div>' },
           VTabs: { template: '<nav><slot /></nav>' },

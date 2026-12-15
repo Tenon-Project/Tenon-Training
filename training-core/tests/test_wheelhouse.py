@@ -12,6 +12,48 @@ import pytest
 import training_core_test_factories as F
 
 
+def test_venv_cache_selection_and_isolation(monkeypatch):
+    from backend.services import wheelhouse as W
+    from backend.services.envpreset import _validate_spec_json
+    from backend.exceptions import ValidationError
+    from src.plugin_sdk.errors import PluginValidationError
+
+    spec = {'requirements_text': 'numpy'}
+    with pytest.raises(ValidationError, match='架构'):
+        _validate_spec_json(None, F.actor(1), 'p', 'venv', spec)
+    spec['architecture'] = 'x86_64'
+    with pytest.raises(ValidationError, match='变量'):
+        _validate_spec_json(None, F.actor(1), 'p', 'venv', {
+            **spec, 'isolation': {'env_allowlist': ['BAD=VALUE']},
+        })
+    rows = [SimpleNamespace(architecture='aarch64', status='ready', requirements_object_key='req')]
+    monkeypatch.setattr(W, '_repository', lambda: SimpleNamespace(list_for_version=lambda *a, **kw: rows))
+    with pytest.raises(PluginValidationError, match='x86_64'):
+        W.require_ready_dependencies('v', spec)
+    version = SimpleNamespace(id='v', kind='venv')
+    with pytest.raises(ValidationError, match='x86_64'):
+        W.enrich_spec_for_runner(version, spec)
+    rows.append(SimpleNamespace(architecture='x86_64', status='ready', requirements_object_key='req'))
+    W.require_ready_dependencies('v', spec)
+    assert W.ready_wheelhouse_for_architecture(version, 'x86_64') is rows[1]
+
+
+def test_preset_env_allowlist_rejects_platform_namespace():
+    """允许列表里的 SM_ 变量在运行时会被丢弃，预设保存阶段即拒绝。"""
+    from backend.services.envpreset import _validate_spec_json
+    from backend.exceptions import ValidationError
+
+    spec = {'requirements_text': 'numpy', 'architecture': 'x86_64'}
+    with pytest.raises(ValidationError, match='SM_ASSETS_DIR'):
+        _validate_spec_json(None, F.actor(1), 'p', 'venv', {
+            **spec, 'isolation': {'env_allowlist': ['DATA_DIR', 'SM_ASSETS_DIR']},
+        })
+    validated = _validate_spec_json(None, F.actor(1), 'p', 'venv', {
+        **spec, 'isolation': {'env_allowlist': ['DATA_DIR']},
+    })
+    assert validated['isolation']['env_allowlist'] == ['DATA_DIR']
+
+
 class _StoragePlugin:
     def __init__(self):
         self.objects: dict[str, bytes] = {}
@@ -179,6 +221,7 @@ def test_requirements_text_hash_is_computed_server_side(monkeypatch):
             kind='venv',
             spec_json={
                 'python_version': '3.11',
+                'architecture': 'x86_64',
                 'requirements_text': 'torch==2.2.2\n',
                 'requirements_sha256': '0' * 64,
             },

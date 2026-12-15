@@ -542,7 +542,9 @@ def test_artifact_download_url_rejects_unknown_fields_and_deleted_artifacts():
     )
     job = F.get_model('TrainingJob').objects.get(id=result.job_id)
     artifact = F.make_artifact(job=job, object_key=f'checkpoints/{job.id}/step-download.pt', created_by_user_id=user.id)
-    plugin = F.bind_declared_data_context(F.bind_sdk_context(_WheelhouseStoragePlugin()))
+    storage_plugin = _WheelhouseStoragePlugin()
+    storage_plugin.objects[artifact.object_key] = b'checkpoint-download-payload'
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(storage_plugin))
 
     backend_modules = [training_backend]
     loaded_backend = sys.modules.get('plugins.training-core.backend')
@@ -758,20 +760,32 @@ def test_http_checkpoint_register_and_clone_resume_success():
         F.actor(user.id, is_superuser=True),
         F.make_job_spec(project_id=project.id, experiment_id=exp.id, env_version_id=env.id),
     )
-
-    register_resp = post_json(
-        Client(),
-        f'/api/plugins/training-core/jobs/{result.job_id}/artifacts/register',
-        {
-            'artifact_type': 'checkpoint',
-            'name': 'step-5.pt',
-            'object_key': f'checkpoints/{result.job_id}/step-5.pt',
-            'size_bytes': 512,
-            'sha256': 'c' * 64,
-            'checkpoint': {'step': 5, 'is_latest': True},
-        },
-        token=token,
-    )
+    import backend as training_backend
+    storage_plugin = _WheelhouseStoragePlugin()
+    object_key = f'checkpoints/{result.job_id}/step-5.pt'
+    payload = b'c' * 512
+    storage_plugin.objects[object_key] = payload
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(storage_plugin))
+    backend_modules = [training_backend]
+    loaded_backend = sys.modules.get('plugins.training-core.backend')
+    if loaded_backend is not None:
+        backend_modules.append(loaded_backend)
+    with ExitStack() as stack:
+        for backend_module in backend_modules:
+            stack.enter_context(patch.object(backend_module, '_get_plugin', return_value=plugin))
+        register_resp = post_json(
+            Client(),
+            f'/api/plugins/training-core/jobs/{result.job_id}/artifacts/register',
+            {
+                'artifact_type': 'checkpoint',
+                'name': 'step-5.pt',
+                'object_key': object_key,
+                'size_bytes': len(payload),
+                'sha256': hashlib.sha256(payload).hexdigest(),
+                'checkpoint': {'step': 5, 'is_latest': True},
+            },
+            token=token,
+        )
     assert register_resp.status_code == 201, register_resp.content
     checkpoint_id = register_resp.json()['data']['checkpoint']['id']
 

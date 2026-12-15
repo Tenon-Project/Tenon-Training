@@ -353,6 +353,16 @@ def test_superuser_skips_membership_check(monkeypatch):
     assert called == []
 
 
+def test_fallback_data_marks_only_affected_segment(monkeypatch):
+    plugin = _RecordingPlugin({"st_node_usage": [
+        TelemetryRow(START_MS + 5000, (("node_uuid", NODE_A),), (("cpu_usage", 30),), from_fallback=True),
+    ]})
+    svc = _install(monkeypatch, plugin)
+    result = svc.resource_series(SimpleNamespace(user_id=7, is_superuser=False), JOB_ID, interval="1m")
+    assert result["node_series"]
+    assert result["degraded"] == ["node_series"]
+
+
 def test_telemetry_failure_degrades_segment(monkeypatch):
     plugin = _RecordingPlugin(failures={"st_node_usage"})
     svc = _install(monkeypatch, plugin)

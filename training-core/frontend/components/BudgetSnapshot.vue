@@ -95,12 +95,12 @@ function formatHours(n: number): string {
 
 .budget-snapshot__bar-used {
   background: rgb(var(--v-theme-success));
-  transition: width 0.3s;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .budget-snapshot__bar-reserved {
   background: rgb(var(--v-theme-info));
-  transition: width 0.3s;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .budget-snapshot__metric {

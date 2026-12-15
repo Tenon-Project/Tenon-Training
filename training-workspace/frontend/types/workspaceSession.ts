@@ -48,7 +48,6 @@ export interface SessionRow extends Workspace {
 
 export interface WorkspaceOperationResult {
   job_id?: string
-  snapshot_id?: string
   job_state?: string
   forced_with_unsaved_risk?: boolean
   reason?: string

@@ -236,6 +236,7 @@
       </v-card-text>
     </v-card>
 
+    <v-alert v-if="searchError" type="error" variant="tonal" class="mb-3" role="alert">{{ searchError }}</v-alert>
     <v-card variant="outlined">
       <v-data-table
         :items="items"
@@ -247,6 +248,14 @@
         v-model="selectedRunIds"
         @click:row="openRun"
       >
+        <template #[`item.data-table-select`]="{ item, internalItem, toggleSelect }">
+          <v-checkbox-btn
+            :model-value="selectedRunIds.includes(item.id)"
+            :aria-label="item.name || item.id"
+            @click.stop
+            @update:model-value="toggleSelect(internalItem)"
+          />
+        </template>
         <template #[`item.status`]="{ item }">
           <v-chip size="small" :color="statusColor(item.status)" variant="tonal">{{ statusLabel(item.status) }}</v-chip>
         </template>
@@ -259,7 +268,7 @@
         <template #no-data>
           <div class="d-flex flex-column align-center text-center py-8 px-4 text-medium-emphasis">
             <v-icon icon="mdi-magnify" size="36" class="mb-2 opacity-60" />
-            <div class="text-body-2">{{ t('training_core.runSearch.empty', '输入搜索条件后点击搜索') }}</div>
+            <div class="text-body-2">{{ searchError || t('training_core.runSearch.empty', '输入搜索条件后点击搜索') }}</div>
           </div>
         </template>
       </v-data-table>
@@ -424,6 +433,7 @@
 
           <div v-if="parallelResult" class="mb-4">
             <h4 class="text-subtitle-2 mb-2">{{ t('training_core.runSearch.parallelPreview', '平行坐标数据预览') }}</h4>
+            <PluginChart v-if="parallelChartOption" :option="parallelChartOption" :height="320" class="mb-3" />
             <v-table density="compact">
               <thead>
                 <tr>
@@ -442,6 +452,7 @@
 
           <div v-if="scatterResult">
             <h4 class="text-subtitle-2 mb-2">{{ t('training_core.runSearch.scatterPreview', '散点数据预览') }}</h4>
+            <PluginChart v-if="scatterChartOption" :option="scatterChartOption" :height="320" class="mb-3" />
             <v-table density="compact">
               <thead>
                 <tr>
@@ -511,7 +522,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useTrainingApi, type TrainingHttpClient } from './composables/useTrainingApi.ts'
+import { PluginChart } from '@tenon/plugin-ui'
+import { trainingApiErrorMessage, useTrainingApi, type TrainingHttpClient } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectDatasetReferences } from './composables/loadProjectDatasetReferences.ts'
@@ -725,6 +737,8 @@ const total = ref(0)
 const offset = ref(0)
 const pageSize = 50
 const selectedRunIds = ref<string[]>([])
+const searchError = ref('')
+let searchSerial = 0
 
 const showCompare = ref(false)
 const compareLoading = ref(false)
@@ -978,17 +992,13 @@ const visualRunIds = computed(() => (
 ))
 
 async function search() {
+  const serial = ++searchSerial
+  searchError.value = ''
   loading.value = true
   try {
     let request: (client: TrainingHttpClient) => Promise<SearchResult>
     if (structuredMode.value) {
-      let payload: StructuredSearchPayload
-      try {
-        payload = buildStructuredPayload()
-      } catch (error: unknown) {
-        showError(error instanceof Error ? error.message : String(error))
-        return
-      }
+      const payload = buildStructuredPayload()
       request = client => client.post<SearchResult>(trainingEndpoints.runSearch.structured(props.projectId), payload)
     } else {
       const params: Record<string, string | number | boolean | null | undefined> = {
@@ -1002,10 +1012,19 @@ async function search() {
       request,
       { silent: true },
     )
-    items.value = (resp && resp.items) || []
-    total.value = (resp && resp.total) || 0
+    if (serial !== searchSerial) return
+    if (!resp) throw new Error(t('training_core.common.errors.httpClientMissing', 'HTTP 客户端未初始化'))
+    items.value = resp.items
+    total.value = resp.total
+  } catch (error: unknown) {
+    if (serial !== searchSerial) return
+    items.value = []
+    total.value = 0
+    selectedRunIds.value = []
+    searchError.value = trainingApiErrorMessage(error, t('training_core.runSearch.failed', '搜索失败，请检查搜索条件后重试'))
+    showError(searchError.value)
   } finally {
-    loading.value = false
+    if (serial === searchSerial) loading.value = false
   }
 }
 
@@ -1034,21 +1053,42 @@ async function loadSavedViews() {
   savedViews.value = resp || []
 }
 
+const pendingCreates = new Map<string, { fingerprint: string; key: string; busy: boolean }>()
+
+async function createOnce(url: string, payload: Record<string, unknown>): Promise<boolean> {
+  const fingerprint = JSON.stringify(payload)
+  const previous = pendingCreates.get(url)
+  if (previous?.busy) return false
+  const intent = previous?.fingerprint === fingerprint ? previous : { fingerprint, key: crypto.randomUUID(), busy: false }
+  pendingCreates.set(url, intent)
+  intent.busy = true
+  try {
+    const result = await apiCall(c => c.post(url, payload, { headers: { 'Idempotency-Key': intent.key } }), { silent: true })
+    if (result === null) throw new Error(t('training_core.common.errors.httpClientMissing', 'HTTP 客户端未初始化'))
+    pendingCreates.delete(url)
+    return true
+  } catch (error: unknown) {
+    showError(trainingApiErrorMessage(error, t('training_core.runSearch.saveFailed', '保存失败，请重试')))
+    return false
+  } finally {
+    intent.busy = false
+  }
+}
+
 async function saveView() {
   if (!newViewName.value.trim()) return
-  await apiCall(
-    c => c.post(trainingEndpoints.savedViews.create(props.projectId), {
-      name: newViewName.value,
-      query_json: {
-        mode: searchMode.value,
-        query: query.value,
-        structured_form: cloneStructuredForm(structuredForm.value),
-        sort_by: 'created_at',
-        sort_desc: true,
-      },
-      is_shared: newViewShared.value,
-    }),
-  )
+  const saved = await createOnce(trainingEndpoints.savedViews.create(props.projectId), {
+    name: newViewName.value,
+    query_json: {
+      mode: searchMode.value,
+      query: query.value,
+      structured_form: cloneStructuredForm(structuredForm.value, false),
+      sort_by: 'created_at',
+      sort_desc: true,
+    },
+    is_shared: newViewShared.value,
+  })
+  if (!saved) return
   newViewName.value = ''
   newViewShared.value = false
   await loadSavedViews()
@@ -1071,12 +1111,13 @@ async function loadComparisonSets() {
 
 async function createComparisonSet() {
   if (!newComparisonSetName.value.trim() || selectedRunIds.value.length < 2) return
-  await apiCall(c => c.post(trainingEndpoints.comparisonSets.create(props.projectId), {
+  const saved = await createOnce(trainingEndpoints.comparisonSets.create(props.projectId), {
     name: newComparisonSetName.value,
     run_ids: selectedRunIds.value,
     metric_names: [],
     param_keys: [],
-  }))
+  })
+  if (!saved) return
   newComparisonSetName.value = ''
   await loadComparisonSets()
 }
@@ -1166,6 +1207,121 @@ async function loadScatterPlot() {
   }
 }
 
+const parallelChartOption = computed<Record<string, unknown> | null>(() => {
+  const result = parallelResult.value
+  if (!result || result.dimensions.length < 2 || !result.points.length) return null
+  const dims = result.dimensions.slice(0, 8)
+  const parallelAxis = dims.map((dim, idx) => {
+    const rawValues = result.points.map(point => point.values[dim.name]).filter(val => val !== null && val !== undefined && val !== '')
+    const numeric = rawValues.length > 0 && rawValues.every(val => Number.isFinite(Number(val)))
+    if (numeric) {
+      return { dim: idx, name: dim.name, type: 'value', nameLocation: 'end' }
+    }
+    const categories = Array.from(new Set(rawValues.map(val => String(val))))
+    return { dim: idx, name: dim.name, type: 'category', data: categories.length ? categories : ['-'] }
+  })
+  const data = result.points.map((point, index) => ({
+    name: runDisplayName(point.run_name, index),
+    value: dims.map((dim, idx) => {
+      const raw = point.values[dim.name]
+      if (raw === null || raw === undefined || raw === '') return null
+      return parallelAxis[idx].type === 'value' ? Number(raw) : String(raw)
+    }),
+  }))
+  return {
+    animation: false,
+    aria: { enabled: true },
+    tooltip: { trigger: 'item', confine: true },
+    parallel: { left: 48, right: 64, top: 36, bottom: 24 },
+    parallelAxis,
+    series: [{
+      type: 'parallel',
+      smooth: 0.15,
+      lineStyle: { width: 2, opacity: 0.78 },
+      data,
+    }],
+  }
+})
+
+const scatterChartOption = computed<Record<string, unknown> | null>(() => {
+  const result = scatterResult.value
+  if (!result || !result.points.length) return null
+  const valid = result.points
+    .map((point, index) => {
+      const x = point.x === null || point.x === undefined || point.x === '' ? Number.NaN : Number(point.x)
+      const y = point.y === null || point.y === undefined || point.y === '' ? Number.NaN : Number(point.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+      return {
+        name: runDisplayName(point.run_name, index),
+        x,
+        y,
+        color: point.color === null || point.color === undefined || point.color === '' ? null : String(point.color),
+      }
+    })
+    .filter((item): item is { name: string; x: number; y: number; color: string | null } => item !== null)
+  if (!valid.length) return null
+  const xLabel = result.x_axis.name
+  const yLabel = result.y_axis.name
+  const colorName = result.color_by?.name || ''
+  const hasColor = Boolean(colorName && valid.some(item => item.color !== null))
+  const allNumericColor = hasColor && valid.every(item => item.color !== null && Number.isFinite(Number(item.color)))
+  if (hasColor && !allNumericColor) {
+    const groups = new Map<string, Array<{ name: string; value: [number, number] }>>()
+    for (const item of valid) {
+      const groupKey = item.color ?? '-'
+      const bucket = groups.get(groupKey) || []
+      bucket.push({ name: item.name, value: [item.x, item.y] })
+      groups.set(groupKey, bucket)
+    }
+    return {
+      animation: false,
+      aria: { enabled: true },
+      grid: { top: 32, right: 48, bottom: 36, left: 48, containLabel: true },
+      legend: { top: 0, type: 'scroll' },
+      tooltip: { trigger: 'item', confine: true },
+      xAxis: { type: 'value', name: xLabel, nameLocation: 'middle', nameGap: 24, scale: true },
+      yAxis: { type: 'value', name: yLabel, scale: true },
+      series: Array.from(groups.entries()).map(([groupName, points]) => ({
+        name: groupName,
+        type: 'scatter',
+        symbolSize: 10,
+        data: points,
+      })),
+    }
+  }
+  const colorValues = allNumericColor ? valid.map(item => Number(item.color)) : []
+  const minColor = colorValues.length ? Math.min(...colorValues) : 0
+  const maxColor = colorValues.length ? Math.max(...colorValues) : 1
+  return {
+    animation: false,
+    aria: { enabled: true },
+    grid: { top: 24, right: allNumericColor ? 84 : 48, bottom: 36, left: 48, containLabel: true },
+    tooltip: { trigger: 'item', confine: true },
+    xAxis: { type: 'value', name: xLabel, nameLocation: 'middle', nameGap: 24, scale: true },
+    yAxis: { type: 'value', name: yLabel, scale: true },
+    ...(allNumericColor ? {
+      visualMap: {
+        min: minColor,
+        max: maxColor === minColor ? minColor + 1 : maxColor,
+        dimension: 2,
+        orient: 'vertical',
+        right: 8,
+        top: 'center',
+        text: [colorName, ''],
+      },
+    } : {}),
+    series: [{
+      name: yLabel,
+      type: 'scatter',
+      symbolSize: 10,
+      data: valid.map(item => ({
+        name: item.name,
+        value: allNumericColor ? [item.x, item.y, Number(item.color)] : [item.x, item.y],
+      })),
+    }],
+  }
+})
+
 function applyView(view: SavedView) {
   searchMode.value = view.query?.mode || 'dsl'
   query.value = view.query?.query || ''
@@ -1180,12 +1336,13 @@ function applyView(view: SavedView) {
   search()
 }
 
-function cloneStructuredForm(form: StructuredRunSearchForm): StructuredRunSearchForm {
+function cloneStructuredForm(form: StructuredRunSearchForm, renewIds = true): StructuredRunSearchForm {
+  const cloneFilter = (filter: StructuredFilterRow) => ({ ...filter, id: renewIds ? nextFilterId++ : filter.id })
   return {
     ...form,
-    params: form.params.map(filter => ({ ...filter, id: nextFilterId++ })),
-    metrics: form.metrics.map(filter => ({ ...filter, id: nextFilterId++ })),
-    tags: form.tags.map(filter => ({ ...filter, id: nextFilterId++ })),
+    params: form.params.map(cloneFilter),
+    metrics: form.metrics.map(cloneFilter),
+    tags: form.tags.map(cloneFilter),
     datasetVersionIds: normalizeStringArray(form.datasetVersionIds),
     modelVersionIds: normalizeStringArray(form.modelVersionIds),
     registeredModelIds: normalizeStringArray(form.registeredModelIds),

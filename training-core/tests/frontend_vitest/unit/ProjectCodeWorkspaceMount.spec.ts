@@ -244,19 +244,14 @@ describe('项目代码页真实挂载', () => {
   })
 
 
-  it('发布代码镜像失败时显示错误而不是静默', async () => {
+  it('代码页不提供手动发布或代码包上传', async () => {
     seedCatalog()
     const wrapper = await mountWorkspace()
     await flushPromises()
     await flushPromises()
 
-    apiResults.set('/snapshot', new Error('publish-failed'))
-    const publishButton = wrapper.findAll('button').find(button => button.text().includes('training_core.codeWorkspace.actions.publishVersion'))
-    expect(publishButton).toBeTruthy()
-    await publishButton!.trigger('click')
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('training_core.codeWorkspace.errors.versionCreateFailed')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.actions.publishVersion')
+    expect(wrapper.find('input[type="file"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -273,6 +268,28 @@ describe('项目代码页真实挂载', () => {
     wrapper.unmount()
   })
 
+  it('管理员可在失败页直接重试唯一的开通记录', async () => {
+    const operation = {
+      id: 'dddddddd-dddd-dddd-dddd-dddddddddddd', project_id: Repository.project_id,
+      repository_id: Repository.id, name: 'example', state: 'failed', error_code: 'provisioning_failed',
+      version: 3, attempts: 1, updated_at: '2026-12-12T00:00:00Z',
+    }
+    apiResults.set('/code-repositories?', { list: [], provisioning_failed: true })
+    apiResults.set('/retry', { ...operation, state: 'queued', error_code: '', version: 4 })
+    apiResults.set('/code-repository-operations', {
+      project_id: Repository.project_id, page: 1, page_size: 20, total: 1, list: [operation],
+    })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    const retry = wrapper.findAll('button').find(button => button.text() === 'training_core.common.actions.retry')
+    expect(retry).toBeDefined()
+    await retry!.trigger('click')
+    await flushPromises()
+    expect(apiCalls.filter(url => url.endsWith('/' + operation.id + '/retry'))).toHaveLength(1)
+    expect(wrapper.emitted('changed')).toEqual([[Repository.project_id]])
+    wrapper.unmount()
+  })
+
   it('没有仓库记录时仍显示开通失败状态', async () => {
     apiResults.set('/capabilities', { available: true })
     apiResults.set('/code-repositories?', { list: [], provisioning_failed: true })
@@ -282,27 +299,6 @@ describe('项目代码页真实挂载', () => {
     expect(wrapper.text()).not.toContain('training_core.codeWorkspace.empty.autoProvisionTitle')
     wrapper.unmount()
   })
-
-  it('发布代码镜像成功后只触发一次完整重载', async () => {
-    seedCatalog()
-    apiResults.set('/snapshot', { id: 'cccccccc-cccc-cccc-cccc-cccccccccccc' })
-    const wrapper = await mountWorkspace()
-    await flushPromises()
-    await flushPromises()
-    const catalogBefore = apiCalls.filter(url => url.includes('/code-repositories?')).length
-
-    const publishButton = wrapper.findAll('button').find(button => button.text().includes('training_core.codeWorkspace.actions.publishVersion'))
-    expect(publishButton).toBeTruthy()
-    await publishButton!.trigger('click')
-    await flushPromises()
-    await flushPromises()
-
-    const catalogAfter = apiCalls.filter(url => url.includes('/code-repositories?')).length
-    expect(catalogAfter - catalogBefore).toBe(1)
-    expect(apiCalls.some(url => url.includes('/snapshot'))).toBe(true)
-    wrapper.unmount()
-  })
-
 
   it('空态下管理员始终能看到创建记录入口（覆盖 provision 之前失败）', async () => {
     apiResults.set('/capabilities', { available: true })

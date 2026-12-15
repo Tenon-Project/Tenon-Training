@@ -200,7 +200,7 @@
 
       <v-card
         class="project-overview__design-card project-overview__design-card--code"
-        :class="{ 'project-overview__design-card--empty': !repositoryLabel && !snapshotLabel }"
+        :class="{ 'project-overview__design-card--empty': !repositoryLabel }"
         elevation="0"
       >
         <v-card-title class="project-overview__design-card-heading">
@@ -221,7 +221,7 @@
           </v-alert>
           <v-btn v-if="props.codeReadState === 'error'" class="mt-3" variant="text" prepend-icon="mdi-refresh" @click="emit('retryCode')">{{ t('training_core.common.actions.retry') }}</v-btn>
         </v-card-text>
-        <v-card-text v-else-if="!repositoryLabel && !snapshotLabel" class="project-overview__design-card-empty project-overview__design-card-empty--code">
+        <v-card-text v-else-if="!repositoryLabel" class="project-overview__design-card-empty project-overview__design-card-empty--code">
           <v-icon icon="mdi-source-repository" size="28" aria-hidden="true" />
           <span class="project-overview__design-card-empty-title">{{ t('training_core.projectDetail.overview.code.empty', '尚未创建代码仓库') }}</span>
           <p class="project-overview__design-code-hint">
@@ -256,18 +256,6 @@
               <dt>{{ t('training_core.projectDetail.overview.code.fields.defaultBranch', '默认分支') }}</dt>
               <dd>
                 <span class="project-overview__design-branch">{{ repositoryDefaultBranch }}</span>
-              </dd>
-            </div>
-            <div>
-              <dt>{{ t('training_core.projectDetail.overview.code.fields.latestCommit', '最新提交') }}</dt>
-              <dd>
-                <code v-if="snapshotLabel" class="project-overview__design-snapshot" :title="snapshotLabel">{{ snapshotLabel }}</code>
-                <span v-else class="project-overview__design-muted">
-                  {{ overviewProvisioning
-                    ? t('training_core.codeWorkspace.status.provisioning')
-                    : t('training_core.projectDetail.overview.code.noCommit', '暂无提交') }}
-                </span>
-                <span v-if="latestSnapshotTime" class="project-overview__design-fact-secondary">{{ latestSnapshotTime }}</span>
               </dd>
             </div>
           </dl>
@@ -315,24 +303,11 @@ interface ProjectOverviewJob {
   state?: string | null
   dataset_version_labels?: Array<string | null>
   env_preset_version_label?: string | null
-  code_snapshot_label?: string | null
   created_at?: string | null
   updated_at?: string | null
   submitted_at?: string | null
   started_at?: string | null
   finished_at?: string | null
-}
-
-interface ProjectOverviewSnapshot {
-  id: string
-  repository_id?: string | null
-  name?: string
-  ref?: string
-  branch?: string
-  status?: string
-  commit_sha?: string | null
-  commit_subject?: string
-  created_at?: string | null
 }
 
 interface ProjectOverviewRepository {
@@ -369,7 +344,6 @@ const props = withDefaults(defineProps<{
   experimentTotal: number
   experimentReadState?: OverviewReadState
   jobs: ProjectOverviewJob[]
-  snapshots: ProjectOverviewSnapshot[]
   repositories: ProjectOverviewRepository[]
   jobTotal?: number | null
   jobReadState?: OverviewReadState
@@ -549,12 +523,6 @@ const statisticCards = computed<StatCard[]>(() => [
   },
 ])
 
-const latestSnapshot = computed(() => {
-  if (props.codeReadState !== 'available') return null
-  const ready = props.snapshots.filter(item => !item.status || item.status === 'ready')
-  return [...ready].sort((left, right) => timestamp(right.created_at) - timestamp(left.created_at))[0] || null
-})
-
 /** 概览卡片展示的仓库：优先当前 active 仓库，回退到任意仓库。 */
 const overviewRepository = computed(() => {
   if (props.codeReadState !== 'available') return null
@@ -566,16 +534,6 @@ const overviewProvisioning = computed(() =>
   props.codeReadState === 'available' && props.repositories.some(item => item.status === 'provisioning')
   && !props.repositories.some(item => item.status === 'active'))
 
-const latestSnapshotForRepository = computed(() => {
-  const snapshot = latestSnapshot.value
-  const repository = overviewRepository.value
-  if (!snapshot) return null
-  // 上传包版本没有仓库归属，不参与仓库维度的提交展示。
-  if (!snapshot.repository_id) return null
-  if (repository && snapshot.repository_id !== repository.id) return null
-  return snapshot
-})
-
 const repositoryLabel = computed(() =>
   overviewRepository.value ? repositoryName(overviewRepository.value.url) : '',
 )
@@ -583,20 +541,6 @@ const repositoryLabel = computed(() =>
 const repositoryDefaultBranch = computed(() =>
   overviewRepository.value?.default_branch || t('training_core.common.empty', '—'),
 )
-
-/** 最新提交来自快照列表（后台机制），无快照时显示空态而不伪造。 */
-const snapshotLabel = computed(() => {
-  const snapshot = latestSnapshotForRepository.value
-  if (!snapshot) return ''
-  const reference = (snapshot.commit_sha || snapshot.ref || snapshot.branch || '').trim()
-  const short = /^[0-9a-f]{7,64}$/i.test(reference) ? reference.slice(0, 7) : reference
-  const subject = (snapshot.commit_subject || '').trim()
-  if (short) return subject ? `${short} · ${subject}` : short
-  // 上传包来源没有 commit SHA，只展示提交说明，避免出现前导分隔符。
-  return subject
-})
-
-const latestSnapshotTime = computed(() => latestSnapshotForRepository.value ? relativeTime(latestSnapshotForRepository.value.created_at) : '')
 
 const experimentRows = computed<ExperimentRow[]>(() => {
   const rows = [...props.experiments]
@@ -786,7 +730,7 @@ function relativeTime(value: string | null | undefined): string {
   border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
-  transition: border-color 0.15s ease, background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .project-overview__stat-card--interactive {

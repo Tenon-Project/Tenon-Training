@@ -56,7 +56,11 @@ export async function createProject(page: Page, name: string, quota: string = '1
   await fillField(page, 'training-project-name', name)
   await fillField(page, 'training-project-quota', quota)
   await page.locator('[data-test="training-project-submit"]').first().click()
-  await title.waitFor({ state: 'hidden', timeout: 30_000 })
+  // 提交后等待对话框关闭。高负载（验收栈 + pytest + 浏览器并发）下项目
+  // 创建 API 响应可超 30s（真实事件：20261215-153611 轮 training_projects_create
+  // 在此等待超时失败，截图证实提交按钮仍在转圈；同点前一轮通过）。
+  // 预算对齐点级超时（120s），与登录/数据集等待同口径
+  await title.waitFor({ state: 'hidden', timeout: 120_000 })
 }
 
 /** 确保临时项目存在（不存在则经真实 UI 创建），返回项目详情完整 URL。 */

@@ -1,5 +1,6 @@
 import { onUnmounted, ref, type Ref } from 'vue'
 import { trainingEndpoints } from './trainingEndpoints.ts'
+import { useDeleteApproval } from './useDeleteApproval.ts'
 import { useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
 
@@ -15,6 +16,7 @@ export function useEnvPresetDelete(options: {
   reload: (id: string) => Promise<void>
 }) {
   const { apiCall, confirm, showSuccess, showError } = useTrainingApi()
+  const approval = useDeleteApproval()
   const { t } = useTrainingI18n()
   const deletingPresetId = ref('')
   let destroyed = false
@@ -30,11 +32,10 @@ export function useEnvPresetDelete(options: {
       if (!await confirm(t('training_core.common.confirmAction', '确认操作'),
         t('training_core.envPresetList.confirm.delete', '删除环境预设 "{name}" 需要审批，确认提交？', { name: item.name }))) return
       if (!current() || !exists() || !options.canDelete.value || options.loading.value) return
-      const response = await apiCall<DeleteResponse>(client => client.post(trainingEndpoints.envPresets.delete(item.id), {}), { silent: true })
+      const response = await apiCall<DeleteResponse>(client => client.post(trainingEndpoints.envPresets.delete(item.id), approval.payload(item.id)), { silent: true })
       if (!current()) return
-      if (!response) throw new Error('Environment preset deletion response unavailable')
-      showSuccess(response.deleted ? t('training_core.envPresetList.messages.deleted', '环境预设已删除')
-        : t('training_core.envPresetList.messages.deleteSubmitted', '删除请求已提交'))
+      if (!approval.completed(item.id, response)) return
+      showSuccess(t('training_core.envPresetList.messages.deleted', '环境预设已删除'))
       await options.reload(item.id)
     } catch {
       if (current()) showError(t('training_core.envPresetList.messages.deleteFailed', '提交删除请求失败，请重试'))

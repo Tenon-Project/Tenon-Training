@@ -33,6 +33,19 @@ class Forbidden(TrainingCoreError):
     http_status = 403
 
 
+class ApprovalRejected(Forbidden):
+    code = 'training.approval_rejected'
+
+
+class ApprovalPending(TrainingCoreError):
+    code = 'training.approval_pending'
+    http_status = 202
+
+    def __init__(self, approval_id: str):
+        super().__init__('等待审批')
+        self.approval_id = approval_id
+
+
 class Conflict(TrainingCoreError):
     code = 'training.conflict'
     http_status = 409

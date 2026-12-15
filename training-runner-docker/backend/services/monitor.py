@@ -43,6 +43,115 @@ DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
 # 泛化的 nonzero_exit。
 LOG_TAIL_MAX_BYTES = 2048
 
+# 终态日志落盘失败的宽限秒数：宽限内不提交终态、逐 tick 重试，保证终态日志
+# 先于终态事件落盘；持续失败超过宽限才放行结算，避免确定性故障让任务永久
+# 停留在运行态并占住资源分配。
+TERMINAL_LOG_GRACE_SECONDS = 60
+
+# 运行时长上限看门狗：到期后先请求优雅终止，宽限内未退出再强制终止；强制终止后
+# 仍未观察到终态（节点失联或容器无法结束）时按超时失败结算，避免任务永久停留
+# 在运行态并占住资源分配。节点 docker 执行器不消费创建载荷里的 timeout_seconds，
+# 时限只在这里执行。
+RUNTIME_LIMIT_KILL_GRACE_SECONDS = 30
+RUNTIME_LIMIT_KILL_RETRY_SECONDS = 120
+RUNTIME_LIMIT_FAILURE_TYPE = "timeout"
+
+
+def _wait_for_terminal_logs(ctx: MonitorContext) -> bool:
+    """判断已进入终态的执行是否应继续等待日志落盘。
+
+    宽限内返回 True，调用方保持执行活跃并在下个 tick 重试；超过宽限返回
+    False 并记录告警，由调用方标记日志不完整后照常提交终态。
+
+    Args:
+        ctx: 当前执行的监控上下文，失败起点记录在其上并跨 tick 保留。
+
+    Returns:
+        是否应继续等待日志落盘而不提交终态。
+    """
+    now_ms = int(time.time() * 1000)
+    if ctx.terminal_log_failed_since_ms <= 0:
+        ctx.terminal_log_failed_since_ms = now_ms
+    if now_ms - ctx.terminal_log_failed_since_ms < TERMINAL_LOG_GRACE_SECONDS * 1000:
+        return True
+    Log.warning(
+        f"[training-runner-docker] terminal log persistence failed beyond grace "
+        f"job={ctx.job_id}: settling with incomplete logs"
+    )
+    return False
+
+
+def _runtime_limit_decision(ctx: MonitorContext, now_ms: int) -> str:
+    """按已持续时间决定本轮终止信号。"""
+    if ctx.timeout_seconds <= 0 or ctx.started_at_ms <= 0:
+        return "none"
+    if now_ms < ctx.started_at_ms + ctx.timeout_seconds * 1000:
+        return "none"
+    if ctx.runtime_limit_requested_ms <= 0:
+        ctx.runtime_limit_requested_ms = now_ms
+        return "term"
+    if ctx.runtime_kill_requested_ms > 0:
+        if now_ms - ctx.runtime_kill_requested_ms >= RUNTIME_LIMIT_KILL_RETRY_SECONDS * 1000:
+            ctx.runtime_kill_requested_ms = now_ms
+            return "kill"
+        return "none"
+    if now_ms - ctx.runtime_limit_requested_ms >= RUNTIME_LIMIT_KILL_GRACE_SECONDS * 1000:
+        ctx.runtime_kill_requested_ms = now_ms
+        return "kill"
+    return "none"
+
+
+def _request_termination(ctx: MonitorContext, deps: MonitorDeps, signal: str) -> bool:
+    """向执行发送终止信号；未接入终止能力或发送失败时返回 False，不中断轮询。"""
+    if deps.request_termination is None:
+        return False
+    try:
+        deps.request_termination(signal)
+    except Exception as exc:
+        Log.warning(
+            f"[training-runner-docker] runtime limit {signal} failed "
+            f"job={ctx.job_id}: {type(exc).__name__}"
+        )
+        return False
+    return True
+
+
+def _runtime_limit_reason(ctx: MonitorContext) -> str:
+    return f"任务超过运行时长上限（{ctx.timeout_seconds} 秒），已终止"
+
+
+def _apply_runtime_limit(
+    ctx: MonitorContext, deps: MonitorDeps, new_state: str,
+) -> tuple[str, bool]:
+    """执行运行时长上限看门狗并归一终态分类。
+
+    容器仍在运行时按时间推进终止请求；已观察到终态时，看门狗请求终止后的非零
+    退出归为超时失败。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖。
+        new_state: 解析容器状态得到的原始状态。
+
+    Returns:
+        (归一后的状态, 是否按超时终止)。
+    """
+    if new_state in (STATE_RUNNING, STATE_PAUSED):
+        action = _runtime_limit_decision(ctx, int(time.time() * 1000))
+        if action == "term":
+            _request_termination(ctx, deps, "TERM")
+        elif action == "kill":
+            _request_termination(ctx, deps, "KILL")
+        return new_state, False
+    timed_out = (
+        ctx.runtime_limit_requested_ms > 0
+        and new_state in TERMINAL_STATES and new_state != STATE_COMPLETED
+    )
+    if not timed_out or new_state == STATE_COMPLETED:
+        return new_state, False
+    # 超时终止属于失败而非取消：不能按 killed 上报，否则 Core 会落成「已取消」。
+    return STATE_FAILED, True
+
 
 def add_active_exec(handle_id: str) -> None:
     from . import state_cache
@@ -74,6 +183,8 @@ class MonitorDeps:
     clock: Callable[[], float] = time.monotonic
     # 审计写入（action_id, module, content）；缺失时状态转换不落审计。
     write_audit: Callable[[str, str, str], None] | None = None
+    # 运行时长上限到期后请求终止（"TERM" / "KILL"）；缺失时看门狗只结算不终止。
+    request_termination: Callable[[str], None] | None = None
 
 
 @dataclass
@@ -87,8 +198,16 @@ class MonitorContext:
     last_heartbeat_ts: float = 0.0
     stdout_offset_local: int = 0
     stderr_offset_local: int = 0
+    # 终态日志首次落盘失败的墙钟毫秒；0 表示未处于失败等待，跨 tick 经执行状态缓存保留。
+    terminal_log_failed_since_ms: int = 0
     # 最近一次 stats 归一后的资源用量，随心跳上报。
     last_resource: dict | None = None
+    # 运行时长上限（秒）；0 表示不限制。
+    timeout_seconds: int = 0
+    # 因超出运行时长上限首次请求终止、随后请求强制终止的墙钟毫秒；0 表示尚未发生。
+    # 两个时间点跨 tick 经执行状态缓存保留，Panel 重启后看门狗不从头计时。
+    runtime_limit_requested_ms: int = 0
+    runtime_kill_requested_ms: int = 0
 
 
 def poll_once(ctx: MonitorContext, deps: MonitorDeps,
@@ -110,6 +229,7 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         return outcome
 
     new_state, exit_code = _parse_inspect_state(inspect)
+    new_state, timed_out = _apply_runtime_limit(ctx, deps, new_state)
     outcome["state"] = new_state
     outcome["exit_code"] = exit_code
 
@@ -122,7 +242,9 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         Log.warning(f"[training-runner-docker] logs fetch failed for "
                     f"container={ctx.container_id}: {exc}")
         if new_state in TERMINAL_STATES:
-            return outcome
+            if _wait_for_terminal_logs(ctx):
+                return outcome
+            outcome["logs_incomplete"] = True
         logs = {}
 
     stdout_data = logs.get("stdout") or b""
@@ -138,10 +260,15 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         flush = deps.flush_terminal_buffers if new_state in TERMINAL_STATES and logs.get("has_more") is not True and deps.flush_terminal_buffers is not None else deps.maybe_flush_buffers
         flush_results = flush() or []
     except Exception as exc:
-        Log.warning(f"[training-runner-docker] log buffer flush failed: {exc}")
+        Log.warning(f"[training-runner-docker] log buffer flush failed job={ctx.job_id}: {type(exc).__name__}")
         if new_state in TERMINAL_STATES:
-            return outcome
+            if _wait_for_terminal_logs(ctx):
+                return outcome
+            outcome["logs_incomplete"] = True
         flush_results = []
+    else:
+        if new_state in TERMINAL_STATES and logs.get("has_more") is not True:
+            ctx.terminal_log_failed_since_ms = 0
     outcome["log_flush_results"] = list(flush_results)
     for r in flush_results:
         if r:
@@ -155,9 +282,14 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         if _emit_state_changed(ctx, deps, new_state, exit_code,
                 finished_at=_container_finished_at(inspect, ctx) if new_state in TERMINAL_STATES else 0,
                 stdout_tail=_log_tail_text(stdout_data) if new_state in TERMINAL_STATES else '',
-                stderr_tail=_log_tail_text(stderr_data) if new_state in TERMINAL_STATES else ''):
+                stderr_tail=_log_tail_text(stderr_data) if new_state in TERMINAL_STATES else '',
+                logs_incomplete=bool(outcome.get("logs_incomplete")),
+                failure_type=RUNTIME_LIMIT_FAILURE_TYPE if timed_out else '',
+                failure_reason=_runtime_limit_reason(ctx) if timed_out else ''):
             ctx.last_state = new_state
             outcome["terminal_committed"] = new_state in TERMINAL_STATES
+    if timed_out:
+        outcome["runtime_limit_enforced"] = True
 
     now = deps.clock()
     if (new_state == STATE_RUNNING
@@ -190,7 +322,9 @@ def _log_tail_text(data: bytes) -> str:
 
 def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps,
                         new_state: str, exit_code, *, finished_at: int | None = None,
-                        stdout_tail: str = '', stderr_tail: str = '') -> bool:
+                        stdout_tail: str = '', stderr_tail: str = '',
+                        logs_incomplete: bool = False, failure_type: str = '',
+                        failure_reason: str = '') -> bool:
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
@@ -210,6 +344,19 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps,
             payload["stdout_tail"] = stdout_tail
         if stderr_tail:
             payload["stderr_tail"] = stderr_tail
+        if logs_incomplete:
+            payload["logs_incomplete"] = True
+        if failure_type:
+            # 超时终止必须带明确的失败类型：既用于任务失败原因，也让时间线按
+            # timeout 而不是「异常退出」归因。error 与 failure_reason 同文，
+            # 保证队列条目的 last_error 与任务失败原因一致。
+            payload["failure_type"] = failure_type
+            payload["failure_reason"] = failure_reason
+            payload["error"] = failure_reason
+        elif new_state == STATE_FAILED:
+            payload["failure_type"] = "process_exit"
+            reason = (stderr_tail or stdout_tail).strip() or f"训练进程异常退出（退出码：{exit_code}）"
+            payload["failure_reason"] = reason[-1000:]
     try:
         deps.publish_event("runner.exec.state_changed", payload)
     except Exception as exc:
@@ -441,7 +588,12 @@ __all__ = [
     "remove_active_exec",
     "list_active_execs",
     "reset_registry",
+    "_apply_runtime_limit",
     "_parse_inspect_state",
+    "_runtime_limit_decision",
     "DEFAULT_POLL_INTERVAL_SECONDS",
     "DEFAULT_HEARTBEAT_INTERVAL_SECONDS",
+    "RUNTIME_LIMIT_KILL_GRACE_SECONDS",
+    "RUNTIME_LIMIT_KILL_RETRY_SECONDS",
+    "RUNTIME_LIMIT_FAILURE_TYPE",
 ]

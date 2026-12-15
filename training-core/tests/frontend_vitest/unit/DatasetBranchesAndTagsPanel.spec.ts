@@ -73,7 +73,7 @@ describe('数据集分支/标签删除（E39：审批门控 pending 不得谎报
     await flushPromises()
     expect(ctx.post).toHaveBeenCalledTimes(1)
     expect(ctx.post).toHaveBeenCalledWith(
-      expect.stringContaining(`/datasets/${DATASET_ID}/branches/${BRANCH_ID}/delete`),
+      expect.stringContaining(`/datasets/${DATASET_ID}/branches/${BRANCH_ID}/delete`), {},
     )
     const calls = ctx.notify.mock.calls as unknown as Array<[string, string]>
     expect(calls.at(-1)?.[0]).toContain('审批')
@@ -123,12 +123,24 @@ describe('数据集分支/标签删除（E39：审批门控 pending 不得谎报
     await deleteButton(ctx.wrapper, 'release-1').trigger('click')
     await flushPromises()
     expect(ctx.post).toHaveBeenCalledWith(
-      expect.stringContaining(`/datasets/${DATASET_ID}/tags/${TAG_ID}/delete`),
+      expect.stringContaining(`/datasets/${DATASET_ID}/tags/${TAG_ID}/delete`), {},
     )
     const calls = ctx.notify.mock.calls as unknown as Array<[string, string]>
     expect(calls.at(-1)?.[1]).toBe('warning')
     expect(calls.some(call => call[0].includes('已删除'))).toBe(false)
     ctx.wrapper.unmount()
+  })
+
+  it.each(['exp-a', 'release-1'])('离开数据集后不执行尚未确认的删除 %s', async row => {
+    const ctx = await render({ deleted: true })
+    let approve!: (value: boolean) => void
+    ctx.confirm.mockImplementationOnce(() => new Promise<boolean>(resolve => { approve = resolve }))
+    await deleteButton(ctx.wrapper, row).trigger('click')
+    await flushPromises()
+    ctx.wrapper.unmount()
+    approve(true)
+    await flushPromises()
+    expect(ctx.post).not.toHaveBeenCalled()
   })
 
   it('确认对话框取消时不发起删除请求', async () => {

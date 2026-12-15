@@ -12,7 +12,10 @@
       <td class="job-result-table__mono checkpoint-step-cell">{{ item.step }}</td>
       <td class="job-result-table__mono">{{ item.metric_name || t('training_core.common.empty') }} <span v-if="item.metric_value !== null && item.metric_value !== undefined && item.metric_value !== ''">= {{ item.metric_value }}</span></td>
       <td>{{ retentionPolicyLabel(item.retention_policy) }}</td>
-      <td class="job-result-table__mono">{{ objectName(item.artifact?.object_key) }}</td>
+      <td class="job-result-table__mono" :title="checkpointObjectTitle(item.artifact)">
+        <div>{{ checkpointObjectLabel(item.artifact) }}</div>
+        <div v-if="checkpointObjectHash(item.artifact)" class="text-caption text-medium-emphasis">{{ checkpointObjectHash(item.artifact) }}</div>
+      </td>
       <td>
         <div class="checkpoint-cell__trailing">
           <div v-if="item.is_latest || item.is_best" class="checkpoint-markers">
@@ -36,7 +39,7 @@ import { useJobResultPresentation } from '../composables/useJobResultPresentatio
 import type { JobCheckpointItem } from '../types/jobResults.ts'
 defineProps<{ items: readonly JobCheckpointItem[]; canWrite: boolean; busy: boolean; downloadingId: string; markingId: string }>()
 const emit = defineEmits<{ download: [id: string]; mark: [id: string, kind: 'latest' | 'best'] }>()
-const { t, objectName, retentionPolicyLabel } = useJobResultPresentation()
+const { t, checkpointObjectLabel, checkpointObjectHash, checkpointObjectTitle, retentionPolicyLabel } = useJobResultPresentation()
 </script>
 
 <style scoped>

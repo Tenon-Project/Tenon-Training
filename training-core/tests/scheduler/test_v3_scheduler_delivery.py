@@ -169,6 +169,27 @@ def _committed_ensure_result(
     return result
 
 
+def test_invalid_entrypoint_closes_queue_before_runner() -> None:
+    from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+
+    _, repository, _, outcome, batch = _prepared_batch()
+    calls = []
+
+    def build(_intent):
+        raise ValueError("entrypoint 无效")
+
+    deliver_prepared_single_entries(
+        batch, repository, build_envelope=build,
+        deliver_core=lambda name, payload: calls.append((name, payload)),
+        deliver_runner=lambda *_: pytest.fail("invalid job must not launch"),
+    )
+    assert [name for name, _ in calls] == ["training.job.update_state", "training.budget.settle"]
+    assert calls[0][1]["new_state"] == "failed"
+    assert calls[1][1]["actual_gpu_hours"] == "0"
+    assert repository.get_queue_entry_by_job(outcome.job_id).state == "done"
+    assert not any(row.job_id == outcome.job_id for row in repository.list_active_gpu_allocations(limit=50))
+
+
 def test_v3_delivery_coordinates_core_ensure_runner_commit_before_ack() -> None:
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
 
@@ -454,14 +475,25 @@ def test_v3_delivery_compensated_releases_gpu_reservation() -> None:
     )
 
 
+@pytest.mark.parametrize(("error_type", "expected_type", "diagnosis"), [
+    ("", "dispatch_retry_exhausted", "达到重试上限"),
+    ("RunnerIsolationAccountUnavailableError", "isolation_account_unavailable", "隔离账户"),
+    ("RunnerEntrypointMissingError", "entrypoint_missing", "FileNotFoundError：训练入口文件不存在"),
+    ("RunnerLaunchArgumentError", "launch_argument_invalid", "训练启动参数无效"),
+    ("RunnerDispatchValidationError", "launch_argument_invalid", "训练启动参数无效"),
+    ("RunnerQuotaConflictError", "disk_quota_conflict", "保留原配额"),
+    ("RunnerQuotaUnavailableError", "disk_quota_unavailable", "无法挂载磁盘配额卷"),
+    ("RunnerDependencyMissingError", "dependency_missing", "依赖缺失"),
+])
 def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error_type: str, expected_type: str, diagnosis: str,
 ) -> None:
     from backend.scheduler.services import scheduler_delivery_v3
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
     from src.plugin_sdk.runner_dispatch import RunnerDispatchCompensatedError
 
-    monkeypatch.setattr(scheduler_delivery_v3, "_COMPENSATED_RETRY_LIMIT", 1)
+    if expected_type == "dispatch_retry_exhausted":
+        monkeypatch.setattr(scheduler_delivery_v3, "_COMPENSATED_RETRY_LIMIT", 1)
     host, repository, _candidate, outcome, batch = _prepared_batch()
     calls: list[tuple[str, dict[str, object]]] = []
 
@@ -475,6 +507,12 @@ def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     adapter = SchedulerHostAdapterV3(host, repository, call_training_core=call_training_core)
 
     def deliver_runner(*_args):
+        if error_type:
+            from src.apps.plugin.core.sandbox import PluginExecutionError
+            raise PluginExecutionError(
+                "training-runner-venv", "runner could not start",
+                error_type=error_type,
+            )
         raise RunnerDispatchCompensatedError("runner could not start")
 
     result = scheduler_delivery_v3.deliver_prepared_single_entries(
@@ -489,14 +527,15 @@ def test_v3_delivery_exhausted_compensation_fails_job_and_completes_queue(
     assert result.items[0].status == "compensated"
     assert queue_entry is not None
     assert queue_entry.state == "done"
-    assert "达到重试上限" in queue_entry.last_error
+    assert diagnosis in queue_entry.last_error
     assert "runner could not start" not in queue_entry.last_error
     assert [item for item in repository.list_active_gpu_allocations(limit=50)
             if item.job_id == outcome.job_id] == []
     state_call = next(payload for name, payload in calls if name == "training.job.update_state")
     settlement_call = next(payload for name, payload in calls if name == "training.budget.settle")
     assert state_call["new_state"] == "failed"
-    assert state_call["failure_type"] == "dispatch_retry_exhausted"
+    assert state_call["failure_type"] == expected_type
+    assert state_call["failure_reason"] == queue_entry.last_error
     assert settlement_call["outcome"] == "failed"
     assert settlement_call["actual_gpu_hours"] == "0"
 

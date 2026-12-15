@@ -33,6 +33,9 @@ def create_study(request: HttpRequest, project_id) -> JsonResponse:
                      'max_total_gpu_hours', 'search_space', 'job_template',
                      'asha_num_rungs', 'asha_divisor', 'asha_rung_interval'),
         )
+        if isinstance(body.get('job_template'), dict) and 'code_snapshot_id' in body['job_template']:
+            from ..exceptions import UnknownFieldError
+            raise UnknownFieldError({'job_template.code_snapshot_id'})
         return H.json_response(
             hpo.create_study(
                 actor, str(project_id),

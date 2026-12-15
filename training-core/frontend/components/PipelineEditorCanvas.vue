@@ -177,8 +177,6 @@ function isStepConfigured(step: PipelineStep): boolean {
   return Boolean(
     typeof jobSpec.env_preset_version_id === 'string'
     && jobSpec.env_preset_version_id
-    && typeof jobSpec.code_snapshot_id === 'string'
-    && jobSpec.code_snapshot_id
     && typeof jobSpec.entrypoint === 'string'
     && jobSpec.entrypoint
     && gpu

@@ -78,7 +78,7 @@
               variant="text"
               color="error"
               icon="mdi-delete-outline"
-              :disabled="branch.id === defaultBranchId || branch.name === 'main' || busyBranchId === branch.id"
+              :disabled="branch.id === defaultBranchId || branch.name === 'main' || branch.is_locked || !!busyBranchId"
               :title="t('training_core.datasetList.actions.delete', '删除')"
               @click="removeBranch(branch)"
             />
@@ -146,7 +146,7 @@
               variant="text"
               color="error"
               icon="mdi-delete-outline"
-              :disabled="busyTagId === tag.id"
+              :disabled="tag.is_locked || !!busyTagId"
               :title="t('training_core.datasetList.actions.delete', '删除')"
               @click="removeTag(tag)"
             />
@@ -269,7 +269,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref } from 'vue'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
@@ -297,6 +297,9 @@ interface VersionRow {
   version: string
 }
 
+import { useDeleteApproval } from '../composables/useDeleteApproval.ts'
+
+const approval = useDeleteApproval()
 interface DeleteResult {
   deleted?: boolean
   state?: string
@@ -323,7 +326,7 @@ const emit = defineEmits<{
   'browse-version': [versionId: string]
 }>()
 
-const { apiCall, confirm, showSuccess, showWarning } = useTrainingApi()
+const { apiCall, confirm, showSuccess } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 const branchDialog = ref(false)
@@ -332,6 +335,8 @@ const creatingBranch = ref(false)
 const creatingTag = ref(false)
 const busyBranchId = ref('')
 const busyTagId = ref('')
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
 
 const branchForm = reactive({ name: '', parentVersionId: '' })
 const tagForm = reactive({ name: '', versionId: '', message: '', isLocked: false })
@@ -389,19 +394,19 @@ async function toggleLockBranch(branch: BranchRow): Promise<void> {
 }
 
 async function removeBranch(branch: BranchRow): Promise<void> {
-  const accepted = await confirm(
-    t('training_core.datasetDetail.refs.deleteBranchTitle', '删除分支'),
-    t('training_core.datasetDetail.refs.deleteBranchConfirm', '确认删除分支 “{name}”？不可恢复，版本事实本身保留。', { name: branch.name }),
-    'warning',
-  )
-  if (!accepted) return
+  if (!props.canAdmin || busyBranchId.value || branch.is_locked) return
+  const datasetId = props.datasetId
   busyBranchId.value = branch.id
   try {
-    const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteBranch(props.datasetId, branch.id)))
-    if (result && result.deleted === false) {
-      showWarning(t('training_core.datasetDetail.refs.deletePendingApproval', '删除已提交审批，批准后将自动执行。'))
-      return
-    }
+    const accepted = await confirm(
+      t('training_core.datasetDetail.refs.deleteBranchTitle', '删除分支'),
+      t('training_core.datasetDetail.refs.deleteBranchConfirm', '确认删除分支 “{name}”？不可恢复，版本事实本身保留。', { name: branch.name }),
+      'warning',
+    )
+    if (!accepted || disposed || datasetId !== props.datasetId || !props.canAdmin
+      || !props.branches.some(item => item.id === branch.id && !item.is_locked)) return
+    const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteBranch(props.datasetId, branch.id), approval.payload('Branch:' + branch.id)))
+    if (disposed || datasetId !== props.datasetId || !approval.completed('Branch:' + branch.id, result)) return
     showSuccess(t('training_core.datasetDetail.refs.branchDeleted', '分支已删除'))
     emit('changed')
   } finally {
@@ -428,19 +433,19 @@ async function submitCreateTag(): Promise<void> {
 }
 
 async function removeTag(tag: TagRow): Promise<void> {
-  const accepted = await confirm(
-    t('training_core.datasetDetail.refs.deleteTagTitle', '删除标签'),
-    t('training_core.datasetDetail.refs.deleteTagConfirm', '确认删除标签 “{name}”？', { name: tag.name }),
-    'warning',
-  )
-  if (!accepted) return
+  if (!props.canAdmin || busyTagId.value || tag.is_locked) return
+  const datasetId = props.datasetId
   busyTagId.value = tag.id
   try {
-    const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteTag(props.datasetId, tag.id)))
-    if (result && result.deleted === false) {
-      showWarning(t('training_core.datasetDetail.refs.deletePendingApproval', '删除已提交审批，批准后将自动执行。'))
-      return
-    }
+    const accepted = await confirm(
+      t('training_core.datasetDetail.refs.deleteTagTitle', '删除标签'),
+      t('training_core.datasetDetail.refs.deleteTagConfirm', '确认删除标签 “{name}”？', { name: tag.name }),
+      'warning',
+    )
+    if (!accepted || disposed || datasetId !== props.datasetId || !props.canAdmin
+      || !props.tags.some(item => item.id === tag.id && !item.is_locked)) return
+    const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteTag(props.datasetId, tag.id), approval.payload('Tag:' + tag.id)))
+    if (disposed || datasetId !== props.datasetId || !approval.completed('Tag:' + tag.id, result)) return
     showSuccess(t('training_core.datasetDetail.refs.tagDeleted', '标签已删除'))
     emit('changed')
   } finally {

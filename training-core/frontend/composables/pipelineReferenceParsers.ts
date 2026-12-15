@@ -1,5 +1,5 @@
 import type { ClusterCapacitySnapshot } from '../types/jobResources.ts'
-import { parseCodeSnapshotList, parseTrainingSecretList, type CodeSnapshot, type TrainingSecret } from './codeDeliveryParsers.ts'
+import { parseTrainingSecretList, type TrainingSecret } from './codeDeliveryParsers.ts'
 
 export interface PipelineEditorOption {
   id: string
@@ -97,15 +97,7 @@ export function parsePipelineDatasetVersionList(value: unknown, dataset: Pipelin
     const version = String(item.version ?? '').trim()
     return { id, label: `${dataset.label} / ${version || '—'}` }
   })
-}
 
-export function parsePipelineCodeSnapshotList(value: unknown): PipelineEditorOption[] {
-  return parseCodeSnapshotList(value)
-    .filter((snapshot: CodeSnapshot) => snapshot.status === 'ready')
-    .map(snapshot => ({
-      id: snapshot.id,
-      label: `${snapshot.source_kind === 'git' ? 'Git' : '上传'} / ${snapshot.ref || 'Ready'}`,
-    }))
 }
 
 export function parsePipelineSecretList(value: unknown): PipelineEditorOption[] {
@@ -118,9 +110,13 @@ export function parsePipelineCapacity(value: unknown): ClusterCapacitySnapshot {
   const item = asRecord(value, 'GPU 容量')
   const allowed = new Set([
     'total_gpus_by_vendor', 'free_gpus_by_vendor', 'total_gpus', 'free_gpus_total',
-    'max_free_gpus_per_node', 'by_node',
+    'max_free_gpus_per_node', 'by_node', 'cpu_nodes',
   ])
-  if (Object.keys(item).some(key => !allowed.has(key))) throw new Error('GPU 容量包含未知字段')
+  const unknown = Object.keys(item).filter(key => !allowed.has(key))
+  if (unknown.length > 0) {
+    // 后端契约漂移不应导致编辑器 GPU 选项不可用：告警并忽略
+    console.warn(`[pipeline] GPU 容量包含未知字段，已忽略: ${unknown.join(', ')}`)
+  }
   const parseNumberMap = (raw: unknown): Record<string, number> => {
     const record = asRecord(raw, 'GPU 厂商容量')
     const result: Record<string, number> = {}
@@ -136,6 +132,7 @@ export function parsePipelineCapacity(value: unknown): ClusterCapacitySnapshot {
     free_gpus_by_vendor: parseNumberMap(item.free_gpus_by_vendor),
     total_gpus: typeof item.total_gpus === 'number' ? item.total_gpus : 0,
     free_gpus_total: typeof item.free_gpus_total === 'number' ? item.free_gpus_total : 0,
+    cpu_nodes: typeof item.cpu_nodes === 'number' ? item.cpu_nodes : undefined,
     by_node: [],
   }
 }

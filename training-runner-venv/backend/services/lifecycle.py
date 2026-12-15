@@ -31,13 +31,29 @@ DEFAULT_DISPATCH_POLL_INTERVAL_SECONDS = 0.5
 # 节点侧的 prepare 允许 `venv -m venv` 与 pip install 分别跑到 600s / 1800s；
 # Panel 侧统一用 30s 等待会让首次（无缓存）prepare 几乎必然超时，进而补偿成
 # 可重试失败、下一轮重建 venv —— 甚至与仍在节点上运行的 pip 争抢同一临时目录。
-# launch 只需等容器/进程创建，保持短超时以便尽早发现「未启动」。
 _DISPATCH_TIMEOUT_BY_ACTION = {
-    NODE_VENV_PREPARE: 1900,
-    NODE_VENV_LAUNCH: DEFAULT_DISPATCH_TIMEOUT_SECONDS,
+    NODE_VENV_PREPARE: 2500,
+    NODE_VENV_LAUNCH: 600,
+    NODE_VENV_CLEANUP: 600,
+    NODE_VENV_COLLECT: 600,
 }
 SECRET_REDACTED_VALUE = "[REDACTED_SECRET]"
 _RUNTIME_LAUNCH_SPECS: dict[str, dict] = {}
+_TRANSPORT_LEVEL_VENV_CODES = frozenset({
+    "NODE_DISCONNECTED",
+    "TOO_MANY_PENDING_REQUESTS",
+    "NODE_OFFLINE",
+})
+_TRANSPORT_LEVEL_FAILURE_MARKERS = (
+    "节点断开",
+    "节点已断开",
+    "连接中断",
+    "请求过多",
+    "timeout",
+    "timed out",
+    "connection reset",
+    "broken pipe",
+)
 
 
 @dataclass
@@ -265,6 +281,8 @@ def do_launch(
         "job_id": job_id,
         "project_id": project_id,
         "started_at_ms": started_at_ms,
+        # 运行时长上限由 monitor 看门狗执行并跨重启保留，节点侧的时限只是第一道。
+        "timeout_seconds": _nonnegative_int(spec_payload.get("timeout_seconds")),
         "actor_context": actor,
         "last_known_state": "running",
         "collect_artifacts": spec_payload.get("collect_artifacts") is True,
@@ -287,7 +305,7 @@ def do_launch(
                 node_uuid,
                 NODE_VENV_CLEANUP,
                 {
-                    "request_id": exec_handle_id,
+                    "request_id": str(uuid.uuid4()),
                     "job_id": job_id,
                     "retain_artifacts": False,
                 },
@@ -454,7 +472,7 @@ def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
 
     actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
     payload = {
-        "request_id": exec_handle_id,
+        "request_id": str(uuid.uuid4()),
         "job_id": str(exec_state.get("job_id") or ""),
         "pid": _pid_value(str(exec_state.get("process_id") or "")),
         "signal": SIGNAL_TO_NODE_SIGNAL[signal],
@@ -493,7 +511,7 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
 
     actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
     payload = {
-        "request_id": exec_handle_id,
+        "request_id": str(uuid.uuid4()),
         "job_id": str(exec_state.get("job_id") or ""),
         "pid": _pid_value(str(exec_state.get("process_id") or "")),
     }
@@ -626,7 +644,7 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
                 )
 
     payload = {
-        "request_id": exec_handle_id,
+        "request_id": str(uuid.uuid4()),
         "job_id": str(exec_state.get("job_id") or ""),
         "retain_artifacts": bool(retain_artifacts),
     }
@@ -707,7 +725,7 @@ def do_replay_cleanup(
                 )
 
     cleanup_payload = {
-        "request_id": exec_handle_id or f"cleanup-replay:{job_id}",
+        "request_id": str(uuid.uuid4()),
         "job_id": job_id,
         "retain_artifacts": retain_artifacts,
     }
@@ -766,6 +784,67 @@ def _payload_bool(payload: Mapping[str, object], key: str) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_transport_level_venv_failure(result: dict, payload_result: object) -> bool:
+    """判断节点回包失败是否属于传输级不确定故障。"""
+    candidates: list[dict] = []
+    if isinstance(result, dict):
+        candidates.append(result)
+    if isinstance(payload_result, dict):
+        candidates.append(payload_result)
+        nested = payload_result.get("result")
+        if isinstance(nested, dict):
+            candidates.append(nested)
+    for item in candidates:
+        code = item.get("code")
+        if isinstance(code, str) and code.strip().upper() in _TRANSPORT_LEVEL_VENV_CODES:
+            return True
+    message = " ".join(
+        str(item.get(key) or "")
+        for item in candidates
+        for key in ("message", "error")
+    ).lower()
+    return any(marker in message for marker in _TRANSPORT_LEVEL_FAILURE_MARKERS)
+
+
+def _extract_nested_rejection_message(payload_result: object) -> str | None:
+    """解包 RPC 响应与内层节点动作结果中的确定性拒绝（ok=False）。"""
+    if not isinstance(payload_result, dict):
+        return None
+    if payload_result.get("ok") is False:
+        return str(
+            payload_result.get("message")
+            or payload_result.get("error")
+            or payload_result
+        )
+    for key in ("result", "data"):
+        nested = payload_result.get(key)
+        if isinstance(nested, dict) and nested is not payload_result and nested.get("ok") is False:
+            return str(
+                nested.get("message")
+                or nested.get("error")
+                or payload_result.get("error")
+                or payload_result.get("message")
+                or nested
+            )
+    return None
+
+
+def _extract_failed_reason(result: dict, payload_result: object) -> str:
+    """从失败的节点操作结果中提取最具诊断性的错误说明。"""
+    if isinstance(result, dict) and result.get("error"):
+        return str(result["error"])
+    if isinstance(payload_result, dict):
+        for key in ("error", "message"):
+            if payload_result.get(key):
+                return str(payload_result[key])
+        nested = payload_result.get("result")
+        if isinstance(nested, dict):
+            for key in ("message", "error"):
+                if nested.get(key):
+                    return str(nested[key])
+    return str(result)
+
+
 def _dispatch_and_wait(
     deps: LifecycleDeps,
     actor: dict,
@@ -804,6 +883,10 @@ def _dispatch_and_wait(
     immediate = _coerce_mapping(dispatched)
     request_id = str(immediate.get("request_id") or immediate.get("handle_id") or "").strip()
     if not request_id:
+        rejected = _extract_nested_rejection_message(immediate) if action != NODE_VENV_PROBE else None
+        if immediate.get("status") == "failed" or rejected is not None:
+            reason = rejected or immediate.get("error") or immediate.get("message") or "节点拒绝执行"
+            raise _VenvDispatchRejectedError(f"{action} failed: {reason}")
         return immediate
     wait_seconds = _DISPATCH_TIMEOUT_BY_ACTION.get(
         action, deps.dispatch_timeout_seconds
@@ -819,19 +902,26 @@ def _dispatch_and_wait(
                     or immediate.get("result")
                     or {}
                 )
-                if (
-                    action != NODE_VENV_PROBE
-                    and isinstance(payload_result, dict)
-                    and payload_result.get("ok") is False
-                ):
-                    raise _VenvDispatchRejectedError(
-                        f"{action} failed: "
-                        f"{payload_result.get('message') or payload_result}"
-                    )
+                if action != NODE_VENV_PROBE:
+                    rejected = _extract_nested_rejection_message(payload_result)
+                    if rejected is not None:
+                        if uncertain_after_dispatch_attempt and _is_transport_level_venv_failure(result, payload_result):
+                            raise VenvDispatchUncertainError(
+                                f"{action} 传输级失败: {rejected}"
+                            )
+                        raise _VenvDispatchRejectedError(
+                            f"{action} failed: {rejected}"
+                        )
                 return payload_result if isinstance(payload_result, dict) else {}
             if status == "failed":
+                payload_result = result.get("result")
+                reason = _extract_failed_reason(result, payload_result)
+                if uncertain_after_dispatch_attempt and _is_transport_level_venv_failure(result, payload_result):
+                    raise VenvDispatchUncertainError(
+                        f"{action} 传输级失败: {reason}"
+                    )
                 raise _VenvDispatchRejectedError(
-                    f"{action} failed: {result.get('error') or result}"
+                    f"{action} failed: {reason}"
                 )
             if status not in ("pending", "running", ""):
                 raise VenvDispatchError(
@@ -1021,6 +1111,13 @@ def _as_bytes(value) -> bytes:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _nonnegative_int(value: object) -> int:
+    """把输入归一为非负整数，非法时返回 0（表示不限制）。"""
+    if type(value) is int and value >= 0:
+        return value
+    return 0
 
 
 __all__ = [

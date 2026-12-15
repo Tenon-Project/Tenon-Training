@@ -87,6 +87,26 @@ def test_user_sm_prefix_override_rejected():
     assert ("OK", "1") in spec.env
 
 
+def test_hpo_params_reach_process_and_join_env_allowlist():
+    """调参超参数须进入运行环境并出现在允许列表里，其它 SM_ 变量仍被丢弃。"""
+    from backend.services.venv_spec import build_venv_run_spec
+    env_spec = dict(make_job_spec().env_preset_version_spec)
+    env_spec["isolation"] = {"env_allowlist": ["DATA_DIR"]}
+    job = make_job_spec(
+        env_preset_version_spec=env_spec,
+        env_vars=(("SM_HPO_PARAM_LR", "0.01"), ("SM_HPO_PARAM_BATCH_SIZE", "32"), ("SM_OTHER", "bad")),
+    )
+    spec = build_venv_run_spec(job, make_allocation())
+    assert ("SM_HPO_PARAM_LR", "0.01") in spec.env
+    assert ("SM_HPO_PARAM_BATCH_SIZE", "32") in spec.env
+    assert ("SM_OTHER", "bad") not in spec.env
+    allowlist = spec.isolation.env_allowlist
+    assert "SM_HPO_PARAM_LR" in allowlist
+    assert "SM_HPO_PARAM_BATCH_SIZE" in allowlist
+    assert "DATA_DIR" in allowlist
+    assert "SM_OTHER" not in allowlist
+
+
 def test_internal_tracking_system_env_allowed():
     from backend.services.venv_spec import (
         ENV_RUN_ID_KEY,

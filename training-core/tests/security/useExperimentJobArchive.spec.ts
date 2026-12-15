@@ -27,7 +27,7 @@ describe('实验任务归档确认和作用域', () => {
     const first = ctx.operation.archiveSelectedJob()
     await ctx.operation.archiveSelectedJob()
     expect(ctx.post).toHaveBeenCalledTimes(1)
-    expect(ctx.post).toHaveBeenCalledWith(expect.stringContaining(job.id), {})
+    expect(ctx.post).toHaveBeenCalledWith(expect.stringContaining(job.id), {}, expect.objectContaining({ suppressErrorToast: true }))
     request.resolve({ ...job, archived_at: '2026-10-10T11:00:00Z' })
     await first
     expect(ctx.operation.archiveDialog.value).toBe(false)

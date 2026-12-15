@@ -9,7 +9,7 @@ describe('Dataset detail version commit',()=>{
     await router.push('/datasets/d?projectId=p')
     const get=vi.fn(async(url:string)=>url.endsWith('/datasets/d')?{id:'d',project_id:'p',name:'Images',archived:false}:{list:[],maxPage:0,currentPage:1})
     const wrapper=mount(DatasetDetail,{global:{plugins:[router],provide:{httpClient:{get},pluginFrontendHost:{hasPermission:()=>true}},stubs:{
-      VContainer:{template:'<main><slot /></main>'},VBtn:{template:'<button><slot /></button>'},VCard:{template:'<section><slot /></section>'},VIcon:true,VSpacer:true,VAlert:true,VProgressCircular:true,VAvatar:{template:'<div><slot /></div>'},VTooltip:{template:'<div class="v-tooltip-stub"><slot name="activator" :props="{}" /><slot /></div>'},
+      VContainer:{template:'<main><slot /></main>'},VBtn:{template:'<button><slot /></button>'},VCard:{template:'<section><slot /></section>'},VIcon:true,VSpacer:true,VAlert:true,VProgressCircular:true,VSkeletonLoader:true,VAvatar:{template:'<div><slot /></div>'},VTooltip:{template:'<div class="v-tooltip-stub"><slot name="activator" :props="{}" /><slot /></div>'},
       VTabs:{template:'<nav><slot /></nav>'},VTab:{template:'<span><slot /></span>'},VMenu:true,VList:true,VListItem:true,
       VWindow:{template:'<div><slot /></div>'},VWindowItem:{template:'<div><slot /></div>'},
       VRow:{template:'<div><slot /></div>'},VCol:{template:'<div><slot /></div>'},VSelect:true,

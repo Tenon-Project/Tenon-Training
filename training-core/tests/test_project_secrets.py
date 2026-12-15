@@ -184,6 +184,36 @@ def test_submit_with_secret_refs_stores_only_names_and_rejects_sensitive_env(mon
 
 
 @pytest.mark.django_db(transaction=True)
+def test_secret_binding_cannot_target_platform_env_namespace(monkeypatch):
+    """Secret 不得绑定到平台 SM_ 命名空间的环境变量，否则取值时会被 Runner 丢弃。"""
+    _host, secrets = _bind_secret_host(monkeypatch)
+    F.make_user_pool(user_id=5, total=None)
+    project = F.make_project(owner_user_id=5, pool_total='100')
+    exp = F.make_experiment(project_id=project.id)
+    env = F.make_env_preset_version(project_id=project.id)
+    runtime_ref = secrets.create_runtime_secret(
+        project_id=str(project.id),
+        name='runtime-credential',
+        value='runtime-password',
+        expires_at=None,
+        actor_user_id=5,
+    )
+    spec = F.make_job_spec(project_id=project.id, experiment_id=exp.id, env_version_id=env.id)
+
+    from backend.exceptions import ValidationError
+    from backend.services.submission import SubmissionService
+    for env_name in ('SM_TRACKING_URI', 'SM_WORKSPACE_ROOT', 'SM_HPO_PARAM_LR'):
+        with pytest.raises(ValidationError, match='系统保留前缀') as error:
+            SubmissionService.submit(F.actor(5), replace(
+                spec, secret_bindings=({'env_name': env_name, 'secret_ref': runtime_ref},),
+            ))
+        assert env_name in str(error.value)
+        assert 'runtime-password' not in str(error.value)
+
+    assert not F.get_model('TrainingJob').objects.filter(experiment_id=exp.id).exists()
+
+
+@pytest.mark.django_db(transaction=True)
 def test_submit_rejects_missing_secret_refs(monkeypatch):
     _bind_secret_host(monkeypatch)
     F.make_user_pool(user_id=4, total=None)

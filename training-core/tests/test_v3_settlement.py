@@ -99,6 +99,19 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         writable_fields=("aggregate_id", "project_id", "event_type", "payload_json", "published"),
         filters={"aggregate_id": ("eq",), "event_type": ("in",)},
         version_field="version", idempotency_field="idempotency_key",
+    ).declare_model(
+        "TrackingRun",
+        fields={
+            "id": "uuid", "job_id": "uuid", "status": "str",
+            "ended_at": "datetime", "created_at": "datetime",
+            "version": "int", "idempotency_key": "str",
+        },
+        operations=("list", "update"),
+        readable_fields=("job_id", "status", "ended_at", "version"),
+        writable_fields=("job_id", "status", "ended_at"),
+        filters={"job_id": ("eq",)},
+        ordering=("created_at", "id"),
+        version_field="version", idempotency_field="idempotency_key",
     )
 
 

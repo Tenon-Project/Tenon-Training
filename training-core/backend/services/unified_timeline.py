@@ -427,6 +427,7 @@ def materialize_unified_timeline_from_outbox(
                 payload.get('summary')
                 or payload.get('error_summary')
                 or payload.get('error_message')
+                or (payload.get('failure_reason') if payload.get('new_state') == 'failed' else '')
                 or ''
             )[:1000],
             payload=payload,

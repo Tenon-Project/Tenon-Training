@@ -31,6 +31,10 @@
           :loading="runsLoading"
           @update:model-value="updateRuns"
         />
+        <v-btn v-if="hasMoreRuns || runsError" variant="text" size="small" :loading="runsLoading"
+          :disabled="generating" data-test="report-load-runs" @click="emit('loadRuns')">
+          {{ runsError ? t('training_core.common.actions.retry') : t('training_core.reports.moreRuns') }}
+        </v-btn>
         <v-text-field
           :model-value="form.metric_names_text"
           :label="t('training_core.reports.formMetricNames')"
@@ -79,12 +83,14 @@ const props = defineProps<{
   generateError: string
   runsError: string
   runsLoading: boolean
+  hasMoreRuns: boolean
 }>()
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   'update:form': [value: ReportGenerateForm]
   'update:selectedRunIds': [value: string[]]
   submit: []
+  loadRuns: []
 }>()
 const { t } = useTrainingI18n()
 

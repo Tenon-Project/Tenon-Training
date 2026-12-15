@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+from src.util.logger import Log
+
 
 STATUS_APPROVED = 'approved'
 STATUS_DENIED = 'denied'
@@ -137,7 +139,11 @@ def request_approval(
         return DecisionResult(status=STATUS_UNAVAILABLE, approval_id='', reason=str(exc))
 
     approval_id = str(raw.approval_id or '')
-    status = _normalize_status(raw.status)
+    status = (
+        STATUS_EXPIRED
+        if raw.source_status in {'expired', 'cancelled'} and operation.startswith('training.delete.')
+        else _normalize_status(raw.status)
+    )
 
     if status in _TERMINAL_STATUSES:
         return DecisionResult(status=status, approval_id=approval_id, reason=raw.resolution_note or raw.reason, raw=None)
@@ -171,6 +177,7 @@ def get_decision(approval_id: str) -> DecisionResult:
         from src.plugin_sdk.services.business_approval import status as approval_status
         raw = approval_status(str(approval_id))
     except Exception as exc:
+        Log.warning(f'[training-core] approval_gate: get_decision raised approval_id={approval_id}: {exc}')
         return DecisionResult(status=STATUS_UNAVAILABLE, approval_id=str(approval_id), reason=str(exc))
     status = _normalize_status(raw.status)
     return DecisionResult(status=status, approval_id=str(approval_id), reason=raw.resolution_note or raw.reason, raw=raw)

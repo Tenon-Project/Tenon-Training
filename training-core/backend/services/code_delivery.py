@@ -335,10 +335,13 @@ def repository_catalog(actor: ActorContext, *, project_id: str) -> dict[str, obj
 
     repositories = list_repositories(actor, project_id=project_id)
     failed = any(row['status'] == 'provisioning_failed' for row in repositories)
+    operation = ManagedRepositoryRepository(_data()).by_project(project_id) if not repositories or failed else None
     if not repositories:
-        operation = ManagedRepositoryRepository(_data()).by_project(project_id)
         failed = operation is not None and operation.state == 'failed'
-    return {'list': repositories, 'provisioning_failed': failed}
+    return {
+        'list': repositories, 'provisioning_failed': failed,
+        'code_platform_unavailable': failed and operation is not None and operation.error_code == 'provider_unavailable',
+    }
 
 
 def _require_snapshot_membership(actor: ActorContext, project_id: str) -> None:
@@ -367,9 +370,7 @@ def ensure_snapshot_for_commit(
 ) -> dict[str, object]:
     """确保某个提交已有可用镜像，没有则创建并排队物化。
 
-    训练提交页选择「分支 + 提交」后调用本函数：用户不需要先去代码页手工
-    发布镜像。同一提交只物化一次；分支移动或 force-push 都不会让已存在的
-    镜像复用错内容，因为去重键是提交 SHA 而不是可变的分支名。
+    按完整提交摘要复用代码副本，分支移动不影响已绑定的任务。
 
     Args:
         actor: 调用身份，必须是项目写成员。
@@ -765,7 +766,7 @@ def api_complete_upload_package(
 
 
 def list_snapshots(actor: ActorContext, *, project_id: str) -> list[dict[str, object]]:
-    """列出项目可选择的代码快照。"""
+    """读取项目内部代码副本。"""
     project_id = _normalized_project_id(project_id)
     _project_or_404(project_id)
     _require_member(actor, project_id)

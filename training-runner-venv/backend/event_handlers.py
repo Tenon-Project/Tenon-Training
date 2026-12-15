@@ -158,6 +158,38 @@ def handle_scheduler_job_cancel_requested(plugin, event_payload: Any) -> None:
         Log.exception(f"[{plugin.plugin_id}] cancel signal failed for job_id={job_id}: {exc}")
 
 
+def _terminal_log_failed_since_ms(exec_state: Mapping[str, object]) -> int:
+    """读取执行状态里记录的终态日志失败起点。
+
+    Args:
+        exec_state: 执行状态缓存中的当前记录。
+
+    Returns:
+        失败起点的墙钟毫秒；未记录或记录非法时返回 0。
+    """
+    value = exec_state.get("terminal_log_failed_since_ms")
+    return value if type(value) is int and value > 0 else 0
+
+
+def _positive_int_field(exec_state: Mapping[str, object], name: str) -> int:
+    """读取执行状态里的正整数时间点字段，缺失或非法时返回 0。"""
+    value = exec_state.get(name)
+    return value if type(value) is int and value > 0 else 0
+
+
+def _timeout_seconds(exec_state: Mapping[str, object]) -> int:
+    """读取执行的运行时长上限（秒）；旧执行状态没有该字段时从启动规格回退。"""
+    value = exec_state.get("timeout_seconds")
+    if type(value) is int and value >= 0:
+        return value
+    spec = exec_state.get("spec")
+    if isinstance(spec, Mapping):
+        value = spec.get("timeout_seconds")
+        if type(value) is int and value >= 0:
+            return value
+    return 0
+
+
 def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> dict:
     from .services import state_cache
     from .services.lifecycle import LifecycleDeps, NODE_VENV_PROBE, _dispatch_and_wait, _pid_value
@@ -165,6 +197,8 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
     from .services.monitor import (
         MonitorContext,
         MonitorDeps,
+        LOG_TAIL_MAX_BYTES,
+        TERMINAL_EMPTY_LOG_GRACE_SECONDS,
         TERMINAL_STATES,
         poll_once,
         remove_active_exec,
@@ -173,7 +207,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
     recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="venv")
     stats = {
         "scanned": len(handles), "polled": 0, "terminated": 0,
-        "errors": 0, "recovered": recovered,
+        "errors": 0, "recovered": recovered, "runtime_limit_enforced": 0,
     }
     for handle_id in handles:
         exec_state = state_cache.load_exec_state(handle_id)
@@ -242,11 +276,26 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         def logs_call(node_uuid_arg, process_id_arg, off_out, off_err):
             del node_uuid_arg, process_id_arg
             redactor = _LOG_REDACTORS[handle_id]
-            start_out, start_err = max(0, off_out - redactor.overlap), max(0, off_err - redactor.overlap)
-            return {
-                "stdout": redactor.redact(state_cache.read_node_output(handle_id, "stdout", start_out), skip=off_out - start_out),
-                "stderr": redactor.redact(state_cache.read_node_output(handle_id, "stderr", start_err), skip=off_err - start_err),
-            }
+            result = {}
+            for stream, offset in (("stdout", off_out), ("stderr", off_err)):
+                base, window = state_cache.output_window(handle_id, stream)
+                key = f"{stream}_skipped_bytes"
+                source = offset + int(exec_state.get(key, 0))
+                start = max(0, source - base)
+                if base and start < redactor.overlap:
+                    start = max(start, min(redactor.overlap, len(window)))
+                if base + start > source:
+                    skipped = base + start - offset
+                    state_cache.update_exec_state(handle_id, **{key: skipped})
+                    exec_state[key] = skipped
+                overlap = min(start, redactor.overlap)
+                result[stream] = redactor.redact(window[start - overlap:], skip=overlap)
+                tail_start = max(0, len(window) - LOG_TAIL_MAX_BYTES, redactor.overlap if base else 0)
+                tail_overlap = min(tail_start, redactor.overlap)
+                result[f"{stream}_tail"] = redactor.redact(
+                    window[tail_start - tail_overlap:], skip=tail_overlap,
+                )
+            return result
 
         # B6 修复：buffer 跨 tick 复用，让 LogBuffer 内置的 10s 时间阈值生效。
         # 之前每 tick 新建 buffer，_last_flush_ts 每 5s 重置，时间阈值永不满足，
@@ -297,16 +346,31 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             last_state=str(exec_state.get("last_known_state") or "preparing"),
             stdout_offset_local=stdout_buf.offset + stdout_buf.pending_bytes,
             stderr_offset_local=stderr_buf.offset + stderr_buf.pending_bytes,
+            terminal_log_failed_since_ms=_terminal_log_failed_since_ms(exec_state),
+            terminal_empty_log_since_ms=_positive_int_field(exec_state, "terminal_empty_log_since_ms"),
+            timeout_seconds=_timeout_seconds(exec_state),
+            runtime_limit_requested_ms=_positive_int_field(
+                exec_state, "runtime_limit_requested_ms"),
+            runtime_kill_requested_ms=_positive_int_field(
+                exec_state, "runtime_kill_requested_ms"),
         )
         def publish_monitored_event(name, data, _handle=handle_id):
             if name == "runner.exec.state_changed" and data.get("state") in TERMINAL_STATES:
+                if exec_state.get("stdout_skipped_bytes") or exec_state.get("stderr_skipped_bytes"):
+                    data = {**data, "logs_incomplete": True}
                 state_cache.update_exec_state(_handle, terminal_delivery_pending=True)
             return plugin.publish_event_strict(name, data)
+
+        def request_termination(signal, _handle=handle_id, _deps=deps_local):
+            """运行时长上限到期后向节点进程发送终止信号。"""
+            from .services.lifecycle import do_signal
+            do_signal(_handle, signal, _deps)
 
         deps_mon = MonitorDeps(
             venv_probe=probe_call,
             venv_logs=logs_call,
             publish_event=publish_monitored_event,
+            request_termination=request_termination,
             flush_stdout=lambda data, _handle=handle_id, _buf=stdout_buf: _buf.append(
                 data
             ),
@@ -323,8 +387,28 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             ),
         )
         try:
-            outcome = poll_once(ctx, deps_mon)
+            outcome = poll_once(
+                ctx, deps_mon, empty_log_grace_seconds=TERMINAL_EMPTY_LOG_GRACE_SECONDS,
+            )
             stats["polled"] += 1
+            if ctx.terminal_log_failed_since_ms != _terminal_log_failed_since_ms(exec_state):
+                state_cache.update_exec_state(
+                    handle_id, terminal_log_failed_since_ms=ctx.terminal_log_failed_since_ms)
+            if ctx.terminal_empty_log_since_ms != _positive_int_field(exec_state, "terminal_empty_log_since_ms"):
+                state_cache.update_exec_state(
+                    handle_id, terminal_empty_log_since_ms=ctx.terminal_empty_log_since_ms)
+            # 看门狗的终止请求时间点必须落盘：下一 tick 以及 Panel 重启后的恢复
+            # 都据此推进到强制终止与结算，而不是每轮重新请求优雅终止。
+            if ctx.runtime_limit_requested_ms != _positive_int_field(
+                    exec_state, "runtime_limit_requested_ms"):
+                state_cache.update_exec_state(
+                    handle_id, runtime_limit_requested_ms=ctx.runtime_limit_requested_ms)
+            if ctx.runtime_kill_requested_ms != _positive_int_field(
+                    exec_state, "runtime_kill_requested_ms"):
+                state_cache.update_exec_state(
+                    handle_id, runtime_kill_requested_ms=ctx.runtime_kill_requested_ms)
+            if outcome.get("runtime_limit_enforced") is True:
+                stats["runtime_limit_enforced"] += 1
             if outcome.get("terminal_committed") is True:
                 stats["terminated"] += 1
                 # A1 修复：进程进入终态时强制刷出缓冲区里的尾部日志。
@@ -493,26 +577,44 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
         collection_error = str(data.get("collection_error") or "")[:500]
         pending = False
         try:
+            receipt = None
             if request_id:
                 receipt = deps.get_node_operation_result(execution["actor_context"], request_id)
-                if receipt["status"] in {"pending", "running"}:
-                    pending = True
-                elif receipt["status"] == "completed":
-                    plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
-                        transfer_id=transfer_id, receipts=receipt["result"]["receipts"])
-                else:
-                    raise RuntimeError(
-                        f"节点产物上传失败: {str(receipt.get('error') or '')[:300]}".strip()
-                    )
             else:
                 plan = plugin.call_plugin_api("training-core", "training.artifacts.prepare", **binding)
                 pending = plan.get("pending") is True
                 if plan["files"]:
                     directory = _safe_working_dir(execution["job_id"], plan["working_dir"]) + "/outputs"
+                    files = [
+                        {**item, "path": item["path"].removeprefix("outputs/")} for item in plan["files"]
+                    ]
                     dispatched = deps.dispatch_node_action(execution["actor_context"], execution["node_uuid"],
-                        NODE_VENV_COLLECT, {"job_id": execution["job_id"], "directory": directory, "files": plan["files"]})
+                        NODE_VENV_COLLECT, {"request_id": f"{plan['transfer_id']}-{attempt}",
+                            "job_id": execution["job_id"], "directory": directory, "files": files})
                     request_id, transfer_id = dispatched["request_id"], plan["transfer_id"]
+                    if dispatched.get("status") in {"completed", "failed"}:
+                        receipt = dispatched
+                    else:
+                        pending = True
+            if receipt is not None:
+                if receipt["status"] in {"pending", "running"}:
                     pending = True
+                elif receipt["status"] == "completed":
+                    result = receipt["result"]
+                    if "receipts" not in result:
+                        result = result["result"]
+                    finish = plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
+                        transfer_id=transfer_id, receipts=result["receipts"])
+                    if finish.get("failed_required"):
+                        collection_failed = True
+                        retain = True
+                        collection_error = ("必需产物收集失败：" + "、".join(finish.get("failed_paths") or finish["failed_required"]))[:500]
+                        Log.warning(f"job={execution['job_id']} {collection_error}")
+                else:
+                    result = receipt.get("result")
+                    code = result.get("error_code") if isinstance(result, Mapping) else None
+                    reason = code if isinstance(code, str) and code.isidentifier() else "节点未返回有效上传回执"
+                    raise RuntimeError(f"节点产物上传失败: {reason}")
         except Exception as exc:
             collection_error = str(exc)[:500]
             Log.warning(

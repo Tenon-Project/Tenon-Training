@@ -50,7 +50,7 @@
     <p class="git-push__hint">
       {{ t('training_core.datasetUpload.gitPush.hint', '在本地仓库执行以上命令；推送完成后返回此处点击“确认上传完成”。') }}
     </p>
-    <p v-if="maxBytes > 0" class="git-push__limits">
+    <p v-if="maxBytes && maxBytes > 0" class="git-push__limits">
       {{ t('training_core.datasetUpload.gitPush.limits', '单个版本上限 {size}。', { size: formatSize(maxBytes) }) }}
     </p>
   </section>

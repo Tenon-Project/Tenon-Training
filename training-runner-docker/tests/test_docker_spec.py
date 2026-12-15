@@ -25,6 +25,19 @@ def test_build_spec_uses_image_digest_when_present():
     assert spec.image_pinned_by_digest is True
 
 
+def test_default_workspace_and_yolo_cli_options():
+    from backend.services.docker_spec import _safe_working_dir, _resolve_process_argv
+
+    for directory in (None, "", " ", "/"):
+        assert _safe_working_dir(directory) == "/workspace"
+        assert _safe_working_dir(directory, has_code_snapshot=True) == "/workspace/code"
+    assert _safe_working_dir("/custom") == "/custom"
+    assert _resolve_process_argv("yolo detect train", ("epochs=1",))[1][-1] == "plots=False"
+    for option in ("plots=True", "cfg=train.yaml"):
+        assert _resolve_process_argv("yolo train", (option,))[1] == ("train", option)
+    assert _resolve_process_argv("yolo predict", ())[1] == ("predict",)
+
+
 def test_build_spec_falls_back_to_tag_when_no_digest():
     from backend.services.docker_spec import build_docker_run_spec
 
@@ -112,6 +125,19 @@ def test_build_spec_user_cannot_override_sm_system_env():
     assert (ENV_TRACKING_TOKEN_KEY, "evil") not in spec.env
 
 
+def test_build_spec_keeps_hpo_params():
+    """调参超参数属于任务参数，不得被 SM_ 保留前缀的覆盖防护丢弃。"""
+    from backend.services.docker_spec import build_docker_run_spec
+
+    job = make_job_spec(env_vars=(
+        ("SM_HPO_PARAM_LR", "0.01"), ("SM_HPO_PARAM_BATCH_SIZE", "32"), ("SM_OTHER", "bad"),
+    ))
+    spec = build_docker_run_spec(job, make_allocation())
+    assert ("SM_HPO_PARAM_LR", "0.01") in spec.env
+    assert ("SM_HPO_PARAM_BATCH_SIZE", "32") in spec.env
+    assert ("SM_OTHER", "bad") not in spec.env
+
+
 def test_build_spec_accepts_internal_tracking_system_env():
     from backend.services.docker_spec import (
         ENV_RUN_ID_KEY,
@@ -140,9 +166,10 @@ def test_build_spec_gpu_indices_formatted_correctly():
     )
 
     spec = build_docker_run_spec(
-        make_job_spec(), make_allocation(gpu_indices=(0, 2, 3)),
+        make_job_spec(env_vars=(("CUDA_DEVICE_ORDER", "FASTEST_FIRST"),)), make_allocation(gpu_indices=(0, 2, 3)),
     )
     assert spec.gpu_indices == (0, 2, 3)
+    assert [value for key, value in spec.env if key == "CUDA_DEVICE_ORDER"] == ["PCI_BUS_ID"]
     assert ('CUDA_VISIBLE_DEVICES', '0,1,2') in spec.env
     assert (ENV_ASSIGNED_GPU_INDICES_KEY, '0,2,3') in spec.env
     payload = spec.to_node_payload()

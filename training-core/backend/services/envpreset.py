@@ -12,8 +12,8 @@ from src.plugin_sdk.data import DataFilter, DataQuery
 from src.plugin_sdk.errors import PluginConflictError, PluginValidationError
 
 from ..dtos import ActorContext, EnvPresetVersionDTO
-from ..exceptions import Conflict, IDORError, NotFound, UpstreamUnavailable, ValidationError
-from ..models import RunnerKind
+from ..exceptions import ApprovalRejected, Conflict, IDORError, NotFound, UpstreamUnavailable, ValidationError
+from ..models import JobEnvNamespace, RunnerKind
 from ..repositories.env_presets import (
     EnvPresetPage, EnvPresetRepository, EnvPresetVersionPage,
     EnvPresetVersionRecord,
@@ -142,11 +142,35 @@ def _validate_spec_json(data, actor: ActorContext, project_id: str, kind: str, v
 
     if kind != RunnerKind.VENV:
         return spec
+    if spec.get('requirements_text') or spec.get('requirements_object_key'):
+        architecture = spec.get('architecture') or spec.get('arch')
+        if not isinstance(architecture, str) or architecture.strip().lower() in {'', 'any'}:
+            raise ValidationError('请填写 venv 目标节点架构，例如 x86_64 或 aarch64')
+        spec['architecture'] = architecture.strip().lower()
+    if 'venv_persistent_home' in spec and spec['venv_persistent_home'] is not None:
+        spec['venv_persistent_home'] = parse_bool(
+            spec['venv_persistent_home'], 'spec_json.venv_persistent_home',
+        )
     isolation = spec.get('isolation')
     if isolation is None:
         return spec
     if not isinstance(isolation, dict):
         raise ValidationError('spec_json.isolation 必须是 JSON 对象')
+    if 'env_allowlist' in isolation:
+        names = parse_str_list(
+            isolation['env_allowlist'], 'spec_json.isolation.env_allowlist',
+            item_max_length=128, max_items=64,
+        )
+        if any(not _ENV_PRESET_ENV_NAME_RE.fullmatch(name) for name in names):
+            raise ValidationError('环境变量允许列表包含非法名称')
+        reserved = [name for name in names if JobEnvNamespace.is_reserved(name)]
+        if reserved:
+            raise ValidationError(
+                f'环境变量允许列表不能包含系统保留前缀 {JobEnvNamespace.RESERVED_PREFIX} 的变量：'
+                + '、'.join(reserved)
+            )
+        isolation = {**isolation, 'env_allowlist': list(dict.fromkeys(names))}
+        spec['isolation'] = isolation
     if 'allow_insecure_fallback' in isolation:
         allowed = parse_bool(
             isolation['allow_insecure_fallback'], 'spec_json.isolation.allow_insecure_fallback',
@@ -267,6 +291,7 @@ def request_env_preset_version(
         urgency='normal',
         idempotency_token=token,
         pending_context={
+            'resource_name': preset.name,
             'preset_id': str(preset_id),
             'project_id': preset.project_id,
             'kind': kind,
@@ -425,7 +450,7 @@ def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, 
     if decision.unavailable:
         return 'unavailable', {'deleted': False, 'state': 'pending_approval_unavailable', 'approval_id': decision.approval_id, 'reason': decision.reason}
     if decision.denied:
-        raise IDORError(decision.reason or '删除请求被审批拒绝')
+        raise ApprovalRejected(decision.reason or '删除请求被审批拒绝')
     if decision.status == STATUS_PENDING:
         return 'pending', {'deleted': False, 'state': 'pending_approval', 'approval_id': decision.approval_id}
     if not decision.approved:
@@ -447,6 +472,7 @@ def delete_env_preset(actor: ActorContext, preset_id: str, *, approval_token: st
         token=approval_token or f'delete-envpreset:{preset_id}',
         ctx={
             'preset_id': preset_id,
+            'resource_name': preset.name,
             'project_id': preset.project_id,
             'actor_is_superuser': actor.is_superuser,
         },
@@ -475,6 +501,7 @@ def delete_env_preset_version(
         token=approval_token or f'delete-envpreset-version:{version_id}',
         ctx={
             'version_id': version_id,
+            'resource_name': str(version.version),
             'preset_id': version.preset_id,
             'project_id': version.project_id,
             'actor_is_superuser': actor.is_superuser,

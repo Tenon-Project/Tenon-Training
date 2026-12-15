@@ -114,7 +114,7 @@ function parseTrial(value: unknown): HpoTrial {
   ) throw new Error('HPO trial response unavailable')
   const allowedKeys = new Set([
     'id', 'study_id', 'project_id', 'trial_no', 'params', 'state', 'job_id', 'objective_value',
-    'rung', 'pruned', 'failure_type', 'created_at', 'updated_at',
+    'rung', 'pruned', 'failure_type', 'failure_code', 'created_at', 'updated_at',
   ])
   if (Object.keys(value).some(key => !allowedKeys.has(key))) throw new Error('HPO trial response unavailable')
   if (value.objective_value !== undefined && value.objective_value !== null && typeof value.objective_value !== 'string' && typeof value.objective_value !== 'number') throw new Error('HPO trial response unavailable')
@@ -132,7 +132,8 @@ function parseTrial(value: unknown): HpoTrial {
     job_id: value.job_id as string | undefined,
     rung: value.rung as number | undefined,
     pruned: value.pruned as boolean | undefined,
-    failure_type: value.failure_type as string | undefined,
+    failure_type: optionalNullableString(value.failure_type) ?? undefined,
+    failure_code: optionalNullableString(value.failure_code) ?? undefined,
     created_at: optionalNullableString(value.created_at) ?? null,
     updated_at: optionalNullableString(value.updated_at) ?? null,
   }

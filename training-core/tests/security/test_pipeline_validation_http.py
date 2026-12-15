@@ -145,7 +145,7 @@ def test_pipeline_artifact_bindings_validate_without_saving_or_dispatching():
     jobs_before = F.get_model('TrainingJob').objects.count()
     runs_before = F.get_model('PipelineRun').objects.count()
     spec = {
-        'env_preset_version_id': str(uuid.uuid4()), 'code_snapshot_id': str(uuid.uuid4()),
+        'env_preset_version_id': str(uuid.uuid4()),
         'entrypoint': 'python run.py', 'gpu_request': {'count': 1, 'vendor': 'nvidia'},
     }
     output = {'name': 'best-weights', 'path': 'weights/best.pt', 'type': 'model'}

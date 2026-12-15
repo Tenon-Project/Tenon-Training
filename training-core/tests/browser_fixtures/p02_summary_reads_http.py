@@ -7,7 +7,6 @@ def main():
     foreign = 'bc9254f3-f73e-4890-9676-833aaf23539c'
     cases = [
         ('repositories', lambda project: '/api/plugins/training-core/code-repositories?project_id=' + project),
-        ('snapshots', lambda project: '/api/plugins/training-core/code-snapshots?project_id=' + project),
         ('members', lambda project: '/api/plugins/training-core/projects/' + project + '/members'),
     ]
     for name, path in cases:

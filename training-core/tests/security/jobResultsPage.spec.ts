@@ -7,7 +7,7 @@ import zhCN from '../../frontend/i18n/zh-CN.json'
 
 const passthrough = { template: '<div><slot /><slot name="append" /></div>' }
 const stubs = Object.fromEntries([
-  'VContainer', 'VProgressLinear', 'VIcon', 'VChip', 'VTab', 'VWindow', 'VWindowItem',
+  'VContainer', 'VProgressLinear', 'VSkeletonLoader', 'VIcon', 'VChip', 'VTab', 'VWindow', 'VWindowItem',
   'VCard', 'VCardTitle', 'VDivider', 'VCardText', 'VTable', 'VRow', 'VCol', 'VDialog',
   'VCardActions', 'VSpacer', 'VTextField', 'VSelect',
 ].map(name => [name, passthrough]))
@@ -65,6 +65,7 @@ async function mountPage(
         VTabs: { name: 'VTabs', props: ['modelValue'], emits: ['update:modelValue'], template: '<nav><slot /></nav>' },
         JobDetailHeader: true, JobLifecycleRail: true, JobStateBadge: true,
         LogTail: true, UserIdentity: true, UnifiedTimelinePanel: true,
+        RunMetricPanel: true,
         // 资源 Tab 内的图表组件依赖 Vuetify 的 v-btn-toggle，本 spec 只验证结果页状态，
         // 因此整体打桩，避免图表容器在无 Vuetify 环境下中断整页渲染。
         JobResourceCharts: true,

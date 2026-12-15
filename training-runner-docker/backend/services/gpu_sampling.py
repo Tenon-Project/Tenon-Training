@@ -72,8 +72,9 @@ def ensure_sampling_enabled(
     try:
         current = read_config(actor, node_uuid)
     except Exception as exc:
-        Log.debug(
-            f'[{PLUGIN_ID}] 读取节点采样配置失败 node={node_uuid}: {exc}'
+        Log.warning(
+            f'[{PLUGIN_ID}] 读取节点按进程加速器采样配置失败 node={node_uuid} '
+            f'job={job_id}: {type(exc).__name__}: {exc}'
         )
         current = None
 
@@ -94,9 +95,9 @@ def ensure_sampling_enabled(
         )
     except Exception as exc:
         # 节点未开 safe.per_proc_gpu、缺少 pynvml 或未授权都会走到这里。
-        Log.info(
+        Log.warning(
             f'[{PLUGIN_ID}] 启用节点按进程加速器采样未生效 node={node_uuid} '
-            f'job={job_id}: {type(exc).__name__}'
+            f'job={job_id}: {type(exc).__name__}: {exc}'
         )
         return False
     return True

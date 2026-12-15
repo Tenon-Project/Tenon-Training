@@ -173,6 +173,23 @@ def test_merged_training_core_exposes_scheduler_declarations():
     assert len(effective.get("scheduler_jobs") or []) >= 16
     assert len(effective.get("events") or []) >= 9
     assert len(effective.get("audit_actions") or []) >= 24
+    assert any(item["action"] == "scheduler.queue.dispatch_reset" and item["module"] == "TrainingScheduler"
+               for item in effective["audit_actions"])
+    events = [item["name"] for item in effective["events"]]
+    for name in (
+        "training.job.state_changed",
+        "training.job.settled",
+        "training.job.diagnosis.updated",
+        "training.job.auto_retry_exhausted",
+        "training.scheduler.queue.wait_overdue",
+        "training.scheduler.gang.scheduling_failed",
+        "training.scheduler.gpu.low_utilization",
+        "training.scheduler.gpu.low_utilization_recovered",
+        "training.scheduler.gpu_device.state_changed",
+        "training.job.submitted",
+        "training.job.cancelled",
+    ):
+        assert events.count(name) == 1
     for job_def in effective.get("scheduler_jobs") or []:
         assert job_def.get("task_type", "").startswith("training_core.")
 

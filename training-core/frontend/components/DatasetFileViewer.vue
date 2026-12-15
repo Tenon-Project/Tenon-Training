@@ -82,6 +82,7 @@ import DatasetCardMarkdown from './DatasetCardMarkdown.vue'
 import DatasetTabularPreview from './DatasetTabularPreview.vue'
 import { detectTabularKind, parseDatasetTabularPreview } from '../utils/datasetTabular.ts'
 import { presentDatasetFile } from '../utils/datasetFileIcons.ts'
+import { proxyPresignedTarget } from '../composables/s3PresignedProxy.ts'
 
 const props = defineProps<{
   projectId: string
@@ -95,9 +96,6 @@ const props = defineProps<{
 
 const { apiCall } = useTrainingApi()
 const { t } = useTrainingI18n()
-
-const S3_PROXY_PREFIX = '/s3'
-const S3_SIGNED_HOST_HEADER = 'X-S3-Presigned-Host'
 
 const loading = ref(false)
 const error = ref('')
@@ -128,11 +126,6 @@ interface PresignedFileMeta {
   size_bytes: number
   mime_type: string
   reason: string
-}
-
-interface S3Target {
-  url: string
-  headers: Record<string, string>
 }
 
 interface ErrorResponseShape {
@@ -294,27 +287,6 @@ function extractLoadError(err: unknown): string {
   return message || t('training_core.datasetFileViewer.errors.loadFailed', '加载文件失败')
 }
 
-/** 将 S3存储 预签名 URL 转换为当前面板可访问的反向代理 URL。 */
-function resolvePresignedS3Target(rawUrl: string): S3Target {
-  if (!/^https?:\/\//i.test(rawUrl)) return { url: rawUrl, headers: {} }
-  try {
-    const parsed = new URL(rawUrl)
-    const pathAndQuery = `${parsed.pathname}${parsed.search}`
-    if (parsed.pathname.startsWith(`${S3_PROXY_PREFIX}/`)) {
-      return {
-        url: pathAndQuery,
-        headers: { [S3_SIGNED_HOST_HEADER]: parsed.host },
-      }
-    }
-    return {
-      url: `${S3_PROXY_PREFIX}${pathAndQuery}`,
-      headers: { [S3_SIGNED_HOST_HEADER]: parsed.host },
-    }
-  } catch {
-    return { url: rawUrl, headers: {} }
-  }
-}
-
 async function downloadBlobWithRefresh(
   initialMeta: PresignedFileMeta,
   refreshMeta: () => Promise<PresignedFileMeta>,
@@ -324,7 +296,7 @@ async function downloadBlobWithRefresh(
   let lastError: unknown = null
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
-      const target = resolvePresignedS3Target(meta.presigned_url)
+      const target = proxyPresignedTarget(meta.presigned_url)
       return await downloadBlobFromS3(target.url, target.headers)
     } catch (err) {
       lastError = err

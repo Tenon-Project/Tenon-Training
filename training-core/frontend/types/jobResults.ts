@@ -7,7 +7,15 @@ export interface JobArtifactItem {
   sha256?: string | null
   content_type?: string | null
   source?: string | null
+  object_status?: 'verified' | 'missing' | 'unknown' | null
   created_at?: string | null
+}
+
+export interface JobCheckpointArtifactRef {
+  id: string
+  name?: string | null
+  object_key?: string | null
+  metadata?: { logical_path?: string | null } | null
 }
 
 export interface JobCheckpointItem {
@@ -18,5 +26,5 @@ export interface JobCheckpointItem {
   retention_policy?: string | null
   is_latest?: boolean
   is_best?: boolean
-  artifact?: { id: string; object_key?: string | null } | null
+  artifact?: JobCheckpointArtifactRef | null
 }

@@ -120,6 +120,31 @@ def test_reset_rejects_malformed_dispatch_id_before_any_call():
     assert calls == []
 
 
+@pytest.mark.parametrize("kwargs", [{"requeue": "false"}, {"requeue": 0}, {"runner_kind": "other"}, {}])
+def test_reset_requires_valid_options_and_audit_before_runner(kwargs):
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+    from compute_test_helpers import compute_test_host
+
+    calls = []
+
+    def audit(user_id, action, module, content):
+        assert (user_id, action, module) == (7, "scheduler.queue.dispatch_reset", "TrainingScheduler")
+        raise RuntimeError("audit unavailable")
+
+    api = SchedulerPluginApiV3(
+        SchedulerDataRepository(compute_test_host().context().data),
+        call_training_core=lambda *_a, **_k: None,
+        call_runner=lambda *_a, **_k: calls.append("runner"),
+        write_audit=audit,
+    )
+    with pytest.raises(PluginValidationError if kwargs else RuntimeError):
+        api.reset_job_dispatch(
+            {"user_id": 7, "is_superuser": True}, job_id="job-reset", dispatch_id=DISPATCH_ID, **kwargs,
+        )
+    assert not calls
+
+
 def test_reset_requires_admin_role():
     """普通用户不得重置派发状态。"""
     from backend.scheduler.repositories import SchedulerDataRepository
@@ -140,3 +165,66 @@ def test_reset_requires_admin_role():
         )
     message = str(error.value)
     assert 'admin' in message.lower() or '权限' in message
+
+
+def test_e146_reset_auto_resolves_dispatch_id_from_job_exec_handle(monkeypatch):
+    """E146: 未提供 dispatch_id 时从任务 runner_exec_handle 自动解析并清理对应 runner 缓存。"""
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+    from compute_test_helpers import compute_test_host
+
+    repository = SchedulerDataRepository(compute_test_host().context().data)
+    calls: list[tuple[str, dict]] = []
+    requeued: list[str] = []
+
+    def call_core(api_name: str, **_kwargs):
+        assert api_name == "training.job.get"
+        return {
+            "id": "job-auto",
+            "runner_kind": "venv",
+            "runner_exec_handle": f"dispatch-{DISPATCH_ID}",
+        }
+
+    api = SchedulerPluginApiV3(
+        repository,
+        call_training_core=call_core,
+        call_runner=lambda plugin_id, _api, *, payload: calls.append((plugin_id, payload)) or {"cleared": True},
+        write_audit=lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        SchedulerPluginApiV3,
+        "requeue_queue_entry",
+        lambda _self, _actor, *, job_id: requeued.append(job_id) or {"job_id": job_id, "new_state": "waiting"},
+    )
+    result = api.reset_job_dispatch(
+        {"user_id": 7, "is_superuser": True},
+        job_id="job-auto",
+    )
+    assert result["cleared"] is True
+    assert result["dispatch_id"] == DISPATCH_ID
+    assert calls == [("training-runner-venv", {"job_id": "job-auto", "dispatch_id": DISPATCH_ID, "actor_user_id": 7})]
+    assert requeued == ["job-auto"]
+
+
+@pytest.mark.parametrize("bad_kind", [False, 0, None, []])
+def test_e146_reset_rejects_falsy_non_str_runner_kind_before_auto_resolve(bad_kind):
+    """非字符串的 falsy runner_kind 必须在自动解析前被拒绝，不得被静默覆盖。"""
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+    from compute_test_helpers import compute_test_host
+
+    core_calls: list[str] = []
+    api = SchedulerPluginApiV3(
+        SchedulerDataRepository(compute_test_host().context().data),
+        call_training_core=lambda api_name, **_kw: core_calls.append(api_name),
+        call_runner=lambda *_a, **_k: {"cleared": True},
+        write_audit=lambda *_a, **_k: None,
+    )
+    with pytest.raises(PluginValidationError):
+        api.reset_job_dispatch(
+            {"user_id": 7, "is_superuser": True},
+            job_id="job-auto",
+            dispatch_id="",
+            runner_kind=bad_kind,  # type: ignore[arg-type]
+        )
+    assert core_calls == []

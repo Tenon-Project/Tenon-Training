@@ -41,7 +41,7 @@
       "unsavedWarning": "停止前请先保存或提交修改，未落盘内容无法保证恢复。",
       "processes": "{terminals} 个终端 · {tasks} 个任务",
       "debug": "· 调试会话运行中",
-      "overLimit": "当前用量已超出存储上限，新的启动、上传和快照已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。",
+      "overLimit": "当前用量已超出存储上限，新的启动和上传已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。",
       "stale": "存储用量待更新，下次启动预检时自动刷新。",
       "storage": {
         "label": "存储",
@@ -443,9 +443,7 @@
       },
       "result": {
         "job": "训练任务：",
-        "snapshot": "代码版本：",
         "jobAvailable": "已关联训练任务",
-        "snapshotAvailable": "已生成代码版本",
         "unsavedRisk": "此次强制停止存在未保存内容风险。",
         "operationFailed": "operation_failed",
         "reason": "调整原因：",

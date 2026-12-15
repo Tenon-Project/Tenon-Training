@@ -17,13 +17,12 @@
     <v-alert v-if="error" type="error" variant="tonal" class="mb-3">
       <div class="d-flex align-center justify-space-between ga-3 flex-wrap">
         <span>{{ error }}</span>
-        <v-btn variant="text" color="error" :loading="loading" @click="emit('retry')">{{ t('training_core.pipelines.retry', '重试') }}</v-btn>
+        <v-btn v-if="errorRetryable" variant="text" color="error" :loading="loading" @click="emit('retry')">{{ t('training_core.pipelines.retry', '重试') }}</v-btn>
       </div>
     </v-alert>
 
     <div v-if="loading" class="pipeline-detail__loading" role="status">
-      <v-progress-circular indeterminate color="primary" size="28" />
-      <span>{{ t('training_core.common.loading', '加载中') }}</span>
+      <v-skeleton-loader type="heading, list-item-two-line@3" class="w-100" />
     </div>
 
     <template v-else-if="pipeline">
@@ -93,7 +92,7 @@
         <v-alert v-if="runsError" type="error" variant="tonal" density="compact">
           <div class="d-flex align-center justify-space-between ga-2 flex-wrap">
             <span>{{ runsError }}</span>
-            <v-btn variant="text" color="error" :loading="runsLoading" @click="emit('retry-runs')">{{ t('training_core.pipelines.retry', '重试') }}</v-btn>
+            <v-btn v-if="runsErrorRetryable" variant="text" color="error" :loading="runsLoading" @click="emit('retry-runs')">{{ t('training_core.pipelines.retry', '重试') }}</v-btn>
           </div>
         </v-alert>
         <div v-else-if="runsLoading" class="pipeline-detail__runs-loading"><v-progress-circular indeterminate size="18" color="primary" /></div>
@@ -140,11 +139,13 @@ const props = withDefaults(defineProps<{
   runsLoading: boolean
   error: string
   runsError: string
+  errorRetryable?: boolean
+  runsErrorRetryable?: boolean
   actionBusy: boolean
   canWrite: boolean
   canRun: boolean
   projectId: string
-}>(), { pipelineName: '', mobile: false })
+}>(), { pipelineName: '', mobile: false, errorRetryable: true, runsErrorRetryable: true })
 
 const emit = defineEmits<{
   close: []
@@ -169,12 +170,10 @@ const inputRows = computed(() => {
     return count + (Array.isArray(values) ? values.length : 0)
   }, 0)
   const environmentCount = specs.filter(spec => typeof spec.env_preset_version_id === 'string' && spec.env_preset_version_id).length
-  const codeCount = specs.filter(spec => typeof spec.code_snapshot_id === 'string' && spec.code_snapshot_id).length
   const entrypoints = [...new Set(specs.map(spec => typeof spec.entrypoint === 'string' ? spec.entrypoint.trim() : '').filter(Boolean))]
   const rows = [
     { icon: 'mdi-database-outline', label: t('training_core.pipelines.datasetInput', '数据集版本'), value: datasetCount ? t('training_core.pipelines.referenceCount', { count: datasetCount }) : t('training_core.pipelines.none', '—') },
     { icon: 'mdi-cube-outline', label: t('training_core.pipelines.environmentInput', '训练环境'), value: environmentCount ? t('training_core.pipelines.referenceCount', { count: environmentCount }) : t('training_core.pipelines.none', '—') },
-    { icon: 'mdi-source-branch', label: t('training_core.pipelines.codeInput', '代码镜像'), value: codeCount ? t('training_core.pipelines.referenceCount', { count: codeCount }) : t('training_core.pipelines.none', '—') },
     { icon: 'mdi-console-line', label: t('training_core.pipelines.entrypointInput', '启动入口'), value: entrypoints.length ? entrypoints.join(' · ') : t('training_core.pipelines.none', '—') },
   ]
   return rows

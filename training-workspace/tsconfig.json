@@ -17,6 +17,8 @@
   },
   "include": [
     "frontend/**/*.ts",
-    "frontend/**/*.vue"
+    "frontend/**/*.vue",
+    "../../../../web_develop/src/env.d.ts",
+    "../../../../web_develop/src/types/vendor-shims.d.ts"
   ]
 }

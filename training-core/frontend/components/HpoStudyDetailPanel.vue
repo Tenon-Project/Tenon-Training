@@ -9,6 +9,10 @@
           <span>{{ t('training_core.hpo.detailPanel.createdAt', { value: formatDateTime(study.created_at) }) }}</span>
           <span>{{ t('training_core.hpo.detailPanel.objective', { value: study.objective_metric }) }}</span>
         </div>
+      <v-alert v-if="study.state === 'pending_approval' && study.approval_id" type="info" variant="tonal">
+        {{ t('training_core.hpo.detailPanel.pendingRef', { id: study.approval_id }) }}
+        <v-btn to="/guard" variant="text">{{ t('training_core.hpo.detailPanel.openGuard') }}</v-btn>
+      </v-alert>
       <div class="hpo-detail__header-actions">
         <v-btn
           v-if="canWrite && study.state === 'running'"
@@ -108,7 +112,6 @@
         <dl class="hpo-detail__facts">
           <div><dt>{{ t('training_core.hpo.entrypoint') }}</dt><dd>{{ jobConfig.entrypoint }}</dd></div>
           <div><dt>{{ t('training_core.jobSubmit.fields.version') }}</dt><dd>{{ t(jobConfig.environmentConfigured ? 'training_core.hpo.resources.referenceConfigured' : 'training_core.common.unset') }}</dd></div>
-          <div><dt>{{ t('training_core.jobSubmit.fields.codeSnapshot') }}</dt><dd>{{ t(jobConfig.snapshotConfigured ? 'training_core.hpo.resources.referenceConfigured' : 'training_core.common.unset') }}</dd></div>
           <div><dt>{{ t('training_core.hpo.trialGpuCount') }}</dt><dd>{{ jobConfig.gpuCount }}</dd></div>
           <div v-if="study.strategy === 'asha'"><dt>{{ t('training_core.hpo.detailPanel.asha') }}</dt><dd>{{ study.asha_num_rungs }} / {{ study.asha_divisor }} / {{ study.asha_rung_interval }}</dd></div>
         </dl>
@@ -148,8 +151,19 @@
             </thead>
             <tbody>
               <tr v-for="trial in visibleTrials" :key="trial.id">
-                <td>{{ t('training_core.hpo.detailPanel.trialLabel', { no: trial.trial_no }) }}</td>
-                <td><v-chip size="x-small" :color="stateColor(trial.state)" variant="tonal">{{ stateLabel(trial.state) }}</v-chip></td>
+                <td>
+                  <div>{{ t('training_core.hpo.detailPanel.trialLabel', { no: trial.trial_no }) }}</div>
+                  <router-link
+                    v-if="trial.job_id"
+                    :to="`/plugins/training-core/jobs/${encodeURIComponent(trial.job_id)}`"
+                    class="text-caption text-primary text-decoration-none"
+                    data-test="trial-job-link"
+                  >{{ t('training_core.hpo.detailPanel.openTrialJob', '查看任务') }}</router-link>
+                </td>
+                <td>
+                  <v-chip size="x-small" :color="stateColor(trial.state)" variant="tonal">{{ stateLabel(trial.state) }}</v-chip>
+                  <div v-if="trial.state === 'failed' || (trial.state === 'cancelled' && Boolean(trial.failure_code || trial.failure_type))" class="text-caption text-error text-wrap-anywhere">{{ trialFailure(trial) }}</div>
+                </td>
                 <td class="text-wrap-anywhere">{{ formatParams(trial.params) }}</td>
                 <td>{{ formatObjective(trial.objective_value) }}</td>
                 <td>{{ trial.rung ?? t('training_core.common.empty') }}</td>
@@ -163,7 +177,17 @@
                 <strong>{{ t('training_core.hpo.detailPanel.trialLabel', { no: trial.trial_no }) }}</strong>
                 <v-chip size="x-small" :color="stateColor(trial.state)" variant="tonal">{{ stateLabel(trial.state) }}</v-chip>
               </div>
-              <div class="hpo-detail__trial-card-meta"><span>{{ t('training_core.hpo.objectiveValue') }}: {{ formatObjective(trial.objective_value) }}</span><span>{{ t('training_core.hpo.rung') }}: {{ trial.rung ?? t('training_core.common.empty') }}</span></div>
+              <div class="hpo-detail__trial-card-meta">
+                <span>{{ t('training_core.hpo.objectiveValue') }}: {{ formatObjective(trial.objective_value) }}</span>
+                <span>{{ t('training_core.hpo.rung') }}: {{ trial.rung ?? t('training_core.common.empty') }}</span>
+                <router-link
+                  v-if="trial.job_id"
+                  :to="`/plugins/training-core/jobs/${encodeURIComponent(trial.job_id)}`"
+                  class="text-caption text-primary text-decoration-none"
+                  data-test="trial-job-link"
+                >{{ t('training_core.hpo.detailPanel.openTrialJob', '查看任务') }}</router-link>
+              </div>
+              <div v-if="trial.state === 'failed' || (trial.state === 'cancelled' && Boolean(trial.failure_code || trial.failure_type))" class="text-caption text-error text-wrap-anywhere">{{ trialFailure(trial) }}</div>
               <code>{{ formatParams(trial.params) }}</code>
             </article>
           </div>
@@ -258,11 +282,22 @@ defineEmits<{
 }>()
 
 const { t } = useTrainingI18n()
-const terminalStates = new Set(['completed', 'cancelled', 'failed'])
+const terminalStates = new Set(['completed', 'cancelled', 'failed', 'budget_exhausted'])
 const trialPreviewLimit = 5
+const failureCodes = new Set([
+  'gpu_ambiguous', 'gpu_unavailable', 'project_missing', 'template_missing', 'prepare_failed',
+  'dispatch_prepare_failed', 'dispatch_retry_exhausted', 'disk_quota_unavailable', 'disk_quota_conflict',
+  'isolation_account_unavailable', 'budget', 'metric_missing', 'timeout',
+  'infrastructure', 'runner', 'resource', 'user_code',
+])
+function trialFailure(trial: HpoTrial) {
+  const code = [trial.failure_code, trial.failure_type].find(value => value && failureCodes.has(value))
+  return t(`training_core.hpo.detailPanel.failures.${code || 'unknown'}`)
+}
+
 const showAllTrials = ref(false)
 const isTerminal = computed(() => terminalStates.has(props.study.state))
-const startConfigured = computed(() => typeof props.study.job_template.env_preset_version_id === 'string' && Boolean(props.study.job_template.env_preset_version_id) && typeof props.study.job_template.code_snapshot_id === 'string' && Boolean(props.study.job_template.code_snapshot_id))
+const startConfigured = computed(() => typeof props.study.job_template.env_preset_version_id === 'string' && Boolean(props.study.job_template.env_preset_version_id))
 const completedCount = computed(() => props.study.completed_trial_count ?? props.trials.filter(trial => ['completed', 'pruned', 'failed', 'cancelled'].includes(trial.state)).length)
 const progressPercent = computed(() => Math.min(100, Math.round((completedCount.value / Math.max(props.study.max_trials, 1)) * 100)))
 const activeTrial = computed(() => props.trials.find(trial => ['pending', 'submitted', 'running'].includes(trial.state)) || null)
@@ -296,7 +331,7 @@ const jobConfig = computed(() => {
     : t('training_core.hpo.detailPanel.unset')
   const request = isRecord(props.study.job_template.gpu_request) ? props.study.job_template.gpu_request : null
   const count = request && typeof request.count === 'number' && Number.isFinite(request.count) ? String(request.count) : t('training_core.hpo.detailPanel.unset')
-  return { entrypoint, gpuCount: count, environmentConfigured: typeof props.study.job_template.env_preset_version_id === 'string' && Boolean(props.study.job_template.env_preset_version_id), snapshotConfigured: typeof props.study.job_template.code_snapshot_id === 'string' && Boolean(props.study.job_template.code_snapshot_id) }
+  return { entrypoint, gpuCount: count, environmentConfigured: typeof props.study.job_template.env_preset_version_id === 'string' && Boolean(props.study.job_template.env_preset_version_id) }
 })
 const trendPoints = computed(() => {
   const values = props.trials
@@ -569,7 +604,7 @@ function stateColor(state: string): string {
   if (state === 'running') return 'info'
   if (state === 'completed') return 'success'
   if (state === 'failed' || state === 'cancelled') return 'error'
-  if (state === 'paused') return 'warning'
+  if (state === 'paused' || state === 'budget_exhausted') return 'warning'
   return 'default'
 }
 

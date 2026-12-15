@@ -432,7 +432,7 @@ onBeforeUnmount(() => { ++loadSerial })
   font-size: 11.5px !important;
   letter-spacing: 0.4px;
   border: 1px solid rgba(var(--v-border-color), 0.14);
-  transition: border-color 0.16s ease, background-color 0.16s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .hash-container:hover .hash-code {
@@ -442,7 +442,7 @@ onBeforeUnmount(() => { ++loadSerial })
 
 .copy-hash-btn {
   opacity: 0.35;
-  transition: opacity 0.16s ease, color 0.16s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .hash-container:hover .copy-hash-btn {

@@ -63,6 +63,19 @@ def _models_at_0051() -> list[dict[str, object]]:
     by_name.pop('DatasetSplit')
     # 0067 才引入外部数据集导入作业。
     by_name.pop('DatasetImportJob')
+    # 0068 才合并入调度器 15 张表。
+    for scheduler_model in (
+        'GangMemberDispatchPlan', 'GangMemberStateFact', 'GangRendezvousPortLease',
+        'GangRendezvousSecretBinding', 'GangSet', 'GpuAllocation', 'GpuDevice',
+        'GpuResourcePool', 'GpuResourcePoolDevice', 'GpuResourcePoolNode',
+        'JobAllocationGuard', 'MaintenanceDrainLease', 'NodeComputeGuard',
+        'NodeComputeReservation', 'QueueEntry',
+    ):
+        by_name.pop(scheduler_model, None)
+    # 0069 才为 HpoStudy 引入 approval_id。
+    by_name['HpoStudy']['fields'].pop('approval_id', None)
+    # 0070 才为 HpoTrial 引入 failure_code。
+    by_name['HpoTrial']['fields'].pop('failure_code', None)
     # 0051 时期 provider 容量两表仍在（0059 才删），按历史快照补回。
     by_name.update(_removed_provider_capacity_models())
     by_name['PipelineRun']['fields'].pop('definition_snapshot')
@@ -2038,6 +2051,10 @@ def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename
                 for model in normalize_database_models(SCHEDULER_DATABASE_MODELS)
             }
         )
+    if number < 69:
+        expected['HpoStudy']['fields'].pop('approval_id', None)
+    if number < 70:
+        expected['HpoTrial']['fields'].pop('failure_code', None)
     # 0059 删除了仅服务于已下线的外部存储核算 provider 协议的两张容量表。
     # 0059 之前的历史快照仍带有它们，按「历史版本重建」语义补回原定义；
     # 0059 及之后的快照已不含这两表，不能再补。

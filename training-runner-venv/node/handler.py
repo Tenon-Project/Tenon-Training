@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from utils.plugin_manager import NodePluginBase
 
 
+_BUILDING_CACHES: set[str] = set()
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _PYTHON_VERSION_RE = re.compile(r"^3(?:\.\d{1,2}){0,2}$")
 _SHA256_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
@@ -308,10 +309,14 @@ def _expand_workspace_args(args, workspace_root: str) -> tuple[str, ...]:
     absolute = root.startswith("/") or bool(re.match(r"^[A-Za-z]:[\\/]", root)) or root.startswith("\\\\")
     if not root or "\x00" in root or not absolute:
         raise ValueError("workspace root must be an absolute runtime path")
-    return tuple(
-        str(arg).replace(_WORKSPACE_ROOT_PLACEHOLDER, root)
-        for arg in args
-    )
+    expanded = []
+    for arg in args:
+        key, sep, value = str(arg).partition("=")
+        path = value if sep else key
+        if path == "/workspace" or path.startswith("/workspace/"):
+            path = _WORKSPACE_ROOT_PLACEHOLDER + path[len("/workspace"):]
+        expanded.append((key + sep if sep else "") + path.replace(_WORKSPACE_ROOT_PLACEHOLDER, root))
+    return tuple(expanded)
 
 
 class TrainingRunnerVenvNodePlugin(NodePluginBase):
@@ -325,7 +330,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             # 解析失败也必须回送 failed：否则宿主只能等 request 超时，
             # 把确定性拒绝误判成「状态不确定」，任务被永久禁止重放。
             await self._send_parse_failure(payload, "prepare", exc)
-            return {"ok": False}
+            return {"ok": False, "message": f"环境准备参数无效: {exc}"}
         request_id = str(data["request_id"])
         job_id = str(data["job_id"])
         try:
@@ -337,14 +342,21 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 await self.runtime.download_files(workload_id=job_id, directory="workspace/inputs",
                                                   files=data["input_file_refs"])
             cache_id = self._cache_id(data)
-            if self._cache_ready(cache_id):
-                self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
-                await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=True)
-                return {"ok": True, "cache_reused": True}
-            await self._build_environment(request_id, job_id, cache_id, data)
+            # 并发冷启动使用独立构建目录，不能替换另一个任务正在安装的解释器。
+            if cache_id in _BUILDING_CACHES:
+                cache_id = hashlib.sha256(f"{cache_id}:{job_id}".encode("utf-8")).hexdigest()
+            reused = self._cache_ready(cache_id)
+            if not reused:
+                if cache_id in _BUILDING_CACHES:
+                    raise RuntimeError("environment build already in progress")
+                _BUILDING_CACHES.add(cache_id)
+                try:
+                    await self._build_environment(request_id, job_id, cache_id, data)
+                finally:
+                    _BUILDING_CACHES.discard(cache_id)
             self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
-            await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=False)
-            return {"ok": True, "cache_reused": False}
+            await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=reused)
+            return {"ok": True, "cache_reused": reused}
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "prepare", error=str(exc))
             # 异步 state_changed 事件不保证送达，必须把失败作为动作结果
@@ -357,7 +369,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             data = parse_launch_payload(payload)
         except Exception as exc:
             await self._send_parse_failure(payload, "launch", exc)
-            return {"ok": False}
+            return {"ok": False, "message": f"训练启动参数无效: {exc}"}
         request_id = str(data["request_id"])
         job_id = str(data["job_id"])
         user_identity = str(data.get("user_identity") or "")
@@ -369,7 +381,14 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             cache_id = str(metadata.get("cache_id") or "")
             working_dir = str(data["working_dir"])
             entrypoint = str(data["entrypoint"])
-            launch_argv = self._resolve_launch_argv(job_id, cache_id, working_dir, entrypoint)
+            try:
+                launch_argv = self._resolve_launch_argv(job_id, cache_id, working_dir, entrypoint)
+            except FileNotFoundError as exc:
+                await self.runtime.cleanup_workload(job_id, ())
+                raise FileNotFoundError("训练入口文件不存在或环境中未安装对应命令") from exc
+            except ValueError as exc:
+                await self.runtime.cleanup_workload(job_id, ())
+                raise ValueError("训练启动参数无效") from exc
             workspace_root = self.runtime.resolve_path("workload", job_id, "workspace")
             launch_args = _expand_workspace_args(data["args"], workspace_root)
             environment = dict(data["env"])
@@ -408,10 +427,22 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             # HOME/TMPDIR，缺少该变量会让按契约编写的入口退回容器内并不存在的
             # 绝对路径而失败。
             environment["SM_WORKSPACE_ROOT"] = workspace_root
+            config_root = self.runtime.resolve_path("workload", job_id, working_dir)
             environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(index) for index in data["gpu_indices"])
             environment["SM_WORKLOAD_ID"] = job_id
             isolation = dict(data["isolation"])
-            artifact_env = {"SM_WORKSPACE_ROOT": workspace_root}
+            artifact_env = {
+                "SM_WORKSPACE_ROOT": workspace_root,
+                "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                "CUDA_VISIBLE_DEVICES": environment["CUDA_VISIBLE_DEVICES"],
+                "YOLO_CONFIG_DIR": config_root,
+                "XDG_CONFIG_HOME": config_root + "/.config",
+                "MPLCONFIGDIR": config_root + "/.matplotlib",
+            }
+            if data["gpu_indices"]:
+                artifact_env["SM_ASSIGNED_GPU_INDICES"] = environment["CUDA_VISIBLE_DEVICES"]
+            else:
+                environment.pop("SM_ASSIGNED_GPU_INDICES", None)
             writable = ()
             if self.runtime.exists("workload", job_id, "workspace/inputs"):
                 artifact_env["SM_INPUT_DIR"] = workspace_root + "/inputs"
@@ -465,6 +496,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             # launch 失败必须释放刚挂的引用，否则引用计数悬空会让 GC 永远
             # 等不到 idle；重复 release 幂等，成功路径的释放不会受影响。
             failure = exc
+            if "创建系统账户失败: 需要以 root/Administrator 运行" in str(exc):
+                failure = RuntimeError("节点无权创建 Venv 隔离账户，请改选支持创建隔离账户的节点，或联系管理员检查节点服务权限")
             if platform_user is not None:
                 try:
                     await self._release_platform_user(user_identity, job_id)
@@ -478,7 +511,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         await self.runtime.release_temporary_user(user_identity, ref=job_id)
         self.runtime.remove("retained", job_id, _USER_REFERENCE_FILE)
 
-    async def handle_signal(self, payload: dict[str, object]) -> None:
+    async def handle_signal(self, payload: dict[str, object]) -> dict[str, object]:
         """向插件拥有的训练进程发送信号。"""
         data = _object(payload, "signal")
         _reject_unknown(data, _SIGNAL_FIELDS, "signal")
@@ -490,9 +523,11 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         pid = _parse_pid(data.get("pid") or data.get("process_id"))
         try:
             await self.runtime.signal_process(job_id, pid, signal_name)
-            await self._send_state(request_id, job_id, "signalled", "signal", pid=pid, signal=signal_name)
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "signal", pid=pid, error=str(exc))
+            raise
+        await self._send_state(request_id, job_id, "signalled", "signal", pid=pid, signal=signal_name)
+        return {"ok": True, "status": "signalled", "pid": pid, "signal": signal_name}
 
     async def handle_probe(self, payload: dict[str, object]) -> dict[str, object]:
         """探测插件拥有的训练进程。"""
@@ -561,6 +596,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             )
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "cleanup", error=str(exc))
+            raise
 
     def _stored_user_identity(self, job_id: str) -> str:
         """优先从清理恢复记录读取本任务的平台用户身份。"""
@@ -575,16 +611,18 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 return identity
         return ""
 
-    async def handle_collect(self, payload: dict[str, object]) -> None:
+    async def handle_collect(self, payload: dict[str, object]) -> dict[str, object]:
         data = _object(payload, "collect")
         _reject_unknown(data, frozenset({"request_id", "job_id", "directory", "files"}), "collect")
         request_id, job_id = _token(data, "request_id"), _token(data, "job_id")
         try:
             directory = _relative_path(data.get("directory"), "directory")
             receipts = await self.runtime.upload_files(workload_id=job_id, directory=directory, files=data["files"])
-            await self._send_state(request_id, job_id, "completed", "collect", receipts=receipts)
-        except Exception:
+        except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "collect", error="工作负载产物上传失败")
+            raise RuntimeError("工作负载产物上传失败") from exc
+        await self._send_state(request_id, job_id, "completed", "collect", receipts=receipts)
+        return {"receipts": receipts}
 
     async def _prepare_code(self, job_id: str, raw_code_ref: object) -> None:
         """把可选代码快照交付到插件工作区。"""
@@ -646,7 +684,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             raise ValueError("entrypoint 不能为空")
         executable, *command_args = command
         prefix = self._resolve_executable_argv(job_id, cache_id, working_dir, executable)
-        return (*prefix, *self._absolutize_script_args(job_id, working_dir, command_args))
+        args = self._absolutize_script_args(job_id, working_dir, command_args)
+        root = self.runtime.resolve_path("workload", job_id, "workspace")
+        return (*prefix, *_expand_workspace_args(args, root))
 
     def _absolutize_script_args(
         self,
@@ -722,7 +762,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             or data.get("requirements_sha256")
             or hashlib.sha256(b"empty-environment").hexdigest()
         )
-        return hashlib.sha256(f"{data['python_version']}:{source_hash}".encode("utf-8")).hexdigest()
+        identity = f"v2:{data['python_version']}:{source_hash}:{data.get('requirements_sha256') or ''}"
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
     def _cache_ready(self, cache_id: str) -> bool:
         """校验插件环境缓存是否完整。"""
@@ -773,7 +814,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         temporary_id: str,
         data: Mapping[str, object],
     ) -> None:
-        """把环境内容填充到 *temporary_id* 并原子替换为正式缓存。"""
+        """归档解压后移动；新建的 venv 必须直接使用最终路径，最后发布就绪标记。"""
         archive_url = str(data.get("venv_archive_url") or "")
         if archive_url:
             await self.runtime.download(
@@ -803,11 +844,15 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             source_relative = candidates[0]
         else:
             source_relative = ""
+        if self.runtime.exists("cache", cache_id):
+            self.runtime.remove("cache", cache_id)
+        self.runtime.move("cache", temporary_id, source_relative, "cache", cache_id, "")
+        if not archive_url:
             interpreter = self.runtime.host_executable("python")
-            temporary_path = self.runtime.resolve_path("cache", temporary_id)
+            cache_path = self.runtime.resolve_path("cache", cache_id)
             create_result = await self.runtime.run_process(
                 workload_id=job_id,
-                argv=(interpreter, "-m", "venv", "--copies", temporary_path),
+                argv=(interpreter, "-m", "venv", "--copies", cache_path),
                 cwd="workspace",
                 env={},
                 timeout_seconds=600,
@@ -816,10 +861,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             )
             if create_result["exit_code"] != 0:
                 raise RuntimeError(f"environment create failed: {create_result['exit_code']}")
-            await self._install_requirements(request_id, job_id, temporary_id, data)
-        if self.runtime.exists("cache", cache_id):
-            self.runtime.remove("cache", cache_id)
-        self.runtime.move("cache", temporary_id, source_relative, "cache", cache_id, "")
+            await self._install_requirements(request_id, job_id, cache_id, data)
         self.runtime.write_json("cache", cache_id, "runtime.json", {
             "python_version": str(data["python_version"]),
             "cache_key": str(data["cache_key"]),

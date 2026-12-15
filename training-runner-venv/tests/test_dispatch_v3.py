@@ -127,6 +127,14 @@ class _DefaultExecutorPlugin(_Plugin):
             and action.endswith(":launch")
         ):
             return {"status": "failed", "error": "launch rejected"}
+        if self.fail_mode == "quota_prepare" and action.endswith(":prepare") or self.fail_mode == "quota_launch" and action.endswith(":launch"):
+            return {"status": "failed", "error": "节点缺少 CAP_SYS_ADMIN，无法挂载磁盘配额卷"}
+        if self.fail_mode == "quota_conflict" and action.endswith(":launch"):
+            return {"status": "failed", "error": "配额卷不支持自动缩容，请保留原配额"}
+        if self.fail_mode == "missing_entry" and action.endswith(":launch"):
+            return {"status": "failed", "error": "FileNotFoundError: workspace/nonexistent/entry.py"}
+        if self.fail_mode == "isolation_account" and action.endswith(":launch"):
+            return {"status": "failed", "error": "节点无权创建 Venv 隔离账户"}
         if action.endswith(":launch"):
             result = (
                 {}
@@ -510,6 +518,45 @@ def test_v3_hook_launch_negative_ack_is_compensated_and_retryable(
         "plugin:training-runner-venv:prepare",
         "plugin:training-runner-venv:launch",
     ]
+
+
+@pytest.mark.parametrize("mode", ["quota_prepare", "quota_launch"])
+def test_v3_hook_preserves_quota_failure(in_memory_cache, mode) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerQuotaUnavailableError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    with bind_plugin(_DefaultExecutorPlugin(fail_mode=mode)), pytest.raises(RunnerQuotaUnavailableError):
+        dispatch_runner_v3(_default_executor_payload())
+
+
+def test_v3_hook_preserves_quota_conflict(in_memory_cache) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerQuotaConflictError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    with bind_plugin(_DefaultExecutorPlugin(fail_mode="quota_conflict")), pytest.raises(RunnerQuotaConflictError):
+        dispatch_runner_v3(_default_executor_payload())
+
+
+def test_v3_hook_preserves_missing_entry(in_memory_cache) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerEntrypointMissingError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode="missing_entry")
+    with bind_plugin(plugin), pytest.raises(RunnerEntrypointMissingError):
+        dispatch_runner_v3(_default_executor_payload())
+
+
+def test_v3_hook_preserves_isolation_account_failure(in_memory_cache) -> None:
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerIsolationAccountUnavailableError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin = _DefaultExecutorPlugin(fail_mode="isolation_account")
+    with bind_plugin(plugin), pytest.raises(RunnerIsolationAccountUnavailableError):
+        dispatch_runner_v3(_default_executor_payload())
 
 
 def test_v3_hook_launch_port_exception_is_sticky_uncertain(
@@ -897,6 +944,8 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
     with pytest.raises(RuntimeError, match="completion marker interrupted"):
         dispatch_runner_envelope_v3(_Plugin(), _payload())
 
+    assert dispatch_runner_envelope_v3(_Plugin(), _payload()) == _receipt()
+    state_cache.delete_dispatch_state(DISPATCH_ID)
     assert dispatch_runner_envelope_v3(_Plugin(), _payload()) == _receipt()
     assert calls == 1
 
@@ -1332,7 +1381,7 @@ def test_v3_venv_launch_timeout_after_request_id_is_uncertain(
         )
 
 
-def test_v3_dispatch_cache_uses_atomic_declared_namespace_and_seven_day_ttl(
+def test_v3_dispatch_cache_bounds_claim_and_keeps_receipt_seven_days(
     in_memory_cache,
 ) -> None:
     from backend.services import state_cache
@@ -1361,7 +1410,7 @@ def test_v3_dispatch_cache_uses_atomic_declared_namespace_and_seven_day_ttl(
     assert all(
         namespace == "dispatch_state"
         and key == (("dispatch_id", DISPATCH_ID),)
-        and ttl == 7 * 24 * 60 * 60
+        and ttl == (3900 if '"claimed"' in _value else 7 * 24 * 60 * 60)
         for namespace, key, _value, ttl in in_memory_cache.set_calls
     )
 
@@ -1394,4 +1443,91 @@ def test_v3_dispatch_cache_rejects_unbounded_or_non_json_state(
                 "runner_plugin_id": PLUGIN_ID,
             },
         )
+    assert in_memory_cache.store == {}
+
+
+def test_e146_venv_launch_nested_rpc_validation_rejection_is_permanent_not_uncertain(
+    in_memory_cache,
+) -> None:
+    """E146: RPC 外层 ok=True 内层 ok=False 的参数校验拒绝必须归类为 RunnerLaunchArgumentError 且不落 uncertain。"""
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerLaunchArgumentError
+    from src.plugin_sdk.runner_dispatch import RunnerDispatchValidationError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    class _NestedRejectPlugin(_DefaultExecutorPlugin):
+        def host_get_node_operation_result(self, _actor, request_id):
+            action = self._request_actions[request_id]
+            if action.endswith(":launch"):
+                return {
+                    "status": "completed",
+                    "result": {
+                        "plugin_id": PLUGIN_ID,
+                        "action": action,
+                        "request_id": request_id,
+                        "ok": True,
+                        "result": {
+                            "ok": False,
+                            "message": "训练启动参数无效: entrypoint must be a safe relative path",
+                        },
+                        "error": "",
+                    },
+                }
+            return super().host_get_node_operation_result(_actor, request_id)
+
+    plugin = _NestedRejectPlugin()
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerLaunchArgumentError) as exc_info:
+            dispatch_runner_v3(_default_executor_payload())
+    assert isinstance(exc_info.value, RunnerDispatchValidationError)
+    assert "entrypoint must be a safe relative path" in str(exc_info.value)
+    assert in_memory_cache.store == {}
+
+
+def test_e146_venv_launch_transport_failure_remains_sticky_uncertain(
+    in_memory_cache,
+) -> None:
+    """E146: 真正的传输级失败（节点断连/超时）仍必须标记为 sticky uncertain 并保留原因。"""
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    class _TransportFailPlugin(_DefaultExecutorPlugin):
+        def host_get_node_operation_result(self, _actor, request_id):
+            action = self._request_actions[request_id]
+            if action.endswith(":launch"):
+                return {
+                    "status": "failed",
+                    "error": "NODE_DISCONNECTED: connection reset by peer",
+                    "result": {"code": "NODE_DISCONNECTED", "ok": False},
+                }
+            return super().host_get_node_operation_result(_actor, request_id)
+
+    plugin = _TransportFailPlugin()
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerDispatchUncertainError, match="传输级失败"):
+            dispatch_runner_v3(_default_executor_payload())
+        with pytest.raises(RunnerDispatchUncertainError, match="传输级失败"):
+            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:launch",
+    ]
+
+
+def test_e146_venv_prepare_value_error_maps_to_launch_argument_error(
+    in_memory_cache,
+) -> None:
+    """E146: prepare 阶段确定性参数校验错误（ValueError）直接抛出 RunnerLaunchArgumentError。"""
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerLaunchArgumentError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    payload = _default_executor_payload()
+    payload["job_spec"]["working_dir"] = "/etc/passwd"
+    plugin = _DefaultExecutorPlugin()
+    with bind_plugin(plugin):
+        with pytest.raises(RunnerLaunchArgumentError):
+            dispatch_runner_v3(payload)
+    assert plugin.dispatch_calls == []
     assert in_memory_cache.store == {}

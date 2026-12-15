@@ -24,6 +24,7 @@ const stubs = {
   VSelect: { inheritAttrs: false, template: '<select />' },
   VProgressLinear: { template: '<div />' },
   VProgressCircular: { template: '<div />' },
+  VSkeletonLoader: { template: '<div />' },
   VSpacer: { template: '<span />' },
   VTooltip: { template: '<div><slot name="activator" :props="{}" /></div>' },
   VDataTableFooter: { template: '<div />' },

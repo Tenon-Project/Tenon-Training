@@ -60,12 +60,12 @@ def test_delete_project_approved_cascades_and_deletes():
 
 
 @pytest.mark.django_db(transaction=True)
-def test_delete_project_denied_raises_idor():
+def test_delete_project_denied_reports_approval_rejection():
     project = F.make_project(owner_user_id=903)
     from backend.services.project import delete_project
-    from backend.exceptions import IDORError
+    from backend.exceptions import ApprovalRejected
     with _stub_gate(_decision('denied', reason='not allowed')):
-        with pytest.raises(IDORError):
+        with pytest.raises(ApprovalRejected):
             delete_project(F.actor(903), str(project.id))
     Project = F.get_model('Project')
     assert Project.objects.filter(id=project.id).exists()
@@ -140,9 +140,9 @@ def test_delete_experiment_denied_raises(monkeypatch):
     exp = F.make_experiment(project_id=project.id)
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     from backend.services.experiment import delete_experiment
-    from backend.exceptions import IDORError
+    from backend.exceptions import ApprovalRejected
     with _stub_gate(_decision('denied', reason='nope')):
-        with pytest.raises(IDORError):
+        with pytest.raises(ApprovalRejected):
             delete_experiment(F.actor(911), str(exp.id), data=plugin.ctx.data)
 
 

@@ -9,8 +9,9 @@
       "vue": ["../../../../../web_develop/node_modules/vue/dist/vue.d.ts"],
       "vue-i18n": ["../../../../../web_develop/node_modules/vue-i18n/dist/vue-i18n.d.ts"],
       "@vuetify-components": ["../../../../../web_develop/node_modules/vuetify/lib/components/index.d.ts"],
+      "monaco-editor": ["../../../../../web_develop/node_modules/monaco-editor/esm/vs/index.d.ts"],
       "*": ["../../../../../web_develop/node_modules/*"]
     }
   },
-  "include": ["**/*.ts", "**/*.vue"]
+  "include": ["**/*.ts", "**/*.vue", "../../../../../web_develop/src/env.d.ts", "../../../../../web_develop/src/types/vendor-shims.d.ts"]
 }

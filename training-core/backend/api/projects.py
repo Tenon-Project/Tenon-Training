@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
 
-from ..exceptions import TrainingCoreError, ValidationError
+from ..exceptions import ApprovalPending, TrainingCoreError, ValidationError
 from ..serializers import (
     enforce_field_shape,
     parse_decimal,
@@ -136,17 +136,27 @@ def update_project(request: HttpRequest, project_id) -> JsonResponse:
         actor = H.require_actor(request)
         body = H.parse_request_body(
             request,
-            allowed={'name', 'description', 'default_image'},
+            allowed={'name', 'description', 'default_image', 'agent_auto_approve_threshold_gpu_hours',
+                     'expected_agent_threshold'},
         )
         name = parse_optional_str(body, 'name', max_length=200)
         description = parse_optional_str(body, 'description', max_length=4096)
         default_image = parse_optional_str(body, 'default_image', max_length=500)
+        threshold_fields = {}
+        if 'agent_auto_approve_threshold_gpu_hours' in body or 'expected_agent_threshold' in body:
+            if not {'agent_auto_approve_threshold_gpu_hours', 'expected_agent_threshold'} <= body.keys():
+                raise ValidationError('修改自动审批阈值时需要同时提供原值和新值')
+            threshold_fields = {
+                key: parse_optional_decimal(body, key, minimum=Decimal('0'))
+                for key in ('agent_auto_approve_threshold_gpu_hours', 'expected_agent_threshold')
+            }
         dto = project_service.update_project_meta(
             actor,
             str(project_id),
             name=name,
             description=description,
             default_image=default_image,
+            **threshold_fields,
         )
         return H.json_response(_project_dto_to_response(dto, actor=actor))
     except TrainingCoreError as exc:
@@ -233,6 +243,8 @@ def transfer_budget_source(request: HttpRequest, project_id) -> JsonResponse:
             actor, str(project_id), new_user_id=new_user_id, approval_token=approval_token,
         )
         return H.json_response(_project_dto_to_response(dto))
+    except ApprovalPending as exc:
+        return H.json_response({'state': 'pending_approval', 'approval_id': exc.approval_id}, status=202)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

@@ -445,6 +445,97 @@ def test_terminal_event_accepts_runner_log_tails():
     assert calls[0][1] == 'training.job.update_state'
 
 
+def test_terminal_event_accepts_incomplete_log_marker_and_still_settles() -> None:
+    """Runner 等待日志落盘超过宽限后发出的终态事件必须照常结算并释放分配。"""
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
+
+    host = _host()
+    repository = SchedulerDataRepository(host.context().data)
+    repository.enqueue_queue_entry(job_id="job-live", priority=1)
+    _seed_two_allocations(repository, "job-live")
+    calls: list[tuple[str, str, dict[str, object]]] = []
+
+    with _core_seam(calls):
+        result = handle_runner_exec_state_changed_v3(
+            _plugin(host, calls, []),
+            {
+                "handle_id": "handle-live",
+                "job_id": "job-live",
+                "state": "completed",
+                "started_at": 100,
+                "finished_at": 3_700,
+                "exit_code": 0,
+                "ts": 3_700_000,
+                "logs_incomplete": True,
+            },
+        )
+
+    assert result["terminal"] is True and result["released_allocations"] == 2
+    assert all(item.state == "released" for item in repository.list_job_gpu_allocations("job-live"))
+
+
+@pytest.mark.parametrize(
+    ('event', 'value'),
+    [
+        ({'job_id': 'job-live', 'state': 'completed'}, None),
+        ({'job_id': 'job-live', 'state': 'completed'}, 0),
+        ({'job_id': 'job-live', 'state': 'completed'}, 1),
+        ({'job_id': 'job-live', 'state': 'completed'}, 'true'),
+        ({'job_id': 'job-live', 'state': 'completed'}, 'false'),
+        ({'job_id': 'job-live', 'state': 'completed'}, []),
+        ({'job_id': 'job-live', 'state': 'completed'}, {}),
+        ({'job_id': 'job-live', 'gang_id': 'gang-live', 'member_id': 'member-live',
+          'state': 'completed'}, 'yes'),
+    ],
+)
+def test_terminal_event_rejects_non_boolean_logs_incomplete_before_data_access(event, value) -> None:
+    """日志完整性标记只接受布尔值；非法类型须在触达数据层之前被拒绝。"""
+    from backend.scheduler.services.terminal_events_v3 import handle_runner_exec_state_changed_v3
+
+    host = _host()
+    host.gateway.calls.clear()
+    with pytest.raises(ValueError, match='logs_incomplete'):
+        handle_runner_exec_state_changed_v3(
+            _plugin(host, [], []), {**event, 'logs_incomplete': value})
+    assert not [name for name, _args, _kwargs in host.gateway.calls if name.startswith('data:')]
+
+
+def test_runner_state_whitelist_covers_every_field_the_runners_publish() -> None:
+    """Runner 状态事件白名单必须覆盖两个 Runner 实际发出的全部字段。
+
+    调度侧对 ``runner.exec.state_changed`` 做未知字段拒绝，而两个 Runner 各自
+    在 ``_emit_state_changed`` 里拼装载荷。白名单落后于生产方会让终态事件整条
+    被判非法——任务停在派发态、永远不结算，两侧各自的单测却都通过。这里直接
+    对照 Runner 源码里的载荷构造，而不是手抄一份字段清单。
+    """
+    import re
+    from pathlib import Path
+
+    from backend.scheduler.services.terminal_events_v3 import _RUNNER_FIELDS
+
+    plugins_root = Path(__file__).resolve().parents[3]
+    produced: set[str] = set()
+    for runner in ('training-runner-docker', 'training-runner-venv'):
+        source = plugins_root / runner / 'backend' / 'services' / 'monitor.py'
+        text = source.read_text(encoding='utf-8')
+        match = re.search(
+            r'^def _emit_state_changed\((?P<body>.*?)(?=^def |\Z)', text, re.S | re.M,
+        )
+        assert match, f'{runner} 的 _emit_state_changed 未找到'
+        body = match.group('body')
+        produced |= set(re.findall(r'^\s+"([a-z_]+)":', body, re.M))
+        produced |= set(re.findall(r'payload\["([a-z_]+)"\]', body))
+    # Docker Runner 在发布前为 gang 成员补充归属字段。
+    docker_handlers = (
+        plugins_root / 'training-runner-docker' / 'backend' / 'event_handlers.py'
+    ).read_text(encoding='utf-8')
+    produced |= set(re.findall(r'data = \{\*\*data, "([a-z_]+)":', docker_handlers))
+
+    missing = sorted(produced - _RUNNER_FIELDS)
+    assert not missing, f'调度侧白名单缺少 Runner 发出的字段: {missing}'
+
+
 def test_cancellation_adapter_accepts_every_field_the_producer_sends() -> None:
     """training-core 的取消载荷必须整体被接受。
 

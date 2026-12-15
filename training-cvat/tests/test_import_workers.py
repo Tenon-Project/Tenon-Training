@@ -91,6 +91,67 @@ def test_finished_cvat_request_imports_once_and_finalizes_core_profile():
     assert len(plugin.core_calls) == 3
 
 
+def test_capitalized_cvat_task_export_normalizes_train_file_and_yaml():
+    """E149：CVAT 2.73 task 导出 Train.txt 与 `Train: Train.txt` 必须转为小写并补齐 val。"""
+    from types import SimpleNamespace
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    class CapitalizedPlugin(FakeImportPlugin):
+        def host_import_external_archive(self, **kwargs):
+            digest_a, digest_b, digest_c, digest_d = 'a' * 64, 'b' * 64, 'c' * 64, 'd' * 64
+            entries = (
+                SimpleNamespace(path='data.yaml', sha256=digest_a, size_bytes=20, object_key=f'plugin/training-core/cas/{digest_a[:2]}/{digest_a}'),
+                SimpleNamespace(path='images/Train/a.jpg', sha256=digest_b, size_bytes=30, object_key=f'plugin/training-core/cas/{digest_b[:2]}/{digest_b}'),
+                SimpleNamespace(path='labels/Train/a.txt', sha256=digest_c, size_bytes=10, object_key=f'plugin/training-core/cas/{digest_c[:2]}/{digest_c}'),
+                SimpleNamespace(path='Train.txt', sha256=digest_d, size_bytes=12, object_key=f'plugin/training-core/cas/{digest_d[:2]}/{digest_d}'),
+            )
+            return SimpleNamespace(
+                lease_id='lease-1',
+                content_hash='d' * 64,
+                total_size_bytes=72,
+                entries=entries,
+                created_blob_hashes=(digest_a, digest_b, digest_c, digest_d),
+                receipt='signed-import-fixture-receipt',
+            )
+
+    plugin = CapitalizedPlugin(member_user_ids=(83,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000083'
+    connection = _connection(plugin, 83, project_id)
+    run = create_import_run(F.actor(83), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    client.finish()
+    result = poll_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    completed = get_import_run(F.actor(83), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+
+    assert result['status'] == 'completed', completed.error_summary
+    payload = plugin.core_payloads[1][1]
+    assert payload['total_size_bytes'] == (
+        72 - len(b'path: .\n') + len(b'\nval: train.txt\n') - len(b'data/images/') + len(b'./images/')
+    )
+    data_entry = next(item for item in payload['entries'] if item['path'] == 'data.yaml')
+    assert data_entry['text_replacements'] == [
+        {
+            'old_text_base64': base64.b64encode(b'Train: Train.txt').decode('ascii'),
+            'new_text_base64': base64.b64encode(b'train: train.txt').decode('ascii'),
+        },
+        {
+            'old_text_base64': base64.b64encode(b'path: .\n').decode('ascii'),
+            'new_text_base64': base64.b64encode(b'').decode('ascii'),
+        },
+    ]
+    assert base64.b64decode(data_entry['append_text_base64'], validate=True) == b'\nval: train.txt\n'
+    assert not any(item['path'] == 'Train.txt' for item in payload['entries'])
+    train_entry = next(item for item in payload['entries'] if item['path'] == 'train.txt')
+    assert train_entry['source_sha256'] == 'd' * 64
+    assert train_entry['text_replacements'] == [{
+        'old_text_base64': base64.b64encode(b'data/images/').decode('ascii'),
+        'new_text_base64': base64.b64encode(b'./images/').decode('ascii'),
+        'expected_count': 1,
+    }]
+
+
 def test_profile_registration_failure_resumes_without_refinalizing_dataset():
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler

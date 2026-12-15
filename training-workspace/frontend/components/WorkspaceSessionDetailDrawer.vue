@@ -100,9 +100,6 @@ const panelTitle = computed(() => props.panel === 'operations'
                     <div v-if="operation.result.job_id">
                       {{ t('training_workspace.manager.result.jobAvailable', '已关联训练任务') }}
                     </div>
-                    <div v-if="operation.result.snapshot_id" class="text-caption text-medium-emphasis">
-                      {{ t('training_workspace.manager.result.snapshotAvailable', '已生成代码版本') }}
-                    </div>
                     <div v-if="operation.result.reason" class="text-caption text-medium-emphasis">
                       {{ t('training_workspace.manager.result.reason', '调整原因：') }}{{ operation.result.reason }}
                     </div>
@@ -118,7 +115,7 @@ const panelTitle = computed(() => props.panel === 'operations'
                       {{ operationErrorMessage(operation.error_code) }}
                     </div>
                     <span
-                      v-if="!operation.result.job_id && !operation.result.snapshot_id && !operation.result.reason && !operation.error_message"
+                      v-if="!operation.result.job_id && !operation.result.reason && !operation.error_message"
                       class="text-medium-emphasis"
                     >
                       —

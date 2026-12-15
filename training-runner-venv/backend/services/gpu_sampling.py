@@ -72,14 +72,17 @@ def ensure_sampling_enabled(
     try:
         current = read_config(actor, node_uuid)
     except Exception as exc:
-        Log.debug(f'[{PLUGIN_ID}] 读取节点采样配置失败 node={node_uuid}: {exc}')
+        Log.warning(
+            f'[{PLUGIN_ID}] 读取节点按进程加速器采样配置失败 node={node_uuid} '
+            f'job={job_id}: {type(exc).__name__}: {exc}'
+        )
         current = None
 
     if _is_enabled(current):
         # 已有任务开启采样：沿用其参数，避免覆盖其他任务的配置。
         return False
     if is_node_busy(node_uuid, job_id):
-        # 其他任务已在用该节点，交由当前状态即可。
+        # 其他任务已在用该节点，交由应当前状态即可。
         return False
 
     try:
@@ -92,9 +95,9 @@ def ensure_sampling_enabled(
         )
     except Exception as exc:
         # 节点未开 safe.per_proc_gpu、缺少可用采样后端或未授权都会走到这里。
-        Log.info(
+        Log.warning(
             f'[{PLUGIN_ID}] 启用节点按进程加速器采样未生效 node={node_uuid} '
-            f'job={job_id}: {type(exc).__name__}'
+            f'job={job_id}: {type(exc).__name__}: {exc}'
         )
         return False
     return True

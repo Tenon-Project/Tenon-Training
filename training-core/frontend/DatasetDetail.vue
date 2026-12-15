@@ -22,8 +22,7 @@
       </div>
     </v-alert>
     <div v-else-if="loading && !dataset" class="dataset-detail__loading-state">
-      <v-progress-circular indeterminate color="primary" />
-      <span>{{ t('training_core.datasetDetail.loading', '正在加载数据集详情...') }}</span>
+      <v-skeleton-loader type="heading, paragraph, table-row-divider@4" class="w-100" />
     </div>
 
     <template v-else-if="dataset">
@@ -441,6 +440,7 @@
         <v-window-item value="tags" :transition="false" :reverse-transition="false">
           <DatasetBranchesAndTagsPanel
             v-if="detailTab === 'tags' && dataset"
+            :key="datasetId"
             :dataset-id="datasetId"
             :default-branch-id="dataset.default_branch?.id || ''"
             :branches="branches"
@@ -459,6 +459,7 @@
           <section v-if="detailTab === 'configs'" class="dataset-detail__section">
             <DatasetConfigsPanel
               v-if="dataset"
+              :key="datasetId"
               :dataset-id="datasetId"
               :versions="versions"
               :can-write="canWrite"
@@ -1522,7 +1523,7 @@ watch(canReadGovernance, allowed => {
   font-size: 13px;
   font-weight: 500;
   letter-spacing: 0;
-  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .dataset-detail__tabs :deep(.v-tab .v-icon--start) {

@@ -5,7 +5,7 @@ import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import HpoTemplateResources from './HpoTemplateResources.vue'
 type HpoParameterType = 'double' | 'log' | 'int' | 'categorical'
 interface HpoParameterRow { key: number; name: string; type: HpoParameterType; min: number; max: number; values: string }
-const props = defineProps<{ modelValue: boolean; projectId: string; experiments: HpoExperimentOption[]; experimentsLoading: boolean; experimentsError: string; creating: boolean; error: string; canWrite: boolean; canReadEnvironment?: boolean; canReadSnapshots?: boolean; resetVersion: number }>()
+const props = defineProps<{ modelValue: boolean; projectId: string; experiments: HpoExperimentOption[]; experimentsLoading: boolean; experimentsError: string; creating: boolean; error: string; canWrite: boolean; canReadEnvironment?: boolean; resetVersion: number }>()
 const emit = defineEmits<{ 'update:modelValue': [value: boolean]; submit: [payload: HpoCreatePayload]; 'retry-experiments': [] }>()
 const { t } = useTrainingI18n()
 const nextParameterKey = ref(1)
@@ -13,10 +13,11 @@ function initialForm() {
   return { name: '', experiment_id: '', strategy: 'random', objective_metric: 'loss', direction: 'minimize',
     max_trials: 10, max_concurrent_trials: 1,
     parameters: [{ key: nextParameterKey.value++, name: 'learning_rate', type: 'double' as HpoParameterType, min: 0.0001, max: 0.1, values: '' }],
+    working_dir: '', gpu_vendor: '', gpu_model: '',
     entrypoint: 'python train.py', gpu_count: 1, asha_num_rungs: 3, asha_divisor: 4, asha_rung_interval: 100 }
 }
 const form = ref(initialForm())
-const resourceSelection = ref({ environment: '', snapshot: '' })
+const resourceSelection = ref({ environment: '' })
 const resourcesAvailable = ref(false)
 const experimentOptions = computed(() => props.experiments.map(experiment => ({ title: experiment.name, value: experiment.id })))
 const gpuCountOptions = [1, 2, 4, 8]
@@ -36,7 +37,8 @@ const trialError = computed(() => integerError(form.value.max_trials, 1, 500))
 const concurrentError = computed(() => integerError(form.value.max_concurrent_trials, 1, 20)
   || (form.value.max_concurrent_trials > form.value.max_trials ? t('training_core.hpo.validation.concurrentLimit', '并发数不能超过 Trial 数量') : ''))
 const ashaErrors = computed(() => [integerError(form.value.asha_num_rungs, 1, 20), integerError(form.value.asha_divisor, 2, 100), integerError(form.value.asha_rung_interval, 1, 10000000)])
-const canCreate = computed(() => props.canWrite && resourcesAvailable.value && Boolean(resourceSelection.value.environment && resourceSelection.value.snapshot) && !props.creating && Boolean(form.value.name.trim()) && props.experiments.some(item => item.id === form.value.experiment_id) && Boolean(form.value.entrypoint.trim())
+const canCreate = computed(() => props.canWrite && resourcesAvailable.value && Boolean(resourceSelection.value.environment) && !props.creating && Boolean(form.value.name.trim()) && props.experiments.some(item => item.id === form.value.experiment_id) && Boolean(form.value.entrypoint.trim())
+  && (!form.value.gpu_model.trim() || Boolean(form.value.gpu_vendor.trim()))
   && !trialError.value && !concurrentError.value && (form.value.strategy !== 'asha' || ashaErrors.value.every(error => !error))
   && form.value.parameters.length > 0 && form.value.parameters.length <= 50 && form.value.parameters.every(parameterIsValid))
 function usesRange(type: HpoParameterType): boolean { return type === 'double' || type === 'log' || type === 'int' }
@@ -70,13 +72,21 @@ function submit(): void {
     objective_metric: form.value.objective_metric, direction: form.value.direction,
     max_trials: form.value.max_trials, max_concurrent_trials: form.value.max_concurrent_trials,
     search_space: Object.fromEntries(form.value.parameters.map(parameter => [parameter.name.trim(), toSearchSpaceSpec(parameter)])),
-    job_template: { entrypoint: form.value.entrypoint.trim(), env_preset_version_id: resourceSelection.value.environment, code_snapshot_id: resourceSelection.value.snapshot, gpu_request: { count: form.value.gpu_count, kind: 'gpu' } },
+    job_template: {
+      entrypoint: form.value.entrypoint.trim(), env_preset_version_id: resourceSelection.value.environment,
+      ...(form.value.working_dir.trim() ? { working_dir: form.value.working_dir.trim() } : {}),
+      gpu_request: {
+        count: form.value.gpu_count, kind: 'gpu',
+        ...(form.value.gpu_vendor.trim() ? { vendor: form.value.gpu_vendor.trim() } : {}),
+        ...(form.value.gpu_model.trim() ? { model: form.value.gpu_model.trim() } : {}),
+      },
+    },
     asha_num_rungs: form.value.strategy === 'asha' ? form.value.asha_num_rungs : 3,
     asha_divisor: form.value.strategy === 'asha' ? form.value.asha_divisor : 4,
     asha_rung_interval: form.value.strategy === 'asha' ? form.value.asha_rung_interval : 100 })
 }
-watch([() => props.projectId, () => props.resetVersion], () => { form.value = initialForm(); resourceSelection.value = { environment: '', snapshot: '' }; resourcesAvailable.value = false })
-watch(() => props.modelValue, () => { resourceSelection.value = { environment: '', snapshot: '' }; resourcesAvailable.value = false })
+watch([() => props.projectId, () => props.resetVersion], () => { form.value = initialForm(); resourceSelection.value = { environment: '' }; resourcesAvailable.value = false })
+watch(() => props.modelValue, () => { resourceSelection.value = { environment: '' }; resourcesAvailable.value = false })
 </script>
 
 <template>
@@ -121,11 +131,19 @@ watch(() => props.modelValue, () => { resourceSelection.value = { environment: '
           </div>
           <v-btn variant="text" density="comfortable" prepend-icon="mdi-plus" class="mb-3" :disabled="form.parameters.length >= 50" @click="addParameter">{{ t('training_core.hpo.addParameter', '添加参数') }}</v-btn>
           <h3 class="text-subtitle-2 mb-2">{{ t('training_core.hpo.jobConfiguration', '任务配置') }}</h3>
-          <HpoTemplateResources v-if="modelValue" :key="`${projectId}:${resetVersion}`" :project-id="projectId" :can-read-environment="Boolean(canReadEnvironment)" :can-read-snapshots="Boolean(canReadSnapshots)" :busy="creating" @selection="resourceSelection = $event" @available="resourcesAvailable = $event" />
+          <HpoTemplateResources v-if="modelValue" :key="`${projectId}:${resetVersion}`" :project-id="projectId" :can-read-environment="Boolean(canReadEnvironment)" :busy="creating" @selection="resourceSelection = $event" @available="resourcesAvailable = $event" />
           <div class="training-hpo__form-grid training-hpo__form-grid--entrypoint">
             <v-text-field v-model="form.entrypoint" :label="t('training_core.hpo.entrypoint', '启动入口')" variant="outlined" density="comfortable" hide-details="auto" required class="mb-3" />
             <v-select v-model.number="form.gpu_count" :items="gpuCountOptions" :label="t('training_core.hpo.trialGpuCount', '每 Trial GPU 数量')" variant="outlined" density="comfortable" hide-details="auto" required class="mb-3" />
           </div>
+          <details class="mb-3">
+            <summary class="mb-2">{{ t('training_core.hpo.advancedRuntime', '高级运行设置') }}</summary>
+            <v-text-field v-model="form.working_dir" :label="t('training_core.hpo.workingDirectory', '工作目录（留空使用默认目录）')" maxlength="500" variant="outlined" density="comfortable" hide-details="auto" class="mb-3" />
+            <div class="training-hpo__form-grid">
+              <v-text-field v-model="form.gpu_vendor" :label="t('training_core.hpo.gpuVendor', 'GPU 厂商（默认自动匹配）')" maxlength="32" :error-messages="form.gpu_model.trim() && !form.gpu_vendor.trim() ? t('training_core.hpo.vendorRequired', '指定型号时请同时填写厂商') : ''" variant="outlined" density="comfortable" hide-details="auto" />
+              <v-text-field v-model="form.gpu_model" :label="t('training_core.hpo.gpuModel', 'GPU 型号（可选）')" maxlength="256" variant="outlined" density="comfortable" hide-details="auto" />
+            </div>
+          </details>
           <div v-if="form.strategy === 'asha'" class="training-hpo__form-grid training-hpo__form-grid--asha">
             <v-text-field v-model.number="form.asha_num_rungs" type="number" :error-messages="ashaErrors[0]" :label="t('training_core.hpo.ashaRungs', 'Rungs')" variant="outlined" density="comfortable" hide-details="auto" required />
             <v-text-field v-model.number="form.asha_divisor" type="number" :error-messages="ashaErrors[1]" :label="t('training_core.hpo.ashaDivisor', 'Divisor')" variant="outlined" density="comfortable" hide-details="auto" required />

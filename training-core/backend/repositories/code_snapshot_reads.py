@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 
-from src.plugin_sdk.data import DataFilter, DataQuery, RecordDTO
+from src.plugin_sdk.data import DataFilter, DataQuery, DataSort, RecordDTO
 
 
 _MAX_IDENTIFIER_LENGTH = 64
@@ -107,6 +107,22 @@ class CodeSnapshotReadRepository:
             select=("id",),
         ))
         return bool(page.records)
+
+    def project_code(self, project_id: str) -> CodeSnapshotReadRecord | None:
+        repository = self.__data.repository("CodeSnapshot")
+        filters = (
+            DataFilter("project_id", "eq", _identifier(project_id, field="project_id")),
+            DataFilter("source_kind", "eq", "git"),
+        )
+        for conditions in (filters + (DataFilter("status", "eq", _READY_STATUS),), filters):
+            page = repository.list(DataQuery(
+                filters=conditions,
+                ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                page_size=1,
+            ))
+            if page.records:
+                return CodeSnapshotReadRecord.from_dto(page.records[0])
+        return None
 
     def get_ready_for_project(
         self,

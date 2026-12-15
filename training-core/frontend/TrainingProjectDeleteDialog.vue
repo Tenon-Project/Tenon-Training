@@ -112,13 +112,14 @@ const stateText = computed(() => {
   if (state === 'pending_approval_unavailable') return t('training_core.projectDelete.states.approvalUnavailable', '审批暂不可用')
   if (state === 'approved') return t('training_core.projectDelete.states.approved', '审批已通过')
   if (state === 'denied') return t('training_core.projectDelete.states.denied', '审批已拒绝')
+  if (state === 'expired') return t('training_core.projectDelete.states.expired', '确认已失效')
   return state
     ? t('training_core.projectDelete.states.unknown', '未知状态')
     : t('training_core.projectDelete.states.submitted', '已提交')
 })
 const resultAlertType = computed(() => {
   if (props.result?.deleted) return 'success'
-  if (props.result?.state === 'pending_approval_unavailable') return 'warning'
+  if (['expired', 'pending_approval_unavailable'].includes(props.result?.state || '')) return 'warning'
   return 'info'
 })
 const resultIcon = computed(() => {
@@ -128,6 +129,12 @@ const resultIcon = computed(() => {
 })
 const resultTitle = computed(() => t('training_core.projectDelete.result.title', '审批结果状态：{state}', { state: stateText.value }))
 const resultDescription = computed(() => {
+  if (props.result?.state === 'expired') {
+    return t('training_core.projectDelete.result.expiredDescription', '请重新提交删除申请。')
+  }
+  if (props.result?.state === 'pending_approval_unavailable') {
+    return t('training_core.modelRegistry.errors.approvalUnavailable', '审批服务暂不可用，请稍后重试')
+  }
   const reason = props.result?.reason ? String(props.result.reason).trim() : ''
   return reason || t('training_core.projectDelete.result.defaultDescription', '删除请求已提交，请等待审批结果。')
 })

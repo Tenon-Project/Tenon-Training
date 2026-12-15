@@ -75,6 +75,7 @@ describe('外部数据集导入对话框', () => {
         revision: '',
         dataset_name: 'imdb',
       }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
     expect(ctx.dialog.emitted('imported')).toHaveLength(1)
     ctx.wrapper.unmount()
@@ -104,6 +105,7 @@ describe('外部数据集导入对话框', () => {
         repo_id: 'stanfordnlp/imdb',
         revision: 'dev',
       }),
+      expect.objectContaining({ suppressErrorToast: true }),
     )
     ctx.wrapper.unmount()
   })

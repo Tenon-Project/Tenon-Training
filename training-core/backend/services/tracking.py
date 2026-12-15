@@ -797,11 +797,44 @@ def _get_run_row(run_id: str, *, repository: TrackingRepository | None = None) -
     return run
 
 
+_JOB_TERMINAL_TO_RUN_STATUS: dict[str, str] = {
+    'completed': 'finished',
+    'failed': 'failed',
+    'cancelled': 'cancelled',
+    'preempted': 'killed',
+}
+
+
+def _reconcile_run_payloads(rows: Sequence[object]) -> list[dict[str, object]]:
+    """对历史仍标记 running 但关联任务已终态的 TrackingRun 在读取时对账终态。"""
+    payloads = [_run_to_response(row) for row in rows]
+    running_job_ids = tuple(dict.fromkeys(
+        str(item['job_id'])
+        for item in payloads
+        if item.get('status') == 'running' and item.get('job_id')
+    ))
+    if not running_job_ids:
+        return payloads
+    jobs = JobQueryRepository(_data()).get_many(running_job_ids)
+    for item in payloads:
+        if item.get('status') != 'running' or not item.get('job_id'):
+            continue
+        job = jobs.get(str(item['job_id']))
+        if job is None or str(job.project_id) != str(item.get('project_id')):
+            continue
+        reconciled = _JOB_TERMINAL_TO_RUN_STATUS.get(str(job.state or ''))
+        if reconciled:
+            item['status'] = reconciled
+            if not item.get('ended_at') and job.finished_at is not None:
+                item['ended_at'] = job.finished_at.isoformat()
+    return payloads
+
+
 def get_run(actor: ActorContext, run_id: str) -> dict[str, object]:
     """读取单个 TrackingRun。"""
     run = _get_run_row(str(run_id))
     _authorize_project(actor, run.project_id)
-    return _run_to_response(run)
+    return _reconcile_run_payloads([run])[0]
 
 
 def _run_list_filters(
@@ -822,6 +855,81 @@ def _run_list_filters(
     return filters
 
 
+def _list_runs_by_db_status(
+    project_id: str,
+    *,
+    experiment_id: str | None = None,
+    job_id: str | None = None,
+    db_status: str,
+    max_rows: int = 2000,
+) -> list[object]:
+    """按 DB 原始 status 有界分页拉取 TrackingRun 行，供读侧状态对账后二次过滤使用。"""
+    filters = tuple(_run_list_filters(
+        project_id, experiment_id=experiment_id, job_id=job_id, status=db_status,
+    ))
+    ordering = (DataSort('created_at', 'desc'), DataSort('id', 'desc'))
+    collected: list[object] = []
+    page_no = 1
+    page_size = 200
+    while len(collected) < max_rows:
+        rows, total = _repo().page(
+            'TrackingRun',
+            filters,
+            ordering=ordering,
+            page=page_no,
+            page_size=page_size,
+        )
+        if not rows:
+            break
+        collected.extend(rows)
+        if len(collected) >= total or len(rows) < page_size:
+            break
+        page_no += 1
+    return collected[:max_rows]
+
+
+def _reconciled_runs_for_status(
+    project_id: str,
+    *,
+    experiment_id: str | None = None,
+    job_id: str | None = None,
+    status: str,
+    max_rows: int = 2000,
+) -> list[dict[str, object]]:
+    """对账按 status 过滤的 TrackingRun：
+
+    历史终态任务可能遗留 DB `status='running'` 的 Run。若直接按 DB `status` 过滤：
+    - `status='failed'/'finished'/'cancelled'/'killed'` 会漏掉历史滞留行；
+    - `status='running'` 会返回已被对账为终态的行并虚增 total。
+    因此对账 `running` 行后再按最终状态筛选与排序。
+    """
+    validated = _validate_status(status)
+    candidates: list[object] = []
+    seen_ids: set[str] = set()
+    for db_status in (('running',) if validated == 'running' else (validated, 'running')):
+        for row in _list_runs_by_db_status(
+            project_id,
+            experiment_id=experiment_id,
+            job_id=job_id,
+            db_status=db_status,
+            max_rows=max_rows,
+        ):
+            row_id = str(row.id)
+            if row_id in seen_ids:
+                continue
+            seen_ids.add(row_id)
+            candidates.append(row)
+    reconciled = [
+        item for item in _reconcile_run_payloads(candidates)
+        if str(item.get('status') or '') == validated
+    ]
+    reconciled.sort(
+        key=lambda item: (str(item.get('created_at') or ''), str(item.get('id') or '')),
+        reverse=True,
+    )
+    return reconciled
+
+
 def list_runs(
     actor: ActorContext,
     project_id: str,
@@ -833,13 +941,25 @@ def list_runs(
 ) -> list[dict[str, object]]:
     """列出项目内 TrackingRun（有界单页，命中总数超 limit 抛错；分页请用 list_runs_page）。"""
     _authorize_project(actor, project_id)
+    capped_limit = max(1, min(int(limit or 100), 500))
+    if status:
+        matched = _reconciled_runs_for_status(
+            project_id,
+            experiment_id=experiment_id,
+            job_id=job_id,
+            status=status,
+            max_rows=max(2000, capped_limit + 1),
+        )
+        if len(matched) > capped_limit:
+            raise ValidationError(f'查询结果超过上限 {capped_limit}，请改用分页接口')
+        return matched
     rows = _repo().list(
         'TrackingRun',
-        tuple(_run_list_filters(project_id, experiment_id=experiment_id, job_id=job_id, status=status)),
+        tuple(_run_list_filters(project_id, experiment_id=experiment_id, job_id=job_id, status=None)),
         ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
-        maximum=max(1, min(int(limit or 100), 500)),
+        maximum=capped_limit,
     )
-    return [_run_to_response(row) for row in rows]
+    return _reconcile_run_payloads(rows)
 
 
 def list_runs_page(
@@ -854,14 +974,26 @@ def list_runs_page(
 ) -> tuple[list[dict[str, object]], int]:
     """分页列出项目内 TrackingRun，返回（当前页数据, 命中总数）。"""
     _authorize_project(actor, project_id)
+    page_no = max(1, int(page or 1))
+    size = max(1, min(int(page_size or 20), 200))
+    if status:
+        matched = _reconciled_runs_for_status(
+            project_id,
+            experiment_id=experiment_id,
+            job_id=job_id,
+            status=status,
+            max_rows=max(2000, page_no * size),
+        )
+        start = (page_no - 1) * size
+        return (matched[start:start + size], len(matched))
     rows, total = _repo().page(
         'TrackingRun',
-        tuple(_run_list_filters(project_id, experiment_id=experiment_id, job_id=job_id, status=status)),
+        tuple(_run_list_filters(project_id, experiment_id=experiment_id, job_id=job_id, status=None)),
         ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
-        page=max(1, int(page or 1)),
-        page_size=max(1, min(int(page_size or 20), 200)),
+        page=page_no,
+        page_size=size,
     )
-    return ([_run_to_response(row) for row in rows], total)
+    return (_reconcile_run_payloads(rows), total)
 
 
 def _ensure_attempt_row(
@@ -1870,6 +2002,12 @@ def get_run_detail(actor: ActorContext, run_id: str) -> dict[str, object]:
                 'id': _C.to_uuid_str(job_row.id),
                 'state': str(job_row.state or ''),
             }
+            if run_payload.get('status') == 'running' and str(job_row.project_id) == str(run.project_id):
+                reconciled = _JOB_TERMINAL_TO_RUN_STATUS.get(str(job_row.state or ''))
+                if reconciled:
+                    run_payload['status'] = reconciled
+                    if not run_payload.get('ended_at') and job_row.finished_at is not None:
+                        run_payload['ended_at'] = job_row.finished_at.isoformat()
     return {
         **run_payload,
         'params': [_param_to_response(item) for item in params],

@@ -1,6 +1,6 @@
 import { computed, onUnmounted, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { trainingEndpoints } from './trainingEndpoints.ts'
-import { useTrainingApi } from './useTrainingApi.ts'
+import { trainingApiErrorCode, useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
 import { parseJobArtifactDeletion, parseJobArtifactDownload, parseJobCheckpointMark, type JobArtifactScope } from './jobArtifactParsers.ts'
 import { sameUuid } from '../utils/uuid.ts'
@@ -90,8 +90,10 @@ export function useJobArtifactActions(options: {
       const response = await apiCall<unknown>(client => client.post(trainingEndpoints.artifacts.downloadUrl(id), { expires_seconds: 600 }), { silent: true })
       if (!current() || !options.canRead.value || !artifactExists(id)) return
       window.open(parseJobArtifactDownload(response, scope), '_blank', 'noopener,noreferrer')
-    } catch {
-      if (current() && options.canRead.value) showError(t('training_core.jobDetail.messages.artifactDownloadFailed'))
+    } catch (error: unknown) {
+      if (current() && options.canRead.value) showError(trainingApiErrorCode(error) === 'training.artifact.object_missing'
+        ? t('training_core.jobDetail.messages.artifactMissing', '存储对象缺失，请重新上传或重新生成产物')
+        : t('training_core.jobDetail.messages.artifactDownloadFailed'))
     } finally {
       if (current()) downloadingArtifactId.value = ''
     }

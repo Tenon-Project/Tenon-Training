@@ -110,6 +110,25 @@ class TestSearchSpace:
         with pytest.raises(Exception, match='未知字段'):
             s.validate_search_space({'batch_size': {'type': 'int', 'minval': 16, 'maxval': 64, 'low': 16}})
 
+    def test_param_name_must_form_a_unique_env_name(self):
+        """超参名会映射为试验任务的环境变量名：非法字符与映射重名都要在创建时拒绝。"""
+        s = _searchers()
+        for name in ('学习率', 'lr.value', 'a b', '', '1lr'):
+            with pytest.raises(Exception, match='参数名只能包含'):
+                s.validate_search_space({name: {'type': 'const', 'val': 1}})
+        with pytest.raises(Exception, match='同一个环境变量'):
+            s.validate_search_space({
+                'lr': {'type': 'const', 'val': 1}, 'LR': {'type': 'const', 'val': 2},
+            })
+        with pytest.raises(Exception, match='同一个环境变量'):
+            s.validate_search_space({
+                'learning-rate': {'type': 'const', 'val': 1},
+                'learning_rate': {'type': 'const', 'val': 2},
+            })
+        space = s.validate_search_space({'learning-rate': {'type': 'const', 'val': 0.1}})
+        assert space['learning-rate'].val == 0.1
+        assert s.hpo_param_env_name('learning-rate') == 'SM_HPO_PARAM_LEARNING_RATE'
+
     def test_all_allowed_fields_accepted(self):
         """全部合法字段（type/minval/maxval/base/count/vals/val）组合可接受。"""
         s = _searchers()
@@ -553,6 +572,14 @@ class TestHpoStudy:
         )
         assert pending['state'] == 'pending_approval'
         assert pending['approval_id'] == 'HPO-APP-1'
+        assert hpo.get_study(F.actor(2001), str(project.id), study['id'])['approval_id'] == 'HPO-APP-1'
+
+        from backend.exceptions import Conflict, UpstreamUnavailable
+        for status, failure in [('expired', Conflict), ('unavailable', UpstreamUnavailable)]:
+            monkeypatch.setattr(approval_gate, 'request_approval',
+                                lambda **kwargs: DecisionResult(status=status, approval_id='HPO-APP-1'))
+            with pytest.raises(failure):
+                hpo.start_study(F.actor(2001), str(project.id), study['id'], approval_token='hpo-start-1')
 
         monkeypatch.setattr(
             approval_gate,

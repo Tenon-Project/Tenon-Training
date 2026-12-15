@@ -77,6 +77,7 @@ def register_artifact(request: HttpRequest, job_id) -> JsonResponse:
         payload = artifact_service.register_artifact(
             actor,
             str(job_id),
+            verify_object=True,
             artifact_type=parse_str(body['artifact_type'], 'artifact_type', max_length=32),
             name=parse_optional_str(body, 'name', max_length=200) or '',
             object_key=parse_str(body['object_key'], 'object_key', max_length=500),

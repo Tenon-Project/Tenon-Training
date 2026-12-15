@@ -29,6 +29,7 @@ async function loadFailedEditor(status: number) {
         VContainer: { template: '<main><slot /></main>' },
         VIcon: true,
         VProgressCircular: true,
+        VSkeletonLoader: true,
         VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' },
         VBtn: { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
       },

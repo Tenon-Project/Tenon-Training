@@ -91,7 +91,7 @@
         <v-data-table
           class="sm-list-table"
           :items="filteredProjects"
-          :loading="loading"
+          :loading="loading && filteredProjects.length === 0"
           :loading-text="t('training_core.common.loading', '加载中...')"
           :headers="headers"
           :items-per-page-options="[10, 20, 50]"
@@ -100,6 +100,9 @@
           item-value="id"
           density="comfortable"
         >
+          <template #loading>
+            <PluginStateView state="loading" skeleton-variant="table-rows" :skeleton-rows="5" :columns="headers.length" />
+          </template>
           <template #[`item.created_by`]="{ item }">
             <UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" />
           </template>
@@ -262,6 +265,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { PluginStateView } from '@tenon/plugin-ui'
 import { trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
@@ -563,6 +567,7 @@ function onDeleteDialogModelUpdate(value: boolean): void {
   }
 }
 
+const deleteTokens = new Map<string, string>()
 async function onDeleteConfirm(): Promise<void> {
   const target = deleteTarget.value
   if (destroyed || !target || deleteSubmitting.value || !hasPermission('plugin.training-core.project.admin') || !projects.value.some(project => project.id === target.id && project.can_manage_project === true)) return
@@ -572,12 +577,16 @@ async function onDeleteConfirm(): Promise<void> {
   deleteSubmitting.value = true
   try {
     const result = await apiCall<ProjectDeleteResult>(
-      c => c.post<ProjectDeleteResult>(trainingEndpoints.projects.delete(String(target.id)), { approval_token: '' }),
+      c => c.post<ProjectDeleteResult>(trainingEndpoints.projects.delete(String(target.id)), { approval_token: deleteTokens.get(String(target.id)) || '' }),
       { silent: true },
     )
     if (!current()) return
     deleteResult.value = result
+    if (result?.state === 'expired' && result.approval_id) {
+      deleteTokens.set(String(target.id), 'retry-delete-project:' + result.approval_id)
+    }
     if (result?.deleted) {
+      deleteTokens.delete(String(target.id))
       showSuccess(t('training_core.projects.messages.deleted', '项目已删除'))
       deleteTarget.value = null
       deleteResult.value = null
@@ -705,7 +714,7 @@ onMounted(() => {
 }
 .training-projects__table-surface :deep(tbody tr) {
   cursor: pointer;
-  transition: background-color 0.14s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 .training-projects__table-surface :deep(tbody tr:hover) {
   background: rgba(var(--v-theme-primary), 0.045);
@@ -1003,7 +1012,7 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   min-width: 0;
   border-bottom: 1px solid rgba(var(--v-border-color), 0.28);
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .training-projects__mobile-card:hover {

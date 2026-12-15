@@ -1095,7 +1095,7 @@ onMounted(refreshAll)
 
 .runtime-template-release-manager__row {
   cursor: pointer;
-  transition: background-color 0.15s ease;
+  transition: opacity var(--tenon-motion-duration-short, 150ms) var(--tenon-motion-ease-standard, cubic-bezier(0.25, 0.1, 0.25, 1));
 }
 
 .runtime-template-release-manager__row:hover,

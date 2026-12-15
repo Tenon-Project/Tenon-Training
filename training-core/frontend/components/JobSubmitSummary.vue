@@ -29,10 +29,6 @@
             <dd :class="{ 'training-job-submit-summary__value--muted': isPendingValue(environmentLabel) }">{{ environmentLabel }}</dd>
           </div>
           <div class="training-job-submit-summary__row">
-            <dt>{{ t('training_core.jobSubmit.selection.codeSnapshot', '代码镜像') }}</dt>
-            <dd :class="{ 'training-job-submit-summary__value--muted': isPendingValue(snapshotLabel) }">{{ snapshotLabel }}</dd>
-          </div>
-          <div class="training-job-submit-summary__row">
             <dt>{{ t('training_core.jobSubmit.selection.datasets', '数据集') }}</dt>
             <dd :class="{ 'training-job-submit-summary__value--muted': isPendingValue(datasetLabel) }">{{ datasetLabel }}</dd>
           </div>
@@ -81,7 +77,10 @@
         </dl>
       </section>
 
-      <p class="training-job-submit-summary__hint text-caption text-medium-emphasis">
+      <p
+        v-if="ready || !visibleBlockers.length"
+        class="training-job-submit-summary__hint text-caption text-medium-emphasis"
+      >
         {{ ready
           ? t('training_core.jobSubmit.submissionSummary.readyHint', '配置完整，可提交训练任务。')
           : incompleteHint }}
@@ -108,6 +107,22 @@
         <p>{{ loadingCapacity ? t('training_core.jobSubmit.submissionSummary.capacityLoading', '正在读取当前容量…') : capacityHint }}</p>
       </div>
 
+      <div
+        v-if="!ready && visibleBlockers.length"
+        id="training-job-submit-summary-blockers"
+        class="training-job-submit-summary__blockers"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="training-job-submit-summary__blockers-title">
+          <v-icon icon="mdi-alert-circle-outline" size="16" start />
+          <span>{{ t('training_core.jobSubmit.validation.blockedTitle', '还不能提交，请先完成：') }}</span>
+        </div>
+        <ul class="training-job-submit-summary__blockers-list">
+          <li v-for="reason in visibleBlockers" :key="reason">{{ reason }}</li>
+        </ul>
+      </div>
+
       <v-btn
         data-help-id="training.job.submit.confirm"
         type="submit"
@@ -118,6 +133,7 @@
         block
         prepend-icon="mdi-send"
         class="training-job-submit-summary__submit-btn rounded-lg"
+        :aria-describedby="!ready && visibleBlockers.length ? 'training-job-submit-summary-blockers' : undefined"
         :loading="submitting"
         :disabled="!ready"
       >{{ t('training_core.jobSubmit.actions.submit', '提交任务') }}</v-btn>
@@ -133,7 +149,6 @@ const props = defineProps<{
   projectLabel: string
   experimentLabel: string
   environmentLabel: string
-  snapshotLabel: string
   datasetLabel: string
   /** 'gpu'（按设备匹配空闲卡）| 'cpu'（单节点执行槽，不占设备）。 */
   resourceKind?: 'gpu' | 'cpu'
@@ -156,11 +171,14 @@ const props = defineProps<{
   priorityLabel: string
   secretCount: number
   ready: boolean
+  blockers?: string[]
   loadingCapacity?: boolean
   submitting?: boolean
 }>()
 
 const { t } = useTrainingI18n()
+
+const visibleBlockers = computed(() => (props.blockers ?? []).filter(item => Boolean(item && item.trim())))
 
 const isCpuMode = computed(() => props.resourceKind === 'cpu')
 const pendingLabel = computed(() => t('training_core.jobSubmit.selection.pending', '待选择'))
@@ -170,8 +188,8 @@ function isPendingValue(value: string): boolean {
 }
 const cpuNodeCount = computed(() => props.cpuNodes ?? 0)
 const incompleteHint = computed(() => isCpuMode.value
-  ? t('training_core.jobSubmit.submissionSummary.cpuIncompleteHint', '请检查环境、代码镜像、入口命令和节点可用性。')
-  : t('training_core.jobSubmit.submissionSummary.incompleteHint', '请先补全环境、代码镜像和可用 GPU 约束。'))
+  ? t('training_core.jobSubmit.submissionSummary.cpuIncompleteHint', '请检查环境、入口命令和节点可用性。')
+  : t('training_core.jobSubmit.submissionSummary.incompleteHint', '请先补全环境和可用 GPU 约束。'))
 
 const resourceKindLabel = computed(() => (isCpuMode.value
   ? t('training_core.jobSubmit.submissionSummary.cpuKind', '资源类型')
@@ -300,6 +318,36 @@ const capacityHint = computed(() => {
 
 .training-job-submit-summary__hint {
   margin: 0;
+}
+
+.training-job-submit-summary__blockers {
+  background: rgba(var(--v-theme-warning), .08);
+  border-left: 3px solid rgb(var(--v-theme-warning));
+  border-radius: 6px;
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.training-job-submit-summary__blockers-title {
+  align-items: center;
+  color: rgb(var(--v-theme-on-surface));
+  display: flex;
+  font-size: .8125rem;
+  font-weight: 600;
+}
+
+.training-job-submit-summary__blockers-title .v-icon {
+  color: rgb(var(--v-theme-warning));
+}
+
+.training-job-submit-summary__blockers-list {
+  color: rgba(var(--v-theme-on-surface), .78);
+  display: grid;
+  font-size: .75rem;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
 }
 
 .training-job-submit-summary__capacity-check {

@@ -612,7 +612,7 @@ async function gitLsFiles(repositoryRoot) {
             throw new Error('Git submodules must be materialized before submission');
         }
         if (stat.isSymbolicLink()) {
-            throw new Error('Symbolic links cannot be included in a training code snapshot');
+            throw new Error('Training code cannot contain symbolic links');
         }
         if (!stat.isFile()) {
             throw new Error('Git source contains an unsupported file type');
@@ -805,7 +805,7 @@ function completedUpload(value) {
     }
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
     if (!uuid.test(value.snapshot_id))
-        throw new Error('Code snapshot ID is invalid');
+        throw new Error('Workspace code is unavailable');
     return value.snapshot_id;
 }
 function submittedOperation(value) {
@@ -1158,34 +1158,24 @@ async function createDirtySnapshot(dirty, submissionId) {
         throw new Error('Git repository changed during submission');
     const repositoryRoot = await archiveRepositoryRoot(repository);
     const files = await gitLsFiles(repositoryRoot);
-    return vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification,
-        title: 'Preparing workspace code snapshot',
-        cancellable: false,
-    }, async (progress) => {
-        progress.report({ message: 'Calculating archive hash' });
-        const descriptor = await measureArchive(repositoryRoot, files);
-        progress.report({ message: 'Requesting direct upload' });
-        const prepared = preparedUpload(await sendIpc('action', {
-            name: 'prepare_snapshot_upload',
-            input: {
-                source_filename: `workspace-code-${submissionId}.tar.gz`,
-                size_bytes: descriptor.sizeBytes,
-                content_hash: descriptor.contentHash,
-            },
-        }, 30_000), descriptor);
-        progress.report({ message: 'Uploading directly to object storage' });
-        await uploadArchive(repositoryRoot, files, descriptor, prepared.uploadUrl);
-        const currentFiles = await gitLsFiles(repositoryRoot);
-        if (!sameGitFiles(files, currentFiles)) {
-            throw new Error('Workspace files changed while the snapshot was uploaded');
-        }
-        progress.report({ message: 'Finalizing code snapshot' });
-        return completedUpload(await sendIpc('action', {
-            name: 'complete_snapshot_upload',
-            input: { upload_id: prepared.uploadId },
-        }, 30_000));
-    });
+    const descriptor = await measureArchive(repositoryRoot, files);
+    const prepared = preparedUpload(await sendIpc('action', {
+        name: 'prepare_snapshot_upload',
+        input: {
+            source_filename: `workspace-code-${submissionId}.tar.gz`,
+            size_bytes: descriptor.sizeBytes,
+            content_hash: descriptor.contentHash,
+        },
+    }, 30_000), descriptor);
+    await uploadArchive(repositoryRoot, files, descriptor, prepared.uploadUrl);
+    const currentFiles = await gitLsFiles(repositoryRoot);
+    if (!sameGitFiles(files, currentFiles)) {
+        throw new Error('Workspace files changed during submission');
+    }
+    return completedUpload(await sendIpc('action', {
+        name: 'complete_snapshot_upload',
+        input: { upload_id: prepared.uploadId },
+    }, 30_000));
 }
 async function submitTraining(options) {
     const provided = isRecord(options) ? options : {};

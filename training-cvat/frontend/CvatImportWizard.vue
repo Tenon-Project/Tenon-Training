@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import CvatImportConnectionStep from './components/CvatImportConnectionStep.vue'
 import CvatImportProgress from './components/CvatImportProgress.vue'
@@ -62,8 +62,8 @@ const selectedResourceId = computed(() => form.sourceKind === 'project'
   ? Number(selectedCvatProjectId.value || 0)
   : Number(form.sourceId || 0))
 const canSubmit = computed(() => Boolean(
-  form.connectionId
-  && selectedResourceId.value > 0
+  connectionValidationComplete.value && selectedConnection.value && selectedResource.value && selectedTemplate.value
+  && selectedResourceId.value > 0 && form.sourceId === selectedResourceId.value
   && form.templateId
   && form.datasetName.trim()
   && form.version.trim(),
@@ -102,11 +102,40 @@ const reviewSummary = computed(() => ({
   template: selectedTemplate.value?.display_name || t('training_cvat.common.notSelected', '未选择'),
 }))
 
+let scope = 0
+let connectionSerial = 0
+let validationSerial = 0
+let taskSerial = 0
+
+async function loadCatalog(endpoint: (page: number) => string, current: () => boolean) {
+  const rows = new Map<number, CvatResourceSummary>()
+  for (let page = 1; current(); page++) {
+    const response = await apiCall<Items<CvatResourceSummary> & { next_page?: number | null; count?: number }>(
+      client => client.get(endpoint(page)),
+    )
+    if (!current()) break
+    if (!response || !Array.isArray(response.items)) throw new Error('CVAT catalog unavailable')
+    const before = rows.size
+    for (const resource of response.items) {
+      if (!Number.isSafeInteger(resource.id) || resource.id <= 0 || typeof resource.name !== 'string') {
+        throw new Error('Invalid CVAT resource')
+      }
+      rows.set(resource.id, resource)
+    }
+    if (response.next_page == null) break
+    if (response.next_page !== page + 1 || rows.size === before || !Number.isSafeInteger(response.count)
+      || page >= (response.count ?? 0)) throw new Error('Invalid CVAT pagination')
+  }
+  return [...rows.values()]
+}
+
 async function loadConnections() {
+  const serial = ++connectionSerial
   try {
     const result = await apiCall<Items<CvatConnectionSummary>>(client =>
       client.get(cvatEndpoints.connections(projectId.value)),
     )
+    if (serial !== connectionSerial) return
     if (!result || !Array.isArray(result.items)) throw new Error('CVAT connections response unavailable')
     connections.value = result.items.filter(item => item.enabled)
     const requestedConnectionId = typeof route.query.connectionId === 'string' ? route.query.connectionId : ''
@@ -115,14 +144,18 @@ async function loadConnections() {
     }
     connectionsLoadError.value = false
   } catch {
+    if (serial !== connectionSerial) return
     connections.value = []
     connectionsLoadError.value = true
   } finally {
-    connectionsLoaded.value = true
+    if (serial === connectionSerial) connectionsLoaded.value = true
   }
 }
 
 function resetConnectionSelection() {
+  ++validationSerial
+  ++taskSerial
+  connectionChecking.value = tasksLoading.value = tasksLoadError.value = false
   connectionValidationComplete.value = false
   connectionValidationError.value = false
   connectionHealthVersion.value = ''
@@ -137,54 +170,55 @@ function resetConnectionSelection() {
 async function validateConnection() {
   if (!form.connectionId || connectionChecking.value) return
   resetConnectionSelection()
+  const serial = validationSerial
   connectionChecking.value = true
   try {
     const [tested, catalog] = await Promise.all([
       apiCall<TestResult>(client =>
         client.post(cvatEndpoints.connectionTest(projectId.value, form.connectionId), {}),
       ),
-      apiCall<Items<CvatResourceSummary>>(client =>
-        client.get(cvatEndpoints.projects(projectId.value, form.connectionId)),
-      ),
+      loadCatalog(page => cvatEndpoints.projects(projectId.value, form.connectionId, page), () => serial === validationSerial),
     ])
+    if (serial !== validationSerial) return
     if (
       !tested
-      || !catalog
       || !tested.health
       || typeof tested.health.version !== 'string'
       || !Array.isArray(tested.templates)
-      || !Array.isArray(catalog.items)
     ) {
       throw new Error('CVAT validation response unavailable')
     }
     templates.value = tested.templates
-    projects.value = catalog.items
+    projects.value = catalog
     connectionHealthVersion.value = tested.health?.version || ''
     connectionValidationComplete.value = true
     if (templates.value.length === 1) form.templateId = templates.value[0].id
   } catch {
-    connectionValidationError.value = true
+    if (serial === validationSerial) connectionValidationError.value = true
   } finally {
-    connectionChecking.value = false
+    if (serial === validationSerial) connectionChecking.value = false
   }
 }
 
 async function loadTasks() {
+  const serial = ++taskSerial
+  tasksLoading.value = false
   tasks.value = []
   form.sourceId = 0
   tasksLoadError.value = false
   if (form.sourceKind !== 'task' || !selectedCvatProjectId.value || !form.connectionId) return
   tasksLoading.value = true
   try {
-    const result = await apiCall<Items<CvatResourceSummary>>(client => client.get(
-      cvatEndpoints.tasks(projectId.value, form.connectionId, selectedCvatProjectId.value!),
-    ))
-    if (!result || !Array.isArray(result.items)) throw new Error('CVAT tasks response unavailable')
-    tasks.value = result.items
+    const selected = selectedCvatProjectId.value
+    const result = await loadCatalog(
+      page => cvatEndpoints.tasks(projectId.value, form.connectionId, selected, page),
+      () => serial === taskSerial,
+    )
+    if (serial === taskSerial) tasks.value = result
   } catch {
-    tasksLoadError.value = true
+    if (serial === taskSerial) tasksLoadError.value = true
   } finally {
-    tasksLoading.value = false
+    if (serial === taskSerial) tasksLoading.value = false
   }
 }
 
@@ -207,6 +241,7 @@ function confirmTemplate() {
 
 async function submitImport() {
   if (!canSubmit.value || submitting.value) return
+  const generation = scope
   submitting.value = true
   try {
     const response = await apiCall<CreatedRun>(client => client.post(cvatEndpoints.imports(projectId.value), {
@@ -217,30 +252,33 @@ async function submitImport() {
       dataset_name: form.datasetName.trim(),
       version: form.version.trim(),
     }))
-    if (response?.id) {
+    if (generation === scope && response?.id) {
       await router.push(
         `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/imports/${encodeURIComponent(response.id)}`,
       )
     }
   } finally {
-    submitting.value = false
+    if (generation === scope) submitting.value = false
   }
 }
 
 watch(() => form.connectionId, resetConnectionSelection)
-watch(
-  [() => form.sourceKind, selectedCvatProjectId],
-  () => {
-    if (form.sourceKind === 'project') {
-      tasks.value = []
-      tasksLoadError.value = false
-      form.sourceId = 0
-      return
-    }
-    void loadTasks()
-  },
-)
-onMounted(loadConnections)
+watch([() => form.sourceKind, selectedCvatProjectId], () => { void loadTasks() })
+watch(projectId, () => {
+  ++scope
+  step.value = 1
+  connectionsLoaded.value = connectionsLoadError.value = submitting.value = false
+  connections.value = []
+  Object.assign(form, { connectionId: '', sourceKind: 'project', datasetName: '', version: 'v1' })
+  resetConnectionSelection()
+  void loadConnections()
+}, { immediate: true })
+onBeforeUnmount(() => {
+  ++scope
+  ++connectionSerial
+  ++validationSerial
+  ++taskSerial
+})
 </script>
 
 <template>

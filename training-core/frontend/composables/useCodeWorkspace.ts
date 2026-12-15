@@ -1,9 +1,5 @@
 /**
  * 项目代码仓库浏览数据层。
- *
- * 页面只暴露「仓库 → 分支/提交 → 文件树」三层事实，全部读数经
- * training-core 的 code-repositories/* 只读端点获取；代码镜像等内部
- * 机制不出现在这里。
  */
 import { computed, ref, watch, type Ref } from 'vue'
 import { trainingEndpoints } from './trainingEndpoints.ts'
@@ -17,6 +13,7 @@ import {
   parseCodeFileContent,
   parseCodeRepositoryList,
   parseRepositoryProvisioningFailure,
+  parseCodePlatformUnavailable,
   parseCodeTreeList,
   type CodeBranch,
   type CodeCommit,
@@ -44,6 +41,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   const loading = ref(false)
   const provisioningFailed = ref(false)
+  const codePlatformUnavailable = ref(false)
   const ready = ref(false)
   const errorMessage = ref('')
   const branchesLoading = ref(false)
@@ -141,6 +139,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     catalogAbort?.abort()
     repositories.value = []
     provisioningFailed.value = false
+    codePlatformUnavailable.value = false
     selectedRepositoryId.value = ''
     loading.value = false
     ready.value = false
@@ -176,6 +175,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       }
       repositories.value = parsed
       provisioningFailed.value = parseRepositoryProvisioningFailure(response)
+      codePlatformUnavailable.value = parseCodePlatformUnavailable(response)
       const active = parsed.find(item => item.status === 'active') || null
       selectedRepositoryId.value = active ? active.id : ''
       ready.value = true
@@ -184,6 +184,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       if (!current()) return
       repositories.value = []
       provisioningFailed.value = false
+      codePlatformUnavailable.value = false
       selectedRepositoryId.value = ''
       errorMessage.value = t('training_core.codeWorkspace.errors.loadFailed')
     } finally {
@@ -468,6 +469,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     repository,
     provisioningRepository,
     provisioningFailed,
+    codePlatformUnavailable,
     selectedCommitRow,
     isLatestCommit,
     breadcrumbs,

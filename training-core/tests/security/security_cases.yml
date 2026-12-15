@@ -139,7 +139,7 @@ mappings:
     surfaces: [plugin, frontend, file]
     entrypoints: [plugins/training-core/frontend/composables/jobArtifactParsers.ts, plugins/training-core/frontend/composables/repositoryPresentation.ts, plugins/training-core/frontend/composables/useJobLogs.ts]
     attack_types: [validation, parameter_injection]
-    matrix_refs: [training_job.artifact_actions, training_job.log_surface, training_code.browser_read_model]
+    matrix_refs: [training_job.artifact_actions, training_job.log_surface, training_code.internal_copy]
   - test_id: plugins.training-core.tests.security.test_project_list_identity_batching
     surfaces: [plugin, api, frontend]
     entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/services/identity.py]
@@ -394,11 +394,6 @@ mappings:
       - plugins/training-core/frontend/composables/repositoryPresentation.ts
     attack_types: [validation, cross_session_leakage]
     matrix_refs: [training_code.platform_neutral_git_access]
-  - test_id: plugins/training-core/tests/security/code-upload-preparation.spec.ts
-    surfaces: [plugin, frontend]
-    entrypoints: [plugins/training-core/frontend/composables/codeDeliveryParsers.ts]
-    attack_types: [validation, idor]
-    matrix_refs: [plugin_ui.presigned_object_upload, training_code.upload_completion]
   - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectCodeWorkspaceMount.spec.ts
     surfaces: [plugin, frontend]
     entrypoints:
@@ -406,23 +401,19 @@ mappings:
       - plugins/training-core/frontend/composables/useCodeWorkspace.ts
       - plugins/training-core/frontend/composables/codeDeliveryParsers.ts
     attack_types: [validation, idor, cross_session_leakage]
-    matrix_refs: [training_project.tab_retention, plugin_ui.presigned_object_upload, training_code.upload_completion, training_code.platform_neutral_git_access]
+    matrix_refs: [training_project.tab_retention, training_code.platform_neutral_git_access]
   - test_id: plugins/training-core/tests/test_code_refs.py
     surfaces: [plugin, api, frontend]
     entrypoints:
       - plugins/training-core/backend/api/code_refs.py
       - plugins/training-core/backend/services/code_refs.py
     attack_types: [validation, idor, forbidden, information_disclosure, resource_exhaustion]
-    matrix_refs: [training_code.browser_read_model]
-  - test_id: plugins/training-core/tests/security/test_code_snapshot_browser_cache.py
-    surfaces: [plugin, api, worker, frontend]
-    entrypoints:
-      - plugins/training-core/backend/services/code_snapshot_browser_cache.py
-      - plugins/training-core/backend/services/code_snapshot_browser.py
-      - plugins/training-core/backend/services/workers_live_v3.py
-      - plugins/training-core/backend/api/code_delivery.py
-    attack_types: [validation, forbidden, cross_session_leakage, idor, resource_exhaustion]
-    matrix_refs: [training_code.browser_read_model]
+    matrix_refs: [training_code.internal_copy]
+  - test_id: plugins/training-core/tests/security/test_code_delivery_http.py
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-core/backend/hooks.py, plugins/training-core/backend/api/code_delivery.py]
+    attack_types: [validation, forbidden, idor]
+    matrix_refs: [training_code.internal_copy]
   - test_id: plugins/training-core/tests/security/projectWriteUncertainty.spec.ts
     surfaces: [plugin, frontend]
     entrypoints: [plugins/training-core/frontend/composables/useProjectWriteUncertainty.ts]
@@ -666,7 +657,7 @@ mappings:
       - plugins/training-core/backend/services/code_delivery.py
       - plugins/training-core/backend/repositories/code_delivery.py
     attack_types: [forbidden, validation, cross_session_leakage]
-    matrix_refs: [training_code.upload_completion]
+    matrix_refs: [training_code.platform_neutral_git_access]
   - test_id: plugins/training-core/tests/frontend_vitest/unit/ProjectCodeWorkspaceMount.spec.ts
     surfaces: [plugin, api, frontend]
     entrypoints:

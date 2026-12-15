@@ -34,7 +34,7 @@ def _job_payload() -> dict[str, object]:
         "service_endpoints": [],
         "working_dir": "/workspace",
         "timeout_seconds": 60,
-        "max_runtime_seconds": 120,
+        "max_runtime_seconds": 45,
         "repro_bundle": {},
         "dataset_version_refs": [],
         "code_repo_ref": {},
@@ -93,6 +93,10 @@ def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute)
     assert outcome.intent is not None
     envelope = adapter.build_envelope(outcome.intent)
     payload = envelope.to_event_payload()
+    assert payload["job_spec"]["timeout_seconds"] == 45
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="GPU 分配数"):
+        adapter.build_envelope(replace(outcome.intent, allocations=()))
 
     assert payload["job_id"] == "job-a"
     assert payload["job_spec"]["env_preset_version_spec"]["kind"] == "docker"
