@@ -68,13 +68,34 @@ export async function ensureProjectUrl(page: Page): Promise<string> {
   const name = projectName()
   await gotoProjects(page)
   await searchProjects(page, name)
-  if ((await projectRow(page, name).count()) === 0) {
+  // 列表数据是 mount 时的异步 API，搜索框先行渲染且过滤在客户端（组件契约：
+  // TrainingProjectsList.vue 的 error 态 / 表格区含骨架 / 空态三态互斥）。
+  // 列表仍在加载（骨架行）时判断行 count 会误判「不存在」而重复创建同名的
+  // 项目——重复名创建对话框收不拢，真实事件：20261215-170459 轮 datasets_tab
+  // 卡创建对话框 120s，背景列表却显示「共 1」项。必须在「命名行出现 或
+  // 空态渲染 或 加载失败态」三选一落地后才判定存在性
+  const row = projectRow(page, name)
+  const empty = page.locator('.training-projects__empty').first()
+  const loadFailed = page.locator('.training-projects__error').first()
+  await expect(async () => {
+    const found = (await row.count()) > 0
+    const noMatch = (await empty.count()) > 0
+    const failed = (await loadFailed.count()) > 0
+    if (!found && !noMatch && !failed) {
+      throw new Error('列表未落地（无命名行/无空态/无错误态）')
+    }
+  }).toPass({ timeout: 90_000 })
+  if ((await loadFailed.count()) > 0) {
+    // 加载失败时存在性无法判定：不得创建（可能重复名），点级失败响亮暴露
+    throw new Error('项目列表加载失败，无法判定项目是否存在')
+  }
+  if ((await row.count()) === 0) {
     await createProject(page, name)
     await searchProjects(page, name)
     // 创建成功后组件自动 load() 重拉列表；高负载下重拉可超 20s
-    await expect(projectRow(page, name)).toBeVisible({ timeout: 60_000 })
+    await expect(row).toBeVisible({ timeout: 60_000 })
   }
-  await projectRow(page, name).click()
+  await row.click()
   await page.waitForURL(/\/plugins\/training-core\/projects\/[0-9a-f-]{36}/, { timeout: 30_000 })
   return page.url()
 }
