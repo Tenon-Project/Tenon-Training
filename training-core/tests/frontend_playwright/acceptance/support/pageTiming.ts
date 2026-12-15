@@ -3,6 +3,9 @@
 // ACCEPTANCE_PAGE_TIMING_FILE（JSONL），由 Python 侧 runner 合并进报告
 // 的逐项「页面加载」列。env 未设置时（独立直跑 spec）为 no-op，
 // 不改变现有行为。helper 必须留在插件目录（插件目录所有权规则）。
+// 用例中经 context.newPage() 打开的次级页面（如 IDOR 验收的非成员页）
+// 经 browserContext 的 page 事件同样纳入采集——页面加载耗时是逐点全量
+// 记录，次级页面的慢导航（dev1 登录 120s 等待）是失败归因的主要依据。
 import { test as base, type Page } from '../../../../../../../../web_develop/node_modules/@playwright/test'
 import { appendFileSync } from 'node:fs'
 
@@ -27,8 +30,33 @@ const timingFile: string | undefined = process.env.ACCEPTANCE_PAGE_TIMING_FILE
 // 是字面量联合（非宽泛 string）
 type WaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit'
 
+/** 包装单个页面的 goto/reload（主页面与次级页面同一记录通道）。 */
+function wrapPageNavigation(
+  page: Page,
+  record: (url: string, waitUntil: string, started: number) => void,
+): void {
+  const originalGoto = page.goto.bind(page)
+  page.goto = ((url: string, options?: { waitUntil?: WaitUntil }) => {
+    const started = Date.now()
+    return originalGoto(url, options).then((response) => {
+      record(url, options?.waitUntil ?? 'load', started)
+      return response
+    })
+  }) as Page['goto']
+  const originalReload = page.reload.bind(page)
+  page.reload = ((options?: { waitUntil?: WaitUntil }) => {
+    const started = Date.now()
+    return originalReload(options).then((response) => {
+      record(page.url(), options?.waitUntil ?? 'load', started)
+      return response
+    })
+  }) as Page['reload']
+}
+
 export const test = base.extend({
-  page: async ({ page }, use, testInfo) => {
+  // 本版本类型契约中 context fixture 名为 context（BrowserContext 实例，
+  // 运行时 browserContext 为其别名）
+  page: async ({ page, context }, use, testInfo) => {
     if (!timingFile) {
       await use(page)
       return
@@ -44,26 +72,18 @@ export const test = base.extend({
         at: new Date().toISOString(),
       })
     }
-    const originalGoto = page.goto.bind(page)
-    page.goto = ((url: string, options?: { waitUntil?: WaitUntil }) => {
-      const started = Date.now()
-      return originalGoto(url, options).then((response) => {
-        record(url, options?.waitUntil ?? 'load', started)
-        return response
-      })
-    }) as Page['goto']
-    const originalReload = page.reload.bind(page)
-    page.reload = ((options?: { waitUntil?: WaitUntil }) => {
-      const started = Date.now()
-      return originalReload(options).then((response) => {
-        record(page.url(), options?.waitUntil ?? 'load', started)
-        return response
-      })
-    }) as Page['reload']
+    wrapPageNavigation(page, record)
+    // 用例运行期间 context.newPage() 打开的次级页面同样包装（事件仅覆盖
+    // 监听后新建的页面，主页面不会双重包装）
+    const onPage = (newPage: Page): void => {
+      wrapPageNavigation(newPage, record)
+    }
+    context.on('page', onPage)
     try {
       await use(page)
     } finally {
       // 用例失败时 use 抛错也必须落盘，慢导航记录是失败归因的依据
+      context.off('page', onPage)
       for (const entry of entries) {
         appendFileSync(timingFile, `${JSON.stringify(entry)}\n`)
       }

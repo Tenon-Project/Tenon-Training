@@ -63,7 +63,14 @@ export async function createProject(page: Page, name: string, quota: string = '1
   await title.waitFor({ state: 'hidden', timeout: 120_000 })
 }
 
-/** 确保临时项目存在（不存在则经真实 UI 创建），返回项目详情完整 URL。 */
+/** 确保临时项目存在（不存在则经真实 UI 创建），返回项目详情完整 URL。
+ *
+ * 预算和说明：各阶段最坏预算之和（登录 120s / settle 90s / 创建对话框
+ * 120s / 创建后重拉 60s 等）超过 base 测试超时 300s（playwright.config.ts）——
+ * 极端负载下各阶段全顶格时会被 Playwright 测试超时切断，点判 failed 且
+ * stuck 落盘（安全方向，不会假通过）；实测各阶段 0.1–2s
+ * （20261215-173232 轮），该情形不发生。
+ */
 export async function ensureProjectUrl(page: Page): Promise<string> {
   const name = projectName()
   await gotoProjects(page)
