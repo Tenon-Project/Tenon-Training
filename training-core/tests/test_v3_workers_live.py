@@ -125,11 +125,12 @@ def test_live_v3_tensorboard_sweep_requeues_missing_runtime(monkeypatch) -> None
     result = workers_live_v3.tensorboard_session_sweep_handler_v3(plugin, {})
 
     assert result["requeued"] == 1
+    # sweep 重放递增 prepare_attempt（0→1），幂等键带 attempt 作用域后缀。
     assert plugin.enqueued == [(
         "default",
         "training_core.tensorboard_session.prepare",
         {"session_id": created["id"]},
-        f"tensorboard-session:{created['id']}",
+        f"tensorboard-session:{created['id']}:a1",
     )]
 
 
