@@ -20,6 +20,7 @@ from ..repositories.project_access import ProjectAccessRepository
 from ..repositories.tensorboard_sessions import (
     TensorBoardSessionDraft, TensorBoardSessionRecord, TensorBoardSessionRepository,
 )
+from .tensorboard_prepare_v3 import PREPARE_CLAIM_TIMEOUT
 
 
 SESSION_STATUSES = frozenset({"preparing", "active", "failed", "stopped", "expired", "archived"})
@@ -33,11 +34,11 @@ _PREFIX_RE = re.compile(r"^[A-Za-z0-9._\-/]+$")
 @dataclass(frozen=True, slots=True)
 class TensorBoardSessionDependencies:
     now: Callable[[], datetime]
-    enqueue_prepare: Callable[[str], object]
+    enqueue_prepare: Callable[[str, int], object]
     stop_runtime: Callable[[str], object]
     runtime_running: Callable[[str], bool]
     audit: Callable[[str, ActorContext, str], None]
-    user_summary: Callable[[int], object] = lambda _user_id: {}
+    user_account_status: Callable[[int], dict[str, object]] = lambda _user_id: {}
 
 
 def _canonical_uuid(value: object, *, field: str, nullable: bool = False) -> str | None:
@@ -169,7 +170,7 @@ class TensorBoardSessionV3Service:
             raise Conflict("TensorBoardSession 幂等键冲突") from exc
         if row.created:
             try:
-                self.__dependencies.enqueue_prepare(row.id)
+                self.__dependencies.enqueue_prepare(row.id, 0)
             except Exception as exc:
                 row = self.__repository.update(row, {
                     "status": "failed", "error_message": str(exc)[:2000],
@@ -262,10 +263,13 @@ class TensorBoardSessionV3Service:
         }
         requeue = row.status in {"expired", "failed"}
         if requeue:
-            changes.update({"status": "preparing", "error_message": ""})
+            changes.update({
+                "status": "preparing", "error_message": "",
+                "prepare_attempt": row.prepare_attempt + 1,
+            })
         updated = self.__repository.update(row, changes)
         if requeue:
-            self.__dependencies.enqueue_prepare(updated.id)
+            self.__dependencies.enqueue_prepare(updated.id, updated.prepare_attempt)
         return _response(updated)
 
     def issue_proxy_ticket(self, actor: ActorContext, session_id: str) -> dict[str, object]:
@@ -309,18 +313,24 @@ class TensorBoardSessionV3Service:
         if authorized is None:
             raise Forbidden("TensorBoard 代理票据无效或已过期")
         row, grant = authorized
-        user = self.__dependencies.user_summary(grant.user_id)
-        if type(user) is not dict:
+        # 代理路由匿名（iframe 无法携带 JWT），最终用户由票据 grant 决定；
+        # 账户校验走宿主无 actor 守卫的 account_status 服务，用户摘要服务
+        # 受最终用户身份守卫，匿名上下文中必然报错。
+        status = self.__dependencies.user_account_status(grant.user_id)
+        if type(status) is not dict or not bool(status.get("is_active", True)):
             raise Forbidden("TensorBoard 代理用户不可用")
-        if bool(user.get("disable")) or not bool(user.get("is_active", True)):
-            raise Forbidden("TensorBoard 代理用户不可用")
-        actor = ActorContext(
-            user_id=grant.user_id,
-            username=str(user.get("username") or user.get("userName") or ""),
-        )
+        actor = ActorContext(user_id=grant.user_id)
         return _response(row), actor
 
     def sweep(self, payload: object) -> dict[str, int]:
+        """周期巡检会话运行时一致性，并恢复失联的 prepare 流程。
+
+        ``active`` 会话的本地服务进程消失（worker 重启、进程崩溃）时回退
+        ``preparing`` 并重新入队 prepare；``preparing`` 会话的 claim 为空或
+        超过 claim 超时（prepare 任务在 claim 后崩溃）时同样恢复。重放统一
+        递增 ``prepare_attempt``，使每次重启用新的幂等键，不被首次 prepare
+        的幂等锁（成功保留 24 小时）永久屏蔽。
+        """
         if type(payload) is not dict or payload:
             raise ValidationError("TensorBoard session sweep payload 必须是空对象")
         now = self.__dependencies.now()
@@ -340,15 +350,25 @@ class TensorBoardSessionV3Service:
                 expired += 1
                 idle_expired += int(expired_by_idle)
                 continue
-            if row.status == "active" and not self.__dependencies.runtime_running(row.id):
+            claim_stale = (
+                not row.prepare_claim_token
+                or row.prepare_claimed_at is None
+                or row.prepare_claimed_at <= now - PREPARE_CLAIM_TIMEOUT
+            )
+            needs_reprepare = (
+                (row.status == "active" and not self.__dependencies.runtime_running(row.id))
+                or (row.status == "preparing" and claim_stale)
+            )
+            if needs_reprepare:
                 try:
                     updated = self.__repository.update(row, {
                         "status": "preparing", "error_message": "",
                         "prepare_claim_token": "", "prepare_claimed_at": None,
+                        "prepare_attempt": row.prepare_attempt + 1,
                     })
                 except PluginConflictError:
                     continue
-                self.__dependencies.enqueue_prepare(updated.id)
+                self.__dependencies.enqueue_prepare(updated.id, updated.prepare_attempt)
                 requeued += 1
         archive_before = now - timedelta(seconds=MAX_SESSION_EXPIRES_SECONDS)
         for row in self.__repository.archive_candidates(before=archive_before):

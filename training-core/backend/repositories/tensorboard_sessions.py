@@ -17,7 +17,7 @@ from ..uuid_identifiers import canonical_uuid_text
 
 _SESSION_FIELDS = frozenset({
     "project_id", "run_id", "job_id", "proxy_path", "status", "error_message",
-    "prepare_claim_token", "prepare_claimed_at",
+    "prepare_claim_token", "prepare_claimed_at", "prepare_attempt",
     "owner_user_id", "logdir_object_prefix", "expires_at", "last_accessed_at",
     "created_at", "updated_at", "version",
 })
@@ -55,6 +55,7 @@ class TensorBoardSessionRecord:
     error_message: str
     prepare_claim_token: str
     prepare_claimed_at: datetime | None
+    prepare_attempt: int
     owner_user_id: int
     logdir_object_prefix: str
     expires_at: datetime
@@ -73,6 +74,8 @@ class TensorBoardSessionRecord:
             raise ValueError("TensorBoardSession Host 并发版本无效")
         if type(fields["owner_user_id"]) is not int or fields["owner_user_id"] < 1:
             raise ValueError("TensorBoardSession owner_user_id 无效")
+        if type(fields["prepare_attempt"]) is not int or fields["prepare_attempt"] < 0:
+            raise ValueError("TensorBoardSession prepare_attempt 无效")
         return cls(
             id=str(value.key.id), project_id=str(fields["project_id"]),
             run_id=str(fields["run_id"]) if fields["run_id"] else None,
@@ -83,6 +86,7 @@ class TensorBoardSessionRecord:
             prepare_claimed_at=_timestamp(
                 fields["prepare_claimed_at"], field="prepare_claimed_at", nullable=True,
             ),
+            prepare_attempt=fields["prepare_attempt"],
             owner_user_id=fields["owner_user_id"],
             logdir_object_prefix=str(fields["logdir_object_prefix"]),
             expires_at=_timestamp(fields["expires_at"], field="expires_at"),

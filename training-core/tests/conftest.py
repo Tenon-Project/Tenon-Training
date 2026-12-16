@@ -104,7 +104,14 @@ def _ensure_training_core_runtime(manifest) -> None:
         except AttributeError:
             module_plugin = None
         if expected_models <= actual_models and module_plugin is plugin.sdk_service:
-            return
+            # transaction=True 用例会 flush 宿主表（含 agent_operation_module）：
+            # 插件实例虽仍在内存中，但加载器登记的宿主注册行已被清掉，只有
+            # 重新加载会重新登记。缺行时不得走快速路径，否则依赖该行的用例会
+            # 因顺序不同而 DoesNotExist。
+            from src.apps.agent.models import AgentOperationModule
+
+            if AgentOperationModule.objects.filter(module_id='training-core').exists():
+                return
     plugin_manager._unload_runtime_plugin('training-core')
     plugin_manager._loading_plugins.discard('training-core')
     plugin_manager.load_plugin('training-core')

@@ -1112,6 +1112,7 @@ mappings:
     matrix_refs:
       - training_code.snapshot_commit_binding
       - training_code.platform_neutral_git_access
+      - training_code.upload_completion
   - test_id: plugins.training-core.tests.test_dataset_tar_delivery
     surfaces: [plugin, file, network, database]
     entrypoints:

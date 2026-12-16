@@ -23,16 +23,16 @@ class _FailingSessionGateway(FakeHostGateway):
 
 class _Ports:
     def __init__(self) -> None:
-        self.enqueued: list[str] = []
+        self.enqueued: list[tuple[str, int]] = []
         self.stopped: list[str] = []
         self.audits: list[str] = []
         self.running = True
         self.enqueue_error: Exception | None = None
 
-    def enqueue(self, session_id: str) -> None:
+    def enqueue(self, session_id: str, attempt: int) -> None:
         if self.enqueue_error is not None:
             raise self.enqueue_error
-        self.enqueued.append(session_id)
+        self.enqueued.append((session_id, attempt))
 
     def stop(self, session_id: str) -> None:
         self.stopped.append(session_id)
@@ -75,6 +75,7 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         "project_id": "uuid", "run_id": "uuid", "job_id": "uuid",
         "proxy_path": "str", "status": "str", "error_message": "str",
         "prepare_claim_token": "str", "prepare_claimed_at": "datetime",
+        "prepare_attempt": "int",
         "owner_user_id": "int", "logdir_object_prefix": "str",
         "expires_at": "datetime", "last_accessed_at": "datetime",
         "created_at": "datetime", "updated_at": "datetime",
@@ -127,6 +128,7 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
             "project_id": ("eq",), "run_id": ("eq",), "job_id": ("eq",),
             "status": ("eq", "in"), "updated_at": ("lt",),
         }, ordering=("created_at", "id"), version_field="version",
+        defaults={"prepare_attempt": 0},
         idempotency_field="idempotency_key", auto_now_add_fields=("created_at",),
         auto_now_fields=("updated_at",),
     ).declare_model(
@@ -239,7 +241,7 @@ def test_v3_tensorboard_session_create_replay_binding_and_idor() -> None:
 
     assert created["id"] == replay["id"]
     assert created["proxy_path"].endswith(f"/{created['id']}/proxy")
-    assert ports.enqueued == [created["id"]]
+    assert ports.enqueued == [(created["id"], 0)]
     assert ports.audits == ["training.tensorboard.session.created"]
     with pytest.raises(IDORError):
         service.list(ActorContext(user_id=8), project_id=project_id)
@@ -289,6 +291,34 @@ def test_v3_tensorboard_ticket_stop_revokes_grant_and_is_idempotent() -> None:
     assert len(grants) == 1 and grants[0]["revoked_at"] == NOW
 
 
+def test_v3_tensorboard_ticket_rejects_inactive_grant_owner() -> None:
+    """票据归属账户被禁用时，代理授权必须 fail-closed 拒绝。"""
+    from backend.dtos import ActorContext
+    from backend.exceptions import Forbidden
+    from backend.services.tensorboard_session_v3 import (
+        TensorBoardSessionDependencies, TensorBoardSessionV3Service,
+    )
+
+    host, project_id, job_id, _run_id = _fixture()
+    ports = _Ports()
+    service = _service(host, ports)
+    created = _create(service, project_id, job_id)
+    _activate(host, created["id"])
+    ticket = service.issue_proxy_ticket(ActorContext(user_id=7), created["id"])
+    raw_token = ticket["proxy_url"].split("proxy_token=", 1)[1]
+
+    denied_service = TensorBoardSessionV3Service(
+        host.context().data,
+        TensorBoardSessionDependencies(
+            now=lambda: NOW, enqueue_prepare=ports.enqueue, stop_runtime=ports.stop,
+            runtime_running=lambda _session_id: ports.running, audit=ports.audit,
+            user_account_status=lambda _user_id: {"user_id": 7, "is_active": False},
+        ),
+    )
+    with pytest.raises(Forbidden):
+        denied_service.authorize_proxy_ticket(created["id"], raw_token)
+
+
 def test_v3_tensorboard_stop_rolls_back_grant_revocation_on_session_failure() -> None:
     from backend.dtos import ActorContext
 
@@ -322,7 +352,9 @@ def test_v3_tensorboard_enqueue_failure_is_durable_and_extend_requeues() -> None
     ports.enqueue_error = None
     extended = service.extend(ActorContext(user_id=7), created["id"], expires_seconds=7200)
     assert extended["status"] == "preparing"
-    assert ports.enqueued == [created["id"]]
+    assert ports.enqueued == [(created["id"], 1)]
+    row = host.gateway.declared_v3_models["TensorBoardSession"].rows[0]
+    assert row["prepare_attempt"] == 1
 
 
 def test_v3_tensorboard_prepare_claims_external_work_and_completes() -> None:
@@ -393,7 +425,56 @@ def test_v3_tensorboard_sweep_requeues_missing_runtime() -> None:
 
     assert result["requeued"] == 1
     assert service.get(ActorContext(user_id=7), created["id"])["status"] == "preparing"
-    assert ports.enqueued == [created["id"]]
+    assert ports.enqueued == [(created["id"], 1)]
+    row = host.gateway.declared_v3_models["TensorBoardSession"].rows[0]
+    assert row["prepare_attempt"] == 1
+
+
+def test_v3_tensorboard_sweep_recovers_stuck_preparing_session() -> None:
+    """E152：claim 为空的 preparing 会话（prepare 任务崩溃遗留）必须被 sweep 重放。
+
+    重放携带递增的 prepare_attempt，使新幂等键不被首次 prepare 的
+    24 小时幂等锁屏蔽，worker 重启后会话可自愈。
+    """
+    from backend.dtos import ActorContext
+
+    host, project_id, job_id, _run_id = _fixture()
+    ports = _Ports()
+    service = _service(host, ports)
+    created = _create(service, project_id, job_id)
+    ports.enqueued.clear()
+    ports.running = False
+
+    result = service.sweep({})
+
+    assert result["requeued"] == 1
+    assert service.get(ActorContext(user_id=7), created["id"])["status"] == "preparing"
+    assert ports.enqueued == [(created["id"], 1)]
+    row = host.gateway.declared_v3_models["TensorBoardSession"].rows[0]
+    assert row["prepare_attempt"] == 1
+
+
+def test_v3_tensorboard_sweep_leaves_fresh_claim_untouched() -> None:
+    """携带新鲜 claim 的 preparing 会话（prepare 任务运行中）不得被 sweep 重放。"""
+    from backend.dtos import ActorContext
+    from backend.repositories.tensorboard_sessions import TensorBoardSessionRepository
+    from backend.services.tensorboard_prepare_v3 import PREPARE_CLAIM_TIMEOUT
+
+    host, project_id, job_id, _run_id = _fixture()
+    ports = _Ports()
+    service = _service(host, ports)
+    created = _create(service, project_id, job_id)
+    ports.enqueued.clear()
+    repository = TensorBoardSessionRepository(host.context().data)
+    disposition, _claim = repository.claim_prepare(
+        created["id"], token="running-worker", now=NOW, timeout=PREPARE_CLAIM_TIMEOUT,
+    )
+    assert disposition == "claimed"
+    ports.running = False
+
+    assert service.sweep({})["requeued"] == 0
+    assert ports.enqueued == []
+    assert service.get(ActorContext(user_id=7), created["id"])["status"] == "preparing"
 
 
 def test_v3_tensorboard_sweep_expires_revokes_archives_and_deletes_grants() -> None:

@@ -76,6 +76,8 @@ def _models_at_0051() -> list[dict[str, object]]:
     by_name['HpoStudy']['fields'].pop('approval_id', None)
     # 0070 才为 HpoTrial 引入 failure_code。
     by_name['HpoTrial']['fields'].pop('failure_code', None)
+    # 0071 才为 TensorBoardSession 引入 prepare_attempt（重放幂等作用域计数）。
+    by_name['TensorBoardSession']['fields'].pop('prepare_attempt', None)
     # 0051 时期 provider 容量两表仍在（0059 才删），按历史快照补回。
     by_name.update(_removed_provider_capacity_models())
     by_name['PipelineRun']['fields'].pop('definition_snapshot')
@@ -1060,6 +1062,40 @@ def test_v3_tracking_metric_host_idempotency_migration_is_exact_and_generator_is
     assert assignments["PLUGIN_MODEL_STATE"] == sorted(
         expected_by_name.values(), key=lambda model: str(model["name"]),
     )
+
+    copied_migration_dir = tmp_path / "backend" / "plugin_migrations"
+    copied_migration_dir.mkdir(parents=True)
+    shutil.copy2(generated[0], copied_migration_dir / generated[0].name)
+    assert generate_plugin_model_migration(
+        "training-core", tmp_path, assignments["PLUGIN_MODEL_STATE"],
+    ) == ""
+
+
+def test_v3_tensorboard_prepare_attempt_migration_is_exact_and_generator_is_idempotent(
+    tmp_path,
+):
+    from src.apps.plugin.core.migrations import generate_plugin_model_migration
+
+    plugin_root = Path(__file__).resolve().parents[1]
+    migrations = sorted(
+        (plugin_root / "backend" / "plugin_migrations").glob("[0-9][0-9][0-9][0-9]_auto_*.py")
+    )
+    generated = [path for path in migrations if path.name.startswith("0071_auto_")]
+    assert len(generated) == 1
+    assert _previous_migration_stem(migrations, generated[0]).startswith("0070_auto_")
+    assignments = _migration_assignments(generated[0])
+    assert assignments["DEPENDENCIES"] == [_previous_migration_stem(migrations, generated[0])]
+    assert assignments["OPERATIONS"] == [{
+        "operation": "add_field",
+        "model": "TensorBoardSession",
+        "field": "prepare_attempt",
+    }]
+    state_by_name = {
+        str(model["name"]): model for model in assignments["PLUGIN_MODEL_STATE"]
+    }
+    assert state_by_name["TensorBoardSession"]["fields"]["prepare_attempt"] == {
+        "type": "int", "default": 0,
+    }
 
     copied_migration_dir = tmp_path / "backend" / "plugin_migrations"
     copied_migration_dir.mkdir(parents=True)
@@ -2055,6 +2091,8 @@ def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename
         expected['HpoStudy']['fields'].pop('approval_id', None)
     if number < 70:
         expected['HpoTrial']['fields'].pop('failure_code', None)
+    if number < 71:
+        expected['TensorBoardSession']['fields'].pop('prepare_attempt', None)
     # 0059 删除了仅服务于已下线的外部存储核算 provider 协议的两张容量表。
     # 0059 之前的历史快照仍带有它们，按「历史版本重建」语义补回原定义；
     # 0059 及之后的快照已不含这两表，不能再补。

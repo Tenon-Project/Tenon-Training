@@ -457,6 +457,9 @@ class DeclaredWorkerPlugin:
             if int(user_id) > 0
         }
 
+    def host_get_user_account_status(self, user_id):
+        return {"user_id": int(user_id), "is_active": True, "email": ""}
+
     def host_stop_local_service(self, service_id):
         self._local_services.discard(str(service_id))
         return True

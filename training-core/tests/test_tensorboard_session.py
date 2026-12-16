@@ -95,6 +95,9 @@ class _TensorBoardRuntimePlugin:
     def host_get_user_summary(self, user_id: int) -> dict[str, object]:
         return {'id': user_id, 'username': f'user-{user_id}', 'is_active': True}
 
+    def host_get_user_account_status(self, user_id: int) -> dict[str, object]:
+        return {'user_id': user_id, 'is_active': True, 'email': ''}
+
     def host_storage_list(self, prefix: str) -> list[str]:
         """列出测试对象。"""
         return [key for key in self.objects if prefix in key]
@@ -178,7 +181,7 @@ def test_create_session_returns_proxy_path_and_expires(monkeypatch: pytest.Monke
         'default',
         'training_core.tensorboard_session.prepare',
         {'session_id': session['id']},
-        f'tensorboard-session:{session["id"]}',
+        f'tensorboard-session:{session["id"]}:a0',
     )]
 
 
@@ -732,7 +735,7 @@ def test_sweep_requeues_active_session_when_runtime_is_missing(
         'default',
         'training_core.tensorboard_session.prepare',
         {'session_id': session['id']},
-        f'tensorboard-session:{session["id"]}',
+        f'tensorboard-session:{session["id"]}:a1',
     )]
 
 

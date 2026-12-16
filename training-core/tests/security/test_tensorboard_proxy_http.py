@@ -52,8 +52,8 @@ class _ProxyPlugin(F.DeclaredWorkerPlugin):
         self.running = False
         return True
 
-    def host_get_user_summary(self, user_id: int) -> dict[str, object]:
-        return {'id': user_id, 'username': 'tb-proxy-owner', 'is_active': True}
+    def host_get_user_account_status(self, user_id: int) -> dict[str, object]:
+        return {'user_id': user_id, 'is_active': True, 'email': ''}
 
 
 @pytest.mark.django_db(transaction=True)

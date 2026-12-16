@@ -389,6 +389,10 @@ def tensorboard_session_prepare_handler_v3(
         raise ValueError("session_id 必填")
 
     def start_runtime(service_id: str, logdir: str, proxy_path: str) -> bool:
+        # ``{host}`` / ``{port}`` 由宿主本地服务端口解析：单进程部署为
+        # 127.0.0.1；跨容器部署由 worker 侧 TENON_LOCAL_SERVICE_BIND_HOST /
+        # TENON_LOCAL_SERVICE_REGISTRATION_HOST 给出监听接口与对端可达地址，
+        # 使 django 进程能跨容器代理/查询/停止本进程拉起的服务。
         runtime = plugin.host_start_local_service(
             service_id,
             entry_point="tensorboard",
@@ -396,7 +400,7 @@ def tensorboard_session_prepare_handler_v3(
                 "--logdir",
                 logdir,
                 "--host",
-                "127.0.0.1",
+                "{host}",
                 "--port",
                 "{port}",
                 "--path_prefix",
@@ -428,12 +432,12 @@ def tensorboard_session_prepare_handler_v3(
 def tensorboard_session_sweep_handler_v3(plugin: object, value: object) -> dict[str, int]:
     payload = _payload(value, allowed=frozenset())
 
-    def enqueue_prepare(session_id: str) -> object:
+    def enqueue_prepare(session_id: str, attempt: int) -> object:
         return plugin.host_enqueue_task(
             "default",
             "training_core.tensorboard_session.prepare",
             {"session_id": session_id},
-            idempotency_key=f"tensorboard-session:{session_id}",
+            idempotency_key=f"tensorboard-session:{session_id}:a{attempt}",
         )
 
     service = TensorBoardSessionV3Service(

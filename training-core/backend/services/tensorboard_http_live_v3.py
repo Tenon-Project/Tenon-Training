@@ -20,12 +20,12 @@ def proxy_cookie_name(session_id: object) -> str:
 
 
 def service(plugin: object) -> TensorBoardSessionV3Service:
-    def enqueue_prepare(session_id: str) -> object:
+    def enqueue_prepare(session_id: str, attempt: int) -> object:
         return plugin.host_enqueue_task(
             "default",
             "training_core.tensorboard_session.prepare",
             {"session_id": session_id},
-            idempotency_key=f"tensorboard-session:{session_id}",
+            idempotency_key=f"tensorboard-session:{session_id}:a{attempt}",
         )
 
     def running(session_id: str) -> bool:
@@ -53,8 +53,8 @@ def service(plugin: object) -> TensorBoardSessionV3Service:
             ),
             runtime_running=running,
             audit=audit,
-            user_summary=lambda user_id: dict(
-                plugin.host_get_user_summary(user_id) or {},
+            user_account_status=lambda user_id: dict(
+                plugin.host_get_user_account_status(user_id) or {},
             ),
         ),
     )
