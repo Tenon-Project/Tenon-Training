@@ -20,7 +20,7 @@ DATABASE_MODELS = [
         },
         "indexes": [{"fields": ["project_id", "owner_user_id"], "name": "ws_code_policy_scope_idx"}],
         "access": {
-            "operations": ["get", "list", "create", "update"],
+            "operations": ["get", "list", "create", "update", "delete"],
             "readable_fields": ["id", "workspace_id", "project_id", "owner_user_id", "source_version", "role", "applied_version", "version", "idempotency_key", "created_at", "updated_at"],
             "writable_fields": ["workspace_id", "project_id", "owner_user_id", "source_version", "role", "applied_version"],
             "filters": {"workspace_id": ["eq"], "project_id": ["eq"], "owner_user_id": ["eq"]},
@@ -670,7 +670,8 @@ DATABASE_MODELS_BY_NAME["WorkspaceUserAdmission"]["access"] = {
 }
 
 DATABASE_MODELS_BY_NAME["Workspace"]["access"] = {
-    "operations": ["get", "list", "count", "create", "update"],
+    # delete 仅用于失败 create 残留丢弃（repositories.lifecycle._discard_failed_create）
+    "operations": ["get", "list", "count", "create", "update", "delete"],
     "readable_fields": [
         "id", "project_id", "owner_user_id", "name", "state", "desired_state",
         "runtime_pool_id", "runtime_template_version_id", "resource_class",
@@ -754,7 +755,8 @@ DATABASE_MODELS_BY_NAME["WorkspaceCapabilityGrant"]["access"] = {
 }
 
 DATABASE_MODELS_BY_NAME["WorkspaceGitBinding"]["access"] = {
-    "operations": ["list", "create", "update"],
+    # delete 仅用于失败 create 残留丢弃（repositories.lifecycle._discard_failed_create）
+    "operations": ["list", "create", "update", "delete"],
     "readable_fields": [
         "id", "workspace_id", "project_id", "code_repository_id",
         "https_clone_url", "ssh_clone_url", "default_branch", "checkout_ref",
@@ -789,7 +791,8 @@ DATABASE_MODELS_BY_NAME["WorkspaceGitBinding"]["access"] = {
 }
 
 DATABASE_MODELS_BY_NAME["WorkspaceImageBinding"]["access"] = {
-    "operations": ["get", "list", "create", "update"],
+    # delete 仅用于失败 create 残留丢弃（repositories.lifecycle._discard_failed_create）
+    "operations": ["get", "list", "create", "update", "delete"],
     "readable_fields": list(DATABASE_MODELS_BY_NAME["WorkspaceImageBinding"]["fields"]),
     "writable_fields": [
         "workspace_id", "current_template_id", "target_template_id", "state",
@@ -805,7 +808,8 @@ DATABASE_MODELS_BY_NAME["WorkspaceImageBinding"]["access"] = {
 }
 
 DATABASE_MODELS_BY_NAME["WorkspaceReservation"]["access"] = {
-    "operations": ["get", "list", "create", "update"],
+    # delete 仅用于失败 create 残留丢弃（repositories.lifecycle._discard_failed_create）
+    "operations": ["get", "list", "create", "update", "delete"],
     "readable_fields": list(DATABASE_MODELS_BY_NAME["WorkspaceReservation"]["fields"]),
     "writable_fields": [
         "workspace_id", "pool_id", "operation_id", "state", "cpu_millicores",
@@ -897,7 +901,8 @@ DATABASE_MODELS_BY_NAME["WorkspaceQuotaLock"]["access"] = {
 }
 
 DATABASE_MODELS_BY_NAME["WorkspaceOperation"]["access"] = {
-    "operations": ["get", "list", "create", "update"],
+    # delete 仅用于失败 create 残留丢弃（repositories.lifecycle._discard_failed_create）
+    "operations": ["get", "list", "create", "update", "delete"],
     "readable_fields": [
         "id", "workspace_id", "actor_user_id", "kind", "idempotency_key",
         "state", "expected_workspace_version", "request_json", "result_json",

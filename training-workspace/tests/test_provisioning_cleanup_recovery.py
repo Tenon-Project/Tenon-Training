@@ -49,9 +49,16 @@ def test_local_not_found_is_not_a_native_absence_proof():
 
 
 def test_native_recovery_pending_is_not_reported_as_completed():
-    from backend.exceptions import WorkspaceConflictError
+    from src.plugin_sdk.errors import PluginConflictError, PluginError
 
     run, _, deleted, requests = _environment(lambda request: _receipt(request, 'revoking'))
-    with pytest.raises(WorkspaceConflictError):
+    with pytest.raises(PluginConflictError) as excinfo:
         run()
+    # 吊销 pending 是瞬态 in-progress：不能静默报完成，也不应是终态冲突，
+    # 而是可重试错误，让 worker 退避重试直至吊销落地。
+    error = excinfo.value
+    assert isinstance(error, PluginError)
+    assert error.retryable is True
+    assert error.retry_after == 2
+    assert "revocation is pending" in str(error)
     assert len(requests) == 2 and len(deleted) == 3

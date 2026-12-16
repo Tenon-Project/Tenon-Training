@@ -5,7 +5,7 @@ from uuid import UUID
 
 from src.plugin_sdk.data import CreateRecord, DataClient, DataFilter, DataQuery, DataSort, RecordDTO, RecordKey, UpdateRecord
 
-from ..exceptions import WorkspaceConflictError, WorkspaceProtocolError
+from ..exceptions import WorkspaceCodeAccessPending, WorkspaceConflictError, WorkspaceProtocolError
 
 
 _FIELDS = ('project_id', 'owner_user_id', 'state', 'deleted_at')
@@ -198,4 +198,4 @@ class WorkspaceCodeAccessRepository:
         policy = self._policy(self._data.repository('WorkspaceCodeAccessPolicy'), workspace_id)
         fact = WorkspaceCodeAccess.parse(row, policy)
         if fact.access_version < required_version or fact.applied_version < required_version or fact.access_role not in {'write', 'admin'}:
-            raise WorkspaceConflictError('workspace code access reconciliation is pending')
+            raise WorkspaceCodeAccessPending('workspace code access reconciliation is pending')

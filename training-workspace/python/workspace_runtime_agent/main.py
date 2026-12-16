@@ -20,7 +20,7 @@ from workspace_runtime_gateway.control import (
     create_agent_client_ssl_context,
 )
 
-from .adapters import DockerRuntimeAdapter
+from .adapters import DockerRuntimeAdapter, SubprocessCommandRunner
 from .client import AgentReverseTunnelClient
 from .control import LeaseLostPolicy, RuntimeLeaseWatchdog
 from .enrollment import probe_system, require_security_capabilities
@@ -41,6 +41,11 @@ from .runtime import (
     RuntimeLifecycleManager,
 )
 from .state import AgentStateStore
+from .startup_gates import (
+    StartupGateError,
+    verify_host_runtime_namespace,
+    verify_ipc_volume_mount,
+)
 from .tunnel import (
     AgentControlMessageRouter,
     AgentRuntimeBinding,
@@ -506,6 +511,28 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         local_git_host_gateway_host=config.local_git_host_gateway_host,
         local_storage_host_gateway_host=config.local_storage_host_gateway_host,
     )
+    # 部署自检：IPC 卷挂载、宿主 PID/cgroup 命名空间与 cgroupfs 可写性
+    # 必须在接受任何运行时 start 请求前验证，否则失败只会以晦涩形态
+    # 出现在运行时 start 链中（缺 IPC 卷挂载 → volume-subpath lstat
+    # 失败；缺 --pid host / cgroupfs 只读 → cgroup identity /
+    # memory.high 失败）。失败即退出，宿主保持未就绪。
+    gate_runner = SubprocessCommandRunner()
+    try:
+        await verify_host_runtime_namespace(
+            docker_executable=runtime_executable,
+            image_reference=config.agent_image_reference,
+            runner=gate_runner,
+        )
+        await verify_ipc_volume_mount(
+            docker_executable=runtime_executable,
+            image_reference=config.agent_image_reference,
+            volume_name=config.ipc_volume_name,
+            ipc_root=ipc_root,
+            runner=gate_runner,
+        )
+    except StartupGateError as error:
+        logger.error("Workspace Runtime startup gate failed: %s", error)
+        raise
     secret_bundles = AgentRuntimeSecretBundleStore()
     endpoint_ref: dict[str, AgentTunnelEndpoint] = {}
 

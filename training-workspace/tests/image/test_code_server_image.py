@@ -37,6 +37,12 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     assert "git-lfs" in text
     assert "openssh-client" in text
     assert "python3" in text
+    # chainguard 滚动仓中未锁版本的 python-3.13 会取到按更新 glibc 链接的
+    # 构建，与基座固定的 glibc 主包符号版本失配，运行时 import 即失败。
+    # 必须精确锁版本，并在构建期冒烟导入运行时实际用到的标准库模块。
+    assert "python-3.13=3.13.14-r3" in text
+    assert "\n        python-3.13 \\" not in text
+    assert 'python3 -c "import math, asyncio, socket, tempfile, random, urllib.request' in text
     assert "curl" in text
     assert "gzip" in text
     assert "tar" in text

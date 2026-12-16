@@ -55,15 +55,36 @@ def test_old_revocation_cannot_complete_over_a_newer_write_policy():
 
 
 def test_write_gate_requires_completed_matching_policy():
-    from backend.exceptions import WorkspaceConflictError
+    from backend.exceptions import WorkspaceCodeAccessPending, WorkspaceConflictError
     _, repository, workspace = environment()
-    with pytest.raises(WorkspaceConflictError):
+    # 未开始应用：瞬态 pending（子类保持，API 409 语义不变）
+    with pytest.raises(WorkspaceCodeAccessPending, match="reconciliation is pending"):
         repository.assert_writable(workspace, 1)
     pending = repository.begin(repository.workspaces(PROJECT)[0], role='write', version=1)
-    with pytest.raises(WorkspaceConflictError):
+    # begin 之后 complete 之前：仍然瞬态 pending
+    with pytest.raises(WorkspaceCodeAccessPending, match="reconciliation is pending"):
         repository.assert_writable(workspace, 1)
     repository.complete(pending, role='write', version=1, key_state='active')
     repository.assert_writable(workspace, 1)
+
+
+def test_write_gate_pending_is_distinct_from_terminal_conflict():
+    """瞬态 pending 与终态冲突必须是不同异常：worker 只 defer 前者。"""
+    from backend.exceptions import WorkspaceCodeAccessPending, WorkspaceConflictError
+    data, repository, workspace = environment()
+    # 工作区不存在是终态，不得误判为可重试的 pending
+    with pytest.raises(WorkspaceConflictError, match="unavailable") as excinfo:
+        repository.assert_writable('11111111-1111-4111-8111-111111111111', 1)
+    assert not isinstance(excinfo.value, WorkspaceCodeAccessPending)
+    # 已应用但角色只读：等待成员同步降级/升级，仍是瞬态 pending
+    fact = repository.workspaces(PROJECT)[0]
+    current = repository.begin(fact, role='read', version=1)
+    repository.complete(current, role='read', version=1, key_state='active')
+    with pytest.raises(WorkspaceCodeAccessPending, match="reconciliation is pending"):
+        repository.assert_writable(workspace, 1)
+    # 版本高于已应用版本：等待同步推进，仍是瞬态 pending
+    with pytest.raises(WorkspaceCodeAccessPending, match="reconciliation is pending"):
+        repository.assert_writable(workspace, 2)
 
 
 def test_unfinished_workspace_policy_is_requeued_even_when_scm_is_current():

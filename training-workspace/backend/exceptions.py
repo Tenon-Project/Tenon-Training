@@ -29,6 +29,12 @@ class WorkspaceConflictError(TrainingWorkspaceError):
     http_status = 409
 
 
+class WorkspaceCodeAccessPending(WorkspaceConflictError):
+    """代码访问策略尚未由成员同步任务应用，属瞬态等待而非终态冲突。"""
+
+    code = "training_workspace.code_access_pending"
+
+
 class WorkspaceRepositoryMismatch(WorkspaceConflictError):
     code = 'training_workspace.repository_mismatch'
 
@@ -53,6 +59,7 @@ class WorkspaceDependencyUnavailable(TrainingWorkspaceError):
 
 __all__ = [
     "TrainingWorkspaceError",
+    "WorkspaceCodeAccessPending",
     "WorkspaceConflictError",
     "WorkspaceRepositoryMismatch",
     "WorkspaceRepositorySelectionRequired",

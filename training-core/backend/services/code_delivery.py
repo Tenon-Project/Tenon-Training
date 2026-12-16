@@ -269,16 +269,18 @@ def register_managed_repository(
         raise ValidationError('仓库浏览地址无效')
     branch = _validate_ref(default_branch, 'default_branch')
     try:
-        # 不落 web_url：它是底层代码托管服务的网页入口，平台既不下发也不使用，
-        # 存下来只是把一个内部地址长期留在库里。
+        # 与代码页开通路径一致落 web_url（平台公开路径入口）：幂等登记按
+        # external_id 收敛地址副本，editor_binding 亦要求 web_url 非空。
         row = _repository().create_repository({
-            'project_id': project_id, 'url': safe_url, 'web_url': '', 'credential_ref': '',
+            'project_id': project_id, 'url': safe_url, 'web_url': safe_web_url, 'credential_ref': '',
             'default_branch': branch, 'webhook_secret_ref': '', 'status': 'active',
             'created_by_id': actor.user_id,
         }, external_id=normalized_repository_id)
     except PluginConflictError as exc:
         raise Conflict(str(exc)) from exc
-    return _response_repository(row)
+    # 登记响应携带 web_url：工作区 provision 按完整地址对断言收敛结果；
+    # 列表响应（_response_repository）维持原字段面。
+    return {**_response_repository(row), 'web_url': str(row.web_url or '')}
 
 
 @caller_required('training-workspace')
@@ -295,7 +297,11 @@ def api_register_managed_repository(
     from src.plugin_sdk.runtime import get_actor_user_id
     from .scm_membership import ScmMembershipQuery, _membership_snapshot
 
-    if actor.is_superuser or actor._is_service:
+    # 机器 service actor 不得走用户面登记；超级用户按宿主惯例与
+    # _require_member 一致放行（项目属主可为超级用户，worker 代属主登记
+    # 时宿主按真实资料重建 actor，超级用户标志必须与 membership 边界
+    # 同口径，而不是在这里被单独拒绝）。
+    if actor._is_service:
         raise IDORError()
     trusted_actor = get_actor_user_id(default=None)
     if trusted_actor is not None and trusted_actor != actor.user_id:

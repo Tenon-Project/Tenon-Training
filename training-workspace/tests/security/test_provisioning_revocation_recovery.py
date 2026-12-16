@@ -132,6 +132,31 @@ def test_normal_active_bindings_do_not_hide_later_cleanup_candidates():
     assert len(tasks) == 1 and tasks[0]['workspace_id'] == workspace_id
 
 
+def test_maintenance_skips_create_rerun_for_workspace_being_deleted():
+    """删除窗口内（非 revoking 排空期）不得派发 create 收敛重跑。
+
+    回归场景：delete 任务死信后，create 重跑会对已吊销密钥重新 ensure，
+    复活绑定行并重新签发密钥，形成清理死锁；revoking 排空期的持久化清理
+    派发不受影响（见上一用例）。
+    """
+    from backend.repositories.maintenance import WorkspaceMaintenanceRepository
+    from test_v3_lifecycle import _host
+
+    host = _host()
+    rows = host.gateway.declared_v3_models
+    for number, deploy_key_state in ((1, 'pending'), (2, 'active')):
+        workspace_id, operation_id = str(uuid4()), str(uuid4())
+        rows['Workspace'].rows.append({'id': workspace_id, 'project_id': str(uuid4()), 'owner_user_id': 7,
+            'name': f'private-editor-{number}', 'state': 'failed', 'desired_state': 'deleted',
+            'deleted_at': None, 'version': 2})
+        rows['WorkspaceOperation'].rows.append({'id': operation_id, 'workspace_id': workspace_id,
+            'kind': 'create', 'state': 'succeeded', 'version': 1})
+        rows['WorkspaceGitBinding'].rows.append({'id': f'00000000-0000-4000-8000-{number:012d}',
+            'workspace_id': workspace_id, 'deploy_key_state': deploy_key_state,
+            'ssh_clone_url': '', 'repository_version': 1})
+    assert WorkspaceMaintenanceRepository(host.context().data).deploy_key_migration_tasks(limit=10) == ()
+
+
 @pytest.mark.parametrize('material_state', ['empty', 'partial', 'invalid'])
 def test_key_retirement_distinguishes_missing_material_from_invalid_locations(material_state):
     from dataclasses import replace

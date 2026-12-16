@@ -85,12 +85,14 @@ class Resolver:
         fail_start=False,
         fail_stop=False,
         forced_with_unsaved_risk=False,
+        volume_result_override=None,
     ):
         self.events = []
         self.database = database
         self.fail_start = fail_start
         self.fail_stop = fail_stop
         self.forced_with_unsaved_risk = forced_with_unsaved_risk
+        self.volume_result_override = volume_result_override
         self.fail_renew = False
         self.fail_absence = False
         self.fail_stop_notice = False
@@ -145,6 +147,8 @@ class Resolver:
     async def volume_operation(self, **kwargs):
         self.events.append(("volume", kwargs))
         command = kwargs["command"]
+        if self.volume_result_override is not None:
+            return self.volume_result_override(command)
         if kwargs["operation"] == "recovery.create":
             return {
                 "workspace_id": command.workspace_id,
@@ -279,6 +283,44 @@ async def test_signed_volume_management_routes_to_exact_host_without_public_rout
         ("delete", "/_internal/runtime/volume/purge", "volume_deleted"),
     )
 
+    # Panel 侧 gateway_client 对每个卷操作的精确响应字段契约
+    # （resource_id 宿主域命名；字段集必须完全一致，多一个少一个都会被 Panel 拒绝）。
+    panel_contract = {
+        "recovery.create": {
+            "status",
+            "resource_id",
+            "recovery_ref",
+            "volume_ref",
+            "git_head",
+            "dirty_hash",
+            "extensions",
+        },
+        "migrate": {
+            "status",
+            "resource_id",
+            "recovery_ref",
+            "volume_ref",
+            "target_config_schema_version",
+            "target_volume_schema_version",
+            "healthcheck_passed",
+        },
+        "recovery.restore": {
+            "status",
+            "resource_id",
+            "recovery_ref",
+            "volume_ref",
+            "restored",
+        },
+        "recovery.delete": {
+            "status",
+            "resource_id",
+            "recovery_ref",
+            "volume_ref",
+            "deleted",
+        },
+        "delete": {"status", "resource_id", "volume_ref", "deleted"},
+    }
+
     async with running_app(app(database, resolver)) as url, aiohttp.ClientSession() as client:
         for index, (operation, path, expected_status) in enumerate(cases):
             payload = {
@@ -303,7 +345,11 @@ async def test_signed_volume_management_routes_to_exact_host_without_public_rout
                 ),
             )
             assert response.status == 200
-            assert (await response.json())["status"] == expected_status
+            response_payload = await response.json()
+            assert response_payload["status"] == expected_status
+            assert set(response_payload) == panel_contract[operation]
+            assert "workspace_id" not in response_payload
+            assert response_payload["resource_id"] == "123e4567-e89b-12d3-a456-426614174020"
 
     assert [item[1]["operation"] for item in resolver.events] == [
         "recovery.create",
@@ -317,6 +363,50 @@ async def test_signed_volume_management_routes_to_exact_host_without_public_rout
         item[1]["host_instance_id"] == host_instance_id
         for item in resolver.events
     )
+
+
+@pytest.mark.asyncio
+async def test_volume_purge_rejects_agent_result_with_duplicate_identity(tmp_path):
+    """Agent 结果同时带 workspace_id 与 resource_id 时必须在边界拒绝。
+
+    双重身份无法确定宿主域命名，放行会让 Panel 的字段集校验
+    （set(result) != expected_fields）以不可读的 200 失败，故要求 400。
+    """
+    database = tmp_path / "gateway-volume-dup.sqlite3"
+
+    def duplicate_identity(command):
+        return {
+            "workspace_id": command.workspace_id,
+            "resource_id": command.workspace_id,
+            "volume_ref": command.volume_ref,
+            "deleted": True,
+        }
+
+    resolver = Resolver(volume_result_override=duplicate_identity)
+    host_id = "123e4567-e89b-12d3-a456-426614174030"
+    host_instance_id = "123e4567-e89b-12d3-a456-426614174031"
+    path = "/_internal/runtime/volume/purge"
+    payload = {
+        "host_id": host_id,
+        "host_instance_id": host_instance_id,
+        "placement_version": 3,
+        "command": volume_command("delete"),
+    }
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+    async with running_app(app(database, resolver)) as url, aiohttp.ClientSession() as client:
+        response = await client.post(
+            url + path,
+            data=body,
+            headers=signed_headers(
+                "POST",
+                path,
+                body,
+                nonce="nonce-management-volume-dup-00000001",
+            ),
+        )
+        assert response.status == 400
+        assert (await response.json()) == {"code": "invalid_volume_control_request"}
 
 
 @pytest.mark.asyncio

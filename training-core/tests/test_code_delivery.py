@@ -274,22 +274,23 @@ def test_register_managed_repository_is_idempotent_with_caller_selected_id() -> 
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize('mode', ['host_superuser', 'owner_claim', 'viewer', 'actor_mismatch'])
+@pytest.mark.parametrize('mode', ['superuser_owner', 'owner_claim', 'superuser_nonmember', 'viewer', 'actor_mismatch'])
 def test_workspace_managed_registration_has_no_claimed_admin_or_read_only_bypass(monkeypatch, mode, _declared_plugin):
     from backend.exceptions import IDORError
     from src.plugin_sdk.system.users import CurrentUserProfile
 
     project = F.make_project(owner_user_id=82101, pool_total='100')
-    claimed_user = 82101 if mode != 'viewer' else 82102
+    claimed_user = {'superuser_owner': 82101, 'owner_claim': 82101,
+                    'superuser_nonmember': 82103, 'viewer': 82102, 'actor_mismatch': 82101}[mode]
     if mode == 'viewer':
         F.get_model('ProjectMember').objects.create(project_id=project.id, user_id=82102, role='viewer')
-    profile = CurrentUserProfile(user_id=claimed_user, username='current-owner', real_name='', email='', avatar='',
-        role_id=None, is_superuser=mode == 'host_superuser')
+    profile = CurrentUserProfile(user_id=claimed_user, username='current-user', real_name='', email='', avatar='',
+        role_id=None, is_superuser=mode in {'superuser_owner', 'superuser_nonmember'})
     monkeypatch.setattr(_declared_plugin.ctx.users, 'get_current_profile', lambda: profile)
     repository_id = str(uuid.uuid4())
     with F.sdk_call_context(caller_plugin_id='training-workspace', actor_user_id=82103 if mode == 'actor_mismatch' else claimed_user,
                            project_ids=(str(project.id),)):
-        if mode == 'owner_claim':
+        if mode in {'superuser_owner', 'owner_claim'}:
             result = _service().api_register_managed_repository({'user_id': claimed_user, 'is_superuser': True},
                 project_id=str(project.id), repository_id=repository_id, url='https://git.example.test/team/classifier.git')
             assert result['id'] == repository_id and result['project_id'] == str(project.id)
@@ -298,6 +299,27 @@ def test_workspace_managed_registration_has_no_claimed_admin_or_read_only_bypass
                 _service().api_register_managed_repository({'user_id': claimed_user, 'is_superuser': True},
                     project_id=str(project.id), repository_id=repository_id, url='https://git.example.test/team/classifier.git')
             assert not F.get_model('CodeRepository').objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_workspace_managed_registration_rejects_service_actor(monkeypatch, _declared_plugin):
+    """机器 service actor 不得走用户面登记通道（保留宿主最终用户语义）。"""
+    from backend.dtos import SchedulerServiceActor
+    from backend.exceptions import IDORError
+    from src.plugin_sdk.system.users import CurrentUserProfile
+
+    project = F.make_project(owner_user_id=82101, pool_total='100')
+    monkeypatch.setattr(_declared_plugin.ctx.users, 'get_current_profile',
+        lambda: CurrentUserProfile(user_id=82101, username='owner', real_name='', email='', avatar='',
+                                   role_id=None, is_superuser=False))
+    with F.sdk_call_context(caller_plugin_id='training-workspace', actor_user_id=82101,
+                           project_ids=(str(project.id),)):
+        with pytest.raises(IDORError):
+            _service().api_register_managed_repository(
+                SchedulerServiceActor(user_id=82101, username='scheduler'),
+                project_id=str(project.id), repository_id=str(uuid.uuid4()),
+                url='https://git.example.test/team/classifier.git')
+        assert not F.get_model('CodeRepository').objects.exists()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1424,22 +1446,43 @@ def test_snapshot_commit_binding_is_project_scoped(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.django_db(transaction=True)
-def test_managed_repository_does_not_persist_web_entry(monkeypatch: pytest.MonkeyPatch) -> None:
-    """托管仓库不得把底层代码托管服务的网页入口落库。
+def test_managed_repository_registration_persists_and_converges_clone_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """登记幂等收敛克隆地址副本。
 
-    该地址平台既不下发也不使用，存下来只是把内部地址长期留在库里。
+    web_url 为平台公开路径入口（由部署设置派生，与代码页开通路径同一口径），
+    与克隆地址一起落库：editor_binding 依赖其非空，工作区 provision 按完整
+    地址对断言收敛结果。地址漂移（部署设置变更）后幂等重登记以实时值收敛。
     """
     project = F.make_project(owner_user_id=8420, pool_total='100')
     plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
     monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
 
+    web = 'http://localhost/plugins/training/project-8420/gitea/sm-p-project/demo'
+    repository_id = '11111111-2222-4333-8444-555555558420'
     registered = _service().register_managed_repository(
         F.actor(8420), project_id=str(project.id),
-        repository_id='11111111-2222-4333-8444-555555558420',
-        url='ssh://git@panel.example.test:443/project-8420/demo.git',
-        web_url='https://scm.internal.example.test/project-8420/demo',
+        repository_id=repository_id,
+        url='ssh://git@gitea-ssh:443/project-8420/demo.git',
+        web_url=web,
         default_branch='main',
     )
 
-    row = F.get_model('CodeRepository').objects.get(external_id=registered['id'])
-    assert row.web_url == '', f'web_url 不应落库: {row.web_url}'
+    assert registered['web_url'] == web
+    CodeRepository = F.get_model('CodeRepository')
+    row = CodeRepository.objects.get(external_id=repository_id)
+    assert row.web_url == web, f'web_url 应与代码页路径同口径落库: {row.web_url}'
+
+    converged = _service().register_managed_repository(
+        F.actor(8420), project_id=str(project.id),
+        repository_id=repository_id,
+        url='ssh://git@gitea-ssh.localhost:443/project-8420/demo.git',
+        web_url=web,
+        default_branch='main',
+    )
+
+    assert converged['url'] == 'ssh://git@gitea-ssh.localhost:443/project-8420/demo.git'
+    assert converged['web_url'] == web
+    assert CodeRepository.objects.count() == 1
+    row = CodeRepository.objects.get(external_id=repository_id)
+    assert row.url == converged['url']
+    assert row.web_url == web

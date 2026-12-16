@@ -106,6 +106,190 @@ class WorkspaceLifecycleRepository:
         )
 
     @staticmethod
+    def _is_discardable_failed_create(
+        workspace: RecordDTO,
+        *,
+        operation: RecordDTO,
+        reservation: RecordDTO | None,
+    ) -> bool:
+        """判断失败 create 的残留是否可丢弃。
+
+        仅当 create 操作处于 failed 终态、工作区已进入删除流程（deleting /
+        deleted 墓碑）、且从未提交跨插件存储预留/分配时成立：此时残留不占用
+        任何实际资源，同一幂等键可安全重建。仍处于 failed 的工作区属于终态
+        失败（同幂等键重放必须稳定返回原失败结果），只能由调用方显式发起
+        删除后再重建；已提交存储状态的失败同样禁止丢弃。
+        """
+        if operation.fields.get("state") != "failed":
+            return False
+        if workspace.fields.get("state") not in {"deleting", "deleted"}:
+            return False
+        if reservation is not None and (
+            reservation.fields.get("storage_reservation_id") is not None
+            or reservation.fields.get("storage_allocation_id") is not None
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _is_discardable_private_editor_residue(
+        workspace: RecordDTO,
+        *,
+        operation: RecordDTO,
+        reservation: RecordDTO | None,
+        values: Mapping[str, object],
+    ) -> bool:
+        """判断重放残留是否为上一代已完全删除的私有编辑器。
+
+        私有编辑器名称固定，代际幂等键在「上一代墓碑已被本代创建丢弃」后
+        计数保持稳定，跨代重放会命中上一代 create 操作。仅当新请求本身就是
+        私有编辑器、重放工作区同 (project, owner, name, 资源类)、create 操作
+        已终态、工作区为墓碑且存储预留已释放（或预留行不存在）时成立：
+        此时残留不占任何实际资源，丢弃后以同一幂等键重建是安全的。
+        """
+        if values.get("resource_class") != "private-editor-default":
+            return False
+        fields = workspace.fields
+        if (
+            fields.get("project_id") != values.get("project_id")
+            or fields.get("owner_user_id") != values.get("owner_user_id")
+            or fields.get("name") != values.get("name")
+            or fields.get("resource_class") != "private-editor-default"
+            or fields.get("deleted_at") is None
+        ):
+            return False
+        if operation.fields.get("state") not in {"failed", "succeeded"}:
+            return False
+        if reservation is not None and (
+            reservation.fields.get("state") != "released"
+            or reservation.fields.get("released_at") is None
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _discard_failed_create(
+        transaction,
+        *,
+        workspace: RecordDTO,
+        operation: RecordDTO,
+        reservation: RecordDTO | None,
+    ) -> None:
+        """在当前事务内丢弃失败 create 的数据库残留，释放幂等键供重建。
+
+        只允许在 _is_discardable_failed_create 成立时调用。删除范围覆盖
+        create 事务写入的全部五行（Workspace/Operation/ImageBinding/
+        GitBinding/Reservation），残留无运行时绑定、无活动存储状态。
+        """
+        workspace_id = str(workspace.key.id)
+        transaction.repository("Workspace").delete(
+            workspace.key, expected_version=workspace.version
+        )
+        transaction.repository("WorkspaceOperation").delete(
+            operation.key, expected_version=operation.version
+        )
+        image_binding = _query_one(
+            transaction.repository("WorkspaceImageBinding"),
+            DataFilter("workspace_id", "eq", workspace_id),
+        )
+        if image_binding is not None:
+            transaction.repository("WorkspaceImageBinding").delete(
+                image_binding.key, expected_version=image_binding.version
+            )
+        git_binding = _query_one(
+            transaction.repository("WorkspaceGitBinding"),
+            DataFilter("workspace_id", "eq", workspace_id),
+        )
+        if git_binding is not None:
+            transaction.repository("WorkspaceGitBinding").delete(
+                git_binding.key, expected_version=git_binding.version
+            )
+        if reservation is not None:
+            transaction.repository("WorkspaceReservation").delete(
+                reservation.key, expected_version=reservation.version
+            )
+
+    @staticmethod
+    def _discard_tombstoned_private_editor(
+        transaction,
+        *,
+        project_id: str,
+        owner_user_id: int,
+        name: str,
+    ) -> None:
+        """重建私有编辑器前，丢弃同 (project, owner, name) 的已删除工作区残留。
+
+        私有编辑器名称固定（``private-editor-{user_id}``）且 ``(project_id, name)``
+        上有唯一约束，已删除墓碑仍占用该槽位会阻断同名重建。墓碑无活动
+        runtime、存储已释放，可安全硬删除（工作区 + create 操作 + image/git
+        绑定 + 代码访问策略 + 预留）以释放槽位。仅处理
+        ``private-editor-default`` 资源类，不影响其他工作区类型。
+        """
+        workspaces = transaction.repository("Workspace")
+        page = workspaces.list(DataQuery(
+            filters=(
+                DataFilter("project_id", "eq", project_id),
+                DataFilter("owner_user_id", "eq", owner_user_id),
+            ),
+            ordering=(DataSort("id"),), page=1, page_size=500,
+        ))
+        if type(page) is not PageDTO:
+            raise ValueError("workspace tombstone 查询响应无效")
+        for item in page.records:
+            fields = item.fields
+            if (
+                fields.get("name") != name
+                or fields.get("resource_class") != "private-editor-default"
+                or fields.get("deleted_at") is None
+            ):
+                continue
+            workspace_id = str(item.key.id)
+            image_binding = _query_one(
+                transaction.repository("WorkspaceImageBinding"),
+                DataFilter("workspace_id", "eq", workspace_id),
+            )
+            if image_binding is not None:
+                transaction.repository("WorkspaceImageBinding").delete(
+                    image_binding.key, expected_version=image_binding.version
+                )
+            git_binding = _query_one(
+                transaction.repository("WorkspaceGitBinding"),
+                DataFilter("workspace_id", "eq", workspace_id),
+            )
+            if git_binding is not None:
+                transaction.repository("WorkspaceGitBinding").delete(
+                    git_binding.key, expected_version=git_binding.version
+                )
+            code_access_policy = _query_one(
+                transaction.repository("WorkspaceCodeAccessPolicy"),
+                DataFilter("workspace_id", "eq", workspace_id),
+            )
+            if code_access_policy is not None:
+                transaction.repository("WorkspaceCodeAccessPolicy").delete(
+                    code_access_policy.key, expected_version=code_access_policy.version
+                )
+            operations = transaction.repository("WorkspaceOperation")
+            create_page = operations.list(DataQuery(
+                filters=(
+                    DataFilter("workspace_id", "eq", workspace_id),
+                    DataFilter("kind", "eq", "create"),
+                ),
+                ordering=(DataSort("id"),), page=1, page_size=1,
+            ))
+            if type(create_page) is PageDTO and create_page.records:
+                create_op = create_page.records[0]
+                operations.delete(create_op.key, expected_version=create_op.version)
+            reservation = _query_one(
+                transaction.repository("WorkspaceReservation"),
+                DataFilter("workspace_id", "eq", workspace_id),
+            )
+            if reservation is not None:
+                transaction.repository("WorkspaceReservation").delete(
+                    reservation.key, expected_version=reservation.version
+                )
+            workspaces.delete(item.key, expected_version=item.version)
+
+    @staticmethod
     def _lock_admission(transaction, owner_user_id: int) -> None:
         repository = transaction.repository("WorkspaceQuotaLock")
         admission = _query_one(
@@ -155,52 +339,99 @@ class WorkspaceLifecycleRepository:
                     reservation_repository,
                     DataFilter("workspace_id", "eq", str(workspace.key.id)),
                 )
-                if reservation is None:
-                    raise ValueError("workspace storage reservation is unavailable")
-                request = replay.fields.get("request_json")
-                source = values.get('repository_source', 'new')
-                if not isinstance(request, Mapping) or request.get('repository_source', 'new') != source or source == 'project' and (request.get('code_repository_id'), request.get('repository_default_branch')) != (values['code_repository_id'], values['repository_default_branch']):
-                    raise ValueError('idempotency key conflicts')
-                expected = {
-                    "project_id": values["project_id"],
-                    "name": values["name"],
-                    "runtime_pool_id": values["runtime_pool_id"],
-                    "runtime_template_version_id": values[
-                        "runtime_template_version_id"
-                    ],
-                    "resource_class": values["resource_class"],
-                    "repository_name": values["repository_name"],
-                    "cpu_millicores": values["cpu_millicores"],
-                    "memory_bytes": values["memory_bytes"],
-                    "disk_bytes": values["disk_bytes"],
-                    "disk_inodes": values["disk_inodes"],
-                    "idle_timeout_seconds": values.get("idle_timeout_seconds", 30 * 60),
-                }
-                if not isinstance(request, Mapping) or any(
-                    request.get(field) != value for field, value in expected.items()
+                if self._is_discardable_private_editor_residue(
+                    workspace, operation=replay, reservation=reservation, values=values
                 ):
-                    raise ValueError("idempotency key conflicts")
-                result = self._result(
-                    workspace,
-                    replay,
-                    dispatch_required=(
-                        accounting_required
-                        and (
-                            replay.fields.get("state") == "pending"
-                            and reservation.fields.get("storage_allocation_id")
-                            is not None
+                    # 私有编辑器跨代残留：上一代 create 操作已终态且会话已完全
+                    # 删除（墓碑 + 预留释放、存储已归还）。幂等键仍被上一代操作
+                    # 行占用，直接重放会返回已删除会话，使单例重建死路。丢弃
+                    # 残留释放键，落入下方 fresh 路径以同一键重建（同代并发
+                    # 去重语义不变：存活/删除中的会话仍走原重放分支）。
+                    self._discard_tombstoned_private_editor(
+                        transaction,
+                        project_id=str(values["project_id"]),
+                        owner_user_id=owner_user_id,
+                        name=str(values["name"]),
+                    )
+                elif reservation is None:
+                    if self._is_discardable_failed_create(workspace, operation=replay):
+                        # 失败 create 的预留行已被删除流程清理，丢弃残留墓碑后重建
+                        self._discard_failed_create(
+                            transaction,
+                            workspace=workspace,
+                            operation=replay,
+                            reservation=None,
                         )
-                    ),
-                )
-                result["_storage_reservation_id"] = reservation.fields.get(
-                    "storage_reservation_id"
-                )
-                result["_storage_allocation_id"] = reservation.fields.get(
-                    "storage_allocation_id"
-                )
-                return result
+                    else:
+                        raise ValueError("workspace storage reservation is unavailable")
+                else:
+                    request = replay.fields.get("request_json")
+                    source = values.get('repository_source', 'new')
+                    if not isinstance(request, Mapping) or request.get('repository_source', 'new') != source or source == 'project' and (request.get('code_repository_id'), request.get('repository_default_branch')) != (values['code_repository_id'], values['repository_default_branch']):
+                        raise ValueError('idempotency key conflicts')
+                    expected = {
+                        "project_id": values["project_id"],
+                        "name": values["name"],
+                        "runtime_pool_id": values["runtime_pool_id"],
+                        "runtime_template_version_id": values[
+                            "runtime_template_version_id"
+                        ],
+                        "resource_class": values["resource_class"],
+                        "repository_name": values["repository_name"],
+                        "cpu_millicores": values["cpu_millicores"],
+                        "memory_bytes": values["memory_bytes"],
+                        "disk_bytes": values["disk_bytes"],
+                        "disk_inodes": values["disk_inodes"],
+                        "idle_timeout_seconds": values.get("idle_timeout_seconds", 30 * 60),
+                    }
+                    if not isinstance(request, Mapping) or any(
+                        request.get(field) != value for field, value in expected.items()
+                    ):
+                        raise ValueError("idempotency key conflicts")
+                    if self._is_discardable_failed_create(
+                        workspace, operation=replay, reservation=reservation
+                    ):
+                        # 失败 create 未产生任何可用资源（无已提交的存储预留/分配），
+                        # 丢弃残留行，允许同一幂等键重建；否则终态 failed 操作会永久占用该键
+                        self._discard_failed_create(
+                            transaction,
+                            workspace=workspace,
+                            operation=replay,
+                            reservation=reservation,
+                        )
+                    else:
+                        result = self._result(
+                            workspace,
+                            replay,
+                            dispatch_required=(
+                                accounting_required
+                                and (
+                                    replay.fields.get("state") == "pending"
+                                    and reservation.fields.get("storage_allocation_id")
+                                    is not None
+                                )
+                            ),
+                        )
+                        result["_storage_reservation_id"] = reservation.fields.get(
+                            "storage_reservation_id"
+                        )
+                        result["_storage_allocation_id"] = reservation.fields.get(
+                            "storage_allocation_id"
+                        )
+                        return result
 
             self._lock_admission(transaction, owner_user_id)
+            if values.get("resource_class") == "private-editor-default":
+                # 私有编辑器单例重建：同 (project, owner, name) 的已删除墓碑仍占用
+                # (project_id, name) 唯一槽位，会阻断同名重建。在持有准入锁的同一
+                # 事务内先丢弃墓碑残留，释放槽位（幂等键已按代际区分，不会误伤
+                # 同周期并发 create）。
+                self._discard_tombstoned_private_editor(
+                    transaction,
+                    project_id=str(values["project_id"]),
+                    owner_user_id=owner_user_id,
+                    name=str(values["name"]),
+                )
             workspaces = transaction.repository("Workspace")
             retained = workspaces.count(DataQuery(filters=(
                 DataFilter("owner_user_id", "eq", owner_user_id),
@@ -743,31 +974,39 @@ class WorkspaceLifecycleRepository:
         ):
             raise ValueError("workspace storage release binding is invalid")
         release_key = f"workspace-storage-release:{reservation_id}"
-        transaction.repository("WorkspaceStorageAccountingOutbox").create(
-            CreateRecord({
-                "workspace_id": workspace_id,
-                "event_kind": "reservation_release",
-                "generation": 0,
-                "payload_json": {
-                    "owner_plugin_id": "training-workspace",
-                    "project_id": project_id,
-                    "user_id": owner_user_id,
-                    "workspace_id": workspace_id,
-                    "resource_kind": "workspace_volume",
-                    "reservation_id": reservation_id,
-                    "idempotency_key": release_key,
-                },
-                "state": "pending",
-                "attempts": 0,
-                "available_at": now,
-                "lease_expires_at": None,
-                "delivered_at": None,
-                "last_error": "",
-            }),
-            idempotency_key=(
-                f"workspace-storage-release-outbox:{reservation_id}"
-            ),
+        outbox_key = f"workspace-storage-release-outbox:{reservation_id}"
+        # create 失败路径（fail_operation）与删除完成路径（complete_operation）
+        # 共用同一释放幂等键：create 失败时释放行已登记，删除完成若以更晚的
+        # available_at 重建会触发幂等重放冲突并把删除推进死信队列。行已存在
+        # （pending/in-flight/delivered）即释放已登记，幂等跳过。
+        existing_release = _query_one(
+            transaction.repository("WorkspaceStorageAccountingOutbox"),
+            DataFilter("idempotency_key", "eq", outbox_key),
         )
+        if existing_release is None:
+            transaction.repository("WorkspaceStorageAccountingOutbox").create(
+                CreateRecord({
+                    "workspace_id": workspace_id,
+                    "event_kind": "reservation_release",
+                    "generation": 0,
+                    "payload_json": {
+                        "owner_plugin_id": "training-workspace",
+                        "project_id": project_id,
+                        "user_id": owner_user_id,
+                        "workspace_id": workspace_id,
+                        "resource_kind": "workspace_volume",
+                        "reservation_id": reservation_id,
+                        "idempotency_key": release_key,
+                    },
+                    "state": "pending",
+                    "attempts": 0,
+                    "available_at": now,
+                    "lease_expires_at": None,
+                    "delivered_at": None,
+                    "last_error": "",
+                }),
+                idempotency_key=outbox_key,
+            )
 
     def complete_operation(
         self,

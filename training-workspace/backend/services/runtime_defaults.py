@@ -1,11 +1,26 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from ..exceptions import WorkspaceProtocolError
 from .external_url import is_loopback_hostname
+
+
+def _is_direct_ip(value: str) -> bool:
+    """判断主机名是否为直接 IP 字面量（IPv4/IPv6）。
+
+    宿主运行时契约（runtime_control.contracts）要求 egress allowlist 使用
+    DNS 主机名，拒绝直接 IP（回环仅允许 ``localhost``）。模板默认值校验
+    必须与之一致，否则模板能通过注册却在运行时构建 spec 时才被契约拒绝。
+    """
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 _DEFAULT_FIELDS = frozenset({
@@ -90,6 +105,12 @@ def validate_runtime_defaults(value: object) -> dict[str, object]:
         or (policy == "deny_all" and (hosts or ports))
     ):
         raise WorkspaceProtocolError("Workspace Runtime template network allowlist is invalid")
+    for host in hosts:
+        if _is_direct_ip(host):
+            raise WorkspaceProtocolError(
+                "Workspace Runtime template network allowlist must use DNS hostnames, "
+                "not direct IP addresses (use 'localhost' for loopback)"
+            )
 
     panel_ca = str(defaults.get("panel_ca_secret_ref") or "")
     if panel_ca:

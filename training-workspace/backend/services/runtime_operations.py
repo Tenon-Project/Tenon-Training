@@ -8,10 +8,14 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 from urllib.parse import unquote
 
-from src.plugin_sdk.errors import PluginError
+from src.plugin_sdk.errors import PluginConflictError, PluginError
 from src.plugin_sdk.time import ensure_aware_datetime
 
-from ..exceptions import WorkspaceConflictError, WorkspaceProtocolError
+from ..exceptions import (
+    WorkspaceCodeAccessPending,
+    WorkspaceConflictError,
+    WorkspaceProtocolError,
+)
 from ..repositories import WorkspaceRuntimeOperationRepository
 from ..repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository, RuntimeStartCancellation
 from .capability import (
@@ -305,6 +309,25 @@ class WorkspaceRuntimeOperationService:
         except (LookupError, PluginError, ValueError) as error:
             raise WorkspaceConflictError(str(error)) from error
 
+    def _require_workspace_code_policy(self, workspace_id: str, access_version: int) -> None:
+        """校验工作区代码访问策略已应用；瞬态未收敛时转为可重试错误。
+
+        策略由成员同步任务异步应用（create 后可能尚未落账），start 与成员
+        同步之间存在竞态窗口。窗口内的校验失败是瞬态 in-progress，不是终态
+        冲突：转为 retryable 错误让 worker 重入队退避，直至同步任务收敛；
+        直接终态失败会把可自愈的等待变成用户可见的 failed 工作区。
+        """
+        if self._require_code_policy is None:
+            raise WorkspaceConflictError('workspace code access policy is unavailable')
+        try:
+            self._require_code_policy(workspace_id, access_version)
+        except WorkspaceCodeAccessPending as error:
+            raise PluginConflictError(
+                message=str(error),
+                retryable=True,
+                retry_after=5,
+            ) from error
+
     def _start(self, data: dict[str, object]) -> dict[str, object]:
         workspace, operation = self._facts(data)
         if operation["state"] == "succeeded":
@@ -314,9 +337,7 @@ class WorkspaceRuntimeOperationService:
         if self._require_code_access is None:
             raise WorkspaceConflictError('project code access is unavailable')
         access_version = self._require_code_access(workspace['project_id'], workspace['owner_user_id'])
-        if self._require_code_policy is None:
-            raise WorkspaceConflictError('workspace code access policy is unavailable')
-        self._require_code_policy(workspace['id'], access_version)
+        self._require_workspace_code_policy(workspace['id'], access_version)
         if self._storage_accounting is not None:
             facts = self._storage_accounting.volume_facts(
                 workspace_id=workspace["id"],
@@ -421,7 +442,7 @@ class WorkspaceRuntimeOperationService:
         try:
             workspace, operation = self._facts(data)
             version = self._require_code_access(workspace['project_id'], workspace['owner_user_id'])
-            self._require_code_policy(workspace['id'], version)
+            self._require_workspace_code_policy(workspace['id'], version)
             if operation['state'] == 'succeeded' and workspace['state'] in {'running', 'idle'} and workspace['desired_state'] == 'running':
                 return
             if operation['state'] != 'running' or workspace['state'] != 'starting' or workspace['desired_state'] != 'running':
@@ -528,6 +549,11 @@ class WorkspaceRuntimeOperationService:
         if self._revoke_deploy_key is None or self._delete_secret is None:
             raise WorkspaceProtocolError("workspace deploy key cleanup is unavailable")
         self._assert_runtime_absent(workspace['id'])
+        # 先吊销 Git 凭据、后删卷：吊销是异步的（等待 SCM outbox 排空，
+        # 调度粒度数十秒），期间本操作按 retryable 冲突持续退避重试。若先删卷，
+        # 每次重试都会重调 volume.delete 并重复消耗其速率预算（10 次/60s），
+        # 瞬态的吊销等待会被放大成速率限制死锁；密钥回收本身幂等且不受该预算约束。
+        self._delete_deploy_keys(workspace, operation)
         deleted = self._delete_volume({
             "schema_version": 1, "workspace_id": workspace["id"],
             "volume_ref": workspace["volume_ref"],
@@ -541,7 +567,6 @@ class WorkspaceRuntimeOperationService:
             or deleted["deleted"] is not True
         ):
             raise WorkspaceProtocolError("workspace volume deletion result is invalid")
-        self._delete_deploy_keys(workspace, operation)
         return self._lifecycle.complete_delete(
             operation_id=operation["id"], workspace_id=workspace["id"],
             expected_version=workspace["version"], result={"volume_deleted": True},
@@ -604,7 +629,14 @@ class WorkspaceRuntimeOperationService:
         if failure is not None:
             raise failure
         if pending:
-            raise WorkspaceConflictError('workspace deploy key revocation is pending')
+            # 吊销是异步的（SCM 返回 revoking）；这是瞬态 in-progress，不是
+            # 终态冲突。抛出可重试错误，让 worker 退避重试直至吊销确认完成，
+            # 避免在吊销尚未落地时把删除操作终态失败。
+            raise PluginConflictError(
+                message='workspace deploy key revocation is pending',
+                retryable=True,
+                retry_after=2,
+            )
 
     def _finalize_deploy_key_migration(self, workspace, operation) -> None:
         try:
@@ -652,11 +684,23 @@ class WorkspaceRuntimeOperationService:
         )
 
     def _assert_runtime_absent(self, workspace_id: str) -> None:
+        """断言 Runtime 已确认消失；start 租约排空窗口内为瞬态等待。
+
+        start 失败后租约由 start 清理任务或 TTL 排空，窗口内（秒级到分钟级）
+        absence 检查会返回 not confirmed。这是可自愈的等待而非终态冲突：
+        转为 retryable 错误让 worker 沿 defer 链重入队直至租约排空；
+        普通冲突异常不进入 defer 链，会把可自愈的等待变成终态 failed，
+        用户请求的 stop/delete 永久卡在 failed 且无人重驱。
+        """
         result = self._resolve_absence(workspace_id)
         if type(result) is not dict or set(result) != {'workspace_id', 'absent'} or result['workspace_id'] != workspace_id or type(result['absent']) is not bool:
             raise WorkspaceProtocolError('Runtime absence response is invalid')
         if result['absent'] is not True:
-            raise WorkspaceConflictError('workspace Runtime absence is not confirmed')
+            raise PluginConflictError(
+                message='workspace Runtime absence is not confirmed',
+                retryable=True,
+                retry_after=5,
+            )
 
     def _checkpoint_stop_binding(self, workspace, operation, binding) -> dict[str, object]:
         result = operation.get("result_json")
@@ -714,6 +758,28 @@ class WorkspaceRuntimeOperationService:
             raise WorkspaceConflictError("Workspace Runtime template, reservation or Git binding is unavailable")
         _template(template, pool)
         defaults = dict(template["runtime_defaults_json"])
+        # 出口白名单必须覆盖 panel 自己注入 spec 的 Git 远端
+        # （SM_WORKSPACE_GIT_REMOTE_URL）。模板通常只声明 panel/回环端点；
+        # 若远端 host:port 不在白名单内，spec 与自身网络策略矛盾，网关会
+        # 以「Git remote URL 无效」拒绝整个 start。远端取自已验证的 SCM
+        # 绑定（deploy key active），并入不会把出口扩大到任何未受信端点。
+        network = dict(defaults["network"])
+        remote = urlsplit(str(git["ssh_clone_url"]))
+        if remote.scheme == "ssh" and remote.hostname:
+            remote_host = remote.hostname.lower()
+            remote_port = remote.port or 22
+            hosts = list(network["allowed_hosts"])
+            ports = list(network["allowed_ports"])
+            if remote_host not in hosts:
+                if len(hosts) >= 128:
+                    raise WorkspaceProtocolError("Workspace Runtime network allowlist is full")
+                hosts.append(remote_host)
+            if remote_port not in ports:
+                if len(ports) >= 128:
+                    raise WorkspaceProtocolError("Workspace Runtime network allowlist is full")
+                ports.append(remote_port)
+            network["allowed_hosts"] = hosts
+            network["allowed_ports"] = ports
         memory_max = reservation["memory_bytes"]
         disk_max = reservation["disk_bytes"]
         inode_max = reservation["disk_inodes"]
@@ -774,8 +840,8 @@ class WorkspaceRuntimeOperationService:
         if self._presign_extension_artifact is not None:
             extension_environment, extension_secrets = self._extension_environment(
                 workspace=workspace,
-                allowed_hosts=tuple(defaults["network"]["allowed_hosts"]),
-                allowed_ports=tuple(defaults["network"]["allowed_ports"]),
+                allowed_hosts=tuple(network["allowed_hosts"]),
+                allowed_ports=tuple(network["allowed_ports"]),
             )
             plugin_environment.update(extension_environment)
             secret_files.extend(extension_secrets)
@@ -797,7 +863,7 @@ class WorkspaceRuntimeOperationService:
                 "single_file_bytes": defaults["single_file_bytes"], "tmpfs_bytes": defaults["tmpfs_bytes"],
                 "uid": defaults["uid"], "gid": defaults["gid"],
             },
-            "io": dict(defaults["io"]), "network": dict(defaults["network"]),
+            "io": dict(defaults["io"]), "network": network,
             "secret_files": secret_files,
             "environment": {
                 "SM_PANEL_PUBLIC_URL": panel_url,

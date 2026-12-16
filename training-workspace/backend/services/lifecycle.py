@@ -231,6 +231,11 @@ class WorkspaceLifecycleService:
             "username": f"user-{owner_user_id}",
             "is_superuser": False,
         }
+        # 存储台账幂等键按工作区作用域：工作区 uuid 每代唯一，同一工作区的
+        # 重试仍以同一键命中台账重放（幂等语义不变）。不复用外层 create 幂等键：
+        # 私有编辑器的代际键在 delete→recreate 周期中会复用，传入中央存储台账
+        # 将命中上一代同键已释放记录（同键不同工作区）而冲突，使重建失败。
+        ledger_idempotency_key = f"workspace-create:{workspace_id}"
         reservation = None
         try:
             reservation = accounting.reserve(
@@ -240,7 +245,7 @@ class WorkspaceLifecycleService:
                 workspace_id=workspace_id,
                 logical_bytes=int(payload["disk_bytes"]),
                 inodes=int(payload["disk_inodes"]),
-                idempotency_key=str(payload["idempotency_key"]),
+                idempotency_key=ledger_idempotency_key,
             )
             if (
                 local_reservation_id is not None
@@ -263,7 +268,7 @@ class WorkspaceLifecycleService:
                 reservation_id=reservation.reservation_id,
                 logical_bytes=int(payload["disk_bytes"]),
                 inodes=int(payload["disk_inodes"]),
-                idempotency_key=idempotency_key,
+                idempotency_key=ledger_idempotency_key,
             )
             if local_allocation_id is not None and local_allocation_id != allocation_id:
                 raise WorkspaceConflict("workspace storage allocation differs")

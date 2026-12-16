@@ -37,6 +37,11 @@ pytestmark = pytest.mark.skipif(
 
 ROOT = Path(__file__).resolve().parents[3]
 RUNTIME_PYTHON_ROOT = ROOT / "training-workspace" / "python"
+# 契约模块归属宿主 core（src/apps/core/runtime_control），不在插件目录内；
+# ROOT 是插件组根，宿主 src 根需上溯一级定位。
+HOST_CONTRACTS_FILE = (
+    ROOT.parents[1] / "apps" / "core" / "runtime_control" / "contracts.py"
+)
 GATEWAY_IMAGE = os.environ.get(
     "WORKSPACE_RUNTIME_GATEWAY_E2E_IMAGE",
     "tenon/workspace-runtime-gateway:e2e-current",
@@ -1688,8 +1693,8 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
                 ),
                 "--mount",
                 (
-                    f"type=bind,src={ROOT / 'apps/core/runtime_control/contracts.py'},"
-                    "dst=/opt/workspace-runtime/apps/core/runtime_control/"
+                    f"type=bind,src={HOST_CONTRACTS_FILE},"
+                    "dst=/opt/workspace-runtime/src/apps/core/runtime_control/"
                     "contracts.py,readonly"
                 ),
             ))
@@ -2330,8 +2335,8 @@ stream {
                     ),
                     "--mount",
                     (
-                        f"type=bind,src={ROOT / 'apps/core/runtime_control/contracts.py'},"
-                        "dst=/opt/workspace-runtime/apps/core/runtime_control/"
+                        f"type=bind,src={HOST_CONTRACTS_FILE},"
+                        "dst=/opt/workspace-runtime/src/apps/core/runtime_control/"
                         "contracts.py,readonly"
                     ),
                 ))

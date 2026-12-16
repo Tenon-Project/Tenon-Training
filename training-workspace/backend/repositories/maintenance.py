@@ -231,6 +231,10 @@ class WorkspaceMaintenanceRepository:
                 workspace is None
                 or workspace.fields.get("deleted_at") is not None
                 or workspace.fields.get("state") == "provisioning" and binding.fields.get('deploy_key_state') != 'revoking'
+                # 删除中（未墓碑）且密钥不在吊销排空期：create 收敛重跑会对已吊销
+                # 的密钥重新 ensure 复活绑定行，teardown 归 delete 操作；revoking
+                # 排空期的持久化清理仍须派发。
+                or workspace.fields.get("desired_state") == "deleted" and binding.fields.get('deploy_key_state') != 'revoking'
             ):
                 continue
             filters = [DataFilter('workspace_id', 'eq', workspace_id), DataFilter('kind', 'eq', 'create')]

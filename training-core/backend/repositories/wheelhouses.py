@@ -291,7 +291,7 @@ class WheelhouseRepository:
                     "wheelhouse_object_key": object_key, "wheelhouse_sha256": digest,
                     "wheel_count": wheel_count, "size_bytes": size_bytes,
                 }, "published": False,
-            }), idempotency_key=f"wheelhouse-ready:{updated.id}")
+                }), idempotency_key=f"wheelhouse-ready:{updated.id}:{updated.version}")
             return updated
 
     def fail(self, build_id: str, *, message: str) -> WheelhouseBuildRecord | None:

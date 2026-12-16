@@ -42,6 +42,7 @@ class ProvisioningFacts:
     owner_user_id: int
     workspace_name: str
     workspace_version: int
+    workspace_desired_state: str
     repository_id: str
     default_branch: str
     binding_id: str
@@ -133,6 +134,7 @@ class WorkspaceProvisioningRepository:
             owner_user_id=owner,
             workspace_name=str(wf.get("name") or ""),
             workspace_version=workspace_version,
+            workspace_desired_state=str(wf.get("desired_state") or ""),
             repository_id=_uuid(bf.get("code_repository_id"), "repository_id"),
             default_branch=str(bf.get("default_branch") or "main"),
             binding_id=_uuid(binding.key.id, "binding_id"),

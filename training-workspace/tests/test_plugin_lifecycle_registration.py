@@ -559,6 +559,77 @@ def test_operation_worker_audits_forced_stop_unsaved_risk(monkeypatch):
     )]
 
 
+def test_operation_worker_create_scopes_initial_membership_sync_to_workspace(monkeypatch):
+    """create 分支的成员初始同步键按工作区作用域（R11 回归）。
+
+    私有编辑器工作区在同一托管仓库上跨代重建（上一代墓碑被硬删除后以同一
+    确定性键重建）。初始同步若只用仓库级幂等键，上一代已消费的键会让
+    新一代的优先成员任务被幂等跳过，新工作区的代码访问策略永不被应用，
+    start 将永久等待收敛。本用例经真实 handler→lambda→enqueue 链路断言
+    优先成员任务与项目任务的键都包含工作区标识。
+    """
+    from uuid import uuid4
+
+    import backend
+    from backend.services import provisioning as provisioning_module
+    from backend.services.scm_membership import PROJECT_TASK_TYPE, TASK_TYPE
+
+    workspace_id, operation_id, project_id, repository_id = (str(uuid4()) for _ in range(4))
+    enqueued: list[tuple[str, str, dict[str, object], str]] = []
+    captured: dict[str, object] = {}
+
+    class ProvisioningService:
+        def __init__(self, repository, **kwargs):
+            captured["enqueue_membership"] = kwargs["enqueue_membership"]
+
+        def process(self, payload):
+            enqueue_membership = captured["enqueue_membership"]
+            enqueue_membership(project_id, 7, repository_id, workspace_id)
+            return {"completed": payload["operation_id"]}
+
+    class Plugin:
+        ctx = _ctx()
+
+        @staticmethod
+        def host_claim_secret(*_args, **_kwargs):
+            return None
+
+        @staticmethod
+        def host_describe_secret(*_args, **_kwargs):
+            return None
+
+        @staticmethod
+        def host_resolve_secret(*_args, **_kwargs):
+            return None
+
+        @staticmethod
+        def host_call_scm_provider(_operation, _payload):
+            return None
+
+        @staticmethod
+        def host_enqueue_task(queue, task_type, payload, idempotency_key=None):
+            enqueued.append((queue, task_type, dict(payload), idempotency_key))
+
+    monkeypatch.setattr(backend, "get_plugin", lambda _plugin_id: Plugin())
+    monkeypatch.setattr(backend, "workspace_runtime_host", lambda _owner: object())
+    monkeypatch.setattr(provisioning_module, "WorkspaceProvisioningService", ProvisioningService)
+
+    result = backend.operation_worker_handler({
+        "operation_id": operation_id, "workspace_id": workspace_id,
+        "kind": "create", "workspace_version": 2,
+    })
+
+    assert result == {"completed": operation_id}
+    assert enqueued == [
+        ("default", TASK_TYPE,
+         {"project_id": project_id, "user_id": 7, "actor_user_id": 7},
+         f"scm-project-initial:{repository_id}:{workspace_id}:owner"),
+        ("default", PROJECT_TASK_TYPE,
+         {"project_id": project_id, "actor_user_id": 7},
+         f"scm-project-initial:{repository_id}:{workspace_id}"),
+    ]
+
+
 def test_operation_terminal_failure_persists_only_bounded_domain_error(monkeypatch):
     import backend
     from backend.services import lifecycle as lifecycle_module

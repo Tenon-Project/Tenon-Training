@@ -673,6 +673,262 @@ def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_s
     ] == "released"
 
 
+def test_v3_runtime_delete_revocation_pending_raises_retryable_conflict() -> None:
+    """SCM 吊销处于瞬态 revoking 时应抛可重试错误，供 worker 退避重试而非终态失败。"""
+    from src.plugin_sdk.errors import PluginConflictError, PluginError
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    workspace_id, project_id, repository_id = str(uuid4()), str(uuid4()), str(uuid4())
+    operation_id = str(uuid4())
+    git = {
+        "deploy_key_state": "active",
+        "code_repository_id": repository_id,
+        "interactive_public_key": "ssh-ed25519 AAAA",
+        "snapshot_public_key": "ssh-ed25519 BBBB",
+        "interactive_private_key_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-interactive"
+        ),
+        "snapshot_private_key_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-snapshot"
+        ),
+        "ssh_known_hosts_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-known-hosts"
+        ),
+    }
+    revoked_keys: list[dict[str, object]] = []
+
+    class Repository:
+        def begin_git_key_cleanup(self, workspace):
+            assert workspace["id"] == workspace_id
+            return dict(git)
+
+    def revoke_deploy_key(value):
+        revoked_keys.append(value)
+        # 第一个用途返回瞬态 revoking，第二个返回终态 revoked。
+        state = "revoking" if value["purpose"] == "interactive_git" else "revoked"
+        return {
+            "grant_id": str(uuid4()),
+            "code_repository_id": repository_id,
+            "consumer_resource_id": workspace_id,
+            "purpose": value["purpose"],
+            "access": value["access"],
+            "fingerprint": "SHA256:public",
+            "ssh_known_hosts": "pinned-host-key",
+            "state": state,
+        }
+
+    service = object.__new__(WorkspaceRuntimeOperationService)
+    service._repository = Repository()
+    service._revoke_deploy_key = revoke_deploy_key
+    service._delete_secret = lambda _namespace, _key: True
+
+    workspace = {"id": workspace_id, "project_id": project_id}
+    operation = {"id": operation_id, "actor_user_id": 7}
+
+    with pytest.raises(PluginConflictError) as excinfo:
+        service._delete_deploy_keys(workspace, operation)
+
+    error = excinfo.value
+    assert isinstance(error, PluginError)
+    assert error.retryable is True
+    assert error.retry_after == 2
+    assert "revocation is pending" in str(error)
+    assert len(revoked_keys) == 2
+
+
+def test_v3_runtime_delete_revocation_confirmed_completes_without_error() -> None:
+    """吊销已确认（revoked）时删除正常收尾，不抛错。"""
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    workspace_id, project_id, repository_id = str(uuid4()), str(uuid4()), str(uuid4())
+    operation_id = str(uuid4())
+    git = {
+        "deploy_key_state": "revoking",
+        "code_repository_id": repository_id,
+        "interactive_public_key": "ssh-ed25519 AAAA",
+        "snapshot_public_key": "ssh-ed25519 BBBB",
+        "interactive_private_key_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-interactive"
+        ),
+        "snapshot_private_key_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-snapshot"
+        ),
+        "ssh_known_hosts_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-known-hosts"
+        ),
+    }
+    revoked_keys: list[dict[str, object]] = []
+
+    class Repository:
+        def begin_git_key_cleanup(self, workspace):
+            assert workspace["id"] == workspace_id
+            return dict(git)
+
+    def revoke_deploy_key(value):
+        revoked_keys.append(value)
+        return {
+            "grant_id": str(uuid4()),
+            "code_repository_id": repository_id,
+            "consumer_resource_id": workspace_id,
+            "purpose": value["purpose"],
+            "access": value["access"],
+            "fingerprint": "SHA256:public",
+            "ssh_known_hosts": "pinned-host-key",
+            "state": "revoked",
+        }
+
+    service = object.__new__(WorkspaceRuntimeOperationService)
+    service._repository = Repository()
+    service._revoke_deploy_key = revoke_deploy_key
+    service._delete_secret = lambda _namespace, _key: True
+
+    workspace = {"id": workspace_id, "project_id": project_id}
+    operation = {"id": operation_id, "actor_user_id": 7}
+
+    service._delete_deploy_keys(workspace, operation)
+    assert len(revoked_keys) == 2
+
+
+def _delete_fixture() -> tuple[object, object, dict[str, object], dict[str, object], list[str]]:
+    """构造 _delete 的最小依赖夹具，返回 (service, events, workspace, operation, git)。"""
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    workspace_id, operation_id, repository_id = str(uuid4()), str(uuid4()), str(uuid4())
+    git = {
+        "deploy_key_state": "active",
+        "code_repository_id": repository_id,
+        "interactive_public_key": "ssh-ed25519 AAAA",
+        "snapshot_public_key": "ssh-ed25519 BBBB",
+        "interactive_private_key_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-interactive"
+        ),
+        "snapshot_private_key_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-snapshot"
+        ),
+        "ssh_known_hosts_secret_ref": (
+            f"plugin-secret://training-workspace/workspace-git/{workspace_id}-known-hosts"
+        ),
+    }
+    workspace = {
+        "id": workspace_id, "project_id": str(uuid4()),
+        "volume_ref": f"workspace-volume://{workspace_id}", "version": 3,
+        "state": "deleting", "desired_state": "deleted",
+    }
+    operation = {"id": operation_id, "actor_user_id": 7, "state": "running"}
+    events: list[str] = []
+
+    class Repository:
+        def begin_git_key_cleanup(self, _workspace):
+            return dict(git)
+
+    service = object.__new__(WorkspaceRuntimeOperationService)
+    service._repository = Repository()
+    service._facts = lambda _data: (dict(workspace), dict(operation))
+    service._assert_runtime_absent = lambda _workspace_id: None
+    service._revoke_deploy_key = lambda value: (
+        events.append(f"revoke:{value['purpose']}"),
+        {
+            "grant_id": str(uuid4()), "code_repository_id": repository_id,
+            "consumer_resource_id": workspace_id, "purpose": value["purpose"],
+            "access": value["access"], "fingerprint": "SHA256:public",
+            "ssh_known_hosts": "pinned-host-key", "state": "revoked",
+        },
+    )[1]
+    service._delete_secret = lambda namespace, key: (
+        events.append(f"secret:{namespace}/{key}"), True
+    )[1]
+    service._delete_volume = lambda request: (
+        events.append("volume"),
+        {
+            "workspace_id": request["workspace_id"],
+            "volume_ref": request["volume_ref"], "deleted": True,
+        },
+    )[1]
+
+    class Lifecycle:
+        def begin_operation(self, **_kwargs):
+            events.append("begin")
+
+        def complete_delete(self, **_kwargs):
+            events.append("complete")
+            return {"workspace": dict(workspace), "operation": dict(operation)}
+
+    service._lifecycle = Lifecycle()
+    return service, events, workspace, operation, git
+
+
+def test_v3_delete_revokes_git_credentials_before_deleting_volume() -> None:
+    """删除顺序：先吊销 Git 凭据与密钥材料，后删卷，最后收尾。"""
+    service, events, workspace, operation, _git = _delete_fixture()
+
+    result = service._delete({
+        "operation_id": operation["id"], "workspace_id": workspace["id"],
+        "workspace_version": 2,
+    })
+
+    assert events == [
+        "begin",
+        "revoke:interactive_git",
+        "revoke:training_snapshot",
+        f"secret:workspace-git/{workspace['id']}-interactive",
+        f"secret:workspace-git/{workspace['id']}-snapshot",
+        f"secret:workspace-git/{workspace['id']}-known-hosts",
+        "volume",
+        "complete",
+    ]
+    assert result["operation"]["state"] == "running"
+
+
+def test_v3_delete_revocation_pending_does_not_consume_volume_budget() -> None:
+    """吊销处于瞬态 revoking 时抛可重试冲突，且不触碰卷删除速率预算。
+
+    回归场景：旧顺序先删卷后吊销，吊销等待期（SCM outbox 数十秒排空）内每次
+    重试重调 volume.delete，10 次/60s 预算耗尽后任务进死信，删除永久卡死。
+    """
+    from src.plugin_sdk.errors import PluginConflictError
+
+    service, events, workspace, operation, _git = _delete_fixture()
+    repository_id = _git["code_repository_id"]
+    service._revoke_deploy_key = lambda value: (
+        events.append(f"revoke:{value['purpose']}"),
+        {
+            "grant_id": str(uuid4()), "code_repository_id": repository_id,
+            "consumer_resource_id": workspace["id"], "purpose": value["purpose"],
+            "access": value["access"], "fingerprint": "SHA256:public",
+            "ssh_known_hosts": "pinned-host-key", "state": "revoking",
+        },
+    )[1]
+
+    with pytest.raises(PluginConflictError) as excinfo:
+        service._delete({
+            "operation_id": operation["id"], "workspace_id": workspace["id"],
+            "workspace_version": 2,
+        })
+
+    assert excinfo.value.retryable is True
+    # 密钥材料随吊销等待一起回收（幂等，重试安全），但卷删除速率预算不得被消耗
+    assert "volume" not in events
+    assert "complete" not in events
+    assert events[1:3] == ["revoke:interactive_git", "revoke:training_snapshot"]
+
+
+def test_v3_delete_invalid_volume_result_fails_after_key_cleanup() -> None:
+    """卷删除结果非法时以协议错误终态失败，但凭据吊销已先行完成。"""
+    from backend.exceptions import WorkspaceProtocolError
+
+    service, events, workspace, operation, _git = _delete_fixture()
+    service._delete_volume = lambda _request: (events.append("volume"), {"workspace_id": "other"})[1]
+
+    with pytest.raises(WorkspaceProtocolError, match="volume deletion result is invalid"):
+        service._delete({
+            "operation_id": operation["id"], "workspace_id": workspace["id"],
+            "workspace_version": 2,
+        })
+
+    assert events.index("revoke:interactive_git") < events.index("volume")
+    assert "complete" not in events
+
+
 def test_v3_runtime_renewal_and_dispatch_use_binding_sync_version() -> None:
     from backend.repositories import WorkspaceRuntimeOperationRepository
     from backend.services.runtime_operations import (
@@ -727,7 +983,9 @@ def test_v3_runtime_renewal_and_dispatch_use_binding_sync_version() -> None:
     ("panel_url", "allowed_hosts", "allowed_ports", "accepted"),
     (
         ("https://panel.example.test:8443", ["panel.example.test"], [8443], True),
-        ("http://127.0.0.1:8000", ["127.0.0.1"], [8000], True),
+        # 回环面板必须用 DNS 主机名 ``localhost``；直接 IP 字面量（127.0.0.1）
+        # 与宿主运行时契约一致地被拒绝（R4：模板校验须与 contracts._hostname 对齐）。
+        ("http://127.0.0.1:8000", ["127.0.0.1"], [8000], False),
         ("http://localhost", ["localhost"], [80], True),
         ("http://panel.example.test", ["panel.example.test"], [80], False),
         ("https://panel.example.test", ["other.example.test"], [443], False),
@@ -761,7 +1019,7 @@ def test_v3_runtime_template_panel_url_is_explicitly_allowlisted(
     if accepted:
         _template(template, pool)
     else:
-        with pytest.raises(WorkspaceProtocolError, match="Panel URL"):
+        with pytest.raises(WorkspaceProtocolError, match="Panel URL|direct IP"):
             _template(template, pool)
 
 
@@ -788,3 +1046,283 @@ def test_v3_runtime_panel_origin_rejects_non_origin_values(panel_url: str) -> No
 
     with pytest.raises(WorkspaceProtocolError, match="Panel URL"):
         _runtime_panel_origin(panel_url)
+
+
+def _start_task_with_policy_gate(host, *, deny_policy) -> tuple:
+    """构造 create→stopped→start(pending) 的最小夹具，策略校验由 deny_policy 注入。"""
+    from backend.repositories import (
+        WorkspaceImageRolloutRepository,
+        WorkspaceLifecycleRepository,
+        WorkspaceRuntimeOperationRepository,
+    )
+    from backend.services.image_rollout import WorkspaceImageRolloutService
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    now = datetime(2026, 7, 17, 1, tzinfo=timezone.utc)
+    template_id = str(uuid4())
+    host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows.append({
+        "id": template_id, "name": "code-server", "version": 1, "repository_version": 1,
+        "image_digest": "sha256:" + "a" * 64, "extension_digest": "sha256:" + "b" * 64,
+        "architectures_json": ["x86_64"], "runtime_defaults_json": _defaults(),
+        "config_schema_version": 1, "volume_schema_version": 1,
+        "min_gateway_version": "1.0.0", "min_agent_version": "1.0.0", "min_protocol_version": 1,
+        "sbom_ref": "minio-object://sbom/test", "signature_ref": "resource-release://sig/test",
+        "release_key_id": "release-key", "attestation_hash": "c" * 64, "verified_at": now,
+        "vulnerability_state": "clean", "rollout_state": "active", "canary_percent": 0,
+        "rollback_target_id": None, "block_reason": "", "blocked_at": None,
+        "published_at": now, "idempotency_key": "template:code-access-gate",
+    })
+    lifecycle = WorkspaceLifecycleService(
+        WorkspaceLifecycleRepository(host.context().data), clock=lambda: now
+    )
+    payload = _create_payload(now)
+    payload["runtime_template_version_id"] = template_id
+    created = lifecycle.create(payload)
+    workspace_id = created["workspace"]["id"]
+    stopped = lifecycle.complete_create(
+        operation_id=created["operation"]["id"], workspace_id=workspace_id,
+        expected_version=created["workspace"]["version"], result={"provisioned": True},
+    )
+    requested = lifecycle.request_start(
+        workspace_id=workspace_id, project_id=stopped["workspace"]["project_id"],
+        actor_user_id=9, expected_version=stopped["workspace"]["version"],
+        operation_id=str(uuid4()), idempotency_key="workspace-start:code-access-gate",
+        allow_project_admin=True,
+    )
+    task = {
+        "operation_id": requested["operation"]["id"], "workspace_id": workspace_id,
+        "kind": "start", "workspace_version": requested["workspace"]["version"],
+    }
+    external_calls: list[str] = []
+    service = WorkspaceRuntimeOperationService(
+        WorkspaceRuntimeOperationRepository(host.context().data),
+        lifecycle=lifecycle,
+        image_rollout=WorkspaceImageRolloutService(
+            WorkspaceImageRolloutRepository(host.context().data)
+        ),
+        list_runtime_pools=lambda _actor: [],
+        resolve_runtime_lease=lambda _workspace: {
+            "workspace_id": workspace_id, "lease_id": None, "fencing_epoch": 0,
+            "placement_version": 0, "active": False, "expires_at": None,
+        },
+        resolve_runtime_absence=lambda candidate: {"workspace_id": candidate, "absent": True},
+        prepare_runtime=lambda request: external_calls.append("prepare") or request,
+        start_runtime=lambda request: external_calls.append("start") or request,
+        stop_runtime=lambda _request: None,
+        cancel_runtime_start=lambda request: request,
+        capability_service=object(),
+        start_cleanup_repository=_start_cleanup(host),
+        now=lambda: now,
+        require_code_access=lambda _project, _user: 1,
+        require_code_policy=deny_policy,
+    )
+    return service, task, external_calls
+
+
+def test_v3_runtime_start_defers_when_code_access_reconciliation_is_pending() -> None:
+    """策略未应用是瞬态竞态，start 必须转为可重试错误交给 worker 重入队。
+
+    代码访问策略由成员同步任务异步应用，create 与 start 之间存在竞态窗口。
+    窗口内的校验失败必须退避重试直至同步收敛，而不是终态失败成用户可见的
+    failed 工作区（R7：3 次秒级内联重试耗尽后直接 fail_operation）。
+    """
+    from src.plugin_sdk.errors import PluginConflictError
+    from backend.exceptions import WorkspaceCodeAccessPending
+
+    def deny_policy(_workspace_id: str, _version: int) -> None:
+        raise WorkspaceCodeAccessPending(
+            "workspace code access reconciliation is pending"
+        )
+
+    host = _host()
+    service, task, external_calls = _start_task_with_policy_gate(
+        host, deny_policy=deny_policy
+    )
+    with pytest.raises(PluginConflictError) as excinfo:
+        service.process(task)
+    error = excinfo.value
+    assert error.retryable is True
+    assert error.retry_after == 5
+    assert str(error) == "workspace code access reconciliation is pending"
+    # 瞬态失败不得产生任何外部副作用，start 操作保持 pending 等待重入队
+    assert external_calls == []
+    start_ops = [
+        row for row in host.gateway.declared_v3_models["WorkspaceOperation"].rows
+        if row["kind"] == "start"
+    ]
+    assert len(start_ops) == 1
+    assert start_ops[0]["state"] == "pending"
+
+
+def test_v3_runtime_start_keeps_terminal_conflict_for_non_pending_code_access() -> None:
+    """非瞬态的代码访问冲突（如工作区不存在）必须保持终态，不得转可重试。"""
+    from src.plugin_sdk.errors import PluginConflictError
+    from backend.exceptions import WorkspaceConflictError
+
+    def deny_policy(_workspace_id: str, _version: int) -> None:
+        raise WorkspaceConflictError("workspace code access is unavailable")
+
+    host = _host()
+    service, task, external_calls = _start_task_with_policy_gate(
+        host, deny_policy=deny_policy
+    )
+    with pytest.raises(WorkspaceConflictError, match="unavailable") as excinfo:
+        service.process(task)
+    assert not isinstance(excinfo.value, PluginConflictError)
+    assert external_calls == []
+
+
+def _spec_service_with_git(
+    *,
+    ssh_host: str = "git.example.test",
+    ssh_port: int = 2222,
+    allowed_hosts: tuple[str, ...] = ("panel.example.test",),
+    allowed_ports: tuple[int, ...] = (443,),
+):
+    """构造 _runtime_spec 的最小夹具：模板白名单与 git 远端可分别配置。"""
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    workspace_id, project_id = str(uuid4()), str(uuid4())
+    defaults = _defaults()
+    defaults["network"]["allowed_hosts"] = list(allowed_hosts)
+    defaults["network"]["allowed_ports"] = list(allowed_ports)
+    template = {
+        "rollout_state": "active", "vulnerability_state": "clean",
+        "image_digest": "sha256:" + "a" * 64, "extension_digest": "sha256:" + "b" * 64,
+        "sbom_ref": "minio-object://sbom/t", "signature_ref": "resource-release://sig/t",
+        "architectures_json": ["x86_64"], "runtime_defaults_json": defaults,
+    }
+    reservation = {
+        "released_at": None, "cpu_millicores": 500, "memory_bytes": 1024**3,
+        "disk_bytes": 10 * 1024**3, "disk_inodes": 20000,
+    }
+    git = {
+        "ssh_clone_url": f"ssh://git@{ssh_host}:{ssh_port}/team/repo.git",
+        "default_branch": "main", "deploy_key_state": "active",
+        "code_repository_id": str(uuid4()),
+        "interactive_private_key_secret_ref": (
+            "plugin-secret://training-workspace/workspace-git/x-interactive"
+        ),
+        "snapshot_private_key_secret_ref": (
+            "plugin-secret://training-workspace/workspace-git/x-snapshot"
+        ),
+        "ssh_known_hosts_secret_ref": (
+            "plugin-secret://training-workspace/workspace-git/x-known-hosts"
+        ),
+        "initial_commit": "a" * 40, "last_push_commit": "a" * 40,
+    }
+
+    class Repository:
+        def runtime_spec_facts(self, workspace):
+            assert workspace["id"] == workspace_id
+            return {
+                "template": template, "reservation": reservation,
+                "git": git, "inference_providers": (),
+            }
+
+    service = object.__new__(WorkspaceRuntimeOperationService)
+    service._repository = Repository()
+    service._presign_extension_artifact = None
+    workspace = {
+        "id": workspace_id, "project_id": project_id, "owner_user_id": 9,
+        "runtime_pool_id": "pool-1", "volume_ref": "workspace-volume://" + workspace_id,
+        "max_runtime_seconds": 3600, "idle_timeout_seconds": 600,
+    }
+    pool = {
+        "id": "pool-1", "name": "pool", "target_kind": "panel_local",
+        "storage_mode": "shared", "architectures": ["x86_64"],
+        "health": "healthy", "draining": False, "available": True,
+    }
+    return service, workspace, pool, git
+
+
+def test_v3_runtime_spec_merges_git_ssh_remote_into_egress_allowlist() -> None:
+    """spec 网络白名单必须并入 panel 自己注入的 git ssh 远端 host:port。
+
+    模板通常只声明 panel/回环端点；若远端不在白名单内，spec 与自身网络
+    策略矛盾，网关会以「Git remote URL 无效」拒绝整个 start（R12：
+    ssh://git@gitea-ssh:443 撞上 allowed_hosts=["localhost"]:80 的 400）。
+    远端取自已验证的 SCM 绑定，并入不会把出口扩大到未受信端点。
+    """
+    service, workspace, pool, git = _spec_service_with_git()
+    spec = service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
+    network = spec["network"]
+    assert "git.example.test" in network["allowed_hosts"]
+    assert 2222 in network["allowed_ports"]
+    # 模板原有 panel 端点不得丢失
+    assert "panel.example.test" in network["allowed_hosts"]
+    assert 443 in network["allowed_ports"]
+    # 注入的远端 URL 与并入的白名单条目一致
+    assert spec["plugin_environment"]["SM_WORKSPACE_GIT_REMOTE_URL"] == git["ssh_clone_url"]
+    # 模板默认值本身不被污染（spec 网络是合并后的独立副本）
+    assert "git.example.test" not in service._repository.runtime_spec_facts(workspace)["template"]["runtime_defaults_json"]["network"]["allowed_hosts"]
+
+
+def test_v3_runtime_spec_git_ssh_remote_without_port_defaults_to_22() -> None:
+    from urllib.parse import urlsplit
+
+    service, workspace, pool, git = _spec_service_with_git(ssh_host="git.example.test")
+    git["ssh_clone_url"] = "ssh://git@git.example.test/team/repo.git"
+    spec = service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
+    assert spec["network"]["allowed_ports"] == [443, urlsplit(git["ssh_clone_url"]).port or 22]
+    assert 22 in spec["network"]["allowed_ports"]
+
+
+def test_v3_runtime_spec_git_ssh_remote_already_allowlisted_is_not_duplicated() -> None:
+    service, workspace, pool, git = _spec_service_with_git(
+        allowed_hosts=("panel.example.test", "git.example.test"),
+    )
+    spec = service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
+    assert spec["network"]["allowed_hosts"].count("git.example.test") == 1
+    assert spec["network"]["allowed_ports"] == [443, 2222]
+
+
+def test_v3_runtime_spec_rejects_git_ssh_remote_when_allowlist_is_full() -> None:
+    from backend.exceptions import WorkspaceProtocolError
+
+    full_hosts = ("panel.example.test",) + tuple(
+        f"h{i:03d}.example.test" for i in range(127)
+    )
+    service, workspace, pool, git = _spec_service_with_git(
+        ssh_host="remote.example.test", allowed_hosts=full_hosts,
+    )
+    with pytest.raises(WorkspaceProtocolError, match="allowlist is full"):
+        service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
+
+
+def test_v3_runtime_assert_absent_unconfirmed_is_retryable_defer() -> None:
+    """start 租约排空窗口内的 absence 未确认是瞬态等待，必须转可重试。
+
+    start 失败后租约由 start 清理任务或 TTL 排空（秒级到分钟级）；撞上窗口
+    的 delete/stop 必须沿 worker defer 链重入队直至租约排空。普通冲突异常
+    不进入 defer 链，会把可自愈的等待变成终态 failed 且无人重驱（R12b：
+    delete 17:03:51 终态失败，租约 17:03:55 才释放）。
+    """
+    from src.plugin_sdk.errors import PluginConflictError
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    workspace_id = str(uuid4())
+    service = object.__new__(WorkspaceRuntimeOperationService)
+    service._resolve_absence = lambda candidate: {"workspace_id": candidate, "absent": False}
+    with pytest.raises(PluginConflictError) as excinfo:
+        service._assert_runtime_absent(workspace_id)
+    assert excinfo.value.retryable is True
+    assert excinfo.value.retry_after == 5
+    assert str(excinfo.value) == "workspace Runtime absence is not confirmed"
+
+
+def test_v3_runtime_assert_absent_confirmed_passes_and_invalid_shape_stays_protocol() -> None:
+    from backend.exceptions import WorkspaceProtocolError
+    from backend.services.runtime_operations import WorkspaceRuntimeOperationService
+
+    workspace_id = str(uuid4())
+    service = object.__new__(WorkspaceRuntimeOperationService)
+    service._resolve_absence = lambda candidate: {"workspace_id": candidate, "absent": True}
+    service._assert_runtime_absent(workspace_id)
+    service._resolve_absence = lambda candidate: {"workspace_id": candidate, "absent": "yes"}
+    with pytest.raises(WorkspaceProtocolError, match="absence response is invalid"):
+        service._assert_runtime_absent(workspace_id)
+    service._resolve_absence = lambda candidate: {"workspace_id": str(uuid4()), "absent": False}
+    with pytest.raises(WorkspaceProtocolError, match="absence response is invalid"):
+        service._assert_runtime_absent(workspace_id)

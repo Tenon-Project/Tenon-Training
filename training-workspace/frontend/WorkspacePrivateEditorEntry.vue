@@ -37,7 +37,11 @@ const openingStep = shallowRef<1 | 2 | 3 | 4>(1)
 const showPrivacyHint = shallowRef(false)
 let openingRun = 0
 let ticketIssuedForRun: number | null = null
-let startRequestedForRun: number | null = null
+// 启动锁按 (run, workspace) 作用域：同一 run 内会话可能经历
+// failed→删除→重建，新会话必须能独立提交一次启动；仅当同一 run 针对
+// 同一会话重复进入 stopped 分支时去重，避免轮询期间重复提交
+let startRequestedFor: { run: number; workspaceId: string } | null = null
+let failedRecoveries = 0
 let refreshRequestController: AbortController | null = null
 let refreshRequestId = 0
 const activeWorkspace = computed(() => workspaces.value.find(item => item.state !== 'deleted') || null)
@@ -71,8 +75,20 @@ async function refresh(): Promise<void> {
     workspaces.value = result.workspace ? [result.workspace] : []
     const workspace = activeWorkspace.value
     if (!workspace) {
-      if (phase.value === 'starting') schedulePoll()
-      else phase.value = 'empty'
+      if (phase.value !== 'starting') {
+        phase.value = 'empty'
+        return
+      }
+      // 打开过程中会话消失 = 失败残留的删除清理已完成（墓碑）；
+      // 在限次内触发重建 POST，超限则报错避免 provisioning 持续失败时死循环
+      if (failedRecoveries >= 2) {
+        phase.value = 'error'
+        errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+        return
+      }
+      failedRecoveries += 1
+      await continueOpening(openingRun, null)
+      return
     } else if (phase.value === 'starting') {
       await continueOpening(openingRun, workspace)
     } else {
@@ -101,7 +117,8 @@ async function openEditor(): Promise<void> {
   const run = ++openingRun
   lifecyclePolling.reset()
   ticketIssuedForRun = null
-  startRequestedForRun = null
+  startRequestedFor = null
+  failedRecoveries = 0
   await continueOpening(run, activeWorkspace.value)
 }
 
@@ -159,14 +176,15 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     return
   }
   if (workspace.state === 'stopped' || workspace.state === 'dormant') {
-    if (startRequestedForRun === run) {
+    const startLatch = startRequestedFor
+    if (startLatch !== null && startLatch.run === run && startLatch.workspaceId === workspace.id) {
       schedulePoll()
       return
     }
     phase.value = 'starting'
     openingStep.value = 2
     showPrivacyHint.value = false
-    startRequestedForRun = run
+    startRequestedFor = { run, workspaceId: workspace.id }
     try {
       const result = await apiCall<PrivateEditorResult>(
         client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest()),
@@ -177,14 +195,35 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
       notify(t('training_workspace.editor.messages.resuming', '正在恢复你的专属编辑环境'), 'info')
       await continueOpening(run, result.workspace)
     } catch (error: unknown) {
-      if (isCurrentRun(run)) startRequestedForRun = null
+      if (isCurrentRun(run)) startRequestedFor = null
       showOpeningError(run, error)
     }
     return
   }
   if (workspace.state === 'failed') {
-    phase.value = 'error'
-    errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+    // 失败残留会话：后端发起删除清理（failed→deleting）；删除完成（会话消失）后
+    // 由轮询路径在限次内触发重建 POST。限制恢复次数，防止 provisioning 持续失败时无限循环
+    if (failedRecoveries >= 2) {
+      phase.value = 'error'
+      errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+      return
+    }
+    failedRecoveries += 1
+    phase.value = 'starting'
+    openingStep.value = 2
+    showPrivacyHint.value = false
+    try {
+      const result = await apiCall<PrivateEditorResult>(
+        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest()),
+        true,
+      )
+      if (!isCurrentRun(run)) return
+      workspaces.value = result.workspace ? [result.workspace] : []
+      notify(t('training_workspace.editor.messages.resuming', '正在恢复你的专属编辑环境'), 'info')
+      await continueOpening(run, result.workspace)
+    } catch (error) {
+      showOpeningError(run, error)
+    }
     return
   }
   phase.value = 'starting'
@@ -218,7 +257,8 @@ function cancelOpening(): void {
   openingRun += 1
   refreshRequestController?.abort()
   ticketIssuedForRun = null
-  startRequestedForRun = null
+  startRequestedFor = null
+  failedRecoveries = 0
   clearPoll()
   phase.value = !canWrite.value ? 'no-permission' : (activeWorkspace.value ? 'ready' : 'empty')
   showPrivacyHint.value = false
@@ -230,7 +270,7 @@ onMounted(() => {
 })
 watch(() => [props.projectId, repositoryId.value, canWrite.value] as const, () => {
   openingRun++; refreshRequestId++; refreshRequestController?.abort(); clearPoll()
-  ticketIssuedForRun = null; startRequestedForRun = null; workspaces.value = []
+  ticketIssuedForRun = null; startRequestedFor = null; failedRecoveries = 0; workspaces.value = []
   phase.value = 'loading'; errorMessage.value = ''
   void refresh()
 }, { flush: 'sync' })

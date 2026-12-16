@@ -1483,7 +1483,9 @@ cache_namespaces:
   sensitive: false
 storage:
   bucket_quota_bytes: 10737418240
-  max_object_bytes: 1073741824
+  # wheelhouse 为 torch+CUDA 全量轮子缓存（实测约 2.7GiB），单对象上限须覆盖其规模，
+  # 否则含 nvidia-*/triton 子依赖的完整 wheelhouse 会因「单对象大小超出插件限制」构建失败。
+  max_object_bytes: 4294967296
   allowed_content_types:
   - application/gzip
   - application/octet-stream

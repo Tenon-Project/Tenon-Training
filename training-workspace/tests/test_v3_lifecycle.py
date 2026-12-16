@@ -14,6 +14,7 @@ pytestmark = pytest.mark.unit
 
 _LIFECYCLE_MODELS = (
     "Workspace",
+    "WorkspaceCodeAccessPolicy",
     "WorkspaceOperation",
     "WorkspaceImageBinding",
     "WorkspaceGitBinding",
@@ -192,6 +193,229 @@ def test_v3_lifecycle_create_storage_commit_failure_is_terminal_and_enqueues_rel
     assert reservation["storage_reservation_id"] == reservation_id
     assert outbox["event_kind"] == "reservation_release"
     assert outbox["payload_json"]["reservation_id"] == reservation_id
+
+
+def test_v3_lifecycle_delete_completion_reuses_failed_create_release_outbox() -> None:
+    """create 失败已登记释放行后，删除完成必须幂等跳过而不再建行。
+
+    回归场景：create 失败时释放行已登记（available_at 为失败时刻）；
+    删除完成若以更晚的 available_at 重建，幂等重放比对会冲突，删除被
+    推进死信队列，工作区残留为半删除状态。
+    """
+    from backend.exceptions import WorkspaceProtocolError
+    from backend.repositories import (
+        WorkspaceLifecycleRepository,
+        WorkspaceStorageAccountingRepository,
+    )
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    later = now + timedelta(minutes=2)
+    reservation_id = str(uuid4())
+    accounting = WorkspaceStorageAccountingService(
+        WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=lambda _actor, _payload: {
+            "reservation_id": reservation_id,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "state": "active",
+            "replayed": False,
+        },
+        commit=lambda _actor, _payload: (_ for _ in ()).throw(
+            WorkspaceProtocolError("storage commit rejected")
+        ),
+        release=lambda _actor, _payload: {},
+        publish=lambda _actor, _payload: {},
+        summary=lambda _actor, _payload: {},
+        clock=lambda: now,
+    )
+    repo = WorkspaceLifecycleRepository(host.context().data)
+    service = WorkspaceLifecycleService(repo, clock=lambda: now, storage_accounting=accounting)
+    payload = _create_payload(now)
+
+    with pytest.raises(WorkspaceProtocolError, match="storage commit rejected"):
+        service.create(payload)
+
+    models = host.gateway.declared_v3_models
+    failed_workspace_id = str(models["Workspace"].rows[0]["id"])
+    first_release = models["WorkspaceStorageAccountingOutbox"].rows[0]
+    assert first_release["available_at"] == now
+
+    deleting = service.request_delete(
+        workspace_id=failed_workspace_id,
+        project_id=str(payload["project_id"]),
+        actor_user_id=7,
+        expected_version=int(models["Workspace"].rows[0]["version"]),
+        operation_id=str(uuid4()),
+        idempotency_key="workspace-delete:release-skip",
+    )
+    _complete_delete_operation(
+        repo,
+        operation_id=str(deleting["operation"]["id"]),
+        workspace_id=failed_workspace_id,
+        expected_version=int(deleting["workspace"]["version"]),
+        now=later,
+    )
+
+    assert models["Workspace"].rows[0]["state"] == "deleted"
+    assert models["WorkspaceOperation"].rows[-1]["state"] == "succeeded"
+    releases = models["WorkspaceStorageAccountingOutbox"].rows
+    assert len(releases) == 1
+    assert releases[0] == first_release
+
+
+def _storage_accounting_capture(
+    host, now: datetime, keys: list[dict[str, str]],
+) -> "object":
+    """构造捕获台账幂等键的存储会计服务（reserve/commit 成功）。"""
+    from backend.repositories import WorkspaceStorageAccountingRepository
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+
+    reservation_id = str(uuid4())
+    allocation_id = str(uuid4())
+
+    def reserve(_actor, _payload):
+        keys.append({"op": "reserve", "key": str(_payload["idempotency_key"])})
+        return {
+            "reservation_id": reservation_id,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "state": "active",
+            "replayed": False,
+        }
+
+    def commit(_actor, _payload):
+        keys.append({"op": "commit", "key": str(_payload["idempotency_key"])})
+        return {"allocation_id": allocation_id, "state": "active", "replayed": False}
+
+    return WorkspaceStorageAccountingService(
+        WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=reserve,
+        commit=commit,
+        release=lambda _actor, _payload: {},
+        publish=lambda _actor, _payload: {},
+        summary=lambda _actor, _payload: {},
+        clock=lambda: now,
+    )
+
+
+def test_v3_lifecycle_create_scopes_storage_ledger_key_to_workspace() -> None:
+    """存储台账幂等键按工作区作用域，不复用 create 幂等键。"""
+    from backend.repositories import WorkspaceLifecycleRepository
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.services.storage_accounting import _ledger_idempotency_key
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    keys: list[dict[str, str]] = []
+    service = WorkspaceLifecycleService(
+        WorkspaceLifecycleRepository(host.context().data),
+        clock=lambda: now,
+        storage_accounting=_storage_accounting_capture(host, now, keys),
+    )
+    payload = _create_payload(now)
+    created = service.create(payload)
+    workspace_id = created["workspace"]["id"]
+
+    reserve_keys = [item["key"] for item in keys if item["op"] == "reserve"]
+    commit_keys = [item["key"] for item in keys if item["op"] == "commit"]
+    # 键由工作区 uuid 派生：同一工作区重试仍命中台账重放（幂等语义不变）。
+    assert reserve_keys == [
+        _ledger_idempotency_key("reserve", f"workspace-create:{workspace_id}")
+    ]
+    assert commit_keys == [
+        _ledger_idempotency_key("commit", f"workspace-create:{workspace_id}")
+    ]
+    # 且不得由 create 幂等键派生：代际键跨代复用时会在中央台账命中上一代
+    # 同键已释放记录（同键不同工作区）而冲突。
+    assert reserve_keys[0] != _ledger_idempotency_key("reserve", payload["idempotency_key"])
+    assert commit_keys[0] != _ledger_idempotency_key("commit", payload["idempotency_key"])
+
+
+def test_v3_lifecycle_create_reused_generation_key_gets_distinct_ledger_keys() -> None:
+    """回归：私有编辑器代际幂等键跨 delete→recreate 周期复用时，两代台账键必须不同。
+
+    R10：私有编辑器代际键按 (project, user) 工作区总数派生，上一代墓碑被
+    本代创建硬丢弃后计数保持稳定、键被复用。若存储台账键由代际键派生，
+    会在中央台账命中上一代已释放记录（同键不同工作区）而冲突（run13）。
+    本用例驱动真实生产周期：failed create → 删除清理 → 墓碑 → 残留丢弃
+    → 同键重建，断言两代 reserve/commit 台账键各按自身工作区派生。
+    """
+    from backend.repositories import WorkspaceLifecycleRepository
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.services.storage_accounting import _ledger_idempotency_key
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    keys: list[dict[str, str]] = []
+    service = WorkspaceLifecycleService(
+        WorkspaceLifecycleRepository(host.context().data),
+        clock=lambda: now,
+        storage_accounting=_storage_accounting_capture(host, now, keys),
+    )
+    base = _create_payload(now)
+    generation_key = str(base["idempotency_key"])
+    # 私有编辑器形态：名称固定、资源类为私有编辑器专用
+    base["name"] = "private-editor-7"
+    base["resource_class"] = "private-editor-default"
+    models = host.gateway.declared_v3_models
+
+    # 第一代：create 成功（台账键按工作区捕获），worker 供给失败置终态
+    created_first = service.create(dict(base))
+    workspace_first = str(created_first["workspace"]["id"])
+    operation_first = str(created_first["operation"]["id"])
+    service.fail_operation(
+        operation_id=operation_first,
+        workspace_id=workspace_first,
+        error_code="provisioning_failed",
+        error_message="worker provisioning failed",
+    )
+    assert models["Workspace"].rows[0]["state"] == "failed"
+
+    # failed 会话：ensure 发起删除清理（failed→deleting），worker 完成删除
+    # （deleting→deleted 墓碑，本地预留行标记 released）
+    service.request_delete(
+        workspace_id=workspace_first,
+        project_id=str(base["project_id"]),
+        actor_user_id=7,
+        expected_version=int(models["Workspace"].rows[0]["version"]),
+        operation_id=str(uuid4()),
+        idempotency_key=f"private-editor-cleanup:{workspace_first}",
+    )
+    assert models["Workspace"].rows[0]["state"] == "deleting"
+    delete_op = next(
+        row for row in models["WorkspaceOperation"].rows if row["kind"] == "delete"
+    )
+    service.complete_delete(
+        operation_id=str(delete_op["id"]),
+        workspace_id=workspace_first,
+        expected_version=int(models["Workspace"].rows[0]["version"]),
+        result={"volume_deleted": True},
+    )
+    assert models["Workspace"].rows[0]["state"] == "deleted"
+    assert models["Workspace"].rows[0]["deleted_at"] is not None
+    first_reservation = models["WorkspaceReservation"].rows[0]
+    assert first_reservation["state"] == "released"
+    assert first_reservation["released_at"] is not None
+
+    # 第二代：同一代际键复用（非单调代际判别的现状）；上一代墓碑残留被
+    # 创建事务丢弃后落入 fresh 路径，同一键重建出新工作区
+    created_second = service.create(dict(base))
+    workspace_second = str(created_second["workspace"]["id"])
+    assert workspace_first != workspace_second
+    assert created_second["operation"]["idempotency_key"] == generation_key
+
+    reserve_keys = [item["key"] for item in keys if item["op"] == "reserve"]
+    assert len(reserve_keys) == 2
+    # 每代按各自工作区派生台账键：跨代不复用，中央台账不会命中上一代
+    # 已释放记录（run13 存储预留冲突的根因）。
+    assert reserve_keys[0] == _ledger_idempotency_key(
+        "reserve", f"workspace-create:{workspace_first}"
+    )
+    assert reserve_keys[1] == _ledger_idempotency_key(
+        "reserve", f"workspace-create:{workspace_second}"
+    )
+    assert reserve_keys[0] != reserve_keys[1]
 
 
 def test_v3_lifecycle_terminal_failure_uses_version_after_start_begins() -> None:
@@ -627,3 +851,196 @@ def test_v3_lifecycle_stop_and_delete_release_runtime_facts_and_grants() -> None
         models[name].rows[0]["revoked_at"] is not None
         for name in ("WorkspaceCredentialGrant", "WorkspaceCapabilityGrant")
     )
+
+
+def _complete_delete_operation(
+    repo,
+    *,
+    operation_id: str,
+    workspace_id: str,
+    expected_version: int,
+    now: datetime,
+) -> None:
+    """模拟 worker 收尾：完成删除操作，工作区 deleting→deleted 落墓碑。"""
+    repo.complete_operation(
+        kind="delete",
+        target_state="deleted",
+        operation_id=operation_id,
+        workspace_id=workspace_id,
+        expected_version=expected_version,
+        result={},
+        now=now,
+    )
+
+
+def test_v3_lifecycle_create_failed_is_terminal_until_delete_then_discards() -> None:
+    """失败 create 同幂等键重放保持终态冲突；显式删除完成墓碑后可丢弃重建。"""
+    from backend.repositories import (
+        WorkspaceLifecycleRepository,
+        WorkspaceStorageAccountingRepository,
+    )
+    from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    reservation_id = str(uuid4())
+    allocation_id = str(uuid4())
+    state = {"reserve_fails": True}
+
+    def reserve(_actor, _payload):
+        if state["reserve_fails"]:
+            raise PluginUnavailableError("用户存储额度未配置")
+        return {
+            "reservation_id": reservation_id,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "state": "active",
+            "replayed": False,
+        }
+
+    def commit(_actor, _payload):
+        return {"allocation_id": allocation_id, "state": "active", "replayed": False}
+
+    def no_op(_actor, _payload):
+        return {}
+
+    accounting = WorkspaceStorageAccountingService(
+        WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=reserve,
+        commit=commit,
+        release=no_op,
+        publish=no_op,
+        summary=no_op,
+        clock=lambda: now,
+    )
+    repo = WorkspaceLifecycleRepository(host.context().data)
+    service = WorkspaceLifecycleService(repo, clock=lambda: now, storage_accounting=accounting)
+    payload = _create_payload(now)
+
+    with pytest.raises(PluginUnavailableError, match="用户存储额度未配置"):
+        service.create(payload)
+
+    models = host.gateway.declared_v3_models
+    failed_workspace_id = str(models["Workspace"].rows[0]["id"])
+    assert models["Workspace"].rows[0]["state"] == "failed"
+    assert models["WorkspaceOperation"].rows[0]["state"] == "failed"
+    assert models["WorkspaceReservation"].rows[0]["storage_reservation_id"] is None
+    assert models["WorkspaceReservation"].rows[0]["storage_allocation_id"] is None
+
+    # 终态契约：未显式删除前，同幂等键重放稳定返回原失败结果，不产生新资源
+    with pytest.raises(WorkspaceConflict, match="storage accounting previously failed"):
+        service.create(payload)
+    assert len(models["Workspace"].rows) == 1
+    assert str(models["Workspace"].rows[0]["id"]) == failed_workspace_id
+
+    deleting = service.request_delete(
+        workspace_id=failed_workspace_id,
+        project_id=str(payload["project_id"]),
+        actor_user_id=7,
+        expected_version=int(models["Workspace"].rows[0]["version"]),
+        operation_id=str(uuid4()),
+        idempotency_key="workspace-delete:test",
+    )
+    _complete_delete_operation(
+        repo,
+        operation_id=str(deleting["operation"]["id"]),
+        workspace_id=failed_workspace_id,
+        expected_version=int(deleting["workspace"]["version"]),
+        now=now,
+    )
+    tombstone = models["Workspace"].rows[0]
+    assert tombstone["state"] == "deleted"
+    assert tombstone["deleted_at"] is not None
+
+    state["reserve_fails"] = False
+    recreated = service.create(payload)
+
+    assert recreated["workspace"]["id"] != failed_workspace_id
+    assert recreated["workspace"]["state"] == "provisioning"
+    assert recreated["operation"]["state"] == "pending"
+    assert models["Workspace"].rows[0]["id"] != failed_workspace_id
+    assert len(models["Workspace"].rows) == 1
+    # 失败 create 的 5 行残留全部丢弃；成功删除操作行保留为审计痕迹
+    operation_rows = models["WorkspaceOperation"].rows
+    assert len(operation_rows) == 2
+    assert {row["state"] for row in operation_rows} == {"succeeded", "pending"}
+    assert len(models["WorkspaceImageBinding"].rows) == 1
+    assert len(models["WorkspaceGitBinding"].rows) == 1
+    assert len(models["WorkspaceReservation"].rows) == 1
+    assert models["WorkspaceReservation"].rows[0]["storage_reservation_id"] == reservation_id
+    assert models["WorkspaceReservation"].rows[0]["storage_allocation_id"] == allocation_id
+
+
+def test_v3_lifecycle_create_committed_reserve_keeps_conflict_even_after_delete() -> None:
+    """已提交存储预留的失败 create 不可丢弃重建；显式删除完成后同键重放仍冲突。"""
+    from backend.exceptions import WorkspaceProtocolError
+    from backend.repositories import (
+        WorkspaceLifecycleRepository,
+        WorkspaceStorageAccountingRepository,
+    )
+    from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    reservation_id = str(uuid4())
+
+    def reserve(_actor, _payload):
+        return {
+            "reservation_id": reservation_id,
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+            "state": "active",
+            "replayed": False,
+        }
+
+    def commit(_actor, _payload):
+        raise WorkspaceProtocolError("storage commit rejected")
+
+    def no_op(_actor, _payload):
+        return {}
+
+    accounting = WorkspaceStorageAccountingService(
+        WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=reserve,
+        commit=commit,
+        release=no_op,
+        publish=no_op,
+        summary=no_op,
+        clock=lambda: now,
+    )
+    repo = WorkspaceLifecycleRepository(host.context().data)
+    service = WorkspaceLifecycleService(repo, clock=lambda: now, storage_accounting=accounting)
+    payload = _create_payload(now)
+
+    with pytest.raises(WorkspaceProtocolError, match="storage commit rejected"):
+        service.create(payload)
+
+    models = host.gateway.declared_v3_models
+    failed_workspace_id = str(models["Workspace"].rows[0]["id"])
+    assert models["WorkspaceReservation"].rows[0]["storage_reservation_id"] == reservation_id
+
+    with pytest.raises(WorkspaceConflict, match="storage accounting previously failed"):
+        service.create(payload)
+
+    deleting = service.request_delete(
+        workspace_id=failed_workspace_id,
+        project_id=str(payload["project_id"]),
+        actor_user_id=7,
+        expected_version=int(models["Workspace"].rows[0]["version"]),
+        operation_id=str(uuid4()),
+        idempotency_key="workspace-delete:test",
+    )
+    _complete_delete_operation(
+        repo,
+        operation_id=str(deleting["operation"]["id"]),
+        workspace_id=failed_workspace_id,
+        expected_version=int(deleting["workspace"]["version"]),
+        now=now,
+    )
+    assert models["Workspace"].rows[0]["state"] == "deleted"
+
+    # 中央存储预留仍在账（本地行持有 reservation id），禁止丢弃重建，防止存储泄漏
+    with pytest.raises(WorkspaceConflict, match="storage accounting previously failed"):
+        service.create(payload)
+    assert len(models["Workspace"].rows) == 1
+    assert models["WorkspaceReservation"].rows[0]["storage_reservation_id"] == reservation_id

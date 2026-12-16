@@ -920,16 +920,12 @@ def operation_worker_handler(payload):
     from .services.scm_membership import enqueue_project_membership
     from .services.editor_repository import resolve_editor_repository
     from .services.external_url import is_portable_e2e_git_http_enabled
+    from .services.repository_registration import register_managed_repository
 
     def register_code_repository(value):
-        data = dict(value)
-        actor = data.pop("actor")
-        return plugin_service.call_plugin_api(
-            "training-core",
-            "training.code_repository.register_managed",
-            actor,
-            **data,
-        )
+        # 后台 worker 无 HTTP 最终用户上下文：经宿主短期委托以工作区属主
+        # 身份登记（与 editor_binding 同路径），身份由宿主 invocation 固定。
+        return register_managed_repository(plugin_service, value)
 
     data = plugin_service.ctx.data
     lifecycle = WorkspaceLifecycleService(WorkspaceLifecycleRepository(data))
@@ -959,8 +955,11 @@ def operation_worker_handler(payload):
         begin_operation=lifecycle.begin_operation,
         complete_create=lifecycle.complete_create,
         require_code_access=lambda project, user: require_code_access(plugin_service, project, user),
-        enqueue_membership=lambda project, actor, repository: enqueue_project_membership(
-            plugin_service, project_id=project, actor_user_id=actor, key=f'scm-project-initial:{repository}', priority_user_id=actor,
+        enqueue_membership=lambda project, actor, repository, workspace: enqueue_project_membership(
+            # 初始同步键必须含工作区：私有编辑器工作区在同一托管仓库上跨代重建
+            # （墓碑硬删后同名重建），仓库级键会被上一代消费，新一代的优先成员
+            # 任务被幂等跳过后其代码访问策略永不被应用，start 将永久等待收敛。
+            plugin_service, project_id=project, actor_user_id=actor, key=f'scm-project-initial:{repository}:{workspace}', priority_user_id=actor,
         ),
         allow_portable_e2e_git_http=lambda: is_portable_e2e_git_http_enabled(plugin_service),
     ).process(payload)

@@ -89,6 +89,24 @@ class WorkspaceAccessRepository:
             raise ValueError('private editor Git binding scope is invalid')
         return row['code_repository_id']
 
+    def count_workspaces(self, *, project_id: str, owner_user_id: int) -> int:
+        """统计某 (project, user) 的全部工作区（含已删除墓碑）。
+
+        用作私有编辑器确定性幂等键的代际判别：每删除一代，总数递增，
+        幂等键随之改变，从而避免同一键在 delete→recreate 周期内与上一代
+        已释放的 create 操作 / 存储台账幂等记录冲突；同一代内的并发
+        ensure 因新建尚未落库而读到相同总数，仍得到相同键，可幂等去重。
+        """
+        count = self.__data.repository("Workspace").count(DataQuery(
+            filters=(
+                DataFilter("project_id", "eq", project_id),
+                DataFilter("owner_user_id", "eq", owner_user_id),
+            ),
+        ))
+        if type(count) is not int or count < 0:
+            raise ValueError("workspace count 响应无效")
+        return count
+
     def list_workspaces(
         self, *, project_id: str, owner_user_id: int | None
     ) -> tuple[dict[str, object], ...]:

@@ -4,7 +4,10 @@ from collections.abc import Callable, Mapping
 
 from src.plugin_sdk.runtime import get_plugin
 
-from .runtime_identity import to_host_runtime_identity
+from .runtime_identity import (
+    to_host_runtime_identity,
+    to_workspace_runtime_identity,
+)
 
 
 RUNTIME_READ_PERMISSION = "runtime.read"
@@ -46,13 +49,9 @@ def _runtime_request(value: Mapping[str, object]) -> dict[str, object]:
 
 
 def _workspace_result(value: object) -> object:
-    if not isinstance(value, Mapping) or "resource_id" not in value:
-        return value
-    result = dict(value)
-    if "workspace_id" in result:
-        raise ValueError("runtime response contains duplicate resource identity")
-    result["workspace_id"] = result.pop("resource_id")
-    return result
+    # host 返回的是 host 侧身份（resource_id / resource-volume:// /
+    # resource-recovery://），统一还原为插件侧身份，与请求方向对称。
+    return to_workspace_runtime_identity(value)
 
 
 class WorkspaceRuntimeHostCapabilities:

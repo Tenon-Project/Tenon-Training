@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WorkspacePrivateEditorEntry from '../../frontend/WorkspacePrivateEditorEntry.vue'
 import zhCNMessages from '../../frontend/i18n/zh-CN.json'
 
@@ -82,6 +82,10 @@ beforeEach(() => {
   exchangeWorkspaceSession.mockResolvedValue(undefined)
 })
 
+afterEach(() => {
+  vi.useRealTimers()
+})
+
 describe('WorkspacePrivateEditorEntry', () => {
   it('passes the selected repository to reads, preparation and tickets', async () => {
     const repositoryId = '11111111-1111-4111-8111-111111111111'
@@ -155,5 +159,81 @@ describe('WorkspacePrivateEditorEntry', () => {
     resolveStart?.({ workspace: runningWorkspace })
     await flushPromises()
     expect(post).toHaveBeenCalledTimes(2)
+  })
+
+  it('reissues a start for the recreated session after the failed one is cleaned up in the same run', async () => {
+    vi.useFakeTimers()
+    const sessionA = { id: 'a1b2c3d4-0000-4000-8000-000000000001', name: 'private-editor-42', state: 'stopped', version: 3, last_activity_at: null }
+    const sessionB = { id: 'b1b2c3d4-0000-4000-8000-000000000002', name: 'private-editor-42', state: 'stopped', version: 3, last_activity_at: null }
+    // 读取序列（GET /editor 的完整结果对象）：A stopped（挂载）→ A deleting → 墓碑 → B provisioning → B stopped（已定态）
+    const reads = [
+      { workspace: sessionA },
+      { workspace: { ...sessionA, state: 'deleting', version: 5 } },
+      { workspace: null },
+      { workspace: { ...sessionB, state: 'provisioning', version: 1 } },
+      { workspace: sessionB },
+    ]
+    let readIndex = 0
+    const get = vi.fn(async () => reads[Math.min(readIndex++, reads.length - 1)])
+    // 提交序列：1 启动 A（启动失败，视图为 failed）→ 2 清理 A（deleting）→ 3 重建 B（provisioning）→
+    // 4 新会话 B 的首次启动必须独立提交（回归断言核心：run16 中此处被按 run 的旧启动锁挡住）
+    const editorPosts = [
+      { workspace: { ...sessionA, state: 'failed', version: 4 } },
+      { workspace: { ...sessionA, state: 'deleting', version: 5 } },
+      { workspace: { ...sessionB, state: 'provisioning', version: 1 } },
+      { workspace: { ...sessionB, state: 'running', version: 4 } },
+    ]
+    let editorPostIndex = 0
+    const ticketB = { ...ticket, workspace_id: sessionB.id, ide_url: 'https://ws-b1b2c3d4000040008000000000000002.example.test/' }
+    const post = vi.fn(async (url: string) => (
+      url.endsWith('/ide-ticket') ? ticketB : editorPosts[Math.min(editorPostIndex++, editorPosts.length - 1)]
+    ))
+    const { wrapper } = mountEntry({ get, post })
+    await flushPromises()
+    const editorCalls = () => post.mock.calls.filter(([url]) => !String(url).endsWith('/ide-ticket')).length
+    expect(editorCalls()).toBe(0)
+
+    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
+    await prepare!.trigger('click')
+    await flushPromises()
+    expect(editorCalls()).toBe(2) // 启动 A + 清理 A
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+
+    // 轮询：A deleting → 墓碑 → 重建 B（provisioning）
+    await vi.advanceTimersByTimeAsync(7_500)
+    await flushPromises()
+    expect(editorCalls()).toBe(3)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+
+    // 轮询：B 定态 stopped —— 旧实现此处启动锁已被会话 A 消耗而永久卡死
+    await vi.advanceTimersByTimeAsync(7_500)
+    await flushPromises()
+    expect(editorCalls()).toBe(4)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(sessionB.id, ticketB)
+  })
+
+  it('does not reissue start for the same stopped session while one start is in flight', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn(async () => ({ workspace: stoppedWorkspace }))
+    let editorPosts = 0
+    const post = vi.fn(async (url: string) => {
+      if (url.endsWith('/ide-ticket')) return ticket
+      editorPosts += 1
+      return { workspace: stoppedWorkspace } // 启动进行中，会话视图仍为 stopped
+    })
+    const { wrapper } = mountEntry({ get, post })
+    await flushPromises()
+
+    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
+    await prepare!.trigger('click')
+    await flushPromises()
+    expect(editorPosts).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(editorPosts).toBe(1)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
   })
 })

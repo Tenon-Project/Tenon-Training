@@ -111,7 +111,7 @@ class WorkspaceProvisioningService:
         get_deploy_key_status: Callable[[dict[str, object]], object],
         begin_operation: Callable[..., object],
         complete_create: Callable[..., dict[str, object]],
-        enqueue_membership: Callable[[str, int, str], object],
+        enqueue_membership: Callable[[str, int, str, str], object],
         require_code_access: Callable[[str, int], int],
         get_remote_repository: Callable[[dict[str, object]], object] | None = None,
         resolve_editor_repository: Callable[[str, int, str], EditorRepository] | None = None,
@@ -167,6 +167,15 @@ class WorkspaceProvisioningService:
             raise WorkspaceConflictError("workspace provisioning facts are unavailable")
         if facts.operation_kind != "create":
             raise WorkspaceProtocolError("workspace operation kind is invalid")
+        if facts.workspace_desired_state == "deleted" and facts.deploy_key_state != 'revoking':
+            # 删除流程已接管 teardown：create 收敛重跑不得对已吊销的密钥重新
+            # ensure（会把绑定行复活为 active 并误判 create 成功），密钥/秘密/
+            # 卷的回收全部归 delete 操作。revoking 排空期走下方持久化清理分支。
+            if facts.operation_state == "succeeded":
+                return {'workspace': {'id': facts.workspace_id, 'version': facts.workspace_version},
+                        'operation': {'id': facts.operation_id, 'state': facts.operation_state},
+                        'superseded_by_delete': True}
+            raise WorkspaceConflictError("workspace provisioning superseded by delete")
         if facts.deploy_key_state == 'revoking':
             self._cleanup_deploy_key_material(facts)
             return {'workspace': {'id': facts.workspace_id, 'version': facts.workspace_version},
@@ -228,7 +237,14 @@ class WorkspaceProvisioningService:
             ),
         ):
             raise WorkspaceProtocolError("SCM repository clone URLs are invalid")
-        if selected is not None and (remote['owner_plugin_id'] != 'training-workspace' or remote['repository_name'] != selected.name or remote['default_branch'] != selected.default_branch or ssh_clone_url != selected.url or https_clone_url.removesuffix('.git') != selected.web_url):
+        # 授权边界是仓库身份（Gitea 组织+名称唯一，再加默认分支）：克隆地址是
+        # 「部署设置 × 身份」的派生值，ssh_domain/public_url 等设置变更后合法
+        # 漂移，这里不做快照比对——地址以下方实时远端值为准并收敛持久化副本。
+        if selected is not None and (
+            remote['owner_plugin_id'] != 'training-workspace'
+            or remote['repository_name'] != selected.name
+            or remote['default_branch'] != selected.default_branch
+        ):
             raise WorkspaceProtocolError('SCM repository differs from authorized project binding')
 
         issued_keys = facts.deploy_key_state not in {'active', 'verified'}
@@ -249,12 +265,17 @@ class WorkspaceProvisioningService:
                 self._request_deploy_key_cleanup(facts)
             raise
 
-        if selected is None:
-            self._register_new_repository(facts, remote, https_clone_url, ssh_clone_url)
-        else:
+        # 新仓库与既有项目仓库统一走幂等登记：training-core 侧按 external_id
+        # 幂等，克隆地址漂移（部署设置变更）时以实时远端值收敛其持久化副本。
+        self._register_new_repository(facts, remote, https_clone_url, ssh_clone_url)
+        if selected is not None:
             try:
                 refreshed = self._resolve_editor_repository(facts.project_id, facts.owner_user_id, facts.repository_id)
-                if refreshed != selected:
+                # TOCTOU 复核同样按身份：URL 已收敛为实时值，整体快照比对会
+                # 把合法的设置漂移误判为仓库被替换。
+                if (refreshed.project_id, refreshed.user_id, refreshed.repository_id, refreshed.name, refreshed.default_branch) != (
+                    selected.project_id, selected.user_id, selected.repository_id, selected.name, selected.default_branch
+                ):
                     raise WorkspaceConflictError('project repository changed during provisioning')
             except Exception:
                 if issued_keys:
@@ -268,7 +289,9 @@ class WorkspaceProvisioningService:
             default_branch=str(remote["default_branch"]),
             last_commit=str(remote["last_commit"] or ""),
         )
-        self._enqueue_membership(facts.project_id, facts.owner_user_id, facts.repository_id)
+        self._enqueue_membership(
+            facts.project_id, facts.owner_user_id, facts.repository_id, facts.workspace_id
+        )
         if migrate_completed_workspace:
             return {
                 "workspace": {

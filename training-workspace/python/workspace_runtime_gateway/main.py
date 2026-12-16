@@ -415,7 +415,13 @@ def main() -> int:
     if arguments.healthcheck:
         return healthcheck()
     config = load_config()
-    WorkspacePublicEndpoint(config.workspace_origin)
+    # 启动金丝雀必须与代理实际使用的端点同构（含 url_style/base_path），
+    # 否则 base_path + IP origin 部署会被默认 subdomain 规则误杀。
+    WorkspacePublicEndpoint(
+        config.workspace_origin,
+        url_style=config.workspace_url_style,
+        base_path=config.workspace_base_path,
+    )
     load_public_keys(config.public_keys_file)
     load_trusted_hosts(config.trusted_hosts_file)
     load_management_secret(config.management_secret_file)

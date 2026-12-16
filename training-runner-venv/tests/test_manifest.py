@@ -234,6 +234,37 @@ def test_node_actions_are_plugin_owned_and_directional(manifest):
         assert actions[name]["needs_signature"] is True
 
 
+def test_node_action_timeouts_cover_long_prepare(manifest):
+    """panel_to_node 动作超时契约：prepare 必须覆盖长耗时 wheelhouse 准备。
+
+    A12-E93 回归守护：含 torch 的大 wheelhouse 首次 prepare 包含 2.7GiB
+    下载 + 41 个 pip 安装（实测数分钟），超时声明过短会让 Panel 侧派发
+    提前掐断并走补偿重试。约束：
+
+    - 六个动作的超时是 1..3600 的整数（Panel register_node_action 校验域）；
+    - prepare 不低于 2500s（产品预算：wheelhouse 下载 + venv 构建）；
+    - 每个动作超时不超过 Node 侧 PluginService/Invoke 方法级 deadline
+      （3600s），保证 Panel 是 deadline 归属方、Node 不会先掐断。
+    """
+    actions = {item["name"]: item for item in manifest.get("node_actions", [])}
+    node_invoke_deadline = 3600.0
+    expected = {
+        "prepare": 2500,
+        "launch": 600,
+        "signal": 30,
+        "probe": 30,
+        "cleanup": 600,
+        "collect": 600,
+    }
+    for name, value in expected.items():
+        timeout = actions[name].get("timeout_seconds")
+        assert type(timeout) is int and 1 <= timeout <= int(node_invoke_deadline), (
+            f"{name} 超时 {timeout!r} 超出 1..3600 注册域"
+        )
+        assert timeout == value, f"{name} 超时契约漂移: 期望 {value}s，实际 {timeout}s"
+    assert actions["prepare"]["timeout_seconds"] >= 2500
+
+
 def test_manifest_owns_panel_delivered_node_bundle(raw_manifest):
     """节点实现源码必须随 Panel 插件交付，不能来自节点客户端仓。"""
     assert raw_manifest["node_bundle"]["path"] == "node"

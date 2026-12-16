@@ -29,6 +29,7 @@ from workspace_runtime_contracts import (
 )
 from workspace_runtime_contracts import (
     parse_runtime_volume_command,
+    to_host_runtime_identity,
 )
 
 from .routes import (
@@ -998,7 +999,12 @@ class GatewayManagementApi:
                 "recovery.delete": "recovery_deleted",
                 "delete": "volume_deleted",
             }[operation]
-            return web.json_response({"status": status, **dict(result)})
+            # Agent 侧结果沿用插件域身份 workspace_id（及 workspace-* 引用前缀）。
+            # 返回 Panel 前必须在宿主边界统一转为 resource_id，否则 Panel 的
+            # gateway_client 按宿主域字段名校验会拒绝整个响应，使删除等卷操作
+            # 终态失败（两侧单测各自 mock 对端，无法发现该跨层命名契约缺口）。
+            panel_result = to_host_runtime_identity(result)
+            return web.json_response({"status": status, **dict(panel_result)})
         except (ValueError, TypeError, KeyError):
             return web.json_response(
                 {"code": "invalid_volume_control_request"},

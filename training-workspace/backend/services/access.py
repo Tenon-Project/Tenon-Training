@@ -747,11 +747,36 @@ class WorkspaceAccessService:
             actor,
             project_id=project_id,
         )
-        if existing is not None:
+        if existing is not None and existing.get("state") != "failed":
             self._check_private_repository(existing, project_id, repository_id)
             return {
                 "workspace": self._private_editor_view(
                     self._storage_view(existing, now=self._now())
+                ),
+                "created": False,
+            }
+        if existing is not None:
+            # failed 会话不可用且不能原地启动；终态失败的 create 不能直接用同一
+            # 幂等键重建。先发起删除清理（failed→deleting 为合法转移；已在
+            # deleting 时按幂等键重放返回进行中的删除）。worker 完成墓碑后，
+            # create 的幂等重放将丢弃残留并以同一确定性键重建
+            # （repositories.lifecycle._is_discardable_failed_create）。
+            started = self._request(
+                "delete",
+                actor,
+                project_id=project_id,
+                workspace_id=str(existing.get("id")),
+                expected_version=int(existing.get("version")),
+                operation_id=str(uuid.uuid4()),
+                idempotency_key=f"private-editor-cleanup:{existing.get('id')}",
+            )
+            workspace = started.get("workspace")
+            if not isinstance(workspace, Mapping):
+                raise WorkspaceProtocolError("private editor cleanup result is invalid")
+            self._check_private_repository(workspace, project_id, repository_id)
+            return {
+                "workspace": self._private_editor_view(
+                    self._storage_view(workspace, now=self._now())
                 ),
                 "created": False,
             }
@@ -779,9 +804,18 @@ class WorkspaceAccessService:
         if template is None:
             raise WorkspaceConflictError("no compatible active code-server template is available")
 
+        # 私有编辑器是 (project, user) 单例。确定性幂等键若在整个生命周期
+        # 固定不变，跨 delete→recreate 周期复用时会与上一代已释放的 create
+        # 操作 / 存储台账幂等记录冲突（重放返回已删除工作区而非新建）。以该
+        # (project, user) 的工作区总数（含墓碑）作为代际判别：每删除一代总数
+        # 递增、键随之改变；同一代内并发 ensure 因新建未落库而读到相同总数，
+        # 仍得到相同键，可幂等去重。
+        generation = self._repo().count_workspaces(
+            project_id=project_id, owner_user_id=actor.user_id
+        )
         key = uuid.uuid5(
             uuid.NAMESPACE_URL,
-            f"training-workspace/private-editor/{project_id}/{actor.user_id}",
+            f"training-workspace/private-editor/{project_id}/{actor.user_id}/gen-{generation}",
         )
         try:
             result = self.create_workspace(

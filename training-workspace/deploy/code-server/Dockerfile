@@ -173,6 +173,11 @@ FROM ${CODE_SERVER_RUNTIME_BASE_IMAGE}
 
 USER root
 
+# python-3.13 必须精确锁版本：chainguard 仓库是滚动仓，未锁版本时 apk 会取
+# 最新构建（按更新的 glibc 符号版本链接，例如 2.44），而基座 wolfi-base
+# 固定的 glibc 主包最高 2.43，符号版本失配会在运行时 import math 时直接
+# ImportError，导致 Runtime 与 egress proxy 双双秒退。3.13.14-r3 是当前
+# 仓库中与基座 glibc 兼容的最新构建（x86_64/aarch64 均实测通过）。
 RUN apk add --no-cache \
         bash \
         ca-certificates \
@@ -182,7 +187,8 @@ RUN apk add --no-cache \
         gzip \
         openssl \
         openssh-client \
-        python-3.13 \
+        python-3.13=3.13.14-r3 \
+    && python3 -c "import math, asyncio, socket, tempfile, random, urllib.request; print('python runtime OK')" \
     && addgroup -g 1000 coder \
     && adduser -D -u 1000 -G coder -h /home/coder coder \
     # Wolfi reserves 65532 for its non-root runtime identity.  The broker is

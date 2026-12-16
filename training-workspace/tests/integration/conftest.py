@@ -71,17 +71,28 @@ def core_training_runtime(django_db_setup, django_db_blocker):
     holder: dict[str, object] = {}
     package._get_plugin = lambda: holder.get("plugin")
     definitions = _load_core_module(f"{CORE_PACKAGE}.model_definitions", "model_definitions")
+    scheduler_definitions = _load_core_module(
+        f"{CORE_PACKAGE}.scheduler_model_definitions", "scheduler/model_definitions"
+    )
+    # 宿主 loader 按 effective manifest（core 100 + scheduler 子包 15 个
+    # @model Hook 声明）物化 training-core 表。这里必须注册同一集合：只注册
+    # core 侧会与同进程内经 manifest 注册的其它测试包指纹冲突
+    # （PluginDatabaseError: API v2 插件模型声明已变化）。
+    all_models = [
+        *definitions.DATABASE_MODELS,
+        *scheduler_definitions.SCHEDULER_DATABASE_MODELS,
+    ]
 
     plugin = SimpleNamespace()
     holder["plugin"] = plugin
     with django_db_blocker.unblock():
-        register_api_v2_models("training-core", definitions.DATABASE_MODELS)
+        register_api_v2_models("training-core", all_models)
 
     models = {
         definition["name"]: PluginModelRegistry.get(
             "training-core", definition["name"]
         )
-        for definition in definitions.DATABASE_MODELS
+        for definition in all_models
     }
 
     return SimpleNamespace(

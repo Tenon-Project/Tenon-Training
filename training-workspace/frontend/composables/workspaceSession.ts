@@ -19,7 +19,7 @@ export async function exchangeWorkspaceSession(
   )
   if (!exchange || !ide || exchange.origin !== ide.origin
     || value.workspace_id !== workspaceId
-    || !value.ticket.startsWith('wrt1.')
+    || !value.ticket.startsWith('wrt2.')
     || !Number.isSafeInteger(value.expires_at)
     || value.expires_at <= Math.floor(Date.now() / 1000)) {
     throw new Error('Workspace IDE 票据响应无效')
