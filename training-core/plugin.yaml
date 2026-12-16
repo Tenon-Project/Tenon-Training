@@ -2696,6 +2696,7 @@ security_matrix:
   - 短期票据只绑定单个 session
   - iframe Cookie 限定路径且 HttpOnly
   - 未认证代理只接受有效票据
+  - 票据归属账户禁用或不存在时代理拒绝（fail-closed）
   - 非项目成员 IDOR 拒绝
   - 30 分钟空闲自动回收
   - Panel 重启后丢失进程重新入队

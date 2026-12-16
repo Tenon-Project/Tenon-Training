@@ -1002,6 +1002,13 @@ mappings:
       - plugins/training-core/backend/services/tensorboard_session_v3.py
     attack_types: [idor, forbidden, nonce_replay, resource_exhaustion]
     matrix_refs: [training_tensorboard.proxy_session_isolation]
+  - test_id: plugins.training-core.tests.test_v3_tensorboard_sessions.test_v3_tensorboard_ticket_rejects_inactive_grant_owner
+    surfaces: [api, plugin]
+    entrypoints:
+      - plugins/training-core/plugin.yaml:tensorboard-sessions/<uuid:session_id>/proxy/<path:proxy_path>
+      - plugins/training-core/backend/services/tensorboard_session_v3.py
+    attack_types: [forbidden, idor]
+    matrix_refs: [training_tensorboard.proxy_session_isolation]
   - test_id: plugins.training-core.tests.test_pipeline_security.test_condition_expression_no_eval
     surfaces: [api, plugin]
     entrypoints:
