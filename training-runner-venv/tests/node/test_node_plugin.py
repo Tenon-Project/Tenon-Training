@@ -1217,3 +1217,48 @@ def test_e146_handle_launch_parse_failure_returns_concrete_validation_message() 
     assert "训练启动参数无效" in result["message"]
     assert "entrypoint must be a safe relative path" in result["message"]
     assert sent[0][0] == "failed"
+
+
+def test_process_failure_carries_stderr_tail() -> None:
+    """缺陷③：进程失败错误串必须携带 stderr 尾部，可定位到具体报错行。"""
+    module = _load_handler_module()
+    error = module.TrainingRunnerVenvNodePlugin._process_failure(
+        None,
+        "package install",
+        {
+            "exit_code": 1,
+            "stderr_tail": (
+                "ERROR: Could not find a version that satisfies the requirement "
+                "nvidia-cuda-nvrtc-cu12==12.1.105 (from versions: none)"
+            ),
+        },
+    )
+    assert "package install failed: 1" in error.args[0]
+    assert "stderr_tail:" in error.args[0]
+    assert "nvidia-cuda-nvrtc-cu12==12.1.105 (from versions: none)" in error.args[0]
+
+
+def test_process_failure_without_stderr_tail_falls_back_to_exit_code() -> None:
+    """stderr_tail 缺失/空白时退回原有格式（标签 + 退出码），不拼空后缀。"""
+    module = _load_handler_module()
+    for raw in (None, "", "   "):
+        error = module.TrainingRunnerVenvNodePlugin._process_failure(
+            None,
+            "environment create",
+            {"exit_code": 4, "stderr_tail": raw},
+        )
+        assert error.args[0] == "environment create failed: 4"
+        assert "stderr_tail" not in error.args[0]
+
+
+def test_process_failure_truncates_long_stderr_tail_to_2048() -> None:
+    """超长 stderr 尾部只取最近 2048 字符，错误串长度有界。"""
+    module = _load_handler_module()
+    marker = "tail-marker-abcdef"
+    error = module.TrainingRunnerVenvNodePlugin._process_failure(
+        None,
+        "package install",
+        {"exit_code": 2, "stderr_tail": "x" * 5000 + marker},
+    )
+    assert marker in error.args[0]
+    assert len(error.args[0]) <= len("package install failed: 2; stderr_tail: ") + 2048

@@ -860,7 +860,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
             )
             if create_result["exit_code"] != 0:
-                raise RuntimeError(f"environment create failed: {create_result['exit_code']}")
+                raise self._process_failure("environment create", create_result)
             await self._install_requirements(request_id, job_id, cache_id, data)
         self.runtime.write_json("cache", cache_id, "runtime.json", {
             "python_version": str(data["python_version"]),
@@ -922,7 +922,19 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
         )
         if result["exit_code"] != 0:
-            raise RuntimeError(f"package install failed: {result['exit_code']}")
+            raise self._process_failure("package install", result)
+
+    def _process_failure(self, label: str, result: Mapping[str, object]) -> RuntimeError:
+        """构造进程执行失败异常，携带 stderr 尾部使失败原因可定位。
+
+        stderr 全文经 output 动作旁路回传；这里取尾部摘要直接拼入错误串，
+        让 Panel 侧失败原因能定位到具体报错行（如 pip 缺包行）而非只有退出码。
+        """
+        message = f"{label} failed: {result['exit_code']}"
+        tail = str(result.get("stderr_tail") or "").strip()
+        if tail:
+            message = f"{message}; stderr_tail: {tail[-2048:]}"
+        return RuntimeError(message)
 
     def _environment_executable(self, cache_id: str, name: str) -> str:
         """解析插件环境中的可执行文件。"""
