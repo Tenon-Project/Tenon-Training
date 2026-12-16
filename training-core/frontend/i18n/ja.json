@@ -3388,6 +3388,8 @@
       "endedAt": "終了日時",
       "params": "パラメータ",
       "tags": "タグ",
+      "noParams": "パラメータはありません",
+      "noTags": "タグはありません",
       "metricSummary": "最新 {value} @ step {step} · {count} サンプル",
       "unnamed": "無題の Run",
       "rank": "Rank {rank}",
@@ -3448,6 +3450,7 @@
       "smooth": "スムージング",
       "allRanks": "すべて",
       "empty": "メトリクスデータがありません",
+      "emptyHint": "SDK からの報告やフレームワークのログ解析で得たメトリクスがここに表示されます",
       "errors": {
         "loadFailed": "メトリクスデータを読み込めませんでした。もう一度お試しください。"
       }

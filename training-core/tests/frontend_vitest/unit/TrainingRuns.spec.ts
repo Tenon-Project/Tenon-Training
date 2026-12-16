@@ -453,6 +453,29 @@ describe('TrainingRunDetail', () => {
     expect(wrapper.text()).toContain('当前 Run')
     expect(wrapper.text()).not.toContain('过期 Run')
   })
+
+  it('shows explicit empty hints for params, tags and resources without duplicating the metrics empty state', async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: 1,
+      data: {
+        id: 'run-1', project_id: 'project-1', experiment_id: 'experiment-1',
+        name: 'Empty Run', status: 'running', source: 'sdk', framework: 'pytorch',
+        started_at: null, ended_at: null, params: [], tags: [], metrics_summary: [],
+        artifact_refs: [], input_datasets: [], attempt: null, job: null,
+      },
+    })
+    const { wrapper } = await mountRunDetail(get)
+
+    expect(wrapper.find('[data-test="metrics-panel"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('暂无指标数据')
+    expect(wrapper.text()).toContain('暂无参数')
+    expect(wrapper.text()).toContain('暂无标签')
+    expect(wrapper.text()).toContain('未关联产物')
+    expect(wrapper.text()).toContain('未关联输入数据集')
+    expect(wrapper.find('.training-run-detail__layout').exists()).toBe(true)
+    expect(wrapper.find('.training-run-detail__main').exists()).toBe(true)
+    expect(wrapper.find('.training-run-detail__side').exists()).toBe(true)
+  })
 })
 
 describe('RunMetricPanel', () => {
@@ -520,6 +543,141 @@ describe('RunMetricPanel', () => {
     await wrapper.get('[data-test="smooth-switch"]').setValue(true)
     await flushPromises()
     expect(wrapper.get('[data-test="metric-chart"]').attributes('data-smooth')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('shows a single empty state without filter controls when the run has no metrics', async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: 1,
+      data: { run_id: 'run-1', names: [] },
+    })
+    const wrapper = mount(RunMetricPanel, {
+      props: { runId: 'run-1' },
+      global: {
+        provide: {
+          httpClient: { get },
+          pluginFrontendHost: { notify: vi.fn() },
+        },
+        stubs,
+      },
+    })
+    await flushPromises()
+
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="run-metric-empty"]').exists()).toBe(true)
+    expect(wrapper.text().split('暂无指标数据')).toHaveLength(2)
+    expect(wrapper.text()).toContain('SDK 上报或框架解析的指标会显示在这里')
+    expect(wrapper.findAll('select')).toHaveLength(0)
+    expect(wrapper.findComponent(stubs.VSwitch).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('deduplicates metric names, filters by rank and resets the rank when switching metrics', async () => {
+    const get = vi.fn(async (url: string) => {
+      if (url.includes('/metric-names')) {
+        return {
+          status: 1,
+          data: {
+            run_id: 'run-1',
+            names: [
+              { name: 'loss', rank: 0, source: 'sdk' },
+              { name: 'loss', rank: 1, source: 'sdk' },
+              { name: 'acc', rank: 0, source: 'sdk' },
+            ],
+          },
+        }
+      }
+      const query = new URL(url, 'http://unit.test').searchParams
+      const rank = query.get('rank')
+      const name = query.get('name')
+      return {
+        status: 1,
+        data: {
+          run_id: 'run-1',
+          series: [{ name, rank: rank === null ? 0 : Number(rank), source: 'sdk', points: [{ step: 1, value: '0.5' }] }],
+        },
+      }
+    })
+    const typedVSelect = {
+      inheritAttrs: false,
+      props: ['modelValue', 'items', 'itemTitle', 'itemValue'],
+      emits: ['update:modelValue'],
+      template: '<select v-bind="$attrs" :value="String(modelValue ?? \'\')" @change="$emit(\'update:modelValue\', items[Number($event.target.value)]?.[itemValue] ?? null)"><option v-for="(item, index) in items" :key="index" :value="index">{{ item[itemTitle] }}</option></select>',
+    }
+    const wrapper = mount(RunMetricPanel, {
+      props: { runId: 'run-1' },
+      global: {
+        provide: {
+          httpClient: { get },
+          pluginFrontendHost: { notify: vi.fn() },
+        },
+        stubs: {
+          ...stubs,
+          VSelect: typedVSelect,
+          PluginChart: { props: ['option'], template: '<div data-test="metric-chart" />' },
+        },
+      },
+    })
+    await flushPromises()
+
+    const metricSelect = wrapper.get('[data-test="run-metric-select"]')
+    const rankSelect = wrapper.get('[data-test="run-metric-rank"]')
+    expect(metricSelect.findAll('option').map(option => option.text())).toEqual(['loss', 'acc'])
+    expect(rankSelect.findAll('option').map(option => option.text())).toEqual(['全部', '0', '1'])
+    const initialMetricsCall = get.mock.calls.map(([url]) => url).find(url => url.includes('/metrics')) || ''
+    expect(initialMetricsCall).toContain('name=loss')
+    expect(initialMetricsCall).not.toContain('rank=')
+
+    await rankSelect.setValue('2')
+    await flushPromises()
+    const rankFilteredCall = get.mock.calls.map(([url]) => url).filter(url => url.includes('/metrics')).at(-1) || ''
+    expect(rankFilteredCall).toContain('name=loss')
+    expect(rankFilteredCall).toContain('rank=1')
+
+    await metricSelect.setValue('1')
+    await flushPromises()
+    expect(wrapper.find('[data-test="run-metric-rank"]').exists()).toBe(false)
+    const metricChangedCall = get.mock.calls.map(([url]) => url).filter(url => url.includes('/metrics')).at(-1) || ''
+    expect(metricChangedCall).toContain('name=acc')
+    expect(metricChangedCall).not.toContain('rank=')
+    expect(wrapper.text()).toContain('acc')
+    expect(wrapper.text()).toContain('0.5000')
+    wrapper.unmount()
+  })
+
+  it('hides the rank filter and labels the source when a metric only has one series', async () => {
+    const get = vi.fn(async (url: string) => {
+      if (url.includes('/metric-names')) {
+        return {
+          status: 1,
+          data: { run_id: 'run-1', names: [{ name: 'loss', rank: 0, source: 'runner' }] },
+        }
+      }
+      return {
+        status: 1,
+        data: { run_id: 'run-1', series: [{ name: 'loss', rank: 0, source: 'runner', points: [{ step: 1, value: '0.25' }] }] },
+      }
+    })
+    const wrapper = mount(RunMetricPanel, {
+      props: { runId: 'run-1' },
+      global: {
+        provide: {
+          httpClient: { get },
+          pluginFrontendHost: { notify: vi.fn() },
+        },
+        stubs: {
+          ...stubs,
+          PluginChart: { props: ['option'], template: '<div data-test="metric-chart" />' },
+        },
+      },
+    })
+    await flushPromises()
+
+    const metricSelect = wrapper.get('[data-test="run-metric-select"]')
+    expect(metricSelect.findAll('option').map(option => option.text()).filter(text => text !== '-')).toEqual(['loss · Runner'])
+    expect(wrapper.find('[data-test="run-metric-rank"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('loss · Runner')
+    expect(wrapper.text()).toContain('0.2500')
     wrapper.unmount()
   })
 })

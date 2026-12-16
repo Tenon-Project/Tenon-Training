@@ -1,198 +1,266 @@
 <template>
   <v-container fluid class="training-run-detail" :class="props.embedded ? 'sm-detail-panel sm-detail-panel--scrollable pa-0' : 'pa-4'">
-    <div class="d-flex align-center ga-3" :class="props.embedded ? 'sm-detail-panel__header' : 'mb-4'">
-      <v-btn
-        v-if="!props.embedded"
-        icon="mdi-arrow-left"
-        variant="text"
-        :aria-label="t('training_core.runDetail.actions.back', '返回')"
-        :title="t('training_core.runDetail.actions.back', '返回')"
-        @click="goBack"
-      />
-      <div class="training-run-detail__heading">
-        <PluginExpandableTitle :title="hasRun ? (run.name || t('training_core.runDetail.unnamed', '未命名 Run')) : t('training_core.runDetail.title', 'Run 详情')"
-          :reset-key="props.runId" collapsible :expand-label="t('training_core.sheet.expandTitle')" :collapse-label="t('training_core.sheet.collapseTitle')" />
-        <v-chip v-if="hasRun" size="small" :color="statusColor(run.status)" variant="tonal" class="mt-1">{{ statusLabel(run.status) }}</v-chip>
+    <div v-if="props.embedded" class="sm-detail-panel__header">
+      <div class="sm-detail-panel__heading training-run-detail__heading">
+        <div class="training-run-detail__title-row">
+          <PluginExpandableTitle
+            :title="detailTitle"
+            :reset-key="props.runId"
+            collapsible
+            :expand-label="t('training_core.sheet.expandTitle')"
+            :collapse-label="t('training_core.sheet.collapseTitle')"
+          />
+          <v-chip v-if="hasRun" size="small" :color="statusColor(run.status)" variant="tonal">
+            {{ statusLabel(run.status) }}
+          </v-chip>
+        </div>
       </div>
-      <div v-if="props.embedded" class="sm-detail-panel__tools">
-        <v-btn icon="mdi-refresh" variant="text" :loading="loading" :aria-label="t('training_core.runDetail.actions.refresh', '刷新')"
-          :title="t('training_core.runDetail.actions.refresh', '刷新')" @click="() => void load()" />
-        <v-btn icon="mdi-close" variant="text" :aria-label="t('training_core.common.actions.close', '关闭')"
-          :title="t('training_core.common.actions.close', '关闭')" @click="goBack" />
+      <div class="sm-detail-panel__tools">
+        <v-btn
+          icon="mdi-refresh"
+          variant="text"
+          :loading="loading"
+          :aria-label="t('training_core.runDetail.actions.refresh', '刷新')"
+          :title="t('training_core.runDetail.actions.refresh', '刷新')"
+          @click="() => void load()"
+        />
+        <v-btn
+          icon="mdi-close"
+          variant="text"
+          :aria-label="t('training_core.common.actions.close', '关闭')"
+          :title="t('training_core.common.actions.close', '关闭')"
+          @click="goBack"
+        />
       </div>
-      <v-btn
-        v-else
-        variant="tonal"
-        prepend-icon="mdi-refresh"
-        :loading="loading"
-        :aria-label="t('training_core.runDetail.actions.refresh', '刷新')"
-        @click="() => void load()"
-      >
-        {{ t('training_core.common.actions.refresh', '刷新') }}
-      </v-btn>
     </div>
+
+    <header v-else class="sm-page-header training-run-detail__header">
+      <div class="sm-page-header__row">
+        <div class="sm-row-actions">
+          <v-btn
+            class="training-run-detail__icon-btn"
+            icon="mdi-arrow-left"
+            color="default"
+            variant="text"
+            density="comfortable"
+            rounded="lg"
+            :aria-label="t('training_core.runDetail.actions.back', '返回')"
+            :title="t('training_core.runDetail.actions.back', '返回')"
+            @click="goBack"
+          />
+        </div>
+        <div class="sm-page-header__identity">
+          <div class="training-run-detail__title-row">
+            <PluginExpandableTitle
+              page-title
+              :title="detailTitle"
+              :reset-key="props.runId"
+              collapsible
+              :expand-label="t('training_core.sheet.expandTitle')"
+              :collapse-label="t('training_core.sheet.collapseTitle')"
+            />
+            <v-chip v-if="hasRun" size="small" :color="statusColor(run.status)" variant="tonal">
+              {{ statusLabel(run.status) }}
+            </v-chip>
+          </div>
+        </div>
+        <div class="sm-page-header__tools sm-row-actions">
+          <v-btn
+            class="training-run-detail__refresh-btn"
+            variant="tonal"
+            size="small"
+            rounded="lg"
+            prepend-icon="mdi-refresh"
+            :loading="loading"
+            :aria-label="t('training_core.runDetail.actions.refresh', '刷新')"
+            @click="() => void load()"
+          >
+            {{ t('training_core.runDetail.actions.refresh', '刷新') }}
+          </v-btn>
+        </div>
+      </div>
+    </header>
 
     <div :class="{ 'sm-detail-panel__body': props.embedded }">
-    <v-alert v-if="loadError" type="error" variant="tonal" class="mb-4">
-      <span>{{ loadError }}</span>
-      <template #append>
-        <v-btn variant="text" size="small" :loading="loading" @click="() => void load()">
-          {{ t('training_core.common.actions.retry', '重试') }}
-        </v-btn>
-      </template>
-    </v-alert>
-    <div v-else-if="loading && !hasRun" class="text-body-2 text-medium-emphasis py-8 text-center">
-      {{ t('training_core.common.loading', '加载中...') }}
-    </div>
+      <v-alert v-if="loadError" type="error" variant="tonal" role="alert">
+        <span>{{ loadError }}</span>
+        <template #append>
+          <v-btn variant="text" size="small" :loading="loading" @click="() => void load()">
+            {{ t('training_core.common.actions.retry', '重试') }}
+          </v-btn>
+        </template>
+      </v-alert>
+      <div v-else-if="loading && !hasRun" class="training-run-detail__loading" role="status">
+        <v-progress-linear indeterminate color="primary" class="training-run-detail__loading-bar" />
+        <span class="text-body-2 text-medium-emphasis">{{ t('training_core.common.loading', '加载中...') }}</span>
+      </div>
 
-    <v-row v-else-if="hasRun">
-      <v-col cols="12" :md="props.embedded ? 12 : 8">
-        <v-card variant="outlined" class="mb-4">
-          <v-card-title class="text-subtitle-1">
-            {{ t('training_core.runDetail.tabs.metrics', '指标') }}
-          </v-card-title>
-          <v-card-text>
-            <div v-if="metricsSummary.length === 0" class="text-center text-medium-emphasis py-4">
-              {{ t('training_core.runMetrics.empty', '暂无指标数据') }}
-            </div>
-            <v-list v-else density="compact" class="mb-2">
-              <v-list-item v-for="m in metricsSummary" :key="`${m.name}-${m.rank}`" density="compact">
-                <v-list-item-title>
-                  <strong>{{ m.name }}</strong>
-                  <span v-if="m.rank" class="text-medium-emphasis">{{ t('training_core.runDetail.rank', 'Rank {rank}', { rank: m.rank }) }}</span>
-                </v-list-item-title>
-                <v-list-item-subtitle>
-                  {{ t('training_core.runDetail.metricSummary', '最新 {value} @ step {step} · 共 {count} 样本', { value: m.last_value, step: m.last_step, count: m.sample_count }) }}
-                </v-list-item-subtitle>
-              </v-list-item>
-            </v-list>
-            <RunMetricPanel :run-id="runId" />
-          </v-card-text>
-        </v-card>
+      <template v-else-if="hasRun">
+        <div class="training-run-detail__layout">
+          <div class="training-run-detail__main">
+            <v-card variant="outlined" class="training-run-detail__card">
+              <v-card-title class="training-run-detail__card-head">
+                <v-icon icon="mdi-chart-line" size="18" class="training-run-detail__card-icon" />
+                <span>{{ t('training_core.runDetail.tabs.metrics', '指标') }}</span>
+              </v-card-title>
+              <v-card-text class="training-run-detail__card-body">
+                <RunMetricPanel :run-id="runId" />
+              </v-card-text>
+            </v-card>
 
-        <v-card variant="outlined" class="mb-4">
-          <v-card-title class="text-subtitle-1">
-            {{ t('training_core.runDetail.tabs.params', '参数与标签') }}
-          </v-card-title>
-          <v-card-text>
-            <v-row>
-              <v-col cols="12" md="6">
-                <div class="text-caption text-medium-emphasis mb-1">{{ t('training_core.runDetail.params', '参数') }}</div>
-                <v-list density="compact">
-                  <v-list-item v-for="p in run.params" :key="p.key" density="compact">
-                    <v-list-item-title class="font-mono"><strong>{{ p.key }}</strong></v-list-item-title>
-                    <v-list-item-subtitle class="font-mono">{{ p.value }}</v-list-item-subtitle>
-                  </v-list-item>
-                  <v-list-item v-if="run.params.length === 0" density="compact">
-                    <span class="text-medium-emphasis">{{ t('training_core.common.empty', '-') }}</span>
-                  </v-list-item>
-                </v-list>
-              </v-col>
-              <v-col cols="12" md="6">
-                <div class="text-caption text-medium-emphasis mb-1">{{ t('training_core.runDetail.tags', '标签') }}</div>
-                <div class="d-flex flex-wrap ga-2">
-                  <v-chip v-for="tag in run.tags" :key="tag.key" size="small" variant="tonal">
-                    {{ tag.key }}={{ tag.value }}
-                  </v-chip>
-                  <span v-if="run.tags.length === 0" class="text-medium-emphasis">{{ t('training_core.common.empty', '-') }}</span>
+            <v-card variant="outlined" class="training-run-detail__card">
+              <v-card-title class="training-run-detail__card-head">
+                <v-icon icon="mdi-tune-variant" size="18" class="training-run-detail__card-icon" />
+                <span>{{ t('training_core.runDetail.tabs.params', '参数与标签') }}</span>
+              </v-card-title>
+              <v-card-text class="training-run-detail__card-body">
+                <div class="training-run-detail__params-grid">
+                  <section class="training-run-detail__group">
+                    <h3 class="training-run-detail__group-title">{{ t('training_core.runDetail.params', '参数') }}</h3>
+                    <div v-if="run.params.length" class="training-run-detail__param-list">
+                      <div v-for="p in run.params" :key="p.key" class="training-run-detail__param-row">
+                        <span class="training-run-detail__param-key font-mono">{{ p.key }}</span>
+                        <span class="training-run-detail__param-value font-mono">{{ p.value }}</span>
+                      </div>
+                    </div>
+                    <p v-else class="training-run-detail__empty">{{ t('training_core.runDetail.noParams', '暂无参数') }}</p>
+                  </section>
+                  <section class="training-run-detail__group">
+                    <h3 class="training-run-detail__group-title">{{ t('training_core.runDetail.tags', '标签') }}</h3>
+                    <div v-if="run.tags.length" class="training-run-detail__tag-list">
+                      <v-chip v-for="tag in run.tags" :key="tag.key" size="small" variant="tonal">
+                        {{ tag.key }}={{ tag.value }}
+                      </v-chip>
+                    </div>
+                    <p v-else class="training-run-detail__empty">{{ t('training_core.runDetail.noTags', '暂无标签') }}</p>
+                  </section>
                 </div>
-              </v-col>
-            </v-row>
-          </v-card-text>
-        </v-card>
-      </v-col>
+              </v-card-text>
+            </v-card>
+          </div>
 
-      <v-col cols="12" :md="props.embedded ? 12 : 4">
-        <v-card variant="outlined" class="mb-4">
-          <v-card-title class="text-subtitle-1">{{ t('training_core.runDetail.meta', '元数据') }}</v-card-title>
-          <v-card-text class="text-body-2 training-run-detail__facts">
-            <div>
-              <div class="text-caption text-medium-emphasis">{{ t('training_core.runDetail.source', '来源') }}</div>
-              <div>{{ sourceLabel(run.source) }}</div>
-            </div>
-            <div>
-              <div class="text-caption text-medium-emphasis">{{ t('training_core.runDetail.framework', '框架') }}</div>
-              <div>{{ run.framework || '-' }}</div>
-            </div>
-            <div v-if="run.job" class="training-run-detail__fact--wide">
-              <div class="text-caption text-medium-emphasis">{{ t('training_core.runDetail.job', '关联任务') }}</div>
-              <v-btn variant="text" color="primary" size="small" :disabled="!canReadJob" :to="canReadJob ? `/plugins/training-core/jobs/${run.job.id}` : undefined">
-                {{ t('training_core.runDetail.openLinkedJob', '打开关联训练任务') }}
-              </v-btn>
-            </div>
-            <div v-if="run.attempt" class="training-run-detail__fact--wide">
-              <div class="text-caption text-medium-emphasis">{{ t('training_core.runDetail.attempt', '执行尝试') }}</div>
-              <div>{{ t('training_core.runDetail.attemptSummary', '第 {attempt} 次 · {runner} · {state}', { attempt: run.attempt.attempt_no, runner: runnerKindLabel(run.attempt.runner_kind), state: statusLabel(run.attempt.state) }) }}</div>
-              <div v-if="run.attempt.exit_code !== null" class="text-caption">
-                {{ t('training_core.runDetail.exitCode', '退出码：{code}', { code: run.attempt.exit_code }) }}
-              </div>
-            </div>
-            <div>
-              <div class="text-caption text-medium-emphasis">{{ t('training_core.runDetail.startedAt', '开始时间') }}</div>
-              <div>{{ formatTime(run.started_at) || '-' }}</div>
-            </div>
-            <div>
-              <div class="text-caption text-medium-emphasis">{{ t('training_core.runDetail.endedAt', '结束时间') }}</div>
-              <div>{{ formatTime(run.ended_at) || '-' }}</div>
-            </div>
-          </v-card-text>
-        </v-card>
+          <aside class="training-run-detail__side">
+            <v-card variant="outlined" class="training-run-detail__card">
+              <v-card-title class="training-run-detail__card-head">
+                <v-icon icon="mdi-information-outline" size="18" class="training-run-detail__card-icon" />
+                <span>{{ t('training_core.runDetail.meta', '元数据') }}</span>
+              </v-card-title>
+              <v-card-text class="training-run-detail__card-body">
+                <dl class="training-run-detail__meta-grid">
+                  <div class="training-run-detail__meta-item">
+                    <dt>{{ t('training_core.runDetail.source', '来源') }}</dt>
+                    <dd>{{ sourceLabel(run.source) }}</dd>
+                  </div>
+                  <div class="training-run-detail__meta-item">
+                    <dt>{{ t('training_core.runDetail.framework', '框架') }}</dt>
+                    <dd>{{ run.framework || '-' }}</dd>
+                  </div>
+                  <div class="training-run-detail__meta-item">
+                    <dt>{{ t('training_core.runDetail.startedAt', '开始时间') }}</dt>
+                    <dd class="training-run-detail__time">{{ formatTime(run.started_at) || '-' }}</dd>
+                  </div>
+                  <div class="training-run-detail__meta-item">
+                    <dt>{{ t('training_core.runDetail.endedAt', '结束时间') }}</dt>
+                    <dd class="training-run-detail__time">{{ formatTime(run.ended_at) || '-' }}</dd>
+                  </div>
+                  <div v-if="run.job" class="training-run-detail__meta-item training-run-detail__meta-item--wide">
+                    <dt>{{ t('training_core.runDetail.job', '关联任务') }}</dt>
+                    <dd>
+                      <v-btn
+                        variant="text"
+                        color="primary"
+                        size="small"
+                        density="compact"
+                        class="training-run-detail__job-link"
+                        :disabled="!canReadJob"
+                        :to="canReadJob ? `/plugins/training-core/jobs/${run.job.id}` : undefined"
+                      >
+                        {{ t('training_core.runDetail.openLinkedJob', '打开关联训练任务') }}
+                      </v-btn>
+                    </dd>
+                  </div>
+                  <div v-if="run.attempt" class="training-run-detail__meta-item training-run-detail__meta-item--wide">
+                    <dt>{{ t('training_core.runDetail.attempt', '执行尝试') }}</dt>
+                    <dd>
+                      <div>
+                        {{ t('training_core.runDetail.attemptSummary', '第 {attempt} 次 · {runner} · {state}', { attempt: run.attempt.attempt_no, runner: runnerKindLabel(run.attempt.runner_kind), state: statusLabel(run.attempt.state) }) }}
+                      </div>
+                      <div v-if="run.attempt.exit_code !== null" class="text-caption text-medium-emphasis">
+                        {{ t('training_core.runDetail.exitCode', '退出码：{code}', { code: run.attempt.exit_code }) }}
+                      </div>
+                    </dd>
+                  </div>
+                </dl>
+              </v-card-text>
+            </v-card>
 
-        <v-card variant="outlined">
-          <section class="training-run-detail__resource-section">
-            <v-card-title class="text-subtitle-1">{{ t('training_core.runDetail.tabs.artifacts', '产物') }}</v-card-title>
-            <v-card-text>
-              <v-list v-if="run.artifact_refs.length" density="compact">
-                <v-list-item v-for="a in run.artifact_refs" :key="a.artifact_id" density="compact">
-                  <v-list-item-title>
-                    <v-icon size="small" class="mr-1" :icon="artifactIcon(a.kind)" />
-                    <strong>{{ a.artifact?.name || a.logical_path || t('training_core.runDetail.artifact', '未命名产物') }}</strong>
-                  </v-list-item-title>
-                  <v-list-item-subtitle>
-                    {{ artifactKindLabel(a.kind) }} · {{ formatBytes(a.artifact?.size_bytes) }}
-                  </v-list-item-subtitle>
-                </v-list-item>
-              </v-list>
-              <span v-else class="text-body-2 text-medium-emphasis">{{ t('training_core.runDetail.noArtifacts') }}</span>
-            </v-card-text>
-          </section>
-          <section class="training-run-detail__resource-section">
-            <v-card-title class="text-subtitle-1">{{ t('training_core.runDetail.tabs.datasets', '输入数据集') }}</v-card-title>
-            <v-card-text>
-              <v-list v-if="run.input_datasets.length" density="compact">
-                <v-list-item v-for="d in run.input_datasets" :key="`${d.dataset_version_id}-${d.role}`" density="compact">
-                  <v-list-item-title>
-                    <v-chip size="x-small" variant="tonal" class="mr-1">{{ datasetRoleLabel(d.role) }}</v-chip>
-                    {{ t('training_core.runDetail.datasetVersion', '数据集版本') }}
-                  </v-list-item-title>
-                  <v-list-item-subtitle>
-                    {{ d.slice_ref || t('training_core.runDetail.datasetVersionUnavailable', '未提供切片信息') }}
-                  </v-list-item-subtitle>
-                </v-list-item>
-              </v-list>
-              <span v-else class="text-body-2 text-medium-emphasis">{{ t('training_core.runDetail.noInputDatasets') }}</span>
-            </v-card-text>
-          </section>
-        </v-card>
-      </v-col>
-    </v-row>
+            <v-card variant="outlined" class="training-run-detail__card">
+              <section class="training-run-detail__resource-section">
+                <v-card-title class="training-run-detail__card-head">
+                  <v-icon icon="mdi-package-variant-closed" size="18" class="training-run-detail__card-icon" />
+                  <span>{{ t('training_core.runDetail.tabs.artifacts', '产物') }}</span>
+                </v-card-title>
+                <v-card-text class="training-run-detail__card-body">
+                  <div v-if="run.artifact_refs.length" class="training-run-detail__resource-list">
+                    <div v-for="a in run.artifact_refs" :key="a.artifact_id" class="training-run-detail__resource-item">
+                      <v-icon size="small" class="training-run-detail__resource-icon" :icon="artifactIcon(a.kind)" />
+                      <div class="training-run-detail__resource-copy">
+                        <div class="training-run-detail__resource-name">
+                          {{ a.artifact?.name || a.logical_path || t('training_core.runDetail.artifact', '未命名产物') }}
+                        </div>
+                        <div class="training-run-detail__resource-meta">
+                          {{ artifactKindLabel(a.kind) }} · {{ formatBytes(a.artifact?.size_bytes) }}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <p v-else class="training-run-detail__empty">{{ t('training_core.runDetail.noArtifacts', '未关联产物') }}</p>
+                </v-card-text>
+              </section>
+              <section class="training-run-detail__resource-section">
+                <v-card-title class="training-run-detail__card-head">
+                  <v-icon icon="mdi-database-outline" size="18" class="training-run-detail__card-icon" />
+                  <span>{{ t('training_core.runDetail.tabs.datasets', '输入数据集') }}</span>
+                </v-card-title>
+                <v-card-text class="training-run-detail__card-body">
+                  <div v-if="run.input_datasets.length" class="training-run-detail__resource-list">
+                    <div v-for="d in run.input_datasets" :key="`${d.dataset_version_id}-${d.role}`" class="training-run-detail__resource-item">
+                      <v-icon size="small" class="training-run-detail__resource-icon" icon="mdi-database-outline" />
+                      <div class="training-run-detail__resource-copy">
+                        <div class="training-run-detail__resource-name">
+                          <v-chip size="x-small" variant="tonal" class="mr-1">{{ datasetRoleLabel(d.role) }}</v-chip>
+                          {{ t('training_core.runDetail.datasetVersion', '数据集版本') }}
+                        </div>
+                        <div class="training-run-detail__resource-meta">
+                          {{ d.slice_ref || t('training_core.runDetail.datasetVersionUnavailable', '未提供切片信息') }}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <p v-else class="training-run-detail__empty">{{ t('training_core.runDetail.noInputDatasets', '未关联输入数据集') }}</p>
+                </v-card-text>
+              </section>
+            </v-card>
+          </aside>
+        </div>
 
-    <v-row v-if="hasRun && !loadError" class="mt-2">
-      <v-col cols="12" :md="props.embedded || !canReadTensorBoard ? 12 : 6">
-        <UnifiedTimelinePanel
-          :project-id="run.project_id"
-          :run-id="runId"
-        />
-      </v-col>
-      <v-col v-if="canReadTensorBoard" cols="12" :md="props.embedded ? 12 : 6">
-        <TensorBoardSessionsPanel
-          :project-id="run.project_id"
-          :run-id="runId"
-          :job-id="run.job?.id"
-          :can-manage="canManageTensorBoard"
-        />
-      </v-col>
-    </v-row>
+        <div
+          class="training-run-detail__panels"
+          :class="{ 'training-run-detail__panels--split': canReadTensorBoard }"
+        >
+          <UnifiedTimelinePanel
+            :project-id="run.project_id"
+            :run-id="runId"
+          />
+          <TensorBoardSessionsPanel
+            v-if="canReadTensorBoard"
+            :project-id="run.project_id"
+            :run-id="runId"
+            :job-id="run.job?.id"
+            :can-manage="canManageTensorBoard"
+          />
+        </div>
+      </template>
     </div>
   </v-container>
 </template>
@@ -261,8 +329,12 @@ const loadError = ref('')
 const run = ref<RunDetail>(emptyRun())
 let latestLoadRequest = 0
 
-const metricsSummary = computed(() => run.value.metrics_summary || [])
 const hasRun = computed(() => run.value.id.length > 0)
+const detailTitle = computed(() => (
+  hasRun.value
+    ? (run.value.name || t('training_core.runDetail.unnamed', '未命名记录'))
+    : t('training_core.runDetail.title', '记录详情')
+))
 const canReadJob = computed(() => hasPermission('plugin.training-core.job.read'))
 const canReadTensorBoard = computed(() => hasPermission('plugin.training-core.tensorboard.read'))
 const canManageTensorBoard = computed(() => hasPermission('plugin.training-core.tensorboard.admin'))
@@ -442,32 +514,303 @@ onMounted(() => { void load() })
 </script>
 
 <style scoped>
+.training-run-detail {
+  container-type: inline-size;
+  min-width: 0;
+  max-width: 100%;
+  color: rgb(var(--v-theme-on-background));
+}
+
 .training-run-detail__heading {
   flex: 1;
   min-width: 0;
 }
 
-.training-run-detail__facts {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+.training-run-detail__header {
+  margin-bottom: 16px;
+  gap: 8px;
+  align-items: center;
 }
 
-.training-run-detail__facts > div {
+.training-run-detail__title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+}
+
+.training-run-detail__icon-btn {
+  color: rgba(var(--v-theme-on-surface), 0.72) !important;
+  border-radius: var(--sm-radius, 8px) !important;
+}
+
+.training-run-detail__icon-btn:hover {
+  color: rgb(var(--v-theme-on-surface)) !important;
+  background: rgba(var(--v-theme-on-surface), 0.08);
+}
+
+.training-run-detail__refresh-btn {
+  height: 32px !important;
+  min-height: 32px !important;
+  padding-inline: 14px !important;
+  border-radius: var(--sm-radius, 8px) !important;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.training-run-detail__loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 220px;
+  padding: 24px 16px;
+}
+
+.training-run-detail__loading-bar {
+  max-width: 240px;
+}
+
+.training-run-detail__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.training-run-detail__main,
+.training-run-detail__side {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+
+@container (min-width: 1040px) {
+  .training-run-detail__layout {
+    grid-template-columns: minmax(0, 1.55fr) minmax(300px, 380px);
+  }
+}
+
+.training-run-detail__card {
+  border-color: rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
+  border-radius: var(--sm-radius, 8px);
+  background-color: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  overflow: hidden;
+}
+
+.training-run-detail__card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 10px 18px;
+  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.training-run-detail__card-icon {
+  flex-shrink: 0;
+  color: rgba(var(--v-theme-on-surface), 0.68);
+}
+
+.training-run-detail__card-body {
+  padding: 16px 18px !important;
+}
+
+.training-run-detail__params-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px 24px;
+}
+
+.training-run-detail__group {
+  min-width: 0;
+}
+
+.training-run-detail__group-title {
+  margin: 0 0 8px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+}
+
+.training-run-detail__param-list {
+  display: grid;
+  gap: 4px;
+}
+
+.training-run-detail__param-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 12px;
+  align-items: baseline;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 16%, transparent);
+}
+
+.training-run-detail__param-key {
   min-width: 0;
   overflow-wrap: anywhere;
+  color: rgba(var(--v-theme-on-surface), 0.68);
+  font-size: 0.8125rem;
 }
 
-.training-run-detail__fact--wide {
+.training-run-detail__param-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+}
+
+.training-run-detail__tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.training-run-detail__tag-list :deep(.v-chip) {
+  max-width: 100%;
+}
+
+.training-run-detail__tag-list :deep(.v-chip__content) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.training-run-detail__empty {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  margin: 0;
+  font-size: 0.8125rem;
+  color: rgba(var(--v-theme-on-surface), 0.55);
+}
+
+.training-run-detail__meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px 16px;
+  margin: 0;
+}
+
+.training-run-detail__meta-item {
+  min-width: 0;
+}
+
+.training-run-detail__meta-item--wide {
   grid-column: 1 / -1;
 }
 
+.training-run-detail__meta-item dt {
+  margin: 0 0 3px;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+}
+
+.training-run-detail__meta-item dd {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.training-run-detail__time {
+  font-variant-numeric: tabular-nums;
+}
+
+.training-run-detail__job-link {
+  height: 24px !important;
+  min-height: 24px !important;
+  padding-inline: 0 !important;
+  margin-inline-start: -8px;
+  font-size: 0.8125rem;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
 .training-run-detail__resource-section + .training-run-detail__resource-section {
-  border-top: 1px solid rgba(var(--v-border-color), var(--v-border-opacity));
+  border-top: 1px solid rgba(var(--v-border-color), 0.14);
+}
+
+.training-run-detail__resource-list {
+  display: grid;
+  gap: 10px;
+}
+
+.training-run-detail__resource-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.training-run-detail__resource-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: rgba(var(--v-theme-on-surface), 0.58);
+}
+
+.training-run-detail__resource-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.training-run-detail__resource-name {
+  min-width: 0;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.training-run-detail__resource-meta {
+  min-width: 0;
+  margin-top: 1px;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: rgba(var(--v-theme-on-surface), 0.58);
+  overflow-wrap: anywhere;
+}
+
+.training-run-detail__panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+  margin-top: 16px;
+}
+
+@container (min-width: 1040px) {
+  .training-run-detail__panels--split {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .font-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@container (max-width: 600px) {
+  .training-run-detail__card-head {
+    padding: 10px 14px;
+  }
+
+  .training-run-detail__card-body {
+    padding: 12px 14px !important;
+  }
+
+  .training-run-detail__param-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
 }
 
 /* 卡片底色：Vuetify outlined/tonal 卡片默认透明（仅暗色被宿主 .v-theme--dark .v-card 补底），

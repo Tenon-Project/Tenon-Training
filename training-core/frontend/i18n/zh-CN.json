@@ -3388,6 +3388,8 @@
       "endedAt": "结束时间",
       "params": "参数",
       "tags": "标签",
+      "noParams": "暂无参数",
+      "noTags": "暂无标签",
       "metricSummary": "最新 {value} @ step {step} · 共 {count} 样本",
       "unnamed": "未命名记录",
       "rank": "Rank {rank}",
@@ -3448,6 +3450,7 @@
       "smooth": "平滑",
       "allRanks": "全部",
       "empty": "暂无指标数据",
+      "emptyHint": "SDK 上报或框架解析的指标会显示在这里",
       "errors": {
         "loadFailed": "无法加载指标数据，请重试"
       }

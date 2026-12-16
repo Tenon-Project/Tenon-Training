@@ -1,8 +1,10 @@
 <template>
   <div class="run-metric-panel">
-    <div class="d-flex flex-wrap align-center ga-2 mb-2">
+    <div v-if="hasMetrics" class="run-metric-panel__toolbar">
       <v-select
         v-model="selectedName"
+        class="run-metric-panel__metric-select"
+        data-test="run-metric-select"
         :items="nameOptions"
         item-title="label"
         item-value="value"
@@ -10,32 +12,38 @@
         variant="outlined"
         hide-details
         :label="t('training_core.runMetrics.metric', '指标')"
-        style="max-width: 240px"
-        @update:model-value="load"
+        @update:model-value="onMetricChange"
       />
       <v-select
+        v-if="rankOptions.length > 1"
         v-model="selectedRank"
+        class="run-metric-panel__rank-select"
+        data-test="run-metric-rank"
         :items="rankOptions"
+        item-title="title"
+        item-value="value"
         density="compact"
         variant="outlined"
         hide-details
         :label="t('training_core.runMetrics.rank', 'Rank')"
-        style="max-width: 120px"
         @update:model-value="load"
       />
       <v-switch
         v-model="smooth"
+        class="run-metric-panel__smooth"
         density="compact"
         hide-details
+        inset
         color="primary"
         :label="t('training_core.runMetrics.smooth', '平滑')"
       />
-      <v-spacer />
     </div>
-    <div v-if="loading" class="text-center text-medium-emphasis py-6">
-      {{ t('training_core.common.loading', '加载中...') }}
+
+    <div v-if="loading" class="run-metric-panel__state" role="status">
+      <v-progress-linear indeterminate color="primary" class="run-metric-panel__progress" />
+      <span class="text-body-2 text-medium-emphasis">{{ t('training_core.common.loading', '加载中...') }}</span>
     </div>
-    <v-alert v-else-if="loadError" type="error" variant="tonal" density="compact" class="mb-3">
+    <v-alert v-else-if="loadError" type="error" variant="tonal" density="compact" role="alert">
       <span>{{ loadError }}</span>
       <template #append>
         <v-btn variant="text" size="small" @click="reload">
@@ -43,21 +51,28 @@
         </v-btn>
       </template>
     </v-alert>
-    <div v-else-if="series.length === 0" class="text-center text-medium-emphasis py-6">
-      {{ t('training_core.runMetrics.empty', '暂无指标数据') }}
+    <div v-else-if="series.length === 0" class="run-metric-panel__empty" data-test="run-metric-empty">
+      <v-icon icon="mdi-chart-line-variant" size="34" class="run-metric-panel__empty-icon" />
+      <div class="run-metric-panel__empty-title">{{ t('training_core.runMetrics.empty', '暂无指标数据') }}</div>
+      <div class="run-metric-panel__empty-hint">
+        {{ t('training_core.runMetrics.emptyHint', 'SDK 上报或框架解析的指标会显示在这里') }}
+      </div>
     </div>
-    <PluginChart
-      v-else
-      :option="option"
-      height="220px"
-    />
-    <div v-if="series.length" class="d-flex flex-wrap ga-3 mt-1 text-caption text-medium-emphasis">
-      <span v-for="(s, idx) in series" :key="`s${idx}`">
-        <v-icon :color="colors[idx % colors.length]" size="8" icon="mdi-circle" />
-        {{ s.name }}{{ s.rank ? `@${s.rank}` : '' }}{{ s.source !== 'sdk' ? ` · ${metricSourceLabel(s.source)}` : '' }}
-        <strong>{{ lastValue(s) }}</strong>
-      </span>
-    </div>
+    <template v-else>
+      <PluginChart
+        :option="option"
+        height="220px"
+      />
+      <div class="run-metric-panel__legend">
+        <span v-for="(s, idx) in series" :key="`s${idx}`" class="run-metric-panel__legend-item">
+          <v-icon :color="colors[idx % colors.length]" size="8" icon="mdi-circle" />
+          <span class="run-metric-panel__legend-name">
+            {{ s.name }}{{ s.rank ? `@${s.rank}` : '' }}{{ s.source !== 'sdk' ? ` · ${metricSourceLabel(s.source)}` : '' }}
+          </span>
+          <strong class="run-metric-panel__legend-value">{{ lastValue(s) }}</strong>
+        </span>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -71,6 +86,8 @@ import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 interface MetricPoint { step: number; value: string; wall_time?: string | null }
 interface MetricSeries { name: string; rank: number; source: string; points: MetricPoint[] }
 interface MetricName { name: string; rank: number; source: string }
+interface MetricNameOption { label: string; value: string }
+interface RankOption { title: string; value: number | null }
 
 const props = defineProps<{ runId: string; defaultName?: string }>()
 
@@ -85,87 +102,105 @@ const smooth = ref(false)
 const loading = ref(false)
 const loadError = ref('')
 const series = ref<MetricSeries[]>([])
+let latestRequest = 0
 
-const nameOptions = computed(() => {
-  const set = new Map<string, MetricName & { label: string; value: string }>()
-  names.value.forEach((n, index) => {
-    const value = String(index)
-    if (!set.has(value)) {
-      set.set(value, {
-        ...n,
-        label: n.source && n.source !== 'sdk' ? `${n.name} · ${n.source}` : n.name,
-        value,
-      })
-    }
+const hasMetrics = computed(() => names.value.length > 0)
+
+const nameOptions = computed<MetricNameOption[]>(() => {
+  const sourcesByName = new Map<string, Set<string>>()
+  names.value.forEach((item) => {
+    const sources = sourcesByName.get(item.name) ?? new Set<string>()
+    sources.add(item.source)
+    sourcesByName.set(item.name, sources)
   })
-  return Array.from(set.values())
+  const seen = new Set<string>()
+  const options: MetricNameOption[] = []
+  names.value.forEach((item) => {
+    if (seen.has(item.name)) return
+    seen.add(item.name)
+    const sources = sourcesByName.get(item.name) ?? new Set<string>()
+    const onlySource = sources.size === 1 ? ([...sources][0] ?? '') : ''
+    const suffix = onlySource && onlySource !== 'sdk' ? ` · ${metricSourceLabel(onlySource)}` : ''
+    options.push({ label: `${item.name}${suffix}`, value: item.name })
+  })
+  return options
 })
 
-const rankOptions = computed(() => {
-  const ranks = new Set<number>(names.value.map(n => n.rank))
-  const list = [...ranks].sort((a, b) => a - b)
+const rankOptions = computed<RankOption[]>(() => {
+  const ranks = new Set<number>()
+  names.value.forEach((item) => {
+    if (item.name === selectedName.value) ranks.add(item.rank)
+  })
+  const sorted = [...ranks].sort((a, b) => a - b)
+  if (sorted.length <= 1) return []
   return [
-    { title: t('training_core.runMetrics.allRanks', '全部'), value: null as number | null },
-    ...list.map(r => ({ title: String(r), value: r })),
+    { title: t('training_core.runMetrics.allRanks', '全部'), value: null },
+    ...sorted.map(rank => ({ title: String(rank), value: rank })),
   ]
 })
 
 async function loadNames(): Promise<boolean> {
+  const request = ++latestRequest
   loading.value = true
   loadError.value = ''
   try {
     const response = await apiCall<unknown>(c => c.get(trainingEndpoints.tracking.runMetricNames(props.runId)), { silent: true })
-    names.value = parseMetricNamesResponse(response)
-    if (names.value.length && !selectedName.value) {
-      const first = names.value[0]
-      selectedName.value = nameOptions.value.find(option => option.name === first.name && option.rank === first.rank && option.source === first.source)?.value || ''
+    if (request !== latestRequest) return false
+    const parsed = parseMetricNamesResponse(response)
+    names.value = parsed
+    if (props.defaultName && parsed.some(item => item.name === props.defaultName)) {
+      selectedName.value = props.defaultName
+    } else if (!parsed.some(item => item.name === selectedName.value)) {
+      selectedName.value = parsed[0]?.name ?? ''
     }
-    if (props.defaultName) {
-      const preferredIndex = names.value.findIndex(n => n.name === props.defaultName)
-      if (preferredIndex >= 0) selectedName.value = String(preferredIndex)
-    }
+    selectedRank.value = null
     return true
   } catch {
+    if (request !== latestRequest) return false
     names.value = []
     series.value = []
     loadError.value = t('training_core.runMetrics.errors.loadFailed', '无法加载指标数据，请重试')
     return false
   } finally {
-    loading.value = false
+    if (request === latestRequest) loading.value = false
   }
 }
 
-async function load() {
-  if (!selectedName.value) {
+async function load(): Promise<void> {
+  const name = selectedName.value
+  if (!name) {
     series.value = []
     return
   }
-  const selected = nameOptions.value.find(option => option.value === selectedName.value)
-  if (!selected) {
-    series.value = []
-    return
-  }
+  const request = ++latestRequest
   loading.value = true
   loadError.value = ''
   try {
-    const params: Record<string, string | number | null | undefined> = { name: selected.name }
-    if (selected.rank !== null && !Number.isNaN(selected.rank)) params.rank = selected.rank
-    if (selected.source) params.source = selected.source
+    const params: Record<string, string | number> = { name }
+    if (selectedRank.value !== null && !Number.isNaN(selectedRank.value)) params.rank = selectedRank.value
     const response = await apiCall<unknown>(
-      c => c.get(trainingEndpoints.tracking.runMetrics(props.runId, params as Record<string, string | number | boolean | null | undefined>)),
+      c => c.get(trainingEndpoints.tracking.runMetrics(props.runId, params)),
       { silent: true },
     )
+    if (request !== latestRequest) return
     series.value = parseMetricsResponse(response)
   } catch {
+    if (request !== latestRequest) return
     series.value = []
     loadError.value = t('training_core.runMetrics.errors.loadFailed', '无法加载指标数据，请重试')
   } finally {
-    loading.value = false
+    if (request === latestRequest) loading.value = false
   }
 }
 
-async function reload() {
+function onMetricChange(): void {
+  selectedRank.value = null
+  void load()
+}
+
+async function reload(): Promise<void> {
   selectedName.value = ''
+  selectedRank.value = null
   if (await loadNames()) await load()
 }
 
@@ -190,7 +225,7 @@ const option = computed(() => {
   return {
     animation: false,
     aria: { enabled: true },
-    grid: { top: 12, right: 48, bottom: 8, left: 8, containLabel: true },
+    grid: { top: 16, right: 40, bottom: 16, left: 8, containLabel: true },
     tooltip: {
       trigger: 'axis',
       confine: true,
@@ -292,9 +327,94 @@ function parseMetricsResponse(value: unknown): MetricSeries[] {
 </script>
 
 <style scoped>
-.run-metric-panel__chart {
-  width: 100%;
-  height: 220px;
-  display: block;
+.run-metric-panel {
+  min-width: 0;
+}
+
+.run-metric-panel__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.run-metric-panel__metric-select {
+  flex: 1 1 200px;
+  min-width: 160px;
+  max-width: 280px;
+}
+
+.run-metric-panel__rank-select {
+  flex: 0 0 120px;
+  width: 120px;
+}
+
+.run-metric-panel__smooth {
+  flex: 0 0 auto;
+}
+
+.run-metric-panel__state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 32px 16px;
+}
+
+.run-metric-panel__progress {
+  max-width: 200px;
+}
+
+.run-metric-panel__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 180px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.run-metric-panel__empty-icon {
+  margin-bottom: 2px;
+  color: rgba(var(--v-theme-on-surface), 0.32);
+}
+
+.run-metric-panel__empty-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
+
+.run-metric-panel__empty-hint {
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), 0.52);
+}
+
+.run-metric-panel__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin-top: 8px;
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), 0.68);
+}
+
+.run-metric-panel__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.run-metric-panel__legend-name {
+  overflow-wrap: anywhere;
+}
+
+.run-metric-panel__legend-value {
+  color: rgb(var(--v-theme-on-surface));
+  font-variant-numeric: tabular-nums;
 }
 </style>

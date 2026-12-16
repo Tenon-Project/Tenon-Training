@@ -3388,6 +3388,8 @@
       "endedAt": "Ended at",
       "params": "Parameters",
       "tags": "Tags",
+      "noParams": "No parameters recorded",
+      "noTags": "No tags recorded",
       "metricSummary": "Latest {value} @ step {step} · {count} samples",
       "unnamed": "Unnamed run",
       "rank": "Rank {rank}",
@@ -3448,6 +3450,7 @@
       "smooth": "Smooth",
       "allRanks": "All",
       "empty": "No metric data",
+      "emptyHint": "Metrics reported by the SDK or parsed from framework logs appear here.",
       "errors": {
         "loadFailed": "Unable to load metric data. Please retry."
       }

@@ -3388,6 +3388,8 @@
       "endedAt": "結束時間",
       "params": "引數",
       "tags": "標籤",
+      "noParams": "暫無參數",
+      "noTags": "暫無標籤",
       "metricSummary": "最新 {value} @ step {step} · 共 {count} 樣本",
       "unnamed": "未命名記錄",
       "rank": "Rank {rank}",
@@ -3448,6 +3450,7 @@
       "smooth": "平滑",
       "allRanks": "全部",
       "empty": "暫無指標資料",
+      "emptyHint": "SDK 上報或框架解析的指標會顯示在這裡",
       "errors": {
         "loadFailed": "無法載入指標資料，請重試"
       }
