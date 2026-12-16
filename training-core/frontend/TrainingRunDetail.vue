@@ -529,6 +529,9 @@ onMounted(() => { void load() })
 .training-run-detail__header {
   margin-bottom: 16px;
   gap: 8px;
+}
+
+.training-run-detail__header :deep(.sm-page-header__row) {
   align-items: center;
 }
 
@@ -690,14 +693,26 @@ onMounted(() => { void load() })
   min-height: 40px;
   margin: 0;
   font-size: 0.8125rem;
-  color: rgba(var(--v-theme-on-surface), 0.55);
+  color: rgba(var(--v-theme-on-surface), 0.62);
 }
 
 .training-run-detail__meta-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px 16px;
   margin: 0;
+}
+
+@container (min-width: 760px) and (max-width: 1039px) {
+  .training-run-detail__meta-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 360px) {
+  .training-run-detail__meta-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .training-run-detail__meta-item {
@@ -712,7 +727,7 @@ onMounted(() => { void load() })
   margin: 0 0 3px;
   font-size: 0.75rem;
   line-height: 1.4;
-  color: rgba(var(--v-theme-on-surface), 0.6);
+  color: rgba(var(--v-theme-on-surface), 0.62);
 }
 
 .training-run-detail__meta-item dd {
@@ -776,7 +791,7 @@ onMounted(() => { void load() })
   margin-top: 1px;
   font-size: 0.75rem;
   line-height: 1.4;
-  color: rgba(var(--v-theme-on-surface), 0.58);
+  color: rgba(var(--v-theme-on-surface), 0.62);
   overflow-wrap: anywhere;
 }
 

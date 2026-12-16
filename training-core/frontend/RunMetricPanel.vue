@@ -66,9 +66,7 @@
       <div class="run-metric-panel__legend">
         <span v-for="(s, idx) in series" :key="`s${idx}`" class="run-metric-panel__legend-item">
           <v-icon :color="colors[idx % colors.length]" size="8" icon="mdi-circle" />
-          <span class="run-metric-panel__legend-name">
-            {{ s.name }}{{ s.rank ? `@${s.rank}` : '' }}{{ s.source !== 'sdk' ? ` · ${metricSourceLabel(s.source)}` : '' }}
-          </span>
+          <span class="run-metric-panel__legend-name">{{ seriesLabel(s) }}</span>
           <strong class="run-metric-panel__legend-value">{{ lastValue(s) }}</strong>
         </span>
       </div>
@@ -199,16 +197,25 @@ function onMetricChange(): void {
 }
 
 async function reload(): Promise<void> {
+  names.value = []
+  series.value = []
   selectedName.value = ''
   selectedRank.value = null
   if (await loadNames()) await load()
+}
+
+/** 图例与 tooltip 共用的序列显示名：附带 rank 和非 SDK 来源。 */
+function seriesLabel(item: { name: string; rank: number; source: string }): string {
+  const rankSuffix = item.rank ? `@${item.rank}` : ''
+  const sourceSuffix = item.source !== 'sdk' ? ` · ${metricSourceLabel(item.source)}` : ''
+  return `${item.name}${rankSuffix}${sourceSuffix}`
 }
 
 /** 图表 option：以训练步为横轴的多序列指标折线。 */
 const option = computed(() => {
   const rows = series.value.map((item, index) => ({
     type: 'line',
-    name: `${item.name}${item.rank ? `@${item.rank}` : ''}`,
+    name: seriesLabel(item),
     smooth: smooth.value,
     showSymbol: false,
     sampling: 'lttb',
@@ -390,7 +397,7 @@ function parseMetricsResponse(value: unknown): MetricSeries[] {
 
 .run-metric-panel__empty-hint {
   font-size: 0.75rem;
-  color: rgba(var(--v-theme-on-surface), 0.52);
+  color: rgba(var(--v-theme-on-surface), 0.62);
 }
 
 .run-metric-panel__legend {
