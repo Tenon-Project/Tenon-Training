@@ -234,7 +234,7 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     expect(await root.innerText()).toContain('未关联产物')
     expect(await root.innerText()).toContain('未关联输入数据集')
     await expect(root.locator('.run-metric-panel__toolbar')).toHaveCount(0)
-    await expect(root.locator('select')).toHaveCount(0)
+    await expect(root.locator('.v-select, .v-switch')).toHaveCount(0)
 
     const emptyMetricsLayout = await page.evaluate(() => {
       const layout = document.querySelector('.training-run-detail__layout') as HTMLElement
@@ -324,7 +324,7 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     await expect(panel.locator('[data-test="run-metric-select"]')).toContainText('loss')
     await expect(panel.locator('[data-test="run-metric-rank"]')).toBeVisible()
     await expect(panel.locator('.run-metric-panel__legend')).toContainText('loss@1')
-    expect(await panel.locator('canvas').count()).toBeGreaterThan(0)
+    await expect(panel.locator('canvas')).not.toHaveCount(0)
 
     await panel.locator('[data-test="run-metric-rank"]').click()
     const rankRequest = page.waitForRequest(request => request.url().includes('/metrics') && request.url().includes('rank=1'))
@@ -358,7 +358,7 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     await expect(panel.locator('.v-alert')).toHaveCount(0)
     await expect(panel.locator('.run-metric-panel__toolbar')).toBeVisible()
     await expect(panel.locator('.run-metric-panel__legend')).toContainText('loss')
-    expect(await panel.locator('canvas').count()).toBeGreaterThan(0)
+    await expect(panel.locator('canvas')).not.toHaveCount(0)
   })
 
   test('实验记录页侧拉抽屉中的嵌入模式保持单列与单一空态', async ({ page }) => {
@@ -369,6 +369,10 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
 
     const drawer = page.locator('.training-run-list__detail-drawer')
     await expect(drawer).toBeVisible()
+    const drawerBox = await drawer.boundingBox()
+    expect(drawerBox).not.toBeNull()
+    expect(drawerBox!.width).toBeGreaterThanOrEqual(540)
+    expect(drawerBox!.width).toBeLessThanOrEqual(560)
     const embedded = drawer.locator('.training-run-detail')
     await expect(embedded).toHaveClass(/sm-detail-panel/)
     await expect(drawer.locator('.sm-detail-panel__title')).toContainText('e152-run')
