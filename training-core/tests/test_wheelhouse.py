@@ -205,6 +205,88 @@ def test_force_rebuild_uses_a_new_worker_idempotency_generation(monkeypatch):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_second_ready_on_same_build_uses_versioned_outbox_key(monkeypatch):
+    """层 8 回归钉键：同一 build 行两次 ready 不得撞 outbox 幂等键。
+
+    部署镜像曾以无版本键 ``wheelhouse-ready:{id}`` 提交 ready 事件：同一
+    build 行第二次 ready（失败后 force 重建）必撞首次 ready 键 → 事务回滚
+    → build 被误标 failed（掩盖性报错「幂等键已被不同请求使用」）。此处
+    完整跑「构建 ready → force 重建 → 再构建 ready」，钉住 ready 键带
+    版本后缀且两次键不冲突。
+    """
+    from backend.services import wheelhouse as W
+
+    plugin = _declared_storage_plugin(monkeypatch)
+    project = F.make_project(owner_user_id=707)
+    env = F.make_env_preset_version(
+        project_id=project.id,
+        created_by_id=707,
+        kind='venv',
+        spec={'python_version': '3.11', 'architecture': 'x86_64',
+              'requirements_text': 'numpy==1.26.4\n'},
+    )
+    req_body = b'numpy==1.26.4\n'
+    req_sha = hashlib.sha256(req_body).hexdigest()
+    req_key = f'env-requirements/{env.id}/{req_sha}.txt'
+    plugin.objects[req_key] = req_body
+    EnvWheelhouseBuild = F.get_model('EnvWheelhouseBuild')
+    build = EnvWheelhouseBuild.objects.create(
+        id=uuid.uuid4(),
+        env_preset_version_id=env.id,
+        preset_id=env.preset_id,
+        project_id=project.id,
+        status=W.WHEELHOUSE_STATUS_PENDING,
+        cache_key=W.build_cache_key(
+            requirements_sha=req_sha,
+            python_version='3.11',
+            platform='linux',
+            architecture='x86_64',
+            cuda_version='',
+        ),
+        python_version='3.11',
+        platform='linux',
+        architecture='x86_64',
+        cuda_version='',
+        requirements_object_key=req_key,
+        requirements_sha256=req_sha,
+        created_by_id=707,
+    )
+
+    def fake_build(payload, on_output=None):
+        wheel_dir = Path(payload['wheel_dir'])
+        wheel_dir.mkdir(parents=True, exist_ok=True)
+        (wheel_dir / 'numpy-1.26.4-py3-none-any.whl').write_bytes(b'wheel')
+        return {'ok': True, 'stdout': '', 'stderr': ''}
+
+    plugin.build_wheelhouse_hook = fake_build
+    actor = F.actor(707)
+    with patch.object(W, '_resolve_plugin', return_value=plugin):
+        W.run_wheelhouse_build(str(build.id))
+        W.ensure_wheelhouse_build(
+            actor, env_preset_version_id=str(env.id), force=True
+        )
+        W.run_wheelhouse_build(str(build.id))
+
+    build.refresh_from_db()
+    assert build.status == W.WHEELHOUSE_STATUS_READY
+    ready_events = list(
+        F.get_model('JobOutboxEvent').objects.filter(
+            aggregate_id=build.id,
+            event_type='training.env.wheelhouse.ready',
+        ).order_by('created_at')
+    )
+    assert len(ready_events) == 2
+    first_key, second_key = (event.idempotency_key for event in ready_events)
+    assert first_key != second_key
+    assert first_key.startswith(f'wheelhouse-ready:{build.id}:')
+    assert second_key.startswith(f'wheelhouse-ready:{build.id}:')
+    first_version = int(first_key.rsplit(':', 1)[-1])
+    second_version = int(second_key.rsplit(':', 1)[-1])
+    assert second_version > first_version
+    assert build.version == second_version
+
+
+@pytest.mark.django_db(transaction=True)
 def test_requirements_text_hash_is_computed_server_side(monkeypatch):
     from backend.services import wheelhouse as W
     from backend.services.envpreset import create_env_preset

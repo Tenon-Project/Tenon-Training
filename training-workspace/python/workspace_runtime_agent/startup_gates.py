@@ -52,6 +52,17 @@ class StartupProbeRunner(Protocol):
 
 
 def _validate_image_reference(image_reference: str) -> None:
+    """校验启动探测镜像引用为有界、无空白的字符串。
+
+    镜像引用后续会拼进 ``docker run`` 参数；超长或含空白会破坏命令边界，
+    因此在执行探测前先行拒绝。
+
+    Args:
+        image_reference: 待校验的镜像引用（含 tag/digest 的完整形态）。
+
+    Raises:
+        StartupGateError: 引用为空、超过 512 字符或含空白字符。
+    """
     if (
         not image_reference
         or len(image_reference) > 512
@@ -61,6 +72,17 @@ def _validate_image_reference(image_reference: str) -> None:
 
 
 def _validate_volume_name(volume_name: str) -> None:
+    """校验启动探测临时卷名不携带可被 docker 解释的元字符。
+
+    卷名会用于 ``docker volume create``；冒号/空格/斜杠/NUL 会被卷命名
+    规则或 shell 边界解释，执行探测前先行拒绝。
+
+    Args:
+        volume_name: 待校验的临时卷名。
+
+    Raises:
+        StartupGateError: 名称为空、超过 200 字符或含 ``:``, 空格, ``/``, NUL。
+    """
     if not volume_name or len(volume_name) > 200 or any(
         character in volume_name for character in (":", " ", "/", "\x00")
     ):
