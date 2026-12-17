@@ -413,9 +413,28 @@ class CodeDeliveryRepository:
             if current is not None:
                 return CodeSnapshotRecord.from_dto(current), False
         identity = commit_sha or ref
-        nonce = _key("git-snapshot", repository.id, identity) if deduplicate else _key(
-            "git-snapshot", repository.id, identity, uuid.uuid4().hex, created_by_id,
-        )
+        if deduplicate:
+            # 失败镜像的同身份幂等键会永久占用创建位：首次自动准备在仓库
+            # 尚空（或上游瞬时不可用）时失败后，同一 ref 的重试会撞死行
+            # 幂等键恒抛冲突，项目再也无法重建首个镜像并提交任务。按失败
+            # 代次给键加后缀——活镜像（pending/running/ready）仍按身份去重，
+            # 仅在存在失败代次时让重试使用新键。
+            failed_page = snapshots.list(DataQuery(
+                filters=(
+                    DataFilter("repository_id", "eq", repository.id),
+                    DataFilter("source_kind", "eq", "git"),
+                    DataFilter("status", "eq", "failed"),
+                    DataFilter("commit_sha" if commit_sha else "ref", "eq", identity),
+                ),
+                page_size=50,
+            ))
+            nonce = (
+                _key("git-snapshot", repository.id, identity)
+                if failed_page.total == 0
+                else _key("git-snapshot", repository.id, identity, "retry", failed_page.total)
+            )
+        else:
+            nonce = _key("git-snapshot", repository.id, identity, uuid.uuid4().hex, created_by_id)
         value = snapshots.create(CreateRecord({
             "project_id": repository.project_id, "repository_id": repository.id,
             "upload_package_id": None, "source_kind": "git", "credential_ref": "",

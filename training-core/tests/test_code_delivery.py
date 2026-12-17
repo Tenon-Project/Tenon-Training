@@ -140,6 +140,42 @@ def test_existing_repository_can_queue_git_snapshot(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.django_db(transaction=True)
+def test_failed_snapshot_does_not_block_retry_for_same_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    """首次自动准备失败后，同一 ref 的重试必须能重建镜像。
+
+    失败行占用确定性幂等键；若重试沿用同键，创建恒抛 PluginConflictError，
+    项目会永久停在「项目代码暂不可用」——仓库空仓时自动准备失败是真实路径。
+    """
+    project = F.make_project(owner_user_id=8102, pool_total='100')
+    plugin = F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
+    plugin.delegation_namespace = f'project-{project.id}'
+    monkeypatch.setattr(_service(), '_get_plugin', lambda: plugin)
+
+    repository = F.get_model('CodeRepository').objects.create(
+        project_id=project.id, created_by_id=8102,
+        url='https://github.com/example/retry-demo.git',
+        default_branch='main',
+    )
+    F.get_model('CodeSnapshot').objects.create(
+        project_id=project.id, repository_id=repository.id,
+        source_kind='git', ref='main', status='failed', commit_sha='',
+        branch='main', branch_name='', archive_format='tar.gz', created_by_id=8102,
+        error_message='target plugin call failed',
+    )
+
+    snapshot = _service().create_git_snapshot(
+        F.actor(8102),
+        repository_id=str(repository.id),
+        ref='main',
+    )
+
+    assert snapshot['status'] == 'pending'
+    assert plugin.enqueued == [
+        ('default', 'training_core.code_snapshot.materialize', {'snapshot_id': snapshot['id']}, f'code-snapshot:{snapshot["id"]}')
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
 def test_nonmember_superuser_cannot_publish_code_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     """非项目成员的系统管理员在发布阶段即被拒绝。
 
