@@ -378,8 +378,9 @@ def test_project_container_images_use_plugin_catalog_port():
 def test_container_image_catalog_route_lists_ready_images_without_project():
     """项目创建前可直接读取已发布镜像目录，且仍拒绝未知查询参数。"""
     from src.apps.container_image.models import ContainerImage
+    from src.apps.container_image.utils.registry_storage import get_registry_push_reference
 
-    owner, token = _bootstrap_super_admin(username='drf-container-catalog-standalone')
+    owner, _ = _bootstrap_super_admin(username='drf-container-catalog-standalone')
     ready = ContainerImage.objects.create(
         name='catalog-default-ready',
         repository='library/catalog-default-ready',
@@ -391,14 +392,16 @@ def test_container_image_catalog_route_lists_ready_images_without_project():
         creator=owner,
     )
     ContainerImage.objects.create(
-        name='catalog-default-failed',
-        repository='library/catalog-default-failed',
+        name='catalog-default-disabled',
+        repository='library/catalog-default-disabled',
         tag='v1',
         architecture='x86_64',
-        status='failed',
+        status='disabled',
         object_prefix=f'container-images/{uuid.uuid4()}/',
         creator=owner,
     )
+    writer, token = bootstrap_plain_user('drf-container-catalog-writer')
+    grant_permissions(writer, ('plugin.training-core.project.write',))
 
     client = Client()
     response = client.get(
@@ -409,7 +412,7 @@ def test_container_image_catalog_route_lists_ready_images_without_project():
 
     assert response.status_code == 200, response.content
     items = response.json()['data']['list']
-    assert len(items) == 1
+    assert {item['id'] for item in items} == {str(ready.id)}
     assert items[0] == {
         'id': str(ready.id),
         'name': 'catalog-default-ready',
@@ -417,7 +420,7 @@ def test_container_image_catalog_route_lists_ready_images_without_project():
         'tag': 'v1',
         'architecture': 'x86_64',
         'digest': f"sha256:{'b' * 64}",
-        'push_reference': items[0]['push_reference'],
+        'push_reference': get_registry_push_reference('library/catalog-default-ready', 'v1'),
         'source_type': 'manual',
         'source_reference': '',
         'description': '',
@@ -437,20 +440,61 @@ def test_container_image_catalog_route_lists_ready_images_without_project():
     )
     assert invalid.status_code == 400, invalid.content
 
+    invalid_architecture = client.get(
+        '/api/plugins/training-core/container-images',
+        {'architecture': 'mips'},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert invalid_architecture.status_code == 400, invalid_architecture.content
+
+    arm64 = client.get(
+        '/api/plugins/training-core/container-images',
+        {'architecture': 'arm64'},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert arm64.status_code == 200, arm64.content
+    assert arm64.json()['data']['list'] == []
+
+    for params in ({'limit': 0}, {'limit': 101}):
+        out_of_range = client.get(
+            '/api/plugins/training-core/container-images',
+            params,
+            HTTP_AUTHORIZATION=f'Bearer {token}',
+        )
+        assert out_of_range.status_code == 400, out_of_range.content
+
+    searched = client.get(
+        '/api/plugins/training-core/container-images',
+        {'search': 'catalog-default'},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert searched.status_code == 200, searched.content
+    assert [item['id'] for item in searched.json()['data']['list']] == [str(ready.id)]
+
+    no_match = client.get(
+        '/api/plugins/training-core/container-images',
+        {'search': 'no-such-image'},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert no_match.status_code == 200, no_match.content
+    assert no_match.json()['data']['list'] == []
+
 
 @pytest.mark.django_db(transaction=True)
 def test_container_image_catalog_route_requires_project_write():
-    """仅有 env.read 的用户不能读取项目创建用的镜像目录。"""
-    plain, token = bootstrap_plain_user('drf-container-catalog-plain')
-    grant_permissions(plain, ('plugin.training-core.env.read',))
+    """读权限或未登录用户不能读取项目创建用的镜像目录。"""
+    reader, reader_token = bootstrap_plain_user('drf-container-catalog-reader')
+    grant_permissions(reader, ('plugin.training-core.project.read', 'plugin.training-core.env.read'))
     client = Client()
 
-    response = client.get(
+    reader_response = client.get(
         '/api/plugins/training-core/container-images',
-        HTTP_AUTHORIZATION=f'Bearer {token}',
+        HTTP_AUTHORIZATION=f'Bearer {reader_token}',
     )
+    assert reader_response.status_code == 403, reader_response.content
 
-    assert response.status_code == 403, response.content
+    anonymous_response = client.get('/api/plugins/training-core/container-images')
+    assert anonymous_response.status_code == 401, anonymous_response.content
 
 
 @pytest.mark.django_db(transaction=True)

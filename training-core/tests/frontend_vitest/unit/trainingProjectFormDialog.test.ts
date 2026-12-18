@@ -178,4 +178,32 @@ describe('TrainingProjectFormDialog', () => {
     const state = wrapper.vm as unknown as { form: { default_image: string } }
     expect(state.form.default_image).toBe('custom/private:tag')
   })
+
+  it('reloads the image catalog from the retry action after a failure', async () => {
+    const httpClient = {
+      get: vi.fn()
+        .mockRejectedValueOnce(new Error('catalog unavailable'))
+        .mockResolvedValueOnce({
+          status: 1,
+          data: {
+            list: [{
+              repository: 'pytorch/pytorch',
+              tag: '2.0',
+              architecture: 'x86_64',
+              push_reference: 'registry.local/pytorch/pytorch:2.0',
+            }],
+          },
+        }),
+    }
+    const { wrapper } = mountHarness({ httpClient })
+    await flushPromises()
+    expect(wrapper.text()).toContain('镜像目录加载失败，可直接输入镜像引用')
+
+    await wrapper.get('[data-test="training-project-image-retry"]').trigger('click')
+    await flushPromises()
+
+    expect(httpClient.get).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).not.toContain('镜像目录加载失败，可直接输入镜像引用')
+    expect(wrapper.get('[data-test="training-project-image"]').attributes('data-items')).toContain('registry.local/pytorch/pytorch:2.0')
+  })
 })

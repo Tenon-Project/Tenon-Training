@@ -79,10 +79,11 @@ function mountHarness() {
 interface ImageOption {
   title: string
   value: string
+  props?: { subtitle: string }
 }
 
 describe('TrainingProjectFormDialog default image combobox', () => {
-  it('renders published images as combobox options and accepts a custom reference', async () => {
+  it('selects a published image without leaking its display label into default_image', async () => {
     io.get.mockResolvedValue({
       status: 1,
       data: {
@@ -104,11 +105,30 @@ describe('TrainingProjectFormDialog default image combobox', () => {
     expect(io.get).toHaveBeenCalledWith('/api/plugins/training-core/container-images?limit=100')
     expect(combobox.props('itemValue')).toBe('value')
     expect(combobox.props('returnObject')).toBe(false)
-    const options: ImageOption[] = [{ title: 'registry.local/pytorch/pytorch:2.0 · x86_64', value: 'registry.local/pytorch/pytorch:2.0' }]
+    const options: ImageOption[] = [{
+      title: 'registry.local/pytorch/pytorch:2.0',
+      value: 'registry.local/pytorch/pytorch:2.0',
+      props: { subtitle: 'x86_64' },
+    }]
     expect(combobox.props('items')).toEqual(options)
 
+    const input = wrapper.get('[data-test="training-project-image"] input')
+    await input.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    const items = Array.from(document.querySelectorAll('.v-list-item'))
+    const option = items.find(item => item.textContent?.includes('registry.local/pytorch/pytorch:2.0'))
+    expect(option).toBeTruthy()
+    ;(option as HTMLElement).click()
+    await flushPromises()
+
     const state = wrapper.vm as unknown as { form: { default_image: string } }
-    await wrapper.get('[data-test="training-project-image"] input').setValue('custom/private:tag')
+    expect(state.form.default_image).toBe('registry.local/pytorch/pytorch:2.0')
+
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(state.form.default_image).toBe('registry.local/pytorch/pytorch:2.0')
+
+    await input.setValue('custom/private:tag')
     await flushPromises()
     expect(state.form.default_image).toBe('custom/private:tag')
 

@@ -209,7 +209,7 @@ def _parse_container_image_query(request: HttpRequest) -> tuple[str, str, int]:
         max_length=32,
         allow_blank=True,
     )
-    if architecture and architecture not in {'x86_64', 'loongarch64', 'multi', 'other'}:
+    if architecture and architecture not in {'x86_64', 'arm64', 'loongarch64', 'multi', 'other'}:
         raise ValidationError('architecture 不受支持')
     limit = parse_int(request.GET.get('limit', 100), 'limit', minimum=1, maximum=100)
     return search, architecture, limit

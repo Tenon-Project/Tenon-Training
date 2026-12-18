@@ -113,6 +113,7 @@
               item-title="title"
               item-value="value"
               :return-object="false"
+              :hide-no-data="false"
               :loading="loadingImages"
               :no-data-text="t('training_core.projectForm.hints.defaultImageEmpty', '暂无已发布镜像，可直接输入镜像引用')"
               :placeholder="t('training_core.projectForm.placeholders.defaultImage')"
@@ -209,6 +210,7 @@ interface ContainerImageCatalogItem {
 interface ContainerImageOption {
   title: string
   value: string
+  props?: { subtitle: string }
 }
 
 const props = defineProps<{
@@ -279,21 +281,30 @@ watch(() => props.modelValue, (open) => {
   void loadContainerImageOptions()
 }, { immediate: true })
 
-/** 将镜像目录条目转换为自动完成选项，值使用节点实际拉取的镜像引用。 */
+/** 将镜像目录条目转换为自动完成选项，值使用节点实际拉取的镜像引用。
+ *
+ * title 必须与 value 完全一致：VCombobox 选择后会把 item.title 回填到搜索框，
+ * 用户在选中项上再按 Enter 时会把搜索框文本当成新值提交；若 title 带展示后缀，
+ * 该后缀会被写入 default_image 并最终当作 docker_image 使用。
+ */
 function toImageOption(item: ContainerImageCatalogItem): ContainerImageOption | null {
   const value = String(item.push_reference || '').trim()
     || [item.repository, item.tag].filter(Boolean).join(':')
   if (!value) return null
   const architecture = String(item.architecture || '').trim()
   return {
-    title: architecture ? `${value} · ${architecture}` : value,
+    title: value,
     value,
+    props: architecture ? { subtitle: architecture } : undefined,
   }
 }
 
 /** 加载已发布容器镜像目录；失败时保留自由输入能力。 */
 async function loadContainerImageOptions(): Promise<void> {
-  if (!httpClient) return
+  if (!httpClient) {
+    loadingImages.value = false
+    return
+  }
   const request = ++imageCatalogRequest
   loadingImages.value = true
   imageCatalogError.value = false
@@ -323,6 +334,7 @@ async function loadContainerImageOptions(): Promise<void> {
 /** 将 Vuetify 表单回调值规范化为字符串，避免 null/undefined 泄漏到 payload。 */
 function normalizeValue(value: unknown): string {
   if (value === null || value === undefined) return ''
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return ''
   return String(value)
 }
 
