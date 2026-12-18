@@ -152,4 +152,16 @@ describe('TrainingProjectFormDialog default image combobox', () => {
 
     wrapper.unmount()
   })
+
+  it('reports a load failure instead of an empty catalog when the request fails', async () => {
+    io.get.mockRejectedValue(new Error('catalog unavailable'))
+    const { wrapper } = mountHarness()
+    await flushPromises()
+
+    const combobox = wrapper.findComponent({ name: 'VCombobox' })
+    expect(combobox.props('noDataText')).toBe('镜像目录加载失败，可直接输入镜像引用')
+    expect(wrapper.text()).toContain('镜像目录加载失败，可直接输入镜像引用')
+
+    wrapper.unmount()
+  })
 })

@@ -262,9 +262,13 @@ const isValid = computed(() => {
 const displayNameError = computed(() => touched.value.name ? nameError.value : '')
 const displayQuotaError = computed(() => touched.value.pool_total_gpu_hours ? quotaError.value : '')
 const displayThresholdError = computed(() => touched.value.agent_auto_approve_threshold_gpu_hours ? thresholdError.value : '')
-const imageEmptyText = computed(() => loadingImages.value
-  ? t('training_core.common.loading', '加载中...')
-  : t('training_core.projectForm.hints.defaultImageEmpty', '暂无已发布镜像，可直接输入镜像引用'))
+const imageEmptyText = computed(() => {
+  if (loadingImages.value) return t('training_core.common.loading', '加载中...')
+  if (imageCatalogError.value || !httpClient) {
+    return t('training_core.projectForm.hints.defaultImageLoadFailed', '镜像目录加载失败，可直接输入镜像引用')
+  }
+  return t('training_core.projectForm.hints.defaultImageEmpty', '暂无已发布镜像，可直接输入镜像引用')
+})
 
 watch(() => props.modelValue, (open) => {
   if (!open) {
