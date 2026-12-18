@@ -24,7 +24,7 @@ vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   }),
 }))
 
-import TrainingProjectFormDialog from '@plugin/TrainingProjectFormDialog.vue'
+import TrainingProjectFormDialog from '../../../frontend/TrainingProjectFormDialog.vue'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())
@@ -131,6 +131,24 @@ describe('TrainingProjectFormDialog default image combobox', () => {
     await input.setValue('custom/private:tag')
     await flushPromises()
     expect(state.form.default_image).toBe('custom/private:tag')
+
+    wrapper.unmount()
+  })
+
+  it('shows a loading placeholder instead of an empty catalog while the request is pending', async () => {
+    let resolveCatalog: (value: unknown) => void = () => {}
+    io.get.mockReturnValue(new Promise(resolve => {
+      resolveCatalog = resolve
+    }))
+    const { wrapper } = mountHarness()
+    await flushPromises()
+
+    const combobox = wrapper.findComponent({ name: 'VCombobox' })
+    expect(combobox.props('noDataText')).toBe('加载中...')
+
+    resolveCatalog({ status: 1, data: { list: [] } })
+    await flushPromises()
+    expect(combobox.props('noDataText')).toBe('暂无已发布镜像，可直接输入镜像引用')
 
     wrapper.unmount()
   })

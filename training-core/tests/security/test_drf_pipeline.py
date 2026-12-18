@@ -479,6 +479,25 @@ def test_container_image_catalog_route_lists_ready_images_without_project():
     assert no_match.status_code == 200, no_match.content
     assert no_match.json()['data']['list'] == []
 
+    for index in range(2):
+        ContainerImage.objects.create(
+            name=f'catalog-extra-{index}',
+            repository=f'library/catalog-extra-{index}',
+            tag='v1',
+            architecture='x86_64',
+            digest=f"sha256:{index + 1:064x}",
+            status='ready',
+            object_prefix=f'container-images/{uuid.uuid4()}/',
+            creator=owner,
+        )
+    limited = client.get(
+        '/api/plugins/training-core/container-images',
+        {'limit': 2},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert limited.status_code == 200, limited.content
+    assert len(limited.json()['data']['list']) == 2
+
 
 @pytest.mark.django_db(transaction=True)
 def test_container_image_catalog_route_requires_project_write():
