@@ -185,6 +185,8 @@ export const trainingEndpoints = {
   envPresets: {
     containerImages: (projectId: string, params?: Record<string, QueryValue>): string =>
       `${path('projects', projectId, 'container-images')}${queryString(params)}`,
+    catalogContainerImages: (params?: Record<string, QueryValue>): string =>
+      `${path('container-images')}${queryString(params)}`,
     delete: (presetId: string): string => path('env-presets', presetId, 'delete'),
     create: (projectId: string): string => path('projects', projectId, 'env-presets', 'create'),
     createVersion: (presetId: string): string => path('env-presets', presetId, 'versions', 'create'),

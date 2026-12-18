@@ -67,15 +67,10 @@ def _dto(record: EnvPresetVersionRecord) -> EnvPresetVersionDTO:
     )
 
 
-def list_ready_container_images(
-    actor: ActorContext, project_id: str, *, search: str = '', architecture: str = '',
-    limit: int = 100, data=None,
+def _ready_container_image_rows(
+    *, search: str = '', architecture: str = '', limit: int = 100,
 ) -> list[dict[str, str]]:
-    _require_actor(actor)
-    client = _data(data)
-    if not ProjectAccessRepository(client).exists(project_id):
-        raise NotFound('项目不存在')
-    _require_member(client, actor, project_id)
+    """读取宿主只读镜像目录并投影为前端字段。"""
     from .. import _get_plugin
     plugin = _get_plugin()
     if plugin is None:
@@ -95,6 +90,32 @@ def list_ready_container_images(
         'source_reference': row.source_reference,
         'description': row.description,
     } for row in (rows or ()) if isinstance(row, ContainerImageSummary)]
+
+
+def list_ready_container_images(
+    actor: ActorContext, project_id: str, *, search: str = '', architecture: str = '',
+    limit: int = 100, data=None,
+) -> list[dict[str, str]]:
+    """列出项目成员可见的已发布容器镜像目录。"""
+    _require_actor(actor)
+    client = _data(data)
+    if not ProjectAccessRepository(client).exists(project_id):
+        raise NotFound('项目不存在')
+    _require_member(client, actor, project_id)
+    return _ready_container_image_rows(
+        search=search, architecture=architecture, limit=limit,
+    )
+
+
+def list_catalog_container_images(
+    actor: ActorContext, *, search: str = '', architecture: str = '',
+    limit: int = 100,
+) -> list[dict[str, str]]:
+    """列出已发布容器镜像目录，供尚无项目上下文的创建流程选择默认镜像。"""
+    _require_actor(actor)
+    return _ready_container_image_rows(
+        search=search, architecture=architecture, limit=limit,
+    )
 
 
 def _validate_spec_json(data, actor: ActorContext, project_id: str, kind: str, value: Optional[dict]) -> dict:
@@ -517,7 +538,8 @@ def delete_env_preset_version(
 
 __all__ = (
     'create_env_preset', 'create_env_preset_version', 'list_presets',
-    'env_preset_modify_token', 'list_ready_container_images', 'list_preset_versions',
+    'env_preset_modify_token', 'list_catalog_container_images',
+    'list_ready_container_images', 'list_preset_versions',
     'request_env_preset_version',
     'resolve_version',
     'resolve_version_for_runner', 'delete_env_preset', 'delete_env_preset_version',

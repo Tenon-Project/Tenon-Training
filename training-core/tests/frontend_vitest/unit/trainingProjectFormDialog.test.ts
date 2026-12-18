@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import TrainingProjectFormDialog from '../../../frontend/TrainingProjectFormDialog.vue'
@@ -21,6 +21,12 @@ const stubs = {
   },
   VDivider: { template: '<hr />' },
   VIcon: { props: ['icon'], template: '<i :data-icon="icon" />' },
+  VCombobox: {
+    inheritAttrs: false,
+    props: ['modelValue', 'items', 'disabled'],
+    emits: ['update:modelValue'],
+    template: '<input v-bind="$attrs" :value="modelValue" :disabled="disabled" :data-items="JSON.stringify(items || [])" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+  },
   VTextField: {
     inheritAttrs: false,
     props: ['modelValue', 'disabled', 'error', 'errorMessages'],
@@ -47,7 +53,15 @@ function defaultForm() {
   }
 }
 
-function mountHarness(options: { submitting?: boolean; submit?: ReturnType<typeof vi.fn> } = {}) {
+interface FakeHttpClient {
+  get: ReturnType<typeof vi.fn>
+}
+
+function mountHarness(options: {
+  submitting?: boolean
+  submit?: ReturnType<typeof vi.fn>
+  httpClient?: FakeHttpClient
+} = {}) {
   const submit = options.submit || vi.fn()
   const Harness = defineComponent({
     components: { TrainingProjectFormDialog },
@@ -66,7 +80,8 @@ function mountHarness(options: { submitting?: boolean; submit?: ReturnType<typeo
       />
     `,
   })
-  const wrapper = mount(Harness, { global: { stubs } })
+  const provide = options.httpClient ? { httpClient: options.httpClient } : undefined
+  const wrapper = mount(Harness, { global: { stubs, provide } })
   return { wrapper, submit }
 }
 
@@ -118,5 +133,49 @@ describe('TrainingProjectFormDialog', () => {
 
     expect(submit).not.toHaveBeenCalled()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it('lists published images as combobox options and accepts a custom reference', async () => {
+    const httpClient = {
+      get: vi.fn().mockResolvedValue({
+        status: 1,
+        data: {
+          list: [{
+            id: 'image-1',
+            name: 'pytorch',
+            repository: 'pytorch/pytorch',
+            tag: '2.0',
+            architecture: 'x86_64',
+            push_reference: 'registry.local/pytorch/pytorch:2.0',
+          }],
+        },
+      }),
+    }
+    const { wrapper } = mountHarness({ httpClient })
+    await flushPromises()
+
+    const input = wrapper.get('[data-test="training-project-image"]')
+    expect(httpClient.get).toHaveBeenCalledWith(
+      '/api/plugins/training-core/container-images?limit=100',
+      { suppressErrorToast: true },
+    )
+    expect(input.attributes('data-items')).toContain('registry.local/pytorch/pytorch:2.0')
+    expect(wrapper.find('[data-test="training-project-image-retry"]').exists()).toBe(false)
+
+    await input.setValue('custom/private:tag')
+    const state = wrapper.vm as unknown as { form: { default_image: string } }
+    expect(state.form.default_image).toBe('custom/private:tag')
+  })
+
+  it('keeps the default image input usable when the catalog fails to load', async () => {
+    const httpClient = { get: vi.fn().mockRejectedValue(new Error('catalog unavailable')) }
+    const { wrapper } = mountHarness({ httpClient })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('镜像目录加载失败，可直接输入镜像引用')
+
+    await wrapper.get('[data-test="training-project-image"]').setValue('custom/private:tag')
+    const state = wrapper.vm as unknown as { form: { default_image: string } }
+    expect(state.form.default_image).toBe('custom/private:tag')
   })
 })

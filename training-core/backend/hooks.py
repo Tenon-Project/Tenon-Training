@@ -304,6 +304,12 @@ def _r_ep_container_images(request, *a, **kw):
     from .api.envpresets import list_container_images
     return list_container_images(request, *a, **kw)
 
+@route(path="container-images", methods=["GET"], required_permission="plugin.training-core.project.write")
+def _r_ep_catalog_container_images(request):
+    """返回项目创建前可选的已发布容器镜像目录。"""
+    from .api.envpresets import list_catalog_container_images
+    return list_catalog_container_images(request)
+
 @route(path="projects/<uuid:project_id>/env-presets", methods=["GET"], required_permission="plugin.training-core.env.read")
 def _r_ep_list(request, *a, **kw):
     from .api.envpresets import list_presets

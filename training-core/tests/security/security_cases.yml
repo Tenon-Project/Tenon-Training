@@ -282,6 +282,11 @@ mappings:
     entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/api/jobs.py]
     attack_types: [validation, replay, parameter_injection]
     matrix_refs: [training_core.live_input_boundaries]
+  - test_id: plugins/training-core/tests/security/test_drf_pipeline.py
+    surfaces: [plugin, api, http]
+    entrypoints: [plugins/training-core/backend/api/envpresets.py, plugins/training-core/backend/hooks.py]
+    attack_types: [validation, forbidden, authorization]
+    matrix_refs: [training_core.live_input_boundaries]
   - test_id: plugins/training-core/tests/browser_fixtures/project_feature_roles_http.py
     surfaces: [plugin, api, http]
     entrypoints: [plugins/training-core/backend/api/projects.py, plugins/training-core/backend/api/model_registry.py]

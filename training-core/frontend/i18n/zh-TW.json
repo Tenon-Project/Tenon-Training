@@ -433,6 +433,8 @@
         "slug": "留空時由系統自動生成；建立後不建議變更。",
         "quota": "可用範圍：0 及以上，0 表示暫不分配 GPU·小時。",
         "autoApproveThreshold": "申請的 GPU·小時小於或等於閾值時可自動透過。",
+        "defaultImageEmpty": "暫無已發佈映象，可直接輸入映象引用",
+        "defaultImageLoadFailed": "映象目錄載入失敗，可直接輸入映象引用",
         "description": "可選，最多 4096 字。"
       },
       "warnings": {

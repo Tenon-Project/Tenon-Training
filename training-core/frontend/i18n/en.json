@@ -433,6 +433,8 @@
         "slug": "Leave blank to let the system generate one. Avoid changing it after creation.",
         "quota": "Allowed range is 0 and above. 0 means no GPU hours are allocated yet.",
         "autoApproveThreshold": "Requests with GPU hours less than or equal to this value can be auto-approved.",
+        "defaultImageEmpty": "No published images available; you can enter an image reference directly",
+        "defaultImageLoadFailed": "Failed to load the image catalog; you can enter an image reference directly",
         "description": "Optional, up to 4096 characters."
       },
       "warnings": {

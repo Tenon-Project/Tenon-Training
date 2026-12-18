@@ -433,6 +433,8 @@
         "slug": "留空时由系统自动生成；创建后不建议变更。",
         "quota": "可用范围：0 及以上，0 表示暂不分配 GPU·小时。",
         "autoApproveThreshold": "申请的 GPU·小时小于或等于阈值时可自动通过。",
+        "defaultImageEmpty": "暂无已发布镜像，可直接输入镜像引用",
+        "defaultImageLoadFailed": "镜像目录加载失败，可直接输入镜像引用",
         "description": "可选，最多 4096 字。"
       },
       "warnings": {

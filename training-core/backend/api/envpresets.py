@@ -191,28 +191,34 @@ def _assert_single_value_query_params(request: HttpRequest, *, allowed: set[str]
             raise ValidationError(f'{name} 只能出现一次')
 
 
+def _parse_container_image_query(request: HttpRequest) -> tuple[str, str, int]:
+    """校验镜像目录查询参数并返回 search / architecture / limit。"""
+    _assert_single_value_query_params(
+        request,
+        allowed={'search', 'architecture', 'limit'},
+    )
+    search = parse_str(
+        request.GET.get('search', ''),
+        'search',
+        max_length=100,
+        allow_blank=True,
+    )
+    architecture = parse_str(
+        request.GET.get('architecture', ''),
+        'architecture',
+        max_length=32,
+        allow_blank=True,
+    )
+    if architecture and architecture not in {'x86_64', 'loongarch64', 'multi', 'other'}:
+        raise ValidationError('architecture 不受支持')
+    limit = parse_int(request.GET.get('limit', 100), 'limit', minimum=1, maximum=100)
+    return search, architecture, limit
+
+
 def list_container_images(request: HttpRequest, project_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
-        _assert_single_value_query_params(
-            request,
-            allowed={'search', 'architecture', 'limit'},
-        )
-        search = parse_str(
-            request.GET.get('search', ''),
-            'search',
-            max_length=100,
-            allow_blank=True,
-        )
-        architecture = parse_str(
-            request.GET.get('architecture', ''),
-            'architecture',
-            max_length=32,
-            allow_blank=True,
-        )
-        if architecture and architecture not in {'x86_64', 'loongarch64', 'multi', 'other'}:
-            raise ValidationError('architecture 不受支持')
-        limit = parse_int(request.GET.get('limit', 100), 'limit', minimum=1, maximum=100)
+        search, architecture, limit = _parse_container_image_query(request)
         items = envpreset_service.list_ready_container_images(
             actor,
             str(project_id),
@@ -220,6 +226,22 @@ def list_container_images(request: HttpRequest, project_id) -> JsonResponse:
             architecture=architecture,
             limit=limit,
             data=get_context().data,
+        )
+        return H.json_response({'list': items})
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def list_catalog_container_images(request: HttpRequest) -> JsonResponse:
+    """返回项目创建前可选的已发布容器镜像目录。"""
+    try:
+        actor = H.require_actor(request)
+        search, architecture, limit = _parse_container_image_query(request)
+        items = envpreset_service.list_catalog_container_images(
+            actor,
+            search=search,
+            architecture=architecture,
+            limit=limit,
         )
         return H.json_response({'list': items})
     except TrainingCoreError as exc:
@@ -436,6 +458,7 @@ def get_wheelhouse_log_stream_ticket(request: HttpRequest, preset_id, version_id
 __all__ = (
     'list_presets',
     'list_container_images',
+    'list_catalog_container_images',
     'list_preset_versions',
     'create_preset',
     'create_preset_version',

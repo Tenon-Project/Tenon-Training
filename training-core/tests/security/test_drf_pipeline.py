@@ -31,7 +31,12 @@ import pytest
 from django.test import Client
 
 import training_core_test_factories as F
-from training_core_test_security import bootstrap_super_admin as _bootstrap_super_admin, post_json as _post_json
+from training_core_test_security import (
+    bootstrap_plain_user,
+    bootstrap_super_admin as _bootstrap_super_admin,
+    grant_permissions,
+    post_json as _post_json,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -367,6 +372,85 @@ def test_project_container_images_use_plugin_catalog_port():
         HTTP_AUTHORIZATION=f'Bearer {token}',
     )
     assert invalid.status_code == 400, invalid.content
+
+
+@pytest.mark.django_db(transaction=True)
+def test_container_image_catalog_route_lists_ready_images_without_project():
+    """项目创建前可直接读取已发布镜像目录，且仍拒绝未知查询参数。"""
+    from src.apps.container_image.models import ContainerImage
+
+    owner, token = _bootstrap_super_admin(username='drf-container-catalog-standalone')
+    ready = ContainerImage.objects.create(
+        name='catalog-default-ready',
+        repository='library/catalog-default-ready',
+        tag='v1',
+        architecture='x86_64',
+        digest=f"sha256:{'b' * 64}",
+        status='ready',
+        object_prefix=f'container-images/{uuid.uuid4()}/',
+        creator=owner,
+    )
+    ContainerImage.objects.create(
+        name='catalog-default-failed',
+        repository='library/catalog-default-failed',
+        tag='v1',
+        architecture='x86_64',
+        status='failed',
+        object_prefix=f'container-images/{uuid.uuid4()}/',
+        creator=owner,
+    )
+
+    client = Client()
+    response = client.get(
+        '/api/plugins/training-core/container-images',
+        {'architecture': 'x86_64', 'limit': 100},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+
+    assert response.status_code == 200, response.content
+    items = response.json()['data']['list']
+    assert len(items) == 1
+    assert items[0] == {
+        'id': str(ready.id),
+        'name': 'catalog-default-ready',
+        'repository': 'library/catalog-default-ready',
+        'tag': 'v1',
+        'architecture': 'x86_64',
+        'digest': f"sha256:{'b' * 64}",
+        'push_reference': items[0]['push_reference'],
+        'source_type': 'manual',
+        'source_reference': '',
+        'description': '',
+    }
+    assert items[0]['push_reference'].endswith('/library/catalog-default-ready:v1')
+
+    duplicate = client.get(
+        '/api/plugins/training-core/container-images?limit=5&limit=6',
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert duplicate.status_code == 400, duplicate.content
+
+    invalid = client.get(
+        '/api/plugins/training-core/container-images',
+        {'status': 'ready'},
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+    assert invalid.status_code == 400, invalid.content
+
+
+@pytest.mark.django_db(transaction=True)
+def test_container_image_catalog_route_requires_project_write():
+    """仅有 env.read 的用户不能读取项目创建用的镜像目录。"""
+    plain, token = bootstrap_plain_user('drf-container-catalog-plain')
+    grant_permissions(plain, ('plugin.training-core.env.read',))
+    client = Client()
+
+    response = client.get(
+        '/api/plugins/training-core/container-images',
+        HTTP_AUTHORIZATION=f'Bearer {token}',
+    )
+
+    assert response.status_code == 403, response.content
 
 
 @pytest.mark.django_db(transaction=True)

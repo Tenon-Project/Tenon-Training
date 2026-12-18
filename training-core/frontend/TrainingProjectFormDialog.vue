@@ -106,17 +106,36 @@
 
           <div class="training-project-form__field">
             <label for="training-project-image">{{ t('training_core.projectForm.fields.defaultImage', '默认镜像（可选）') }}</label>
-            <v-text-field
+            <v-combobox
               id="training-project-image"
               :model-value="form.default_image"
+              :items="imageOptions"
+              item-title="title"
+              item-value="value"
+              :return-object="false"
+              :loading="loadingImages"
+              :no-data-text="t('training_core.projectForm.hints.defaultImageEmpty', '暂无已发布镜像，可直接输入镜像引用')"
+              :placeholder="t('training_core.projectForm.placeholders.defaultImage')"
               density="comfortable"
               variant="outlined"
-              :placeholder="t('training_core.projectForm.placeholders.defaultImage')"
+              clearable
               hide-details="auto"
               :disabled="submitting"
               data-test="training-project-image"
               @update:model-value="updateField('default_image', $event)"
             />
+            <div v-if="imageCatalogError" class="training-project-form__image-error">
+              <span>{{ t('training_core.projectForm.hints.defaultImageLoadFailed', '镜像目录加载失败，可直接输入镜像引用') }}</span>
+              <v-btn
+                size="x-small"
+                variant="text"
+                :loading="loadingImages"
+                data-test="training-project-image-retry"
+                @click="loadContainerImageOptions"
+              >
+                {{ t('training_core.common.actions.retry', '重试') }}
+              </v-btn>
+            </div>
           </div>
 
           <!-- 节点组属于后端历史兼容字段；当前 Training UI 不提供节点组/集群选择能力。 -->
@@ -167,6 +186,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { useTrainingApi } from './composables/useTrainingApi.ts'
 
 interface TrainingProjectFormModel {
   name: string
@@ -176,6 +197,18 @@ interface TrainingProjectFormModel {
   default_image: string
   group_id: string
   description: string
+}
+
+interface ContainerImageCatalogItem {
+  repository?: string
+  tag?: string
+  architecture?: string
+  push_reference?: string
+}
+
+interface ContainerImageOption {
+  title: string
+  value: string
 }
 
 const props = defineProps<{
@@ -191,7 +224,12 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useTrainingI18n()
+const { apiCall, httpClient } = useTrainingApi()
 const form = computed(() => props.form)
+const imageOptions = ref<ContainerImageOption[]>([])
+const loadingImages = ref(false)
+const imageCatalogError = ref(false)
+let imageCatalogRequest = 0
 const touched = ref<Record<keyof TrainingProjectFormModel, boolean>>({
   name: false,
   slug: false,
@@ -224,7 +262,11 @@ const displayQuotaError = computed(() => touched.value.pool_total_gpu_hours ? qu
 const displayThresholdError = computed(() => touched.value.agent_auto_approve_threshold_gpu_hours ? thresholdError.value : '')
 
 watch(() => props.modelValue, (open) => {
-  if (!open) return
+  if (!open) {
+    imageCatalogRequest += 1
+    loadingImages.value = false
+    return
+  }
   touched.value = {
     name: false,
     slug: false,
@@ -234,7 +276,49 @@ watch(() => props.modelValue, (open) => {
     group_id: false,
     description: false,
   }
-})
+  void loadContainerImageOptions()
+}, { immediate: true })
+
+/** 将镜像目录条目转换为自动完成选项，值使用节点实际拉取的镜像引用。 */
+function toImageOption(item: ContainerImageCatalogItem): ContainerImageOption | null {
+  const value = String(item.push_reference || '').trim()
+    || [item.repository, item.tag].filter(Boolean).join(':')
+  if (!value) return null
+  const architecture = String(item.architecture || '').trim()
+  return {
+    title: architecture ? `${value} · ${architecture}` : value,
+    value,
+  }
+}
+
+/** 加载已发布容器镜像目录；失败时保留自由输入能力。 */
+async function loadContainerImageOptions(): Promise<void> {
+  if (!httpClient) return
+  const request = ++imageCatalogRequest
+  loadingImages.value = true
+  imageCatalogError.value = false
+  try {
+    const resp = await apiCall<{ list?: ContainerImageCatalogItem[] }>(
+      (client) => client.get<{ list?: ContainerImageCatalogItem[] }>(
+        trainingEndpoints.envPresets.catalogContainerImages({ limit: 100 }),
+      ),
+      { silent: true },
+    )
+    if (request !== imageCatalogRequest) return
+    const options = new Map<string, ContainerImageOption>()
+    for (const item of Array.isArray(resp?.list) ? resp.list : []) {
+      const option = toImageOption(item)
+      if (option && !options.has(option.value)) options.set(option.value, option)
+    }
+    imageOptions.value = [...options.values()]
+  } catch {
+    if (request !== imageCatalogRequest) return
+    imageOptions.value = []
+    imageCatalogError.value = true
+  } finally {
+    if (request === imageCatalogRequest) loadingImages.value = false
+  }
+}
 
 /** 将 Vuetify 表单回调值规范化为字符串，避免 null/undefined 泄漏到 payload。 */
 function normalizeValue(value: unknown): string {
@@ -364,6 +448,16 @@ function submit(): void {
 .training-project-form__field p {
   margin: 0;
   color: rgba(var(--v-theme-on-surface), 0.62);
+  font-size: 0.82rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.training-project-form__image-error {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: rgb(var(--v-theme-error));
   font-size: 0.82rem;
   line-height: 1.4;
   overflow-wrap: anywhere;
