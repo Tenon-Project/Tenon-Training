@@ -9444,7 +9444,9 @@ class SchedulerDataRepository:
             raise ValueError("GPU 分配反向关系没有返回分页结果")
         return tuple(GpuAllocationRecord.from_dto(record) for record in relation.records)
 
-    def cluster_capacity_snapshot(self) -> ClusterCapacityRecord:
+    def cluster_capacity_snapshot(
+        self, *, allows: Callable[[str, str], bool] | None = None,
+    ) -> ClusterCapacityRecord:
         """返回集群容量，不读取未声明的节点或 ORM 关系。"""
         total_by_vendor: dict[str, int] = {}
         free_by_vendor: dict[str, int] = {}
@@ -9452,6 +9454,8 @@ class SchedulerDataRepository:
         per_node_free: dict[str, dict[str, int]] = {}
         per_node_devices: dict[str, list[NodeCapacityDeviceRecord]] = {}
         for slot in self.list_online_gpu_capacity_slots():
+            if allows is not None and not allows(slot.node_uuid, slot.accelerator_id):
+                continue
             total_by_vendor[slot.vendor] = total_by_vendor.get(slot.vendor, 0) + 1
             node_total = per_node_total.setdefault(slot.node_uuid, {})
             node_total[slot.vendor] = node_total.get(slot.vendor, 0) + 1

@@ -1,6 +1,8 @@
 """Host-facing callbacks for the SDK V3 scheduler cycle."""
 from __future__ import annotations
 
+from .pool_scope import PoolScope, node_key, pool_scope
+
 from collections.abc import Callable, Mapping
 
 from src.plugin_sdk.workload import (
@@ -190,7 +192,8 @@ class SchedulerHostAdapterV3:
         payload: Mapping[str, object],
         constrained_nodes: tuple[str, ...],
         catalog: dict | None = None,
-    ) -> tuple[str, ...]:
+    ) -> tuple[tuple[str, ...], PoolScope | None]:
+        scope = None
         online_nodes = self._online_nodes() if catalog is None else tuple(sorted(catalog))
         pool_slug = _text(
             payload.get("default_resource_pool_slug", ""),
@@ -204,22 +207,18 @@ class SchedulerHostAdapterV3:
                 from .scheduler_preparation_v3 import JobNotDispatchableError
 
                 raise JobNotDispatchableError("项目默认资源池不可用")
-            pool_nodes = frozenset(
-                node_uuid
-                for node_uuid, _note in self._repository.list_resource_pool_nodes(pool.id)
-            )
-            online_nodes = tuple(
-                node_uuid for node_uuid in online_nodes if node_uuid in pool_nodes
-            )
+            scope = pool_scope(self._repository, pool.id)
+            pool_nodes = scope.nodes
+            online_nodes = tuple(node for node in online_nodes if node_key(node) in pool_nodes)
             if not online_nodes:
                 from .scheduler_preparation_v3 import JobNotDispatchableError
 
                 raise JobNotDispatchableError("项目默认资源池没有在线节点")
-            if set(constrained_nodes) - pool_nodes:
+            if any(node_key(node) not in pool_nodes for node in constrained_nodes):
                 from .scheduler_preparation_v3 import JobNotDispatchableError
 
                 raise JobNotDispatchableError("节点约束不属于项目默认资源池")
-        return online_nodes
+        return online_nodes, scope
 
     @staticmethod
     def _require_constrained_online(
@@ -322,11 +321,11 @@ class SchedulerHostAdapterV3:
         constrained: tuple[str, ...],
         *,
         env_spec: Mapping[str, object] | None = None,
-    ) -> tuple[tuple[str, ...], ComputePlacement | None]:
+    ) -> tuple[tuple[str, ...], ComputePlacement | None, PoolScope | None]:
         compute = self._compute_request(payload)
         catalog = self._online_catalog()
+        online, scope = self._project_online_nodes(payload, constrained, catalog)
         if compute is None:
-            online = self._project_online_nodes(payload, constrained, catalog)
             if not online:
                 # 没有任何在线节点时同样属于可恢复的等待状态（节点上线后即可派发），
                 # 不能让空 tuple 变成后续 dataclass 校验的 TypeError。
@@ -335,9 +334,8 @@ class SchedulerHostAdapterV3:
                 raise JobNotDispatchableError("当前没有在线节点可供派发")
             online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
             self._require_constrained_online(constrained, online)
-            return online, None
+            return online, None, scope
         request, model = compute
-        online = self._project_online_nodes(payload, constrained, catalog)
         online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
         self._require_constrained_online(constrained, online)
         limits = tuple(
@@ -354,7 +352,7 @@ class SchedulerHostAdapterV3:
             from .scheduler_preparation_v3 import JobNotDispatchableError
 
             raise JobNotDispatchableError("没有满足 CPU 型号与节点约束的在线节点")
-        return online, ComputePlacement(request, limits)
+        return online, ComputePlacement(request, limits), scope
 
     def resolve_job(self, job_id: str) -> AuthoritativeSingleNodeJob | None:
         payload = self._job_payload(job_id)
@@ -420,7 +418,7 @@ class SchedulerHostAdapterV3:
                 )
         env = self._env_spec(payload)
         runner_kind = payload.get("runner_kind") or env["kind"]
-        online_nodes, compute = self._placement(payload, constrained_nodes, env_spec=env)
+        online_nodes, compute, scope = self._placement(payload, constrained_nodes, env_spec=env)
         return AuthoritativeSingleNodeJob(
             job_id=resolved_job_id,
             project_id=project_id,
@@ -431,6 +429,7 @@ class SchedulerHostAdapterV3:
             gpu_vendor=gpu_vendor,
             min_gpu_memory_bytes=minimum_memory,
             online_node_uuids=online_nodes,
+            scope=scope,
             node_uuids=constrained_nodes,
             mig_profile=mig_profile,
             gpu_request_kind=gpu_request_kind,

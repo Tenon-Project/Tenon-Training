@@ -337,10 +337,12 @@ def _complete_trial_gpu_request(gpu: dict[str, object], study: HpoStudyRecord) -
         raise TrialPreparationError("project_missing", "所属项目不存在")
     pool_slug = str(project.default_resource_pool_slug or '').strip()
     options = list_gpu_device_specs(actor, project_pool_slug=pool_slug)
+    model = str(gpu.get("model") or "").strip().casefold()
     minimum_gb = gpu.get("min_memory_gb")
     candidates = [
         option for option in options
-        if not (type(minimum_gb) is int and option.memory_gb < minimum_gb)
+        if (not model or option.model.casefold() == model)
+        and not (type(minimum_gb) is int and option.memory_gb < minimum_gb)
     ]
     if not candidates:
         raise TrialPreparationError(

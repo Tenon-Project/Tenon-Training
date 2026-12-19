@@ -1,6 +1,8 @@
 """Pure SDK V3 gang scheduling preparation."""
 from __future__ import annotations
 
+from .pool_scope import PoolScope
+
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -47,6 +49,7 @@ class GangDispatchRequest:
     gpu_model: str = ""
     gpu_counts: tuple[tuple[str, int], ...] = ()
     compute: ComputePlacement | None = None
+    scope: PoolScope | None = None
 
     def __post_init__(self) -> None:
         _identity(self.entry_id, field_name="entry_id")
@@ -160,6 +163,8 @@ def prepare_gang_dispatch(
                 device = repository.get_gpu_device(allocation.gpu_device_id)
                 if device is None or device.node_uuid != plan.node_uuid:
                     raise ValueError("gang 重放设备不存在或节点不匹配")
+                if request.scope is not None and not request.scope.allows(device.node_uuid, device.accelerator_id):
+                    raise ValueError("gang 重放设备不属于项目资源池")
                 if request.gpu_model and device.model.casefold() != request.gpu_model.casefold():
                     raise ValueError("gang 重放 GPU 型号不匹配")
                 selections.append(GpuAllocationSelection(
@@ -195,6 +200,7 @@ def prepare_gang_dispatch(
     for device in devices:
         if (
             device.node_uuid not in allowed_nodes
+            or (request.scope is not None and not request.scope.allows(device.node_uuid, device.accelerator_id))
             or device.id in busy_devices
             or device.vendor.lower() != request.gpu_vendor.lower()
             or (request.gpu_model and device.model.casefold() != request.gpu_model.casefold())

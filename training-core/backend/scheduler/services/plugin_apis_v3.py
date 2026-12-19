@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from .pool_scope import pool_scope
+
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any
@@ -884,12 +886,12 @@ class SchedulerPluginApiV3:
         """返回保留 capacity-read 权限边界的集群容量。"""
 
         _capacity_actor(actor_context)
-        snapshot = self._repository.cluster_capacity_snapshot()
         # 空串表示项目未配置默认资源池，此时必须回落到全局容量：按空 slug
         # 过滤会把所有节点都排除，表单会显示「可用 GPU 0/0 / 可用 CPU 节点 0」，
         # 普通用户因此无法提交任何任务。
         if project_pool_slug or project_scoped:
-            return self._project_capacity(snapshot, project_pool_slug or "")
+            return self._project_capacity(project_pool_slug or "")
+        snapshot = self._repository.cluster_capacity_snapshot()
         node_names = {}
         visible_keys: set[str] | None = None
         if self._list_visible_nodes is not None:
@@ -943,16 +945,17 @@ class SchedulerPluginApiV3:
             return 0
         return max(0, int(self._count_nodes(node_ids)))
 
-    def _project_capacity(self, snapshot, pool_slug: str) -> ClusterCapacityDTO:
+    def _project_capacity(self, pool_slug: str) -> ClusterCapacityDTO:
         allowed = None
         if pool_slug:
             pool = self._repository.get_resource_pool_by_slug(pool_slug)
             if pool is None or not pool.enabled:
                 return ClusterCapacityDTO({}, {}, ())
-            allowed = {
-                _node_lookup_key(node_id)
-                for node_id, _ in self._repository.list_resource_pool_nodes(pool.id)
-            }
+            scope = pool_scope(self._repository, pool.id)
+            allowed = scope.nodes
+            snapshot = self._repository.cluster_capacity_snapshot(allows=scope.allows)
+        else:
+            snapshot = self._repository.cluster_capacity_snapshot()
         inventory = {_node_lookup_key(item.node_uuid): item for item in snapshot.by_node}
         nodes = ()
         if self._list_visible_nodes is not None:
@@ -1013,34 +1016,25 @@ class SchedulerPluginApiV3:
         去重摘要，不暴露节点、设备 UUID 或容量明细。
         """
         _capacity_actor(actor_context)
-        allowed = None
+        scope = None
         slug = str(pool_slug or "").strip()
         if slug:
             pool = self._repository.get_resource_pool_by_slug(slug)
             if pool is None or not pool.enabled:
                 return ()
-            allowed = {
-                _node_lookup_key(node_id)
-                for node_id, _ in self._repository.list_resource_pool_nodes(pool.id)
-            }
-        specs: list[GpuDeviceSpecDTO] = []
-        seen: set[tuple[str, str]] = set()
+            scope = pool_scope(self._repository, pool.id)
+        specs: dict[tuple[str, str], GpuDeviceSpecDTO] = {}
         for device in self._repository.list_online_gpu_devices():
-            if allowed is not None and _node_lookup_key(device.node_uuid) not in allowed:
+            if scope is not None and not scope.allows(device.node_uuid, device.accelerator_id):
                 continue
             # 与派发候选选择同口径：专用加速器栈（NPU 等）不参与 CUDA 语义。
             if not is_gpu_allocatable_backend(device.accelerator_backend):
                 continue
-            key = (device.vendor, device.model)
-            if key in seen:
-                continue
-            seen.add(key)
-            specs.append(GpuDeviceSpecDTO(
-                vendor=device.vendor,
-                model=device.model,
-                memory_gb=device.total_memory_bytes / (1024 ** 3),
-            ))
-        return tuple(sorted(specs, key=lambda item: (item.vendor.casefold(), item.model.casefold())))
+            key = (device.vendor.casefold(), device.model.casefold())
+            memory = device.total_memory_bytes / (1024 ** 3)
+            if key not in specs or specs[key].memory_gb < memory:
+                specs[key] = GpuDeviceSpecDTO(vendor=device.vendor, model=device.model, memory_gb=memory)
+        return tuple(specs[key] for key in sorted(specs))
 
     def gpu_inventory(
         self,

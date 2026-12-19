@@ -143,8 +143,7 @@ def list_gpu_device_specs(
         raw = api_project_pool_gpu_specs(payload, pool_slug=project_pool_slug or '')
     except (PermissionError, RuntimeError, ValueError) as exc:
         raise UpstreamUnavailable('GPU 设备清单暂不可用') from exc
-    options: list[GpuDeviceSpecOption] = []
-    seen: set[tuple[str, str]] = set()
+    options: dict[tuple[str, str], GpuDeviceSpecOption] = {}
     if not isinstance(raw, (tuple, list)):
         raise ValidationError('Scheduler GPU 库存返回类型无效')
     for device in raw:
@@ -156,11 +155,10 @@ def list_gpu_device_specs(
         memory = data['memory_gb']
         if not vendor or type(memory) not in {int, float} or memory < 0:
             continue
-        if (vendor, model) in seen:
-            continue
-        seen.add((vendor, model))
-        options.append(GpuDeviceSpecOption(vendor=vendor, model=model, memory_gb=float(memory)))
-    return tuple(sorted(options, key=lambda item: (item.vendor.casefold(), item.model.casefold())))
+        key = (vendor.casefold(), model.casefold())
+        if key not in options or memory > options[key].memory_gb:
+            options[key] = GpuDeviceSpecOption(vendor=vendor, model=model, memory_gb=float(memory))
+    return tuple(options[key] for key in sorted(options))
 
 
 __all__ = (

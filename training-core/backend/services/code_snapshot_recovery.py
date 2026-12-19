@@ -4,14 +4,14 @@ from src.plugin_sdk.time import system_now
 
 from .. import _get_plugin
 from ..exceptions import ValidationError
-from ..repositories.code_delivery import CodeDeliveryRepository
+from ..repositories.code_delivery import CodeDeliveryRepository, CodeSnapshotRecord
 from .code_snapshot_worker_v3 import CODE_SNAPSHOT_CLAIM_TIMEOUT, CODE_SNAPSHOT_MATERIALIZE_TASK_TYPE
 
 CODE_SNAPSHOT_RECOVERY_TASK_TYPE = 'training_core.recover_code_snapshots'
 
 
 def reconcile_code_snapshots(payload: dict[str, object] | None = None) -> dict[str, int]:
-    """恢复超过领取时限的代码快照物化任务。"""
+    """恢复超时物化任务，并补建托管仓库的首个默认分支快照。"""
     value = {} if payload is None else payload
     if type(value) is not dict or set(value) - {'limit'}:
         raise ValidationError('代码镜像恢复参数无效')
@@ -20,15 +20,11 @@ def reconcile_code_snapshots(payload: dict[str, object] | None = None) -> dict[s
         raise ValidationError('代码镜像恢复 limit 必须在 1 到 100 之间')
     plugin = _get_plugin()
     repository = CodeDeliveryRepository(plugin.ctx.data)
-    cutoff = system_now() - CODE_SNAPSHOT_CLAIM_TIMEOUT
+    now = system_now()
+    cutoff = now - CODE_SNAPSHOT_CLAIM_TIMEOUT
     result = {'claimed': 0, 'enqueued': 0, 'failed': 0}
-    for candidate in repository.stale_snapshot_candidates(cutoff=cutoff, limit=limit):
-        try:
-            current = repository.claim_snapshot_recovery(candidate, cutoff=cutoff)
-        except PluginConflictError:
-            continue
-        if current is None:
-            continue
+
+    def enqueue(current: CodeSnapshotRecord) -> None:
         result['claimed'] += 1
         try:
             plugin.host_enqueue_task('default', CODE_SNAPSHOT_MATERIALIZE_TASK_TYPE,
@@ -39,4 +35,22 @@ def reconcile_code_snapshots(payload: dict[str, object] | None = None) -> dict[s
             Log.warning(f'[training-core/code-snapshot] 恢复任务入队失败：{type(exc).__name__}')
         else:
             result['enqueued'] += 1
+
+    for candidate in repository.stale_snapshot_candidates(cutoff=cutoff, limit=limit):
+        try:
+            current = repository.claim_snapshot_recovery(candidate, cutoff=cutoff)
+        except PluginConflictError:
+            continue
+        if current is not None:
+            enqueue(current)
+
+    remaining = min(10, limit - result['claimed'])
+    if remaining:
+        for candidate in repository.failed_bootstrap_candidates(now=now, limit=remaining):
+            try:
+                current = repository.retry_first_snapshot(candidate, now=now)
+            except PluginConflictError:
+                continue
+            if current is not None:
+                enqueue(current)
     return result

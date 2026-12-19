@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .pool_scope import PoolScope
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -132,6 +134,7 @@ class AuthoritativeSingleNodeJob:
     gpu_request_kind: str = "gpu"
     gpu_model: str = ""
     compute: ComputePlacement | None = None
+    scope: PoolScope | None = None
 
     def __post_init__(self) -> None:
         _strict_identity(self.job_id, field_name="任务 job_id", max_characters=64)
@@ -222,6 +225,7 @@ class AuthoritativeSingleNodeJob:
             kind=self.gpu_request_kind,
             model=self.gpu_model,
             compute=self.compute,
+            scope=self.scope,
         )
 
 
@@ -441,6 +445,7 @@ def _validated_job(job: object, *, expected_job_id: str) -> AuthoritativeSingleN
         gpu_request_kind=job.gpu_request_kind,
         gpu_model=job.gpu_model,
         compute=job.compute,
+        scope=job.scope,
     )
     if validated.job_id != expected_job_id:
         raise ValueError("authoritative job 与 QueueEntry 不匹配")

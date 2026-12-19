@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .pool_scope import PoolScope
+
 from dataclasses import dataclass
 
 from ..compute_resources import ComputeCapacityUnavailable, ComputePlacement
@@ -60,6 +62,7 @@ class SingleNodeGpuAllocationRequest:
     kind: str = "gpu"
     model: str = ""
     compute: ComputePlacement | None = None
+    scope: PoolScope | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in ("gpu", "cpu"):
@@ -173,26 +176,36 @@ class GangQueueAllocationResult:
     already_prepared: bool
 
 
-def _eligible_gpu_allocations_by_node(
+@dataclass(frozen=True)
+class _GpuCandidates:
+    idle: dict[str, list[GpuAllocationSelection]]
+    online: int
+    max_matching_per_node: int
+
+
+def _gpu_candidates(
     repository: SchedulerDataRepository,
     *,
     request: SingleNodeGpuAllocationRequest,
-) -> dict[str, list[GpuAllocationSelection]]:
+) -> _GpuCandidates:
     busy_ids = frozenset(
         slot.id
         for slot in repository.list_online_gpu_capacity_slots()
         if slot.busy
     )
     eligible_by_node: dict[str, list[GpuAllocationSelection]] = {}
+    matching: dict[str, int] = {}
+    online = 0
     allowed_nodes = frozenset(request.online_node_uuids)
     constrained_nodes = frozenset(request.node_uuids)
     for device in repository.list_online_gpu_devices():
-        if device.id in busy_ids:
+        if request.scope is not None and not request.scope.allows(device.node_uuid, device.accelerator_id):
             continue
         if device.node_uuid not in allowed_nodes:
             continue
         if constrained_nodes and device.node_uuid not in constrained_nodes:
             continue
+        online += 1
         if device.vendor.casefold() != request.vendor.casefold():
             continue
         if request.model and device.model.casefold() != request.model.casefold():
@@ -214,6 +227,9 @@ def _eligible_gpu_allocations_by_node(
             if device.mig_enabled or device.mig_parent_id is not None:
                 continue
             mig_slice_id = ""
+        matching[device.node_uuid] = matching.get(device.node_uuid, 0) + 1
+        if device.id in busy_ids:
+            continue
         eligible_by_node.setdefault(device.node_uuid, []).append(
             GpuAllocationSelection(
                 gpu_device_id=device.id,
@@ -222,7 +238,7 @@ def _eligible_gpu_allocations_by_node(
             )
         )
 
-    return eligible_by_node
+    return _GpuCandidates(eligible_by_node, online, max(matching.values(), default=0))
 
 
 def _select_single_node_gpu_allocations(
@@ -230,53 +246,29 @@ def _select_single_node_gpu_allocations(
     *,
     request: SingleNodeGpuAllocationRequest,
 ) -> tuple[str, tuple[GpuAllocationSelection, ...]]:
-    eligible_by_node = _eligible_gpu_allocations_by_node(repository, request=request)
-    if request.compute is not None:
-        compute_nodes = request.compute.available_nodes(repository.node_compute_usage())
-        eligible_by_node = {node: devices for node, devices in eligible_by_node.items() if node in compute_nodes}
-    for node_uuid in sorted(eligible_by_node):
-        candidates = eligible_by_node[node_uuid]
-        if len(candidates) < request.count:
-            continue
-        return node_uuid, tuple(candidates[:request.count])
-
-    raise _capacity_shortage_reason(repository, request=request)
-
-
-def _capacity_shortage_reason(
-    repository: SchedulerDataRepository,
-    *,
-    request: SingleNodeGpuAllocationRequest,
-) -> GpuCapacityUnavailable:
-    """区分「没有可用池」与「池内卡被占/型号不匹配」。
-
-    两者对用户是完全不同的动作：前者要去配 GPU 资源池，后者只需等待。
-    早先统一报「没有满足请求的同节点 GPU 容量」，用户无法判断该做什么
-    （实测任务会静默停在 allocating 数十分钟，没有任何提示）。
-    """
-    try:
-        pools = repository.list_resource_pool_management_snapshots(include_disabled=False)
-    except Exception:
-        pools = ()
-    if not pools:
-        return GpuCapacityUnavailable("当前没有启用的 GPU 资源池，请先在训练设置中配置资源池", waiting_reason="没有启用的 GPU 资源池")
-    online_devices = tuple(repository.list_online_gpu_devices())
-    if not online_devices:
-        return GpuCapacityUnavailable("没有在线 GPU 设备，请检查节点与加速器驱动状态", waiting_reason="没有在线 GPU 设备")
-    busy_ids = frozenset(
-        slot.id for slot in repository.list_online_gpu_capacity_slots() if slot.busy
-    )
-    idle = [device for device in online_devices if device.id not in busy_ids]
-    if not idle:
-        return GpuCapacityUnavailable(
-            f"GPU 全部被占用（{len(online_devices)} 张均在使用），请等待资源释放",
-            waiting_reason="GPU 正在使用中，等待资源释放",
+    candidates = _gpu_candidates(repository, request=request)
+    nodes = sorted(node for node, cards in candidates.idle.items() if len(cards) >= request.count)
+    if nodes and request.compute is not None:
+        available = request.compute.available_nodes(repository.node_compute_usage())
+        nodes = [node for node in nodes if node in available]
+        if not nodes:
+            raise GpuCapacityUnavailable(
+                "可用 GPU 所在节点的 CPU 或内存不足", waiting_reason="等待 GPU 所在节点释放 CPU 或内存",
+            )
+    if nodes:
+        node = nodes[0]
+        return node, tuple(candidates.idle[node][:request.count])
+    if not candidates.online:
+        raise GpuCapacityUnavailable(
+            "没有在线 GPU 设备，请检查资源池成员和节点状态",
+            waiting_reason="没有在线 GPU 设备，请检查资源池成员和节点状态",
         )
-    return GpuCapacityUnavailable(
-        f"没有满足请求的 GPU（请求 {request.count} 张 "
-        f"{request.vendor}，当前空闲 {len(idle)} 张但型号或单节点数量不匹配）",
-        waiting_reason=f"单个节点上没有满足要求的 {request.count} 张 {request.model or request.vendor} GPU",
-    )
+    if candidates.max_matching_per_node >= request.count:
+        raise GpuCapacityUnavailable(
+            "符合要求的空闲 GPU 不足，请等待资源释放", waiting_reason="GPU 正在使用中，等待资源释放",
+        )
+    reason = f"单个节点上没有满足要求的 {request.count} 张 {request.model or request.vendor} GPU"
+    raise GpuCapacityUnavailable(reason, waiting_reason=reason)
 
 
 def reserve_gang_gpu_allocation(
@@ -303,10 +295,7 @@ def _select_gang_gpu_allocations(
     *,
     request: GangGpuAllocationRequest,
 ) -> tuple[tuple[str, tuple[GpuAllocationSelection, ...]], ...]:
-    eligible_by_node = _eligible_gpu_allocations_by_node(
-        repository,
-        request=request.allocation,
-    )
+    eligible_by_node = _gpu_candidates(repository, request=request.allocation).idle
     selected_by_node: list[tuple[str, tuple[GpuAllocationSelection, ...]]] = []
     for node_uuid in sorted(eligible_by_node):
         candidates = eligible_by_node[node_uuid]
@@ -514,6 +503,8 @@ def _replayed_gang_gpu_allocation(
             return None
         if constrained_nodes and device.node_uuid not in constrained_nodes:
             return None
+        if allocation_request.scope is not None and not allocation_request.scope.allows(device.node_uuid, device.accelerator_id):
+            return None
         if device.vendor.casefold() != allocation_request.vendor.casefold():
             return None
         if allocation_request.model and device.model.casefold() != allocation_request.model.casefold():
@@ -712,6 +703,8 @@ def _replayed_single_node_queue_selection(
         if device.node_uuid not in allowed_nodes:
             return None
         if constrained_nodes and device.node_uuid not in constrained_nodes:
+            return None
+        if request.scope is not None and not request.scope.allows(device.node_uuid, device.accelerator_id):
             return None
         if device.vendor.casefold() != request.vendor.casefold():
             return None

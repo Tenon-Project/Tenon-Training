@@ -1620,6 +1620,8 @@ security_matrix:
   - plugin.training-core.training.scheduler.capacity.read
   must_cover:
   - 项目成员只能读取项目可用节点
+  - 设备成员仅授权指定显卡，单机与多机派发、重放、容量和型号列表遵循同一资源池范围
+  - 池外空闲设备不改变排队原因，HPO 不改写指定型号，同型号显存筛选与库存顺序无关
   - 拒绝跨项目和越权指定节点
   - 拒绝重复节点及非法卡数
   - 按各节点实际卡数预估配额
@@ -1773,19 +1775,22 @@ security_matrix:
   - 正常CVAT导入消费档案继续可用
 - id: training_code.snapshot_recovery
   area: training_code
-  surface: durable pending snapshot reconciliation
+  surface: snapshot reconciliation and managed repository bootstrap
   required_permissions:
   - worker.handler
   - worker.enqueue
   must_cover:
   - 真实Redis任务丢失后原快照恢复Ready
   - 周期任务注册及单实例
-  - 只扫描超时pending和running
+  - 超时恢复只重新领取 pending 和 running
+  - 仅在托管仓库默认分支首次失败、项目有效且原创建人保留代码写权限时补建
+  - 补建按失败次数退避，达到上限后等待新分支提交，不覆盖现有快照
   - 过期running释放后实际物化器不再busy
   - 新近任务与终态不改写
   - CAS抢占防止重复恢复
   - 恢复入队在事务之外
   - 入队失败可再次恢复且不阻断其它快照
+  - 同一提交跨入口重试可恢复失败快照，已创建的有效快照不得重复入队
   - 批次有界且最旧优先
   - 拒绝未知字段与伪造身份
   - 原始快照ID内容哈希与大小保持

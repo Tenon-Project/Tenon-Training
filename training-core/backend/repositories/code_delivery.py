@@ -5,12 +5,17 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from src.plugin_sdk.data import (
     CreateRecord, DataFilter, DataQuery, DataSort, PageDTO, RecordKey, UpdateRecord,
 )
 from src.plugin_sdk.errors import PluginConflictError
+
+from .project_access import ProjectAccessRepository
+
+
+_BOOTSTRAP_RETRY_DELAYS = (timedelta(minutes=10), timedelta(hours=1), timedelta(hours=6))
 
 
 _REPOSITORY_FIELDS = (
@@ -308,6 +313,82 @@ class CodeDeliveryRepository:
         ))
         return tuple(CodeSnapshotRecord.from_dto(value) for value in page.records)
 
+    def failed_bootstrap_candidates(self, *, now: datetime, limit: int) -> tuple[CodeSnapshotRecord, ...]:
+        snapshots = self.__data.repository("CodeSnapshot")
+        filters = (
+            DataFilter("source_kind", "eq", "git"),
+            DataFilter("status", "eq", "failed"),
+            DataFilter("commit_sha", "eq", ""),
+            DataFilter("updated_at", "lte", now - _BOOTSTRAP_RETRY_DELAYS[0]),
+        )
+        ordering = (DataSort("created_at"), DataSort("id"))
+        page = snapshots.list(DataQuery(
+            filters=filters, ordering=ordering, page_size=limit, select=_SNAPSHOT_FIELDS,
+        ))
+        if page.total > limit:
+            pages = (page.total + limit - 1) // limit
+            number = 1 + int(now.timestamp() // 60) % pages
+            if number != 1:
+                page = snapshots.list(DataQuery(
+                    filters=filters, ordering=ordering, page=number, page_size=limit, select=_SNAPSHOT_FIELDS,
+                ))
+        return tuple(
+            CodeSnapshotRecord.from_dto(row) for row in page.records
+            if row.fields["repository_id"] and row.fields["idempotency_key"] == _key(
+                "git-snapshot", row.fields["repository_id"], row.fields["ref"],
+            )
+        )
+
+    def retry_first_snapshot(self, candidate: CodeSnapshotRecord, *, now: datetime) -> CodeSnapshotRecord | None:
+        if not candidate.repository_id or candidate.credential_ref or candidate.created_by_id < 1:
+            return None
+        with self.__data.transaction() as transaction:
+            repo = CodeDeliveryRepository(transaction)
+            remote = repo.repository_by_internal(candidate.repository_id)
+            if (remote is None or not remote.external_id or remote.status != "active"
+                    or remote.project_id != candidate.project_id or remote.default_branch != candidate.ref
+                    or remote.credential_ref or repo.has_prepared_or_pending_snapshot(remote)):
+                return None
+            project = transaction.repository("Project").get(
+                key=RecordKey(remote.project_id), select=("archived",),
+            )
+            if project is None or project.fields["archived"] is not False:
+                return None
+            if not ProjectAccessRepository(transaction).can_edit_code(remote.project_id, user_id=candidate.created_by_id):
+                return None
+            failures = transaction.repository("CodeSnapshot").list(DataQuery(
+                filters=(
+                    DataFilter("repository_id", "eq", remote.id),
+                    DataFilter("source_kind", "eq", "git"),
+                    DataFilter("status", "eq", "failed"),
+                    DataFilter("ref", "eq", remote.default_branch),
+                ),
+                ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                page_size=1, select=_SNAPSHOT_FIELDS,
+            ))
+            if not failures.records:
+                return None
+            latest = CodeSnapshotRecord.from_dto(failures.records[0])
+            if (latest.project_id != remote.project_id or latest.commit_sha or latest.credential_ref
+                    or latest.created_by_id != candidate.created_by_id or latest.updated_at is None):
+                return None
+            if failures.total <= len(_BOOTSTRAP_RETRY_DELAYS):
+                if now - latest.updated_at < _BOOTSTRAP_RETRY_DELAYS[failures.total - 1]:
+                    return None
+            else:
+                branch = _one(transaction.repository("CodeBranch"), (
+                    DataFilter("project_id", "eq", remote.project_id),
+                    DataFilter("repository_id", "eq", remote.public_id),
+                    DataFilter("name", "eq", remote.default_branch),
+                ), ("head_commit_sha", "synced_at"))
+                synced = _time(branch.fields["synced_at"]) if branch else None
+                if not synced or synced <= latest.updated_at or not branch.fields["head_commit_sha"]:
+                    return None
+            snapshot, created = repo.create_git_snapshot(
+                remote, ref=remote.default_branch, created_by_id=candidate.created_by_id, deduplicate=True,
+            )
+            return snapshot if created else None
+
     def claim_snapshot_recovery(self, candidate: CodeSnapshotRecord, *, cutoff: datetime) -> CodeSnapshotRecord | None:
         """校验快照版本并释放过期领取。"""
         with self.__data.transaction() as transaction:
@@ -424,7 +505,7 @@ class CodeDeliveryRepository:
                     DataFilter("repository_id", "eq", repository.id),
                     DataFilter("source_kind", "eq", "git"),
                     DataFilter("status", "eq", "failed"),
-                    DataFilter("commit_sha" if commit_sha else "ref", "eq", identity),
+                    DataFilter("ref", "eq", ref),
                 ),
                 page_size=50,
             ))
