@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import DatasetExpansionRegion from '../../../frontend/components/DatasetExpansionRegion.vue'
+import DatasetExpansionRegion from '@plugin/components/DatasetExpansionRegion.vue'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 function render() {

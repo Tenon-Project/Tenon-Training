@@ -1,5 +1,6 @@
 """Venv Runner 节点插件边界与注册测试。"""
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for
 
 import asyncio
 import importlib.util
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-PANEL_ROOT = Path(__file__).resolve().parents[6]
+PANEL_ROOT = REPOSITORY_ROOT
 
 
 def _resolve_node_repository_root() -> Path:
@@ -36,7 +37,7 @@ from utils.plugin_manager import NodePluginManager
 from src.apps.plugin.core.node_bundle_signing import NodePluginBundleSigner
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2] / "node"
+PLUGIN_ROOT = plugin_paths_for(__file__).root / "node"
 
 
 def _load_handler_module():

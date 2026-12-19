@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from 'node:fs'
-import { expect, test, type Page } from '../../../../web_develop/node_modules/@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 async function login(page: Page, role: string): Promise<void> {
   const path = process.env.TRAINING_E2E_ACCOUNTS_FILE

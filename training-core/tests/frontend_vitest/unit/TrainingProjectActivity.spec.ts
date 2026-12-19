@@ -1,11 +1,11 @@
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { defineComponent, onUnmounted, reactive } from 'vue'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import TrainingProjectDetail from '../../../frontend/TrainingProjectDetail.vue'
-import ProjectActivityTable from '../../../frontend/components/ProjectActivityTable.vue'
-import ProjectDetailHero from '../../../frontend/components/ProjectDetailHero.vue'
-import { trainingEndpoints } from '../../../frontend/composables/trainingEndpoints.ts'
-import { parseProjectJobStatusCounts } from '../../../frontend/composables/projectSummaryParsers.ts'
+import TrainingProjectDetail from '@plugin/TrainingProjectDetail.vue'
+import ProjectActivityTable from '@plugin/components/ProjectActivityTable.vue'
+import ProjectDetailHero from '@plugin/components/ProjectDetailHero.vue'
+import { trainingEndpoints } from '@plugin/composables/trainingEndpoints.ts'
+import { parseProjectJobStatusCounts } from '@plugin/composables/projectSummaryParsers.ts'
 
 const state = vi.hoisted(() => ({
   route: null as { path: string; params: { projectId: string }; query: Record<string, string> } | null,
@@ -19,7 +19,7 @@ const state = vi.hoisted(() => ({
 }))
 afterAll(async () => { await vi.dynamicImportSettled() })
 vi.mock('vue-router', () => ({ useRoute: () => state.route, useRouter: () => ({ push: state.push, replace: state.replace, beforeEach: () => () => undefined }) }))
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   trainingApiErrorStatus: () => null,
   trainingApiErrorMessage: (error: Error) => error.message,
   useTrainingApi: () => ({

@@ -55,11 +55,19 @@ def workspace_database(django_db_setup, django_db_blocker):
     }
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _prepare_workspace_models(request):
+    if any(item.path.is_relative_to(TEST_ROOT) and item.get_closest_marker("django_db") is not None
+           for item in request.session.items):
+        request.getfixturevalue("workspace_database")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_workspace_models(request, workspace_database):
+def _isolate_workspace_models(request):
     if request.node.get_closest_marker("django_db") is None:
         yield
         return
+    workspace_database = request.getfixturevalue("workspace_database")
     names = (
         "WorkspaceStorageAccountingOutbox",
         "WorkspaceStorageGovernanceTask",

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadDatasetVersions } from '../../../frontend/composables/loadDatasetVersions'
-import type { useTrainingApi } from '../../../frontend/composables/useTrainingApi'
+import { loadDatasetVersions } from '@plugin/composables/loadDatasetVersions'
+import type { useTrainingApi } from '@plugin/composables/useTrainingApi'
 
 function row(index:number) { return {id:`version-${index}`,version:`v${index}`,project_id:'p',dataset_id:'d',total_size_bytes:0,file_count:0,sample_count:null} }
 function clientCall(get:ReturnType<typeof vi.fn>):ReturnType<typeof useTrainingApi>['apiCall'] {

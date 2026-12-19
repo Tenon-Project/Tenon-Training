@@ -2,12 +2,12 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import JobArtifactsTable from '../../../frontend/components/JobArtifactsTable.vue'
-import TensorBoardSessionsPanel from '../../../frontend/TensorBoardSessionsPanel.vue'
-import DatasetImportJobsPanel from '../../../frontend/components/DatasetImportJobsPanel.vue'
-import HpoStudyDetailPanel from '../../../frontend/components/HpoStudyDetailPanel.vue'
-import TrainingJobDetail from '../../../frontend/TrainingJobDetail.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import JobArtifactsTable from '@plugin/components/JobArtifactsTable.vue'
+import TensorBoardSessionsPanel from '@plugin/TensorBoardSessionsPanel.vue'
+import DatasetImportJobsPanel from '@plugin/components/DatasetImportJobsPanel.vue'
+import HpoStudyDetailPanel from '@plugin/components/HpoStudyDetailPanel.vue'
+import TrainingJobDetail from '@plugin/TrainingJobDetail.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 function translate(key: string, params?: Record<string, string | number>): string {
   const value = key.split('.').reduce<unknown>((acc, seg) => (

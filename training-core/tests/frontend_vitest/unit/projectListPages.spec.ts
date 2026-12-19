@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadProjectPages } from '../../../frontend/composables/projectListPages.ts'
+import { loadProjectPages } from '@plugin/composables/projectListPages.ts'
 
 function page(currentPage: number, total = 201) {
   const length = Math.max(0, Math.min(200, total - (currentPage - 1) * 200))

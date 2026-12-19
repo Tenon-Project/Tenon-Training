@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import hashlib
 import subprocess
@@ -7,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 
-EXTENSION = Path(__file__).resolve().parents[2] / "extension"
+EXTENSION = plugin_paths_for(__file__).root / "extension"
 
 
 def test_vsix_builder_is_deterministic_and_contains_only_runtime_files(tmp_path):

@@ -3,7 +3,7 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import DatasetImportDialog from '../../../frontend/components/DatasetImportDialog.vue'
+import DatasetImportDialog from '@plugin/components/DatasetImportDialog.vue'
 
 const PROJECT_ID = 'project-1'
 

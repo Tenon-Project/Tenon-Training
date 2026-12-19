@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import HpoCreateDialog from '../../../frontend/components/HpoCreateDialog.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import HpoCreateDialog from '@plugin/components/HpoCreateDialog.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 const project = '90fd3c0f-a3cb-41da-b07c-25e0e06629bb'
 const experiment = '94802e79-a693-4351-9603-b4a8975eaca1'

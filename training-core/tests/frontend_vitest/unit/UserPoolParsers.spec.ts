@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseUserPoolDetail, parseUserPoolList } from '../../../frontend/composables/userPoolParsers.ts'
+import { parseUserPoolDetail, parseUserPoolList } from '@plugin/composables/userPoolParsers.ts'
 
 const item = {
   user_id: 7,

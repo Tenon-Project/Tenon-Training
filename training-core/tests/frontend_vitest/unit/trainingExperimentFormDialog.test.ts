@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingExperimentFormDialog from '../../../frontend/TrainingExperimentFormDialog.vue'
+import TrainingExperimentFormDialog from '@plugin/TrainingExperimentFormDialog.vue'
 
 const stubs = {
   VBtn: {

@@ -7,7 +7,7 @@ import {
   findCodeReadmeEntry,
   presentCodeEntry,
   tokenizeCodeLines,
-} from '../../../frontend/utils/codeSyntaxHighlight.ts'
+} from '@plugin/utils/codeSyntaxHighlight.ts'
 
 const apiCalls: string[] = []
 const shownSuccess: string[] = []
@@ -22,7 +22,7 @@ function matchResult(url: string): unknown {
   return null
 }
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   trainingApiErrorCode: () => null,
   useTrainingApi: () => ({
     apiCall: async (
@@ -47,15 +47,15 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (key: string, fallback?: string) => fallback ?? key }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingPermissions.ts', () => ({
+vi.mock('@plugin/composables/useTrainingPermissions.ts', () => ({
   useTrainingPermissions: () => ({ hasPermission: () => true }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingPluginNavigation.ts', () => ({
+vi.mock('@plugin/composables/useTrainingPluginNavigation.ts', () => ({
   useTrainingPluginNavigation: () => ({
     navigateToPluginPage: async () => true,
     resolvePluginPage: async () => ({ name: 'gitea' }),
@@ -231,7 +231,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
 
   it('automatically loads and renders README.md below the directory table and lets users inspect raw/rendered files', async () => {
     seedRepositoryWithReadme()
-    const ProjectCodeWorkspace = (await import('../../../frontend/components/ProjectCodeWorkspace.vue')).default
+    const ProjectCodeWorkspace = (await import('@plugin/components/ProjectCodeWorkspace.vue')).default
     const wrapper = mount(ProjectCodeWorkspace, {
       props: { projectId: Repository.project_id, active: true },
       global: { stubs },
@@ -264,7 +264,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
 
   it('shows historical commit banner controls when browsing an older commit and restores HEAD', async () => {
     seedRepositoryWithReadme()
-    const ProjectCodeWorkspace = (await import('../../../frontend/components/ProjectCodeWorkspace.vue')).default
+    const ProjectCodeWorkspace = (await import('@plugin/components/ProjectCodeWorkspace.vue')).default
     const wrapper = mount(ProjectCodeWorkspace, {
       props: { projectId: Repository.project_id, active: true },
       global: { stubs },
@@ -309,7 +309,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
         { name: 'Dockerfile', path: 'Dockerfile', kind: 'file', size_bytes: 60 },
       ],
     })
-    const ProjectCodeWorkspace = (await import('../../../frontend/components/ProjectCodeWorkspace.vue')).default
+    const ProjectCodeWorkspace = (await import('@plugin/components/ProjectCodeWorkspace.vue')).default
     const wrapper = mount(ProjectCodeWorkspace, {
       props: { projectId: Repository.project_id, active: true },
       global: { stubs },
@@ -355,7 +355,7 @@ describe('ProjectCodeWorkspace UI enhancements', () => {
     })
 
     interceptReadme = true
-    const ProjectCodeWorkspace = (await import('../../../frontend/components/ProjectCodeWorkspace.vue')).default
+    const ProjectCodeWorkspace = (await import('@plugin/components/ProjectCodeWorkspace.vue')).default
     const wrapper = mount(ProjectCodeWorkspace, {
       props: { projectId: Repository.project_id, active: true },
       global: { stubs },

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 import base64
 import json
@@ -8,7 +9,7 @@ import pytest
 import yaml
 
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = REPOSITORY_ROOT
 RUNTIME_PYTHON_ROOT = (
     ROOT / "src" / "plugins" / "training" / "training-workspace" / "python"
 )

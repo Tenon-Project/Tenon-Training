@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingEnvPresetList from '../../../frontend/TrainingEnvPresetList.vue'
+import TrainingEnvPresetList from '@plugin/TrainingEnvPresetList.vue'
 
 const EnvPresetVersionsStub = defineComponent({
   props: {

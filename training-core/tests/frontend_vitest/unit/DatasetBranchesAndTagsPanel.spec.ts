@@ -3,7 +3,7 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import DatasetBranchesAndTagsPanel from '../../../frontend/components/DatasetBranchesAndTagsPanel.vue'
+import DatasetBranchesAndTagsPanel from '@plugin/components/DatasetBranchesAndTagsPanel.vue'
 
 const DATASET_ID = 'dataset-1'
 const BRANCH_ID = 'branch-exp'

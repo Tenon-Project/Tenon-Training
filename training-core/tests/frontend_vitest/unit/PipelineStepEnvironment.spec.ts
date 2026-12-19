@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import PipelineStepConfigPanel from '../../../frontend/components/PipelineStepConfigPanel.vue'
-import type { PipelineStep } from '../../../frontend/types/pipeline.ts'
+import PipelineStepConfigPanel from '@plugin/components/PipelineStepConfigPanel.vue'
+import type { PipelineStep } from '@plugin/types/pipeline.ts'
 
 describe('pipeline environment selection', () => {
   it('omits a cleared optional environment reference instead of submitting null', async () => {

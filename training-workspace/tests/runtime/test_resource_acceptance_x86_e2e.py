@@ -1,7 +1,8 @@
+from src.tests.plugin_modules import plugin_paths_for
 from pathlib import Path
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 
 
 def test_x86_resource_acceptance_harness_uses_production_executors_and_scoped_cleanup():

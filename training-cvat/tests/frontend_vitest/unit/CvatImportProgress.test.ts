@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import CvatImportProgress from '../../../frontend/components/CvatImportProgress.vue'
+import CvatImportProgress from '@plugin/components/CvatImportProgress.vue'
 
 const items = [
   { title: '验证连接', description: '选择当前项目的 CVAT 连接', summary: '研发 CVAT' },

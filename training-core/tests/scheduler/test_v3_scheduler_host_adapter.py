@@ -115,7 +115,8 @@ def test_v3_host_adapter_resolves_authoritative_job_runner_and_envelope(compute)
 
 
 
-def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatch) -> None:
+@pytest.mark.parametrize("device_only", [False, True])
+def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatch, device_only) -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_host_adapter_v3 import SchedulerHostAdapterV3
 
@@ -128,9 +129,13 @@ def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatc
     monkeypatch.setattr(
         SchedulerDataRepository,
         "list_resource_pool_nodes",
-        lambda self, pool_id: (("node-a", ""),),
+        lambda self, pool_id: () if device_only else (("node-a", ""),),
     )
     payload = _job_payload()
+    monkeypatch.setattr(
+        SchedulerDataRepository, "list_resource_pool_devices",
+        lambda self, pool_id: (("node-a", "gpu-1", ""),) if device_only else (),
+    )
     payload["default_resource_pool_slug"] = "project-pool"
     plugin = SimpleNamespace(
         get_inventory_nodes=lambda: (
@@ -155,6 +160,9 @@ def test_v3_host_adapter_limits_online_nodes_to_project_resource_pool(monkeypatc
 
     assert job is not None
     assert job.online_node_uuids == ("node-a",)
+    scope = job.allocation_request().scope
+    assert scope.allows("node-a", "gpu-1")
+    assert scope.allows("node-a", "gpu-0") is not device_only
 
 
 def test_v3_host_adapter_waits_when_project_resource_pool_has_no_online_node(monkeypatch) -> None:
@@ -173,6 +181,7 @@ def test_v3_host_adapter_waits_when_project_resource_pool_has_no_online_node(mon
         "list_resource_pool_nodes",
         lambda self, pool_id: (("node-offline", ""),),
     )
+    monkeypatch.setattr(SchedulerDataRepository, "list_resource_pool_devices", lambda self, pool_id: ())
     payload = _job_payload()
     payload["default_resource_pool_slug"] = "project-pool"
     adapter = SchedulerHostAdapterV3(

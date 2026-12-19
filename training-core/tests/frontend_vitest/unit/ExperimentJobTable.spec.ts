@@ -3,8 +3,8 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import ExperimentJobTable from '../../../frontend/components/ExperimentJobTable.vue'
-import { parseExperimentJobPage } from '../../../frontend/composables/experimentDetailParsers.ts'
+import ExperimentJobTable from '@plugin/components/ExperimentJobTable.vue'
+import { parseExperimentJobPage } from '@plugin/composables/experimentDetailParsers.ts'
 
 const project = 'f0050000-0000-4000-8000-000000000001', experiment = 'f0050000-0000-4000-8000-000000000002'
 const job = parseExperimentJobPage({ list: [{ id: 'f0050000-0000-4000-8000-000000000003', project_id: project, experiment_id: experiment, state: 'failed', can_archive: true, dataset_version_ids: [], dataset_version_labels: [], entrypoint: 'LongTaskName'.repeat(20), estimated_gpu_hours: '2.00' }], maxPage: 1, currentPage: 1 }, experiment, project, 1).list[0]!

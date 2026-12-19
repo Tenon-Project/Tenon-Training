@@ -1,5 +1,6 @@
 """E60/E74/E91/E107/E120/E125/E126/E130/E131/E135/E145 后端缺口回归单元测试。"""
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ pytestmark = [pytest.mark.django_db(transaction=True)]
 
 def test_e107_venv_node_cleanup_timeout_is_600():
     plugin_json = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root.parent
         / "training-runner-venv" / "node" / "plugin.json"
     )
     data = json.loads(plugin_json.read_text(encoding="utf-8"))
@@ -49,7 +50,7 @@ def test_e135_working_dir_roundtrip_across_adapter_and_venv_spec():
     import sys
 
     venv_spec_path = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root.parent
         / "training-runner-venv" / "backend" / "services" / "venv_spec.py"
     )
     spec = importlib.util.spec_from_file_location("test_venv_spec_mod", venv_spec_path)

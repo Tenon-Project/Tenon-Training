@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import TrainingRunDetail from '../../../frontend/TrainingRunDetail.vue'
+import TrainingRunDetail from '@plugin/TrainingRunDetail.vue'
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { runId: 'run-1' }, query: {} }),

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import pytest
 
@@ -108,9 +109,7 @@ def test_v3_live_submission_adapter_accepts_every_field_the_producer_sends() -> 
 
     from backend.scheduler.services.live_events_v3 import _SUBMISSION_FIELDS
 
-    source = Path(
-        __file__,
-    ).resolve().parents[2] / 'backend' / 'services' / 'submission_v3.py'
+    source = plugin_paths_for(__file__).root / 'backend' / 'services' / 'submission_v3.py'
     text = source.read_text(encoding='utf-8')
     block = re.search(
         r'outbox_payload: dict\[str, object\] = \{(?P<body>.*?)\n        \}',

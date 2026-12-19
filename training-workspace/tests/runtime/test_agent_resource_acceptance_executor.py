@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import importlib.util
 import itertools
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 WORKSPACE_A = "123e4567-e89b-12d3-a456-426614174080"
 WORKSPACE_B = "123e4567-e89b-12d3-a456-426614174081"
 

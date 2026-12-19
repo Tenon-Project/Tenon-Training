@@ -1,8 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingPipelineEditor from '../../../frontend/TrainingPipelineEditor.vue'
-import locale from '../../../frontend/i18n/zh-CN.json'
+import TrainingPipelineEditor from '@plugin/TrainingPipelineEditor.vue'
+import locale from '@plugin/i18n/zh-CN.json'
 
 function translate(key: string): string {
   let value: unknown = locale

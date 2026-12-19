@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
-import yaml
 
 from src.apps.core.plugin_services.contracts import PluginInvocationIdentity
 from src.apps.plugin.core.manifest_v2 import normalize_api_v2_data_contract
@@ -13,19 +11,15 @@ from src.apps.plugin.core.plugin_data import PluginDataGateway
 from src.plugin_sdk.data import DataClient
 
 from test_v3_lifecycle import _create_payload
+from workspace_test_manifest import load_test_manifest
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 
-_PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-
-
 class _Gateway:
     def __init__(self, *, fail_repository: str = "") -> None:
-        manifest = yaml.safe_load(
-            (_PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
-        )
+        manifest = load_test_manifest()
         identity = PluginInvocationIdentity(
             caller_plugin_id="training-workspace",
             final_user_id=7,

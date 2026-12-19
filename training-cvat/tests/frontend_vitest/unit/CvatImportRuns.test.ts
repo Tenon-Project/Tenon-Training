@@ -1,8 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter, type Router } from 'vue-router'
-import CvatImportRuns from '../../../frontend/CvatImportRuns.vue'
-import CvatImportRunTable from '../../../frontend/components/CvatImportRunTable.vue'
+import CvatImportRuns from '@plugin/CvatImportRuns.vue'
+import CvatImportRunTable from '@plugin/components/CvatImportRunTable.vue'
 
 const vuetifyMocks = vi.hoisted(() => ({
   useDisplay: () => ({ width: { value: 1280 } }),

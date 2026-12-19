@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingAlerts from '../../../frontend/TrainingAlerts.vue'
+import TrainingAlerts from '@plugin/TrainingAlerts.vue'
 
 interface Deferred<TValue> {
   promise: Promise<TValue>

@@ -1,8 +1,8 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetFileTree from '../../../frontend/components/DatasetFileTree.vue'
-import { parseDatasetFiles } from '../../../frontend/utils/datasetFileList'
-import DatasetFileViewer from '../../../frontend/components/DatasetFileViewer.vue'
+import DatasetFileTree from '@plugin/components/DatasetFileTree.vue'
+import { parseDatasetFiles } from '@plugin/utils/datasetFileList'
+import DatasetFileViewer from '@plugin/components/DatasetFileViewer.vue'
 
 const stubs={
   VBtn:{template:'<button><slot /></button>'}, VIcon:{template:'<i />'},

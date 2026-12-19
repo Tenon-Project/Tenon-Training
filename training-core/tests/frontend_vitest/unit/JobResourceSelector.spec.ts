@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import JobResourceSelector from '../../../frontend/components/JobResourceSelector.vue'
+import JobResourceSelector from '@plugin/components/JobResourceSelector.vue'
 
 const stubs = {
   VAlert: { template: '<aside><slot /></aside>' },

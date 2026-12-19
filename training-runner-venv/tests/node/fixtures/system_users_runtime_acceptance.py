@@ -170,7 +170,7 @@ def main():
     assert os.geteuid() == 0, "root required for actual account isolation"
     assert os.environ.get("TENON_ACCEPTANCE_ROOT") == "1"
     assert sys.platform == "darwin" or os.environ.get("TENON_ACCEPTANCE_CONTAINER") == "1"
-    sys.path.insert(0, os.environ.get("TENON_ACCEPTANCE_NODE_ROOT") or str(Path(__file__).resolve().parents[7] / "node"))
+    sys.path.insert(0, os.environ.get("TENON_ACCEPTANCE_NODE_ROOT") or str(next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file()) / "node"))
     parent = "/private/var/tmp" if sys.platform == "darwin" else "/data"
     with tempfile.TemporaryDirectory(prefix="sm-native-acceptance-", dir=parent) as directory:
         root = Path(directory)

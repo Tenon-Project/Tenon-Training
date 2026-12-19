@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import CvatImportLifecycle from '../../../frontend/components/CvatImportLifecycle.vue'
+import CvatImportLifecycle from '@plugin/components/CvatImportLifecycle.vue'
 
 const run = {
   id: 'run-1',

@@ -4,8 +4,8 @@ import { createVuetify } from 'vuetify'
 import { ref, type Ref } from 'vue'
 import * as components from 'vuetify/components'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import LogTail from '../../../frontend/components/LogTail.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import LogTail from '@plugin/components/LogTail.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 const id = 'f0050000-0000-4000-8000-000000000001'
 const history = (text = '') => ({ status: 1, data: { job_id: id, stream: 'all', chunks: text ? [{ text, offset: 0, seq: 0, available: true, stream: 'stdout' }] : [] } })

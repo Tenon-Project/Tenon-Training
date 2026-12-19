@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test, type Page } from '../../../../../../web_develop/node_modules/@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 interface Account { username: string; password: string }
 

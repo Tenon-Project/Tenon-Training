@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import ast
 from datetime import datetime, timezone
@@ -1265,7 +1266,7 @@ def test_v3_preparation_imports_only_approved_local_boundaries() -> None:
     """批量准备模块不得直接导入 Host、事务、事件或 live tick。"""
 
     source_path = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / "backend"
         / "scheduler"
         / "services"

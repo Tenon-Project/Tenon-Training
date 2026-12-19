@@ -1,4 +1,5 @@
 """实际 Node Docker 传输与 Runner 脱敏的跨仓字节契约。"""
+from src.tests.plugin_modules import REPOSITORY_ROOT
 import base64
 import importlib
 from pathlib import Path
@@ -65,7 +66,7 @@ def test_rejects_shapes_outside_node_contract(result):
 
 
 def test_utf8_overlap_keeps_original_byte_offsets(monkeypatch):
-    panel_root = Path(__file__).resolve().parents[6]
+    panel_root = REPOSITORY_ROOT
     repository = panel_root / 'node'
     monkeypatch.syspath_prepend(str(repository))
     module = importlib.import_module('node_agent.services.docker')

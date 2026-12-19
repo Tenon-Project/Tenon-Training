@@ -1,13 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, reactive } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ProjectSettingsPanel from '../../../frontend/components/ProjectSettingsPanel.vue'
+import ProjectSettingsPanel from '@plugin/components/ProjectSettingsPanel.vue'
 type RouteLike = { path: string; query: Record<string, unknown> }
 type Guard = (to: RouteLike, from: RouteLike) => Promise<boolean>
 const state = vi.hoisted(() => ({ route: null as RouteLike | null, guard: null as Guard | null, leaveGuard: null as Guard | null, push: vi.fn(), applied: vi.fn(), confirm: vi.fn(), dirty: false }))
 vi.mock('vue-router', () => ({ useRoute: () => state.route, useRouter: () => ({ push: state.push, beforeEach: (guard: Guard) => { state.guard = guard; state.leaveGuard = guard; return () => { state.guard = null; state.leaveGuard = null } } }) }))
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({ useTrainingApi: () => ({ confirm: state.confirm }) }))
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ useTrainingApi: () => ({ confirm: state.confirm }) }))
 const child = (name: string) => ({ name, props: ['active', 'ready'], template: '<div />' })
 const notification = defineComponent({ name: 'ProjectNotificationPreferences', props: ['active', 'ready'], emits: ['dirty'], setup(_, { emit }) { emit('dirty', state.dirty); return () => h('div') } })
 const stubs = { VList: { template: '<div><slot /></div>' }, VListItem: { props: ['title', 'disabled'], template: '<button :disabled="disabled">{{ title }}</button>' }, VSelect: true, VDivider: true, VProgressLinear: true, ProjectResourcePoolSettings: child('ProjectResourcePoolSettings'), ProjectNotificationPreferences: notification, ProjectWebhookSettings: child('ProjectWebhookSettings'), ProjectSecretSettings: child('ProjectSecretSettings') }

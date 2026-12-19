@@ -4,10 +4,10 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import RunMetricPanel from '../../../frontend/RunMetricPanel.vue'
-import TrainingRunFilters from '../../../frontend/components/TrainingRunFilters.vue'
-import TrainingRunDetail from '../../../frontend/TrainingRunDetail.vue'
-import TrainingRunList from '../../../frontend/TrainingRunList.vue'
+import RunMetricPanel from '@plugin/RunMetricPanel.vue'
+import TrainingRunFilters from '@plugin/components/TrainingRunFilters.vue'
+import TrainingRunDetail from '@plugin/TrainingRunDetail.vue'
+import TrainingRunList from '@plugin/TrainingRunList.vue'
 
 const stubs = {
   VAlert: { template: '<aside class="alert"><slot /><slot name="append" /></aside>' },

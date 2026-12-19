@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { useJobTimeline } from '../../../frontend/composables/useJobTimeline.ts'
+import { useJobTimeline } from '@plugin/composables/useJobTimeline.ts'
 
 interface Timeline {
   timeline: { label: string }[]

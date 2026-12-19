@@ -1,5 +1,6 @@
 """训练插件对宿主非侵入式边界的回归测试。"""
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 from pathlib import Path
 
@@ -8,7 +9,7 @@ def test_host_has_no_training_plugin_domain_leak() -> None:
     """宿主反向依赖或根目录训练测试都必须阻断回归。"""
     from src.apps.plugin.core.boundary_policy import find_plugin_boundary_violations
 
-    repository_root = Path(__file__).resolve().parents[5]
+    repository_root = REPOSITORY_ROOT
     assert (repository_root / 'src' / 'apps').is_dir(), repository_root
     assert find_plugin_boundary_violations(repository_root) == ()
 
@@ -281,7 +282,7 @@ def test_live_companion_node_has_no_training_domain_leak() -> None:
     """Node 子模块存在时必须同步执行真实边界审计。"""
     from src.apps.plugin.core.boundary_policy import find_companion_plugin_boundary_violations
 
-    repository_root = Path(__file__).resolve().parents[5]
+    repository_root = REPOSITORY_ROOT
     companion_root = repository_root / 'node'
     assert (companion_root / 'node_agent').is_dir(), f'node 子模块未初始化: {companion_root}'
 

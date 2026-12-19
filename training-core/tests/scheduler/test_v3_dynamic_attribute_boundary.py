@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from pathlib import Path
 
@@ -8,7 +9,7 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
-_PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+_PLUGIN_ROOT = plugin_paths_for(__file__).root
 _V3_SOURCES = (
     _PLUGIN_ROOT / "backend" / "scheduler" / "repositories.py",
     _PLUGIN_ROOT / "backend" / "scheduler" / "rendezvous_cache.py",

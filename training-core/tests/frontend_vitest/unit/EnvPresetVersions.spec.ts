@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import EnvPresetVersions from '../../../frontend/components/EnvPresetVersions.vue'
+import EnvPresetVersions from '@plugin/components/EnvPresetVersions.vue'
 import { createRouter, createMemoryHistory } from 'vue-router'
 
 const stubs = {

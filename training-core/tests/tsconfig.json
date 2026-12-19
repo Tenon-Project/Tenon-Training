@@ -1,0 +1,18 @@
+{
+  "extends": "../../../../../web_develop/tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "paths": {
+      "@plugin/*": ["../frontend/*"],
+      "@plugin-root/*": ["../*"],
+      "@plugin-tests/*": ["./*"],
+      "@plugin-sdk": ["../../../../../web_develop/src/shared/plugin-sdk/plugin-sdk.ts"],
+      "@plugin-test-paths": ["../../../../../web_develop/scripts/plugin-paths.mjs"],
+      "@host/*": ["../../../../../web_develop/*"],
+      "@/*": ["../../../../../web_develop/src/*"],
+      "@playwright/test": ["../../../../../web_develop/node_modules/@playwright/test"],
+      "*": ["../../../../../web_develop/node_modules/*"]
+    }
+  },
+  "include": ["**/*.ts"]
+}

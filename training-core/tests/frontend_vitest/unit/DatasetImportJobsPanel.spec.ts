@@ -3,7 +3,7 @@ import { defineComponent, h, ref } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import DatasetImportJobsPanel from '../../../frontend/components/DatasetImportJobsPanel.vue'
+import DatasetImportJobsPanel from '@plugin/components/DatasetImportJobsPanel.vue'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

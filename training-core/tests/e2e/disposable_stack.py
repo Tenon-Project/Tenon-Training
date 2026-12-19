@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import mldsa, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())
 OWNER_LABEL = 'tenon.training.acceptance'
 IMAGES = {
     'postgres': 'docker.1ms.run/library/postgres:16-alpine',

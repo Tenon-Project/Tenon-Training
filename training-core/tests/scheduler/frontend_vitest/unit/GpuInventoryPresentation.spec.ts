@@ -1,6 +1,6 @@
 import { createApp } from 'vue'
 import { describe, expect, it } from 'vitest'
-import { useGpuInventoryPresentation } from '../../../../frontend/composables/useGpuInventoryPresentation'
+import { useGpuInventoryPresentation } from '@plugin/composables/useGpuInventoryPresentation'
 
 describe('GPU memory presentation', () => {
   it('preserves fractional memory instead of rounding available capacity upward', () => {

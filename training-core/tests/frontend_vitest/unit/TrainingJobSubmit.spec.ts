@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import TrainingJobSubmit from '../../../frontend/TrainingJobSubmit.vue'
+import TrainingJobSubmit from '@plugin/TrainingJobSubmit.vue'
 
 const Select = defineComponent({
   props: ['modelValue', 'items', 'label'],

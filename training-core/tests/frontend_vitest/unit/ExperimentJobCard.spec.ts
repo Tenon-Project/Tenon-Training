@@ -2,8 +2,8 @@ import { mount } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { describe, expect, it } from 'vitest'
-import ExperimentJobCard from '../../../frontend/components/ExperimentJobCard.vue'
-import { parseExperimentJobPage } from '../../../frontend/composables/experimentDetailParsers.ts'
+import ExperimentJobCard from '@plugin/components/ExperimentJobCard.vue'
+import { parseExperimentJobPage } from '@plugin/composables/experimentDetailParsers.ts'
 
 const project = 'f0050000-0000-4000-8000-000000000001', experiment = 'f0050000-0000-4000-8000-000000000002'
 const job = parseExperimentJobPage({ list: [{ id: 'f0050000-0000-4000-8000-000000000003', project_id: project, experiment_id: experiment, state: 'failed', can_archive: false, dataset_version_ids: [], dataset_version_labels: [] }], maxPage: 1, currentPage: 1 }, experiment, project, 1).list[0]!

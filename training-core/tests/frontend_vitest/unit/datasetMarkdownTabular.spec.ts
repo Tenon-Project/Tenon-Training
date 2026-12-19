@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { isSafeMarkdownHref, parseDatasetMarkdown, parseInlineMarkdown } from '../../../frontend/utils/datasetMarkdown.ts'
-import { detectTabularKind, parseDatasetTabularPreview } from '../../../frontend/utils/datasetTabular.ts'
-import { findReadmeEntry, presentDatasetFile } from '../../../frontend/utils/datasetFileIcons.ts'
+import { isSafeMarkdownHref, parseDatasetMarkdown, parseInlineMarkdown } from '@plugin/utils/datasetMarkdown.ts'
+import { detectTabularKind, parseDatasetTabularPreview } from '@plugin/utils/datasetTabular.ts'
+import { findReadmeEntry, presentDatasetFile } from '@plugin/utils/datasetFileIcons.ts'
 
 describe('Dataset Markdown & Frontmatter parser', () => {
   it('extracts Hugging Face YAML frontmatter tags and renders headings/lists/tables/code', () => {

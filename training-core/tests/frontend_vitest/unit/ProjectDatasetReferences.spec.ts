@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadProjectDatasetReferences } from '../../../frontend/composables/loadProjectDatasetReferences'
-import type { useTrainingApi } from '../../../frontend/composables/useTrainingApi'
+import { loadProjectDatasetReferences } from '@plugin/composables/loadProjectDatasetReferences'
+import type { useTrainingApi } from '@plugin/composables/useTrainingApi'
 
 function api(get:ReturnType<typeof vi.fn>):ReturnType<typeof useTrainingApi>['apiCall'] {
   return async fn=>fn({get,post:vi.fn(),put:vi.fn(),delete:vi.fn()})

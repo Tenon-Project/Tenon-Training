@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { computed, defineComponent, h, inject, provide, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import EnvPresetEditDialog from '../../../frontend/components/EnvPresetEditDialog.vue'
+import EnvPresetEditDialog from '@plugin/components/EnvPresetEditDialog.vue'
 
 interface ToggleContext {
   value: ReturnType<typeof computed>

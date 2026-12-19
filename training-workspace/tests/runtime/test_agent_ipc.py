@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import asyncio
 import json
@@ -620,7 +621,7 @@ async def test_runtime_ipc_rejects_wrong_peer_uid_and_unsafe_root(ipc_root):
 
 def test_runtime_ipc_source_never_listens_on_tcp():
     source = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / "python"
         / "workspace_runtime_agent"
         / "ipc.py"
@@ -656,7 +657,7 @@ async def test_runtime_ipc_startup_reconcile_removes_stale_socket_epoch(ipc_root
 
 def test_registered_extension_channel_has_no_idle_read_timeout():
     source = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / "python"
         / "workspace_runtime_agent"
         / "ipc.py"

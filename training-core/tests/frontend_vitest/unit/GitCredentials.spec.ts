@@ -30,7 +30,7 @@ vi.mock('vue-router', async () => {
   }
 })
 
-import GitCredentials from '../../../frontend/GitCredentials.vue'
+import GitCredentials from '@plugin/GitCredentials.vue'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import TensorBoardSessionsPanel from '../../../frontend/TensorBoardSessionsPanel.vue'
+import TensorBoardSessionsPanel from '@plugin/TensorBoardSessionsPanel.vue'
 
 const stubs = Object.fromEntries(
   'VAlert VBtn VCard VCardActions VCardText VCardTitle VChip VDialog VList VListItem VListItemSubtitle VListItemTitle VProgressLinear VSpacer VTextField'

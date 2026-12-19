@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import CvatConnectionTable from '../../../frontend/components/CvatConnectionTable.vue'
-import type { CvatConnectionSummary } from '../../../frontend/cvatConnectionTypes.ts'
+import CvatConnectionTable from '@plugin/components/CvatConnectionTable.vue'
+import type { CvatConnectionSummary } from '@plugin/cvatConnectionTypes.ts'
 
 const connection: CvatConnectionSummary = {
   id: '35ef7458-83b4-46e8-9cf3-576b5457789b', name: '研发数据源',

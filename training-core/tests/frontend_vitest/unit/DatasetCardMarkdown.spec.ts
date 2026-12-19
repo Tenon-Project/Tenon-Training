@@ -3,7 +3,7 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import DatasetCardMarkdown from '../../../frontend/components/DatasetCardMarkdown.vue'
+import DatasetCardMarkdown from '@plugin/components/DatasetCardMarkdown.vue'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

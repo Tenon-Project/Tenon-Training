@@ -29,7 +29,7 @@ function matchResult(url: string): unknown {
   return null
 }
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => {
+vi.mock('@plugin/composables/useTrainingApi.ts', () => {
   const apiCall = async (
     run: (client: { get: (url: string, options?: unknown) => Promise<unknown> }) => Promise<unknown>,
   ) => {
@@ -68,15 +68,15 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', () => {
   }
 })
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (key: string, fallback?: string) => fallback ?? key }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingPermissions.ts', () => ({
+vi.mock('@plugin/composables/useTrainingPermissions.ts', () => ({
   useTrainingPermissions: () => ({ hasPermission: () => true }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingPluginNavigation.ts', () => ({
+vi.mock('@plugin/composables/useTrainingPluginNavigation.ts', () => ({
   useTrainingPluginNavigation: () => ({
     navigateToPluginPage: async () => true,
     resolvePluginPage: async () => ({ name: 'gitea' }),
@@ -156,7 +156,7 @@ const stubs = {
 }
 
 async function mountWorkspace() {
-  const ProjectCodeWorkspace = (await import('../../../frontend/components/ProjectCodeWorkspace.vue')).default
+  const ProjectCodeWorkspace = (await import('@plugin/components/ProjectCodeWorkspace.vue')).default
   return mount(ProjectCodeWorkspace, {
     props: { projectId: Repository.project_id, active: true },
     global: { stubs },

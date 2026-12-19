@@ -3,8 +3,8 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import ProjectOverviewActivityActions from '../../../frontend/components/ProjectOverviewActivityActions.vue'
-import zh from '../../../frontend/i18n/zh-CN.json'
+import ProjectOverviewActivityActions from '@plugin/components/ProjectOverviewActivityActions.vue'
+import zh from '@plugin/i18n/zh-CN.json'
 beforeEach(() => { vi.stubGlobal('visualViewport', undefined) })
 afterEach(() => { vi.unstubAllGlobals() })
 

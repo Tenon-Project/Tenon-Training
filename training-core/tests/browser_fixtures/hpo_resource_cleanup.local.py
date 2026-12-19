@@ -2,7 +2,7 @@
 import json
 import sqlite3
 from pathlib import Path
-c=sqlite3.connect(Path(__file__).resolve().parents[6]/'db.sqlite3')
+c=sqlite3.connect(next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())/'db.sqlite3')
 identifier='28ec517c8262450e904dc96ecc255525'
 canonical='28ec517c-8262-450e-904d-c96ecc255525'
 name='UI验收-P15-执行引用-1014'

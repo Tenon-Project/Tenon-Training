@@ -4,7 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { describe, expect, it, vi } from 'vitest'
-import CvatImportRuns from '../../../frontend/CvatImportRuns.vue'
+import CvatImportRuns from '@plugin/CvatImportRuns.vue'
 
 describe('CVAT临时详情的真实Vuetify路由行为', () => {
   it('写入run query不会自动关闭抽屉，浏览器历史仍能关闭和恢复', async () => {

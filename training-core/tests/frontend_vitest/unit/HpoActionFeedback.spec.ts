@@ -1,9 +1,9 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import HpoStudyDetailPanel from '../../../frontend/components/HpoStudyDetailPanel.vue'
-import { trainingApiErrorCode } from '../../../frontend/composables/useTrainingApi'
-import type { HpoStudy } from '../../../frontend/types/hpo'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import HpoStudyDetailPanel from '@plugin/components/HpoStudyDetailPanel.vue'
+import { trainingApiErrorCode } from '@plugin/composables/useTrainingApi'
+import type { HpoStudy } from '@plugin/types/hpo'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 const study: HpoStudy = { id: 'one', project_id: 'project', experiment_id: 'experiment', name: 'learning rate', state: 'draft', strategy: 'random', objective_metric: 'loss', direction: 'minimize', max_trials: 10, max_concurrent_trials: 1, search_space: {}, job_template: {}, asha_num_rungs: 3, asha_divisor: 4, asha_rung_interval: 100 }
 

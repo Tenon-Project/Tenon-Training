@@ -3,8 +3,8 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import PipelineRowActions from '../../../frontend/components/PipelineRowActions.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import PipelineRowActions from '@plugin/components/PipelineRowActions.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

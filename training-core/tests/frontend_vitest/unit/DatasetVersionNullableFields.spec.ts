@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadDatasetVersions } from '../../../frontend/composables/loadDatasetVersions.ts'
+import { loadDatasetVersions } from '@plugin/composables/loadDatasetVersions.ts'
 
 const PROJECT_ID = 'd6687e3d-2da4-452e-a793-8ded00ba0913'
 const DATASET_ID = '67923c9c-ffe2-4a81-bd31-ed567976e707'

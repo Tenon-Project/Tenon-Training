@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 import json
 import re
@@ -11,7 +12,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 def test_training_cvat_security_matrix_covers_release_blockers():
     from scripts.generate_security_matrix import security_matrix
 
-    entries = [item for item in security_matrix(PLUGIN_ROOT.parents[3]) if str(item['id']).startswith('training_cvat.')]
+    entries = [item for item in security_matrix(REPOSITORY_ROOT) if str(item['id']).startswith('training_cvat.')]
     assert entries
     coverage = ' '.join(str(value) for item in entries for value in item['must_cover'])
     for requirement in ('IDOR', 'SSRF', 'Secret', '归档', '幂等', '取消', '模板'):

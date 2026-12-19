@@ -1,6 +1,7 @@
 """训练核心测试夹具不得污染主仓测试包的导入路径。"""
 
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 import os
 from pathlib import Path
@@ -8,7 +9,6 @@ import subprocess
 import sys
 
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[5]
 
 
 def test_plugin_test_paths_do_not_shadow_root_test_package() -> None:

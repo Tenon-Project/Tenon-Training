@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import CvatImportDetail from '../../../frontend/CvatImportDetail.vue'
+import CvatImportDetail from '@plugin/CvatImportDetail.vue'
 
 const routerMocks = vi.hoisted(() => ({
   replace: vi.fn(),

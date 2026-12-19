@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, onMounted, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetResourceExplorer from '../../../frontend/DatasetResourceExplorer.vue'
+import DatasetResourceExplorer from '@plugin/DatasetResourceExplorer.vue'
 
 const project = '90fd3c0f-a3cb-41da-b07c-25e0e06629bb'
 const dataset = '94802e79-a693-4351-9603-b4a8975eaca1'

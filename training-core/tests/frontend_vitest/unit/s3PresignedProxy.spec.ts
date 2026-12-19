@@ -5,7 +5,7 @@ import {
   proxyPresignedTarget,
   sanitizePresignedHeaders,
   signedHeaderNames,
-} from '../../../frontend/composables/s3PresignedProxy.ts'
+} from '@plugin/composables/s3PresignedProxy.ts'
 
 const SIGNED_URL =
   'http://192.168.1.21:29000/file-distribution/plugin/training-core/code-uploads/p1/u1/source.zip'

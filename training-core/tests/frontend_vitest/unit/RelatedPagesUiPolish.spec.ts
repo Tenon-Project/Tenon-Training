@@ -17,11 +17,11 @@ vi.mock('vue-router', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (_key: string, fallback?: string) => fallback ?? _key }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   useTrainingApi: () => ({
     apiCall: async () => null,
     confirm: async () => true,
@@ -32,7 +32,7 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/composables/useEnvPresetCatalog.ts', () => ({
+vi.mock('@plugin/composables/useEnvPresetCatalog.ts', () => ({
   useEnvPresetCatalog: () => ({
     presets: ref([]),
     loading: ref(false),
@@ -45,28 +45,28 @@ vi.mock('../../../frontend/composables/useEnvPresetCatalog.ts', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/composables/useEnvPresetNavigation.ts', () => ({
+vi.mock('@plugin/composables/useEnvPresetNavigation.ts', () => ({
   queryPage: () => 1,
   useEnvPresetNavigation: () => ({
     selectPreset: vi.fn(),
   }),
 }))
 
-vi.mock('../../../frontend/composables/useEnvPresetDelete.ts', () => ({
+vi.mock('@plugin/composables/useEnvPresetDelete.ts', () => ({
   useEnvPresetDelete: () => ({
     deletingPresetId: ref(''),
     onDeletePreset: vi.fn(),
   }),
 }))
 
-import ArtifactOutputsEditor from '../../../frontend/components/ArtifactOutputsEditor.vue'
-import ExperimentDetailHeader from '../../../frontend/components/ExperimentDetailHeader.vue'
-import JobSubmitSummary from '../../../frontend/components/JobSubmitSummary.vue'
-import KeyValueEditor from '../../../frontend/components/KeyValueEditor.vue'
-import ProjectActivityTable from '../../../frontend/components/ProjectActivityTable.vue'
-import ProjectDetailHero from '../../../frontend/components/ProjectDetailHero.vue'
-import TrainingEnvPresetList from '../../../frontend/TrainingEnvPresetList.vue'
-import { parseExperimentDetail } from '../../../frontend/composables/experimentDetailParsers.ts'
+import ArtifactOutputsEditor from '@plugin/components/ArtifactOutputsEditor.vue'
+import ExperimentDetailHeader from '@plugin/components/ExperimentDetailHeader.vue'
+import JobSubmitSummary from '@plugin/components/JobSubmitSummary.vue'
+import KeyValueEditor from '@plugin/components/KeyValueEditor.vue'
+import ProjectActivityTable from '@plugin/components/ProjectActivityTable.vue'
+import ProjectDetailHero from '@plugin/components/ProjectDetailHero.vue'
+import TrainingEnvPresetList from '@plugin/TrainingEnvPresetList.vue'
+import { parseExperimentDetail } from '@plugin/composables/experimentDetailParsers.ts'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

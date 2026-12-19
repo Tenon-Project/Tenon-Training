@@ -156,17 +156,29 @@ def test_failed_snapshot_does_not_block_retry_for_same_ref(monkeypatch: pytest.M
         url='https://github.com/example/retry-demo.git',
         default_branch='main',
     )
-    F.get_model('CodeSnapshot').objects.create(
-        project_id=project.id, repository_id=repository.id,
-        source_kind='git', ref='main', status='failed', commit_sha='',
-        branch='main', branch_name='', archive_format='tar.gz', created_by_id=8102,
-        error_message='target plugin call failed',
-    )
+    repo = _service()._repository()
+    record = repo.repository(str(repository.id))
+    for ref in ('a' * 40, 'main'):
+        failed, created = repo.create_git_snapshot(
+            record, ref=ref, created_by_id=8102, deduplicate=True,
+        )
+        assert created
+        repo.mark_snapshot_enqueue_failed(failed.id, error='target plugin call failed')
+        if ref != 'main':
+            retry, created = repo.create_git_snapshot(
+                record, ref=ref, commit_sha=ref, created_by_id=8102, deduplicate=True,
+            )
+            assert created and retry.id != failed.id and retry.status == 'pending'
+            reused, created = repo.create_git_snapshot(
+                record, ref=ref, commit_sha=ref, created_by_id=8102, deduplicate=True,
+            )
+            assert not created and reused.id == retry.id
 
     snapshot = _service().create_git_snapshot(
         F.actor(8102),
         repository_id=str(repository.id),
         ref='main',
+        recover_pending=True,
     )
 
     assert snapshot['status'] == 'pending'

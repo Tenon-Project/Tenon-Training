@@ -7,15 +7,12 @@ import pytest
 
 from src.plugin_sdk.data import CreateRecord, RecordKey
 from src.plugin_sdk.testing import FakeHost
+from workspace_test_manifest import load_test_manifest
 
 
 def _host() -> FakeHost:
-    from pathlib import Path
-
-    import yaml
-
     host = FakeHost(plugin_id="training-workspace")
-    models = yaml.safe_load((Path(__file__).resolve().parents[1] / 'plugin.yaml').read_text())['database_models']
+    models = load_test_manifest()['database_models']
     for model in models:
         if model['name'] not in {'Workspace', 'WorkspaceCapabilityGrant', 'WorkspaceOperation', 'WorkspaceRuntimeBinding', 'WorkspaceCodeAccessPolicy', 'WorkspaceReservation'}:
             continue

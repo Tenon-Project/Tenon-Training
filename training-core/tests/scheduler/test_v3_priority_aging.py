@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
@@ -910,7 +911,7 @@ def test_v3_priority_aging_service_source_has_no_runtime_boundary_escape() -> No
     from pathlib import Path
 
     source = (
-        Path(__file__).resolve().parents[2] / "backend" / "scheduler" / "services" / "priority_aging_v3.py"
+        plugin_paths_for(__file__).root / "backend" / "scheduler" / "services" / "priority_aging_v3.py"
     ).read_text(encoding="utf-8")
     forbidden = (
         "get_context(",

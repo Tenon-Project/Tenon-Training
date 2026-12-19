@@ -4,7 +4,7 @@
 // 且项目名等数据不渲染。详情页 tabs 在错误态仍渲染（禁用态），故不以其缺席作判据。
 // API 抽样：非成员直调项目资源接口（绕过 UI 层）必须 403 且响应体不泄露
 // 项目名/数据集名（后端 IDORError 契约，前端只是其呈现面）。
-import { expect } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { expect } from '@playwright/test'
 import { test } from './support/pointResult'
 import { loginAs } from './support/login'
 import { ensureProjectUrl, projectName } from './support/projects'

@@ -86,7 +86,7 @@
                       <v-col cols="12" md="4"><v-text-field v-model="filter.key" :label="t('training_core.runSearch.filterKey', '键名')" density="compact" variant="outlined" hide-details /></v-col>
                       <v-col cols="12" md="3"><v-select v-model="filter.operator" :items="comparisonOperatorItems" :label="t('training_core.runSearch.operator', '操作符')" density="compact" variant="outlined" hide-details /></v-col>
                       <v-col cols="10" md="4"><v-text-field v-model="filter.value" :label="t('training_core.runSearch.filterValue', '值')" density="compact" variant="outlined" hide-details /></v-col>
-                      <v-col cols="2" md="1"><v-btn icon="mdi-delete" variant="text" size="small" @click="removeFilter('params', filter.id)" /></v-col>
+                      <v-col cols="2" md="1"><v-btn icon="mdi-delete" color="error" variant="text" size="small" :title="t('training_core.common.actions.delete')" :aria-label="t('training_core.common.actions.delete')" @click="removeFilter('params', filter.id)" /></v-col>
                     </v-row>
                     <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addFilter('params')">{{ t('training_core.runSearch.addFilter', '添加过滤条件') }}</v-btn>
                   </v-expansion-panel-text>
@@ -100,7 +100,7 @@
                       <v-col cols="12" md="3"><v-select v-model="filter.operator" :items="metricOperatorItems" :label="t('training_core.runSearch.operator', '操作符')" density="compact" variant="outlined" hide-details /></v-col>
                       <v-col cols="12" md="2"><v-select v-model="filter.aggregation" :items="aggregationItems" :label="t('training_core.runSearch.aggregation', '聚合')" density="compact" variant="outlined" hide-details /></v-col>
                       <v-col cols="10" md="3"><v-text-field v-model="filter.value" :label="t('training_core.runSearch.filterValue', '值')" density="compact" variant="outlined" hide-details /></v-col>
-                      <v-col cols="2" md="1"><v-btn icon="mdi-delete" variant="text" size="small" @click="removeFilter('metrics', filter.id)" /></v-col>
+                      <v-col cols="2" md="1"><v-btn icon="mdi-delete" color="error" variant="text" size="small" :title="t('training_core.common.actions.delete')" :aria-label="t('training_core.common.actions.delete')" @click="removeFilter('metrics', filter.id)" /></v-col>
                     </v-row>
                     <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addFilter('metrics')">{{ t('training_core.runSearch.addFilter', '添加过滤条件') }}</v-btn>
                   </v-expansion-panel-text>
@@ -113,7 +113,7 @@
                       <v-col cols="12" md="4"><v-text-field v-model="filter.key" :label="t('training_core.runSearch.filterKey', '键名')" density="compact" variant="outlined" hide-details /></v-col>
                       <v-col cols="12" md="3"><v-select v-model="filter.operator" :items="tagOperatorItems" :label="t('training_core.runSearch.operator', '操作符')" density="compact" variant="outlined" hide-details /></v-col>
                       <v-col cols="10" md="4"><v-text-field v-model="filter.value" :label="t('training_core.runSearch.filterValue', '值')" density="compact" variant="outlined" hide-details /></v-col>
-                      <v-col cols="2" md="1"><v-btn icon="mdi-delete" variant="text" size="small" @click="removeFilter('tags', filter.id)" /></v-col>
+                      <v-col cols="2" md="1"><v-btn icon="mdi-delete" color="error" variant="text" size="small" :title="t('training_core.common.actions.delete')" :aria-label="t('training_core.common.actions.delete')" @click="removeFilter('tags', filter.id)" /></v-col>
                     </v-row>
                     <v-btn size="small" variant="text" prepend-icon="mdi-plus" @click="addFilter('tags')">{{ t('training_core.runSearch.addFilter', '添加过滤条件') }}</v-btn>
                     <div class="text-caption text-medium-emphasis mt-1">{{ t('training_core.runSearch.likeHint', 'like 仅支持 * 和 ? 通配符，不执行原始正则') }}</div>
@@ -356,7 +356,7 @@
               <v-list-item-title>{{ view.name }}</v-list-item-title>
               <v-list-item-subtitle>{{ viewSummary(view) }}</v-list-item-subtitle>
               <template #append>
-                <v-btn icon="mdi-delete" variant="text" size="small" @click.stop="deleteView(view)" />
+                <v-btn icon="mdi-delete" color="error" variant="text" size="small" :title="t('training_core.common.actions.delete')" :aria-label="t('training_core.common.actions.delete')" @click.stop="deleteView(view)" />
               </template>
             </v-list-item>
             <v-list-item v-if="!savedViews.length">
@@ -493,7 +493,7 @@
               <v-list-item-subtitle>{{ set.run_ids.length }} {{ t('training_core.runSearch.runs', '条') }}</v-list-item-subtitle>
               <template #append>
                 <v-btn icon="mdi-content-save-edit" variant="text" size="small" :disabled="selectedRunIds.length < 2" @click.stop="updateComparisonSet(set)" />
-                <v-btn icon="mdi-delete" variant="text" size="small" @click.stop="deleteComparisonSet(set)" />
+                <v-btn icon="mdi-delete" color="error" variant="text" size="small" :title="t('training_core.common.actions.delete')" :aria-label="t('training_core.common.actions.delete')" @click.stop="deleteComparisonSet(set)" />
               </template>
             </v-list-item>
             <v-list-item v-if="!comparisonSets.length">

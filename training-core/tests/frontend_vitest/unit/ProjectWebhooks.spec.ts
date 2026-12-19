@@ -1,12 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ProjectWebhookActions from '../../../frontend/components/ProjectWebhookActions.vue'
-import ProjectWebhookDetailPanel from '../../../frontend/components/ProjectWebhookDetailPanel.vue'
-import ProjectWebhookSettings from '../../../frontend/components/ProjectWebhookSettings.vue'
+import ProjectWebhookActions from '@plugin/components/ProjectWebhookActions.vue'
+import ProjectWebhookDetailPanel from '@plugin/components/ProjectWebhookDetailPanel.vue'
+import ProjectWebhookSettings from '@plugin/components/ProjectWebhookSettings.vue'
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
 vi.mock('vuetify', () => ({ useDisplay: () => ({ width: { value: 390 } }) }))
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: () => null, useTrainingApi: () => ({ confirm: vi.fn(), showSuccess: vi.fn(), apiCall: (fn: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => fn({ get, post }) }) }))
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: () => null, useTrainingApi: () => ({ confirm: vi.fn(), showSuccess: vi.fn(), apiCall: (fn: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => fn({ get, post }) }) }))
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@tenon/plugin-ui', () => ({ PluginSheetHandle: { name: 'PluginSheetHandle', template: '<button class="handle" @click="$emit(\'close\')" />' }, PluginExpandableTitle: { name: 'PluginExpandableTitle', props: ['title', 'collapsible'], template: '<h2>{{ title }}</h2>' } }))
 const passthrough = { template: '<div><slot /></div>' }
 const stubs = { VBtn: { props: ['disabled', 'icon'], template: '<button :disabled="disabled"><slot /></button>' }, VMenu: { template: '<div><slot name="activator" :props="{}" /><slot /></div>' }, VList: passthrough, VListItem: { props: ['disabled', 'title'], template: '<button :disabled="disabled">{{ title }}</button>' }, VChip: passthrough, VIcon: true, VProgressLinear: passthrough, VAlert: passthrough, VForm: { methods: { resetValidation() {} }, template: '<form><slot /></form>' }, VRow: passthrough, VCol: passthrough, VTextField: true, VSelect: true, VSwitch: true, VDataTable: { name: 'VDataTable', props: ['hideDefaultFooter', 'itemsPerPage'], template: '<div><slot /></div>' }, VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' }, VCard: passthrough, VCardTitle: passthrough, VCardText: passthrough, VCardActions: passthrough, VDivider: true, VSpacer: true }

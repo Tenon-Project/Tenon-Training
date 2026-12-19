@@ -48,7 +48,7 @@ vi.mock('@tenon/plugin-sdk', async () => {
   return { ...actual, PluginStreamClient: FakePluginStreamClient }
 })
 
-import WheelhouseBuildLogDialog from '../../../frontend/components/WheelhouseBuildLogDialog.vue'
+import WheelhouseBuildLogDialog from '@plugin/components/WheelhouseBuildLogDialog.vue'
 
 /**
  * 构建日志弹窗：历史快照读取、终态提示、失败原因、空态与导出。

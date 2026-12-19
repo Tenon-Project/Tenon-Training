@@ -7,7 +7,7 @@ import {
   trainingApiErrorStatus,
   unwrapTrainingApiPayload,
   useTrainingApi,
-} from '../../../frontend/composables/useTrainingApi'
+} from '@plugin/composables/useTrainingApi'
 
 interface ProjectDetail {
   id: string

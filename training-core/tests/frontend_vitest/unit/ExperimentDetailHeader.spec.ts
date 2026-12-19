@@ -2,8 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import ExperimentDetailHeader from '../../../frontend/components/ExperimentDetailHeader.vue'
-import { parseExperimentDetail } from '../../../frontend/composables/experimentDetailParsers.ts'
+import ExperimentDetailHeader from '@plugin/components/ExperimentDetailHeader.vue'
+import { parseExperimentDetail } from '@plugin/composables/experimentDetailParsers.ts'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

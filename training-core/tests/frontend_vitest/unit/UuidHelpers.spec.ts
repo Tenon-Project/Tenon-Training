@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canonicalUuid, sameUuid } from '../../../frontend/utils/uuid.ts'
+import { canonicalUuid, sameUuid } from '@plugin/utils/uuid.ts'
 
 describe('uuid helpers', () => {
   it('canonicalUuid strips hyphens and lowercases', () => {

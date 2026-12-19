@@ -1,9 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ProjectResourcePoolSettings from '../../../frontend/components/ProjectResourcePoolSettings.vue'
+import ProjectResourcePoolSettings from '@plugin/components/ProjectResourcePoolSettings.vue'
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: (error: { status?: number }) => error.status ?? null, useTrainingApi: () => ({ showSuccess: vi.fn(), apiCall: (request: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => request({ get, post }) }) }))
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: (error: { status?: number }) => error.status ?? null, useTrainingApi: () => ({ showSuccess: vi.fn(), apiCall: (request: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => request({ get, post }) }) }))
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
 const projectId = 'f0050000-0000-4000-8000-000000000001'
 const stubs = { VBtn: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' }, VProgressLinear: { template: '<div class="progress" />' }, VAlert: { template: '<div><slot /></div>' }, VRow: { template: '<div><slot /></div>' }, VCol: { template: '<div><slot /></div>' }, VSelect: { name: 'VSelect', props: ['items', 'itemProps'], template: '<div class="selector" />' } }
 const create = (binding: { slug: string; name: string } | null = null) => mount(ProjectResourcePoolSettings, { props: { projectId, ready: true, active: true, binding }, global: { stubs } })

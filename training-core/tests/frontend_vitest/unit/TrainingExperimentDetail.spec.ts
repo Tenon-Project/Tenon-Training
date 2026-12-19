@@ -1,8 +1,8 @@
+import { frontendPath } from '@plugin-test-paths'
 import { describe, expect, it } from 'vitest'
 import fs from 'node:fs'
-import path from 'node:path'
 
-const sourcePath = path.resolve(__dirname, '../../../frontend/TrainingExperimentDetail.vue')
+const sourcePath = frontendPath(__dirname, 'TrainingExperimentDetail.vue')
 
 function source(): string {
   return fs.readFileSync(sourcePath, 'utf8')
@@ -44,7 +44,7 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
   it('renders the readable resource labels the jobs endpoint already returns', () => {
     const component = source()
 
-    const types = fs.readFileSync(path.resolve(__dirname, '../../../frontend/types/experimentDetail.ts'), 'utf8')
+    const types = fs.readFileSync(frontendPath(__dirname, 'types/experimentDetail.ts'), 'utf8')
     expect(types).toContain('env_preset_version_label: string | null')
     expect(types).toContain('dataset_version_labels: Array<string | null>')
     expect(component).toContain('const labels = parseJobResourceLabels(item)')
@@ -75,7 +75,7 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
   it('keeps real navigation and destructive-action contracts intact', () => {
     const component = source()
 
-    const analysis = fs.readFileSync(path.resolve(__dirname, '../../../frontend/composables/useExperimentAnalysis.ts'), 'utf8')
+    const analysis = fs.readFileSync(frontendPath(__dirname, 'composables/useExperimentAnalysis.ts'), 'utf8')
     expect(analysis).toContain('trainingEndpoints.experiments.analysis')
     expect(component).toContain('useExperimentJobArchive')
     expect(component).toContain('function goRunTracking')
@@ -93,7 +93,7 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
     expect(component).toContain("const canReadJobs = computed(() => hasPermission('plugin.training-core.job.read'))")
     expect(component).toContain("const canReadTracking = computed(() => hasPermission('plugin.training-core.tracking.read'))")
     expect(component).toContain("const canReadReports = computed(() => hasPermission('plugin.training-core.report.read'))")
-    const catalog = fs.readFileSync(path.resolve(__dirname, '../../../frontend/composables/useExperimentCatalog.ts'), 'utf8')
+    const catalog = fs.readFileSync(frontendPath(__dirname, 'composables/useExperimentCatalog.ts'), 'utf8')
     expect(catalog).toContain('const jobsRequest = readable ? readJobs')
     expect(component).toContain('useExperimentAnalysis')
     expect(component).toContain('v-else-if="analysisError"')
@@ -104,7 +104,7 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
   it('renders project breadcrumbs and source chips only from the experiment/project contracts', () => {
     const component = source()
 
-    const catalog = fs.readFileSync(path.resolve(__dirname, '../../../frontend/composables/useExperimentCatalog.ts'), 'utf8')
+    const catalog = fs.readFileSync(frontendPath(__dirname, 'composables/useExperimentCatalog.ts'), 'utf8')
     expect(catalog).toContain('trainingEndpoints.projects.detail(detail.project_id)')
     expect(component).toContain('training_core.experimentDetail.breadcrumbs.projects')
     expect(component).toContain('const sourceMetadata = computed<ExperimentSourceMetadata[]>')

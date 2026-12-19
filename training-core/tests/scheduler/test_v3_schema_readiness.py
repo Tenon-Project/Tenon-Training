@@ -9,6 +9,7 @@
 """
 
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import ast
 from pathlib import Path
@@ -19,7 +20,7 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
-PLUGIN_DIR = Path(__file__).resolve().parents[2]
+PLUGIN_DIR = plugin_paths_for(__file__).root
 _MIGRATION_0068 = "0068_auto_20261210_142410.py"
 _MODELS = (
     "GangMemberDispatchPlan",

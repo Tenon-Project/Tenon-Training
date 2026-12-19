@@ -1,11 +1,12 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import json
 import subprocess
 from pathlib import Path
 
 
-EXTENSION = Path(__file__).resolve().parents[2] / "extension"
+EXTENSION = plugin_paths_for(__file__).root / "extension"
 
 
 def test_extension_manifest_declares_required_workspace_commands():

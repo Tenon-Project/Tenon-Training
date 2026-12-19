@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { useJobResultList } from '../../../frontend/composables/useJobResultList.ts'
+import { useJobResultList } from '@plugin/composables/useJobResultList.ts'
 
 describe('job result lists', () => {
   it.each([undefined, 429, 500, 503])('网络与服务错误保留最近成功数据 %s', async status => {

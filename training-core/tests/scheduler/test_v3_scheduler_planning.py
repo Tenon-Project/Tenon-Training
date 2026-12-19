@@ -1,8 +1,8 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 import ast
 
 import pytest
@@ -1080,8 +1080,7 @@ def test_v3_planning_module_imports_only_approved_local_boundaries() -> None:
     """planning 模块不得越过简报限定的本地声明式依赖边界。"""
 
     source_path = (
-        Path(__file__).parents[2]
-        / "backend"
+        plugin_paths_for(__file__).backend
         / "scheduler"
         / "services"
         / "scheduler_planning_v3.py"
@@ -1113,7 +1112,7 @@ def test_v3_planning_backend_passes_plugin_sandbox_scan() -> None:
     from src.apps.plugin.core.sandbox import PluginSandbox
     from src.apps.plugin.permissions import get_manifest_permission_names
 
-    plugin_root = Path(__file__).resolve().parents[2]
+    plugin_root = plugin_paths_for(__file__).root
     manifest = yaml.safe_load(
         (plugin_root / "plugin.yaml").read_text(encoding="utf-8")
     )

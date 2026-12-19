@@ -247,7 +247,7 @@ def main() -> None:
     parser.add_argument('--slot', default='', help='同一验收栈中的独立节点槽位')
     parser.add_argument('--gpus', default='', help='可选 GPU 设备，例如 all 或 device=0')
     parser.add_argument('--image', default='tenon-node:training-audit-20261029')
-    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[6] / 'node')
+    parser.add_argument('--source', type=Path, default=next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file()) / 'node')
     arguments = parser.parse_args()
     if arguments.local and arguments.host:
         raise ValueError('--local 与 --host 不能同时使用')

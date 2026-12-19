@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import ProjectRowActions from '../../../frontend/components/ProjectRowActions.vue'
+import ProjectRowActions from '@plugin/components/ProjectRowActions.vue'
 
 function render(canManage: boolean, busy = false) {
   return mount(ProjectRowActions, {

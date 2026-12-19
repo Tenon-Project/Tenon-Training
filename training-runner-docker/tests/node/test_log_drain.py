@@ -1,4 +1,5 @@
 """Node 字节分页经过完整 Runner tick 后才能提交终态。"""
+from src.tests.plugin_modules import REPOSITORY_ROOT
 import base64
 import importlib
 from pathlib import Path
@@ -10,7 +11,7 @@ from test_event_handlers import _StubPlugin
 
 def _node_repository_root() -> Path:
     """定位 Node 仓库：即本仓仓库内的 node 子模块。"""
-    panel_root = Path(__file__).resolve().parents[6]
+    panel_root = REPOSITORY_ROOT
     return panel_root / 'node'
 
 

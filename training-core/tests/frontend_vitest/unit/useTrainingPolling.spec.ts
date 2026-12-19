@@ -1,7 +1,7 @@
 import { defineComponent, h } from 'vue'
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { useTrainingPolling } from '../../../frontend/composables/useTrainingPolling.ts'
+import { useTrainingPolling } from '@plugin/composables/useTrainingPolling.ts'
 
 afterEach(() => {
   vi.useRealTimers()

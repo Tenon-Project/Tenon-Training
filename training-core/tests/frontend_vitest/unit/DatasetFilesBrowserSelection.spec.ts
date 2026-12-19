@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetRepoFilesBrowser from '../../../frontend/components/DatasetRepoFilesBrowser.vue'
+import DatasetRepoFilesBrowser from '@plugin/components/DatasetRepoFilesBrowser.vue'
 
 /**
  * 数据集详情「文件与预览」浏览器的选中保持回归测试。

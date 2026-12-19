@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import UnifiedTimelinePanel from '../../../frontend/UnifiedTimelinePanel.vue'
+import UnifiedTimelinePanel from '@plugin/UnifiedTimelinePanel.vue'
 
 const pass = { template: '<div><slot /><slot name="opposite" /></div>' }
 async function render(get: ReturnType<typeof vi.fn>, compact = true) {

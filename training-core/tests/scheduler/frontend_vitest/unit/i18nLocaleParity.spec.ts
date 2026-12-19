@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import zh from '../../../../frontend/i18n/zh-CN.json'
-import en from '../../../../frontend/i18n/en.json'
+import zh from '@plugin/i18n/zh-CN.json'
+import en from '@plugin/i18n/en.json'
 
 function leaves(value: unknown, prefix = ''): Array<[string, unknown]> {
   if (value && typeof value === 'object' && !Array.isArray(value)) {

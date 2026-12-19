@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import TrainingProjectPoolConfig from '../../../frontend/TrainingProjectPoolConfig.vue'
+import TrainingProjectPoolConfig from '@plugin/TrainingProjectPoolConfig.vue'
 
 const stubs = {
   VAlert: { template: '<aside><slot /></aside>' },

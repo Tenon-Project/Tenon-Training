@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseManagedRepositoryCapabilities, parseManagedRepositoryOperation, parseManagedRepositoryOperations } from '../../../frontend/composables/managedRepositoryParsers.ts'
+import { parseManagedRepositoryCapabilities, parseManagedRepositoryOperation, parseManagedRepositoryOperations } from '@plugin/composables/managedRepositoryParsers.ts'
 
 const project = '22222222-2222-4222-8222-222222222222'
 const operation = { id: '11111111-1111-4111-8111-111111111111', project_id: project,

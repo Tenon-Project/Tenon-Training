@@ -1,5 +1,6 @@
 """training-core 数据集上传端点的安全边界测试。"""
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import json
 import secrets
@@ -26,7 +27,7 @@ import training_core_test_factories as F
 from .test_code_delivery_http import _grant_permissions
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 

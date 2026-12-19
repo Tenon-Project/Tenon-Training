@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import ast
 from dataclasses import FrozenInstanceError
@@ -818,7 +819,7 @@ def test_v3_terminal_repository_rejects_non_exact_current_queue_record_before_an
 
 
 def test_v3_completion_and_cancellation_sources_have_no_host_or_external_side_effect_escape() -> None:
-    service_root = Path(__file__).resolve().parents[2] / "backend" / "scheduler" / "services"
+    service_root = plugin_paths_for(__file__).root / "backend" / "scheduler" / "services"
     forbidden = (
         "src.plugin_sdk.database",
         "django",

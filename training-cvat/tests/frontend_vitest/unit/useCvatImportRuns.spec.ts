@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { useCvatImportRuns } from '../../../frontend/composables/useCvatImportRuns.ts'
+import { useCvatImportRuns } from '@plugin/composables/useCvatImportRuns.ts'
 
 const project = '90fd3c0f-a3cb-41da-b07c-25e0e06629bb'
 const first = '94802e79-a693-4351-9603-b4a8975eaca1'

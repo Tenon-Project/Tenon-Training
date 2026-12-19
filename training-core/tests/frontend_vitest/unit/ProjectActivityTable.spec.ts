@@ -3,8 +3,8 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import ProjectActivityTable from '../../../frontend/components/ProjectActivityTable.vue'
-import zh from '../../../frontend/i18n/zh-CN.json'
+import ProjectActivityTable from '@plugin/components/ProjectActivityTable.vue'
+import zh from '@plugin/i18n/zh-CN.json'
 
 function translate(key: string): string {
   let value: unknown = zh

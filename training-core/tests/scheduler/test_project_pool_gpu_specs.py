@@ -26,6 +26,7 @@ def _device(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         node_uuid=node_uuid,
+        accelerator_id=model,
         vendor=vendor,
         model=model,
         total_memory_bytes=int(memory_gb * (1024 ** 3)),
@@ -54,6 +55,9 @@ class _SpecRepo(SchedulerDataRepository):
 
     def list_resource_pool_nodes(self, pool_id: object, *, limit: int = 5_000):
         return self._pool_nodes.get(str(pool_id), ())
+
+    def list_resource_pool_devices(self, pool_id, *, limit=5_000):
+        return ()
 
     def list_online_gpu_devices(self, *, node_uuid: str | None = None, limit: int = 5_000):
         return tuple(
@@ -97,6 +101,31 @@ def test_pool_slug_scopes_specs_to_pool_nodes() -> None:
         GpuDeviceSpecDTO(vendor="NVIDIA", model="Tesla P4", memory_gb=8.0),
         GpuDeviceSpecDTO(vendor="NVIDIA", model="Tesla V100-SXM2-16GB", memory_gb=16.0),
     )
+
+
+def test_device_only_pool_excludes_other_cards_on_same_node(monkeypatch):
+    repo = _SpecRepo(
+        devices=(_device("node-a", "NVIDIA", "P4", 8), _device("node-a", "NVIDIA", "V100", 16)),
+        pools={"p4": SimpleNamespace(id="p", enabled=True)}, pool_nodes={},
+    )
+    monkeypatch.setattr(repo, "list_resource_pool_devices", lambda pool_id: (("node-a", "P4", ""),))
+    specs = _api(repo).project_pool_gpu_specs(_actor(("training.scheduler.capacity.read",)), pool_slug="p4")
+    assert [item.model for item in specs] == ["P4"]
+    monkeypatch.setattr(repo, "list_online_gpu_capacity_slots", lambda: tuple(
+        SimpleNamespace(**vars(device), busy=device.model == "P4") for device in repo.list_online_gpu_devices()
+    ))
+    monkeypatch.setattr(repo, "node_compute_usage", lambda: {})
+    api = SchedulerPluginApiV3(
+        repo, call_training_core=lambda _name, **_kwargs: None,
+        filter_visible_job_ids=lambda _actor, job_ids: job_ids,
+        list_visible_nodes=lambda: (SimpleNamespace(
+            node_id="node-a", name="A", status="online", cpu_model="CPU", cpu_count=4, memory_bytes=1024,
+        ),),
+    )
+    capacity = api.cluster_capacity(_actor(("training.scheduler.capacity.read",)), project_pool_slug="p4")
+    assert capacity.total_gpus_by_vendor == {"NVIDIA": 1}
+    assert capacity.free_gpus_by_vendor.get("NVIDIA", 0) == 0
+    assert [device.model for device in capacity.by_node[0].devices] == ["P4"]
 
 
 def test_blank_pool_slug_returns_all_online_specs() -> None:
@@ -143,6 +172,41 @@ def test_non_cuda_backend_excluded() -> None:
         _actor(("training.scheduler.capacity.read",)),
     )
     assert specs == (GpuDeviceSpecDTO(vendor="NVIDIA", model="Tesla P4", memory_gb=8.0),)
+
+
+@pytest.mark.parametrize("memory", [(40, 80), (80, 40)])
+def test_trial_respects_model_and_maximum_matching_memory(monkeypatch, memory):
+    from backend.services import hpo_controller
+    from backend.schemas.hpo import parse_job_template
+
+    repo = _SpecRepo(
+        devices=tuple(_device("node-a", "NVIDIA", "A100", gb) for gb in memory)
+        + (_device("node-b", "NVIDIA", "P4", 8),),
+        pools={}, pool_nodes={},
+    )
+    from backend.scheduler.services import plugin_apis_v3
+    monkeypatch.setattr(plugin_apis_v3, "api_project_pool_gpu_specs", _api(repo).project_pool_gpu_specs)
+    monkeypatch.setattr(hpo_controller, "_get_plugin", lambda: SimpleNamespace(ctx=SimpleNamespace(data=None)))
+    monkeypatch.setattr(hpo_controller, "ProjectManagementRepository", lambda data: SimpleNamespace(
+        project=lambda key: SimpleNamespace(default_resource_pool_slug=""),
+    ))
+    study = SimpleNamespace(created_by_user_id=9, project_id="project")
+
+    def complete(**kwargs):
+        template = parse_job_template({"gpu_request": {"count": 1, **kwargs}})
+        return hpo_controller._complete_trial_gpu_request(template["gpu_request"], study)
+
+    assert complete(min_memory_gb=60)["model"] == "A100"
+    assert complete(model="p4")["vendor"] == "NVIDIA"
+    assert complete(model="p4")["model"].casefold() == "p4"
+    for spec in ({"model": "V100", "min_memory_gb": 30}, {"model": "P4", "min_memory_gb": 32},
+                 {"min_memory_gb": 81}):
+        with pytest.raises(hpo_controller.TrialPreparationError) as error:
+            complete(**spec)
+        assert error.value.failure_code == "gpu_unavailable"
+    with pytest.raises(hpo_controller.TrialPreparationError) as error:
+        complete()
+    assert error.value.failure_code == "gpu_ambiguous"
 
 
 def test_duplicate_specs_deduped() -> None:

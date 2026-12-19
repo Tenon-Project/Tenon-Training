@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import SchedulerGpuPools from '../../../../frontend/SchedulerGpuPools.vue'
+import SchedulerGpuPools from '@plugin/SchedulerGpuPools.vue'
 
 const passThrough = { template: '<div><slot /></div>' }
 const stubs = {

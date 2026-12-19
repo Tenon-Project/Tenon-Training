@@ -1,11 +1,12 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for
 
 import json
 import re
 from pathlib import Path
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 FRONTEND_DIR = PLUGIN_ROOT / 'frontend'
 
 
@@ -56,7 +57,7 @@ def test_import_runs_has_responsive_card_fallback_for_narrow_viewports():
 
 
 def test_mobile_detail_sheets_are_explicit_bottom_full_width_surfaces():
-    surfaces = (PLUGIN_ROOT.parents[3] / 'web_develop/src/styles/surfaces.scss').read_text(encoding='utf-8')
+    surfaces = (REPOSITORY_ROOT / 'web_develop/src/styles/surfaces.scss').read_text(encoding='utf-8')
     connections = (FRONTEND_DIR / 'CvatConnections.vue').read_text(encoding='utf-8')
     runs = (FRONTEND_DIR / 'CvatImportRuns.vue').read_text(encoding='utf-8')
     for source, class_name in (

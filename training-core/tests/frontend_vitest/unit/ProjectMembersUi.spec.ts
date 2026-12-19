@@ -10,7 +10,7 @@ const io = vi.hoisted(() => ({
   success: vi.fn(),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   useTrainingApi: () => ({
     apiCall: (request: (client: { get: typeof io.get; post: typeof io.post }) => Promise<unknown>) => request({ get: io.get, post: io.post }),
     confirm: io.confirm,
@@ -18,7 +18,7 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({
     t: (key: string, fallback?: string, params?: Record<string, unknown>) => {
       if (!fallback) return key
@@ -29,8 +29,8 @@ vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
   }),
 }))
 
-import ProjectMembers from '../../../frontend/components/ProjectMembers.vue'
-import { trainingEndpoints } from '../../../frontend/composables/trainingEndpoints.ts'
+import ProjectMembers from '@plugin/components/ProjectMembers.vue'
+import { trainingEndpoints } from '@plugin/composables/trainingEndpoints.ts'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

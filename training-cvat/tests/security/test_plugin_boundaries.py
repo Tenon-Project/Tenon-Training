@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for
 
 import re
 import subprocess
@@ -6,9 +7,8 @@ from pathlib import Path
 
 import yaml
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 BACKEND_ROOT = PLUGIN_ROOT / 'backend'
-REPOSITORY_ROOT = PLUGIN_ROOT.parents[3]
 
 
 def _cvat_manifest() -> dict:

@@ -1,4 +1,4 @@
-import hostConfig from '../../../../web_develop/playwright.config'
+import hostConfig from '@host/playwright.config'
 
 export default {
   ...hostConfig,

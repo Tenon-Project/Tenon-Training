@@ -4,6 +4,7 @@ Ensures every page declared in plugin.yaml ``frontend:`` and ``host_slots:``
 exists on disk and has the three SFC blocks expected by the plugin loader.
 """
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import json
 import re
@@ -13,7 +14,7 @@ from pathlib import Path
 import pytest
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 TESTS_ROOT = PLUGIN_ROOT / 'tests'
 FRONTEND_DIR = PLUGIN_ROOT / 'frontend'
 tests_root_str = str(TESTS_ROOT)

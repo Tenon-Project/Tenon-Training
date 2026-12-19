@@ -2,7 +2,7 @@ import { mount } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import ExperimentJobRowActions from '../../../frontend/components/ExperimentJobRowActions.vue'
+import ExperimentJobRowActions from '@plugin/components/ExperimentJobRowActions.vue'
 
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())

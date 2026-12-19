@@ -1,11 +1,11 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (_key: string, fallback?: string) => fallback ?? _key }),
 }))
 
-import JobDeclaredOutputs from '../../../frontend/components/JobDeclaredOutputs.vue'
+import JobDeclaredOutputs from '@plugin/components/JobDeclaredOutputs.vue'
 
 const stubs = {
   VCard: { template: '<section><slot /></section>' },

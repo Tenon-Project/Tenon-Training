@@ -3,9 +3,9 @@ import {
   isPipelineContractError,
   parsePipelineDetail,
   parsePipelineRunDetail,
-} from '../../../frontend/composables/pipelineParsers.ts'
-import { parsePipelineCapacity } from '../../../frontend/composables/pipelineReferenceParsers.ts'
-import { usePipelineEditorResource } from '../../../frontend/composables/usePipelineEditorResource.ts'
+} from '@plugin/composables/pipelineParsers.ts'
+import { parsePipelineCapacity } from '@plugin/composables/pipelineReferenceParsers.ts'
+import { usePipelineEditorResource } from '@plugin/composables/usePipelineEditorResource.ts'
 
 // 后端真实响应形状 fixture（2026-12-14 smtrain1211 部署栈 GET 实证）：
 // - 流水线详情 steps[].job_spec_json 可含存量 code_snapshot_id（E142 实证形状）

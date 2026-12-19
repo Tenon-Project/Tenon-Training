@@ -1,6 +1,7 @@
 """Scheduler V3 单条任务 Runner 信封边界回归。"""
 
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import ast
 import math
@@ -20,7 +21,7 @@ from src.plugin_sdk.workload import (
 )
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 SERVICE_PATH = PLUGIN_ROOT / "backend" / "scheduler" / "services" / "scheduler_runner_envelope_v3.py"
 
 

@@ -3,8 +3,8 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import PipelineListToolbar from '../../../frontend/components/PipelineListToolbar.vue'
-import zh from '../../../frontend/i18n/zh-CN.json'
+import PipelineListToolbar from '@plugin/components/PipelineListToolbar.vue'
+import zh from '@plugin/i18n/zh-CN.json'
 
 afterEach(() => vi.unstubAllGlobals())
 function translate(key: string): string {

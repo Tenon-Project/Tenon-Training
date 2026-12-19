@@ -1,8 +1,8 @@
+import { frontendPath } from '@plugin-test-paths'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
-import path from 'node:path'
-import TrainingModelRegistry from '../../../frontend/TrainingModelRegistry.vue'
+import TrainingModelRegistry from '@plugin/TrainingModelRegistry.vue'
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: {} }),
@@ -19,7 +19,7 @@ import {
   parseOptionalModelCard,
   parseOptionalModelSignature,
   parseRegisteredModels,
-} from '../../../frontend/composables/modelRegistryParsers.ts'
+} from '@plugin/composables/modelRegistryParsers.ts'
 
 const model = {
   id: 'model-1',
@@ -191,8 +191,8 @@ describe('modelRegistryParsers', () => {
 
 describe('TrainingModelRegistry', () => {
   it('keeps dense desktop fields readable instead of compressing stage chips or dates', () => {
-    const list = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/ModelRegistryList.vue'), 'utf8')
-    const detail = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/ModelRegistryDetailPanel.vue'), 'utf8')
+    const list = fs.readFileSync(frontendPath(__dirname, 'components/ModelRegistryList.vue'), 'utf8')
+    const detail = fs.readFileSync(frontendPath(__dirname, 'components/ModelRegistryDetailPanel.vue'), 'utf8')
 
     expect(list).toContain('model-registry-list__stage-cell')
     expect(list).toContain('min-width: 88px')
@@ -203,7 +203,7 @@ describe('TrainingModelRegistry', () => {
   })
 
   it('never passes the model description off as the task type', () => {
-    const list = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/ModelRegistryList.vue'), 'utf8')
+    const list = fs.readFileSync(frontendPath(__dirname, 'components/ModelRegistryList.vue'), 'utf8')
 
     // 注册模型契约没有任务类型字段；只有描述带 `·` 分隔约定时才把首段当任务类型，否则显示占位
     expect(list).toContain("if (!description.includes('·')) return t('training_core.common.unset')")
@@ -212,7 +212,7 @@ describe('TrainingModelRegistry', () => {
   })
 
   it('uses the M15 modal instead of a fixed desktop detail column', () => {
-    const page = fs.readFileSync(path.resolve(__dirname, '../../../frontend/TrainingModelRegistry.vue'), 'utf8')
+    const page = fs.readFileSync(frontendPath(__dirname, 'TrainingModelRegistry.vue'), 'utf8')
 
     expect(page).toContain('v-dialog v-model="detailDialogOpen"')
     expect(page).toContain(':fullscreen="fullScreenDetailDialog"')
@@ -221,8 +221,8 @@ describe('TrainingModelRegistry', () => {
   })
 
   it('does not expose an internal owner id when the display name is absent', () => {
-    const list = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/ModelRegistryList.vue'), 'utf8')
-    const detail = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/ModelRegistryDetailPanel.vue'), 'utf8')
+    const list = fs.readFileSync(frontendPath(__dirname, 'components/ModelRegistryList.vue'), 'utf8')
+    const detail = fs.readFileSync(frontendPath(__dirname, 'components/ModelRegistryDetailPanel.vue'), 'utf8')
 
     expect(list).not.toContain('`#${model.owner_user_id}`')
     expect(detail).not.toContain('`#${props.model.owner_user_id}`')

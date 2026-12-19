@@ -1,4 +1,5 @@
 """训练插件 F1 YAML 业务定义迁移完整性测试。"""
+from src.tests.plugin_modules import BUILTIN_PLUGINS_ROOT
 
 from pathlib import Path
 import warnings
@@ -13,7 +14,7 @@ from src.plugin_sdk.hook_registry import HookDefinitions, HookRegistry
 
 pytestmark = pytest.mark.django_db
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = BUILTIN_PLUGINS_ROOT
 
 
 def _plugin_dir(plugin_id: str) -> Path:

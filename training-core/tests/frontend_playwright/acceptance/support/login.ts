@@ -1,6 +1,6 @@
 // 真实浏览器登录（training 插件域）：登录页表单 + 2FA 双因子面板，不绕过 UI。
 // 凭据一律来自验收参数桥；admin 已绑定 2FA 时自动取 TOTP 码。
-import { type Locator, type Page } from '../../../../../../../../web_develop/node_modules/@playwright/test'
+import { type Locator, type Page } from '@playwright/test'
 import { loadParams, pStr } from './params'
 import { totp } from './totp'
 

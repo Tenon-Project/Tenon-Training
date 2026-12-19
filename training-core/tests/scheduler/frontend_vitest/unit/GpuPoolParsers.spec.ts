@@ -4,7 +4,7 @@ import {
   parseGpuInventory,
   parseResourcePoolCapacity,
   parseResourcePoolList,
-} from '../../../../frontend/composables/gpuPoolParsers.ts'
+} from '@plugin/composables/gpuPoolParsers.ts'
 
 const pool = {
   pool_id: 'pool-1',

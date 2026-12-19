@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { joinDatasetLabels, parseJobResourceLabels, repositoryDisplayName } from '../../../frontend/composables/experimentJobLabels.ts'
+import { joinDatasetLabels, parseJobResourceLabels, repositoryDisplayName } from '@plugin/composables/experimentJobLabels.ts'
 
 describe('repositoryDisplayName', () => {
   it.each([

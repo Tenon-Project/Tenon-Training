@@ -1,8 +1,8 @@
 // 训练任务详情页头、生命周期进度条与诊断时间线浏览器端到端验收测试，归属 training-core。
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { extname, join, normalize, resolve } from 'node:path'
-import { expect, test, type Page } from '../../../../../../web_develop/node_modules/@playwright/test'
-import { apiData, apiJson, loginThroughUi, type E2EUser } from '../../../../../../web_develop/tests/e2e/support/auth'
+import { expect, test, type Page } from '@playwright/test'
+import { apiData, apiJson, loginThroughUi, type E2EUser } from '@host/tests/e2e/support/auth'
 
 const FRONTEND_DIR = resolve(__dirname, '../../frontend')
 const PROJECT_ID = '11111111-1111-4111-8111-111111111111'

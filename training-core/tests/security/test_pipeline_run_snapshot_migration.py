@@ -1,3 +1,4 @@
+from src.tests.plugin_modules import plugin_paths_for
 import ast
 from copy import deepcopy
 from pathlib import Path
@@ -14,7 +15,7 @@ def test_adding_snapshot_column_preserves_old_runs_and_marks_definition_unknown(
     from src.apps.plugin.core.database import _create_dynamic_model, ensure_model_table, normalize_database_models
     from backend.model_definitions import DATABASE_MODELS
 
-    path = Path(__file__).resolve().parents[2] / 'backend/plugin_migrations/0056_auto_20261027_213224.py'
+    path = plugin_paths_for(__file__).root / 'backend/plugin_migrations/0056_auto_20261027_213224.py'
     previous = next(ast.literal_eval(node.value) for node in ast.parse(path.read_text()).body
         if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
             and target.id == 'PLUGIN_MODEL_STATE' for target in node.targets))

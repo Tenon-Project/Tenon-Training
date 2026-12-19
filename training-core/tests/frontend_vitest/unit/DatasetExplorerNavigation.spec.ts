@@ -8,7 +8,7 @@ vi.mock('vuetify', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vuetify')>()),
   useDisplay: () => ({ width: ref(1400) }),
 }))
-import DatasetResourceExplorer from '../../../frontend/DatasetResourceExplorer.vue'
+import DatasetResourceExplorer from '@plugin/DatasetResourceExplorer.vue'
 
 describe('Dataset explorer directory navigation', () => {
   it('keeps a clicked directory in the URL and restores it on remount', async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadReportCatalog } from '../../../frontend/composables/loadReportCatalog'
-import { parseReportCatalog } from '../../../frontend/utils/experimentReport'
-import type { useTrainingApi } from '../../../frontend/composables/useTrainingApi'
+import { loadReportCatalog } from '@plugin/composables/loadReportCatalog'
+import { parseReportCatalog } from '@plugin/utils/experimentReport'
+import type { useTrainingApi } from '@plugin/composables/useTrainingApi'
 
 function summary(index: number) {
   return { id: `report-${index}`, project_id: 'project-1', title: `Report ${index}`, format: 'markdown', size_bytes: 100, created_by_user_id: 1 }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { DatasetHashWorkerPool } from '../../../frontend/composables/datasetHashWorkerPool'
+import { DatasetHashWorkerPool } from '@plugin/composables/datasetHashWorkerPool'
 
 function harness() {
   const workers: Array<{ onmessage: ((event: MessageEvent) => void) | null; onerror: (() => void) | null; postMessage: ReturnType<typeof vi.fn>; terminate: ReturnType<typeof vi.fn> }> = []

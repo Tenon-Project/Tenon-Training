@@ -1,12 +1,12 @@
+import { frontendPath } from '@plugin-test-paths'
 import { describe, expect, it } from 'vitest'
 import fs from 'node:fs'
-import path from 'node:path'
 
 const source = fs.readFileSync(
-  path.resolve(__dirname, '../../../frontend/components/DatasetUploadDialog.vue'),
+  frontendPath(__dirname, 'components/DatasetUploadDialog.vue'),
   'utf8',
 )
-const poolSource = fs.readFileSync(path.resolve(__dirname, '../../../frontend/composables/datasetHashWorkerPool.ts'), 'utf8')
+const poolSource = fs.readFileSync(frontendPath(__dirname, 'composables/datasetHashWorkerPool.ts'), 'utf8')
 
 describe('Training DatasetUploadDialog', () => {
   it('supports local directory selection in the web upload flow', () => {
@@ -47,7 +47,7 @@ describe('Training DatasetUploadDialog', () => {
     // 同源代理逻辑已抽到共享模块 s3PresignedProxy.ts（独立单测 s3PresignedProxy.spec.ts 覆盖改写细节）；
     // dialog 侧仅保留响应形态解析（resolvePresignedUploadTarget/Headers）并调用共享改写函数。
     const proxySource = fs.readFileSync(
-      path.resolve(__dirname, '../../../frontend/composables/s3PresignedProxy.ts'),
+      frontendPath(__dirname, 'composables/s3PresignedProxy.ts'),
       'utf8',
     )
     expect(source).toContain("from '../composables/s3PresignedProxy.ts'")

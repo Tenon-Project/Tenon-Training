@@ -7,12 +7,13 @@
 实现漂移成「声明了但收集不到」的空点（运行前宿主的 ``--list`` 对账
 还会再做一次精确校验，这里是离线兜底）。
 """
+from src.tests.plugin_modules import REPOSITORY_ROOT
 from pathlib import Path
 
 from src.acceptance.suites import load_suite
 
 TESTS_DIR = Path(__file__).resolve().parent
-REPO_ROOT = TESTS_DIR.parents[4]  # tests → training-core → training → src/plugins → src → 仓库根
+REPO_ROOT = REPOSITORY_ROOT
 SUITE_FILE = TESTS_DIR / 'acceptance-suites.yml'
 
 

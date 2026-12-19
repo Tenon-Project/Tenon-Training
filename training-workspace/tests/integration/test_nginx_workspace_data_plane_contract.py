@@ -1,9 +1,10 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = REPOSITORY_ROOT
 CONFIG = ROOT / "deploy/nginx/default.conf"
 
 

@@ -1,8 +1,9 @@
+import { frontendPath } from '@plugin-test-paths'
 import { describe, expect, it } from 'vitest'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-const i18nRoot = path.resolve(__dirname, '../../../frontend/i18n')
+const i18nRoot = frontendPath(__dirname, 'i18n')
 const LOCALES = ['zh-CN.json', 'en.json', 'en-US.json'] as const
 
 type LocaleDict = Record<string, unknown>

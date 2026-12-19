@@ -2,11 +2,11 @@ import { mount } from '@vue/test-utils'
 import { ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (_key: string, fallback?: string) => fallback ?? _key }),
 }))
 
-vi.mock('../../../frontend/composables/useJobResourceSeries.ts', () => ({
+vi.mock('@plugin/composables/useJobResourceSeries.ts', () => ({
   useJobResourceSeries: () => ({
     series: ref({
       precision: { node: 'none', accelerator: 'none', task: 'none' },
@@ -25,11 +25,11 @@ vi.mock('../../../frontend/composables/useJobResourceSeries.ts', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/components/ResourceLineChart.vue', () => ({
+vi.mock('@plugin/components/ResourceLineChart.vue', () => ({
   default: { template: '<div class="chart-stub" />' },
 }))
 
-import JobResourceCharts from '../../../frontend/components/JobResourceCharts.vue'
+import JobResourceCharts from '@plugin/components/JobResourceCharts.vue'
 
 const stubs = {
   VBtnToggle: { template: '<div><slot /></div>' },

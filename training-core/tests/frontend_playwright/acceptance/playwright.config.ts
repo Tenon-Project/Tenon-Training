@@ -1,7 +1,7 @@
 // Training 插件域浏览器验收基线配置。
 // 由 src/acceptance 运行器生成覆盖配置（baseURL/testDir/报告输出）后执行；
 // testDir 锚定本目录（acceptance/），不会收集同目录上层的存量 live spec。
-import { defineConfig, devices } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { defineConfig, devices } from '@playwright/test'
 
 export default defineConfig({
   testDir: '.',

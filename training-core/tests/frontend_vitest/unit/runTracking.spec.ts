@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseRunComparisonResponse } from '../../../frontend/utils/runTracking.ts'
+import { parseRunComparisonResponse } from '@plugin/utils/runTracking.ts'
 
 describe('parseRunComparisonResponse', () => {
   it('parses the live comparison contract with run-value maps', () => {

@@ -1,6 +1,6 @@
 import { flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import { groupUploadFiles, runDatasetUploadPipeline } from '../../../frontend/composables/datasetUploadPipeline'
+import { groupUploadFiles, runDatasetUploadPipeline } from '@plugin/composables/datasetUploadPipeline'
 
 describe('dataset upload pipeline', () => {
   it('按文件数和总分块数限制凭证批次', () => {

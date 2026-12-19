@@ -3,7 +3,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { describe, expect, it, vi } from 'vitest'
-import PipelineRunDetail from '../../../frontend/TrainingPipelineRunDetail.vue'
+import PipelineRunDetail from '@plugin/TrainingPipelineRunDetail.vue'
 
 async function render(state: string, stepState: string, query = '', retryLimit: number | null = 0) {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/pipeline-runs/:id', component: { template: '<div />' } }] })

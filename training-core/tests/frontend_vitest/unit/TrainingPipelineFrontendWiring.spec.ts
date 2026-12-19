@@ -1,8 +1,8 @@
+import { frontendPath } from '@plugin-test-paths'
 import fs from 'node:fs'
-import path from 'node:path'
 import { mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import PipelineEditorCanvas from '../../../frontend/components/PipelineEditorCanvas.vue'
+import PipelineEditorCanvas from '@plugin/components/PipelineEditorCanvas.vue'
 import {
   parsePipelineDetail,
   parsePipelineList,
@@ -11,8 +11,8 @@ import {
   parsePipelineRunTrigger,
   parsePipelineRuns,
   parsePipelineValidation,
-} from '../../../frontend/composables/pipelineParsers.ts'
-import { buildPipelineRunLifecycleItems, selectActivePipelineJobId } from '../../../frontend/composables/pipelineRunPresentation.ts'
+} from '@plugin/composables/pipelineParsers.ts'
+import { buildPipelineRunLifecycleItems, selectActivePipelineJobId } from '@plugin/composables/pipelineRunPresentation.ts'
 import {
   parsePipelineCapacity,
   parsePipelineDatasetList,
@@ -20,7 +20,7 @@ import {
   parsePipelinePresetList,
   parsePipelinePresetVersionList,
   parsePipelineSecretList,
-} from '../../../frontend/composables/pipelineReferenceParsers.ts'
+} from '@plugin/composables/pipelineReferenceParsers.ts'
 
 const listItem = {
   pipeline_id: 'pipeline-1',
@@ -95,7 +95,7 @@ describe('Training pipeline frontend contract', () => {
   })
 
   it('keeps the desktop canvas tall enough and the arrow slot within its connector', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/PipelineEditorCanvas.vue'), 'utf8')
+    const source = fs.readFileSync(frontendPath(__dirname, 'components/PipelineEditorCanvas.vue'), 'utf8')
     expect(source).toContain('height: min(640px, calc(100vh - 300px));')
     expect(source).toContain('pipeline-editor-canvas__content')
     expect(source).toContain('pipeline-editor-canvas__branches')
@@ -112,7 +112,7 @@ describe('Training pipeline frontend contract', () => {
   })
 
   it('keeps the editor workspace and canvas free of horizontal overflow at 1280px', () => {
-    const workspace = fs.readFileSync(path.resolve(__dirname, '../../../frontend/TrainingPipelineEditor.vue'), 'utf8')
+    const workspace = fs.readFileSync(frontendPath(__dirname, 'TrainingPipelineEditor.vue'), 'utf8')
     // 三档列模板均不得带硬性像素下界（曾导致 1280 视口水平溢出 70px）。
     expect(workspace).toContain('grid-template-columns: 172px minmax(0, 1fr) 304px;')
     expect(workspace).toContain('grid-template-columns: 172px minmax(0, 1fr) minmax(300px, 0.95fr);')
@@ -120,7 +120,7 @@ describe('Training pipeline frontend contract', () => {
     expect(workspace).not.toContain('minmax(470px, 1fr)')
     expect(workspace).not.toContain('minmax(330px, 1fr)')
 
-    const canvas = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/PipelineEditorCanvas.vue'), 'utf8')
+    const canvas = fs.readFileSync(frontendPath(__dirname, 'components/PipelineEditorCanvas.vue'), 'utf8')
     // 桌面画布内容垂直居中且不再保留 152px 顶部大留白。
     expect(canvas).toContain('padding: 40px 20px 48px;')
     expect(canvas).not.toContain('padding: 152px 20px 72px;')
@@ -131,7 +131,7 @@ describe('Training pipeline frontend contract', () => {
   })
 
   it('keeps long mobile step references readable instead of ellipsizing them', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/PipelineStepConfigPanel.vue'), 'utf8')
+    const source = fs.readFileSync(frontendPath(__dirname, 'components/PipelineStepConfigPanel.vue'), 'utf8')
     expect(source).toContain('.pipeline-step-config__mobile-summary-value')
     expect(source).toContain('overflow-wrap: anywhere;')
     expect(source).toContain('white-space: normal;')
@@ -139,7 +139,7 @@ describe('Training pipeline frontend contract', () => {
   })
 
   it('keeps mobile pipeline lifecycle labels and timestamps fully readable', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../../frontend/TrainingPipelineRunDetail.vue'), 'utf8')
+    const source = fs.readFileSync(frontendPath(__dirname, 'TrainingPipelineRunDetail.vue'), 'utf8')
     expect(source).toContain('<time')
     expect(source).toContain(':datetime="item.time"')
     expect(source).toContain('.training-pipeline-run-detail__lifecycle-label')
@@ -148,13 +148,13 @@ describe('Training pipeline frontend contract', () => {
   })
 
   it('uses theme tokens for the conditional node library color', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../../frontend/components/PipelineNodeLibrary.vue'), 'utf8')
+    const source = fs.readFileSync(frontendPath(__dirname, 'components/PipelineNodeLibrary.vue'), 'utf8')
     expect(source).toContain("color: 'secondary'")
     expect(source).not.toContain("color: 'deep-purple'")
   })
 
   it('keeps run lineage failures distinct from an empty artifacts state', () => {
-    const source = fs.readFileSync(path.resolve(__dirname, '../../../frontend/TrainingPipelineRunDetail.vue'), 'utf8')
+    const source = fs.readFileSync(frontendPath(__dirname, 'TrainingPipelineRunDetail.vue'), 'utf8')
     expect(source).toContain('lineageError')
     expect(source).toContain('lineageLoading')
     expect(source).toContain('retryLineage')

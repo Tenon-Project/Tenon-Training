@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for, plugin_paths
 
 import base64
 import http.client
@@ -35,12 +36,11 @@ pytestmark = pytest.mark.skipif(
     reason="set WORKSPACE_RUNTIME_DATA_PLANE_E2E=1 for the real Runtime data plane",
 )
 
-ROOT = Path(__file__).resolve().parents[3]
-RUNTIME_PYTHON_ROOT = ROOT / "training-workspace" / "python"
+ROOT = REPOSITORY_ROOT
+RUNTIME_PYTHON_ROOT = plugin_paths_for(__file__).root / "python"
 # 契约模块归属宿主 core（src/apps/core/runtime_control），不在插件目录内；
-# ROOT 是插件组根，宿主 src 根需上溯一级定位。
 HOST_CONTRACTS_FILE = (
-    ROOT.parents[1] / "apps" / "core" / "runtime_control" / "contracts.py"
+    ROOT / "src" / "apps" / "core" / "runtime_control" / "contracts.py"
 )
 GATEWAY_IMAGE = os.environ.get(
     "WORKSPACE_RUNTIME_GATEWAY_E2E_IMAGE",
@@ -1458,7 +1458,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
                 network,
                 "--mount",
                 (
-                    f"type=bind,src={ROOT / 'plugins/scm-gitea/deploy/gitea/init-db.sh'},"
+                    f"type=bind,src={plugin_paths('scm-gitea').root / 'deploy/gitea/init-db.sh'},"
                     "dst=/opt/tenon/gitea/init-db.sh,readonly"
                 ),
                 "--mount",
@@ -1506,11 +1506,11 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
                 "/bin/sh",
                 "--mount",
                 (
-                    f"type=bind,src={ROOT / 'plugins/scm-gitea/deploy/gitea/init-minio.sh'},"
+                    f"type=bind,src={plugin_paths('scm-gitea').root / 'deploy/gitea/init-minio.sh'},"
                     "dst=/opt/tenon/gitea/init-minio.sh,readonly"
                 ),
                 "--mount",
-                f"type=bind,src={ROOT / 'plugins/scm-gitea/deploy/gitea'},dst=/policies,readonly",
+                f"type=bind,src={plugin_paths('scm-gitea').root / 'deploy/gitea'},dst=/policies,readonly",
                 "--mount",
                 f"type=bind,src={gitea_secrets},dst=/run/secrets,readonly",
                 "-e",
@@ -1560,7 +1560,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
                 ),
                 "--mount",
                 (
-                    f"type=bind,src={ROOT / 'plugins/scm-gitea/deploy/gitea/entrypoint.sh'},"
+                    f"type=bind,src={plugin_paths('scm-gitea').root / 'deploy/gitea/entrypoint.sh'},"
                     "dst=/usr/local/bin/tenon-gitea-entrypoint,readonly"
                 ),
                 "--mount",
@@ -2182,9 +2182,9 @@ stream {
 
         panel_data.mkdir()
         shutil.copytree(
-            ROOT / "plugins" / "training-core",
+            plugin_paths("training-core").root,
             panel_training_core_root,
-            ignore=shutil.ignore_patterns("venv", "__pycache__", "*.pyc"),
+            ignore=shutil.ignore_patterns("venv", "data", "logs", "__pycache__", "*.pyc"),
         )
         training_core_venv_cache_value = str(
             os.environ.get("WORKSPACE_RUNTIME_TRAINING_CORE_VENV_CACHE") or ""
@@ -2253,7 +2253,7 @@ stream {
         agent_enrollment_dir = tmp_path / "agent-enrollment"
         agent_enrollment_dir.mkdir(mode=0o700, exist_ok=True)
         portable_tests_e2e_root = (
-            ROOT / "plugins" / "training-workspace" / "tests" / "e2e"
+            plugin_paths_for(__file__).tests / "e2e"
         )
         agent_environment = {
             "PYTHONPATH": (

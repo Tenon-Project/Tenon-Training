@@ -3,7 +3,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-connection = sqlite3.connect(Path(__file__).resolve().parents[6] / 'db.sqlite3')
+connection = sqlite3.connect(next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file()) / 'db.sqlite3')
 identifier = '356cb6fe22f84daeab13157f5134dd2d'
 canonical = '356cb6fe-22f8-4dae-ab13-157f5134dd2d'
 with connection:

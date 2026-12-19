@@ -1,4 +1,5 @@
-import { defineConfig } from '../../../../web_develop/node_modules/@playwright/test'
+import { artifactPath } from './locations'
+import { defineConfig } from '@playwright/test'
 
 export default defineConfig({
   testDir: '.',
@@ -6,7 +7,7 @@ export default defineConfig({
   timeout: 420_000,
   expect: { timeout: 30_000 },
   workers: 1,
-  outputDir: '../../../../.codex-artifacts/training-audit-20261102/job-submit-results',
+  outputDir: artifactPath('training-audit-20261102/job-submit-results'),
   use: {
     baseURL: process.env.TRAINING_E2E_UI_URL || 'http://127.0.0.1:4190',
     locale: 'zh-CN',

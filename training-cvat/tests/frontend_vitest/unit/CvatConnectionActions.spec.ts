@@ -4,7 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import CvatConnectionActions from '../../../frontend/components/CvatConnectionActions.vue'
+import CvatConnectionActions from '@plugin/components/CvatConnectionActions.vue'
 
 beforeAll(() => { vi.stubGlobal('visualViewport', undefined) })
 afterAll(() => { vi.unstubAllGlobals() })

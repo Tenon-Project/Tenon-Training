@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 
-const repoRoot = path.resolve(__dirname, '../../../../../../..')
+import { repositoryRoot as repoRoot } from '@plugin-test-paths'
 const viteConfig = fs.readFileSync(
   path.join(repoRoot, 'web_develop/vite.config.js'),
   'utf8',

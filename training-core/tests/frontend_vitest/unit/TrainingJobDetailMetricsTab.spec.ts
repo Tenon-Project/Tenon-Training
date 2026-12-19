@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { reactive } from 'vue'
-import TrainingJobDetail from '../../../frontend/TrainingJobDetail.vue'
+import TrainingJobDetail from '@plugin/TrainingJobDetail.vue'
 
 const routeState = reactive<{ params: Record<string, string>; query: Record<string, string>; path: string; hash: string }>({
   params: { jobId: 'job-1' },

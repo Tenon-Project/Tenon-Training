@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import TensorBoardSessionsPanel from '../../../frontend/TensorBoardSessionsPanel.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import TensorBoardSessionsPanel from '@plugin/TensorBoardSessionsPanel.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 const pass = { template: '<div><slot /></div>' }
 function harness(get: ReturnType<typeof vi.fn>) {

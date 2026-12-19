@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { expect, test, type Page } from '../../../../web_develop/node_modules/@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 interface Account { username: string; password: string }
 

@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import HpoTemplateResources from '../../../frontend/components/HpoTemplateResources.vue'
+import HpoTemplateResources from '@plugin/components/HpoTemplateResources.vue'
 
 const project = '90fd3c0f-a3cb-41da-b07c-25e0e06629bb', preset = '94802e79-a693-4351-9603-b4a8975eaca1'
 const environment = '6e4b9ec0-9a2d-435c-bcff-3b086f14c0e9'

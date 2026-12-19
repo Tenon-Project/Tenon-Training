@@ -2,8 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingProjectsList from '../../../frontend/TrainingProjectsList.vue'
-import ProjectRowActions from '../../../frontend/components/ProjectRowActions.vue'
+import TrainingProjectsList from '@plugin/TrainingProjectsList.vue'
+import ProjectRowActions from '@plugin/components/ProjectRowActions.vue'
 
 const stubs = {
   VBtn: {

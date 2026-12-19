@@ -8,12 +8,15 @@
 注册表查找），注册表键即 ``backend/scheduler/__init__.py`` 中的函数表。
 """
 from __future__ import annotations
+from src.tests.plugin_modules import BUILTIN_PLUGINS_ROOT
 
 import ast
-import os
+import json
 import re
 from pathlib import Path
 from unittest import TestCase
+
+import yaml
 
 
 class PluginApiRegistrationTests(TestCase):
@@ -25,6 +28,8 @@ class PluginApiRegistrationTests(TestCase):
     """
 
     PLUGIN_PATHS: dict[str, str] = {
+        "training-workspace": "training/training-workspace/backend",
+        "training-cvat": "training/training-cvat/backend",
         "training-runner-docker": "training/training-runner-docker/backend",
         "training-runner-venv": "training/training-runner-venv/backend",
     }
@@ -40,7 +45,7 @@ class PluginApiRegistrationTests(TestCase):
 
     @classmethod
     def _root(cls) -> Path:
-        return Path(__file__).resolve().parents[3]
+        return BUILTIN_PLUGINS_ROOT
 
     def _declared_core_apis(self) -> tuple[set[str], dict[str, Path]]:
         """返回 core 两处 hooks 声明的 API 集合与各自的文件路径。"""
@@ -69,7 +74,7 @@ class PluginApiRegistrationTests(TestCase):
         with open(hooks_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        pattern = r'@plugin_api\(name="([^"]+)"'
+        pattern = r"""@plugin_api\(\s*name\s*=\s*['"]([^'"]+)['"]"""
         return set(re.findall(pattern, content))
 
     @classmethod
@@ -84,25 +89,34 @@ class PluginApiRegistrationTests(TestCase):
         """
         calls: dict[str, set[str]] = {}
 
-        for root, _, files in os.walk(plugin_dir):
-            for file in files:
-                if not file.endswith(".py"):
+        for path in Path(plugin_dir).rglob("*.py"):
+            source = path.read_text(encoding="utf-8")
+            if "call_plugin_api" not in source:
+                continue
+            tree = ast.parse(source, filename=str(path))
+            constants = {
+                node.targets[0].id: node.value.value
+                for node in tree.body
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            }
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or len(node.args) < 2:
                     continue
-                file_path = os.path.join(root, file)
-                try:
-                    with open(file_path, "r", encoding="utf-8") as f:
-                        content = f.read()
-                except (OSError, IOError):
+                if not isinstance(node.func, (ast.Attribute, ast.Name)):
                     continue
-
-                # Match call_plugin_api("plugin_id", "api_name", ...)
-                pattern = r'call_plugin_api\(\s*"([^"]+)"\s*,\s*"([^"]+)"'
-                for match in re.finditer(pattern, content):
-                    target_plugin = match.group(1)
-                    api_name = match.group(2)
-                    if target_plugin not in calls:
-                        calls[target_plugin] = set()
-                    calls[target_plugin].add(api_name)
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id
+                if name not in {"call_plugin_api", "call_plugin_api_delegated"}:
+                    continue
+                values = [
+                    arg.value if isinstance(arg, ast.Constant) else
+                    constants.get(arg.id) if isinstance(arg, ast.Name) else None
+                    for arg in node.args[:2]
+                ]
+                target, operation = values
+                if isinstance(target, str) and isinstance(operation, str):
+                    calls.setdefault(target, set()).add(operation)
 
         return calls
 
@@ -140,7 +154,7 @@ class PluginApiRegistrationTests(TestCase):
         for api_name in sorted(declared):
             hooks_path = location[api_name]
             content = hooks_path.read_text(encoding="utf-8")
-            api_pattern = rf'@plugin_api\(name="{re.escape(api_name)}"[^)]*\)\n(?:@[^\n]+\n)*def\s+(\w+)'
+            api_pattern = rf"""@plugin_api\(\s*name\s*=\s*['"]{re.escape(api_name)}['"][^)]*\)\n(?:@[^\n]+\n)*def\s+(\w+)"""
             if not re.search(api_pattern, content):
                 self.fail(
                     f"{hooks_path.name} 的 plugin_api '{api_name}' 声明后未找到对应的函数实现"
@@ -182,28 +196,40 @@ class PluginApiRegistrationTests(TestCase):
             )
 
     def test_training_core_declared_apis_have_callers(self) -> None:
-        """training-core 声明的 plugin_api 至少有一个调用方（可选检查）。
+        """区分直接调用、动态授权、进程内注册和公开接口契约。"""
+        from training_core_manifest_utils import effective_manifest
 
-        本测试仅作为信息性检查，不强制要求所有声明的 API 都必须被调用。
-        有些 API 是公开接口，供外部使用。
-        """
-        declared, _location = self._declared_core_apis()
-        all_called = self._inprocess_core_calls(self.TRAINING_CORE_SCHEDULER_DIR, ("call_training_core",))
-        all_called.update(self._inprocess_core_calls(self.TRAINING_CORE_AGENT_DIR, ("call_core_api", "_call_core")))
-
+        declared, _ = self._declared_core_apis()
+        published = {api["name"] for api in effective_manifest()["plugin_apis"] if api.get("handler")}
+        self.assertFalse(declared - published, "接口未绑定到运行时处理函数")
+        referenced = self._inprocess_core_registry()
+        referenced.update(self._inprocess_core_calls("training/training-core/backend/api", ("_call_scheduler",)))
+        referenced.update(self._inprocess_core_calls(self.TRAINING_CORE_SCHEDULER_DIR, ("call_training_core",)))
+        referenced.update(self._inprocess_core_calls(self.TRAINING_CORE_AGENT_DIR, ("call_core_api", "_call_core")))
+        prefix = "plugin.api:training-core."
         for plugin_dir in self.PLUGIN_PATHS.values():
-            plugin_path = self._root() / plugin_dir
-            if not plugin_path.exists():
+            backend = self._root() / plugin_dir
+            if not backend.exists():
                 continue
-            calls = self._extract_plugin_api_calls(str(plugin_path))
-            all_called.update(calls.get("training-core", set()))
+            referenced.update(self._extract_plugin_api_calls(str(backend)).get("training-core", set()))
+            manifest = yaml.safe_load((backend.parent / "plugin.yaml").read_text(encoding="utf-8"))
+            for grant in manifest["permissions"]:
+                permission = grant["permission"] if isinstance(grant, dict) else grant
+                if permission.startswith(prefix) and "*" not in permission:
+                    self.assertIn(permission.removeprefix(prefix), declared)
+                    referenced.add(permission.removeprefix(prefix))
 
-        # 仅记录未调用的 API，不失败
-        unused = declared - all_called
-        if unused:
-            import warnings
-            unused_list = ", ".join(sorted(unused))
-            warnings.warn(
-                f"以下 training-core plugin_api 未被其他插件调用（可能是公开接口）: {unused_list}",
-                UserWarning,
-            )
+        core = self._root() / "training/training-core"
+        upload = core / "backend/services"
+        referenced.update(self._extract_plugin_api_calls(str(upload)).get("training-core", set()))
+        contracts = set()
+        for path in (core / "contracts/plugin-api").glob("*.schema.json"):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            contracts.update(item["name"] for item in payload.get("plugin_api", [payload]))
+        public_queries = {
+            "training.experiment.get",
+            "scheduler.queue.snapshot",
+            "scheduler.alloc.list",
+            "scheduler.resource_pool.assignment_options",
+        }
+        self.assertEqual(declared - referenced - contracts, public_queries)

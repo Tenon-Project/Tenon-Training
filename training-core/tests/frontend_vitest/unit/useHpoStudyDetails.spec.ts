@@ -1,9 +1,9 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { useTrainingApi } from '../../../frontend/composables/useTrainingApi.ts'
-import { useHpoStudyDetails } from '../../../frontend/composables/useHpoStudyDetails.ts'
-import type { HpoStudy } from '../../../frontend/types/hpo.ts'
+import { useTrainingApi } from '@plugin/composables/useTrainingApi.ts'
+import { useHpoStudyDetails } from '@plugin/composables/useHpoStudyDetails.ts'
+import type { HpoStudy } from '@plugin/types/hpo.ts'
 
 const project = '90fd3c0f-a3cb-41da-b07c-25e0e06629bb'
 const a = 'c0d1e2f3-a4b5-4678-9012-abcdef123414'

@@ -1,5 +1,6 @@
+import { artifactPath } from './locations'
 import { readFileSync } from 'node:fs'
-import { expect, test, type Page } from '../../../../../../web_develop/node_modules/@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 
 interface Account { username: string; password: string }
 
@@ -75,7 +76,7 @@ test('管理员通过页面上传数据集并在刷新后读取持久版本', as
     await page.reload()
     await page.getByRole('tab', { name: '数据集', exact: true }).click()
     await expect(page.getByText(datasetName, { exact: true }).filter({ visible: true })).toBeVisible({ timeout: 30_000 })
-    await page.screenshot({ path: '../../../../.codex-artifacts/training-audit-20261102/dataset-upload-final.png', fullPage: true })
+    await page.screenshot({ path: artifactPath('training-audit-20261102/dataset-upload-final.png'), fullPage: true })
   } finally {
     if (datasetId) {
       // 清理必须自带超时预算：它在 finally 中执行，若沿用全局超时会把

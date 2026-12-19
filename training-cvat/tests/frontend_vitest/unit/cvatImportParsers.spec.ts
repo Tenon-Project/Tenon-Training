@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseCvatImportRun } from '../../../frontend/composables/cvatImportParsers.ts'
+import { parseCvatImportRun } from '@plugin/composables/cvatImportParsers.ts'
 
 const run = {
   id: '94802e79-a693-4351-9603-b4a8975eaca1', source_kind: 'task', source_id: 19,

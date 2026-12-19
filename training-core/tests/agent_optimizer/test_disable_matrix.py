@@ -10,6 +10,7 @@ agent-core）的禁用级联。优化器 2026-12 并入 training-core 后，这�
 宿主自身的依赖检查行为由 ``src/tests`` 的 plugin manager 用例覆盖，这里不
 重复造测试。
 """
+from src.tests.plugin_modules import plugin_paths_for
 
 from importlib import import_module
 from pathlib import Path
@@ -19,7 +20,7 @@ import yaml
 from src.tests.base import BaseTestCase
 
 
-TRAINING_ROOT = Path(__file__).resolve().parents[3]
+TRAINING_ROOT = plugin_paths_for(__file__).root.parent
 
 
 def _plugin_model():

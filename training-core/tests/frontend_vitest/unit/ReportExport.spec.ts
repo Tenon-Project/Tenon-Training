@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { computed, defineComponent, nextTick, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { useReportExport, type ReportExportSource } from '../../../frontend/composables/useReportExport'
+import { useReportExport, type ReportExportSource } from '@plugin/composables/useReportExport'
 
 describe('Report export lifecycle', () => {
   it('keeps exact snapshot bytes available until replacement or unmount', async () => {

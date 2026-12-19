@@ -2,7 +2,7 @@ import { mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { useDatasetExpansion } from '../../../frontend/composables/useDatasetExpansion.ts'
+import { useDatasetExpansion } from '@plugin/composables/useDatasetExpansion.ts'
 
 function harness() {
   const ids = ref(['first', 'second'])

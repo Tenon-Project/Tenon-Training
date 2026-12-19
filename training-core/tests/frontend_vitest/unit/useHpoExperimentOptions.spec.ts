@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { useHpoExperimentOptions } from '../../../frontend/composables/useHpoExperimentOptions.ts'
+import { useHpoExperimentOptions } from '@plugin/composables/useHpoExperimentOptions.ts'
 
 const project = '90fd3c0f-a3cb-41da-b07c-25e0e06629bb'
 const other = '94802e79-a693-4351-9603-b4a8975eaca1'

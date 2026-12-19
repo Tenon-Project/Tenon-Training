@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { unwrapTrainingApiPayload } from '../../../frontend/composables/useTrainingApi.ts'
+import { unwrapTrainingApiPayload } from '@plugin/composables/useTrainingApi.ts'
 
 describe('training plugin API payload contract', () => {
   it('unwraps the current success envelope only once', () => {

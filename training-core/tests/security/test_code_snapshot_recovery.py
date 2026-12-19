@@ -48,6 +48,120 @@ def recovery(monkeypatch):
     return code_snapshot_recovery, plugin, calls
 
 
+def failed_default_snapshot(plugin, project, *, user_id=131, ref="main"):
+    from backend.repositories.code_delivery import CodeDeliveryRepository
+
+    repo = CodeDeliveryRepository(plugin.ctx.data)
+    remote = F.get_model("CodeRepository").objects.create(
+        project_id=project.id, created_by_id=131, external_id=str(uuid4()),
+        url=f"ssh://git@git.example.test/team/demo-{uuid4()}.git", default_branch="main",
+    )
+    row, created = repo.create_git_snapshot(
+        repo.repository_by_internal(str(remote.id)), ref=ref, created_by_id=user_id, deduplicate=True,
+    )
+    assert created
+    repo.mark_snapshot_enqueue_failed(row.id, error="empty repository")
+    F.get_model("CodeSnapshot").objects.filter(pk=row.id).update(updated_at=timezone.now() - timedelta(minutes=20))
+    return remote, row
+
+
+def test_failed_default_snapshot_rebuilds_without_replaying_repository_event(recovery):
+    from backend.services.code_snapshot_worker_v3 import (
+        CodeSnapshotWorkerDependencies, CodeSnapshotWorkerV3Service, CredentialBinding, SourceArchive,
+    )
+
+    service, plugin, calls = recovery
+    remote, failed = failed_default_snapshot(plugin, F.make_project(owner_user_id=131))
+    assert service.reconcile_code_snapshots({}) == {"claimed": 1, "enqueued": 1, "failed": 0}
+    assert len(calls) == 1
+    payload = calls[0][2]
+    assert payload["snapshot_id"] != failed.id
+    assert service.reconcile_code_snapshots({})["claimed"] == 0
+    worker = CodeSnapshotWorkerV3Service(plugin.ctx.data, CodeSnapshotWorkerDependencies(
+        create_git_archive=lambda **kwargs: SourceArchive("code/archive.tar.gz", "d" * 64, 123, "a" * 40),
+        storage_head_size=lambda key: None, storage_sha256=lambda key: "",
+        storage_delete=lambda key: None, resolve_credential=lambda *args: None,
+        revoke_credential=lambda binding: None,
+        resolve_managed_credential=lambda claim: CredentialBinding("project", "key", "token"),
+        finish_managed_source=lambda claim: None,
+    ))
+    assert worker.materialize(payload, now=timezone.now())["status"] == "ready"
+    rows = F.get_model("CodeSnapshot").objects.filter(repository_id=remote.pk)
+    assert rows.get(pk=failed.id).status == "failed"
+    assert rows.get(pk=payload["snapshot_id"]).commit_sha == "a" * 40
+    assert service.reconcile_code_snapshots({})["claimed"] == 0
+    assert rows.count() == 2
+
+
+def test_bootstrap_recovery_backoff_and_new_default_branch_commit(recovery, monkeypatch):
+    from backend.services import code_commits, code_delivery
+
+    service, plugin, calls = recovery
+    monkeypatch.setattr(code_delivery, "_get_plugin", lambda: plugin)
+    project = F.make_project(owner_user_id=131)
+    remote, _ = failed_default_snapshot(plugin, project)
+    rows = F.get_model("CodeSnapshot").objects.filter(repository_id=remote.pk)
+    for age in (20, 61, 361):
+        rows.update(updated_at=timezone.now() - timedelta(minutes=age))
+        assert service.reconcile_code_snapshots({})["claimed"] == 1
+        rows.filter(pk=calls[-1][2]["snapshot_id"]).update(status="failed", updated_at=timezone.now())
+        assert service.reconcile_code_snapshots({})["claimed"] == 0
+    rows.update(updated_at=timezone.now() - timedelta(days=1))
+    assert service.reconcile_code_snapshots({})["claimed"] == 0
+    code_commits._upsert_branch(
+        project_id=str(project.pk), repository_id=str(remote.external_id), name="main", is_default=True,
+        head_sha="c" * 40,
+    )
+    assert service.reconcile_code_snapshots({})["claimed"] == 1
+    assert len(calls) == 4
+    rows.filter(pk=calls[-1][2]["snapshot_id"]).update(status="failed", updated_at=timezone.now())
+    code_commits._upsert_branch(
+        project_id=str(project.pk), repository_id=str(remote.external_id), name="main", is_default=True,
+        head_sha="c" * 40,
+    )
+    assert service.reconcile_code_snapshots({})["claimed"] == 0
+
+
+def test_bootstrap_recovery_rejects_unrelated_failed_snapshots(recovery):
+    service, plugin, calls = recovery
+    project = F.make_project(owner_user_id=131)
+    failed_default_snapshot(plugin, project, user_id=9876)
+    F.add_member(project.pk, 9877, role="viewer")
+    failed_default_snapshot(plugin, project, user_id=9877)
+    failed_default_snapshot(plugin, F.make_project(owner_user_id=131, archived=True))
+    failed_default_snapshot(plugin, project, ref="a" * 40)
+    inactive, _ = failed_default_snapshot(plugin, project)
+    inactive.status = "archived"
+    inactive.save()
+    _, wrong = failed_default_snapshot(plugin, project)
+    F.get_model("CodeSnapshot").objects.filter(pk=wrong.id).update(project_id=F.make_project(owner_user_id=132).id)
+    assert service.reconcile_code_snapshots({})["claimed"] == 0
+    assert not calls
+
+
+def test_failed_bootstrap_replay_and_enqueue_loss_do_not_duplicate_snapshots(recovery, monkeypatch):
+    from backend.repositories.code_delivery import CodeDeliveryRepository
+
+    service, plugin, calls = recovery
+    remote, _ = failed_default_snapshot(plugin, F.make_project(owner_user_id=131))
+    repo = CodeDeliveryRepository(plugin.ctx.data)
+    candidate, = repo.failed_bootstrap_candidates(now=timezone.now(), limit=10)
+    with monkeypatch.context() as patch:
+        def unavailable(*args, **kwargs):
+            assert not connection.in_atomic_block
+            raise RuntimeError("queue unavailable")
+
+        patch.setattr(plugin, "host_enqueue_task", unavailable)
+        assert service.reconcile_code_snapshots({}) == {"claimed": 1, "enqueued": 0, "failed": 1}
+    assert repo.retry_first_snapshot(candidate, now=timezone.now()) is None
+    rows = F.get_model("CodeSnapshot").objects.filter(repository_id=remote.pk)
+    pending = rows.get(status="pending")
+    rows.filter(pk=pending.id).update(updated_at=timezone.now() - timedelta(minutes=20))
+    assert service.reconcile_code_snapshots({"limit": 1}) == {"claimed": 1, "enqueued": 1, "failed": 0}
+    assert calls[0][2] == {"snapshot_id": str(pending.id)}
+    assert rows.count() == 2
+
+
 def test_only_stale_unfinished_snapshots_are_requeued_and_replay_is_throttled(recovery):
     service, _, calls = recovery
     project = F.make_project(owner_user_id=131)

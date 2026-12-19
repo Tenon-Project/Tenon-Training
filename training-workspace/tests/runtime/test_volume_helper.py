@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import errno
 import json
@@ -468,7 +469,7 @@ def test_cli_failure_output_is_bounded_and_does_not_expose_exception(tmp_path, c
 
 def test_agent_image_uses_only_docker_cli_for_named_volume_storage():
     dockerfile = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / "python"
         / "workspace_runtime_agent"
         / "Dockerfile"

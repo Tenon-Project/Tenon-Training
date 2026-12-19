@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { parseExperimentJob } from '../../../frontend/composables/experimentDetailParsers.ts'
+import { parseExperimentJob } from '@plugin/composables/experimentDetailParsers.ts'
 
 const project = 'f0050000-0000-4000-8000-000000000001'
 const experiment = 'f0050000-0000-4000-8000-000000000002'

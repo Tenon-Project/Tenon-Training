@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadDatasetList } from '../../../frontend/composables/loadDatasetList'
-import type { useTrainingApi } from '../../../frontend/composables/useTrainingApi'
+import { loadDatasetList } from '@plugin/composables/loadDatasetList'
+import type { useTrainingApi } from '@plugin/composables/useTrainingApi'
 
 function item(index: number) { return { id: `dataset-${index}`, project_id: 'project-1', name: `Dataset ${index}` } }
 

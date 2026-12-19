@@ -14,7 +14,7 @@ from uuid import uuid4
 
 
 _EXPECTED_SOURCE = 'f6ae1dca443b94dd01288dfc9ac6ffe988218f0c'
-_ROOT = Path(__file__).resolve().parents[6]
+_ROOT = next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())
 _BASE = _ROOT / 'src/plugins/training/training-cvat/tests/e2e/docker-compose.yml'
 _OVERRIDE = _BASE.with_name('docker-compose.audit.yml')
 _SERVICES = ('cvat_server', 'cvat_worker_import', 'cvat_worker_export',

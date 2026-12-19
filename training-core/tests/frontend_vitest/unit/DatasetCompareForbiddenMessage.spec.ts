@@ -15,8 +15,8 @@ vi.mock('vue-router', () => ({
 let apiCallImpl: (fn: (client: { get: unknown; post: unknown; put: unknown; delete: unknown }) => Promise<unknown>) => Promise<unknown> =
   async () => ({})
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../frontend/composables/useTrainingApi.ts')>()
+vi.mock('@plugin/composables/useTrainingApi.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@plugin/composables/useTrainingApi.ts')>()
   return {
     ...actual,
     useTrainingApi: () => ({
@@ -29,7 +29,7 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', async (importOriginal
   }
 })
 
-import DatasetCompare from '../../../frontend/DatasetCompare.vue'
+import DatasetCompare from '@plugin/DatasetCompare.vue'
 
 const pass = { template: '<div><slot /><slot name="prepend" /><slot name="append" /></div>' }
 

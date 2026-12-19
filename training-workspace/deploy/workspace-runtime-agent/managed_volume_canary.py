@@ -13,7 +13,9 @@ from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
 
-ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = next(p for p in Path(__file__).resolve().parents if (p / "plugin.yaml").is_file())
+ROOT = next(p for p in PLUGIN_ROOT.parents if (p / "manage.py").is_file())
+sys.path.insert(0, str(PLUGIN_ROOT / "python"))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 

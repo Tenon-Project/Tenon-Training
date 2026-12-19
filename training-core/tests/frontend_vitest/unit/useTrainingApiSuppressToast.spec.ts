@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { useTrainingApi } from '../../../frontend/composables/useTrainingApi.ts'
+import { useTrainingApi } from '@plugin/composables/useTrainingApi.ts'
 
 function harness(post: ReturnType<typeof vi.fn>) {
   let api!: ReturnType<typeof useTrainingApi>

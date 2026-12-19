@@ -1,10 +1,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ProjectNotificationPreferences from '../../../frontend/components/ProjectNotificationPreferences.vue'
+import ProjectNotificationPreferences from '@plugin/components/ProjectNotificationPreferences.vue'
 
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: (error: { status?: number }) => error.status ?? null, useTrainingApi: () => ({ showSuccess: vi.fn(), apiCall: (request: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => request({ get, post }) }) }))
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: (error: { status?: number }) => error.status ?? null, useTrainingApi: () => ({ showSuccess: vi.fn(), apiCall: (request: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => request({ get, post }) }) }))
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
 const stubs = { VBtn: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' }, VProgressLinear: { template: '<div class="progress" />' }, VAlert: { template: '<div class="alert"><slot /></div>' }, VForm: { template: '<form><slot /></form>' }, VRow: { template: '<div><slot /></div>' }, VCol: { template: '<div><slot /></div>' }, VSwitch: true, VSelect: true, VTextField: true }
 const projectId = 'f0050000-0000-4000-8000-000000000001'
 const prefs = { id: 'f0050000-0000-4000-8000-000000000002', project_id: projectId, user_id: 1, enabled: true, channels: ['site'], alert_types: [], quiet_hours: {}, rate_limit_seconds: 300, muted_until: null }

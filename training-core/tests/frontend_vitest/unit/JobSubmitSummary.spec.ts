@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import JobSubmitSummary from '../../../frontend/components/JobSubmitSummary.vue'
+import JobSubmitSummary from '@plugin/components/JobSubmitSummary.vue'
 
 const stubs = {
   VCard: { template: '<section><slot /></section>' },

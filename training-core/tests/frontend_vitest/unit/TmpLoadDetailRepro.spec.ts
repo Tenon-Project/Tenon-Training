@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { parsePipelineDetail } from '../../../frontend/composables/pipelineParsers.ts'
-import { parseHpoStudies } from '../../../frontend/composables/hpoParsers.ts'
+import { parsePipelineDetail } from '@plugin/composables/pipelineParsers.ts'
+import { parseHpoStudies } from '@plugin/composables/hpoParsers.ts'
 
 // 复现详情抽屉与 HPO 列表加载链（2026-12-14 部署栈真实响应）：
 // - 流水线详情：job_spec 含 code_snapshot_id + gpu_request 含 model

@@ -1,11 +1,11 @@
+import { frontendPath } from '@plugin-test-paths'
 import { describe, expect, it } from 'vitest'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import path from 'node:path'
 
-const wasmPath = path.resolve(__dirname, '../../../frontend/wasm/sha256_compress.wasm')
-const watPath = path.resolve(__dirname, '../../../frontend/wasm/sha256_compress.wat')
-const dialogPath = path.resolve(__dirname, '../../../frontend/components/DatasetUploadDialog.vue')
+const wasmPath = frontendPath(__dirname, 'wasm/sha256_compress.wasm')
+const watPath = frontendPath(__dirname, 'wasm/sha256_compress.wat')
+const dialogPath = frontendPath(__dirname, 'components/DatasetUploadDialog.vue')
 
 const STATE_PTR = 0
 const BLOCKS_PTR = 8192

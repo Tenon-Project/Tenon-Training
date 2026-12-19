@@ -3,7 +3,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[6]
+root = next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())
 state = json.loads(Path(__file__).with_name('hpo_resource_roles.json.local').read_text())
 c = sqlite3.connect(root / 'db.sqlite3')
 counts = {}

@@ -3,6 +3,7 @@
 验证 Docker Runner 以沙箱模式加载、gang 网络预检 plugin_api 完成注册，
 且无可信调度委托的调用被拒绝（对应安全矩阵 plugin_runtime.static_sandbox_scan）。
 """
+from src.tests.plugin_modules import plugin_paths_for
 
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 
 from src.apps.plugin.core.sandbox import PluginExecutionError
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 
 pytestmark = pytest.mark.security
 

@@ -1,11 +1,12 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import json
 import re
 from pathlib import Path
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 FRONTEND = PLUGIN_ROOT / 'frontend'
 
 

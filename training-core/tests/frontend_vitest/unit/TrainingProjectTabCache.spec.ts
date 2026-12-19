@@ -3,7 +3,7 @@ import { defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingProjectDetail from '../../../frontend/TrainingProjectDetail.vue'
+import TrainingProjectDetail from '@plugin/TrainingProjectDetail.vue'
 
 const first = 'a0050000-0000-4000-8000-000000000001'
 const second = 'a0050000-0000-4000-8000-000000000002'

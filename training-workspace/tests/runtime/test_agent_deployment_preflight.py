@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import importlib.util
 import json
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 DIGEST = "sha256:" + "a" * 64
 IMAGE_DIGEST = "sha256:" + "b" * 64
 

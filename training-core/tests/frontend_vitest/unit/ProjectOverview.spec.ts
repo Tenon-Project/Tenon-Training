@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import ProjectOverview from '../../../frontend/components/ProjectOverview.vue'
+import ProjectOverview from '@plugin/components/ProjectOverview.vue'
 
 const passThrough = { template: '<div><slot name="prepend" /><slot /><slot name="append" /></div>' }
 const stubs = {

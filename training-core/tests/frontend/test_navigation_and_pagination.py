@@ -6,6 +6,7 @@
   * 960–1279px 断点使用分页切片渲染项目列表，却没有翻页入口，第 11 条起不可达。
 """
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import json
 import re
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 FRONTEND_DIR = PLUGIN_ROOT / 'frontend'
 HOOKS_PATH = PLUGIN_ROOT / 'backend' / 'hooks.py'
 LOCALES = ('zh-CN.json', 'en.json', 'en-US.json')

@@ -3,6 +3,8 @@
   "compilerOptions": {
     "types": [],
     "paths": {
+      "@plugin/*": ["./*"],
+      "@plugin-sdk": ["../../../../../web_develop/src/shared/plugin-sdk/plugin-sdk.ts"],
       "@/*": ["../../../../../web_develop/src/*"],
       "@tenon/plugin-sdk": ["../../../../../web_develop/src/shared/plugin-sdk/plugin-sdk.ts"],
       "@tenon/plugin-ui": ["../../../../../web_develop/src/shared/plugin-sdk/plugin-ui.ts"],

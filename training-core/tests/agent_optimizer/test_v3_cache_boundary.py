@@ -1,13 +1,14 @@
 """TensorBoard 扫描的 SDK 缓存边界。"""
 
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from pathlib import Path
 
 import yaml
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 
 
 def test_manifest_no_longer_declares_optimizer_tensorboard_namespace() -> None:

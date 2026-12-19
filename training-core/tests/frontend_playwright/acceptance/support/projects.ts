@@ -1,7 +1,7 @@
 // Training 域共享助手：项目列表/新建项目（真实 UI）/进入详情取项目 URL。
 // 供 datasets / submit / idor 各 spec 复用，避免同一流程重复实现。
 // 临时项目按运行名命名（跨轮稳定），随测试栈整体回收，不单独清理。
-import { expect, type Locator, type Page } from '../../../../../../../../web_develop/node_modules/@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 import { loginAs } from './login'
 import { loadParams } from './params'
 

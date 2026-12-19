@@ -1,8 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { useDatasetIndexRefresh } from '../../../frontend/composables/useDatasetIndexRefresh.ts'
-import type { useTrainingApi } from '../../../frontend/composables/useTrainingApi.ts'
+import { useDatasetIndexRefresh } from '@plugin/composables/useDatasetIndexRefresh.ts'
+import type { useTrainingApi } from '@plugin/composables/useTrainingApi.ts'
 
 function harness(get = vi.fn()) {
   const project = ref('project-1')

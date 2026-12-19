@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { expect, it, vi } from 'vitest'
-import TrainingRunSearch from '../../../frontend/TrainingRunSearch.vue'
+import TrainingRunSearch from '@plugin/TrainingRunSearch.vue'
 
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 

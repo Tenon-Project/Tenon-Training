@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fetchDatasetFileBlob } from '../../../frontend/composables/useDatasetFilePreview'
+import { fetchDatasetFileBlob } from '@plugin/composables/useDatasetFilePreview'
 import { mount, flushPromises } from '@vue/test-utils'
-import DatasetFileViewer from '../../../frontend/components/DatasetFileViewer.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import DatasetFileViewer from '@plugin/components/DatasetFileViewer.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 class PreviewRequest {
   status=200

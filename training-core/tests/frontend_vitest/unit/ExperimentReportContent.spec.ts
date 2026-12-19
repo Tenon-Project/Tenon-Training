@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import ExperimentReportContent from '../../../frontend/components/ExperimentReportContent.vue'
-import type { ExperimentReportRecord, ReportSnapshot } from '../../../frontend/utils/experimentReport'
+import ExperimentReportContent from '@plugin/components/ExperimentReportContent.vue'
+import type { ExperimentReportRecord, ReportSnapshot } from '@plugin/utils/experimentReport'
 
 const report: ExperimentReportRecord = {
   id: 'report-1', project_id: 'project-1', title: 'Ablation', format: 'markdown',

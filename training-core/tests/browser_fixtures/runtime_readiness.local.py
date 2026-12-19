@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())
 ACCOUNT = json.loads(Path(__file__).with_name('p14_actions_accounts.json.local').read_text())['accounts']['admin']
 
 def call(path, token='', body=None):

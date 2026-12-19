@@ -1,9 +1,10 @@
+import { frontendPath } from '@plugin-test-paths'
 import { describe, expect, it } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
-import { parseDatasetListResponse } from '../../../frontend/utils/datasetList'
+import { parseDatasetListResponse } from '@plugin/utils/datasetList'
 
-const pluginRoot = path.resolve(__dirname, '../../../frontend')
+const pluginRoot = frontendPath(__dirname)
 
 function readPluginSource(relativePath: string): string {
   return fs.readFileSync(path.join(pluginRoot, relativePath), 'utf8')

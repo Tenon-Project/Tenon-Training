@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import CvatConnections from '../../../frontend/CvatConnections.vue'
-import CvatConnectionTable from '../../../frontend/components/CvatConnectionTable.vue'
+import CvatConnections from '@plugin/CvatConnections.vue'
+import CvatConnectionTable from '@plugin/components/CvatConnectionTable.vue'
 
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import importlib
 import sys
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 
-GROUP_ROOT = Path(__file__).resolve().parents[3]
+GROUP_ROOT = plugin_paths_for(__file__).root.parent
 CORE_BACKEND_ROOT = GROUP_ROOT / "training-core" / "backend"
 CORE_PACKAGE = "training_core_integration_backend"
 
@@ -118,11 +119,20 @@ def core_training_runtime(django_db_setup, django_db_blocker):
     )
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _prepare_core_training_models(request):
+    test_root = Path(__file__).resolve().parent
+    if any(item.path.is_relative_to(test_root) and item.get_closest_marker("django_db") is not None
+           for item in request.session.items):
+        request.getfixturevalue("core_training_runtime")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_core_training_models(request, core_training_runtime):
+def _isolate_core_training_models(request):
     if request.node.get_closest_marker("django_db") is None:
         yield
         return
+    core_training_runtime = request.getfixturevalue("core_training_runtime")
     names = (
         "StorageUsageLedger",
         "StorageUsageCurrent",

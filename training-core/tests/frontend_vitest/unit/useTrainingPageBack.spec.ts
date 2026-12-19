@@ -2,9 +2,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter, createWebHistory, type RouteLocationRaw } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { useTrainingPageBack } from '../../../frontend/composables/useTrainingPageBack.ts'
-import TrainingJobDetail from '../../../frontend/TrainingJobDetail.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import { useTrainingPageBack } from '@plugin/composables/useTrainingPageBack.ts'
+import TrainingJobDetail from '@plugin/TrainingJobDetail.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 function createBackProbeComponent(
   fallback: () => RouteLocationRaw,

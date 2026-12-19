@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT, plugin_paths_for
 
 import importlib.util
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 
 def test_workspace_runtime_instrumentation_contract_has_real_production_callers():
     module_path = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / "scripts"
         / "check_observability.py"
     )
@@ -19,7 +20,7 @@ def test_workspace_runtime_instrumentation_contract_has_real_production_callers(
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    repository_root = Path(__file__).resolve().parents[6]
+    repository_root = REPOSITORY_ROOT
 
     assert module.check(repository_root) == []
     report = module.contract_report(repository_root)

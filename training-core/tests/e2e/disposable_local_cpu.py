@@ -71,7 +71,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--state', required=True, type=Path)
     parser.add_argument('--image', required=True)
-    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[6] / 'node')
+    parser.add_argument('--source', type=Path, default=next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file()) / 'node')
     args = parser.parse_args()
     if os.getenv('TRAINING_E2E_DISPOSABLE') != '1':
         raise RuntimeError('本机节点只允许独立验收环境')

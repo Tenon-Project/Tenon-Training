@@ -6,7 +6,7 @@ import {
   formatTimelineError,
   humanizeTimelineError,
   isRawEventIdentifier,
-} from '../../../frontend/utils/timelinePresentation'
+} from '@plugin/utils/timelinePresentation'
 
 describe('formatTimelineError', () => {
   it('does not duplicate an error code already present in the summary', () => {

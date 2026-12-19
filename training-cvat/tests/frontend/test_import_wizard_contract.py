@@ -1,9 +1,10 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from pathlib import Path
 
 
-FRONTEND_DIR = Path(__file__).resolve().parents[2] / 'frontend'
+FRONTEND_DIR = plugin_paths_for(__file__).root / 'frontend'
 
 
 def test_wizard_never_contains_raw_api_prefix_or_token_echo():

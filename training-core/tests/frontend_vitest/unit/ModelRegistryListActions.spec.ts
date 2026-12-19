@@ -3,10 +3,10 @@ import { defineComponent, h } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { describe, expect, it } from 'vitest'
-import ModelRegistryList from '../../../frontend/components/ModelRegistryList.vue'
-import ModelRegistryRowActions from '../../../frontend/components/ModelRegistryRowActions.vue'
-import type { RegisteredModel } from '../../../frontend/types/modelRegistry.ts'
-import zh from '../../../frontend/i18n/zh-CN.json'
+import ModelRegistryList from '@plugin/components/ModelRegistryList.vue'
+import ModelRegistryRowActions from '@plugin/components/ModelRegistryRowActions.vue'
+import type { RegisteredModel } from '@plugin/types/modelRegistry.ts'
+import zh from '@plugin/i18n/zh-CN.json'
 
 const model: RegisteredModel = {
   id: 'model-1', project_id: 'project-1', name: 'resnet50-cats-dogs',

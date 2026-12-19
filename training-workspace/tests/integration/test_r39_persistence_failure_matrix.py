@@ -3,12 +3,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-import yaml
 from django.test import RequestFactory
 
 from src.apps.core.plugin_services.contracts import PluginInvocationIdentity
@@ -16,12 +14,12 @@ from src.apps.plugin.core.manifest_v2 import normalize_api_v2_data_contract
 from src.apps.plugin.core.plugin_data import PluginDataGateway
 from src.plugin_sdk.data import CreateRecord, DataClient
 from src.plugin_sdk.errors import PluginUnavailableError
+from workspace_test_manifest import load_test_manifest
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 
 
-ROOT = Path(__file__).resolve().parents[6]
 NOW = datetime(2026, 7, 20, 8, tzinfo=timezone.utc)
 
 
@@ -36,16 +34,7 @@ class _FailureRule:
 class _Gateway:
     def __init__(self, plugin_id: str, *, database_models=None) -> None:
         if database_models is None:
-            manifest = yaml.safe_load(
-                (
-                    ROOT
-                    / "src"
-                    / "plugins"
-                    / "training"
-                    / plugin_id
-                    / "plugin.yaml"
-                ).read_text(encoding="utf-8")
-            )
+            manifest = load_test_manifest(plugin_id)
         else:
             manifest = {"api_version": 2, "database_models": database_models}
         identity = PluginInvocationIdentity(

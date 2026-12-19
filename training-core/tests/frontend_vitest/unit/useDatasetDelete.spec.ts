@@ -1,8 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import { useDatasetDelete } from '../../../frontend/composables/useDatasetDelete.ts'
-import type { DatasetListItem } from '../../../frontend/utils/datasetList.ts'
+import { useDatasetDelete } from '@plugin/composables/useDatasetDelete.ts'
+import type { DatasetListItem } from '@plugin/utils/datasetList.ts'
 
 const item: DatasetListItem = {
   id: 'd0800000-0000-0000-0000-000000000001', project_id: '66c00f28-53c0-4988-80e7-5b362f73feb7',

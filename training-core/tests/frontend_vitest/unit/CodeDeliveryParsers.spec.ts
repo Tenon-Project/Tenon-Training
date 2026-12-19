@@ -3,7 +3,7 @@ import {
   parseCodeRepositoryList,
   parseProjectName,
   parseTrainingSecretList,
-} from '../../../frontend/composables/codeDeliveryParsers.ts'
+} from '@plugin/composables/codeDeliveryParsers.ts'
 
 const repository = {
   id: 'repo-public-id',

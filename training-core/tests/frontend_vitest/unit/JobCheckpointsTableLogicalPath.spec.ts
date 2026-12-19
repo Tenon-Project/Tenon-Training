@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
-import JobCheckpointsTable from '../../../frontend/components/JobCheckpointsTable.vue'
+import JobCheckpointsTable from '@plugin/components/JobCheckpointsTable.vue'
 
 describe('JobCheckpointsTable (U-27)', () => {
   const stubs = {

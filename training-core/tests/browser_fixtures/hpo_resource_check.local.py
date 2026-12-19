@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
-root=Path(__file__).resolve().parents[6]
+root=next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())
 account=json.loads(Path(__file__).with_name('p14_actions_accounts.json.local').read_text())['accounts']['admin']
 def request(path,token='',body=None):
     req=Request('http://127.0.0.1:8001'+path,headers={'Content-Type':'application/json','Authorization':'Bearer '+token},data=json.dumps(body).encode() if body is not None else None)

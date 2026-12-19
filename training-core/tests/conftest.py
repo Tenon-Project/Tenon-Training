@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from src.apps.plugin.core.venv_manager import plugin_venv_manager
 
 # Plugin dirs use hyphens, so they aren't importable as `plugins.training-core`.
 # Inject the plugin root onto sys.path so `from backend.models import ...` works.
@@ -15,10 +16,9 @@ sdk_src = PLUGIN_ROOT / 'sdk' / 'src'
 sdk_src_str = str(sdk_src)
 if sdk_src_str not in sys.path:
     sys.path.insert(0, sdk_src_str)
-for plugin_site_packages in sorted((PLUGIN_ROOT / 'venv' / 'lib').glob('python*/site-packages')):
-    plugin_site_packages_str = str(plugin_site_packages)
-    if plugin_site_packages_str not in sys.path:
-        sys.path.insert(0, plugin_site_packages_str)
+plugin_site_packages = plugin_venv_manager.site_packages_dir(str(PLUGIN_ROOT))
+if Path(plugin_site_packages).is_dir() and plugin_site_packages not in sys.path:
+    sys.path.insert(0, plugin_site_packages)
 tests_root_str = str(TESTS_ROOT)
 if tests_root_str not in sys.path:
     sys.path.insert(0, tests_root_str)
@@ -36,7 +36,7 @@ def _seed_plugin_row(manifest) -> None:
     from src.apps.plugin.permissions import get_manifest_approval_ids
 
     all_perms = get_manifest_approval_ids(manifest)
-    db_plugin, _ = PluginModel.objects.get_or_create(
+    db_plugin, created = PluginModel.objects.get_or_create(
         name='training-core',
         defaults={
             'status': 'enabled',
@@ -45,14 +45,15 @@ def _seed_plugin_row(manifest) -> None:
             'sandbox_confirmed': False,
         },
     )
-    if set(all_perms) - set(db_plugin.approved_permissions or []):
-        db_plugin.approved_permissions = all_perms
-    db_plugin.status = 'enabled'
-    db_plugin.sandbox_disabled = False
-    db_plugin.sandbox_confirmed = False
-    db_plugin.save(update_fields=[
-        'approved_permissions', 'status', 'sandbox_disabled', 'sandbox_confirmed',
-    ])
+    if not created:
+        if set(all_perms) - set(db_plugin.approved_permissions or []):
+            db_plugin.approved_permissions = all_perms
+        db_plugin.status = 'enabled'
+        db_plugin.sandbox_disabled = False
+        db_plugin.sandbox_confirmed = False
+        db_plugin.save(update_fields=[
+            'approved_permissions', 'status', 'sandbox_disabled', 'sandbox_confirmed',
+        ])
     from src.apps.plugin.core.definitions import (
         invalidate_manifest_sync_cache,
         is_registered_audit_action,
@@ -81,6 +82,11 @@ def _ensure_training_core_tables(manifest) -> None:
     plugin_manager.load_plugin('training-core')
 
 
+@pytest.fixture
+def ensure_training_core_runtime():
+    return _ensure_training_core_runtime
+
+
 def _ensure_training_core_runtime(manifest) -> None:
     """在前序测试重置宿主注册表后恢复插件实例与声明式路由。"""
     from src.apps.plugin.core.manager import plugin_manager
@@ -104,14 +110,12 @@ def _ensure_training_core_runtime(manifest) -> None:
         except AttributeError:
             module_plugin = None
         if expected_models <= actual_models and module_plugin is plugin.sdk_service:
-            # transaction=True 用例会 flush 宿主表（含 agent_operation_module）：
-            # 插件实例虽仍在内存中，但加载器登记的宿主注册行已被清掉，只有
-            # 重新加载会重新登记。缺行时不得走快速路径，否则依赖该行的用例会
-            # 因顺序不同而 DoesNotExist。
             from src.apps.agent.models import AgentOperationModule
 
-            if AgentOperationModule.objects.filter(module_id='training-core').exists():
-                return
+            if not AgentOperationModule.objects.filter(module_id='training-core').exists():
+                plugin_manager._sync_plugin_to_db(plugin, sandbox_disabled=False)
+                plugin_manager._loader._register_agent_tool_modules(plugin, loaded['manifest'])
+            return
     plugin_manager._unload_runtime_plugin('training-core')
     plugin_manager._loading_plugins.discard('training-core')
     plugin_manager.load_plugin('training-core')

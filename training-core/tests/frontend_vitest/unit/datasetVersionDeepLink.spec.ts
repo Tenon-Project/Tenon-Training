@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolveDatasetVersionPrefill } from '../../../frontend/utils/datasetVersionDeepLink'
+import { resolveDatasetVersionPrefill } from '@plugin/utils/datasetVersionDeepLink'
 
 describe('dataset version deep link resolver', () => {
   const options = [{ id: 'version-a' }, { id: 'version-b' }]

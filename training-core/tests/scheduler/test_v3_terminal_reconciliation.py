@@ -1446,12 +1446,6 @@ def test_v3_reconciliation_requires_a_bounded_limit(limit: object) -> None:
 
 
 def test_capacity_shortage_reason_names_the_pool_problem() -> None:
-    """容量不足的原因必须直接指出「没有启用的资源池」。
-
-    早先统一报「没有满足请求的同节点 GPU 容量」。真实部署里最常见的原因
-    恰恰是没配池（实测新环境默认无池），用户看到那句话不知道该去配置资源池，
-    任务就静默停在 allocating。
-    """
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.allocation_v3 import (
         GpuCapacityUnavailable,
@@ -1472,6 +1466,5 @@ def test_capacity_shortage_reason_names_the_pool_problem() -> None:
         reserve_single_node_gpu_allocation(repository, request=request)
 
     message = str(excinfo.value)
-    assert '资源池' in message, (
-        f'没有池时必须提示去配置资源池，实际为: {message}'
-    )
+    assert "资源池" in message and "没有在线 GPU" in message
+    assert "没有启用" not in message

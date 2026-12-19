@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cvatImportQuery, cvatRunId, parseCvatImportQuery, useCvatImportNavigation } from '../../../frontend/composables/useCvatImportNavigation.ts'
+import { cvatImportQuery, cvatRunId, parseCvatImportQuery, useCvatImportNavigation } from '@plugin/composables/useCvatImportNavigation.ts'
 
 const path = '/plugins/training-cvat/projects/90fd3c0f-a3cb-41da-b07c-25e0e06629bb/imports'
 const run = '94802e79-a693-4351-9603-b4a8975eaca1'

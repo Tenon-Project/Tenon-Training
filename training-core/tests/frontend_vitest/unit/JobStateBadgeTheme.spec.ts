@@ -2,7 +2,7 @@ import { mount } from '@vue/test-utils'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { describe, expect, it } from 'vitest'
-import JobStateBadge from '../../../frontend/components/JobStateBadge.vue'
+import JobStateBadge from '@plugin/components/JobStateBadge.vue'
 
 describe('任务中性状态主题', () => {
   it.each(['light', 'dark'])('在%s主题沿用语义前景色而非固定浅灰', theme => {

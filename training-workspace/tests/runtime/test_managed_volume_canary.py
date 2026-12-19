@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import importlib.util
 import sys
@@ -6,7 +7,7 @@ from pathlib import Path
 from uuid import UUID
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 
 
 def _load_canary_module():

@@ -1,6 +1,7 @@
 """训练 Agent 工具的清单、加载与权限目录。"""
 
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import yaml
 from backend.agent_optimizer.operations import ALL_SPECS, build_module_spec
 
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_ROOT = plugin_paths_for(__file__).root
 MANIFEST_PATH = PLUGIN_ROOT / "plugin.yaml"
 
 
@@ -91,6 +92,26 @@ class TestModuleSpecShape:
         declared = {operation["operation_id"] for operation in ALL_SPECS}
         exported = {operation.operation_id for operation in build_module_spec().operations}
         assert exported == declared
+
+
+@pytest.mark.django_db(transaction=True)
+def test_restore_agent_catalog_keeps_loaded_runtime(ensure_training_core_runtime, monkeypatch):
+    from src.apps.agent.models import AgentOperationModule
+    from src.apps.plugin.core.manager import plugin_manager
+
+    from training_core_manifest_utils import effective_manifest
+
+    plugin = plugin_manager.registry.get_plugin("training-core")
+    modules = AgentOperationModule.objects.filter(module_id="training-core")
+    original = modules.get()
+    modules.delete()
+    monkeypatch.setattr(plugin_manager, "load_plugin", lambda *args, **kwargs: pytest.fail("unexpected reload"))
+    ensure_training_core_runtime(effective_manifest())
+    ensure_training_core_runtime(effective_manifest())
+    assert plugin_manager.registry.get_plugin("training-core") is plugin
+    restored = modules.get()
+    assert restored.source_plugin_id == original.source_plugin_id
+    assert restored.operations == original.operations
 
 
 @pytest.mark.django_db(transaction=True)

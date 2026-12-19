@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseProjectMembers } from '../../../frontend/composables/projectSummaryParsers.ts'
+import { parseProjectMembers } from '@plugin/composables/projectSummaryParsers.ts'
 
 describe('parseProjectMembers', () => {
   it('uses the member username when the identity projection is absent', () => {

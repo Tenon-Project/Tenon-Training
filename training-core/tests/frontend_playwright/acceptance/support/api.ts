@@ -2,7 +2,7 @@
 // 产品为 JWT 头认证（Authorization: Bearer，无会话 cookie）：page.request 不会
 // 自动带鉴权头，token 需从页面存储取出后显式附加。用于运行期资源识别
 // （数据集/版本 UUID 等内部标识不经 UI 呈现，只能经 API 回读）。
-import { type Page } from '../../../../../../../../web_develop/node_modules/@playwright/test'
+import { type Page } from '@playwright/test'
 
 export type ApiRow = Record<string, string | number | boolean | null>
 export type PaginatedData = { list: ApiRow[]; maxPage: number; currentPage: number }

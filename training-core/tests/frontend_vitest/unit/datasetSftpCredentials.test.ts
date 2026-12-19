@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import DatasetSftpCredentials from '../../../frontend/components/DatasetSftpCredentials.vue'
+import DatasetSftpCredentials from '@plugin/components/DatasetSftpCredentials.vue'
 
 const ButtonStub = defineComponent({
   props: ['disabled', 'loading', 'ariaLabel'],

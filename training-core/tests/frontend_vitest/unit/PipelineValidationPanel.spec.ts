@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import PipelineValidationPanel from '../../../frontend/components/PipelineValidationPanel.vue'
-import locale from '../../../frontend/i18n/zh-CN.json'
+import PipelineValidationPanel from '@plugin/components/PipelineValidationPanel.vue'
+import locale from '@plugin/i18n/zh-CN.json'
 
 const copy = locale.training_core.pipelines.editor
 function panel(props: Partial<{ errors: string[]; warnings: string[]; isValid: boolean; loading: boolean; canValidate: boolean }> = {}) {

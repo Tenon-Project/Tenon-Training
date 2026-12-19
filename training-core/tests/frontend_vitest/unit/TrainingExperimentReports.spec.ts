@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 function translate(key: string, params?: Record<string, string | number>): string {
   let value: unknown = zhCN
@@ -35,8 +35,8 @@ vi.mock('vue-router', async () => {
   }
 })
 
-import TrainingExperimentReports from '../../../frontend/TrainingExperimentReports.vue'
-import ExperimentReportsPanel from '../../../frontend/components/ExperimentReportsPanel.vue'
+import TrainingExperimentReports from '@plugin/TrainingExperimentReports.vue'
+import ExperimentReportsPanel from '@plugin/components/ExperimentReportsPanel.vue'
 
 const stubs = {
   VAlert: { template: '<aside class="alert"><slot /><slot name="append" /></aside>' },

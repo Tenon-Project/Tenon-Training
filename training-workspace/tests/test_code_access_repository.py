@@ -1,10 +1,8 @@
-from pathlib import Path
-
 import pytest
-import yaml
 
 from src.plugin_sdk.data import CreateRecord, RecordKey
 from src.plugin_sdk.testing import FakeHost
+from workspace_test_manifest import load_test_manifest
 
 
 PROJECT = '123e4567-e89b-12d3-a456-426614174000'
@@ -14,7 +12,7 @@ REPOSITORY = '22222222-2222-4222-8222-222222222222'
 def environment():
     from backend.repositories.code_access import WorkspaceCodeAccessRepository
     host = FakeHost(plugin_id='training-workspace')
-    models = yaml.safe_load((Path(__file__).resolve().parents[1] / 'plugin.yaml').read_text())['database_models']
+    models = load_test_manifest()['database_models']
     for model in models:
         if model['name'] not in {'Workspace', 'WorkspaceGitBinding', 'WorkspaceCodeAccessPolicy'}:
             continue

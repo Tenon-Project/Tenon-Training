@@ -2,8 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingUserPools from '../../../frontend/TrainingUserPools.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import TrainingUserPools from '@plugin/TrainingUserPools.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 function translate(key: string, params?: Record<string, string | number>): string {
   const parts = key.split('.')

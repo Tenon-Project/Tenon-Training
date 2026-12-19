@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { JobLogBuffer, MAX_JOB_LOG_CHARACTERS, MAX_JOB_LOG_LINES } from '../../../frontend/composables/jobLogBuffer.ts'
+import { JobLogBuffer, MAX_JOB_LOG_CHARACTERS, MAX_JOB_LOG_LINES } from '@plugin/composables/jobLogBuffer.ts'
 
 describe('任务日志尾部窗口', () => {
   it('清空保留每流控制状态，切换任务才重置解析状态', () => {

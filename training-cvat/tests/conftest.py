@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 import sys
 from pathlib import Path
@@ -9,7 +10,6 @@ from src.plugin_sdk.runtime import bind_context
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 TESTS_ROOT = Path(__file__).resolve().parent
-REPOSITORY_ROOT = PLUGIN_ROOT.parents[3]
 for path in (PLUGIN_ROOT, TESTS_ROOT, REPOSITORY_ROOT):
     value = str(path)
     if value not in sys.path:

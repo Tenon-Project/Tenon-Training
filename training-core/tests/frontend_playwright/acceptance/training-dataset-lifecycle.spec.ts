@@ -5,7 +5,7 @@
 // 前一点产出的版本 UUID 回查 API，验证参数流（produces → requires）真实
 // 生效且产出值是真实可查资源。
 // 前置：上传点失败/跳过时本点经显式 depends 传递跳过（调度器记录 dep: 原因）。
-import { expect, type Page } from '../../../../../../../web_develop/node_modules/@playwright/test'
+import { expect, type Page } from '@playwright/test'
 import { test } from './support/pointResult'
 import { produce } from './support/produce'
 import { pStr } from './support/params'

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import ast
 from dataclasses import FrozenInstanceError
@@ -1660,7 +1661,7 @@ def test_v3_queue_orphan_result_rejects_duplicate_intent_identity() -> None:
 
 def test_v3_queue_orphan_service_source_has_no_host_or_side_effect_escape() -> None:
     source_path = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / "backend"
         / "scheduler"
         / "services"
@@ -2538,7 +2539,7 @@ def test_v3_claim_and_gang_reserve_use_job_then_queue_guard_order() -> None:
 
 
 def test_v3_queue_and_allocation_create_entrypoints_share_job_guard_first() -> None:
-    source_path = Path(__file__).resolve().parents[2] / "backend" / "scheduler" / "repositories.py"
+    source_path = plugin_paths_for(__file__).root / "backend" / "scheduler" / "repositories.py"
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
     repository_class = next(
         node

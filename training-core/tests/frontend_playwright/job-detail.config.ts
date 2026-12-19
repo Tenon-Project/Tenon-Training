@@ -1,4 +1,5 @@
-import { defineConfig, devices } from '../../../../../../web_develop/node_modules/@playwright/test'
+import { webRoot } from './locations'
+import { defineConfig, devices } from '@playwright/test'
 
 export default defineConfig({
   testDir: '.',
@@ -15,7 +16,7 @@ export default defineConfig({
   },
   webServer: {
     command: 'npm run dev -- --host 127.0.0.1 --port 4173',
-    cwd: '../../../../../../web_develop',
+    cwd: webRoot,
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: !process.env.CI,
     timeout: 120_000,

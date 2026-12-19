@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolveDatasetVersionCompareSelection } from '../../../frontend/utils/datasetVersionCompare.ts'
+import { resolveDatasetVersionCompareSelection } from '@plugin/utils/datasetVersionCompare.ts'
 
 describe('resolveDatasetVersionCompareSelection', () => {
   const versions = [{ id: 'v3' }, { id: 'v2' }, { id: 'v1' }]

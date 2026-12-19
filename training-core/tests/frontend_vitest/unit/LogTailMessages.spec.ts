@@ -1,8 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import LogTail from '../../../frontend/components/LogTail.vue'
-import english from '../../../frontend/i18n/en.json'
+import LogTail from '@plugin/components/LogTail.vue'
+import english from '@plugin/i18n/en.json'
 
 const passThrough = { template: '<div><slot /></div>' }
 describe('实时日志不可用反馈', () => {

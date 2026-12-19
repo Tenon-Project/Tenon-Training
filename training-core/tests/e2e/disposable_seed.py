@@ -1,5 +1,6 @@
 """在全新验收数据库中建立专属账户、节点和沙箱插件。"""
 from __future__ import annotations
+from src.tests.plugin_modules import resolve_plugin_dir
 
 import json
 import os
@@ -33,7 +34,7 @@ def enable_plugin(plugin_id: str) -> None:
     from src.apps.plugin.core.manager import PermissionNotApprovedError, plugin_manager
     from src.apps.plugin.permissions import get_manifest_approval_ids
 
-    directory = Path(__file__).resolve().parents[6] / 'src' / 'plugins' / 'training' / plugin_id
+    directory = resolve_plugin_dir(plugin_id)
     manifest = plugin_manager._loader.load_manifest(str(directory))
     record = plugin_manager._sync_manifest_to_db(manifest, plugin_id, sandbox_disabled=False)
     record.approved_permissions = get_manifest_approval_ids(manifest)

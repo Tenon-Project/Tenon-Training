@@ -150,7 +150,7 @@ def main() -> None:
     image = docker('image', 'inspect', '--format', '{{.Id}}', arguments.image)
     if re.fullmatch(r'sha256:[0-9a-f]{64}', image) is None:
         raise RuntimeError('Worker 镜像摘要非法')
-    verify_image_source(image, Path(__file__).resolve().parents[6])
+    verify_image_source(image, next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file()))
     gateway_internal_address = arguments.gateway_internal_address
     if gateway_internal_address is not None:
         host, separator, port_text = gateway_internal_address.rpartition(':')

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseJobDiagnosis } from '../../../frontend/composables/jobDiagnosis.ts'
+import { parseJobDiagnosis } from '@plugin/composables/jobDiagnosis.ts'
 
 describe('parseJobDiagnosis', () => {
   it('reads the diagnosis summary the jobs endpoint projects for a failed job', () => {

@@ -43,6 +43,17 @@ def _effective_manifest() -> dict:
         return HookRegistry.merge_with_yaml(definitions, manifest, manifest["id"])
 
 
+def test_workspace_manifest_loads_have_independent_model_fields():
+    from workspace_test_manifest import load_test_manifest
+
+    manifest = load_test_manifest()
+    fields = manifest["database_models"][0]["fields"]
+    expected = set(fields)
+    assert expected
+    fields.clear()
+    assert set(load_test_manifest()["database_models"][0]["fields"]) == expected
+
+
 def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
     manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 

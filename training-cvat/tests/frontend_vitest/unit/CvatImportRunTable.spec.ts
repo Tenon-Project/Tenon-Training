@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import CvatImportRunTable from '../../../frontend/components/CvatImportRunTable.vue'
+import CvatImportRunTable from '@plugin/components/CvatImportRunTable.vue'
 
 const pass = { template: '<div><slot /></div>' }
 function mountTable() {

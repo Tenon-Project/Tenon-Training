@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 import importlib.util
 import hashlib
@@ -10,7 +11,7 @@ from zipfile import ZipFile
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = REPOSITORY_ROOT
 RUNTIME_PYTHON_ROOT = ROOT / "src" / "plugins" / "training" / "training-workspace" / "python"
 DOCKERFILE = ROOT / "src/plugins/training/training-workspace/deploy/code-server/Dockerfile"
 ENTRYPOINT = ROOT / "src/plugins/training/training-workspace/deploy/code-server/entrypoint.sh"

@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (_key: string, fallback?: string) => fallback ?? _key }),
 }))
 
@@ -17,10 +17,10 @@ vi.mock('@tenon/plugin-ui', () => ({
   }),
 }))
 
-import JobArtifactsTable from '../../../frontend/components/JobArtifactsTable.vue'
-import JobCheckpointsTable from '../../../frontend/components/JobCheckpointsTable.vue'
-import JobLifecycleRail from '../../../frontend/components/JobLifecycleRail.vue'
-import ResourceLineChart from '../../../frontend/components/ResourceLineChart.vue'
+import JobArtifactsTable from '@plugin/components/JobArtifactsTable.vue'
+import JobCheckpointsTable from '@plugin/components/JobCheckpointsTable.vue'
+import JobLifecycleRail from '@plugin/components/JobLifecycleRail.vue'
+import ResourceLineChart from '@plugin/components/ResourceLineChart.vue'
 
 const commonStubs = {
   VBtn: defineComponent({

@@ -37,7 +37,7 @@
             :aria-label="paused ? t('training_core.log.resume') : t('training_core.log.pause')"
             @click="paused = !paused"
           />
-          <v-btn class="training-log-tail__btn" color="default" rounded="lg" icon="mdi-delete-sweep-outline" size="small" variant="text" :disabled="visibleLines.length === 0" :title="t('training_core.log.clear')" :aria-label="t('training_core.log.clear')" @click="clearLogs" />
+          <v-btn class="training-log-tail__btn" color="error" rounded="lg" icon="mdi-delete-sweep-outline" size="small" variant="text" :disabled="visibleLines.length === 0" :title="t('training_core.log.clear')" :aria-label="t('training_core.log.clear')" @click="clearLogs" />
         </template>
       </div>
     </div>
@@ -150,10 +150,13 @@ function exportLogs(): void {
   text-transform: none;
   letter-spacing: 0;
   font-weight: 500;
+}
+
+.training-log-tail__btn:not(.text-error) {
   color: rgba(var(--v-theme-on-surface), 0.78) !important;
 }
 
-.training-log-tail__btn:hover:not(:disabled) {
+.training-log-tail__btn:not(.text-error):hover:not(:disabled) {
   color: rgb(var(--v-theme-on-surface)) !important;
   background: rgba(var(--v-theme-on-surface), 0.08);
 }

@@ -1,8 +1,8 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import HpoStudyDetailPanel from '../../../frontend/components/HpoStudyDetailPanel.vue'
-import type { HpoStudy } from '../../../frontend/types/hpo'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import HpoStudyDetailPanel from '@plugin/components/HpoStudyDetailPanel.vue'
+import type { HpoStudy } from '@plugin/types/hpo'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 const study: HpoStudy = {
   id: 'one', project_id: 'project', experiment_id: 'experiment', name: '学习率搜索', state: 'paused',

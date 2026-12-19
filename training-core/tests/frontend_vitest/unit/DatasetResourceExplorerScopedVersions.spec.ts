@@ -35,7 +35,7 @@ vi.mock('vuetify', async (importOriginal) => {
 
 vi.mock('@tenon/plugin-ui', () => ({}))
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   useTrainingApi: () => ({
     apiCall: (fn: (client: { get: (url: string, config?: { params?: Record<string, unknown> }) => Promise<unknown> }) => Promise<unknown>) =>
       fn({
@@ -68,7 +68,7 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
   }),
 }))
 
-import DatasetResourceExplorer from '../../../frontend/DatasetResourceExplorer.vue'
+import DatasetResourceExplorer from '@plugin/DatasetResourceExplorer.vue'
 import { createVuetify } from 'vuetify'
 
 function mountExplorer() {

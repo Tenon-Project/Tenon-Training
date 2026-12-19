@@ -6,7 +6,7 @@
 // 用例中经 context.newPage() 打开的次级页面（如 IDOR 验收的非成员页）
 // 经 browserContext 的 page 事件同样纳入采集——页面加载耗时是逐点全量
 // 记录，次级页面的慢导航（dev1 登录 120s 等待）是失败归因的主要依据。
-import { test as base, type Page } from '../../../../../../../../web_develop/node_modules/@playwright/test'
+import { test as base, type Page } from '@playwright/test'
 import { appendFileSync } from 'node:fs'
 
 export type PageLoadEntry = {

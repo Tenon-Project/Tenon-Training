@@ -1,4 +1,5 @@
 """Guard 执行器重放已批准 Agent 写操作的正向与反向测试。"""
+from src.tests.plugin_modules import plugin_paths_for
 
 from unittest.mock import MagicMock
 
@@ -32,7 +33,7 @@ def _handlers():
     from src.apps.plugin.core.sandbox import enter_plugin_context, exit_plugin_context
     from pathlib import Path
 
-    root = str(Path(__file__).resolve().parents[2])
+    root = str(plugin_paths_for(__file__).root)
     token = enter_plugin_context("training-core", [], root, True)
     try:
         from backend.agent_optimizer import guard_handlers

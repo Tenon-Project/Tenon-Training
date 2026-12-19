@@ -1,3 +1,4 @@
+import { frontendPath } from '@plugin-test-paths'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
@@ -28,7 +29,7 @@ const pages = [
 
 describe('concise page introductions', () => {
   it.each(pages)('%s omits redundant introductions', (page, keys) => {
-    const source = readFileSync(new URL('../../../frontend/' + page, import.meta.url), 'utf8')
+    const source = readFileSync(frontendPath(__dirname, page), 'utf8')
     for (const key of keys) expect(source).not.toContain("t('" + key + "'")
   })
 })

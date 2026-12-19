@@ -1,7 +1,7 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetDetail from '../../../frontend/DatasetDetail.vue'
+import DatasetDetail from '@plugin/DatasetDetail.vue'
 
 /**
  * 分支列表随详情加载与 @changed 刷新（回归：load() 曾把 branches 重置为 []

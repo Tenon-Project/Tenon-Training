@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingProjectDeleteDialog from '../../../frontend/TrainingProjectDeleteDialog.vue'
+import TrainingProjectDeleteDialog from '@plugin/TrainingProjectDeleteDialog.vue'
 
 const stubs = {
   VAlert: {

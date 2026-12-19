@@ -182,7 +182,7 @@
               <v-text-field v-model="step.step_key" :label="t('training_core.pipelines.stepKeyInput', '步骤标识')" variant="outlined" density="comfortable" hide-details="auto" required />
               <v-text-field v-model="step.name" :label="t('training_core.pipelines.stepName', '步骤名')" variant="outlined" density="comfortable" hide-details="auto" required />
               <v-text-field v-model.number="step.retry_limit" :label="t('training_core.pipelines.retryLimit', '重试次数')" type="number" variant="outlined" density="comfortable" hide-details="auto" required />
-              <v-btn icon="mdi-delete-outline" variant="text" size="small" :title="t('training_core.pipelines.removeStep', '移除步骤')" :disabled="form.steps.length === 1" @click="removeStep(index)" />
+              <v-btn icon="mdi-delete-outline" color="error" variant="text" size="small" :title="t('training_core.pipelines.removeStep', '移除步骤')" :disabled="form.steps.length === 1" @click="removeStep(index)" />
             </div>
           </div>
           <div class="training-pipeline-list__form-heading training-pipeline-list__form-heading--edges">
@@ -193,7 +193,7 @@
             <div v-for="(edge, index) in form.edges" :key="edge.key" class="training-pipeline-list__form-row training-pipeline-list__form-row--edge">
               <v-text-field v-model="edge.from_step_key" :label="t('training_core.pipelines.fromStep', '源步骤')" variant="outlined" density="comfortable" hide-details="auto" required />
               <v-text-field v-model="edge.to_step_key" :label="t('training_core.pipelines.toStep', '目标步骤')" variant="outlined" density="comfortable" hide-details="auto" required />
-              <v-btn icon="mdi-delete-outline" variant="text" size="small" :title="t('training_core.pipelines.removeEdge', '移除依赖边')" @click="removeEdge(index)" />
+              <v-btn icon="mdi-delete-outline" color="error" variant="text" size="small" :title="t('training_core.pipelines.removeEdge', '移除依赖边')" @click="removeEdge(index)" />
             </div>
           </div>
           <div v-else class="training-pipeline-list__form-empty">{{ t('training_core.pipelines.noEdges', '无依赖边') }}</div>

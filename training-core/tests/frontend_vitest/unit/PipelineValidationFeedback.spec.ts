@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolvePipelineWarnings } from '../../../frontend/composables/pipelineValidationFeedback.ts'
+import { resolvePipelineWarnings } from '@plugin/composables/pipelineValidationFeedback.ts'
 
 const empty = {
   localWarnings: [], serverWarnings: [], savedValidationError: '后端旧错误',

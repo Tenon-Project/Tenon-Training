@@ -1,6 +1,7 @@
 """Scheduler V3 准备结果到 Runner 回执及本地 ACK 的严格边界回归。"""
 
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import pytest
 import yaml
@@ -1929,7 +1930,7 @@ def test_v3_delivery_source_and_live_v2_boundary() -> None:
     import ast
     from pathlib import Path
 
-    plugin_root = Path(__file__).resolve().parents[2]
+    plugin_root = plugin_paths_for(__file__).root
     service_path = (
         plugin_root / "backend" / "scheduler" / "services" / "scheduler_delivery_v3.py"
     )

@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { computed, defineComponent, h, inject, provide, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetUploadDialog from '../../../frontend/components/DatasetUploadDialog.vue'
+import DatasetUploadDialog from '@plugin/components/DatasetUploadDialog.vue'
 
 vi.mock('vue-router', () => ({
   useRoute: () => ({ params: {}, path: '/plugins/training-core/projects/project-1/datasets' }),

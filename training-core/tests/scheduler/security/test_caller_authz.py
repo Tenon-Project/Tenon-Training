@@ -6,6 +6,7 @@ rows. Writes happen only inside the scheduler tick worker handler and the
 completion/cancellation event subscribers — none of which are reachable via
 HTTP/WS request paths."""
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import pytest
 
@@ -80,7 +81,7 @@ def test_no_public_view_imports_allocator():
     DRF view / serializer / WS consumer in this plugin."""
     from pathlib import Path
 
-    root = Path(__file__).resolve().parents[3] / 'backend'
+    root = plugin_paths_for(__file__).root / 'backend'
     for relative_path in ('api/scheduler_facade.py', 'scheduler/hooks.py', 'scheduler/__init__.py'):
         source = (root / relative_path).read_text(encoding='utf-8')
         assert 'services.allocator' not in source

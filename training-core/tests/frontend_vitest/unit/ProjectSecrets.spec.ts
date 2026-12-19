@@ -1,12 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import ProjectSecretActions from '../../../frontend/components/ProjectSecretActions.vue'
-import ProjectSecretSettings from '../../../frontend/components/ProjectSecretSettings.vue'
-import ProjectSecretDetailPanel from '../../../frontend/components/ProjectSecretDetailPanel.vue'
+import ProjectSecretActions from '@plugin/components/ProjectSecretActions.vue'
+import ProjectSecretSettings from '@plugin/components/ProjectSecretSettings.vue'
+import ProjectSecretDetailPanel from '@plugin/components/ProjectSecretDetailPanel.vue'
 const { get, post } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
 vi.mock('vuetify', () => ({ useDisplay: () => ({ width: { value: 390 } }) }))
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: () => null, useTrainingApi: () => ({ confirm: vi.fn(), showSuccess: vi.fn(), showError: vi.fn(), apiCall: (fn: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => fn({ get, post }) }) }))
-vi.mock('../../../frontend/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ trainingApiErrorStatus: () => null, useTrainingApi: () => ({ confirm: vi.fn(), showSuccess: vi.fn(), showError: vi.fn(), apiCall: (fn: (client: { get: typeof get; post: typeof post }) => Promise<unknown>) => fn({ get, post }) }) }))
+vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
 vi.mock('@tenon/plugin-ui', () => ({ PluginSheetHandle: { template: '<button class="handle" @click="$emit(\'close\')" />' }, PluginExpandableTitle: { props: ['title'], template: '<h2>{{ title }}</h2>' } }))
 const pass = { template: '<div><slot /></div>' }
 const fields = { name: 'VTextField', props: ['modelValue', 'type'], template: '<input :type="type || \'text\'" :value="modelValue" />' }

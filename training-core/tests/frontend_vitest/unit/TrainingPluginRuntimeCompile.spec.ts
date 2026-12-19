@@ -1,3 +1,4 @@
+import { frontendPath } from '@plugin-test-paths'
 import { describe, expect, it } from 'vitest'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -14,7 +15,7 @@ import TwoFactorVerifier from '@/shared/two-factor/TwoFactorVerifier.vue'
 import * as twoFactorModel from '@/shared/two-factor/model'
 import twoFactorApi from '@/shared/api/two_factor'
 
-const pluginRoot = path.resolve(__dirname, '../../../frontend')
+const pluginRoot = frontendPath(__dirname)
 
 async function loadTrainingComponent(entry: string) {
   return loadPluginComponent(pluginRoot, entry)

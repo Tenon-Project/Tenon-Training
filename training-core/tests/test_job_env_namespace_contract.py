@@ -7,6 +7,7 @@ Runner 构建运行环境时丢弃 ``SM_`` 前缀的用户变量，只放行系�
 不导入对方模块。
 """
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 import ast
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_PLUGINS_ROOT = Path(__file__).resolve().parents[2]
+_PLUGINS_ROOT = plugin_paths_for(__file__).root.parent
 _CORE_MODELS = 'training-core/backend/models.py'
 _CORE_SUBMISSION = 'training-core/backend/services/submission_v3.py'
 _RUNNER_SPECS = {

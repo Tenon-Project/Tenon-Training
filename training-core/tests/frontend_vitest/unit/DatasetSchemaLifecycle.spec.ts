@@ -1,6 +1,6 @@
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetSchemaPanel from '../../../frontend/DatasetSchemaPanel.vue'
+import DatasetSchemaPanel from '@plugin/DatasetSchemaPanel.vue'
 
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: {} }), useRouter: () => ({ back: vi.fn() }) }))
 

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 import json
 import os
@@ -25,7 +26,7 @@ pytestmark = [
     ),
 ]
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = REPOSITORY_ROOT
 
 
 def _http_json(

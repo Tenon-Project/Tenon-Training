@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import plugin_paths_for
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -514,7 +515,7 @@ def test_runner_state_whitelist_covers_every_field_the_runners_publish() -> None
 
     from backend.scheduler.services.terminal_events_v3 import _RUNNER_FIELDS
 
-    plugins_root = Path(__file__).resolve().parents[3]
+    plugins_root = plugin_paths_for(__file__).root.parent
     produced: set[str] = set()
     for runner in ('training-runner-docker', 'training-runner-venv'):
         source = plugins_root / runner / 'backend' / 'services' / 'monitor.py'
@@ -549,7 +550,7 @@ def test_cancellation_adapter_accepts_every_field_the_producer_sends() -> None:
     from backend.scheduler.services.terminal_events_v3 import _CANCEL_FIELDS
 
     source = (
-        Path(__file__).resolve().parents[2]
+        plugin_paths_for(__file__).root
         / 'backend' / 'repositories' / 'cancellation.py'
     )
     text = source.read_text(encoding='utf-8')

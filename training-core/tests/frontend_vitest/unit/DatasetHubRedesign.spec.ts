@@ -22,7 +22,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: routerPushMock }),
 }))
 
-vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
   useTrainingApi: () => ({
     httpClient: { get: apiGetMock, post: apiPostMock },
     apiCall: async <T>(fn: (client: { get: typeof apiGetMock; post: typeof apiPostMock; put: typeof apiPostMock; delete: typeof apiPostMock }) => Promise<T>) =>
@@ -36,7 +36,7 @@ vi.mock('../../../frontend/composables/useTrainingApi.ts', () => ({
   }),
 }))
 
-vi.mock('../../../frontend/composables/loadDatasetList.ts', () => ({
+vi.mock('@plugin/composables/loadDatasetList.ts', () => ({
   loadDatasetList: vi.fn(async () => [
     {
       id: 'ds-1',
@@ -75,9 +75,9 @@ vi.mock('../../../frontend/composables/loadDatasetList.ts', () => ({
   ]),
 }))
 
-vi.mock('../../../frontend/composables/useDatasetFilePreview.ts', async () => {
-  const actual = await vi.importActual<typeof import('../../../frontend/composables/useDatasetFilePreview.ts')>(
-    '../../../frontend/composables/useDatasetFilePreview.ts',
+vi.mock('@plugin/composables/useDatasetFilePreview.ts', async () => {
+  const actual = await vi.importActual<typeof import('@plugin/composables/useDatasetFilePreview.ts')>(
+    '@plugin/composables/useDatasetFilePreview.ts',
   )
   return {
     ...actual,
@@ -89,10 +89,10 @@ vi.mock('../../../frontend/composables/useDatasetFilePreview.ts', async () => {
   }
 })
 
-import DatasetCardMarkdown from '../../../frontend/components/DatasetCardMarkdown.vue'
-import DatasetRepoFilesBrowser from '../../../frontend/components/DatasetRepoFilesBrowser.vue'
-import DatasetBranchesAndTagsPanel from '../../../frontend/components/DatasetBranchesAndTagsPanel.vue'
-import TrainingDatasetList from '../../../frontend/TrainingDatasetList.vue'
+import DatasetCardMarkdown from '@plugin/components/DatasetCardMarkdown.vue'
+import DatasetRepoFilesBrowser from '@plugin/components/DatasetRepoFilesBrowser.vue'
+import DatasetBranchesAndTagsPanel from '@plugin/components/DatasetBranchesAndTagsPanel.vue'
+import TrainingDatasetList from '@plugin/TrainingDatasetList.vue'
 
 function makeVuetify() {
   return createVuetify({ components, defaults: { VMenu: { attach: true, transition: false } } })

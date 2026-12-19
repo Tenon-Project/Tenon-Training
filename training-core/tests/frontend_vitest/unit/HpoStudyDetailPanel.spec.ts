@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import HpoStudyDetailPanel from '../../../frontend/components/HpoStudyDetailPanel.vue'
-import type { HpoStudy } from '../../../frontend/types/hpo.ts'
+import HpoStudyDetailPanel from '@plugin/components/HpoStudyDetailPanel.vue'
+import type { HpoStudy } from '@plugin/types/hpo.ts'
 
 const study: HpoStudy = {
   id: 'study-one', project_id: 'project-one', experiment_id: 'experiment-one',

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseUserQuotaCatalog, parseUserQuotaOverview } from '../../../frontend/composables/userQuotaParsers.ts'
+import { parseUserQuotaCatalog, parseUserQuotaOverview } from '@plugin/composables/userQuotaParsers.ts'
 
 const projectId = '11111111-1111-4111-8111-111111111111'
 

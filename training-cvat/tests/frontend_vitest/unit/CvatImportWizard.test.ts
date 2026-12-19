@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import CvatImportWizard from '../../../frontend/CvatImportWizard.vue'
+import CvatImportWizard from '@plugin/CvatImportWizard.vue'
 
 const routerState = vi.hoisted(() => ({
   push: vi.fn(),

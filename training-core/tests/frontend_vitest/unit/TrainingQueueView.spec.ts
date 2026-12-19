@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import TrainingQueueView from '../../../frontend/TrainingQueueView.vue'
+import TrainingQueueView from '@plugin/TrainingQueueView.vue'
 
 const stubs = {
   VAlert: { template: '<aside v-bind="$attrs"><slot /><slot name="append" /></aside>' },

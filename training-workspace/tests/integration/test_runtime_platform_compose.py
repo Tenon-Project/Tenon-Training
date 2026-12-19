@@ -1,13 +1,14 @@
 """Workspace 插件 Runtime 部署契约。"""
 
 from __future__ import annotations
+from src.tests.plugin_modules import REPOSITORY_ROOT
 
 from pathlib import Path
 
 import yaml
 
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = REPOSITORY_ROOT
 
 
 def _compose(filename: str) -> dict:

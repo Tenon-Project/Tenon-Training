@@ -5,7 +5,7 @@ import secrets
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[6]
+ROOT = next(p for p in Path(__file__).resolve().parents if (p / "manage.py").is_file())
 sys.path.insert(0, str(ROOT))
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Tenon.settings')
 os.environ.setdefault('DEBUG', 'True')

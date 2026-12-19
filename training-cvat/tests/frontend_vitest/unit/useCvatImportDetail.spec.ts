@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, h, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { useCvatImportDetail } from '../../../frontend/composables/useCvatImportDetail.ts'
+import { useCvatImportDetail } from '@plugin/composables/useCvatImportDetail.ts'
 
 const navigation = vi.hoisted(() => ({ replace: vi.fn() }))
 vi.mock('vue-router', () => ({ useRouter: () => navigation }))

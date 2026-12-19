@@ -291,8 +291,8 @@ async def test_relay_admission_forwards_with_ticket_header(tmp_path) -> None:
     )
     runtime = _Runtime(client, ProviderForwarder(connect=connect), WORKSPACE_ID)
     service = InferenceBrokerHttpService(broker=runtime._broker, admit=runtime.issue, maximum_body_bytes=1024)
-    server = await service.start("127.0.0.1", 0)
     try:
+        server = await service.start("127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         request_body = b'{"model":"gpt-4.1-mini","messages":[{"role":"user","content":"hi"}],"stream":false}'
         reader, writer = await _asyncio.open_connection("127.0.0.1", port)
@@ -310,8 +310,10 @@ async def test_relay_admission_forwards_with_ticket_header(tmp_path) -> None:
             await writer.wait_closed()
     finally:
         control_server.close()
+        await service.close()
         await control_server.wait_closed()
 
+    assert not server.is_serving()
     assert upstream_writer.written, "转发器未发送任何数据"
     assert b"X-LLM-Relay-Ticket: relay-session-ticket-1\r\n" in upstream_writer.written
     assert b"POST /api/llm/relay/v1/chat/completions" in upstream_writer.written

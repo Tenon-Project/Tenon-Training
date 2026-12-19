@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { trainingRouteParam } from '../../../frontend/utils/routeParams'
+import { trainingRouteParam } from '@plugin/utils/routeParams'
 
 type TrainingRouteFixture = {
   path: string

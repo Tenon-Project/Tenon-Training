@@ -18,7 +18,7 @@
 
 ```bash
 DJANGO_SETTINGS_MODULE=Tenon.settings DEBUG=True SKIP_READY_DB_ACCESS=1 \
-  python3 -m pytest src/plugins/training/<plugin-id>/tests
+  python3 -m pytest src/plugins/training/<plugin-id>/tests --durations=20
 ```
 
 前端单元测试在 `web_develop/` 下通过 Vitest 运行；如需验证 `training-workspace` 的独立数据面（Agent / Gateway / Gitea），请参考 `training-workspace/tests/e2e/README.md` 中的受控 E2E 编排说明。

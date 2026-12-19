@@ -1,7 +1,7 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetDetail from '../../../frontend/DatasetDetail.vue'
+import DatasetDetail from '@plugin/DatasetDetail.vue'
 
 describe('Dataset detail version commit',()=>{
   it('closes the upload window and reloads the real detail after commit',async()=>{

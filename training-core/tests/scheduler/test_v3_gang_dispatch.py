@@ -61,6 +61,66 @@ def test_v3_gang_dispatch_prepares_all_members_atomically_and_replays() -> None:
     assert len(repository.list_active_gpu_allocations()) == 4
 
 
+def test_capacity_wait_ignores_idle_cards_outside_the_request():
+    from backend.scheduler.services.allocation_v3 import (
+        GpuCapacityUnavailable, SingleNodeGpuAllocationRequest, reserve_single_node_gpu_allocation,
+    )
+    from backend.scheduler.services.pool_scope import PoolScope
+
+    _, repository = _repository()
+    repository.save_gpu_device(_device_snapshot(node_uuid="node-a", accelerator_id="gpu-0"))
+    request = SingleNodeGpuAllocationRequest(
+        job_id="busy", count=1, vendor="nvidia", min_memory_bytes=0, online_node_uuids=("node-a", "node-b"),
+        node_uuids=("node-a",), scope=PoolScope(frozenset({"nodeb"}), frozenset({("nodea", "gpu-0")})),
+    )
+    reserve_single_node_gpu_allocation(repository, request=request)
+    from dataclasses import replace
+    waiting = replace(request, job_id="waiting")
+    for node in (None, "node-a", "node-b"):
+        if node:
+            repository.save_gpu_device(_device_snapshot(node_uuid=node, accelerator_id="gpu-1"))
+        with pytest.raises(GpuCapacityUnavailable) as error:
+            reserve_single_node_gpu_allocation(repository, request=waiting)
+        assert error.value.waiting_reason == "GPU 正在使用中，等待资源释放"
+    with pytest.raises(GpuCapacityUnavailable) as mismatch:
+        reserve_single_node_gpu_allocation(repository, request=replace(waiting, model="P4"))
+    assert "P4" in mismatch.value.waiting_reason
+
+
+def test_pool_filters_same_model_devices_for_single_and_gang_dispatch():
+    from dataclasses import replace
+    from backend.scheduler.services.allocation_v3 import SingleNodeGpuAllocationRequest, reserve_single_node_gpu_allocation
+    from backend.scheduler.services.gang_dispatch_v3 import GangDispatchRequest, prepare_gang_dispatch
+    from backend.scheduler.services.pool_scope import PoolScope
+
+    _, repository = _repository()
+    nodes = ("node-a", "node-b")
+    for node in nodes:
+        for gpu in ("gpu-0", "gpu-1"):
+            repository.save_gpu_device(_device_snapshot(node_uuid=node, accelerator_id=gpu))
+    scope = PoolScope(frozenset(), frozenset({("nodea", "gpu-1"), ("nodeb", "gpu-1")}))
+    entry = repository.enqueue_queue_entry(job_id="pool-gang", priority=10)
+    request = GangDispatchRequest(
+        entry_id=entry.id, job_id=entry.job_id, expected_members=2, gpus_per_member=1,
+        gpu_vendor="nvidia", min_gpu_memory_bytes=0, runner_kind="docker",
+        rendezvous_master_port=29500, online_node_uuids=nodes, node_uuids=nodes, scope=scope,
+    )
+    def prepare(req):
+        return prepare_gang_dispatch(repository, request=req, resolve_runner=lambda _: "training-runner-docker")
+
+    result = prepare(request)
+    assert result.status == "prepared"
+    assert [repository.get_gpu_device(a.gpu_device_id).accelerator_id for a in result.preparation.allocations] == ["gpu-1"] * 2
+    with pytest.raises(ValueError, match="资源池"):
+        prepare(replace(request, scope=PoolScope(frozenset(), frozenset())))
+    repository.save_gpu_device(_device_snapshot(node_uuid="node-a", accelerator_id="gpu-2"))
+    single = reserve_single_node_gpu_allocation(repository, request=SingleNodeGpuAllocationRequest(
+        job_id="pool-single", count=1, vendor="nvidia", min_memory_bytes=0,
+        online_node_uuids=nodes, scope=PoolScope(frozenset(), frozenset({("nodea", "gpu-2")})),
+    ))
+    assert repository.get_gpu_device(single.allocations[0].gpu_device_id).accelerator_id == "gpu-2"
+
+
 def test_v3_gang_dispatch_no_runner_performs_no_data_access() -> None:
     from backend.scheduler.services.gang_dispatch_v3 import GangDispatchRequest, prepare_gang_dispatch
 

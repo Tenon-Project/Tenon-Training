@@ -3,8 +3,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { describe, expect, it } from 'vitest'
-import LogTail from '../../../frontend/components/LogTail.vue'
-import zhCN from '../../../frontend/i18n/zh-CN.json'
+import LogTail from '@plugin/components/LogTail.vue'
+import zhCN from '@plugin/i18n/zh-CN.json'
 
 describe('日志标题层级', () => {
   it('完整面板不重复日志 Tab 标题，切换预览时恢复独立标题', async () => {

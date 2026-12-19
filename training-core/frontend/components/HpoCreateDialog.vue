@@ -126,7 +126,7 @@ watch(() => props.modelValue, () => { resourceSelection.value = { environment: '
                 </div>
                 <v-text-field v-else v-model="parameter.values" :error-messages="parameterValueError(parameter)" :label="t('training_core.hpo.parameterValues', '范围或候选值')" variant="outlined" density="comfortable" hide-details="auto" required />
               </div>
-              <v-btn class="hpo-parameter-row__remove" icon="mdi-delete-outline" variant="text" size="small" :aria-label="t('training_core.hpo.removeParameter', '移除参数')" :title="t('training_core.hpo.removeParameter', '移除参数')" :disabled="form.parameters.length === 1" @click="removeParameter(index)" />
+              <v-btn class="hpo-parameter-row__remove" color="error" icon="mdi-delete-outline" variant="text" size="small" :aria-label="t('training_core.hpo.removeParameter', '移除参数')" :title="t('training_core.hpo.removeParameter', '移除参数')" :disabled="form.parameters.length === 1" @click="removeParameter(index)" />
             </div>
           </div>
           <v-btn variant="text" density="comfortable" prepend-icon="mdi-plus" class="mb-3" :disabled="form.parameters.length >= 50" @click="addParameter">{{ t('training_core.hpo.addParameter', '添加参数') }}</v-btn>

@@ -4,6 +4,7 @@
 注册，防止出现 "no handler for task_type" 运行时警告。
 """
 from __future__ import annotations
+from src.tests.plugin_modules import BUILTIN_PLUGINS_ROOT
 
 import ast
 import os
@@ -148,7 +149,7 @@ class WorkerHandlerRegistrationTests(TestCase):
             plugin_id: 插件标识。
         """
         init_path, hooks_paths = self.PLUGIN_PATHS[plugin_id]
-        base_dir = Path(__file__).resolve().parents[3]  # 插件测试目录 → 插件根目录
+        base_dir = BUILTIN_PLUGINS_ROOT  # 插件测试目录 → 插件根目录
 
         init_full = base_dir / init_path
         if not init_full.exists():
@@ -178,7 +179,7 @@ class WorkerHandlerRegistrationTests(TestCase):
 
     def test_training_core_budget_alert_uses_payload_handler(self) -> None:
         """预算告警扫描必须注册接收 payload 的 handler，而不是业务函数本体。"""
-        base_dir = Path(__file__).resolve().parents[3]
+        base_dir = BUILTIN_PLUGINS_ROOT
         init_path = base_dir / "training/training-core/backend/__init__.py"
         content = init_path.read_text(encoding="utf-8")
 
@@ -190,7 +191,7 @@ class WorkerHandlerRegistrationTests(TestCase):
     def test_tensorboard_scan_uses_training_core_handler(self) -> None:
         """TensorBoard 扫描任务由 Training Core 调度和执行。"""
         init_path, hooks_paths = self.PLUGIN_PATHS["training-core"]
-        base_dir = Path(__file__).resolve().parents[3]
+        base_dir = BUILTIN_PLUGINS_ROOT
         declared = set().union(*(
             self._extract_scheduler_job_task_types(str(base_dir / path), "training-core")
             for path in hooks_paths

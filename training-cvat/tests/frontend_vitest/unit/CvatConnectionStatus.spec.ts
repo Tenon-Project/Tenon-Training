@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
-import CvatConnectionDetailPanel from '../../../frontend/components/CvatConnectionDetailPanel.vue'
-import type { CvatConnectionSummary } from '../../../frontend/cvatConnectionTypes.ts'
+import CvatConnectionDetailPanel from '@plugin/components/CvatConnectionDetailPanel.vue'
+import type { CvatConnectionSummary } from '@plugin/cvatConnectionTypes.ts'
 
 const connection: CvatConnectionSummary = {
   id: '35ef7458-83b4-46e8-9cf3-576b5457789b', project_id: '99b663df-c977-4f4f-b828-744dbfd2824c',

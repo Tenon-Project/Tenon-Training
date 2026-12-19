@@ -1,4 +1,5 @@
 from __future__ import annotations
+from src.tests.plugin_modules import resolve_plugin_dir
 
 import os
 import json
@@ -72,7 +73,7 @@ def _enable_and_load(plugin_id: str):
     from src.apps.plugin.core.manager import PermissionNotApprovedError, plugin_manager
     from src.apps.plugin.permissions import get_manifest_approval_ids
 
-    plugin_dir = Path(__file__).resolve().parents[4] / "plugins" / plugin_id
+    plugin_dir = resolve_plugin_dir(plugin_id)
     manifest = plugin_manager._loader.load_manifest(str(plugin_dir))
     record = plugin_manager._sync_manifest_to_db(
         manifest,

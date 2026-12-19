@@ -1,7 +1,7 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
-import DatasetVersions from '../../../frontend/components/DatasetVersions.vue'
+import DatasetVersions from '@plugin/components/DatasetVersions.vue'
 
 async function renderVersions(get: ReturnType<typeof vi.fn>) {
   const router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:{template:'<div />'}}]})
