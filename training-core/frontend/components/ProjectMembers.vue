@@ -261,7 +261,7 @@
                 <v-list-item v-bind="itemProps">
                   <template #prepend>
                     <PluginUserAvatar
-                      :seed="item.raw?.id ?? item.raw?.username ?? item.title"
+                      :seed="candidateSeed(item.raw)"
                       :src="item.raw?.avatar || ''"
                       :alt="item.raw?.label || item.title"
                       :size="28"
@@ -318,7 +318,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { PluginUserAvatar } from '@tenon/plugin-ui'
+import { PluginUserAvatar, resolveAvatarSeed } from '@tenon/plugin-ui'
 import UserIdentity, { type UserIdentitySnapshot } from './UserIdentity.vue'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
@@ -688,6 +688,10 @@ function toUserSearchOption(item: UserListItem): UserSearchOption {
   }
 }
 
+/** 候选项头像 seed 走宿主统一口径（username 优先），保证与顶栏/列表头像一致。 */
+function candidateSeed(option: UserSearchOption | null | undefined): string {
+  return resolveAvatarSeed(option ?? { username: '' })
+}
 function compareUsersById(left: unknown, right: unknown): boolean {
   const leftId = typeof left === 'object' && left !== null && 'id' in left
     ? Number((left as { id?: unknown }).id)
