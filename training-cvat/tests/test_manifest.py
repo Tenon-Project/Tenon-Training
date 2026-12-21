@@ -50,9 +50,9 @@ def test_manifest_declares_private_cvat_egress(raw_manifest):
     assert cvat['hosts'] == ['*']
     assert cvat['methods'] == ['GET', 'POST']
     assert cvat['allow_private_network'] is True
-    # 导出归档随镜像增长，egress 上限必须与 training-core lease 默认 max_archive_bytes（10 GiB）一致，
-    # 否则含镜像的 CVAT 导出会在下载阶段被截断报 archive_download_size_exceeded。
-    assert cvat['max_response_bytes'] == 10737418240
+    # 导出归档随镜像增长（实测可达 50 GiB 级），egress 上限必须与 training-core lease 默认
+    # max_archive_bytes（1 TiB 天花板）一致，否则大归档会在下载阶段被截断报 archive_download_size_exceeded。
+    assert cvat['max_response_bytes'] == 1099511627776
 
 
 def test_manifest_declares_sanitized_catalog_cache_namespace(raw_manifest):

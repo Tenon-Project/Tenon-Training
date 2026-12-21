@@ -25,6 +25,11 @@ from ._auth import _current_caller_plugin_id, actor_required
 
 DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE = 'training_core.dataset_external_import_gc'
 _LEASE_TTL_SECONDS = 30 * 60
+# 归档导入尺寸守卫采用 1 TiB 天花板：CVAT 等大项目含镜像导出归档实测可达 50 GiB 级，
+# 过小默认值会把合法大归档在下载阶段截断报 archive_download_size_exceeded。
+_MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024 * 1024
+_MAX_SINGLE_FILE_BYTES = 1024 * 1024 * 1024 * 1024
+_MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024 * 1024
 _MAX_DERIVED_TEXT_BYTES = 1024 * 1024
 _MAX_DERIVED_REPLACEMENT_MATCHES = 100_000
 
@@ -287,10 +292,10 @@ def _issue_external_archive_lease(**kwargs) -> dict[str, object]:
         egress=kwargs['egress'],
         target_prefix='cas',
         expires_at=kwargs['expires_at'],
-        max_archive_bytes=kwargs.get('max_archive_bytes', 10 * 1024 * 1024 * 1024),
+        max_archive_bytes=kwargs.get('max_archive_bytes', _MAX_ARCHIVE_BYTES),
         max_files=kwargs.get('max_files', 100_000),
-        max_single_file_bytes=kwargs.get('max_single_file_bytes', 2 * 1024 * 1024 * 1024),
-        max_uncompressed_bytes=kwargs.get('max_uncompressed_bytes', 20 * 1024 * 1024 * 1024),
+        max_single_file_bytes=kwargs.get('max_single_file_bytes', _MAX_SINGLE_FILE_BYTES),
+        max_uncompressed_bytes=kwargs.get('max_uncompressed_bytes', _MAX_UNCOMPRESSED_BYTES),
         max_compression_ratio=kwargs.get('max_compression_ratio', 200.0),
         lease_id=kwargs['lease_id'],
     )
