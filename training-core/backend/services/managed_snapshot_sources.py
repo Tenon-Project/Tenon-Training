@@ -185,7 +185,7 @@ def reconcile(plugin, payload: object) -> dict[str, int]:
                 f'snapshot_id={source.id} {_failure_chain_text(exc)}'
             )
             current = store.get(source.id)
-            if current and current.state != 'completed':
+            if current is not None and current.state not in {'completed', 'cleanup'}:
                 store.update(current, state='cleanup')
     return {'completed': completed}
 

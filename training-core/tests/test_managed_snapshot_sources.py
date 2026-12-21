@@ -159,6 +159,29 @@ def test_invalid_target_delete_receipt_still_attempts_native_cleanup(monkeypatch
     assert store.get(source.id).state == 'cleanup'
 
 
+def test_reconcile_does_not_remark_row_already_cleaned_up(monkeypatch):
+    """跨进程竞态下（scheduler+worker 各跑一轮），行已被任一轮标成 cleanup 后，
+    失败轮次不得再用陈旧版本重复 update，否则每轮抛「记录版本已变化」刷屏（实测事故）。"""
+
+    service, _, plugin, _, _, store, source = environment(monkeypatch)
+    ready, _, _ = ready_source(store, source)
+    cleaned = store.cleanup(source.id)  # 首轮已推进 ready→cleanup
+    plugin.host_delete_claimed_secret = lambda *_args: {'deleted': True, 'replayed': False, 'stale': False}
+
+    def boom(*_args):
+        raise RuntimeError('provider unavailable')
+
+    plugin.call_plugin_api = boom
+    monkeypatch.setattr(store, 'due', lambda *_args, **_kwargs: (ready,))
+    monkeypatch.setattr(store, 'get', lambda _id: cleaned)
+    monkeypatch.setattr(store, 'update', lambda *_args, **_kwargs: pytest.fail('cleanup 行不得重复标记'))
+    monkeypatch.setattr(
+        'backend.services.managed_snapshot_sources.ManagedSnapshotSources', lambda _data: store
+    )
+    assert service.reconcile(plugin, {}) == {'completed': 0}
+    assert cleaned.state == 'cleanup'
+
+
 def test_spec_uses_actual_user_project_repository_and_claim_version(monkeypatch):
     service, _, _, snapshot, remote, _, source = environment(monkeypatch)
     value = service.api_source_spec({'snapshot_id': snapshot.id, 'snapshot_version': snapshot.version, 'cleanup': False})
