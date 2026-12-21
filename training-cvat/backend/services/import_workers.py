@@ -21,8 +21,9 @@ _CORE_FINALIZE = "training.dataset.external_tree_import.finalize"
 _CORE_ABORT = "training.dataset.external_tree_import.abort"
 _CORE_REGISTER = "training.dataset.consumption.register"
 _TERMINAL = frozenset({"completed", "failed", "cancelled"})
-# CVAT 大项目（数十个标注任务）导出实测可超过 2 小时（project 11 全量 24 任务实测 2.5h），
-# 上限必须覆盖「导出排队 + 导出 + 导入校验」全程，否则宿主先于 CVAT 判死、误报卡死。
+# 超时以「进度停滞时长」判定：进度推进即续命，停滞过久才判死（CVAT 大项目排队/导出
+# 实测可超过 2 小时，但只要进度在动就不应被宿主误杀）；_MAX_WAIT 仅作绝对兜底。
+_STALE_WAIT = timedelta(minutes=30)
 _MAX_WAIT = timedelta(hours=6)
 _MAX_POLL_COUNT = 360
 
@@ -66,12 +67,14 @@ def _next_delay(poll_count: int) -> int:
 
 
 def _poll_expired(row: CvatImportRunRecord) -> bool:
+    anchor = row.progress_changed_at or row.created_at
+    if anchor is not None and datetime.now(timezone.utc) - anchor > _STALE_WAIT:
+        return True
     if row.poll_count >= _MAX_POLL_COUNT:
         return True
     if row.created_at is None:
         return False
-    now = datetime.now(timezone.utc)
-    return now - row.created_at > _MAX_WAIT
+    return datetime.now(timezone.utc) - row.created_at > _MAX_WAIT
 
 
 def _status_for(row: CvatImportRunRecord) -> dict[str, object]:
@@ -472,7 +475,7 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
     if row.status in _TERMINAL or row.status not in {"waiting_cvat", "importing"}:
         return _status_for(row)
     if _poll_expired(row):
-        failed = fail_import_run(import_run_id, code="cvat_export_timeout", summary="CVAT 导出等待超过宿主上限")
+        failed = fail_import_run(import_run_id, code="cvat_export_timeout", summary="CVAT 导出进度停滞或超过宿主等待上限")
         _publish(plugin_service, "training.cvat.import.failed", _row(import_run_id))
         return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
     try:

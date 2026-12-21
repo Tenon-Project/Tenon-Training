@@ -450,6 +450,9 @@ database_models:
     progress:
       type: int
       default: 0
+    progress_changed_at:
+      type: datetime
+      'null': true
     poll_count:
       type: int
       default: 0
@@ -545,6 +548,7 @@ database_models:
     - created_blob_hashes_json
     - status
     - progress
+    - progress_changed_at
     - poll_count
     - cancel_requested
     - dataset_id
@@ -576,6 +580,7 @@ database_models:
     - created_blob_hashes_json
     - status
     - progress
+    - progress_changed_at
     - poll_count
     - cancel_requested
     - dataset_id

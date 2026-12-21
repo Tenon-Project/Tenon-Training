@@ -276,6 +276,37 @@ def test_cancelled_run_cannot_finalize_after_worker_redelivery():
     assert plugin.archive_imports == []
 
 
+def test_stalled_progress_fails_run_even_with_low_poll_count():
+    """超时以进度停滞时长判定：进度 30 分钟不动即判死，与轮询次数无关。"""
+    from datetime import datetime, timedelta, timezone
+
+    from backend.repositories import CvatDataRepository
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(89,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000089'
+    connection = _connection(plugin, 89, project_id)
+    run = create_import_run(F.actor(89), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    repository = CvatDataRepository()
+    row = repository.get_import_run(run.id)
+    assert row is not None
+    stalled_at = datetime.now(timezone.utc) - timedelta(minutes=31)
+    repository.update_import_run(row, {'progress': row.progress, 'progress_changed_at': stalled_at})
+
+    result = poll_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: (_ for _ in ()).throw(AssertionError('must not call CVAT')),
+    )
+
+    failed = get_import_run(F.actor(89), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    assert result['error_code'] == 'cvat_export_timeout'
+    assert failed.status == 'failed'
+
+
 def test_poll_timeout_fails_without_calling_cvat_again():
     from backend.repositories import CvatDataRepository
     from backend.services.import_runs import create_import_run, get_import_run

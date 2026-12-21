@@ -7,7 +7,7 @@ from src.plugin_sdk.testing import FakeHost
 
 def declared_data_host(*, user_id: int = 81) -> FakeHost:
     """与 CVAT V2 清单等价的纯 SDK 数据宿主。"""
-    # 导入 worker 会用 created_at 判定两小时超时；测试宿主需模拟当前时钟。
+    # 导入 worker 用 progress_changed_at/created_at 判定停滞与绝对超时；测试宿主需模拟当前时钟。
     host = (
         FakeHost(plugin_id="training-cvat")
         .with_user(user_id, "operator")
@@ -48,6 +48,7 @@ def declared_data_host(*, user_id: int = 81) -> FakeHost:
             "template_id": "str", "format_name_snapshot": "str", "include_images": "bool",
             "requested_version": "str", "cvat_request_id": "str", "external_lease_id": "str",
             "created_blob_hashes_json": "json", "status": "str", "progress": "int",
+            "progress_changed_at": "datetime",
             "poll_count": "int", "cancel_requested": "bool", "dataset_id": "str",
             "dataset_version_id": "str", "consumption_profile_id": "str", "content_hash": "str",
             "data_entry_path": "str", "validation_summary_json": "json", "idempotency_key": "str",
@@ -59,7 +60,8 @@ def declared_data_host(*, user_id: int = 81) -> FakeHost:
             "project_id", "connection_id", "source_kind", "source_id", "source_name_snapshot",
             "dataset_name", "template_id", "format_name_snapshot", "include_images", "requested_version",
             "cvat_request_id", "external_lease_id", "created_blob_hashes_json", "status", "progress",
-            "poll_count", "cancel_requested", "dataset_id", "dataset_version_id", "consumption_profile_id",
+            "progress_changed_at", "poll_count", "cancel_requested", "dataset_id", "dataset_version_id",
+            "consumption_profile_id",
             "content_hash", "data_entry_path", "validation_summary_json", "idempotency_key", "error_code",
             "error_summary", "created_by_user_id", "created_at", "updated_at", "completed_at",
         ),
@@ -67,7 +69,8 @@ def declared_data_host(*, user_id: int = 81) -> FakeHost:
             "project_id", "connection_id", "source_kind", "source_id", "source_name_snapshot",
             "dataset_name", "template_id", "format_name_snapshot", "include_images", "requested_version",
             "cvat_request_id", "external_lease_id", "created_blob_hashes_json", "status", "progress",
-            "poll_count", "cancel_requested", "dataset_id", "dataset_version_id", "consumption_profile_id",
+            "progress_changed_at", "poll_count", "cancel_requested", "dataset_id", "dataset_version_id",
+            "consumption_profile_id",
             "content_hash", "data_entry_path", "validation_summary_json", "error_code", "error_summary",
             "created_by_user_id", "completed_at",
         ),

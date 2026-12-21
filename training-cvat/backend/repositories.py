@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Mapping
 
 from src.plugin_sdk.data import (
@@ -160,6 +160,7 @@ class CvatImportRunRecord:
     created_blob_hashes_json: tuple[str, ...]
     status: str
     progress: int
+    progress_changed_at: datetime | None
     poll_count: int
     cancel_requested: bool
     dataset_id: str | None
@@ -200,6 +201,7 @@ class CvatImportRunRecord:
             created_blob_hashes_json=_json_list(fields, "created_blob_hashes_json"),
             status=_text(fields, "status"),
             progress=_integer(fields, "progress"),
+            progress_changed_at=_timestamp(fields, "progress_changed_at"),
             poll_count=_integer(fields, "poll_count"),
             cancel_requested=_boolean(fields, "cancel_requested"),
             dataset_id=_optional_text(fields, "dataset_id"),
@@ -332,9 +334,13 @@ class CvatDataRepository:
         import_run: CvatImportRunRecord,
         changes: Mapping[str, object],
     ) -> CvatImportRunRecord:
+        fields = dict(changes)
+        # 进度停滞判定超时以 progress_changed_at 起算，任何真实进度推进都必须刷新该时间戳。
+        if 'progress' in fields and int(fields['progress']) != import_run.progress and 'progress_changed_at' not in fields:
+            fields['progress_changed_at'] = datetime.now(timezone.utc)
         record = self.__runs.update(
             _record_key(import_run.id),
-            UpdateRecord(dict(changes)),
+            UpdateRecord(fields),
             expected_version=import_run.version,
         )
         return CvatImportRunRecord.from_record(record)
