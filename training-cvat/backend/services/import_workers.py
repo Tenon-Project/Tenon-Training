@@ -21,8 +21,10 @@ _CORE_FINALIZE = "training.dataset.external_tree_import.finalize"
 _CORE_ABORT = "training.dataset.external_tree_import.abort"
 _CORE_REGISTER = "training.dataset.consumption.register"
 _TERMINAL = frozenset({"completed", "failed", "cancelled"})
-_MAX_WAIT = timedelta(hours=2)
-_MAX_POLL_COUNT = 180
+# CVAT 大项目（数十个标注任务）导出实测可超过 2 小时（project 11 全量 24 任务实测 2.5h），
+# 上限必须覆盖「导出排队 + 导出 + 导入校验」全程，否则宿主先于 CVAT 判死、误报卡死。
+_MAX_WAIT = timedelta(hours=6)
+_MAX_POLL_COUNT = 360
 
 
 def _plugin_service(plugin_service=None):
@@ -331,7 +333,12 @@ def _finalize_tree_payload(row: CvatImportRunRecord, imported) -> dict[str, obje
 def _resume_profile_registration(row: CvatImportRunRecord, plugin_service) -> dict[str, object]:
     try:
         return _complete_import_run(row.id, plugin_service, _register_consumption_profile(row, plugin_service))
-    except Exception:
+    except Exception as exc:
+        expired = _row(row.id)
+        if expired.status not in _TERMINAL and _poll_expired(expired):
+            failed = fail_import_run(row.id, code="import_stage_timeout", summary=str(exc))
+            _publish(plugin_service, "training.cvat.import.failed", _row(row.id))
+            return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
         data = get_context().data
         with data.transaction() as transaction:
             repository = CvatDataRepository(transaction)
@@ -472,6 +479,9 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
         client = _client_for(row, plugin_service, client_factory)
         request = client.get_request(row.cvat_request_id)
         if request.status in {"queued", "started"}:
+            # CVAT 原始进度为 0-1 小数，经 cvat_client 归一化为 0-100 后映射到 10-40 等待区间，
+            # 避免大导出在 UI 上长时间原地不动。
+            cvat_progress = 10 + int(float(request.progress) * 0.3)
             data = get_context().data
             with data.transaction() as transaction:
                 repository = CvatDataRepository(transaction)
@@ -483,7 +493,7 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
                 else:
                     current = repository.update_import_run(current, {
                         "poll_count": current.poll_count + 1,
-                        "progress": max(current.progress, min(40, 10 + (current.poll_count + 1) * 3)),
+                        "progress": max(current.progress, cvat_progress),
                     })
                     cancel_request = False
                     delay = _next_delay(current.poll_count)

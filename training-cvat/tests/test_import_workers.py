@@ -237,6 +237,28 @@ def test_waiting_request_requeues_with_uuid_only_payload():
     assert plugin.enqueued[-1][4] == {'delay_seconds': 5}
 
 
+def test_waiting_progress_passes_through_cvat_request_progress():
+    """CVAT 导出真实进度必须映射进等待区间，禁止大导出进度长期原地不动。"""
+    from backend.dtos import CvatAsyncRequest
+    from backend.services.import_runs import create_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(87,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000087'
+    connection = _connection(plugin, 87, project_id)
+    run = create_import_run(F.actor(87), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    client.request = CvatAsyncRequest(
+        id='rq-1', status='started', progress=60, message='', result_url='', operation='export:dataset',
+    )
+
+    result = poll_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+
+    assert result['status'] == 'waiting_cvat'
+    assert result['progress'] == 28
+
+
 def test_cancelled_run_cannot_finalize_after_worker_redelivery():
     from backend.services.import_runs import cancel_import_run, create_import_run
     from backend.services.import_workers import import_worker_handler
@@ -268,7 +290,7 @@ def test_poll_timeout_fails_without_calling_cvat_again():
     repository = CvatDataRepository()
     row = repository.get_import_run(run.id)
     assert row is not None
-    repository.update_import_run(row, {'poll_count': 180})
+    repository.update_import_run(row, {'poll_count': 360})
 
     result = poll_worker_handler(
         {'import_run_id': run.id},
@@ -279,6 +301,47 @@ def test_poll_timeout_fails_without_calling_cvat_again():
     failed = get_import_run(F.actor(84), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
     assert result['error_code'] == 'cvat_export_timeout'
     assert failed.status == 'failed'
+
+
+def test_profile_registration_timeout_fails_run_instead_of_rescheduling_forever():
+    """validating-resume 重试路径也必须受等待上限约束，否则主程序对失败导入永远干等。"""
+    from backend.repositories import CvatDataRepository
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, import_worker_handler, poll_worker_handler
+
+    class BrokenProfilePlugin(FakeImportPlugin):
+        def call_plugin_api(self, target_plugin_id, api_name, *args):
+            if api_name == 'training.dataset.consumption.register':
+                self.core_calls.append(api_name)
+                raise RuntimeError('permanent profile registry failure')
+            return super().call_plugin_api(target_plugin_id, api_name, *args)
+
+    plugin = BrokenProfilePlugin(member_user_ids=(88,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000088'
+    connection = _connection(plugin, 88, project_id)
+    run = create_import_run(F.actor(88), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+    client.finish()
+    poll_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _config: client)
+
+    repository = CvatDataRepository()
+    row = repository.get_import_run(run.id)
+    assert row is not None
+    assert row.status == 'validating'
+    repository.update_import_run(row, {'poll_count': 360})
+
+    result = import_worker_handler(
+        {'import_run_id': run.id},
+        plugin_service=plugin,
+        client_factory=lambda _config: (_ for _ in ()).throw(AssertionError('must not call CVAT')),
+    )
+
+    failed = get_import_run(F.actor(88), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    assert result['error_code'] == 'import_stage_timeout'
+    assert failed.status == 'failed'
+    assert 'permanent profile registry failure' in failed.error_summary
+    assert [task for _queue, task, *_rest in plugin.enqueued if task == 'training_cvat.import'] == ['training_cvat.import']
 
 
 def test_template_validation_failure_aborts_core_lease():
