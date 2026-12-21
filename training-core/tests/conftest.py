@@ -115,6 +115,13 @@ def _ensure_training_core_runtime(manifest) -> None:
             if not AgentOperationModule.objects.filter(module_id='training-core').exists():
                 plugin_manager._sync_plugin_to_db(plugin, sandbox_disabled=False)
                 plugin_manager._loader._register_agent_tool_modules(plugin, loaded['manifest'])
+            # 用例间的工具注册表清理（见 _ensure_training_core_plugin_row 的
+            # finally 命名空间移除）会移除本插件投影进宿主 Agent 工具注册表的
+            # 条目；sync 幂等（已注册的跳过、缺失的补注册），这里自愈补回，
+            # 保证本用例内 LLM 可见工具集合完整。
+            from src.apps.agent.tools.plugin_tools import sync_plugin_agent_tools
+
+            sync_plugin_agent_tools()
             return
     plugin_manager._unload_runtime_plugin('training-core')
     plugin_manager._loading_plugins.discard('training-core')
@@ -202,6 +209,23 @@ def _training_core_db_provisioning(request, django_db_blocker):
             teardown_databases(owned_database, verbosity=0)
 
 
+def _unregister_training_core_agent_tools() -> None:
+    """移除 training-core 投影进宿主 Agent 工具注册表的条目。
+
+    注册表（src.apps.agent.tools.registry._TOOLS）是进程级全局字典：本目录
+    的用例会经 plugin_manager.load_plugin / sync_plugin_agent_tools 把
+    training.* 工具注册进去，若不逐用例清理，全量顺序下本目录之后的宿主
+    用例（如工具卡覆盖度护栏）会把残留的插件工具名误判为「缺卡」——典型的
+    顺序依赖污染。宿主侧工具目录是注册表驱动的（select_tools →
+    all_tool_specs），而本目录每个需要这些工具的 django_db 用例都会在
+    用例前经 _ensure_training_core_runtime 的快速路径（或 load_plugin）
+    幂等重新 sync，因此用例后按命名空间清理是安全且无副作用的。
+    """
+    from src.apps.agent.tools.plugin_tools import unregister_plugin_agent_tools
+
+    unregister_plugin_agent_tools('training-core')
+
+
 @pytest.fixture(autouse=True)
 def _ensure_training_core_plugin_row(request):
     """Re-insert PluginModel row before every DB test.
@@ -213,7 +237,12 @@ def _ensure_training_core_plugin_row(request):
     """
     if request.node.get_closest_marker('django_db') is None:
         yield
+        _unregister_training_core_agent_tools()
         return
+    # 注意：这里不能改用例前快照 / 用例后还原——会话级夹具
+    # （_training_core_db_provisioning）在函数级夹具之前实例化，首个
+    # django_db 用例的快照拿到的已是 load_plugin 注册后的状态，还原不了。
+    # 改用例后的确定性命名空间清理（见 _unregister_training_core_agent_tools）。
     request.getfixturevalue('_training_core_db_provisioning')
     manifest = _manifest()
     _seed_plugin_row(manifest)
@@ -248,6 +277,7 @@ def _ensure_training_core_plugin_row(request):
             yield
     finally:
         backend._plugin_instance = previous_plugin
+        _unregister_training_core_agent_tools()
 
 
 @pytest.fixture(autouse=True)

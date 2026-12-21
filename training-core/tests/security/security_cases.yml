@@ -1131,3 +1131,11 @@ mappings:
       - plugins/training-core/backend/services/dataset.py
     attack_types: [integrity, resource_exhaustion, validation, information_disclosure]
     matrix_refs: [training_dataset.large_directory_delivery]
+  # wheelhouse 离线构建（venv 缓存隔离、平台/解释器条件依赖、缺包回源与超时预算）
+  - test_id: plugins.training-core.tests.test_wheelhouse
+    surfaces: [plugin, worker, file, network]
+    entrypoints:
+      - plugins/training-core/backend/hooks.py
+      - plugins/training-core/backend/__init__.py
+    attack_types: [isolation, resource_exhaustion, supply_chain, validation]
+    matrix_refs: [plugin.packages_wheelhouse]
