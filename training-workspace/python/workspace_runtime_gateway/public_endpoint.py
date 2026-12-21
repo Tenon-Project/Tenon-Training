@@ -13,7 +13,7 @@ _URL_STYLES = frozenset({"subdomain", "base_path"})
 _DEFAULT_BASE_PATH = "/panel/plugins/training"
 _WORKSPACE_ROUTE_SEGMENT = "workspaces"
 _CODE_SERVER_ROUTE_SEGMENT = "code-server"
-_PUBLIC_ORIGIN_PORTS = frozenset({80, 443})
+_PUBLIC_ORIGIN_PORTS = frozenset({80, 443, 18443})
 
 
 def _is_loopback_hostname(hostname: str) -> bool:

@@ -163,6 +163,53 @@ def test_modelscope_file_url_includes_revision_and_path():
     assert 'FilePath=data/test.csv' in url
 
 
+def test_modelscope_resolves_repository_latest_commit():
+    """仓库级修订必须取最新提交，而不是第一个文件条目的 Revision。
+
+    ModelScope 文件条目的 Revision 是最后改动该文件的提交（各文件不同）；
+    拿第一个条目的 Revision 去下载其它文件会 404。LatestCommitter.ShortId
+    指向仓库最新提交，必须按其前缀匹配到完整 Revision。
+    """
+    latest = '3' * 40
+    older = '2' * 40
+    payload = {'Data': {
+        'Files': [
+            {'Path': '.gitattributes', 'Size': 10, 'Type': 'blob', 'Revision': older, 'CommittedDate': 100},
+            {'Path': 'Campus.zip', 'Size': 20, 'Type': 'blob', 'Revision': latest, 'CommittedDate': 200},
+        ],
+        'LatestCommitter': {'ShortId': latest[:8]},
+    }}
+
+    tree = dataset_sources.ModelScopeSource(http=_http(payload)).list_files('org/dataset', 'master')
+
+    assert tree.resolved_revision == latest
+    assert [item.etag for item in tree.files] == [older, latest]
+
+
+def test_modelscope_falls_back_to_newest_committed_file_revision():
+    """缺少 LatestCommitter 时退回改动时间最新的条目 Revision。"""
+    older = '2' * 40
+    newer = '4' * 40
+    payload = {'Data': {'Files': [
+        {'Path': 'a.csv', 'Size': 1, 'Type': 'blob', 'Revision': older, 'CommittedDate': 100},
+        {'Path': 'b.csv', 'Size': 1, 'Type': 'blob', 'Revision': newer, 'CommittedDate': 200},
+    ]}}
+
+    tree = dataset_sources.ModelScopeSource(http=_http(payload)).list_files('org/dataset', 'master')
+
+    assert tree.resolved_revision == newer
+
+
+def test_modelscope_legacy_list_shape_has_no_revision_hint():
+    """旧版 Data 列表形态没有修订信息时不伪造提交 SHA。"""
+    payload = {'Data': [{'Path': 'data/train.csv', 'Size': 256, 'Type': 'blob'}]}
+
+    tree = dataset_sources.ModelScopeSource(http=_http(payload)).list_files('org/dataset', 'master')
+
+    assert tree.resolved_revision == ''
+    assert tree.default_branch == 'master'
+
+
 def test_build_source_rejects_unknown_provider():
     """未知提供方必须拒绝。"""
     with pytest.raises(ValidationError):

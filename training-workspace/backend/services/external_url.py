@@ -9,7 +9,7 @@ if TYPE_CHECKING:  # 仅用于类型注解；避免运行时载入重量级 SDK 
     from src.plugin_sdk.service import PluginService
 
 
-PUBLIC_ORIGIN_PORTS = frozenset({80, 443})
+PUBLIC_ORIGIN_PORTS = frozenset({80, 443, 18443})
 
 # Portable-acceptance setting key. When explicitly enabled (local Docker E2E
 # stacks only, never production), Git URL validation additionally allows the

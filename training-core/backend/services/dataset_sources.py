@@ -446,7 +446,17 @@ class ModelScopeSource:
         if not isinstance(entries, list):
             raise UpstreamUnavailable('ModelScope 返回的文件清单无效')
         files: list[RemoteFile] = []
+        # ModelScope 条目的 Revision 是该文件最后一次改动的提交，而不是仓库级
+        # 修订：拿第一个文件的 Revision 去下载其它文件，若该文件在其它提交里
+        # 尚未出现或已变更，会得到 404。仓库最新提交可从 Data.LatestCommitter
+        # 的短 ID 与条目完整 Revision 前缀匹配得到；缺该字段时退回改动时间
+        # 最新的条目 Revision。
+        latest_short = ''
+        if isinstance(data, dict) and isinstance(data.get('LatestCommitter'), dict):
+            latest_short = str(data['LatestCommitter'].get('ShortId') or '').strip().lower()
         commit_hint = ''
+        newest_revision = ''
+        newest_committed = -1
         for item in entries:
             if not isinstance(item, dict):
                 continue
@@ -459,8 +469,19 @@ class ModelScopeSource:
                 continue
             digest = str(item.get('Sha256') or item.get('Hash') or '').strip().lower()
             entry_revision = str(item.get('Revision') or '').strip()
-            if not commit_hint and _COMMIT_RE.fullmatch(entry_revision):
-                commit_hint = entry_revision
+            if _COMMIT_RE.fullmatch(entry_revision):
+                if latest_short and entry_revision.lower().startswith(latest_short):
+                    commit_hint = entry_revision
+                    latest_short = ''
+                else:
+                    committed = item.get('CommittedDate')
+                    if (
+                        isinstance(committed, int)
+                        and not isinstance(committed, bool)
+                        and committed > newest_committed
+                    ):
+                        newest_committed = committed
+                        newest_revision = entry_revision
             files.append(RemoteFile(
                 path=normalized,
                 size_bytes=int(item.get('Size') or 0),
@@ -469,6 +490,8 @@ class ModelScopeSource:
             ))
             if len(files) > _MAX_FILES:
                 raise UpstreamUnavailable('数据集文件数量超出上限')
+        if not commit_hint:
+            commit_hint = newest_revision
         return RemoteTree(
             files=tuple(files),
             resolved_revision=(
