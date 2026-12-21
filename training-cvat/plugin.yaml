@@ -8,6 +8,8 @@ author: Tenon
 description: CVAT 连接、资源浏览与训练数据集快照导入。
 auto_enable: false
 test_placement: plugin_only
+runtime:
+  execution_timeout_seconds: 3600
 icon:
   type: mdi
   value: mdi-vector-polygon

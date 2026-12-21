@@ -53,6 +53,8 @@ def test_manifest_declares_private_cvat_egress(raw_manifest):
     # 导出归档随镜像增长（实测可达 50 GiB 级），egress 上限必须与 training-core lease 默认
     # max_archive_bytes（1 TiB 天花板）一致，否则大归档会在下载阶段被截断报 archive_download_size_exceeded。
     assert cvat['max_response_bytes'] == 1099511627776
+    # 含镜像的大归档单次下载+导入远超沙箱默认 30s，必须显式放宽，否则 poll 任务超时进 DLQ 致 run 卡死 importing。
+    assert raw_manifest['runtime']['execution_timeout_seconds'] == 3600
 
 
 def test_manifest_declares_sanitized_catalog_cache_namespace(raw_manifest):
