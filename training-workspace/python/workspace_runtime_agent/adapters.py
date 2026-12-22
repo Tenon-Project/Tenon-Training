@@ -398,6 +398,14 @@ class DockerRuntimeAdapter:
         value = inspected.stdout.strip()
         if not value.isascii() or not value.isdigit() or str(int(value)) != value:
             raise RuntimePolicyError("Runtime PID for memory.high is invalid")
+        if value == "0":
+            # 容器在 start 与 inspect 之间已退出（入口脚本秒退、exec EAGAIN 等），
+            # 此时没有 PID 可写 cgroup；必须显式报告容器未存活，而不是落到
+            # 泛化的参数校验错误，掩盖真正的启动失败。
+            raise RuntimePolicyError(
+                "Runtime container is not running when applying memory.high; "
+                "the container exited during startup (see container logs)"
+            )
         self._memory_high_controller.apply(
             container_id=container_ref,
             pid=int(value),
@@ -789,8 +797,8 @@ class DockerRuntimeAdapter:
                 or proxy_argv[proxy_argv.index("--cap-drop") + 1] != "ALL"
                 or "no-new-privileges" not in proxy_argv
                 or "--entrypoint" not in proxy_argv
-                or proxy_argv[proxy_argv.index("--entrypoint") + 1]
-                != "/usr/bin/python3"
+                or proxy_argv[proxy_argv.index("--entrypoint") + 1] != "/usr/bin/env"
+                or proxy_argv[proxy_argv.index(plan.image_reference) + 1] != "python3"
             ):
                 raise RuntimePolicyError("egress proxy plan is not compiler-bound")
         broker_fields = (

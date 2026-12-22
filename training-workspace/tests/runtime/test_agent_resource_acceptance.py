@@ -95,7 +95,6 @@ def _runtime_inspection(workspace_id: str) -> dict[str, object]:
             "BlkioDeviceWriteIOps": [{"Path": "/dev/vdb", "Rate": 500}],
             "Ulimits": [
                 {"Name": "nofile", "Soft": 4096, "Hard": 4096},
-                {"Name": "nproc", "Soft": 256, "Hard": 256},
             ],
         },
         "Mounts": [
@@ -290,6 +289,7 @@ def test_acceptance_plan_requires_two_isolated_bounded_runtime_pairs(tmp_path):
         (("HostConfig", "Privileged"), True, "privileged"),
         (("HostConfig", "ReadonlyRootfs"), False, "read-only"),
         (("HostConfig", "PidsLimit"), 0, "PID"),
+        (("HostConfig", "Ulimits"), [{"Name": "nproc", "Soft": 256, "Hard": 256}], "nofile"),
         (("HostConfig", "Memory"), 0, "memory"),
         (("HostConfig", "CpuQuota"), 0, "CPU"),
         (("HostConfig", "BlkioDeviceWriteBps"), [], "IO"),

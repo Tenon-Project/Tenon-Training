@@ -1594,7 +1594,11 @@ def test_docker_plan_uses_immutable_image_and_hardened_explicit_argv(tmp_path):
     assert ("--cap-drop", "ALL") == argv[argv.index("--cap-drop") : argv.index("--cap-drop") + 2]
     assert "no-new-privileges" in argv
     assert "fsize=4294967296:4294967296" in argv
-    assert "nproc=512:512" in argv
+    # nproc（RLIMIT_NPROC）按宿主真实 UID 全机计数，会误伤容器启动，
+    # 进程上限改由 --pids-limit（cgroup pids 控制器）承载。
+    assert "nofile=4096:4096" in argv
+    assert not any(str(item).startswith("nproc=") for item in argv)
+    assert argv[argv.index("--pids-limit") + 1] == "496"
     assert "core=0:0" in argv
     assert "memlock=0:0" in argv
     assert f"/dev/sda:{100 * 1024**2}" in argv

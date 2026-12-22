@@ -356,6 +356,84 @@ async def test_production_adapter_starts_verified_proxy_on_internal_workspace_ne
     }]
 
 
+@pytest.mark.asyncio
+async def test_docker_adapter_reports_exited_runtime_instead_of_generic_memory_error():
+    # 容器在 start 与 inspect 之间秒退（入口脚本 exec EAGAIN 等）时，
+    # State.Pid 为 0；必须报「容器未存活」并清理容器，而不是落到泛化的
+    # memory.high 参数校验错误掩盖真正的启动失败。
+    from workspace_runtime_contracts import parse_runtime_start_command
+    from .test_agent_runtime import IMAGE_DIGEST, start_payload
+    from workspace_runtime_agent.adapters import (
+        DockerRuntimeAdapter,
+        RuntimePolicyError,
+    )
+    from workspace_runtime_agent.runtime import (
+        AgentRuntimePolicy,
+        DockerRuntimePlanCompiler,
+        WorkspaceVolumeMount,
+    )
+
+    command = parse_runtime_start_command(start_payload())
+    compiler = DockerRuntimePlanCompiler(AgentRuntimePolicy(
+        runtime_executable="/usr/bin/docker",
+        image_references=((IMAGE_DIGEST, f"registry/code-server@{IMAGE_DIGEST}"),),
+        network_name="sm-workspace-runtime",
+    ))
+    plan = compiler.compile(command, WorkspaceVolumeMount(
+        workspace_id=WORKSPACE_ID,
+        volume_ref=f"resource-volume://{WORKSPACE_ID}",
+        host_path=f"/srv/workspaces/{WORKSPACE_ID}",
+        io_device_path="/dev/sda",
+        writer_epoch=7,
+    ))
+    proxy_id = "c" * 64
+    runtime_id = "b" * 64
+    memory = FakeMemoryHighController()
+    runner = FakeCommandRunner([
+        result(stdout=json.dumps({
+            "Labels": {
+                "sm.workspace.network": "true",
+                "sm.workspace.id": WORKSPACE_ID,
+            },
+            "Internal": True,
+        })),
+        result(stdout=json.dumps({
+            "Labels": {"sm.workspace.egress_network": "true"},
+            "Internal": False,
+        })),
+        result(stdout=proxy_id + "\n"),
+        result(),
+        result(),
+        result(stdout=proxy_id + "\n"),
+        result(stdout=egress_proxy_inspect_payload(
+            container_id=proxy_id,
+            spec_sha256=plan.spec_sha256,
+        )),
+        result(stdout=runtime_id + "\n"),
+        result(),
+        result(stdout="0\n"),
+        result(),
+        result(),
+    ])
+    adapter = DockerRuntimeAdapter(
+        runtime_executable="/usr/bin/docker",
+        network_prefix="sm-workspace-runtime",
+        runner=runner,
+        memory_high_controller=memory,
+    )
+
+    with pytest.raises(RuntimePolicyError, match="not running when applying memory.high"):
+        await adapter.start(plan)
+
+    assert memory.calls == []
+    assert runner.calls[-2] == (
+        "/usr/bin/docker", "rm", "--force", runtime_id,
+    )
+    assert runner.calls[-1] == (
+        "/usr/bin/docker", "rm", "--force", proxy_id,
+    )
+
+
 def test_cgroup_v2_memory_high_controller_applies_and_verifies_limit(tmp_path):
     from workspace_runtime_agent.adapters import CgroupV2MemoryHighController
 

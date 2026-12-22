@@ -379,8 +379,10 @@ def _ulimits(host: Mapping[str, object]) -> dict[str, int]:
         if soft > hard:
             raise ValueError(f"Runtime {name} ulimit is invalid")
         limits[str(name)] = hard
-    if set(limits) != {"nofile", "nproc"}:
-        raise ValueError("Runtime nofile and nproc limits are required")
+    # 仅 nofile 为必需；nproc（RLIMIT_NPROC）按宿主真实 UID 全机计数，
+    # 会误伤以宿主已占用 UID 运行的容器（init exec EAGAIN），故不再要求。
+    if "nofile" not in limits:
+        raise ValueError("Runtime nofile limit is required")
     return limits
 
 
@@ -465,7 +467,7 @@ def _runtime_target(
             "memory_high_bytes": memory_high,
             "cpu_millicores": (cpu_quota * 1000) // cpu_period,
             "nofile": ulimits["nofile"],
-            "nproc": ulimits["nproc"],
+            **({"nproc": ulimits["nproc"]} if "nproc" in ulimits else {}),
             "io": io_limits,
         },
     }

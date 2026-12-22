@@ -749,8 +749,6 @@ server.serve_forever()
             "--ulimit",
             "nofile=1024:1024",
             "--ulimit",
-            "nproc=512:512",
-            "--ulimit",
             "fsize=536870912:536870912",
             "--ulimit",
             "core=0:0",

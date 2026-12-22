@@ -1927,6 +1927,10 @@ class DockerRuntimePlanCompiler:
             "ALL",
             "--security-opt",
             "no-new-privileges",
+            # 进程上限由 cgroup pids 控制器（--pids-limit）承载：按容器作用域
+            # 精确计数。不得改用 RLIMIT_NPROC（--ulimit nproc）——它按宿主
+            # 真实 UID 全机计数，容器以宿主已占用的 UID（如 1000）启动时，
+            # 上限被宿主既有进程占满，init exec 会 EAGAIN 导致容器秒退。
             "--pids-limit",
             str(runtime_pids),
             "--memory",
@@ -1948,8 +1952,6 @@ class DockerRuntimePlanCompiler:
                 f"fsize={spec.volume.single_file_bytes}:"
                 f"{spec.volume.single_file_bytes}"
             ),
-            "--ulimit",
-            f"nproc={spec.resources.pids_max}:{spec.resources.pids_max}",
             "--ulimit",
             "core=0:0",
             "--ulimit",
@@ -2134,9 +2136,13 @@ class DockerRuntimePlanCompiler:
             f"SM_INGRESS_LISTEN_PORT={spec.container_port}",
             "--restart",
             "no",
+            # 解释器按 PATH 解析：runtime 镜像基座不同（wolfi 为
+            # /usr/bin/python3，官方 python 镜像为 /usr/local/bin/python3），
+            # 固定路径会在另一类基座上以 exec format 类错误启动失败。
             "--entrypoint",
-            "/usr/bin/python3",
+            "/usr/bin/env",
             image_reference,
+            "python3",
             "/opt/tenon/bin/workspace-egress-proxy",
         )
         local_git_host_gateway_host = None
@@ -2149,10 +2155,10 @@ class DockerRuntimePlanCompiler:
         ):
             local_git_host_gateway_host = parsed_remote.hostname
             proxy_argv = (
-                *proxy_argv[:-2],
+                *proxy_argv[:-3],
                 "--add-host",
                 f"{local_git_host_gateway_host}:host-gateway",
-                *proxy_argv[-2:],
+                *proxy_argv[-3:],
             )
         local_storage_host_gateway_host = self._policy.local_storage_host_gateway_host
         if local_storage_host_gateway_host is not None:
@@ -2165,10 +2171,10 @@ class DockerRuntimePlanCompiler:
                     "local storage host gateway requires port 80 in the egress allowlist"
                 )
             proxy_argv = (
-                *proxy_argv[:-2],
+                *proxy_argv[:-3],
                 "--add-host",
                 f"{local_storage_host_gateway_host}:host-gateway",
-                *proxy_argv[-2:],
+                *proxy_argv[-3:],
             )
         gateway_hosts = tuple(
             host
@@ -2180,7 +2186,7 @@ class DockerRuntimePlanCompiler:
         )
         if gateway_hosts:
             proxy_argv = (
-                *proxy_argv[:-2],
+                *proxy_argv[:-3],
                 # The policy map intentionally resolves the original,
                 # allowlisted Git/storage hostname through Docker's stable
                 # host gateway name.  A Docker-created proxy does not
@@ -2193,7 +2199,7 @@ class DockerRuntimePlanCompiler:
                 "--env",
                 "SM_EGRESS_HOST_GATEWAY_MAP="
                 + ",".join(f"{host}=host.docker.internal" for host in gateway_hosts),
-                *proxy_argv[-2:],
+                *proxy_argv[-3:],
             )
         broker_name = None
         broker_argv: tuple[str, ...] = ()
@@ -2257,8 +2263,8 @@ class DockerRuntimePlanCompiler:
                 # so inheriting that image-level check leaves healthy processes
                 # permanently marked unhealthy.
                 "--no-healthcheck",
-                "--restart", "no", "--entrypoint", "/usr/bin/python3", image_reference,
-                "-m", "workspace_inference_broker.main",
+                "--restart", "no", "--entrypoint", "/usr/bin/env", image_reference,
+                "python3", "-m", "workspace_inference_broker.main",
             )
             broker_egress_proxy_argv = (
                 self._policy.runtime_executable, "create", "--name", broker_egress_proxy_name,
@@ -2275,7 +2281,7 @@ class DockerRuntimePlanCompiler:
                 # the IDE ingress relay or require any runtime-container target.
                 "--env", "SM_EGRESS_MODE=egress_only",
                 "--no-healthcheck",
-                "--restart", "no", "--entrypoint", "/usr/bin/python3", image_reference, "/opt/tenon/bin/workspace-egress-proxy",
+                "--restart", "no", "--entrypoint", "/usr/bin/env", image_reference, "python3", "/opt/tenon/bin/workspace-egress-proxy",
             )
         return RuntimeLaunchPlan(
             workspace_id=spec.workspace_id,
