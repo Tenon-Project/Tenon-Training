@@ -33,7 +33,6 @@ DEFAULT_WORKSPACE_PUBLIC_BASE_PATH = "/panel/plugins/training"
 WORKSPACE_HOST_PREFIX = "ws-"
 WORKSPACE_ROUTE_WORKSPACES_SEGMENT = "workspaces"
 WORKSPACE_ROUTE_CODE_SERVER_SEGMENT = "code-server"
-PUBLIC_ORIGIN_PORTS = frozenset({80, 443, 18443})
 WORKSPACE_INGRESS_ORIGIN_HEADER = "X-Runtime-Ingress-Workspace-Origin"
 WORKSPACE_INGRESS_URL_STYLE_HEADER = "X-Runtime-Ingress-Workspace-Url-Style"
 WORKSPACE_INGRESS_BASE_PATH_HEADER = "X-Runtime-Ingress-Workspace-Base-Path"
@@ -112,8 +111,6 @@ class WorkspaceIdePublicEndpoint:
             port = parsed.port
         except ValueError as error:
             raise ValueError("workspace public origin port is invalid") from error
-        if port is not None and port not in PUBLIC_ORIGIN_PORTS:
-            raise ValueError("workspace public origin must not expose an arbitrary port")
         host = _normalized_host(parsed.hostname)
         subdomain_base_host = (
             _subdomain_base_host(parsed.hostname)

@@ -9,18 +9,29 @@ from ..exceptions import WorkspaceProtocolError
 from .external_url import is_loopback_hostname
 
 
-def _is_direct_ip(value: str) -> bool:
-    """判断主机名是否为直接 IP 字面量（IPv4/IPv6）。
+def _is_ip_literal(value: str) -> bool:
+    """判断主机名是否为 IP 字面量（IPv4 或带/不带方括号的 IPv6）。
 
-    宿主运行时契约（runtime_control.contracts）要求 egress allowlist 使用
-    DNS 主机名，拒绝直接 IP（回环仅允许 ``localhost``）。模板默认值校验
-    必须与之一致，否则模板能通过注册却在运行时构建 spec 时才被契约拒绝。
+    allowlist 同时接受 DNS 主机名与 IP 字面量：IP 部署的面板没有域名。
     """
     try:
-        ipaddress.ip_address(value)
+        ipaddress.ip_address(value.strip("[]"))
     except ValueError:
         return False
     return True
+
+
+def _canonical_host(value: str) -> str:
+    """把 IP 字面量写成规范形式，DNS 主机名原样返回。
+
+    运行时把 allowlist 与从 Panel URL / Git 远端推导的主机名逐字比对，
+    规范形式（``10.0.0.1`` 而不是 ``10.0.0.01``）让两种来源必然一致。
+    """
+    try:
+        address = ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return value
+    return str(address)
 
 
 _DEFAULT_FIELDS = frozenset({
@@ -92,25 +103,29 @@ def validate_runtime_defaults(value: object) -> dict[str, object]:
         or type(ports) is not list
         or len(hosts) > 128
         or len(ports) > 128
-        or len(hosts) != len(set(hosts))
-        or len(ports) != len(set(ports))
         or any(
             type(host) is not str
             or host != host.strip()
-            or not _HOSTNAME.fullmatch(host)
+            or host != host.lower()
+            for host in hosts
+        )
+        or any(
+            type(host) is not str
+            or not (_HOSTNAME.fullmatch(host) or _is_ip_literal(host))
             for host in hosts
         )
         or any(type(port) is not int or not 1 <= port <= 65_535 for port in ports)
+        or len(ports) != len(set(ports))
         or (policy == "allowlist" and (not hosts or not ports))
         or (policy == "deny_all" and (hosts or ports))
     ):
         raise WorkspaceProtocolError("Workspace Runtime template network allowlist is invalid")
-    for host in hosts:
-        if _is_direct_ip(host):
-            raise WorkspaceProtocolError(
-                "Workspace Runtime template network allowlist must use DNS hostnames, "
-                "not direct IP addresses (use 'localhost' for loopback)"
-            )
+    # IP literals are stored in canonical form so the allowlist compared at
+    # runtime matches the host names derived from the Panel URL and Git remote.
+    hosts = [_canonical_host(host) for host in hosts]
+    if len(hosts) != len(set(hosts)):
+        raise WorkspaceProtocolError("Workspace Runtime template network allowlist is invalid")
+    network["allowed_hosts"] = hosts
 
     panel_ca = str(defaults.get("panel_ca_secret_ref") or "")
     if panel_ca:

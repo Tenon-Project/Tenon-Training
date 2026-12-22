@@ -983,9 +983,11 @@ def test_v3_runtime_renewal_and_dispatch_use_binding_sync_version() -> None:
     ("panel_url", "allowed_hosts", "allowed_ports", "accepted"),
     (
         ("https://panel.example.test:8443", ["panel.example.test"], [8443], True),
-        # 回环面板必须用 DNS 主机名 ``localhost``；直接 IP 字面量（127.0.0.1）
-        # 与宿主运行时契约一致地被拒绝（R4：模板校验须与 contracts._hostname 对齐）。
-        ("http://127.0.0.1:8000", ["127.0.0.1"], [8000], False),
+        # IP 部署的面板没有域名：回环 IP 与任意 IPv4 主机都必须与 DNS 主机名
+        # 一样被 allowlist 与 Panel URL 校验接受。
+        ("http://127.0.0.1:8000", ["127.0.0.1"], [8000], True),
+        ("https://192.168.1.112:18443", ["192.168.1.112"], [18443], True),
+        ("https://10.20.30.40:8443", ["10.20.30.40"], [8443], True),
         ("http://localhost", ["localhost"], [80], True),
         ("http://panel.example.test", ["panel.example.test"], [80], False),
         ("https://panel.example.test", ["other.example.test"], [443], False),
@@ -1019,7 +1021,7 @@ def test_v3_runtime_template_panel_url_is_explicitly_allowlisted(
     if accepted:
         _template(template, pool)
     else:
-        with pytest.raises(WorkspaceProtocolError, match="Panel URL|direct IP"):
+        with pytest.raises(WorkspaceProtocolError, match="Panel URL"):
             _template(template, pool)
 
 

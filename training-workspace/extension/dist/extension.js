@@ -138,7 +138,7 @@ function isSafeGitRemote(remote) {
     if (!isSafeGitRepositoryPath(remote.pathname))
         return false;
     if (remote.protocol === 'ssh:') {
-        return remote.username === 'git' && remote.port === '443';
+        return remote.username === 'git';
     }
     if (remote.username !== '')
         return false;

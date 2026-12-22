@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import logging
 import math
 import os
@@ -2145,7 +2146,6 @@ class DockerRuntimePlanCompiler:
             self._policy.local_git_host_gateway_host is not None
             and parsed_remote.scheme == "ssh"
             and parsed_remote.hostname == self._policy.local_git_host_gateway_host
-            and parsed_remote.port == 443
         ):
             local_git_host_gateway_host = parsed_remote.hostname
             proxy_argv = (
@@ -2215,7 +2215,17 @@ class DockerRuntimePlanCompiler:
             if not allowed_hosts or len(allowed_hosts) > 64 or len(set(allowed_hosts)) != len(allowed_hosts):
                 raise RuntimePolicyError("workspace inference egress hosts are invalid")
             hostname = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-            if any(host != host.lower() or hostname.fullmatch(host) is None for host in allowed_hosts):
+
+            def _valid_inference_host(host: str) -> bool:
+                if host == host.lower() and hostname.fullmatch(host) is not None:
+                    return True
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    return False
+                return True
+
+            if any(not _valid_inference_host(host) for host in allowed_hosts):
                 raise RuntimePolicyError("workspace inference egress hosts are invalid")
             # The runtime label makes recovery fail closed: an existing IDE
             # with a missing broker/egress pair is never treated as healthy.
@@ -2258,7 +2268,8 @@ class DockerRuntimePlanCompiler:
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "16", "--memory", str(32 * 1024**2),
                 "--memory-swap", str(32 * 1024**2), "--network", network_name, "--network-alias", "sm-inference-egress",
                 "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=8m,uid=65532,gid=65532,mode=700",
-                "--env", f"SM_EGRESS_ALLOWED_HOSTS={','.join(allowed_hosts)}", "--env", "SM_EGRESS_ALLOWED_PORTS=443",
+                "--env", f"SM_EGRESS_ALLOWED_HOSTS={','.join(allowed_hosts)}", "--env",
+                f"SM_EGRESS_ALLOWED_PORTS={','.join(str(port) for port in spec.network.allowed_ports)}",
                 "--env", "SM_EGRESS_RAW_CONNECT_TARGETS=", "--env", "SM_EGRESS_BPS=10485760", "--env", "SM_EGRESS_MAX_CONNECTIONS=64",
                 # The Broker needs outbound CONNECT only.  It must not expose
                 # the IDE ingress relay or require any runtime-container target.
@@ -2300,15 +2311,17 @@ class DockerRuntimePlanCompiler:
         if parsed.scheme != "ssh" or not parsed.hostname:
             return ""
         port = parsed.port or 22
-        target = f"{parsed.hostname.lower()}:{port}"
+        host = parsed.hostname.lower()
         if (
-            parsed.hostname.lower() not in spec.network.allowed_hosts
+            host not in spec.network.allowed_hosts
             or port not in spec.network.allowed_ports
         ):
             raise RuntimePolicyError(
                 "Workspace Git SSH target is outside the network allowlist"
             )
-        return target
+        # An IPv6 target needs brackets so the proxy can tell its colons apart
+        # from the host/port separator.
+        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
     def _daemon_secret_path(self, source: Path) -> Path:
         return self._daemon_path(

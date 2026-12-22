@@ -1,11 +1,12 @@
 """allow_portable_e2e_http 开关接线的单元测试。
 
-锁定 ``is_https_or_loopback_http`` 的开关三态行为：
-- 开关关闭（默认 / 缺失 / 异常）：与既有严格规则逐点等价，loopback http
-  高端口一律拒绝；
+锁定 ``is_https_or_loopback_http`` 的三态行为：
+- HTTPS 源接受任意主机与任意端口（端口可达性由反向代理与运行时 egress
+  allowlist 决定，URL 校验不维护端口白名单）；
+- 开关关闭（默认 / 缺失 / 异常）：loopback http 高端口一律拒绝；
 - 开关开启：仅放行精确临时域名形态（``localhost`` 或
   ``workspace-<12 位十六进制>.localhost``）的 loopback http（任意端口），
-  look-alike 后缀、HTTPS、凭据、query/fragment 一律 fail-closed 拒绝。
+  look-alike 后缀、凭据、query/fragment 一律 fail-closed 拒绝。
 
 断言用真实 ``urlsplit`` 解析，不 mock URL 解析；插件 stub 仅实现
 ``get_setting``，验证 fail-closed 读取（返回 None/异常均视为关闭）。
@@ -53,7 +54,7 @@ class TestSwitchDisabledMatchesStrictBaseline:
             ("http://localhost:55312/w", False),
             ("http://127.0.0.1:55312/w", False),
             ("http://workspace-0123456789ab.localhost:55312/w", False),
-            ("https://workspaces.example.com:55312", False),
+            ("https://workspaces.example.com:55312", True),
             ("http://workspaces.example.com", False),
             ("http://user:pw@localhost", False),
         ],
@@ -76,7 +77,7 @@ class TestSwitchEnabledAllowsExactTemporaryHostsOnly:
             ("http://localhost:55312/w", True),
             ("http://localhost:80/w", True),
             ("http://127.0.0.1:55312/w", False),
-            ("https://workspace-0123456789ab.localhost:55312/w", False),
+            ("https://workspace-0123456789ab.localhost:55312/w", True),
             ("http://workspace-0123456789ab.localhost.evil.com:55312", False),
             ("http://workspace-0123456789a.localhost:55312", False),
             ("http://workspace-0123456789abc.localhost:55312", False),
@@ -93,12 +94,12 @@ class TestSwitchEnabledAllowsExactTemporaryHostsOnly:
             _parse(url), allow_portable_e2e_git_http=True
         ) is expected
 
-    def test_https_strict_paths_unchanged_when_enabled(self) -> None:
-        """:"开关开启不得意外放行 https 公开源高端口（仅 http 临时域名放宽）。"""
+    def test_https_accepts_any_port_when_enabled(self) -> None:
+        """HTTPS 公开源在开关开启时同样按任意端口放行。"""
         assert external_url.is_https_or_loopback_http(
             _parse("https://gitea.example.com:8443"),
             allow_portable_e2e_git_http=True,
-        ) is False
+        ) is True
         assert external_url.is_https_or_loopback_http(
             _parse("https://panel.example.com:443"),
             allow_portable_e2e_git_http=True,

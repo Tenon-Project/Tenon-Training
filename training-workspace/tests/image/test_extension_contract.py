@@ -206,14 +206,14 @@ def test_empty_bound_repository_allows_plain_first_push_after_branch_tracking_se
     assert upstream == "origin/main"
 
 
-def test_extension_accepts_only_https_or_fixed_ssh_deploy_key_git_remotes():
+def test_extension_accepts_only_https_or_ssh_deploy_key_git_remotes():
     source = (EXTENSION / "src/extension.ts").read_text(encoding="utf-8")
 
     assert "/^workspace-[0-9a-f]{12}\\.localhost$/" in source
     assert "function isSafeGitRemote" in source
     assert "remote.protocol === 'ssh:'" in source
     assert "remote.username === 'git'" in source
-    assert "remote.port === '443'" in source
+    assert "remote.port === '443'" not in source
     assert "http.curloptResolve" not in source
 
 

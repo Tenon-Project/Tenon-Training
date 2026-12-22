@@ -9,8 +9,6 @@ if TYPE_CHECKING:  # 仅用于类型注解；避免运行时载入重量级 SDK 
     from src.plugin_sdk.service import PluginService
 
 
-PUBLIC_ORIGIN_PORTS = frozenset({80, 443, 18443})
-
 # Portable-acceptance setting key. When explicitly enabled (local Docker E2E
 # stacks only, never production), Git URL validation additionally allows the
 # exact Workspace temporary domain forms below on high localhost ports.
@@ -120,14 +118,13 @@ def is_https_or_loopback_http(
     *,
     allow_portable_e2e_git_http: bool = False,
 ) -> bool:
-    """校验外部 URL 是否为 HTTPS 或 loopback HTTP（仅 80/443/默认端口）。
+    """校验外部 URL 是否为 HTTPS，或指向 loopback 的 HTTP。
 
-    这是 Workspace 所有对外 URL 的统一校验门槛：HTTPS 源任意主机、
-    HTTP 源必须指向 loopback 且端口为 80/443（或无显式端口）。
-    ``allow_portable_e2e_git_http`` 为显式开启的本机 Docker 验收开关时
-    额外允许精确临时域名形态的 loopback http 高端口（见
-    ``is_portable_temporary_git_url``）；HTTPS 公开源的端口规则不受
-    开关影响（始终 80/443），功能面校验点不应开启该开关。
+    这是 Workspace 所有对外 URL 的统一校验门槛：HTTPS 源接受任意主机与任意
+    端口——端口是否可达由部署的反向代理与运行时 egress allowlist 决定，不在
+    URL 校验里维护端口白名单。HTTP 源只用于本机验收栈：必须指向 loopback，
+    且非 80 端口需要显式开启 ``allow_portable_e2e_http`` 并命中精确临时域名
+    （见 ``is_portable_temporary_git_url``）。
 
     Args:
         parsed: ``urlsplit`` 结果的 URL 组件。
@@ -135,8 +132,8 @@ def is_https_or_loopback_http(
             读取异常时调用方应回落到 False）。
 
     Returns:
-        校验通过返回 True，任何越界（非白名单端口、非 loopback HTTP、
-        URL 内嵌凭据、端口无法解析）返回 False。
+        校验通过返回 True，任何越界（非 loopback 的 HTTP、loopback HTTP 高端口
+        未开启验收开关、URL 内嵌凭据、端口无法解析）返回 False。
     """
     if not parsed.hostname or parsed.username is not None or parsed.password is not None:
         return False
@@ -144,16 +141,15 @@ def is_https_or_loopback_http(
         port = parsed.port
     except ValueError:
         return False
-    if not parsed.scheme:
+    if parsed.scheme == "https":
+        return True
+    if parsed.scheme != "http" or not is_loopback_hostname(parsed.hostname):
         return False
-    if port is not None and port not in PUBLIC_ORIGIN_PORTS:
-        # 高端口仅在「显式开启的 portable 验收 + 精确临时域名」时放行 Git
-        # URL；HTTPS 公开源与功能面（上传/入口校验）保持只认 80/443。
-        if not (allow_portable_e2e_git_http and is_portable_temporary_git_url(parsed)):
-            return False
-    return parsed.scheme == "https" or (
-        parsed.scheme == "http" and is_loopback_hostname(parsed.hostname)
-    )
+    if port is not None and port != 80 and not (
+        allow_portable_e2e_git_http and is_portable_temporary_git_url(parsed)
+    ):
+        return False
+    return True
 
 
 __all__ = [

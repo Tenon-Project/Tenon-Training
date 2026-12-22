@@ -13,7 +13,6 @@ _URL_STYLES = frozenset({"subdomain", "base_path"})
 _DEFAULT_BASE_PATH = "/panel/plugins/training"
 _WORKSPACE_ROUTE_SEGMENT = "workspaces"
 _CODE_SERVER_ROUTE_SEGMENT = "code-server"
-_PUBLIC_ORIGIN_PORTS = frozenset({80, 443, 18443})
 
 
 def _is_loopback_hostname(hostname: str) -> bool:
@@ -125,8 +124,6 @@ class WorkspacePublicEndpoint:
             port = parsed.port
         except ValueError as error:
             raise ValueError("workspace public origin port is invalid") from error
-        if port is not None and port not in _PUBLIC_ORIGIN_PORTS:
-            raise ValueError("workspace public origin must not expose an arbitrary port")
         _validated_base_path(self.base_path)
 
     def _origin_parts(self) -> tuple[str, str, int | None, str]:

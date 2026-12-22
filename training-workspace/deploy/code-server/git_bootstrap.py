@@ -81,7 +81,7 @@ def _validate_config(environ: dict[str, str]) -> GitBootstrapConfig | None:
     ):
         raise GitBootstrapError("Workspace Git remote is invalid")
     if parsed.scheme == "ssh":
-        permitted = parsed.username == "git" and parsed.port == 443
+        permitted = parsed.username == "git"
     elif parsed.scheme == "https":
         permitted = parsed.username is None
     else:

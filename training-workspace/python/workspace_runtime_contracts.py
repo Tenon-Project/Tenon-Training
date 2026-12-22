@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
@@ -268,7 +269,19 @@ def _split_environment(
         if name == "SM_WORKSPACE_INFERENCE_EGRESS_HOSTS":
             hosts = raw.split(",")
             hostname = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-            if not 1 <= len(hosts) <= 64 or len(set(hosts)) != len(hosts) or any(host != host.lower() or hostname.fullmatch(host) is None for host in hosts):
+
+            def _valid_host(value: str) -> bool:
+                if value == value.lower() and hostname.fullmatch(value) is not None:
+                    return True
+                try:
+                    ipaddress.ip_address(value)
+                except ValueError:
+                    return False
+                return True
+
+            if not 1 <= len(hosts) <= 64 or len(set(hosts)) != len(hosts) or any(
+                not _valid_host(host) for host in hosts
+            ):
                 raise ContractValidationError("Workspace inference egress hosts are invalid")
             continue
         if name == "SM_WORKSPACE_EXTENSION_MANIFEST_JSON":

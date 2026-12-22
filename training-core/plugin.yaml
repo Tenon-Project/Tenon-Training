@@ -1540,45 +1540,36 @@ network:
     schemes:
     - ssh
     - https
-    ports:
-    - 22
-    - 443
     methods:
     - GET
     allow_private_network: true
     trusted_endpoint: true
     purpose:
-      zh-CN: 从平台自建托管仓库读取源码；地址由管理员配置的 SCM 服务返回，可为容器服务名或内网地址，仍需受管只读密钥与固定 Host Key
-      en: Read source from host-managed repositories; addresses come from the administrator-configured SCM service and may be
+      zh-CN: 从平台自建托管仓库读取源码；地址与端口由管理员配置的 SCM 服务返回，可为容器服务名或内网地址，仍需受管只读密钥与固定 Host Key
+      en: Read source from host-managed repositories; addresses and ports come from the administrator-configured SCM service and may be
         container service names or private addresses, still requiring a managed read-only key and pinned host key
   - name: managed_local_code_sources
     hosts:
-    - localhost
-    - 127.0.0.1
+    - '*'
     schemes:
     - ssh
-    ports:
-    - 443
     methods:
     - GET
     allow_private_network: true
     purpose:
-      zh-CN: 仅从已登记托管仓库的本机SSH 443入口读取源码，需受管只读密钥和固定Host Key
-      en: Read source only through registered managed repositories on loopback SSH 443 with a managed read-only key and pinned
-        host key
+      zh-CN: 从已登记托管仓库读取源码；入口主机与端口由管理员配置，需受管只读密钥和固定 Host Key
+      en: Read source from registered managed repositories; the entry host and port come from
+        administrator configuration and still require a managed read-only key and pinned host key
   - name: code_sources
     hosts:
     - '*'
     schemes:
     - https
     - ssh
-    ports:
-    - 443
-    - 22
     methods:
     - GET
-    allow_private_network: false
-    purpose: Fetch public Git source archives through the host
+    allow_private_network: true
+    purpose: Fetch Git source archives through the host
   - name: huggingface_hub
     hosts:
     - huggingface.co

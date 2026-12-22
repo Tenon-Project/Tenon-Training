@@ -34,6 +34,45 @@ def _valid_hostname(value: str) -> bool:
     )
 
 
+def _ip_text(value: str) -> str | None:
+    """Return the canonical form of an IP literal, or ``None``.
+
+    Bracketed spelling (``[fe80::1]``) is accepted because that is how an IPv6
+    address appears inside a ``host:port`` authority.
+    """
+    try:
+        return str(ipaddress.ip_address(value.strip("[]")))
+    except ValueError:
+        return None
+
+
+def _valid_host(value: str) -> bool:
+    return _valid_hostname(value) or _ip_text(value) is not None
+
+
+def _normalize_host(value: str) -> str:
+    canonical = _ip_text(value)
+    return canonical if canonical is not None else value
+
+
+def _split_authority(value: str) -> tuple[str, str] | None:
+    """Split a ``host:port`` authority, keeping IPv6 literals intact.
+
+    An IPv6 address contains its own colons, so the plain ``rsplit`` rule only
+    works for hostnames and dotted-quad addresses; a bracketed IPv6 literal is
+    split on the closing bracket instead.
+    """
+    if value.startswith("["):
+        host, separator, port_text = value.partition("]:")
+        if not separator:
+            return None
+        return f"{host}]", port_text
+    if value.count(":") != 1:
+        return None
+    host, port_text = value.rsplit(":", 1)
+    return host, port_text
+
+
 @dataclass(frozen=True)
 class EgressPolicy:
     allowed_hosts: frozenset[str]
@@ -61,15 +100,14 @@ class EgressPolicy:
         hosts = tuple(item for item in values["SM_EGRESS_ALLOWED_HOSTS"].split(",") if item)
         if len(hosts) > 128 or len(set(hosts)) != len(hosts):
             raise ValueError("egress allowed hosts are invalid")
+        normalized_hosts: list[str] = []
         for host in hosts:
-            if host != host.lower() or not _valid_hostname(host):
+            if host != host.lower() or not _valid_host(host):
                 raise ValueError("egress allowed hosts are invalid")
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                pass
-            else:
-                raise ValueError("egress allowed hosts cannot contain IP literals")
+            normalized_hosts.append(_normalize_host(host))
+        hosts = tuple(normalized_hosts)
+        if len(set(hosts)) != len(hosts):
+            raise ValueError("egress allowed hosts are invalid")
         ports = cls._integers(
             values["SM_EGRESS_ALLOWED_PORTS"],
             field="egress allowed ports",
@@ -160,17 +198,13 @@ class EgressPolicy:
             raise ValueError("egress raw CONNECT targets are invalid")
         targets: list[ConnectTarget] = []
         for entry in entries:
-            if entry.count(":") != 1:
+            authority = _split_authority(entry)
+            if authority is None:
                 raise ValueError("egress raw CONNECT targets are invalid")
-            host, port_text = entry.rsplit(":", 1)
-            if host != host.lower() or not _valid_hostname(host):
+            host, port_text = authority
+            if host != host.lower() or not _valid_host(host):
                 raise ValueError("egress raw CONNECT targets are invalid")
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                pass
-            else:
-                raise ValueError("egress raw CONNECT targets cannot contain IP literals")
+            host = _normalize_host(host)
             port = cls._integer(
                 port_text,
                 field="egress raw CONNECT port",
@@ -340,11 +374,13 @@ def parse_connect_request(request: bytes, policy: EgressPolicy) -> ConnectTarget
     if len(parts) != 3 or parts[0] != "CONNECT" or parts[2] != "HTTP/1.1":
         raise EgressRejected("proxy method must be CONNECT over HTTP/1.1")
     authority = parts[1]
-    if authority.count(":") != 1:
+    parsed_authority = _split_authority(authority)
+    if parsed_authority is None:
         raise EgressRejected("CONNECT authority is invalid")
-    host, port_text = authority.rsplit(":", 1)
-    if host != host.lower() or not _valid_hostname(host):
+    host, port_text = parsed_authority
+    if host != host.lower() or not _valid_host(host):
         raise EgressRejected("CONNECT host is invalid")
+    host = _normalize_host(host)
     try:
         port = EgressPolicy._integer(
             port_text,
@@ -381,7 +417,12 @@ def parse_connect_request(request: bytes, policy: EgressPolicy) -> ConnectTarget
     )
 
 
-def tls_server_name(record: bytes) -> str:
+def tls_server_name(record: bytes) -> str | None:
+    """Return the TLS ClientHello SNI, or ``None`` when the client sent none.
+
+    Clients connecting to an IP literal legitimately omit SNI, so the caller
+    decides whether an absent name is acceptable for the CONNECT target.
+    """
     try:
         if len(record) < 9 or record[0] != 22:
             raise EgressRejected("first tunnel payload is not a TLS ClientHello")
@@ -420,12 +461,29 @@ def tls_server_name(record: bytes) -> str:
             if name_length != len(extension) - 5:
                 raise EgressRejected("TLS server name extension is invalid")
             name = bytes(extension[5:]).decode("ascii").lower()
-            if not _valid_hostname(name):
+            if not _valid_host(name):
                 raise EgressRejected("TLS server name is invalid")
             return name
     except (IndexError, UnicodeDecodeError) as error:
         raise EgressRejected("TLS ClientHello is malformed") from error
-    raise EgressRejected("TLS ClientHello has no server name")
+    return None
+
+
+def require_tls_server_name(record: bytes, target: "ConnectTarget") -> None:
+    """Bind the ClientHello to the CONNECT target that was already allowlisted.
+
+    A hostname target must present SNI equal to that hostname.  An IP-literal
+    target may arrive without SNI because that is what standard clients do for
+    IP addresses, but a name is then checked against the address so a tunnel
+    cannot be re-purposed for a different host.
+    """
+    server_name = tls_server_name(record)
+    if server_name is None:
+        if _ip_text(target.host) is None:
+            raise EgressRejected("TLS ClientHello has no server name")
+        return
+    if server_name != target.host:
+        raise EgressRejected("TLS server name differs from CONNECT host")
 
 
 class EgressProxy:
@@ -471,8 +529,7 @@ class EgressProxy:
                 if length < 4 or length > _MAXIMUM_TLS_RECORD_BYTES:
                     raise EgressRejected("TLS ClientHello record length is invalid")
                 first_record = header + await asyncio.wait_for(reader.readexactly(length), 10)
-                if tls_server_name(first_record) != target.host:
-                    raise EgressRejected("TLS server name differs from CONNECT host")
+                require_tls_server_name(first_record, target)
                 await self._write_limited(upstream_writer, first_record)
                 await asyncio.gather(
                     self._pump(reader, upstream_writer, limited=True),
@@ -693,5 +750,6 @@ __all__ = [
     "IngressRelayPolicy",
     "parse_connect_request",
     "parse_forward_request",
+    "require_tls_server_name",
     "tls_server_name",
 ]

@@ -174,6 +174,115 @@ def test_tls_client_hello_sni_must_equal_connect_host():
         tls_server_name(_client_hello("*.example.com"))
 
 
+def test_egress_policy_accepts_ip_literal_hosts_and_targets():
+    """allowlist 与 raw CONNECT 目标接受 IP 字面量（IP 部署没有域名）。"""
+    from workspace_runtime_agent.egress_proxy import (
+        EgressPolicy,
+        EgressRejected,
+        parse_connect_request,
+    )
+
+    policy = EgressPolicy.from_environment({
+        "SM_EGRESS_ALLOWED_HOSTS": "192.168.1.112,10.0.0.8",
+        "SM_EGRESS_ALLOWED_PORTS": "18443,2022",
+        "SM_EGRESS_RAW_CONNECT_TARGETS": "192.168.1.112:2022",
+        "SM_EGRESS_BPS": "20971520",
+        "SM_EGRESS_MAX_CONNECTIONS": "256",
+    })
+    tls_target = parse_connect_request(
+        b"CONNECT 192.168.1.112:18443 HTTP/1.1\r\n"
+        b"Host: 192.168.1.112:18443\r\n\r\n",
+        policy,
+    )
+    assert tls_target.host == "192.168.1.112"
+    assert tls_target.port == 18443
+    assert tls_target.raw_tunnel is False
+    ssh_target = parse_connect_request(
+        b"CONNECT 192.168.1.112:2022 HTTP/1.1\r\n"
+        b"Host: 192.168.1.112:2022\r\n\r\n",
+        policy,
+    )
+    assert ssh_target.raw_tunnel is True
+
+    # 未列入 allowlist 的 IP 仍被拒绝。
+    with pytest.raises(EgressRejected, match="allowlist"):
+        parse_connect_request(
+            b"CONNECT 192.168.1.99:18443 HTTP/1.1\r\n"
+            b"Host: 192.168.1.99:18443\r\n\r\n",
+            policy,
+        )
+
+
+def test_egress_policy_accepts_bracketed_ipv6_targets():
+    """IPv6 目标在 CONNECT authority 里使用方括号写法。"""
+    from workspace_runtime_agent.egress_proxy import (
+        EgressPolicy,
+        parse_connect_request,
+    )
+
+    policy = EgressPolicy.from_environment({
+        "SM_EGRESS_ALLOWED_HOSTS": "::1,fe80::1",
+        "SM_EGRESS_ALLOWED_PORTS": "8443",
+        "SM_EGRESS_RAW_CONNECT_TARGETS": "[fe80::1]:8443",
+        "SM_EGRESS_BPS": "1",
+        "SM_EGRESS_MAX_CONNECTIONS": "1",
+    })
+    target = parse_connect_request(
+        b"CONNECT [fe80::1]:8443 HTTP/1.1\r\n"
+        b"Host: [fe80::1]:8443\r\n\r\n",
+        policy,
+    )
+    assert target.host == "fe80::1"
+    assert target.port == 8443
+    assert target.raw_tunnel is True
+
+
+def test_ip_connect_target_may_have_no_sni_but_named_hello_is_still_bound():
+    """IP 目标可以没有 SNI；带 SNI 时仍必须与 CONNECT 主机一致。"""
+    from workspace_runtime_agent.egress_proxy import (
+        ConnectTarget,
+        EgressRejected,
+        require_tls_server_name,
+        tls_server_name,
+    )
+
+    assert tls_server_name(_client_hello("192.168.1.112")) == "192.168.1.112"
+    # 无 SNI 的 ClientHello：扩展块为空；记录长度字段是握手消息总长 47。
+    no_sni = (
+        b"\x16\x03\x01\x00\x2f"
+        + b"\x01\x00\x00\x2b"
+        + b"\x03\x03"
+        + b"0" * 32
+        + b"\x00"
+        + b"\x00\x02\x13\x01"
+        + b"\x01\x00"
+        + b"\x00\x00"
+    )
+    require_tls_server_name(no_sni, ConnectTarget(host="192.168.1.112", port=18443))
+    with pytest.raises(EgressRejected, match="no server name"):
+        require_tls_server_name(no_sni, ConnectTarget(host="panel.example.test", port=443))
+    with pytest.raises(EgressRejected, match="differs"):
+        require_tls_server_name(
+            _client_hello("192.168.1.99"),
+            ConnectTarget(host="192.168.1.112", port=18443),
+        )
+
+
+def test_egress_policy_still_rejects_malformed_hosts():
+    """百分号编码、通配符、尾点与大写条目继续被拒绝。"""
+    from workspace_runtime_agent.egress_proxy import EgressPolicy
+
+    for hosts in ("*.example.com", "%31%32%37.0.0.1", "192.168.1.112.", "Panel.Example.Test"):
+        with pytest.raises(ValueError, match="hosts"):
+            EgressPolicy.from_environment({
+                "SM_EGRESS_ALLOWED_HOSTS": hosts,
+                "SM_EGRESS_ALLOWED_PORTS": "443",
+                "SM_EGRESS_RAW_CONNECT_TARGETS": "",
+                "SM_EGRESS_BPS": "1",
+                "SM_EGRESS_MAX_CONNECTIONS": "1",
+            })
+
+
 def test_host_gateway_map_is_exact_and_allowlisted():
     from workspace_runtime_agent.egress_proxy import EgressPolicy
 

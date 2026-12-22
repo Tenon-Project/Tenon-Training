@@ -129,10 +129,15 @@ def test_public_endpoint_rejects_http_non_loopback_subdomain_origin():
         WorkspaceIdePublicEndpoint("http://workspaces.example.com")
 
 
+def test_public_endpoint_rejects_loopback_http_listener_port():
+    with pytest.raises(ValueError, match="public origin"):
+        WorkspaceIdePublicEndpoint("http://localhost:55312")
+
+
 @pytest.mark.parametrize(
     "origin",
-    ["http://localhost:55312", "https://workspaces.example.com:55312"],
+    ["https://workspaces.example.com:55312", "https://192.168.1.112:18443"],
 )
-def test_public_endpoint_rejects_random_listener_ports(origin):
-    with pytest.raises(ValueError, match="public origin"):
-        WorkspaceIdePublicEndpoint(origin)
+def test_public_endpoint_accepts_https_origin_with_configured_port(origin):
+    endpoint = WorkspaceIdePublicEndpoint(origin, url_style="base_path")
+    assert endpoint.origin == origin
