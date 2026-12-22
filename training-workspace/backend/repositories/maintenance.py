@@ -359,7 +359,9 @@ class WorkspaceMaintenanceRepository:
                 return False
             state = str(workspace.fields.get("state"))
             desired = workspace.fields.get("desired_state")
-            target = "failed" if state == "failed" else "stopped" if state == "stopping" or desired == "stopped" else "failed"
+            # failed 且意图为 stopped（stop 请求失败但运行时已被确认缺席）时收敛到
+            # stopped；failed 且意图为 running（start 失败）保持 failed 待显式重试。
+            target = "stopped" if state == "stopping" or desired == "stopped" else "failed"
             changes: dict[str, object] = {
                 "desired_state": "stopped", "idle_deadline": None,
                 "max_run_deadline": None, "runtime_status_at": now,

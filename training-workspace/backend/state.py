@@ -15,7 +15,7 @@ _WORKSPACE_TRANSITIONS = {
     "idle": frozenset({"running", "stopping", "failed"}),
     "stopping": frozenset({"stopped", "failed"}),
     "dormant": frozenset({"queued", "deleting", "expired"}),
-    "failed": frozenset({"queued", "stopping", "deleting"}),
+    "failed": frozenset({"queued", "stopping", "deleting", "stopped"}),
     "expired": frozenset({"deleting"}),
     "deleting": frozenset({"deleted", "failed"}),
     "deleted": frozenset(),

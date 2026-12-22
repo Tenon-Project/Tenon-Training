@@ -595,6 +595,99 @@ def test_v3_maintenance_inactive_start_lease_keeps_workspace_failed() -> None:
     assert rows["WorkspaceOperation"].rows[0]["error_code"] == "runtime_lease_expired"
 
 
+def test_v3_maintenance_converges_failed_workspace_to_stopped_when_runtime_absent() -> None:
+    """stop 请求失败（操作终态 failed）且运行时确认缺席时，维护轮次收敛到 stopped。"""
+    host = _host()
+    now = datetime(2026, 7, 17, 16, tzinfo=timezone.utc)
+    workspace_id, lease_id = str(uuid4()), str(uuid4())
+    operation_id = str(uuid4())
+    rows = host.gateway.declared_v3_models
+    rows["Workspace"].rows.append({
+        "id": workspace_id, "project_id": str(uuid4()), "owner_user_id": 7,
+        "name": "failed-stop", "state": "failed", "desired_state": "stopped",
+        "runtime_pool_id": str(uuid4()), "runtime_template_version_id": str(uuid4()),
+        "deleted_at": None, "idle_deadline": None, "max_run_deadline": None,
+        "stopped_at": None, "version": 4,
+    })
+    rows["WorkspaceOperation"].rows.append({
+        "id": operation_id, "workspace_id": workspace_id, "actor_user_id": 7,
+        "kind": "stop", "state": "failed", "attempts": 2, "version": 1,
+        "error_code": "workspace_worker_retry_exhausted",
+        "started_at": now - timedelta(minutes=2), "updated_at": now - timedelta(minutes=1),
+    })
+    rows["WorkspaceRuntimeBinding"].rows.append({
+        "id": str(uuid4()), "workspace_id": workspace_id, "pool_id": str(uuid4()),
+        "lease_id": lease_id, "runtime_operation_id": operation_id,
+        "runtime_state": "active", "sync_version": 1, "synced_at": now,
+    })
+    rows["WorkspaceCredentialGrant"].rows.append({
+        "id": str(uuid4()), "workspace_id": workspace_id,
+        "project_id": str(uuid4()), "user_id": 7, "lease_id": lease_id,
+        "revoked_at": None, "revoke_reason": "", "version": 1,
+    })
+
+    result = _service(
+        host,
+        resolve_runtime_absence=lambda candidate: {
+            "workspace_id": candidate, "absent": True,
+        },
+    ).run(now=now)
+
+    workspace = rows["Workspace"].rows[0]
+    assert result["runtime_bindings_reconciled"] == 1
+    assert workspace["state"] == "stopped"
+    assert workspace["desired_state"] == "stopped"
+    assert workspace["stopped_at"] == now
+    assert workspace["idle_deadline"] is None
+    assert workspace["max_run_deadline"] is None
+    binding = rows["WorkspaceRuntimeBinding"].rows[0]
+    assert binding["runtime_state"] == "released"
+    assert binding["lease_id"] is None
+    grant = rows["WorkspaceCredentialGrant"].rows[0]
+    assert grant["revoked_at"] == now
+    assert grant["revoke_reason"] == "runtime_lease_expired"
+
+
+def test_v3_maintenance_failed_workspace_with_running_intent_stays_failed() -> None:
+    """start 失败后意图仍为 running：运行时缺席只释放绑定，保持 failed 等待显式重试。"""
+    host = _host()
+    now = datetime(2026, 7, 17, 16, tzinfo=timezone.utc)
+    workspace_id, lease_id = str(uuid4()), str(uuid4())
+    operation_id = str(uuid4())
+    rows = host.gateway.declared_v3_models
+    rows["Workspace"].rows.append({
+        "id": workspace_id, "project_id": str(uuid4()), "owner_user_id": 7,
+        "name": "failed-start", "state": "failed", "desired_state": "running",
+        "runtime_pool_id": str(uuid4()), "runtime_template_version_id": str(uuid4()),
+        "deleted_at": None, "idle_deadline": None, "max_run_deadline": None,
+        "stopped_at": None, "version": 4,
+    })
+    rows["WorkspaceOperation"].rows.append({
+        "id": operation_id, "workspace_id": workspace_id, "actor_user_id": 7,
+        "kind": "start", "state": "failed", "attempts": 1, "version": 1,
+        "error_code": "workspace_worker_retry_exhausted",
+        "updated_at": now - timedelta(minutes=1),
+    })
+    rows["WorkspaceRuntimeBinding"].rows.append({
+        "id": str(uuid4()), "workspace_id": workspace_id, "pool_id": str(uuid4()),
+        "lease_id": lease_id, "runtime_operation_id": operation_id,
+        "runtime_state": "acquiring", "sync_version": 1, "synced_at": now,
+    })
+
+    result = _service(
+        host,
+        resolve_runtime_absence=lambda candidate: {
+            "workspace_id": candidate, "absent": True,
+        },
+    ).run(now=now)
+
+    assert result["runtime_bindings_reconciled"] == 1
+    assert rows["Workspace"].rows[0]["state"] == "failed"
+    assert rows["Workspace"].rows[0]["stopped_at"] is None
+    assert rows["WorkspaceRuntimeBinding"].rows[0]["runtime_state"] == "released"
+    assert rows["WorkspaceRuntimeBinding"].rows[0]["lease_id"] is None
+
+
 def test_v3_maintenance_dispatches_completed_workspace_deploy_key_migration() -> None:
     host = _host()
     now = datetime(2026, 7, 17, 16, tzinfo=timezone.utc)

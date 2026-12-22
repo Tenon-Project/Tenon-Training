@@ -545,6 +545,10 @@ def test_workspace_and_operation_state_machines_reject_skips_and_terminal_reviva
     assert transition_workspace("stopping", "stopped") == "stopped"
     assert transition_workspace("stopped", "dormant") == "dormant"
     assert transition_workspace("dormant", "queued") == "queued"
+    # stop 请求失败后运行时缺席确认时，维护轮次把 failed 收敛到 stopped
+    assert transition_workspace("failed", "stopped") == "stopped"
+    assert transition_workspace("failed", "queued") == "queued"
+    assert transition_workspace("failed", "stopping") == "stopping"
 
     with pytest.raises(InvalidStateTransition):
         transition_workspace("stopped", "starting")
@@ -552,6 +556,8 @@ def test_workspace_and_operation_state_machines_reject_skips_and_terminal_reviva
         transition_workspace("deleted", "starting")
     with pytest.raises(InvalidStateTransition):
         transition_workspace("running", "suspended")
+    with pytest.raises(InvalidStateTransition):
+        transition_workspace("failed", "running")
 
     assert transition_operation("pending", "running") == "running"
     assert transition_operation("running", "succeeded") == "succeeded"
