@@ -46,9 +46,9 @@ def test_workspace_project_selector_owns_the_static_menu_entry_and_project_conte
     source = (FRONTEND_DIR / "WorkspaceProjectSelector.vue").read_text(encoding="utf-8")
 
     assert "workspaceEndpoints.projects" in source
-    assert "useRouter" in source
-    assert "encodeURIComponent(project.id)" in source
-    assert "/editor" in source
+    assert "WorkspacePrivateEditorEntry" in source
+    assert "embedded" in source
+    assert "router.push" not in source
     assert "/workspaces" not in source
     assert "/api/" not in source
     assert "import axios" not in source
@@ -58,7 +58,7 @@ def test_private_editor_entry_is_the_normal_user_surface_and_hides_runtime_contr
     source = (FRONTEND_DIR / "WorkspacePrivateEditorEntry.vue").read_text(encoding="utf-8")
     progress = (FRONTEND_DIR / "components" / "EditorOpenProgressDialog.vue").read_text(encoding="utf-8")
 
-    assert "defineProps<{ projectId: string; repositoryId?: string }>()" in source
+    assert "defineProps<{ projectId: string; repositoryId?: string; embedded?: boolean }>()" in source
     assert "workspaceEndpoints.privateEditor" in source
     assert "workspaceEndpoints.privateEditorTicket" in source
     assert "workspaceEndpoints.start" not in source
@@ -71,13 +71,17 @@ def test_private_editor_entry_is_the_normal_user_surface_and_hides_runtime_contr
     assert "resource_class" not in source
     assert "runtime_template_version_id" not in source
     assert "EditorOpenProgressDialog" in source
+    assert "OPEN_TIMEOUT_MS" in source
+    assert "operationController.abort()" in source
+    assert "notify(" not in source
+    assert "error-message" in source
     assert "function cancelOpening" in source
-    assert "openingRun += 1" in source
+    assert "openingRun++" in source
     assert "AbortController" in source
     assert "onInactive: () => refreshRequestController?.abort()" in source
     assert "function editorErrorMessage" in source
     assert "training_workspace.editor.messages.runtimePoolUnavailable" in source
-    assert "client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest()),\n        true," in source
+    assert "client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest(), { signal: operationController.signal }),\n        true," in source
     assert "selectedRepository() ? { repository_id: selectedRepository() } : {}" in source
     assert "training_workspace.editor.progress.title" in progress
     assert "training_workspace.editor.progress.steps.prepare" in progress

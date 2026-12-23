@@ -7,11 +7,14 @@ const props = defineProps<{
   step: 1 | 2 | 3 | 4
   showPrivacyHint: boolean
   storageRecovery?: boolean
+  errorMessage?: string
+  canRetry?: boolean
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   cancel: []
+  retry: []
 }>()
 
 const { t } = useWorkspaceI18n()
@@ -63,7 +66,7 @@ function close(): void {
       </v-card-title>
 
       <v-card-text class="editor-open-progress-dialog__body">
-        <ol class="editor-open-progress-dialog__steps" :aria-label="t('training_workspace.editor.progress.stepsAria', '编辑器打开进度')">
+        <ol v-if="!errorMessage" class="editor-open-progress-dialog__steps" :aria-label="t('training_workspace.editor.progress.stepsAria', '编辑器打开进度')">
           <li
             v-for="item in steps"
             :key="item.number"
@@ -82,7 +85,8 @@ function close(): void {
           </li>
         </ol>
 
-        <div v-if="storageRecovery" class="editor-open-progress-dialog__privacy" role="status">
+        <v-alert v-if="errorMessage" type="error" variant="tonal" role="alert">{{ errorMessage }}</v-alert>
+        <div v-else-if="storageRecovery" class="editor-open-progress-dialog__privacy" role="status">
           <v-icon icon="mdi-folder-information-outline" size="20" />
           <div><strong>{{ t('training_workspace.environment.recoveryTitle', '磁盘空间已超出新配额') }}</strong><p>{{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}</p></div>
         </div>
@@ -98,6 +102,7 @@ function close(): void {
       </v-card-text>
 
       <v-card-actions class="editor-open-progress-dialog__actions justify-center">
+        <v-btn v-if="errorMessage && canRetry" color="primary" @click="emit('retry')">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
         <v-btn variant="outlined" @click="close">{{ t('training_workspace.common.actions.cancel', '取消') }}</v-btn>
       </v-card-actions>
     </v-card>

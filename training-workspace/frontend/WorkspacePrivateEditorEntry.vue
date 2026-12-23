@@ -22,9 +22,10 @@ interface Workspace {
 
 interface PrivateEditorResult { workspace: Workspace | null }
 
-const props = defineProps<{ projectId: string; repositoryId?: string }>()
+const props = defineProps<{ projectId: string; repositoryId?: string; embedded?: boolean }>()
+const emit = defineEmits<{ close: [] }>()
 const route = inject(routeLocationKey, null)
-const repositoryId = computed(() => route && Object.prototype.hasOwnProperty.call(route.query, 'repository_id') ? route.query.repository_id : props.repositoryId)
+const repositoryId = computed(() => !props.embedded && route && Object.prototype.hasOwnProperty.call(route.query, 'repository_id') ? route.query.repository_id : props.repositoryId)
 const repositorySelectionValid = computed(() => repositoryId.value === undefined || typeof repositoryId.value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(repositoryId.value))
 function selectedRepository(): string | undefined {
   return repositorySelectionValid.value && typeof repositoryId.value === 'string' ? repositoryId.value : undefined
@@ -32,7 +33,7 @@ function selectedRepository(): string | undefined {
 function editorRequest(): { repository_id?: string } {
   return selectedRepository() ? { repository_id: selectedRepository() } : {}
 }
-const { apiCall, hasPermission, notify } = useWorkspaceApi()
+const { apiCall, hasPermission } = useWorkspaceApi()
 const { t } = useWorkspaceI18n()
 const phase = shallowRef<'loading' | 'starting' | 'no-permission' | 'error'>('loading')
 const workspaces = shallowRef<Workspace[]>([])
@@ -49,6 +50,9 @@ let failedRecoveries = 0
 let ticketRetries = 0
 let refreshRequestController: AbortController | null = null
 let refreshRequestId = 0
+let operationController = new AbortController()
+let openingDeadline: ReturnType<typeof setTimeout> | undefined
+const OPEN_TIMEOUT_MS = 180_000
 const activeWorkspace = computed(() => workspaces.value.find(item => item.state !== 'deleted') || null)
 const storageRecovery = computed(() => {
   const w = activeWorkspace.value
@@ -69,11 +73,12 @@ const lifecyclePolling = useWorkspacePolling(async () => {
 
 async function refresh(): Promise<void> {
   if (destroyed) return
-  if (!repositorySelectionValid.value) { phase.value = 'error'; errorMessage.value = t('training_workspace.editor.messages.invalidRepository'); return }
+  if (!repositorySelectionValid.value) { phase.value = 'error'; errorMessage.value = t('training_workspace.editor.messages.invalidRepository'); clearDeadline(); return }
   if (!canWrite.value) {
     clearPoll()
     phase.value = 'no-permission'
-    errorMessage.value = ''
+    errorMessage.value = t('training_workspace.editor.states.noPermissionTitle', '没有打开编辑环境的权限')
+    clearDeadline()
     return
   }
   const requestId = ++refreshRequestId
@@ -95,6 +100,7 @@ async function refresh(): Promise<void> {
     if (!workspace && failedRecoveries === 0) {
       phase.value = 'error'
       errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+      clearDeadline()
       return
     }
     await continueOpening(openingRun, workspace)
@@ -103,9 +109,29 @@ async function refresh(): Promise<void> {
     clearPoll()
     phase.value = 'error'
     errorMessage.value = editorErrorMessage(error)
+    clearDeadline()
   } finally {
     if (refreshRequestController === controller) refreshRequestController = null
   }
+}
+
+function clearDeadline(): void {
+  if (openingDeadline !== undefined) clearTimeout(openingDeadline)
+  openingDeadline = undefined
+}
+
+function resetOpening(): void {
+  openingRun++; refreshRequestId++
+  refreshRequestController?.abort(); operationController.abort(); operationController = new AbortController()
+  clearPoll(); clearDeadline()
+  ticketIssuedForRun = null; startRequestedFor = null; failedRecoveries = 0; ticketRetries = 0; workspaces.value = []
+  phase.value = 'loading'; errorMessage.value = ''; openingStep.value = 1
+  showPrivacyHint.value = false
+  openingDeadline = setTimeout(() => {
+    openingRun++; refreshRequestId++; refreshRequestController?.abort(); operationController.abort(); clearPoll()
+    phase.value = 'error'; errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+  }, OPEN_TIMEOUT_MS)
+  void refresh()
 }
 
 function clearPoll(): void {
@@ -139,6 +165,7 @@ function showOpeningError(run: number, error: unknown): void {
   clearPoll()
   phase.value = 'error'
   errorMessage.value = editorErrorMessage(error)
+  clearDeadline()
 }
 
 function editorErrorMessage(error: unknown): string {
@@ -171,7 +198,7 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     showPrivacyHint.value = true
     try {
       const result = await apiCall<PrivateEditorResult>(
-        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest()),
+        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest(), { signal: operationController.signal }),
         true,
       )
       if (!isCurrentRun(run)) return
@@ -200,12 +227,11 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     startRequestedFor = { run, workspaceId: workspace.id }
     try {
       const result = await apiCall<PrivateEditorResult>(
-        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest()),
+        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest(), { signal: operationController.signal }),
         true,
       )
       if (!isCurrentRun(run)) return
       workspaces.value = result.workspace ? [result.workspace] : []
-      notify(t('training_workspace.editor.messages.resuming', '正在恢复你的专属编辑环境'), 'info')
       if (result.workspace) await continueOpening(run, result.workspace)
       else schedulePoll()
     } catch (error: unknown) {
@@ -218,6 +244,7 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     if (failedRecoveries >= 2) {
       phase.value = 'error'
       errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+      clearDeadline()
       return
     }
     failedRecoveries += 1
@@ -226,12 +253,11 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     showPrivacyHint.value = false
     try {
       const result = await apiCall<PrivateEditorResult>(
-        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest()),
+        client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest(), { signal: operationController.signal }),
         true,
       )
       if (!isCurrentRun(run)) return
       workspaces.value = result.workspace ? [result.workspace] : []
-      notify(t('training_workspace.editor.messages.resuming', '正在恢复你的专属编辑环境'), 'info')
       if (result.workspace) await continueOpening(run, result.workspace)
       else schedulePoll()
     } catch (error) {
@@ -254,12 +280,13 @@ async function issueIdeTicket(run: number, workspace: Workspace): Promise<void> 
     openingStep.value = 3
     showPrivacyHint.value = false
     const ticket = await apiCall<WorkspaceIdeTicket>(
-      client => client.post(workspaceEndpoints.privateEditorTicket(props.projectId), editorRequest()),
+      client => client.post(workspaceEndpoints.privateEditorTicket(props.projectId), editorRequest(), { signal: operationController.signal }),
       true,
     )
     if (!isCurrentRun(run)) return
     openingStep.value = 4
     await exchangeWorkspaceSession(workspace.id, ticket)
+    clearDeadline()
   } catch (error: unknown) {
     if (!isCurrentRun(run)) return
     ticketIssuedForRun = null
@@ -275,9 +302,12 @@ async function issueIdeTicket(run: number, workspace: Workspace): Promise<void> 
 }
 
 function cancelOpening(): void {
-  if (phase.value !== 'starting') return
-  openingRun += 1
+  if (phase.value !== 'starting' && phase.value !== 'loading' && !props.embedded) return
+  openingRun++
+  refreshRequestId++
   refreshRequestController?.abort()
+  operationController.abort()
+  clearDeadline()
   ticketIssuedForRun = null
   startRequestedFor = null
   failedRecoveries = 0
@@ -285,27 +315,22 @@ function cancelOpening(): void {
   phase.value = 'error'
   errorMessage.value = t('training_workspace.editor.messages.cancelled', '已取消打开编辑器')
   showPrivacyHint.value = false
-  notify(t('training_workspace.editor.messages.cancelled', '已取消打开编辑器'), 'info')
+  if (props.embedded) emit('close')
 }
 
-onMounted(() => {
-  void refresh()
-})
-watch(() => [props.projectId, repositoryId.value, canWrite.value] as const, () => {
-  openingRun++; refreshRequestId++; refreshRequestController?.abort(); clearPoll()
-  ticketIssuedForRun = null; startRequestedFor = null; failedRecoveries = 0; workspaces.value = []
-  phase.value = 'loading'; errorMessage.value = ''
-  void refresh()
-}, { flush: 'sync' })
+onMounted(resetOpening)
+watch(() => [props.projectId, repositoryId.value, canWrite.value] as const, resetOpening, { flush: 'sync' })
 onUnmounted(() => {
   destroyed = true
   refreshRequestController?.abort()
+  operationController.abort()
+  clearDeadline()
   clearPoll()
 })
 </script>
 
 <template>
-  <v-container fluid class="workspace-editor-entry">
+  <v-container v-if="!embedded" fluid class="workspace-editor-entry">
     <v-card v-if="phase === 'loading'" variant="outlined" class="workspace-editor-entry__card">
       <v-card-text class="workspace-editor-entry__state">
         <v-progress-circular indeterminate color="primary" size="28" />
@@ -326,19 +351,22 @@ onUnmounted(() => {
         <v-icon icon="mdi-alert-circle-outline" size="42" color="error" />
         <h2 class="text-subtitle-1">{{ t('training_workspace.editor.states.errorTitle', '暂时无法打开编辑环境') }}</h2>
         <p class="text-body-2 text-medium-emphasis">{{ errorMessage }}</p>
-        <v-btn color="primary" prepend-icon="mdi-refresh" @click="phase = 'loading'; void refresh()">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
+        <v-btn color="primary" prepend-icon="mdi-refresh" @click="resetOpening">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
       </v-card-text>
     </v-card>
 
-    <EditorOpenProgressDialog
-      :model-value="phase === 'starting'"
+  </v-container>
+  <EditorOpenProgressDialog
+      :model-value="embedded || phase === 'starting'"
+      :error-message="embedded && ['error', 'no-permission'].includes(phase) ? errorMessage : ''"
+      :can-retry="phase !== 'no-permission'"
+      @retry="resetOpening"
       :step="openingStep"
       :show-privacy-hint="showPrivacyHint"
       :storage-recovery="storageRecovery"
       @update:model-value="value => { if (!value) cancelOpening() }"
       @cancel="cancelOpening"
     />
-  </v-container>
 </template>
 
 <style scoped>

@@ -245,6 +245,15 @@
     </CodeEmptyState>
 
     <!-- 创建记录只作为异常诊断入口：正常流程下仓库由系统自动开通。 -->
+    <component
+      :is="actions.editorComponent.value"
+      v-if="actions.editorComponent.value"
+      :project-id="projectId"
+      :repository-id="actions.editorRepositoryId.value"
+      embedded
+      @close="actions.closeEditor"
+    />
+
     <CodeRepositoryOperationsDialog
       v-if="active"
       v-model="operationsDialog"

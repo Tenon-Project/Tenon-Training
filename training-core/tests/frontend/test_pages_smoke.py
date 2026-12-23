@@ -1640,11 +1640,15 @@ def test_code_workspace_page_browses_branches_commits_and_tree() -> None:
 
     # 管理动作不直接拼远端地址、不用裸 fetch
     for expected in (
-        'useTrainingPluginNavigation',
+        'listComponents',
+        'loadComponent',
+        'editorComponent',
         'canManage',
         'canOpenEditor',
     ):
         assert expected in actions
+    assert 'router.push' not in actions
+    assert ':is="actions.editorComponent.value"' in panel
     # 建仓是系统行为，前端动作层不得再提供创建入口
     assert 'managedCreate' not in actions
     assert 'createRepository' not in actions

@@ -51,6 +51,7 @@ const ticket = {
 
 function mountEntry(options: {
   repositoryId?: string
+  embedded?: boolean
   canWrite?: boolean
   get?: ReturnType<typeof vi.fn>
   post?: ReturnType<typeof vi.fn>
@@ -59,14 +60,15 @@ function mountEntry(options: {
   const post = options.post || vi.fn(async (url: string, _payload?: unknown) => (
     url.endsWith('/ide-ticket') ? ticket : { workspace: runningWorkspace }
   ))
+  const notify = vi.fn()
   const wrapper = mount(WorkspacePrivateEditorEntry, {
-    props: { projectId, repositoryId: options.repositoryId },
+    props: { projectId, repositoryId: options.repositoryId, embedded: options.embedded },
     global: {
       provide: {
         httpClient: { get, post },
         pluginSDK: { i18n: (key: string, params?: Record<string, string | number>) => i18n.global.t(key, params ?? {}) },
         pluginFrontendHost: {
-          notify: vi.fn(),
+          notify,
           hasPermission: () => options.canWrite !== false,
         },
       },
@@ -74,7 +76,7 @@ function mountEntry(options: {
       stubs,
     },
   })
-  return { get, post, wrapper }
+  return { get, post, wrapper, notify }
 }
 
 beforeEach(() => {
@@ -280,5 +282,45 @@ describe('WorkspacePrivateEditorEntry', () => {
     await flushPromises()
     expect(editorPosts).toBe(1)
     expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+  })
+})
+
+describe('embedded editor preparation', () => {
+  it('keeps the original page and removes duplicate info notifications', async () => {
+    const { wrapper, notify, post } = mountEntry({ embedded: true })
+    await flushPromises()
+    expect(wrapper.find('.workspace-editor-entry').exists()).toBe(false)
+    expect(notify).not.toHaveBeenCalled()
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('cancels even during the first GET and ignores late responses', async () => {
+    let finish!: (value: {workspace: typeof stoppedWorkspace}) => void
+    const get = vi.fn((_url: string, _config?: unknown) => new Promise<{workspace: typeof stoppedWorkspace}>(r => { finish = r }))
+    const { wrapper, post } = mountEntry({ embedded: true, get })
+    const signal = get.mock.calls[0]?.[1] as {signal: AbortSignal}
+    ;(wrapper.vm as unknown as { cancelOpening: () => void }).cancelOpening()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(signal.signal.aborted).toBe(true)
+    finish({workspace: stoppedWorkspace})
+    await flushPromises()
+    expect(post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('times out hanging preparation and aborts request without opening IDE', async () => {
+    vi.useFakeTimers()
+    const post = vi.fn((_url: string, _payload?: unknown, _config?: unknown) => new Promise(() => {}))
+    const { wrapper } = mountEntry({ embedded: true, post })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(180001)
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    const config = post.mock.calls[0]?.[2] as {signal: AbortSignal}
+    expect(config.signal.aborted).toBe(true)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
