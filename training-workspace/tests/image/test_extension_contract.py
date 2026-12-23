@@ -44,19 +44,16 @@ def test_extension_manifest_declares_required_workspace_commands():
         "when": "view == workbench.explorer.fileView",
         "group": "navigation@10",
     }]
-    assert package["contributes"]["menus"]["view/item/context"] == [{
-        "command": "workspace.submitTraining",
-        "when": "view == tenonWorkspace.control && viewItem == training-submit",
-        "group": "inline",
-    }]
+    assert "view/item/context" not in package["contributes"]["menus"]
     assert package["contributes"]["viewsContainers"]["activitybar"] == [{
         "id": "tenonWorkspace",
-        "title": "Tenon 工作区",
+        "title": "%viewContainer.workspace.title%",
         "icon": "media/workspace-control.svg",
     }]
     assert package["contributes"]["views"]["tenonWorkspace"] == [{
         "id": "tenonWorkspace.control",
-        "name": "训练与运行控制",
+        "name": "%view.workspaceControl.name%",
+        "type": "webview",
     }]
     manifest_localization_keys = {
         "extension.displayName", "extension.description", "configuration.title",
@@ -106,9 +103,9 @@ def test_extension_uses_public_save_all_git_api_and_bound_unix_ipc():
     assert "workspace-end" not in source
     assert "function trainingProjectUrl" in source
     assert "workspace.openTrainingProject" in source
-    assert "await trainingForm()" in source
-    assert "chooseTraining('选择实验', 'experiments')" in source
-    assert "createTreeView('tenonWorkspace.control'" in source
+    assert "trainingConsole.show('submit')" in source
+    assert "registerWebviewViewProvider('tenonWorkspace.control'" in source
+    assert "createTreeView(" not in source
     assert "net.createConnection" in source
     assert "SM_WORKSPACE_IPC_SOCKET" in source
     assert "SM_WORKSPACE_IPC_BRIDGE_HOST" in source
@@ -276,10 +273,14 @@ def test_training_job_navigation_and_snapshot_status_are_current():
         assert submit.index("files.saveAll") < submit.index("repositories[0].status()") < submit.index("getDirtySummary()")
         assert "plugins/training-core/jobs/${jobId}" in source
         assert "UUID_PATTERN.test(jobId)" in source
-        assert "'project_jobs'" in source
         assert "'training_status'" in source
-        assert "readTraining(channel, 1, job.id)" in source
-        assert "token.isCancellationRequested" in source
+        assert "trainingConsole" in source
+    host = (EXTENSION / "src/trainingConsole.ts").read_text(encoding="utf-8")
+    web = (EXTENSION / "media/training-console.js").read_text(encoding="utf-8")
+    assert "'project_jobs'" in host and "job_detail" in host
+    assert "connect-src 'none'" in host and "enableCommandUris:false" in host
+    assert "innerHTML" not in web and "textContent" in web
+    assert "document.hidden" in web and "clearTimeout(logTimer)" in web
 
 
 def test_runtime_javascript_is_present_without_node_modules():

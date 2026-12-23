@@ -12,7 +12,7 @@ from .workspace_continuation import require_workspace_continuation
 _PERMISSIONS = {
     "experiments": "experiment.read", "environments": "env.read", "versions": "env.read",
     "datasets": "dataset.read", "revisions": "dataset.read", "jobs": "job.read",
-    "project_jobs": "job.read", "stdout": "job.read", "stderr": "job.read",
+    "project_jobs": "job.read", "job_detail": "job.read", "stdout": "job.read", "stderr": "job.read",
 }
 _SIZE = 25
 
@@ -27,7 +27,7 @@ def workspace_read(actor, *, project_id, workspace_id, query):
         raise PluginValidationError("training.workspace_query_invalid")
     kind = query["kind"]
     fields = {"kind", "page"}
-    if kind in {"versions", "revisions", "stdout", "stderr"}:
+    if kind in {"versions", "revisions", "job_detail", "stdout", "stderr"}:
         fields.add("id")
     if set(query) != fields or type(query["page"]) is not int or not 1 <= query["page"] <= 10000:
         raise PluginValidationError("training.workspace_query_invalid")
@@ -41,10 +41,26 @@ def workspace_read(actor, *, project_id, workspace_id, query):
         raise PluginPermissionError("training.workspace_reader_denied")
     from . import dataset, envpreset, experiment, job_query, log_ingest
 
-    if kind in {"stdout", "stderr"}:
+    if kind in {"job_detail", "stdout", "stderr"}:
         job = job_query.get_job(actor, parent)
         if str(job.project_id) != project:
             raise PluginPermissionError("training.workspace_reader_denied")
+        if kind == "job_detail":
+            # Restrict to non-secret job metadata. The full DTO may contain
+            # environment values, arguments, secret references and runner handles.
+            request = job.gpu_request_json if type(job.gpu_request_json) is dict else {}
+            count = request.get("count")
+            compute = request.get("kind")
+            return {
+                "id": str(job.id), "name": str(job.name or job.id)[:200], "state": str(job.state)[:64],
+                "entrypoint": str(job.entrypoint or "")[:1024], "priority": job.priority,
+                "gpu_count": count if type(count) is int and 0 <= count <= 4096 else None,
+                "compute": compute if compute in ("cpu", "gpu") else "",
+                "submitted_at": job.submitted_at.isoformat() if job.submitted_at else None,
+                "started_at": job.started_at.isoformat() if job.started_at else None,
+                "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+                "exit_code": job.exit_code,
+            }
         history = log_ingest.read_job_log_history(actor, parent, stream=kind, limit=8,
                                                    max_bytes=log_ingest.MAX_LOG_CHUNK_READ_BYTES)
         return {"state": job.state, "text": "".join(chunk["text"] for chunk in history["chunks"])[-16000:]}

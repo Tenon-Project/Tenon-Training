@@ -7,7 +7,7 @@
   "command.prepareStop.title": "Workspace: Prepare Stop",
   "command.endWorkspace.title": "Workspace: End Workspace",
   "command.openWorkspaceDashboard.title": "Workspace: Open Workspace Dashboard",
-  "command.openTrainingProject.title": "Workspace: Choose Training Experiment",
+  "command.openTrainingProject.title": "Workspace: Open Training Project",
   "command.submitTraining.title": "Workspace: Submit Training",
   "command.openTrainingJob.title": "Workspace: Open Training Job",
   "command.reportActivity.title": "Workspace: Report Activity",

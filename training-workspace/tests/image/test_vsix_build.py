@@ -25,6 +25,10 @@ def test_vsix_builder_is_deterministic_and_contains_only_runtime_files(tmp_path)
             "[Content_Types].xml",
             "extension.vsixmanifest",
             "extension/package.json",
-            "extension/dist/extension.js",
+            "extension/dist/extension.js", "extension/dist/trainingConsole.js",
+            "extension/media/training-console.js", "extension/media/training-console.css",
+            "extension/media/workspace-control.svg",
+            "extension/package.nls.json", "extension/package.nls.zh-cn.json", "extension/package.nls.zh-hans.json",
+            "extension/l10n/bundle.l10n.json", "extension/l10n/bundle.l10n.zh-cn.json", "extension/l10n/bundle.l10n.zh-hans.json",
         }
         assert all("node_modules" not in name and "src/" not in name for name in archive.namelist())

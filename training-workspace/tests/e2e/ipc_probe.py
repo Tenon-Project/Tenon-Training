@@ -74,7 +74,7 @@ def register_extension(
     nonce = str(request.get("nonce") or "")
     uuid.UUID(nonce)
     payload = request.get("payload")
-    if payload != {"protocol_version": 1, "extension_version": "0.1.0"}:
+    if payload != {"protocol_version": 1, "extension_version": "0.2.0"}:
         raise RuntimeError("extension registration contract differs")
     connection.sendall((json.dumps({
         **expected,

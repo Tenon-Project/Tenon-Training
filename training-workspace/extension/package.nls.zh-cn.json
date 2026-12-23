@@ -7,7 +7,7 @@
   "command.prepareStop.title": "工作区：准备停止",
   "command.endWorkspace.title": "工作区：结束工作区",
   "command.openWorkspaceDashboard.title": "工作区：打开工作区控制中心",
-  "command.openTrainingProject.title": "工作区：选择训练实验",
+  "command.openTrainingProject.title": "工作区：打开训练项目",
   "command.submitTraining.title": "工作区：提交训练任务",
   "command.openTrainingJob.title": "工作区：打开训练任务",
   "command.reportActivity.title": "工作区：上报活动",

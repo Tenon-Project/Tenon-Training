@@ -56,6 +56,8 @@ def build(extension_root: Path, output: Path) -> None:
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="json" ContentType="application/json" />
   <Default Extension="js" ContentType="application/javascript" />
+  <Default Extension="css" ContentType="text/css" />
+  <Default Extension="svg" ContentType="image/svg+xml" />
   <Default Extension="vsixmanifest" ContentType="text/xml" />
 </Types>
 '''
@@ -66,6 +68,15 @@ def build(extension_root: Path, output: Path) -> None:
             ("extension.vsixmanifest", manifest),
             ("extension/package.json", package_raw),
             ("extension/dist/extension.js", runtime_raw),
+            *(
+                (f"extension/{entry}", (root / entry).read_bytes())
+                for entry in (
+                    "dist/trainingConsole.js", "media/training-console.js",
+                    "media/training-console.css", "media/workspace-control.svg",
+                    "package.nls.json", "package.nls.zh-cn.json", "package.nls.zh-hans.json",
+                    "l10n/bundle.l10n.json", "l10n/bundle.l10n.zh-cn.json", "l10n/bundle.l10n.zh-hans.json",
+                )
+            ),
         ):
             info, raw = _entry(name, content)
             archive.writestr(info, raw)

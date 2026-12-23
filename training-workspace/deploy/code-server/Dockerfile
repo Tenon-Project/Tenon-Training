@@ -158,14 +158,14 @@ COPY src/plugins/training/training-workspace/extension /opt/tenon/extension
 
 RUN python3 /opt/tenon/extension/build_vsix.py \
         /opt/tenon/extension \
-        /opt/tenon/extensions/tenon-workspace-control-0.1.0.vsix \
-    && sha256sum /opt/tenon/extensions/tenon-workspace-control-0.1.0.vsix \
-        > /opt/tenon/extensions/tenon-workspace-control-0.1.0.vsix.sha256 \
+        /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix \
+    && sha256sum /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix \
+        > /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix.sha256 \
     && cd /opt/tenon/extension \
-        && sha256sum package.json dist/extension.js \
+        && sha256sum package.json dist/extension.js dist/trainingConsole.js \
             package.nls.json package.nls.zh-cn.json package.nls.zh-hans.json \
             l10n/bundle.l10n.json l10n/bundle.l10n.zh-cn.json l10n/bundle.l10n.zh-hans.json \
-            media/workspace-control.svg \
+            media/workspace-control.svg media/training-console.js media/training-console.css \
         > /opt/tenon/extensions/tenon-workspace-control.builtin.sha256
 
 # The control extension owns the enterprise broker integration.  It must not
@@ -181,6 +181,8 @@ RUN install -d -m 0555 /usr/lib/code-server/lib/vscode/extensions/tenon-workspac
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/ \
     && install -m 0444 /opt/tenon/extension/dist/extension.js \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/extension.js \
+    && install -m 0444 /opt/tenon/extension/dist/trainingConsole.js \
+        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingConsole.js \
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.json \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/l10n/bundle.l10n.json \
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.zh-cn.json \
@@ -188,7 +190,8 @@ RUN install -d -m 0555 /usr/lib/code-server/lib/vscode/extensions/tenon-workspac
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.zh-hans.json \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/l10n/bundle.l10n.zh-hans.json \
     && install -m 0444 /opt/tenon/extension/media/workspace-control.svg \
-        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media/workspace-control.svg
+        /opt/tenon/extension/media/training-console.js /opt/tenon/extension/media/training-console.css \
+        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/media/
 
 RUN chmod 0555 \
         /opt/tenon/bin/code-server-entrypoint \
@@ -287,7 +290,10 @@ COPY src/plugins/training/training-workspace/deploy/code-server/security-runtime
 RUN /usr/lib/code-server/lib/node /tmp/security-runtime-preflight.mjs \
     && /usr/lib/code-server/lib/node --check /usr/lib/code-server/lib/vscode/out/nls.messages.zh-cn.js \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/extension.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/trainingConsole.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/media/training-console.js \
     && cmp /opt/tenon/extension/dist/extension.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/extension.js \
+    && cmp /opt/tenon/extension/dist/trainingConsole.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingConsole.js \
     && HOME=/tmp XDG_CONFIG_HOME=/tmp /usr/bin/code-server --version \
     && rm -rf /tmp/security-runtime-preflight.mjs /tmp/code-server
 

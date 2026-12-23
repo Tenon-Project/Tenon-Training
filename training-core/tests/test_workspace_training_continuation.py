@@ -119,3 +119,60 @@ def test_workspace_read_scopes_jobs_and_checks_current_permission(monkeypatch):
                                     callable_name="training.workspace.read", actor_user_id=7):
         with pytest.raises(PluginPermissionError):
             query()
+
+
+def test_job_detail_uses_current_job_permission_and_never_projects_secrets(monkeypatch):
+    import backend
+    from src.apps.plugin.core.invocation import InvocationContextManager, create_invocation_context
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from datetime import datetime, timezone
+    from backend.services import workspace_reads as reads, job_query
+    from src.plugin_sdk.errors import PluginValidationError
+
+    _, _, project, plugin = setup(monkeypatch)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+    monkeypatch.setattr(reads, "_require_plugin", lambda: plugin)
+    workspace, job_id = str(uuid4()), str(uuid4())
+    row = SimpleNamespace(
+        id=job_id, project_id=project, name="训练详情", state="running",
+        entrypoint="train.py", priority=0, gpu_request_json={"kind": "gpu", "count": 2},
+        submitted_at=datetime(2026, 12, 23, tzinfo=timezone.utc),
+        started_at=None, finished_at=None, exit_code=None,
+        env_vars={"SECRET": "fixture-private"}, args=("private-token",),
+        secret_refs=("fixture-private",), runner_exec_handle="do-not-project",
+    )
+    seen = []
+    def get_job(actor, requested):
+        seen.append((actor.user_id, requested))
+        return row
+    monkeypatch.setattr(job_query, "get_job", get_job)
+
+    def query(**changes):
+        return reads.workspace_read(
+            {"user_id": 7}, project_id=project, workspace_id=workspace,
+            query={"kind": "job_detail", "page": 1, "id": job_id, **changes},
+        )
+
+    invocation = create_invocation_context("training-workspace", "training-core", "plugin.api",
+                                            "training.workspace.read", actor_user_id=7,
+                                            delegation_id="test", project_ids=(project,))
+    with InvocationContextManager(invocation):
+        result = query()
+        assert seen == [(7, job_id)]
+        assert result == {
+            "id": job_id, "name": "训练详情", "state": "running", "entrypoint": "train.py",
+            "priority": 0, "gpu_count": 2, "compute": "gpu",
+            "submitted_at": "2026-12-23T00:00:00+00:00", "started_at": None,
+            "finished_at": None, "exit_code": None,
+        }
+        assert "fixture-private" not in str(result)
+        with pytest.raises(PluginValidationError):
+            query(project_id=str(uuid4()))
+        row.project_id = str(uuid4())
+        with pytest.raises(PluginPermissionError):
+            query()
+        row.project_id = project
+        plugin.ctx.users.check_permission = lambda **kwargs: UserPermissionCheckResponse(False)
+        with pytest.raises(PluginPermissionError):
+            query()
