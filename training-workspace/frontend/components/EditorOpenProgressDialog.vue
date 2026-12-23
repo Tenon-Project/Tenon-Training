@@ -6,6 +6,7 @@ const props = defineProps<{
   modelValue: boolean
   step: 1 | 2 | 3 | 4
   showPrivacyHint: boolean
+  storageRecovery?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -56,7 +57,7 @@ function close(): void {
           <span class="editor-open-progress-dialog__icon" aria-hidden="true">
             <v-icon icon="mdi-code-tags" size="25" />
           </span>
-          <span class="editor-open-progress-dialog__title">{{ t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
+          <span class="editor-open-progress-dialog__title">{{ storageRecovery ? t('training_workspace.environment.recoveryOpening','正在打开文件恢复环境') : t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
         </div>
         <v-btn icon="mdi-close" variant="text" density="comfortable" :aria-label="t('training_workspace.common.actions.close', '关闭')" @click="close" />
       </v-card-title>
@@ -81,7 +82,11 @@ function close(): void {
           </li>
         </ol>
 
-        <div v-if="showPrivacyHint" class="editor-open-progress-dialog__privacy">
+        <div v-if="storageRecovery" class="editor-open-progress-dialog__privacy" role="status">
+          <v-icon icon="mdi-folder-information-outline" size="20" />
+          <div><strong>{{ t('training_workspace.environment.recoveryTitle', '磁盘空间已超出新配额') }}</strong><p>{{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}</p></div>
+        </div>
+        <div v-else-if="showPrivacyHint" class="editor-open-progress-dialog__privacy">
           <v-icon icon="mdi-lock-outline" size="20" />
           <div>
             <strong>{{ t('training_workspace.editor.progress.privateTitle', '私有 · 仅本人可见') }}</strong>

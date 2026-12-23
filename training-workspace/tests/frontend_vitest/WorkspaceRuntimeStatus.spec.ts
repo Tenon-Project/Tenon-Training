@@ -98,6 +98,18 @@ describe('WorkspaceRuntimeStatus', () => {
     expect(wrapper.text()).toContain('不会即时返回 ENOSPC')
   })
 
+  it('shows the new target quota and restricted recovery mode instead of normal editor/process status', () => {
+    const wrapper = mount(WorkspaceRuntimeStatus, {
+      props: {nowMs:Date.parse('2026-07-13T08:00:00Z'),workspace:{state:'running',idle_deadline:null,max_run_deadline:null,storage_logical_bytes:15*1024**3,storage_physical_bytes:16*1024**3,storage_inodes:10,storage_usage_generation:1,storage_measured_at:null,storage_status:'within_limit',storage_freshness:'fresh',disk_quota_bytes:20*1024**3,desired_disk_bytes:10*1024**3,storage_recovery_mode:true,disk_quota_inodes:100,dirty_state:'clean',unsaved_file_count:0,git_change_count:0,active_terminal_count:0,active_task_count:0,debug_active:false,runtime_status_at:'2026-07-13T07:59:30Z'}},
+      global:{plugins:[i18n],stubs},
+    })
+    expect(wrapper.text()).toContain('文件恢复模式')
+    expect(wrapper.text()).toContain('存储 15 GiB / 10 GiB')
+    expect(wrapper.text()).toContain('文件不会自动删除')
+    expect(wrapper.text()).not.toContain('Git 工作树干净')
+    expect(wrapper.text()).not.toContain('新的启动和上传已暂停')
+  })
+
   it('states compact stop semantics without an irrelevant editor-status placeholder', () => {
     const wrapper = mount(WorkspaceRuntimeStatus, {
       props: {

@@ -127,9 +127,15 @@ class WorkspaceRuntimeOperationRepository:
         )
         return row is not None
 
-    def runtime_spec_facts(self, workspace: Mapping[str, object]) -> dict[str, object]:
+    def runtime_spec_facts(self, workspace: Mapping[str, object], *, operation_id: str | None = None) -> dict[str, object]:
+        """读取固定启动输入，避免重试期间混用新环境版本。"""
+        operation = (self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
+                     if operation_id else None)
+        if operation is not None and operation.fields.get("workspace_id") != workspace["id"]:
+            raise ValueError("workspace runtime operation scope differs")
+        frozen = operation.fields if operation is not None and operation.fields.get("env_revision_id") else {}
         template = self.__data.repository("WorkspaceRuntimeTemplateVersion").get(
-            key=RecordKey(str(workspace["runtime_template_version_id"]))
+            key=RecordKey(str(frozen.get("artifact_id") or workspace["runtime_template_version_id"]))
         )
         reservation = _one(
             self.__data.repository("WorkspaceReservation"),
@@ -141,7 +147,8 @@ class WorkspaceRuntimeOperationRepository:
             DataFilter("project_id", "eq", workspace["project_id"]),
             DataFilter("state", "eq", "active"),
         )
-        if template is None or reservation is None or git is None:
+        snapshot = dict(frozen.get("resource_snapshot_json") or {})
+        if template is None or reservation is None or (git is None and not snapshot.get("storage_recovery")):
             raise LookupError("Workspace Runtime template, reservation or Git binding is unavailable")
         providers_page = self.__data.repository("WorkspaceInferenceProvider").list(DataQuery(
             filters=(DataFilter("state", "eq", "active"),),
@@ -157,9 +164,19 @@ class WorkspaceRuntimeOperationRepository:
         ):
             raise ValueError("Workspace inference provider facts are invalid")
         providers = tuple(_record(item) for item in providers_page.records)
+        built_digest = None
+        if not template.fields.get("signature_ref"):
+            from .environment import EnvironmentRepository
+            environments = EnvironmentRepository(self.__data)
+            if frozen:
+                built_digest = environments.artifact_digest(str(template.key.id), frozen["arch"])
+            else:
+                built_digest = environments.published_digest(str(template.key.id), template.fields["architectures_json"])
         return {
+            "built_digest": built_digest,
+            "resource_snapshot": snapshot,
             "template": _record(template), "reservation": _record(reservation),
-            "git": _record(git), "inference_providers": providers,
+            "git": _record(git) if git is not None else {}, "inference_providers": providers,
         }
 
     def git_binding(self, workspace: Mapping[str, object]) -> dict[str, object]:

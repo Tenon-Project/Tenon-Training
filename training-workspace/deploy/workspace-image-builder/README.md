@@ -51,6 +51,8 @@ python manage.py shell -c 'from pathlib import Path; from src.apps.plugin.core.p
 
 Python 软件包在独立镜像级虚拟环境中安装。普通配方的 pip 仅用于构建阶段（镜像级虚拟环境运行时只读）；安装完成并执行构建脚本后，如果配方或依赖未要求 pip，则移除实际 pip 安装器及其 vendored 依赖。这样保留用户所选 Python 包，并避免将构建工具的漏洞带入最终运行镜像。需要持久 pip 的管理员可显式把 pip 添加到软件包列表，仍须通过完整镜像漏洞扫描；项目自身可管理独立可写 Python 环境。
 
+离线 Python 构建可由运维在只读协调器配置中指定 `build_network: "none"`、绝对路径 `pip_wheelhouse` 和 `pip_wheelhouse_hashes`（文件名到 SHA-256 的映射），部署时将相应 wheelhouse 目录只读挂载至协调器。仅复制映射完全吻合的普通 .whl 文件，限制数量及体积并逐一验证 SHA-256；安装器使用只读本地 wheelhouse，不会回退至在线索引。该配置不可通过管理员编辑配方改变，缺失包或哈希错误直接构建失败。
+
 1. 管理页版本目录应显示真实部署允许的架构与版本，无构建节点/基础镜像的架构为未验证。
 2. 选择单架构，创建构建；确认实际镜像推送、清单摘要、平台和 Runtime 用户验证、完整报告与软件清单对象写入、宿主独立 TLS 回查准入。High/Critical 或扫描不可用时禁止进入成功状态。
 3. 使用临时隔离工作区预览，确认实际 code-server 版本、软件包和启动脚本。不可使用真实用户卷、Git 或推理密钥。

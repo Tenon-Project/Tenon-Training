@@ -188,7 +188,7 @@ def main() -> None:
         RuntimePool,
         RuntimePoolHostMembership,
     )
-    from src.apps.permission_manager.models import Role, UserRoleAssignment
+    from src.apps.permission_manager.models import PermissionGroup, UserGroupMembership
     from src.apps.plugin.core.database import PluginModelRegistry
     from src.apps.user_manager.models import User
     from src.util.passwordUtils import encrypt_password
@@ -202,6 +202,11 @@ def main() -> None:
     username = _required("SM_E2E_USERNAME")
     password = _required("SM_E2E_PASSWORD")
     image_digest = _required("SM_E2E_IMAGE_DIGEST")
+    runtime_arch = os.environ.get("SM_E2E_RUNTIME_ARCH", "x86_64")
+    if runtime_arch == "amd64":
+        runtime_arch = "x86_64"
+    if runtime_arch not in {"x86_64", "arm64", "loongarch64"}:
+        raise RuntimeError("E2E runtime architecture invalid")
     agent_digest = _required("SM_E2E_AGENT_DIGEST")
     agent_certificate_sha256 = _required("SM_E2E_AGENT_CERTIFICATE_SHA256")
     if not re.fullmatch(r"[0-9a-f]{64}", agent_certificate_sha256):
@@ -341,13 +346,15 @@ def main() -> None:
         "host_instance_id": host_instance_id,
         "agent_version": "1.0.0",
         "agent_digest": agent_digest,
-        "architecture": "x86_64",
+        "architecture": runtime_arch,
         "challenge": "workspace-create-start-e2e-capability",
         "reported_at": int(time.time()),
         "container": True,
         "non_root": True,
         "cgroup_v2": True,
-        "disk_hard_quota": True,
+        # Docker Desktop portable preview has no verified shared ext4 bind.
+        # Seed the genuine unsupported capability, never fake hard capacity.
+        "disk_hard_quota": os.environ.get("SM_E2E_PREVIEW_EXPECT_REFUSAL") != "1",
         "inode_quota": True,
         "io_limit": True,
         "network_namespace": True,
@@ -374,7 +381,7 @@ def main() -> None:
                 "maxLoginDevices": 3,
             },
         )
-        role, _ = Role.objects.get_or_create(
+        role, _ = PermissionGroup.objects.get_or_create(
             key="super_admin",
             defaults={
                 "name": "超级管理员(super_admin)",
@@ -383,7 +390,7 @@ def main() -> None:
                 "builtin": True,
             },
         )
-        UserRoleAssignment.objects.get_or_create(user=user, role=role)
+        UserGroupMembership.objects.get_or_create(user=user, group=role)
 
         UserResourcePool = PluginModelRegistry.get(
             "training-core", "UserResourcePool"
@@ -432,7 +439,7 @@ def main() -> None:
             name=f"create-start-e2e-{pool_id[:8]}",
             enabled=True,
             target_kind=RuntimePoolTargetKind.DEDICATED_HOSTS,
-            architectures=["x86_64"],
+            architectures=[runtime_arch],
             label_selector={"workspace": "enabled"},
             security_mode=RuntimeSecurityMode.TRUSTED_SINGLE_TENANT,
             storage_mode=RuntimeStorageMode.NODE_LOCAL,
@@ -450,7 +457,7 @@ def main() -> None:
             host_kind=RuntimeHostKind.DEDICATED,
             host_instance_id=host_instance_id,
             status=RuntimeHostStatus.READY,
-            architecture="x86_64",
+            architecture=runtime_arch,
             labels={"workspace": "enabled"},
             capabilities=capability,
             storage_modes=[RuntimeStorageMode.NODE_LOCAL],
@@ -489,7 +496,7 @@ def main() -> None:
             version=1,
             image_digest=image_digest,
             extension_digest="sha256:" + "c" * 64,
-            architectures_json=["x86_64"],
+            architectures_json=[runtime_arch],
             runtime_defaults_json=_runtime_defaults(
                 panel_origin=panel_origin,
                 panel_host=panel_host,

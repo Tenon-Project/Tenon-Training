@@ -133,7 +133,8 @@ def capability_report(
     return parse_runtime_host_capability(value).to_dict()
 
 
-def probe_system(*, data_root: Path) -> dict[str, bool]:
+def probe_system(*, data_root: Path, volume_backend: str | None = None,
+                 daemon_data_root: Path | None = None, agent_image: str | None = None) -> dict[str, bool]:
     if not data_root.is_absolute():
         raise ValueError("Runtime data root must be absolute")
     docker_ready = _command_succeeds(
@@ -141,6 +142,18 @@ def probe_system(*, data_root: Path) -> dict[str, bool]:
     )
     controllers = _read_text(Path("/sys/fs/cgroup/cgroup.controllers"))
     cgroup_v2 = bool(controllers)
+    backend = volume_backend or os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND", "named")
+    if backend not in {"named", "loop_ext4"}:
+        raise ValueError("Runtime volume backend is invalid")
+    hard_quota = False
+    if backend == "loop_ext4":
+        from .managed_volume_backend import verify_loop_backend
+        docker = shutil.which("docker")
+        if not docker:
+            raise ValueError("Runtime loop volume probe requires Docker")
+        verify_loop_backend(data_root=data_root, daemon_data_root=daemon_data_root or data_root,
+                            docker_executable=docker, agent_image=agent_image or os.environ.get("WORKSPACE_RUNTIME_AGENT_IMAGE", ""))
+        hard_quota = True
     return {
         "container": docker_ready,
         # The immutable, allowlisted Agent compiler always supplies a numeric
@@ -149,8 +162,8 @@ def probe_system(*, data_root: Path) -> dict[str, bool]:
         "cgroup_v2": cgroup_v2,
         # Docker named volumes deliberately support every local Linux filesystem.
         # They do not provide filesystem-level per-volume ENOSPC isolation.
-        "disk_hard_quota": False,
-        "inode_quota": False,
+        "disk_hard_quota": hard_quota,
+        "inode_quota": hard_quota,
         "io_limit": cgroup_v2 and "io" in controllers.split(),
         "network_namespace": docker_ready and Path("/proc/self/ns/net").exists(),
         "reverse_proxy": True,
@@ -241,6 +254,8 @@ def enroll_runtime_host(
     if expires_at.tzinfo is None or expires_at <= now:
         raise ValueError("Runtime Host enrollment is expired")
     architecture = enrollment["architecture"]
+    if os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND") == "loop_ext4" and tuple(enrollment["storage_modes"]) != ("node_local",):
+        raise ValueError("loop ext4 Runtime Host only supports node_local storage")
     if checks is None:
         actual_architecture = _ARCHITECTURE_ALIASES.get(platform.machine().lower())
         expected_architecture = _ARCHITECTURE_ALIASES.get(str(architecture).lower())

@@ -18,9 +18,11 @@ import type {
 
 interface Items<T> { items: T[] }
 interface TestResult { health: { version: string }; templates: CvatTemplateSummary[] }
-interface CreatedRun { id: string }
+interface CreatedRun { id: string; dataset_name?: string; requested_version?: string; status?: string }
+interface SubmittedRun { id: string; dataset_name: string; requested_version: string; status: string }
 
-const props = defineProps<{ projectId: string }>()
+const props = withDefaults(defineProps<{ projectId: string; embedded?: boolean }>(), { embedded: false })
+const emit = defineEmits<{ (event: 'submitted', run: SubmittedRun): void }>()
 const route = useRoute()
 const router = useRouter()
 const { apiCall, loading } = useCvatApi()
@@ -70,6 +72,9 @@ const canSubmit = computed(() => Boolean(
 ))
 const recordsUrl = computed(() =>
   `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/imports`,
+)
+const connectionsUrl = computed(() =>
+  `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/connections`,
 )
 const progressItems = computed(() => [
   {
@@ -253,6 +258,15 @@ async function submitImport() {
       version: form.version.trim(),
     }))
     if (generation === scope && response?.id) {
+      if (props.embedded) {
+        emit('submitted', {
+          id: response.id,
+          dataset_name: response.dataset_name || form.datasetName.trim(),
+          requested_version: response.requested_version || form.version.trim(),
+          status: response.status || 'queued',
+        })
+        return
+      }
       await router.push(
         `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/imports/${encodeURIComponent(response.id)}`,
       )
@@ -282,13 +296,21 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <v-container fluid class="cvat-wizard pa-0">
-    <header class="cvat-wizard-header mb-6">
+  <v-container fluid class="cvat-wizard pa-0" :class="{ 'cvat-wizard--embedded': props.embedded }">
+    <header v-if="!props.embedded" class="cvat-wizard-header mb-6">
       <div>
         <h1 class="text-h4 mb-0">{{ t('training_cvat.wizard.title', '从 CVAT 导入训练数据') }}</h1>
       </div>
       <v-btn variant="text" prepend-icon="mdi-history" :to="recordsUrl">{{ t('training_cvat.common.actions.viewRecords', '查看导入记录') }}</v-btn>
     </header>
+    <div v-else class="cvat-wizard__embedded-bar mb-3">
+      <v-btn variant="text" size="small" prepend-icon="mdi-cog-outline" :to="connectionsUrl">
+        {{ t('training_cvat.connectionStep.actions.manage', '管理连接') }}
+      </v-btn>
+      <v-btn variant="text" size="small" prepend-icon="mdi-history" :to="recordsUrl">
+        {{ t('training_cvat.common.actions.viewRecords', '查看导入记录') }}
+      </v-btn>
+    </div>
 
     <CvatImportProgress :current-step="step" :items="progressItems" />
 
@@ -350,6 +372,7 @@ onBeforeUnmount(() => {
       </v-card>
 
       <CvatImportSummaryCard
+        v-if="!props.embedded"
         :summary="reviewSummary"
         :connection="selectedConnection"
         :resource="selectedResource"
@@ -403,6 +426,14 @@ onBeforeUnmount(() => {
 .cvat-wizard__main-card,
 .cvat-wizard :deep(.v-card--variant-outlined) {
   background: rgb(var(--v-theme-surface));
+}
+
+.cvat-wizard--embedded {
+  width: 100%;
+}
+
+.cvat-wizard--embedded .cvat-wizard__content {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .cvat-wizard :deep(.v-btn__content) {

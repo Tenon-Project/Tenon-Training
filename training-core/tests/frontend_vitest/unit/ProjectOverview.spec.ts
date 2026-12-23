@@ -163,6 +163,25 @@ describe('ProjectOverview', () => {
     expect(wrapper.findAll('.project-overview__stat-value--desktop').map(item => item.text())).toEqual(['1', '1', '0', '3'])
   })
 
+  it('shows job experiment name from the job payload even when experiment list is only first page', () => {
+    const wrapper = mountOverview({
+      experiments: [{ id: 'exp-1', name: '图像分类', created_at: '2026-08-16T10:00:00Z' }],
+      experimentTotal: 12,
+      jobTotal: 1,
+      jobs: [{
+        id: 'job-1',
+        name: '训练任务 1',
+        experiment_id: 'exp-99',
+        experiment_name: '实验 99',
+        state: 'running',
+        submitted_at: '2026-08-16T10:01:00Z',
+      }],
+    })
+
+    expect(wrapper.find('.project-overview__design-card--job').text()).toContain('实验 99')
+    wrapper.unmount()
+  })
+
   it('does not invent job or dataset totals when their real read state is unavailable', () => {
     const wrapper = mountOverview({
       experimentTotal: 4,

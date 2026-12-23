@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import selectors
 import shutil
 import ssl
+import stat
 import subprocess
 import tempfile
 import time
@@ -68,6 +70,44 @@ def persist_failed_log(directory, settings, status):
         store(directory / "result.json", status)
     except Exception:
         pass
+
+
+def copy_wheelhouse(settings, context):
+    """Copy a bounded, operator-vetted offline wheel inventory only."""
+    if settings.get("pip_wheelhouse") is None:
+        return
+    source = Path(settings["pip_wheelhouse"])
+    expected = settings["pip_wheelhouse_hashes"]
+    if source.is_symlink() or not source.is_dir() or {entry.name for entry in source.iterdir()} != set(expected):
+        raise ValueError("Offline wheel inventory changed")
+    target = context / "wheels"
+    target.mkdir(mode=0o700)
+    total = 0
+    for name, digest in sorted(expected.items()):
+        path = source / name
+        destination = target / name
+        # Check the opened descriptor, not a pathname that could change
+        # between size validation and copying. Bound bytes even for mutation.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream, destination.open("xb") as output:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Offline wheel must be regular file")
+            size = info.st_size
+            total += size
+            if not 0 < size <= 2 * 1024**3 or total > 8 * 1024**3:
+                raise ValueError("Offline wheel inventory exceeds limit")
+            checksum = hashlib.sha256()
+            remaining = size
+            while remaining:
+                chunk = stream.read(min(remaining, 1024**2))
+                if not chunk:
+                    raise ValueError("Offline wheel truncated")
+                output.write(chunk)
+                checksum.update(chunk)
+                remaining -= len(chunk)
+            if stream.read(1) or checksum.hexdigest() != digest:
+                raise ValueError("Offline wheel digest mismatch")
 
 
 def run_build(*args, cwd, timeout, log):
@@ -159,10 +199,13 @@ def build(directory, settings):
             shutil.copyfile(ASSETS / "entrypoint.sh", root / "entrypoint.sh")
             shutil.copyfile(ASSETS / "run_startup.py", root / "run_startup.py")
             (root / "recipe.json").write_bytes(canonical(recipe))
+            if any(package["kind"] == "pip" for package in recipe["packages"]):
+                copy_wheelhouse(settings, root)
             phase("build")
             run_build("docker", "buildx", "build", "--builder", settings["builders"][arch],
                 "--build-arg", "WORKSPACE_BASE=" + base, "--platform", PLATFORMS[arch],
-                "--provenance=false", "--progress", "plain", "--metadata-file", str(directory / "metadata.json"),
+                "--network", settings.get("build_network", "default"), "--provenance=false",
+                "--progress", "plain", "--metadata-file", str(directory / "metadata.json"),
                 "--push", "-t", name, ".", cwd=tmp, timeout=5400,
                 log=lambda line: record_event(directory, status, line))
         digest = json.loads((directory / "metadata.json").read_bytes())["containerimage.digest"]

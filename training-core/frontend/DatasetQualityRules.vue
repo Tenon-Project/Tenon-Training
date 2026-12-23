@@ -146,6 +146,9 @@
         <template #[`item.passed`]="{ value }">
           <v-icon :icon="value ? 'mdi-check-circle' : 'mdi-alert-circle'" :color="value ? 'success' : 'error'" size="18" />
         </template>
+        <template #[`item.checked_at`]="{ item }">
+          <span class="text-caption text-medium-emphasis">{{ formatDateTime(item.checked_at) }}</span>
+        </template>
       </v-data-table>
     </section>
 
@@ -210,6 +213,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { formatDateTime } from './composables/useFormatting.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 

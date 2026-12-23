@@ -40,7 +40,7 @@ _DEFAULT_FIELDS = frozenset({
     "uid", "gid", "io", "network", "container_port", "image_pull_policy",
     "panel_public_url",
 })
-_OPTIONAL_FIELDS = frozenset({"panel_ca_secret_ref"})
+_OPTIONAL_FIELDS = frozenset({"panel_ca_secret_ref", "git_ssh_broker"})
 _IO_FIELDS = frozenset({"read_bps", "write_bps", "read_iops", "write_iops"})
 _NETWORK_FIELDS = frozenset({
     "egress_bps", "max_connections", "dns_policy", "allowed_hosts",
@@ -63,6 +63,8 @@ def validate_runtime_defaults(value: object) -> dict[str, object]:
     ):
         raise WorkspaceProtocolError("Workspace Runtime template defaults are invalid")
     defaults = dict(value)
+    if "git_ssh_broker" in defaults and type(defaults["git_ssh_broker"]) is not bool:
+        raise WorkspaceProtocolError("Workspace Runtime template Git SSH broker flag is invalid")
     for field in (
         "cpu_weight", "pids_max", "nofile_max", "inodes_logical_limit",
         "single_file_bytes", "tmpfs_bytes", "uid", "gid", "container_port",

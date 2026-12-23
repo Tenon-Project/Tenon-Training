@@ -1,8 +1,16 @@
+export type EnvPresetRuntimeStatus =
+  | 'available'
+  | 'building'
+  | 'failed'
+  | 'not_built'
+  | 'archived'
+
 export interface EnvPresetListItem {
   id: string
   project_id: string
   name: string
   archived: boolean
+  status?: EnvPresetRuntimeStatus | null
   kind?: string | null
   latest_version?: number | null
   latest_version_at?: string | null

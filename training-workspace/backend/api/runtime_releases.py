@@ -19,6 +19,7 @@ _TRANSITION_FIELDS = {
     "rollback_target_id",
     "block_reason",
 }
+_TRANSITION_OPTIONAL_FIELDS = {"workspace_ids"}
 
 
 def _require_system_admin(request: HttpRequest):
@@ -102,9 +103,11 @@ def transition_runtime_release(request: HttpRequest, template_id) -> JsonRespons
         actor = _require_system_admin(request)
         body = H.parse_body(
             request,
-            allowed=_TRANSITION_FIELDS,
+            allowed=_TRANSITION_FIELDS | _TRANSITION_OPTIONAL_FIELDS,
             required=_TRANSITION_FIELDS,
         )
+        if "workspace_ids" in body and type(body["workspace_ids"]) is not list:
+            raise WorkspaceValidationError("workspace_ids must be an array")
         result = H.image_rollout_service().transition(
             actor,
             template_id=str(template_id),
@@ -112,6 +115,7 @@ def transition_runtime_release(request: HttpRequest, template_id) -> JsonRespons
             canary_percent=body["canary_percent"],
             rollback_target_id=body["rollback_target_id"],
             block_reason=body["block_reason"],
+            **({"workspace_ids": body["workspace_ids"]} if "workspace_ids" in body else {}),
         )
         action = (
             "training.workspace.template.blocked"
@@ -127,6 +131,7 @@ def transition_runtime_release(request: HttpRequest, template_id) -> JsonRespons
                 "canary_percent": body["canary_percent"],
                 "rollback_target_id": body["rollback_target_id"],
                 "block_reason": body["block_reason"],
+                **({"workspace_ids": body["workspace_ids"]} if "workspace_ids" in body else {}),
             },
         )
         return H.success(result)

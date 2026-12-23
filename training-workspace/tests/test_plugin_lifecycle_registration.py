@@ -106,6 +106,8 @@ def test_plugin_registers_bounded_maintenance_workers_and_runtime_event_handler(
     ]
     registered = dict(handlers)
     extra_handlers = {
+        'training_workspace.environment', 'training_workspace.environment_legacy',
+        'training_workspace.environment_preview',
         'training_workspace.scm_membership', 'training_workspace.scm_project_membership',
         'training_workspace.scm_membership_reconcile', 'training_workspace.capability_cleanup',
         'training_workspace.capability_orphan_cleanup', 'training_workspace.runtime_start_cleanup',
@@ -446,6 +448,8 @@ def test_operation_worker_routes_start_and_stop_to_runtime_control_service(monke
     runtime_host = SimpleNamespace(
         list_pools=object(),
         resolve_runtime_lease=object(),
+        resolve_runtime_placement=object(),
+        choose_runtime_target=object(),
         resolve_runtime_absence=object(),
         cancel_runtime_start=object(),
         prepare_runtime=object(),
@@ -525,6 +529,8 @@ def test_operation_worker_audits_forced_stop_unsaved_risk(monkeypatch):
     runtime_host = SimpleNamespace(
         list_pools=object(),
         resolve_runtime_lease=object(),
+        resolve_runtime_placement=object(),
+        choose_runtime_target=object(),
         resolve_runtime_absence=object(),
         cancel_runtime_start=object(),
         prepare_runtime=object(),

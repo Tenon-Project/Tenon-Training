@@ -171,6 +171,16 @@ class DatasetRepository:
         ))
         return int(page.total or 0)
 
+    def active_page(self, project_id: str, *, page: int, page_size: int) -> DatasetRecordPage:
+        result = self.data.repository('Dataset').list(DataQuery(
+            filters=(DataFilter('project_id', 'eq', project_id), DataFilter('archived', 'eq', False)),
+            ordering=(DataSort('name'), DataSort('id')),
+            page=page, page_size=page_size, select=FIELDS['Dataset'],
+        ))
+        return DatasetRecordPage(
+            tuple(DatasetRecord.from_dto('Dataset', row) for row in result.records), result.total,
+        )
+
     def version_page(self, dataset_id: str, *, page: int, page_size: int) -> DatasetRecordPage:
         result = self.data.repository('DatasetVersion').list(DataQuery(
             filters=(DataFilter('dataset_id', 'eq', dataset_id),),

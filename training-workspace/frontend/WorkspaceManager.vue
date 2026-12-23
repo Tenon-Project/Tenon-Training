@@ -21,7 +21,7 @@ import { useWorkspaceManagerNavigation, WORKSPACE_SESSION_STATES as STATE_VALUES
 import { sameWorkspaceUuid } from './composables/workspaceUuid.ts'
 import { useWorkspaceOperationPresentation } from './composables/useWorkspaceOperationPresentation.ts'
 import { useWorkspaceSessionPresentation } from './composables/useWorkspaceSessionPresentation.ts'
-import { isStoppable } from './composables/workspaceSessionCapabilities.ts'
+import { isStoppable, canEditPolicy, canResizeWorkspace } from './composables/workspaceSessionCapabilities.ts'
 import { parseWorkspaceCatalog } from './composables/workspaceSessionDetailParsers.ts'
 
 
@@ -94,6 +94,8 @@ const { policyName, templateName, ownerName, ownerEmail, latestActivity, formatT
   formatDuration, stateLabel, stateColor } = presentation
 function handleSessionAction(action: WorkspaceSessionAction, workspace: SessionRow) {
   if (['start', 'stop', 'policy', 'resize', 'delete'].includes(action) && !canWrite.value) return
+  const current = rows.value.find(row => sameWorkspaceUuid(row.id, workspace.id)) || workspace
+  if ((action === 'policy' && !canEditPolicy(current)) || (action === 'resize' && !canResizeWorkspace(current))) return
   switch (action) {
     case 'diagnostics': showDiagnostics(workspace); break
     case 'start': void startWorkspace(workspace); break
@@ -357,13 +359,14 @@ async function confirmDeleteWorkspace() {
 }
 
 function openResize(workspace: SessionRow) {
+  if (!canWrite.value || !canResizeWorkspace(workspace)) return
   resizeWorkspace.value = workspace
   resizeDialog.value = true
 }
 
 async function submitResize(value: { diskBytes: number; diskInodes: number; reason: string }) {
   const workspace = resizeWorkspace.value
-  if (!workspace) return
+  if (!workspace || !canWrite.value || !canResizeWorkspace(rows.value.find(row => sameWorkspaceUuid(row.id, workspace.id)) || workspace)) return
   resizing.value = true
   try {
     await apiCall<OperationResult>(client => client.post(
@@ -385,6 +388,7 @@ async function submitResize(value: { diskBytes: number; diskInodes: number; reas
 }
 
 function openPolicy(workspace: SessionRow) {
+  if (!canWrite.value || !canEditPolicy(workspace)) return
   policyError.value = ''
   policyWorkspace.value = workspace
   policyDialog.value = true
@@ -392,7 +396,7 @@ function openPolicy(workspace: SessionRow) {
 
 async function submitPolicy(value: WorkspacePolicySubmit) {
   const workspace = policyWorkspace.value
-  if (!workspace || !canWrite.value || policySubmitting.value) return
+  if (!workspace || !canWrite.value || policySubmitting.value || !canEditPolicy(rows.value.find(row => sameWorkspaceUuid(row.id, workspace.id)) || workspace)) return
   policySubmitting.value = true
   policyError.value = ''
   try {

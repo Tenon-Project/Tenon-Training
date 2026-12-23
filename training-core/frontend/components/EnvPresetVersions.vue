@@ -14,10 +14,8 @@
           <div class="env-preset-versions__title-row">
             <v-icon :icon="preset.archived ? 'mdi-archive-outline' : 'mdi-package-variant'" />
             <h3>{{ preset.name || emptyText }}</h3>
-            <v-chip size="small" :color="preset.archived ? 'grey' : 'success'" variant="tonal">
-              {{ preset.archived
-                ? t('training_core.envPresetList.status.archived', '已归档')
-                : t('training_core.envPresetList.status.available', '可用') }}
+            <v-chip size="small" :color="presetStatusColor" variant="tonal" data-test="env-preset-status-chip">
+              {{ presetStatusLabel }}
             </v-chip>
           </div>
         </div>
@@ -92,8 +90,8 @@
 
         <article v-if="selectedVersion" class="env-preset-versions__detail">
           <header class="env-preset-versions__detail-header">
-            <div>
-              <div class="d-flex align-center ga-2 flex-wrap">
+            <div class="env-preset-versions__detail-top">
+              <div class="d-flex align-center ga-2 flex-wrap env-preset-versions__detail-title">
                 <h4>{{ versionLabel(selectedVersion) }}</h4>
                 <v-chip size="small" :color="selectedVersion.kind === 'docker' ? 'primary' : 'amber-darken-2'" variant="tonal">
                   <v-icon start size="x-small">{{ selectedVersion.kind === 'docker' ? 'mdi-docker' : 'mdi-language-python' }}</v-icon>
@@ -109,23 +107,25 @@
                   <v-icon start size="x-small">{{ wheelhouseIcon(selectedVersion.wheelhouse?.status) }}</v-icon>
                   {{ wheelhouseText(selectedVersion.wheelhouse?.status) }}
                 </v-chip>
-                <v-btn
-                  v-if="selectedVersion.kind === 'venv' && hasWheelhouse(selectedVersion)"
-                  size="small"
-                  variant="text"
-                  prepend-icon="mdi-console-line"
-                  data-test="env-preset-wheelhouse-log"
-                  @click="openBuildLog(selectedVersion)"
-                >
-                  {{ t('training_core.envPresetVersions.actions.viewBuildLog', '构建日志') }}
-                </v-btn>
               </div>
+              <EnvPresetVersionActions class="flex-shrink-0" :can-write="canWrite" :can-delete="canDelete"
+                :can-build="selectedVersion.kind === 'venv'" :build-disabled="!canBuild(selectedVersion)" :busy="busy"
+                :can-view-log="selectedVersion.kind === 'venv' && hasWheelhouse(selectedVersion)"
+                @delete="onDelete(selectedVersion)" @copy="copySelectedVersion" @build="onBuildWheelhouse(selectedVersion)"
+                @view-log="openBuildLog(selectedVersion)" />
             </div>
-            <EnvPresetVersionActions :can-write="canWrite" :can-delete="canDelete"
-              :can-build="selectedVersion.kind === 'venv'" :build-disabled="!canBuild(selectedVersion)" :busy="busy"
-              :can-view-log="selectedVersion.kind === 'venv' && hasWheelhouse(selectedVersion)"
-              @delete="onDelete(selectedVersion)" @copy="copySelectedVersion" @build="onBuildWheelhouse(selectedVersion)"
-              @view-log="openBuildLog(selectedVersion)" />
+            <v-btn
+              v-if="selectedVersion.kind === 'venv' && hasWheelhouse(selectedVersion)"
+              size="small"
+              variant="text"
+              density="compact"
+              class="env-preset-versions__build-log-btn"
+              prepend-icon="mdi-console-line"
+              data-test="env-preset-wheelhouse-log"
+              @click="openBuildLog(selectedVersion)"
+            >
+              {{ t('training_core.envPresetVersions.actions.viewBuildLog', '构建日志') }}
+            </v-btn>
           </header>
 
           <h5 class="env-preset-versions__basic-info-title">
@@ -189,7 +189,18 @@
 
           <div v-if="requirementsSummary" class="env-preset-versions__requirements">
             <p class="text-subtitle-2 mb-1">{{ t('training_core.envPresetVersions.fields.requirements', '依赖') }}</p>
-            <p class="text-body-2 text-medium-emphasis mb-0">{{ requirementsSummary }}</p>
+            <p class="text-body-2 text-medium-emphasis mb-2">{{ requirementsSummary }}</p>
+            <ul
+              v-if="requirementLines.length"
+              class="env-preset-versions__requirements-list"
+              data-test="env-preset-requirements-list"
+            >
+              <li
+                v-for="(line, index) in requirementLines"
+                :key="`${index}-${line}`"
+                class="env-preset-versions__requirement-line"
+              >{{ line }}</li>
+            </ul>
           </div>
 
           <footer v-if="canWrite" class="env-preset-versions__actions">
@@ -274,6 +285,23 @@ const { versions, selectedVersionId, selectedVersion, loading, loadError, busy, 
 const versionNavigation = props.linkSelection ? useEnvPresetVersionNavigation({ items: versions, selectedId: selectedVersionId, loading, failed: loadError,
   projectId: toRef(props, 'projectId'), presetId: computed(() => props.preset?.id ?? ''), page }) : null
 const versionUnavailable = versionNavigation?.unavailable ?? ref(false)
+
+const presetStatusLabel = computed(() => {
+  const status = props.preset?.status
+  if (status === 'building') return t('training_core.envPresetList.status.building', '构建中')
+  if (status === 'failed') return t('training_core.envPresetList.status.failed', '构建失败')
+  if (status === 'not_built') return t('training_core.envPresetList.status.notBuilt', '未构建')
+  if (status === 'archived' || props.preset?.archived) return t('training_core.envPresetList.status.archived', '已归档')
+  return t('training_core.envPresetList.status.available', '可用')
+})
+
+const presetStatusColor = computed(() => {
+  const status = props.preset?.status
+  if (status === 'building') return 'info'
+  if (status === 'failed') return 'error'
+  if (status === 'not_built' || status === 'archived' || props.preset?.archived) return 'grey'
+  return 'success'
+})
 function selectVersion(row: EnvPresetVersionItem): void {
   if (versionNavigation) void versionNavigation.select(row)
   else selectedVersionId.value = row.id
@@ -348,11 +376,15 @@ const imageDigest = computed(() => {
   return readSpecString(spec, 'image_digest') || readSpecString(spec, 'docker_image_digest')
 })
 
-const requirementsSummary = computed(() => {
+const requirementLines = computed(() => {
   const text = readSpecString(asSpecRecord(selectedVersion.value?.spec_json), 'requirements_text')
-  if (!text) return ''
-  const count = text.split(/\r?\n/).filter((line) => line.trim()).length
-  return t('training_core.envPresetVersions.requirementsSummary', '已配置 {count} 条 requirements.txt 依赖', { count })
+  if (!text) return []
+  return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+})
+
+const requirementsSummary = computed(() => {
+  if (!requirementLines.value.length) return ''
+  return t('training_core.envPresetVersions.requirementsSummary', '已配置 {count} 条 requirements.txt 依赖', { count: requirementLines.value.length })
 })
 
 function publishVersion(): void {
@@ -507,6 +539,28 @@ function formatTime(value: string | null | undefined): string {
   gap: 12px;
 }
 
+.env-preset-versions__detail-header {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.env-preset-versions__detail-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.env-preset-versions__detail-title {
+  min-width: 0;
+}
+
+.env-preset-versions__build-log-btn {
+  padding-inline: 4px;
+}
+
 .env-preset-versions__header {
   margin-bottom: 16px;
 }
@@ -528,7 +582,7 @@ function formatTime(value: string | null | undefined): string {
   flex-direction: column;
   gap: 10px;
   padding: 24px;
-  border: 1px dashed rgba(var(--v-border-color), 0.52);
+  border: 1px dashed rgba(var(--v-border-color), 0.24);
   border-radius: var(--sm-radius, 8px);
   text-align: center;
 }
@@ -555,7 +609,7 @@ function formatTime(value: string | null | undefined): string {
   align-self: start;
   gap: 4px;
   padding-right: 12px;
-  border-right: 1px solid rgba(var(--v-border-color), 0.56);
+  border-right: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
 }
 
 .env-preset-versions__version-button {
@@ -615,7 +669,7 @@ function formatTime(value: string | null | undefined): string {
 .env-preset-versions__info-block {
   min-width: 0;
   padding: 14px;
-  border: 1px solid rgba(var(--v-border-color), 0.56);
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
   border-radius: 8px;
   background: rgb(var(--v-theme-surface-variant));
 }
@@ -681,8 +735,29 @@ function formatTime(value: string | null | undefined): string {
 }
 
 .env-preset-versions__requirements {
+  margin-top: 20px;
   padding-top: 16px;
-  border-top: 1px solid rgba(var(--v-border-color), 0.56);
+  border-top: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+}
+
+.env-preset-versions__requirements-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  border-radius: 8px;
+  background: rgba(var(--v-theme-surface-variant), 0.68);
+}
+
+.env-preset-versions__requirement-line {
+  padding: 2px 0;
+  color: rgb(var(--v-theme-on-surface));
+  font-family: 'JetBrains Mono', 'Menlo', monospace;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .env-preset-versions__actions {
@@ -709,7 +784,7 @@ function formatTime(value: string | null | undefined): string {
     padding: 0 0 12px;
     margin-bottom: 16px;
     border-right: 0;
-    border-bottom: 1px solid rgba(var(--v-border-color), 0.56);
+    border-bottom: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
   }
 
   .env-preset-versions__version-nav > p {

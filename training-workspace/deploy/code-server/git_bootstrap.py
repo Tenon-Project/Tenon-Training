@@ -32,6 +32,7 @@ class GitBootstrapConfig:
     branch: str
     checkout_commit: str = ""
     mirror: Path | None = None
+    defer_lfs: bool = False
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -110,18 +111,28 @@ def _validate_config(environ: dict[str, str]) -> GitBootstrapConfig | None:
         branch=branch,
         checkout_commit=checkout_commit.lower(),
         mirror=mirror,
+        defer_lfs=environ.get("SM_WORKSPACE_GIT_SSH_BROKER") == "1",
     )
 
 
 def _run(config: GitBootstrapConfig, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     try:
+        prefix = (_GIT, "-C", str(config.root))
+        options = {}
+        if config.defer_lfs:
+            # Startup has only the bound repository read key and a bounded
+            # health deadline. Do not download potentially huge LFS objects
+            # or recurse into submodules before the runtime lease is active.
+            prefix += ("-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false")
+            options["env"] = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"}
         return subprocess.run(
-            (_GIT, "-C", str(config.root), *args),
+            (*prefix, *args),
             check=check,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=_COMMAND_TIMEOUT_SECONDS,
+            **options,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise GitBootstrapError("Workspace Git command did not complete") from error
@@ -192,11 +203,22 @@ def bootstrap(config: GitBootstrapConfig) -> None:
         _run(config, "init", "-b", config.branch)
     _configure_mirror_alternate(config)
 
-    remote = _run(config, "remote", "get-url", "origin", check=False)
-    if remote.returncode != 0:
+    remotes = set(_run(config, "remote").stdout.splitlines())
+    if "origin" in remotes:
+        fetch_urls = _run(config, "remote", "get-url", "--all", "origin").stdout.splitlines()
+        push_urls = _run(config, "remote", "get-url", "--push", "--all", "origin").stdout.splitlines()
+        if fetch_urls != [config.remote] or push_urls != [config.remote]:
+            backup = "origin-previous"
+            index = 1
+            while backup in remotes:
+                index += 1
+                backup = f"origin-previous-{index}"
+            _run(config, "remote", "rename", "origin", backup)
+            remotes.remove("origin")
+    if "origin" not in remotes:
         _run(config, "remote", "add", "origin", config.remote)
-    elif remote.stdout.strip() != config.remote:
-        raise GitBootstrapError("Workspace Git origin differs from the bound repository")
+    _run(config, "config", "--local", "remote.pushDefault", "origin")
+    _run(config, "config", "--local", f"branch.{config.branch}.pushRemote", "origin")
     _run(config, "config", "--local", f"branch.{config.branch}.remote", "origin")
     _run(config, "config", "--local", f"branch.{config.branch}.merge", f"refs/heads/{config.branch}")
 

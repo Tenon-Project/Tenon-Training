@@ -194,17 +194,18 @@ def _resolve_data_plane_modes(
     use_stopped_inventory = (
         environment.get("WORKSPACE_RUNTIME_STOPPED_INVENTORY_E2E") == "1"
     )
-    if sum((use_codex_browser, use_failure_recovery, use_stopped_inventory)) > 1:
+    use_preview = environment.get("WORKSPACE_RUNTIME_PREVIEW_E2E") == "1"
+    if sum((use_codex_browser, use_failure_recovery, use_stopped_inventory, use_preview)) > 1:
         raise ValueError(
             "Codex browser, failure-recovery and stopped-inventory modes "
             "cannot be combined"
         )
     if use_codex_browser and not use_panel_create_start:
         raise ValueError("Codex browser E2E requires the full Panel create/start path")
-    if use_panel_create_start and not (use_codex_browser or use_stopped_inventory):
+    if use_panel_create_start and not (use_codex_browser or use_stopped_inventory or use_preview):
         raise ValueError("full Panel UI E2E requires the Codex in-app Browser")
     return (
-        use_panel_create_start or use_failure_recovery or use_stopped_inventory,
+        use_panel_create_start or use_failure_recovery or use_stopped_inventory or use_preview,
         use_codex_browser,
         use_failure_recovery,
         use_stopped_inventory,
@@ -1125,6 +1126,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
     if image_only_value not in {"", "0", "1"}:
         pytest.fail("WORKSPACE_RUNTIME_IMAGE_ONLY_E2E must be 0 or 1")
     use_image_only = image_only_value == "1"
+    use_preview = os.environ.get("WORKSPACE_RUNTIME_PREVIEW_E2E") == "1"
     try:
         scm_provider_id = (
             _resolve_scm_provider_id(os.environ) if use_panel_create_start else ""
@@ -1238,7 +1240,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
     try:
         public_scheme, public_host = _resolve_browser_endpoint(
             os.environ,
-            use_codex_browser=use_stable_public_entry,
+            use_codex_browser=use_stable_public_entry or use_preview,
             suffix=suffix,
         )
     except (RuntimeError, ValueError) as error:
@@ -1246,7 +1248,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
     try:
         workspace_base_host = _resolve_workspace_browser_base_host(
             os.environ,
-            use_codex_browser=use_stable_public_entry,
+            use_codex_browser=use_stable_public_entry or use_preview,
             suffix=suffix,
         )
     except (RuntimeError, ValueError) as error:
@@ -1257,7 +1259,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
     # 解析，仅通过测试内 host-gateway 映射 + nginx stream 到达本机 Gitea
     # （HTTP/Gitea UI 仍走 localhost:80，不受影响）。
     gitea_ssh_domain = "git.workspace-e2e.test"
-    if use_stable_public_entry:
+    if use_stable_public_entry and not use_preview:
         configured_public_port = str(
             os.environ.get("WORKSPACE_RUNTIME_BROWSER_PUBLIC_PORT") or "80"
         ).strip()
@@ -1282,7 +1284,7 @@ def test_real_gateway_agent_code_server_ticket_data_plane(tmp_path):
         )
     default_port = 443 if public_scheme == "https" else 80
     public_netloc = (
-        public_host if public_port == default_port else f"{public_host}:{public_port}"
+        public_host if use_preview or public_port == default_port else f"{public_host}:{public_port}"
     )
     public_origin = f"{public_scheme}://{public_netloc}"
     workspace_base_origin = public_origin
@@ -2034,7 +2036,7 @@ http {{
             "--mount",
             f"type=bind,src={nginx_access_log},dst=/var/log/nginx/e2e-access.log",
         ]
-        if public_scheme == "http":
+        if public_scheme == "http" and not use_preview:
             nginx_arguments.extend(
                 (
                     "-p",
@@ -2196,7 +2198,7 @@ stream {
                 raise RuntimeError("training-core E2E venv cache is invalid")
             shutil.copytree(
                 training_core_venv_cache,
-                panel_training_core_root / "venv",
+                panel_data / "plugin-venvs" / "training-core",
                 symlinks=True,
             )
             cached_venv_ready = _docker_succeeds(
@@ -2204,22 +2206,27 @@ stream {
                 "--rm",
                 "--mount",
                 (
-                    f"type=bind,src={panel_training_core_root},"
-                    "dst=/app/plugins/training-core,readonly"
+                    f"type=bind,src={panel_data},dst=/app/data,readonly"
                 ),
                 PANEL_IMAGE,
                 "sh",
                 "-ec",
                 (
-                    "/app/plugins/training-core/venv/bin/python -m pip --version"
+                    "/app/data/plugin-venvs/training-core/bin/python -m pip --version"
                 ),
             )
             if not cached_venv_ready:
-                shutil.rmtree(panel_training_core_root / "venv")
+                shutil.rmtree(panel_data / "plugin-venvs" / "training-core")
                 print(
                     "training-core E2E venv cache is incompatible with the Panel image; "
                     "creating a fresh container venv"
                 )
+        if use_preview and cached_venv_ready:
+            # The isolated Panel's built-in auth adapter also has an installed
+            # dependency cache when supplied by the local fixture preparation.
+            auth_cache = training_core_venv_cache.parent / "2fa-totp"
+            if (auth_cache / "pyvenv.cfg").is_file():
+                shutil.copytree(auth_cache, panel_data / "plugin-venvs" / "2fa-totp", symlinks=True)
         if not cached_venv_ready:
             _docker(
                 "run",
@@ -2229,14 +2236,20 @@ stream {
                 "--mount",
                 (
                     f"type=bind,src={panel_training_core_root},"
-                    "dst=/app/plugins/training-core"
+                    "dst=/app/src/plugins/training/training-core"
                 ),
+                "--mount",
+                f"type=bind,src={panel_data},dst=/app/data",
+                "-e", "DJANGO_SETTINGS_MODULE=Tenon.settings",
+                "-e", "DEBUG=True",
+                "-e", "SKIP_READY_DB_ACCESS=1",
+                "-e", "PLUGIN_VENV_ROOT=/app/data/plugin-venvs",
                 PANEL_IMAGE,
                 "python",
                 "-c",
                 (
-                    "from apps.plugin.core.venv_manager import plugin_venv_manager as v; "
-                    "p='/app/plugins/training-core'; "
+                    "from src.apps.plugin.core.venv_manager import plugin_venv_manager as v; "
+                    "p='/app/src/plugins/training/training-core'; "
                     "ok,msg=v.create_venv(p); "
                     "assert ok, msg; "
                     "ok,msg=v.install_requirements(p); "
@@ -2346,8 +2359,9 @@ stream {
                 if agent_execution_mode == "portable"
                 else ("python", "-m", "workspace_runtime_agent.main")
             )
-            if agent_execution_mode == "production":
-                # Match the production Compose Agent's cgroup/PID visibility.
+            if agent_execution_mode == "production" or use_preview:
+                # Current startup gates require the production Compose
+                # Agent's cgroup/PID visibility even in portable preview mode.
                 # This is scoped to the disposable E2E Agent only; it is needed
                 # for the real memory.high controller to resolve child Runtime
                 # cgroups on Docker Desktop's Linux VM.
@@ -2496,7 +2510,7 @@ stream {
             "-e",
             "DJANGO_SETTINGS_MODULE=workspace_panel_settings",
             "-e",
-            ("PYTHONPATH=/app/plugins/training-workspace/tests/e2e:/app"),
+            ("PYTHONPATH=/app/src/plugins/training/training-workspace/tests/e2e:/app"),
             "-e",
             "DEBUG=True",
             "-e",
@@ -2589,7 +2603,13 @@ stream {
                 "-e",
                 f"SM_E2E_PANEL_HOST={public_host}",
                 "-e",
-                f"SM_E2E_PANEL_PORT={public_port}",
+                f"SM_E2E_PANEL_PORT={default_port if use_preview else public_port}",
+                "-e",
+                f"SM_E2E_PREVIEW_ONLY={1 if use_preview else 0}",
+                "-e",
+                f"SM_E2E_PREVIEW_EXPECT_REFUSAL={1 if use_preview and agent_execution_mode == 'portable' else 0}",
+                "-e",
+                f"SM_E2E_RUNTIME_ARCH={image_value['Architecture'] if use_preview else 'x86_64'}",
                 "-e",
                 f"SM_E2E_GITEA_SERVICE_TOKEN={gitea_service_token}",
                 "-e",
@@ -2626,7 +2646,7 @@ stream {
             "--mount",
             (
                 f"type=bind,src={panel_training_core_root},"
-                "dst=/app/plugins/training-core"
+                "dst=/app/src/plugins/training/training-core"
             ),
             "--mount",
             (
@@ -2769,7 +2789,7 @@ stream {
                 "-c",
                 (
                     "import django,json; django.setup(); "
-                    "from apps.setting.models import Settings; "
+                    "from src.apps.setting.models import Settings; "
                     f"keys={settings_keys!r}; "
                     "print(json.dumps(dict(Settings.objects.filter("
                     "key__in=keys).values_list('key','value'))))"
@@ -2854,6 +2874,20 @@ stream {
             if len(panel_access_token.split(".")) != 3:
                 raise RuntimeError("Panel login did not return an access JWT")
             authorization = {"Authorization": f"Bearer {panel_access_token}"}
+            if use_preview:
+                # This API-only fixture uses the actual local image, metadata
+                # seeded as trusted *test* artifact, and real host/gateway/agent.
+                from .preview_acceptance import accept_preview
+                accept_preview(
+                    panel=panel, worker=worker, public_port=public_port,
+                    public_netloc=public_netloc, public_scheme=public_scheme,
+                    data_port=data_port, template_id=template_id,
+                    authorization=authorization, docker=_docker,
+                    public_json=_public_json, wait_until=_wait_until,
+                    cleanup_ids=inventory_workspace_ids, image_digest=image_digest,
+                    expect_hard_refusal=agent_execution_mode == "portable",
+                )
+                return
             api_prefix = f"/api/plugins/training-workspace/projects/{project_id}"
             inference_api_prefix = "/api/plugins/training-workspace/inference"
             # 由管理员通过真实 Panel API 配置公司的统一模型目录与平台密钥
@@ -4595,6 +4629,11 @@ stream {
                 )
             except Exception:
                 pass
+        # Do not report failed integration as a successful pytest result.
+        raise
+    finally:
+        if agent_container is not None:
+            _docker("rm", "-f", agent_container, check=False)
         cleanup_workspace_ids = list(inventory_workspace_ids)
         if workspace_id is not None and workspace_id not in cleanup_workspace_ids:
             cleanup_workspace_ids.append(workspace_id)
@@ -4614,8 +4653,6 @@ stream {
                 check=False,
             )
             _remove_test_workspace_volumes(cleanup_workspace_id)
-        if agent_container is not None:
-            _docker("rm", "-f", agent_container, check=False)
         if gitea_ssh_proxy_started:
             _docker("rm", "-f", gitea_ssh_proxy, check=False)
         _docker("rm", "-f", nginx, check=False)

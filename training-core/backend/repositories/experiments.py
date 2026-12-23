@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import Mapping
@@ -10,14 +10,19 @@ from typing import Mapping
 from src.plugin_sdk.data import (
     CreateRecord,
     DataFilter,
+    DataPredicate,
     DataQuery,
     DataSort,
+    NamedQueryRequest,
+    PageDTO,
     RecordDTO,
     RecordKey,
 )
 
 from ..exceptions import Conflict, NotFound
+from ..models import JobState
 from ..repro_bundle import public_repro_bundle
+from ..uuid_identifiers import canonical_uuid_text
 
 
 _EXPERIMENT_FIELDS = (
@@ -93,6 +98,7 @@ class ExperimentPage:
     total: int
     page: int
     page_size: int
+    running_job_counts: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +213,26 @@ class ExperimentRepository:
         value = target.get(key=RecordKey(experiment_id), select=_EXPERIMENT_FIELDS)
         return None if value is None else self._experiment(value)
 
+    def get_many(self, experiment_ids: tuple[str, ...]) -> dict[str, ExperimentRecord]:
+        """按标识符批量读取实验记录；单次不超过 200 条并按规范 UUID 归一。"""
+        normalized = tuple(dict.fromkeys(
+            canonical_uuid_text(str(item).strip())
+            for item in experiment_ids if str(item).strip()
+        ))
+        if not normalized:
+            return {}
+        if len(normalized) > 200:
+            raise ValueError("Experiment 批量读取不得超过 200 条")
+        result = self.__data.repository("Experiment").list(DataQuery(
+            filters=(DataFilter("id", "in", normalized),),
+            page_size=len(normalized),
+            select=_EXPERIMENT_FIELDS,
+        ))
+        return {
+            canonical_uuid_text(str(item.key.id)): self._experiment(item)
+            for item in result.records
+        }
+
     def list_for_project(self, project_id: str, *, page: int, page_size: int, sort_by: str = 'created_at', descending: bool = True) -> ExperimentPage:
         result = self.__data.repository("Experiment").list(DataQuery(
             filters=(DataFilter("project_id", "eq", project_id),),
@@ -217,6 +243,36 @@ class ExperimentRepository:
             records=tuple(self._experiment(item) for item in result.records),
             total=result.total, page=result.page, page_size=result.page_size,
         )
+
+    def running_job_counts_by_experiment(
+        self, project_id: str, experiment_ids: tuple[str, ...],
+    ) -> dict[str, int]:
+        """按实验聚合未归档的运行中任务数量，供列表状态列使用。"""
+        normalized = tuple(dict.fromkeys(
+            canonical_uuid_text(str(item).strip())
+            for item in experiment_ids if str(item).strip()
+        ))
+        if not normalized:
+            return {}
+        response = self.__data.repository("TrainingJob").query_named(NamedQueryRequest(
+            name="experiment_list_running_job_count_by_experiment",
+            filters=DataPredicate.all_of(
+                DataFilter("project_id", "in", (project_id,)),
+                DataFilter("experiment_id", "in", normalized),
+                DataFilter("state", "in", tuple(sorted(JobState.ACTIVE))),
+                DataFilter("archived_at", "is_null", True),
+            ),
+        ))
+        if not isinstance(response, PageDTO):
+            raise ValueError("experiment_list_running_job_count_by_experiment Host 返回无效")
+        counts: dict[str, int] = {}
+        for record in response.records:
+            experiment_id = canonical_uuid_text(str(record.fields.get("experiment_id") or ""))
+            count = record.fields.get("value")
+            if not experiment_id or type(count) is not int or count < 0:
+                raise ValueError("experiment_list_running_job_count_by_experiment Host 返回分组计数无效")
+            counts[experiment_id] = count
+        return counts
 
     def create(self, draft: ExperimentDraft, *, idempotency_key: str) -> ExperimentRecord:
         with self.__data.transaction() as transaction:

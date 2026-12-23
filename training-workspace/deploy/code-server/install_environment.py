@@ -86,12 +86,18 @@ def install(config, destination):
     if groups["pip"]:
         venv = destination / "venv"
         subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True)
+        pip_env = os.environ.copy()
+        wheelhouse = Path("/run/environment/wheels")
+        if wheelhouse.is_dir():
+            # Operator-vetted files are mounted read-only in the build context.
+            # No fallback to live package indexes in an offline build.
+            pip_env.update(PIP_NO_INDEX="1", PIP_FIND_LINKS=str(wheelhouse))
         with tempfile.NamedTemporaryFile(mode="w", encoding="ascii") as constraints:
             constraints.write(SETUPTOOLS_BOOTSTRAP)
             constraints.flush()
             subprocess.run([str(venv / "bin/pip"), "install", "--no-cache-dir", "--no-deps",
-                            "--only-binary=:all:", "--require-hashes", "-r", constraints.name], check=True)
-        subprocess.run([str(venv / "bin/pip"), "install", "--no-cache-dir", *groups["pip"]], check=True)
+                            "--only-binary=:all:", "--require-hashes", "-r", constraints.name], check=True, env=pip_env)
+        subprocess.run([str(venv / "bin/pip"), "install", "--no-cache-dir", *groups["pip"]], check=True, env=pip_env)
     if groups["npm"]:
         subprocess.run(["npm", "install", "--global", "--prefix", str(destination), *groups["npm"]], check=True)
     for extension in groups["extension"]:

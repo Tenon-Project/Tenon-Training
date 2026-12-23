@@ -1,34 +1,15 @@
-ARG CODE_SERVER_BASE_IMAGE=codercom/code-server:4.128.0@sha256:bd4a3a022ff016954bf9ae6ea0bce6c7eef96a69da4d2fe34552638f32d4820c
-ARG CODE_SERVER_RUNTIME_BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:003627df3c1e1bba0c4116afcddb314aca9594ee2328c7e876a8081a6c988b2e
-ARG NODE_PATCH_BASE_IMAGE=node:24-alpine@sha256:a0b9bf06e4e6193cf7a0f58816cc935ff8c2a908f81e6f1a95432d679c54fbfd
-ARG NSS_WRAPPER_BASE_IMAGE=debian:bookworm-slim@sha256:abd67ffcfa541b485a3dff59865ab629aa048a6c613e639d36e7456b0b229241
-ARG CODE_SERVER_ZH_HANS_VERSION=1.128.2026071013
-ARG CODE_SERVER_ZH_HANS_SHA256=d7591f535eb168289f71ab99bd1ed7f7a25497f3b4f41315a7d1bdb8a899b236
-
-FROM ${NODE_PATCH_BASE_IMAGE} AS node-patches
-
-RUN mkdir -p /patches \
-    && npm pack \
-        js-yaml@4.3.0 \
-        shell-quote@1.9.0 \
-        tar@7.5.19 \
-        --pack-destination /patches \
-    && test "$(find /patches -type f -name '*.tgz' | wc -l)" -eq 3
-
-# Wolfi does not ship nss_wrapper.  Debian's build links only against glibc
-# (the same C library family the glibc Wolfi runtime stage uses), so the exact
-# artifact can be copied into the runtime stage.  The Runtime container starts
-# under the host UID/GID (for example 501:20 on macOS), which is absent from
-# the image passwd; OpenSSH then fails getpwuid() and `git push` cannot
-# establish its SSH session.  The entrypoint renders runtime passwd/group
-# records from templates and injects them through nss_wrapper's LD_PRELOAD --
-# no extra capabilities or image ownership changes are required.
-FROM ${NSS_WRAPPER_BASE_IMAGE} AS nss-wrapper
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libnss-wrapper \
-    && test -f /usr/lib/*/libnss_wrapper.so \
-    && rm -rf /var/lib/apt/lists/*
+ARG CODE_SERVER_BASE_IMAGE=ghcr.io/coder/code-server:4.150.0@sha256:7d9dc40e24bc3629179e3faf6902b3878b2947897e1c0ffa57e4f9b4fe201ceb
+ARG CODE_SERVER_RUNTIME_BASE_IMAGE=cgr.dev/chainguard/wolfi-base@sha256:2784fca8e78c1f0625487a63bc01b0c86c5fe66c1f3f67ed6bbed48aa6f16200
+ARG CODE_SERVER_ZH_HANS_VERSION=1.148.2026121910
+ARG CODE_SERVER_ZH_HANS_SHA256=0b75ffd83c72e0a0c4e5d9eea624c0dcdbc07b5c53c975de034e80ecaa125ffd
+# Node release-team PGP-verified SHASUMS256 (v24.24.0 security release).
+ARG CODE_SERVER_NODE_VERSION=24.24.0
+ARG CODE_SERVER_NODE_X64_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+ARG CODE_SERVER_NODE_ARM64_SHA256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31
+# Other architectures require an independently verified native archive.
+ARG CODE_SERVER_NODE_ARCHIVE_URL
+ARG CODE_SERVER_NODE_ARCHIVE_SHA256
+ARG CODE_SERVER_NODE_ARCHIVE_MEMBER
 
 FROM ${CODE_SERVER_BASE_IMAGE} AS code-server-upstream
 
@@ -36,8 +17,16 @@ USER root
 
 ARG CODE_SERVER_ZH_HANS_VERSION
 ARG CODE_SERVER_ZH_HANS_SHA256
+ARG CODE_SERVER_NODE_VERSION
+ARG CODE_SERVER_NODE_X64_SHA256
+ARG CODE_SERVER_NODE_ARM64_SHA256
+ARG CODE_SERVER_NODE_ARCHIVE_URL
+ARG CODE_SERVER_NODE_ARCHIVE_SHA256
+ARG CODE_SERVER_NODE_ARCHIVE_MEMBER
 
-RUN apt-get update \
+RUN set -eu; for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; do \
+      if [ -f "$source" ]; then sed -i 's|http://deb.debian.org|https://deb.debian.org|g' "$source"; fi; \
+    done; apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
@@ -48,15 +37,44 @@ RUN apt-get update \
         openssh-client \
         python3 \
         unzip \
+        xz-utils \
         tar \
+        libnss-wrapper=1.1.16-1 \
     && SUDO_FORCE_REMOVE=yes apt-get purge -y sudo \
+    && install -d -m 0755 /opt/tenon/etc \
+    && dpkg-query -W -f='${Package}\t${Version}\n' libnss-wrapper tar > /opt/tenon/etc/build-debian-artifacts.txt \
+    && sha256sum /usr/lib/*/libnss_wrapper.so /usr/bin/tar >> /opt/tenon/etc/build-debian-artifacts.txt \
     && git lfs install --system \
     && rm -f /usr/bin/fixuid /usr/local/bin/fixuid /etc/sudoers.d/nopasswd \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} + \
     && test -z "$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -print -quit)" \
     && rm -rf /var/lib/apt/lists/*
 
-# code-server 4.128.0 hard-codes a 10-second parent/child handshake.  A cold
+# Replace the bundled Node 24.22.3 with the PGP-checksum-pinned security release.
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) node_arch=x64; node_sha="$CODE_SERVER_NODE_X64_SHA256" ;; \
+        aarch64) node_arch=arm64; node_sha="$CODE_SERVER_NODE_ARM64_SHA256" ;; \
+        *) node_arch=; node_sha="${CODE_SERVER_NODE_ARCHIVE_SHA256:-}" ;; \
+    esac; \
+    if [ -n "$node_arch" ]; then \
+        node_url="https://nodejs.org/dist/v${CODE_SERVER_NODE_VERSION}/node-v${CODE_SERVER_NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+        node_member="node-v${CODE_SERVER_NODE_VERSION}-linux-${node_arch}/bin/node"; \
+    else \
+        node_url="${CODE_SERVER_NODE_ARCHIVE_URL:-}"; node_member="${CODE_SERVER_NODE_ARCHIVE_MEMBER:-}"; \
+        test -n "$node_url" && test -n "$node_member"; \
+    fi; \
+    printf '%s\n' "$node_url" | grep -Eq '^https://'; \
+    printf '%s\n' "$node_sha" | grep -Eq '^[a-f0-9]{64}$'; \
+    curl -fsSL "$node_url" -o /tmp/tenon-node.tar.xz; \
+    echo "$node_sha  /tmp/tenon-node.tar.xz" | sha256sum -c -; \
+    tar -xJOf /tmp/tenon-node.tar.xz "$node_member" > /tmp/tenon-node; \
+    chmod 0555 /tmp/tenon-node; \
+    /tmp/tenon-node -e 'if(process.version!=="v"+process.argv[1]||process.versions.modules!=="137")process.exit(1)' "$CODE_SERVER_NODE_VERSION"; \
+    mv /tmp/tenon-node /usr/lib/code-server/lib/node; \
+    rm /tmp/tenon-node.tar.xz
+
+# code-server 4.150.0 hard-codes a 10-second parent/child handshake.  A cold
 # multi-tenant Runtime can legitimately exceed that while loading the pinned
 # VS Code bundle.  Refuse to patch an unexpected upstream file, then widen only
 # this internal startup handshake; HTTP readiness remains independently bounded.
@@ -65,7 +83,7 @@ RUN wrapper=/usr/lib/code-server/out/node/wrapper.js \
     && sed -i 's/^const timeoutInterval = 10000; \/\/ 10s, matches VS Code'\''s timeouts\.$/const timeoutInterval = 60000; \/\/ Tenon cold-start budget./' "$wrapper" \
     && grep -Fqx 'const timeoutInterval = 60000; // Tenon cold-start budget.' "$wrapper"
 
-# VS Code server supports these flags, but code-server 4.128.0 omits them from
+# VS Code server supports these flags, but code-server 4.150.0 omits them from
 # the outer allowlist.  Add only the exact pass-throughs needed to prevent a
 # user-controlled login shell from replacing Runtime identity and to disable
 # the bundled hosted-AI client in this isolated training runtime.
@@ -76,31 +94,37 @@ RUN cli=/usr/lib/code-server/out/node/cli.js \
     && grep -Fqx '    "disable-extension": { type: "string[]", description: "Disable a built-in extension." },' "$cli" \
     && grep -Fqx '    "force-disable-user-env": { type: "boolean", description: "Skip user shell environment resolution." },' "$cli"
 
-COPY --from=node-patches /patches /tmp/node-patches
+RUN mkdir -p /patches \
+    && curl -fsSL https://registry.npmjs.org/tar/-/tar-8.0.2.tgz -o /patches/tar-8.0.2.tgz \
+    && curl -fsSL https://registry.npmjs.org/undici/-/undici-7.30.1.tgz -o /patches/undici-7.30.1.tgz \
+    && curl -fsSL https://registry.npmjs.org/ws/-/ws-8.23.0.tgz -o /patches/ws-8.23.0.tgz \
+    && curl -fsSL https://registry.npmjs.org/zod/-/zod-4.6.6.tgz -o /patches/zod-4.6.6.tgz \
+    && /usr/lib/code-server/lib/node -e 'const fs=require("node:fs"),crypto=require("node:crypto"); const expected={"tar-8.0.2.tgz":"1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==","undici-7.30.1.tgz":"03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==","ws-8.23.0.tgz":"wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==","zod-4.6.6.tgz":"4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA=="}; for(const [name,sha] of Object.entries(expected)){if(crypto.createHash("sha512").update(fs.readFileSync("/patches/"+name)).digest("base64")!==sha)throw new Error("npm integrity mismatch: "+name)}' \
+    && mv /patches /tmp/node-patches
 
-# 上游 VS Code 的 npm 内置扩展会被漏洞扫描器误识别为古老的 npm CLI，
-# 而 Workspace 不依赖该扩展。直接移除这个非必要攻击面，并把实际运行时
-# 依赖替换到已修复版本；随后验证包版本，禁止静默使用旧内容。
-RUN rm -rf /usr/lib/code-server/lib/vscode/extensions/npm \
-    && rm -rf /usr/lib/code-server/node_modules/js-yaml \
-    && mkdir -p /usr/lib/code-server/node_modules/js-yaml \
-    && tar -xzf /tmp/node-patches/js-yaml-4.3.0.tgz \
-        -C /usr/lib/code-server/node_modules/js-yaml --strip-components=1 \
-    && rm -rf /usr/lib/code-server/lib/vscode/node_modules/shell-quote \
-    && mkdir -p /usr/lib/code-server/lib/vscode/node_modules/shell-quote \
-    && tar -xzf /tmp/node-patches/shell-quote-1.9.0.tgz \
-        -C /usr/lib/code-server/lib/vscode/node_modules/shell-quote --strip-components=1 \
-    && rm -rf /usr/lib/code-server/lib/vscode/node_modules/tar \
-    && mkdir -p /usr/lib/code-server/lib/vscode/node_modules/tar \
-    && tar -xzf /tmp/node-patches/tar-7.5.19.tgz \
-        -C /usr/lib/code-server/lib/vscode/node_modules/tar --strip-components=1 \
-    && grep -Eq '^[[:space:]]*"version":[[:space:]]*"4[.]3[.]0",?[[:space:]]*$' /usr/lib/code-server/node_modules/js-yaml/package.json \
-    && grep -Eq '^[[:space:]]*"version":[[:space:]]*"1[.]9[.]0",?[[:space:]]*$' /usr/lib/code-server/lib/vscode/node_modules/shell-quote/package.json \
-    && grep -Eq '^[[:space:]]*"version":[[:space:]]*"7[.]5[.]19",?[[:space:]]*$' /usr/lib/code-server/lib/vscode/node_modules/tar/package.json \
-    && rm -rf /tmp/node-patches
+# Replace only the installed vulnerable packages that remain in Code 1.150.
+# The archives were verified against the exact npm registry SHA-512 integrity.
+# The nested sandbox runtime resolves the patched parent zod; the final stage
+# exercises its real schema alongside tar, HTTP, WS and native module loading.
+RUN set -eu; \
+    rm -rf /usr/lib/code-server/lib/vscode/extensions/npm; \
+    root=/usr/lib/code-server/lib/vscode/node_modules; \
+    replace_module() { \
+        pkg="$1"; version="$2"; \
+        test -f "$root/$pkg/package.json"; \
+        rm -rf "$root/$pkg"; mkdir -p "$root/$pkg"; \
+        tar -xzf "/tmp/node-patches/$pkg-$version.tgz" -C "$root/$pkg" --strip-components=1; \
+        /usr/lib/code-server/lib/node -e 'if(require(process.argv[1]).version!==process.argv[2])process.exit(1)' "$root/$pkg/package.json" "$version"; \
+    }; \
+    replace_module tar 8.0.2; \
+    replace_module undici 7.30.1; \
+    replace_module ws 8.23.0; \
+    replace_module zod 4.6.6; \
+    test -f "$root/@vscode/sandbox-runtime/node_modules/zod/package.json"; \
+    rm -rf "$root/@vscode/sandbox-runtime/node_modules/zod" /tmp/node-patches
 
-# Install the Microsoft language pack matching the pinned VS Code 1.128
-# bundle.  Keep the artifact and digest in the image build contract so a
+# Install the Microsoft language pack with declared VS Code 1.150-compatible
+# engine range (latest official 1.148 pack at this release).  Keep the artifact and digest in the image build contract so a
 # registry or network response cannot silently replace the UI language code.
 RUN language_pack=/tmp/vscode-language-pack-zh-hans.vsix \
     && curl --compressed -fsSL \
@@ -109,21 +133,28 @@ RUN language_pack=/tmp/vscode-language-pack-zh-hans.vsix \
     && echo "${CODE_SERVER_ZH_HANS_SHA256}  $language_pack" | sha256sum -c - \
     && code-server --install-extension "$language_pack" --force \
         --extensions-dir /usr/lib/code-server/lib/vscode/extensions \
-    && test -f /usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-1.128.2026071013/package.json \
-    && grep -Fq '"version": "1.128.2026071013"' /usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-1.128.2026071013/package.json \
+    && test -f "/usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-${CODE_SERVER_ZH_HANS_VERSION}/package.json" \
+    && /usr/lib/code-server/lib/node -e 'const p=require(process.argv[1]);if(p.version!==process.argv[2]||p.publisher.toLowerCase()!=="ms-ceintl")process.exit(1)' "/usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-${CODE_SERVER_ZH_HANS_VERSION}/package.json" "$CODE_SERVER_ZH_HANS_VERSION" \
+    && install -d -m 0755 /opt/tenon/etc \
+    && printf '%s\n' "$CODE_SERVER_ZH_HANS_VERSION" > /opt/tenon/etc/zh-hans-version \
+    && chmod 0444 /opt/tenon/etc/zh-hans-version \
     && rm -f "$language_pack"
 
-COPY plugins/training-workspace/deploy/code-server/entrypoint.sh /opt/tenon/bin/code-server-entrypoint
-COPY plugins/training-workspace/deploy/code-server/workspace_disconnect_overlay.js /opt/tenon/bin/workspace-disconnect-overlay.js
-COPY plugins/training-workspace/deploy/code-server/configure_language_models.py /opt/tenon/bin/workspace-configure-language-models
-COPY plugins/training-workspace/deploy/code-server/configure_language_pack.py /opt/tenon/bin/workspace-configure-language-pack
-COPY plugins/training-workspace/deploy/code-server/install_managed_extensions.py /opt/tenon/bin/workspace-install-managed-extensions
-COPY plugins/training-workspace/deploy/code-server/git_bootstrap.py /opt/tenon/bin/workspace-git-bootstrap
-COPY plugins/training-workspace/deploy/code-server/git_ssh_proxy.py /opt/tenon/bin/workspace-git-ssh-proxy
-COPY plugins/training-workspace/deploy/code-server/git_ssh_wrapper.sh /opt/tenon/bin/workspace-git-ssh
-COPY plugins/training-workspace/python/workspace_runtime_agent/egress_proxy.py /opt/tenon/bin/workspace-egress-proxy
-COPY plugins/training-workspace/python/workspace_inference_broker /opt/tenon/python/workspace_inference_broker
-COPY plugins/training-workspace/extension /opt/tenon/extension
+COPY src/plugins/training/training-workspace/deploy/code-server/entrypoint.sh /opt/tenon/bin/code-server-entrypoint
+COPY src/plugins/training/training-workspace/deploy/code-server/workspace_disconnect_overlay.js /opt/tenon/bin/workspace-disconnect-overlay.js
+COPY src/plugins/training/training-workspace/deploy/code-server/configure_language_models.py /opt/tenon/bin/workspace-configure-language-models
+COPY src/plugins/training/training-workspace/deploy/code-server/configure_language_pack.py /opt/tenon/bin/workspace-configure-language-pack
+COPY src/plugins/training/training-workspace/deploy/code-server/install_managed_extensions.py /opt/tenon/bin/workspace-install-managed-extensions
+COPY src/plugins/training/training-workspace/deploy/code-server/git_bootstrap.py /opt/tenon/bin/workspace-git-bootstrap
+COPY src/plugins/training/training-workspace/deploy/code-server/git_ssh_proxy.py /opt/tenon/bin/workspace-git-ssh-proxy
+COPY src/plugins/training/training-workspace/deploy/code-server/git_ssh_wrapper.sh /opt/tenon/bin/workspace-git-ssh
+COPY src/plugins/training/training-workspace/deploy/code-server/git_ssh_stream.py /opt/tenon/bin/workspace-git-ssh-stream
+COPY src/plugins/training/training-workspace/python/workspace_git_ssh.py /opt/tenon/bin/workspace_git_ssh.py
+COPY src/plugins/training/training-workspace/deploy/code-server/git_https_credential.py /opt/tenon/bin/workspace-git-https-credential
+COPY src/plugins/training/training-workspace/backend/services/git_http_protocol.py /opt/tenon/bin/git_http_protocol.py
+COPY src/plugins/training/training-workspace/python/workspace_runtime_agent/egress_proxy.py /opt/tenon/bin/workspace-egress-proxy
+COPY src/plugins/training/training-workspace/python/workspace_inference_broker /opt/tenon/python/workspace_inference_broker
+COPY src/plugins/training/training-workspace/extension /opt/tenon/extension
 
 RUN python3 /opt/tenon/extension/build_vsix.py \
         /opt/tenon/extension \
@@ -165,6 +196,7 @@ RUN chmod 0555 \
         /opt/tenon/bin/workspace-configure-language-pack \
         /opt/tenon/bin/workspace-install-managed-extensions \
         /opt/tenon/bin/workspace-git-ssh-proxy \
+        /opt/tenon/bin/workspace-git-https-credential \
         /opt/tenon/bin/workspace-git-ssh \
     && git config --system credential.interactive false
 RUN chmod 0555 /opt/tenon/bin/workspace-egress-proxy
@@ -173,22 +205,23 @@ FROM ${CODE_SERVER_RUNTIME_BASE_IMAGE}
 
 USER root
 
-# python-3.13 必须精确锁版本：chainguard 仓库是滚动仓，未锁版本时 apk 会取
-# 最新构建（按更新的 glibc 符号版本链接，例如 2.44），而基座 wolfi-base
-# 固定的 glibc 主包最高 2.43，符号版本失配会在运行时 import math 时直接
-# ImportError，导致 Runtime 与 egress proxy 双双秒退。3.13.14-r3 是当前
-# 仓库中与基座 glibc 兼容的最新构建（x86_64/aarch64 均实测通过）。
+# Lock the tested Wolfi ABI/dependency set. The glibc 2.44 base is required
+# for the current Python build, and its vendor advisory backport is in r39.
 RUN apk add --no-cache \
-        bash \
-        ca-certificates \
-        curl \
-        git \
-        git-lfs \
-        gzip \
-        openssl \
-        openssh-client \
-        python-3.13=3.13.14-r3 \
-    && python3 -c "import math, asyncio, socket, tempfile, random, urllib.request; print('python runtime OK')" \
+        bash=5.3-r15 \
+        ca-certificates=20261118-r0 \
+        curl=8.24.0-r0 \
+        git=2.56.1-r4 \
+        git-lfs=3.8.1-r5 \
+        gzip=1.15-r3 \
+        openssl-4.0=4.0.4-r6 \
+        openssh-client=10.6_p2-r0 \
+        python-3.13=3.13.18_git20261215-r0 \
+        libstdc++=16.2.0-r5 \
+        libacl1=2.4.0-r6 \
+        libselinux=3.12.1-r0 \
+        libpcre2-8-0=10.50-r0 \
+    && python3 -c "import math, asyncio, socket, tempfile, random, urllib.request, ssl; print('python runtime OK', ssl.OPENSSL_VERSION)" \
     && addgroup -g 1000 coder \
     && adduser -D -u 1000 -G coder -h /home/coder coder \
     # Wolfi reserves 65532 for its non-root runtime identity.  The broker is
@@ -201,9 +234,9 @@ RUN apk add --no-cache \
     fi \
     && git lfs install --system
 
-COPY --from=nss-wrapper /usr/lib/*/libnss_wrapper.so /usr/lib/libnss_wrapper.so
-COPY plugins/training-workspace/deploy/code-server/etc/passwd.template /opt/tenon/etc/passwd.template
-COPY plugins/training-workspace/deploy/code-server/etc/group.template /opt/tenon/etc/group.template
+COPY --from=code-server-upstream /usr/lib/*/libnss_wrapper.so /usr/lib/libnss_wrapper.so
+COPY src/plugins/training/training-workspace/deploy/code-server/etc/passwd.template /opt/tenon/etc/passwd.template
+COPY src/plugins/training/training-workspace/deploy/code-server/etc/group.template /opt/tenon/etc/group.template
 
 RUN test -f /usr/lib/libnss_wrapper.so \
     && test -f /opt/tenon/etc/passwd.template \
@@ -213,14 +246,26 @@ COPY --from=code-server-upstream /usr/lib/code-server /usr/lib/code-server
 COPY --from=code-server-upstream /usr/bin/code-server /usr/bin/code-server
 COPY --from=code-server-upstream /opt/tenon /opt/tenon
 
-COPY plugins/training-workspace/deploy/code-server/workspace_disconnect_overlay.js /usr/lib/code-server/lib/vscode/out/tenon-workspace-disconnect.js
-COPY plugins/training-workspace/deploy/code-server/build_zh_hans_nls.py /opt/tenon/bin/build-zh-hans-nls
+# Verify the Debian wrapper actually resolves the injected records under the
+# Wolfi libc, rather than merely asserting that the shared object exists.
+RUN printf '%s\n' 'tenon-nss-probe:x:1000:1000::/tmp:/bin/bash' > /tmp/nss-test-passwd \
+    && printf '%s\n' 'tenon-nss-probe:x:1000:' > /tmp/nss-test-group \
+    && chmod 0444 /tmp/nss-test-passwd /tmp/nss-test-group
+USER coder
+RUN NSS_WRAPPER_PASSWD=/tmp/nss-test-passwd NSS_WRAPPER_GROUP=/tmp/nss-test-group LD_PRELOAD=/usr/lib/libnss_wrapper.so \
+    python3 -c 'import os,pwd,grp; assert os.getuid()==1000 and pwd.getpwuid(1000).pw_name=="tenon-nss-probe" and grp.getgrgid(1000).gr_name=="tenon-nss-probe"'
+USER root
+RUN rm -f /tmp/nss-test-passwd /tmp/nss-test-group
 
-RUN workbench=/usr/lib/code-server/lib/vscode/out/vs/code/browser/workbench/workbench.html \
+COPY src/plugins/training/training-workspace/deploy/code-server/workspace_disconnect_overlay.js /usr/lib/code-server/lib/vscode/out/tenon-workspace-disconnect.js
+COPY src/plugins/training/training-workspace/deploy/code-server/build_zh_hans_nls.py /opt/tenon/bin/build-zh-hans-nls
+
+RUN language_pack_version="$(cat /opt/tenon/etc/zh-hans-version)" \
+    && workbench=/usr/lib/code-server/lib/vscode/out/vs/code/browser/workbench/workbench.html \
     && grep -Fq '{{WORKBENCH_WEB_BASE_URL}}/out/vs/code/browser/workbench/workbench.js' "$workbench" \
     && python3 /opt/tenon/bin/build-zh-hans-nls \
         /usr/lib/code-server/lib/vscode/out/nls.metadata.json \
-        /usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-1.128.2026071013/translations/main.i18n.json \
+        "/usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-${language_pack_version}/translations/main.i18n.json" \
         /usr/lib/code-server/lib/vscode/out/nls.messages.zh-cn.js \
     && test -s /usr/lib/code-server/lib/vscode/out/nls.messages.zh-cn.js \
     && sed -i '/<script type="module" src="{{WORKBENCH_WEB_BASE_URL}}\/out\/vs\/code\/browser\/workbench\/workbench.js"><\/script>/i\    <script type="module" src="{{WORKBENCH_WEB_BASE_URL}}/out/nls.messages.zh-cn.js"></script>' "$workbench" \
@@ -228,24 +273,33 @@ RUN workbench=/usr/lib/code-server/lib/vscode/out/vs/code/browser/workbench/work
     && grep -Fq 'tenon-workspace-disconnect.js' "$workbench" \
     && grep -Fq 'nls.messages.zh-cn.js' "$workbench"
 
-# The upstream stage provides GNU tar.  Stage it outside /usr/bin first so
-# Docker's symlinked /usr/bin and /lib paths in Wolfi remain untouched; the
-# final RUN below installs the binary and its small ACL/SELinux dependencies.
+# Use GNU tar with the already installed and updated Wolfi ACL/SELinux/PCRE
+# libraries; never overwrite them with the older Debian stage copies. Unlink
+# the BusyBox tar symlink before copying to preserve the BusyBox binary.
 COPY --from=code-server-upstream /usr/bin/tar /opt/tenon/bin/gnu-tar
-COPY --from=code-server-upstream /lib/*/libacl.so.1 /opt/tenon/lib/libacl.so.1
-COPY --from=code-server-upstream /lib/*/libselinux.so.1 /opt/tenon/lib/libselinux.so.1
-COPY --from=code-server-upstream /lib/*/libpcre2-8.so.0 /opt/tenon/lib/libpcre2-8.so.0
+RUN rm -f /usr/bin/tar \
+    && cp /opt/tenon/bin/gnu-tar /usr/bin/tar \
+    && chmod 0555 /usr/bin/tar \
+    && rm /opt/tenon/bin/gnu-tar \
+    && tar --version | head -1
 
-RUN cp /opt/tenon/bin/gnu-tar /usr/bin/tar \
-    && cp /opt/tenon/lib/*.so.1 /usr/lib/ \
-    && rm -rf /opt/tenon/bin/gnu-tar /opt/tenon/lib
+COPY src/plugins/training/training-workspace/deploy/code-server/security-runtime-preflight.mjs /tmp/security-runtime-preflight.mjs
+RUN /usr/lib/code-server/lib/node /tmp/security-runtime-preflight.mjs \
+    && /usr/lib/code-server/lib/node --check /usr/lib/code-server/lib/vscode/out/nls.messages.zh-cn.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/extension.js \
+    && cmp /opt/tenon/extension/dist/extension.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/extension.js \
+    && HOME=/tmp XDG_CONFIG_HOME=/tmp /usr/bin/code-server --version \
+    && rm -rf /tmp/security-runtime-preflight.mjs /tmp/code-server
 
 RUN chmod 0555 /usr/bin/code-server
+COPY src/plugins/training/training-workspace/deploy/code-server/run_startup.py /opt/tenon/bin/run-startup.py
 RUN chmod 0555 /opt/tenon/bin/code-server-entrypoint
 RUN chmod 0555 /opt/tenon/bin/workspace-install-managed-extensions
 RUN chmod 0555 /opt/tenon/bin/workspace-git-bootstrap
 RUN chmod 0555 /opt/tenon/bin/workspace-git-ssh-proxy
 RUN chmod 0555 /opt/tenon/bin/workspace-git-ssh
+RUN chmod 0555 /opt/tenon/bin/workspace-git-ssh-stream
+RUN chmod 0555 /opt/tenon/bin/workspace-git-https-credential
 RUN chmod 0555 /opt/tenon/bin/workspace-egress-proxy
 
 RUN find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod a-s {} +

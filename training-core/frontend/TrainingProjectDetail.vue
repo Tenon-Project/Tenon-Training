@@ -9,13 +9,10 @@
       :member-read-state="memberReadState"
       :status-label="projectStatusLabel"
       :status-color="projectStatusColor"
-      :submit-experiment-id="submitExperimentId"
-      :can-submit-job="canSubmitJob"
       :can-manage-project="canManageProject"
       :loading="loadingProject"
       :section-label="activeSectionLabel"
       @back="router.push('/plugins/training-core/projects')"
-      @submit-job="openSubmitJob"
       @open-settings="openProjectSettings"
       @refresh="refreshProject"
       @remove="confirmDelete = true"
@@ -105,13 +102,11 @@
               :can-open-code="canOpenCode"
               :can-manage-project="canManageProject"
               :can-create-experiment="canCreateExperiment"
-              :can-submit-job="canSubmitJob && Boolean(submitExperimentId)"
               :loading="loadingProject || overviewLoading"
               @open-experiment="openExperiment"
               @open-job="openJob"
               @open-code="openCodeManager"
               @create-experiment="creatingExp = true"
-              @submit-job="openSubmitJob"
               @retry-code="summary.loadCode"
               @retry-members="summary.loadMembers"
               @open-tab="activeTab = $event"
@@ -142,8 +137,9 @@
                 </v-btn>
               </header>
               <ProjectActivityTable kind="experiments" :items="experiments" :read-state="experimentReadState" :loading="loadingProject || experimentPage.loading.value" :time="formatTime"
+                :job-readable="canReadJobs" :can-delete-experiment="canDeleteExperiment" :deleting-id="deletingExperimentId"
                 :total="experimentTotal" :page="experimentPage.page.value" :page-size="experimentPage.pageSize.value" :sort-by="experimentPage.sortBy.value" :descending="experimentPage.descending.value"
-                @change="changeExperimentPage" @details="openExperiment" @retry="load">
+                @change="changeExperimentPage" @details="openExperiment" @delete="onDeleteExperiment" @retry="load">
                 <template #empty-action>
                   <v-btn v-if="canCreateExperiment" class="mt-2" size="small" color="primary" variant="flat" rounded="lg" prepend-icon="mdi-plus" :disabled="loadingProject || !project" @click="creatingExp = true">
                     {{ t('training_core.projectDetail.experiments.actions.createFirst', '创建第一个实验') }}
@@ -162,22 +158,11 @@
                   <h2>{{ t('training_core.projectDetail.jobs.title', '训练任务') }}</h2>
                   <span v-if="jobReadState === 'available' && jobCount !== null" class="training-project-detail__count-badge">{{ jobCount }}</span>
                 </div>
-                <v-btn
-                  v-if="canSubmitJob && submitExperimentId"
-                  color="primary"
-                  variant="flat"
-                  rounded="lg"
-                  prepend-icon="mdi-play-circle-outline"
-                  size="small"
-                  :disabled="loadingProject || !project"
-                  @click="openSubmitJob"
-                >
-                  {{ t('training_core.projectDetail.hero.actions.submitJob', '提交训练任务') }}
-                </v-btn>
               </header>
               <ProjectActivityTable kind="jobs" :items="jobs" :read-state="jobReadState" :loading="loadingProject || jobPage.loading.value" :time="formatTime"
+                :experiment-readable="canReadExperiments"
                 :total="jobCount" :page="jobPage.page.value" :page-size="jobPage.pageSize.value" :sort-by="jobPage.sortBy.value" :descending="jobPage.descending.value"
-                @change="changeJobPage" @details="openJob" @retry="load" />
+                @change="changeJobPage" @details="openJob" @locate-experiment="openJobExperiment" @retry="load" />
             </section>
           </div>
         </v-window-item>
@@ -227,27 +212,29 @@
                 :can-write-secrets="canWriteSecrets"
                 @resource-pool-updated="updateResourcePoolBinding"
                 @navigation-guard="guardSettingsNavigation = $event"
-              />
-              <form v-if="canEditThreshold" class="d-flex align-start flex-wrap ga-3 mt-4" @submit.prevent="saveThreshold">
-                <v-text-field
-                  v-model="thresholdDraft" inputmode="decimal" variant="outlined" density="compact"
-                  :label="t('training_core.projectDetail.meta.agentThreshold')"
-                  :hint="t('training_core.projectDetail.meta.thresholdHint')" persistent-hint
-                  :error-messages="thresholdValid ? [] : [t('training_core.projectDetail.meta.thresholdInvalid')]"
-                  :disabled="savingThreshold || loadingProject" data-test="project-agent-threshold"
-                />
-                <v-btn type="submit" color="primary" :loading="savingThreshold"
-                  :disabled="!thresholdValid || loadingProject || !thresholdChanged" data-test="save-agent-threshold">
-                  {{ t('training_core.common.actions.save', '保存') }}
-                </v-btn>
-              </form>
-              <TrainingProjectPoolConfig
-                v-if="activeTab === 'settings' && canManageProject"
-                class="mt-4"
-                :key="projectId"
-                :project="project"
-                @updated="refreshProject"
-              />
+              >
+                <template #resources>
+                  <form v-if="canEditThreshold" class="training-project-detail__threshold" @submit.prevent="saveThreshold">
+                    <v-text-field
+                      v-model="thresholdDraft" inputmode="decimal" variant="outlined" density="compact"
+                      :label="t('training_core.projectDetail.meta.agentThreshold')"
+                      :hint="t('training_core.projectDetail.meta.thresholdHint')" persistent-hint
+                      :error-messages="thresholdValid ? [] : [t('training_core.projectDetail.meta.thresholdInvalid')]"
+                      :disabled="savingThreshold || loadingProject" data-test="project-agent-threshold"
+                    />
+                    <v-btn type="submit" color="primary" :loading="savingThreshold"
+                      :disabled="!thresholdValid || loadingProject || !thresholdChanged" data-test="save-agent-threshold">
+                      {{ t('training_core.common.actions.save', '保存') }}
+                    </v-btn>
+                  </form>
+                  <TrainingProjectPoolConfig
+                    v-if="canManageProject"
+                    :key="projectId"
+                    :project="project"
+                    @updated="refreshProject"
+                  />
+                </template>
+              </ProjectSettingsPanel>
             </section>
           </div>
         </v-window-item>
@@ -297,7 +284,7 @@ import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingPluginNavigation } from './composables/useTrainingPluginNavigation.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
-import { canOpenProjectActivity } from './composables/projectActivityNavigation.ts'
+import { canLocateJobExperiment, canOpenProjectActivity } from './composables/projectActivityNavigation.ts'
 import { useProjectActivityPage } from './composables/useProjectActivityPage.ts'
 import { parseProjectExperiment, parseProjectJob } from './composables/projectActivityPages.ts'
 import { parseProjectActivityQuery, projectActivityQuery, type ProjectActivityOptions } from './composables/projectActivityQuery.ts'
@@ -353,13 +340,20 @@ interface DeleteProjectResult {
   reason?: string
 }
 
+interface DeleteExperimentResult {
+  deleted?: boolean
+  state?: string
+  approval_id?: string | number
+  reason?: string
+}
+
 
 
 
 
 const route = useRoute()
 const router = useRouter()
-const { apiCall, showSuccess, showInfo, showError, hasPermission } = useTrainingApi()
+const { apiCall, confirm, showSuccess, showInfo, showError, hasPermission } = useTrainingApi()
 const { t } = useTrainingI18n()
 const { navigateToPluginPage } = useTrainingPluginNavigation(router)
 const projectId = computed(() => trainingRouteParam(route, 'projectId'))
@@ -400,7 +394,9 @@ const creatingExpLoading = ref(false)
 const confirmDelete = ref(false)
 const deleting = ref(false)
 const lastDeleteResult = ref<DeleteProjectResult | null>(null)
+const deletingExperimentId = ref('')
 let deleteApprovalToken = ''
+let experimentDeleteTokens: Record<string, string> = {}
 const loadError = ref('')
 let projectReadGeneration = 0
 let projectReadController: AbortController | null = null
@@ -414,12 +410,6 @@ const defaultExpForm = (): TrainingExperimentFormModel => ({
 })
 const expForm = ref<TrainingExperimentFormModel>(defaultExpForm())
 
-const latestExperiment = computed(() => latestByTime(overviewExperiments.value))
-
-
-
-
-
 const canManageProject = computed(() => (
   Boolean(project.value?.can_manage_project)
   && !project.value?.archived
@@ -428,7 +418,11 @@ const canManageProject = computed(() => (
 const canCreateExperiment = computed(() => hasPermission('plugin.training-core.experiment.write'))
 const canReadDatasets = computed(() => hasPermission('plugin.training-core.dataset.read'))
 const canReadEnvPresets = computed(() => hasPermission('plugin.training-core.env.read'))
-const canSubmitJob = computed(() => hasPermission('plugin.training-core.job.submit'))
+function mayDeleteExperiment() {
+  return Boolean(project.value?.can_manage_project) && hasPermission('plugin.training-core.experiment.read')
+    && hasPermission('plugin.training-core.experiment.write')
+}
+const canDeleteExperiment = computed(mayDeleteExperiment)
 const canOpenWorkspace = computed(() => canManageProject.value && hasPermission('plugin.manage'))
 const canOpenCode = computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value)))
 watch([activeTab, canOpenCode, projectId], ([tab, readable], previous) => {
@@ -436,7 +430,6 @@ watch([activeTab, canOpenCode, projectId], ([tab, readable], previous) => {
   if (readable && tab === 'code') codeVisited.value = true
 }, { immediate: true, flush: 'sync' })
 const memberTotal = computed(() => memberReadState.value === 'available' ? memberPreviews.value.length : null)
-const submitExperimentId = computed(() => latestExperiment.value?.id || null)
 const projectStatusCounts = computed(() => canReadJobs.value ? parseProjectJobStatusCounts(project.value?.job_status_counts) : null)
 const projectStatusLabel = computed(() => {
   if (project.value?.archived) return t('training_core.projectDetail.states.archived', '已归档')
@@ -483,15 +476,6 @@ const ownerLabel = computed(() => {
   return owner.display_name || owner.displayName || owner.real_name || owner.realName || owner.username || owner.userName || fallback
 })
 
-function latestByTime<TItem extends { created_at?: string | null, updated_at?: string | null, submitted_at?: string | null }>(items: TItem[]): TItem | null {
-  if (!items.length) return null
-  return [...items].sort((left, right) => {
-    const leftTime = Date.parse(left.updated_at || left.created_at || left.submitted_at || '') || 0
-    const rightTime = Date.parse(right.updated_at || right.created_at || right.submitted_at || '') || 0
-    return rightTime - leftTime
-  })[0] || null
-}
-
 function deleteStateLabel(state: string | null | undefined): string {
   const labels: Record<string, { key: string; fallback: string }> = {
     pending: { key: 'submitted', fallback: '已提交' },
@@ -515,12 +499,6 @@ function openCodeManager() {
 function openCodePage() {
   if (!canOpenCode.value) return
   selectProjectTab('code')
-}
-
-function openSubmitJob() {
-  const experimentId = submitExperimentId.value
-  if (!canSubmitJob.value || !experimentId) return
-  void router.push(`/plugins/training-core/experiments/${experimentId}/jobs/submit`)
 }
 
 function openProjectSettings() {
@@ -593,6 +571,62 @@ function openJob(jobId: string) {
   if (!canOpenProjectActivity({ id: jobId, projectId: projectId.value, items: [...jobs.value, ...overviewJobs.value],
     permitted: canReadJobs.value, loading: loadingProject.value, readState: jobReadState.value })) return
   router.push(`/plugins/training-core/jobs/${jobId}`)
+}
+
+function openJobExperiment(experimentId: string) {
+  if (!canLocateJobExperiment({
+    experimentId,
+    jobs: jobs.value,
+    permitted: canReadJobs.value && canReadExperiments.value,
+    loading: loadingProject.value || jobPage.loading.value,
+    readState: jobReadState.value,
+  })) return
+  router.push(`/plugins/training-core/experiments/${experimentId}`)
+}
+
+/** 从实验列表直接发起删除审批；审批结果与详情页保持一致。 */
+async function onDeleteExperiment(experimentId: string) {
+  const pid = projectId.value
+  if (destroyed || !pid || deletingExperimentId.value || !mayDeleteExperiment()) return
+  const available = () => !loadingProject.value && !experimentPage.loading.value && experimentReadState.value === 'available'
+  if (!available()) return
+  const target = experiments.value.find(item => item.id === experimentId)
+  if (!target) return
+  const scope = writeScope
+  const current = () => !destroyed && scope === writeScope && pid === projectId.value
+    && mayDeleteExperiment()
+  deletingExperimentId.value = experimentId
+  try {
+    if (!await confirm(
+      t('training_core.common.confirmAction', '确认操作'),
+      t('training_core.experimentDetail.confirm.delete', '确定删除实验 "{name}"？此操作不可恢复。', { name: target.name }),
+    )) return
+    if (!current() || !available() || !experiments.value.includes(target)) return
+    const token = experimentDeleteTokens[experimentId]
+    const payload = token ? { approval_token: token } : undefined
+    const resp = await apiCall<DeleteExperimentResult>(
+      c => c.post<DeleteExperimentResult>(trainingEndpoints.experiments.delete(experimentId), payload),
+      { silent: true },
+    )
+    if (!current()) return
+    if (resp?.state === 'expired' && resp.approval_id) {
+      experimentDeleteTokens[experimentId] = `retry-delete-experiment:${resp.approval_id}`
+      showError(t('training_core.projectDelete.result.expiredDescription', '确认已失效，请重新提交删除申请。'))
+      return
+    }
+    if (!resp?.deleted) {
+      if (resp?.state === 'pending_approval') showInfo(deleteStateLabel(resp.state))
+      else showError(resp?.state ? deleteStateLabel(resp.state) : t('training_core.common.errors.unknown', '未知错误'))
+      return
+    }
+    delete experimentDeleteTokens[experimentId]
+    showSuccess(t('training_core.experimentDetail.messages.deleted', '实验已删除'))
+    await load()
+  } catch (error) {
+    if (current()) showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
+  } finally {
+    if (scope === writeScope && deletingExperimentId.value === experimentId) deletingExperimentId.value = ''
+  }
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -827,6 +861,7 @@ watch(projectId, () => {
   writeScope++; experimentIntent = null
   creatingExp.value = false; creatingExpLoading.value = false
   confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null; deleteApprovalToken = ''
+  deletingExperimentId.value = ''; experimentDeleteTokens = {}
   expForm.value = defaultExpForm()
 }, { flush: 'sync' })
 onUnmounted(() => { destroyed = true; writeScope++; projectReadGeneration++; projectReadController?.abort() })
@@ -952,6 +987,20 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
 .training-project-detail__surface-panel :deep(.v-table) {
   border: 0;
   border-radius: 0;
+}
+
+.training-project-detail__threshold {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 20px;
+  max-width: 640px;
+}
+
+.training-project-detail__threshold :deep(.v-input) {
+  flex: 1 1 320px;
+  min-width: 0;
 }
 
 .training-project-detail__tab-header {

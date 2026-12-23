@@ -15,11 +15,13 @@ const stopped = computed(() => ['stopped', 'dormant', 'expired'].includes(props.
 const idleCountdown = computed(() => countdown(props.workspace.idle_deadline, props.nowMs))
 const idleTimeoutLabel = computed(() => formatIdleTimeout(props.workspace.idle_timeout_seconds))
 const maxRunCountdown = computed(() => countdown(props.workspace.max_run_deadline, props.nowMs))
-const storageOverLimit = computed(() => props.workspace.storage_status === 'over_limit')
+const storageRecovery = computed(() => props.workspace.storage_recovery_mode === true)
+const displayedQuota = computed(() => storageRecovery.value && typeof props.workspace.desired_disk_bytes === 'number' && props.workspace.desired_disk_bytes > 0 ? props.workspace.desired_disk_bytes : props.workspace.disk_quota_bytes)
+const storageOverLimit = computed(() => storageRecovery.value || props.workspace.storage_status === 'over_limit')
 const bytePercent = computed(() => {
-  if (props.workspace.disk_quota_bytes <= 0) return 0
+  if (displayedQuota.value <= 0) return 0
   return Math.min(100, Math.round(
-    props.workspace.storage_logical_bytes / props.workspace.disk_quota_bytes * 100,
+    props.workspace.storage_logical_bytes / displayedQuota.value * 100,
   ))
 })
 const storageColor = computed(() => {
@@ -29,7 +31,7 @@ const storageColor = computed(() => {
   return 'success'
 })
 const storageLabel = computed(() => {
-  const status = props.workspace.storage_status
+  const status = storageRecovery.value ? 'over_limit' : props.workspace.storage_status
   const fallback = ({
     unknown: '待采集',
     within_limit: '额度内',
@@ -105,7 +107,8 @@ function formatIdleTimeout(value: number | undefined): string {
 <template>
   <div class="workspace-runtime-status mt-3">
     <div class="runtime-status__chips">
-      <v-chip v-if="!stopped && workspace.dirty_state === 'clean'" size="small" color="success" variant="tonal">
+      <v-chip v-if="storageRecovery" size="small" color="warning" variant="tonal">{{ t('training_workspace.environment.recoveryMode', '文件恢复模式') }}</v-chip>
+      <v-chip v-else-if="!stopped && workspace.dirty_state === 'clean'" size="small" color="success" variant="tonal">
         {{ t('training_workspace.runtime_status.clean', '已保存，Git 工作树干净') }}
       </v-chip>
       <v-chip v-else-if="!stopped && workspace.dirty_state === 'dirty'" size="small" color="warning" variant="tonal">
@@ -126,7 +129,7 @@ function formatIdleTimeout(value: number | undefined): string {
     </div>
 
     <v-alert
-      v-if="workspace.dirty_state === 'dirty' && !stopped"
+      v-if="workspace.dirty_state === 'dirty' && !stopped && !storageRecovery"
       type="warning"
       density="compact"
       variant="tonal"
@@ -135,14 +138,14 @@ function formatIdleTimeout(value: number | undefined): string {
       {{ t('training_workspace.runtime_status.unsavedWarning', '停止前请先保存或提交修改，未落盘内容无法保证恢复。') }}
     </v-alert>
 
-    <div v-if="workspace.runtime_status_at && !stopped" class="runtime-status__processes">
+    <div v-if="workspace.runtime_status_at && !stopped && !storageRecovery" class="runtime-status__processes">
       {{ t('training_workspace.runtime_status.processes', '{terminals} 个终端 · {tasks} 个任务', { terminals: workspace.active_terminal_count, tasks: workspace.active_task_count }) }}
       <span v-if="workspace.debug_active"> {{ t('training_workspace.runtime_status.debug', '· 调试会话运行中') }}</span>
     </div>
 
-    <div v-if="workspace.disk_quota_bytes > 0" class="runtime-status__storage">
+    <div v-if="displayedQuota > 0" class="runtime-status__storage">
       <div class="runtime-status__storage-heading">
-        <span>{{ t('training_workspace.runtime_status.storage.heading', '存储 {used} / {quota}', { used: formatBytes(workspace.storage_logical_bytes), quota: formatBytes(workspace.disk_quota_bytes) }) }}</span>
+        <span>{{ t('training_workspace.runtime_status.storage.heading', '存储 {used} / {quota}', { used: formatBytes(workspace.storage_logical_bytes), quota: formatBytes(displayedQuota) }) }}</span>
         <span>{{ bytePercent }}%</span>
       </div>
       <v-progress-linear
@@ -158,7 +161,10 @@ function formatIdleTimeout(value: number | undefined): string {
       </div>
     </div>
 
-    <v-alert v-if="storageOverLimit" type="error" density="compact" variant="tonal" class="mb-2">
+    <v-alert v-if="storageRecovery" type="warning" density="compact" variant="tonal" class="mb-2">
+      {{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}
+    </v-alert>
+    <v-alert v-else-if="storageOverLimit" type="error" density="compact" variant="tonal" class="mb-2">
       {{ t('training_workspace.runtime_status.overLimit', '当前用量已超出存储上限，新的启动和上传已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。') }}
     </v-alert>
 

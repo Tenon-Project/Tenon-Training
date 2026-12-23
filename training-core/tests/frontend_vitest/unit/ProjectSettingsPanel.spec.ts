@@ -12,7 +12,7 @@ const child = (name: string) => ({ name, props: ['active', 'ready'], template: '
 const notification = defineComponent({ name: 'ProjectNotificationPreferences', props: ['active', 'ready'], emits: ['dirty'], setup(_, { emit }) { emit('dirty', state.dirty); return () => h('div') } })
 const stubs = { VList: { template: '<div><slot /></div>' }, VListItem: { props: ['title', 'disabled'], template: '<button :disabled="disabled">{{ title }}</button>' }, VSelect: true, VDivider: true, VProgressLinear: true, ProjectResourcePoolSettings: child('ProjectResourcePoolSettings'), ProjectNotificationPreferences: notification, ProjectWebhookSettings: child('ProjectWebhookSettings'), ProjectSecretSettings: child('ProjectSecretSettings') }
 const projectId = 'f0050000-0000-4000-8000-000000000001'
-const create = (overrides = {}) => mount(ProjectSettingsPanel, { props: { projectId, projectReadable: true, loading: false, active: true, canManageResourcePool: true, resourcePoolBinding: null, canManageWebhooks: true, canReadSecrets: true, canWriteSecrets: true, ...overrides }, global: { stubs } })
+const create = (overrides = {}, extra: Record<string, unknown> = {}) => mount(ProjectSettingsPanel, { props: { projectId, projectReadable: true, loading: false, active: true, canManageResourcePool: true, resourcePoolBinding: null, canManageWebhooks: true, canReadSecrets: true, canWriteSecrets: true, ...overrides }, global: { stubs }, ...extra })
 beforeEach(() => {
   state.route = reactive({ path: '/plugins/training-core/projects/' + projectId, query: { tab: 'settings' } })
   state.guard = null; state.leaveGuard = null; state.applied.mockReset(); state.confirm.mockReset().mockResolvedValue(true); state.dirty = false
@@ -63,6 +63,16 @@ describe('项目设置分组导航', () => {
     expect(wrapper.findComponent({ name: 'ProjectWebhookSettings' }).props('active')).toBe(true)
     state.route!.query.settingsGroup = ['resources', 'integrations']; await flushPromises(); expect(wrapper.findComponent({ name: 'ProjectNotificationPreferences' }).props('active')).toBe(true)
     await wrapper.setProps({ canManageResourcePool: false, canManageWebhooks: false, canReadSecrets: false }); expect(wrapper.find('nav').exists()).toBe(false); expect(wrapper.findComponent({ name: 'ProjectResourcePoolSettings' }).exists()).toBe(false); wrapper.unmount()
+  })
+  it('resources 插槽内容仅随资源分组显示，默认回退与其他分组下隐藏', async () => {
+    const wrapper = create({}, { slots: { resources: () => h('div', { 'data-test': 'resources-extra' }, 'extra') } })
+    const panel = wrapper.get('[data-test="resources-extra"]').element.closest('.project-settings__form')!
+    expect(panel.getAttribute('style') ?? '').toContain('display: none')
+    await state.push({ query: { tab: 'settings', settingsGroup: 'resources' } }); await flushPromises()
+    expect(panel.getAttribute('style') ?? '').not.toContain('display: none')
+    await state.push({ query: { tab: 'settings', settingsGroup: 'integrations' } }); await flushPromises()
+    expect(panel.getAttribute('style') ?? '').toContain('display: none')
+    wrapper.unmount()
   })
   it('脏草稿切换取消保留原分组，接受后只确认一次', async () => {
     state.dirty = true; state.confirm.mockResolvedValueOnce(false); const wrapper = create()

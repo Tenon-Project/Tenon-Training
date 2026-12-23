@@ -1577,6 +1577,7 @@ network:
     - cdn-lfs.huggingface.co
     - cdn-lfs-us-1.huggingface.co
     - '*.cdn.hf.co'
+    - hf-mirror.com
     schemes:
     - https
     ports:
@@ -1585,8 +1586,8 @@ network:
     - GET
     allow_private_network: false
     purpose:
-      zh-CN: 读取 HuggingFace 数据集文件清单并下载文件（含 LFS 重定向域）
-      en: Read HuggingFace dataset file listings and download files, including LFS redirect hosts
+      zh-CN: 读取 HuggingFace 数据集文件清单并下载文件（含 LFS 重定向域与 hf_endpoint_base 镜像域）
+      en: Read HuggingFace dataset file listings and download files, including LFS redirect hosts and hf_endpoint_base mirror hosts
   - name: modelscope_hub
     hosts:
     - modelscope.cn
@@ -2327,6 +2328,18 @@ security_matrix:
   - 刷新失败保留已知事件并警示
   - 旧请求与资源重置隔离
   - 缺失观测字段不伪造零与未绑定
+- id: training_job.manifest_experiment_scope
+  area: training_job
+  surface: project job list experiment labels and locate-experiment navigation
+  required_permissions:
+  - plugin.training-core.job.read
+  - plugin.training-core.experiment.read
+  must_cover:
+  - 无实验读取权限不返回实验名称且不显示定位入口
+  - 实验名称只解析同项目实验，缺失或跨项目关联返回空
+  - 定位实验仅导航到当前任务集合中的所属实验
+  - 项目页不再提供隐式选择最近实验的提交入口
+  - 实验详情页仍保留明确的提交训练任务入口
 - id: training_job.result_lists
   area: training_job
   surface: job result list loading and tab navigation

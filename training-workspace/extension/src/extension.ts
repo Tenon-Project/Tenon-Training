@@ -55,7 +55,6 @@ const DEFAULT_ZH_HANS: Readonly<Record<string, string>> = {
   'Workspace stops in {0}s': '工作区将在 {0} 秒后停止',
   'Continue running': '继续运行',
   'Workspace will stop in {0} seconds ({1}).': '工作区将在 {0} 秒后停止（{1}）。',
-  'Choose a training experiment before submitting workspace code.': '提交工作区代码前，请先选择训练实验。',
   'Open training project': '打开训练项目',
   'Enter experiment ID': '输入实验 ID',
   'Submit workspace code for training': '提交工作区代码用于训练',
@@ -63,6 +62,7 @@ const DEFAULT_ZH_HANS: Readonly<Record<string, string>> = {
   'Enter a valid experiment UUID': '请输入有效的实验 UUID',
   'Training submission accepted. Operation ID: {0}': '训练提交已受理，操作 ID：{0}',
   'Workspace repository initialization failed': '工作区仓库初始化失败',
+  'Some Git LFS files are still pointers. Run git lfs pull in the terminal to download their contents.': '部分 Git LFS 文件仍是指针。请在终端执行 git lfs pull 下载实际内容。',
 };
 
 function localize(message: keyof typeof DEFAULT_ZH_HANS, ...values: readonly unknown[]): string {
@@ -283,13 +283,7 @@ class WorkspaceControlTreeProvider implements vscode.TreeDataProvider<vscode.Tre
         'training-submit',
         localize('Submit training'),
       ),
-      controlTreeItem(
-        localize('Choose training experiment'),
-        'workspace.openTrainingProject',
-        'flask',
-        'training-experiment',
-        localize('Choose an experiment in the training project before submitting code'),
-      ),
+      controlTreeItem('训练任务与日志', 'workspace.openTrainingJob', 'list-tree', 'training-jobs', '查看工作区或项目任务'),
       controlTreeItem(
         localize('Workspace dashboard'),
         'workspace.openWorkspaceDashboard',
@@ -1390,32 +1384,100 @@ async function createDirtySnapshot(
   ));
 }
 
-async function submitTraining(options: unknown): Promise<unknown> {
-  const provided = isRecord(options) ? options : {};
-  const defaults = vscode.workspace
-    .getConfiguration('tenonWorkspace')
-    .get<Record<string, unknown>>('trainingDefaults', {});
-  let experimentId = String(provided.experiment_id || defaults.experiment_id || '');
-  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  if (!uuidPattern.test(experimentId)) {
-    const choice = await vscode.window.showWarningMessage(
-      localize('Choose a training experiment before submitting workspace code.'),
-      {modal: true},
-      localize('Open training project'),
-      localize('Enter experiment ID'),
-    );
-    if (choice === localize('Open training project')) {
-      await openTrainingProject();
+type TrainingChoice = vscode.QuickPickItem & {id: string};
+
+async function readTraining(kind: string, page = 1, id?: string): Promise<Record<string, unknown>> {
+  const value = await sendIpc('action', {name: 'training_read', input: {kind, page, ...(id ? {id} : {})}}, 20000);
+  if (!isRecord(value)) throw new Error('训练服务响应无效');
+  return value;
+}
+
+async function chooseTraining(title: string, kind: string, parent?: string): Promise<TrainingChoice | undefined> {
+  let page = 1;
+  for (;;) {
+    const value = await readTraining(kind, page, parent);
+    if (!Array.isArray(value.items) || typeof value.more !== 'boolean') throw new Error('训练列表无效');
+    const choices: TrainingChoice[] = value.items.map(item => {
+      if (!isRecord(item) || typeof item.id !== 'string' || !UUID_PATTERN.test(item.id) ||
+          typeof item.label !== 'string' || typeof item.state !== 'string') throw new Error('训练条目无效');
+      return {id: item.id, label: item.label, description: item.state};
+    });
+    if (kind === 'jobs') choices.push({id: 'project', label: '查看项目全部任务'});
+    if (page > 1) choices.push({id: 'previous', label: '上一页'});
+    if (value.more) choices.push({id: 'next', label: '下一页'});
+    if (!choices.length) {
+      await vscode.window.showInformationMessage(title + ' · 暂无可用记录');
       return undefined;
     }
-    if (choice !== localize('Enter experiment ID')) return undefined;
-    experimentId = String(await vscode.window.showInputBox({
-      title: localize('Submit workspace code for training'),
-      prompt: localize('Training experiment UUID'),
-      validateInput: (value) => uuidPattern.test(value) ? undefined : localize('Enter a valid experiment UUID'),
-    }) || '');
+    const choice = await vscode.window.showQuickPick(choices, {title, ignoreFocusOut: true});
+    if (choice?.id === 'next') page++;
+    else if (choice?.id === 'previous') page--;
+    else if (choice?.id === 'project') return chooseTraining('项目任务', 'project_jobs');
+    else return choice;
   }
-  if (!uuidPattern.test(experimentId)) return undefined;
+}
+
+async function trainingForm(): Promise<Record<string, unknown> | undefined> {
+  const experiment = await chooseTraining('选择实验', 'experiments');
+  if (!experiment) return;
+  const preset = await chooseTraining('选择运行环境', 'environments');
+  if (!preset) return;
+  const version = await chooseTraining('选择环境版本 · ' + preset.label, 'versions', preset.id);
+  if (!version) return;
+  const datasets: TrainingChoice[] = [];
+  for (;;) {
+    const action = await vscode.window.showQuickPick(['添加数据集', datasets.length ? '完成选择' : '不使用数据集'],
+      {title: '训练数据 · 已选 ' + datasets.length});
+    if (!action) return;
+    if (action !== '添加数据集') break;
+    const dataset = await chooseTraining('选择数据集', 'datasets');
+    if (!dataset) return;
+    const revision = await chooseTraining('选择数据版本 · ' + dataset.label, 'revisions', dataset.id);
+    if (!revision) return;
+    if (!datasets.some(item => item.id === revision.id)) datasets.push({...revision, label: dataset.label + ' ' + revision.label});
+  }
+  const device = await vscode.window.showQuickPick(['CPU', 'GPU'], {title: '算力资源'});
+  if (!device) return;
+  const count = device === 'CPU' ? '1' : await vscode.window.showInputBox({
+    title: 'GPU 数量', value: '1', validateInput: v => /^[1-9][0-9]{0,2}$/.test(v) ? undefined : '请输入正整数',
+  });
+  if (!count) return;
+  const entrypoint = await vscode.window.showInputBox({
+    title: '启动命令', value: 'train.py', validateInput: v => v.trim() ? undefined : '请输入启动命令',
+  });
+  if (!entrypoint) return;
+  const args = await vscode.window.showInputBox({
+    title: '训练参数', prompt: '每行参数请按 JSON 字符串数组填写，例如 ["--epochs","10"]', value: '[]',
+    validateInput: v => {
+      try {
+        const parsed: unknown = JSON.parse(v);
+        if (Array.isArray(parsed) && parsed.every(p => typeof p === 'string')) return undefined;
+      } catch {}
+      return '请输入字符串数组';
+    },
+  });
+  if (args === undefined) return;
+  const name = await vscode.window.showInputBox({title: '任务名称', value: experiment.label});
+  if (name === undefined) return;
+  const resource = device === 'CPU' ? {kind: 'cpu', vendor: 'cpu', count: 1, min_memory_gb: 0}
+    : {kind: 'gpu', count: Number(count), min_memory_gb: 0};
+  const confirmed = await vscode.window.showInformationMessage(name || experiment.label, {
+    modal: true, detail: [experiment.label, preset.label + ' ' + version.label, ...datasets.map(d => d.label),
+      device + ' × ' + count, entrypoint + ' ' + args, '保存文件并使用当前代码快照'].join('\n'),
+  }, '提交训练');
+  if (!confirmed) return;
+  return {experiment_id: experiment.id, name, config: {
+    env_preset_version_id: version.id, dataset_version_ids: datasets.map(d => d.id),
+    gpu_request: resource, entrypoint: entrypoint.trim(), args: JSON.parse(args),
+  }};
+}
+
+async function submitTraining(options: unknown): Promise<unknown> {
+  const defaults = vscode.workspace.getConfiguration('tenonWorkspace').get<Record<string, unknown>>('trainingDefaults', {});
+  const provided = isRecord(options) && typeof options.experiment_id === 'string' ? options : await trainingForm();
+  if (!provided) return;
+  const experimentId = String(provided.experiment_id);
+  if (!UUID_PATTERN.test(experimentId)) throw new Error('实验编号无效');
   const defaultConfig = isRecord(defaults.config) ? defaults.config : {};
   const providedConfig = isRecord(provided.config) ? provided.config : {};
   const normalizedOptions = {
@@ -1430,6 +1492,8 @@ async function submitTraining(options: unknown): Promise<unknown> {
   } catch {
     throw new Error('Workspace documents could not be saved');
   }
+  const repositories = await getGitRepositories();
+  if (repositories.length === 1) await repositories[0].status();
   const dirty = await getDirtySummary();
   const repository = submissionRepository(dirty);
   const snapshotId = isCleanAndPushed(repository)
@@ -1443,17 +1507,86 @@ async function submitTraining(options: unknown): Promise<unknown> {
     },
     30_000,
   ));
-  await vscode.window.showInformationMessage(
-    localize('Training submission accepted. Operation ID: {0}', operation.operation_id),
-  );
+  await vscode.window.withProgress({
+    location: vscode.ProgressLocation.Notification, title: '正在提交训练', cancellable: true,
+  }, async (_, token) => {
+    for (const delay of [500, 1000, 2000, 4000, 8000, 12000]) {
+      await waitForRefresh(delay, token);
+      if (token.isCancellationRequested) return;
+      const status = await sendIpc('action', {
+        name: 'training_status', input: {operation_id: operation.operation_id},
+      }, 20000).catch(() => undefined);
+      if (token.isCancellationRequested) return;
+      if (!isRecord(status)) break;
+      if (status.state === 'failed' || status.state === 'cancelled') {
+        void vscode.window.showErrorMessage('训练未提交，请在工作区查看操作记录。');
+        return;
+      }
+      if (status.state === 'succeeded' && typeof status.job_id === 'string' && UUID_PATTERN.test(status.job_id)) {
+        const id = status.job_id;
+        void vscode.window.showInformationMessage('训练已提交', '打开详情').then(choice => {
+          if (choice) void openTrainingJob(id);
+        });
+        return;
+      }
+    }
+    void vscode.window.showInformationMessage(
+      localize('Training submission accepted. Operation ID: {0}', operation.operation_id),
+    );
+  });
   return operation;
 }
 
+function waitForRefresh(delay: number, token: vscode.CancellationToken): Promise<void> {
+  return new Promise(resolve => {
+    const finish = () => { clearTimeout(timer); subscription.dispose(); resolve(); };
+    const timer = setTimeout(finish, delay);
+    const subscription = token.onCancellationRequested(finish);
+  });
+}
+
 async function openTrainingJob(jobId: unknown): Promise<boolean> {
-  const id = String(jobId || '');
-  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('Training job ID is invalid');
-  const panel = panelRootUrl();
-  return vscode.env.openExternal(vscode.Uri.joinPath(vscode.Uri.parse(panel.toString()), 'training', 'jobs', id));
+  if (jobId === undefined) {
+    const job = await chooseTraining('本工作区任务', 'jobs');
+    if (!job) return false;
+    const channel = await vscode.window.showQuickPick(['stdout', 'stderr', '在面板打开详情'], {title: job.label});
+    if (!channel) return false;
+    if (channel === '在面板打开详情') return openTrainingJob(job.id);
+    const output = vscode.window.createOutputChannel('训练日志 · ' + job.label);
+    output.show(true);
+    try {
+      return await vscode.window.withProgress({
+        location: vscode.ProgressLocation.Notification, title: job.label + ' · ' + channel, cancellable: true,
+      }, async (progress, token) => {
+        let previous = '';
+        let delay = 3000;
+        while (!token.isCancellationRequested) {
+          if (!vscode.window.state.focused) {
+            await waitForRefresh(10000, token);
+            continue;
+          }
+          const result = await readTraining(channel, 1, job.id);
+          if (token.isCancellationRequested) return false;
+          if (typeof result.text !== 'string' || typeof result.state !== 'string') throw new Error('日志响应无效');
+          output.replace(result.text || '暂无日志');
+          progress.report({message: result.state});
+          if (['completed', 'failed', 'cancelled', 'stopped'].includes(result.state)) {
+            const action = await vscode.window.showInformationMessage(job.label + ' · ' + result.state, '打开详情', '关闭日志');
+            return action === '打开详情' ? openTrainingJob(job.id) : true;
+          }
+          delay = previous === result.text ? Math.min(30000, delay * 2) : 3000;
+          previous = result.text;
+          await waitForRefresh(delay, token);
+        }
+        return true;
+      });
+    } finally {
+      output.dispose();
+    }
+  }
+  if (typeof jobId !== 'string' || !UUID_PATTERN.test(jobId)) throw new Error('Training job ID is invalid');
+  const page = new URL(`plugins/training-core/jobs/${jobId}`, panelRootUrl());
+  return vscode.env.openExternal(vscode.Uri.parse(page.toString()));
 }
 
 let lastActivityAt = 0;
@@ -1495,9 +1628,23 @@ async function reportActivity(kind = 'editor'): Promise<void> {
   await sendIpc('activity', {kind, occurred_at: new Date(now).toISOString(), status});
 }
 
+async function notifyDeferredGitLfs(): Promise<void> {
+  if (process.env.SM_WORKSPACE_GIT_SSH_BROKER !== '1') return;
+  const config = workspaceGitBootstrapConfig();
+  if (!config) return;
+  try {
+    const files = await runCaptured(GIT_BINARY, ['lfs', 'ls-files', '--long'], config.root, MAX_GIT_FILE_LIST_BYTES);
+    if (/^[0-9a-f]{64} - /m.test(files.toString('utf8'))) {
+      void vscode.window.showInformationMessage(localize('Some Git LFS files are still pointers. Run git lfs pull in the terminal to download their contents.'));
+    }
+  } catch {
+    // A local inspection failure should not interrupt the editor startup.
+  }
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   console.log('[Tenon Workspace Control] EXTENSION_ACTIVATED');
-  void initializeWorkspaceRepository().catch(() => {
+  void initializeWorkspaceRepository().then(notifyDeferredGitLfs).catch(() => {
     console.error('[Tenon Workspace Control] GIT_BOOTSTRAP_FAILED');
     void vscode.window.showErrorMessage(localize('Workspace repository initialization failed'));
   });

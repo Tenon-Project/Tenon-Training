@@ -247,6 +247,7 @@ def access_service() -> WorkspaceAccessService:
         require_code_access=lambda project, user: require_code_access(plugin, project, user),
         resolve_editor_repository=lambda project, user, repository: resolve_editor_repository(plugin, project, user, repository),
         list_runtime_pools=_list_runtime_pools,
+        resolve_runtime_placement=workspace_runtime_host(plugin).resolve_runtime_placement,
         resolve_project_web_entry=lambda _actor, project_id: (
             plugin.host_call_scm_provider(
                 "project.web_entry",

@@ -49,6 +49,19 @@ describe('项目活动服务分页与读取边界', () => {
     expect(ctx.catalog.readState.value).toBe('error'); expect(ctx.catalog.total.value).toBeNull(); expect(ctx.catalog.items.value).toEqual([])
     ctx.wrapper.unmount()
   })
+  it.each([-1, '1', true, 1.5])('运行中任务计数非法值 %j 拒绝整页响应', async value => {
+    get.mockResolvedValue({ ...response(1, 1), list: [{ ...row(2), running_job_count: value }] })
+    const ctx = harness(); await ctx.catalog.load()
+    expect(ctx.catalog.readState.value).toBe('error'); expect(ctx.catalog.total.value).toBeNull()
+    ctx.wrapper.unmount()
+  })
+  it('合法运行中任务计数保留，缺省映射为空', async () => {
+    get.mockResolvedValueOnce({ ...response(1, 2), list: [{ ...row(2), running_job_count: 2 }, row(3)] })
+    const ctx = harness(); await ctx.catalog.load()
+    expect(ctx.catalog.readState.value).toBe('available')
+    expect(ctx.catalog.items.value.map(item => item.running_job_count)).toEqual([2, null])
+    ctx.wrapper.unmount()
+  })
   it('权限撤销再恢复中止在途请求，迟到内容不能回写', async () => {
     let resolve: (value: unknown) => void = () => undefined
     get.mockImplementationOnce(() => new Promise(done => { resolve = done }))

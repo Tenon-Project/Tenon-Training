@@ -12,6 +12,7 @@
       <template v-else>
       <div v-show="selected === 'resources'" class="project-settings__form">
         <ProjectResourcePoolSettings v-if="canManageResourcePool" :project-id="projectId" :ready="projectReadable && canManageResourcePool" :active="active && selected === 'resources'" :binding="resourcePoolBinding" @updated="emit('resourcePoolUpdated', $event)" />
+        <slot name="resources" />
       </div>
       <div v-show="selected === 'notifications'" class="project-settings__form">
         <ProjectNotificationPreferences :project-id="projectId" :ready="projectReadable" :active="active && selected === 'notifications'" @dirty="notificationDirty = $event" />

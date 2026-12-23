@@ -1664,6 +1664,58 @@ def test_docker_plan_uses_immutable_image_and_hardened_explicit_argv(tmp_path):
     assert not any("latest" in item for item in argv)
 
 
+def test_git_ssh_broker_template_never_mounts_agent_ssh_keys_or_raw_connect(tmp_path):
+    from workspace_runtime_contracts import parse_runtime_start_command
+    from workspace_runtime_agent.ipc import RuntimeIpcMount
+    from workspace_runtime_agent.runtime import (
+        AgentRuntimePolicy, DockerRuntimePlanCompiler, RuntimePolicyError, RuntimeSecretMount, WorkspaceVolumeMount,
+    )
+
+    mount_paths = ("/run/secrets/workspace-git/id_ed25519", "/run/secrets/workspace-git/known_hosts",
+                   "/run/secrets/workspace-capability")
+    spec = runtime_spec_payload(secret_files=[
+        {"secret_ref": f"plugin-secret://training-workspace/test/secret-{index}",
+         "mount_path": path, "mode": 0o400} for index, path in enumerate(mount_paths)
+    ])
+    spec["plugin_environment"]["SM_WORKSPACE_GIT_SSH_BROKER"] = "1"
+    command = parse_runtime_start_command(start_payload(spec=spec))
+    secret_root = tmp_path / "runtime-secrets"
+    secret_dir = secret_root / WORKSPACE_ID / "7"
+    secret_dir.mkdir(parents=True)
+    secrets = []
+    for index, destination in enumerate(mount_paths):
+        host = secret_dir / f"secret-{index:04d}"
+        host.write_text("synthetic secret")
+        host.chmod(0o400)
+        secrets.append(RuntimeSecretMount(host, destination, 0o400))
+    ipc_root = Path("/tmp") / f"smssh-{uuid.uuid4().hex[:8]}"
+    ipc_dir = ipc_root / WORKSPACE_ID / "7"
+    ipc_dir.mkdir(parents=True)
+    socket_path = ipc_dir / "control.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(socket_path))
+    try:
+        compiler = DockerRuntimePlanCompiler(AgentRuntimePolicy(
+            runtime_executable="/usr/bin/docker", image_references=((IMAGE_DIGEST, f"registry.internal/code-server@{IMAGE_DIGEST}"),),
+            network_name="sm-workspace-runtime", secret_root=str(secret_root),
+            ipc_root=str(ipc_root), ipc_volume_name="tenon_workspace_runtime_ipc",
+        ))
+        volume = WorkspaceVolumeMount(WORKSPACE_ID, f"resource-volume://{WORKSPACE_ID}",
+                                      f"/srv/workspaces/{WORKSPACE_ID}", "/dev/sda", 7)
+        with pytest.raises(RuntimePolicyError, match="Git SSH broker requires Runtime IPC"):
+            compiler.compile(command, volume, tuple(secrets))
+        plan = compiler.compile(command, volume, tuple(secrets),
+                                ipc_mount=RuntimeIpcMount(host_directory=ipc_dir, host_socket=socket_path))
+    finally:
+        listener.close()
+        shutil.rmtree(ipc_root, ignore_errors=True)
+    assert not any(any(path in arg for path in mount_paths[:2]) for arg in plan.argv)
+    assert not any(str(item.host_path) in arg for item in secrets[:2] for arg in plan.argv)
+    assert any(mount_paths[2] in arg for arg in plan.argv)
+    assert "SM_WORKSPACE_GIT_SSH_BROKER=1" in plan.argv
+    assert "SM_EGRESS_RAW_CONNECT_TARGETS=" in plan.egress_proxy_argv
+
+
 def test_docker_plan_maps_git_mirror_from_trusted_daemon_root(tmp_path):
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_agent.runtime import (

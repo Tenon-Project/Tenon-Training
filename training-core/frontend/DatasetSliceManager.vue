@@ -68,6 +68,9 @@
         <template #[`item.sample_count`]="{ value }">
           <span class="dataset-slice-manager__mono">{{ value ?? 0 }}</span>
         </template>
+        <template #[`item.created_at`]="{ item }">
+          <span class="text-caption text-medium-emphasis">{{ formatDateTime(item.created_at) }}</span>
+        </template>
         <template #[`item.actions`]="{ item }">
           <v-btn v-if="canWrite" icon="mdi-delete-outline" size="x-small" variant="text" color="error" :aria-label="t('training_core.datasetGovernance.actions.delete', '删除')" @click="requestDeleteSlice(item.id)" />
         </template>
@@ -113,6 +116,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { formatDateTime } from './composables/useFormatting.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 

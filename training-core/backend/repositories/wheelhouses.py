@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from src.plugin_sdk.data import (
     CreateRecord, DataFilter, DataQuery, DataSort, RecordKey, UpdateRecord,
@@ -157,6 +157,48 @@ class WheelhouseRepository:
         if result.total > 500 or result.total != len(result.records):
             raise Conflict("单个环境版本的 wheelhouse 记录超过上限")
         return tuple(WheelhouseBuildRecord.from_dto(item) for item in result.records)
+
+    def latest_status_by_version(
+        self, version_ids: Sequence[str],
+    ) -> dict[str, str]:
+        """按环境版本批量读取最新一条构建记录状态，用于列表状态聚合。
+
+        与详情接口 ``get_wheelhouse_for_version`` 采用同一排序口径
+        （created_at 降序、id 降序），保证列表状态与版本详情展示一致。
+
+        Args:
+            version_ids: 环境预设版本 ID 序列。
+
+        Returns:
+            键为环境版本 ID、值为最新构建记录状态的映射。
+        """
+        ids = tuple(dict.fromkeys(str(item) for item in version_ids if str(item)))
+        if not ids:
+            return {}
+        target = self.__data.repository("EnvWheelhouseBuild")
+        latest: dict[str, str] = {}
+        for start in range(0, len(ids), 200):
+            batch = ids[start:start + 200]
+            page = 1
+            scanned = 0
+            while True:
+                result = target.list(DataQuery(
+                    filters=(DataFilter("env_preset_version_id", "in", batch),),
+                    ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                    page=page, page_size=500, select=_BUILD_FIELDS,
+                ))
+                scanned += len(result.records)
+                if scanned > 20000:
+                    raise Conflict("环境版本 wheelhouse 记录数超过安全上限")
+                for item in result.records:
+                    record = WheelhouseBuildRecord.from_dto(item)
+                    if record.env_preset_version_id not in batch:
+                        raise ValueError("环境版本 wheelhouse 聚合数据无效")
+                    latest.setdefault(record.env_preset_version_id, record.status)
+                if page * 500 >= result.total:
+                    break
+                page += 1
+        return latest
 
     @staticmethod
     def _find(repository, version_id: str, cache_key: str) -> WheelhouseBuildRecord | None:

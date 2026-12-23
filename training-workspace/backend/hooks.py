@@ -87,6 +87,22 @@ def _r_projects_list(request, *args, **kwargs):
     return list_projects(request, *args, **kwargs)
 
 
+@route(path="git-http/auth", methods=["GET"], required_permission="allowAny")
+def _r_git_http_auth(request, *args, **kwargs):
+    """Git 数据面代理的 bodyless 认证回调。"""
+    from .api.git_http import authenticate_git_http
+
+    return authenticate_git_http(request)
+
+
+@route(path="git-http/lfs-metadata", methods=["POST"], required_permission="allowAny")
+def _r_git_lfs_metadata(request, *args, **kwargs):
+    """Nginx 专用小型 LFS batch/verify 控制面入口。"""
+    from .api.git_http import git_lfs_metadata
+
+    return git_lfs_metadata(request)
+
+
 @route(
     path="projects/<uuid:project_id>/runtime-pools",
     methods=["GET"],
@@ -110,69 +126,81 @@ def _r_admin_workspaces(request, *args, **kwargs):
 
 
 @route(
-    path="projects/<uuid:project_id>/runtime-templates",
-    methods=["GET"],
-    required_permission="plugin.manage",
-)
-def _r_runtime_templates(request, *args, **kwargs):
-    from .api.workspaces import list_runtime_templates
-
-    return list_runtime_templates(request, *args, **kwargs)
-
-
-@route(
-    path="runtime-template-releases",
-    methods=["GET"],
-    required_permission="plugin.training-workspace.workspace.template.manage",
-)
-def _r_runtime_template_releases_list(request, *args, **kwargs):
-    from .api.runtime_releases import list_runtime_releases
-
-    return list_runtime_releases(request, *args, **kwargs)
-
-
-@route(
-    path="runtime-template-releases/catalog",
-    methods=["GET"],
-    required_permission="plugin.training-workspace.workspace.template.manage",
-)
-def _r_runtime_template_release_catalog(request, *args, **kwargs):
-    from .api.runtime_releases import list_runtime_release_catalog
-
-    return list_runtime_release_catalog(request, *args, **kwargs)
-
-
-@route(
-    path="runtime-template-releases/<uuid:template_id>",
-    methods=["GET"],
-    required_permission="plugin.training-workspace.workspace.template.manage",
-)
-def _r_runtime_template_release_detail(request, *args, **kwargs):
-    from .api.runtime_releases import get_runtime_release
-
-    return get_runtime_release(request, *args, **kwargs)
-
-
-@route(
-    path="runtime-template-releases",
+    path="admin/environment/changes",
     methods=["POST"],
-    required_permission="plugin.training-workspace.workspace.template.manage",
+    required_permission="plugin.training-workspace.workspace.environment.manage",
 )
-def _r_runtime_template_releases_create(request, *args, **kwargs):
-    from .api.runtime_releases import register_runtime_release
+def _r_environment_change(request, *args, **kwargs):
+    from .api.environment import environment_change
 
-    return register_runtime_release(request, *args, **kwargs)
+    return environment_change(request)
 
 
 @route(
-    path="runtime-template-releases/<uuid:template_id>/transition",
-    methods=["POST"],
-    required_permission="plugin.training-workspace.workspace.template.manage",
+    path="admin/environment/draft",
+    methods=["GET", "PUT"],
+    required_permission="plugin.training-workspace.workspace.environment.manage",
 )
-def _r_runtime_template_release_transition(request, *args, **kwargs):
-    from .api.runtime_releases import transition_runtime_release
+def _r_environment_draft(request, *args, **kwargs):
+    from .api.environment import environment_draft
 
-    return transition_runtime_release(request, *args, **kwargs)
+    return environment_draft(request)
+
+
+
+
+@route(path="admin/environment/requests/<uuid:request_id>", methods=['GET'], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_environment_request(request, *args, **kwargs):
+    from .api.environment import environment_request
+    return environment_request(request, *args, **kwargs)
+
+
+@route(path="admin/environment/builds/<uuid:build_id>/logs", methods=['GET'], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_environment_build_logs(request, *args, **kwargs):
+    from .api.environment_build import environment_build_logs
+    return environment_build_logs(request, *args, **kwargs)
+
+
+@route(path="admin/environment/builds/<uuid:build_id>", methods=["GET"], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_environment_build_detail(request, *args, **kwargs):
+    from .api.environment_build import environment_build_detail
+    return environment_build_detail(request, *args, **kwargs)
+
+
+@route(path="admin/environment/revisions/<uuid:revision_id>", methods=["GET"], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_environment_revision(request, *args, **kwargs):
+    from .api.environment import environment_revision
+    return environment_revision(request, *args, **kwargs)
+
+
+@route(path="admin/environment/reclamation-plan", methods=["GET"], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_environment_reclamation_plan(request, *args, **kwargs):
+    from .api.environment import environment_reclamation_plan
+    return environment_reclamation_plan(request)
+
+
+@route(path="admin/environment/catalog", methods=['GET'], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_environment_catalog(request, *args, **kwargs):
+    from .api.environment_build import environment_catalog
+    return environment_catalog(request, *args, **kwargs)
+
+
+@route(path="admin/environment/previews", methods=['GET', 'POST'], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_previews(request, *args, **kwargs):
+    from .api.environment_preview import previews
+    return previews(request, *args, **kwargs)
+
+
+@route(path="admin/environment/previews/<uuid:preview_id>", methods=['GET', 'DELETE'], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_preview(request, *args, **kwargs):
+    from .api.environment_preview import preview
+    return preview(request, *args, **kwargs)
+
+
+@route(path="admin/environment/previews/<uuid:preview_id>/ticket", methods=['POST'], required_permission="plugin.training-workspace.workspace.environment.manage")
+def _r_ticket(request, *args, **kwargs):
+    from .api.environment_preview import ticket
+    return ticket(request, *args, **kwargs)
 
 
 @route(
@@ -493,14 +521,14 @@ def _frontend_workspace_project_selector():
 
 @frontend_component(
     component_type="page",
-    name="RuntimeTemplateReleaseManager",
-    entry="RuntimeTemplateReleaseManager.vue",
-    route="/plugins/training-workspace/runtime-template-releases",
-    menu_title="运行环境模板发布",
-    menu_title_key="training_workspace.menu.templateReleases",
-    menu_icon="mdi-package-variant-closed-check",
-    menu_order=99,
-    required_permission="plugin.training-workspace.workspace.template.manage",
+    name="WorkspaceEnvironmentSettings",
+    entry="WorkspaceEnvironmentSettings.vue",
+    route="/plugins/training-workspace/environment",
+    menu_title="工作区环境设置",
+    menu_title_key="training_workspace.menu.environment",
+    menu_icon="mdi-tune",
+    menu_order=98,
+    required_permission="plugin.training-workspace.workspace.environment.manage",
     frontend_dependencies=["vue-router"],
     menu_section="training",
     menu_parent="workspace-runtime",
@@ -509,8 +537,10 @@ def _frontend_workspace_project_selector():
     menu_parent_icon="mdi-server",
     menu_parent_order=99,
 )
-def _frontend_runtime_template_release_manager():
+def _frontend_workspace_environment_settings():
     return None
+
+
 
 
 @frontend_component(
@@ -625,6 +655,26 @@ def _audit_workspace_stop_notice_failed():
 
 @audit_action("training.workspace.policy_updated", module="TrainingWorkspace")
 def _audit_workspace_policy_updated():
+    return None
+
+
+@audit_action("training.workspace.environment.preview_requested", module="TrainingWorkspace")
+def _audit_workspace_environment_preview_requested():
+    return None
+
+
+@audit_action("training.workspace.environment.preview_stop_requested", module="TrainingWorkspace")
+def _audit_workspace_environment_preview_stop_requested():
+    return None
+
+
+@audit_action("training.workspace.environment.preview_ticket_issued", module="TrainingWorkspace")
+def _audit_workspace_environment_preview_ticket_issued():
+    return None
+
+
+@audit_action("training.workspace.environment.imported", module="TrainingWorkspace")
+def _audit_workspace_environment_imported():
     return None
 
 

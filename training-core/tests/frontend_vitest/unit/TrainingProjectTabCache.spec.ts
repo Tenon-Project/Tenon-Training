@@ -23,6 +23,9 @@ async function render(manage = false) {
     onMounted(() => { counts.environment++ })
     return () => h('section', { 'data-test': 'cached-environment' })
   } })
+  const SettingsPanel = defineComponent({ name: 'ProjectSettingsPanel', setup(_, { slots }) {
+    return () => h('div', slots.resources?.())
+  } })
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/plugins/training-core/projects/:projectId', component: TrainingProjectDetail }] })
   await router.push(`/plugins/training-core/projects/${first}?tab=datasets`)
   await router.isReady()
@@ -37,7 +40,7 @@ async function render(manage = false) {
       (manage && ['plugin.training-core.project.admin', 'plugin.training-core.project.write'].includes(permission)) ||
       permission === 'plugin.training-core.project.read' || permission === 'plugin.training-core.env.read' || (allowed.value && permission === 'plugin.training-core.dataset.read') } },
     stubs: { ProjectDetailHero: true, ProjectOverview: true, ProjectToolsMenu: true, ProjectActivityTable: true,
-      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: true, TrainingProjectPoolConfig: true, ProjectMembers: true, ProjectCodeWorkspace: true },
+      TrainingDatasetList: Dataset, TrainingEnvPresetList: Environment, ProjectSettingsPanel: SettingsPanel, TrainingProjectPoolConfig: true, ProjectMembers: true, ProjectCodeWorkspace: true },
   } })
   await flushPromises()
   return { wrapper, router, counts, allowed, post }
@@ -46,7 +49,7 @@ async function render(manage = false) {
 describe('项目 Tab 缓存与作用域', () => {
   it('管理员可以把自动审批阈值改为零或清空', async () => {
     const { wrapper, router, post } = await render(true)
-    await router.push({ query: { tab: 'settings' } })
+    await router.push({ query: { tab: 'settings', settingsGroup: 'resources' } })
     await flushPromises()
     const field = wrapper.get('[data-test="project-agent-threshold"] input')
     const submit = () => wrapper.get('[data-test="save-agent-threshold"]').element.closest('form')!.dispatchEvent(new Event('submit', { cancelable: true }))

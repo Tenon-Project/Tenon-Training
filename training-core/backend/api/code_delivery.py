@@ -41,3 +41,52 @@ def list_repositories(request: HttpRequest) -> JsonResponse:
         return H.json_response(service.repository_catalog(actor, project_id=project_id))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
+
+
+def prepare_code_upload(request: HttpRequest, project_id) -> JsonResponse:
+    """签发用户代码包直传地址（S3 预签名 PUT）。
+
+    复用插件间 API ``training.code_upload.prepare`` 的服务实现，
+    为没有工作区运行环境的用户提供 Web/客户端整包上传入口。
+    """
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(
+            request,
+            allowed={'source_filename', 'size_bytes', 'content_hash'},
+            required={'source_filename', 'size_bytes'},
+        )
+        source_filename = parse_str(body['source_filename'], 'source_filename', max_length=255)
+        raw_size = body['size_bytes']
+        if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+            raise ValidationError('size_bytes 必须是整数')
+        raw_hash = body.get('content_hash')
+        content_hash = ''
+        if raw_hash is not None:
+            content_hash = parse_str(raw_hash, 'content_hash', max_length=64)
+        result = service.api_prepare_upload_package(
+            actor,
+            project_id=_canonical_route_uuid(str(project_id), 'project_id'),
+            source_filename=source_filename,
+            size_bytes=raw_size,
+            content_hash=content_hash,
+        )
+        return H.json_response(result, status=200)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def complete_code_upload(request: HttpRequest, project_id, upload_id) -> JsonResponse:
+    """确认代码包上传完成并固化为可提交的代码镜像。"""
+    try:
+        actor = H.require_actor(request)
+        H.parse_request_body(request, allowed=set(), required=set())
+        result = service.api_complete_upload_package(
+            actor,
+            project_id=_canonical_route_uuid(str(project_id), 'project_id'),
+            upload_id=_canonical_route_uuid(str(upload_id), 'upload_id'),
+        )
+        return H.json_response(result, status=200)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+

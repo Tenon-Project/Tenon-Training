@@ -825,6 +825,10 @@ class PortableDockerRuntimeAdapter(ProductionDockerRuntimeAdapter):
             raise RuntimePolicyError("portable E2E egress network is invalid")
         await self._ensure_egress_network()
         await self._connect_test_agent(plan.network_name)
+        # Preview has no Panel or Git destinations, so the portable test
+        # browser egress bypass must not attach its user container.
+        if "SM_WORKSPACE_ENV_PREVIEW=1" in plan.argv:
+            return
         await self._checked(
             (self._executable, "network", "connect", self._egress_network, container_ref),
             action="connect portable Runtime browser E2E network",

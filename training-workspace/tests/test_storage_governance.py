@@ -171,3 +171,62 @@ def test_storage_governance_resolves_task_after_usage_recovers() -> None:
     task = host.gateway.declared_v3_models["WorkspaceStorageGovernanceTask"].rows[0]
     assert task["state"] == "resolved"
     assert task["resolved_at"] == now
+
+
+def test_recovery_ready_only_after_fresh_under_target_usage() -> None:
+    """恢复会话在新目标和原配额均满足后释放 writer，旧计量不能触发。"""
+    host = _host()
+    now = datetime(2026, 7, 20, 1, tzinfo=timezone.utc)
+    workspace_id, _project_id, _task_id = _seed_over_limit(host, now=now)
+    rows = host.gateway.declared_v3_models
+    workspace = rows["Workspace"].rows[0]
+    workspace.update(storage_recovery_mode=True, desired_disk_bytes=4000, storage_logical_bytes=3000,
+                     storage_status="within_limit", storage_measured_at=now - timedelta(hours=1))
+    rows["WorkspaceReservation"].rows[0].update(disk_bytes=5000, disk_inodes=100)
+    dispatches = []
+    service = _service(host, now=now, notifications=[], audits=[], dispatches=dispatches)
+    assert service.run()["stopping"] == 0
+    rows["Workspace"].rows[0]["storage_measured_at"] = now
+    assert service.run()["stopping"] == 1
+    assert service.run()["stopping"] == 0
+    assert len(dispatches) == 1 and dispatches[0]["kind"] == "stop"
+    assert rows["WorkspaceOperation"].rows[-1]["request_json"]["reason"] == "storage_recovery_ready"
+    task = host.gateway.declared_v3_models["WorkspaceStorageGovernanceTask"].rows[0]
+    assert task["state"] == "resolved"
+    assert task["resolved_at"] == now
+
+
+def test_recovery_restart_uses_owner_and_same_idempotency_key(monkeypatch) -> None:
+    """仅系统恢复就绪停止会自动恢复；保留属主身份和幂等。"""
+    import backend
+    from backend.services import access, code_access
+    from types import SimpleNamespace
+    host = _host()
+    wid, project_id, operation_id = (str(uuid4()) for _ in range(3))
+    plugin = SimpleNamespace(ctx=host.context(), get_setting=lambda _name, default: default)
+    seen = []
+
+    class RestartAccess:
+        def __init__(self, repository, **kwargs):
+            self.role = kwargs["resolve_project_role"]
+        def request_start(self, actor, **kwargs):
+            assert self.role(actor, project_id) == "member"
+            seen.append((actor, kwargs))
+
+    monkeypatch.setattr(access, "WorkspaceAccessService", RestartAccess)
+    monkeypatch.setattr(code_access, "require_code_access", lambda _plugin, project, owner: 3 if (project, owner) == (project_id, 7) else 0)
+    monkeypatch.setattr(backend, "workspace_runtime_host", lambda _plugin: SimpleNamespace(resolve_runtime_placement=lambda _id: None))
+    monkeypatch.setattr(backend, "_storage_accounting_service", lambda _plugin: None)
+    workspace = {"id": wid, "project_id": project_id, "owner_user_id": 7, "state": "stopped", "version": 8}
+    operation = {"id": operation_id, "state": "succeeded", "request_json": {"reason": "idle_timeout"}}
+    backend._restart_storage_recovery(plugin, {"workspace": workspace, "operation": operation})
+    assert not seen
+    operation["request_json"]["reason"] = "storage_recovery_ready"
+    backend._restart_storage_recovery(plugin, {"workspace": workspace, "operation": operation})
+    backend._restart_storage_recovery(plugin, {"workspace": workspace, "operation": operation})
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    actor, request = seen[0]
+    assert actor.user_id == 7 and not actor.is_superuser
+    assert request["workspace_id"] == wid and request["project_id"] == project_id
+    assert request["expected_version"] == 8 and request["idempotency_key"] == f"storage-recovery-restart:{operation_id}"

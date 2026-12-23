@@ -45,6 +45,17 @@ describe('exchangeWorkspaceSession', () => {
     expect(input?.getAttribute('value')).toBe('wrt2.e2e-key-1.c2Vzc2lvbi10aWNrZXQ')
   })
 
+  it('posts a preview ticket from a separate document rather than the admin page', async () => {
+    const previewDocument = document.implementation.createHTMLDocument('Isolated preview')
+    await exchangeWorkspaceSession(WORKSPACE_ID, baseTicket(), previewDocument)
+    expect(document.body.querySelector('form')).toBeNull()
+    const form = previewDocument.body.querySelector('form')!
+    expect(form.method).toBe('post')
+    expect(form.action).toBe(BASE_PATH_EXCHANGE)
+    expect(form.querySelector('input[name="ticket"]')?.getAttribute('value')).toBe(baseTicket().ticket)
+    expect(submitSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('accepts subdomain style endpoints with matching /_session exchange', async () => {
     const host = `ws-${WORKSPACE_ID.replaceAll('-', '')}.example.test`
     await expect(

@@ -291,6 +291,7 @@ class JobQueryRepository:
 
     def list(
         self, *, project_ids: tuple[str, ...] = (), project_id: str | None = None,
+        source_workspace_id: str | None = None,
         experiment_id: str | None = None, submitted_by_user_id: int | None = None,
         state: str | None = None,
         active_terminal_states: tuple[str, ...] = (), include_archived: bool = False,
@@ -302,6 +303,8 @@ class JobQueryRepository:
             filters.append(DataFilter("project_id", "in", project_ids))
         if project_id:
             filters.append(DataFilter("project_id", "eq", project_id))
+        if source_workspace_id:
+            filters.append(DataFilter("source_workspace_id", "eq", source_workspace_id))
         if experiment_id:
             filters.append(DataFilter("experiment_id", "eq", experiment_id))
         if submitted_by_user_id is not None:

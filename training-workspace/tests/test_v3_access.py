@@ -725,7 +725,36 @@ def test_v3_access_runtime_pool_policy_filters_targets_and_defaults_members() ->
     }
 
 
-def test_v3_access_open_private_editor_recreates_failed_session() -> None:
+def test_private_editor_retries_start_on_existing_volume_after_runtime_failure():
+    from backend.repositories import WorkspaceAccessRepository, WorkspaceLifecycleRepository
+    from backend.services.access import WorkspaceAccessService
+    from backend.services.lifecycle import WorkspaceLifecycleService
+
+    host = _host()
+    project_id, workspace_id = str(uuid4()), str(uuid4())
+    models = host.gateway.declared_v3_models
+    row = _ws_row(project_id=project_id, index=1, now=datetime.now(timezone.utc), owner_user_id=7, name="private-editor-7", resource_class="private-editor-default")
+    row.update(id=workspace_id, state="failed", desired_state="running", last_started_at=datetime.now(timezone.utc))
+    models["Workspace"].rows.append(row)
+    models["WorkspaceReservation"].rows.append({
+        "id": str(uuid4()), "workspace_id": workspace_id, "state": "reserved",
+        "disk_bytes": 4096, "disk_inodes": 4096, "version": 1,
+    })
+    service = WorkspaceAccessService(
+        WorkspaceAccessRepository(host.context().data),
+        lifecycle=WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data)),
+        resolve_project_role=lambda actor, project: "member",
+        list_runtime_pools=lambda actor: [],
+        require_code_access=lambda project, user: 1,
+    )
+    result = service.open_private_editor(_actor(7), project_id=project_id)
+    assert result["workspace"]["id"] == workspace_id
+    assert result["workspace"]["state"] == "queued"
+    assert [item["kind"] for item in models["WorkspaceOperation"].rows] == ["start"]
+
+
+@pytest.mark.parametrize("quota_failure", [False, True])
+def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: bool) -> None:
     """failed 私有编辑会话先走删除清理，墓碑后由幂等重放丢弃残留并重建。"""
     from test_v3_lifecycle import _complete_delete_operation
     from backend.dtos import RuntimePoolPolicy
@@ -736,9 +765,10 @@ def test_v3_access_open_private_editor_recreates_failed_session() -> None:
     )
     from backend.services.access import WorkspaceAccessService
     from backend.services.editor_repository import EditorRepository
-    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.exceptions import WorkspaceConflictError
+    from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
     from backend.services.storage_accounting import WorkspaceStorageAccountingService
-    from src.plugin_sdk.errors import PluginUnavailableError
+    from src.plugin_sdk.errors import PluginQuotaError, PluginUnavailableError
 
     host = _host()
     project_id, default_pool_id, template_id = (str(uuid4()) for _ in range(3))
@@ -790,6 +820,8 @@ def test_v3_access_open_private_editor_recreates_failed_session() -> None:
 
     def reserve(_actor, _payload):
         if accounting_state["reserve_fails"]:
+            if quota_failure:
+                raise PluginQuotaError("training storage reserve exceeds quota")
             raise PluginUnavailableError("用户存储额度未配置")
         return {
             "reservation_id": reservation_id,
@@ -833,15 +865,29 @@ def test_v3_access_open_private_editor_recreates_failed_session() -> None:
         require_code_access=lambda _project, _user: 1,
     )
 
-    with pytest.raises(PluginUnavailableError, match="用户存储额度未配置"):
+    expected_error = WorkspaceConflictError if quota_failure else PluginUnavailableError
+    expected_message = "exceeds quota" if quota_failure else "用户存储额度未配置"
+    with pytest.raises(expected_error, match=expected_message):
         service.open_private_editor(_actor(7), project_id=project_id)
 
     models = host.gateway.declared_v3_models
     failed_workspace_id = str(models["Workspace"].rows[0]["id"])
     assert models["Workspace"].rows[0]["state"] == "failed"
     assert models["WorkspaceOperation"].rows[0]["state"] == "failed"
+    assert [row["kind"] for row in models["WorkspaceOperation"].rows] == ["create"]
+    with pytest.raises(WorkspaceConflict, match="creation has not completed successfully"):
+        lifecycle_service.request_start(
+            workspace_id=failed_workspace_id, project_id=project_id, actor_user_id=7,
+            expected_version=int(models["Workspace"].rows[0]["version"]),
+            operation_id=str(uuid4()), idempotency_key="failed-create-direct-start",
+        )
+    models = host.gateway.declared_v3_models
+    assert [row["kind"] for row in models["WorkspaceOperation"].rows] == ["create"]
 
     # failed 会话：ensure 发起删除清理（failed→deleting），不直接重建
+    # 兼容此前错误排队留下的 desired_state=running：它不是 create 成功证据。
+    if quota_failure:
+        models["Workspace"].rows[0]["desired_state"] = "running"
     cleanup = service.open_private_editor(_actor(7), project_id=project_id)
     assert cleanup["created"] is False
     assert cleanup["workspace"]["id"] == failed_workspace_id
@@ -906,6 +952,7 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
         WorkspaceStorageAccountingRepository,
     )
     from backend.services.access import WorkspaceAccessService
+    from backend.exceptions import WorkspaceConflictError
     from backend.services.editor_repository import EditorRepository
     from backend.services.lifecycle import WorkspaceLifecycleService
     from backend.services.storage_accounting import WorkspaceStorageAccountingService
@@ -1045,6 +1092,22 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
     assert models["Workspace"].rows[0]["deleted_at"] is not None
     assert models["WorkspaceReservation"].rows[0]["state"] == "released"
 
+    # The local tombstone is committed before the central release outbox is
+    # delivered. Never discard it or make another reservation in that window.
+    assert len(reservation_ids) == 1
+    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
+        service.open_private_editor(_actor(7), project_id=project_id)
+    models = host.gateway.declared_v3_models
+    assert len(reservation_ids) == 1
+    assert models["Workspace"].rows[0]["id"] == ws1_id
+    outbox = WorkspaceStorageAccountingRepository(host.context().data)
+    release_claim = outbox.claim(now=now)
+    assert release_claim is not None and release_claim.event_kind == "reservation_release"
+    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
+        service.open_private_editor(_actor(7), project_id=project_id)
+    models = host.gateway.declared_v3_models
+    outbox.complete(release_claim, now=now)
+
     # 5. 再次打开：墓碑被过滤→existing=None→代际键 gen-1→丢弃墓碑→重建
     reopened = service.open_private_editor(_actor(7), project_id=project_id)
     assert reopened["created"] is True
@@ -1104,6 +1167,15 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
     )
     assert models["Workspace"].rows[0]["state"] == "deleted"
     assert models["WorkspaceReservation"].rows[0]["state"] == "released"
+
+    # Stable gen-1 replay uses the same protection as a fresh generation.
+    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
+        service.open_private_editor(_actor(7), project_id=project_id)
+    models = host.gateway.declared_v3_models
+    assert len(reservation_ids) == 2
+    release_claim = outbox.claim(now=now)
+    assert release_claim is not None and release_claim.event_kind == "reservation_release"
+    outbox.complete(release_claim, now=now)
 
     # 8. 再次打开：重放命中上一代 succeeded create 操作 + 墓碑，必须丢弃
     #    残留并以同一幂等键重建，而不是返回已删除会话

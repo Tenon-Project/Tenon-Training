@@ -12,6 +12,8 @@ from src.plugin_sdk.data import (
     RecordKey,
     UpdateRecord,
 )
+from ..storage import usage_is_fresh
+from src.plugin_sdk.time import parse_datetime_value
 
 
 def _version(value: RecordDTO, field: str) -> int:
@@ -67,6 +69,41 @@ class WorkspaceStorageGovernanceRepository:
                 result.append({"task": task, "workspace": None})
             else:
                 result.append({"task": task, "workspace": _record(workspace)})
+        return tuple(result)
+
+    def ready_recovery(self, *, now: datetime, limit: int) -> tuple[dict[str, object], ...]:
+        """根据 Agent 最新计量判断受限会话是否可安全释放原卷。"""
+        page = self.__data.repository("Workspace").list(DataQuery(filters=(
+            DataFilter("state", "in", ("running", "idle")),
+            DataFilter("storage_recovery_mode", "eq", True),
+            DataFilter("deleted_at", "is_null", True),
+        ), ordering=(DataSort("id"),), page=1, page_size=limit))
+        if type(page) is not PageDTO or page.total < len(page.records):
+            raise ValueError("workspace recovery query invalid")
+        result = []
+        for row in page.records:
+            workspace = _record(row)
+            target = workspace.get("desired_disk_bytes")
+            logical = workspace.get("storage_logical_bytes")
+            inodes = workspace.get("storage_inodes")
+            if (type(target) is not int or target < 1 or type(logical) is not int or logical >= target
+                    or type(inodes) is not int or not usage_is_fresh(parse_datetime_value(workspace.get("storage_measured_at")), now=now)):
+                continue
+            reservations = self.__data.repository("WorkspaceReservation").list(DataQuery(filters=(
+                DataFilter("workspace_id", "eq", workspace["id"]),), page_size=2))
+            if reservations.total != 1 or len(reservations.records) != 1:
+                continue
+            inode_limit = reservations.records[0].fields.get("disk_inodes")
+            old_limit = reservations.records[0].fields.get("disk_bytes")
+            operation_id = reservations.records[0].fields.get("operation_id")
+            if operation_id:
+                operation = self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
+                if operation is not None:
+                    baseline = (operation.fields.get("request_json") or {}).get("recovery_minimum_decrease_from")
+                    if type(baseline) is int and logical >= baseline:
+                        continue
+            if type(inode_limit) is int and type(old_limit) is int and inodes < inode_limit and logical < old_limit:
+                result.append(workspace)
         return tuple(result)
 
     def mark_notified(

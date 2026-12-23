@@ -513,7 +513,6 @@
         "owner": "负责人",
         "actions": {
           "editCode": "编辑代码",
-          "submitJob": "提交训练任务",
           "projectSettings": "项目设置"
         },
         "members": "成员",
@@ -575,12 +574,14 @@
       "experiments": {
         "title": "实验列表",
         "empty": "还没有实验",
+        "runningCount": "运行中 {count}",
         "actions": {
           "create": "新建实验",
           "createFirst": "创建第一个实验"
         },
         "headers": {
           "name": "名称",
+          "running": "运行状态",
           "description": "描述",
           "createdBy": "创建者",
           "createdAt": "创建时间"
@@ -593,8 +594,12 @@
         "title": "训练任务",
         "empty": "暂无训练任务",
         "fallbackName": "未命名训练任务",
+        "actions": {
+          "locateExperiment": "定位实验"
+        },
         "headers": {
           "name": "任务",
+          "experiment": "实验",
           "state": "状态",
           "createdAt": "创建时间",
           "updatedAt": "更新时间"
@@ -2047,7 +2052,8 @@
         "deleteFailed": "提交删除请求失败，请重试",
         "indexDelayed": "文件索引尚未完成，请刷新重试",
         "imported": "导入完成，共 {count} 个文件",
-        "importStarted": "导入任务已提交，下载完成后会出现在列表中（共 {count} 个文件）"
+        "importStarted": "导入任务已提交，下载完成后会出现在列表中（共 {count} 个文件）",
+        "externalImportStarted": "导入任务已提交，完成后会出现在列表中"
       },
       "importJobs": {
         "title": "导入任务",
@@ -2076,7 +2082,8 @@
         "running": "正在导入，请保持页面打开…",
         "providers": {
           "hf": "HuggingFace",
-          "modelscope": "ModelScope"
+          "modelscope": "ModelScope",
+          "cvat": "CVAT"
         },
         "fields": {
           "repoId": "远端仓库",
@@ -2575,7 +2582,10 @@
       },
       "status": {
         "archived": "已归档",
-        "available": "可用"
+        "available": "可用",
+        "building": "构建中",
+        "failed": "构建失败",
+        "notBuilt": "未构建"
       },
       "filters": {
         "searchLabel": "搜索环境预设",
@@ -2586,6 +2596,9 @@
         "status": {
           "all": "全部状态",
           "available": "可用",
+          "building": "构建中",
+          "failed": "构建失败",
+          "notBuilt": "未构建",
           "archived": "已归档"
         },
         "mobileTitle": "筛选环境预设"
@@ -2603,7 +2616,8 @@
       },
       "errors": {
         "load": "环境预设加载失败，请稍后重试。",
-        "linkUnavailable": "链接中的环境预设无法在当前项目中验证，请从列表重新选择。"
+        "linkUnavailable": "链接中的环境预设无法在当前项目中验证，请从列表重新选择。",
+        "prefillFailed": "无法读取最新版本配置，请刷新后重试"
       },
       "confirm": {
         "delete": "删除环境预设 \"{name}\" 需要审批，确认提交？"

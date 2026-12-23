@@ -54,19 +54,7 @@
             </div>
           </dl>
         </div>
-        <div class="project-detail-hero__actions" :class="{ 'project-detail-hero__actions--expanded': props.canSubmitJob && props.submitExperimentId }">
-          <v-btn
-            v-if="props.canSubmitJob && props.submitExperimentId"
-            class="project-detail-hero__submit-btn"
-            color="primary"
-            variant="flat"
-            size="small"
-            rounded="lg"
-            prepend-icon="mdi-play-circle-outline"
-            @click="emit('submitJob')"
-          >
-            {{ t('training_core.projectDetail.hero.actions.submitJob', '提交训练任务') }}
-          </v-btn>
+        <div class="project-detail-hero__actions">
           <v-btn
             icon="mdi-refresh"
             color="default"
@@ -110,8 +98,6 @@ const props = withDefaults(defineProps<{
   memberReadState?: 'available' | 'forbidden' | 'error'
   statusLabel: string
   statusColor?: 'success' | 'info' | 'warning' | 'error' | 'muted'
-  submitExperimentId?: string | null
-  canSubmitJob: boolean
   canManageProject: boolean
   loading: boolean
 }>(), {
@@ -119,12 +105,10 @@ const props = withDefaults(defineProps<{
   memberCount: 0,
   memberReadState: 'available',
   statusColor: 'info',
-  submitExperimentId: null,
 })
 
 const emit = defineEmits<{
   back: []
-  submitJob: []
   openSettings: []
   refresh: []
   remove: []
@@ -349,11 +333,6 @@ const memberTotal = computed(() => props.memberReadState === 'available' && prop
   .project-detail-hero__content {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .project-detail-hero__actions--expanded {
-    width: 100%;
-    justify-content: flex-start;
-  }
 }
 
 @media (max-width: 600px) {
@@ -414,15 +393,6 @@ const memberTotal = computed(() => props.memberReadState === 'available' && prop
   .project-detail-hero__actions {
     grid-column: 1;
     justify-content: flex-start;
-  }
-
-  .project-detail-hero__actions--expanded {
-    grid-column: 1 / -1;
-    grid-row: auto;
-  }
-
-  .project-detail-hero__actions :deep(.v-btn:not(.v-btn--icon)) {
-    flex: 1 1 170px;
   }
 }
 </style>

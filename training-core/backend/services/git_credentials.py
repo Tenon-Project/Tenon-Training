@@ -240,8 +240,9 @@ def probe_repository_access(actor: ActorContext, *, project_id: str, repository_
         from .. import _get_plugin
 
         result = _get_plugin().host_call_scm_provider('repository.branches', {
-            'repository_id': external_id,
+            'code_repository_id': str(repository.id),
             'project_id': str(project_id),
+            'actor': {'user_id': int(actor.user_id)},
         })
     except Exception as exc:  # noqa: BLE001 - 探测失败要如实返回而不是抛错
         return {'ok': False, 'detail': f'代码平台不可用: {type(exc).__name__}'}

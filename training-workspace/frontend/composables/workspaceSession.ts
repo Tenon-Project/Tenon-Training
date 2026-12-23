@@ -9,6 +9,7 @@ export interface WorkspaceIdeTicket {
 export async function exchangeWorkspaceSession(
   workspaceId: string,
   value: WorkspaceIdeTicket,
+  navigationDocument: Document = document,
 ): Promise<void> {
   const ide = workspaceEndpoint(value.ide_url, workspaceId, '/')
   const exchange = workspaceEndpoint(
@@ -27,15 +28,15 @@ export async function exchangeWorkspaceSession(
 
   // 顶层表单导航让浏览器在独立 Workspace 域名上写入 host-only 会话 Cookie。
   // 票据始终在请求体中，不进入 URL、历史记录或前端存储。
-  const form = document.createElement('form')
+  const form = navigationDocument.createElement('form')
   form.method = 'post'
   form.action = exchange.href
-  const ticket = document.createElement('input')
+  const ticket = navigationDocument.createElement('input')
   ticket.type = 'hidden'
   ticket.name = 'ticket'
   ticket.value = value.ticket
   form.append(ticket)
-  document.body.append(form)
+  navigationDocument.body.append(form)
   form.submit()
 }
 

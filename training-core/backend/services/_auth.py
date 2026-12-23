@@ -85,7 +85,10 @@ def _trusted_actor(user_id: int) -> ActorContext:
         or profile.user_id != user_id or type(profile.username) is not str
         or type(profile.is_superuser) is not bool):
         raise IDORError('宿主用户资料不匹配')
-    return ActorContext(user_id=user_id, username=profile.username, is_superuser=profile.is_superuser)
+    from src.plugin_sdk.runtime import get_invocation_delegation_id
+    delegated_workspace = _current_caller_plugin_id() == 'training-workspace' and bool(get_invocation_delegation_id())
+    return ActorContext(user_id=user_id, username=profile.username,
+                        is_superuser=profile.is_superuser and not delegated_workspace)
 
 
 def _coerce_actor(value: object, *, allow_anonymous: bool = False) -> ActorContext:

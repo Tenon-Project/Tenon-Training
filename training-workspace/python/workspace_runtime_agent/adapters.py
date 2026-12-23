@@ -695,7 +695,9 @@ class DockerRuntimeAdapter:
             len(plan.argv) < 3
             or plan.argv[0] != self._executable
             or plan.argv[1] != "create"
-            or plan.argv[-1] != plan.image_reference
+            or (plan.argv[-4:] != (plan.image_reference, "python3", "-I", "/opt/tenon-storage-recovery.py")
+                if plan.storage_recovery else plan.argv[-1] != plan.image_reference)
+            or ("sm.workspace.storage_recovery=true" in labels) != plan.storage_recovery
             or plan.network_name != expected_network
             or not required.issubset(labels)
         ):
@@ -1136,6 +1138,9 @@ class DockerRuntimeAdapter:
             broker_required = labels.get("sm.workspace.inference_broker_required", "false")
             if broker_required not in {"true", "false"}:
                 raise ValueError("inference broker label is invalid")
+            recovery = labels.get("sm.workspace.storage_recovery", "false")
+            if recovery not in {"true", "false"}:
+                raise ValueError("storage recovery label is invalid")
             container_port_text = labels.get("sm.runtime.container_port")
             container_port = (
                 int(container_port_text)
@@ -1186,6 +1191,7 @@ class DockerRuntimeAdapter:
             container_port=container_port,
             local_port=local_port,
             inference_broker_required=broker_required == "true",
+            storage_recovery=recovery == "true",
         )
 
     async def _terminate(self, container_id: str, *, grace_seconds: int) -> None:

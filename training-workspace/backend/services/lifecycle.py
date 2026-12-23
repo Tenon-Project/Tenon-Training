@@ -318,15 +318,22 @@ class WorkspaceLifecycleService:
         allow_project_admin: bool = False,
         system_reason: str = "",
         code_access_version: int | None = None,
+        environment_revision: str | None = None,
+        desired_disk_bytes: int | None = None,
+        storage_recovery: bool = False,
     ) -> dict[str, object]:
         workspace_id = _uuid(workspace_id, "workspace_id")
         project_id = _uuid(project_id, "project_id")
+        if (type(storage_recovery) is not bool or (environment_revision is None) != (desired_disk_bytes is None)
+                or (environment_revision is not None and (kind != "start" or type(desired_disk_bytes) is not int or desired_disk_bytes < 1))
+                or (storage_recovery and environment_revision is None)):
+            raise WorkspaceConflict("workspace environment start request invalid")
         if system_reason:
             if (
                 actor_user_id != 0
                 or kind != "stop"
                 or system_reason
-                not in {"idle_timeout", "max_runtime", "storage_over_limit", "membership_changed"}
+                not in {"idle_timeout", "max_runtime", "storage_over_limit", "membership_changed", "storage_recovery_ready"}
             ):
                 raise WorkspaceConflict("system operation is invalid")
             validation_actor = 1
@@ -353,6 +360,9 @@ class WorkspaceLifecycleService:
             code_access_version=code_access_version,
             now=self._now(),
             max_running_workspaces_per_user=self._max_running_workspaces_per_user,
+            accounting_required=self._storage_accounting is not None,
+            environment_revision=environment_revision, desired_disk_bytes=desired_disk_bytes,
+            storage_recovery=storage_recovery,
         ))
         self._dispatch(result)
         return result

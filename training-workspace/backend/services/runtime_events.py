@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from src.plugin_sdk.errors import PluginError
 from src.plugin_sdk.time import ensure_aware_datetime, parse_datetime_value
 
+from .training_submission import SNAPSHOT_RESPONSE_FIELDS
 from ..exceptions import (
     WorkspaceConflictError,
     WorkspaceProtocolError,
@@ -19,6 +20,7 @@ from ..repositories import WorkspaceRuntimeEventRepository
 from ..storage import usage_is_fresh
 from .storage_accounting import WorkspaceStorageAccountingService
 from .external_url import is_https_or_loopback_http
+from .git_ssh_auth import SSH_ACTIONS
 
 
 _EVENT_FIELDS = frozenset(
@@ -95,25 +97,6 @@ _UPLOAD_RESPONSE_FIELDS = frozenset(
         "source_filename",
         "archive_format",
         "status",
-    }
-)
-_SNAPSHOT_RESPONSE_FIELDS = frozenset(
-    {
-        "id",
-        "project_id",
-        "repository_id",
-        "upload_package_id",
-        "source_kind",
-        "commit_sha",
-        "content_hash",
-        "object_key",
-        "size_bytes",
-        "branch",
-        "ref",
-        "archive_format",
-        "status",
-        "error_message",
-        "created_at",
     }
 )
 _OPTION_FIELDS = frozenset(
@@ -260,9 +243,12 @@ class WorkspaceRuntimeEventService:
         | None = None,
         complete_code_upload: Callable[[dict[str, object], dict[str, object]], object]
         | None = None,
+        training_read: Callable[[dict[str, object], dict[str, object]], object] | None = None,
         inference_broker_action: Callable[[Mapping[str, object], Mapping[str, object]], object]
         | None = None,
         extension_receipt: Callable[[Mapping[str, object], Mapping[str, object]], object]
+        | None = None,
+        git_ssh_action: Callable[[Mapping[str, object], Mapping[str, object], Mapping[str, object]], object]
         | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         storage_accounting: WorkspaceStorageAccountingService | None = None,
@@ -275,7 +261,7 @@ class WorkspaceRuntimeEventService:
             raise TypeError("repository must be WorkspaceRuntimeEventRepository")
         if not callable(clock):
             raise TypeError("clock must be callable")
-        for callback in (prepare_code_upload, complete_code_upload, inference_broker_action, extension_receipt):
+        for callback in (training_read, prepare_code_upload, complete_code_upload, inference_broker_action, extension_receipt, git_ssh_action):
             if callback is not None and not callable(callback):
                 raise TypeError("code upload callback must be callable")
         self._repository = repository
@@ -284,8 +270,10 @@ class WorkspaceRuntimeEventService:
         self._dispatch_training_submission = dispatch_training_submission
         self._prepare_code_upload = prepare_code_upload
         self._complete_code_upload = complete_code_upload
+        self._training_read = training_read
         self._inference_broker_action = inference_broker_action
         self._extension_receipt = extension_receipt
+        self._git_ssh_action = git_ssh_action
         self._clock = clock
         if (
             storage_accounting is not None
@@ -355,9 +343,11 @@ class WorkspaceRuntimeEventService:
                     "prepare_snapshot_upload",
                     "complete_snapshot_upload",
                     "submit_training",
+                    "training_read", "training_status",
                     "inference_broker_admit",
                     "inference_broker_settle",
                     "extension_receipt",
+                    *SSH_ACTIONS,
                 }
                 or not isinstance(action["input"], Mapping)
             ):
@@ -455,6 +445,33 @@ class WorkspaceRuntimeEventService:
             raise WorkspaceValidationError("runtime action is invalid")
         name = action["name"]
         action_input = dict(action["input"])
+        if name in SSH_ACTIONS:
+            if self._git_ssh_action is None:
+                raise WorkspaceProtocolError("workspace Git SSH authorization is unavailable")
+            context = self._runtime_context(event)
+            result = self._git_ssh_action(event, context, action_input)
+            if type(result) is not dict:
+                raise WorkspaceProtocolError("workspace Git SSH response is invalid")
+            return result
+        if name == "training_status":
+            if set(action_input) != {"operation_id"}:
+                raise WorkspaceValidationError("training operation is invalid")
+            operation_id = _uuid(action_input["operation_id"], "operation_id")
+            context = self._runtime_context(event)
+            try:
+                return self._repository.training_status(operation_id, context)
+            except (ValueError, KeyError, TypeError) as error:
+                raise WorkspaceConflictError("training operation unavailable") from error
+        if name == "training_read":
+            if self._training_read is None or set(action_input) - {"kind", "page", "id"}:
+                raise WorkspaceValidationError("training query is invalid")
+            context = self._runtime_context(event)
+            result = self._training_read(context["actor"], {
+                "project_id": context["project_id"], "workspace_id": context["workspace_id"], "query": action_input,
+            })
+            if type(result) is not dict:
+                raise WorkspaceProtocolError("training response is invalid")
+            return result
         if name == "prepare_snapshot_upload":
             return self._prepare_snapshot_upload(event, action_input)
         if name == "complete_snapshot_upload":
@@ -595,7 +612,7 @@ class WorkspaceRuntimeEventService:
         if set(result) != _UPLOAD_RESPONSE_FIELDS | {"snapshot"}:
             raise WorkspaceProtocolError("code upload completion response fields are invalid")
         snapshot = result["snapshot"]
-        if not isinstance(snapshot, Mapping) or set(snapshot) != _SNAPSHOT_RESPONSE_FIELDS:
+        if not isinstance(snapshot, Mapping) or set(snapshot) != SNAPSHOT_RESPONSE_FIELDS:
             raise WorkspaceProtocolError("upload snapshot response fields are invalid")
         snapshot = dict(snapshot)
         snapshot_id = _uuid(snapshot["id"], "snapshot_id")

@@ -11,6 +11,9 @@ export interface ProjectActivityItem {
   entrypoint?: string | null
   description?: string | null
   state?: string
+  running_job_count?: number | null
+  experiment_id?: string | null
+  experiment_name?: string | null
   created_by_id?: number | string | null
   created_by?: UserIdentitySnapshot | null
   created_at?: string | null
@@ -25,33 +28,68 @@ const props = defineProps<{
   readState: 'available' | 'forbidden' | 'error'
   loading: boolean
   time: (value: string | null | undefined) => string
+  experimentReadable?: boolean
+  jobReadable?: boolean
+  canDeleteExperiment?: boolean
+  deletingId?: string
   total: number | null
   page: number
   pageSize: number
   sortBy: string
   descending: boolean
 }>()
-const emit = defineEmits<{ details: [id: string]; retry: []; change: [value: { page: number; pageSize: number; sortBy: string; descending: boolean }] }>()
+const emit = defineEmits<{ details: [id: string]; delete: [id: string]; locateExperiment: [experimentId: string]; retry: []; change: [value: { page: number; pageSize: number; sortBy: string; descending: boolean }] }>()
 const { t } = useTrainingI18n(), { xs } = useDisplay()
 const ready = computed(() => !props.loading && props.readState === 'available' && props.total !== null)
+const hasRunningColumn = computed(() => props.kind === 'experiments' && props.jobReadable === true
+  && props.items.some(item => typeof item.running_job_count === 'number'))
 const headers = computed(() => [
   { title: t(`training_core.projectDetail.${props.kind}.headers.name`), key: 'name' },
   ...(props.kind === 'experiments' ? [
+    ...(hasRunningColumn.value ? [{ title: t('training_core.projectDetail.experiments.headers.running', '运行中'), key: 'running_job_count', sortable: false }] : []),
     { title: t('training_core.projectDetail.experiments.headers.description'), key: 'description' },
     { title: t('training_core.projectDetail.experiments.headers.createdBy'), key: 'created_by_id' },
-  ] : [{ title: t('training_core.projectDetail.jobs.headers.state'), key: 'state' }]),
+  ] : [
+    ...(props.experimentReadable ? [{ title: t('training_core.projectDetail.jobs.headers.experiment'), key: 'experiment', sortable: false }] : []),
+    { title: t('training_core.projectDetail.jobs.headers.state'), key: 'state' },
+  ]),
   { title: t(`training_core.projectDetail.${props.kind}.headers.createdAt`), key: props.kind === 'jobs' ? 'submitted_at' : 'created_at' },
   ...(props.kind === 'jobs' ? [{ title: t('training_core.projectDetail.jobs.headers.updatedAt'), key: 'updated_at', sortable: false }] : []),
-  { title: t('training_core.projectDetail.common.actions'), key: 'actions', sortable: false, width: 64 },
+  { title: t('training_core.projectDetail.common.actions'), key: 'actions', sortable: false, width: (props.kind === 'jobs' && props.experimentReadable) || (props.kind === 'experiments' && props.canDeleteExperiment) ? 104 : 64 },
 ])
 const notice = computed(() => t(`training_core.projectDetail.overview.${props.kind === 'experiments' ? 'latestExperiment' : 'latestJob'}.${props.readState === 'forbidden' ? 'noPermission' : 'loadFailed'}`))
 const detailLabel = computed(() => t(`training_core.projectDetail.overview.${props.kind === 'experiments' ? 'latestExperiment' : 'latestJob'}.open`))
+const deleteExperimentLabel = computed(() => t('training_core.experimentDetail.actions.deleteExperiment', '删除实验'))
+const locateExperimentLabel = computed(() => t('training_core.projectDetail.jobs.actions.locateExperiment', '定位实验'))
 function name(item: ProjectActivityItem): string {
   return item.name?.trim() || item.entrypoint?.trim() || t(props.kind === 'jobs' ? 'training_core.projectDetail.jobs.fallbackName' : 'training_core.common.empty')
+}
+function runningJobCount(item: ProjectActivityItem): number {
+  return typeof item.running_job_count === 'number' && item.running_job_count > 0 ? item.running_job_count : 0
+}
+function runningLabel(item: ProjectActivityItem): string {
+  return t('training_core.projectDetail.experiments.runningCount', '运行中 {count}', { count: runningJobCount(item) })
+}
+function experimentName(item: ProjectActivityItem): string {
+  return item.experiment_name?.trim() || t('training_core.common.empty')
+}
+function canLocateExperiment(item: ProjectActivityItem): boolean {
+  return ready.value && props.experimentReadable === true
+    && Boolean(item.experiment_id) && Boolean(item.experiment_name?.trim())
+}
+function canDeleteExperimentRow(item: ProjectActivityItem): boolean {
+  return ready.value && props.kind === 'experiments' && props.canDeleteExperiment === true
+    && props.items.some(candidate => candidate.id === item.id)
+}
+function deleteExperiment(item: ProjectActivityItem): void {
+  if (canDeleteExperimentRow(item) && !props.deletingId) emit('delete', item.id)
 }
 function createdAt(item: ProjectActivityItem): string { return props.time(props.kind === 'jobs' ? item.submitted_at : item.created_at) }
 function updatedAt(item: ProjectActivityItem): string { return props.time(item.finished_at || item.started_at || item.submitted_at) }
 function open(id: string): void { if (ready.value && props.items.some(item => item.id === id)) emit('details', id) }
+function locateExperiment(item: ProjectActivityItem): void {
+  if (canLocateExperiment(item) && item.experiment_id) emit('locateExperiment', item.experiment_id)
+}
 function onRowClick(_event: Event, row: { item: ProjectActivityItem }): void { open(row.item.id) }
 function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ key: string; order: 'asc' | 'desc' }> }): void {
   if (!ready.value) return
@@ -87,15 +125,19 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
             <button type="button" class="project-activity-table__name" :title="name(item)" @click="open(item.id)">{{ name(item) }}</button>
             <JobStateBadge v-if="kind === 'jobs'" :state="item.state || ''" />
             <div class="sm-row-actions">
+              <v-btn v-if="kind === 'jobs' && canLocateExperiment(item)" icon="mdi-crosshairs-gps" color="default" variant="text" size="small" rounded="lg" :title="locateExperimentLabel" :aria-label="locateExperimentLabel" @click.stop="locateExperiment(item)" />
+              <v-btn v-if="kind === 'experiments' && canDeleteExperimentRow(item)" icon="mdi-delete-outline" color="error" variant="text" size="small" rounded="lg" :loading="deletingId === item.id" :disabled="Boolean(deletingId)" :title="deleteExperimentLabel" :aria-label="deleteExperimentLabel" @click.stop="deleteExperiment(item)" />
               <v-btn icon="mdi-information-outline" color="default" variant="text" size="small" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click.stop="open(item.id)" />
             </div>
           </header>
           <p v-if="kind === 'experiments'" class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</p>
           <div v-if="kind === 'experiments'" class="project-activity-table__byline">
+            <v-chip v-if="jobReadable && runningJobCount(item) > 0" size="x-small" color="success" variant="tonal">{{ runningLabel(item) }}</v-chip>
             <UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" :size="20" />
             <time class="project-activity-table__time">{{ createdAt(item) }}</time>
           </div>
           <dl v-else class="project-activity-table__times">
+            <div v-if="experimentReadable"><dt>{{ t('training_core.projectDetail.jobs.headers.experiment') }}</dt><dd>{{ experimentName(item) }}</dd></div>
             <div><dt>{{ t('training_core.projectDetail.jobs.headers.createdAt') }}</dt><dd class="project-activity-table__time">{{ createdAt(item) }}</dd></div>
             <div><dt>{{ t('training_core.projectDetail.jobs.headers.updatedAt') }}</dt><dd class="project-activity-table__time">{{ updatedAt(item) }}</dd></div>
           </dl>
@@ -105,13 +147,18 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
     <template #[`item.name`]="{ item }">
       <button class="project-activity-table__name" :class="{ 'project-activity-table__name--mono': kind === 'jobs' }" type="button" :title="name(item)" @click.stop="open(item.id)">{{ name(item) }}</button>
     </template>
+    <template #[`item.running_job_count`]="{ item }">
+      <v-chip v-if="runningJobCount(item) > 0" size="small" color="success" variant="tonal" :title="runningLabel(item)" :aria-label="runningLabel(item)">{{ runningLabel(item) }}</v-chip>
+      <span v-else class="project-activity-table__muted">{{ t('training_core.common.empty') }}</span>
+    </template>
     <template #[`item.description`]="{ item }"><span class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</span></template>
     <template #[`item.created_by_id`]="{ item }"><UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" /></template>
+    <template #[`item.experiment`]="{ item }"><span class="project-activity-table__experiment" :title="experimentName(item)">{{ experimentName(item) }}</span></template>
     <template #[`item.state`]="{ item }"><JobStateBadge :state="item.state || ''" /></template>
     <template #[`item.created_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
     <template #[`item.submitted_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
     <template #[`item.updated_at`]="{ item }"><time class="project-activity-table__time">{{ updatedAt(item) }}</time></template>
-    <template #[`item.actions`]="{ item }"><div class="sm-row-actions" @click.stop><v-btn icon="mdi-information-outline" color="default" size="small" variant="text" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click="open(item.id)" /></div></template>
+    <template #[`item.actions`]="{ item }"><div class="sm-row-actions" @click.stop><v-btn v-if="kind === 'jobs' && canLocateExperiment(item)" icon="mdi-crosshairs-gps" color="default" size="small" variant="text" rounded="lg" :title="locateExperimentLabel" :aria-label="locateExperimentLabel" @click="locateExperiment(item)" /><v-btn v-if="kind === 'experiments' && canDeleteExperimentRow(item)" icon="mdi-delete-outline" color="error" size="small" variant="text" rounded="lg" :loading="deletingId === item.id" :disabled="Boolean(deletingId)" :title="deleteExperimentLabel" :aria-label="deleteExperimentLabel" @click="deleteExperiment(item)" /><v-btn icon="mdi-information-outline" color="default" size="small" variant="text" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click="open(item.id)" /></div></template>
   </v-data-table-server>
 </template>
 
@@ -179,6 +226,18 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.project-activity-table__muted {
+  color: rgba(var(--v-theme-on-surface), 0.48);
+  font-size: 13px;
+}
+.project-activity-table__experiment {
+  display: block;
+  overflow: hidden;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 13px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .project-activity-table__item { display: grid; gap: 4px; padding: 8px 0; }

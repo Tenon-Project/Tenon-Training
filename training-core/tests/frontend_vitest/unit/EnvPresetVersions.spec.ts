@@ -158,6 +158,11 @@ describe('EnvPresetVersions', () => {
     expect(wrapper.text()).toContain('Python 版本')
     expect(wrapper.text()).toContain('3.11')
     expect(wrapper.text()).toContain('已配置 2 条 requirements.txt 依赖')
+    const requirementsList = wrapper.find('[data-test="env-preset-requirements-list"]')
+    expect(requirementsList.exists()).toBe(true)
+    expect(requirementsList.findAll('li').map(item => item.text())).toEqual([
+      'torch==2.4', 'transformers==4.44',
+    ])
     expect(wrapper.text()).not.toContain('version-2')
     expect(wrapper.text()).not.toContain('删除版本')
   })

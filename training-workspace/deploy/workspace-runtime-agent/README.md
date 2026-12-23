@@ -15,10 +15,10 @@ Django 转发。
   `127.0.0.1` 上的随机 IDE 端口，Agent 本身不监听公网端口；
 - Agent 与 code-server 镜像由管理员固定到 `@sha256:` digest。
 
-当前 `node_local` 后端固定使用 Docker 默认命名卷，只适用于
-`trusted_single_tenant`。它不提供宿主级字节/inode 硬隔离；部署预检会无条件拒绝
-`hostile_multi_tenant`。需要恶意多租户时必须选择另行实现并通过硬配额验收的存储
-后端，不能通过修改本目录配置绕过。
+默认 `node_local` 后端使用 Docker 命名卷，只适用于 `trusted_single_tenant`；它不提供
+宿主级字节/inode 硬隔离。全局环境的磁盘容量变更不能在该后端假装已经强制执行。
+专用 Linux 主机可以明确选择 `loop_ext4`，通过真实 ext4 容量、inode、ENOSPC 和 Docker
+挂载传播自检后才报告硬配额能力；详见下文。不得直接切换已有命名卷的数据根。
 
 ## 2. 管理员签发 enrollment
 
@@ -88,7 +88,7 @@ docker compose --env-file ./runtime-agent.env -f docker-compose.yml up -d
 docker compose --env-file ./runtime-agent.env -f docker-compose.yml ps
 ```
 
-预检会拒绝 mutable image、镜像/enrollment digest 不一致、过宽私钥权限、符号
+默认命名卷预检会拒绝 mutable image、镜像/enrollment digest 不一致、过宽私钥权限、符号
 链接、缺失宿主目录、可变 code-server 镜像和 `hostile_multi_tenant`。它还会在唯一
 数据根内运行一次小型行为 canary，验证 Docker 默认 `local` 命名卷标签、固定目录
 初始化、跨容器读写、只读用量采集、停止后重挂载、writer 漂移回收和 UUID 精确清理。
@@ -98,6 +98,71 @@ CA、客户端证书和本机私钥，没有 `SYS_ADMIN`；子 Runtime 只读挂
 Workspace/epoch 子目录，不开放额外 TCP 端口。该管理卷不保存 Workspace 业务数据；
 初始化、扫描、导出和恢复由无网络、只读 root、最小 capability 的短生命周期容器
 执行。因此拥有 Docker 访问权的部署用户运行预检时不依赖宿主 sudo 或 root shell。
+
+### 可选：专用 Linux 硬磁盘容量后端
+
+1. 使用固定摘要的最新 Agent 作为 `python/workspace_runtime_agent/Dockerfile.loop-ext4`
+   的 `AGENT_BASE_IMAGE` 构建参数，构建并发布独立的带 e2fsprogs/util-linux 工具镜像。
+   默认命名卷镜像不安装这些工具。
+2. 在专用 Linux 主机准备 **同一个绝对路径、可共享传播 (`rshared`) 的专用持久化数据根**。
+   不要对 `/`、整个 Docker 数据根或非专用挂载点改变传播属性。必须具备真实 loop control
+   设备、ext4、cgroup v2 和足够的临时复制空间；该后端仅支持 `node_local`。
+3. 用该不可变 Agent 镜像和 `WORKSPACE_RUNTIME_VOLUME_BACKEND=loop_ext4` 重新完成
+   Runtime Host 注册（仅 `node_local`）。注册容器需要 Docker socket、数据根 `rshared`
+   bind、`/dev/loop-control`、`b 7:* rwm` 以及 `SYS_ADMIN`、`MKNOD`、`DAC_READ_SEARCH`、
+   `CHOWN`、`DAC_OVERRIDE`、`FOWNER` 能力，而业务 Workspace 容器仍不添加这些能力。
+   设置 `WORKSPACE_RUNTIME_AGENT_IMAGE` 环境变量为同一固定摘要供真实挂载自检使用。
+   注册与启动都会建立独立小型 ext4 探针、验证 FS 容量/inode、新建 Docker 子容器能看到
+   探针文件，并实际写至 `ENOSPC`；失败时拒绝报告硬配额或启动。
+4. 在 deployment env 设 `WORKSPACE_RUNTIME_VOLUME_BACKEND=loop_ext4`，先运行
+   `preflight.py`，再使用 `docker-compose.yml` **及** `loop-ext4.compose.yml`。现有命名卷
+   仍只能通过显式离线迁移转换，而不是让 Agent 创建空的新卷。独立硬后端镜像必须重新
+   走正常 Agent 发布、扫描及主机身份校验；登记、硬件及挂载传播验收不可跳过。
+
+#### 旧命名卷离线迁移（不自动删除源）
+
+此工具只供有维护窗口权限的管理员执行。首先停止相关主机的旧 Agent 及所有工作区
+容器，核实面板已停止，保存 Panel 数据库、Agent 数据根和命名卷的独立备份。确保
+注册转换后 Agent 时保留原 Host/placement 身份和同一逻辑卷位置；如部署无法保留该
+绑定，先解决放置迁移，不要手动修改数据库或使用另一节点接管本地卷。
+
+用专用可信 Linux 主机的已登记硬后端镜像，在与上述硬后端相同的 Docker socket、
+`rshared`、loop 设备和能力条件下，执行：
+
+```bash
+python3 -m workspace_runtime_agent.offline_volume_conversion prepare \
+  --data-root "$DATA_ROOT" --agent-image "$WORKSPACE_RUNTIME_AGENT_IMAGE" --confirm-offline
+# 检查每个工作区输出 switched，并保留源命名卷和日志。
+python3 -m workspace_runtime_agent.offline_volume_conversion finalize \
+  --data-root "$DATA_ROOT" --agent-image "$WORKSPACE_RUNTIME_AGENT_IMAGE" --confirm-offline
+```
+
+`prepare` 验证源 Docker volume 身份、无容器引用和无 writer，以只读挂载将数据复制至
+独立 ext4 候选。逐项核验文件内容 SHA-256、权限、所有者、mtime、符号与硬链接并
+持久记录候选镜像摘要，再原子切换物理卷记录；逻辑工作区 ID 和卷引用不变。
+所有源命名卷保持原样。`prepare` 中断可按日志重试；未验证候选不得切换，无法确认
+的临时卷保留供人工诊断。迁移尚未 `finalize` 前，新 Agent 拒绝运行，避免在候选卷
+产生用户写入。若检查失败，可在仍离线且未 finalize 时执行相同参数的 `rollback`，
+恢复原物理记录并保留候选副本；一旦 finalize，不再允许覆盖可能已经产生的新写入。
+工具不会自动删除任何旧命名卷。应按实际数据量预留旧卷、候选卷及镜像校验所需空间
+和时间；单个复制操作超时（120 秒）保留源并报告失败，不可视为迁移成功。
+
+`loop_ext4` 及离线迁移需要按目标 Linux 主机实际验收。ARM64 Linux 隔离测试已验证
+真实 ext4 降额、超额拒绝、文件导出/删除、链接与权限保留、ENOSPC；命名卷只读源到
+真实 ext4 的持久日志/撤回/提交算法也已通过隔离测试。x86_64 面板 Linux 的独立临时 ext4 测试也验证了 Host 私有挂载命名空间到 Host 的共享传播、
+非 root Docker 子容器真实 ENOSPC、降额拒绝和恢复后保留数据，以及隔离合成命名卷的
+只读复制、撤回、提交与元数据校验。该面板当前 ZFS 数据根未通过物理分配校验；
+临时外层 ext4 镜像也不是生产的厚预留存储。Agent 容器内实际 loop mount 在该面板
+返回 EBUSY，尚未通过完整 Agent 注册/启动自检。生产应准备可验证物理预留的专用
+后端（例如专用厚预留块设备上的 ext4），并独立验收完整容器挂载传播、主机登记连续性
+和实际数据规模；不要据此直接切换生产。
+
+### 自动构建镜像仓库
+
+若全局环境管理启用受控构建，将 `WORKSPACE_RUNTIME_MANAGED_IMAGE_REPOSITORY` 设置为
+部署管理的固定 OCI 仓库名称（例如 `registry.example.com/tenon/ide`，无 tag、协议或
+任意 URL）。Agent 仅向该仓库按受信控制面准入的固定 SHA-256 拉取镜像；留空时继续
+只允许原有静态镜像目录，不会把未知镜像解释为其他来源。
 
 ## 5. Linux 资源隔离验收
 

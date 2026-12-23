@@ -191,15 +191,15 @@ class HuggingFaceSource:
 
     provider = 'hf'
 
-    def __init__(self, *, http, base_url: str = 'https://huggingface.co') -> None:
+    def __init__(self, *, http, base_url: str = '') -> None:
         """初始化适配器。
 
         Args:
             http: 出站请求函数。
-            base_url: 站点基址。
+            base_url: 站点基址，默认使用 HuggingFace 官方站。
         """
         self._http = http
-        self._base_url = base_url
+        self._base_url = (base_url or 'https://huggingface.co').rstrip('/')
         self._default_branch = 'main'
 
     def list_files(self, repo_id: str, revision: str) -> RemoteTree:
@@ -602,6 +602,13 @@ def build_source(provider: str, *, http) -> RemoteDatasetSource:
     factory = _PROVIDERS.get(key)
     if factory is None:
         raise ValidationError('provider 必须是 hf 或 modelscope')
+    if key == 'hf':
+        from .. import _get_plugin
+        plugin = _get_plugin()
+        endpoint = plugin.get_setting('hf_endpoint_base', '') if plugin is not None else ''
+        if endpoint not in ('', 'https://huggingface.co', 'https://hf-mirror.com'):
+            raise ValidationError('HuggingFace 站点无效')
+        return factory(http=http, base_url=endpoint)
     return factory(http=http)
 
 

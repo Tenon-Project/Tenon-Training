@@ -46,6 +46,7 @@ from ..repositories.job_queries import JobQueryRepository
 from ..repositories.code_snapshot_reads import CodeSnapshotReadRepository
 from ..repositories.datasets import DatasetRepository
 from ..repositories.env_presets import EnvPresetRepository
+from ..repositories.experiments import ExperimentRepository
 from ..repositories.project_secrets import ProjectSecretRepository
 from ..repositories.project_access import ProjectAccessRepository
 from ..repositories.project_authorization import ProjectAuthorizationRepository
@@ -167,6 +168,31 @@ def list_jobs(
         )
         rows, total = list(result.records), result.total
     return list(rows), total
+
+
+def job_experiment_names(jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[str, str | None]:
+    """按所属项目批量解析任务关联实验名称。
+
+    仅返回与任务同项目且实际存在的实验名称；缺失或跨项目关联返回 None，
+    由前端呈现中性占位，不把内部实验 ID 当作显示文案。
+    """
+    items = tuple(jobs)
+    result: dict[str, str | None] = {str(job.id): None for job in items}
+    experiment_ids = tuple(dict.fromkeys(
+        str(job.experiment_id) for job in items if str(job.experiment_id).strip()
+    ))
+    if not experiment_ids:
+        return result
+    repository = ExperimentRepository(_data(data))
+    resolved: dict[str, tuple[str, str]] = {}
+    for start in range(0, len(experiment_ids), 200):
+        for key, record in repository.get_many(experiment_ids[start:start + 200]).items():
+            resolved[key] = (str(record.project_id), record.name)
+    for job in items:
+        entry = resolved.get(_canonical_uuid_text(job.experiment_id))
+        if entry is not None and entry[0] == str(job.project_id):
+            result[str(job.id)] = entry[1]
+    return result
 
 
 def job_archive_permissions(actor: ActorContext, jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[str, bool]:

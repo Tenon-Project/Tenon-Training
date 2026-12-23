@@ -2,6 +2,7 @@
 
 import json
 import time
+import uuid
 from datetime import datetime, timezone
 from collections.abc import Mapping
 
@@ -10,6 +11,9 @@ from src.plugin_sdk.runtime import get_plugin
 
 from . import hooks as _hooks  # noqa: F401
 from .runtime_host import workspace_runtime_host
+
+if str(__package__ or "").startswith("plugins."):
+    from . import environment_guard
 
 
 def _enqueue_operation(plugin_service, payload: dict[str, object]) -> None:
@@ -427,6 +431,10 @@ def runtime_event_handler(payload):
         raise ValueError("runtime event payload must be an object")
     plugin_service = get_plugin("training-workspace")
     runtime_host = workspace_runtime_host(plugin_service)
+    from .services.environment_preview import preview_runtime_event
+    preview = preview_runtime_event(plugin_service, payload)
+    if preview is not None:
+        return preview
     if payload.get("event_type") == "traffic_usage":
         from .services.traffic_usage import parse_traffic_usage_event
 
@@ -434,6 +442,7 @@ def runtime_event_handler(payload):
         _enqueue_traffic_usage(plugin_service, event)
         return {"accepted": True, "usage_id": event["nonce"]}
     from .services.runtime_events import WorkspaceRuntimeEventService
+    from .services.git_ssh_auth import runtime_git_ssh_action
     from .repositories import WorkspaceRuntimeEventRepository
     from .api._helpers import capability_service, inference_service
 
@@ -585,28 +594,31 @@ def runtime_event_handler(payload):
         ).apply_receipt(value["receipt"], workspace_id=event["workspace_id"])
         return {"state": result["state"], "manifest_revision": result["manifest_revision"], "installations": result["installations"]}
 
+    def invoke_training(api, actor, value):
+        purpose = f"workspace-runtime:{payload['workspace_id']}:{api}"
+        lease = plugin_service.host_issue_invocation_delegation(
+            caller_plugin_id="training-workspace", target_plugin_id="training-core",
+            api_name=api, final_user_id=actor["user_id"], project_ids=(value["project_id"],),
+            purpose=purpose, expires_at=int(time.time()) + 60,
+        )
+        return plugin_service.call_plugin_api_delegated(
+            "training-core", api, lease.reference, purpose, actor, **value,
+        )
+
     return WorkspaceRuntimeEventService(
         WorkspaceRuntimeEventRepository(plugin_service.ctx.data),
         resolve_runtime_lease=runtime_host.resolve_runtime_lease,
         resolve_runtime_usage_lease=runtime_host.resolve_runtime_usage_lease,
-        prepare_code_upload=lambda actor, value: plugin_service.call_plugin_api(
-            "training-core",
-            "training.code_upload.prepare",
-            actor,
-            **value,
-        ),
-        complete_code_upload=lambda actor, value: plugin_service.call_plugin_api(
-            "training-core",
-            "training.code_upload.complete",
-            actor,
-            **value,
-        ),
+        training_read=lambda actor, value: invoke_training("training.workspace.read", actor, value),
+        prepare_code_upload=lambda actor, value: invoke_training("training.code_upload.prepare", actor, value),
+        complete_code_upload=lambda actor, value: invoke_training("training.code_upload.complete", actor, value),
         dispatch_training_submission=lambda item: _enqueue_training_submission(
             plugin_service,
             item,
         ),
         inference_broker_action=inference_broker_action,
         extension_receipt=extension_receipt,
+        git_ssh_action=lambda event, context, value: runtime_git_ssh_action(plugin_service, event, context, value),
         storage_accounting=_storage_accounting_service(plugin_service),
     ).handle(payload)
 
@@ -872,6 +884,8 @@ def operation_worker_handler(payload):
             ),
             list_runtime_pools=runtime_host.list_pools,
             resolve_runtime_lease=runtime_host.resolve_runtime_lease,
+            resolve_runtime_placement=runtime_host.resolve_runtime_placement,
+            choose_runtime_target=runtime_host.choose_runtime_target,
             resolve_runtime_absence=runtime_host.resolve_runtime_absence,
             prepare_runtime=runtime_host.prepare_runtime,
             start_runtime=runtime_host.start_runtime,
@@ -905,6 +919,7 @@ def operation_worker_handler(payload):
         ).process(payload)
         if kind == "stop":
             _audit_forced_stop_risk(plugin_service, result)
+            _restart_storage_recovery(plugin_service, result)
         return result
     if kind != "create":
         raise ValueError("workspace operation kind is not supported")
@@ -963,6 +978,58 @@ def operation_worker_handler(payload):
         ),
         allow_portable_e2e_git_http=lambda: is_portable_e2e_git_http_enabled(plugin_service),
     ).process(payload)
+
+
+def _restart_storage_recovery(plugin_service, result) -> None:
+    """恢复会话复测合格且停止后，以同一属主身份申请正常启动。"""
+    from .dtos import ActorContext
+    from .exceptions import TrainingWorkspaceError
+    from .repositories import WorkspaceAccessRepository, WorkspaceLifecycleRepository
+    from .services.access import WorkspaceAccessService
+    from .services.code_access import require_code_access
+    from .services.lifecycle import WorkspaceLifecycleService
+
+    workspace = result.get("workspace") if isinstance(result, dict) else None
+    operation = result.get("operation") if isinstance(result, dict) else None
+    if (not isinstance(workspace, dict) or not isinstance(operation, dict)
+            or workspace.get("state") != "stopped" or operation.get("state") != "succeeded"
+            or (operation.get("request_json") or {}).get("reason") != "storage_recovery_ready"):
+        return
+    workspace_id, project_id, user_id = workspace["id"], workspace["project_id"], workspace["owner_user_id"]
+    if type(user_id) is not int or user_id < 1:
+        return
+    runtime_host = workspace_runtime_host(plugin_service)
+    accounting = _storage_accounting_service(plugin_service)
+
+    def role(actor, project):
+        if actor.user_id != user_id or project != project_id:
+            raise PermissionError("workspace storage recovery actor differs")
+        require_code_access(plugin_service, project_id, user_id)
+        return "member"
+
+    def dispatch(value):
+        plugin_service.host_enqueue_task("default", "training_workspace.operation", value,
+                                         idempotency_key=f"workspace-operation:{value['operation_id']}")
+
+    service = WorkspaceAccessService(
+        WorkspaceAccessRepository(plugin_service.ctx.data),
+        lifecycle=WorkspaceLifecycleService(WorkspaceLifecycleRepository(plugin_service.ctx.data), dispatch,
+            max_workspaces_per_user=plugin_service.get_setting("max_workspaces_per_user", 10),
+            max_running_workspaces_per_user=plugin_service.get_setting("max_running_workspaces_per_user", 1),
+            storage_accounting=accounting),
+        resolve_project_role=role, list_runtime_pools=lambda actor: runtime_host.list_pools(actor.to_plugin_payload()),
+        require_code_access=lambda project, user: require_code_access(plugin_service, project, user),
+        resolve_runtime_placement=runtime_host.resolve_runtime_placement, storage_accounting=accounting,
+    )
+    restart_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"workspace-storage-recovery-restart:{operation['id']}"))
+    try:
+        service.request_start(ActorContext(user_id=user_id, username=f"user-{user_id}", is_superuser=False),
+            project_id=project_id, workspace_id=workspace_id, expected_version=int(workspace["version"]),
+            operation_id=restart_id, idempotency_key=f"storage-recovery-restart:{operation['id']}")
+    except TrainingWorkspaceError:
+        # 例如旧主机不具备硬配额、成员已撤权或管理员已改变版本；保留停止会话和数据，
+        # 下次由用户正常入口重试，不能使已完成的停止操作回滚或重复删除。
+        return
 
 
 def deploy_key_migration_worker_handler(payload):
@@ -1126,6 +1193,12 @@ class TrainingWorkspace(PluginService):
     description = "持久训练代码工作区与在线 IDE Runtime 控制面"
 
     def on_load(self):
+        from .services.environment_legacy import reconcile_legacy
+        self.host_register_worker_handler("training_workspace.environment_legacy", lambda payload: reconcile_legacy(self, payload))
+        from .services.environment_worker import reconcile
+        from .services.environment_preview import reconcile_previews
+        self.host_register_worker_handler("training_workspace.environment_preview", lambda payload: reconcile_previews(self, payload))
+        self.host_register_worker_handler("training_workspace.environment", lambda payload: reconcile(self, payload))
         from .services.runtime_start_cleanup import runtime_start_cleanup_worker
         from .services.capability import capability_cleanup_worker, capability_orphan_cleanup_worker
         from .services.scm_membership import (

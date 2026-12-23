@@ -120,12 +120,12 @@ def _audit_import_completed():
     return None
 
 
-@frontend_component(component_type='page', name='CvatConnections', entry='CvatConnections.vue', route='/plugins/training-cvat/projects/:projectId/connections', menu_title='CVAT 数据源', menu_title_key='training_cvat.menu.connections', menu_icon='mdi-vector-polygon', menu_order=76, required_permission='plugin.training-cvat.connection.read', frontend_dependencies=['vue-router'], menu_section='training', menu_parent='training-core', menu_parent_title='训练管理', menu_parent_title_key='navigation.training.operations', menu_parent_icon='mdi-rocket-launch', menu_parent_order=70)
+@frontend_component(component_type='page', name='CvatConnections', entry='CvatConnections.vue', route='/plugins/training-cvat/projects/:projectId/connections', title='CVAT 数据源', icon='mdi-vector-polygon', required_permission='plugin.training-cvat.connection.read', frontend_dependencies=['vue-router'])
 def _fe_cvat_connections():
     return None
 
 
-@frontend_component(component_type='page', name='CvatImportWizard', entry='CvatImportWizard.vue', route='/plugins/training-cvat/projects/:projectId/imports/new', title='导入 CVAT 数据集', icon='mdi-database-import', required_permission='plugin.training-cvat.import.write', frontend_dependencies=['vue-router'])
+@frontend_component(component_type='page', name='CvatImportWizard', entry='CvatImportWizard.vue', route='/plugins/training-cvat/projects/:projectId/imports/new', title='导入 CVAT 数据集', icon='mdi-database-import', required_permission='plugin.training-cvat.import.write', frontend_dependencies=['vue-router'], props={'external_import_provider': 'cvat', 'external_import_label': 'CVAT', 'external_import_icon': 'mdi-vector-polygon'})
 def _fe_cvat_import_wizard():
     return None
 

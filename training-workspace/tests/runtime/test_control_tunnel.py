@@ -1395,6 +1395,22 @@ async def test_lease_lost_watchdog_fences_shared_immediately_and_node_local_afte
     now[0] = 1300
     await watchdog.tick()
     assert ("runtime.fence", local.workspace_id, 8) in events
+    replacement = dict(
+        workspace_id=local.workspace_id,
+        lease_id="123e4567-e89b-12d3-a456-426614174012",
+        fencing_epoch=9,
+        placement_version=4,
+        storage_mode="node_local",
+        expires_at=1480,
+    )
+    for invalid in ({"fencing_epoch": 8}, {"placement_version": 3}, {"lease_id": local.lease_id}):
+        with pytest.raises(ValueError, match="different watched lease"):
+            watchdog.register(**{**replacement, **invalid})
+    restarted = watchdog.register(**replacement)
+    assert not restarted.runtime_fenced
+    assert watchdog.get(local.workspace_id) == restarted
+    with pytest.raises(ValueError, match="different watched lease"):
+        watchdog.register(**{**replacement, "fencing_epoch": 10, "lease_id": local.lease_id})
 
     with pytest.raises(ValueError, match="stale"):
         watchdog.renew(

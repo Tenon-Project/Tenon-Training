@@ -79,6 +79,13 @@ def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
     assert "frontend.page" in permissions
     assert manifest["system_services"]["users"] == [
         {
+            "operation": "profile.read",
+            "purpose": {
+                "zh-CN": "在授权异步执行时复核当前管理员身份",
+                "en": "Revalidate current administrator identity for approved asynchronous operations",
+            },
+        },
+        {
             "operation": "summaries.read",
             "purpose": {
                 "zh-CN": "为管理员编辑会话运行管理展示会话属主的最小身份摘要",
@@ -87,6 +94,18 @@ def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
         }
     ]
     assert manifest["scheduler_jobs"] == [
+        {
+            'id': 'training-workspace-environment', 'schedule': {'interval_seconds': 15},
+            'task_type': 'training_workspace.environment', 'payload': {}, 'single_instance': True,
+        },
+        {
+            'id': 'training-workspace-environment-legacy', 'schedule': {'interval_seconds': 30},
+            'task_type': 'training_workspace.environment_legacy', 'payload': {}, 'single_instance': True,
+        },
+        {
+            'id': 'training-workspace-environment-preview', 'schedule': {'interval_seconds': 30},
+            'task_type': 'training_workspace.environment_preview', 'payload': {}, 'single_instance': True,
+        },
         {
             'id': 'training-workspace-runtime-start-cleanup', 'schedule': {'interval_seconds': 60},
             'task_type': 'training_workspace.runtime_start_cleanup', 'payload': {}, 'single_instance': True,
@@ -179,24 +198,12 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
     assert routes[
         ("projects/<uuid:project_id>/editor", ("POST",))
     ] == "plugin.training-workspace.workspace.write"
-    assert routes[
-        ("projects/<uuid:project_id>/runtime-templates", ("GET",))
-    ] == "plugin.manage"
-    assert routes[("runtime-template-releases", ("GET",))] == (
-        "plugin.training-workspace.workspace.template.manage"
-    )
-    assert routes[("runtime-template-releases/catalog", ("GET",))] == (
-        "plugin.training-workspace.workspace.template.manage"
-    )
-    assert routes[("runtime-template-releases/<uuid:template_id>", ("GET",))] == (
-        "plugin.training-workspace.workspace.template.manage"
-    )
-    assert routes[("runtime-template-releases", ("POST",))] == (
-        "plugin.training-workspace.workspace.template.manage"
-    )
-    assert routes[
-        ("runtime-template-releases/<uuid:template_id>/transition", ("POST",))
-    ] == "plugin.training-workspace.workspace.template.manage"
+    assert routes[("admin/environment/draft", ("GET", "PUT"))] == "plugin.training-workspace.workspace.environment.manage"
+    assert routes[("admin/environment/changes", ("POST",))] == "plugin.training-workspace.workspace.environment.manage"
+    assert routes[("admin/environment/builds/<uuid:build_id>", ("GET",))] == "plugin.training-workspace.workspace.environment.manage"
+    assert routes[("admin/environment/builds/<uuid:build_id>/logs", ("GET",))] == "plugin.training-workspace.workspace.environment.manage"
+    assert routes[("admin/environment/catalog", ("GET",))] == "plugin.training-workspace.workspace.environment.manage"
+    assert not any("runtime-template" in path for path, methods in routes)
     assert routes[(base, ("GET",))] == "plugin.manage"
     assert routes[(base, ("POST",))] == "plugin.manage"
     assert routes[
@@ -245,6 +252,8 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
         item["name"] for item in manifest.get("database_models") or []
     } == {
         "WorkspaceCodeAccessPolicy",
+        "WorkspaceEnvHead", "WorkspaceEnvRevision", "WorkspaceEnvTarget", "WorkspaceEnvBuild",
+        "WorkspaceEnvAttempt", "WorkspaceEnvPreview", "WorkspaceEnvRequest", "WorkspaceEnvOutbox",
             "Workspace",
             "WorkspaceCapabilityGrant",
             "WorkspaceCredentialGrant",
@@ -321,6 +330,8 @@ def test_model_definitions_cover_workspace_control_facts_and_constraints():
 
     assert set(DATABASE_MODELS_BY_NAME) == {
         "WorkspaceCodeAccessPolicy",
+        "WorkspaceEnvHead", "WorkspaceEnvRevision", "WorkspaceEnvTarget", "WorkspaceEnvBuild",
+        "WorkspaceEnvAttempt", "WorkspaceEnvPreview", "WorkspaceEnvRequest", "WorkspaceEnvOutbox",
         "Workspace",
         "WorkspaceRuntimeBinding",
         "WorkspaceImageBinding",
@@ -477,6 +488,8 @@ def test_workspace_migration_chain_never_switches_to_scm_models_or_drops_workspa
     assert workspace_models < current_models
     assert current_models - workspace_models == {
         "WorkspaceCodeAccessPolicy",
+        "WorkspaceEnvHead", "WorkspaceEnvRevision", "WorkspaceEnvTarget", "WorkspaceEnvBuild",
+        "WorkspaceEnvAttempt", "WorkspaceEnvPreview", "WorkspaceEnvRequest", "WorkspaceEnvOutbox",
         "WorkspaceQuotaLock",
         "WorkspaceStorageUsage",
         "WorkspaceStorageGovernanceTask",
@@ -509,6 +522,8 @@ def test_workspace_migration_chain_never_switches_to_scm_models_or_drops_workspa
             if item["operation"] == "create_model"
         } <= {
             "WorkspaceCodeAccessPolicy",
+            "WorkspaceEnvHead", "WorkspaceEnvRevision", "WorkspaceEnvTarget", "WorkspaceEnvBuild",
+            "WorkspaceEnvAttempt", "WorkspaceEnvPreview", "WorkspaceEnvRequest", "WorkspaceEnvOutbox",
             "WorkspaceQuotaLock",
             "WorkspaceStorageUsage",
             "WorkspaceStorageGovernanceTask",

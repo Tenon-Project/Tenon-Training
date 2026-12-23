@@ -140,3 +140,23 @@ export WORKSPACE_RUNTIME_BROWSER_WORKSPACE_BASE_HOST=workspaces-e2e.example.test
 export WORKSPACE_RUNTIME_BROWSER_TLS_CERTIFICATE_FILE=/secure/path/fullchain.pem
 export WORKSPACE_RUNTIME_BROWSER_TLS_PRIVATE_KEY_FILE=/secure/path/private-key.pem
 ```
+
+## 独立工作区环境预览 API 验收（本地种子镜像）
+
+设置 `WORKSPACE_RUNTIME_DATA_PLANE_E2E=1`、`WORKSPACE_RUNTIME_PREVIEW_E2E=1`、
+`WORKSPACE_RUNTIME_BROWSER_SCHEME=http`、`WORKSPACE_RUNTIME_BROWSER_PUBLIC_HOST=localhost`、
+`WORKSPACE_RUNTIME_SCM_PROVIDER_ID=scm-gitea` 后运行同一个
+`test_workspace_runtime_data_plane.py`。准备当前 Gateway、Agent 和 ARM64/x86_64
+工作区镜像，提供相应镜像变量以及与 Panel 镜像兼容、由受控依赖链安装的训练插件 venv 缓存。
+此模式与普通浏览器、故障恢复、stopped 盘点模式互斥。
+
+预览模式绑定随机物理本机端口、保持产品的逻辑 Host 校验。**便携 Docker Desktop**
+未取得可传播 ext4 硬配额证明时，测试必须通过真实 Panel HTTP JWT、Worker 和 Runtime
+控制面验证拒绝启动、持久化错误、清理和 IDE 票据拒绝，不得通过伪造硬配额证明启动。
+在配置了真实可强制执行硬配额并成功通过 Agent preflight 的 Linux 测试宿主上，
+使用 production Agent 执行完整 Gateway session POST（遵循 303 Location）、code-server HTML
+和显式停止/卷删除路径。每次使用新的合成测试管理员和独立 Runtime、网络、卷；
+不复用正在运行的用户工作区，不会连接便携测试中的 IDE egress 网络。测试种子将
+本地不可变镜像摘要登记为受信任的隔离测试 artifact，它不证明真实 builder 漏洞扫描已通过。
+该模式是 CLI/API 验收，不能替代正式 HTTPS 浏览器与多架构硬件验收。异常会传播为 pytest
+失败，测试只清理本次命名空间中的容器、网络和卷。

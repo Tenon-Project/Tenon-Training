@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Callable, Mapping
+import re
 
 from src.plugin_sdk.data import (
     CreateRecord,
@@ -14,10 +15,21 @@ from src.plugin_sdk.data import (
     RecordKey,
     UpdateRecord,
 )
+from ..constants import RUNTIME_RELEASE_SIGNATURE_REF_PREFIX
 
 
 _PAGE_SIZE = 500
 _HARD_LIMIT = 10_000
+_ARCH_ALIASES = {"amd64": "x86_64", "aarch64": "arm64", "loong64": "loongarch64"}
+
+
+def _architectures(value) -> set[str]:
+    if type(value) not in {list, tuple} or not value or any(type(item) is not str for item in value):
+        raise ValueError("runtime template architectures are invalid")
+    result = {_ARCH_ALIASES.get(item, item) for item in value}
+    if not result <= {"x86_64", "arm64", "loongarch64"}:
+        raise ValueError("runtime template architectures are invalid")
+    return result
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
@@ -144,6 +156,15 @@ class WorkspaceImageRolloutRepository:
             return _record(row)
 
     @staticmethod
+    def _verified(template: RecordDTO) -> None:
+        fields = template.fields
+        if (fields.get("vulnerability_state") != "clean" or fields.get("verified_at") is None
+                or not str(fields.get("signature_ref") or "").startswith(RUNTIME_RELEASE_SIGNATURE_REF_PREFIX)
+                or not re.fullmatch(r"[0-9a-f]{64}", str(fields.get("attestation_hash") or ""))
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(fields.get("release_key_id") or ""))):
+            raise ValueError("runtime template verification is incomplete")
+
+    @staticmethod
     def _rollback(
         repository,
         *,
@@ -158,14 +179,63 @@ class WorkspaceImageRolloutRepository:
             rollback is None
             or rollback.key == current.key
             or rollback.fields.get("name") != current.fields.get("name")
-            or rollback.fields.get("vulnerability_state") != "clean"
             or rollback.fields.get("rollout_state") not in {"active", "deprecated"}
+            or rollback.fields.get("blocked_at") is not None
             or type(current_version) is not int
             or type(rollback.fields.get("version")) is not int
             or rollback.fields["version"] >= current_version
         ):
             raise ValueError("runtime template rollback target is invalid")
+        WorkspaceImageRolloutRepository._verified(rollback)
         return rollback
+
+    @staticmethod
+    def _clear_target(repository, binding: RecordDTO) -> RecordDTO:
+        return repository.update(binding.key, UpdateRecord({
+            "target_template_id": None,
+            "state": "current",
+            "target_assigned_at": None,
+            "upgrade_deadline": None,
+            "last_error_code": "",
+        }), expected_version=_version(binding, "image binding"))
+
+    @staticmethod
+    def _targeted_candidates(workspaces, bindings, templates, target: RecordDTO, *,
+                             workspace_ids: tuple[str, ...],
+                             eligible_pools: Mapping[str, tuple[str, ...]]) -> tuple[tuple[RecordDTO, RecordDTO], ...]:
+        """Validate every requested workspace before any writes; guarded later by CAS."""
+        result = []
+        target_id = str(target.key.id)
+        target_architectures = _architectures(target.fields.get("architectures_json"))
+        for workspace_id in sorted(workspace_ids):
+            workspace = workspaces.get(key=RecordKey(workspace_id))
+            if (workspace is None or workspace.fields.get("deleted_at") is not None
+                    or workspace.fields.get("state") not in {"stopped", "dormant"}
+                    or workspace.fields.get("desired_state") != "stopped"):
+                raise ValueError("targeted canary workspace is unavailable or not stopped")
+            binding = _one(bindings, DataFilter("workspace_id", "eq", workspace_id))
+            current_id = str(workspace.fields.get("runtime_template_version_id"))
+            if (binding is None or binding.fields.get("current_template_id") != current_id
+                    or binding.fields.get("state") != "current" or binding.fields.get("target_template_id") is not None
+                    or current_id == target_id):
+                raise ValueError("targeted canary workspace image binding is not eligible")
+            current = templates.get(key=RecordKey(current_id))
+            if (current is None or current.fields.get("name") != target.fields.get("name")
+                    or type(current.fields.get("version")) is not int or current.fields["version"] >= target.fields["version"]
+                    or current.fields.get("rollout_state") not in {"active", "deprecated"}):
+                raise ValueError("targeted canary workspace release is not eligible")
+            WorkspaceImageRolloutRepository._verified(current)
+            if (binding.fields.get("current_config_schema_version") != current.fields.get("config_schema_version")
+                    or binding.fields.get("current_volume_schema_version") != current.fields.get("volume_schema_version")
+                    or binding.fields.get("current_config_schema_version") != target.fields.get("config_schema_version")
+                    or binding.fields.get("current_volume_schema_version") != target.fields.get("volume_schema_version")):
+                raise ValueError("targeted canary workspace requires runtime schema migration")
+            pool_architectures = eligible_pools.get(str(workspace.fields.get("runtime_pool_id")))
+            if (pool_architectures is None or not (target_architectures & _architectures(pool_architectures))
+                    or not (_architectures(current.fields.get("architectures_json")) & target_architectures & _architectures(pool_architectures))):
+                raise ValueError("targeted canary workspace pool architecture is unavailable or incompatible")
+            result.append((workspace, binding))
+        return tuple(result)
 
     @staticmethod
     def _assign_binding(
@@ -204,6 +274,8 @@ class WorkspaceImageRolloutRepository:
         block_reason: str,
         now: datetime,
         canary_selected: Callable[[str, str, int], bool],
+        workspace_ids: tuple[str, ...] | None = None,
+        eligible_pools: Mapping[str, tuple[str, ...]] | None = None,
     ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             templates = transaction.repository("WorkspaceRuntimeTemplateVersion")
@@ -211,6 +283,10 @@ class WorkspaceImageRolloutRepository:
             if row is None:
                 raise LookupError("runtime template is unavailable")
             fields = row.fields
+            if (fields.get("rollout_state") in {"canary", "active", "blocked"}
+                    and fields.get("rollback_target_id") is not None
+                    and fields.get("rollback_target_id") != rollback_target_id):
+                raise ValueError("runtime template rollback target differs from the published release")
             rollback = self._rollback(
                 templates, target_id=rollback_target_id, current=row
             )
@@ -219,37 +295,67 @@ class WorkspaceImageRolloutRepository:
             if target_state == "blocked":
                 if rollback is None:
                     raise TypeError("blocked transition requires a rollback target")
-                if fields.get("rollout_state") not in {"canary", "active", "deprecated"}:
+                replay = fields.get("rollout_state") == "blocked"
+                if fields.get("rollout_state") not in {"canary", "active", "deprecated", "blocked"}:
                     raise ValueError("runtime template cannot be blocked from its current state")
-                row = templates.update(
-                    row.key,
-                    UpdateRecord({
-                        "rollout_state": "blocked",
-                        "canary_percent": 0,
-                        "rollback_target_id": str(rollback.key.id),
-                        "block_reason": block_reason,
-                        "blocked_at": now,
-                    }),
-                    expected_version=_version(row, "runtime template"),
-                )
-                candidates = _list_all(workspaces, filters=(
-                    DataFilter("deleted_at", "is_null", True),
-                    DataFilter("runtime_template_version_id", "eq", template_id),
-                ))
-                candidate_ids = tuple(str(item.key.id) for item in candidates)
-                if candidate_ids:
-                    for binding in _list_all(bindings, filters=(
-                        DataFilter("workspace_id", "in", candidate_ids),
-                        DataFilter("current_template_id", "eq", template_id),
-                    )):
+                if replay and (fields.get("rollback_target_id") != rollback_target_id
+                               or fields.get("block_reason") != block_reason):
+                    raise ValueError("runtime template block replay differs")
+                if not replay:
+                    row = templates.update(
+                        row.key,
+                        UpdateRecord({
+                            "rollout_state": "blocked",
+                            "canary_percent": 0,
+                            "rollback_target_id": str(rollback.key.id),
+                            "block_reason": block_reason,
+                            "blocked_at": now,
+                        }),
+                        expected_version=_version(row, "runtime template"),
+                    )
+                active = _list_all(templates, filters=(DataFilter("name", "eq", fields.get("name")),
+                    DataFilter("rollout_state", "eq", "active")))
+                if not active and rollback.fields.get("rollout_state") == "deprecated":
+                    if rollback.fields.get("published_at") is None:
+                        raise ValueError("runtime template rollback was never published")
+                    templates.update(rollback.key, UpdateRecord({"rollout_state": "active"}),
+                                     expected_version=_version(rollback, "rollback template"))
+                current_bindings = _list_all(bindings, filters=(DataFilter("current_template_id", "eq", template_id),))
+                pending_bindings = _list_all(bindings, filters=(DataFilter("target_template_id", "eq", template_id),))
+                affected = {str(binding.key.id): binding for binding in (*current_bindings, *pending_bindings)}
+                for binding in sorted(affected.values(), key=lambda item: str(item.fields.get("workspace_id"))):
+                    workspace = workspaces.get(key=RecordKey(str(binding.fields.get("workspace_id"))))
+                    if workspace is None or workspace.fields.get("deleted_at") is not None:
+                        continue
+                    if workspace.fields.get("runtime_template_version_id") != binding.fields.get("current_template_id"):
+                        raise ValueError("workspace runtime image binding differs")
+                    if binding.fields.get("state") in {"migrating", "upgrade_failed"}:
+                        raise ValueError("workspace runtime migration must be safely recovered before rollback")
+                    if binding.fields.get("current_template_id") == template_id:
+                        if (binding.fields.get("target_template_id") == rollback_target_id
+                                and binding.fields.get("state") in {"pending_restart", "migration_required"}):
+                            continue
+                        if not (_architectures(fields.get("architectures_json")) & _architectures(rollback.fields.get("architectures_json"))):
+                            raise ValueError("runtime template rollback architecture is incompatible")
                         self._assign_binding(bindings, binding, rollback, now=now)
+                    elif binding.fields.get("target_template_id") == template_id:
+                        self._clear_target(bindings, binding)
                 return _record(row)
 
             expected_state = "draft" if target_state == "canary" else "canary"
+            if workspace_ids is not None and fields.get("rollout_state") == "canary" and fields.get("canary_percent") == 0:
+                # A targeted replay is a no-op, never a means to enlarge the
+                # cohort. Already adopted members count as originally selected.
+                self._verified(row)
+                current = _list_all(bindings, filters=(DataFilter("current_template_id", "eq", template_id),))
+                pending = _list_all(bindings, filters=(DataFilter("target_template_id", "eq", template_id),))
+                assigned = {str(item.fields.get("workspace_id")) for item in (*current, *pending)}
+                if assigned != set(workspace_ids) or fields.get("rollback_target_id") != rollback_target_id:
+                    raise ValueError("targeted canary replay differs")
+                return _record(row)
             if fields.get("rollout_state") != expected_state:
                 raise ValueError(f"only a {expected_state} template can enter {target_state}")
-            if fields.get("vulnerability_state") != "clean" or fields.get("verified_at") is None:
-                raise ValueError("runtime template verification is incomplete")
+            self._verified(row)
             same_name = _list_all(
                 templates,
                 filters=(DataFilter("name", "eq", fields.get("name")),),
@@ -269,6 +375,12 @@ class WorkspaceImageRolloutRepository:
                     ))
                 if lower or referenced:
                     raise ValueError("runtime template rollback target is required")
+            targeted = ()
+            if workspace_ids is not None:
+                if target_state != "canary" or canary_percent != 0 or not workspace_ids or eligible_pools is None:
+                    raise ValueError("targeted canary rollout fields are invalid")
+                targeted = self._targeted_candidates(workspaces, bindings, templates, row,
+                    workspace_ids=workspace_ids, eligible_pools=eligible_pools)
             if target_state == "active":
                 for active in same_name:
                     if active.key != row.key and active.fields.get("rollout_state") == "active":
@@ -287,6 +399,16 @@ class WorkspaceImageRolloutRepository:
                 }),
                 expected_version=_version(row, "runtime template"),
             )
+            if workspace_ids is not None:
+                for workspace, binding in targeted:
+                    # Lock/check the observed workspace state version in the same
+                    # transaction. A concurrent start/delete cannot silently
+                    # turn a stopped-only assignment into an ineligible one.
+                    workspaces.update(workspace.key, UpdateRecord({
+                        "runtime_template_version_id": workspace.fields["runtime_template_version_id"],
+                    }), expected_version=_version(workspace, "workspace"))
+                    self._assign_binding(bindings, binding, row, now=now)
+                return _record(row)
             source_ids = tuple(str(item.key.id) for item in lower)
             if source_ids:
                 workspace_filters = [
@@ -320,7 +442,41 @@ class WorkspaceImageRolloutRepository:
         if template.fields.get("vulnerability_state") != "clean" or template.fields.get("verified_at") is None:
             raise ValueError("workspace Runtime template verification is incomplete")
 
-    def resolve_for_start(self, workspace_id: str) -> dict[str, object]:
+    def start_candidates(self, workspace: Mapping[str, object], operation: Mapping[str, object],
+                         pool_architectures: tuple[str, ...]) -> dict[str, object] | None:
+        """读取同一版本的可验证架构候选和资源，供宿主只读容量预选。"""
+        from .environment import EnvironmentRepository
+        environments = EnvironmentRepository(self.__data)
+        head = environments.read()
+        if not head.get("active_revision_id"):
+            return None
+        requested = operation.get("request_json") or {}
+        frozen = operation.get("env_revision_id")
+        revision = frozen or requested.get("environment_revision") or head["active_revision_id"]
+        environment = environments._resolve(self.__data, revision)
+        by_arch = {target.arch: target for target in environment.targets}
+        arches = tuple(_ARCH_ALIASES.get(architecture, architecture) for architecture in pool_architectures)
+        if frozen:
+            arches = (operation.get("arch"),)
+        candidates = []
+        for architecture in arches:
+            target = by_arch.get(architecture)
+            if target is None:
+                continue
+            candidates.append({"architecture": architecture, "image_digest": environments._target_digest(self.__data, target)})
+        resources = environment.resources
+        disk = (workspace.get("volume_capacity_bytes") if requested.get("storage_recovery") else resources.disk_bytes)
+        if not candidates or type(disk) is not int or disk < 1:
+            raise ValueError("工作区架构或磁盘容量不可用")
+        return {"candidates": candidates, "cpu_millicores": resources.cpu_millicores,
+                "memory_bytes": resources.memory_bytes, "disk_bytes": disk}
+
+    def resolve_for_start(
+        self, workspace_id: str, *, operation_id: str | None = None,
+        pool_architectures: tuple[str, ...] = (), placement_architecture: str | None = None,
+        preferred_digest: str | None = None,
+    ) -> dict[str, object]:
+        """按已有卷的主机架构或可用池架构固定本次启动输入。"""
         with self.__data.transaction() as transaction:
             workspaces = transaction.repository("Workspace")
             workspace = workspaces.get(key=RecordKey(workspace_id))
@@ -346,6 +502,109 @@ class WorkspaceImageRolloutRepository:
                     "last_error_code": "",
                 }), idempotency_key=f"workspace-image-binding:{workspace_id}")
             target_id = binding.fields.get("target_template_id")
+            current = templates.get(key=RecordKey(str(binding.fields.get("current_template_id"))))
+            if current is None:
+                raise LookupError("workspace current Runtime template is unavailable")
+            if str(workspace.fields.get("runtime_template_version_id")) != str(current.key.id):
+                raise ValueError("workspace runtime image binding differs")
+            from .environment import EnvironmentRepository, _head
+            head = _head(transaction.repository("WorkspaceEnvHead"))
+            if head and head.fields.get("active_revision_id"):
+                if binding.fields.get("state") in {"migrating", "upgrade_failed"}:
+                    raise ValueError("工作区迁移尚未完成")
+                operations = transaction.repository("WorkspaceOperation")
+                operation = operations.get(key=RecordKey(operation_id)) if operation_id else None
+                if (not operation or operation.fields.get("workspace_id") != workspace_id
+                        or operation.fields.get("kind") != "start" or operation.fields.get("state") != "running"):
+                    raise ValueError("工作区启动操作不存在或不再有效")
+                frozen_revision = operation.fields.get("env_revision_id")
+                requested = operation.fields.get("request_json") or {}
+                revision_id = frozen_revision or requested.get("environment_revision") or head.fields["active_revision_id"]
+                recovery = requested.get("storage_recovery") is True
+                environment = EnvironmentRepository._resolve(transaction, revision_id)
+                preferred = _ARCH_ALIASES.get(placement_architecture, placement_architecture)
+                pool_arches = _architectures(pool_architectures)
+                if preferred is not None and preferred not in pool_arches:
+                    raise ValueError("工作区已有数据所在架构不再属于资源池")
+                candidates = {t.arch: t for t in environment.targets if t.arch in pool_arches}
+                if frozen_revision:
+                    architecture = operation.fields.get("arch")
+                    if preferred is not None and architecture != preferred:
+                        raise ValueError("已固定启动架构与实际数据卷位置不一致")
+                elif preferred is not None:
+                    architecture = preferred
+                else:
+                    current_arches = _architectures(current.fields["architectures_json"])
+                    ordered = tuple(_ARCH_ALIASES.get(a, a) for a in pool_architectures)
+                    architecture = next((a for a in ordered if a in candidates and a in current_arches), None)
+                    architecture = architecture or next((a for a in ordered if a in candidates), None)
+                selected = candidates.get(architecture)
+                if selected is None:
+                    raise ValueError("当前架构没有可用的工作区镜像")
+                if frozen_revision and operation.fields.get("artifact_id") != selected.artifact_id:
+                    raise ValueError("已固定启动镜像与版本不一致")
+                target = templates.get(key=RecordKey(selected.artifact_id))
+                if not target or target.fields["image_digest"] != EnvironmentRepository._target_digest(transaction, selected):
+                    raise ValueError("工作区镜像摘要不匹配")
+                if preferred_digest is not None and target.fields["image_digest"] != preferred_digest:
+                    raise ValueError("工作区架构预选期间环境版本已变化")
+                self._startable(target)
+                if (target.fields["volume_schema_version"] != binding.fields["current_volume_schema_version"]
+                        or target.fields["config_schema_version"] != binding.fields["current_config_schema_version"]):
+                    raise ValueError("工作区需要先迁移数据")
+                reservations = transaction.repository("WorkspaceReservation")
+                reservation = _one(reservations, DataFilter("workspace_id", "eq", workspace_id))
+                resources = environment.resources
+                if not reservation or (not recovery and reservation.fields["disk_bytes"] != resources.disk_bytes):
+                    raise ValueError("磁盘配额尚未同步")
+                physical_capacity = workspace.fields.get("volume_capacity_bytes") or reservation.fields["disk_bytes"]
+                if recovery and (type(physical_capacity) is not int or physical_capacity < 1
+                                 or workspace.fields.get("storage_recovery_mode") is not True):
+                    raise ValueError("工作区恢复模式与实际卷容量不一致")
+                snapshot = {"cpu_millicores": resources.cpu_millicores, "memory_bytes": resources.memory_bytes,
+                            "disk_bytes": physical_capacity if recovery else resources.disk_bytes,
+                            "desired_disk_bytes": resources.disk_bytes,
+                            "storage_recovery": recovery, "idle_timeout_seconds": resources.idle_timeout_seconds}
+                if frozen_revision:
+                    if operation.fields.get("resource_snapshot_json") != snapshot:
+                        raise ValueError("已固定启动资源与环境版本不一致")
+                else:
+                    operations.update(operation.key, UpdateRecord({
+                        "env_revision_id": str(revision_id), "artifact_id": selected.artifact_id,
+                        "arch": architecture, "resource_snapshot_json": snapshot,
+                    }), expected_version=operation.version)
+                if (reservation.fields["cpu_millicores"] != resources.cpu_millicores
+                        or reservation.fields["memory_bytes"] != resources.memory_bytes):
+                    reservations.update(reservation.key, UpdateRecord({
+                        "cpu_millicores": resources.cpu_millicores, "memory_bytes": resources.memory_bytes,
+                    }), expected_version=reservation.version)
+                if (binding.fields.get("pending_revision_id") != revision_id
+                        or binding.fields.get("target_template_id") != selected.artifact_id):
+                    bindings.update(binding.key, UpdateRecord({
+                        "target_template_id": selected.artifact_id, "pending_revision_id": str(revision_id),
+                        "upgrade_deadline": None, "last_error_code": "",
+                    }), expected_version=binding.version)
+                return _record(target)
+            forced_rollback = current.fields.get("rollout_state") == "blocked"
+            if forced_rollback:
+                # Recover a stale/missing assignment left by a prior block.
+                # Only the recorded, valid rollback may replace a blocked current.
+                rollback = self._rollback(templates, target_id=current.fields.get("rollback_target_id"), current=current)
+                if rollback is None:
+                    raise ValueError("blocked Runtime template has no verified rollback")
+                if binding.fields.get("state") in {"migrating", "upgrade_failed"}:
+                    raise ValueError("workspace Runtime migration must be safely recovered before rollback")
+                target_id = str(rollback.key.id)
+            elif target_id is not None:
+                pending = templates.get(key=RecordKey(str(target_id)))
+                if pending is None:
+                    raise LookupError("workspace target Runtime template is unavailable")
+                if pending.fields.get("rollout_state") == "blocked":
+                    if binding.fields.get("state") in {"migrating", "upgrade_failed"}:
+                        raise ValueError("workspace Runtime migration must be safely recovered before start")
+                    self._startable(current)
+                    binding = self._clear_target(bindings, binding)
+                    target_id = None
             if target_id is not None:
                 target = templates.get(key=RecordKey(str(target_id)))
                 if target is None:
@@ -365,6 +624,8 @@ class WorkspaceImageRolloutRepository:
                 )
                 latest = active[0] if active else None
                 if (
+                    not forced_rollback
+                    and
                     latest is not None
                     and type(latest.fields.get("version")) is int
                     and type(target.fields.get("version")) is int
@@ -375,6 +636,11 @@ class WorkspaceImageRolloutRepository:
                     == latest.fields.get("volume_schema_version")
                 ):
                     target = latest
+                if forced_rollback and not (
+                    _architectures(current.fields.get("architectures_json"))
+                    & _architectures(target.fields.get("architectures_json"))
+                ):
+                    raise ValueError("runtime template rollback architecture is incompatible")
                 current_config = binding.fields.get("current_config_schema_version")
                 current_volume = binding.fields.get("current_volume_schema_version")
                 if (

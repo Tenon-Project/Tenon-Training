@@ -11,6 +11,15 @@ function path(...parts: Array<string | number>): string {
 }
 
 export const workspaceEndpoints = {
+  environmentChanges: (): string => path('admin', 'environment', 'changes'),
+  environmentDraft: (): string => path('admin', 'environment', 'draft'),
+  environmentRevision: (revisionId: string): string => path('admin', 'environment', 'revisions', revisionId),
+  environmentCatalog: (): string => path('admin', 'environment', 'catalog'),
+  environmentRequest: (requestId: string): string => path('admin', 'environment', 'requests', requestId),
+  environmentBuildLogs: (buildId: string): string => path('admin', 'environment', 'builds', buildId, 'logs'),
+  environmentPreviews: (): string => path('admin', 'environment', 'previews'),
+  environmentPreview: (previewId: string): string => path('admin', 'environment', 'previews', previewId),
+  environmentPreviewTicket: (previewId: string): string => path('admin', 'environment', 'previews', previewId, 'ticket'),
   runtimeTemplateReleases: (): string => path('runtime-template-releases'),
   runtimeTemplateReleaseCatalog: (): string => path('runtime-template-releases', 'catalog'),
   runtimeTemplateRelease: (templateId: string): string =>

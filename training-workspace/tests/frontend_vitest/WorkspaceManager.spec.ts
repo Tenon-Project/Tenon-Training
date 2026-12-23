@@ -423,6 +423,27 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     wrapper.unmount()
   })
 
+  it('全局环境管理会话不显示也不执行旧单会话资源及策略变更', async () => {
+    const catalog = makeAdminCatalog()
+    catalog.items[0] = { ...catalog.items[0], environment_managed: true, can_resize: false } as typeof catalog.items[0]
+    const get = vi.fn(async () => catalog)
+    const post = vi.fn(async () => ({workspace: makeWorkspace()}))
+    const { wrapper } = mountManager({ get, post })
+    await flushPromises()
+    const row = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
+    expect(row.text()).toContain('由全局环境设置管理')
+    const menu = row.find('[data-testid="menu-content"]').text()
+    expect(menu).not.toContain('调整策略')
+    expect(menu).not.toContain('调整存储')
+    const table = wrapper.findComponent(WorkspaceSessionTable)
+    table.vm.$emit('action', 'policy', makeWorkspace())
+    table.vm.$emit('action', 'resize', makeWorkspace())
+    await flushPromises()
+    expect(post).not.toHaveBeenCalled()
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('管理员菜单项按状态机条件显示', async () => {
     const { wrapper } = mountManager()
     await flushPromises()

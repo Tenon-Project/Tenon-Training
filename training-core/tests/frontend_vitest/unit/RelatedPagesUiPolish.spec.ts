@@ -85,8 +85,6 @@ describe('ProjectDetailHero and ExperimentDetailHeader UI polish', () => {
         memberReadState: 'available',
         statusLabel: '可用',
         statusColor: 'success',
-        submitExperimentId: 'exp-1',
-        canSubmitJob: true,
         canManageProject: true,
         loading: false,
         sectionLabel: '代码',
@@ -98,8 +96,8 @@ describe('ProjectDetailHero and ExperimentDetailHeader UI polish', () => {
     await crumb.trigger('click')
     expect(wrapper.emitted('back')).toHaveLength(1)
 
-    const submitButton = wrapper.get('.project-detail-hero__submit-btn')
-    expect(submitButton.classes()).toContain('rounded-lg')
+    expect(wrapper.find('.project-detail-hero__submit-btn').exists()).toBe(false)
+    expect(wrapper.find('button[aria-label="刷新"]').classes()).toContain('rounded-lg')
     wrapper.unmount()
   })
 
@@ -142,7 +140,7 @@ describe('ProjectActivityTable and TrainingEnvPresetList UI polish', () => {
       props: {
         kind: 'jobs',
         items: [
-          { id: 'job-1', name: 'python train.py', state: 'running', submitted_at: '2026-11-23T02:30:00Z' },
+          { id: 'job-1', name: 'python train.py', state: 'running', experiment_id: 'exp-1', experiment_name: 'exp-one', submitted_at: '2026-11-23T02:30:00Z' },
         ],
         readState: 'available',
         loading: false,
@@ -156,6 +154,12 @@ describe('ProjectActivityTable and TrainingEnvPresetList UI polish', () => {
       global: { plugins: [vuetify] },
     })
     expect(activity.find('.project-activity-table__name--mono').text()).toBe('python train.py')
+    expect(activity.find('.project-activity-table__experiment').exists()).toBe(false)
+    await activity.setProps({ experimentReadable: true })
+    expect(activity.find('.project-activity-table__experiment').text()).toBe('exp-one')
+    expect(activity.find('button[aria-label="定位实验"]').exists()).toBe(true)
+    await activity.get('button[aria-label="定位实验"]').trigger('click')
+    expect(activity.emitted('locateExperiment')).toEqual([['exp-1']])
     activity.unmount()
 
     const envPresets = mount(TrainingEnvPresetList, {

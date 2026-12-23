@@ -106,7 +106,8 @@ def test_extension_uses_public_save_all_git_api_and_bound_unix_ipc():
     assert "workspace-end" not in source
     assert "function trainingProjectUrl" in source
     assert "workspace.openTrainingProject" in source
-    assert "Choose a training experiment before submitting workspace code." in source
+    assert "await trainingForm()" in source
+    assert "chooseTraining('选择实验', 'experiments')" in source
     assert "createTreeView('tenonWorkspace.control'" in source
     assert "net.createConnection" in source
     assert "SM_WORKSPACE_IPC_SOCKET" in source
@@ -266,6 +267,19 @@ def test_dirty_training_submission_streams_a_deterministic_archive_to_object_sto
     assert "operation_id" in source
     assert "mkdtemp" not in source
     assert "writeFile" not in source
+
+
+def test_training_job_navigation_and_snapshot_status_are_current():
+    for filename in ("src/extension.ts", "dist/extension.js"):
+        source = (EXTENSION / filename).read_text(encoding="utf-8")
+        submit = source.split("async function submitTraining(", 1)[1].split("async function openTrainingJob(", 1)[0]
+        assert submit.index("files.saveAll") < submit.index("repositories[0].status()") < submit.index("getDirtySummary()")
+        assert "plugins/training-core/jobs/${jobId}" in source
+        assert "UUID_PATTERN.test(jobId)" in source
+        assert "'project_jobs'" in source
+        assert "'training_status'" in source
+        assert "readTraining(channel, 1, job.id)" in source
+        assert "token.isCancellationRequested" in source
 
 
 def test_runtime_javascript_is_present_without_node_modules():

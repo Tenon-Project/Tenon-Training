@@ -34,12 +34,17 @@ function time(value: unknown): string | null {
   if (result && !Number.isFinite(Date.parse(result))) throw new Error('Invalid experiment timestamp')
   return result
 }
+function count(value: unknown): number | null {
+  if (value == null) return null
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) throw new Error('Invalid experiment count')
+  return value
+}
 export function parseExperimentDetail(value: unknown, experimentId: string): TrainingExperimentDetailItem {
   const row = record(value), id = uuid(row.id), name = text(row.name, 200)
   if (!sameUuid(id, experimentId) || !name) throw new Error('Invalid experiment scope')
   return { id, project_id: uuid(row.project_id), name, description: text(row.description), created_by_id: userId(row.created_by_id),
     created_by: identity(row.created_by), git_repo: text(row.git_repo, 500), git_commit_sha: text(row.git_commit_sha, 64),
-    created_at: time(row.created_at), updated_at: time(row.updated_at) }
+    created_at: time(row.created_at), updated_at: time(row.updated_at), running_job_count: count(row.running_job_count) }
 }
 export function parseExperimentProject(value: unknown, projectId: string): TrainingProjectSummary {
   const row = record(value), id = uuid(row.id), name = text(row.name, 200)
@@ -72,7 +77,8 @@ export function parseExperimentJob(value: unknown, projectId: string, experiment
     if (hours != null && ((typeof hours !== 'number' && typeof hours !== 'string') || !Number.isFinite(Number(hours)) || Number(hours) < 0)) throw new Error('Invalid GPU hours')
     const name = text(row.name) || null
     const nameSource = row.name_source === 'user' || row.name_source === 'auto' ? row.name_source : null
-    return { id, experiment_id, project_id, state: row.state, can_archive: row.can_archive, submitted_by_user_id: userId(row.submitted_by_user_id), submitted_by: identity(row.submitted_by),
+    const experimentName = text(row.experiment_name)
+    return { id, experiment_id, project_id, experiment_name: experimentName, state: row.state, can_archive: row.can_archive, submitted_by_user_id: userId(row.submitted_by_user_id), submitted_by: identity(row.submitted_by),
       estimated_gpu_hours: hours == null ? null : hours as string | number, submitted_at: time(row.submitted_at), started_at: time(row.started_at), finished_at: time(row.finished_at), state_changed_at: time(row.state_changed_at),
       entrypoint: text(row.entrypoint), name, name_source: nameSource, env_preset_version_id: row.env_preset_version_id == null ? null : uuid(row.env_preset_version_id), env_preset_version_label: text(row.env_preset_version_label),
       dataset_version_ids: row.dataset_version_ids.map(uuid), dataset_version_labels: row.dataset_version_labels.map(value => text(value)), gpu_request: row.gpu_request,

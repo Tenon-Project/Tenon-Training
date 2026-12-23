@@ -11,6 +11,9 @@ export interface WorkspaceRuntimeFacts {
   storage_status: 'unknown' | 'within_limit' | 'warning' | 'over_limit'
   storage_freshness: 'unknown' | 'fresh' | 'stale'
   disk_quota_bytes: number
+  desired_disk_bytes?: number | null
+  storage_recovery_mode?: boolean
+  environment_managed?: boolean
   disk_quota_inodes: number
   dirty_state: 'unknown' | 'clean' | 'dirty'
   unsaved_file_count: number

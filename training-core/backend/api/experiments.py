@@ -16,9 +16,13 @@ if TYPE_CHECKING:
     from ..repositories.experiments import ExperimentRecord
 
 
-def _exp_to_response(dto: ExperimentDTO | ExperimentRecord, *, created_by: dict[str, object] | None = None) -> dict[str, object]:
+def _exp_to_response(
+    dto: ExperimentDTO | ExperimentRecord, *,
+    created_by: dict[str, object] | None = None,
+    running_job_count: int | None = None,
+) -> dict[str, object]:
     """序列化实验与经过权限过滤的展示身份。"""
-    return {
+    payload: dict[str, object] = {
         'id': dto.id,
         'project_id': dto.project_id,
         'name': dto.name,
@@ -30,20 +34,34 @@ def _exp_to_response(dto: ExperimentDTO | ExperimentRecord, *, created_by: dict[
         'created_at': dto.created_at.isoformat() if dto.created_at else None,
         'updated_at': dto.updated_at.isoformat() if dto.updated_at else None,
     }
+    if running_job_count is not None:
+        payload['running_job_count'] = running_job_count
+    return payload
 
 
 def list_experiments(request: HttpRequest, project_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
         query = parse_project_activity_query({key: request.GET.getlist(key) for key in request.GET.keys()})
+        include_running_jobs = H.has_permission(request, 'plugin.training-core.job.read')
         result = experiment_service.list_experiments(
             actor, str(project_id), page=query.page, page_size=query.page_size,
             sort_by=query.sort_by, descending=query.descending,
+            include_running_jobs=include_running_jobs,
             data=get_context().data,
         )
         identities = user_summary_map(row.created_by_id for row in result.records)
         payload = H.paginated_payload(
-            [_exp_to_response(row, created_by=identities.get(row.created_by_id)) for row in result.records],
+            [
+                _exp_to_response(
+                    row, created_by=identities.get(row.created_by_id),
+                    running_job_count=(
+                        result.running_job_counts.get(row.id, 0)
+                        if include_running_jobs else None
+                    ),
+                )
+                for row in result.records
+            ],
             total=result.total, page=result.page, page_size=result.page_size,
         )
         return H.json_response(dict(payload, total=result.total, pageSize=result.page_size))

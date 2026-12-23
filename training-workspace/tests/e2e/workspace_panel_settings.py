@@ -1,4 +1,5 @@
 import os
+from Tenon.settings import *  # noqa: F403
 
 if os.environ.get("SM_E2E_SQLITE_PATH"):
     DATABASES["default"]["NAME"] = os.environ["SM_E2E_SQLITE_PATH"]  # noqa: F405

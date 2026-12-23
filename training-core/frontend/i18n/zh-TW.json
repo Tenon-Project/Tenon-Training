@@ -513,7 +513,6 @@
         "owner": "負責人",
         "actions": {
           "editCode": "編輯程式碼",
-          "submitJob": "提交訓練任務",
           "projectSettings": "專案設定"
         },
         "members": "成員",
@@ -575,12 +574,14 @@
       "experiments": {
         "title": "實驗列表",
         "empty": "還沒有實驗",
+        "runningCount": "執行中 {count}",
         "actions": {
           "create": "新建實驗",
           "createFirst": "建立第一個實驗"
         },
         "headers": {
           "name": "名稱",
+          "running": "執行狀態",
           "description": "描述",
           "createdBy": "建立者",
           "createdAt": "建立時間"
@@ -593,8 +594,12 @@
         "title": "訓練任務",
         "empty": "暫無訓練任務",
         "fallbackName": "未命名訓練任務",
+        "actions": {
+          "locateExperiment": "定位實驗"
+        },
         "headers": {
           "name": "任務",
+          "experiment": "實驗",
           "state": "狀態",
           "createdAt": "建立時間",
           "updatedAt": "更新時間"
@@ -2047,7 +2052,8 @@
         "deleteFailed": "提交刪除請求失敗，請重試",
         "indexDelayed": "檔案索引尚未完成，請重新整理重試",
         "imported": "匯入完成，共 {count} 個檔案",
-        "importStarted": "匯入任務已提交，下載完成後會出現在列表中（共 {count} 個檔案）"
+        "importStarted": "匯入任務已提交，下載完成後會出現在列表中（共 {count} 個檔案）",
+        "externalImportStarted": "匯入任務已提交，完成後會出現在列表中"
       },
       "importJobs": {
         "title": "匯入任務",
@@ -2076,7 +2082,8 @@
         "running": "正在匯入，請保持頁面開啟…",
         "providers": {
           "hf": "HuggingFace",
-          "modelscope": "ModelScope"
+          "modelscope": "ModelScope",
+          "cvat": "CVAT"
         },
         "fields": {
           "repoId": "遠端倉庫",
@@ -2575,7 +2582,10 @@
       },
       "status": {
         "archived": "已歸檔",
-        "available": "可用"
+        "available": "可用",
+        "building": "構建中",
+        "failed": "構建失敗",
+        "notBuilt": "未構建"
       },
       "filters": {
         "searchLabel": "搜尋環境預設",
@@ -2586,6 +2596,9 @@
         "status": {
           "all": "全部狀態",
           "available": "可用",
+          "building": "構建中",
+          "failed": "構建失敗",
+          "notBuilt": "未構建",
           "archived": "已歸檔"
         },
         "mobileTitle": "篩選環境預設"
@@ -2603,7 +2616,8 @@
       },
       "errors": {
         "load": "環境預設載入失敗，請稍後重試。",
-        "linkUnavailable": "連結中的環境預設無法在當前專案中驗證，請從列表重新選擇。"
+        "linkUnavailable": "連結中的環境預設無法在當前專案中驗證，請從列表重新選擇。",
+        "prefillFailed": "無法讀取最新版本設定，請重新整理後重試"
       },
       "confirm": {
         "delete": "刪除環境預設 \"{name}\" 需要審批，確認提交？"

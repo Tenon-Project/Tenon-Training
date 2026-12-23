@@ -13,6 +13,11 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.errors import PluginConflictError
 
 from ..exceptions import Conflict, NotFound
+from ..env_preset_status import (
+    ENV_PRESET_RUNTIME_STATUSES,
+    resolve_env_preset_status,
+)
+from .wheelhouses import WheelhouseRepository
 
 
 _PRESET_FIELDS = (
@@ -110,6 +115,7 @@ class EnvPresetPage:
     latest_versions: Mapping[str, EnvPresetVersionRecord] | None = None
     version_counts: Mapping[str, int] | None = None
     job_counts: Mapping[str, int] | None = None
+    statuses: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,15 +151,28 @@ class EnvPresetRepository:
         search: str = "",
         framework: str = "",
         archived: bool | None = None,
+        status: str = "",
     ) -> EnvPresetPage:
         filters = [DataFilter("project_id", "eq", project_id)]
         if search:
             filters.append(DataFilter("name", "contains", search))
+        framework_preset_ids: set[str] | None = None
         if framework:
-            matching_preset_ids = self.preset_ids_for_framework(project_id, framework)
-            if not matching_preset_ids:
+            framework_preset_ids = self.preset_ids_for_framework(project_id, framework)
+            if not framework_preset_ids:
                 return EnvPresetPage((), 0, 1, page_size)
-            filters.append(DataFilter("id", "in", tuple(sorted(matching_preset_ids))))
+        if status:
+            if status not in ENV_PRESET_RUNTIME_STATUSES or archived is True:
+                return EnvPresetPage((), 0, 1, page_size)
+            return self._list_presets_by_runtime_status(
+                filters,
+                status=status,
+                page=page,
+                page_size=page_size,
+                allowed_preset_ids=framework_preset_ids,
+            )
+        if framework_preset_ids is not None:
+            filters.append(DataFilter("id", "in", tuple(sorted(framework_preset_ids))))
         if archived is not None:
             filters.append(DataFilter("archived", "eq", archived))
         result = self.__data.repository("EnvPreset").list(DataQuery(
@@ -164,6 +183,60 @@ class EnvPresetRepository:
         return EnvPresetPage(
             tuple(EnvPresetRecord.from_dto(item) for item in result.records),
             result.total, result.page, result.page_size,
+        )
+
+    def _list_presets_by_runtime_status(
+        self,
+        filters: list[DataFilter],
+        *,
+        status: str,
+        page: int,
+        page_size: int,
+        allowed_preset_ids: set[str] | None = None,
+    ) -> EnvPresetPage:
+        """按最新版本运行时状态扫描筛选并分页，避免大批量 id 过滤超限。
+
+        Args:
+            filters: 已包含项目与搜索条件的过滤列表。
+            status: 目标运行时状态。
+            page: 页码。
+            page_size: 每页大小。
+            allowed_preset_ids: 框架筛选命中的预设 ID 集合；为 None 表示不限。
+
+        Returns:
+            过滤并分页后的环境预设页。
+        """
+        runtime_filters = [*filters, DataFilter("archived", "eq", False)]
+        presets = self.__data.repository("EnvPreset")
+        records: list[EnvPresetRecord] = []
+        scan_page = 1
+        scanned = 0
+        while True:
+            result = presets.list(DataQuery(
+                filters=tuple(runtime_filters),
+                ordering=(DataSort("name"), DataSort("id")),
+                page=scan_page,
+                page_size=_VERSION_SCAN_PAGE_SIZE,
+                select=_PRESET_FIELDS,
+            ))
+            scanned += len(result.records)
+            if scanned > _VERSION_SCAN_MAX_TOTAL:
+                raise ValueError("环境预设状态筛选数据超过安全上限")
+            records.extend(EnvPresetRecord.from_dto(item) for item in result.records)
+            if len(result.records) < _VERSION_SCAN_PAGE_SIZE:
+                break
+            scan_page += 1
+        if allowed_preset_ids is not None:
+            records = [record for record in records if record.id in allowed_preset_ids]
+        latest_versions = self.latest_versions_for_presets(
+            [record.id for record in records],
+        )
+        statuses = self.preset_statuses(records, latest_versions)
+        matched = [record for record in records if statuses.get(record.id) == status]
+        start = (page - 1) * page_size
+        return EnvPresetPage(
+            tuple(matched[start:start + page_size]),
+            len(matched), page, page_size,
         )
 
     def preset_ids_for_framework(self, project_id: str, framework: str) -> set[str]:
@@ -210,6 +283,43 @@ class EnvPresetRepository:
             preset_id for preset_id, (_version, candidate) in latest_by_preset.items()
             if candidate.casefold() == target_framework
         }
+
+    def preset_statuses(
+        self,
+        records: Sequence[EnvPresetRecord],
+        latest_versions: Mapping[str, EnvPresetVersionRecord],
+    ) -> dict[str, str]:
+        """计算预设列表行的展示状态，聚合最新版本的 wheel 缓存构建状态。
+
+        Args:
+            records: 当前页的预设记录。
+            latest_versions: 预设 ID 到最新版本记录的映射。
+
+        Returns:
+            预设 ID 到状态值（ENV_PRESET_STATUSES）的映射。
+        """
+        version_ids = [
+            latest_versions[str(record.id)].id
+            for record in records
+            if str(record.id) in latest_versions
+        ]
+        statuses_by_version: Mapping[str, str] = (
+            WheelhouseRepository(self.__data).latest_status_by_version(version_ids)
+            if version_ids else {}
+        )
+        resolved: dict[str, str] = {}
+        for record in records:
+            latest = latest_versions.get(str(record.id))
+            resolved[str(record.id)] = resolve_env_preset_status(
+                archived=bool(record.archived),
+                kind=latest.kind if latest is not None else None,
+                spec_json=latest.spec_json if latest is not None else None,
+                wheelhouse_status=(
+                    statuses_by_version.get(latest.id)
+                    if latest is not None else None
+                ),
+            )
+        return resolved
 
     def latest_versions_for_presets(
         self, preset_ids: Sequence[str],

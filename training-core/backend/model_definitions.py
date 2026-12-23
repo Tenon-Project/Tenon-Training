@@ -2040,7 +2040,7 @@ DATABASE_MODELS_BY_NAME["TrainingJob"]["access"] = _plugin_access(
         "id": ["eq", "in"], "project_id": ["eq", "in"], "experiment_id": ["eq"],
         # name_source 用于「仅当仍为自动生成时才回写名称」的条件更新。
         "name_source": ["eq"],
-        "submitted_by_user_id": ["eq"],
+        "submitted_by_user_id": ["eq"], "source_workspace_id": ["eq"],
         "env_preset_version_id": ["eq", "in"],
         "archived_at": ["is_null"], "state": ["eq", "in"], "submitted_at": ["lt"],
         "started_at": ["is_null", "lte"],
@@ -2060,6 +2060,15 @@ DATABASE_MODELS_BY_NAME["TrainingJob"]["access"] = _plugin_access(
             "filters": {"project_id": ["in"], "state": ["in"]},
             "aggregate": "count", "field": "id",
             "group_fields": ["project_id"], "max_groups": 500,
+        },
+        {
+            "name": "experiment_list_running_job_count_by_experiment", "result": "scalar",
+            "filters": {
+                "project_id": ["in"], "experiment_id": ["in"],
+                "state": ["in"], "archived_at": ["is_null"],
+            },
+            "aggregate": "count", "field": "id",
+            "group_fields": ["experiment_id"], "max_groups": 500,
         },
         {
             "name": "project_list_queued_job_count_by_project", "result": "scalar",
@@ -2136,7 +2145,7 @@ DATABASE_MODELS_BY_NAME["EnvWheelhouseBuild"]["access"] = _plugin_access(
         "error_message", "created_by_id",
     ),
     filters={
-        "id": ["eq"], "env_preset_version_id": ["eq"], "status": ["eq"],
+        "id": ["eq"], "env_preset_version_id": ["eq", "in"], "status": ["eq"],
         "cache_key": ["eq"],
     },
     ordering=("created_at", "updated_at", "id"), max_page_size=500,
@@ -2551,7 +2560,7 @@ DATABASE_MODELS_BY_NAME["Dataset"]["access"] = _plugin_access(
     writable_fields=("project_id", "name", "archived"),
     filters={
         "id": ["eq", "in"], "project_id": ["eq"], "name": ["eq"],
-        "idempotency_key": ["eq"],
+        "idempotency_key": ["eq"], "archived": ["eq"],
         # 预留数据集回收按创建时间筛选超时零版本记录。
         "created_at": ["lte"],
     }, ordering=("name", "created_at", "id"), max_page_size=500,

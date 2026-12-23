@@ -104,6 +104,18 @@ class RuntimeSpec:
             dict(value.plugin_environment),
             network=value.network,
         )
+        if "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(plugin_environment) and (
+            value.secret_files or value.network.dns_policy != "deny_all" or value.network.allowed_hosts
+            or value.network.allowed_ports or set(dict(plugin_environment)) != {"SM_WORKSPACE_RECOVERY_LIMIT_BYTES"}
+            or set(dict(value.environment)) - {"SM_RUNTIME_IDLE_TIMEOUT_SECONDS"}
+        ):
+            raise ContractValidationError("restricted storage recovery spec is invalid")
+        if "SM_WORKSPACE_ENV_PREVIEW" in dict(plugin_environment) and (
+            value.secret_files or value.network.dns_policy != "deny_all" or value.network.allowed_hosts
+            or value.network.allowed_ports or set(dict(plugin_environment)) != {"SM_WORKSPACE_ENV_PREVIEW"}
+            or set(dict(value.environment)) - {"SM_RUNTIME_IDLE_TIMEOUT_SECONDS"}
+        ):
+            raise ContractValidationError("isolated environment preview spec is invalid")
         return cls(
             schema_version=value.schema_version,
             workspace_id=value.resource_id,
@@ -160,9 +172,12 @@ _HOST_ENVIRONMENT_NAMES = frozenset({
     "SM_RUNTIME_IDLE_TIMEOUT_SECONDS",
 })
 _WORKSPACE_ENVIRONMENT_NAMES = frozenset({
+    "SM_WORKSPACE_ENVIRONMENT_MANAGED", "SM_WORKSPACE_RECOVERY_LIMIT_BYTES", "SM_WORKSPACE_ENV_PREVIEW",
     "SM_WORKSPACE_PROJECT_ID",
     "SM_WORKSPACE_GIT_REPOSITORY_ID",
     "SM_WORKSPACE_GIT_REMOTE_URL",
+    "SM_WORKSPACE_GIT_HTTPS_REMOTE_URL",
+    "SM_WORKSPACE_GIT_SSH_BROKER",
     "SM_WORKSPACE_GIT_DEFAULT_BRANCH",
     "SM_WORKSPACE_GIT_CHECKOUT_COMMIT",
     "SM_WORKSPACE_GIT_AUTHOR_NAME",
@@ -198,7 +213,7 @@ def _split_environment(
             raise ContractValidationError("runtime_spec.environment field is forbidden")
     # 项目 UUID 用于 code-server 的受权限保护控制页深链；它不携带凭证。
     # 其余十项仍是 Git、推理与受管扩展的既有上限。
-    if len(workspace_values) > 11:
+    if len(workspace_values) > 16:
         raise ContractValidationError("Workspace Runtime environment is too large")
     for name, raw in workspace_values.items():
         maximum_bytes = (
@@ -229,6 +244,18 @@ def _split_environment(
         if name == "SM_WORKSPACE_GIT_DEFAULT_BRANCH":
             if not _BRANCH_NAME.fullmatch(raw) or ".." in raw or raw.startswith("/"):
                 raise ContractValidationError("Workspace Git branch is invalid")
+            continue
+        if name == "SM_WORKSPACE_GIT_SSH_BROKER":
+            if raw != "1":
+                raise ContractValidationError("Workspace Git SSH broker flag is invalid")
+            continue
+        if name in {"SM_WORKSPACE_ENVIRONMENT_MANAGED", "SM_WORKSPACE_ENV_PREVIEW"}:
+            if raw != "1":
+                raise ContractValidationError("Workspace Runtime environment mode is invalid")
+            continue
+        if name == "SM_WORKSPACE_RECOVERY_LIMIT_BYTES":
+            if not re.fullmatch(r"[1-9][0-9]{0,13}", raw) or int(raw) > 10 * 1024**4:
+                raise ContractValidationError("Workspace recovery target is invalid")
             continue
         if name == "SM_WORKSPACE_GIT_CHECKOUT_COMMIT":
             if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", raw, flags=re.IGNORECASE) is None:
@@ -307,6 +334,7 @@ def _split_environment(
         )
         if (
             parsed.scheme not in {"https", "http", "ssh"}
+            or (name == "SM_WORKSPACE_GIT_HTTPS_REMOTE_URL" and parsed.scheme != "https")
             or (parsed.scheme == "http" and not local_http)
             or hostname not in allowed_hosts
             or effective_port not in allowed_ports

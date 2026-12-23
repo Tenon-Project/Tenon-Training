@@ -1,23 +1,37 @@
 <template>
-  <v-dialog v-model="visible" max-width="620" persistent>
+  <v-dialog v-model="visible" :max-width="dialogMaxWidth" persistent>
     <v-card>
       <v-card-title class="d-flex align-center ga-2">
         <v-icon color="primary">mdi-cloud-download-outline</v-icon>
         {{ t('training_core.datasetList.import.title', '从外部导入数据集') }}
       </v-card-title>
       <v-card-text>
-        <v-form ref="formRef" @submit.prevent>
-          <v-btn-toggle v-model="draft.provider" mandatory divided variant="outlined" density="comfortable" class="mb-4">
-            <v-btn value="hf">
-              <ProviderLogo provider="hf" :size="18" class="mr-2" />
-              {{ t('training_core.datasetList.import.providers.hf', 'HuggingFace') }}
-            </v-btn>
-            <v-btn value="modelscope">
-              <ProviderLogo provider="modelscope" :size="18" class="mr-2" />
-              {{ t('training_core.datasetList.import.providers.modelscope', 'ModelScope') }}
-            </v-btn>
-          </v-btn-toggle>
+        <v-btn-toggle v-model="draft.provider" mandatory divided variant="outlined" density="comfortable" class="mb-4">
+          <v-btn value="hf">
+            <ProviderLogo provider="hf" :size="18" class="mr-2" />
+            {{ t('training_core.datasetList.import.providers.hf', 'HuggingFace') }}
+          </v-btn>
+          <v-btn value="modelscope">
+            <ProviderLogo provider="modelscope" :size="18" class="mr-2" />
+            {{ t('training_core.datasetList.import.providers.modelscope', 'ModelScope') }}
+          </v-btn>
+          <v-btn v-for="source in externalSources" :key="source.provider" :value="source.provider">
+            <v-icon v-if="source.icon" :icon="source.icon" size="18" class="mr-2" />
+            {{ source.label }}
+          </v-btn>
+        </v-btn-toggle>
 
+        <template v-if="activeExternalSource">
+          <component
+            v-if="activeExternalSource.component"
+            :is="activeExternalSource.component"
+            :project-id="projectId"
+            embedded
+            @submitted="onExternalSubmitted"
+          />
+        </template>
+
+        <v-form v-else ref="formRef" @submit.prevent>
           <v-text-field
             v-model="draft.repo_id"
             :label="t('training_core.datasetList.import.fields.repoId', '远端仓库')"
@@ -102,7 +116,7 @@
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" :disabled="running" @click="close">{{ t('training_core.common.actions.cancel', '取消') }}</v-btn>
-        <v-btn color="primary" variant="flat" :loading="running" @click="submit">
+        <v-btn v-if="!activeExternalSource" color="primary" variant="flat" :loading="running" @click="submit">
           {{ t('training_core.datasetList.import.submit', '开始导入') }}
         </v-btn>
       </v-card-actions>
@@ -111,15 +125,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, inject, ref, shallowRef, watch, type Component } from 'vue'
 
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { trainingApiErrorMessage, useTrainingApi } from '../composables/useTrainingApi.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import ProviderLogo from './ProviderLogo.vue'
 
-/** 外部数据集来源。 */
-type ImportProvider = 'hf' | 'modelscope'
+/** 外部数据集来源：内置 hf/modelscope，加插件动态贡献的来源。 */
+type ImportProvider = 'hf' | 'modelscope' | (string & {})
 
 /** 导入结果。 */
 interface ImportResult {
@@ -128,6 +142,44 @@ interface ImportResult {
   version_id?: string
   state?: string
   total_files?: number
+  provider?: ImportProvider
+  run_id?: string
+}
+
+/** 宿主提供的插件前端组件装载能力。 */
+interface PluginComponentLoaderHost {
+  listComponents?: (componentType: string) => Promise<unknown>
+  loadComponent?: (
+    pluginId: string,
+    fileName: string,
+    componentMeta?: Record<string, unknown>,
+  ) => Promise<Component>
+}
+
+interface PluginPageComponentMeta {
+  plugin_id?: string
+  pluginId?: string
+  component_name?: string
+  componentName?: string
+  entry_file?: string
+  entryFile?: string
+  props?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+/** 由插件贡献的外部导入来源（组件声明 props.external_import_provider）。 */
+interface ExternalImportSource {
+  provider: string
+  label: string
+  icon: string
+  component: Component
+}
+
+interface ExternalSubmittedRun {
+  id: string
+  dataset_name?: string
+  requested_version?: string
+  status?: string
 }
 
 const props = defineProps<{
@@ -142,6 +194,7 @@ const emit = defineEmits<{
 
 const { t } = useTrainingI18n()
 const { apiCall } = useTrainingApi()
+const pluginHost = inject<PluginComponentLoaderHost | null>('pluginFrontendHost', null)
 const formRef = ref<{ validate: () => Promise<{ valid: boolean }> } | null>(null)
 const running = ref(false)
 const errorMessage = ref('')
@@ -149,6 +202,8 @@ const loadingRevisions = ref(false)
 const loadingCommits = ref(false)
 const revisionOptions = ref<Array<{ title: string; value: string }>>([])
 const commitOptions = ref<Array<{ title: string; value: string }>>([])
+const externalSources = shallowRef<ExternalImportSource[]>([])
+let externalProbe: Promise<void> | null = null
 const draft = ref<{
   provider: ImportProvider
   repo_id: string
@@ -164,6 +219,10 @@ const draft = ref<{
   datasetName: '',
   versionLabel: '',
 })
+const activeExternalSource = computed(
+  () => externalSources.value.find(source => source.provider === draft.value.provider) || null,
+)
+const dialogMaxWidth = computed(() => (activeExternalSource.value ? 960 : 620))
 
 const branchHint = computed(() => (
   revisionOptions.value.length
@@ -266,6 +325,114 @@ const repoHint = computed(() => (
     ? t('training_core.datasetList.import.hints.hf', 'HuggingFace 数据集 ID；单段写法表示官方组织下的数据集')
     : t('training_core.datasetList.import.hints.modelscope', 'ModelScope 数据集 ID，格式为 组织/名称')
 ))
+
+/** 读取组件元数据中的插件标识与入口文件。 */
+function readComponentMeta(value: unknown): PluginPageComponentMeta | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const pluginId = typeof record.plugin_id === 'string'
+    ? record.plugin_id.trim()
+    : (typeof record.pluginId === 'string' ? record.pluginId.trim() : '')
+  const componentName = typeof record.component_name === 'string'
+    ? record.component_name.trim()
+    : (typeof record.componentName === 'string' ? record.componentName.trim() : '')
+  const entryFile = typeof record.entry_file === 'string'
+    ? record.entry_file.trim()
+    : (typeof record.entryFile === 'string' ? record.entryFile.trim() : '')
+  if (!pluginId || !componentName || !entryFile) return null
+  return { ...record, plugin_id: pluginId, component_name: componentName, entry_file: entryFile }
+}
+
+/** 读取组件声明的 external_import_provider 元数据（宿主只发布通用约定，不点名具体插件）。 */
+function readExternalSourceMeta(meta: PluginPageComponentMeta): {
+  provider: string
+  label: string
+  icon: string
+} | null {
+  const props = meta.props
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return null
+  const record = props as Record<string, unknown>
+  const provider = typeof record.external_import_provider === 'string' ? record.external_import_provider.trim() : ''
+  if (!provider) return null
+  const fallbackLabel = typeof record.external_import_label === 'string' && record.external_import_label.trim()
+    ? record.external_import_label.trim()
+    : provider
+  const label = t(`training_core.datasetList.import.providers.${provider}`, fallbackLabel)
+  const icon = typeof record.external_import_icon === 'string' ? record.external_import_icon.trim() : ''
+  return { provider, label, icon }
+}
+
+/** 探测已启用且当前用户有权限的插件外部导入来源，并装载对应组件。 */
+async function loadExternalSources(): Promise<void> {
+  const listComponents = pluginHost?.listComponents
+  const loadComponent = pluginHost?.loadComponent
+  if (!listComponents || !loadComponent) {
+    externalSources.value = []
+    return
+  }
+  if (externalSources.value.length) return
+  if (externalProbe) return externalProbe
+  externalProbe = (async () => {
+    try {
+      const components = await listComponents('page')
+      if (!Array.isArray(components)) throw new Error('plugin components unavailable')
+      const loadedSources: ExternalImportSource[] = []
+      const seen = new Set(['hf', 'modelscope'])
+      for (const raw of components) {
+        const meta = readComponentMeta(raw)
+        if (!meta) continue
+        const sourceMeta = readExternalSourceMeta(meta)
+        if (!sourceMeta || seen.has(sourceMeta.provider)) continue
+        try {
+          const loaded = await loadComponent(meta.plugin_id!, meta.entry_file!, meta)
+          if (!loaded) continue
+          loadedSources.push({ ...sourceMeta, component: loaded })
+          seen.add(sourceMeta.provider)
+        } catch {
+          // 单个来源加载失败不影响其他来源与内置来源。
+        }
+      }
+      externalSources.value = loadedSources
+    } catch {
+      externalSources.value = []
+    } finally {
+      externalProbe = null
+    }
+  })()
+  return externalProbe
+}
+
+/** 外部来源导入创建完成后回传宿主：刷新数据集列表并关闭弹窗。 */
+function onExternalSubmitted(run: ExternalSubmittedRun): void {
+  emit('imported', {
+    provider: activeExternalSource.value?.provider || draft.value.provider,
+    run_id: run.id,
+    state: run.status || 'queued',
+    dataset_id: '',
+    total_files: 0,
+  })
+  visible.value = false
+  errorMessage.value = ''
+}
+
+watch(visible, (open) => {
+  if (open) {
+    void loadExternalSources()
+    return
+  }
+  errorMessage.value = ''
+}, { immediate: true })
+
+watch(externalSources, (sources) => {
+  if (activeExternalSource.value) return
+  if (draft.value.provider === 'hf' || draft.value.provider === 'modelscope') return
+  if (!sources.some(source => source.provider === draft.value.provider)) draft.value.provider = 'hf'
+})
+
+watch(() => props.projectId, () => {
+  externalSources.value = []
+  if (visible.value) void loadExternalSources()
+})
 
 /** 校验远端仓库标识。 */
 function repoRule(value: unknown): true | string {

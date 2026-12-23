@@ -10,23 +10,66 @@ const PROJECT_ID = 'project-1'
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())
 
-async function render(post = vi.fn(async () => ({ status: 1, data: { dataset_id: 'dataset-1', total_files: 3 } }))) {
+interface RenderOptions {
+  post?: ReturnType<typeof vi.fn>
+  host?: Record<string, unknown>
+}
+
+async function render(options: RenderOptions | ReturnType<typeof vi.fn> = {}) {
+  const post = typeof options === 'function'
+    ? options
+    : (options.post ?? vi.fn(async () => ({ status: 1, data: { dataset_id: 'dataset-1', total_files: 3 } })))
+  const hostExtra = typeof options === 'function' ? {} : (options.host ?? {})
+  const updates: boolean[] = []
   const wrapper = mount(defineComponent({
     render: () => h(components.VApp, null, {
       default: () => h(DatasetImportDialog, {
         modelValue: true,
         projectId: PROJECT_ID,
-        'onUpdate:modelValue': () => undefined,
+        'onUpdate:modelValue': (value: boolean) => { updates.push(value) },
       }),
     }),
   }), {
     global: {
       plugins: [createVuetify({ components, defaults: { VDialog: { attach: true, transition: false } } })],
-      provide: { httpClient: { get: vi.fn(), post }, pluginFrontendHost: { notify: vi.fn() } },
+      provide: { httpClient: { get: vi.fn(), post }, pluginFrontendHost: { notify: vi.fn(), ...hostExtra } },
     },
   })
   await flushPromises()
-  return { wrapper, post, dialog: wrapper.getComponent(DatasetImportDialog) }
+  return { wrapper, post, updates, dialog: wrapper.getComponent(DatasetImportDialog) }
+}
+
+/** 构造宿主提供的插件外部导入来源元数据与加载桩。 */
+function externalSourceHost() {
+  const SourceStub = defineComponent({
+    name: 'ExternalImportSourceStub',
+    props: { projectId: { type: String, default: '' }, embedded: { type: Boolean, default: false } },
+    emits: ['submitted'],
+    template: '<div data-testid="external-import-stub" :data-embedded="String(embedded)"><button type="button" data-testid="external-submit" @click="$emit(\'submitted\', { id: \'run-1\', dataset_name: \'demo\', requested_version: \'v1\', status: \'queued\' })">submit</button></div>',
+  })
+  const loadComponent = vi.fn(async () => SourceStub)
+  const listComponents = vi.fn(async () => [
+    {
+      plugin_id: 'training-cvat',
+      component_name: 'CvatImportWizard',
+      entry_file: 'CvatImportWizard.vue',
+      component_type: 'page',
+      route_path: '/plugins/training-cvat/projects/:projectId/imports/new',
+      required_permission: 'plugin.training-cvat.import.write',
+      props: {
+        external_import_provider: 'cvat',
+        external_import_label: 'CVAT',
+        external_import_icon: 'mdi-vector-polygon',
+      },
+    },
+    {
+      plugin_id: 'other-plugin',
+      component_name: 'OtherPage',
+      entry_file: 'OtherPage.vue',
+      component_type: 'page',
+    },
+  ])
+  return { listComponents, loadComponent }
 }
 
 describe('外部数据集导入对话框', () => {
@@ -155,6 +198,77 @@ describe('外部数据集导入对话框', () => {
     const marks = ctx.wrapper.findAll('img.provider-logo__image')
     expect(marks.length).toBeGreaterThan(0)
     expect(String(marks[0].attributes('src') || '')).toMatch(/^data:image\/png;base64,/)
+    ctx.wrapper.unmount()
+  })
+
+  it.each(['hf', 'modelscope'])('插件不能覆盖内置来源 %s', async provider => {
+    const host = externalSourceHost()
+    const components = await host.listComponents()
+    components[0]!.props!.external_import_provider = provider
+    host.listComponents.mockResolvedValue(components)
+    const ctx = await render({ host })
+    expect(host.loadComponent).not.toHaveBeenCalled()
+    expect(ctx.wrapper.text()).not.toContain('CVAT')
+    ctx.wrapper.unmount()
+  })
+
+  it('插件声明 external_import_provider 时在来源切换中出现对应来源', async () => {
+    const host = externalSourceHost()
+    const ctx = await render({ host })
+    expect(host.listComponents).toHaveBeenCalledWith('page')
+    expect(host.loadComponent).toHaveBeenCalledWith('training-cvat', 'CvatImportWizard.vue', expect.objectContaining({
+      plugin_id: 'training-cvat',
+      component_name: 'CvatImportWizard',
+    }))
+    const externalButton = ctx.wrapper.findAll('button').find(button => button.text().trim() === 'CVAT')
+    expect(externalButton).toBeTruthy()
+    ctx.wrapper.unmount()
+  })
+
+  it('未提供外部导入来源组件时来源切换不出现额外来源', async () => {
+    const ctx = await render()
+    expect(ctx.wrapper.findAll('button').some(button => button.text().trim() === 'CVAT')).toBe(false)
+    ctx.wrapper.unmount()
+  })
+
+  it('切换到外部来源后嵌入渲染对应组件并隐藏通用开始导入按钮', async () => {
+    const host = externalSourceHost()
+    const ctx = await render({ host })
+    const externalButton = ctx.wrapper.findAll('button').find(button => button.text().trim() === 'CVAT')
+    await externalButton!.trigger('click')
+    await flushPromises()
+
+    const stub = ctx.wrapper.get('[data-testid="external-import-stub"]')
+    expect(stub.attributes('data-embedded')).toBe('true')
+    const submit = ctx.wrapper.findAll('button').find(button => button.text().includes('开始导入'))
+    expect(submit).toBeUndefined()
+    ctx.wrapper.unmount()
+  })
+
+  it('外部来源导入提交后触发 imported 事件并关闭对话框', async () => {
+    const host = externalSourceHost()
+    const ctx = await render({ host })
+    const externalButton = ctx.wrapper.findAll('button').find(button => button.text().trim() === 'CVAT')
+    await externalButton!.trigger('click')
+    await flushPromises()
+    await ctx.wrapper.get('[data-testid="external-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(ctx.dialog.emitted('imported')).toEqual([[
+      expect.objectContaining({ provider: 'cvat', run_id: 'run-1', state: 'queued' }),
+    ]])
+    expect(ctx.updates).toContain(false)
+    ctx.wrapper.unmount()
+  })
+
+  it('外部来源组件加载失败时不展示该来源', async () => {
+    const host = {
+      ...externalSourceHost(),
+      loadComponent: vi.fn(async () => { throw new Error('load failed') }),
+    }
+    const ctx = await render({ host })
+    await flushPromises()
+    expect(ctx.wrapper.findAll('button').some(button => button.text().trim() === 'CVAT')).toBe(false)
     ctx.wrapper.unmount()
   })
 })

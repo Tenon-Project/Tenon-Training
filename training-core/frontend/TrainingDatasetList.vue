@@ -810,9 +810,24 @@ function onUploadCommitted(value: Record<string, unknown> | null): void {
 }
 
 /** 外部导入完成后刷新列表并提示。 */
-function onImported(result: { dataset_id?: string; version_id?: string; total_files?: number }): void {
+function onImported(result: {
+  dataset_id?: string
+  version_id?: string
+  total_files?: number
+  provider?: string
+  run_id?: string
+}): void {
   // 导入是异步排队：此处只表示任务已受理，下载尚未开始。用「完成」会误导
   // 用户以为已有数据可用，真失败时也不会再被告知。
+  if (result.run_id) {
+    // 插件贡献的外部来源：由该来源自己跟踪进度，列表与任务面板按需刷新。
+    showSuccess(t(
+      'training_core.datasetList.messages.externalImportStarted',
+      '导入任务已提交，完成后会出现在列表中',
+    ))
+    load()
+    return
+  }
   if (result.dataset_id) {
     datasetIndex.track({ dataset_id: result.dataset_id, version_id: result.version_id })
   }

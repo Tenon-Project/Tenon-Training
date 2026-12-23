@@ -20,6 +20,7 @@ from src.plugin_sdk.time import parse_datetime_value
 from ..constants import RUNTIME_RELEASE_SIGNATURE_REF_PREFIX
 from ..state import InvalidStateTransition, transition_workspace
 from ..storage import classify_storage_usage
+from .runtime_start_facts import pending_runtime_workspace_ids
 
 # 策略调整允许的工作状态：未删除、未进入不可恢复终态的会话均可调整，
 # 活跃会话（running/idle）在调整后立即重算空闲/最长运行截止时间。
@@ -259,6 +260,10 @@ class WorkspaceAccessRepository:
             result["synced_at"] = parsed_synced_at
         return result
 
+    def environment(self):
+        from .environment import EnvironmentRepository
+        return EnvironmentRepository(self.__data).current()
+
     def list_runtime_templates(self) -> tuple[dict[str, object], ...]:
         rows = _records(
             self.__data.repository("WorkspaceRuntimeTemplateVersion").list(DataQuery(
@@ -266,7 +271,6 @@ class WorkspaceAccessRepository:
                     DataFilter("vulnerability_state", "eq", "clean"),
                     DataFilter("rollout_state", "eq", "active"),
                     DataFilter("verified_at", "is_null", False),
-                    DataFilter("attestation_hash", "is_null", False),
                 ),
                 ordering=(DataSort("name"), DataSort("version"), DataSort("id")),
                 page=1,
@@ -283,7 +287,6 @@ class WorkspaceAccessRepository:
             version = fields.get("version")
             if (
                 type(signature_ref) is not str
-                or not signature_ref.startswith(RUNTIME_RELEASE_SIGNATURE_REF_PREFIX)
                 or type(sbom_ref) is not str
                 or not sbom_ref.startswith("minio-object://")
                 or type(architectures) is not list
@@ -292,6 +295,13 @@ class WorkspaceAccessRepository:
                 or type(version) is not int
             ):
                 raise ValueError("runtime template 响应无效")
+            if not signature_ref.startswith(RUNTIME_RELEASE_SIGNATURE_REF_PREFIX):
+                from .environment import EnvironmentRepository
+                if (signature_ref or len(architectures) != 1 or
+                        EnvironmentRepository(self.__data).artifact_digest(str(row.key.id), architectures[0]) != fields.get("image_digest")):
+                    raise ValueError("runtime template provenance 响应无效")
+            elif fields.get("attestation_hash") is None:
+                raise ValueError("runtime template attestation 响应无效")
             result.append({
                 "id": str(row.key.id),
                 "name": str(fields.get("name") or ""),
@@ -308,6 +318,13 @@ class WorkspaceAccessRepository:
         if row is None:
             return None
         fields = row.fields
+        if not fields.get("signature_ref"):
+            from .environment import EnvironmentRepository
+            digest = EnvironmentRepository(self.__data).published_digest(template_id, fields["architectures_json"])
+            if (digest == fields["image_digest"] and fields["rollout_state"] == "active"
+                    and fields["vulnerability_state"] == "clean" and fields.get("verified_at") and fields.get("sbom_ref")):
+                return _record(row)
+            return None
         if (
             fields.get("vulnerability_state") != "clean"
             or fields.get("rollout_state") != "active"
@@ -331,6 +348,15 @@ class WorkspaceAccessRepository:
             page_size=limit,
         )), maximum=500)
         return tuple(_record(row) for row in rows)
+
+    def create_operation_state(self, workspace_id: str) -> str | None:
+        """Return the terminal creation fact without leaking operation details."""
+        operation = _one(
+            self.__data.repository("WorkspaceOperation"),
+            DataFilter("workspace_id", "eq", workspace_id),
+            DataFilter("kind", "eq", "create"),
+        )
+        return str(operation.fields["state"]) if operation is not None else None
 
     def traffic_summary(self, *, workspace_id: str, project_id: str) -> dict[str, int]:
         repository = self.__data.repository("WorkspaceTrafficUsage")
@@ -391,6 +417,7 @@ class WorkspaceAccessRepository:
         storage_reservation_id: str | None,
         reason: str,
         now: datetime,
+        environment_revision: str | None = None,
     ) -> tuple[dict[str, object], bool]:
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
@@ -427,7 +454,9 @@ class WorkspaceAccessRepository:
                 or workspace.fields.get("deleted_at") is not None
             ):
                 raise LookupError("workspace not found")
-            if workspace.fields.get("state") not in {"stopped", "dormant"}:
+            state = workspace.fields.get("state")
+            if state not in {"stopped", "dormant"} and not (environment_revision and state == "failed"
+                    and not pending_runtime_workspace_ids(transaction, (workspace_id,))):
                 raise ValueError("workspace must be stopped before resize")
             if _version(workspace, "workspace") != expected_version:
                 raise ValueError("workspace version differs")
@@ -451,7 +480,14 @@ class WorkspaceAccessRepository:
                 or type(storage_inodes) is not int
             ):
                 raise ValueError("workspace storage facts invalid")
-            if disk_bytes < previous or disk_inodes < previous_inodes:
+            if environment_revision:
+                from .environment import _head, EnvironmentRepository
+                head = _head(transaction.repository("WorkspaceEnvHead"))
+                if (not head or head.fields["active_revision_id"] != environment_revision
+                        or EnvironmentRepository._resolve(transaction, environment_revision).resources.disk_bytes != disk_bytes
+                        or disk_inodes != previous_inodes or storage >= disk_bytes):
+                    raise ValueError("全局磁盘配额与当前工作区不匹配")
+            elif disk_bytes < previous or disk_inodes < previous_inodes:
                 raise TypeError("workspace storage limits cannot decrease")
             if disk_bytes == previous and disk_inodes == previous_inodes:
                 raise TypeError("at least one workspace storage limit must increase")
@@ -470,6 +506,8 @@ class WorkspaceAccessRepository:
             workspace = workspaces.update(
                 workspace.key,
                 UpdateRecord({
+                    **({"volume_capacity_bytes": workspace.fields.get("volume_capacity_bytes") or previous}
+                       if environment_revision else {}),
                     "storage_status": storage_status,
                     "storage_over_limit_since": (
                         workspace.fields.get("storage_over_limit_since")

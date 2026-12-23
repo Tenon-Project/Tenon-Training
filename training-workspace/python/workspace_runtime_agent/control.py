@@ -91,7 +91,13 @@ class RuntimeLeaseWatchdog:
             expires_at=float(expires_at),
         )
         current = self._leases.get(workspace)
-        if current is not None and current != binding:
+        if current is not None and current != binding and not (
+            current.runtime_fenced
+            and current.route_revoked
+            and binding.fencing_epoch > current.fencing_epoch
+            and binding.placement_version >= current.placement_version
+            and binding.lease_id != current.lease_id
+        ):
             raise ValueError("Workspace already has a different watched lease")
         self._leases[workspace] = binding
         return binding

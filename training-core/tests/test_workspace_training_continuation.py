@@ -82,3 +82,40 @@ def test_nonmember_system_admin_and_archived_project_cannot_use_private_continua
     host.gateway.declared_v3_models['Project'].rows[0]['archived'] = True
     with pytest.raises(PluginPermissionError):
         service.require_workspace_continuation(ActorContext(user_id=7), project_id, write=True)
+
+
+def test_workspace_read_scopes_jobs_and_checks_current_permission(monkeypatch):
+    import backend
+    import training_core_test_factories as factories
+    from uuid import uuid4
+    from backend.services import workspace_reads as reads
+    from src.plugin_sdk.errors import PluginValidationError
+
+    _, host, project, plugin = setup(monkeypatch)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+    monkeypatch.setattr(reads, "_require_plugin", lambda: plugin)
+    workspace = str(uuid4())
+
+    def query(kind="jobs", project_id=project, **extra):
+        return reads.workspace_read({"user_id": 7}, project_id=project_id, workspace_id=workspace,
+                                    query={"kind": kind, "page": 1, **extra})
+
+    with factories.sdk_call_context(caller_plugin_id="training-workspace",
+                                    callable_name="training.workspace.read", actor_user_id=7,
+                                    delegation_id="test", project_ids=(project,)):
+        for kind in ("jobs", "project_jobs", "datasets"):
+            assert query(kind) == {"items": [], "more": False}
+        plugin.ctx.users.get_current_profile = actor_plugin(host, 7, superuser=True).ctx.users.get_current_profile
+        assert query() == {"items": [], "more": False}
+        with pytest.raises(PluginPermissionError):
+            query(project_id=str(uuid4()))
+        with pytest.raises(PluginValidationError):
+            query(user_id=8)
+        plugin.ctx.users.check_permission = lambda **kwargs: UserPermissionCheckResponse(
+            kwargs["permissions"] != ("plugin.training-core.job.read",))
+        with pytest.raises(PluginPermissionError):
+            query()
+    with factories.sdk_call_context(caller_plugin_id="another-plugin",
+                                    callable_name="training.workspace.read", actor_user_id=7):
+        with pytest.raises(PluginPermissionError):
+            query()

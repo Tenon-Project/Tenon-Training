@@ -1,4 +1,10 @@
-export interface EnvPresetSummary { id: string; name?: string; archived?: boolean }
+export interface EnvPresetSummary {
+  id: string
+  name?: string
+  archived?: boolean
+  kind?: 'docker' | 'venv' | string | null
+  status?: 'available' | 'building' | 'failed' | 'not_built' | 'archived' | null
+}
 export interface WheelhouseSummary {
   /** 构建记录 ID，用于订阅构建日志实时流。 */
   id: string

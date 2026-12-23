@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
     if command -v apk >/dev/null 2>&1; then \
         installed=false; \
         for attempt in 1 2 3; do \
-            if apk add --cache-dir /var/cache/apk docker-cli python-3.13 py3.13-pip; then \
+            if apk add --cache-dir /var/cache/apk docker-cli python-3.13 py3.13-pip openssh-client; then \
                 installed=true; \
                 break; \
             fi; \
@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
         [ "${installed}" = true ]; \
     elif command -v apt-get >/dev/null 2>&1; then \
         apt-get update \
-        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker-cli \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker-cli openssh-client \
         && rm -rf /var/lib/apt/lists/*; \
     else \
         echo "BASE_IMAGE must provide apk or apt-get" >&2; \
@@ -34,6 +34,7 @@ RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
 COPY --chown=0:0 src/plugins/training/training-workspace/python/workspace_runtime_agent /opt/workspace-runtime/plugins/training-workspace/python/workspace_runtime_agent
 COPY --chown=0:0 src/plugins/training/training-workspace/python/workspace_runtime_gateway /opt/workspace-runtime/plugins/training-workspace/python/workspace_runtime_gateway
 COPY --chown=0:0 src/plugins/training/training-workspace/python/workspace_runtime_contracts.py /opt/workspace-runtime/plugins/training-workspace/python/workspace_runtime_contracts.py
+COPY --chown=0:0 src/plugins/training/training-workspace/python/workspace_git_ssh.py /opt/workspace-runtime/plugins/training-workspace/python/workspace_git_ssh.py
 COPY --chown=0:0 src/plugins/training/training-workspace/python/workspace_runtime_pki.py /opt/workspace-runtime/plugins/training-workspace/python/workspace_runtime_pki.py
 COPY --chown=0:0 src/__init__.py /opt/workspace-runtime/src/__init__.py
 COPY --chown=0:0 src/apps/__init__.py /opt/workspace-runtime/src/apps/__init__.py

@@ -23,7 +23,7 @@ _TASK_FIELDS = frozenset({"operation_id", "workspace_id", "attempt"})
 _REQUEST_FIELDS = frozenset(
     {"project_id", "repository_id", "commit_sha", "snapshot_id", "options"}
 )
-_SNAPSHOT_FIELDS = frozenset(
+SNAPSHOT_RESPONSE_FIELDS = frozenset(
     {
         "id",
         "project_id",
@@ -31,6 +31,9 @@ _SNAPSHOT_FIELDS = frozenset(
         "upload_package_id",
         "source_kind",
         "commit_sha",
+        "commit_subject",
+        "commit_author",
+        "committed_at",
         "content_hash",
         "object_key",
         "size_bytes",
@@ -297,7 +300,7 @@ class WorkspaceTrainingSubmissionService:
         value: object,
         request: Mapping[str, object],
     ) -> dict[str, object]:
-        if not isinstance(value, Mapping) or set(value) != _SNAPSHOT_FIELDS:
+        if not isinstance(value, Mapping) or set(value) != SNAPSHOT_RESPONSE_FIELDS:
             raise WorkspaceProtocolError("code snapshot response fields are invalid")
         snapshot = dict(value)
         snapshot["id"] = _uuid(snapshot["id"], "snapshot.id")

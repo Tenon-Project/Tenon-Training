@@ -235,6 +235,7 @@ class RuntimeLaunchPlan:
     local_git_host_gateway_host: str | None = None
     local_storage_host_gateway_host: str | None = None
     memory_high_bytes: int | None = None
+    storage_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -254,6 +255,7 @@ class RuntimeObservation:
     image_downloaded_bytes: int | None = None
     image_total_bytes: int | None = None
     inference_broker_required: bool = False
+    storage_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -342,6 +344,10 @@ class SecretController(Protocol):
 
 class IpcController(Protocol):
     async def prepare(self, command: RuntimeStartCommand) -> RuntimeIpcMount: ...
+
+    async def configure_git_bootstrap(self, command: RuntimeStartCommand, key_file: Path, hosts_file: Path) -> None: ...
+
+    async def finish_git_bootstrap(self, workspace_id: str, fencing_epoch: int) -> None: ...
 
     async def wait_registered(
         self,
@@ -475,6 +481,7 @@ class RuntimeLifecycleManager:
         self, command: RuntimeStartCommand
     ) -> RuntimeLifecycleResult:
         startup_started = float(self._monotonic())
+        recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(command.spec.environment)
         now = int(self._clock())
         decision = await self._state_call(self._state.begin_start, command, now=now)
         if decision.reused:
@@ -493,9 +500,9 @@ class RuntimeLifecycleManager:
                     self._startup_observation("container", active_phase_started)
                 )
                 active_phase = None
-                if self._ipcs is not None:
+                if self._ipcs is not None and not recovery:
                     await self._ipcs.prepare(command)
-                if self._broker_ipcs is not None:
+                if self._broker_ipcs is not None and not recovery:
                     await self._broker_ipcs.prepare(
                         workspace_id=command.spec.workspace_id,
                         lease_id=command.lease.lease_id,
@@ -626,9 +633,9 @@ class RuntimeLifecycleManager:
                 writer_epoch=mount.writer_epoch,
                 now=int(self._clock()),
             )
-            if self._ipcs is not None:
+            if self._ipcs is not None and not recovery:
                 ipc_mount = await self._ipcs.prepare(command)
-            if self._broker_ipcs is not None:
+            if self._broker_ipcs is not None and not recovery:
                 broker_ipc_mount = await self._broker_ipcs.prepare(
                     workspace_id=command.spec.workspace_id,
                     lease_id=command.lease.lease_id,
@@ -650,6 +657,16 @@ class RuntimeLifecycleManager:
                 if self._secrets is None:
                     raise RuntimePolicyError("runtime secret resolver is unavailable")
                 secret_mounts = await self._secrets.materialize(command)
+            git_ssh_broker = dict(command.spec.environment).get("SM_WORKSPACE_GIT_SSH_BROKER") == "1"
+            if git_ssh_broker:
+                if self._ipcs is None or ipc_mount is None:
+                    raise RuntimePolicyError("Workspace Git SSH broker requires Runtime IPC")
+                paths = {binding.mount_path: binding.host_path for binding in secret_mounts}
+                key_file = paths.get("/run/secrets/workspace-git/id_ed25519")
+                hosts_file = paths.get("/run/secrets/workspace-git/known_hosts")
+                if key_file is None or hosts_file is None:
+                    raise RuntimePolicyError("Workspace Git bootstrap secrets are unavailable")
+                await self._ipcs.configure_git_bootstrap(command, key_file, hosts_file)
             # SSH mirror fetch 必须发生在 Secret 物化之后；失败会阻断启动，不能
             # 静默退化为一个无法 fetch/push 的 Workspace。
             git_mirror_path: str | None = None
@@ -684,6 +701,8 @@ class RuntimeLifecycleManager:
             observation = await self._runtime.start(plan)
             self._assert_observation(command, observation)
             await self._runtime.wait_healthy(observation)
+            if git_ssh_broker:
+                await self._ipcs.finish_git_bootstrap(command.spec.workspace_id, command.lease.fencing_epoch)
             observations.append(
                 self._startup_observation("container", active_phase_started)
             )
@@ -863,7 +882,7 @@ class RuntimeLifecycleManager:
         forced_with_unsaved_risk = False
         if current is None or current.state != "stopped":
             observation = await self._runtime.inspect_workspace(command.workspace_id)
-            if observation is not None and observation.running:
+            if observation is not None and observation.running and not observation.storage_recovery:
                 forced_with_unsaved_risk = await self._prepare_stop(command)
         self._log_stop_phase(command, "prepared", stop_started_at)
         decision = await self._state_call(
@@ -983,7 +1002,7 @@ class RuntimeLifecycleManager:
             command.spec.workspace_id,
             usage["generation"],
         )
-        if (
+        if "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" not in dict(command.spec.environment) and (
             usage["logical_bytes_used"] >= command.spec.volume.bytes_logical_limit
             or usage["inodes_used"] >= command.spec.volume.inodes_logical_limit
         ):
@@ -1266,6 +1285,7 @@ class RuntimeLifecycleManager:
             or observation.fencing_epoch != command.lease.fencing_epoch
             or observation.placement_version != command.lease.placement_version
             or observation.spec_sha256 != command.spec_sha256
+            or observation.storage_recovery != ("SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(command.spec.environment))
         ):
             raise RuntimePolicyError("runtime observation does not match start command")
         if not observation.container_id:
@@ -1658,6 +1678,8 @@ class AgentRuntimePolicy:
     require_ipc: bool = False
     local_git_host_gateway_host: str | None = None
     local_storage_host_gateway_host: str | None = None
+    managed_image_repository: str = ""
+    storage_recovery_script: str = ""
 
     def __post_init__(self) -> None:
         executable = Path(self.runtime_executable)
@@ -1735,6 +1757,23 @@ class AgentRuntimePolicy:
             raise RuntimePolicyError("runtime IPC volume name is required")
         if bool(self.git_mirror_root) != bool(self.daemon_git_mirror_root):
             raise RuntimePolicyError("runtime Git mirror roots must be configured together")
+        if self.managed_image_repository and not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[1-9][0-9]{0,4})?/"
+            r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*",
+            self.managed_image_repository,
+        ):
+            raise RuntimePolicyError("managed image repository is invalid")
+        if self.managed_image_repository:
+            registry = self.managed_image_repository.partition("/")[0]
+            hostname, sep, port = registry.partition(":")
+            if (not sep and "." not in hostname and hostname != "localhost") or (sep and int(port) > 65535):
+                raise RuntimePolicyError("managed image repository registry is invalid")
+        if self.storage_recovery_script:
+            script = Path(self.storage_recovery_script)
+            if (not script.is_absolute() or script.name != "storage-recovery.py"
+                    or any(part in {".", ".."} for part in script.parts)
+                    or "," in str(script) or any(ch.isspace() for ch in str(script))):
+                raise RuntimePolicyError("storage recovery script path is invalid")
         seen_digests: set[str] = set()
         for item in self.image_references:
             if not isinstance(item, tuple) or len(item) != 2:
@@ -1755,9 +1794,12 @@ class AgentRuntimePolicy:
             seen_digests.add(digest)
 
     def image_reference(self, digest: str) -> str | None:
+        """仅解析部署时登记的镜像或受信构建仓库的固定摘要。"""
         for catalog_digest, reference in self.image_references:
             if catalog_digest == digest:
                 return reference
+        if self.managed_image_repository and _DIGEST.fullmatch(digest):
+            return f"{self.managed_image_repository}@{digest}"
         return None
 
 
@@ -1775,6 +1817,12 @@ class DockerRuntimePlanCompiler:
         git_mirror_path: str | None = None,
     ) -> RuntimeLaunchPlan:
         spec = command.spec
+        recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(spec.environment)
+        if recovery and (not self._policy.storage_recovery_script or spec.secret_files
+                         or spec.network.dns_policy != "deny_all" or spec.network.allowed_hosts
+                         or spec.network.allowed_ports or set(dict(spec.plugin_environment)) != {"SM_WORKSPACE_RECOVERY_LIMIT_BYTES"}
+                         or git_mirror_path or broker_ipc_mount is not None or ipc_mount is not None):
+            raise RuntimePolicyError("restricted storage recovery spec is invalid")
         image_reference = self._policy.image_reference(spec.image_digest)
         if image_reference is None:
             raise RuntimePolicyError("image digest is not in the Agent image catalog")
@@ -1827,8 +1875,11 @@ class DockerRuntimePlanCompiler:
             ):
                 raise RuntimePolicyError("materialized secret mount is invalid")
 
-        if self._policy.require_ipc and ipc_mount is None:
+        if self._policy.require_ipc and ipc_mount is None and not recovery:
             raise RuntimePolicyError("Runtime IPC mount is required")
+        git_ssh_broker = dict(spec.environment).get("SM_WORKSPACE_GIT_SSH_BROKER") == "1"
+        if git_ssh_broker and ipc_mount is None:
+            raise RuntimePolicyError("Workspace Git SSH broker requires Runtime IPC")
         if ipc_mount is not None:
             ipc_root = Path(self._policy.ipc_root)
             expected_directory = (
@@ -1876,6 +1927,7 @@ class DockerRuntimePlanCompiler:
         runtime_memory_high = min(
             spec.resources.memory_high_bytes,
             runtime_memory - 1,
+            8 * 1024**3,
         )
         # cgroup v2 normalizes memory.high to the kernel page size.  Use one
         # deterministic alignment that is divisible by the supported Linux
@@ -2015,6 +2067,8 @@ class DockerRuntimePlanCompiler:
                 "--mount",
                 f"type=volume,src={mount.docker_volume_name},dst=/workspace,volume-nocopy",
             ))
+        elif recovery:
+            argv.extend(("--mount", f"type=bind,src={mount.host_path},dst=/workspace"))
         else:
             for relative_source, destination in (
                 ("project", "/workspace/project"),
@@ -2028,6 +2082,11 @@ class DockerRuntimePlanCompiler:
                     f"type=bind,src={mount.host_path}/{relative_source},dst={destination}",
                 ))
         for binding in secret_mounts:
+            if git_ssh_broker and binding.mount_path in {
+                "/run/secrets/workspace-git/id_ed25519", "/run/secrets/workspace-git/known_hosts",
+            }:
+                # 旧绑定 key 只供 Agent 启动镜像同步，不得进入 Workspace 容器。
+                continue
             daemon_secret_path = self._daemon_secret_path(binding.host_path)
             argv.extend((
                 "--mount",
@@ -2056,7 +2115,8 @@ class DockerRuntimePlanCompiler:
                     f"volume-subpath={relative_ipc_directory.as_posix()}"
                 ),
             ))
-        argv.extend(
+        if not recovery:
+            argv.extend(
             (
                 "--tmpfs",
                 (
@@ -2066,7 +2126,17 @@ class DockerRuntimePlanCompiler:
                 ),
                 image_reference,
             )
-        )
+            )
+        else:
+            argv.append(image_reference)
+        if recovery:
+            argv[-1:] = [
+                "--label", "sm.workspace.storage_recovery=true",
+                "--env", f"SM_STORAGE_RECOVERY_PORT={spec.container_port}",
+                "--mount", f"type=bind,src={self._policy.storage_recovery_script},dst=/opt/tenon-storage-recovery.py,readonly",
+                "--health-cmd", f"python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:{spec.container_port}/healthz\",timeout=2)'",
+                "--entrypoint", "/usr/bin/env", image_reference, "python3", "-I", "/opt/tenon-storage-recovery.py",
+            ]
         proxy_argv = (
             self._policy.runtime_executable,
             "create",
@@ -2161,6 +2231,10 @@ class DockerRuntimePlanCompiler:
                 *proxy_argv[-3:],
             )
         local_storage_host_gateway_host = self._policy.local_storage_host_gateway_host
+        # Previews deliberately have no storage or network destination.
+        if (spec.network.dns_policy == "deny_all"
+                and (recovery or dict(spec.environment).get("SM_WORKSPACE_ENV_PREVIEW") == "1")):
+            local_storage_host_gateway_host = None
         if local_storage_host_gateway_host is not None:
             if local_storage_host_gateway_host not in spec.network.allowed_hosts:
                 raise RuntimePolicyError(
@@ -2306,10 +2380,14 @@ class DockerRuntimePlanCompiler:
             local_git_host_gateway_host=local_git_host_gateway_host,
             local_storage_host_gateway_host=local_storage_host_gateway_host,
             memory_high_bytes=runtime_memory_high,
+            storage_recovery=recovery,
         )
 
     @staticmethod
     def _raw_connect_targets(spec) -> str:
+        if dict(spec.environment).get("SM_WORKSPACE_GIT_SSH_BROKER") == "1":
+            # 新模板的工作区只通过 Agent Git 专用流，不开放容器任意 SSH TCP 转发。
+            return ""
         remote = dict(spec.environment).get("SM_WORKSPACE_GIT_REMOTE_URL", "")
         if not remote:
             return ""

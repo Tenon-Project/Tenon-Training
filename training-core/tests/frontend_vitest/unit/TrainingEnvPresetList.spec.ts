@@ -30,13 +30,21 @@ const EnvPresetVersionsStub = defineComponent({
 
 const stubs = {
   EnvPresetEditDialog: defineComponent({
+    props: ['modelValue', 'mode', 'preset', 'initialSpec', 'projectId'],
     emits: ['saved'],
-    setup(_, { emit }) {
-      return () => h('button', {
-        type: 'button',
-        'data-test': 'env-preset-dialog-saved',
-        onClick: () => emit('saved', { id: 'version-2' }),
-      }, 'saved')
+    setup(props, { emit }) {
+      return () => h('div', {
+        'data-test': 'env-preset-dialog',
+        'data-mode': String(props.mode ?? ''),
+        'data-initial-spec': JSON.stringify(props.initialSpec ?? null),
+        'data-preset-kind': String(props.preset?.kind ?? ''),
+      }, [
+        h('button', {
+          type: 'button',
+          'data-test': 'env-preset-dialog-saved',
+          onClick: () => emit('saved', { id: 'version-2' }),
+        }, 'saved'),
+      ])
     },
   }),
   EnvPresetVersions: EnvPresetVersionsStub,
@@ -116,6 +124,7 @@ function responseFor(url: string, framework = 'PyTorch') {
       list: [
         {
           id: 'preset-1', project_id: 'project-1', name: 'PyTorch CUDA', archived: false,
+          status: 'building',
           created_at: '2026-08-17T00:00:00Z', kind: 'docker', latest_version: 3,
           latest_version_at: '2026-08-15T09:32:00Z', job_count: 5,
           latest_framework: framework, latest_image_source_type: 'docker_build',
@@ -123,6 +132,7 @@ function responseFor(url: string, framework = 'PyTorch') {
         },
         {
           id: 'preset-2', project_id: 'project-1', name: 'CPU 工具', archived: true,
+          status: 'archived',
           created_at: '2026-08-16T00:00:00Z', kind: 'venv', latest_version: 1,
           latest_version_at: '2026-08-12T11:20:00Z', job_count: 0,
           latest_python_version: '3.11', latest_cuda_version: null,
@@ -337,6 +347,53 @@ describe('TrainingEnvPresetList', () => {
     await flushPromises()
     expect(wrapper.find('[data-test="env-preset-detail-title"]').text()).toBe('CPU 工具')
     expect(wrapper.find('[data-test="env-preset-detail"]').attributes('data-referenced-count')).toBe('0')
+  })
+
+  it('renders real runtime statuses and supports runtime status filtering', async () => {
+    const { wrapper, get } = await mountPage([])
+
+    const statusChips = wrapper.findAll('.training-envpresets__row [data-status]')
+    expect(statusChips.map(chip => chip.attributes('data-status'))).toEqual(['building', 'archived'])
+    expect(statusChips[0].text()).toBe('构建中')
+
+    await wrapper.find('[data-test="env-preset-status"]').setValue('failed')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(expect.stringContaining('status=failed'), expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  })
+
+  it('prefills the new-version dialog with the latest version spec and kind', async () => {
+    const { wrapper, get } = await mountPage(['plugin.training-core.env.write'])
+    get.mockImplementation((url: string) => {
+      if (url.endsWith('/env-presets/preset-1/versions')) {
+        return Promise.resolve({
+          status: 1,
+          data: {
+            list: [{
+              id: 'version-3', version: 3, kind: 'docker',
+              spec_json: { docker_image: 'registry.example/latest:3', framework: 'pytorch' },
+            }],
+            currentPage: 1,
+            maxPage: 1,
+          },
+        })
+      }
+      return responseFor(url)
+    })
+
+    await wrapper.find('.training-envpresets__name-button').trigger('click')
+    await flushPromises()
+    await buttonWithText(wrapper, '新版本').trigger('click')
+    await flushPromises()
+
+    const dialog = wrapper.getComponent(stubs.EnvPresetEditDialog)
+    expect(dialog.get('[data-test="env-preset-dialog"]').attributes('data-mode')).toBe('new-version')
+    expect(dialog.get('[data-test="env-preset-dialog"]').attributes('data-preset-kind')).toBe('docker')
+    expect(JSON.parse(dialog.get('[data-test="env-preset-dialog"]').attributes('data-initial-spec') || 'null'))
+      .toEqual({ docker_image: 'registry.example/latest:3', framework: 'pytorch' })
+    expect(get).toHaveBeenCalledWith(
+      '/api/plugins/training-core/projects/project-1/env-presets/preset-1/versions',
+      expect.objectContaining({ params: { page: 1, pageSize: 1 }, suppressErrorToast: true }),
+    )
   })
 
   it('submits server-side search and status filters through the typed endpoint contract', async () => {

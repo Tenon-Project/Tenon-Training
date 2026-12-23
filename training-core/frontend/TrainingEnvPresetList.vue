@@ -220,10 +220,8 @@
                     </td>
                     <td class="training-envpresets__mono text-medium-emphasis">{{ jobCount(item) }}</td>
                     <td>
-                      <v-chip size="x-small" :color="item.archived ? 'grey' : 'success'" variant="tonal">
-                        {{ item.archived
-                          ? t('training_core.envPresetList.status.archived', '已归档')
-                          : t('training_core.envPresetList.status.available', '可用') }}
+                      <v-chip size="x-small" :color="presetStatusColor(item)" variant="tonal" :data-status="presetRowStatus(item)">
+                        {{ presetStatusLabel(item) }}
                       </v-chip>
                     </td>
                     <td class="text-medium-emphasis">
@@ -275,10 +273,8 @@
                   </span>
                 </button>
                 <div class="training-envpresets__mobile-trailing">
-                  <v-chip size="small" :color="item.archived ? 'grey' : 'success'" variant="tonal">
-                    {{ item.archived
-                      ? t('training_core.envPresetList.status.archived', '已归档')
-                      : t('training_core.envPresetList.status.available', '可用') }}
+                  <v-chip size="small" :color="presetStatusColor(item)" variant="tonal" :data-status="presetRowStatus(item)">
+                    {{ presetStatusLabel(item) }}
                   </v-chip>
 
                 </div>
@@ -441,16 +437,19 @@ import EnvPresetRowActions from './components/EnvPresetRowActions.vue'
 import { useEnvPresetDelete } from './composables/useEnvPresetDelete.ts'
 import { useEnvPresetCatalog } from './composables/useEnvPresetCatalog.ts'
 import { queryPage, useEnvPresetNavigation } from './composables/useEnvPresetNavigation.ts'
-import type { EnvPresetListItem } from './types/envPresetList.ts'
+import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import type { EnvPresetListItem, EnvPresetRuntimeStatus } from './types/envPresetList.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 
 type EnvPresetDialogMode = 'create' | 'new-version'
-type EnvPresetStatus = 'all' | 'available' | 'archived'
+type EnvPresetStatus = 'all' | EnvPresetRuntimeStatus
 
 interface EnvPresetSummary {
   id: string
+  project_id?: string
   name?: string
   archived?: boolean
+  kind?: string | null
 }
 
 interface EnvPresetDialogState {
@@ -463,6 +462,13 @@ interface EnvPresetDialogState {
 interface CopyVersionPayload {
   preset: EnvPresetSummary
   spec: Record<string, unknown>
+}
+
+interface LatestVersionResponse {
+  list?: Array<{
+    kind?: string | null
+    spec_json?: Record<string, unknown> | null
+  }>
 }
 
 interface SelectOption {
@@ -479,7 +485,7 @@ const props = withDefaults(defineProps<{ active?: boolean; embedded?: boolean }>
 
 const route = useRoute()
 const router = useRouter()
-const { showSuccess, showInfo, showWarning, hasPermission } = useTrainingApi()
+const { showSuccess, showInfo, showWarning, hasPermission, apiCall } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 const emptyText = '-'
@@ -505,6 +511,7 @@ const search = ref('')
 const frameworkFilter = ref('')
 const statusFilter = ref<EnvPresetStatus>('all')
 const mobileFilterOpen = ref(false)
+const openingVersionPresetId = ref('')
 
 const editDialog = ref<EnvPresetDialogState>({
   show: false,
@@ -542,6 +549,9 @@ const frameworkOptions = computed<FrameworkOption[]>(() => [
 const statusOptions = computed<SelectOption[]>(() => [
   { value: 'all', title: t('training_core.envPresetList.filters.status.all', '全部状态') },
   { value: 'available', title: t('training_core.envPresetList.filters.status.available', '可用') },
+  { value: 'building', title: t('training_core.envPresetList.filters.status.building', '构建中') },
+  { value: 'failed', title: t('training_core.envPresetList.filters.status.failed', '构建失败') },
+  { value: 'not_built', title: t('training_core.envPresetList.filters.status.notBuilt', '未构建') },
   { value: 'archived', title: t('training_core.envPresetList.filters.status.archived', '已归档') },
 ])
 const emptyTitle = computed(() => hasActiveFilters.value
@@ -593,7 +603,7 @@ function clearSearch(): void {
 }
 
 function onStatusChange(value: unknown): void {
-  if (value !== 'all' && value !== 'available' && value !== 'archived') return
+  if (value !== 'all' && value !== 'available' && value !== 'building' && value !== 'failed' && value !== 'not_built' && value !== 'archived') return
   if (value === statusFilter.value) return
   statusFilter.value = value
   page.value = 1
@@ -628,9 +638,40 @@ function openCreate(): void {
   editDialog.value = { show: true, mode: 'create', preset: null, initialSpec: null }
 }
 
-function openNewVersion(item: EnvPresetSummary): void {
-  if (!canWrite.value || loading.value || !presets.value.some(preset => preset.id === item.id && preset.project_id === projectId.value)) return
-  editDialog.value = { show: true, mode: 'new-version', preset: item, initialSpec: null }
+/** 打开新版本对话框，并自动带入最新版本的完整配置。 */
+async function openNewVersion(item: EnvPresetSummary): Promise<void> {
+  if (!canWrite.value || loading.value || openingVersionPresetId.value) return
+  if (!presets.value.some(preset => preset.id === item.id && preset.project_id === projectId.value)) return
+  const scopeProject = projectId.value
+  openingVersionPresetId.value = String(item.id)
+  try {
+    const response = await apiCall<LatestVersionResponse>(client => client.get<LatestVersionResponse>(
+      trainingEndpoints.projects.envPresetVersions(scopeProject, String(item.id)),
+      { params: { page: 1, pageSize: 1 }, suppressErrorToast: true },
+    ), { silent: true })
+    if (projectId.value !== scopeProject || !presets.value.some(preset => preset.id === item.id)) return
+    const latest = Array.isArray(response?.list) ? response.list[0] : undefined
+    const initialSpec = latest?.spec_json && typeof latest.spec_json === 'object' && !Array.isArray(latest.spec_json)
+      ? latest.spec_json
+      : null
+    const latestKind = typeof latest?.kind === 'string' ? latest.kind : null
+    const presetSummary: EnvPresetSummary = latestKind
+      ? { ...item, kind: latestKind }
+      : { ...item }
+    editDialog.value = {
+      show: true,
+      mode: 'new-version',
+      preset: presetSummary,
+      initialSpec,
+    }
+  } catch {
+    if (projectId.value === scopeProject) {
+      editDialog.value = { show: true, mode: 'new-version', preset: item, initialSpec: null }
+      showWarning(t('training_core.envPresetList.errors.prefillFailed', '无法读取最新版本配置，请刷新后重试'))
+    }
+  } finally {
+    if (openingVersionPresetId.value === String(item.id)) openingVersionPresetId.value = ''
+  }
 }
 
 function openCopyVersion(payload: CopyVersionPayload): void {
@@ -704,6 +745,30 @@ function kindLabel(kind: string | null | undefined): string {
   if (kind === 'docker') return t('training_core.envPresetList.kind.docker', 'Docker 镜像')
   if (kind === 'venv') return t('training_core.envPresetList.kind.venv', 'Python venv')
   return emptyText
+}
+
+function presetRowStatus(item: EnvPresetListItem): EnvPresetRuntimeStatus {
+  const status = item.status
+  if (status === 'available' || status === 'building' || status === 'failed'
+    || status === 'not_built' || status === 'archived') return status
+  return item.archived ? 'archived' : 'available'
+}
+
+function presetStatusLabel(item: EnvPresetListItem): string {
+  const status = presetRowStatus(item)
+  if (status === 'building') return t('training_core.envPresetList.status.building', '构建中')
+  if (status === 'failed') return t('training_core.envPresetList.status.failed', '构建失败')
+  if (status === 'not_built') return t('training_core.envPresetList.status.notBuilt', '未构建')
+  if (status === 'archived') return t('training_core.envPresetList.status.archived', '已归档')
+  return t('training_core.envPresetList.status.available', '可用')
+}
+
+function presetStatusColor(item: EnvPresetListItem): string {
+  const status = presetRowStatus(item)
+  if (status === 'building') return 'info'
+  if (status === 'failed') return 'error'
+  if (status === 'not_built' || status === 'archived') return 'grey'
+  return 'success'
 }
 
 function latestVersionLabel(version: number | null | undefined): string {
@@ -1004,7 +1069,7 @@ watch(projectId, (nextProjectId, previousProjectId) => {
 
 .training-envpresets__detail-drawer :deep(.env-preset-versions__version-nav) {
   margin-bottom: 18px;
-  padding: 0;
+  padding: 0 0 12px;
   border-right: 0;
 }
 
@@ -1222,6 +1287,11 @@ watch(projectId, (nextProjectId, previousProjectId) => {
   background: rgba(var(--v-theme-primary), 0.065);
 }
 
+.training-envpresets__mobile-card:has(.training-envpresets__mobile-item:focus-visible) {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
 .training-envpresets__mobile-item {
   grid-column: 1 / -1;
   flex: 1 1 0;
@@ -1234,6 +1304,11 @@ watch(projectId, (nextProjectId, previousProjectId) => {
   color: inherit;
   background: transparent;
   text-align: left;
+  cursor: pointer;
+}
+
+.training-envpresets__mobile-item:focus-visible {
+  outline: none;
 }
 
 .training-envpresets__mobile-actions {

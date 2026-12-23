@@ -11,7 +11,8 @@ const state = vi.hoisted(() => ({
   route: null as { path: string; params: { projectId: string }; query: Record<string, string> } | null,
   get: vi.fn<(url: string, config?: { signal?: AbortSignal }) => Promise<unknown>>(),
   post: vi.fn<(url: string, payload: unknown, config?: unknown) => Promise<unknown>>(),
-  showSuccess: vi.fn(), showError: vi.fn(),
+  confirm: vi.fn<() => Promise<boolean>>(),
+  showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(),
   push: vi.fn(), replace: vi.fn(),
   manage: false,
   datasetRead: false,
@@ -28,13 +29,14 @@ vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
       catch (error) { if (!options?.silent) state.showError((error as Error).message); throw error }
     },
     hasPermission: (name: string) => name === 'plugin.training-core.job.read' ? state.jobRead : ['plugin.training-core.project.read', 'plugin.training-core.experiment.read', 'plugin.training-workspace.workspace.write'].includes(name) || (state.manage && ['plugin.training-core.project.admin', 'plugin.training-core.experiment.write', 'plugin.manage'].includes(name)) || (state.datasetRead && name === 'plugin.training-core.dataset.read'),
-    showSuccess: state.showSuccess, showError: state.showError,
+    confirm: state.confirm,
+    showSuccess: state.showSuccess, showError: state.showError, showInfo: state.showInfo,
   }),
 }))
 
 const projectId = 'f0050000-0000-4000-8000-000000000001', secondProject = 'f0050000-0000-4000-8000-000000000004'
 const experiment = { id: 'f0050000-0000-4000-8000-000000000002', project_id: projectId, name: 'Actual experiment' }
-const job = { id: 'f0050000-0000-4000-8000-000000000003', project_id: projectId, experiment_id: experiment.id, entrypoint: 'Actual job', state: 'failed', can_archive: false, dataset_version_ids: [], dataset_version_labels: [] }
+const job = { id: 'f0050000-0000-4000-8000-000000000003', project_id: projectId, experiment_id: experiment.id, experiment_name: experiment.name, entrypoint: 'Actual job', state: 'failed', can_archive: false, dataset_version_ids: [], dataset_version_labels: [] }
 const experimentUrl = trainingEndpoints.projects.experiments(projectId, { page: 1, pageSize: 10 })
 const jobUrl = trainingEndpoints.jobs.list({ project_id: projectId, page: 1, pageSize: 10 })
 function page(list: unknown[]): object { return { list, total: list.length, maxPage: list.length ? 1 : 0, currentPage: 1, pageSize: 10 } }
@@ -46,7 +48,8 @@ beforeEach(() => {
   state.datasetRead = false
   state.jobRead = true
   state.get.mockReset(); state.post.mockReset(); state.push.mockReset(); state.replace.mockReset()
-  state.showSuccess.mockClear(); state.showError.mockClear()
+  state.showSuccess.mockClear(); state.showError.mockClear(); state.showInfo.mockClear()
+  state.confirm.mockReset(); state.confirm.mockResolvedValue(true)
   state.get.mockImplementation(async url => {
     if (url === trainingEndpoints.projects.detail(projectId)) return { id: projectId, name: 'Actual project', ...(state.manage ? { can_manage_project: true } : {}) }
     if (url === trainingEndpoints.projects.detail(secondProject)) return { id: secondProject, name: 'Second project' }
@@ -73,8 +76,9 @@ describe('项目活动父页真实读取状态接线', () => {
     const refreshing = wrapper.findComponent(ProjectDetailHero).props()
     expect(refreshing.loading).toBe(true)
     expect(refreshing.project).toEqual(initialHero.project)
-    expect(refreshing.submitExperimentId).toBe(experiment.id)
     expect(refreshing.memberCount).toEqual(initialHero.memberCount)
+    expect('submitExperimentId' in refreshing).toBe(false)
+    expect('canSubmitJob' in refreshing).toBe(false)
     finish({ id: projectId, name: 'Actual project' }); await flushPromises()
     expect(wrapper.findComponent(ProjectDetailHero).props('loading')).toBe(false)
     wrapper.unmount()
@@ -412,7 +416,7 @@ describe('项目活动父页真实读取状态接线', () => {
     wrapper.unmount()
   })
   it('项目读取结束但不可用时不保持永久加载标题', async () => {
-    const wrapper = shallowMount(ProjectDetailHero, { props: { project: null, ownerLabel: '', createdAt: '', statusLabel: '', canSubmitJob: false, canManageProject: false, loading: false }, global: { renderStubDefaultSlot: true } })
+    const wrapper = shallowMount(ProjectDetailHero, { props: { project: null, ownerLabel: '', createdAt: '', statusLabel: '', canManageProject: false, loading: false }, global: { renderStubDefaultSlot: true } })
     expect(wrapper.get('h1').text()).toBe('项目详情')
     await wrapper.setProps({ loading: true }); expect(wrapper.get('h1').text()).toBe('加载中...')
     wrapper.unmount()
@@ -438,6 +442,16 @@ describe('项目活动父页真实读取状态接线', () => {
     state.push.mockClear(); tables[0]!.vm.$emit('details', 'foreign'); expect(state.push).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('任务列表定位实验仅导航到当前任务所属实验且要求实验读取权限', async () => {
+    const wrapper = render(); await flushPromises()
+    const tables = wrapper.findAllComponents(ProjectActivityTable)
+    expect(tables[1]!.props('experimentReadable')).toBe(true)
+    tables[1]!.vm.$emit('locateExperiment', experiment.id); await flushPromises()
+    expect(state.push).toHaveBeenCalledWith(`/plugins/training-core/experiments/${experiment.id}`)
+    state.push.mockClear(); tables[1]!.vm.$emit('locateExperiment', secondProject); await flushPromises()
+    expect(state.push).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('项目切换中止旧请求，迟到成功不能覆盖新项目', async () => {
     let resolveOld: (value: unknown) => void = () => undefined
     const previousGet = state.get.getMockImplementation()!
@@ -453,6 +467,96 @@ describe('项目活动父页真实读取状态接线', () => {
     expect(wrapper.findComponent(ProjectDetailHero).props('project')).toEqual({ id: secondProject, name: 'Second project' })
     expect(wrapper.findAllComponents(ProjectActivityTable)[0]!.props('items')).toEqual([])
     expect(wrapper.findComponent({ name: 'VTabs' }).props('disabled')).toBe(false)
+    wrapper.unmount()
+  })
+  it('实验列表行内删除走审批确认并刷新名单，且仅在拥有写权限时展示入口', async () => {
+    state.manage = true
+    state.post.mockResolvedValueOnce({ deleted: true, state: 'deleted' })
+    const wrapper = render(); await flushPromises()
+    const tables = wrapper.findAllComponents(ProjectActivityTable)
+    expect(tables[0]!.props('canDeleteExperiment')).toBe(true)
+    tables[0]!.vm.$emit('delete', experiment.id); await flushPromises()
+    expect(state.confirm).toHaveBeenCalledTimes(1)
+    expect(state.post).toHaveBeenCalledTimes(1)
+    expect(state.post.mock.calls[0]![0]).toBe(trainingEndpoints.experiments.delete(experiment.id))
+    expect(state.showSuccess).toHaveBeenCalledWith('实验已删除')
+    const experimentLoads = state.get.mock.calls.filter(([url]) => url === experimentUrl)
+    expect(experimentLoads.length).toBeGreaterThanOrEqual(2)
+    wrapper.unmount()
+
+    state.manage = false
+    const limited = render(); await flushPromises()
+    expect(limited.findAllComponents(ProjectActivityTable)[0]!.props('canDeleteExperiment')).toBe(false)
+    limited.unmount()
+  })
+  it('确认删除期间撤销权限或重复点击均不提交', async () => {
+    state.manage = true
+    let finish!: (confirmed: boolean) => void
+    state.confirm.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = render(); await flushPromises()
+    const table = wrapper.findAllComponents(ProjectActivityTable)[0]!
+    table.vm.$emit('delete', experiment.id)
+    table.vm.$emit('delete', experiment.id)
+    expect(state.confirm).toHaveBeenCalledTimes(1)
+    state.manage = false
+    finish(true); await flushPromises()
+    expect(state.post).not.toHaveBeenCalled()
+    expect(table.props('deletingId')).toBe('')
+    wrapper.unmount()
+  })
+  it('切换项目再返回后，旧删除请求结束不会解锁新请求', async () => {
+    state.manage = true
+    const pending: Array<(result: unknown) => void> = []
+    state.post.mockImplementation(() => new Promise(resolve => pending.push(resolve)))
+    const wrapper = render(); await flushPromises()
+    const table = () => wrapper.findAllComponents(ProjectActivityTable)[0]!
+    table().vm.$emit('delete', experiment.id); await flushPromises()
+    for (const id of [secondProject, projectId]) {
+      state.route!.params.projectId = id
+      state.route!.path = `/plugins/training-core/projects/${id}`
+      await flushPromises()
+    }
+    table().vm.$emit('delete', experiment.id); await flushPromises()
+    expect(pending).toHaveLength(2)
+    pending[0]!({ deleted: true }); await flushPromises()
+    expect(state.showSuccess).not.toHaveBeenCalled()
+    expect(table().props('deletingId')).toBe(experiment.id)
+    pending[1]!({ deleted: true }); await flushPromises()
+    expect(state.showSuccess).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+  it('实验删除取消、审批待定与过期重试均按后端状态反馈且不误刷新', async () => {
+    state.manage = true
+    const wrapper = render(); await flushPromises()
+    const table = () => wrapper.findAllComponents(ProjectActivityTable)[0]!
+
+    state.confirm.mockResolvedValueOnce(false)
+    table().vm.$emit('delete', experiment.id); await flushPromises()
+    expect(state.post).not.toHaveBeenCalled()
+
+    state.confirm.mockResolvedValue(true)
+    state.post.mockResolvedValueOnce({ deleted: false, state: 'pending_approval', approval_id: 'a1' })
+    table().vm.$emit('delete', experiment.id); await flushPromises()
+    expect(state.showInfo).toHaveBeenLastCalledWith('等待审批')
+
+    state.post.mockResolvedValueOnce({ deleted: false, state: 'expired', approval_id: 'old' })
+    table().vm.$emit('delete', experiment.id); await flushPromises()
+    expect(state.showError).toHaveBeenLastCalledWith('确认已失效，请重新提交删除申请。')
+
+    state.post.mockResolvedValueOnce({ deleted: true, state: 'deleted' })
+    table().vm.$emit('delete', experiment.id); await flushPromises()
+    expect(state.post.mock.calls[2]![1]).toEqual({ approval_token: 'retry-delete-experiment:old' })
+    wrapper.unmount()
+  })
+  it('实验删除请求失败只提示一次并释放删除锁，不误刷新列表', async () => {
+    state.manage = true
+    state.post.mockRejectedValueOnce(new Error('删除失败'))
+    const wrapper = render(); await flushPromises()
+    const before = state.get.mock.calls.filter(([url]) => url === experimentUrl).length
+    wrapper.findAllComponents(ProjectActivityTable)[0]!.vm.$emit('delete', experiment.id); await flushPromises()
+    expect(state.showError).toHaveBeenCalledExactlyOnceWith('删除失败')
+    expect(state.get.mock.calls.filter(([url]) => url === experimentUrl).length).toBe(before)
+    expect(wrapper.findAllComponents(ProjectActivityTable)[0]!.props('deletingId')).toBe('')
     wrapper.unmount()
   })
 })

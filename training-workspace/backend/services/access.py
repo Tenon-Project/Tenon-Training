@@ -122,6 +122,7 @@ class WorkspaceAccessService:
         clock: Callable[[], datetime] | None = None,
         storage_accounting: WorkspaceStorageAccountingService | None = None,
         list_user_summaries: Callable[[tuple[int, ...]], Mapping[int, Mapping[str, object]]] | None = None,
+        resolve_runtime_placement: Callable[[str], object] | None = None,
     ) -> None:
         if repository is not None and type(repository) is not WorkspaceAccessRepository:
             raise TypeError("repository 必须是精确 WorkspaceAccessRepository")
@@ -153,6 +154,7 @@ class WorkspaceAccessService:
             )
         self._storage_accounting = storage_accounting
         self._list_user_summaries = list_user_summaries
+        self._resolve_runtime_placement = resolve_runtime_placement
 
     def _attach_owner_summaries(
         self, rows: tuple[dict[str, object], ...]
@@ -302,10 +304,12 @@ class WorkspaceAccessService:
             )
         except (PluginError, TypeError, ValueError) as error:
             raise WorkspaceProtocolError(str(error)) from error
-        can_resize = role in _ADMIN_ROLES
+        managed = self._repo().environment() is not None
+        can_resize = role in _ADMIN_ROLES and not managed
         now = self._now()
         enriched = tuple(
-            self._storage_view({**row, "can_resize": can_resize}, now=now)
+            self._storage_view({**row, "can_resize": can_resize,
+                                **({"environment_managed": True} if managed else {})}, now=now)
             for row in rows
         )
         return self._attach_owner_summaries(enriched)
@@ -434,6 +438,8 @@ class WorkspaceAccessService:
             raise WorkspaceProtocolError(str(error)) from error
         if result is None:
             raise WorkspaceNotFound("workspace not found")
+        if self._repo().environment() is not None:
+            result = {**result, "environment_managed": True, "can_resize": False}
         return self._attach_owner_summaries(
             (self._storage_view(result, now=self._now()),)
         )[0]
@@ -564,6 +570,36 @@ class WorkspaceAccessService:
             "latest_operation": latest_operation,
         }
 
+    def create_configured_workspace(self, actor, *, project_id, value):
+        pool_id = value.get("runtime_pool_id") or self._runtime_pool_policy.default_pool_id
+        pool = next((p for p in self.list_pools(actor, project_id=project_id) if p["id"] == pool_id), None)
+        if pool is None:
+            raise WorkspaceForbidden("工作区资源池不可用")
+        settings = self._environment_settings(actor, project_id, pool)
+        return self.create_workspace(actor, project_id=project_id, value={
+            **value, **settings, "resource_class": "private-editor-default",
+        })
+
+    def _environment_settings(self, actor, project_id, pool):
+        current = self._repo().environment()
+        if current:
+            target = next((t for t in current.targets if t.arch in pool["architectures"]), None)
+            if not target:
+                raise WorkspaceConflictError("当前资源池没有可用的工作区镜像")
+            resources = current.resources
+            return {
+                "runtime_template_version_id": target.artifact_id,
+                "cpu_millicores": resources.cpu_millicores, "memory_bytes": resources.memory_bytes,
+                "disk_bytes": resources.disk_bytes, "idle_timeout_seconds": resources.idle_timeout_seconds,
+            }
+        templates = self.list_runtime_templates(actor, project_id=project_id)
+        template = next((t for t in templates if set(t["architectures"]).intersection(pool["architectures"])), None)
+        if not template:
+            raise WorkspaceConflictError("no compatible active code-server template is available")
+        return {"runtime_template_version_id": str(template["id"]), "cpu_millicores": 2000,
+                "memory_bytes": 4 << 30, "disk_bytes": 20 << 30,
+                "idle_timeout_seconds": _DEFAULT_IDLE_TIMEOUT_SECONDS}
+
     def create_workspace(self, actor: ActorContext, *, project_id: str, value: object, repository_binding: EditorRepository | None = None) -> dict[str, object]:
         project_id, role = self._role(actor, project_id)
         if (
@@ -610,6 +646,16 @@ class WorkspaceAccessService:
         pool = pools.get(pool_id)
         if pool is None:
             raise WorkspaceForbidden("runtime pool is unavailable")
+        current_environment = self._repo().environment()
+        if current_environment:
+            resources = current_environment.resources
+            allowed_artifacts = {item.artifact_id for item in current_environment.targets if item.arch in pool["architectures"]}
+            if (payload.get("runtime_template_version_id") not in allowed_artifacts
+                    or any(payload.get(field) != expected for field, expected in {
+                        "cpu_millicores": resources.cpu_millicores, "memory_bytes": resources.memory_bytes,
+                        "disk_bytes": resources.disk_bytes, "idle_timeout_seconds": resources.idle_timeout_seconds,
+                    }.items())):
+                raise WorkspaceConflictError("工作区资源和镜像必须使用已生效的全局环境")
         template_id = _uuid(payload["runtime_template_version_id"], "runtime_template_version_id")
         try:
             template = self._repo().get_available_template(template_id)
@@ -699,6 +745,11 @@ class WorkspaceAccessService:
         """私有编辑页只能得到启动和跳转所需的最小会话投影。"""
 
         result = {field: workspace.get(field) for field in _PRIVATE_EDITOR_VIEW_FIELDS}
+        if workspace.get("desired_disk_bytes") is not None:
+            result.update({field: workspace.get(field) for field in (
+                "desired_disk_bytes", "storage_recovery_mode", "storage_logical_bytes",
+                "disk_quota_bytes", "storage_status",
+            )})
         if (
             type(result["id"]) is not str
             or type(result["name"]) is not str
@@ -736,6 +787,13 @@ class WorkspaceAccessService:
             self._storage_view(workspace, now=self._now())
         )}
 
+    def _private_editor_creation_succeeded(self, workspace: Mapping[str, object]) -> bool:
+        try:
+            state = self._repo().create_operation_state(str(workspace["id"]))
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError("workspace creation facts are invalid") from error
+        return state == "succeeded" or (state is None and workspace.get("last_started_at") is not None)
+
     def ensure_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
         """Return the caller's private editor session, creating its safe default on demand.
 
@@ -747,7 +805,10 @@ class WorkspaceAccessService:
             actor,
             project_id=project_id,
         )
-        if existing is not None and existing.get("state") != "failed":
+        if existing is not None and (
+            existing.get("state") != "failed"
+            or self._private_editor_creation_succeeded(existing)
+        ):
             self._check_private_repository(existing, project_id, repository_id)
             return {
                 "workspace": self._private_editor_view(
@@ -792,17 +853,7 @@ class WorkspaceAccessService:
         pool = next((item for item in pools if item["id"] == pool_id), None)
         if pool is None:
             raise WorkspaceConflictError("default runtime pool is not configured or unavailable")
-        templates = self.list_runtime_templates(actor, project_id=project_id)
-        template = next(
-            (
-                item for item in templates
-                if isinstance(item.get("architectures"), list)
-                and bool(set(item["architectures"]).intersection(pool["architectures"]))
-            ),
-            None,
-        )
-        if template is None:
-            raise WorkspaceConflictError("no compatible active code-server template is available")
+        environment = self._environment_settings(actor, project_id, pool)
 
         # 私有编辑器是 (project, user) 单例。确定性幂等键若在整个生命周期
         # 固定不变，跨 delete→recreate 周期复用时会与上一代已释放的 create
@@ -823,14 +874,10 @@ class WorkspaceAccessService:
                 project_id=project_id,
                 value={
                     "name": f"private-editor-{actor.user_id}",
-                    "runtime_template_version_id": str(template["id"]),
+                    **environment,
                     "resource_class": "private-editor-default",
                     "repository_name": binding.name,
                     "idempotency_key": f"private-editor:{key}",
-                    "cpu_millicores": 2000,
-                    "memory_bytes": 4 * 1024 * 1024 * 1024,
-                    "disk_bytes": 20 * 1024 * 1024 * 1024,
-                    "idle_timeout_seconds": _DEFAULT_IDLE_TIMEOUT_SECONDS,
                 },
                 repository_binding=binding,
             )
@@ -842,7 +889,10 @@ class WorkspaceAccessService:
                 )
             except (PluginError, TypeError, ValueError) as error:
                 raise WorkspaceProtocolError(str(error)) from error
-            if existing is None:
+            if existing is None or (
+                existing.get("state") == "failed"
+                and not self._private_editor_creation_succeeded(existing)
+            ):
                 raise
             self._check_private_repository(existing, project_id, binding.repository_id)
             return {
@@ -862,18 +912,22 @@ class WorkspaceAccessService:
         }
 
     def open_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
-        """确保私有会话存在；只有其已停止时才为本人提交一次启动。"""
+        """按当前版本恢复本人的私有会话。"""
 
         ensured = self.ensure_private_editor(actor, project_id=project_id, repository_id=repository_id)
         workspace = ensured.get("workspace")
         if not isinstance(workspace, Mapping):
             raise WorkspaceProtocolError("private editor workspace result is invalid")
-        if workspace.get("state") not in {"stopped", "dormant"}:
+        if workspace.get("state") not in {"stopped", "dormant", "failed"}:
             return ensured
         workspace_id = workspace.get("id")
         version = workspace.get("version")
         if type(workspace_id) is not str or type(version) is not int or version < 1:
             raise WorkspaceProtocolError("private editor workspace state is invalid")
+        if workspace.get("state") == "failed" and not self._private_editor_creation_succeeded(
+            self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        ):
+            raise WorkspaceConflictError("workspace creation has not completed successfully")
         started = self._request(
             "start",
             actor,
@@ -902,11 +956,19 @@ class WorkspaceAccessService:
         disk_bytes: int,
         disk_inodes: int,
         reason: str,
+        environment_revision: str | None = None,
     ) -> dict[str, object]:
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
-        if role not in _ADMIN_ROLES:
+        if environment_revision:
+            current = self._repo().environment()
+            if not current or current.revision_id != environment_revision or current.resources.disk_bytes != disk_bytes:
+                raise WorkspaceConflictError("环境配置已更新")
+            self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        elif role not in _ADMIN_ROLES:
             raise WorkspaceForbidden("workspace resize requires project administration")
+        elif self._repo().environment() is not None:
+            raise WorkspaceConflictError("工作区磁盘配额由全局环境统一管理")
         if type(expected_version) is not int or expected_version < 1:
             raise WorkspaceValidationError("expected_version is invalid")
         if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
@@ -943,6 +1005,7 @@ class WorkspaceAccessService:
             )
         try:
             result, replayed = self._repo().resize(
+                environment_revision=environment_revision,
                 workspace_id=workspace_id,
                 project_id=project_id,
                 actor_user_id=actor.user_id,
@@ -1082,6 +1145,8 @@ class WorkspaceAccessService:
         workspace_id = _uuid(workspace_id, "workspace_id")
         if role not in _ADMIN_ROLES:
             raise WorkspaceForbidden("workspace policy update requires project administration")
+        if self._repo().environment() is not None:
+            raise WorkspaceConflictError("工作区运行策略由全局环境统一管理")
         if type(expected_version) is not int or expected_version < 1:
             raise WorkspaceValidationError("expected_version is invalid")
         if type(idempotency_key) is not str or not 8 <= len(idempotency_key) <= 128:
@@ -1160,7 +1225,10 @@ class WorkspaceAccessService:
     ) -> dict[str, object]:
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
-        self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        workspace = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        start_environment = None
+        storage_recovery = False
+        desired_disk_bytes = None
         if kind == "start" and self._storage_accounting is not None:
             try:
                 facts = self._storage_accounting.volume_facts(
@@ -1173,12 +1241,43 @@ class WorkspaceAccessService:
                 raise WorkspaceProtocolError(str(error)) from error
             if facts is None:
                 raise WorkspaceNotFound("workspace not found")
-            self._storage_accounting.assert_writable(
-                facts,
-                actor=actor.to_plugin_payload(),
-                allow_pristine=True,
-                allow_stale_volume_recheck=True,
-            )
+            environment = self._repo().environment()
+            if environment and workspace["state"] in {"stopped", "dormant", "failed"}:
+                start_environment = environment.revision_id
+                desired_disk_bytes = environment.resources.disk_bytes
+                old_capacity = workspace.get("volume_capacity_bytes") or facts.disk_bytes
+                # 降额前测量过期时先使用受限恢复会话复测原卷；未知数据不得直接复制/缩卷。
+                storage_recovery = (facts.logical_bytes >= desired_disk_bytes
+                    or facts.inodes >= facts.disk_inodes
+                    or (old_capacity > desired_disk_bytes and workspace["state"] == "failed")
+                    or (old_capacity > desired_disk_bytes and (facts.generation > 0 or workspace.get("last_started_at") is not None)
+                        and not usage_is_fresh(facts.measured_at, now=self._now())))
+                if (not storage_recovery and old_capacity != desired_disk_bytes
+                        and (workspace.get("last_started_at") is not None or facts.generation > 0)):
+                    placement = self._resolve_runtime_placement(workspace_id) if self._resolve_runtime_placement else None
+                    if (not isinstance(placement, Mapping) or placement.get("workspace_id") != workspace_id
+                            or placement.get("pool_id") != workspace["runtime_pool_id"]
+                            or placement.get("disk_hard_quota") is not True):
+                        if facts.status == "over_limit":
+                            storage_recovery = True  # 仍允许在原卷上清理，不宣称已扩容。
+                        else:
+                            raise WorkspaceConflictError("storage backend does not support an enforceable capacity change")
+                if not storage_recovery and facts.disk_bytes != desired_disk_bytes:
+                    self.resize_workspace(
+                        actor, project_id=project_id, workspace_id=workspace_id, expected_version=expected_version,
+                        idempotency_key=f"env-resize:{workspace_id}:{environment.revision_id}:{expected_version}",
+                        disk_bytes=desired_disk_bytes, disk_inodes=facts.disk_inodes,
+                        reason="应用全局工作区磁盘配额", environment_revision=environment.revision_id,
+                    )
+                    expected_version = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)["version"]
+                    facts = self._storage_accounting.volume_facts(workspace_id=workspace_id, project_id=project_id)
+                    if not facts or facts.disk_bytes != desired_disk_bytes:
+                        raise WorkspaceConflictError("磁盘配额尚未生效")
+            if not storage_recovery:
+                self._storage_accounting.assert_writable(
+                    facts, actor=actor.to_plugin_payload(), allow_pristine=True,
+                    allow_stale_volume_recheck=True,
+                )
         method = {
             "start": self._lifecycle_service().request_start,
             "stop": self._lifecycle_service().request_stop,
@@ -1193,6 +1292,9 @@ class WorkspaceAccessService:
                 operation_id=operation_id,
                 idempotency_key=idempotency_key,
                 allow_project_admin=role in _ADMIN_ROLES,
+                **({"environment_revision": start_environment,
+                    "desired_disk_bytes": desired_disk_bytes,
+                    "storage_recovery": storage_recovery} if kind == "start" and start_environment else {}),
             )
         except WorkspaceConflict as error:
             raise _lifecycle_error(error) from error

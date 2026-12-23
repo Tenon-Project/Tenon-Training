@@ -35,9 +35,14 @@ require_writable_directory "$runtime_dir" "SM_WORKSPACE_RUNTIME_DIR"
 # --extensions-dir replaces the default extension search path. Copy the pinned
 # language pack into the writable runtime directory on every first start so
 # --locale zh-cn can actually load its translations.
+language_pack_version="$(cat /opt/tenon/etc/zh-hans-version)"
+if ! printf '%s\n' "$language_pack_version" | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$'; then
+    echo "Invalid pinned Simplified Chinese language pack version" >&2
+    exit 78
+fi
 ensure_language_pack() {
-    language_pack_source=/usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-1.128.2026071013
-    language_pack_target="$extensions_dir/ms-ceintl.vscode-language-pack-zh-hans-1.128.2026071013"
+    language_pack_source="/usr/lib/code-server/lib/vscode/extensions/ms-ceintl.vscode-language-pack-zh-hans-${language_pack_version}"
+    language_pack_target="$extensions_dir/ms-ceintl.vscode-language-pack-zh-hans-${language_pack_version}"
     if [ ! -f "$language_pack_source/package.json" ]; then
         echo "Pinned Simplified Chinese language pack is missing from the image" >&2
         exit 78
@@ -137,6 +142,36 @@ export LD_PRELOAD=/usr/lib/libnss_wrapper.so
 export NSS_WRAPPER_PASSWD="$nss_dir/passwd"
 export NSS_WRAPPER_GROUP="$nss_dir/group"
 
+# Isolated previews use a fresh disposable volume and no project secrets.
+if [ "${SM_WORKSPACE_ENV_PREVIEW:-}" = "1" ]; then
+    export HOME="$workspace_home"
+    export SHELL=/bin/bash
+    export USER=coder
+    export LOGNAME=coder
+    export XDG_CONFIG_HOME="$config_dir/xdg"
+    export XDG_DATA_HOME="$workspace_home/.local/share"
+    export XDG_CACHE_HOME="$workspace_home/.cache"
+    export XDG_RUNTIME_DIR="$runtime_dir"
+    if [ -f /opt/tenon/environment/startup.sh ]; then
+        (cd "$workspace_dir" && python3 -I /opt/tenon/bin/run-startup.py) || {
+            echo "Preview startup script exited with status $?, continuing" >&2
+        }
+    fi
+    exec code-server \
+        --bind-addr 0.0.0.0:8080 \
+        --auth none \
+        --locale zh-cn \
+        --disable-telemetry \
+        --disable-update-check \
+        --force-disable-user-env \
+        --disable-extension tenon.tenon-workspace-control \
+        --config "$config_dir/config.yaml" \
+        --idle-timeout-seconds "$idle_timeout" \
+        --user-data-dir "$user_data_dir" \
+        --extensions-dir "$extensions_dir" \
+        "$workspace_dir"
+fi
+
 if [ "${capability_file#/}" = "$capability_file" ] || [ ! -f "$capability_file" ] || [ ! -r "$capability_file" ]; then
     echo "SM_WORKSPACE_CAPABILITY_FILE must be an absolute readable regular file" >&2
     exit 78
@@ -181,16 +216,23 @@ if (
     raise SystemExit("SM_WORKSPACE_GIT_AUTHOR_EMAIL is invalid")
 PY
 
-for git_secret in "$git_private_key_file" "$git_known_hosts_file"; do
-    if [ "${git_secret#/}" = "$git_secret" ] || [ ! -f "$git_secret" ] \
-        || [ ! -r "$git_secret" ] || [ -w "$git_secret" ]; then
-        echo "Workspace Git SSH files must be absolute readable read-only regular files" >&2
+if [ "${SM_WORKSPACE_GIT_SSH_BROKER:-}" = "1" ]; then
+    if [ ! -S "${SM_WORKSPACE_IPC_SOCKET:-/run/tenon/control.sock}" ]; then
+        echo "Workspace Git SSH broker is unavailable" >&2
         exit 78
     fi
-done
-if ! grep -Eq '^[^[:space:]]+ ssh-ed25519 [A-Za-z0-9+/=]+([[:space:]].*)?$' "$git_known_hosts_file"; then
-    echo "Workspace Git known_hosts must contain an Ed25519 host key" >&2
-    exit 78
+else
+    for git_secret in "$git_private_key_file" "$git_known_hosts_file"; do
+        if [ "${git_secret#/}" = "$git_secret" ] || [ ! -f "$git_secret" ] \
+            || [ ! -r "$git_secret" ] || [ -w "$git_secret" ]; then
+            echo "Workspace Git SSH files must be absolute readable read-only regular files" >&2
+            exit 78
+        fi
+    done
+    if ! grep -Eq '^[^[:space:]]+ ssh-ed25519 [A-Za-z0-9+/=]+([[:space:]].*)?$' "$git_known_hosts_file"; then
+        echo "Workspace Git known_hosts must contain an Ed25519 host key" >&2
+        exit 78
+    fi
 fi
 
 export HOME="$workspace_home"
@@ -219,6 +261,14 @@ if [ -e "$panel_ca_file" ]; then
 fi
 git config --global --unset-all credential.helper >/dev/null 2>&1 || true
 git config --global credential.interactive false
+if [ -n "${SM_WORKSPACE_GIT_HTTPS_REMOTE_URL:-}" ]; then
+    git config --global credential.useHttpPath true
+    git config --global credential.helper /opt/tenon/bin/workspace-git-https-credential
+    git config --global lfs.sshtransfer never
+    git config --global lfs.cachecredentials false
+    git config --global protocol.ext.allow never
+    git config --global protocol.file.allow never
+fi
 git config --global user.name "$git_author_name"
 git config --global user.email "$git_author_email"
 
@@ -238,8 +288,14 @@ ensure_language_pack
 # that switch, otherwise its generated translation bundle is discarded.
 python3 /opt/tenon/bin/workspace-configure-language-pack \
     "$user_data_dir" \
-    "$extensions_dir/ms-ceintl.vscode-language-pack-zh-hans-1.128.2026071013" \
+    "$extensions_dir/ms-ceintl.vscode-language-pack-zh-hans-${language_pack_version}" \
     /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control
+
+if [ -f /opt/tenon/environment/startup.sh ]; then
+    (cd "$workspace_dir" && python3 -I /opt/tenon/bin/run-startup.py) || {
+        echo "Workspace startup script exited with status $?, continuing" >&2
+    }
+fi
 
 exec code-server \
     --bind-addr 0.0.0.0:8080 \

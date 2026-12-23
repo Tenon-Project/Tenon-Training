@@ -87,13 +87,52 @@ afterEach(() => {
 })
 
 describe('WorkspacePrivateEditorEntry', () => {
+  it('creates an absent workspace without confirmation', async () => {
+    const { post } = mountEntry({ get: vi.fn(async () => ({ workspace: null })) })
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens the restricted recovery runtime without starting a normal editor', async () => {
+    const recovery = { ...runningWorkspace, storage_recovery_mode: true, storage_status: 'over_limit', desired_disk_bytes: 10, storage_logical_bytes: 20 }
+    const { wrapper, post } = mountEntry({ get: vi.fn(async () => ({ workspace: recovery })) })
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][0]).toMatch(/ide-ticket$/)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(recovery.id, ticket)
+    wrapper.unmount()
+  })
+
+  it('only exchanges a ticket for an already running editor', async () => {
+    const { post } = mountEntry({ get: vi.fn(async () => ({ workspace: runningWorkspace })) })
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][0]).toMatch(/ide-ticket$/)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits for runtime reconciliation before resuming a stale session', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn().mockResolvedValueOnce({ workspace: runningWorkspace })
+      .mockResolvedValue({ workspace: { ...runningWorkspace, state: 'failed' } })
+    const post = vi.fn().mockRejectedValueOnce({ response: { status: 500 } })
+      .mockResolvedValueOnce({ workspace: runningWorkspace }).mockResolvedValueOnce(ticket)
+    const { wrapper } = mountEntry({ get, post })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(3)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(runningWorkspace.id, ticket)
+    wrapper.unmount()
+  })
+
   it('passes the selected repository to reads, preparation and tickets', async () => {
     const repositoryId = '11111111-1111-4111-8111-111111111111'
     const { wrapper, get, post } = mountEntry({ repositoryId })
     await flushPromises()
     expect(get).toHaveBeenCalledWith(expect.stringContaining(`repository_id=${repositoryId}`), expect.anything())
-    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
-    await prepare!.trigger('click'); await flushPromises()
+    expect(wrapper.text()).not.toContain('准备编辑环境')
     expect(post).toHaveBeenCalledTimes(2)
     expect(post.mock.calls.every(call => call[1] && JSON.stringify(call[1]) === JSON.stringify({ repository_id: repositoryId }))).toBe(true)
   })
@@ -103,6 +142,16 @@ describe('WorkspacePrivateEditorEntry', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('仓库链接无效')
     expect(get).not.toHaveBeenCalled(); expect(post).not.toHaveBeenCalled()
+  })
+
+  it('shows the explicit safe reason when named storage cannot enforce the new capacity', async () => {
+    const get=vi.fn(async()=>({workspace:stoppedWorkspace}))
+    const post=vi.fn().mockRejectedValue({response:{status:409,data:{message:'storage backend does not support an enforceable capacity change'}}})
+    const {wrapper}=mountEntry({get,post})
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前节点的存储后端不支持安全调整容量，文件已保留')
+    expect(post).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
   })
 
   it('does not expose new backend diagnostics as user-facing copy', async () => {
@@ -119,9 +168,7 @@ describe('WorkspacePrivateEditorEntry', () => {
     await flushPromises()
 
     expect(get).toHaveBeenCalledWith(expect.stringMatching(/\/projects\/.*\/editor$/), expect.anything())
-    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
-    expect(prepare).toBeDefined()
-    await prepare!.trigger('click')
+    expect(wrapper.text()).not.toContain('准备编辑环境')
     await flushPromises()
 
     expect(post.mock.calls.map(([url]) => url)).toEqual([
@@ -142,7 +189,7 @@ describe('WorkspacePrivateEditorEntry', () => {
     expect(wrapper.text()).not.toContain('开始编辑')
   })
 
-  it('rejects a second rapid open request while a private session is being prepared', async () => {
+  it('does not expose another open button while a private session is being prepared', async () => {
     let resolveStart: ((value: { workspace: typeof runningWorkspace }) => void) | null = null
     const post = vi.fn((url: string) => {
       if (url.endsWith('/ide-ticket')) return Promise.resolve(ticket)
@@ -151,9 +198,9 @@ describe('WorkspacePrivateEditorEntry', () => {
     const { wrapper } = mountEntry({ post })
     await flushPromises()
 
-    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
-    await prepare!.trigger('click')
-    await prepare!.trigger('click')
+    expect(wrapper.text()).not.toContain('准备编辑环境')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
     expect(post).toHaveBeenCalledTimes(1)
 
     resolveStart?.({ workspace: runningWorkspace })
@@ -191,10 +238,9 @@ describe('WorkspacePrivateEditorEntry', () => {
     const { wrapper } = mountEntry({ get, post })
     await flushPromises()
     const editorCalls = () => post.mock.calls.filter(([url]) => !String(url).endsWith('/ide-ticket')).length
-    expect(editorCalls()).toBe(0)
 
-    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
-    await prepare!.trigger('click')
+
+    expect(wrapper.text()).not.toContain('准备编辑环境')
     await flushPromises()
     expect(editorCalls()).toBe(2) // 启动 A + 清理 A
     expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
@@ -224,8 +270,7 @@ describe('WorkspacePrivateEditorEntry', () => {
     const { wrapper } = mountEntry({ get, post })
     await flushPromises()
 
-    const prepare = wrapper.findAll('button').find(button => button.text().includes('准备编辑环境'))
-    await prepare!.trigger('click')
+    expect(wrapper.text()).not.toContain('准备编辑环境')
     await flushPromises()
     expect(editorPosts).toBe(1)
 

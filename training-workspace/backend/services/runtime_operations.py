@@ -243,6 +243,8 @@ class WorkspaceRuntimeOperationService:
         extension_artifact_is_verified: Callable[[str], bool] | None = None,
         require_code_access: Callable[[str, int], int] | None = None,
         require_code_policy: Callable[[str, int], None] | None = None,
+        resolve_runtime_placement: Callable[[str], object] | None = None,
+        choose_runtime_target: Callable[[dict[str, object]], object] | None = None,
     ) -> None:
         if type(repository) is not WorkspaceRuntimeOperationRepository:
             raise TypeError("repository must be WorkspaceRuntimeOperationRepository")
@@ -258,6 +260,8 @@ class WorkspaceRuntimeOperationService:
         self._image_rollout = image_rollout
         self._list_pools = list_runtime_pools
         self._resolve_lease = resolve_runtime_lease
+        self._resolve_placement = resolve_runtime_placement
+        self._choose_target = choose_runtime_target
         self._resolve_absence = resolve_runtime_absence
         self._prepare_runtime = prepare_runtime
         self._start_runtime = start_runtime
@@ -338,7 +342,9 @@ class WorkspaceRuntimeOperationService:
             raise WorkspaceConflictError('project code access is unavailable')
         access_version = self._require_code_access(workspace['project_id'], workspace['owner_user_id'])
         self._require_workspace_code_policy(workspace['id'], access_version)
-        if self._storage_accounting is not None:
+        recovery = (operation.get("request_json", {}).get("storage_recovery") is True
+                    and workspace.get("storage_recovery_mode") is True)
+        if self._storage_accounting is not None and not recovery:
             facts = self._storage_accounting.volume_facts(
                 workspace_id=workspace["id"],
                 project_id=workspace["project_id"],
@@ -369,14 +375,40 @@ class WorkspaceRuntimeOperationService:
         workspace, operation = self._facts(data)
         if workspace["state"] != "starting" or workspace["version"] < data["workspace_version"] + 1:
             raise WorkspaceConflictError("workspace start state differs")
-        self._image_rollout.resolve_for_start(workspace["id"])
-        workspace, operation = self._facts(data)
         pool = self._pool(
             workspace,
             require_available=not self._repository.has_resumable_start_binding(
                 workspace=workspace, operation=operation
             ),
         )
+        architecture = None
+        preferred_digest = None
+        if self._resolve_placement is not None:
+            placement = self._resolve_placement(workspace["id"])
+            if (not isinstance(placement, Mapping) or set(placement) != {"workspace_id", "pool_id", "architecture", "disk_hard_quota"}
+                    or placement["workspace_id"] != workspace["id"]
+                    or (placement["architecture"] is None) != (placement["pool_id"] is None)
+                    or placement["pool_id"] not in (None, workspace["runtime_pool_id"])):
+                raise WorkspaceProtocolError("Workspace Runtime placement differs")
+            if placement["disk_hard_quota"] is not None and type(placement["disk_hard_quota"]) is not bool:
+                raise WorkspaceProtocolError("Workspace Runtime storage capacity capability is invalid")
+            architecture = placement["architecture"]
+            if architecture is not None and architecture not in {"x86_64", "arm64", "loongarch64"}:
+                raise WorkspaceProtocolError("Workspace Runtime placement architecture is invalid")
+        if architecture is None and self._choose_target is not None:
+            available = self._image_rollout.start_candidates(workspace, operation, tuple(pool["architectures"]))
+            if available is not None:
+                chosen = self._choose_target({"pool_id": pool["id"], "storage_mode": pool["storage_mode"], **available})
+                if (not isinstance(chosen, Mapping) or set(chosen) != {"architecture", "image_digest"}
+                        or dict(chosen) not in available["candidates"]):
+                    raise WorkspaceConflictError("没有可用架构和足够资源的工作区节点")
+                architecture, preferred_digest = chosen["architecture"], chosen["image_digest"]
+        self._image_rollout.resolve_for_start(
+            workspace["id"], operation_id=operation["id"],
+            pool_architectures=tuple(pool["architectures"]), placement_architecture=architecture,
+            preferred_digest=preferred_digest,
+        )
+        workspace, operation = self._facts(data)
         spec = self._runtime_spec(workspace, pool, operation_id=operation['id'])
         request = {
             "pool_id": workspace["runtime_pool_id"],
@@ -388,11 +420,40 @@ class WorkspaceRuntimeOperationService:
         prepared = _binding_summary(
             self._prepare_runtime(dict(request)), workspace_id=workspace["id"], states={"acquiring", "active"}
         )
+        if operation.get("env_revision_id") and self._resolve_placement is not None:
+            actual = self._resolve_placement(workspace["id"])
+            if (not isinstance(actual, Mapping) or actual.get("architecture") != operation.get("arch")
+                    or actual.get("workspace_id") != workspace["id"] or actual.get("pool_id") != pool["id"]):
+                raise WorkspaceConflictError("实际工作区架构与固定环境版本不一致")
         self._assert_current_start(data, prepared)
         self._repository.sync_binding(
             workspace=workspace, operation=operation, pool=pool, summary=prepared, now=self._clock()
         )
         self._assert_current_start(data, prepared)
+        if not recovery:
+            self._issue_start_capabilities(workspace, operation, prepared)
+        started = _binding_summary(
+            self._start_runtime(dict(request)), workspace_id=workspace["id"], states={"active"}
+        )
+        if any(started[field] != prepared[field] for field in (
+            "lease_id", "fencing_epoch", "placement_id", "placement_version"
+        )):
+            raise WorkspaceProtocolError("started Runtime binding differs from preparation")
+        self._repository.sync_binding(
+            workspace=workspace, operation=operation, pool=pool, summary=started, now=self._clock()
+        )
+        self._assert_current_start(data, started)
+        if not recovery:
+            self._finalize_deploy_key_migration(workspace, operation)
+        workspace, operation = self._facts(data)
+        return self._lifecycle.complete_start(
+            operation_id=operation["id"], workspace_id=workspace["id"],
+            expected_version=workspace["version"], result={"runtime_ready": True},
+        )
+
+    def _issue_start_capabilities(self, workspace: Mapping[str, object], operation: Mapping[str, object],
+                                  prepared: Mapping[str, object]) -> None:
+        """正常 IDE 会话才签发 Git、训练和推理能力。"""
         capability = self._capabilities.issue(
             project_id=workspace["project_id"], workspace_id=workspace["id"],
             user_id=workspace["owner_user_id"],
@@ -420,23 +481,6 @@ class WorkspaceRuntimeOperationService:
             or inference_capability.get("fencing_epoch") != prepared["fencing_epoch"]
         ):
             raise WorkspaceProtocolError("workspace inference capability binding differs")
-        started = _binding_summary(
-            self._start_runtime(dict(request)), workspace_id=workspace["id"], states={"active"}
-        )
-        if any(started[field] != prepared[field] for field in (
-            "lease_id", "fencing_epoch", "placement_id", "placement_version"
-        )):
-            raise WorkspaceProtocolError("started Runtime binding differs from preparation")
-        self._repository.sync_binding(
-            workspace=workspace, operation=operation, pool=pool, summary=started, now=self._clock()
-        )
-        self._assert_current_start(data, started)
-        self._finalize_deploy_key_migration(workspace, operation)
-        workspace, operation = self._facts(data)
-        return self._lifecycle.complete_start(
-            operation_id=operation["id"], workspace_id=workspace["id"],
-            expected_version=workspace["version"], result={"runtime_ready": True},
-        )
 
     def _assert_current_start(self, data: dict[str, object], runtime: dict[str, object]) -> None:
         try:
@@ -504,6 +548,10 @@ class WorkspaceRuntimeOperationService:
         reason = str((operation.get("request_json") or {}).get("reason") or "user_requested")
         if reason == 'membership_changed':
             reason = 'security_update'
+        elif reason == 'storage_recovery_ready':
+            if not workspace.get("storage_recovery_mode"):
+                raise WorkspaceConflictError("storage recovery session is unavailable")
+            reason = 'user_requested'
         stopped = _stopped_binding_summary(
             self._stop_runtime({
                 "request_id": operation["id"],
@@ -743,10 +791,18 @@ class WorkspaceRuntimeOperationService:
 
     def _runtime_spec(self, workspace, pool: Mapping[str, object], *, operation_id: str) -> dict[str, object]:
         try:
-            facts = self._repository.runtime_spec_facts(workspace)
+            facts = self._repository.runtime_spec_facts(workspace, operation_id=operation_id)
         except (LookupError, PluginError, TypeError, ValueError) as error:
             raise WorkspaceConflictError(str(error)) from error
         template, reservation, git = facts["template"], facts["reservation"], facts["git"]
+        snapshot = facts.get("resource_snapshot", {})
+        recovery = snapshot.get("storage_recovery") is True
+        if snapshot and any(reservation.get(field) != snapshot.get(field) for field in (
+                ("cpu_millicores", "memory_bytes") if recovery else ("cpu_millicores", "memory_bytes", "disk_bytes"))):
+            raise WorkspaceConflictError("Workspace Runtime resources differ from the frozen environment")
+        _template(template, pool, built_digest=facts.get("built_digest"))
+        if recovery:
+            return self._storage_recovery_spec(workspace, pool, template, reservation, snapshot)
         if (
             reservation.get("released_at") is not None
             or not str(git.get("ssh_clone_url") or "")
@@ -756,7 +812,6 @@ class WorkspaceRuntimeOperationService:
             or not str(git.get("ssh_known_hosts_secret_ref") or "")
         ):
             raise WorkspaceConflictError("Workspace Runtime template, reservation or Git binding is unavailable")
-        _template(template, pool)
         defaults = dict(template["runtime_defaults_json"])
         # 出口白名单必须覆盖 panel 自己注入 spec 的 Git 远端
         # （SM_WORKSPACE_GIT_REMOTE_URL）。模板通常只声明 panel/回环端点；
@@ -764,10 +819,20 @@ class WorkspaceRuntimeOperationService:
         # 以「Git remote URL 无效」拒绝整个 start。远端取自已验证的 SCM
         # 绑定（deploy key active），并入不会把出口扩大到任何未受信端点。
         network = dict(defaults["network"])
-        remote = urlsplit(str(git["ssh_clone_url"]))
-        if remote.scheme == "ssh" and remote.hostname:
+        https_remote = str(git.get("https_clone_url") or "")
+        remotes = (str(git["ssh_clone_url"]), https_remote)
+        for remote_url in remotes:
+            remote = urlsplit(remote_url)
+            if remote.scheme not in {"ssh", "https"} or not remote.hostname:
+                continue
+            if remote.scheme == "https":
+                from .git_http_protocol import clone_target
+                try:
+                    clone_target(remote_url)
+                except ValueError as error:
+                    raise WorkspaceProtocolError("Workspace Git HTTPS remote is invalid") from error
             remote_host = remote.hostname.lower()
-            remote_port = remote.port or 22
+            remote_port = remote.port or (22 if remote.scheme == "ssh" else 443)
             hosts = list(network["allowed_hosts"])
             ports = list(network["allowed_ports"])
             if remote_host not in hosts:
@@ -818,6 +883,12 @@ class WorkspaceRuntimeOperationService:
                 f"user-{workspace['owner_user_id']}@users.noreply.localhost"
             ),
         }
+        if snapshot:
+            plugin_environment["SM_WORKSPACE_ENVIRONMENT_MANAGED"] = "1"
+        if https_remote.startswith("https://"):
+            plugin_environment["SM_WORKSPACE_GIT_HTTPS_REMOTE_URL"] = https_remote
+        if defaults.get("git_ssh_broker") is True:
+            plugin_environment["SM_WORKSPACE_GIT_SSH_BROKER"] = "1"
         if checkout_commit:
             if re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", checkout_commit, flags=re.IGNORECASE) is None:
                 raise WorkspaceConflictError("Workspace Git checkout commit is invalid")
@@ -860,18 +931,49 @@ class WorkspaceRuntimeOperationService:
                 "volume_ref": workspace["volume_ref"], "storage_mode": pool["storage_mode"],
                 "bytes_logical_limit": disk_max,
                 "inodes_logical_limit": inode_max,
-                "single_file_bytes": defaults["single_file_bytes"], "tmpfs_bytes": defaults["tmpfs_bytes"],
+                "single_file_bytes": min(defaults["single_file_bytes"], disk_max), "tmpfs_bytes": min(defaults["tmpfs_bytes"], disk_max),
                 "uid": defaults["uid"], "gid": defaults["gid"],
             },
             "io": dict(defaults["io"]), "network": network,
             "secret_files": secret_files,
             "environment": {
                 "SM_PANEL_PUBLIC_URL": panel_url,
-                "SM_RUNTIME_IDLE_TIMEOUT_SECONDS": str(workspace["idle_timeout_seconds"]),
+                "SM_RUNTIME_IDLE_TIMEOUT_SECONDS": str(snapshot.get("idle_timeout_seconds", workspace["idle_timeout_seconds"])),
             },
             "plugin_environment": plugin_environment,
             "container_port": defaults["container_port"],
             "base_path": "/",
+            "image_pull_policy": "if_not_present" if facts.get("built_digest") else defaults["image_pull_policy"],
+        }
+
+    @staticmethod
+    def _storage_recovery_spec(workspace: Mapping[str, object], pool: Mapping[str, object],
+                               template: Mapping[str, object], reservation: Mapping[str, object],
+                               snapshot: Mapping[str, object]) -> dict[str, object]:
+        """受限恢复使用原卷容量，无 Git 凭据、无外网且无普通 IDE 能力。"""
+        if reservation.get("released_at") is not None:
+            raise WorkspaceConflictError("workspace storage reservation is unavailable")
+        defaults = dict(template["runtime_defaults_json"])
+        memory = snapshot["memory_bytes"]
+        disk = snapshot["disk_bytes"]
+        target = snapshot["desired_disk_bytes"]
+        return {
+            "schema_version": 2, "workspace_id": workspace["id"], "owner_user_id": workspace["owner_user_id"],
+            "project_id": workspace["project_id"], "image_digest": template["image_digest"],
+            "resources": {"cpu_millicores": snapshot["cpu_millicores"], "cpu_weight": defaults["cpu_weight"],
+                          "memory_high_bytes": memory * defaults["memory_high_percent"] // 100,
+                          "memory_max_bytes": memory, "memory_swap_max_bytes": defaults["memory_swap_max_bytes"],
+                          "pids_max": defaults["pids_max"], "nofile_max": defaults["nofile_max"],
+                          "max_runtime_seconds": workspace["max_runtime_seconds"]},
+            "volume": {"volume_ref": workspace["volume_ref"], "storage_mode": pool["storage_mode"],
+                       "bytes_logical_limit": disk, "inodes_logical_limit": reservation["disk_inodes"],
+                       "single_file_bytes": min(defaults["single_file_bytes"], disk), "tmpfs_bytes": min(defaults["tmpfs_bytes"], disk),
+                       "uid": defaults["uid"], "gid": defaults["gid"]},
+            "io": dict(defaults["io"]), "network": {**defaults["network"], "dns_policy": "deny_all",
+                                                       "allowed_hosts": [], "allowed_ports": []},
+            "secret_files": [], "environment": {"SM_RUNTIME_IDLE_TIMEOUT_SECONDS": str(snapshot["idle_timeout_seconds"])},
+            "plugin_environment": {"SM_WORKSPACE_RECOVERY_LIMIT_BYTES": str(target)},
+            "container_port": defaults["container_port"], "base_path": "/",
             "image_pull_policy": defaults["image_pull_policy"],
         }
 
@@ -1133,14 +1235,16 @@ def _renewal_task(value: object) -> dict[str, object]:
     return result
 
 
-def _template(template: Mapping[str, object], pool: Mapping[str, object]) -> None:
+def _template(template: Mapping[str, object], pool: Mapping[str, object], *, built_digest: str | None = None) -> None:
     if template.get("rollout_state") not in {"canary", "active", "deprecated"}:
         raise WorkspaceConflictError("Workspace Runtime template is not startable")
     if template.get("vulnerability_state") != "clean":
         raise WorkspaceConflictError("Workspace Runtime template vulnerability state rejects start")
     if not _DIGEST.fullmatch(str(template.get("image_digest"))) or not _DIGEST.fullmatch(str(template.get("extension_digest"))):
         raise WorkspaceProtocolError("Workspace Runtime template digest is invalid")
-    if not str(template.get("sbom_ref") or "") or not str(template.get("signature_ref") or ""):
+    if built_digest is not None and built_digest != template["image_digest"]:
+        raise WorkspaceConflictError("工作区镜像与发布时的摘要不一致")
+    if not template.get("sbom_ref") or (built_digest is None and not template.get("signature_ref")):
         raise WorkspaceProtocolError("Workspace Runtime template provenance is incomplete")
     architectures = template.get("architectures_json")
     if type(architectures) is not list or not architectures or not set(architectures).intersection(pool["architectures"]):

@@ -129,6 +129,7 @@ def list_experiments(
     page_size: int = 50,
     sort_by: str = 'created_at',
     descending: bool = True,
+    include_running_jobs: bool = False,
     data=None,
 ) -> ExperimentPage:
     _require_actor(actor)
@@ -137,9 +138,19 @@ def list_experiments(
     if sort_by not in {'name', 'description', 'created_by_id', 'created_at'} or type(descending) is not bool:
         raise ValidationError('实验排序参数无效')
     try:
-        return ExperimentRepository(client).list_for_project(
+        repository = ExperimentRepository(client)
+        result = repository.list_for_project(
             str(project_id), page=int(page), page_size=int(page_size), sort_by=sort_by, descending=descending,
         )
+        if include_running_jobs:
+            counts = repository.running_job_counts_by_experiment(
+                str(project_id), tuple(row.id for row in result.records),
+            )
+            result = ExperimentPage(
+                records=result.records, total=result.total, page=result.page,
+                page_size=result.page_size, running_job_counts=counts,
+            )
+        return result
     except (TypeError, ValueError) as exc:
         raise ValidationError(str(exc)) from exc
 

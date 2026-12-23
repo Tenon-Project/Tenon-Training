@@ -77,13 +77,17 @@ def list_presets(request: HttpRequest, project_id) -> JsonResponse:
             max_length=80,
             allow_blank=True,
         )
-        archived_by_status = {
-            'all': None,
-            'available': False,
-            'archived': True,
+        status_filters = {
+            'all': (None, ''),
+            'available': (None, 'available'),
+            'archived': (True, ''),
+            'building': (None, 'building'),
+            'failed': (None, 'failed'),
+            'not_built': (None, 'not_built'),
         }
-        if status not in archived_by_status:
+        if status not in status_filters:
             raise ValidationError('status 不受支持')
+        archived, runtime_status = status_filters[status]
         result = envpreset_service.list_presets(
             actor,
             str(project_id),
@@ -91,13 +95,15 @@ def list_presets(request: HttpRequest, project_id) -> JsonResponse:
             page_size=page_size,
             search=search,
             framework=framework,
-            archived=archived_by_status[status],
+            archived=archived,
+            status=runtime_status,
             data=get_context().data,
         )
         payload = H.paginated_payload(
             [
                 _preset_row_to_response(
                     row, result.latest_versions, result.version_counts, result.job_counts,
+                    result.statuses,
                 )
                 for row in result.records
             ],
@@ -153,14 +159,16 @@ def _latest_spec_display(latest) -> dict[str, object]:
     }
 
 
-def _preset_row_to_response(row, latest_versions, version_counts, job_counts) -> dict:
+def _preset_row_to_response(row, latest_versions, version_counts, job_counts, statuses=None) -> dict:
     latest = (latest_versions or {}).get(str(row.id))
     display = _latest_spec_display(latest)
+    fallback_status = 'archived' if row.archived else 'available'
     return {
         'id': str(row.id),
         'project_id': str(row.project_id),
         'name': row.name,
         'archived': bool(row.archived),
+        'status': (statuses or {}).get(str(row.id), fallback_status),
         'kind': latest.kind if latest is not None else None,
         'latest_version': latest.version if latest is not None else None,
         'latest_version_at': (

@@ -230,3 +230,28 @@ def test_validate_remote_path_rejects_traversal():
     for value in ('', '/abs', 'a/../b', './a', 'a//b', 'a\\b'):
         with pytest.raises(ValidationError):
             dataset_sources.validate_remote_path(value)
+
+
+def test_huggingface_base_url_setting_override(monkeypatch):
+    """hf_endpoint_base 必须能切换 HF 基址（镜像部署）。"""
+    sink: list = []
+
+    monkeypatch.setattr('backend._get_plugin', lambda: SimpleNamespace(
+        get_setting=lambda key, default: {'hf_endpoint_base': 'https://hf-mirror.com'}.get(key, default)))
+    source = dataset_sources.build_source('hf', http=_http([], sink=sink))
+    assert source._base_url == 'https://hf-mirror.com'
+
+    source.list_files('org/dataset', 'main')
+    requested = sink[0]['url']
+    assert requested.startswith('https://hf-mirror.com/api/datasets/org/dataset/tree/')
+
+
+def test_huggingface_base_url_default_and_explicit():
+    """未配置镜像回落官方站；显式参数优先级最高。"""
+    default_source = dataset_sources.HuggingFaceSource(http=_http([]))
+    assert default_source._base_url == 'https://huggingface.co'
+
+    explicit = dataset_sources.HuggingFaceSource(
+        http=_http([]), base_url='https://custom.example',
+    )
+    assert explicit._base_url == 'https://custom.example'

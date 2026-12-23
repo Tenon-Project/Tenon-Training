@@ -20,5 +20,9 @@ export function isDeletable(workspace: Workspace) {
     || (workspace.state === 'failed' && workspace.desired_state === 'deleted')
 }
 export function canEditPolicy(workspace: Workspace) {
-  return !['expired', 'deleting', 'deleted'].includes(workspace.state)
+  return workspace.environment_managed !== true && !['expired', 'deleting', 'deleted'].includes(workspace.state)
+}
+
+export function canResizeWorkspace(workspace: Workspace) {
+  return workspace.environment_managed !== true && workspace.can_resize === true && isStartable(workspace)
 }

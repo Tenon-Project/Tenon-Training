@@ -14,6 +14,7 @@ RUNTIME_READ_PERMISSION = "runtime.read"
 RUNTIME_LEASE_READ_PERMISSION = "runtime.lease.read"
 RUNTIME_CONTROL_PERMISSION = "runtime.control"
 RUNTIME_RELEASE_VERIFY_PERMISSION = "runtime.release.verify"
+RUNTIME_IMAGE_ADMIT_PERMISSION = "runtime.image.admit"
 RUNTIME_VOLUME_MIGRATE_PERMISSION = "runtime.volume.migrate"
 RUNTIME_VOLUME_DELETE_PERMISSION = "runtime.volume.delete"
 RUNTIME_TICKET_ISSUE_PERMISSION = "runtime.ticket.issue"
@@ -30,6 +31,12 @@ RUNTIME_CONTROL_RENEW_OPERATION = "runtime.control.renew"
 RUNTIME_CONTROL_STOP_OPERATION = "runtime.control.stop"
 RUNTIME_CONTROL_STOP_NOTICE_OPERATION = "runtime.control.stop_notice"
 RUNTIME_RELEASE_VERIFY_OPERATION = "runtime.release.verify"
+RUNTIME_IMAGE_ADMIT_OPERATION = "runtime.image.admit"
+RUNTIME_IMAGE_CHECK_OPERATION = "runtime.image.check"
+RUNTIME_IMAGE_VERIFY_OPERATION = "runtime.image.verify"
+RUNTIME_IMAGE_REVOKE_OPERATION = "runtime.image.revoke"
+RUNTIME_PLACEMENT_RESOLVE_OPERATION = "runtime.placement.resolve"
+RUNTIME_PLACEMENT_CHOOSE_OPERATION = "runtime.placement.choose"
 RUNTIME_VOLUME_CREATE_RECOVERY_OPERATION = "runtime.volume.recovery.create"
 RUNTIME_VOLUME_MIGRATE_OPERATION = "runtime.volume.migrate"
 RUNTIME_VOLUME_RESTORE_OPERATION = "runtime.volume.recovery.restore"
@@ -64,6 +71,14 @@ class WorkspaceRuntimeHostCapabilities:
     def list_pools(self, actor_context: dict[str, object]):
         self._plugin._require_permission(RUNTIME_READ_PERMISSION)
         return self._call(RUNTIME_POOLS_LIST_OPERATION, actor_context)
+
+    def choose_runtime_target(self, request: dict[str, object]):
+        self._plugin._require_exact_permission(RUNTIME_CONTROL_PERMISSION)
+        return self._call(RUNTIME_PLACEMENT_CHOOSE_OPERATION, request)
+
+    def resolve_runtime_placement(self, workspace_id: str):
+        self._plugin._require_exact_permission(RUNTIME_LEASE_READ_PERMISSION)
+        return _workspace_result(self._call(RUNTIME_PLACEMENT_RESOLVE_OPERATION, workspace_id))
 
     def resolve_runtime_lease(self, workspace_id: str):
         self._plugin._require_exact_permission(RUNTIME_LEASE_READ_PERMISSION)
@@ -118,6 +133,22 @@ class WorkspaceRuntimeHostCapabilities:
         return _workspace_result(
             self._call(RUNTIME_CONTROL_STOP_NOTICE_OPERATION, _runtime_request(request))
         )
+
+    def admit_runtime_image(self, request: dict[str, object]):
+        self._plugin._require_exact_permission(RUNTIME_IMAGE_ADMIT_PERMISSION)
+        return self._call(RUNTIME_IMAGE_ADMIT_OPERATION, request)
+
+    def check_runtime_image(self, request: dict[str, object]):
+        self._plugin._require_exact_permission(RUNTIME_IMAGE_ADMIT_PERMISSION)
+        return self._call(RUNTIME_IMAGE_CHECK_OPERATION, request)
+
+    def verify_runtime_image(self, request: dict[str, object]):
+        self._plugin._require_exact_permission(RUNTIME_IMAGE_ADMIT_PERMISSION)
+        return self._call(RUNTIME_IMAGE_VERIFY_OPERATION, request)
+
+    def revoke_runtime_image(self, request: dict[str, object]):
+        self._plugin._require_exact_permission(RUNTIME_IMAGE_ADMIT_PERMISSION)
+        return self._call(RUNTIME_IMAGE_REVOKE_OPERATION, request)
 
     def verify_release(self, envelope: dict[str, object]):
         self._plugin._require_exact_permission(RUNTIME_RELEASE_VERIFY_PERMISSION)

@@ -69,6 +69,14 @@ def _isolate_workspace_models(request):
         return
     workspace_database = request.getfixturevalue("workspace_database")
     names = (
+        "WorkspaceEnvOutbox",
+        "WorkspaceEnvRequest",
+        "WorkspaceEnvPreview",
+        "WorkspaceEnvAttempt",
+        "WorkspaceEnvBuild",
+        "WorkspaceEnvTarget",
+        "WorkspaceEnvRevision",
+        "WorkspaceEnvHead",
         "WorkspaceStorageAccountingOutbox",
         "WorkspaceStorageGovernanceTask",
         "WorkspaceStorageUsage",

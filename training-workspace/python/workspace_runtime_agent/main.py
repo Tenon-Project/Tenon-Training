@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -29,9 +30,10 @@ from .ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
 from .broker_ipc import AgentBrokerIpcManager, BrokerIpcUnavailable
 from .managed_volume_backend import (
     DockerNamedVolumeManager,
+    LocalLoopVolumeHelper,
     PortableManagedVolumeBackend,
 )
-from .managed_volume_contracts import ManagedVolumeLayout
+from .managed_volume_contracts import ManagedVolumeLayout, ManagedVolumeRecord
 from .reconcile import AgentStartupReconciler
 from .runtime import (
     AgentRuntimePolicy,
@@ -54,6 +56,7 @@ from .tunnel import (
     AgentTunnelEndpoint,
 )
 from .volumes import WorkspaceVolumeController
+from .offline_volume_conversion import deployment_lock, assert_no_unfinished_conversion
 
 
 logger = logging.getLogger(__name__)
@@ -201,6 +204,8 @@ class AgentConfig:
     certificate_file: Path
     private_key_file: Path
     ready_file: Path
+    managed_image_repository: str = ""
+    volume_backend: str = "named"
 
 
 def _integer_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -293,10 +298,38 @@ def _secure_directory(path: Path) -> None:
     os.chmod(path, 0o700, follow_symlinks=False)
 
 
+def _install_storage_recovery_script(control_root: Path) -> Path:
+    """原子发布 Agent 自带恢复程序，不从工作区或构建镜像加载脚本。"""
+    _secure_directory(control_root)
+    source = Path(__file__).with_name("storage_recovery.py")
+    target = control_root / "storage-recovery.py"
+    if target.is_symlink():
+        raise ValueError("storage recovery script cannot be a symlink")
+    fd, temporary = tempfile.mkstemp(prefix="storage-recovery-", dir=control_root)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(source.read_bytes())
+            output.flush()
+            os.fchmod(output.fileno(), 0o444)
+            os.fsync(output.fileno())
+        os.replace(temporary, target)
+        directory = os.open(control_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return target
+
+
 def load_config() -> AgentConfig:
     mode = os.environ.get("WORKSPACE_RUNTIME_SECURITY_MODE", "")
     if mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
         raise ValueError("Workspace Runtime Agent security mode is invalid")
+    volume_backend = os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND", "named")
+    if volume_backend not in {"named", "loop_ext4"}:
+        raise ValueError("Workspace Runtime volume backend is invalid")
     agent_digest = _required("WORKSPACE_RUNTIME_AGENT_DIGEST")
     agent_image_reference = _required("WORKSPACE_RUNTIME_AGENT_IMAGE")
     if not agent_image_reference.endswith(f"@{agent_digest}"):
@@ -344,6 +377,8 @@ def load_config() -> AgentConfig:
             "/run/secrets/workspace_runtime_image_catalog",
             must_exist=True,
         ),
+        managed_image_repository=os.environ.get("WORKSPACE_RUNTIME_MANAGED_IMAGE_REPOSITORY", ""),
+        volume_backend=volume_backend,
         ca_file=_path_env(
             "WORKSPACE_RUNTIME_CA_FILE",
             "/run/secrets/workspace_runtime_ca",
@@ -486,19 +521,34 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         ipc_root,
     ):
         _secure_directory(directory)
-    require_security_capabilities(
-        config.security_mode,
-        probe_system(data_root=layout.data_root),
-    )
+    assert_no_unfinished_conversion(layout.control_root)
     config.ready_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     runtime_executable = _docker_executable()
     daemon_data_root = _docker_daemon_data_root(
         layout.data_root,
         runtime_executable,
     )
+    if config.volume_backend == "loop_ext4" and daemon_data_root != layout.data_root:
+        raise ValueError("Workspace Runtime loop volume requires one shared absolute host path")
+    # 旧命名卷不能仅靠修改配置变成 loop 镜像：缺少源镜像时停止部署，不创建空卷。
+    for state in layout.state_root.glob("*/volume.json"):
+        if state.is_symlink() or state.parent.is_symlink() or state.stat().st_size > 64 * 1024:
+            raise ValueError("Workspace Runtime volume backend state is invalid")
+        record = ManagedVolumeRecord.from_json(json.loads(state.read_text(encoding="utf-8")))
+        image_path = layout.image_path(record.volume_id)
+        exists = image_path.is_file() and not image_path.is_symlink()
+        if exists != (config.volume_backend == "loop_ext4"):
+            raise ValueError("Workspace Runtime storage backend change requires explicit data migration")
+    checks = (probe_system(data_root=layout.data_root, volume_backend="loop_ext4",
+                           daemon_data_root=daemon_data_root, agent_image=config.agent_image_reference)
+              if config.volume_backend == "loop_ext4" else probe_system(data_root=layout.data_root))
+    require_security_capabilities(config.security_mode, checks)
+    recovery_script = _install_storage_recovery_script(layout.control_root)
     policy = AgentRuntimePolicy(
         runtime_executable=runtime_executable,
         image_references=load_image_catalog(config.image_catalog_file),
+        managed_image_repository=config.managed_image_repository,
+        storage_recovery_script=str(daemon_data_root / "control" / recovery_script.name),
         network_name="sm-workspace",
         workspace_root=str(layout.mount_root),
         secret_root=str(secret_root),
@@ -582,15 +632,16 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         settlement_handler=forward_broker_settlement,
         clock_milliseconds=lambda: int(time.time() * 1000),
     )
+    managed_backend = PortableManagedVolumeBackend(
+        layout=layout,
+        helper=LocalLoopVolumeHelper(layout) if config.volume_backend == "loop_ext4" else None,
+        docker_volume_manager=(DockerNamedVolumeManager(docker_executable=policy.runtime_executable,
+                                                        scanner_image=config.agent_image_reference)
+                               if config.volume_backend == "named" else None),
+    )
     volume_controller = WorkspaceVolumeController(
         layout=layout,
-        managed_backend=PortableManagedVolumeBackend(
-            layout=layout,
-            docker_volume_manager=DockerNamedVolumeManager(
-                docker_executable=policy.runtime_executable,
-                scanner_image=config.agent_image_reference,
-            ),
-        ),
+        managed_backend=managed_backend,
         maximum_recovery_bytes=config.maximum_recovery_bytes,
     )
     state_store = AgentStateStore(state_database)
@@ -952,6 +1003,7 @@ def main() -> int:
     AgentRuntimePolicy(
         runtime_executable=runtime_executable,
         image_references=catalog,
+        managed_image_repository=config.managed_image_repository,
         network_name="sm-workspace",
         workspace_root=str(layout.mount_root),
         secret_root=str(layout.control_root / "secrets"),
@@ -966,7 +1018,8 @@ def main() -> int:
     )
     if arguments.check_config:
         return 0
-    asyncio.run(run(config))
+    with deployment_lock(layout.control_root):
+        asyncio.run(run(config))
     return 0
 
 

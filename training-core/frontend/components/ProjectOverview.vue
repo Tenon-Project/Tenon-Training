@@ -300,6 +300,7 @@ interface ProjectOverviewJob {
   name?: string | null
   entrypoint?: string | null
   experiment_id?: string | null
+  experiment_name?: string | null
   state?: string | null
   dataset_version_labels?: Array<string | null>
   env_preset_version_label?: string | null
@@ -358,7 +359,6 @@ const props = withDefaults(defineProps<{
   canOpenCode: boolean
   canManageProject: boolean
   canCreateExperiment?: boolean
-  canSubmitJob?: boolean
   loading?: boolean
 }>(), {
   experimentReadState: 'available',
@@ -372,7 +372,6 @@ const props = withDefaults(defineProps<{
   memberReadState: 'available',
   memberLoading: false,
   canCreateExperiment: false,
-  canSubmitJob: false,
   loading: false,
 })
 
@@ -381,7 +380,6 @@ const emit = defineEmits<{
   openJob: [id: string]
   openCode: []
   createExperiment: []
-  submitJob: []
   openTab: [tab: string]
   retryCode: []
   retryMembers: []
@@ -558,7 +556,11 @@ const latestJob = computed<ProjectOverviewJob | null>(() => (
 ))
 
 const latestJobExperimentName = computed(() => {
-  const experimentId = latestJob.value?.experiment_id
+  const latest = latestJob.value
+  if (!latest) return t('training_core.common.empty', '—')
+  const label = latest.experiment_name?.trim()
+  if (label) return label
+  const experimentId = latest.experiment_id
   if (!experimentId) return t('training_core.common.empty', '—')
   return props.experiments.find(item => item.id === experimentId)?.name
     || t('training_core.common.empty', '—')

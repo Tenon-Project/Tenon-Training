@@ -16,6 +16,7 @@ from ..exceptions import (
     WorkspaceForbidden,
     WorkspaceNotFound,
     WorkspaceProtocolError,
+    WorkspaceValidationError,
 )
 from ..repositories import WorkspaceImageRolloutRepository
 from .template_definition import validate_template_definition
@@ -35,6 +36,7 @@ _POOL_FIELDS = frozenset({
 _POOL_TARGET_KINDS = frozenset({"panel_local", "dedicated_hosts", "node_group", "fixed_node"})
 _POOL_STORAGE_MODES = frozenset({"node_local", "shared"})
 _CREATE_FIELDS = frozenset({"attestation"})
+_MAX_EXPLICIT_CANARY_WORKSPACES = 100
 _VERIFIED_REQUIRED_FIELDS = frozenset({
     "name", "version", "image_digest", "extension_digest", "architectures",
     "runtime_defaults", "config_schema_version", "volume_schema_version",
@@ -259,15 +261,34 @@ class WorkspaceImageRolloutService:
         canary_percent: int,
         rollback_target_id: str,
         block_reason: str,
+        workspace_ids: object = None,
     ) -> dict[str, object]:
         self._require_admin(actor)
         template_id = _uuid(template_id, "template_id")
         if target_state not in {"canary", "active", "blocked"}:
             raise WorkspaceConflictError("runtime template transition is unavailable")
-        if target_state == "canary":
+        selected_ids = None
+        eligible_pools = None
+        if workspace_ids is not None:
+            if (target_state != "canary" or type(canary_percent) is not int or canary_percent != 0
+                    or type(workspace_ids) is not list or not 1 <= len(workspace_ids) <= _MAX_EXPLICIT_CANARY_WORKSPACES):
+                raise WorkspaceValidationError("workspace_ids requires a targeted canary with canary_percent zero")
+            try:
+                selected_ids = tuple(_uuid(item, "workspace_id") for item in workspace_ids)
+            except WorkspaceProtocolError as error:
+                raise WorkspaceValidationError("workspace_ids must contain canonical workspace UUIDs") from error
+            if len(set(selected_ids)) != len(selected_ids):
+                raise WorkspaceValidationError("workspace_ids contains duplicate workspace IDs")
+            pools = self.list_runtime_pool_catalog(actor)["items"]
+            eligible_pools = {
+                pool["id"]: tuple(pool["architectures"])
+                for pool in pools
+                if pool["available"] and not pool["draining"]
+            }
+        elif target_state == "canary":
             if type(canary_percent) is not int or not 1 <= canary_percent <= 100:
                 raise WorkspaceProtocolError("canary_percent must be between 1 and 100")
-        elif canary_percent != 0:
+        elif type(canary_percent) is not int or canary_percent != 0:
             raise WorkspaceProtocolError("non-canary transition requires canary_percent zero")
         reason = str(block_reason or "").strip()
         if target_state == "blocked":
@@ -290,16 +311,35 @@ class WorkspaceImageRolloutService:
                 block_reason=reason,
                 now=_utc_aware(current),
                 canary_selected=self._canary_selected,
+                workspace_ids=selected_ids,
+                eligible_pools=eligible_pools,
             )
         except TypeError as error:
             raise WorkspaceProtocolError(str(error)) from error
         except (LookupError, PluginError, ValueError) as error:
             raise WorkspaceConflictError(str(error)) from error
 
-    def resolve_for_start(self, workspace_id: str) -> dict[str, object]:
+    def resolve_for_start(
+        self, workspace_id: str, *, operation_id: str | None = None,
+        pool_architectures: tuple[str, ...] = (), placement_architecture: str | None = None,
+        preferred_digest: str | None = None,
+    ) -> dict[str, object]:
+        """固定当前启动操作对应的环境版本和实际架构。"""
         workspace_id = _uuid(workspace_id, "workspace_id")
         try:
-            return self._repo().resolve_for_start(workspace_id)
+            return self._repo().resolve_for_start(
+                workspace_id, operation_id=operation_id,
+                pool_architectures=pool_architectures, placement_architecture=placement_architecture,
+                preferred_digest=preferred_digest,
+            )
+        except (LookupError, PluginError, TypeError, ValueError) as error:
+            raise WorkspaceConflictError(str(error)) from error
+
+    def start_candidates(self, workspace: Mapping[str, object], operation: Mapping[str, object],
+                         pool_architectures: tuple[str, ...]) -> dict[str, object] | None:
+        """读取已验证的启动候选，不在事务内调用外部调度。"""
+        try:
+            return self._repo().start_candidates(workspace, operation, pool_architectures)
         except (LookupError, PluginError, TypeError, ValueError) as error:
             raise WorkspaceConflictError(str(error)) from error
 

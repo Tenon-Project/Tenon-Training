@@ -513,7 +513,6 @@
         "owner": "所有者",
         "actions": {
           "editCode": "コードを編集",
-          "submitJob": "トレーニングジョブを送信",
           "projectSettings": "プロジェクト設定"
         },
         "members": "メンバー",
@@ -575,12 +574,14 @@
       "experiments": {
         "title": "実験",
         "empty": "実験はまだありません",
+        "runningCount": "実行中 {count}",
         "actions": {
           "create": "新規実験",
           "createFirst": "最初の実験を作成"
         },
         "headers": {
           "name": "名前",
+          "running": "実行状況",
           "description": "説明",
           "createdBy": "作成者",
           "createdAt": "作成日時"
@@ -593,8 +594,12 @@
         "title": "学習ジョブ",
         "empty": "トレーニングジョブはまだありません",
         "fallbackName": "名称未設定のトレーニングジョブ",
+        "actions": {
+          "locateExperiment": "実験を特定"
+        },
         "headers": {
           "name": "ジョブ",
+          "experiment": "実験",
           "state": "ステータス",
           "createdAt": "作成日時",
           "updatedAt": "更新日時"
@@ -2047,7 +2052,8 @@
         "deleteFailed": "削除リクエストの送信に失敗しました。再試行してください。",
         "indexDelayed": "ファイルインデックスの作成がまだ完了していません。更新して状態を確認してください。",
         "imported": "インポートが完了しました（合計 {count} ファイル）",
-        "importStarted": "インポートタスクを送信しました。ダウンロード完了後に一覧に表示されます（合計 {count} ファイル）"
+        "importStarted": "インポートタスクを送信しました。ダウンロード完了後に一覧に表示されます（合計 {count} ファイル）",
+        "externalImportStarted": "インポートを送信しました。完了後に一覧に表示されます"
       },
       "import": {
         "title": "外部ソースからデータセットをインポート",
@@ -2055,7 +2061,8 @@
         "running": "インポート中です。このページを開いたままにしてください…",
         "providers": {
           "hf": "Hugging Face",
-          "modelscope": "ModelScope"
+          "modelscope": "ModelScope",
+          "cvat": "CVAT"
         },
         "fields": {
           "repoId": "リモートリポジトリ",
@@ -2575,7 +2582,10 @@
       },
       "status": {
         "archived": "アーカイブ済み",
-        "available": "利用可能"
+        "available": "利用可能",
+        "building": "ビルド中",
+        "failed": "ビルド失敗",
+        "notBuilt": "未ビルド"
       },
       "filters": {
         "searchLabel": "環境プリセットを検索",
@@ -2586,6 +2596,9 @@
         "status": {
           "all": "すべての状態",
           "available": "利用可能",
+          "building": "ビルド中",
+          "failed": "ビルド失敗",
+          "notBuilt": "未ビルド",
           "archived": "アーカイブ済み"
         },
         "mobileTitle": "環境プリセットを絞り込み"
@@ -2603,7 +2616,8 @@
       },
       "errors": {
         "load": "環境プリセットの読み込みに失敗しました。しばらくしてから再試行してください。",
-        "linkUnavailable": "リンク先の環境プリセットはこのプロジェクトで検証できませんでした。一覧からプリセットを選択してください。"
+        "linkUnavailable": "リンク先の環境プリセットはこのプロジェクトで検証できませんでした。一覧からプリセットを選択してください。",
+        "prefillFailed": "最新バージョンの設定を読み込めませんでした。更新してから再試行してください。"
       },
       "confirm": {
         "delete": "環境プリセット \"{name}\" の削除には承認が必要です。リクエストを送信しますか？"

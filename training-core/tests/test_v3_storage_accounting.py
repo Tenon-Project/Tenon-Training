@@ -334,8 +334,10 @@ def test_storage_generation_conflict_stale_and_incomplete_fail_closed() -> None:
 
 
 def test_storage_quota_exact_limit_allowed_but_next_reservation_rejected() -> None:
-    from backend.exceptions import Conflict
+    from backend.exceptions import InsufficientUserQuota
     from backend.repositories.storage_accounting import GIB, StorageAccountingRepository
+    from backend.services.plugin_api_errors import call_storage_plugin_api
+    from src.plugin_sdk.errors import PluginQuotaError
 
     host = _host()
     project_id, workspace_id = _facts(host, storage_gb="1")
@@ -344,8 +346,13 @@ def test_storage_quota_exact_limit_allowed_but_next_reservation_rejected() -> No
     repository.reserve(first_identity, _amount(GIB), idempotency_key="reserve-exact-limit")
     assert repository.summary(first_identity)["user_scope"]["quota_state"] == "over_limit"
     second_identity = _identity(project_id, str(host.gateway.next_uuid("workspace-second")))
-    with pytest.raises(Conflict, match="额度不足"):
+    with pytest.raises(InsufficientUserQuota) as rejected:
         repository.reserve(second_identity, _amount(1), idempotency_key="reserve-over-limit")
+    assert rejected.value.requested == 1 and rejected.value.remaining == 0
+    with pytest.raises(PluginQuotaError, match="training storage reserve exceeds quota"):
+        call_storage_plugin_api("reserve", lambda: repository.reserve(
+            second_identity, _amount(1), idempotency_key="reserve-over-limit-api",
+        ))
 
 
 def test_project_status_recomputes_quota_state_after_pool_limit_decreases() -> None:

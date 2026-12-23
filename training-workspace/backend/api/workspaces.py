@@ -20,21 +20,8 @@ from ..services.ide_public_endpoint import workspace_ide_public_endpoint
 from . import _helpers as H
 
 
-_CREATE_FIELDS = {
-    "name",
-    "runtime_pool_id",
-    "runtime_template_version_id",
-    "resource_class",
-    "repository_name",
-    "idempotency_key",
-    "cpu_millicores",
-    "memory_bytes",
-    "disk_bytes",
-    "idle_timeout_seconds",
-}
-_CREATE_REQUIRED_FIELDS = _CREATE_FIELDS - {
-    "runtime_pool_id", "idle_timeout_seconds",
-}
+_CREATE_FIELDS = {"name", "runtime_pool_id", "repository_name", "idempotency_key"}
+_CREATE_REQUIRED_FIELDS = _CREATE_FIELDS - {"runtime_pool_id"}
 _OPERATION_FIELDS = {"expected_version", "operation_id", "idempotency_key"}
 _RESIZE_FIELDS = {
     "expected_version",
@@ -142,7 +129,7 @@ def create_workspace(request: HttpRequest, project_id) -> JsonResponse:
             allowed=_CREATE_FIELDS,
             required=_CREATE_REQUIRED_FIELDS,
         )
-        result = H.access_service().create_workspace(
+        result = H.access_service().create_configured_workspace(
             actor,
             project_id=str(project_id),
             value=body,

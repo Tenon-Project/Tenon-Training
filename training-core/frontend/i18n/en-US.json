@@ -513,7 +513,6 @@
         "owner": "Owner",
         "actions": {
           "editCode": "Edit Code",
-          "submitJob": "Submit training job",
           "projectSettings": "Project settings"
         },
         "members": "Members",
@@ -575,12 +574,14 @@
       "experiments": {
         "title": "Experiments",
         "empty": "No experiments yet",
+        "runningCount": "{count} running",
         "actions": {
           "create": "Create Experiment",
           "createFirst": "Create First Experiment"
         },
         "headers": {
           "name": "Name",
+          "running": "Running Status",
           "description": "Description",
           "createdBy": "Created By",
           "createdAt": "Created"
@@ -593,8 +594,12 @@
         "title": "Training Jobs",
         "empty": "No training jobs yet",
         "fallbackName": "Unnamed training job",
+        "actions": {
+          "locateExperiment": "Locate experiment"
+        },
         "headers": {
           "name": "Job",
+          "experiment": "Experiment",
           "state": "State",
           "createdAt": "Created",
           "updatedAt": "Updated"
@@ -2047,7 +2052,8 @@
         "deleteFailed": "Failed to submit the delete request. Try again.",
         "indexDelayed": "File indexing is still pending. Refresh to check the status.",
         "imported": "Import finished with {count} files",
-        "importStarted": "Import task submitted; the dataset appears once the download finishes ({count} files)"
+        "importStarted": "Import task submitted; the dataset appears once the download finishes ({count} files)",
+        "externalImportStarted": "Import submitted; the dataset appears once it finishes"
       },
       "import": {
         "title": "Import dataset from external source",
@@ -2055,7 +2061,8 @@
         "running": "Importing. Keep this page open…",
         "providers": {
           "hf": "Hugging Face",
-          "modelscope": "ModelScope"
+          "modelscope": "ModelScope",
+          "cvat": "CVAT"
         },
         "fields": {
           "repoId": "Remote repository",
@@ -2575,7 +2582,10 @@
       },
       "status": {
         "archived": "Archived",
-        "available": "Available"
+        "available": "Available",
+        "building": "Building",
+        "failed": "Build Failed",
+        "notBuilt": "Not Built"
       },
       "filters": {
         "searchLabel": "Search environment presets",
@@ -2586,6 +2596,9 @@
         "status": {
           "all": "All statuses",
           "available": "Available",
+          "building": "Building",
+          "failed": "Build Failed",
+          "notBuilt": "Not Built",
           "archived": "Archived"
         },
         "mobileTitle": "Filter environment presets"
@@ -2603,7 +2616,8 @@
       },
       "errors": {
         "load": "Failed to load environment presets. Try again later.",
-        "linkUnavailable": "The linked environment preset could not be verified in this project. Select a preset from the list."
+        "linkUnavailable": "The linked environment preset could not be verified in this project. Select a preset from the list.",
+        "prefillFailed": "Could not read the latest version configuration. Refresh and try again."
       },
       "confirm": {
         "delete": "Deleting environment preset \"{name}\" requires approval. Submit the request?"

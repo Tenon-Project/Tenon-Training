@@ -76,10 +76,34 @@ def test_dynamic_base_catalog_remains_operator_owned(tmp_path):
         protocol.validate_settings(cfg)
 
 
+def test_offline_wheelhouse_exact_inventory_and_digest(tmp_path):
+    source = tmp_path / "approved"
+    source.mkdir()
+    name = "six-1.17.0-py2.py3-none-any.whl"
+    data = b"test wheel bytes"
+    (source / name).write_bytes(data)
+    cfg = settings(tmp_path)
+    cfg.update(build_network="none", pip_wheelhouse=str(source), pip_wheelhouse_hashes={name: protocol.sha(data)})
+    protocol.validate_settings(cfg)
+    context = tmp_path / "context"
+    context.mkdir()
+    service.copy_wheelhouse(cfg, context)
+    assert (context / "wheels" / name).read_bytes() == data
+    changed = tmp_path / "changed"; changed.mkdir()
+    (source / name).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        service.copy_wheelhouse(cfg, changed)
+    linked = tmp_path / "linked"; linked.mkdir()
+    (source / name).unlink(); (source / name).symlink_to(context / "wheels" / name)
+    with pytest.raises((OSError, ValueError)):
+        service.copy_wheelhouse(cfg, linked)
+
+
 def test_manual_base_resolution_pins_the_operator_repository_before_build(monkeypatch, tmp_path):
     folder = tmp_path / (str(uuid4()) + ":arm64:1")
     folder.mkdir()
     cfg = settings(tmp_path)
+    cfg["build_network"] = "none"
     cfg["bases"]["arm64"] = {}
     cfg["base_repositories"] = {"arm64": "registry.test/curated/base"}
     service.store(folder / "input.json", {"request": request(), "base": None})
@@ -111,6 +135,7 @@ def test_builder_records_actual_digest_and_scan_evidence(monkeypatch, tmp_path, 
     folder = tmp_path / (str(uuid4()) + ":arm64:1")
     folder.mkdir()
     cfg = settings(tmp_path)
+    cfg["build_network"] = "none"
     raw, digest = manifest()
     cfg["bases"]["arm64"]["4.150.0"] = "registry.test/workspace/base@" + digest
     service.store(folder / "input.json", {"request": request(), "base": cfg["bases"]["arm64"]["4.150.0"]})
@@ -118,6 +143,7 @@ def test_builder_records_actual_digest_and_scan_evidence(monkeypatch, tmp_path, 
 
     def fake_build(*args, **kwargs):
         assert "--push" in args and "--platform" in args and "linux/arm64" in args
+        assert args[args.index("--network") + 1] == "none"
         metadata = Path(args[args.index("--metadata-file") + 1])
         metadata.write_text(json.dumps({"containerimage.digest": digest}))
         kwargs["log"]("BuildKit #2 DONE 0.3s")

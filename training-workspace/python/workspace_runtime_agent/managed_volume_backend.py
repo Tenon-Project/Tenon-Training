@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import fcntl
+import errno
+import hashlib
 import json
 import os
 import re
@@ -682,33 +684,107 @@ def _remove_owned_mount_directory(path: Path) -> None:
     _fsync_directory(path.parent)
 
 
-def _tree_usage(root: Path, *, maximum_bytes: int, maximum_inodes: int) -> tuple[int, int]:
+def _tree_inventory(root: Path, *, maximum_bytes: int, maximum_inodes: int,
+                    manifest: bool) -> tuple[ManagedVolumeMeasurement, dict[str, tuple[object, ...]]]:
+    """测量唯一 inode，必要时生成文件内容和元数据清单，不跟随链接。"""
     if not root.is_dir() or root.is_symlink():
         raise ManagedVolumeBackendError("managed volume copy root is invalid")
-    total_bytes = 0
-    total_inodes = 1
-    for current, directories, filenames in os.walk(root, followlinks=False):
-        current_path = Path(current)
-        for name in directories:
-            path = current_path / name
-            metadata = path.lstat()
-            if not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
-                raise ManagedVolumeBackendError(
-                    "managed volume copy rejects special entries"
-                )
-            total_inodes += 1
-        for name in filenames:
-            path = current_path / name
-            metadata = path.lstat()
-            if not stat.S_ISREG(metadata.st_mode):
-                raise ManagedVolumeBackendError(
-                    "managed volume copy rejects special entries"
-                )
-            total_bytes += metadata.st_size
-            total_inodes += 1
-        if total_bytes > maximum_bytes or total_inodes > maximum_inodes:
+    device = root.stat().st_dev
+    total_bytes = physical = 0
+    seen: dict[tuple[int, int], str] = {}
+    inventory: dict[str, tuple[object, ...]] = {}
+    stack = [root]
+    while stack:
+        path = stack.pop()
+        metadata = path.lstat()
+        if metadata.st_dev != device:
+            raise ManagedVolumeBackendError("managed volume copy crosses a mount boundary")
+        relative = path.relative_to(root).as_posix()
+        key = (metadata.st_dev, metadata.st_ino)
+        first = seen.get(key)
+        if first is None:
+            seen[key] = relative
+            physical += metadata.st_blocks * 512
+            if stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
+                total_bytes += metadata.st_size
+        if total_bytes > maximum_bytes or len(seen) > maximum_inodes:
             raise ManagedVolumeBackendError("managed volume copy exceeds target limits")
-    return total_bytes, total_inodes
+        metadata_fields = (stat.S_IMODE(metadata.st_mode), metadata.st_uid, metadata.st_gid, metadata.st_mtime_ns)
+        if stat.S_ISDIR(metadata.st_mode):
+            value = ("directory", *metadata_fields)
+            stack.extend(sorted(path.iterdir(), reverse=True))
+        elif stat.S_ISLNK(metadata.st_mode):
+            value = ("symlink", *metadata_fields, os.readlink(path))
+        elif stat.S_ISREG(metadata.st_mode):
+            if first is not None:
+                value = ("hardlink", *metadata_fields, first)
+            elif manifest:
+                fd = os.open(path, os.O_RDONLY | _OPEN_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    checked = os.fstat(stream.fileno())
+                    if (checked.st_dev, checked.st_ino) != key or not stat.S_ISREG(checked.st_mode):
+                        raise ManagedVolumeBackendError("managed volume file changed during verification")
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                value = ("file", *metadata_fields, metadata.st_size, digest)
+            else:
+                value = ()
+        elif not manifest and (stat.S_ISFIFO(metadata.st_mode) or stat.S_ISSOCK(metadata.st_mode)):
+            value = ()
+        else:
+            raise ManagedVolumeBackendError("managed volume copy rejects special entries")
+        if manifest:
+            inventory[relative] = value
+    return ManagedVolumeMeasurement(total_bytes, physical, len(seen)), inventory
+
+
+def _measure_live_loop_tree(root: Path) -> ManagedVolumeMeasurement:
+    """运行中用量测量按固定目录 fd 遍历，拒绝链接替换竞态和跨挂载。"""
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    device = os.fstat(root_fd).st_dev
+    seen: set[tuple[int, int]] = set()
+    logical = physical = 0
+
+    def visit(meta: os.stat_result) -> bool:
+        nonlocal logical, physical
+        if meta.st_dev != device:
+            raise ManagedVolumeBackendError("live volume scan crosses a mount boundary")
+        identity = (meta.st_dev, meta.st_ino)
+        if identity in seen:
+            return False
+        seen.add(identity)
+        if len(seen) > 1_000_000:
+            raise ManagedVolumeBackendError("live volume scan exceeds safe inode bound")
+        physical += meta.st_blocks * 512
+        if stat.S_ISREG(meta.st_mode) or stat.S_ISLNK(meta.st_mode):
+            logical += meta.st_size
+        elif not (stat.S_ISDIR(meta.st_mode) or stat.S_ISFIFO(meta.st_mode) or stat.S_ISSOCK(meta.st_mode)):
+            raise ManagedVolumeBackendError("live volume scan rejects special entries")
+        return True
+
+    def directory(fd: int, depth: int) -> None:
+        if depth > 64:
+            raise ManagedVolumeBackendError("live volume scan exceeds path depth bound")
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                meta = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                if visit(meta) and stat.S_ISDIR(meta.st_mode):
+                    child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        actual = os.fstat(child)
+                        if (actual.st_dev, actual.st_ino) != (meta.st_dev, meta.st_ino):
+                            raise ManagedVolumeBackendError("live volume directory changed during scan")
+                        directory(child, depth + 1)
+                    finally:
+                        os.close(child)
+
+    try:
+        visit(os.fstat(root_fd))
+        directory(root_fd, 0)
+        return ManagedVolumeMeasurement(logical, physical, len(seen))
+    except OSError as error:
+        raise ManagedVolumeBackendError("live volume scan changed during measurement") from error
+    finally:
+        os.close(root_fd)
 
 
 def _copy_managed_tree(
@@ -716,7 +792,7 @@ def _copy_managed_tree(
     target: Path,
     *,
     geometry: ManagedVolumeGeometry,
-) -> None:
+) -> str:
     existing = tuple(target.iterdir())
     if existing:
         if (
@@ -727,25 +803,52 @@ def _copy_managed_tree(
         ):
             raise ManagedVolumeBackendError("managed volume replacement is not empty")
         shutil.rmtree(existing[0])
-    expected = _tree_usage(
+    _expected_usage, expected = _tree_inventory(
         source,
         maximum_bytes=geometry.bytes_logical_limit,
         maximum_inodes=geometry.inodes_logical_limit,
+        manifest=True,
     )
+    links: dict[tuple[int, int], Path] = {}
+
+    def copy_entry(old: Path, new: Path) -> None:
+        metadata = old.lstat()
+        if stat.S_ISDIR(metadata.st_mode):
+            new.mkdir(exist_ok=True)
+            for child in sorted(old.iterdir()):
+                copy_entry(child, new / child.name)
+        elif stat.S_ISLNK(metadata.st_mode):
+            new.symlink_to(os.readlink(old))
+        elif stat.S_ISREG(metadata.st_mode):
+            key = (metadata.st_dev, metadata.st_ino)
+            if key in links:
+                os.link(links[key], new, follow_symlinks=False)
+            else:
+                shutil.copyfile(old, new, follow_symlinks=False)
+                links[key] = new
+        else:
+            raise ManagedVolumeBackendError("managed volume copy rejects special entries")
+        if (new.lstat().st_uid, new.lstat().st_gid) != (metadata.st_uid, metadata.st_gid):
+            os.chown(new, metadata.st_uid, metadata.st_gid, follow_symlinks=False)
+        shutil.copystat(old, new, follow_symlinks=False)
+
     try:
-        shutil.copytree(source, target, symlinks=False, dirs_exist_ok=True)
+        copy_entry(source, target)
     except (OSError, shutil.Error) as error:
         raise ManagedVolumeBackendError("managed volume copy failed") from error
-    actual = _tree_usage(
+    _actual_usage, actual = _tree_inventory(
         target,
         maximum_bytes=geometry.bytes_logical_limit,
         maximum_inodes=geometry.inodes_logical_limit,
+        manifest=True,
     )
     if actual != expected:
         raise ManagedVolumeBackendError("managed volume copy differs")
     for current, _directories, filenames in os.walk(target, topdown=False):
         current_path = Path(current)
         for name in filenames:
+            if (current_path / name).is_symlink():
+                continue
             descriptor = os.open(
                 current_path / name,
                 os.O_RDONLY | _OPEN_NOFOLLOW,
@@ -755,6 +858,8 @@ def _copy_managed_tree(
             finally:
                 os.close(descriptor)
         _fsync_directory(current_path)
+    return hashlib.sha256(json.dumps(expected, sort_keys=True, ensure_ascii=True,
+                                    separators=(",", ":")).encode()).hexdigest()
 
 
 class DockerManagedVolumeHelper:
@@ -843,6 +948,73 @@ class DockerManagedVolumeHelper:
             return parsed
         finally:
             _remove_owned_maintenance_directory(directory)
+
+
+class LocalLoopVolumeHelper:
+    """在显式受信 Linux Agent 的挂载命名空间执行固定 ext4 操作。"""
+
+    def __init__(self, layout: ManagedVolumeLayout) -> None:
+        self._layout = layout
+
+    def run(self, request: ManagedVolumeHelperRequest) -> ManagedVolumeHelperResult:
+        from .volume_helper import (
+            ManagedVolumeHelperError, PhysicalImageAllocator, SubprocessHelperCommandRunner,
+            _default_syncfs, execute_helper,
+        )
+        if request.data_root != str(self._layout.data_root):
+            raise ManagedVolumeBackendError("managed loop volume helper root differs")
+        try:
+            return execute_helper(request, commands=SubprocessHelperCommandRunner(),
+                                  allocator=PhysicalImageAllocator(), syncfs=_default_syncfs)
+        except (ManagedVolumeHelperError, OSError) as error:
+            raise ManagedVolumeBackendError(str(error)) from error
+
+
+def verify_loop_backend(*, data_root: Path, daemon_data_root: Path, docker_executable: str,
+                        agent_image: str) -> None:
+    """用一次独立临时卷核验真实容量、inode 和 Docker 挂载可见性。"""
+    if _IMAGE_REFERENCE.fullmatch(agent_image) is None:
+        raise ManagedVolumeBackendError("loop quota probe requires an immutable Agent image")
+    _secure_directory(data_root)
+    with tempfile.TemporaryDirectory(prefix="quota-probe-", dir=data_root) as temporary:
+        layout = ManagedVolumeLayout.from_data_root(Path(temporary))
+        backend = PortableManagedVolumeBackend(layout=layout, helper=LocalLoopVolumeHelper(layout))
+        workspace_id = str(uuid4())
+        attached = backend.attach(geometry=ManagedVolumeGeometry(32 * 1024**2, 2048),
+                                  workspace_id=workspace_id, uid=0, gid=0, writer_epoch=1)
+        try:
+            marker = "tenon-loop-quota-probe"
+            (attached.mount_path / "probe.txt").write_text(marker, encoding="utf-8")
+            filesystem = os.statvfs(attached.mount_path)
+            if filesystem.f_blocks * filesystem.f_frsize > 32 * 1024**2 or filesystem.f_files != 2048:
+                raise ManagedVolumeBackendError("loop quota geometry probe differs")
+            daemon_path = daemon_data_root / attached.mount_path.relative_to(data_root)
+            if "," in str(daemon_path) or any(ch.isspace() for ch in str(daemon_path)):
+                raise ManagedVolumeBackendError("loop quota probe path is invalid")
+            result = SubprocessDockerCommandRunner().run((docker_executable, "run", "--rm", "--pull=never",
+                "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+                "--mount", f"type=bind,src={daemon_path},dst=/probe,readonly", agent_image,
+                "python3", "-I", "-c", "from pathlib import Path; print(Path('/probe/probe.txt').read_text())"),
+                timeout=30)
+            if result.returncode or result.stdout.strip() != marker:
+                raise ManagedVolumeBackendError("loop quota mount is not visible to Docker daemon")
+            measured = backend.usage(workspace_id)
+            if measured.logical_bytes_used < len(marker) or measured.inodes_used < 2:
+                raise ManagedVolumeBackendError("loop quota usage probe differs")
+            try:
+                with (attached.mount_path / "quota-probe.bin").open("wb") as file:
+                    for _ in range(40):
+                        file.write(b"x" * 1024**2)
+                        file.flush()
+                        os.fsync(file.fileno())
+            except OSError as error:
+                if error.errno != errno.ENOSPC:
+                    raise ManagedVolumeBackendError("loop quota write probe failed") from error
+            else:
+                raise ManagedVolumeBackendError("loop quota did not enforce ENOSPC")
+        finally:
+            backend.detach(workspace_id, writer_epoch=1)
+            backend.delete_volume(workspace_id, expected_volume_id=attached.volume_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1367,8 +1539,8 @@ class PortableManagedVolumeBackend:
                 self._layout.mount_path(operation_id),
                 geometry=geometry,
             )
-        except ManagedVolumeBackendError as error:
-            copy_error = error
+        except (ManagedVolumeBackendError, OSError) as error:
+            copy_error = error if isinstance(error, ManagedVolumeBackendError) else ManagedVolumeBackendError("managed volume copy failed")
         detach_error: ManagedVolumeBackendError | None = None
         try:
             self._run_helper(
@@ -2019,13 +2191,17 @@ class PortableManagedVolumeBackend:
             return authoritative_target
 
     def usage(self, workspace_id: str) -> ManagedVolumeUsage:
-        if self._docker_volume_manager is None:
-            raise ManagedVolumeBackendError("managed volume usage scan is unavailable")
         with self._lock(workspace_id, create=False):
             record = self._read_record_unlocked(workspace_id)
             if record is None or record.state == "quarantined":
                 raise ManagedVolumeBackendError("managed volume is unavailable")
-            measurement = self._docker_volume_manager.measure(record)
+            if self._docker_volume_manager is not None:
+                measurement = self._docker_volume_manager.measure(record)
+            else:
+                if record.state != "ready":
+                    raise ManagedVolumeBackendError("managed loop volume usage requires a mounted writer")
+                self._run_helper("verify", record)
+                measurement = _measure_live_loop_tree(self._layout.mount_path(workspace_id))
             previous = self._read_usage_unlocked(workspace_id)
             generation = 1 if previous is None else previous.generation + 1
             delivered_generation = (

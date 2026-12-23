@@ -27,6 +27,9 @@ export interface Workspace {
   disk_quota_bytes: number
   disk_quota_inodes: number
   can_resize?: boolean
+  environment_managed?: boolean
+  desired_disk_bytes?: number | null
+  storage_recovery_mode?: boolean
   dirty_state: 'unknown' | 'clean' | 'dirty'
   unsaved_file_count: number
   git_change_count: number

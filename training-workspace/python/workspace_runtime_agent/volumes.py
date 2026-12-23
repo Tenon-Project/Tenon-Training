@@ -288,13 +288,29 @@ class WorkspaceVolumeController:
         shared_ref = f"shared-volume://{workspace_id}"
         if spec.volume.volume_ref not in {expected_ref, shared_ref}:
             raise VolumeFenceError("volume reference does not match workspace")
-        cache_hit = self._managed_backend.read_record(workspace_id) is not None
+        if (not self._managed_backend.uses_docker_named_volumes and spec.volume.storage_mode != "node_local"):
+            raise VolumeFenceError("loop ext4 storage supports node_local placement only")
+        record = self._managed_backend.read_record(workspace_id)
+        cache_hit = record is not None
+        environment = dict(spec.environment)
+        recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in environment
+        try:
+            geometry = ManagedVolumeGeometry(bytes_logical_limit=spec.volume.bytes_logical_limit,
+                                             inodes_logical_limit=spec.volume.inodes_logical_limit)
+        except ManagedVolumeContractError as error:
+            raise VolumeFenceError(str(error)) from error
+        if recovery:
+            if (record is None or record.geometry.bytes_logical_limit > geometry.bytes_logical_limit
+                    or record.geometry.inodes_logical_limit > geometry.inodes_logical_limit):
+                raise VolumeFenceError("storage recovery requires an existing volume within the fenced capacity")
+            # 先前缩卷可能已完成、仅容器启动失败。仍只挂载实存卷，不按过时面板容量扩卷。
+            geometry = record.geometry
+        if (environment.get("SM_WORKSPACE_ENVIRONMENT_MANAGED") == "1" and record is not None
+                and record.geometry != geometry and self._managed_backend.uses_docker_named_volumes):
+            raise VolumeFenceError("storage backend does not support an enforceable capacity change")
         try:
             attachment = self._managed_backend.attach(
-                geometry=ManagedVolumeGeometry(
-                    bytes_logical_limit=spec.volume.bytes_logical_limit,
-                    inodes_logical_limit=spec.volume.inodes_logical_limit,
-                ),
+                geometry=geometry,
                 workspace_id=workspace_id,
                 uid=spec.volume.uid,
                 gid=spec.volume.gid,
@@ -304,7 +320,9 @@ class WorkspaceVolumeController:
             raise VolumeFenceError(str(error)) from error
         workspace_path = attachment.mount_path
         try:
-            if attachment.docker_volume_name:
+            if recovery:
+                pass  # 恢复会话原样挂载，禁止初始化任何用户路径。
+            elif attachment.docker_volume_name:
                 self._managed_backend.initialize_workspace(
                     workspace_id,
                     writer_epoch=fencing_epoch,

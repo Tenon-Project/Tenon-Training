@@ -365,6 +365,25 @@ def _probe_managed_volume(data_root: Path, image_reference: str) -> Mapping[str,
     return value
 
 
+def _probe_loop_volume(data_root: Path, image_reference: str) -> dict[str, object]:
+    """验证真实 ext4、ENOSPC 与 Docker 挂载传播，不以命名卷 canary 替代。"""
+    try:
+        result = subprocess.run(("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+            "--cap-drop=ALL", "--cap-add=SYS_ADMIN", "--cap-add=MKNOD", "--cap-add=DAC_OVERRIDE",
+            "--cap-add=DAC_READ_SEARCH", "--cap-add=CHOWN", "--cap-add=FOWNER", "--security-opt=no-new-privileges:true",
+            "--device=/dev/loop-control:/dev/loop-control:rwm", "--device-cgroup-rule=b 7:* rwm",
+            "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+            "-v", f"{data_root}:{data_root}:rshared", image_reference, "python3", "-c",
+            "from pathlib import Path; from workspace_runtime_agent.managed_volume_backend import verify_loop_backend; "
+            f"verify_loop_backend(data_root=Path({str(data_root)!r}),daemon_data_root=Path({str(data_root)!r}),docker_executable='/usr/bin/docker',agent_image={image_reference!r})"),
+            check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError("loop ext4 quota preflight could not complete") from error
+    if result.returncode:
+        raise ValueError("loop ext4 quota preflight failed; verify dedicated Linux rshared mount and loop devices")
+    return {"format_version": "loop_ext4", "disk_hard_quota": True, "inode_quota": True, "docker_mount_visible": True}
+
+
 def preflight(
     deployment_env: Path,
     *,
@@ -417,9 +436,12 @@ def preflight(
         raise ValueError("Workspace Runtime IPC volume name is invalid")
 
     mode = deployment["WORKSPACE_RUNTIME_SECURITY_MODE"]
+    volume_backend = deployment.get("WORKSPACE_RUNTIME_VOLUME_BACKEND", "named")
+    if volume_backend not in {"named", "loop_ext4"}:
+        raise ValueError("Workspace Runtime volume backend is invalid")
     if mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
         raise ValueError("Workspace Runtime security mode is invalid")
-    if mode == "hostile_multi_tenant":
+    if mode == "hostile_multi_tenant" and volume_backend == "named":
         raise ValueError(
             "Docker named volume storage cannot satisfy hostile_multi_tenant"
         )
@@ -429,9 +451,8 @@ def preflight(
         ),
         security_mode=mode,
     )
-    canary = _validate_managed_volume_canary(
-        (probe_managed_volume or _probe_managed_volume)(data_root, image)
-    )
+    canary = (_probe_loop_volume(data_root, image) if volume_backend == "loop_ext4" else
+              _validate_managed_volume_canary((probe_managed_volume or _probe_managed_volume)(data_root, image)))
     host_id = _canonical_uuid(
         enrollment["WORKSPACE_RUNTIME_HOST_ID"],
         "WORKSPACE_RUNTIME_HOST_ID",

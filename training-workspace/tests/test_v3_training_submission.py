@@ -69,6 +69,7 @@ def test_v3_training_submission_persists_progress_around_external_calls() -> Non
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "b" * 64, "object_key": "snapshots/code.tar.zst", "size_bytes": 1,
             "branch": "", "ref": "a" * 40, "archive_format": "tar.zst",
@@ -147,6 +148,7 @@ def test_v3_training_submission_snapshot_failure_commits_failed_terminal_state()
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "", "object_key": "", "size_bytes": 0, "branch": "",
             "ref": "a" * 40, "archive_format": "tar.zst", "status": "failed",
@@ -180,6 +182,7 @@ def test_v3_training_submission_reuses_preuploaded_snapshot_without_git_snapshot
         create_snapshot=lambda *_args: pytest.fail("preuploaded snapshot must be reused"),
         get_snapshot=lambda _actor, requested_id: {
             "id": requested_id, "project_id": project_id, "repository_id": None,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": str(uuid4()), "source_kind": "upload", "commit_sha": "",
             "content_hash": "b" * 64, "object_key": "uploads/code.tar.gz",
             "size_bytes": 4096, "branch": "", "ref": "code.tar.gz",
@@ -221,6 +224,7 @@ def test_v3_training_submission_non_retryable_rejection_terminates_operation() -
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "b" * 64, "object_key": "snapshots/code.tar.zst", "size_bytes": 1,
             "branch": "", "ref": "a" * 40, "archive_format": "tar.zst",
@@ -262,6 +266,7 @@ def test_v3_training_submission_retryable_unavailable_propagates_for_worker_retr
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "b" * 64, "object_key": "snapshots/code.tar.zst", "size_bytes": 1,
             "branch": "", "ref": "a" * 40, "archive_format": "tar.zst",
@@ -300,6 +305,7 @@ def test_v3_training_submission_retryable_rate_limit_propagates() -> None:
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "b" * 64, "object_key": "snapshots/code.tar.zst", "size_bytes": 1,
             "branch": "", "ref": "a" * 40, "archive_format": "tar.zst",
@@ -339,6 +345,7 @@ def test_v3_training_submission_non_retryable_unavailable_terminates_operation()
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "b" * 64, "object_key": "snapshots/code.tar.zst", "size_bytes": 1,
             "branch": "", "ref": "a" * 40, "archive_format": "tar.zst",
@@ -380,6 +387,7 @@ def test_v3_training_submission_rejection_does_not_create_duplicate_on_replay() 
         WorkspaceTrainingSubmissionRepository(host.context().data),
         create_snapshot=lambda _actor, _request: {
             "id": snapshot_id, "project_id": project_id, "repository_id": repository_id,
+            "commit_subject": "", "commit_author": "", "committed_at": None,
             "upload_package_id": None, "source_kind": "git", "commit_sha": "a" * 40,
             "content_hash": "b" * 64, "object_key": "snapshots/code.tar.zst", "size_bytes": 1,
             "branch": "", "ref": "a" * 40, "archive_format": "tar.zst",

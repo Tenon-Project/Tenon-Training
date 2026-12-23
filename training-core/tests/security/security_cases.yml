@@ -339,7 +339,7 @@ mappings:
     matrix_refs: [training_code.managed_source_egress]
   - test_id: plugins.training-core.tests.test_workspace_training_continuation
     surfaces: [plugin, api, worker]
-    entrypoints: [plugins/training-core/backend/services/workspace_continuation.py, plugins/training-core/backend/services/code_delivery.py, plugins/training-core/backend/services/job_query.py]
+    entrypoints: [plugins/training-core/backend/services/workspace_reads.py, plugins/training-core/backend/repositories/job_queries.py, plugins/training-core/backend/services/workspace_continuation.py, plugins/training-core/backend/services/code_delivery.py, plugins/training-core/backend/services/job_query.py]
     attack_types: [validation, idor, replay, privilege_escalation]
     matrix_refs: [training_core.workspace_continuation]
   - test_id: plugins.training-core.tests.test_code_delivery.test_managed_snapshot_accepts_target_bound_secret_delegation_before_queue
@@ -605,9 +605,12 @@ mappings:
     entrypoints:
       - plugins/training-core/backend/api/experiments.py
       - plugins/training-core/backend/api/jobs.py
+      - plugins/training-core/backend/api/_helpers.py
+      - plugins/training-core/backend/repositories/experiments.py
       - plugins/training-core/backend/schemas/project_activity.py
       - plugins/training-core/backend/schemas/job_lists.py
     attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_job.manifest_experiment_scope]
   - test_id: plugins/training-core/tests/security/useProjectActivityPage.spec.ts
     surfaces: [plugin, api, frontend]
     entrypoints:
@@ -623,6 +626,7 @@ mappings:
       - plugins/training-core/frontend/composables/projectActivityQuery.ts
       - plugins/training-core/frontend/TrainingProjectDetail.vue
     attack_types: [forbidden, validation, cross_session_leakage]
+    matrix_refs: [training_job.manifest_experiment_scope]
   - test_id: plugins/training-core/tests/security/useExperimentAnalysis.spec.ts
     surfaces: [plugin, api, frontend]
     entrypoints:

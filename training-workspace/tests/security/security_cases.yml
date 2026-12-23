@@ -1,5 +1,60 @@
 version: 1
 mappings:
+  - test_id: plugins.training-workspace.tests.security.test_environment_build
+    surfaces: [plugin, runtime, api, secret]
+    entrypoints: [plugins/training-workspace/backend/api/environment_build.py, plugins/training-workspace/backend/services/environment_worker.py, plugins/training-workspace/backend/repositories/environment_build.py]
+    attack_types: [authorization, idor, validation, replay, secret_disclosure]
+    matrix_refs: [training_workspace.environment_draft]
+  - test_id: plugins.training-workspace.tests.test_environment_runtime_start
+    surfaces: [plugin, runtime]
+    entrypoints: [plugins/training-workspace/backend/services/runtime_operations.py, plugins/training-workspace/backend/repositories/runtime_operations.py, plugins/training-workspace/backend/services/runtime_events.py]
+    attack_types: [authorization, validation, race, rollback, recovery]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.runtime.test_storage_recovery
+    surfaces: [plugin, runtime, http]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_agent/storage_recovery.py, plugins/training-workspace/python/workspace_runtime_agent/runtime.py, plugins/training-workspace/python/workspace_runtime_agent/volume_helper.py]
+    attack_types: [authorization, path_traversal, validation, recovery, secret_disclosure]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.image.test_environment_builder
+    surfaces: [plugin, runtime, api, secret]
+    entrypoints: [plugins/training-workspace/python/workspace_image_builder/protocol.py, plugins/training-workspace/python/workspace_image_builder/service.py, plugins/training-workspace/deploy/code-server/Dockerfile.environment, plugins/training-workspace/deploy/code-server/install_environment.py]
+    attack_types: [authorization, validation, secret_disclosure, path_traversal, replay, resource_exhaustion]
+    matrix_refs: [training_workspace.environment_draft]
+  - test_id: plugins.training-workspace.tests.security.test_environment_preview
+    surfaces: [plugin, runtime, api, secret]
+    entrypoints: [plugins/training-workspace/backend/api/environment_preview.py, plugins/training-workspace/backend/services/environment_preview.py, plugins/training-workspace/deploy/code-server/entrypoint.sh]
+    attack_types: [authorization, idor, secret_disclosure, race, rollback]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.test_environment_migration_integration
+    surfaces: [plugin, runtime, api]
+    entrypoints: [plugins/training-workspace/backend/api/environment.py, plugins/training-workspace/backend/services/environment_legacy.py, plugins/training-workspace/backend/services/environment_requests.py, plugins/training-workspace/backend/services/environment_gc.py]
+    attack_types: [authorization, idor, replay, validation, rollback]
+    matrix_refs: [training_workspace.environment_draft]
+  - test_id: plugins.training-workspace.tests.test_v3_targeted_canary_rollback
+    surfaces: [plugin, runtime, api]
+    entrypoints: [plugins/training-workspace/backend/services/image_rollout.py, plugins/training-workspace/backend/repositories/image_rollout.py, plugins/training-workspace/backend/api/runtime_releases.py]
+    attack_types: [authorization, validation, race, rollback]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.test_git_lfs_bootstrap
+    surfaces: [plugin, runtime]
+    entrypoints: [plugins/training-workspace/deploy/code-server/git_bootstrap.py]
+    attack_types: [availability, validation]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.test_git_lfs_metadata
+    surfaces: [plugin, runtime, http, api, secret]
+    entrypoints: [plugins/training-workspace/backend/services/git_lfs_metadata.py, plugins/training-workspace/backend/api/git_http.py]
+    attack_types: [idor, replay, privilege_escalation, secret_disclosure, validation]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.test_git_workspace_auth_scope
+    surfaces: [plugin, runtime, http, api, secret]
+    entrypoints: [plugins/training-workspace/backend/services/git_http_protocol.py, plugins/training-workspace/backend/api/git_http.py]
+    attack_types: [idor, replay, privilege_escalation, secret_disclosure, path_traversal]
+    matrix_refs: [training_workspace.control_plane]
+  - test_id: plugins.training-workspace.tests.security.test_git_ssh_broker_scope
+    surfaces: [plugin, runtime, api, secret]
+    entrypoints: [plugins/training-workspace/python/workspace_runtime_agent/git_ssh_broker.py, plugins/training-workspace/backend/services/git_ssh_auth.py]
+    attack_types: [idor, replay, privilege_escalation, secret_disclosure, validation, recovery]
+    matrix_refs: [training_workspace.control_plane]
   - test_id: plugins.training-workspace.tests.runtime.test_control_tunnel.test_host_close_waits_for_local_stream_cleanup
     surfaces: [plugin, runtime, http, websocket]
     entrypoints: [plugins/training-workspace/python/workspace_runtime_gateway/tunnel.py]
@@ -99,6 +154,11 @@ mappings:
     surfaces: [plugin, worker, scm, secret]
     entrypoints: [plugins/training-workspace/backend/services/provisioning.py, plugins/training-workspace/backend/__init__.py]
     attack_types: [validation, replay, privilege_escalation]
+    matrix_refs: [training_workspace.private_editor_repository]
+  - test_id: plugins.training-workspace.tests.image.test_code_server_image.test_bound_origin_restores_push_without_losing_local_changes
+    surfaces: [plugin, runtime]
+    entrypoints: [plugins/training-workspace/deploy/code-server/git_bootstrap.py]
+    attack_types: [validation, replay]
     matrix_refs: [training_workspace.private_editor_repository]
   - test_id: plugins/training-workspace/tests/frontend_vitest/WorkspacePrivateEditorEntry.spec.ts
     surfaces: [plugin, frontend, api]

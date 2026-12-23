@@ -1,8 +1,7 @@
 <template>
-  <v-card class="training-pool-config" variant="outlined">
-    <v-card-text class="training-pool-config__content">
+  <section class="training-pool-config">
+    <div class="training-pool-config__content">
       <header class="training-pool-config__header">
-        <v-icon class="training-pool-config__icon" icon="mdi-database-outline" />
         <div class="training-pool-config__title-block">
           <h2>{{ t('training_core.projectPool.title', '资源池配置') }}</h2>
           <p v-if="budgetSourceText">
@@ -118,7 +117,7 @@
           {{ t('training_core.projectPool.transfer.view', '查看审批记录') }}
         </v-btn>
       </v-alert>
-    </v-card-text>
+    </div>
 
     <v-dialog v-if="!readOnly" v-model="confirmDialog" max-width="480">
       <v-card>
@@ -204,7 +203,7 @@
         </v-card-actions>
       </v-card>
     </v-dialog>
-  </v-card>
+  </section>
 </template>
 
 <script setup lang="ts">
@@ -502,29 +501,24 @@ async function save() {
 
 <style scoped>
 .training-pool-config {
-  border-radius: 8px;
+  width: 100%;
+  min-width: 0;
+  margin-top: 20px;
 }
 
 .training-pool-config__content {
   display: grid;
-  gap: 24px;
-  padding: 24px;
+  gap: 20px;
 }
 
 .training-pool-config__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 16px;
   min-width: 0;
-}
-
-.training-pool-config__icon {
-  width: 48px;
-  height: 48px;
-  flex: 0 0 auto;
-  border-radius: 8px;
-  color: rgb(var(--v-theme-on-primary));
-  background: rgb(var(--v-theme-primary));
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.14));
 }
 
 .training-pool-config__title-block {
@@ -534,10 +528,9 @@ async function save() {
 .training-pool-config__title-block h2 {
   margin: 0;
   color: rgb(var(--v-theme-on-surface));
-  font-size: 1.35rem;
-  font-weight: 700;
-  line-height: 1.25;
-  letter-spacing: 0;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.3;
 }
 
 .training-pool-config__title-block p {
@@ -624,11 +617,6 @@ code {
 }
 
 @media (max-width: 720px) {
-  .training-pool-config__content {
-    gap: 20px;
-    padding: 20px;
-  }
-
   .training-pool-config__metrics {
     grid-template-columns: 1fr;
   }

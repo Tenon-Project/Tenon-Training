@@ -1014,3 +1014,50 @@ def test_portable_macos_stop_fallback_is_explicit_and_marks_forced_risk(monkeypa
     assert forced.grace_seconds == command.grace_seconds
     assert forced.workspace_id == command.workspace_id
     assert command.reason == "user_requested"
+
+
+def test_preview_acceptance_mode_requires_no_browser_and_is_mutually_exclusive():
+    from .test_workspace_runtime_data_plane import _resolve_data_plane_modes
+
+    assert _resolve_data_plane_modes({"WORKSPACE_RUNTIME_PREVIEW_E2E": "1"}) == (True, False, False, False)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        _resolve_data_plane_modes({"WORKSPACE_RUNTIME_PREVIEW_E2E": "1",
+                                   "WORKSPACE_RUNTIME_STOPPED_INVENTORY_E2E": "1"})
+
+
+@pytest.mark.asyncio
+async def test_portable_preview_never_attaches_user_container_to_egress_network(monkeypatch):
+    from types import SimpleNamespace
+    from . import workspace_runtime_portable_agent as portable
+
+    adapter = object.__new__(portable.PortableDockerRuntimeAdapter)
+    adapter._egress_network = "sm-workspace-egress"
+    calls = []
+
+    async def ensure():
+        calls.append("ensure")
+
+    async def connect(network):
+        calls.append(("agent", network))
+
+    async def checked(*args, **kwargs):
+        calls.append(("container", args))
+
+    monkeypatch.setattr(adapter, "_ensure_egress_network", ensure)
+    monkeypatch.setattr(adapter, "_connect_test_agent", connect)
+    monkeypatch.setattr(adapter, "_checked", checked)
+    plan = SimpleNamespace(network_name="preview-network", argv=("--env", "SM_WORKSPACE_ENV_PREVIEW=1"))
+    await adapter._before_runtime_start(plan, "preview-container")
+    assert calls == ["ensure", ("agent", "preview-network")]
+
+
+def test_preview_follows_gateway_canonical_base_path_redirect():
+    from .preview_acceptance import _redirect
+    prefix = "/panel/plugins/training/p/workspaces/w/code-server"
+    origin = "http://localhost"
+    current = _redirect(origin, prefix + "/_session", prefix + "/", prefix)
+    assert current == prefix + "/"
+    assert _redirect(origin, current, "./?folder=/workspace/project", prefix) == prefix + "/?folder=/workspace/project"
+    for target in ("https://other.invalid/path", "../outside", "/"):
+        with pytest.raises(AssertionError):
+            _redirect(origin, current, target, prefix)

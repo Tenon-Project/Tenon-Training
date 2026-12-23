@@ -119,6 +119,17 @@ def validate_settings(settings):
             pinned_base(reference)
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", settings["bucket"]):
         raise ValueError("Invalid evidence bucket")
+    if settings.get("build_network", "default") not in ("default", "none"):
+        raise ValueError("Invalid builder network policy")
+    wheelhouse = settings.get("pip_wheelhouse")
+    wheel_hashes = settings.get("pip_wheelhouse_hashes")
+    if wheelhouse is not None or wheel_hashes is not None:
+        if (type(wheelhouse) is not str or not Path(wheelhouse).is_absolute()
+                or type(wheel_hashes) is not dict or not 1 <= len(wheel_hashes) <= 512
+                or any(type(name) is not str or not re.fullmatch(r"[A-Za-z0-9_.+-]{1,240}\.whl", name)
+                       or name.startswith(".") or type(digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                       for name, digest in wheel_hashes.items())):
+            raise ValueError("Invalid operator wheelhouse")
     if settings.get("runtime_profile") is not None:
         profile = settings["runtime_profile"]
         if (type(profile) is not dict or set(profile) != {

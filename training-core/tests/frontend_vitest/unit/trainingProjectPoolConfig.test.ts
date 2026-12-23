@@ -23,7 +23,6 @@ const stubs = {
     template: '<div v-if="modelValue"><slot /></div>',
   },
   VDivider: { template: '<hr />' },
-  VIcon: { props: ['icon'], template: '<i :data-icon="icon" />' },
   VSpacer: { template: '<span />' },
   VTextField: {
     inheritAttrs: false,
@@ -140,6 +139,8 @@ describe('TrainingProjectPoolConfig', () => {
 
     expect(wrapper.text()).toContain('资源池配置')
     expect(wrapper.text()).toContain('新配额低于已使用 + 预留（920 GPU·h）')
+    expect(wrapper.find('section.training-pool-config').exists()).toBe(true)
+    expect(wrapper.find('.training-pool-config[variant]').exists()).toBe(false)
 
     await wrapper.find('input[type="number"]').setValue('')
     expect(wrapper.text()).toContain('配额必填')

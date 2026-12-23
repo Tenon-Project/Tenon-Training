@@ -95,6 +95,9 @@
           <template #[`item.metadata_json`]="{ item }">
             <code class="text-caption">{{ metadataSummary(item.metadata_json) }}</code>
           </template>
+          <template #[`item.created_at`]="{ item }">
+            <span class="text-caption text-medium-emphasis">{{ formatDateTime(item.created_at) }}</span>
+          </template>
         </v-data-table>
       </v-card>
     </template>
@@ -107,6 +110,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useTrainingApi } from './composables/useTrainingApi.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { formatDateTime } from './composables/useFormatting.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 

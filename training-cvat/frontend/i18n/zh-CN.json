@@ -5,10 +5,6 @@
       "expandTitle": "展开完整标题",
       "collapseTitle": "收起标题"
     },
-    "menu": {
-      "connections": "CVAT 数据源",
-      "importRuns": "CVAT 导入记录"
-    },
     "title": "CVAT 数据集导入",
     "errors": {
       "httpClientUnavailable": "HTTP 客户端未初始化",

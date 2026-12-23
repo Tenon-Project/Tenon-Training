@@ -424,6 +424,28 @@ class WorkspaceCapabilityRepository:
         )
         return WorkspaceCapabilityGrantRecord.from_dto(record) if record is not None else None
 
+    def git_runtime_is_active(self, grant: WorkspaceCapabilityGrantRecord) -> bool:
+        """停止请求已记录时即拒绝新的 Git 操作，无需等待运行时回收。"""
+        if type(grant) is not WorkspaceCapabilityGrantRecord:
+            raise TypeError("workspace Git grant is invalid")
+        record = _single(
+            self.__data.repository("Workspace").list(DataQuery(
+                filters=(
+                    DataFilter("id", "eq", grant.workspace_id),
+                    DataFilter("project_id", "eq", grant.project_id),
+                    DataFilter("owner_user_id", "eq", grant.user_id),
+                    DataFilter("state", "in", ["running", "idle"]),
+                    DataFilter("desired_state", "eq", "running"),
+                    DataFilter("deleted_at", "is_null", True),
+                ),
+                ordering=(DataSort("id", "asc"),),
+                page_size=1,
+                select=("id",),
+            )),
+            field="workspace Git active state",
+        )
+        return record is not None
+
     def get_active_grant_for_lease(
         self,
         *,

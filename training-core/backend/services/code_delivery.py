@@ -695,6 +695,8 @@ def api_prepare_upload_package(
     size_bytes: int,
     content_hash: str = '',
 ) -> dict[str, object]:
+    from .workspace_continuation import require_workspace_continuation
+    require_workspace_continuation(actor, project_id, write=True)
     return prepare_upload_package(
         actor,
         project_id=project_id,
@@ -761,6 +763,8 @@ def api_complete_upload_package(
     project_id: str,
     upload_id: str,
 ) -> dict[str, object]:
+    from .workspace_continuation import require_workspace_continuation
+    require_workspace_continuation(actor, project_id, write=True)
     _project_or_404(project_id)
     _require_member(actor, project_id)
     package = _repository().upload(upload_id)

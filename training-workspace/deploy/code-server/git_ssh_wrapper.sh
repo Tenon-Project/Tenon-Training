@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+if [ "${SM_WORKSPACE_GIT_SSH_BROKER:-}" = "1" ]; then
+    exec python3 /opt/tenon/bin/workspace-git-ssh-stream "$@"
+fi
+
 # code-server sanitizes LD_PRELOAD before it starts the VS Code extension
 # host, while deliberately retaining the nss_wrapper paths prepared by the
 # runtime entrypoint.  OpenSSH still needs the preload at exec time to resolve

@@ -98,21 +98,34 @@ def test_connection_routes_split_read_and_write_permissions(manifest):
     assert routes[(path, ('POST',))]['required_permission'] == 'plugin.training-cvat.connection.write'
 
 
-def test_project_context_exposes_connection_menu_entry_only(manifest):
-    """CVAT 在侧边栏只占「数据源」一项。
+def test_project_context_does_not_expose_sidebar_menu_entry(manifest):
+    """CVAT 不再在侧边栏单独占一项。
 
-    导入记录是数据源页内的入口：把它也挂成菜单项会让同一插件在主导航里
-    占两格，而它本质是数据源页的下级视图。页面路由保留，从数据源页的
-    「导入记录」按钮进入。
+    CVAT 导入入口统一收敛到训练核心「从外部导入数据集」弹窗，训练核心通过宿主
+    的插件页面目录按权限加载 CvatImportWizard；CvatConnections 页面路由保留，
+    供连接管理与导入步骤的「管理连接」入口跳转。
     """
     components = {
         item['name']: item
         for item in manifest.get('frontend') or []
     }
-    assert components['CvatConnections']['menu_title'] == 'CVAT 数据源'
-    assert components['CvatConnections']['menu_parent'] == 'training-core'
+    assert 'menu_title' not in components['CvatConnections']
     assert 'menu_title' not in components['CvatImportRuns']
+    assert components['CvatConnections']['route'] == '/plugins/training-cvat/projects/:projectId/connections'
     assert components['CvatImportRuns']['route'] == '/plugins/training-cvat/projects/:projectId/imports'
+    assert components['CvatImportWizard']['route'] == '/plugins/training-cvat/projects/:projectId/imports/new'
+
+
+def test_import_wizard_declares_external_import_source_metadata(manifest):
+    """CvatImportWizard 通过通用 external_import_provider 元数据被「从外部导入」弹窗发现。"""
+    components = {
+        item['name']: item
+        for item in manifest.get('frontend') or []
+    }
+    props = components['CvatImportWizard']['props']
+    assert props['external_import_provider'] == 'cvat'
+    assert props['external_import_label'] == 'CVAT'
+    assert props['external_import_icon'] == 'mdi-vector-polygon'
 
 
 def test_plugin_registers_only_training_cvat_worker_names(manifest):

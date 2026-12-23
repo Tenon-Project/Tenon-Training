@@ -21,7 +21,10 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.errors import PluginConflictError
 from src.plugin_sdk.time import parse_datetime_value
 
-from ..exceptions import Conflict, IDORError, NotFound, UpstreamUnavailable, ValidationError
+from ..exceptions import (
+    Conflict, IDORError, InsufficientProjectQuota, InsufficientUserQuota, NotFound,
+    UpstreamUnavailable, ValidationError,
+)
 
 
 GIB = 1024 ** 3
@@ -505,7 +508,8 @@ class StorageAccountingRepository:
                 + scope.allocated_logical_bytes
                 + scope.unallocated_logical_bytes
             ))
-            raise Conflict(f"存储额度不足：请求 {logical_delta}，剩余 {remaining}")
+            quota_error = InsufficientUserQuota if scope.scope_kind == "user" else InsufficientProjectQuota
+            raise quota_error(requested=Decimal(logical_delta), remaining=Decimal(remaining))
 
     @staticmethod
     def _update_scope(transaction, scope: _Scope, values: Mapping[str, object]) -> _Scope:

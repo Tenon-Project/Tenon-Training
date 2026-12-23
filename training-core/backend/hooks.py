@@ -721,6 +721,20 @@ def _r_code_repositories(request, *a, **kw):
     return list_repositories(request, *a, **kw)
 
 
+@route(path="projects/<uuid:project_id>/code-uploads/prepare", methods=["POST"], required_permission="plugin.training-core.project.write")
+def _r_prepare_code_upload(request, *a, **kw):
+    """签发代码包直传地址。"""
+    from .api.code_delivery import prepare_code_upload
+    return prepare_code_upload(request, *a, **kw)
+
+
+@route(path="projects/<uuid:project_id>/code-uploads/<uuid:upload_id>/complete", methods=["POST"], required_permission="plugin.training-core.project.write")
+def _r_complete_code_upload(request, *a, **kw):
+    """确认代码包上传并固化为代码镜像。"""
+    from .api.code_delivery import complete_code_upload
+    return complete_code_upload(request, *a, **kw)
+
+
 @route(path='projects/<uuid:project_id>/managed-code-repositories/capabilities', methods=['GET'], required_permission='plugin.training-core.project.read')
 def _r_managed_repository_capabilities(request, *args, **kwargs):
     from .api.managed_repositories import capabilities
@@ -2379,6 +2393,12 @@ def _api_editor_repository_binding(payload):
 def _api_budget_settle(*args, **kwargs):
     from .services.settlement import api_settle
     return api_settle(*args, **kwargs)
+
+@plugin_api(name="training.workspace.read")
+def _api_workspace_read(*args, **kwargs):
+    from .services.workspace_reads import workspace_read
+    return workspace_read(*args, **kwargs)
+
 
 @plugin_api(name="training.job.submit")
 def _api_job_submit(*args, **kwargs):

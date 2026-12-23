@@ -5,10 +5,6 @@
       "expandTitle": "Expand full title",
       "collapseTitle": "Collapse title"
     },
-    "menu": {
-      "connections": "CVAT Data Sources",
-      "importRuns": "CVAT Import Runs"
-    },
     "title": "CVAT Dataset Import",
     "errors": {
       "httpClientUnavailable": "HTTP client is unavailable",

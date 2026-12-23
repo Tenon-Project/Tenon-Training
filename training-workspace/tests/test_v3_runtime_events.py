@@ -56,7 +56,7 @@ def _seed(host):
     return workspace_id, project_id, lease_id
 
 
-def _service(host, workspace_id, lease_id, dispatched):
+def _service(host, workspace_id, lease_id, dispatched, training_read=None):
     from backend.repositories import WorkspaceRuntimeEventRepository
     from backend.services.runtime_events import WorkspaceRuntimeEventService
 
@@ -83,6 +83,7 @@ def _service(host, workspace_id, lease_id, dispatched):
         },
         resolve_runtime_usage_lease=resolve_usage,
         dispatch_training_submission=dispatched.append,
+        training_read=training_read,
         clock=lambda: now,
     ), now
 
@@ -93,6 +94,32 @@ def _event(workspace_id, lease_id, now, *, event_type, payload):
         "placement_version": 3, "event_type": event_type, "nonce": str(uuid4()),
         "deadline": int((now + timedelta(minutes=1)).timestamp() * 1000), "payload": payload,
     }
+
+
+def test_ide_training_reads_bind_owner_project_and_current_lease():
+    from backend.exceptions import WorkspaceConflictError, WorkspaceValidationError
+
+    host = _host()
+    workspace_id, project_id, lease_id = _seed(host)
+    calls = []
+
+    def read(actor, value):
+        calls.append((actor, value))
+        return {"items": [], "more": False}
+
+    service, now = _service(host, workspace_id, lease_id, [], training_read=read)
+    query = {"kind": "jobs", "page": 1}
+    event = _event(workspace_id, lease_id, now, event_type="action",
+                   payload={"name": "training_read", "input": query})
+    assert service.handle(event) == {"items": [], "more": False}
+    assert calls[0][0]["user_id"] == 7
+    assert not calls[0][0]["is_superuser"]
+    assert calls[0][1] == {"workspace_id": workspace_id, "project_id": project_id, "query": query}
+    with pytest.raises(WorkspaceConflictError):
+        service.handle(dict(event, lease_id=str(uuid4())))
+    with pytest.raises(WorkspaceValidationError):
+        service.handle(dict(event, payload={"name": "training_read", "input": dict(query, project_id=str(uuid4()))}))
+    assert len(calls) == 1
 
 
 def test_v3_runtime_activity_and_volume_usage_are_lease_bound_cas_updates() -> None:
@@ -224,6 +251,15 @@ def test_v3_runtime_submission_uses_host_operation_id_and_does_not_redispatch_re
     assert first["operation_id"] != submission_id
     assert len(dispatched) == 1
     assert dispatched[0]["operation_id"] == first["operation_id"]
+    status = dict(action, nonce=str(uuid4()), payload={
+        "name": "training_status", "input": {"operation_id": first["operation_id"]},
+    })
+    assert service.handle(status) == {"state": "pending", "job_id": ""}
+    from backend.exceptions import WorkspaceConflictError
+    with pytest.raises(WorkspaceConflictError):
+        service.handle(dict(status, nonce=str(uuid4()), payload={
+            "name": "training_status", "input": {"operation_id": str(uuid4())},
+        }))
     assert len(host.gateway.declared_v3_models["WorkspaceOperation"].rows) == 1
 
 

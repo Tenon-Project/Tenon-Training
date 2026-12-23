@@ -66,6 +66,16 @@ def require_actor(request: HttpRequest) -> ActorContext:
     return actor
 
 
+def has_permission(request: HttpRequest, permission: str) -> bool:
+    """判断当前请求主体是否持有指定权限；缺少请求上下文时按拒绝处理。"""
+    try:
+        principal = request.context.principal
+        allowed = principal.has_permission(permission)
+    except AttributeError:
+        return False
+    return bool(allowed)
+
+
 def _coerce(value: Any) -> Any:
     if value is None or isinstance(value, (bool, int, float, str)):
         return value

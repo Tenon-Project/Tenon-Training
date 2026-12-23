@@ -125,6 +125,28 @@ def test_capability_durability_fields_build_exact_django_fields():
     ('0036_auto_runtime_start_cleanup.py', '0035_auto_capability_intent_checkpoint', [
         {'operation': 'add_field', 'model': 'WorkspaceOperation', 'field': 'runtime_start_cleanup_state'},
     ]),
+    ('0037_auto_20261223_064106.py', '0036_auto_runtime_start_cleanup', [
+        {'operation': 'create_model', 'model': 'WorkspaceEnv' + suffix}
+        for suffix in ('Attempt', 'Build', 'Head', 'Outbox', 'Preview', 'Request', 'Revision', 'Target')
+    ]),
+    ('0038_auto_20261223_090321.py', '0037_auto_20261223_064106', [
+        {'operation': 'add_field', 'model': 'WorkspaceEnvAttempt', 'field': 'image_digest'},
+    ]),
+    ('0039_auto_20261223_092408.py', '0038_auto_20261223_090321', [
+        {'operation': 'add_field', 'model': model, 'field': field}
+        for model, fields in (
+            ('Workspace', ('desired_disk_bytes', 'storage_recovery_mode')),
+            ('WorkspaceEnvAttempt', ('stage',)),
+            ('WorkspaceEnvPreview', ('pool_id',)),
+            ('WorkspaceEnvTarget', ('image_digest',)),
+            ('WorkspaceImageBinding', ('active_revision_id', 'pending_revision_id', 'resolved_arch')),
+            ('WorkspaceOperation', ('arch', 'artifact_id', 'env_revision_id', 'resource_snapshot_json')),
+            ('WorkspaceRuntimeTemplateVersion', ('base_image_digest', 'lock_ref', 'origin', 'recipe_hash', 'scan_ref', 'startup_digest')),
+        ) for field in fields
+    ]),
+    ('0040_auto_20261223_092511.py', '0039_auto_20261223_092408', [
+        {'operation': 'add_field', 'model': 'Workspace', 'field': 'volume_capacity_bytes'},
+    ]),
 ])
 def test_code_access_and_recovery_migrations_are_discovered_exact_and_idempotent(tmp_path, filename, dependency, operations):
     """冻结状态、完整依赖与宿主实际文件发现使用同一迁移链。"""
@@ -140,6 +162,30 @@ def test_code_access_and_recovery_migrations_are_discovered_exact_and_idempotent
     assert assignments['OPERATIONS'] == operations
     expected = {item['name']: item for item in copy.deepcopy(normalize_database_models(DATABASE_MODELS))}
     number = int(filename[:4])
+    def remove_fields(model, names):
+        declaration = expected[model]
+        for name in names:
+            declaration["fields"].pop(name)
+            access = declaration.get("access", {})
+            for key in ("readable_fields", "writable_fields"):
+                if name in access.get(key, []):
+                    access[key].remove(name)
+            access.get("filters", {}).pop(name, None)
+    if number < 40:
+        remove_fields("Workspace", ("volume_capacity_bytes",))
+    if number < 39:
+        remove_fields("Workspace", ("desired_disk_bytes", "storage_recovery_mode"))
+        remove_fields("WorkspaceEnvAttempt", ("stage",))
+        remove_fields("WorkspaceEnvPreview", ("pool_id",))
+        remove_fields("WorkspaceEnvTarget", ("image_digest",))
+        remove_fields("WorkspaceImageBinding", ("active_revision_id", "pending_revision_id", "resolved_arch"))
+        remove_fields("WorkspaceOperation", ("arch", "artifact_id", "env_revision_id", "resource_snapshot_json"))
+        remove_fields("WorkspaceRuntimeTemplateVersion", ("base_image_digest", "lock_ref", "origin", "recipe_hash", "scan_ref", "startup_digest"))
+    if number == 37:
+        expected['WorkspaceEnvAttempt']['fields'].pop('image_digest')
+    if number < 37:
+        for suffix in ('Attempt', 'Build', 'Head', 'Outbox', 'Preview', 'Request', 'Revision', 'Target'):
+            expected.pop('WorkspaceEnv' + suffix)
     if number < 36:
         expected['WorkspaceOperation']['fields'].pop('runtime_start_cleanup_state')
     if number < 35:

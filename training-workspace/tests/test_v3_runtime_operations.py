@@ -631,6 +631,7 @@ def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_s
         "SM_WORKSPACE_GIT_DEFAULT_BRANCH": "main",
         "SM_WORKSPACE_GIT_CHECKOUT_COMMIT": "a" * 40,
         "SM_WORKSPACE_GIT_REMOTE_URL": "ssh://git@git.example.test:2222/team/repo.git",
+        "SM_WORKSPACE_GIT_HTTPS_REMOTE_URL": "https://git.example.test/team/repo.git",
         "SM_WORKSPACE_GIT_AUTHOR_NAME": "Tenon User 7",
         "SM_WORKSPACE_GIT_AUTHOR_EMAIL": "user-7@users.noreply.localhost",
     }
@@ -1216,7 +1217,7 @@ def _spec_service_with_git(
     }
 
     class Repository:
-        def runtime_spec_facts(self, workspace):
+        def runtime_spec_facts(self, workspace, *, operation_id=None):
             assert workspace["id"] == workspace_id
             return {
                 "template": template, "reservation": reservation,
@@ -1269,6 +1270,15 @@ def test_v3_runtime_spec_git_ssh_remote_without_port_defaults_to_22() -> None:
     spec = service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
     assert spec["network"]["allowed_ports"] == [443, urlsplit(git["ssh_clone_url"]).port or 22]
     assert 22 in spec["network"]["allowed_ports"]
+
+
+def test_v3_runtime_spec_adds_authorized_git_https_origin():
+    service, workspace, pool, git = _spec_service_with_git()
+    git["https_clone_url"] = "https://git-http.example.test:8443/team/repo.git"
+    spec = service._runtime_spec(workspace, pool, operation_id=str(uuid4()))
+    assert spec["plugin_environment"]["SM_WORKSPACE_GIT_HTTPS_REMOTE_URL"] == git["https_clone_url"]
+    assert "git-http.example.test" in spec["network"]["allowed_hosts"]
+    assert 8443 in spec["network"]["allowed_ports"]
 
 
 def test_v3_runtime_spec_git_ssh_remote_already_allowlisted_is_not_duplicated() -> None:

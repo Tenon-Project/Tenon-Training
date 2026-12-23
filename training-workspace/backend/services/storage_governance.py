@@ -70,6 +70,7 @@ class WorkspaceStorageGovernanceService:
                     and ensure_aware_datetime(over_since).astimezone(timezone.utc)
                     <= now - timedelta(minutes=5)
                     and workspace.get("state") in {"running", "idle"}
+                    and not workspace.get("storage_recovery_mode")
                 ):
                     self._lifecycle.request_system_stop(
                         workspace_id=str(workspace["id"]),
@@ -96,6 +97,18 @@ class WorkspaceStorageGovernanceService:
                     )
                 except (LookupError, TypeError, ValueError):
                     pass
+                failed += 1
+        for workspace in self._repository.ready_recovery(now=now, limit=limit):
+            try:
+                version = int(workspace["version"])
+                self._lifecycle.request_system_stop(
+                    workspace_id=str(workspace["id"]), project_id=str(workspace["project_id"]),
+                    expected_version=version, operation_id=str(uuid.uuid4()),
+                    idempotency_key=f"storage-recovery-ready:{workspace['id']}:{version}",
+                    reason="storage_recovery_ready",
+                )
+                stopping += 1
+            except (LookupError, TypeError, ValueError, WorkspaceConflict):
                 failed += 1
         return {
             "notified": notified,

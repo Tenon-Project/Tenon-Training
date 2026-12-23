@@ -10,10 +10,12 @@ import struct
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from workspace_runtime_contracts import RuntimeStartCommand
+from workspace_git_ssh import GitSshRequest
+from .git_ssh_broker import GitBootstrapIdentity, GitSshBroker, GitSshRateLimit
 
 
 class RuntimeIpcError(RuntimeError):
@@ -136,6 +138,10 @@ class _RuntimeServer:
     pending_stop_notices: dict[str, asyncio.Future]
     registered_event: asyncio.Event
     registered: _RegisteredExtension | None = None
+    git_broker_enabled: bool = False
+    bootstrap_git: GitBootstrapIdentity | None = None
+    git_streams: set[asyncio.Task] = field(default_factory=set)
+    git_bandwidth: GitSshRateLimit | None = None
 
 
 RuntimeEventHandler = Callable[
@@ -263,8 +269,29 @@ class AgentRuntimeIpcManager:
                 pending_prepare_stop={},
                 pending_stop_notices={},
                 registered_event=asyncio.Event(),
+                git_broker_enabled=dict(command.spec.environment).get("SM_WORKSPACE_GIT_SSH_BROKER") == "1",
+                git_bandwidth=GitSshRateLimit(command.spec.network.egress_bps),
             )
             return self._mount(binding)
+
+    async def configure_git_bootstrap(self, command: RuntimeStartCommand, key_file: Path, hosts_file: Path) -> None:
+        """只向启动中的 bound repository 只读操作提供 Agent 密钥。"""
+        runtime = self._runtimes.get(command.spec.workspace_id)
+        if (runtime is None or not runtime.git_broker_enabled or runtime.binding.lease_id != command.lease.lease_id
+                or runtime.binding.fencing_epoch != command.lease.fencing_epoch
+                or command.lease.state not in {"acquiring", "active"}):
+            raise RuntimeIpcError("workspace Git bootstrap binding is invalid")
+        env = dict(command.spec.environment)
+        runtime.bootstrap_git = GitBootstrapIdentity(
+            GitSshRequest.from_remote(env["SM_WORKSPACE_GIT_REMOTE_URL"], "read"), key_file, hosts_file,
+        )
+
+    async def finish_git_bootstrap(self, workspace_id: str, fencing_epoch: int) -> None:
+        """IDE 开始对外服务前关闭受限的启动读路径。"""
+        runtime = self._runtimes.get(workspace_id)
+        if runtime is None or runtime.binding.fencing_epoch != fencing_epoch:
+            raise RuntimeIpcError("workspace Git bootstrap binding is invalid")
+        runtime.bootstrap_git = None
 
     async def wait_registered(
         self,
@@ -484,12 +511,16 @@ class AgentRuntimeIpcManager:
         runtime.pending_stop_notices.clear()
         connections = tuple(runtime.connections)
         runtime.connections.clear()
+        git_streams = tuple(runtime.git_streams)
+        for task in git_streams:
+            task.cancel()
         for writer in connections:
             writer.close()
         await asyncio.gather(
             *(writer.wait_closed() for writer in connections),
             return_exceptions=True,
         )
+        await asyncio.gather(*git_streams, return_exceptions=True)
         self._remove_binding_directory(runtime.binding)
 
     async def cleanup_through(
@@ -670,6 +701,34 @@ class AgentRuntimeIpcManager:
             if message_type == "prepare_stop_result":
                 raise _RequestRejected("prepare_stop_not_pending")
             self._enforce_event_rate(runtime, message_type)
+            if message_type == "git_ssh_stream":
+                if not runtime.git_broker_enabled:
+                    raise _RequestRejected("git_ssh_broker_unavailable")
+
+                async def event(name: str, value: Mapping[str, object], nonce: str, deadline: int) -> object:
+                    # 客户端绝不能经 action API 自己申请公钥；此处仅 Agent 调用。
+                    return await self._event_handler(runtime.binding, "action",
+                        {"name": name, "input": dict(value)}, nonce, deadline)
+
+                async def ready() -> None:
+                    await self._write(writer, self._response(runtime.binding, request, data={"ready": True}))
+
+                task = asyncio.current_task()
+                if task is None:
+                    raise _RequestRejected("git_ssh_broker_unavailable")
+                runtime.git_streams.add(task)
+                try:
+                    await GitSshBroker(event=event, now_milliseconds=self._clock,
+                                       bandwidth=runtime.git_bandwidth).run(
+                        GitSshRequest.parse(request["payload"]), reader, writer,
+                        ready=ready, bootstrap=runtime.bootstrap_git,
+                    )
+                except (ConnectionError, OSError, PermissionError, RuntimeError, ValueError):
+                    # 认证失败或二进制数据面异常均关闭连接，不输出凭据或内部命令。
+                    pass
+                finally:
+                    runtime.git_streams.discard(task)
+                return
             data = await self._event_handler(
                 runtime.binding,
                 message_type,
@@ -833,6 +892,7 @@ class AgentRuntimeIpcManager:
             "action",
             "prepare_stop_result",
             "stop_notice_ack",
+            "git_ssh_stream",
         }:
             raise _RequestRejected("message_type_unsupported")
         runtime.replay_nonces[nonce] = deadline
@@ -904,9 +964,16 @@ class AgentRuntimeIpcManager:
                 set(value) != {"name", "input"}
                 or not isinstance(value["name"], str)
                 or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", value["name"])
+                or value["name"].startswith("git_ssh_")
                 or not isinstance(value["input"], Mapping)
             ):
                 raise _RequestRejected("payload_invalid")
+            return
+        if message_type == "git_ssh_stream":
+            try:
+                GitSshRequest.parse(value)
+            except (TypeError, ValueError):
+                raise _RequestRejected("payload_invalid") from None
             return
         if message_type == "prepare_stop_result":
             if (
@@ -927,7 +994,7 @@ class AgentRuntimeIpcManager:
         runtime: _RuntimeServer,
         message_type: str,
     ) -> None:
-        if message_type == "action":
+        if message_type in {"action", "git_ssh_stream"}:
             timestamps = runtime.action_timestamps
             limit = _MAXIMUM_ACTIONS_PER_WINDOW
             error_code = "action_rate_limited"

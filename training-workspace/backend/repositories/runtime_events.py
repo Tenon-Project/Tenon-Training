@@ -124,6 +124,18 @@ class WorkspaceRuntimeEventRepository:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
+    def training_status(self, operation_id: str, context: dict) -> dict:
+        row = self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
+        if row is None:
+            raise ValueError("training operation unavailable")
+        fields = row.fields
+        if (fields["kind"] != "submit_training" or fields["workspace_id"] != context["workspace_id"]
+                or fields["actor_user_id"] != context["actor"]["user_id"]
+                or fields["request_json"]["project_id"] != context["project_id"]):
+            raise ValueError("training operation unavailable")
+        state = fields["state"]
+        return {"state": state, "job_id": fields["result_json"]["job_id"] if state == "succeeded" else ""}
+
     def record_volume_usage(
         self,
         *,
@@ -340,6 +352,7 @@ class WorkspaceRuntimeEventRepository:
                 or workspace.fields.get("deleted_at") is not None
                 or workspace.fields.get("state") not in {"running", "idle"}
                 or workspace.fields.get("desired_state") != "running"
+                or workspace.fields.get("storage_recovery_mode") is True
                 or reservation is None
             ):
                 raise LookupError("workspace Runtime is unavailable")

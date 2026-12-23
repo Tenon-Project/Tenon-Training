@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { SessionRow } from '../types/workspaceSession.ts'
 import type { useWorkspaceSessionPresentation } from '../composables/useWorkspaceSessionPresentation.ts'
 import { useWorkspaceI18n } from '../composables/useWorkspaceI18n.ts'
-import { isStartable, storageAllowsStart, isStoppable, isDeletable, canEditPolicy } from '../composables/workspaceSessionCapabilities.ts'
+import { isStartable, storageAllowsStart, isStoppable, isDeletable, canEditPolicy, canResizeWorkspace } from '../composables/workspaceSessionCapabilities.ts'
 
 export type WorkspaceSessionAction = 'diagnostics' | 'start' | 'stop' | 'policy' | 'resize' | 'runtime' | 'traffic' | 'operations' | 'delete'
 defineProps<{
@@ -78,6 +78,8 @@ const headers = computed(() => [
             <v-icon size="small" icon="mdi-code-tags" class="text-primary" />
             <div>
               <div class="workspace-manager__editor-name" :title="presentation.templateName(item.runtime_template_version_id)">{{ presentation.templateName(item.runtime_template_version_id) }}</div>
+              <div v-if="item.storage_recovery_mode === true" class="text-caption text-warning">{{ t('training_workspace.environment.recoveryMode', '文件恢复模式') }}</div>
+              <div v-else-if="item.environment_managed === true" class="text-caption text-medium-emphasis">{{ t('training_workspace.environment.globalManaged', '由全局环境设置管理') }}</div>
               <div class="text-caption text-medium-emphasis workspace-manager__workspace-name" :title="item.name || t('training_workspace.manager.workspaceFallback', '编辑会话')">
                 {{ item.name || t('training_workspace.manager.workspaceFallback', '编辑会话') }}
               </div>
@@ -141,7 +143,7 @@ const headers = computed(() => [
                 <v-list-item role="menuitem" v-if="canWrite && canEditPolicy(item)" @click="emit('action', 'policy', item)">
                   <v-list-item-title>{{ t('training_workspace.manager.actions.policy', '调整策略') }}</v-list-item-title>
                 </v-list-item>
-                <v-list-item role="menuitem" v-if="canWrite && item.can_resize && isStartable(item)" @click="emit('action', 'resize', item)">
+                <v-list-item role="menuitem" v-if="canWrite && canResizeWorkspace(item)" @click="emit('action', 'resize', item)">
                   <v-list-item-title>{{ t('training_workspace.manager.actions.resize', '调整存储') }}</v-list-item-title>
                 </v-list-item>
                 <v-list-item role="menuitem" @click="emit('action', 'runtime', item)">

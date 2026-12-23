@@ -136,6 +136,9 @@ function isCatalog(value: unknown): value is AdminWorkspaceCatalog {
     for (const field of ['last_activity_at', 'last_started_at', 'idle_deadline', 'max_run_deadline',
       'storage_measured_at', 'runtime_status_at']) date(workspace[field])
     if (typeof workspace.debug_active !== 'boolean') return false
+    if (workspace.environment_managed !== undefined && typeof workspace.environment_managed !== 'boolean') return false
+    if (workspace.storage_recovery_mode !== undefined && typeof workspace.storage_recovery_mode !== 'boolean') return false
+    if (workspace.desired_disk_bytes !== undefined && workspace.desired_disk_bytes !== null) count(workspace.desired_disk_bytes)
     if (!['unknown', 'within_limit', 'warning', 'over_limit'].includes(text(workspace.storage_status))
       || !['unknown', 'fresh', 'stale'].includes(text(workspace.storage_freshness))
       || !['unknown', 'clean', 'dirty'].includes(text(workspace.dirty_state))) return false

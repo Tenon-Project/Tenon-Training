@@ -1,6 +1,8 @@
 """项目活动分页、排序及身份边界的真实 HTTP 回归。"""
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from django.test import Client
 
@@ -92,6 +94,56 @@ def test_experiment_query_rejects_invalid_fields(roles: ActivityRoles, query: st
     assert response.json()['status'] != 1
 
 
+def test_experiment_running_job_counts_scoped_and_job_read_gated() -> None:
+    """实验列表运行中任务数按项目过滤、仅计未归档在途任务，并按 job.read 权限门控。"""
+    from backend.services.submission import SubmissionService
+    from training_core_test_security import bootstrap_plain_user, bootstrap_super_admin, grant_permissions, get_with_token
+
+    owner, root = bootstrap_super_admin('p02-exp-running-owner')
+    exp_reader, exp_reader_token = bootstrap_plain_user('p02-exp-running-reader')
+    grant_permissions(exp_reader, ('plugin.training-core.experiment.read',))
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    other_project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    F.get_model('ProjectMember').objects.create(project_id=project.id, user_id=exp_reader.id, role='viewer')
+    experiment_a = F.make_experiment(project_id=project.id, created_by_id=owner.id, name='exp-a')
+    experiment_b = F.make_experiment(project_id=project.id, created_by_id=owner.id, name='exp-b')
+    experiment_c = F.make_experiment(project_id=project.id, created_by_id=owner.id, name='exp-c')
+    F.make_experiment(project_id=other_project.id, created_by_id=owner.id, name='exp-foreign')
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=owner.id)
+    TrainingJob = F.get_model('TrainingJob')
+    states_by_job: dict[str, str] = {}
+    for state in ('running', 'allocating', 'dispatching', 'queued', 'completed', 'failed'):
+        submitted = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(
+            project_id=project.id, experiment_id=experiment_a.id, env_version_id=env.id,
+        ))
+        states_by_job[str(submitted.job_id)] = state
+    archived = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(
+        project_id=project.id, experiment_id=experiment_a.id, env_version_id=env.id,
+    ))
+    states_by_job[str(archived.job_id)] = 'running'
+    foreign_job = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(
+        project_id=project.id, experiment_id=experiment_b.id, env_version_id=env.id,
+    ))
+    states_by_job[str(foreign_job.job_id)] = 'running'
+    for job_id, state in states_by_job.items():
+        TrainingJob.objects.filter(id=job_id).update(state=state)
+    TrainingJob.objects.filter(id=archived.job_id).update(archived_at='2026-12-01T00:00:00Z')
+
+    url = f'/api/plugins/training-core/projects/{project.id}/experiments?page=1&pageSize=10'
+    client = Client()
+    response = get_with_token(client, url, token=root)
+    assert response.status_code == 200
+    rows = {row['name']: row for row in response.json()['data']['list']}
+    assert rows['exp-a']['running_job_count'] == 3
+    assert rows['exp-b']['running_job_count'] == 1
+    assert rows['exp-c']['running_job_count'] == 0
+    assert 'exp-foreign' not in rows
+
+    limited = get_with_token(client, url, token=exp_reader_token)
+    assert limited.status_code == 200
+    assert all('running_job_count' not in row for row in limited.json()['data']['list'])
+
+
 def test_job_pages_sort_membership_and_read_only_repeat(roles: ActivityRoles) -> None:
     """任务实际总数、全局排序与只读重复请求不改变业务数据。"""
     from backend.services.submission import SubmissionService
@@ -125,3 +177,66 @@ def test_job_sort_query_rejects_invalid_fields(roles: ActivityRoles, query: str)
     _, project, root, _, _, _ = roles
     response = get_with_token(Client(), f'/api/plugins/training-core/jobs?project_id={project}&{query}', token=root)
     assert response.status_code == 400
+
+
+def test_job_list_experiment_name_requires_experiment_read_and_same_project() -> None:
+    """任务所属实验名称仅在同项目且有实验读取权限时返回。"""
+    from backend.services.submission import SubmissionService
+
+    owner, root = bootstrap_super_admin('p02-job-exp-owner')
+    member, member_token = bootstrap_plain_user('p02-job-exp-member')
+    job_only, job_only_token = bootstrap_plain_user('p02-job-exp-jobonly')
+    outsider, outsider_token = bootstrap_plain_user('p02-job-exp-outsider')
+    grant_permissions(member, ('plugin.training-core.project.read', 'plugin.training-core.experiment.read', 'plugin.training-core.job.read'))
+    grant_permissions(job_only, ('plugin.training-core.job.read',))
+    grant_permissions(outsider, ('plugin.training-core.experiment.read', 'plugin.training-core.job.read'))
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    F.get_model('ProjectMember').objects.create(project_id=project.id, user_id=member.id, role='viewer')
+    F.get_model('ProjectMember').objects.create(project_id=project.id, user_id=job_only.id, role='viewer')
+    experiment = F.make_experiment(project_id=project.id, created_by_id=owner.id, name='ResNet 基线')
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=owner.id)
+    result = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(project_id=project.id, experiment_id=experiment.id, env_version_id=env.id))
+    url = f'/api/plugins/training-core/jobs?project_id={project.id}'
+    client = Client()
+    for credential in (root, member_token):
+        response = get_with_token(client, url, token=credential)
+        assert response.status_code == 200
+        row = response.json()['data']['list'][0]
+        assert row['experiment_name'] == 'ResNet 基线'
+    no_experiment_read = get_with_token(client, url, token=job_only_token)
+    assert no_experiment_read.status_code == 200
+    assert no_experiment_read.json()['data']['list'][0]['experiment_name'] is None
+    hidden = get_with_token(client, url, token=outsider_token)
+    assert hidden.status_code == 200
+    assert hidden.json()['data']['list'] == []
+    detail_url = f'/api/plugins/training-core/jobs/{result.job_id}'
+    assert get_with_token(client, detail_url, token=root).json()['data']['experiment_name'] == 'ResNet 基线'
+    assert get_with_token(client, detail_url, token=job_only_token).json()['data']['experiment_name'] is None
+    assert get_with_token(client, detail_url, token=outsider_token).status_code == 403
+
+
+@pytest.mark.django_db(transaction=True)
+def test_job_experiment_names_drops_missing_or_foreign_project_experiment() -> None:
+    """缺失或跨项目实验关联不泄漏实验名称。"""
+    from backend.services.job_query import job_experiment_names, list_jobs
+
+    owner, _ = bootstrap_super_admin('p02-job-exp-scope-owner')
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    other_project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    experiment = F.make_experiment(project_id=project.id, created_by_id=owner.id, name='Own Experiment')
+    foreign_experiment = F.make_experiment(project_id=other_project.id, created_by_id=owner.id, name='Foreign Experiment')
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=owner.id)
+    from backend.services.submission import SubmissionService
+
+    own_job = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(project_id=project.id, experiment_id=experiment.id, env_version_id=env.id))
+    foreign_job = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(project_id=project.id, experiment_id=experiment.id, env_version_id=env.id))
+    missing_job = SubmissionService.submit(F.actor(owner.id), F.make_job_spec(project_id=project.id, experiment_id=experiment.id, env_version_id=env.id))
+    TrainingJob = F.get_model('TrainingJob')
+    TrainingJob.objects.filter(id=foreign_job.job_id).update(experiment_id=foreign_experiment.id)
+    TrainingJob.objects.filter(id=missing_job.job_id).update(experiment_id=uuid.uuid4())
+
+    rows, _ = list_jobs(F.actor(owner.id, is_superuser=True), project_id=str(project.id))
+    names = job_experiment_names(rows)
+    assert names[str(own_job.job_id)] == 'Own Experiment'
+    assert names[str(foreign_job.job_id)] is None
+    assert names[str(missing_job.job_id)] is None

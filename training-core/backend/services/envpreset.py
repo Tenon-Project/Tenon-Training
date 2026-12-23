@@ -378,6 +378,7 @@ def list_presets(
     search: str = '',
     framework: str = '',
     archived: bool | None = None,
+    status: str = '',
     data=None,
 ) -> EnvPresetPage:
     _require_actor(actor)
@@ -392,14 +393,17 @@ def list_presets(
         search=str(search or '').strip(),
         framework=str(framework or '').strip(),
         archived=archived,
+        status=str(status or '').strip(),
     )
     preset_ids = [record.id for record in result.records]
+    latest_versions = repository.latest_versions_for_presets(preset_ids)
     return replace(
         result,
         project_name=project_name,
-        latest_versions=repository.latest_versions_for_presets(preset_ids),
+        latest_versions=latest_versions,
         version_counts=repository.version_counts_by_preset(preset_ids),
         job_counts=repository.job_counts_by_preset(preset_ids),
+        statuses=repository.preset_statuses(result.records, latest_versions),
     )
 
 

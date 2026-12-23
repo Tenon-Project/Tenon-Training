@@ -182,6 +182,9 @@ class WorkspaceLifecycleRepository:
         GitBinding/Reservation），残留无运行时绑定、无活动存储状态。
         """
         workspace_id = str(workspace.key.id)
+        WorkspaceLifecycleRepository._assert_storage_release_delivered(
+            transaction, workspace_id=workspace_id, reservation=reservation
+        )
         transaction.repository("Workspace").delete(
             workspace.key, expected_version=workspace.version
         )
@@ -208,6 +211,37 @@ class WorkspaceLifecycleRepository:
             transaction.repository("WorkspaceReservation").delete(
                 reservation.key, expected_version=reservation.version
             )
+
+    @staticmethod
+    def _assert_storage_release_delivered(
+        transaction, *, workspace_id: str, reservation: RecordDTO | None,
+    ) -> None:
+        """Local deletion does not imply the central storage ledger is released."""
+        repository = transaction.repository("WorkspaceStorageAccountingOutbox")
+        page = repository.list(DataQuery(
+            filters=(DataFilter("workspace_id", "eq", workspace_id),
+                     DataFilter("event_kind", "eq", "reservation_release")),
+            ordering=(DataSort("id"),), page=1, page_size=100,
+        ))
+        releases = _records(page, maximum=100)
+        if any(row.fields.get("state") != "delivered" or row.fields.get("delivered_at") is None
+               for row in releases):
+            raise ValueError("workspace storage release is pending; retry after accounting completes")
+        if reservation is None:
+            return
+        storage_reservation_id = reservation.fields.get("storage_reservation_id")
+        if storage_reservation_id is None:
+            if reservation.fields.get("storage_allocation_id") is not None:
+                raise ValueError("workspace storage release binding is invalid")
+            return
+        release = _query_one(repository, DataFilter(
+            "idempotency_key", "eq", f"workspace-storage-release-outbox:{storage_reservation_id}"
+        ))
+        if (release is None or release.fields.get("workspace_id") != workspace_id
+                or release.fields.get("event_kind") != "reservation_release"
+                or release.fields.get("state") != "delivered"
+                or release.fields.get("delivered_at") is None):
+            raise ValueError("workspace storage release is pending; retry after accounting completes")
 
     @staticmethod
     def _discard_tombstoned_private_editor(
@@ -244,6 +278,13 @@ class WorkspaceLifecycleRepository:
             ):
                 continue
             workspace_id = str(item.key.id)
+            reservation = _query_one(
+                transaction.repository("WorkspaceReservation"),
+                DataFilter("workspace_id", "eq", workspace_id),
+            )
+            WorkspaceLifecycleRepository._assert_storage_release_delivered(
+                transaction, workspace_id=workspace_id, reservation=reservation
+            )
             image_binding = _query_one(
                 transaction.repository("WorkspaceImageBinding"),
                 DataFilter("workspace_id", "eq", workspace_id),
@@ -279,10 +320,6 @@ class WorkspaceLifecycleRepository:
             if type(create_page) is PageDTO and create_page.records:
                 create_op = create_page.records[0]
                 operations.delete(create_op.key, expected_version=create_op.version)
-            reservation = _query_one(
-                transaction.repository("WorkspaceReservation"),
-                DataFilter("workspace_id", "eq", workspace_id),
-            )
             if reservation is not None:
                 transaction.repository("WorkspaceReservation").delete(
                     reservation.key, expected_version=reservation.version
@@ -354,7 +391,7 @@ class WorkspaceLifecycleRepository:
                         name=str(values["name"]),
                     )
                 elif reservation is None:
-                    if self._is_discardable_failed_create(workspace, operation=replay):
+                    if self._is_discardable_failed_create(workspace, operation=replay, reservation=None):
                         # 失败 create 的预留行已被删除流程清理，丢弃残留墓碑后重建
                         self._discard_failed_create(
                             transaction,
@@ -697,6 +734,10 @@ class WorkspaceLifecycleRepository:
         now: datetime,
         max_running_workspaces_per_user: int,
         code_access_version: int | None = None,
+        accounting_required: bool = False,
+        environment_revision: str | None = None,
+        desired_disk_bytes: int | None = None,
+        storage_recovery: bool = False,
     ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             if system_reason == 'membership_changed':
@@ -753,6 +794,18 @@ class WorkspaceLifecycleRepository:
 
             reservation = None
             if kind == "start":
+                create_operation = _query_one(
+                    operations,
+                    DataFilter("workspace_id", "eq", workspace_id),
+                    DataFilter("kind", "eq", "create"),
+                )
+                # A failed or unfinished create must never enter the runtime
+                # worker. Older retained workspaces may lack the create row,
+                # but an earlier completed start is persisted proof of creation.
+                if create_operation is not None and create_operation.fields.get("state") != "succeeded":
+                    raise ValueError("workspace creation has not completed successfully")
+                if accounting_required and create_operation is None and fields.get("last_started_at") is None:
+                    raise ValueError("workspace successful creation is unavailable")
                 if pending_runtime_workspace_ids(transaction, (workspace_id,)):
                     raise ValueError('workspace runtime cleanup is pending')
                 pending_resize = _query_one(
@@ -769,18 +822,41 @@ class WorkspaceLifecycleRepository:
                 )
                 if reservation is None:
                     raise ValueError("workspace storage reservation is unavailable")
+                if accounting_required:
+                    if not reservation.fields.get("storage_reservation_id") or not reservation.fields.get("storage_allocation_id"):
+                        raise ValueError("workspace storage allocation is unavailable")
+                    git = _query_one(
+                        transaction.repository("WorkspaceGitBinding"),
+                        DataFilter("workspace_id", "eq", workspace_id),
+                        DataFilter("project_id", "eq", project_id),
+                        DataFilter("state", "eq", "active"),
+                    )
+                    if not storage_recovery and (git is None or git.fields.get("deploy_key_state") not in {"active", "verified"}
+                            or not all(git.fields.get(field) for field in (
+                                "ssh_clone_url", "default_branch", "interactive_private_key_secret_ref",
+                                "ssh_known_hosts_secret_ref",
+                            ))):
+                        raise ValueError("workspace Git binding is unavailable")
                 storage_bytes = fields.get("storage_logical_bytes")
                 storage_inodes = fields.get("storage_inodes")
                 disk_bytes = reservation.fields.get("disk_bytes")
                 disk_inodes = reservation.fields.get("disk_inodes")
+                if environment_revision:
+                    from .environment import EnvironmentRepository, _head
+                    head = _head(transaction.repository("WorkspaceEnvHead"))
+                    if (not head or head.fields.get("active_revision_id") != environment_revision
+                            or EnvironmentRepository._resolve(transaction, environment_revision).resources.disk_bytes != desired_disk_bytes
+                            or (not storage_recovery and disk_bytes != desired_disk_bytes)):
+                        raise ValueError("workspace environment changed before start")
+                    if storage_recovery and not accounting_required:
+                        raise ValueError("workspace recovery requires storage accounting")
                 if (
                     type(storage_bytes) is not int
                     or type(storage_inodes) is not int
                     or type(disk_bytes) is not int
                     or type(disk_inodes) is not int
-                    or storage_bytes >= disk_bytes
-                    or storage_inodes >= disk_inodes
-                    or fields.get("storage_status") == "over_limit"
+                    or (not storage_recovery and (storage_bytes >= disk_bytes
+                        or storage_inodes >= disk_inodes or fields.get("storage_status") == "over_limit"))
                 ):
                     raise ValueError("workspace storage limit exceeded")
                 self._lock_admission(transaction, owner_user_id)
@@ -799,9 +875,14 @@ class WorkspaceLifecycleRepository:
                 next_state = transition_workspace(str(fields.get("state")), target_state)
             except InvalidStateTransition as exc:
                 raise ValueError(f"workspace state rejects {kind}") from exc
+            changes = {"state": next_state, "desired_state": desired_state}
+            if kind == "start" and environment_revision:
+                changes.update({"desired_disk_bytes": desired_disk_bytes,
+                                "volume_capacity_bytes": fields.get("volume_capacity_bytes") or reservation.fields["disk_bytes"],
+                                "storage_recovery_mode": storage_recovery})
             workspace = workspaces.update(
                 workspace.key,
-                UpdateRecord({"state": next_state, "desired_state": desired_state}),
+                UpdateRecord(changes),
                 expected_version=expected_version,
             )
             operation = operations.create(CreateRecord({
@@ -813,6 +894,11 @@ class WorkspaceLifecycleRepository:
                 "request_json": {
                     "workspace_version": expected_version,
                     **({"reason": system_reason} if system_reason else {}),
+                    **({"environment_revision": environment_revision, "desired_disk_bytes": desired_disk_bytes,
+                        "storage_recovery": storage_recovery} if environment_revision else {}),
+                    **({"recovery_minimum_decrease_from": fields["storage_logical_bytes"]}
+                       if storage_recovery and fields.get("state") == "failed"
+                       and fields.get("volume_capacity_bytes") and fields["volume_capacity_bytes"] > desired_disk_bytes else {}),
                 },
                 "result_json": {},
                 "error_code": "",
@@ -1058,6 +1144,29 @@ class WorkspaceLifecycleRepository:
             elif kind == "start":
                 idle_timeout = workspace.fields.get("idle_timeout_seconds")
                 max_runtime = workspace.fields.get("max_runtime_seconds")
+                revision_id = operation.fields.get("env_revision_id")
+                if revision_id:
+                    snapshot = operation.fields.get("resource_snapshot_json")
+                    artifact_id = operation.fields.get("artifact_id")
+                    architecture = operation.fields.get("arch")
+                    bindings = transaction.repository("WorkspaceImageBinding")
+                    binding = _query_one(bindings, DataFilter("workspace_id", "eq", workspace_id))
+                    if (not isinstance(snapshot, Mapping) or not artifact_id or not architecture or not binding
+                            or binding.fields.get("pending_revision_id") != revision_id
+                            or binding.fields.get("target_template_id") != artifact_id):
+                        raise ValueError("workspace environment start binding differs")
+                    idle_timeout = snapshot.get("idle_timeout_seconds")
+                    recovery = snapshot.get("storage_recovery") is True
+                    bindings.update(binding.key, UpdateRecord({
+                        **({"current_template_id": artifact_id, "active_revision_id": revision_id} if not recovery else {}),
+                        "target_template_id": None, "pending_revision_id": None,
+                        "resolved_arch": architecture, "state": "current", "target_assigned_at": None,
+                        "upgrade_deadline": None, "last_error_code": "",
+                    }), expected_version=binding.version)
+                    workspace_changes.update({"idle_timeout_seconds": idle_timeout,
+                                              "storage_recovery_mode": recovery,
+                                              **({"runtime_template_version_id": artifact_id,
+                                                  "volume_capacity_bytes": snapshot["disk_bytes"]} if not recovery else {})})
                 if type(idle_timeout) is not int or type(max_runtime) is not int:
                     raise ValueError("workspace runtime limits 无效")
                 workspace_changes.update({
@@ -1071,6 +1180,15 @@ class WorkspaceLifecycleRepository:
                 })
             elif kind == "stop":
                 workspace_changes["stopped_at"] = now
+                if workspace.fields.get("storage_recovery_mode"):
+                    workspace_changes["storage_recovery_mode"] = False
+                bindings = transaction.repository("WorkspaceImageBinding")
+                binding = _query_one(bindings, DataFilter("workspace_id", "eq", workspace_id))
+                if binding and binding.fields.get("pending_revision_id"):
+                    bindings.update(binding.key, UpdateRecord({
+                        "target_template_id": None, "pending_revision_id": None,
+                        "target_assigned_at": None, "state": "current",
+                    }), expected_version=binding.version)
                 self._release_runtime_facts(
                     transaction, workspace_id=workspace_id, now=now, reason="workspace_stopped"
                 )
@@ -1151,6 +1269,15 @@ class WorkspaceLifecycleRepository:
                 }), expected_version=operation.version)
                 if operation_kind == 'start':
                     revoke_start_grants(transaction, workspace_id=workspace_id, operation_id=operation_id, now=now)
+                revision_id = operation.fields.get("env_revision_id")
+                if revision_id:
+                    bindings = transaction.repository("WorkspaceImageBinding")
+                    binding = _query_one(bindings, DataFilter("workspace_id", "eq", workspace_id))
+                    if binding and binding.fields.get("pending_revision_id") == revision_id:
+                        bindings.update(binding.key, UpdateRecord({
+                            "target_template_id": None, "pending_revision_id": None,
+                            "target_assigned_at": None, "state": "current",
+                        }), expected_version=binding.version)
                 return self._result(workspace, operation)
             try:
                 next_operation_state = transition_operation(str(operation_state), "failed")

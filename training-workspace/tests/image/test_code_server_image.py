@@ -32,8 +32,8 @@ EGRESS_PROXY = RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "egress_proxy.p
 def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     text = DOCKERFILE.read_text(encoding="utf-8")
 
-    assert "codercom/code-server:4.128.0" in text
-    assert "codercom/code-server:4.128.0@sha256:" in text
+    assert "ghcr.io/coder/code-server:4.150.0" in text
+    assert "ghcr.io/coder/code-server:4.150.0@sha256:" in text
     assert ":latest" not in text
     assert "git-lfs" in text
     assert "openssh-client" in text
@@ -41,7 +41,7 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     # chainguard 滚动仓中未锁版本的 python-3.13 会取到按更新 glibc 链接的
     # 构建，与基座固定的 glibc 主包符号版本失配，运行时 import 即失败。
     # 必须精确锁版本，并在构建期冒烟导入运行时实际用到的标准库模块。
-    assert "python-3.13=3.13.14-r3" in text
+    assert "python-3.13=3.13.18_git20261215-r0" in text
     assert "\n        python-3.13 \\" not in text
     assert 'python3 -c "import math, asyncio, socket, tempfile, random, urllib.request' in text
     assert "curl" in text
@@ -64,7 +64,7 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     assert '"disable-extension": { type: "string[]"' in text
     assert '"force-disable-user-env": { type: "boolean"' in text
     assert "build_vsix.py" in text
-    assert "COPY plugins/training-workspace/extension /opt/tenon/extension" in text
+    assert "COPY src/plugins/training/training-workspace/extension /opt/tenon/extension" in text
     assert "/usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control" in text
     assert "package.nls.zh-cn.json" in text
     assert "package.nls.zh-hans.json" in text
@@ -74,7 +74,7 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     assert "tenon-workspace-control.builtin.sha256" in text
     assert "HEALTHCHECK" in text
     assert "http://127.0.0.1:8080/healthz" in text
-    assert "plugins/training-workspace/python/workspace_runtime_agent/egress_proxy.py" in text
+    assert "src/plugins/training/training-workspace/python/workspace_runtime_agent/egress_proxy.py" in text
     assert "/opt/tenon/bin/workspace-egress-proxy" in text
     assert "/opt/tenon/bin/workspace-git-ssh-proxy" in text
     assert "/opt/tenon/bin/workspace-git-ssh" in text
@@ -84,15 +84,31 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     assert "/opt/tenon/bin/workspace-install-managed-extensions" in text
     assert "nss_wrapper" in text
     assert "libnss_wrapper.so" in text
-    assert "debian:bookworm-slim@sha256:" in text
+    assert "COPY --from=code-server-upstream /usr/lib/*/libnss_wrapper.so" in text
     assert "libnss-wrapper" in text
     assert "passwd.template" in text
     assert "group.template" in text
     assert "privileged" not in text.lower()
-    assert "CODE_SERVER_ZH_HANS_VERSION=1.128.2026071013" in text
-    assert "CODE_SERVER_ZH_HANS_SHA256=d7591f535eb168289f71ab99bd1ed7f7a25497f3b4f41315a7d1bdb8a899b236" in text
+    assert "CODE_SERVER_ZH_HANS_VERSION=1.148.2026121910" in text
+    assert "CODE_SERVER_ZH_HANS_SHA256=0b75ffd83c72e0a0c4e5d9eea624c0dcdbc07b5c53c975de034e80ecaa125ffd" in text
     assert "vscode-language-pack-zh-hans" in text
     assert "build-zh-hans-nls" in text
+    assert "CODE_SERVER_NODE_VERSION=24.24.0" in text
+    assert "CODE_SERVER_NODE_X64_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17" in text
+    assert "CODE_SERVER_NODE_ARM64_SHA256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31" in text
+    assert "https://registry.npmjs.org/tar/-/tar-8.0.2.tgz" in text
+    assert "tenon-nss-probe" in text
+    assert "libnss-wrapper=1.1.16-1" in text
+    assert 'createHash("sha512")' in text
+    assert "tar-8.0.2.tgz" in text
+    assert "undici-7.30.1.tgz" in text
+    assert "ws-8.23.0.tgz" in text
+    assert "zod-4.6.6.tgz" in text
+    assert "git-lfs=3.8.1-r5" in text
+    assert "openssh-client=10.6_p2-r0" in text
+    assert "security-runtime-preflight.mjs" in text
+    assert "libacl1=2.4.0-r6" in text
+    assert "COPY --from=code-server-upstream /lib/*/libacl.so.1" not in text
     assert "nls.messages.zh-cn.js" in text
     assert "tenon-workspace-disconnect.js" in text
     assert "\\t<script" not in text
@@ -105,6 +121,7 @@ def test_entrypoint_uses_explicit_writable_mounts_and_fixed_security_flags():
     assert "SM_CODE_SERVER_USER_DATA_DIR" in text
     assert "SM_CODE_SERVER_EXTENSIONS_DIR" in text
     assert "language_pack_target" in text
+    assert "/opt/tenon/etc/zh-hans-version" in text
     assert "workspace-configure-language-pack" in text
     assert 'document["locale"] = "zh-cn"' in text
     assert 'cp -R "$language_pack_source" "$language_pack_target"' in text
@@ -567,6 +584,35 @@ def test_git_bootstrap_checks_out_existing_remote_branch_before_ide_start(tmp_pa
         capture_output=True,
         text=True,
     ).stdout.strip() == "origin/main"
+
+
+def test_bound_origin_restores_push_without_losing_local_changes(tmp_path):
+    bootstrap = _load_git_bootstrap_module()
+    root = tmp_path / "code"
+    target = tmp_path / "bound.git"
+    subprocess.run(["git", "init", "--bare", str(target)], check=True)
+    subprocess.run(["git", "init", "-b", "main", str(root)], check=True)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("remote", "add", "origin", str(target))
+    git("remote", "set-url", "--push", "origin", str(tmp_path / "old.git"))
+    git("remote", "add", "origin-previous", str(tmp_path / "other.git"))
+    git("config", "branch.main.pushRemote", "origin-previous")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-m", "local")
+    (root / "train.py").write_text("pending")
+    git("add", "train.py")
+    (root / "train.py").write_text("editing")
+    status = git("status", "--porcelain")
+    config = bootstrap.GitBootstrapConfig(root=root, remote=str(target), branch="main")
+    bootstrap.bootstrap(config)
+    bootstrap.bootstrap(config)
+    assert git("remote").splitlines() == ["origin", "origin-previous", "origin-previous-2"]
+    assert git("remote", "get-url", "--push", "origin-previous-2") == str(tmp_path / "old.git")
+    assert git("status", "--porcelain") == status
+    git("push")
+    assert git("ls-remote", "origin", "refs/heads/main").split()[0] == git("rev-parse", "HEAD")
 
 
 def test_git_bootstrap_uses_verified_mirror_and_fixed_commit_before_ide_start(tmp_path):

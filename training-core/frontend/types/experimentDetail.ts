@@ -11,12 +11,15 @@ export interface TrainingExperimentDetailItem {
   git_commit_sha: string | null
   created_at: string | null
   updated_at: string | null
+  /** 列表响应中的未归档在途任务数量；无任务或未授权读取任务时缺省为空。 */
+  running_job_count?: number | null
 }
 export interface TrainingProjectSummary { id: string; name: string }
 export interface TrainingJobListItem {
   id: string
   project_id: string
   experiment_id: string
+  experiment_name?: string | null
   state: string
   can_archive: boolean
   submitted_by_user_id: number | string | null

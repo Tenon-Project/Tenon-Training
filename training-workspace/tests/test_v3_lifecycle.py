@@ -13,6 +13,7 @@ pytestmark = pytest.mark.unit
 
 
 _LIFECYCLE_MODELS = (
+    "WorkspaceEnvHead", "WorkspaceEnvRevision", "WorkspaceEnvTarget", "WorkspaceEnvBuild", "WorkspaceEnvAttempt",
     "Workspace",
     "WorkspaceCodeAccessPolicy",
     "WorkspaceOperation",
@@ -332,6 +333,59 @@ def test_v3_lifecycle_create_scopes_storage_ledger_key_to_workspace() -> None:
     assert commit_keys[0] != _ledger_idempotency_key("commit", payload["idempotency_key"])
 
 
+def test_accounted_workspace_start_requires_successful_create_active_git_and_storage() -> None:
+    from backend.repositories import WorkspaceLifecycleRepository
+    from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    service = WorkspaceLifecycleService(
+        WorkspaceLifecycleRepository(host.context().data), clock=lambda: now,
+        storage_accounting=_storage_accounting_capture(host, now, []),
+    )
+    payload = _create_payload(now)
+    created = service.create(payload)
+    workspace_id = created["workspace"]["id"]
+    models = host.gateway.declared_v3_models
+
+    def start(key: str):
+        return service.request_start(
+            workspace_id=workspace_id, project_id=str(payload["project_id"]),
+            actor_user_id=7, expected_version=int(host.gateway.declared_v3_models["Workspace"].rows[0]["version"]),
+            operation_id=str(uuid4()), idempotency_key=key,
+        )
+
+    with pytest.raises(WorkspaceConflict, match="creation has not completed successfully"):
+        start("start-before-create")
+    models = host.gateway.declared_v3_models
+    service.complete_create(
+        operation_id=created["operation"]["id"], workspace_id=workspace_id,
+        expected_version=int(models["Workspace"].rows[0]["version"]),
+        result={"provisioned": True},
+    )
+    with pytest.raises(WorkspaceConflict, match="Git binding is unavailable"):
+        start("start-before-git")
+    models = host.gateway.declared_v3_models
+    models["WorkspaceGitBinding"].rows[0].update(
+        state="active", deploy_key_state="verified", ssh_clone_url="ssh://git@example.test/repo.git",
+        default_branch="main", interactive_private_key_secret_ref="secret-reference-only",
+        ssh_known_hosts_secret_ref="known-hosts-reference-only",
+    )
+    reservation = models["WorkspaceReservation"].rows[0]
+    allocation_id = reservation["storage_allocation_id"]
+    reservation["storage_allocation_id"] = None
+    with pytest.raises(WorkspaceConflict, match="storage allocation is unavailable"):
+        start("start-before-allocation")
+    models = host.gateway.declared_v3_models
+    models["WorkspaceReservation"].rows[0]["storage_allocation_id"] = allocation_id
+    assert [row["kind"] for row in models["WorkspaceOperation"].rows] == ["create"]
+    # Previously provisioned workspace may retry a real runtime start failure.
+    models["Workspace"].rows[0].update(state="failed", desired_state="running")
+    queued = start("start-with-complete-facts")
+    assert queued["workspace"]["state"] == "queued"
+    assert [row["kind"] for row in models["WorkspaceOperation"].rows] == ["create", "start"]
+
+
 def test_v3_lifecycle_create_reused_generation_key_gets_distinct_ledger_keys() -> None:
     """回归：私有编辑器代际幂等键跨 delete→recreate 周期复用时，两代台账键必须不同。
 
@@ -341,8 +395,8 @@ def test_v3_lifecycle_create_reused_generation_key_gets_distinct_ledger_keys() -
     本用例驱动真实生产周期：failed create → 删除清理 → 墓碑 → 残留丢弃
     → 同键重建，断言两代 reserve/commit 台账键各按自身工作区派生。
     """
-    from backend.repositories import WorkspaceLifecycleRepository
-    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.repositories import WorkspaceLifecycleRepository, WorkspaceStorageAccountingRepository
+    from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
     from backend.services.storage_accounting import _ledger_idempotency_key
 
     host = _host()
@@ -397,6 +451,18 @@ def test_v3_lifecycle_create_reused_generation_key_gets_distinct_ledger_keys() -
     first_reservation = models["WorkspaceReservation"].rows[0]
     assert first_reservation["state"] == "released"
     assert first_reservation["released_at"] is not None
+
+    # Local delete is terminal before the cross-plugin release is delivered.
+    # Reusing the generation key must neither discard facts nor reserve again.
+    with pytest.raises(WorkspaceConflict, match="storage release is pending"):
+        service.create(dict(base))
+    models = host.gateway.declared_v3_models
+    assert models["Workspace"].rows[0]["id"] == workspace_first
+    assert len([item for item in keys if item["op"] == "reserve"]) == 1
+    outbox = WorkspaceStorageAccountingRepository(host.context().data)
+    claim = outbox.claim(now=now)
+    assert claim is not None and claim.event_kind == "reservation_release"
+    outbox.complete(claim, now=now)
 
     # 第二代：同一代际键复用（非单调代际判别的现状）；上一代墓碑残留被
     # 创建事务丢弃后落入 fresh 路径，同一键重建出新工作区
