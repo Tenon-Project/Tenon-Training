@@ -54,6 +54,16 @@ def _version(value: RecordDTO, field: str, *, minimum: int = 1) -> int:
     return value.version
 
 
+def _storage_measurement_datetime(value: object) -> datetime | None:
+    """Decode an SDK timestamp without granting provenance to naive old values."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, datetime) and value.utcoffset() is not None else None
+
+
 def _query_one(repository, *filters: DataFilter) -> RecordDTO | None:
     return _single(repository.list(DataQuery(
         filters=tuple(filters),
@@ -846,7 +856,7 @@ class WorkspaceLifecycleRepository:
                     if type(storage_bytes) is not int or type(referenced_bytes) is not int or referenced_bytes < 0:
                         raise ValueError("workspace referenced storage usage is unavailable")
                     if (not storage_recovery and (fields.get("storage_usage_generation", 0) > 0 or fields.get("last_started_at") is not None)
-                            and not referenced_usage_matches_backend(fields.get("storage_measured_at"), storage_backend_verified_at)):
+                            and not referenced_usage_matches_backend(_storage_measurement_datetime(fields.get("storage_measured_at")), storage_backend_verified_at)):
                         raise ValueError("workspace referenced storage usage is from a previous backend")
                     # Keep the independent logical governance limit as well as ZFS refquota.
                     storage_bytes = max(storage_bytes, referenced_bytes)
@@ -914,7 +924,7 @@ class WorkspaceLifecycleRepository:
                        if storage_recovery and fields.get("state") == "failed"
                        and fields.get("volume_capacity_bytes") and fields["volume_capacity_bytes"] > desired_disk_bytes
                        and (storage_quota_metric != "referenced_bytes" or referenced_usage_matches_backend(
-                           fields.get("storage_measured_at"), storage_backend_verified_at)) else {}),
+                           _storage_measurement_datetime(fields.get("storage_measured_at")), storage_backend_verified_at)) else {}),
                 },
                 "result_json": {},
                 "error_code": "",

@@ -87,3 +87,50 @@ def test_start_rejects_incompatible_placement_architecture():
     assert rows["Workspace"].rows[0]["runtime_template_version_id"] == old
     assert rows["WorkspaceImageBinding"].rows[0]["target_template_id"] is None
     assert rows["WorkspaceOperation"].rows[0].get("env_revision_id") is None
+
+
+@pytest.mark.parametrize("measured_at,accepted", [
+    ("2026-12-23T05:52:26Z", True),
+    ("2026-12-23T13:52:26+08:00", True),
+    ("2026-12-23T05:12:41Z", False),
+    ("2026-12-23T05:12:40Z", False),
+    ("not-a-datetime", False),
+    ("2026-12-23T05:52:26", False),
+    (None, False),
+])
+def test_stopped_zfs_workspace_start_uses_sdk_wire_timestamp(measured_at, accepted):
+    """The transactional start checks the same normalized measurement as access."""
+    from backend.repositories import WorkspaceLifecycleRepository
+    from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
+
+    host, rows, workspace, operation, _old, _arm, revision, _r2 = _fixture()
+    row = rows["Workspace"].rows[0]
+    row.update(
+        state="stopped", desired_state="stopped", last_started_at="2026-12-23T05:16:16Z",
+        storage_measured_at=measured_at, storage_usage_generation=38,
+        storage_logical_bytes=3389012, storage_physical_bytes=4984832,
+        storage_inodes=177, storage_status="within_limit", volume_capacity_bytes=20 << 30,
+    )
+    rows["WorkspaceOperation"].rows[0]["state"] = "succeeded"
+    rows["WorkspaceReservation"].rows[0]["state"] = "released"
+    service = WorkspaceLifecycleService(
+        WorkspaceLifecycleRepository(host.context().data),
+        clock=lambda: datetime(2026, 12, 23, 6, 27, tzinfo=timezone.utc),
+    )
+    kwargs = dict(
+        workspace_id=workspace, project_id=row["project_id"], actor_user_id=7,
+        expected_version=4, operation_id=str(uuid4()), idempotency_key="restart-zfs-wire-timestamp",
+        environment_revision=revision, desired_disk_bytes=20 << 30,
+        storage_quota_metric="referenced_bytes",
+        storage_backend_verified_at=int(datetime(2026, 12, 23, 5, 12, 41, tzinfo=timezone.utc).timestamp()),
+    )
+    if not accepted:
+        with pytest.raises(WorkspaceConflict, match="referenced storage usage is from a previous backend"):
+            service.request_start(**kwargs)
+        assert len(rows["WorkspaceOperation"].rows) == 1
+        assert rows["Workspace"].rows[0]["state"] == "stopped"
+    else:
+        result = service.request_start(**kwargs)
+        assert result["workspace"]["state"] == "queued"
+        assert result["operation"]["id"] == kwargs["operation_id"]
+        assert result["operation"]["request_json"]["storage_quota_metric"] == "referenced_bytes"
