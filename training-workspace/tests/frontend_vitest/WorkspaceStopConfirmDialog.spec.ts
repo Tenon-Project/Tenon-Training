@@ -34,6 +34,7 @@ const stubs = {
     template: '<div v-if="modelValue"><slot /></div>',
   },
   VSpacer: passThrough,
+  VIcon: passThrough,
 }
 
 const baseWorkspace = {
@@ -69,6 +70,29 @@ function mountDialog(options: {
 }
 
 describe('WorkspaceStopConfirmDialog', () => {
+  it('groups the retained and lost state in separate semantic lists', () => {
+    const wrapper = mountDialog()
+    const kept = wrapper.get('[data-testid="stop-recoverable"]')
+    const lost = wrapper.get('[data-testid="stop-non-recoverable"]')
+    expect(kept.findAll('ul > li')).toHaveLength(2)
+    expect(lost.findAll('ul > li')).toHaveLength(3)
+    expect(kept.get('h3').text()).toBeTruthy()
+    expect(lost.get('h3').text()).toBeTruthy()
+    expect(wrapper.get('.workspace-stop__title').element.tagName).toBe('H2')
+    wrapper.unmount()
+  })
+
+  it('keeps both buttons disabled while stopping and clears acknowledgement on reopening', async () => {
+    const wrapper = mountDialog()
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.setProps({ loading: true })
+    expect(wrapper.findAll('button').every(button => button.attributes('disabled') !== undefined)).toBe(true)
+    await wrapper.setProps({ modelValue: false, loading: false })
+    await wrapper.setProps({ modelValue: true })
+    expect(wrapper.get('input[type="checkbox"]').element.checked).toBe(false)
+    expect(wrapper.findAll('button').filter(button => button.attributes('disabled') !== undefined)).toHaveLength(1)
+    wrapper.unmount()
+  })
   it('shows recoverable and non-recoverable state distinctions', () => {
     const wrapper = mountDialog()
     const text = wrapper.text()

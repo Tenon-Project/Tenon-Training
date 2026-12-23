@@ -10,7 +10,7 @@ const baseURL = 'http://127.0.0.1:4197'
 
 export default defineConfig({
   testDir: '.',
-  testMatch: 'workspace-settings-host.spec.ts',
+  testMatch: ['workspace-settings-host.spec.ts', 'workspace-stop-dialog.spec.ts'],
   outputDir: resolve(webRoot, 'test-results/workspace-settings-host'),
   timeout: 60_000,
   workers: 1,
