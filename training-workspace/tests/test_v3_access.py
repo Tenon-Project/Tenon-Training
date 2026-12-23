@@ -7,7 +7,6 @@ import pytest
 
 from test_v3_lifecycle import _host
 
-
 pytestmark = pytest.mark.unit
 
 
@@ -723,6 +722,28 @@ def test_v3_access_runtime_pool_policy_filters_targets_and_defaults_members() ->
     assert service.get_private_editor(_actor(7), project_id=project_id) == {
         "workspace": private_view,
     }
+
+    from dataclasses import replace
+    from backend.exceptions import WorkspaceConflictError
+    rows = host.gateway.declared_v3_models["Workspace"].rows
+    original = next(row for row in rows if row["id"] == private_view["id"])
+    original.update(state="running", desired_state="running")
+    first_repository = selected_repository.repository_id
+    selected_repository = replace(selected_repository, repository_id=str(uuid4()), name="other")
+    switch = dict(project_id=project_id, repository_id=selected_repository.repository_id,
+                  workspace_id=original["id"], expected_version=original["version"])
+    with pytest.raises(WorkspaceConflictError):
+        service.stop_private_editor(_actor(9), **switch)
+    assert service.stop_private_editor(_actor(7), **switch) == {"stopping": True}
+    with pytest.raises(WorkspaceConflictError):
+        service.stop_private_editor(_actor(7), **switch)
+    original = next(row for row in rows if row["id"] == private_view["id"])
+    assert original["state"] == "stopping"
+    original.update(state="stopped", desired_state="stopped")
+    other = service.open_private_editor(_actor(7), project_id=project_id, repository_id=selected_repository.repository_id)
+    assert other["workspace"]["id"] != original["id"]
+    next(row for row in rows if row["id"] == other["workspace"]["id"])["state"] = "stopped"
+    assert service.get_private_editor(_actor(7), project_id=project_id, repository_id=first_repository)["workspace"]["id"] == original["id"]
 
 
 def test_private_editor_retries_start_on_existing_volume_after_runtime_failure():

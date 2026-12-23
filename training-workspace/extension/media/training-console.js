@@ -6,7 +6,7 @@
   const zh=document.documentElement.lang.startsWith('zh');
   const t=(cn,en)=>zh?cn:en;
   const app=document.querySelector('#app'), mode=document.body.dataset.mode;
-  const pending=new Map();let serial=0,life=0, logTimer=0, statusTimer=0, logRunning=false;
+  const pending=new Map();let serial=0,life=0, logTimer=0, statusTimer=0;
   const stored=vscode.getState()||{};
   const state={view:stored.view||document.body.dataset.view||'jobs',job:stored.job||null, operation:stored.operation||null};
   if(document.body.dataset.job) state.job={id:document.body.dataset.job,label:'',state:''};
@@ -27,10 +27,10 @@
   const errText=e=>e?.message==='busy'?t('已有操作正在处理，请稍后重试。','An operation is already in progress. Try again shortly.'):e?.message==='invalid_request'?t('输入无效，请检查后重试。','Invalid input. Please review and retry.'):t('暂时无法连接训练服务，权限或会话可能已失效。','Training service is unavailable. Permissions or the workspace session may have expired.');
   function notice(n,txt,retry,error=false){const box=el('div','notice'+(error?' error':''));box.setAttribute('role',error?'alert':'status');box.append(el('div','',txt));if(retry)box.append(button(t('重试','Retry'),retry,'secondary'));n.replaceChildren(box);}
   const read=(kind,page=1,id)=>rpc('read',{kind,page,...(id?{id}:{})});
-  function cleanup(){life++;clearTimeout(logTimer);clearTimeout(statusTimer);logTimer=statusTimer=0;logRunning=false;}
+  function cleanup(){life++;clearTimeout(logTimer);clearTimeout(statusTimer);logTimer=statusTimer=0;}
   function navigate(view){cleanup();state.view=view;state.job=null;persist();view==='submit'?formPage():jobsPage();}
   function header(view){const wrap=el('div','wrap'), mast=el('header','mast'), left=el('div');
-    left.append(el('div','brand','TENON / TRAINING'),el('h1','',t('训练控制台','Training console')),el('p','muted',t('提交当前工作区代码 · 跟踪项目训练与日志','Submit workspace code, track project training and logs.')));
+    left.append(el('h1','',t('训练控制台','Training console')));
     mast.append(left,button(t('在面板管理项目 ↗','Open project in Panel ↗'),()=>rpc('openProject').catch(()=>{}),'secondary'));wrap.append(mast);
     const tabs=el('nav','tabs');tabs.setAttribute('aria-label',t('训练视图','Training views'));
     for(const [key,name] of [['jobs',t('训练任务','Training jobs')],['submit',t('新建训练','New training')]])tabs.append(button(name,()=>navigate(key),'',{'aria-current':view===key?'true':'false'}));wrap.append(tabs);app.replaceChildren(wrap);return wrap;
@@ -56,8 +56,8 @@
     const render=()=>{cards.replaceChildren();for(const [n,v] of [[t('已加载任务','Loaded jobs'),items.length],[t('进行中','Active'),items.filter(j=>active(j.state)).length],[t('已完成','Completed'),items.filter(j=>['completed','succeeded'].includes(j.state)).length]]){const c=el('div','metric');c.append(el('span','muted',n),el('strong','',v));cards.append(c);}
       const q=search.value.trim().toLowerCase(),f=filter.value;const rows=items.filter(j=> (!q||j.label.toLowerCase().includes(q)||j.id.toLowerCase().includes(q))&&(f==='all'||(f==='active'?active(j.state):f==='completed'?['completed','succeeded'].includes(j.state):j.state===f)));
       list.replaceChildren();if(!rows.length){list.append(placeholder(busy?t('正在加载…','Loading…'):loadError?t('加载失败','Unable to load'):items.length?t('没有匹配任务','No matching jobs'):t('暂无训练任务','No training jobs'),items.length?t('尝试其他关键词或加载更多。','Try another search or load more.'):t('新建训练后可查看状态及实时日志。','Create training to see its status and live logs.')));}
-      else{const h=el('div','list-header');h.append(el('span','',t('任务','Job')),el('span','',t('状态','Status')),el('span','',t('操作','Actions')));list.append(h);for(const job of rows){const r=el('div','job-row'),left=el('div');left.append(button(job.label,()=>openDetail(job),'job-name'),el('div','muted job-id',job.id));const a=el('div','actions');a.append(button(t('详情 / 日志','Details / logs'),()=>openDetail(job),'secondary'));r.append(left,badge(job.state),a);list.append(r);}}
-      summary.replaceChildren(el('span','muted',t(`显示 ${rows.length} / 已加载 ${items.length}`,`Showing ${rows.length} / ${items.length} loaded`) + (more?t(' · 还有更多记录',' · More available'):'')));
+      else{const h=el('div','list-header');h.append(el('span','',t('任务','Job')),el('span','',t('状态','Status')),el('span','',t('操作','Actions')));list.append(h);for(const job of rows){const r=el('div','job-row'),left=el('div');left.append(button(job.label,()=>openDetail(job),'job-name'),el('div','muted job-id',job.id));const a=el('div','actions');a.append(button(t('详情','Details'),()=>openDetail(job),'secondary'));r.append(left,badge(job.state),a);list.append(r);}}
+      summary.replaceChildren();summary.hidden=!more;
       if(more){const b=button(t('加载更多','Load more'),()=>load(false),'secondary');b.disabled=busy;summary.append(b);}refresh.disabled=busy;
     };
     async function load(reset){if(busy&&!reset)return;const gen=++request;busy=true;loadError=false;error.replaceChildren();if(reset){items=[];page=0;more=false;}render();try{const data=await read(scope.value,page+1);if(epoch!==life||gen!==request)return;const seen=new Set(items.map(i=>i.id));items.push(...data.items.filter(i=>!seen.has(i.id)));page++;more=data.more;}catch(e){if(epoch!==life||gen!==request)return;loadError=true;notice(error,errText(e),()=>load(reset),true);}finally{if(epoch===life&&gen===request){busy=false;render();}}}
@@ -74,63 +74,268 @@
       facts.replaceChildren(fact(t('入口命令','Entrypoint'),d.entrypoint),fact(t('算力资源','Compute'),d.compute?d.compute+(d.gpu_count?' × '+d.gpu_count:''):null),fact(t('优先级','Priority'),d.priority),fact(t('提交时间','Submitted'),date(d.submitted_at)),fact(t('开始时间','Started'),date(d.started_at)),fact(t('完成时间','Finished'),date(d.finished_at)),fact(t('退出码','Exit code'),d.exit_code));
     }catch{if(epoch===life)facts.replaceChildren(fact(t('任务编号','Job ID'),job.id),fact(t('当前状态','Status'),labelState(job.state)));}}
     const logHead=el('div','log-head'),left=el('div','row'),right=el('div','log-controls');left.append(el('h2','',t('实时日志','Live logs')));
-    let stream='stdout',follow=true,paused=false,delay=3000,previous='',generation=0,inflight=false;
-    const out=button('stdout',()=>switchStream('stdout'),'secondary',{'aria-pressed':true}),err=button('stderr',()=>switchStream('stderr'),'secondary',{'aria-pressed':false});left.append(out,err);
+    let follow=true,paused=false,delay=3000,previous='',inflight=false;
+
     const checkbox=el('input');checkbox.type='checkbox';checkbox.checked=true;const lab=el('label','check');lab.append(checkbox,el('span','',t('跟随末尾','Follow tail')));checkbox.addEventListener('change',()=>{follow=checkbox.checked;if(follow)log.scrollTop=log.scrollHeight;});
-    const pause=button(t('暂停刷新','Pause updates'),()=>{paused=!paused;pause.textContent=paused?t('继续刷新','Resume updates'):t('暂停刷新','Pause updates');clearTimeout(logTimer);if(!paused)schedule(0);else stat.textContent=t('已暂停自动刷新（任务仍继续运行）','Updates paused (training keeps running).');},'secondary');
-    right.append(lab,pause,button(t('立即刷新','Refresh now'),()=>{clearTimeout(logTimer);void poll(true);},'secondary'));logHead.append(left,right);wrap.append(logHead);
+
+    right.append(lab);logHead.append(left,right);wrap.append(logHead);
     const log=el('pre','log-box',t('正在加载日志…','Loading logs…'));log.tabIndex=0;log.setAttribute('aria-label',t('实时训练日志','Live training log'));const stat=el('p','log-status');stat.setAttribute('role','status');wrap.append(log,stat);
     const schedule=(ms)=>{clearTimeout(logTimer);if(!paused&&epoch===life)logTimer=setTimeout(()=>{void poll(false);},ms);};
-    function switchStream(s){if(stream===s)return;stream=s;generation++;previous='';delay=3000;out.setAttribute('aria-pressed',String(s==='stdout'));err.setAttribute('aria-pressed',String(s==='stderr'));log.textContent=t('正在加载日志…','Loading logs…');clearTimeout(logTimer);schedule(0);}
+
     log.addEventListener('scroll',()=>{if(log.scrollTop+log.clientHeight<log.scrollHeight-28){follow=false;checkbox.checked=false;}});
-    async function poll(force){if(epoch!==life||inflight||(!force&&(paused||document.hidden))){if(document.hidden)schedule(10000);return;}const gen=generation;inflight=true;logRunning=true;try{const d=await read(stream,1,job.id);if(epoch!==life||gen!==generation)return;const changed=d.text!==previous;previous=d.text;const priorScroll=log.scrollTop;log.textContent=d.text||t('暂无该输出流的日志。','No logs in this stream yet.');if(follow)log.scrollTop=log.scrollHeight;else log.scrollTop=priorScroll;
-      status.className='badge '+classify(d.state);status.textContent=labelState(d.state);stat.textContent=t('最近更新：','Updated: ')+new Date().toLocaleTimeString()+t(' · 显示最近至多 16,000 个字符',' · Showing the latest 16,000 characters');
-      if(d.terminal){paused=true;pause.textContent=t('继续刷新','Resume updates');stat.textContent+=' · '+t('任务已结束','Job finished');void loadDetail();return;}delay=changed?3000:Math.min(30000,delay*2);
-    }catch(e){if(epoch===life&&gen===generation){stat.textContent=errText(e)+t(' 自动重试中。',' Retrying automatically.');delay=Math.min(30000,delay*2);}}
-    finally{inflight=false;logRunning=false;if(epoch===life&&!paused)schedule(gen!==generation?0:delay);}}
+    async function poll(force){if(epoch!==life||inflight||paused)return;
+      if(!force&&document.hidden){schedule(10000);return;}
+      inflight=true;
+      try{
+        const [d,errors]=await Promise.all([read('stdout',1,job.id),read('stderr',1,job.id)]);
+        if(epoch!==life)return;
+        const output=[d.text,errors.text].filter(Boolean).join('\n');
+        const changed=output!==previous;previous=output;
+        const priorScroll=log.scrollTop;
+        log.textContent=output||t('暂无日志。','No logs yet.');
+        log.scrollTop=follow?log.scrollHeight:priorScroll;
+      status.className='badge '+classify(d.state);status.textContent=labelState(d.state);stat.textContent=t('最近更新：','Updated: ')+new Date().toLocaleTimeString()+t(' · 每路最多显示最近 16,000 个字符',' · Showing the latest 16,000 characters per stream');
+      if(d.terminal&&errors.terminal){paused=true;stat.textContent+=' · '+t('任务已结束','Job finished');void loadDetail();return;}delay=changed?3000:Math.min(30000,delay*2);
+    }catch(e){if(epoch===life){stat.textContent=errText(e)+t(' 自动重试中。',' Retrying automatically.');delay=Math.min(30000,delay*2);}}
+    finally{inflight=false;if(epoch===life&&!paused)schedule(delay);}}
     document.addEventListener('visibilitychange',()=>{if(epoch===life&&!document.hidden&&!paused)schedule(0);},{once:true});void loadDetail();void poll(true);
   }
   function formPage(){const epoch=life,wrap=header('submit'), feedback=el('div');wrap.append(feedback);
     const form=el('form');form.noValidate=false;wrap.append(form);
-    function section(no,title,desc){const box=el('section','fieldset');const h=el('h2');h.append(el('span','num',no),el('span','',title));box.append(h,el('p','muted',desc));const g=el('div','form-grid');box.append(g);form.append(box);return g;}
+    function section(no,title){const box=el('section','fieldset');const h=el('h2');h.append(el('span','num',no),el('span','',title));box.append(h);const g=el('div','form-grid');box.append(g);form.append(box);return g;}
     function field(grid,label,control,help='',wide=false){const w=el('div','field'+(wide?' wide':''));const id='field-'+(++serial);control.id=id;const l=el('label','',label);l.htmlFor=id;w.append(l,control);if(help)w.append(el('small','',help));grid.append(w);return w;}
     const makeSelect=()=>el('select');const makeInput=(type,value,min,max)=>{const n=el('input');n.type=type;n.value=String(value);if(min!==undefined)n.min=String(min);if(max!==undefined)n.max=String(max);return n;};
-    const a=section('1',t('训练目标','Training goal'),t('选择训练项目下的实验，并为任务命名。','Choose an experiment in this project and name the job.'));
+    const a=section('1',t('训练目标','Training goal'));
     const exp=makeSelect(),name=makeInput('text','');name.maxLength=200;name.required=true;exp.required=true;
     const expField=field(a,t('实验','Experiment'),exp),nameField=field(a,t('任务名称','Job name'),name);
-    const b=section('2',t('环境与数据','Environment & data'),t('选择可用环境版本和可选的数据集版本。','Choose an environment version and optional dataset revisions.'));
+    const b=section('2',t('环境与数据','Environment & data'));
     const env=makeSelect(),version=makeSelect(),ds=makeSelect(),revision=makeSelect();env.required=true;version.required=true;
     const envField=field(b,t('运行环境','Environment'),env),verField=field(b,t('环境版本','Environment version'),version),dsField=field(b,t('数据集（可选）','Dataset (optional)'),ds),revField=field(b,t('数据版本','Dataset version'),revision);
     const selected=el('div','selected wide');const add=button(t('+ 添加数据集版本','+ Add dataset revision'),()=>{if(!revision.value||!ds.value)return;if(dataSelections.size>=64)return;dataSelections.set(revision.value,ds.selectedOptions[0].textContent+' · '+revision.selectedOptions[0].textContent);renderSelections();},'secondary');revField.append(add);b.append(selected);const dataSelections=new Map();
     function renderSelections(){selected.replaceChildren();for(const [id,label]of dataSelections){const p=el('div','pill');p.append(el('span','',label),button('×',()=>{dataSelections.delete(id);renderSelections();},'secondary',{'aria-label':t('移除 ','Remove ')+label}));selected.append(p);}}
-    const c=section('3',t('执行参数','Execution & compute'),t('配置 CPU/GPU、最大运行时长和启动参数。后端会检查项目额度。','Configure CPU/GPU, maximum runtime and launch arguments. Project quota is checked by the backend.'));
-    const compute=makeSelect();for(const [v,n]of [['cpu','CPU'],['gpu','GPU']]){const o=el('option','',n);o.value=v;compute.append(o);}compute.value='gpu';
-    const count=makeInput('number',1,1,128),memory=makeInput('number',0,0,4096),runtime=makeInput('number',0,0,604800),priority=makeInput('number',0,0,100);
-    const entry=makeInput('text','train.py');entry.required=true;entry.maxLength=1024;const args=el('textarea');args.placeholder=t('每行一个参数，例如：\n--epochs\n10','One argument per line, e.g.\n--epochs\n10');args.maxLength=32768;
-    field(c,t('算力类型','Compute'),compute);const countF=field(c,t('GPU 数量','GPU count'),count),memF=field(c,t('单卡最小显存（GB）','Minimum memory per GPU (GB)'),memory,t('0 为不限制','0 means no minimum'));field(c,t('最大运行时长（秒）','Max runtime (seconds)'),runtime,t('0 使用系统默认值','0 uses system default'));field(c,t('优先级','Priority'),priority);field(c,t('启动命令/脚本','Entrypoint'),entry,t('使用项目相对路径，例如 train.py','Use a project-relative path, e.g. train.py'),true);field(c,t('训练参数','Arguments'),args,t('每行一个参数；空行忽略。不会由界面解释为 shell 命令。','One argument per line; blank lines ignored. The UI does not interpret shell commands.'),true);
-    function computeChanged(){countF.hidden=memF.hidden=compute.value==='cpu';count.disabled=memory.disabled=compute.value==='cpu';}compute.addEventListener('change',computeChanged);computeChanged();
-    const footer=el('div','form-footer'),submit=button(t('检查并提交 →','Review & submit →'),()=>{if(form.reportValidity())review();});submit.disabled=true;footer.append(el('p','muted',t('提交将保存编辑器文件；若代码未推送，将生成当前代码快照。','Submission saves editor files and creates a code snapshot when changes are not pushed.')),submit);form.append(footer);
+    const c=section('3',t('选择资源','Resources'));
+    function choices(select,values,empty){
+      const old=select.value;
+      select.replaceChildren();
+      if(empty!==undefined)values=[['',empty],...values];
+      for(const [value,label] of values){const option=el('option','',label);option.value=value;select.append(option);}
+      if(values.some(([v])=>v===old))select.value=old;
+    }
+    c.className='resources';
+    const modes=el('div','resource-modes'),gpuFields=el('div','resource-fields'),cpuFields=el('div','resource-fields');
+    const warning=el('div','memory-warning'),nodes=el('div','resource-table'),summary=el('div','resource-summary'),stock=el('div','resource-table');
+    const availability=el('span','muted'),reload=button(t('刷新资源','Refresh resources'),loadCapacity,'secondary');
+    const status=el('div','row');status.append(availability,reload);
+    const placement=el('input'),toggle=el('label','check node-toggle');
+    placement.type='checkbox';placement.setAttribute('role','switch');toggle.append(placement,t('指定节点','Select nodes'));
+    c.append(modes,warning,gpuFields,cpuFields,toggle,nodes,status,summary,stock);
+    warning.textContent=t('所选 GPU 单卡显存不超过 8 GiB。运行大型模型时可降低 batch 或图像尺寸，减少显存不足。','Selected GPUs include a device with 8 GiB or less. Reduce batch or image size for large models.');
+    warning.hidden=nodes.hidden=summary.hidden=stock.hidden=true;
+    const mdiExpansionCardVariant='M2 7H4.5V17H3V8.5H2M22 7V16H14V17H7V16H6V7M10 9H8V12H10M13 9H11V12H13M20 9H15V14H20V9Z';
+    const mdiCpu64Bit='M9,3V5H7A2,2 0 0,0 5,7V9H3V11H5V13H3V15H5V17A2,2 0 0,0 7,19H9V21H11V19H13V21H15V19H17A2,2 0 0,0 19,17V15H21V13H19V11H21V9H19V7A2,2 0 0,0 17,5H15V3H13V5H11V3M8,9H11.5V10.5H8.5V11.25H10.5A1,1 0 0,1 11.5,12.25V14A1,1 0 0,1 10.5,15H8A1,1 0 0,1 7,14V10A1,1 0 0,1 8,9M12.5,9H14V11H15.5V9H17V15H15.5V12.5H12.5M8.5,12.75V13.5H10V12.75';
+    const mdiInformation='M13,9H11V7H13M13,17H11V11H13M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2Z';
+    function resourceIcon(data){
+      const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+      const path=document.createElementNS(svg.namespaceURI,'path');
+      svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+      path.setAttribute('d',data);svg.append(path);return svg;
+    }
+    warning.prepend(resourceIcon(mdiInformation));
+    let compute='gpu';
+    function modeCard(kind,description){
+      const metric=el('span','resource-badge'),card=button('',()=>{
+        if(compute===kind)return;
+        compute=kind;selectedNodes=[];renderCapacity();
+      },'resource-mode',{'aria-label':kind.toUpperCase()});
+      const title=el('strong',kind,kind.toUpperCase());
+      title.prepend(resourceIcon(kind==='gpu'?mdiExpansionCardVariant:mdiCpu64Bit));
+      card.replaceChildren(title,metric,el('span','muted',description));
+      modes.append(card);return {card,metric};
+    }
+    const gpuCard=modeCard('gpu',t('按厂商、卡数与显存约束自动调度空闲 GPU 设备','Schedule available GPUs by vendor, count and memory'));
+    const cpuCard=modeCard('cpu',t('CPU 任务 · 单节点执行槽（不占用 GPU 设备）','Single-node CPU job without GPUs'));
+    const vendor=makeSelect(),model=makeSelect(),cpu=makeSelect(),count=makeSelect();
+    const memory=makeInput('number','',0,4096),cores=makeInput('number','',1,65536),ram=makeInput('number','',1,1048576);
+    for(const input of [memory,cores,ram])input.placeholder=t('不限','Any');
+    field(gpuFields,t('GPU 厂商','GPU vendor'),vendor);vendor.required=true;
+    field(gpuFields,t('GPU 型号','GPU model'),model);
+    const countF=field(gpuFields,t('GPU 数量','GPU count'),count);
+    field(gpuFields,t('最低显存 GiB（可选）','Minimum VRAM GiB (optional)'),memory);
+    field(cpuFields,t('CPU 型号','CPU model'),cpu);
+    field(cpuFields,'vCPU',cores);field(cpuFields,t('内存','Memory'),ram);
+    function table(container,labels){
+      const grid=el('table'),heading=grid.createTHead().insertRow(),body=grid.createTBody();
+      for(const label of labels)heading.append(el('th','',label));
+      container.replaceChildren(grid);return body;
+    }
+    function renderInventory(devices){
+      const vendors=new Map(),models=new Map();
+      for(const d of devices){
+        const key=JSON.stringify([d.vendor,d.model,d.memory_gb]);
+        for(const [map,id] of [[vendors,d.vendor],[models,key]]){
+          if(!map.has(id))map.set(id,{...d,total:0,free:0});
+          const group=map.get(id);group.total++;if(!d.busy)group.free++;
+        }
+      }
+      choices(vendor,[...vendors.values()].map(d=>[d.vendor,d.vendor.toUpperCase()+t(' · 可用 ',' · Available ')+d.free]));
+      gpuCard.metric.textContent=t('可用 GPU ','Available GPUs ')+devices.filter(d=>!d.busy).length+' / '+devices.length;
+      cpuCard.metric.textContent=t('可用 CPU 节点 ','CPU nodes ')+inventory.length;
+      const rows=table(stock,[t('GPU 厂商','GPU vendor'),t('GPU 型号','GPU model'),t('单卡显存','VRAM'),t('空闲 / 总数','Free / Total')]);
+      for(const d of models.values()){
+        const row=rows.insertRow();
+        for(const value of [d.vendor.toUpperCase(),d.model||'—',Number(d.memory_gb.toFixed(1))+' GB',d.free+' / '+d.total])row.insertCell().textContent=value;
+      }
+      summary.replaceChildren(el('span','muted',t('容量摘要','Capacity')),el('strong'));
+      for(const d of vendors.values())summary.append(el('small','',d.vendor.toUpperCase()+t('：可用 ',' · Free ')+d.free+t(' / 共 ',' / ')+d.total));
+    }
+    const run=section('4',t('运行配置','Run configuration'));
+    const runtime=makeInput('number',1,1,168),unit=makeSelect(),priority=makeInput('number',0,0,100);
+    choices(unit,[['hour',t('小时','Hours')],['day',t('天','Days')],['unlimited',t('不限','Unlimited')]]);
+    field(run,t('最大运行时长','Maximum runtime'),runtime);field(run,t('时间单位','Unit'),unit);
+    const presets=el('div','wide row');
+    for(const [hours,label] of [[1,t('1 小时','1 hour')],[6,t('6 小时','6 hours')],[24,t('24 小时','24 hours')],[72,t('3 天','3 days')]]){
+      presets.append(button(label,()=>{unit.value=hours===72?'day':'hour';runtime.value=hours===72?'3':String(hours);setUnit();},'secondary'));
+    }
+    run.append(presets);
+    function setUnit(){runtime.disabled=unit.value==='unlimited';runtime.required=!runtime.disabled;runtime.max=unit.value==='day'?'7':'168';}
+    unit.addEventListener('change',setUnit);setUnit();
+    field(run,t('优先级','Priority'),priority);
+    const entry=el('textarea');entry.required=true;entry.value='python train.py';entry.placeholder='python train.py --epochs 10';
+    field(run,t('运行命令','Run command'),entry,'',true);
+    const command=()=>entry.value.replace(/\\\r?\n\s*/g,' ').replace(/[\r\n]+/g,' ').trim();
+    entry.addEventListener('input',()=>entry.setCustomValidity(command().length>500?t('运行命令最多 500 个字符','Maximum 500 characters'):''));
+    let inventory=[],ready=false,eligible=[],selectedNodes=[],resourceError='';
+    const any=t('不限型号','Any model');
+    const unique=values=>[...new Set(values.filter(Boolean))].sort().map(v=>[v,v]);
+    function renderCapacity(){
+      const gpu=compute==='gpu',manual=placement.checked;
+      gpuCard.card.setAttribute('aria-pressed',String(gpu));cpuCard.card.setAttribute('aria-pressed',String(!gpu));
+      gpuFields.hidden=!gpu;countF.hidden=manual;gpuFields.classList.toggle('automatic',!manual);
+      vendor.disabled=model.disabled=memory.disabled=!gpu;
+      count.disabled=!gpu||manual;count.required=!count.disabled;
+      const kind=version.selectedOptions[0]?.dataset.kind;
+      cores.max=kind==='venv'?'32':'65536';ram.max=kind==='venv'?'1024':'1048576';
+      cores.setCustomValidity(kind&&!['venv','docker'].includes(kind)&&(cpu.value||cores.value||ram.value)
+        ?t('当前环境不支持 CPU 和内存限额','This environment does not support compute limits'):'');
+      cores.required=ram.required=!!(cpu.value||cores.value||ram.value);
+      const devices=inventory.flatMap(n=>n.devices);
+      choices(model,unique(devices.filter(d=>d.vendor===vendor.value).map(d=>d.model)),any);
+      const rows=inventory.map(n=>{
+        const fits=(!cpu.value||cpu.value===n.cpu_model)&&n.free_cpu_count>=Number(cores.value)&&n.free_memory_bytes>=Number(ram.value)*1024**3;
+        const matching=fits?n.devices.filter(d=>d.vendor===vendor.value&&(!model.value||model.value===d.model)&&d.memory_gb>=Number(memory.value)):[];
+        const free=matching.filter(d=>!d.busy).length;
+        return {...n,matching,free,available:gpu?free>0:fits};
+      });
+      eligible=rows.filter(n=>n.available);
+      const amounts=(max,units)=>Array.from({length:max},(_,i)=>[String(i+1),String(i+1)+(units?t(' 张',''):'')]);
+      choices(count,amounts(rows.reduce((m,n)=>Math.max(m,n.free),0),true));
+      const old=new Map(selectedNodes.map(n=>[n.node_uuid,n.amount.value]));
+      nodes.replaceChildren();nodes.hidden=!manual;
+      if(manual){
+        const body=table(nodes,[t('节点','Node'),t('CPU 型号','CPU model'),'vCPU',t('内存','Memory'),...(gpu?[t('GPU 型号','GPU model'),t('GPU 卡数','GPU count')]:[])]);
+        for(const n of rows){
+          const row=body.insertRow(),label=el('label','check'),check=el('input'),name=n.node_name||n.node_uuid;
+          check.type=gpu?'checkbox':'radio';check.name='nodes';check.disabled=!n.available;check.checked=n.available&&old.has(n.node_uuid);
+          label.append(check,name);row.insertCell().append(label);
+          row.insertCell().textContent=n.cpu_model||'—';
+          row.insertCell().textContent=n.free_cpu_count+(n.cpu_count?' / '+n.cpu_count:'');
+          const gib=bytes=>(bytes/1024**3).toFixed(1);
+          row.insertCell().textContent=gib(n.free_memory_bytes)+(n.memory_bytes?' / '+gib(n.memory_bytes):'')+' GiB';
+          const amount=makeSelect(),available=el('span','',n.free);
+          if(gpu){
+            row.insertCell().textContent=[...new Set(n.devices.map(d=>d.model).filter(Boolean))].join(' / ')||'—';
+            choices(amount,amounts(Math.min(500,n.free),false));
+            if(check.checked)amount.value=String(Math.min(n.free,Number(old.get(n.node_uuid))||1));
+            amount.setAttribute('aria-label',name+t(' 的 GPU 卡数',' GPU count'));
+            amount.hidden=true;row.insertCell().append(available,amount);
+          }
+          Object.assign(n,{check,amount,availableText:available});
+        }
+      }
+      summary.hidden=!inventory.length;stock.hidden=!gpu||!devices.length;
+      if(summary.children.length){
+        const matched=rows.flatMap(n=>n.matching);
+        summary.children[1].textContent=gpu?t('可用 GPU ','Available GPUs ')+matched.filter(d=>!d.busy).length+t(' / 总计 ',' / Total ')+matched.length:t('可用 CPU 节点 ','CPU nodes ')+eligible.length;
+        for(const tag of summary.querySelectorAll('small'))tag.hidden=!gpu;
+      }
+      updateSelection();
+    }
+    function updateSelection(){
+      const gpu=compute==='gpu',manual=placement.checked;
+      selectedNodes=manual?eligible.filter(n=>n.check.checked):[];
+      if(manual)for(const n of eligible){
+        n.amount.hidden=n.amount.disabled=!n.check.checked;
+        n.availableText.hidden=n.check.checked;
+      }
+      warning.hidden=!gpu||!(manual?selectedNodes:eligible).some(n=>n.matching.some(d=>!d.busy&&d.memory_gb>0&&d.memory_gb<=8));
+      if(ready){
+        status.hidden=!!eligible.length;reload.hidden=!!eligible.length;
+        availability.textContent=eligible.length?'':t('暂无匹配的可用资源','No matching resources available');
+      }
+      resourceError='';
+      if(selectedNodes.length>8)resourceError=t('分布式任务最多可选 8 个节点。','Select up to 8 nodes.');
+      else if(selectedNodes.length>1&&version.selectedOptions[0]?.dataset.kind!=='docker')
+        resourceError=t('多节点任务需要 Docker 运行环境。','Multi-node training requires Docker.');
+      else if(gpu&&selectedNodes.reduce((sum,n)=>sum+Number(n.amount.value),0)>500)
+        resourceError=t('最多可选 500 张 GPU。','Select up to 500 GPUs.');
+      if(ready&&resourceError){status.hidden=false;availability.textContent=resourceError;}
+      updateReady();
+    }
+    nodes.addEventListener('input',updateSelection);
+    for(const control of [placement,vendor,model,cpu,cores,ram,memory])control.addEventListener('input',renderCapacity);
+    async function loadCapacity(){
+      ready=false;status.hidden=reload.hidden=false;reload.disabled=true;updateReady();availability.textContent=t('正在加载资源…','Loading resources…');
+      try{
+        const result=await read('capacity',1);if(epoch!==life)return;
+        inventory=result.by_node;
+        renderInventory(inventory.flatMap(n=>n.devices));
+        choices(cpu,unique(inventory.map(n=>n.cpu_model)),any);
+        if(!inventory.some(n=>n.devices.some(d=>!d.busy)))compute='cpu';
+        if(!inventory.some(n=>n.devices.some(d=>!d.busy&&d.vendor===vendor.value))){
+          const free=inventory.flatMap(n=>n.devices).find(d=>!d.busy);
+          if(free)vendor.value=free.vendor;
+        }
+        ready=true;renderCapacity();
+      }catch{availability.textContent=t('资源加载失败，请重试','Could not load resources. Try again.');}
+      finally{reload.disabled=false;}
+    }
+
+    const footer=el('div','form-footer'),submit=button(t('检查并提交 →','Review & submit →'),()=>{if(form.reportValidity())review();});submit.disabled=true;footer.append(submit);form.append(footer);
     const loaders=new Map();
     function resetSelect(select,title){select.replaceChildren();const o=el('option','',title);o.value='';select.append(o);select.disabled=true;}
-    let submissionCheck=true;function updateReady(){submit.disabled=submissionCheck||!!state.operation||!exp.value||!env.value||!version.value;}
+    let submissionCheck=true;function updateReady(){submit.disabled=!!resourceError||!ready||!eligible.length||(placement.checked&&!selectedNodes.length)||submissionCheck||!!state.operation||!exp.value||!env.value||!version.value;}
     function catalog(select,field,kind,parent){const previous=loaders.get(select);if(previous)previous.cancelled=true;const loader={page:0,more:false,cancelled:false};loaders.set(select,loader);resetSelect(select,t('正在加载…','Loading…'));
       field.querySelectorAll('.catalog-msg,.catalog-more').forEach(x=>x.remove());const msg=el('div','catalog-msg muted');const more=button(t('加载更多选项','Load more options'),()=>load(),'link catalog-more');more.hidden=true;field.append(msg,more);
       async function load(){if(loader.cancelled||epoch!==life)return;more.disabled=true;msg.textContent=t('正在加载…','Loading…');try{const result=await read(kind,loader.page+1,parent);if(loader.cancelled||epoch!==life)return;
         if(!loader.page){resetSelect(select,result.items.length?t('请选择','Select…'):t('暂无可用记录','No records'));select.disabled=!result.items.length;}
-        for(const item of result.items){const o=el('option','',item.label);o.value=item.id;select.append(o);}loader.page++;loader.more=result.more;more.hidden=!result.more;msg.textContent='';more.textContent=t('加载更多选项','Load more options');
+        for(const item of result.items){const o=el('option','',item.label);o.value=item.id;if(kind==='versions')o.dataset.kind=item.environment_kind||'';select.append(o);}loader.page++;loader.more=result.more;more.hidden=!result.more;msg.textContent='';more.textContent=t('加载更多选项','Load more options');
       }catch(e){if(!loader.cancelled&&epoch===life){msg.textContent=errText(e);more.hidden=false;more.textContent=t('重试加载','Retry loading');}}
       finally{more.disabled=false;updateReady();}}
       void load();return loader;
     }
     resetSelect(version,t('先选择运行环境','Select environment first'));resetSelect(revision,t('先选择数据集','Select dataset first'));add.disabled=true;
     exp.addEventListener('change',()=>{if(!name.value||name.dataset.auto==='true'){name.value=exp.selectedOptions[0]?.value?exp.selectedOptions[0].textContent:'';name.dataset.auto='true';}updateReady();});name.addEventListener('input',()=>name.dataset.auto='false');
-    env.addEventListener('change',()=>{if(env.value)catalog(version,verField,'versions',env.value);else {const old=loaders.get(version);if(old)old.cancelled=true;resetSelect(version,t('先选择运行环境','Select environment first'));}updateReady();});version.addEventListener('change',updateReady);
+    env.addEventListener('change',()=>{if(env.value)catalog(version,verField,'versions',env.value);else {const old=loaders.get(version);if(old)old.cancelled=true;resetSelect(version,t('先选择运行环境','Select environment first'));}updateReady();});version.addEventListener('change',renderCapacity);
     ds.addEventListener('change',()=>{add.disabled=true;if(ds.value)catalog(revision,revField,'revisions',ds.value);else {const old=loaders.get(revision);if(old)old.cancelled=true;resetSelect(revision,t('先选择数据集','Select dataset first'));}});revision.addEventListener('change',()=>{add.disabled=!revision.value;});
     void catalog(exp,expField,'experiments');void catalog(env,envField,'environments');void catalog(ds,dsField,'datasets');
     form.addEventListener('submit',e=>{e.preventDefault();if(form.reportValidity())review();});
-    function options(){return {experiment_id:exp.value,name:name.value.trim(),priority:Number(priority.value),config:{env_preset_version_id:version.value,dataset_version_ids:[...dataSelections.keys()],entrypoint:entry.value.trim(),args:args.value.split(/\r?\n/).filter(x=>x.trim().length),gpu_request:compute.value==='cpu'?{kind:'cpu',vendor:'cpu',count:1,min_memory_gb:0}:{kind:'gpu',count:Number(count.value),min_memory_gb:Number(memory.value)},max_runtime_seconds:Number(runtime.value)}};}
-    function review(){if(state.operation||!form.reportValidity())return;if(!name.value.trim()||!entry.value.trim()){notice(feedback,t('任务名称和启动命令不能为空。','Job name and entrypoint cannot be blank.'),null,true);return;}const value=options(), dialog=el('dialog','review'),h=el('h2','',t('确认训练任务','Review training submission')),dl=el('dl');dialog.append(h,el('p','muted',t('确认后将保存文件，并由 Tenon 处理代码快照和训练调度。','Confirm to save files and let Tenon handle the code snapshot and training scheduling.')));
-      for(const [k,v] of [[t('名称','Name'),value.name],[t('实验','Experiment'),exp.selectedOptions[0].textContent],[t('环境','Environment'),env.selectedOptions[0].textContent+' · '+version.selectedOptions[0].textContent],[t('训练数据','Datasets'),[...dataSelections.values()].join('\n')||t('不使用','None')],[t('算力','Compute'),compute.value.toUpperCase()+(compute.value==='gpu'?' × '+count.value:'')],[t('启动命令','Entrypoint'),value.config.entrypoint],[t('参数','Arguments'),value.config.args.join('\n')||'—']])dl.append(el('dt','',k),el('dd','',v));
+    function options(){
+      const gpu=compute==='gpu',ids=selectedNodes.map(n=>n.node_uuid);
+      const constraint={};
+      if(ids.length)constraint.node_uuids=ids;
+      if(gpu&&ids.length>1)constraint.gpu_counts=Object.fromEntries(selectedNodes.map(n=>[n.node_uuid,Number(n.amount.value)]));
+      if(cores.value)constraint.compute={cpu_cores:Number(cores.value),memory_gib:Number(ram.value),...(cpu.value?{cpu_model:cpu.value}:{})};
+      return {experiment_id:exp.value,name:name.value.trim(),priority:Number(priority.value),config:{
+        env_preset_version_id:version.value,dataset_version_ids:[...dataSelections.keys()],entrypoint:command(),args:[],
+        gpu_request:gpu?{kind:'gpu',vendor:vendor.value,...(model.value?{model:model.value}:{}),
+          count:Number(selectedNodes[0]?.amount.value??count.value),min_memory_gb:Number(memory.value)}:
+          {kind:'cpu',vendor:'cpu',count:1,min_memory_gb:0},
+        ...(Object.keys(constraint).length?{node_constraint:constraint}:{}),
+        max_runtime_seconds:unit.value==='unlimited'?0:Number(runtime.value)*(unit.value==='day'?86400:3600)
+      }};
+    }
+    function review(){if(submit.disabled||state.operation||!form.reportValidity())return;if(!name.value.trim()||!command()){notice(feedback,t('任务名称和运行命令不能为空。','Job name and entrypoint cannot be blank.'),null,true);return;}const value=options(), dialog=el('dialog','review'),h=el('h2','',t('确认训练任务','Review training submission')),dl=el('dl');dialog.append(h,el('p','muted',t('确认后将保存文件，并由 Tenon 处理代码快照和训练调度。','Confirm to save files and let Tenon handle the code snapshot and training scheduling.')));
+      for(const [k,v] of [[t('名称','Name'),value.name],[t('实验','Experiment'),exp.selectedOptions[0].textContent],[t('环境','Environment'),env.selectedOptions[0].textContent+' · '+version.selectedOptions[0].textContent],[t('训练数据','Datasets'),[...dataSelections.values()].join('\n')||t('不使用','None')],[t('算力','Compute'),[compute.toUpperCase(),compute==='gpu'?[vendor.value,model.value,'×',selectedNodes.length?selectedNodes.reduce((sum,n)=>sum+Number(n.amount.value),0):count.value].join(' '):'',cpu.value,cores.value&&cores.value+' vCPU / '+ram.value+' GiB'].filter(Boolean).join(' · ')],[t('节点','Nodes'),selectedNodes.map(n=>(n.node_name||n.node_uuid)+(compute==='gpu'?' × '+n.amount.value:'')).join('\n')||t('自动调度','Automatic')],[t('最大运行时长','Maximum runtime'),(runtime.disabled?'':runtime.value+' ')+unit.selectedOptions[0].textContent],[t('运行命令','Run command'),value.config.entrypoint]])dl.append(el('dt','',k),el('dd','',v));
       dialog.append(dl);const controls=el('div','actions');controls.append(button(t('返回修改','Back to editing'),()=>dialog.close(),'secondary'),button(t('确认提交','Confirm submission'),()=>{dialog.close();void send(value);}));dialog.append(controls);form.append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});dialog.showModal();}
     async function send(value){submit.disabled=true;for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;notice(feedback,t('正在保存文件并提交训练。生成代码快照可能需要一些时间，请勿重复提交。','Saving files and submitting training. Snapshot creation may take time; do not submit twice.'));
       try{const result=await rpc('submit',value);state.operation=result.operation_id;persist();if(epoch===life)void track();}
@@ -141,7 +346,7 @@
       catch(e){if(epoch===life){notice(feedback,t('提交已受理，暂时无法取得状态。请勿重复提交。','Submission was accepted, but its status is temporarily unavailable. Do not submit again.'),()=>void track(),true);feedback.append(button(t('查看任务列表','View jobs'),()=>navigate('jobs'),'secondary'));}}}
     function checkSubmission(){return rpc('currentSubmission').then(result=>{if(epoch!==life)return;submissionCheck=!!result.posting;if(result.operation_id){state.operation=result.operation_id;persist();}else if(!result.posting){state.operation=null;persist();}if(state.operation)void track();else if(result.posting){notice(feedback,t('已有训练提交在进行中，请勿重复提交。','A submission is in progress. Do not submit again.'),null);statusTimer=setTimeout(()=>{if(epoch===life)void checkSubmission();},4000);}updateReady();}).catch(()=>{if(epoch===life){submissionCheck=false;updateReady();}});
     }
-    void checkSubmission();
+    void loadCapacity();void checkSubmission();
   }
   if(mode==='sidebar')sidebar();else if(state.job)openDetail(state.job);else navigate(state.view==='submit'?'submit':'jobs');
 })();

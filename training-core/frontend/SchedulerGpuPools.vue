@@ -258,14 +258,16 @@ const selectedPoolNodeIds = computed(() => {
   return selectableNodeOptions.value.filter(node => selected.has(node.value)).map(node => node.value)
 })
 const poolTargetOptions = computed(() => pools.value.map(pool => ({ title: `${pool.name || pool.slug} (${pool.slug})`, value: pool.slug })))
+const availableDevices = computed(() => {
+  const whole = new Set(form.value.nodeMembers)
+  return deviceOptions.value.filter(device => !device.disabled && !whole.has(device.node_id))
+})
 const catalogGpuModels = computed(() => {
   const counts = new Map<string, number>()
-  const seenNodeModel = new Set<string>()
-  for (const device of catalogDevices.value) {
+  const selected = new Set(form.value.deviceMembers.map(device => device.key))
+  for (const device of availableDevices.value) {
+    if (selected.has(device.key)) continue
     const model = gpuModel(device)
-    const dedupKey = `${device.node_id}\u0000${model}`
-    if (seenNodeModel.has(dedupKey)) continue
-    seenNodeModel.add(dedupKey)
     counts.set(model, (counts.get(model) ?? 0) + 1)
   }
   return Array.from(counts.entries())
@@ -311,7 +313,7 @@ function gpuStateColor(state: string): string {
   if (state === 'offline') return 'error'
   return 'default'
 }
-function deviceTitle(device: CatalogDevice): string { return `${nodeLabel(device.node_id)} · ${gpuModel(device)} · ${formatCatalogMemory(device.total_memory_bytes)} · ${gpuStateLabel(device.state)}` }
+function deviceTitle(device: CatalogDevice): string { return `${nodeLabel(device.node_id)} · ${device.accelerator_id} · ${gpuModel(device)} · ${formatCatalogMemory(device.total_memory_bytes)} · ${gpuStateLabel(device.state)}` }
 function poolDeviceOption(device: PoolDevice): DeviceOption {
   return deviceOptions.value.find(option => option.node_id === device.node_uuid && option.accelerator_id === device.accelerator_id) || {
     node_id: device.node_uuid, accelerator_id: device.accelerator_id, vendor: '', model: '', total_memory_bytes: 0, state: '', key: deviceKey(device.node_uuid, device.accelerator_id), title: t('training_scheduler.gpuPools.labels.unavailableGpu', '不可用 GPU'), disabled: true,
@@ -476,17 +478,40 @@ function openMaintenance(node?: GpuInventoryNode): void {
   maintenanceDialogOpen.value = true
   if (!pools.value.length && !managementError.value) void loadManagementData()
 }
-function nextUniqueCloneSlug(baseSlug: string): string {
+function uniqueSlug(base: string): string {
   const existing = new Set(pools.value.map(pool => pool.slug))
-  const seed = `${baseSlug}-copy`
-  if (!existing.has(seed)) return seed
-  let index = 2
-  while (existing.has(`${seed}-${index}`)) index += 1
-  return `${seed}-${index}`
+  let candidate = base
+  for (let index = 2; existing.has(candidate); index++) {
+    const suffix = `-${index}`
+    candidate = base.slice(0, 64 - suffix.length) + suffix
+  }
+  return candidate
 }
+const customSlug = ref(false)
+const poolSlug = computed({
+  get() {
+    if (customSlug.value || form.value.slug || !form.value.name.trim()) return form.value.slug
+    const base = form.value.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 64).replace(/^-+|-+$/g, '')
+    return uniqueSlug(base || 'gpu-pool')
+  },
+  set(value: string) {
+    customSlug.value = true
+    form.value.slug = value.trim()
+  },
+})
+const slugError = computed(() => {
+  if (editorMode.value === 'edit' || (!customSlug.value && !poolSlug.value)) return ''
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(poolSlug.value)) return t('training_scheduler.gpuPools.editor.slugHint', '仅支持字母、数字、下划线和短横线')
+  return pools.value.some(pool => pool.slug === poolSlug.value)
+    ? t('training_scheduler.gpuPools.editor.duplicate', '该标识已被使用，请换一个')
+    : ''
+})
+const canSavePool = computed(() => Boolean(form.value.name.trim() && poolSlug.value && !slugError.value &&
+  (form.value.nodeMembers.length || form.value.deviceMembers.length)))
 function openCreate(initialNodeIds: string[] | Event = []): void {
   if (!requireSchedulerAdmin()) return
   editorMode.value = 'create'
+  customSlug.value = false
   const validNodeSet = new Set(nodeOptions.value.filter(option => !option.disabled).map(option => option.value))
   const presetNodes = Array.isArray(initialNodeIds)
     ? normalizeNodeMembers(initialNodeIds).filter(nodeId => validNodeSet.has(nodeId))
@@ -505,7 +530,7 @@ function clonePool(pool: ResourcePool): void {
   editorMode.value = 'create'
   const suffix = t('training_scheduler.gpuPools.actions.clone', '克隆')
   form.value = {
-    slug: nextUniqueCloneSlug(pool.slug),
+    slug: uniqueSlug(`${pool.slug.slice(0, 59)}-copy`),
     name: `${pool.name || pool.slug} (${suffix})`,
     description: pool.description || '',
     enabled: pool.enabled,
@@ -519,16 +544,19 @@ function selectAllOnlineNodes(): void {
   const onlineIds = catalogNodes.value
     .filter(node => node.status === 'online' && gpuNodeSet.has(node.node_id))
     .map(node => node.node_id)
-  form.value.nodeMembers = normalizeNodeMembers([...form.value.nodeMembers, ...onlineIds])
+  setWholeNodes([...form.value.nodeMembers, ...onlineIds])
 }
-function clearFormNodes(): void {
-  form.value.nodeMembers = []
+function setWholeNodes(ids: string[]): void {
+  form.value.nodeMembers = normalizeNodeMembers(ids)
+  const whole = new Set(form.value.nodeMembers)
+  form.value.deviceMembers = form.value.deviceMembers.filter(device => !whole.has(device.node_id))
 }
-function addFormNodesByModel(model: string): void {
-  const matchedIds = catalogDevices.value
-    .filter(device => gpuModel(device) === model)
-    .map(device => device.node_id)
-  form.value.nodeMembers = normalizeNodeMembers([...form.value.nodeMembers, ...matchedIds])
+function addDevicesByModel(model: string): void {
+  const selected = new Map(form.value.deviceMembers.map(device => [device.key, device]))
+  for (const device of availableDevices.value) {
+    if (gpuModel(device) === model) selected.set(device.key, device)
+  }
+  form.value.deviceMembers = [...selected.values()]
 }
 function clearNodeSelection(): void {
   selectedNodeIds.value = []
@@ -679,7 +707,8 @@ async function applyBatchDeviceState(targetState: DeviceState): Promise<void> {
 function normalizeNodeMembers(values: string[]): string[] { return Array.from(new Set(values.filter(value => value.trim()))) }
 async function savePool(): Promise<void> {
   if (savingPool.value || !requireSchedulerAdmin()) return
-  const slug = form.value.slug.trim()
+  if (!canSavePool.value) return
+  const slug = poolSlug.value
   const name = form.value.name.trim()
   const nodeUuids = normalizeNodeMembers(form.value.nodeMembers)
   const devices = form.value.deviceMembers.map(device => ({ node_uuid: device.node_id, accelerator_id: device.accelerator_id }))
@@ -1184,7 +1213,9 @@ onMounted(() => { void load() })
         <v-card-text class="scheduler-gpu-pools__editor">
           <div class="scheduler-gpu-pools__editor-grid">
             <v-text-field
-              v-model.trim="form.name"
+              v-model="form.name"
+              autofocus
+              maxlength="128"
               :label="t('training_scheduler.gpuPools.editor.name', '名称')"
               variant="outlined"
               density="comfortable"
@@ -1192,24 +1223,31 @@ onMounted(() => { void load() })
               required
             />
             <v-text-field
-              v-model.trim="form.slug"
+              v-model="poolSlug"
+              maxlength="64"
+              :error-messages="slugError"
               :label="t('training_scheduler.gpuPools.editor.slug', '资源池标识')"
-              :hint="t('training_scheduler.gpuPools.editor.slugHint', '仅支持字母、数字、下划线和短横线')"
               :disabled="editorMode === 'edit'"
               variant="outlined"
               density="comfortable"
               hide-details="auto"
               required
-              persistent-hint
             />
           </div>
           <v-textarea v-model="form.description" :label="t('training_scheduler.gpuPools.editor.description', '描述')" variant="outlined" density="comfortable" hide-details="auto" rows="2" auto-grow />
           <v-divider />
           <v-alert v-if="!selectableNodeOptions.length" type="warning" variant="tonal" density="compact">{{ t('training_scheduler.gpuPools.editor.catalogUnavailable', '暂无可配置节点') }}</v-alert>
           <div class="scheduler-gpu-pools__node-picker">
-            <v-select prepend-inner-icon="mdi-server" v-model="form.nodeMembers" :items="nodeOptions" :label="t('training_scheduler.gpuPools.editor.nodeMembers', '整机成员')" item-title="title" item-value="value" variant="outlined" density="comfortable" hide-details="auto" multiple chips closable-chips clearable />
-            <div v-if="selectableNodeOptions.length" class="scheduler-gpu-pools__quick-chips">
-              <v-btn size="small" rounded="lg" variant="tonal" color="primary" prepend-icon="mdi-check-all" @click="selectAllOnlineNodes">{{ t('training_scheduler.gpuPools.editor.selectAllOnline', '全选在线 GPU 节点') }}</v-btn>
+            <div class="d-flex align-center justify-space-between flex-wrap ga-1">
+              <strong class="text-body-2 font-weight-medium">{{ t('training_scheduler.gpuPools.editor.whole', '按整机选择（包含节点上的全部 GPU）') }}</strong>
+              <v-btn v-if="selectableNodeOptions.length" size="small" rounded="lg" variant="tonal" color="primary" prepend-icon="mdi-check-all" @click="selectAllOnlineNodes">{{ t('training_scheduler.gpuPools.editor.selectAllOnline', '全选在线 GPU 节点') }}</v-btn>
+            </div>
+            <v-autocomplete prepend-inner-icon="mdi-server" :model-value="form.nodeMembers" @update:model-value="setWholeNodes" :items="nodeOptions" :label="t('training_scheduler.gpuPools.editor.nodeMembers', '整机成员')" item-title="title" item-value="value" variant="outlined" density="comfortable" hide-details="auto" multiple chips closable-chips clearable />
+          </div>
+          <div class="scheduler-gpu-pools__node-picker">
+            <strong class="text-body-2 font-weight-medium">{{ t('training_scheduler.gpuPools.editor.individual', '单独选择 GPU') }}</strong>
+            <v-autocomplete prepend-inner-icon="mdi-expansion-card" v-model="form.deviceMembers" :items="availableDevices" :label="t('training_scheduler.gpuPools.editor.deviceMembers', '指定 GPU 成员')" item-title="title" item-value="key" variant="outlined" density="comfortable" hide-details="auto" return-object multiple chips closable-chips clearable />
+            <div v-if="catalogGpuModels.length" class="scheduler-gpu-pools__quick-chips">
               <v-btn
                 v-for="item in catalogGpuModels"
                 :key="item.model"
@@ -1217,20 +1255,18 @@ onMounted(() => { void load() })
                 rounded="lg"
                 variant="outlined"
                 prepend-icon="mdi-plus"
-                @click="addFormNodesByModel(item.model)"
+                @click="addDevicesByModel(item.model)"
               >
-                {{ t('training_scheduler.gpuPools.editor.addByModel', '按型号添加：{model} ({count})', { model: item.model, count: item.count }) }}
+                {{ t('training_scheduler.gpuPools.editor.addByModel', '{model} · {count} 张', { model: item.model, count: item.count }) }}
               </v-btn>
-              <v-btn v-if="form.nodeMembers.length" size="small" rounded="lg" variant="text" @click="clearFormNodes">{{ t('training_scheduler.gpuPools.editor.clearNodes', '清空整机') }}</v-btn>
             </div>
           </div>
-          <v-select prepend-inner-icon="mdi-expansion-card" v-model="form.deviceMembers" :items="deviceOptions" :label="t('training_scheduler.gpuPools.editor.deviceMembers', '指定 GPU 成员')" item-title="title" item-value="key" variant="outlined" density="comfortable" hide-details="auto" return-object multiple chips closable-chips clearable />
         </v-card-text>
         <v-card-actions class="flex-wrap">
-          <span aria-live="polite" class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.editor.selectedSummary', '已选 {nodes} 台整机、{devices} 张指定 GPU', { nodes: form.nodeMembers.length, devices: form.deviceMembers.length }) }}</span>
+          <span aria-live="polite" class="text-caption text-medium-emphasis">{{ !form.nodeMembers.length && !form.deviceMembers.length ? t('training_scheduler.gpuPools.messages.memberRequired', '至少添加一台整机或一张指定 GPU') : t('training_scheduler.gpuPools.editor.selectedSummary', '已选 {nodes} 台整机、{devices} 张指定 GPU', { nodes: form.nodeMembers.length, devices: form.deviceMembers.length }) }}</span>
           <div class="d-flex ga-2 ms-auto">
             <v-btn variant="text" rounded="lg" :disabled="savingPool" @click="editorOpen = false">{{ t('training_scheduler.common.cancel', '取消') }}</v-btn>
-            <v-btn color="primary" variant="flat" rounded="lg" :loading="savingPool" :disabled="savingPool" @click="savePool">{{ t('training_scheduler.common.save', '保存') }}</v-btn>
+            <v-btn color="primary" variant="flat" rounded="lg" :loading="savingPool" :disabled="savingPool || !canSavePool" @click="savePool">{{ t('training_scheduler.common.save', '保存') }}</v-btn>
           </div>
         </v-card-actions>
       </v-card>

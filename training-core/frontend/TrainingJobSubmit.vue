@@ -743,7 +743,7 @@ const form = ref<JobSubmitFormState>({
   envPresetId: null,
   envPresetVersionId: null,
   name: '',
-  entrypoint: 'train.py',
+  entrypoint: 'python train.py',
   selectedDatasetVersionIds: [],
   runtimeValue: 1,
   runtimeUnit: 'hour',

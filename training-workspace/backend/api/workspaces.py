@@ -148,7 +148,16 @@ def ensure_private_editor(request: HttpRequest, project_id) -> JsonResponse:
         actor = H.require_actor(request)
         if request.GET:
             raise WorkspaceValidationError('private editor query fields are invalid')
-        body = H.parse_body(request, allowed={'repository_id'}, required=set())
+        body = H.parse_body(request, allowed={'repository_id', 'stop_workspace_id', 'expected_version'}, required=set())
+        if 'stop_workspace_id' in body or 'expected_version' in body:
+            if set(body) != {'repository_id', 'stop_workspace_id', 'expected_version'} or type(body['expected_version']) is not int or body['expected_version'] < 1:
+                raise WorkspaceValidationError('invalid workspace switch')
+            target = _editor_repository_id(body['repository_id'])
+            current = _editor_repository_id(body['stop_workspace_id'])
+            return H.success(H.access_service().stop_private_editor(
+                actor, project_id=str(project_id), repository_id=target,
+                workspace_id=current, expected_version=body['expected_version'],
+            ), status=202)
         repository_id = _editor_repository_id(body.get('repository_id')) if 'repository_id' in body else None
         return H.success(
             H.access_service().open_private_editor(

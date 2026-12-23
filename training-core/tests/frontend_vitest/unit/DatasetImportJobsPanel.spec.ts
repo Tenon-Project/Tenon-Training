@@ -25,6 +25,30 @@ function render(jobs: unknown[], { canWrite = true, get = vi.fn(async () => ({ s
 }
 
 describe('导入任务面板', () => {
+  it('cards-only emits target and actions, tracks completion and refreshes only once', async () => {
+    const initial = { id: 'id', provider: 'modelscope', repo_id: 'org/source', dataset_name: 'target', version_label: 'v2', state: 'running', processed_files: 4, total_files: 5 }
+    const get = vi.fn().mockResolvedValue({ status: 1, data: { list: [initial] } })
+    const cards = vi.fn(), completed = vi.fn()
+    const wrapper = mount(defineComponent({
+      render: () => h(components.VApp, null, { default: () => h(DatasetImportJobsPanel, {
+        projectId: 'project-1', canWrite: true, cardsOnly: true, onImportCards: cards, onCompleted: completed,
+      }) }),
+    }), { global: { plugins: [createVuetify({ components })], provide: { httpClient: { get }, pluginFrontendHost: { notify: vi.fn() } } } })
+    await flushPromises()
+    expect(wrapper.find('.import-jobs').exists()).toBe(false)
+    expect(cards.mock.lastCall?.[0][0]).toMatchObject({ name: 'target', version: 'v2', provider: 'ModelScope', progress: 80, status: 'active' })
+    get.mockResolvedValue({ status: 1, data: { list: [{ ...initial, state: 'completed', dataset_id: 'dataset-1', processed_files: 5 }] } })
+    const panel = wrapper.findComponent(DatasetImportJobsPanel)
+    await (panel.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(cards.mock.lastCall?.[0][0]).toMatchObject({ status: 'completed', datasetId: 'dataset-1' })
+    expect(completed).toHaveBeenCalledTimes(1)
+    await (panel.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(completed).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('切换项目后丢弃上一项目晚到的记录', async () => {
     const oldJob = { id: 'old', provider: 'hf', repo_id: 'org/old', state: 'completed' }
     const newJob = { id: 'new', provider: 'hf', repo_id: 'org/new', state: 'completed' }

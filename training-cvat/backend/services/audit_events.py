@@ -13,6 +13,8 @@ _IMPORT_EVENTS = frozenset({
 _IMPORT_AUDITS = frozenset({
     'training.cvat.import.started',
     'training.cvat.import.retried',
+    'training.cvat.import.closed',
+    'training.cvat.import.dismissed',
     'training.cvat.import.cancelled',
     'training.cvat.import.completed',
     'training.cvat.import.failed',

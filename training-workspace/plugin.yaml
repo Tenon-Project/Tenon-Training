@@ -138,6 +138,22 @@ scheduler_jobs:
   task_type: training_workspace.storage_accounting
   payload: {}
   single_instance: true
+cache_namespaces:
+- name: traffic_alerts
+  operations: [get, add, delete]
+  key_fields:
+  - name: workspace_id
+    type: str
+    max_length: 36
+  - name: slot
+    type: str
+    max_length: 96
+  default_ttl_seconds: 600
+  max_ttl_seconds: 600
+  max_value_bytes: 256
+  loss_tolerance: recoverable
+  recovery: recompute_from_traffic_events
+  sensitive: false
 database_models:
 - name: WorkspaceCodeAccessPolicy
   table: workspace_code_access_policy
@@ -5597,6 +5613,6 @@ security_matrix:
   - 未知字段、非法协议、负数、数据库 int/bigint 溢出和费用乘法溢出必须在入库前拒绝
   - usage nonce 幂等重放只接受完全相同 payload，任何差异均失败且不产生第二条记录
   - 普通用户仅查看本人 Workspace，项目管理员与系统管理员按既有角色查看，跨项目和同项目其他成员 IDOR 返回不存在
-  - 429、503、WebSocket 1009/1013、异常断连、上传中断和背压进入聚合；异常只发送脱敏审计与所有者通知
+  - 连接限流与持续异常分别通知所有者，同一工作区同类提醒十分钟内只发一次，孤立异常仅计入流量统计
   - Prometheus 标签不得包含 workspace、user、repository 等无界身份，插件流量事实不得包含 Host、物理路径、Token 或正文
   - Django 仅校验并路由控制面事件及返回聚合摘要，不代理 IDE、Git、上传下载或 WebSocket 数据流

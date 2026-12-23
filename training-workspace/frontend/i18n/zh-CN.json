@@ -422,6 +422,8 @@
         "text": "自动恢复最近一次会话，编辑状态与文件仅本人可见。"
       },
       "actions": {
+        "switchTitle": "切换工作区？",
+        "switchWorkspace": "关闭并切换",
         "start": "开始编辑",
         "checkAgain": "重新检查",
         "retry": "重试",
@@ -433,7 +435,7 @@
         "cancelled": "已取消打开编辑器",
         "runtimePoolUnavailable": "暂时没有可用的编辑运行环境，请联系管理员完成配置后重试。",
         "invalidRepository": "仓库链接无效",
-        "repositoryMismatch": "当前编辑会话连接的是另一仓库，请从项目代码页继续原会话。",
+        "repositoryMismatch": "当前工作区打开的是另一个仓库。切换会结束终端进程，已保存的文件和未提交的修改会保留。请先保存编辑器中的修改。",
         "selectRepository": "请从项目代码页选择要编辑的仓库。",
         "repositoryUnavailable": "项目暂无可编辑的仓库",
         "unavailable": "编辑环境未能准备完成，请重试或联系管理员。"

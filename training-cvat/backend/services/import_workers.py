@@ -86,6 +86,8 @@ def _status(import_run_id: str) -> dict[str, object]:
 
 
 def _failure_code(exc: Exception, fallback: str) -> str:
+    if getattr(exc, "code", None) == "training.dataset_content_exists" or "源数据暂无变化，未创建新版本" in str(exc):
+        return "dataset_content_unchanged"
     if not isinstance(exc, TrainingCvatError):
         return fallback
     code = str(exc.code or "").strip()
@@ -144,6 +146,7 @@ def export_worker_handler(payload: Mapping[str, object], *, plugin_service=None,
             exporting.source_id,
             template.runtime_format_name,
             exporting.include_images,
+            **({"require_new": True} if exporting.target_dataset_id else {}),
         )
         cancel_request = False
         with data.transaction() as transaction:
@@ -389,6 +392,8 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
                 "actor_user_id": row.created_by_user_id,
                 "source_uri": f"cvat://connection/{row.connection_id}/{row.source_kind}/{row.source_id}",
                 "egress": "cvat_api",
+                **({"target_dataset_id": row.target_dataset_id, "target_branch_id": row.target_branch_id,
+                    "source_version_id": row.source_version_id, "bootstrap_main": row.bootstrap_main} if row.target_dataset_id else {}),
             },
         )
         if not isinstance(started, Mapping):
@@ -442,6 +447,10 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
         content_hash = str(finalized.get("content_hash") or "")
         if not dataset_version_id or not dataset_id or not content_hash:
             raise CvatProtocolError("training-core finalize 缺少数据集标识或内容哈希")
+        if row.target_dataset_id and (dataset_id != row.target_dataset_id
+                or str(finalized.get("branch_id") or "") != row.target_branch_id
+                or dataset_version_id == row.source_version_id):
+            raise CvatProtocolError("training-core finalize 未返回更新目标分支的新版本")
         current = _update_run(row.id, {
             "status": "validating",
             "progress": 90,

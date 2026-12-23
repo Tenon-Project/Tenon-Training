@@ -689,6 +689,11 @@ def _audit_workspace_recovery_deleted():
     return None
 
 
+@audit_action("training.workspace.connection_unstable", module="TrainingWorkspace")
+def _audit_workspace_connection_unstable():
+    return None
+
+
 @audit_action("training.workspace.traffic_limited", module="TrainingWorkspace")
 def _audit_workspace_traffic_limited():
     return None

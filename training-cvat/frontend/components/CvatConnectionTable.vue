@@ -7,6 +7,7 @@ import type { CvatConnectionSummary, CvatConnectionTestResult, CvatConnectionTes
 defineProps<{
   connections: CvatConnectionSummary[]
   busy: boolean
+  embedded?: boolean
   canWrite: boolean
   canAdmin: boolean
   testingConnectionId: string
@@ -35,7 +36,7 @@ const headers = computed(() => [
 </script>
 
 <template>
-<v-data-table class="cvat-connections__table sm-list-table" :headers="headers" :items="connections" :loading="busy" item-value="id">
+<v-data-table class="cvat-connections__table sm-list-table" :class="{ 'cvat-connections__table--embedded': embedded }" :headers="headers" :items="connections" :loading="busy" item-value="id">
     <template #[`item.name`]="{ item }">
           <button class="cvat-connection-name" type="button" @click="emit('details', item)">
             <div class="font-weight-medium">{{ item.name }}</div>
@@ -89,6 +90,7 @@ const headers = computed(() => [
 
 <style scoped>
 .cvat-connections__table :deep(table) { min-width: 1090px; table-layout: fixed; }
+.cvat-connections__table--embedded :deep(table) { min-width: 720px; table-layout: auto; }
 .cvat-connections__table :deep(td) { overflow-wrap: anywhere; }
 .cvat-connections__table :deep(.v-chip) { flex-shrink: 0; max-width: none; }
 .cvat-connection-name {

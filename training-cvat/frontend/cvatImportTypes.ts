@@ -35,9 +35,17 @@ export interface CvatImportRunSummary {
   requested_version: string
   status: string
   progress: number
+  superseded_by_id?: string | null
+  dismissed?: boolean
+  card_cancelled?: boolean
   error_code?: string
   error_summary?: string
   content_hash?: string
+  target_dataset_id?: string | null
+  bootstrap_main?: boolean
+  target_branch_id?: string | null
+  source_version_id?: string | null
+  dataset_id?: string | null
   dataset_version_id?: string | null
   data_entry_path?: string
   validation_summary?: Record<string, unknown>

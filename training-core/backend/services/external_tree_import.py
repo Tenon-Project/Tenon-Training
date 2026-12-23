@@ -378,6 +378,13 @@ def start_external_tree_import(
         raise IDORError('actor_user_id 与当前用户不一致')
     _require_member(actor, request.project_id)
     repository = _repository()
+    if request.target_dataset_id:
+        dataset, _, _ = repository.update_target(_data(), project_id=request.project_id,
+            dataset_id=request.target_dataset_id, branch_id=request.target_branch_id,
+            source_version_id=request.source_version_id, source_uri=request.source_uri,
+            caller_plugin_id=request.caller_plugin_id, bootstrap_main=request.bootstrap_main)
+        if dataset.fields["name"] != request.dataset_name:
+            raise Conflict("更新目标数据集名称已变化，请刷新")
     expires_at_epoch = int((_utcnow() + timedelta(seconds=_LEASE_TTL_SECONDS)).timestamp())
     placeholder_hash = hashlib.sha256(
         f'issuing:{request.project_id}:{request.actor_user_id}:{_utcnow().isoformat()}'.encode(),
@@ -606,6 +613,31 @@ def dataset_external_import_gc_handler(payload=None) -> dict[str, int]:
 
 
 @actor_required(allow_observer=False)
+def api_external_tree_import_source(actor, payload: Mapping[str, object]) -> dict[str, object] | None:
+    """Verify precise provider-origin provenance, not arbitrary version metadata."""
+    caller = _require_trusted_caller('training-cvat')
+    data = _strict_payload(payload, required={'project_id', 'dataset_id', 'version_id', 'source_uri'},
+                           optional={'branch_id', 'bootstrap_main'})
+    project = str(data['project_id'])
+    _require_member(actor, project)
+    repository = _repository()
+    arguments = dict(project_id=project, dataset_id=str(data['dataset_id']),
+                     source_uri=str(data['source_uri']), caller_plugin_id=caller)
+    if data.get('branch_id'):
+        dataset, _, version = repository.update_target(_data(), **arguments,
+            branch_id=str(data['branch_id']), source_version_id=str(data['version_id']),
+            bootstrap_main=data.get('bootstrap_main') is True)
+    else:
+        result = repository.verified_source(_data(), **arguments, version_id=str(data['version_id']))
+        if result is None:
+            return None
+        dataset, version = result
+    return {'dataset_name': dataset.fields['name'], 'archived': bool(dataset.fields['archived']),
+            'version': version.version, 'version_id': version.id, 'dataset_id': version.dataset_id,
+            'content_hash': version.content_hash}
+
+
+@actor_required(allow_observer=False)
 def api_external_tree_import_start(actor, payload: Mapping[str, object]) -> dict[str, object]:
     data = _strict_payload(
         payload,
@@ -613,7 +645,7 @@ def api_external_tree_import_start(actor, payload: Mapping[str, object]) -> dict
             'project_id', 'dataset_name', 'version', 'caller_plugin_id',
             'actor_user_id', 'source_uri',
         },
-        optional={'egress'},
+        optional={'egress', 'target_dataset_id', 'target_branch_id', 'source_version_id', 'bootstrap_main'},
     )
     _require_trusted_caller(str(data['caller_plugin_id']))
     request = ExternalTreeImportStart(
@@ -624,6 +656,10 @@ def api_external_tree_import_start(actor, payload: Mapping[str, object]) -> dict
         actor_user_id=data['actor_user_id'],
         source_uri=str(data['source_uri']),
         egress=str(data.get('egress') or 'external_api'),
+        target_dataset_id=str(data.get('target_dataset_id') or ''),
+        target_branch_id=str(data.get('target_branch_id') or ''),
+        source_version_id=str(data.get('source_version_id') or ''),
+        bootstrap_main=data.get('bootstrap_main', False),
     )
     return start_external_tree_import(actor, request)
 

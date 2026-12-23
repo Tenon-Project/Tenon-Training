@@ -66,7 +66,7 @@ const stubs = {
     emits: ['update:modelValue'],
     template: '<label><input type="checkbox" :aria-label="label || $attrs[\'aria-label\']" :checked="Boolean(modelValue)" :disabled="disabled" @change="$emit(\'update:modelValue\', $event.target.checked)" />{{ label }}</label>',
   },
-  VTextField: { name: 'VTextField', props: ['label', 'placeholder', 'modelValue'], emits: ['update:modelValue'], template: '<input :aria-label="label || placeholder" :value="modelValue" />' },
+  VTextField: { name: 'VTextField', props: ['label', 'placeholder', 'modelValue'], emits: ['update:modelValue'], template: '<input :aria-label="label || placeholder" @input="$emit(\'update:modelValue\', $event.target.value)" :value="modelValue" />' },
   VTextarea: passThrough,
 }
 
@@ -102,7 +102,10 @@ function mountPage(canManage: boolean, options: {
             { node_id: 'node-a', name: 'gpu-node-a', status: 'online' },
             { node_id: 'node-b', name: 'cpu-node-b', status: 'offline' },
           ],
-          devices: [{ node_id: 'node-a', accelerator_id: 'gpu-0', vendor: 'NVIDIA', model: 'A100', total_memory_bytes: 80 * 1024 ** 3, state: 'online' }],
+          devices: [
+            { node_id: 'node-a', accelerator_id: 'gpu-0', vendor: 'NVIDIA', model: 'A100', total_memory_bytes: 80 * 1024 ** 3, state: 'online' },
+            { node_id: 'node-a', accelerator_id: 'gpu-1', vendor: 'NVIDIA', model: 'V100', total_memory_bytes: 16 * 1024 ** 3, state: 'online' },
+          ],
         },
       }
     }
@@ -131,7 +134,7 @@ function mountPage(canManage: boolean, options: {
           confirm: options.confirm || vi.fn(async () => true),
         },
       },
-      stubs,
+      stubs: { ...stubs, VAutocomplete: stubs.VSelect },
     },
   })
   return { wrapper, get }
@@ -223,6 +226,45 @@ describe('SchedulerGpuPools', () => {
     expect(members.text()).toContain('cpu-node-b')
     expect(members.get('option[value="node-b"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('select[aria-label="指定 GPU 成员"]').text()).not.toContain('cpu-node-b')
+  })
+
+  it('suggests a slug, blocks duplicate identifiers and adds only matching GPUs', async () => {
+    const post = vi.fn(async () => ({ status: 1, data: {} }))
+    const { wrapper } = mountPage(true, { post })
+    await flushPromises()
+    const button = (label: string) => wrapper.findAll('button').find(btn => btn.text().includes(label))!
+    await button('新建资源池').trigger('click')
+    await wrapper.get('input[aria-label="名称"]').setValue('训练池')
+    const slug = wrapper.get('input[aria-label="资源池标识"]')
+    expect((slug.element as HTMLInputElement).value).toBe('gpu-pool')
+    expect(button('保存').attributes('disabled')).toBeDefined()
+    await wrapper.get('.scheduler-gpu-pools__quick-chips button').trigger('click')
+    await slug.setValue('nvidia-main')
+    expect(button('保存').attributes('disabled')).toBeDefined()
+    await slug.setValue('custom')
+    await wrapper.get('input[aria-label="名称"]').setValue('训练池 A')
+    await button('保存').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/gpu-pools/upsert', expect.objectContaining({
+      slug: 'custom', node_uuids: [], devices: [{ node_uuid: 'node-a', accelerator_id: 'gpu-0' }],
+    }))
+  })
+
+  it('removes individual GPUs when selecting the entire node', async () => {
+    const post = vi.fn(async () => ({ status: 1, data: {} }))
+    const { wrapper } = mountPage(true, { post })
+    await flushPromises()
+    const click = (label: string) => wrapper.findAll('button').find(btn => btn.text().includes(label))!.trigger('click')
+    await click('新建资源池')
+    await wrapper.get('input[aria-label="名称"]').setValue('Node A')
+    await wrapper.get('.scheduler-gpu-pools__quick-chips button').trigger('click')
+    await click('全选在线 GPU 节点')
+    expect(wrapper.find('.scheduler-gpu-pools__quick-chips').exists()).toBe(false)
+    await click('保存')
+    await flushPromises()
+    expect(post).toHaveBeenCalledWith('/api/plugins/training-core/gpu-pools/upsert', expect.objectContaining({
+      slug: 'node-a', node_uuids: ['node-a'], devices: [],
+    }))
   })
 
   it('confirms a destructive device-state change and suppresses duplicate clicks while confirmation is pending', async () => {

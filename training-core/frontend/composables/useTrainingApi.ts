@@ -38,6 +38,7 @@ export interface PluginFrontendHost {
     description: string,
     level?: 'warning' | 'error' | 'info' | 'success' | 'primary',
   ) => Promise<boolean>
+  confirmPendingApproval?: (id: string) => Promise<'succeeded' | 'pending' | 'cancelled' | 'failed' | 'unavailable'>
   hasPermission?: (permission: TrainingPermissionInput) => boolean
 }
 
@@ -136,6 +137,7 @@ export function useTrainingApi() {
     loading,
     notify,
     confirm,
+    confirmPendingApproval: pluginFrontendHost?.confirmPendingApproval,
     hasPermission,
     showSuccess: (msg: string) => notify(msg, 'success'),
     showError: (msg: string) => notify(msg, 'error'),

@@ -406,7 +406,8 @@ async function removeBranch(branch: BranchRow): Promise<void> {
     if (!accepted || disposed || datasetId !== props.datasetId || !props.canAdmin
       || !props.branches.some(item => item.id === branch.id && !item.is_locked)) return
     const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteBranch(props.datasetId, branch.id), approval.payload('Branch:' + branch.id)))
-    if (disposed || datasetId !== props.datasetId || !approval.completed('Branch:' + branch.id, result)) return
+    if (disposed || datasetId !== props.datasetId) return
+    if (!await approval.completed('Branch:' + branch.id, result, () => !disposed && datasetId === props.datasetId) || disposed || datasetId !== props.datasetId) return
     showSuccess(t('training_core.datasetDetail.refs.branchDeleted', '分支已删除'))
     emit('changed')
   } finally {
@@ -445,7 +446,8 @@ async function removeTag(tag: TagRow): Promise<void> {
     if (!accepted || disposed || datasetId !== props.datasetId || !props.canAdmin
       || !props.tags.some(item => item.id === tag.id && !item.is_locked)) return
     const result = await apiCall<DeleteResult>(c => c.post(trainingEndpoints.datasets.deleteTag(props.datasetId, tag.id), approval.payload('Tag:' + tag.id)))
-    if (disposed || datasetId !== props.datasetId || !approval.completed('Tag:' + tag.id, result)) return
+    if (disposed || datasetId !== props.datasetId) return
+    if (!await approval.completed('Tag:' + tag.id, result, () => !disposed && datasetId === props.datasetId) || disposed || datasetId !== props.datasetId) return
     showSuccess(t('training_core.datasetDetail.refs.tagDeleted', '标签已删除'))
     emit('changed')
   } finally {

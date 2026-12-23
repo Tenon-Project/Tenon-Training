@@ -34,7 +34,7 @@ export function useEnvPresetDelete(options: {
       if (!current() || !exists() || !options.canDelete.value || options.loading.value) return
       const response = await apiCall<DeleteResponse>(client => client.post(trainingEndpoints.envPresets.delete(item.id), approval.payload(item.id)), { silent: true })
       if (!current()) return
-      if (!approval.completed(item.id, response)) return
+      if (!await approval.completed(item.id, response, current) || !current()) return
       showSuccess(t('training_core.envPresetList.messages.deleted', '环境预设已删除'))
       await options.reload(item.id)
     } catch {

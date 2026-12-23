@@ -23,6 +23,7 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
+  trainingApiErrorMessage: (_error: unknown, fallback: string) => fallback,
   useTrainingApi: () => ({
     httpClient: { get: apiGetMock, post: apiPostMock },
     apiCall: async <T>(fn: (client: { get: typeof apiGetMock; post: typeof apiPostMock; put: typeof apiPostMock; delete: typeof apiPostMock }) => Promise<T>) =>
@@ -92,6 +93,7 @@ vi.mock('@plugin/composables/useDatasetFilePreview.ts', async () => {
 import DatasetCardMarkdown from '@plugin/components/DatasetCardMarkdown.vue'
 import DatasetRepoFilesBrowser from '@plugin/components/DatasetRepoFilesBrowser.vue'
 import DatasetBranchesAndTagsPanel from '@plugin/components/DatasetBranchesAndTagsPanel.vue'
+import { loadDatasetList } from '@plugin/composables/loadDatasetList.ts'
 import TrainingDatasetList from '@plugin/TrainingDatasetList.vue'
 
 function makeVuetify() {
@@ -182,6 +184,48 @@ describe('Dataset Hub Redesign Components', () => {
     wrapper.unmount()
   })
 
+  it('edits complete text at current branch HEAD and submits a new version without mutating the selected file', async () => {
+    const viewer = defineComponent({ setup(_, { expose }) {
+      expose({ editableText: 'nc: 2\r\n', canEditText: true, canAccessFile: true })
+      return () => h('div', 'file preview')
+    } })
+    const wrapper = mount(defineComponent({
+      render: () => h(components.VApp, null, { default: () => h(DatasetRepoFilesBrowser, {
+        projectId: 'proj-1', datasetId: 'ds-1', activeVersionId: 'ver-1',
+        activeVersion: { id: 'ver-1', version: 'v1' }, versionOptions: [{ title: 'v1', value: 'ver-1' }],
+        files: [{ path: 'data.yaml', type: 'file', mime_type: 'text/yaml', size_bytes: 7 }],
+        canWrite: true, branchVerified: true, branchId: 'main-branch', headVersionId: 'ver-1',
+      }) }),
+    }), { global: { plugins: [makeVuetify()], stubs: {
+      DatasetFileViewer: viewer,
+      PluginCodeEditor: { props: ['modelValue', 'language'], template: '<textarea :data-language="language" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />' },
+    } } })
+    await flushPromises()
+    await wrapper.find('.repo-files__row--item').trigger('click')
+    await flushPromises()
+    const browser = wrapper.findComponent(DatasetRepoFilesBrowser)
+    const edit = wrapper.findAll('button').find(button => button.text() === '编辑')!
+    expect(edit.attributes('disabled')).toBeUndefined()
+    await edit.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.repo-files__main textarea').element.value).toBe('nc: 2\n')
+    expect(wrapper.find('textarea').attributes('data-language')).toBe('yaml')
+    expect(wrapper.find('.repo-files__side-tree').exists()).toBe(true)
+    await wrapper.find('textarea').setValue('nc: 3\n')
+    confirmMock.mockResolvedValueOnce(false)
+    await wrapper.find('.repo-files__tree-root').trigger('click')
+    await flushPromises()
+    expect(confirmMock).toHaveBeenCalled()
+    expect(wrapper.find('textarea').element.value).toBe('nc: 3\n')
+    apiPostMock.mockResolvedValueOnce({ id: 'ver-2', branch_id: 'main-branch', version: 'v2' })
+    await wrapper.findAll('button').find(button => button.text() === '保存新版本')!.trigger('click')
+    await flushPromises()
+    expect(apiPostMock).toHaveBeenCalledWith(expect.stringContaining('/datasets/ds-1/versions/ver-1/edit-file'),
+      { branch_id: 'main-branch', path: 'data.yaml', version: 'v2', content: 'nc: 3\r\n' })
+    expect(browser.emitted('edited')?.[0]).toEqual([{ id: 'ver-2', branch_id: 'main-branch', version: 'v2' }, 'data.yaml'])
+    wrapper.unmount()
+  })
+
   it('DatasetBranchesAndTagsPanel enforces write/admin gates and routes deletes through host confirm', async () => {
     const props = {
       datasetId: 'ds-1',
@@ -231,6 +275,38 @@ describe('Dataset Hub Redesign Components', () => {
     adminWrapper.unmount()
   })
 
+  it('空数据集页恢复外部导入任务，提交后重新读取，完成后刷新列表', async () => {
+    vi.mocked(loadDatasetList).mockResolvedValueOnce([]).mockResolvedValueOnce([])
+    const progress = defineComponent({
+      props: ['projectId', 'submittedRunId', 'embedded'],
+      emits: ['activity', 'completed'],
+      mounted() { this.$emit('activity', true) },
+      template: '<div>{{ projectId }} {{ submittedRunId }} 64%</div>',
+    })
+    const meta = { plugin_id: 'source', component_name: 'Runs', entry_file: 'Runs.vue',
+      props: { external_import_progress: 'external' } }
+    const loadComponent = vi.fn(async () => progress)
+    const wrapper = mount(defineComponent({
+      render: () => h(components.VApp, null, { default: () => h(TrainingDatasetList, { active: true, embedded: true }) }),
+    }), { global: {
+      plugins: [makeVuetify()],
+      provide: { pluginFrontendHost: { listComponents: async () => [meta,
+        { ...meta, required_permission: 'denied', props: { external_import_progress: 'restricted' } }], loadComponent } },
+      stubs: { DatasetImportDialog: true, DatasetUploadDialog: true, DatasetImportJobsPanel: true },
+    } })
+    await flushPromises()
+    expect(loadComponent).toHaveBeenCalledTimes(1)
+    expect(wrapper.getComponent(progress).text()).toContain('proj-1')
+    expect(wrapper.find('.training-datasets__empty').exists()).toBe(false)
+    wrapper.getComponent({ name: 'DatasetImportDialog' }).vm.$emit('imported', { provider: 'external', run_id: 'task-1' })
+    await flushPromises()
+    expect(wrapper.getComponent(progress).text()).toContain('task-1')
+    wrapper.getComponent(progress).vm.$emit('completed')
+    await flushPromises()
+    expect(wrapper.findAll('.dataset-hub-card__name')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
   it('TrainingDatasetList renders Hub Cards by default and toggles to expandable table view', async () => {
     permissionSet = new Set([
       'plugin.training-core.dataset.read',
@@ -257,12 +333,16 @@ describe('Dataset Hub Redesign Components', () => {
     // Sorted by recent updated_at by default -> beta-audio (2026-11-01) first, alpha-vision (2026-10-01) second.
     const cardNames = wrapper.findAll('.dataset-hub-card__name').map(n => n.text())
     expect(cardNames).toEqual(['beta-audio', 'alpha-vision'])
+    expect(wrapper.find('.training-datasets__count-chip').exists()).toBe(false)
+    expect(wrapper.find('.training-datasets__heading').text()).toBe('数据集')
 
     // Toggle to Table View via segmented control.
     await wrapper.get('button[value="table"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.training-datasets__hub-grid').exists()).toBe(false)
     expect(wrapper.find('.custom-datasets-table').exists()).toBe(true)
+    expect(wrapper.find('.training-datasets__count-chip').exists()).toBe(false)
+    expect(wrapper.find('.training-datasets__heading').text()).toBe('数据集')
     wrapper.unmount()
   })
 })

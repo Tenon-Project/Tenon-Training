@@ -89,6 +89,26 @@ afterEach(() => {
 })
 
 describe('WorkspacePrivateEditorEntry', () => {
+  it('stops only after confirmation and waits for the old workspace before opening the selection', async () => {
+    const repositoryId = '11111111-1111-4111-8111-111111111111'
+    const get = vi.fn().mockRejectedValueOnce(new Error('training_workspace.repository_mismatch'))
+      .mockResolvedValueOnce({ workspace: runningWorkspace })
+      .mockResolvedValueOnce({ workspace: stoppedWorkspace })
+      .mockResolvedValueOnce({ workspace: null })
+    const { wrapper, post } = mountEntry({ get, repositoryId, embedded: true })
+    await flushPromises()
+    expect(post).not.toHaveBeenCalled()
+    const dialog = wrapper.findComponent(passThrough)
+    dialog.vm.$emit('switchWorkspace')
+    dialog.vm.$emit('switchWorkspace')
+    await flushPromises()
+    expect(post.mock.calls.map(call => call[1])).toEqual([
+      { repository_id: repositoryId, stop_workspace_id: runningWorkspace.id, expected_version: 4 },
+      { repository_id: repositoryId }, { repository_id: repositoryId },
+    ])
+    wrapper.unmount()
+  })
+
   it('creates an absent workspace without confirmation', async () => {
     const { post } = mountEntry({ get: vi.fn(async () => ({ workspace: null })) })
     await flushPromises()

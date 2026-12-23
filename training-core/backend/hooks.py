@@ -498,6 +498,18 @@ def _r_ds_config_delete(request, *a, **kw):
     from .api.dataset_catalog import delete_config
     return delete_config(request, *a, **kw)
 
+@route(path="projects/<uuid:project_id>/datasets/<uuid:dataset_id>/versions/<uuid:version_id>/import-source", methods=["GET"], required_permission="plugin.training-core.dataset.read")
+def _r_get_dataset_import_source(request, *a, **kw):
+    from .api.dataset_import import get_import_source
+    return get_import_source(request, *a, **kw)
+
+
+@route(path="projects/<uuid:project_id>/datasets/<uuid:dataset_id>/versions/<uuid:version_id>/update-import", methods=["POST"], required_permission="plugin.training-core.dataset.write")
+def _r_update_dataset_import(request, *a, **kw):
+    from .api.dataset_import import update_import
+    return update_import(request, *a, **kw)
+
+
 @route(path="projects/<uuid:project_id>/dataset-imports", methods=["GET"], required_permission="plugin.training-core.dataset.read")
 def _r_ds_imports(request, *a, **kw):
     """列出项目的外部数据集导入作业。"""
@@ -515,6 +527,16 @@ def _r_ds_import_cancel(request, *a, **kw):
     """取消一个进行中的外部数据集导入作业。"""
     from .api.dataset_import import cancel_import
     return cancel_import(request, *a, **kw)
+
+@route(path="projects/<uuid:project_id>/dataset-imports/<uuid:job_id>/modify", methods=["POST"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_import_modify(request, *a, **kw):
+    from .api.dataset_import import start_import
+    return start_import(request, *a, **kw)
+
+@route(path="projects/<uuid:project_id>/dataset-imports/<uuid:job_id>/dismiss", methods=["POST"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_import_dismiss(request, *a, **kw):
+    from .api.dataset_import import dismiss_import
+    return dismiss_import(request, *a, **kw)
 
 @route(path="projects/<uuid:project_id>/dataset-imports/<uuid:job_id>/resubmit", methods=["POST"], required_permission="plugin.training-core.dataset.write")
 def _r_ds_import_resubmit(request, *a, **kw):
@@ -543,6 +565,12 @@ def _r_ds_consumption_profiles(request, *a, **kw):
 def _r_ds_delete(request, *a, **kw):
     from .api.datasets import delete_dataset
     return delete_dataset(request, *a, **kw)
+
+@route(path="datasets/<uuid:dataset_id>/versions/<uuid:version_id>/edit-file", methods=["POST"], required_permission="plugin.training-core.dataset.write")
+def _r_ds_edit_file(request, *a, **kw):
+    from .api.datasets import edit_dataset_file
+    return edit_dataset_file(request, *a, **kw)
+
 
 @route(path="datasets/<uuid:dataset_id>/versions/<uuid:version_id>/delete", methods=["POST"], required_permission="plugin.training-core.dataset.write")
 def _r_ds_ver_delete(request, *a, **kw):
@@ -2243,6 +2271,12 @@ def _api_dataset_delete(*args, **kwargs):
 def _api_dataset_upload_process(payload):
     from .services.dataset_upload_operations import process
     return process(payload)
+
+@plugin_api(name="training.dataset.external_tree_import.source")
+def _api_external_tree_import_source(*args, **kwargs):
+    from .services.external_tree_import import api_external_tree_import_source
+    return api_external_tree_import_source(*args, **kwargs)
+
 
 @plugin_api(name="training.dataset.external_tree_import.start")
 def _api_external_tree_import_start(*args, **kwargs):

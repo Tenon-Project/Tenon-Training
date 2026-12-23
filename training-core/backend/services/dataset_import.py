@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from urllib.parse import quote
+from uuid import NAMESPACE_URL, uuid5
 from datetime import datetime, timezone
 
 from src.plugin_sdk.data import (
@@ -33,8 +36,8 @@ from . import dataset as dataset_service
 from . import dataset_sources
 
 _IMPORT_FIELDS = (
-    'id', 'project_id', 'dataset_id', 'provider', 'repo_id', 'revision',
-    'resolved_revision', 'state', 'total_files', 'total_bytes', 'processed_files',
+    'id', 'project_id', 'dataset_id', 'dataset_version_id', 'target_dataset_id', 'target_branch_id', 'source_version_id', 'result_status', 'dataset_name', 'version_label', 'provider', 'repo_id', 'revision',
+    'resolved_revision', 'state', 'dismissed', 'card_cancelled', 'superseded_by_id', 'total_files', 'total_bytes', 'processed_files',
     'error_message', 'created_by_id', 'created_at', 'updated_at', 'version',
 )
 _STATE_QUEUED = 'queued'
@@ -286,11 +289,23 @@ def _job_payload(fields: dict[str, object], *, record_id: str = '') -> dict[str,
         'id': record_id,
         'project_id': str(fields.get('project_id') or ''),
         'dataset_id': str(fields.get('dataset_id') or ''),
+        'dataset_version_id': str(fields.get('dataset_version_id') or ''),
+        'target_dataset_id': str(fields.get('target_dataset_id') or ''),
+        'target_branch_id': str(fields.get('target_branch_id') or ''),
+        'bootstrap_main': bool(fields.get('target_dataset_id') and not fields.get('target_branch_id')),
+        'source_version_id': str(fields.get('source_version_id') or ''),
+        'result_status': str(fields.get('result_status') or ''),
+        'result_message': '数据内容未变化，未创建新版本' if fields.get('result_status') == 'no_change' else '',
+        'dataset_name': str(fields.get('dataset_name') or ''),
+        'version_label': str(fields.get('version_label') or ''),
         'provider': str(fields.get('provider') or ''),
         'repo_id': str(fields.get('repo_id') or ''),
         'revision': str(fields.get('revision') or ''),
         'resolved_revision': str(fields.get('resolved_revision') or ''),
         'state': str(fields.get('state') or _STATE_QUEUED),
+        'dismissed': bool(fields.get('dismissed')),
+        'card_cancelled': bool(fields.get('card_cancelled')),
+        'superseded_by_id': str(fields.get('superseded_by_id') or ''),
         'stalled': fields.get('state') in {_STATE_QUEUED, _STATE_RUNNING} and _is_stale_job(fields),
         'total_files': int(fields.get('total_files') or 0),
         'total_bytes': int(fields.get('total_bytes') or 0),
@@ -299,6 +314,133 @@ def _job_payload(fields: dict[str, object], *, record_id: str = '') -> dict[str,
         'created_at': _iso(fields.get('created_at')),
         'updated_at': _iso(fields.get('updated_at')),
     }
+
+
+def _scope_dataset_version(actor, project_id: str, dataset_id: str, version_id: str):
+    _require_member(actor, project_id)
+    repository = dataset_service._repository()
+    dataset = repository.get('Dataset', dataset_id)
+    version = repository.get('DatasetVersion', version_id)
+    if (dataset is None or str(dataset.project_id) != project_id or version is None
+            or str(version.dataset_id) != dataset_id or str(version.project_id) != project_id):
+        raise NotFound('数据集版本不存在')
+    return dataset, version
+
+
+def _source_record_matches(row, dataset_id: str, version) -> bool:
+    fields = _fields(row)
+    if (not row or fields.get('state') != _STATE_COMPLETED
+            or str(fields.get('dataset_id') or '') != dataset_id):
+        return False
+    if fields.get('dataset_version_id') and str(fields['dataset_version_id']) != str(version.id):
+        return False
+    try:
+        repo_id = dataset_sources.validate_repo_id(fields.get('repo_id'))
+    except ValidationError:
+        return False
+    provider = fields.get('provider')
+    resolved = str(fields.get('resolved_revision') or fields.get('revision') or '')
+    return (provider in {'hf', 'modelscope'}
+            and bool(resolved)
+            and str(version.source_uri or '') == f'{provider}://datasets/{repo_id}@{resolved}')
+
+
+def get_import_source(actor: ActorContext, *, project_id: str, dataset_id: str, version_id: str) -> dict | None:
+    dataset, version = _scope_dataset_version(actor, project_id, dataset_id, version_id)
+    rows = _store().list(DataQuery(
+        filters=(DataFilter('project_id', 'eq', project_id), DataFilter('dataset_id', 'eq', dataset_id),
+                 DataFilter('dataset_version_id', 'eq', version_id), DataFilter('state', 'eq', _STATE_COMPLETED)),
+        page_size=2, select=_IMPORT_FIELDS,
+    )).records
+    row = next((item for item in rows if _source_record_matches(item, dataset_id, version)), None)
+    if row is None:
+        # Legacy imports did not persist version IDs. Verify the actual manifest's
+        # import session and the completed job rather than trusting a user-editable URI.
+        if not str(version.source_uri or '').startswith(('hf://datasets/', 'modelscope://datasets/')):
+            return None
+        try:
+            payload = dataset_service._read_dataset_manifest_payload(_plugin(), version.manifest_object_key)
+            manifest = json.loads(payload) if payload else {}
+            match = re.fullmatch(r'import-([0-9a-fA-F-]{36})-[0-9]+', str(manifest.get('session_id') or ''))
+            if (not match or str(manifest.get('project_id')) != project_id or
+                    str(manifest.get('dataset_id')) != dataset_id or manifest.get('version') != version.version
+                    or manifest.get('content_hash') != version.content_hash):
+                return None
+            row = _store().get(key=RecordKey(match.group(1)), select=_IMPORT_FIELDS)
+            if (not row or str(_fields(row).get('project_id')) != project_id
+                    or not _source_record_matches(row, dataset_id, version)):
+                return None
+        except (ValueError, TypeError, AttributeError, PluginNotFoundError, OSError):
+            return None
+        except Exception:
+            # Older manifests may be unavailable; never manufacture attribution.
+            return None
+    fields = _fields(row)
+    provider = str(fields['provider'])
+    repo_id = dataset_sources.validate_repo_id(fields['repo_id'])
+    revision = str(fields.get('revision') or '')
+    resolved = str(fields.get('resolved_revision') or revision)
+    host = 'https://huggingface.co' if provider == 'hf' else 'https://www.modelscope.cn'
+    repository = dataset_service._repository()
+    branches = repository.all('DatasetBranch', (DataFilter('dataset_id', 'eq', dataset_id),))
+    if branches:
+        current_head = any(not branch.is_locked and str(branch.head_version_id or '') == version_id for branch in branches)
+    else:
+        head = repository.first('DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
+                                ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')))
+        current_head = head is not None and str(head.id) == version_id
+    return {
+        'provider': provider, 'repo_id': repo_id, 'run_id': _record_id(row),
+        'revision': revision, 'resolved_revision': resolved, 'version': version.version,
+        'imported_at': version.created_at.isoformat() if version.created_at else None,
+        'source_url': f'{host}/datasets/{quote(repo_id, safe="/")}',
+        'can_update': not bool(dataset.archived) and current_head,
+        'requires_branch': True,
+        'parameters': {'repo_id': repo_id, 'revision': revision, 'dataset_name': dataset.name, 'version_label': ''},
+    }
+
+
+def _validate_update_target(project_id: str, dataset_id: str, branch_id: str, version_id: str, *, data=None):
+    repository = dataset_service._repository(data)
+    dataset = repository.get('Dataset', dataset_id)
+    version = repository.get('DatasetVersion', version_id)
+    if (dataset is None or str(dataset.project_id) != project_id or version is None
+            or str(version.dataset_id) != dataset_id):
+        raise NotFound('数据集版本不存在')
+    if dataset.archived:
+        raise Conflict('已归档数据集不能更新')
+    if branch_id:
+        branch = repository.get('DatasetBranch', branch_id)
+        if branch is None or str(branch.dataset_id) != dataset_id:
+            raise NotFound('数据集分支不存在')
+        if branch.is_locked:
+            raise Conflict('分支已锁定')
+        if str(branch.head_version_id or '') != version_id:
+            raise Conflict('目标分支已有更新，请刷新后选择最新版本')
+    else:
+        if repository.first('DatasetBranch', (DataFilter('dataset_id', 'eq', dataset_id),)):
+            raise ValidationError('请选择目标分支')
+        head = repository.first('DatasetVersion', (DataFilter('dataset_id', 'eq', dataset_id),),
+                                ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')))
+        if head is None or str(head.id) != version_id:
+            raise Conflict('数据集已有更新，请刷新后选择最新版本')
+    return dataset
+
+
+def update_import(actor: ActorContext, *, project_id: str, dataset_id: str, version_id: str,
+                  branch_id: str, provider: str, repo_id: str, revision: str = '',
+                  dataset_name: str = '', version_label: str = '') -> dict:
+    source = get_import_source(actor, project_id=project_id, dataset_id=dataset_id, version_id=version_id)
+    if source is None:
+        raise ValidationError('该版本没有可验证的外部导入来源')
+    if source['provider'] != provider or source['repo_id'] != repo_id:
+        raise ValidationError('更新数据集必须使用原导入来源')
+    dataset = _validate_update_target(project_id, dataset_id, branch_id, version_id)
+    if dataset_name and dataset_name != dataset.name:
+        raise ValidationError('不能更改目标数据集名称')
+    return start_import(actor, project_id=project_id, provider=provider, repo_id=repo_id,
+                        revision=revision, dataset_name=dataset.name, version_label=version_label,
+                        target_dataset_id=dataset_id, target_branch_id=branch_id, source_version_id=version_id)
 
 
 def start_import(
@@ -310,6 +452,9 @@ def start_import(
     revision: str = '',
     dataset_name: str,
     version_label: str = '',
+    target_dataset_id: str = '',
+    target_branch_id: str = '',
+    source_version_id: str = '',
 ) -> dict[str, object]:
     """创建外部数据集导入作业并排队下载。
 
@@ -334,6 +479,10 @@ def start_import(
         IDORError: 非项目成员。
     """
     _require_member(actor, str(project_id))
+    repo_id = dataset_sources.validate_repo_id(repo_id)
+    if target_dataset_id:
+        dataset = _validate_update_target(str(project_id), target_dataset_id, target_branch_id, source_version_id)
+        dataset_name = dataset.name
     label = str(dataset_name or '').strip()
     if not label or len(label) > 200:
         raise ValidationError('dataset_name 必填且不超过 200 字符')
@@ -360,10 +509,29 @@ def start_import(
     # 有两种语义：仍在进行则直接复用；已结束（完成或失败）则把原作业重置为
     # running 重新执行——既保住幂等键，又让失败重试不必换键。
     version_label = version_label.strip()
+    if len(version_label) > 100:
+        raise ValidationError('version_label 不超过 100 字符')
     identity = json.dumps([str(project_id), source.provider, repo_id, revision, label, version_label])
+    if target_dataset_id:
+        tree_descriptor = hashlib.sha256(json.dumps(sorted(
+            (item.path, item.size_bytes, item.sha256, item.etag) for item in tree.files
+        )).encode('utf-8')).hexdigest()
+        identity = json.dumps([str(project_id), source.provider, repo_id, revision, target_dataset_id,
+                               target_branch_id, source_version_id, version_label, tree.resolved_revision, tree_descriptor])
     key = 'dataset-import-v2:' + hashlib.sha256(identity.encode('utf-8')).hexdigest()
     existing = _job_for_key(str(project_id), source.provider, key)
-    if existing is None and not version_label:
+    # Moving branches without a resolved immutable commit can change while the
+    # listing metadata does not. Permit an explicit new check after no change,
+    # while concurrent clicks still share the same deterministic pending job.
+    if target_dataset_id and not re.fullmatch(r'[0-9a-fA-F]{40,64}', tree.resolved_revision or ''):
+        for _ in range(100):
+            if not existing or _fields(existing).get('result_status') != 'no_change':
+                break
+            key = 'dataset-import-v2:' + hashlib.sha256(f'{identity}:{_record_id(existing)}'.encode()).hexdigest()
+            existing = _job_for_key(str(project_id), source.provider, key)
+        else:
+            raise Conflict('重复检查次数过多，请使用新的版本号')
+    if existing is None and not version_label and not target_dataset_id:
         legacy_key = f'dataset-import:{project_id}:{repo_id}:{revision}:{label}'
         if len(legacy_key) <= 128:
             legacy = _job_for_key(str(project_id), source.provider, legacy_key)
@@ -373,6 +541,8 @@ def start_import(
                     existing, key = legacy, legacy_key
     if existing is not None:
         fields = _fields(existing)
+        if fields.get('state') == _STATE_COMPLETED:
+            return _job_payload(fields, record_id=_record_id(existing))
         if (
             str(fields.get('state') or '') in {_STATE_QUEUED, _STATE_RUNNING}
             and not _is_stale_job(fields)
@@ -383,8 +553,14 @@ def start_import(
                 RecordKey(_record_id(existing)),
                 UpdateRecord({
                     'provider': source.provider,
+                    'dataset_name': label,
+                    'version_label': version_label,
                     'resolved_revision': tree.resolved_revision,
                     'state': _STATE_QUEUED,
+                    'dismissed': False,
+                    'card_cancelled': False,
+                    'superseded_by_id': None,
+                    'result_status': '',
                     'total_files': len(tree.files),
                     'total_bytes': total_bytes,
                     'processed_files': 0,
@@ -403,7 +579,12 @@ def start_import(
         try:
             job = _store().create(CreateRecord({
                 'project_id': str(project_id),
-                'dataset_id': None,
+                'dataset_id': target_dataset_id or None,
+                'target_dataset_id': target_dataset_id or None,
+                'target_branch_id': target_branch_id or None,
+                'source_version_id': source_version_id or None,
+                'dataset_name': label,
+                'version_label': version_label,
                 'provider': source.provider,
                 'repo_id': str(repo_id),
                 'revision': str(revision),
@@ -454,7 +635,7 @@ def start_import(
         raise UpstreamUnavailable('导入任务投递失败，请重试') from exc
     return {
         'job': _job(job_id),
-        'dataset_id': '',
+        'dataset_id': target_dataset_id,
         'version_id': '',
         'state': str(_fields(job).get('state') or _STATE_QUEUED),
         'total_files': len(tree.files),
@@ -499,17 +680,26 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
         revision = str(task.get('revision') or '').strip()
         version_label = str(task.get('version_label') or '')
         _require_member(actor, project_id)
+        row = _store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
+        persisted = _fields(row)
+        target_dataset_id = str(persisted.get('target_dataset_id') or '')
+        target_branch_id = str(persisted.get('target_branch_id') or '')
+        source_version_id = str(persisted.get('source_version_id') or '')
+        if target_dataset_id:
+            _validate_update_target(project_id, target_dataset_id, target_branch_id, source_version_id)
+            if provider != persisted.get('provider') or repo_id != persisted.get('repo_id'):
+                raise ValidationError('更新来源与持久化任务不一致')
         source = dataset_sources.build_source(provider, http=_http(plugin))
         tree = source.list_files(repo_id, revision)
         if not tree.files:
             raise ValidationError('远端数据集没有任何文件')
         job_version = _update_job(
-            job_id, job_version, {'resolved_revision': tree.resolved_revision},
+            job_id, job_version, {'resolved_revision': resolved_revision(tree, revision)},
         )
         prefix = f'imports/{project_id}/{job_id}/{attempt}/'
         sources = [
             {
-                'url': source.file_url(repo_id, resolved_revision(tree), item.path),
+                'url': source.file_url(repo_id, resolved_revision(tree, revision), item.path),
                 'destination_key': f'{prefix}{item.path}',
                 'size_bytes': item.size_bytes,
                 'sha256': item.sha256,
@@ -572,9 +762,13 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
             raise UpstreamUnavailable('导入后没有得到可索引的文件')
         with dataset_service._data().transaction() as data:
             locked_version = _update_job(job_id, job_version, {'state': _STATE_RUNNING}, data=data)
-            dataset_id, created_container = _create_dataset_container(
-                data, project_id, label, source.provider, repo_id, job_id,
-            )
+            if target_dataset_id:
+                _validate_update_target(project_id, target_dataset_id, target_branch_id, source_version_id, data=data)
+                dataset_id, created_container = target_dataset_id, False
+            else:
+                dataset_id, created_container = _create_dataset_container(
+                    data, project_id, label, source.provider, repo_id, job_id,
+                )
             linked_version = _update_job(job_id, locked_version, {'dataset_id': dataset_id}, data=data)
         job_version = linked_version
         version = str(version_label or '').strip()
@@ -603,8 +797,40 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
         reused = False
         completed = {'state': _STATE_COMPLETED, 'processed_files': len(manifest_files)}
 
+        completion_version = job_version
+        bootstrap_main = bool(target_dataset_id and not target_branch_id)
+        effective_branch_id = (str(uuid5(NAMESPACE_URL, 'training-core:dataset-main:' + target_dataset_id))
+                               if bootstrap_main else target_branch_id)
+
         def complete_attempt(data):
-            _update_job(job_id, job_version, completed, data=data)
+            nonlocal completion_version
+            if target_dataset_id:
+                # Serialize unbranched imports on the dataset row (branched
+                # imports use the branch's optimistic HEAD update).
+                if not target_branch_id:
+                    repository = dataset_service._repository(data)
+                    target = repository.get('Dataset', target_dataset_id)
+                    if target is None:
+                        raise NotFound('数据集不存在')
+                    repository.update(target, {'name': target.name})
+                _validate_update_target(project_id, target_dataset_id, target_branch_id, source_version_id, data=data)
+                if bootstrap_main:
+                    branch = data.repository('DatasetBranch').create(CreateRecord({
+                        'dataset_id': target_dataset_id, 'name': 'main',
+                        'parent_version_id': source_version_id, 'head_version_id': source_version_id,
+                        'is_locked': False, 'created_by_id': actor.user_id,
+                    }), key=RecordKey(effective_branch_id),
+                        idempotency_key=stable_key('dataset-branch', target_dataset_id, 'main'),
+                        select=('id',))
+                    if not branch.created:
+                        raise Conflict('目标数据集已有分支，请刷新后选择最新版本')
+            completion_version = _update_job(job_id, job_version, {'state': _STATE_RUNNING}, data=data)
+
+        def bind_created_version(data, created):
+            changes = {**completed, 'dataset_version_id': str(created.id), 'result_status': 'created'}
+            if bootstrap_main:
+                changes['target_branch_id'] = effective_branch_id
+            _update_job(job_id, completion_version, changes, data=data)
 
         try:
             dto = dataset_service.create_dataset_version(
@@ -614,21 +840,41 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
                 content_hash=content_hash,
                 manifest_object_key=str(payload['manifest_object_key']),
                 total_size_bytes=int(payload['total_size_bytes']),
-                source_uri=f'{source.provider}://datasets/{repo_id}@{resolved_revision(tree)}',
+                source_uri=f'{source.provider}://datasets/{repo_id}@{resolved_revision(tree, revision)}',
+                branch_id=effective_branch_id or None,
                 before_write=complete_attempt,
+                after_write=bind_created_version,
+                expected_parent_version_id=source_version_id if effective_branch_id else None,
             )
             version_id = dto.id
-        except Conflict:
+            if bootstrap_main:
+                dataset_service.audit_metadata_change(actor, project_id, dataset_id, 'branch.create', effective_branch_id)
+        except Conflict as exc:
+            if exc.code != 'training.dataset_content_exists':
+                raise
             existing_version = dataset_service._repository().first('DatasetVersion', (
                 DataFilter('dataset_id', 'eq', str(dataset_id)),
                 DataFilter('content_hash', 'eq', content_hash),
             ))
-            if existing_version is None or (version_label and existing_version.version != version_label):
+            if existing_version is None:
+                raise
+            if target_dataset_id:
+                repository = dataset_service._repository()
+                if target_branch_id:
+                    branch = repository.get('DatasetBranch', target_branch_id)
+                    head_id = str(branch.head_version_id or '') if branch else ''
+                else:
+                    head = repository.first('DatasetVersion', (DataFilter('dataset_id', 'eq', str(dataset_id)),),
+                                            ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')))
+                    head_id = str(head.id) if head else ''
+                if str(existing_version.id) != head_id:
+                    raise
+            elif version_label and existing_version.version != version_label:
                 raise
             version_id = existing_version.id
             resolved_version = existing_version.version
             reused = True
-            _update_job(job_id, job_version, completed)
+            _update_job(job_id, job_version, {**completed, 'result_status': 'no_change'})
         return {
             'job': _job(job_id),
             'dataset_id': str(dataset_id),
@@ -636,7 +882,7 @@ def run_import_job(plugin, task: dict[str, object]) -> dict[str, object]:
             'version': resolved_version,
             'content_hash': content_hash,
             'files': len(manifest_files),
-            **({'reused': True} if reused else {}),
+            **({'reused': True, 'result_status': 'no_change'} if reused else {'result_status': 'created'}),
         }
     except ImportCancelled:
         if created_container:
@@ -788,16 +1034,16 @@ def list_remote_commits(
     return {'list': list(source.list_commits(repo_id, revision))}
 
 
-def resolved_revision(tree: dataset_sources.RemoteTree) -> str:
+def resolved_revision(tree: dataset_sources.RemoteTree, requested_revision: str = '') -> str:
     """返回用于固定下载内容的修订标识。
 
     Args:
         tree: 远端清单。
 
     Returns:
-        稳定修订；未知时回退默认分支名。
+        稳定修订；未知时保留请求的分支或标签，其次回退默认分支名。
     """
-    return tree.resolved_revision or tree.default_branch
+    return tree.resolved_revision or requested_revision or tree.default_branch
 
 
 def _failure_detail(result: dict, *, limit: int = 5) -> str:
@@ -952,18 +1198,81 @@ def cancel_import(actor: ActorContext, *, project_id: str, job_id: str) -> dict[
         row = store.get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
         if row is None or str(row.fields.get('project_id') or '') != str(project_id):
             raise NotFound('导入作业不存在')
-        if row.fields['state'] in {_STATE_COMPLETED, _STATE_FAILED, _STATE_CANCELLED}:
+        if row.fields['state'] in {_STATE_COMPLETED, _STATE_CANCELLED} or row.fields.get('card_cancelled'):
             return _job_payload(_fields(row), record_id=job_id)
         try:
             updated = store.update(
                 row.key,
-                UpdateRecord({'state': _STATE_CANCELLED, 'error_message': '已取消'}),
+                UpdateRecord({'card_cancelled': True} if row.fields['state'] == _STATE_FAILED else {'state': _STATE_CANCELLED, 'error_message': '已取消'}),
                 expected_version=row.version,
                 select=_IMPORT_FIELDS,
             )
         except PluginConflictError:
             continue
         return _job_payload(_fields(updated), record_id=job_id)
+    raise Conflict('导入作业状态已变化，请刷新后重试')
+
+
+def assert_import_modifiable(actor: ActorContext, *, project_id: str, job_id: str, provider: str | None = None) -> None:
+    _require_member(actor, str(project_id))
+    row = _store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
+    if row is None or str(row.fields.get('project_id') or '') != str(project_id):
+        raise NotFound('导入作业不存在')
+    if row.fields['state'] not in {_STATE_FAILED, _STATE_CANCELLED}:
+        raise Conflict('仅可修改已失败或取消的导入作业')
+    if provider is not None and row.fields.get('provider') != provider:
+        raise ValidationError('修改导入参数不能改变数据来源')
+
+
+def modify_import(actor: ActorContext, *, project_id: str, job_id: str, **parameters) -> dict[str, object]:
+    """Submit edited parameters using the normal import pipeline, retain the old record."""
+    assert_import_modifiable(actor, project_id=project_id, job_id=job_id, provider=str(parameters.get('provider') or ''))
+    old = _fields(_store().get(key=RecordKey(job_id), select=_IMPORT_FIELDS))
+    if old.get('target_dataset_id'):
+        if parameters.get('repo_id') != old.get('repo_id'):
+            raise ValidationError('更新数据集必须使用原导入来源')
+        result = update_import(actor, project_id=project_id, dataset_id=str(old['target_dataset_id']),
+                               version_id=str(old['source_version_id']), branch_id=str(old.get('target_branch_id') or ''),
+                               **parameters)
+    else:
+        result = start_import(actor, project_id=project_id, **parameters)
+    new_id = str((result.get('job') or {}).get('id') or result.get('id') or '')
+    if not new_id or new_id == job_id:
+        return result
+    store = _store()
+    for _ in range(3):
+        old = store.get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
+        if old is None or str(old.fields.get('project_id') or '') != str(project_id):
+            break
+        if old.fields['state'] not in {_STATE_FAILED, _STATE_CANCELLED}:
+            break
+        if str(old.fields.get('superseded_by_id') or '') == new_id:
+            break
+        try:
+            store.update(old.key, UpdateRecord({'superseded_by_id': new_id}), expected_version=old.version, select=_IMPORT_FIELDS)
+            break
+        except PluginConflictError:
+            continue
+    return result
+
+
+def dismiss_import(actor: ActorContext, *, project_id: str, job_id: str) -> dict[str, object]:
+    """Hide a terminal import card while preserving the job and dataset records."""
+    _require_member(actor, str(project_id))
+    store = _store()
+    for _ in range(3):
+        row = store.get(key=RecordKey(job_id), select=_IMPORT_FIELDS)
+        if row is None or str(row.fields.get('project_id') or '') != str(project_id):
+            raise NotFound('导入作业不存在')
+        if row.fields['state'] != _STATE_CANCELLED and not (row.fields['state'] == _STATE_FAILED and row.fields.get('card_cancelled')):
+            raise Conflict('请先取消导入，再删除记录')
+        if row.fields.get('dismissed'):
+            return _job_payload(_fields(row), record_id=job_id)
+        try:
+            updated = store.update(row.key, UpdateRecord({'dismissed': True}), expected_version=row.version, select=_IMPORT_FIELDS)
+            return _job_payload(_fields(updated), record_id=job_id)
+        except PluginConflictError:
+            continue
     raise Conflict('导入作业状态已变化，请刷新后重试')
 
 
@@ -981,6 +1290,8 @@ def resubmit_import(actor: ActorContext, *, project_id: str, job_id: str) -> dic
     if state not in {_STATE_FAILED, _STATE_CANCELLED} and not stalled:
         raise Conflict('仅支持重新提交已失败、已取消或已卡死的导入作业')
 
+    if fields.get('target_dataset_id'):
+        _validate_update_target(project_id, str(fields['target_dataset_id']), str(fields.get('target_branch_id') or ''), str(fields['source_version_id']))
     dataset_service._assert_storage_quota(
         actor,
         project_id=str(project_id),
@@ -991,9 +1302,9 @@ def resubmit_import(actor: ActorContext, *, project_id: str, job_id: str) -> dic
     provider = str(fields.get('provider') or '')
     repo_id = str(fields.get('repo_id') or '')
     revision = str(fields.get('revision') or '')
-    dataset_name = ''
+    dataset_name = str(fields.get('dataset_name') or '').strip()
     linked_dataset_id = str(fields.get('dataset_id') or '')
-    if linked_dataset_id:
+    if not dataset_name and linked_dataset_id:
         ds_row = dataset_service._data().repository('Dataset').get(
             key=RecordKey(linked_dataset_id), select=('name', 'project_id'),
         )
@@ -1007,6 +1318,10 @@ def resubmit_import(actor: ActorContext, *, project_id: str, job_id: str) -> dic
             row.key,
             UpdateRecord({
                 'state': _STATE_QUEUED,
+                'dismissed': False,
+                'card_cancelled': False,
+                'superseded_by_id': None,
+                'result_status': '',
                 'processed_files': 0,
                 'error_message': '',
             }),
@@ -1028,7 +1343,7 @@ def resubmit_import(actor: ActorContext, *, project_id: str, job_id: str) -> dic
                 'repo_id': repo_id,
                 'revision': revision,
                 'dataset_name': dataset_name,
-                'version_label': '',
+                'version_label': str(fields.get('version_label') or ''),
                 'actor_user_id': actor.user_id,
                 'job_version': attempt,
             },

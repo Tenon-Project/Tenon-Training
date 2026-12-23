@@ -4,6 +4,7 @@ import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import DatasetImportDialog from '@plugin/components/DatasetImportDialog.vue'
+import type { DatasetImportEditSeed } from '@plugin/utils/importComponents.ts'
 
 const PROJECT_ID = 'project-1'
 
@@ -13,6 +14,7 @@ afterAll(() => vi.unstubAllGlobals())
 interface RenderOptions {
   post?: ReturnType<typeof vi.fn>
   host?: Record<string, unknown>
+  editSeed?: DatasetImportEditSeed
 }
 
 async function render(options: RenderOptions | ReturnType<typeof vi.fn> = {}) {
@@ -26,6 +28,7 @@ async function render(options: RenderOptions | ReturnType<typeof vi.fn> = {}) {
       default: () => h(DatasetImportDialog, {
         modelValue: true,
         projectId: PROJECT_ID,
+        editSeed: typeof options === 'function' ? undefined : options.editSeed,
         'onUpdate:modelValue': (value: boolean) => { updates.push(value) },
       }),
     }),
@@ -81,6 +84,28 @@ describe('外部数据集导入对话框', () => {
     // 底部说明段已移除；改为校验两个来源按钮与分支/提交字段都就位。
     expect(ctx.wrapper.text()).toContain('分支 / 标签')
     expect(ctx.wrapper.text()).toContain('提交（可选）')
+    ctx.wrapper.unmount()
+  })
+
+  it('复用原表单修改 ModelScope：锁定来源并回显原提交、名称和版本', async () => {
+    const commit = 'b'.repeat(40)
+    const ctx = await render({ editSeed: {
+      provider: 'modelscope', runId: 'job-1', parameters: { repo_id: 'org/demo', revision: commit, dataset_name: 'local-name', version_label: 'v2' },
+    } })
+    expect(ctx.wrapper.find('.v-btn-toggle').exists()).toBe(false)
+    expect(ctx.wrapper.text()).toContain('修改导入参数')
+    expect(ctx.wrapper.text()).toContain('组织/名称')
+    const values = ctx.wrapper.findAll('input').map(input => (input.element as HTMLInputElement).value)
+    expect(values).toContain('org/demo')
+    expect(values).toContain('local-name')
+    expect(values).toContain('v2')
+    const submit = ctx.wrapper.findAll('button').find(button => button.text().includes('开始导入'))
+    await submit!.trigger('click')
+    await flushPromises()
+    expect(ctx.post).toHaveBeenCalledWith(expect.stringContaining('/dataset-imports/job-1/modify'),
+      { provider: 'modelscope', repo_id: 'org/demo', revision: commit, dataset_name: 'local-name', version_label: 'v2' },
+      expect.objectContaining({ suppressErrorToast: true }))
+    expect(ctx.dialog.emitted('imported')).toHaveLength(1)
     ctx.wrapper.unmount()
   })
 

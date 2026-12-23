@@ -628,7 +628,8 @@ def traffic_usage_worker_handler(payload):
         raise ValueError("traffic usage payload must be an object")
     plugin_service = get_plugin("training-workspace")
     from .repositories import WorkspaceTrafficUsageRepository
-    from .services.traffic_usage import WorkspaceTrafficUsageService
+    from .services.traffic_usage import WorkspaceTrafficUsageService, claim_traffic_warning
+    from datetime import datetime, timezone
 
     result = WorkspaceTrafficUsageService(
         WorkspaceTrafficUsageRepository(plugin_service.ctx.data),
@@ -645,30 +646,35 @@ def traffic_usage_worker_handler(payload):
             )
         ),
     ).ingest(payload)
-    if result["alert"]:
-        content = json.dumps(
-            {
-                "outcome": "limited_or_abnormal",
-                "project_id": result["project_id"],
-                "usage_id": result["usage_id"],
-                "workspace_id": result["workspace_id"],
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+    if not result["alert"]:
+        return result
+    cache = plugin_service.ctx.cache.namespace("traffic_alerts")
+    claim = claim_traffic_warning(cache, payload, now_ms=int(datetime.now(timezone.utc).timestamp() * 1000))
+    result["alert"] = claim is not None
+    if claim is None:
+        return result
+    kind, cooldown = claim
+    if kind == "traffic_limited":
+        title = "工作区访问触发限流"
+        message = "部分请求或新连接已被拒绝。请减少并发访问，稍后重试。"
+    else:
+        title = "工作区连接持续异常"
+        message = "连接或传输异常已持续至少 3 分钟。若编辑器无法使用，请检查网络和工作区状态。"
+    content = json.dumps({
+        "outcome": kind,
+        "project_id": result["project_id"],
+        "usage_id": result["usage_id"],
+        "workspace_id": result["workspace_id"],
+    }, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    try:
         plugin_service.write_audit(
             int(plugin_service.host_get_system_audit_user_id()),
-            "training.workspace.traffic_limited",
-            "TrainingWorkspace",
-            content,
+            f"training.workspace.{kind}", "TrainingWorkspace", content,
         )
-        plugin_service.host_send_notification(
-            [int(result["owner_user_id"])],
-            "工作区流量受到限制",
-            "工作区连接触发了限流、异常断开或上传中止，请检查任务和网络行为。",
-            "warning",
-        )
+        plugin_service.host_send_notification([int(result["owner_user_id"])], title, message, "warning")
+    except Exception:
+        cache.delete(key=cooldown)
+        raise
     return result
 
 

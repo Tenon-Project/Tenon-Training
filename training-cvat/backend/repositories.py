@@ -178,6 +178,13 @@ class CvatImportRunRecord:
     created_at: datetime | None
     updated_at: datetime | None
     completed_at: datetime | None
+    dismissed: bool = False
+    card_cancelled: bool = False
+    superseded_by_id: str | None = None
+    target_dataset_id: str | None = None
+    target_branch_id: str | None = None
+    source_version_id: str | None = None
+    bootstrap_main: bool = False
 
     @classmethod
     def from_record(cls, record: RecordDTO) -> "CvatImportRunRecord":
@@ -219,6 +226,13 @@ class CvatImportRunRecord:
             created_at=_timestamp(fields, "created_at"),
             updated_at=_timestamp(fields, "updated_at"),
             completed_at=_timestamp(fields, "completed_at"),
+            dismissed=bool(fields.get("dismissed", False)),
+            card_cancelled=bool(fields.get("card_cancelled", False)),
+            superseded_by_id=_optional_text(fields, "superseded_by_id"),
+            target_dataset_id=_optional_text(fields, "target_dataset_id"),
+            target_branch_id=_optional_text(fields, "target_branch_id"),
+            source_version_id=_optional_text(fields, "source_version_id"),
+            bootstrap_main=bool(fields.get("bootstrap_main", False)),
         )
 
 
@@ -308,6 +322,24 @@ class CvatDataRepository:
         """按创建时间倒序读取完整的项目导入记录。"""
         records = _project_records(self.__runs, project_id, (DataSort('created_at', 'desc'), DataSort('id', 'desc')))
         return tuple(CvatImportRunRecord.from_record(record) for record in records)
+
+    def find_completed_source(self, project_id: str, dataset_id: str, version_id: str):
+        result = self.__runs.list(DataQuery(filters=(
+            DataFilter("project_id", "eq", project_id),
+            DataFilter("dataset_id", "eq", dataset_id),
+            DataFilter("dataset_version_id", "eq", version_id),
+            DataFilter("status", "eq", "completed"),
+        ), ordering=(DataSort("created_at", "asc"), DataSort("id", "asc")), page_size=1))
+        return CvatImportRunRecord.from_record(result.records[0]) if result.records else None
+
+    def active_updates(self, project_id: str, dataset_id: str, branch_id: str):
+        result = self.__runs.list(DataQuery(filters=(
+            DataFilter("project_id", "eq", project_id),
+            DataFilter("target_dataset_id", "eq", dataset_id),
+            DataFilter("target_branch_id", "eq", branch_id),
+            DataFilter("status", "in", ["queued", "exporting", "waiting_cvat", "importing", "validating"]),
+        ), page_size=1))
+        return result.records
 
     def find_import_runs_by_idempotency(self, idempotency_key: str) -> tuple[CvatImportRunRecord, ...]:
         result = self.__runs.list(DataQuery(

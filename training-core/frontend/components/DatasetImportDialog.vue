@@ -3,10 +3,12 @@
     <v-card>
       <v-card-title class="d-flex align-center ga-2">
         <v-icon color="primary">mdi-cloud-download-outline</v-icon>
-        {{ t('training_core.datasetList.import.title', '从外部导入数据集') }}
+        {{ editSeed?.target ? t('training_core.datasetDetail.importSource.update', '更新数据集') : editSeed ? t('training_core.datasetList.importJobs.modifyTitle', '修改导入参数') : t('training_core.datasetList.import.title', '从外部导入数据集') }}
       </v-card-title>
       <v-card-text>
-        <v-btn-toggle v-model="draft.provider" mandatory divided variant="outlined" density="comfortable" class="mb-4">
+        <div v-if="editSeed?.target?.branchName" class="text-body-2 text-medium-emphasis mb-3">{{ t('training_core.datasetDetail.importSource.targetBranch', '目标分支') }} · {{ editSeed.target.branchName }}</div>
+        <v-alert v-if="editSeed?.target?.bootstrapMain" type="info" variant="tonal" density="compact" class="mb-3">{{ t('training_core.datasetDetail.importSource.bootstrapMain', '当前数据集没有分支。更新成功时，将以当前版本为起点创建 main 分支；失败或无变化时不创建分支。') }}</v-alert>
+        <v-btn-toggle v-if="!editSeed" v-model="draft.provider" mandatory divided variant="outlined" density="comfortable" class="mb-4">
           <v-btn value="hf">
             <ProviderLogo provider="hf" :size="18" class="mr-2" />
             {{ t('training_core.datasetList.import.providers.hf', 'HuggingFace') }}
@@ -21,11 +23,17 @@
           </v-btn>
         </v-btn-toggle>
 
-        <template v-if="activeExternalSource">
+        <template v-if="editSeed && !activeExternalSource && !['hf', 'modelscope'].includes(draft.provider)">
+          <v-progress-linear v-if="externalLoading" indeterminate />
+          <v-alert v-else type="error" variant="tonal">{{ t('training_core.datasetList.import.errors.failed', '导入来源加载失败') }}</v-alert>
+        </template>
+        <template v-else-if="activeExternalSource">
           <component
             v-if="activeExternalSource.component"
             :is="activeExternalSource.component"
             :project-id="projectId"
+            :initial-import="editSeed || undefined"
+            :key="editSeed?.runId || draft.provider"
             embedded
             @submitted="onExternalSubmitted"
           />
@@ -34,6 +42,7 @@
         <v-form v-else ref="formRef" @submit.prevent>
           <v-text-field
             v-model="draft.repo_id"
+            :readonly="Boolean(editSeed?.target)"
             :label="t('training_core.datasetList.import.fields.repoId', '远端仓库')"
             :placeholder="repoPlaceholder"
             :hint="repoHint"
@@ -43,6 +52,7 @@
             density="comfortable"
           />
 
+          <v-alert v-if="editSeed?.target && !editSeed.replaceRun && /^[a-f0-9]{40,64}$/i.test(String(editSeed.parameters.revision || ''))" type="info" variant="tonal" density="compact" class="mt-3">{{ t('training_core.datasetDetail.importSource.pinnedUpdate', '原导入固定于某个提交。本次默认读取远端最新版本，也可以选择分支或提交。') }}</v-alert>
           <v-autocomplete
             v-model="draft.branch"
             :items="revisionOptions"
@@ -88,6 +98,7 @@
 
           <v-text-field
             v-model="draft.datasetName"
+            :readonly="Boolean(editSeed?.target)"
             :label="t('training_core.datasetList.import.fields.datasetName', '平台数据集名称')"
             :hint="t('training_core.datasetList.import.hints.datasetName', '留空使用远端仓库名')"
             persistent-hint
@@ -116,7 +127,7 @@
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" :disabled="running" @click="close">{{ t('training_core.common.actions.cancel', '取消') }}</v-btn>
-        <v-btn v-if="!activeExternalSource" color="primary" variant="flat" :loading="running" @click="submit">
+        <v-btn v-if="!activeExternalSource && ['hf', 'modelscope'].includes(draft.provider)" color="primary" variant="flat" :loading="running" @click="submit">
           {{ t('training_core.datasetList.import.submit', '开始导入') }}
         </v-btn>
       </v-card-actions>
@@ -130,6 +141,7 @@ import { computed, inject, ref, shallowRef, watch, type Component } from 'vue'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { trainingApiErrorMessage, useTrainingApi } from '../composables/useTrainingApi.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
+import { readComponentMeta, type PluginPageComponentMeta, type PluginComponentLoaderHost, type DatasetImportEditSeed } from '../utils/importComponents.ts'
 import ProviderLogo from './ProviderLogo.vue'
 
 /** 外部数据集来源：内置 hf/modelscope，加插件动态贡献的来源。 */
@@ -137,6 +149,8 @@ type ImportProvider = 'hf' | 'modelscope' | (string & {})
 
 /** 导入结果。 */
 interface ImportResult {
+  id?: string
+  job?: { id?: string }
   job_id?: string
   dataset_id?: string
   version_id?: string
@@ -144,27 +158,6 @@ interface ImportResult {
   total_files?: number
   provider?: ImportProvider
   run_id?: string
-}
-
-/** 宿主提供的插件前端组件装载能力。 */
-interface PluginComponentLoaderHost {
-  listComponents?: (componentType: string) => Promise<unknown>
-  loadComponent?: (
-    pluginId: string,
-    fileName: string,
-    componentMeta?: Record<string, unknown>,
-  ) => Promise<Component>
-}
-
-interface PluginPageComponentMeta {
-  plugin_id?: string
-  pluginId?: string
-  component_name?: string
-  componentName?: string
-  entry_file?: string
-  entryFile?: string
-  props?: Record<string, unknown>
-  [key: string]: unknown
 }
 
 /** 由插件贡献的外部导入来源（组件声明 props.external_import_provider）。 */
@@ -185,6 +178,7 @@ interface ExternalSubmittedRun {
 const props = defineProps<{
   modelValue: boolean
   projectId: string
+  editSeed?: DatasetImportEditSeed | null
 }>()
 
 const emit = defineEmits<{
@@ -204,6 +198,8 @@ const revisionOptions = ref<Array<{ title: string; value: string }>>([])
 const commitOptions = ref<Array<{ title: string; value: string }>>([])
 const externalSources = shallowRef<ExternalImportSource[]>([])
 let externalProbe: Promise<void> | null = null
+const externalLoading = ref(false)
+let wasEditing = false
 const draft = ref<{
   provider: ImportProvider
   repo_id: string
@@ -242,6 +238,8 @@ async function loadRevisions(): Promise<void> {
     revisionOptions.value = []
     return
   }
+  const project = props.projectId
+  const provider = draft.value.provider
   loadingRevisions.value = true
   try {
     const response = await apiCall<{ list?: Array<{ name: string; commit: string; kind: string }> }>(
@@ -250,11 +248,13 @@ async function loadRevisions(): Promise<void> {
       }),
       { silent: true },
     )
+    if (project !== props.projectId || provider !== draft.value.provider || repoId !== draft.value.repo_id.trim()) return
     const rows = Array.isArray(response?.list) ? response.list : []
     revisionOptions.value = rows.map(row => ({
       title: row.kind === 'tag' ? `${row.name} (tag)` : row.name,
       value: row.name,
     }))
+    if (draft.value.branch && !revisionOptions.value.some(row => row.value === draft.value.branch)) revisionOptions.value.push({ title: draft.value.branch, value: draft.value.branch })
   } catch {
     // 上游不提供分支列表时不应阻塞导入：保持手填输入。
     revisionOptions.value = []
@@ -269,6 +269,9 @@ async function loadCommits(): Promise<void> {
     commitOptions.value = []
     return
   }
+  const project = props.projectId
+  const provider = draft.value.provider
+  const branch = draft.value.branch
   loadingCommits.value = true
   try {
     const response = await apiCall<{ list?: Array<{ commit: string; title: string }> }>(
@@ -282,11 +285,13 @@ async function loadCommits(): Promise<void> {
       }),
       { silent: true },
     )
+    if (project !== props.projectId || provider !== draft.value.provider || repoId !== draft.value.repo_id.trim() || branch !== draft.value.branch) return
     const rows = Array.isArray(response?.list) ? response.list : []
     commitOptions.value = rows.map(row => ({
       title: row.title ? `${row.commit.slice(0, 10)} · ${row.title}` : row.commit.slice(0, 10),
       value: row.commit,
     }))
+    if (draft.value.commit && !commitOptions.value.some(row => row.value === draft.value.commit)) commitOptions.value.push({ title: draft.value.commit, value: draft.value.commit })
   } catch {
     commitOptions.value = []
   } finally {
@@ -326,23 +331,6 @@ const repoHint = computed(() => (
     : t('training_core.datasetList.import.hints.modelscope', 'ModelScope 数据集 ID，格式为 组织/名称')
 ))
 
-/** 读取组件元数据中的插件标识与入口文件。 */
-function readComponentMeta(value: unknown): PluginPageComponentMeta | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
-  const pluginId = typeof record.plugin_id === 'string'
-    ? record.plugin_id.trim()
-    : (typeof record.pluginId === 'string' ? record.pluginId.trim() : '')
-  const componentName = typeof record.component_name === 'string'
-    ? record.component_name.trim()
-    : (typeof record.componentName === 'string' ? record.componentName.trim() : '')
-  const entryFile = typeof record.entry_file === 'string'
-    ? record.entry_file.trim()
-    : (typeof record.entryFile === 'string' ? record.entryFile.trim() : '')
-  if (!pluginId || !componentName || !entryFile) return null
-  return { ...record, plugin_id: pluginId, component_name: componentName, entry_file: entryFile }
-}
-
 /** 读取组件声明的 external_import_provider 元数据（宿主只发布通用约定，不点名具体插件）。 */
 function readExternalSourceMeta(meta: PluginPageComponentMeta): {
   provider: string
@@ -372,6 +360,7 @@ async function loadExternalSources(): Promise<void> {
   }
   if (externalSources.value.length) return
   if (externalProbe) return externalProbe
+  externalLoading.value = true
   externalProbe = (async () => {
     try {
       const components = await listComponents('page')
@@ -397,6 +386,7 @@ async function loadExternalSources(): Promise<void> {
       externalSources.value = []
     } finally {
       externalProbe = null
+      externalLoading.value = false
     }
   })()
   return externalProbe
@@ -417,6 +407,25 @@ function onExternalSubmitted(run: ExternalSubmittedRun): void {
 
 watch(visible, (open) => {
   if (open) {
+    if (props.editSeed) {
+      const seed = props.editSeed.parameters
+      const revision = String(seed.revision || '')
+      const pinned = /^[a-f0-9]{40,64}$/i.test(revision)
+      draft.value = { provider: props.editSeed.provider, repo_id: String(seed.repo_id || ''), branch: pinned ? '' : revision,
+        commit: pinned && (!props.editSeed.target || props.editSeed.replaceRun) ? revision : '', datasetName: String(seed.dataset_name || ''), versionLabel: String(seed.version_label || '') }
+      revisionOptions.value = draft.value.branch ? [{ title: draft.value.branch, value: draft.value.branch }] : []
+      commitOptions.value = draft.value.commit ? [{ title: draft.value.commit, value: draft.value.commit }] : []
+      wasEditing = true
+      if (['hf', 'modelscope'].includes(draft.value.provider)) {
+        void loadRevisions()
+        if (draft.value.branch) void loadCommits()
+      }
+    } else if (wasEditing) {
+      draft.value = { provider: 'hf', repo_id: '', branch: '', commit: '', datasetName: '', versionLabel: '' }
+      revisionOptions.value = []
+      commitOptions.value = []
+      wasEditing = false
+    }
     void loadExternalSources()
     return
   }
@@ -426,7 +435,7 @@ watch(visible, (open) => {
 watch(externalSources, (sources) => {
   if (activeExternalSource.value) return
   if (draft.value.provider === 'hf' || draft.value.provider === 'modelscope') return
-  if (!sources.some(source => source.provider === draft.value.provider)) draft.value.provider = 'hf'
+  if (!props.editSeed && !sources.some(source => source.provider === draft.value.provider)) draft.value.provider = 'hf'
 })
 
 watch(() => props.projectId, () => {
@@ -460,18 +469,19 @@ function close(): void {
 /** 提交导入。 */
 async function submit(): Promise<void> {
   const result = await formRef.value?.validate()
-  if (result && !result.valid) return
+  if (running.value || (result && !result.valid)) return
   if (!props.projectId) {
     errorMessage.value = t('training_core.datasetList.import.validation.projectMissing', '缺少项目上下文，无法导入')
     return
   }
+  if (props.editSeed?.target && !draft.value.versionLabel.trim()) { errorMessage.value = t('training_core.datasetDetail.importSource.versionRequired', '请输入新版本号'); return }
   running.value = true
   errorMessage.value = ''
   const repoId = draft.value.repo_id.trim()
   try {
     const response = await apiCall<ImportResult>(
       client => client.post<ImportResult>(
-        trainingEndpoints.datasets.createDatasetImport(props.projectId),
+        props.editSeed?.target && !props.editSeed.replaceRun ? trainingEndpoints.datasets.updateDatasetImport(props.projectId, props.editSeed.target.datasetId, props.editSeed.target.versionId) : props.editSeed ? trainingEndpoints.datasets.modifyDatasetImport(props.projectId, props.editSeed.runId) : trainingEndpoints.datasets.createDatasetImport(props.projectId),
         {
           provider: draft.value.provider,
           repo_id: repoId,
@@ -481,6 +491,7 @@ async function submit(): Promise<void> {
           revision: draft.value.commit.trim() || draft.value.branch.trim() || '',
           dataset_name: draft.value.datasetName.trim() || deriveName(repoId),
           version_label: draft.value.versionLabel.trim(),
+          ...(props.editSeed?.target && !props.editSeed.replaceRun ? { branch_id: props.editSeed.target.branchId } : {}),
         },
       ),
       { silent: true },

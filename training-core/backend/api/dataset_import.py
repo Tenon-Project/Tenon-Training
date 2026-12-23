@@ -8,7 +8,7 @@ from __future__ import annotations
 from src.plugin_sdk.http import HttpRequest, JsonResponse
 
 from ..exceptions import TrainingCoreError, UnknownFieldError, ValidationError
-from ..serializers import parse_str
+from ..serializers import parse_str, parse_uuid
 from ..services import dataset_import as service
 from . import _helpers as H
 
@@ -32,7 +32,7 @@ def _reject_unknown_query(request: HttpRequest, allowed: set[str]) -> None:
             raise ValidationError(f'{key} 只能提供一次')
 
 
-def start_import(request: HttpRequest, project_id) -> JsonResponse:
+def start_import(request: HttpRequest, project_id, job_id=None) -> JsonResponse:
     """从外部数据集源导入到项目。
 
     Args:
@@ -49,8 +49,10 @@ def start_import(request: HttpRequest, project_id) -> JsonResponse:
             allowed={'provider', 'repo_id', 'revision', 'dataset_name', 'version_label'},
             required={'provider', 'repo_id', 'dataset_name'},
         )
-        return H.json_response(service.start_import(
+        submit = service.modify_import if job_id else service.start_import
+        return H.json_response(submit(
             actor,
+            **({'job_id': str(job_id)} if job_id else {}),
             project_id=str(project_id),
             provider=parse_str(body['provider'], 'provider', max_length=16),
             repo_id=parse_str(body['repo_id'], 'repo_id', max_length=200),
@@ -63,6 +65,38 @@ def start_import(request: HttpRequest, project_id) -> JsonResponse:
                 body.get('version_label', ''), 'version_label',
                 max_length=100, allow_blank=True,
             ),
+        ), status=201)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def get_import_source(request: HttpRequest, project_id, dataset_id, version_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        _reject_unknown_query(request, set())
+        return H.json_response(service.get_import_source(
+            actor, project_id=str(project_id), dataset_id=str(dataset_id), version_id=str(version_id),
+        ))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def update_import(request: HttpRequest, project_id, dataset_id, version_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        _reject_unknown_query(request, set())
+        body = H.parse_request_body(
+            request, allowed={'provider', 'repo_id', 'revision', 'dataset_name', 'version_label', 'branch_id'},
+            required={'provider', 'repo_id'},
+        )
+        return H.json_response(service.update_import(
+            actor, project_id=str(project_id), dataset_id=str(dataset_id), version_id=str(version_id),
+            provider=parse_str(body['provider'], 'provider', max_length=16),
+            repo_id=parse_str(body['repo_id'], 'repo_id', max_length=200),
+            revision=parse_str(body.get('revision') or '', 'revision', max_length=200, allow_blank=True),
+            dataset_name=parse_str(body.get('dataset_name') or '', 'dataset_name', max_length=200, allow_blank=True),
+            version_label=parse_str(body.get('version_label') or '', 'version_label', max_length=100, allow_blank=True),
+            branch_id=parse_uuid(body['branch_id'], 'branch_id') if body.get('branch_id') else '',
         ), status=201)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -103,6 +137,16 @@ def cancel_import(request: HttpRequest, project_id, job_id) -> JsonResponse:
         return H.json_response(service.cancel_import(
             actor, project_id=str(project_id), job_id=str(job_id),
         ))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def dismiss_import(request: HttpRequest, project_id, job_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        _reject_unknown_query(request, set())
+        H.parse_request_body(request, allowed=set())
+        return H.json_response(service.dismiss_import(actor, project_id=str(project_id), job_id=str(job_id)))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

@@ -37,6 +37,8 @@ const { apiCall, hasPermission } = useWorkspaceApi()
 const { t } = useWorkspaceI18n()
 const phase = shallowRef<'loading' | 'starting' | 'no-permission' | 'error'>('loading')
 const workspaces = shallowRef<Workspace[]>([])
+const conflict = shallowRef<Workspace | null>(null)
+let stoppingId = ''
 const errorMessage = shallowRef('')
 const openingStep = shallowRef<1 | 2 | 3 | 4>(1)
 const showPrivacyHint = shallowRef(false)
@@ -87,10 +89,19 @@ async function refresh(): Promise<void> {
   refreshRequestController = controller
   try {
     const result = await apiCall<PrivateEditorResult>(
-      client => client.get(workspaceEndpoints.privateEditor(props.projectId, selectedRepository()), { signal: controller.signal }),
+      client => client.get(workspaceEndpoints.privateEditor(props.projectId, stoppingId ? undefined : selectedRepository()), { signal: controller.signal }),
       true,
     )
     if (destroyed || requestId !== refreshRequestId) return
+    if (stoppingId) {
+      if (result.workspace?.id !== stoppingId || ['stopped', 'dormant'].includes(result.workspace.state)) {
+        resetOpening()
+        return
+      }
+      if (result.workspace.state !== 'stopping') throw new Error('stop failed')
+      schedulePoll()
+      return
+    }
     workspaces.value = result.workspace ? [result.workspace] : []
     const workspace = activeWorkspace.value
     if (phase.value !== 'starting') {
@@ -106,10 +117,7 @@ async function refresh(): Promise<void> {
     await continueOpening(openingRun, workspace)
   } catch (error: unknown) {
     if (destroyed || controller.signal.aborted || requestId !== refreshRequestId) return
-    clearPoll()
-    phase.value = 'error'
-    errorMessage.value = editorErrorMessage(error)
-    clearDeadline()
+    await showOpeningError(openingRun, error)
   } finally {
     if (refreshRequestController === controller) refreshRequestController = null
   }
@@ -120,18 +128,44 @@ function clearDeadline(): void {
   openingDeadline = undefined
 }
 
+async function switchWorkspace(): Promise<void> {
+  const current = conflict.value
+  if (!current || !selectedRepository() || !canWrite.value) return
+  const run = openingRun
+  conflict.value = null
+  phase.value = 'starting'
+  errorMessage.value = ''
+  stoppingId = current.id
+  armDeadline()
+  try {
+    await apiCall(client => client.post(workspaceEndpoints.privateEditor(props.projectId), {
+      ...editorRequest(), stop_workspace_id: current.id, expected_version: current.version,
+    }, { signal: operationController.signal }), true)
+    if (isCurrentRun(run)) await refresh()
+  } catch (error) {
+    await showOpeningError(run, error)
+  }
+}
+
 function resetOpening(): void {
+  stoppingId = ''
+  conflict.value = null
   openingRun++; refreshRequestId++
   refreshRequestController?.abort(); operationController.abort(); operationController = new AbortController()
   clearPoll(); clearDeadline()
   ticketIssuedForRun = null; startRequestedFor = null; failedRecoveries = 0; ticketRetries = 0; workspaces.value = []
   phase.value = 'loading'; errorMessage.value = ''; openingStep.value = 1
   showPrivacyHint.value = false
+  armDeadline()
+  void refresh()
+}
+
+function armDeadline(): void {
+  clearDeadline()
   openingDeadline = setTimeout(() => {
     openingRun++; refreshRequestId++; refreshRequestController?.abort(); operationController.abort(); clearPoll()
     phase.value = 'error'; errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
   }, OPEN_TIMEOUT_MS)
-  void refresh()
 }
 
 function clearPoll(): void {
@@ -160,9 +194,21 @@ function isCurrentRun(run: number): boolean {
   return !destroyed && run === openingRun
 }
 
-function showOpeningError(run: number, error: unknown): void {
+async function showOpeningError(run: number, error: unknown): Promise<void> {
   if (!isCurrentRun(run)) return
   clearPoll()
+  if (selectedRepository() && workspaceErrorMessage(error) === 'training_workspace.repository_mismatch') {
+    try {
+      const result = await apiCall<PrivateEditorResult>(
+        client => client.get(workspaceEndpoints.privateEditor(props.projectId), { signal: operationController.signal }), true,
+      )
+      if (!isCurrentRun(run)) return
+      conflict.value = result.workspace
+    } catch (readError) {
+      if (!isCurrentRun(run)) return
+      error = readError
+    }
+  }
   phase.value = 'error'
   errorMessage.value = editorErrorMessage(error)
   clearDeadline()
@@ -302,7 +348,8 @@ async function issueIdeTicket(run: number, workspace: Workspace): Promise<void> 
 }
 
 function cancelOpening(): void {
-  if (phase.value !== 'starting' && phase.value !== 'loading' && !props.embedded) return
+  if (phase.value !== 'starting' && phase.value !== 'loading' && !props.embedded && !conflict.value) return
+  conflict.value = null
   openingRun++
   refreshRequestId++
   refreshRequestController?.abort()
@@ -330,7 +377,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <v-container v-if="!embedded" fluid class="workspace-editor-entry">
+  <v-container v-if="!embedded && !conflict" fluid class="workspace-editor-entry">
     <v-card v-if="phase === 'loading'" variant="outlined" class="workspace-editor-entry__card">
       <v-card-text class="workspace-editor-entry__state">
         <v-progress-circular indeterminate color="primary" size="28" />
@@ -357,8 +404,10 @@ onUnmounted(() => {
 
   </v-container>
   <EditorOpenProgressDialog
-      :model-value="embedded || phase === 'starting'"
-      :error-message="embedded && ['error', 'no-permission'].includes(phase) ? errorMessage : ''"
+      :switching="!!conflict"
+      @switch-workspace="switchWorkspace"
+      :model-value="!!conflict || embedded || phase === 'starting'"
+      :error-message="(conflict || embedded) && ['error', 'no-permission'].includes(phase) ? errorMessage : ''"
       :can-retry="phase !== 'no-permission'"
       @retry="resetOpening"
       :step="openingStep"

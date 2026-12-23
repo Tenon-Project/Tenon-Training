@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, shallowRef, watch } from 'vue'
+import { cvatProjectSettingsUrl } from './composables/cvatProjectSettings.ts'
+import { computed, nextTick, onBeforeUnmount, reactive, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import CvatImportConnectionStep from './components/CvatImportConnectionStep.vue'
 import CvatImportProgress from './components/CvatImportProgress.vue'
@@ -21,7 +22,7 @@ interface TestResult { health: { version: string }; templates: CvatTemplateSumma
 interface CreatedRun { id: string; dataset_name?: string; requested_version?: string; status?: string }
 interface SubmittedRun { id: string; dataset_name: string; requested_version: string; status: string }
 
-const props = withDefaults(defineProps<{ projectId: string; embedded?: boolean }>(), { embedded: false })
+const props = withDefaults(defineProps<{ projectId: string; embedded?: boolean; initialImport?: { runId: string; parameters: Record<string, string | number>; replaceRun?: boolean; target?: { datasetId: string; versionId: string; branchId: string } } }>(), { embedded: false })
 const emit = defineEmits<{ (event: 'submitted', run: SubmittedRun): void }>()
 const route = useRoute()
 const router = useRouter()
@@ -31,6 +32,7 @@ const { t } = useCvatI18n()
 const projectId = computed(() => props.projectId)
 const step = shallowRef(1)
 const submitting = shallowRef(false)
+const hydrating = shallowRef(false)
 const connectionsLoaded = shallowRef(false)
 const connectionsLoadError = shallowRef(false)
 const connectionChecking = shallowRef(false)
@@ -68,13 +70,16 @@ const canSubmit = computed(() => Boolean(
   && selectedResourceId.value > 0 && form.sourceId === selectedResourceId.value
   && form.templateId
   && form.datasetName.trim()
-  && form.version.trim(),
+  && form.version.trim()
+  && (!props.initialImport?.target || (form.connectionId === props.initialImport.parameters.connection_id
+    && form.sourceKind === props.initialImport.parameters.source_kind && form.sourceId === Number(props.initialImport.parameters.source_id)
+    && form.datasetName === props.initialImport.parameters.dataset_name && form.templateId === props.initialImport.parameters.template_id)),
 ))
 const recordsUrl = computed(() =>
   `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/imports`,
 )
 const connectionsUrl = computed(() =>
-  `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/connections`,
+  cvatProjectSettingsUrl(projectId.value),
 )
 const progressItems = computed(() => [
   {
@@ -142,7 +147,7 @@ async function loadConnections() {
     )
     if (serial !== connectionSerial) return
     if (!result || !Array.isArray(result.items)) throw new Error('CVAT connections response unavailable')
-    connections.value = result.items.filter(item => item.enabled)
+    connections.value = result.items.filter(item => item.enabled && (!props.initialImport?.target || item.id === props.initialImport.parameters.connection_id))
     const requestedConnectionId = typeof route.query.connectionId === 'string' ? route.query.connectionId : ''
     if (requestedConnectionId && connections.value.some(item => item.id === requestedConnectionId)) {
       form.connectionId = requestedConnectionId
@@ -249,13 +254,14 @@ async function submitImport() {
   const generation = scope
   submitting.value = true
   try {
-    const response = await apiCall<CreatedRun>(client => client.post(cvatEndpoints.imports(projectId.value), {
+    const response = await apiCall<CreatedRun>(client => client.post(props.initialImport?.target && !props.initialImport.replaceRun ? cvatEndpoints.updateDatasetImport(projectId.value, props.initialImport.target.datasetId, props.initialImport.target.versionId) : props.initialImport ? cvatEndpoints.modifyImport(projectId.value, props.initialImport.runId) : cvatEndpoints.imports(projectId.value), {
       connection_id: form.connectionId,
       source_kind: form.sourceKind,
       source_id: form.sourceId,
       template_id: form.templateId,
       dataset_name: form.datasetName.trim(),
       version: form.version.trim(),
+      ...(props.initialImport?.target && !props.initialImport.replaceRun ? { branch_id: props.initialImport.target.branchId } : {}),
     }))
     if (generation === scope && response?.id) {
       if (props.embedded) {
@@ -276,8 +282,53 @@ async function submitImport() {
   }
 }
 
-watch(() => form.connectionId, resetConnectionSelection)
-watch([() => form.sourceKind, selectedCvatProjectId], () => { void loadTasks() })
+watch(() => form.connectionId, () => { if (!hydrating.value) resetConnectionSelection() })
+watch([() => form.sourceKind, selectedCvatProjectId], () => { if (!hydrating.value) void loadTasks() })
+async function restoreImport(generation: number) {
+  const seed = props.initialImport?.parameters
+  if (!seed) return
+  hydrating.value = true
+  form.datasetName = String(seed.dataset_name || '')
+  form.version = String(seed.version || 'v1')
+  const connectionId = String(seed.connection_id || '')
+  const resourceId = Number(seed.source_id)
+  try {
+    await loadConnections()
+    if (generation !== scope || !connections.value.some(connection => connection.id === connectionId)) return
+    form.connectionId = connectionId
+    await validateConnection()
+    if (generation !== scope || !connectionValidationComplete.value) return
+    step.value = 2
+    form.sourceKind = seed.source_kind === 'task' ? 'task' : 'project'
+    if (form.sourceKind === 'project') {
+      if (!projects.value.some(project => project.id === resourceId)) return
+      selectedCvatProjectId.value = resourceId
+    } else {
+      for (const project of projects.value) {
+        if (generation !== scope) return
+        try {
+          const rows = await loadCatalog(page => cvatEndpoints.tasks(projectId.value, connectionId, project.id, page), () => generation === scope)
+          if (!rows.some(task => task.id === resourceId)) continue
+          selectedCvatProjectId.value = project.id
+          tasks.value = rows
+          break
+        } catch { /* Continue to the next accessible project. */ }
+      }
+      if (!selectedCvatProjectId.value) return
+    }
+    if (generation !== scope) return
+    form.sourceId = resourceId
+    step.value = 3
+    const templateId = String(seed.template_id || '')
+    if (!templates.value.some(template => template.id === templateId)) return
+    form.templateId = templateId
+    step.value = 4
+  } finally {
+    await nextTick()
+    if (generation === scope) hydrating.value = false
+  }
+}
+
 watch(projectId, () => {
   ++scope
   step.value = 1
@@ -285,7 +336,8 @@ watch(projectId, () => {
   connections.value = []
   Object.assign(form, { connectionId: '', sourceKind: 'project', datasetName: '', version: 'v1' })
   resetConnectionSelection()
-  void loadConnections()
+  if (props.initialImport) void restoreImport(scope)
+  else { hydrating.value = false; void loadConnections() }
 }, { immediate: true })
 onBeforeUnmount(() => {
   ++scope
@@ -312,9 +364,11 @@ onBeforeUnmount(() => {
       </v-btn>
     </div>
 
+    <v-progress-linear v-if="hydrating" indeterminate class="mb-3" />
+    <v-alert v-if="props.initialImport?.target && !hydrating && (!connectionValidationComplete || !selectedResource || !selectedTemplate)" type="warning" variant="tonal" class="mb-3">{{ t('training_cvat.wizard.updateUnavailable', '无法验证原导入连接或数据来源，请检查连接并重试。') }}</v-alert>
     <CvatImportProgress :current-step="step" :items="progressItems" />
 
-    <div class="cvat-wizard__content mt-4">
+    <div v-if="!hydrating" class="cvat-wizard__content mt-4">
       <v-card variant="outlined" class="cvat-wizard__main-card">
         <v-card-text>
         <CvatImportConnectionStep
@@ -330,9 +384,9 @@ onBeforeUnmount(() => {
           :validation-complete="connectionValidationComplete"
           :health-version="connectionHealthVersion"
           :template-count="templates.length"
-          @validate="validateConnection"
+          @validate="props.initialImport?.target ? restoreImport(scope) : validateConnection()"
           @next="continueToResources"
-          @retry="loadConnections"
+          @retry="props.initialImport?.target ? restoreImport(scope) : loadConnections()"
         />
 
         <CvatImportResourceStep
@@ -340,8 +394,9 @@ onBeforeUnmount(() => {
           v-model:source-kind="form.sourceKind"
           v-model:project-id="selectedCvatProjectId"
           v-model:task-id="form.sourceId"
-          :projects="projects"
-          :tasks="tasks"
+          :projects="props.initialImport?.target ? projects.filter(project => project.id === selectedCvatProjectId) : projects"
+          :tasks="props.initialImport?.target ? tasks.filter(task => task.id === Number(props.initialImport?.parameters.source_id)) : tasks"
+          :source-locked="Boolean(props.initialImport?.target)"
           :busy="busy"
           :tasks-loading="tasksLoading"
           :tasks-error="tasksLoadError"
@@ -353,7 +408,7 @@ onBeforeUnmount(() => {
         <CvatImportTemplateStep
           v-else-if="step === 3"
           v-model="form.templateId"
-          :templates="templates"
+          :templates="props.initialImport?.target ? templates.filter(template => template.id === props.initialImport?.parameters.template_id) : templates"
           @back="step = 2"
           @next="confirmTemplate"
         />
@@ -365,6 +420,7 @@ onBeforeUnmount(() => {
           :summary="reviewSummary"
           :can-submit="canSubmit"
           :submitting="submitting"
+          :name-readonly="Boolean(props.initialImport?.target)"
           @back="step = 3"
           @submit="submitImport"
         />

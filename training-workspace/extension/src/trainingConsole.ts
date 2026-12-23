@@ -33,10 +33,10 @@ export function validateSubmission(raw: unknown): Value {
       !uuid(raw.experiment_id) || !text(raw.name,400) || !raw.name.trim() ||
       !integer(raw.priority,0,100) || !object(raw.config)) invalid();
   const cfg = raw.config;
-  if (!shape(cfg,['env_preset_version_id','dataset_version_ids','entrypoint','args','gpu_request','max_runtime_seconds']) ||
+  if (!shape(cfg,['env_preset_version_id','dataset_version_ids','entrypoint','args','gpu_request','max_runtime_seconds',...('node_constraint' in cfg?['node_constraint']:[])]) ||
       !uuid(cfg.env_preset_version_id) || !Array.isArray(cfg.dataset_version_ids) || cfg.dataset_version_ids.length > 64 ||
       !cfg.dataset_version_ids.every(uuid) || new Set(cfg.dataset_version_ids).size !== cfg.dataset_version_ids.length ||
-      !text(cfg.entrypoint,1024) || !cfg.entrypoint.trim() || /[\r\n\0]/.test(cfg.entrypoint) ||
+      !text(cfg.entrypoint,500) || !cfg.entrypoint.trim() || /[\r\n\0]/.test(cfg.entrypoint) ||
       !Array.isArray(cfg.args) || cfg.args.length > 128 || !cfg.args.every(a => text(a,4096) && !a.includes('\0')) ||
       cfg.args.reduce((n,a) => n+a.length,0) > 32768 || !integer(cfg.max_runtime_seconds,0,604800) ||
       !object(cfg.gpu_request)) invalid();
@@ -44,12 +44,31 @@ export function validateSubmission(raw: unknown): Value {
   if (gpu.kind === 'cpu') {
     if (!shape(gpu,['kind','vendor','count','min_memory_gb']) || gpu.vendor !== 'cpu' || gpu.count !== 1 || gpu.min_memory_gb !== 0) invalid();
   } else if (gpu.kind === 'gpu') {
-    if (!shape(gpu,['kind','count','min_memory_gb']) || !integer(gpu.count,1,128) || !integer(gpu.min_memory_gb,0,4096)) invalid();
+    if (!shape(gpu,['kind','count','min_memory_gb','vendor',...('model' in gpu?['model']:[])]) ||
+        !text(gpu.vendor,32) || !gpu.vendor.trim() || gpu.vendor === 'cpu' ||
+        ('model' in gpu && (!text(gpu.model,256) || !gpu.model.trim())) || !integer(gpu.count,1,4096) || !integer(gpu.min_memory_gb,0,4096)) invalid();
   } else invalid();
+  const nodes = cfg.node_constraint;
+  if ('node_constraint' in cfg) {
+    if (!object(nodes) || !Object.keys(nodes).length ||
+        Object.keys(nodes).some(k => !['node_uuids','gpu_counts','compute'].includes(k))) invalid();
+    const ids = nodes.node_uuids, counts = nodes.gpu_counts, compute = nodes.compute;
+    if ('node_uuids' in nodes && (!Array.isArray(ids) || !ids.length || ids.length > 8 ||
+        !ids.every(uuid) || new Set(ids).size !== ids.length)) invalid();
+    if (Array.isArray(ids) && ids.length > 1) {
+      if (gpu.kind !== 'gpu' || !object(counts) || !shape(counts,ids) ||
+          !ids.every(id => integer(counts[id],1,500)) ||
+          ids.reduce((total,id) => total+Number(counts[id]),0)>500 || counts[ids[0]] !== gpu.count) invalid();
+    } else if ('gpu_counts' in nodes || (Array.isArray(ids) && Number(gpu.count)>500)) invalid();
+    if ('compute' in nodes && (!object(compute) ||
+        !shape(compute,['cpu_cores','memory_gib',...('cpu_model' in compute?['cpu_model']:[])]) ||
+        !integer(compute.cpu_cores,1,65536) || !integer(compute.memory_gib,1,1048576) ||
+        ('cpu_model' in compute && !text(compute.cpu_model,256)))) invalid();
+  }
   return {experiment_id:raw.experiment_id,name:raw.name.trim(),priority:raw.priority,
     config:{env_preset_version_id:cfg.env_preset_version_id,dataset_version_ids:[...cfg.dataset_version_ids],
       entrypoint:cfg.entrypoint.trim(),args:[...cfg.args],
-      gpu_request:{...gpu},...(cfg.max_runtime_seconds ? {max_runtime_seconds:cfg.max_runtime_seconds}: {})}};
+      gpu_request:{...gpu},...(nodes?{node_constraint:nodes}:{}),max_runtime_seconds:cfg.max_runtime_seconds}};
 }
 
 export function validateQuery(input: unknown): Query {
@@ -58,7 +77,7 @@ export function validateQuery(input: unknown): Query {
   const p = input.payload;
   switch (input.action) {
     case 'read': {
-      if (!text(p.kind,24) || (!listKinds.has(p.kind) && !['stdout','stderr','job_detail'].includes(p.kind)) ||
+      if (!text(p.kind,24) || (!listKinds.has(p.kind) && !['capacity','stdout','stderr','job_detail'].includes(p.kind)) ||
           !integer(p.page,1,10000) || !shape(p,parentKinds.has(p.kind)?['kind','page','id']:['kind','page']) ||
           (parentKinds.has(p.kind) && !uuid(p.id))) invalid();
       break;
@@ -82,11 +101,29 @@ export function validateQuery(input: unknown): Query {
 }
 
 function safeRead(kind: string, raw: Value): Value {
+  if (kind === 'capacity') {
+    if (!Array.isArray(raw.by_node)) invalid();
+    return {by_node:raw.by_node.map(node => {
+      if (!object(node) || !uuid(node.node_uuid) || !text(node.node_name,512) || !text(node.cpu_model,256) ||
+          !integer(node.free_cpu_count,0,Number.MAX_SAFE_INTEGER) ||
+          !integer(node.free_memory_bytes,0,Number.MAX_SAFE_INTEGER) || !Array.isArray(node.devices)) invalid();
+      return {node_uuid:node.node_uuid,node_name:node.node_name,cpu_model:node.cpu_model,
+        cpu_count:integer(node.cpu_count,0,Number.MAX_SAFE_INTEGER)?node.cpu_count:0,
+        memory_bytes:integer(node.memory_bytes,0,Number.MAX_SAFE_INTEGER)?node.memory_bytes:0,
+        free_cpu_count:node.free_cpu_count,free_memory_bytes:node.free_memory_bytes,
+        devices:node.devices.map((d:unknown) => {
+          if (!object(d) || !text(d.vendor,32) || !text(d.model,256) || typeof d.busy !== 'boolean' ||
+              typeof d.memory_gb !== 'number' || !Number.isFinite(d.memory_gb)) invalid();
+          return {vendor:d.vendor,model:d.model,busy:d.busy,memory_gb:d.memory_gb};
+        })};
+    })};
+  }
   if (listKinds.has(kind)) {
     if (!Array.isArray(raw.items) || raw.items.length > 25 || typeof raw.more !== 'boolean') invalid();
     return {items:raw.items.map(item => {
       if (!object(item) || !uuid(item.id) || !text(item.label,400) || !text(item.state,64)) invalid();
-      return {id:item.id,label:item.label,state:item.state};
+      return {id:item.id,label:item.label,state:item.state,
+        ...(kind === 'versions' && text(item.environment_kind,64)?{environment_kind:item.environment_kind}:{})};
     }),more:raw.more};
   }
   if (kind === 'stdout' || kind === 'stderr') {

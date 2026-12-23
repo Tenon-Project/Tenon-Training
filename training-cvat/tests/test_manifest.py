@@ -28,6 +28,7 @@ def test_manifest_declares_only_scoped_training_core_apis(raw_manifest):
     permissions = {item['permission'] for item in raw_manifest['permissions']}
     expected = {
         'plugin.api:training-core.training.project.get',
+        'plugin.api:training-core.training.dataset.external_tree_import.source',
         'plugin.api:training-core.training.dataset.external_tree_import.start',
         'plugin.api:training-core.training.dataset.external_tree_import.finalize',
         'plugin.api:training-core.training.dataset.external_tree_import.abort',
@@ -112,8 +113,33 @@ def test_project_context_does_not_expose_sidebar_menu_entry(manifest):
     assert 'menu_title' not in components['CvatConnections']
     assert 'menu_title' not in components['CvatImportRuns']
     assert components['CvatConnections']['route'] == '/plugins/training-cvat/projects/:projectId/connections'
+    assert components['CvatConnections']['entry'] == 'CvatConnectionsRedirect.vue'
+    assert components['CvatProjectSettings']['entry'] == 'CvatConnections.vue'
+    assert components['CvatProjectSettings']['props']['training_project_settings_group'] == 'cvat-connections'
+    assert components['CvatProjectSettings']['required_permission'] == 'plugin.training-cvat.connection.read'
     assert components['CvatImportRuns']['route'] == '/plugins/training-cvat/projects/:projectId/imports'
     assert components['CvatImportWizard']['route'] == '/plugins/training-cvat/projects/:projectId/imports/new'
+
+
+def test_effective_manifest_authorizes_project_widgets(manifest):
+    from src.apps.plugin.permissions import get_manifest_permission_names
+
+    widgets = {
+        item['name']: item for item in manifest.get('frontend') or []
+        if item.get('type') == 'widget'
+    }
+    assert set(widgets) == {'CvatProjectSettings', 'CvatDatasetSourceProvider'}
+    assert widgets['CvatProjectSettings']['required_permission'] == 'plugin.training-cvat.connection.read'
+    assert widgets['CvatDatasetSourceProvider']['required_permission'] == 'plugin.training-cvat.import.read'
+    assert widgets['CvatDatasetSourceProvider']['props']['dataset_detail_import_source'] == 'cvat'
+    assert all(not widget.get('route') for widget in widgets.values())
+    component_types = {item['type'] for item in manifest.get('frontend') or []}
+    assert component_types == {'page', 'widget'}
+    permissions = set(get_manifest_permission_names(manifest))
+    assert {f'frontend.{kind}' for kind in component_types} <= permissions
+    assert {perm for perm in permissions if perm.startswith('frontend.')} == {
+        'frontend.page', 'frontend.widget',
+    }
 
 
 def test_import_wizard_declares_external_import_source_metadata(manifest):
@@ -122,6 +148,8 @@ def test_import_wizard_declares_external_import_source_metadata(manifest):
         item['name']: item
         for item in manifest.get('frontend') or []
     }
+    assert components['CvatImportRuns']['props']['external_import_progress'] == 'cvat'
+    assert components['CvatImportRuns']['required_permission'] == 'plugin.training-cvat.import.read'
     props = components['CvatImportWizard']['props']
     assert props['external_import_provider'] == 'cvat'
     assert props['external_import_label'] == 'CVAT'
@@ -139,6 +167,7 @@ def test_plugin_registers_only_training_cvat_worker_names(manifest):
         'training_cvat.export',
         'training_cvat.poll',
         'training_cvat.import',
+        'training_cvat.notify',
     ]
 
 

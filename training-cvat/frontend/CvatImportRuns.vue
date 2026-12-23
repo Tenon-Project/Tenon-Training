@@ -7,6 +7,8 @@ import {
   cvatSourceLabel,
   cvatTemplateLabel,
 } from './composables/cvatImportPresentation.ts'
+import { cvatEndpoints } from './composables/cvatEndpoints.ts'
+import { useCvatPolling } from './composables/useCvatPolling.ts'
 import { useCvatImportRuns } from './composables/useCvatImportRuns.ts'
 import { CVAT_IMPORT_STATUSES, cvatRunId, useCvatImportNavigation } from './composables/useCvatImportNavigation.ts'
 import type { CvatImportRunSummary } from './cvatImportTypes.ts'
@@ -15,14 +17,88 @@ import { useCvatApi } from './composables/useCvatApi.ts'
 import { useCvatI18n } from './composables/useCvatI18n.ts'
 import CvatImportRunSummaryPanel from './components/CvatImportRunSummaryPanel.vue'
 
-const props = defineProps<{ projectId: string }>()
-const { hasPermission } = useCvatApi()
+const props = defineProps<{ projectId: string; embedded?: boolean; submittedRunId?: string; cardsOnly?: boolean }>()
+const emit = defineEmits<{ completed: []; activity: [active: boolean]; importCards: [cards: Record<string, unknown>[], projectId: string] }>()
+const { hasPermission, apiCall } = useCvatApi()
 const { t } = useCvatI18n()
 const { width } = useDisplay()
 
 const projectId = computed(() => props.projectId)
 const { runs, selectedRun, detailOpen, loaded, loadError, busy, load, openRun: selectRun, closeRun: clearRun } = useCvatImportRuns(projectId)
 const navigation = useCvatImportNavigation()
+const activeRuns = computed(() => runs.value.filter(run => !cvatImportStatusMeta(run.status, t).terminal))
+const tracked = new Set<string>()
+const completedCards = new Set<string>()
+const actionBusy = new Set<string>()
+// The server returns latest first. Keep the latest unresolved failure visible even
+// when a different import is active, but don't show a failed predecessor of a retry.
+const latestFailure = computed(() => runs.value.find((run, index) => run.status === 'failed'
+  && !runs.value.slice(0, index).some(newer =>
+    newer.dataset_name === run.dataset_name && newer.requested_version === run.requested_version)))
+const visibleRuns = computed(() => runs.value.filter(run =>
+  run.id === latestFailure.value?.id ||
+  !cvatImportStatusMeta(run.status, t).terminal ||
+  (tracked.has(cvatRunId(run.id)) && run.status === 'cancelled'),
+))
+function runDetailUrl(run: CvatImportRunSummary): string {
+  return `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/imports/${encodeURIComponent(run.id)}`
+}
+async function runAction(run: CvatImportRunSummary, action: 'retry' | 'cancel' | 'dismiss') {
+  const pid = projectId.value
+  if (actionBusy.has(run.id)) return
+  actionBusy.add(run.id)
+  try {
+    const endpoint = action === 'retry' ? cvatEndpoints.retryImport : action === 'cancel' ? cvatEndpoints.cancelImport : cvatEndpoints.dismissImport
+    const response = await apiCall<CvatImportRunSummary>(client => client.post(endpoint(pid, run.id), {}), true)
+    if (!response) throw new Error(t('training_cvat.errors.requestFailed', '操作失败，请稍后重试'))
+    if (pid === projectId.value) await load()
+  } finally { actionBusy.delete(run.id) }
+}
+if (props.embedded) {
+  const polling = useCvatPolling(load)
+  watch(projectId, () => {
+    polling.reset()
+    tracked.clear()
+    completedCards.clear()
+    const submitted = cvatRunId(props.submittedRunId)
+    if (submitted) tracked.add(submitted)
+  }, { immediate: true })
+  watch(busy, pending => {
+    if (pending || !loaded.value) return
+    if (!loadError.value) {
+      let completed = false
+      for (const run of runs.value) {
+        const id = cvatRunId(run.id)
+        if (!cvatImportStatusMeta(run.status, t).terminal) tracked.add(id)
+        else if (run.status === 'completed' && tracked.delete(id)) { completed = true; completedCards.add(id) }
+      }
+      if (props.cardsOnly) {
+        emit('importCards', runs.value.filter((run, index) => {
+          if (run.dismissed || run.superseded_by_id) return false
+          if (!cvatImportStatusMeta(run.status, t).terminal) return true
+          if (run.status === 'completed') return completedCards.has(run.id)
+          return (run.status === 'failed' || run.status === 'cancelled') && !runs.value.slice(0, index)
+            .some(newer => newer.dataset_name === run.dataset_name && newer.requested_version === run.requested_version)
+        }).map(run => ({
+          id: run.id, name: run.dataset_name, version: run.requested_version, provider: 'CVAT',
+          status: run.status === 'completed' ? 'completed' : cvatImportStatusMeta(run.status, t).terminal ? 'failed' : 'active',
+          stage: cvatImportStatusMeta(run.card_cancelled ? 'cancelled' : run.status, t).label, progress: run.progress,
+          updatedAt: run.updated_at || run.created_at, datasetId: run.dataset_id || run.target_dataset_id, versionId: run.dataset_version_id, targetDatasetId: run.target_dataset_id,
+          datasetUrl: run.target_dataset_id ? `/plugins/training-core/datasets/${encodeURIComponent(run.target_dataset_id)}?projectId=${encodeURIComponent(projectId.value)}` : undefined,
+          error: run.status === 'failed' ? run.error_summary?.split('; ')[0] : '',
+          detailUrl: runDetailUrl(run),
+          retry: hasPermission('plugin.training-cvat.import.write') && ['failed', 'cancelled'].includes(run.status) ? () => runAction(run, 'retry') : undefined,
+          edit: hasPermission('plugin.training-cvat.import.write') && ['failed', 'cancelled'].includes(run.status) ? { provider: 'cvat', runId: run.id, parameters: { connection_id: run.connection_id || '', source_kind: run.source_kind, source_id: run.source_id, template_id: run.template_id, dataset_name: run.dataset_name, version: run.requested_version }, ...(run.target_dataset_id && run.source_version_id ? { target: { datasetId: run.target_dataset_id, versionId: run.source_version_id, branchId: run.target_branch_id || '', ...(run.bootstrap_main ? { branchName: 'main', bootstrapMain: true } : {}) }, replaceRun: true } : {}) } : undefined,
+          cancel: hasPermission('plugin.training-cvat.import.cancel') && (!cvatImportStatusMeta(run.status, t).terminal || run.status === 'failed' && !run.card_cancelled) ? () => runAction(run, 'cancel') : undefined,
+          dismiss: hasPermission('plugin.training-cvat.import.write') && (run.status === 'cancelled' || run.card_cancelled) ? () => runAction(run, 'dismiss') : undefined,
+        })), projectId.value)
+      }
+      emit('activity', activeRuns.value.length > 0)
+      if (completed) emit('completed')
+    }
+    polling.schedule(loadError.value || activeRuns.value.length > 0)
+  })
+}
 const canWrite = computed(() => hasPermission('plugin.training-cvat.import.write'))
 const search = computed({ get: () => navigation.state.search, set: (value: string | null) => navigation.setSearch(value) })
 const statusFilter = computed({ get: () => navigation.state.status, set: navigation.setStatus })
@@ -62,7 +138,7 @@ const metricCards = computed(() => [
   { key: 'failed', label: t('training_cvat.runs.metrics.failed', '失败'), count: metrics.value.failed || 0, color: 'error', icon: 'mdi-alert-circle-outline' },
 ])
 watch([runs, loaded, loadError, () => navigation.state.run, () => filteredRuns.value.length, () => navigation.state.page, () => navigation.state.pageSize], () => {
-  if (!loaded.value || loadError.value) return
+  if (props.embedded || !loaded.value || loadError.value) return
   navigation.reconcile(filteredRuns.value.length, runs.value.map(run => run.id))
   const next = runs.value.find(run => cvatRunId(run.id) === navigation.state.run)
   if (next) selectRun(next)
@@ -77,7 +153,40 @@ function onDetailOpen(value: boolean): void { if (!value) closeRun() }
 </script>
 
 <template>
-  <v-container fluid class="cvat-runs pa-0">
+  <template v-if="props.embedded">
+    <v-card v-if="(!cardsOnly && visibleRuns.length) || loadError || (!cardsOnly && !loaded && submittedRunId)" variant="outlined" class="mb-4 pa-4" data-testid="dataset-import-progress">
+      <div class="d-flex align-center justify-space-between">
+        <strong>CVAT · {{ t('training_cvat.progress.title', '导入进度') }}</strong>
+        <v-btn size="small" variant="text" prepend-icon="mdi-refresh" :loading="busy" @click="load">
+          {{ t('training_cvat.common.actions.refreshStatus', '刷新状态') }}
+        </v-btn>
+      </div>
+      <v-alert v-if="loadError" type="warning" density="compact" variant="tonal">
+        {{ t('training_cvat.runs.loadError.title', '暂时无法读取导入记录') }}
+      </v-alert>
+      <v-progress-linear v-if="!loaded" indeterminate color="primary" />
+      <div v-for="run in (cardsOnly ? [] : visibleRuns)" :key="run.id" class="mt-3">
+        <div class="d-flex align-center flex-wrap ga-2 mb-1">
+          <v-btn variant="text" size="small" :to="runDetailUrl(run)">
+            {{ run.dataset_name }}
+          </v-btn>
+          <span class="text-caption">{{ run.requested_version }}</span>
+          <span class="ml-auto">{{ cvatImportStatusMeta(run.status, t).label }}</span>
+          <strong>{{ run.progress }}%</strong>
+        </div>
+        <v-alert v-if="run.status === 'failed'" type="error" density="compact" variant="tonal" class="mb-2">
+          <div class="d-flex flex-wrap align-center justify-space-between ga-2">
+            <span class="text-break">{{ run.error_summary?.split('; ')[0] || t('training_cvat.runs.actions.handleFailure', '查看原因并处理') }}</span>
+            <v-btn variant="text" size="small" append-icon="mdi-chevron-right" :to="runDetailUrl(run)">
+              {{ t('training_cvat.runs.actions.handleFailure', '查看原因并处理') }}
+            </v-btn>
+          </div>
+        </v-alert>
+        <v-progress-linear :model-value="run.progress" :color="cvatImportStatusMeta(run.status, t).color" height="6" rounded :aria-label="run.dataset_name" />
+      </div>
+    </v-card>
+  </template>
+  <v-container v-else fluid class="cvat-runs pa-0">
     <header class="cvat-page-header mb-6">
       <div>
         <h1 class="text-h4 mb-0">{{ t('training_cvat.runs.title', 'CVAT 导入记录') }}</h1>

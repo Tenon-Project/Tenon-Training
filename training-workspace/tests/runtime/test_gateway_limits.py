@@ -527,3 +527,70 @@ async def test_fully_refilled_bandwidth_buckets_are_pruned():
         direction="ingress",
     )
     assert limiter.snapshot().tracked_buckets == 3
+
+
+@pytest.mark.asyncio
+async def test_http_requests_have_bounded_independent_rate_but_share_concurrency():
+    from dataclasses import replace
+    from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
+
+    clock = MutableClock()
+    policy = limit_policy()
+    controller = GatewayAdmissionController(replace(policy, data=replace(policy.data, http_requests=5)), clock=clock)
+    for i in range(5):
+        request = await controller.acquire(identity(stream_id=f"http-{i}"), plane="data", http_request=True)
+        await request.release()
+    with pytest.raises(AdmissionRejected) as rejected:
+        await controller.acquire(identity(stream_id="http-overflow", workspace_id=OTHER_WORKSPACE_ID), plane="data", http_request=True)
+    assert rejected.value.code == "http_request_rate_limit"
+    assert rejected.value.retry_after == 10
+
+    ws1 = await controller.acquire(identity(stream_id="ws-1"), plane="data")
+    ws2 = await controller.acquire(identity(stream_id="ws-2"), plane="data")
+    clock.value += 10.1
+    with pytest.raises(AdmissionRejected) as rejected:
+        await controller.acquire(identity(stream_id="http-concurrent"), plane="data", http_request=True)
+    assert rejected.value.code == "workspace_connection_limit"
+    await ws1.release()
+    await ws2.release()
+    for i in range(2):
+        ws = await controller.acquire(identity(stream_id=f"new-ws-{i}"), plane="data")
+        await ws.release()
+    with pytest.raises(AdmissionRejected) as rejected:
+        await controller.acquire(identity(stream_id="new-ws-overflow"), plane="data")
+    assert rejected.value.code == "new_connection_rate_limit"
+    request = await controller.acquire(identity(stream_id="http-new-window"), plane="data", http_request=True)
+    await request.release()
+    assert controller.snapshot().active_connections == 0
+
+
+
+@pytest.mark.asyncio
+async def test_http_request_limits_isolate_workspaces_and_users():
+    from dataclasses import replace
+    from workspace_runtime_gateway.limits import AdmissionRejected, GatewayAdmissionController
+
+    policy = limit_policy()
+    controller = GatewayAdmissionController(
+        replace(policy, data=replace(policy.data, http_requests=6, user_http_requests=4, workspace_http_requests=2)),
+        clock=MutableClock(),
+    )
+    async def request(workspace_id=WORKSPACE_ID, user_id=42):
+        lease = await controller.acquire(identity(stream_id="http", workspace_id=workspace_id, user_id=user_id),
+                                         plane="data", http_request=True)
+        await lease.release()
+
+    await request()
+    await request()
+    with pytest.raises(AdmissionRejected):
+        await request()
+    await request(OTHER_WORKSPACE_ID)
+    await request(OTHER_WORKSPACE_ID)
+    third_workspace = "123e4567-e89b-12d3-a456-426614174019"
+    with pytest.raises(AdmissionRejected):
+        await request(third_workspace)
+    await request(third_workspace, 43)
+    await request(third_workspace, 43)
+    with pytest.raises(AdmissionRejected):
+        await request("123e4567-e89b-12d3-a456-426614174020", 44)
+    assert controller.snapshot().active_connections == 0

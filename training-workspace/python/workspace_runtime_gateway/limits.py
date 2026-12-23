@@ -52,6 +52,9 @@ class PlaneLimitPolicy:
     ingress_bytes_per_second: int
     egress_bytes_per_second: int
     bandwidth_burst_bytes: int
+    http_requests: int | None = None
+    workspace_http_requests: int | None = None
+    user_http_requests: int | None = None
 
     def __post_init__(self) -> None:
         for field, value in (
@@ -67,6 +70,18 @@ class PlaneLimitPolicy:
             ("workspace_waiters", self.workspace_waiters),
         ):
             _positive_integer(value, field=field, maximum=1_000_000)
+        for field, value in (
+            ("http_requests", self.http_requests),
+            ("workspace_http_requests", self.workspace_http_requests),
+            ("user_http_requests", self.user_http_requests),
+        ):
+            if value is not None:
+                _positive_integer(value, field=field, maximum=1_000_000)
+        http_budget = self.http_requests or self.new_connections
+        user_http_budget = self.user_http_requests or http_budget
+        workspace_http_budget = self.workspace_http_requests or user_http_budget
+        if not workspace_http_budget <= user_http_budget <= http_budget:
+            raise ValueError("HTTP request limits must be ordered by workspace, user and host")
         _positive_integer(
             self.ingress_bytes_per_second,
             field="ingress_bytes_per_second",
@@ -249,11 +264,11 @@ class GatewayAdmissionController:
         self._user: defaultdict[tuple[str, int], int] = defaultdict(int)
         self._host: defaultdict[tuple[str, str], int] = defaultdict(int)
         self._plane: defaultdict[str, int] = defaultdict(int)
-        self._rate: defaultdict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self._rate: defaultdict[tuple[str, str, str], deque[float]] = defaultdict(deque)
         self._last_rate_prune = float(clock())
 
     async def acquire(
-        self, identity: ConnectionIdentity, *, plane: str
+        self, identity: ConnectionIdentity, *, plane: str, http_request: bool = False
     ) -> ConnectionLease:
         limits = self._policy.plane(plane)
         async with self._lock:
@@ -278,21 +293,38 @@ class GatewayAdmissionController:
 
             now = float(self._clock())
             self._prune_rate_keys(now)
-            history = self._rate[host_key]
+            # Ordinary HTTP requests and WebSocket/control reconnects have
+            # independent rate budgets, while concurrent admissions remain shared.
+            http_budget = http_request and plane == "data"
+            if http_budget:
+                host_budget = limits.http_requests or limits.new_connections
+                user_budget = limits.user_http_requests or host_budget
+                workspace_budget = limits.workspace_http_requests or user_budget
+                buckets = (
+                    ((plane, identity.workspace_id, "http-workspace"), workspace_budget),
+                    ((plane, str(identity.user_id), "http-user"), user_budget),
+                    ((*host_key, "http"), host_budget),
+                )
+            else:
+                buckets = (((*host_key, "connection"), limits.new_connections),)
             threshold = now - limits.new_connection_window_seconds
-            while history and history[0] <= threshold:
-                history.popleft()
-            if len(history) >= limits.new_connections:
-                retry_after = max(
-                    1,
-                    math.ceil(
-                        limits.new_connection_window_seconds - (now - history[0])
-                    ),
-                )
-                raise AdmissionRejected(
-                    "new_connection_rate_limit", retry_after=retry_after
-                )
-            history.append(now)
+            histories = []
+            for key, budget in buckets:
+                history = self._rate[key]
+                while history and history[0] <= threshold:
+                    history.popleft()
+                if len(history) >= budget:
+                    retry_after = max(
+                        1,
+                        math.ceil(limits.new_connection_window_seconds - (now - history[0])),
+                    )
+                    raise AdmissionRejected(
+                        "http_request_rate_limit" if http_budget else "new_connection_rate_limit",
+                        retry_after=retry_after,
+                    )
+                histories.append(history)
+            for history in histories:
+                history.append(now)
             self._workspace[workspace_key] += 1
             self._user[user_key] += 1
             self._host[host_key] += 1

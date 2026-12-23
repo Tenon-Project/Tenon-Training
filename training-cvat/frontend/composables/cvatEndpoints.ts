@@ -37,6 +37,12 @@ export const cvatEndpoints = {
     path('projects', projectId, 'cvat-imports', importRunId),
   cancelImport: (projectId: string, importRunId: string): string =>
     path('projects', projectId, 'cvat-imports', importRunId, 'cancel'),
+  datasetImportSource: (projectId: string, datasetId: string, versionId: string): string =>
+    path('projects', projectId, 'datasets', datasetId, 'versions', versionId, 'import-source'),
+  updateDatasetImport: (projectId: string, datasetId: string, versionId: string): string =>
+    path('projects', projectId, 'datasets', datasetId, 'versions', versionId, 'update-import'),
+  dismissImport: (projectId: string, importRunId: string): string => path('projects', projectId, 'cvat-imports', importRunId, 'dismiss'),
+  modifyImport: (projectId: string, importRunId: string): string => path('projects', projectId, 'cvat-imports', importRunId, 'modify'),
   retryImport: (projectId: string, importRunId: string): string =>
     path('projects', projectId, 'cvat-imports', importRunId, 'retry'),
 }

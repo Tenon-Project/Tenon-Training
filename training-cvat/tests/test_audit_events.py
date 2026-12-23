@@ -44,3 +44,24 @@ def test_event_contract_forbids_sensitive_fields():
     assert schema['additionalProperties'] is False
     forbidden = {'token', 'authorization', 'secret_ref', 'result_url', 'error_summary'}
     assert forbidden.isdisjoint(schema['properties'])
+
+
+def test_close_and_dismiss_audits_preserve_underlying_failure():
+    from backend.repositories import CvatDataRepository
+    from backend.services.audit_events import emit_import_audit
+    from backend.services.import_runs import cancel_import_run, create_import_run, dismiss_import_run, fail_import_run
+    plugin = FakeImportPlugin(member_user_ids=(112,))
+    project_id = '00000000-0000-0000-0000-000000000112'
+    actor = F.actor(112)
+    connection = _connection(plugin, 112, project_id)
+    run = create_import_run(actor, _command(project_id, connection.id), plugin_service=plugin)
+    fail_import_run(run.id, code='download_failed', summary='original failure')
+    cancel_import_run(actor, project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    row = CvatDataRepository().get_import_run(run.id)
+    closed = emit_import_audit(plugin, 'training.cvat.import.closed', 112, row)
+    dismiss_import_run(actor, project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    row = CvatDataRepository().get_import_run(run.id)
+    dismissed = emit_import_audit(plugin, 'training.cvat.import.dismissed', 112, row)
+    assert closed['status'] == dismissed['status'] == 'failed'
+    assert closed['error_code'] == dismissed['error_code'] == 'download_failed'
+    assert row.dismissed and row.card_cancelled and row.error_summary == 'original failure'

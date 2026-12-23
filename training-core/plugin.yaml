@@ -202,6 +202,20 @@ system_services:
       zh-CN: 读取全集群节点聚合数量以判断 CPU 任务是否还有可调度节点
       en: Read aggregate cluster node counts to decide CPU dispatch availability
 permissions:
+- permission: setting.define
+  purpose:
+    zh-CN: 声明 Hugging Face 数据源站点选择
+    en: Declare the Hugging Face dataset endpoint selector
+  effect:
+    zh-CN: 仅注册 training-core 自有的非敏感站点选择项
+    en: Registers only the nonsecret endpoint selector owned by training-core
+- permission: setting.read
+  purpose:
+    zh-CN: 读取 Hugging Face 数据源站点配置
+    en: Read the configured Hugging Face dataset endpoint
+  effect:
+    zh-CN: 仅能读取 training-core 自有设置，不读取其他插件配置
+    en: Reads only settings owned by training-core and never other plugins
 - permission: plugin.guard.kind
   purpose:
     zh-CN: 声明训练删除、修改、晋级与 HPO 启动等业务审批类型
@@ -657,6 +671,24 @@ permissions:
   effect:
     zh-CN: 可在受控 host slot 注入训练相关组件
     en: Can inject training-related components into controlled host slots
+settings:
+- key: hf_endpoint_base
+  label: Hugging Face 数据集站点
+  description: 仅允许官方站点或已有的 HF Mirror，留空使用官方站点
+  type: str
+  default: ''
+  verify: '^(?:https://huggingface\.co|https://hf-mirror\.com)?(?![\s\S])'
+  use_verify: true
+  ui:
+    component: select
+    options:
+    - title: 默认（官方站点）
+      value: ''
+    - title: Hugging Face 官方站点
+      value: https://huggingface.co
+    - title: HF Mirror
+      value: https://hf-mirror.com
+    order: 1
 permission_items:
 - permission: project.read
   translate: 查看训练项目

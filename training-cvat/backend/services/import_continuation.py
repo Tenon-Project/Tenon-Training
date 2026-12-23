@@ -10,13 +10,15 @@ _APIS = frozenset({'training.project.get', 'training.dataset.external_tree_impor
     'training.dataset.consumption.register'})
 
 
-def call_import_core(plugin: PluginService, row: CvatImportRunRecord, api: str, *args: object) -> object:
+def call_import_core(plugin: PluginService, row: CvatImportRunRecord, api: str, *args: object, notification_read: bool = False) -> object:
     """按持久导入记录执行限时的用户与项目委托。"""
+    if notification_read and api != 'training.project.get':
+        raise CvatForbidden('通知只允许校验项目成员资格')
     current = CvatDataRepository().get_import_run(row.id)
     if (current is None or current.project_id != row.project_id
             or current.created_by_user_id != row.created_by_user_id or api not in _APIS
             or (current.status in {'completed', 'failed', 'cancelled'}
-                and api != 'training.dataset.external_tree_import.abort')):
+                and api != 'training.dataset.external_tree_import.abort' and not notification_read)):
         raise CvatForbidden('导入任务身份不匹配')
     if api == 'training.project.get':
         valid = args == (current.project_id,)
@@ -25,7 +27,14 @@ def call_import_core(plugin: PluginService, row: CvatImportRunRecord, api: str, 
     elif api == 'training.dataset.external_tree_import.start':
         valid = (args[0].get('project_id') == current.project_id
             and args[0].get('actor_user_id') == current.created_by_user_id
-            and args[0].get('caller_plugin_id') == 'training-cvat')
+            and args[0].get('caller_plugin_id') == 'training-cvat'
+            and args[0].get('dataset_name') == current.dataset_name
+            and args[0].get('version') == current.requested_version
+            and args[0].get('source_uri') == f'cvat://connection/{current.connection_id}/{current.source_kind}/{current.source_id}'
+            and args[0].get('target_dataset_id') == current.target_dataset_id
+            and args[0].get('target_branch_id') == current.target_branch_id
+            and args[0].get('source_version_id') == current.source_version_id
+            and args[0].get('bootstrap_main', False) is current.bootstrap_main)
     elif api == 'training.dataset.consumption.register':
         valid = args[0].get('dataset_version_id') == current.dataset_version_id
     else:

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { cvatProjectSettingsUrl } from './composables/cvatProjectSettings.ts'
 import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useCvatApi } from './composables/useCvatApi.ts'
@@ -18,7 +19,7 @@ const { run, loadingNow, loadError, refreshError, cancelConfirmDialog, actionBus
 const factsDrawerOpen = ref(false)
 const isNarrowPhone = computed(() => width.value <= 700)
 const recordsUrl = computed(() => `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/imports`)
-const connectionsUrl = computed(() => `/plugins/training-cvat/projects/${encodeURIComponent(projectId.value)}/connections`)
+const connectionsUrl = computed(() => cvatProjectSettingsUrl(projectId.value))
 watch([projectId, importRunId], () => { factsDrawerOpen.value = false })
 
 async function copyDatasetVersionId(): Promise<void> {

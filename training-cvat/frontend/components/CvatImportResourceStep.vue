@@ -9,6 +9,7 @@ const props = defineProps<{
   busy: boolean
   tasksLoading: boolean
   tasksError: boolean
+  sourceLocked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -44,7 +45,7 @@ function formatUpdatedAt(value?: string) {
     </header>
 
     <div class="cvat-step-body">
-      <v-radio-group v-model="sourceKind" class="mt-0" hide-details>
+      <v-radio-group v-model="sourceKind" :disabled="sourceLocked" class="mt-0" hide-details>
         <v-row>
           <v-col cols="12" md="6">
             <v-sheet class="cvat-choice-card pa-4" rounded="lg" border>
@@ -76,7 +77,8 @@ function formatUpdatedAt(value?: string) {
         density="comfortable"
         hide-details="auto"
         required
-        clearable
+        :clearable="!sourceLocked"
+        :readonly="sourceLocked"
         prepend-inner-icon="mdi-folder-multiple-image"
         :loading="props.busy"
         :no-data-text="t('training_cvat.resourceStep.projectEmpty', '当前连接下没有可用 Project')"
@@ -95,7 +97,8 @@ function formatUpdatedAt(value?: string) {
         density="comfortable"
         hide-details="auto"
         required
-        clearable
+        :clearable="!sourceLocked"
+        :readonly="sourceLocked"
         prepend-inner-icon="mdi-checkbox-marked-circle-auto-outline"
         :disabled="!projectId"
         :loading="props.tasksLoading"

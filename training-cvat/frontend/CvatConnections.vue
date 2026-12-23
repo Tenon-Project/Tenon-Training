@@ -12,7 +12,7 @@ import { parseCvatConnection, parseCvatConnectionDeletion } from './composables/
 
 import type { CvatConnectionSummary as Connection, CvatConnectionTestResult as TestResult } from './cvatConnectionTypes.ts'
 
-const props = defineProps<{ projectId: string }>()
+const props = defineProps<{ projectId: string; embedded?: boolean }>()
 const router = useRouter()
 const { apiCall, loading, notify, hasPermission } = useCvatApi()
 const { t } = useCvatI18n()
@@ -315,10 +315,10 @@ watch(projectId, () => {
 </script>
 
 <template>
-  <v-container fluid class="cvat-connections pa-0">
+  <v-container fluid class="cvat-connections pa-0" :class="{ 'cvat-connections--embedded': props.embedded }">
     <header class="cvat-page-header mb-6">
       <div>
-        <h1 class="text-h4 mb-0">{{ t('training_cvat.connections.title', 'CVAT 数据源') }}</h1>
+        <component :is="props.embedded ? 'h2' : 'h1'" :class="props.embedded ? 'text-subtitle-1 font-weight-bold mb-0' : 'text-h4 mb-0'">{{ t('training_cvat.connections.title', 'CVAT 数据源') }}</component>
       </div>
       <div class="d-flex flex-wrap ga-2">
         <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="busy" :disabled="busy" @click="load">{{ t('training_cvat.common.actions.refresh', '刷新') }}</v-btn>
@@ -326,14 +326,14 @@ watch(projectId, () => {
           {{ t('training_cvat.connections.actions.viewRuns', '导入记录') }}
         </v-btn>
         <v-btn
-          v-if="connections.length && canWrite"
+          v-if="!props.embedded && connections.length && canWrite"
           color="primary"
           prepend-icon="mdi-database-import"
           :to="importUrl()"
         >
           {{ t('training_cvat.connections.actions.startImport', '开始导入') }}
         </v-btn>
-        <v-btn v-if="canWrite" variant="outlined" prepend-icon="mdi-plus" @click="openCreate">{{ t('training_cvat.connections.actions.add', '添加连接') }}</v-btn>
+        <v-btn v-if="canWrite" :variant="props.embedded ? 'flat' : 'outlined'" :color="props.embedded ? 'primary' : undefined" prepend-icon="mdi-plus" @click="openCreate">{{ t('training_cvat.connections.actions.add', '添加连接') }}</v-btn>
       </div>
     </header>
 
@@ -348,6 +348,10 @@ watch(projectId, () => {
       </v-btn>
     </section>
 
+    <div v-else-if="!connections.length && props.embedded" class="cvat-settings-empty text-medium-emphasis">
+      <v-icon icon="mdi-vector-polygon" size="28" />
+      <span>{{ t('training_cvat.connections.filters.emptyTitle', '暂无 CVAT 连接') }}</span>
+    </div>
     <section v-else-if="!connections.length" class="cvat-onboarding-panel" aria-labelledby="cvat-onboarding-title">
       <h2 id="cvat-onboarding-title" class="text-h6 text-wrap mb-4">{{ t('training_cvat.connections.onboarding.title', '第一次使用？按这 3 步完成') }}</h2>
       <div class="cvat-onboarding-grid">
@@ -369,7 +373,7 @@ watch(projectId, () => {
     </section>
 
     <section v-else class="cvat-table-panel" :aria-label="t('training_cvat.connections.listAria', 'CVAT 连接列表')">
-      <div class="cvat-metrics" :aria-label="t('training_cvat.connections.metrics.aria', '连接摘要')">
+      <div v-if="!props.embedded" class="cvat-metrics" :aria-label="t('training_cvat.connections.metrics.aria', '连接摘要')">
         <article v-for="metric in metrics" :key="metric.label" class="cvat-metric-card">
           <v-icon :icon="metric.icon" :color="metric.color" size="30" />
           <div>
@@ -414,6 +418,7 @@ watch(projectId, () => {
       <CvatConnectionTable
         v-else
         :connections="filteredConnections"
+        :embedded="props.embedded"
         :busy="busy"
         :can-write="canWrite"
         :can-admin="canAdmin"
@@ -569,6 +574,16 @@ watch(projectId, () => {
 </template>
 
 <style scoped>
+.cvat-connections--embedded { container: cvat-settings / inline-size; width: 100%; }
+.cvat-connections--embedded .cvat-page-header { margin-bottom: 12px !important; align-items: center; gap: 12px; flex-wrap: wrap; }
+.cvat-connections--embedded :deep(.v-btn) { min-height: 32px; }
+.cvat-connections--embedded .cvat-filter-toolbar { padding: 12px; }
+.cvat-settings-empty { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 112px; }
+@container cvat-settings (max-width: 760px) {
+  .cvat-connections--embedded :deep(.cvat-connections__table) { display: none; }
+  .cvat-connections--embedded .cvat-connections__mobile-list { display: grid; }
+}
+
 .cvat-connections {
   width: min(100%, var(--sm-page-max-width, 1600px));
   margin-inline: auto;

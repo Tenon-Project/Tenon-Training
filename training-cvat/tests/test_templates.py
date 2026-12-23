@@ -48,6 +48,18 @@ def test_yolo_detect_valid_tree_produces_training_profile():
     assert template.runtime_format_name == 'Ultralytics YOLO Detection 1.0'
 
 
+def test_yolo_detection_preserves_background_frames_without_counting_train_list_as_labels():
+    from backend.services.templates import resolve_template, validate_imported_tree
+
+    result = validate_imported_tree(
+        resolve_template('ultralytics-yolo-detect', AVAILABLE_FORMATS),
+        entries_for({'data.yaml', 'train.txt', 'images/train/frame_000508.jpg',
+                     'labels/train/frame_000508.txt', 'images/train/frame_000509.jpg'}),
+    )
+    assert result.valid
+    assert result.summary == {'image_count': 2, 'label_count': 1, 'background_count': 1}
+
+
 def test_yolo_rejects_image_without_matching_label():
     from backend.services.templates import resolve_template, validate_imported_tree
 

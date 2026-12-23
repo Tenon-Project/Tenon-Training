@@ -75,6 +75,7 @@ def test_external_tree_import_plugin_apis_and_contract_are_declared():
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
     assert contract["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert set(contract["operations"]) == {
+        "training.dataset.external_tree_import.source",
         "training.dataset.external_tree_import.start",
         "training.dataset.external_tree_import.finalize",
         "training.dataset.external_tree_import.abort",
@@ -533,3 +534,115 @@ def test_gc_deletes_unreferenced_aborted_lease_candidates(monkeypatch, _declared
     assert result == {"deleted": 1, "retained": 0}
     assert deleted == [f"cas/{blob_hash[:2]}/{blob_hash}"]
     assert lease.candidate_blob_hashes_json == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_external_import_keeps_dataset_branch_and_old_version(monkeypatch):
+    project = F.make_project(owner_user_id=801, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": f"signed-lease-token-{kwargs['lease_id']}", "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"], "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"], "expires_at": kwargs["expires_at"],
+    })
+    monkeypatch.setattr(service, "_write_import_manifest",
+        lambda **kwargs: f"manifests/external/{kwargs['content_hash']}.json")
+    monkeypatch.setattr(service, "_enqueue_gc", lambda *args, **kwargs: None)
+    actor = F.actor(801)
+    common = dict(project_id=str(project.id), dataset_name="external-update",
+        caller_plugin_id="training-cvat", actor_user_id=801,
+        source_uri="cvat://connection/00000000-0000-0000-0000-000000000123/task/47")
+
+    def complete(version, entries, **target):
+        start = service.start_external_tree_import(actor, ExternalTreeImportStart(
+            version=version, **common, **target))
+        payload = _attest({"lease_id": start["lease_id"], "entries": entries,
+            "content_hash": _content_hash(entries), "total_size_bytes": sum(x["size_bytes"] for x in entries),
+            "created_blob_hashes": [x["sha256"] for x in entries]})
+        return service.finalize_external_tree_import(actor, payload)
+
+    old_entries = (_entry("data/a.txt"),)
+    first = complete("v1", old_entries)
+    Branch = F.get_model("DatasetBranch")
+    branch = Branch.objects.create(dataset_id=first.dataset_id, name="main",
+        head_version_id=first.id, created_by_id=801)
+    target = dict(target_dataset_id=first.dataset_id, target_branch_id=str(branch.id),
+                  source_version_id=first.id)
+    assert service._repository().verified_source(service._data(), project_id=str(project.id),
+        dataset_id=first.dataset_id, version_id=first.id, source_uri=common["source_uri"],
+        caller_plugin_id="training-cvat")
+    with pytest.raises(service.Conflict, match="暂无变化"):
+        complete("v2", old_entries, **target)
+    changed = (_entry("data/a.txt", blob_hash="b" * 64),)
+    update = complete("v2", changed, **target)
+    assert update.dataset_id == first.dataset_id and update.id != first.id
+    assert update.branch_id == str(branch.id) and update.parent_version_id == first.id
+    branch.refresh_from_db()
+    assert str(branch.head_version_id) == update.id
+    assert F.get_model("DatasetVersion").objects.filter(dataset_id=first.dataset_id).count() == 2
+    assert F.get_model("DatasetFile").objects.filter(version_id=first.id, blob_hash="a"*64).exists()
+    assert F.get_model("DatasetFile").objects.filter(version_id=update.id, blob_hash="b"*64).exists()
+    with pytest.raises(service.Conflict, match="最新版本已变化"):
+        service.start_external_tree_import(actor, ExternalTreeImportStart(
+            version="v3", **common, **target))
+    branch.is_locked = True
+    branch.save(update_fields=["is_locked"])
+    with pytest.raises(service.Conflict, match="锁定"):
+        service.start_external_tree_import(actor, ExternalTreeImportStart(
+            version="v3", **common, **dict(target, source_version_id=update.id)))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_update_external_import_bootstraps_branch_atomically(monkeypatch):
+    project = F.make_project(owner_user_id=801, pool_total="10")
+    monkeypatch.setattr(service, "_issue_external_archive_lease", lambda **kwargs: {
+        "token": f"signed-lease-token-{kwargs['lease_id']}", "lease_id": kwargs["lease_id"],
+        "caller_plugin_id": kwargs["caller_plugin_id"], "target_plugin_id": "training-core",
+        "project_id": kwargs["project_id"], "expires_at": kwargs["expires_at"],
+    })
+    monkeypatch.setattr(service, "_write_import_manifest",
+        lambda **kwargs: f"manifests/external/{kwargs['content_hash']}.json")
+    monkeypatch.setattr(service, "_enqueue_gc", lambda *args, **kwargs: None)
+    actor = F.actor(801)
+    common = dict(project_id=str(project.id), dataset_name="external-legacy-branchless",
+        caller_plugin_id="training-cvat", actor_user_id=801,
+        source_uri="cvat://connection/00000000-0000-0000-0000-000000000123/task/47")
+
+    def complete(version, entries, **target):
+        start = service.start_external_tree_import(actor, ExternalTreeImportStart(
+            version=version, **common, **target))
+        payload = _attest({"lease_id": start["lease_id"], "entries": entries,
+            "content_hash": _content_hash(entries), "total_size_bytes": sum(x["size_bytes"] for x in entries),
+            "created_blob_hashes": [x["sha256"] for x in entries]})
+        return service.finalize_external_tree_import(actor, payload)
+
+    old_entries = (_entry("data/a.txt"),)
+    first = complete("v1", old_entries)
+    Branch = F.get_model("DatasetBranch")
+    assert not Branch.objects.filter(dataset_id=first.dataset_id).exists()
+    branch_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"training-core:dataset-main:{first.dataset_id}"))
+    target = dict(target_dataset_id=first.dataset_id, target_branch_id=branch_id,
+                  source_version_id=first.id, bootstrap_main=True)
+    assert service._repository().verified_source(service._data(), project_id=str(project.id),
+        dataset_id=first.dataset_id, version_id=first.id, source_uri=common["source_uri"],
+        caller_plugin_id="training-cvat")
+    with pytest.raises(service.Conflict, match="暂无变化"):
+        complete("v2", old_entries, **target)
+    assert not Branch.objects.filter(dataset_id=first.dataset_id).exists()
+    changed = (_entry("data/a.txt", blob_hash="b" * 64),)
+    update = complete("v2", changed, **target)
+    assert update.dataset_id == first.dataset_id and update.id != first.id
+    assert update.branch_id == branch_id and update.parent_version_id == first.id
+    branch = Branch.objects.get(id=branch_id)
+    assert branch.name == "main" and str(branch.parent_version_id) == first.id
+    assert str(branch.head_version_id) == update.id
+    assert F.get_model("DatasetVersion").objects.filter(dataset_id=first.dataset_id).count() == 2
+    assert F.get_model("DatasetFile").objects.filter(version_id=first.id, blob_hash="a"*64).exists()
+    assert F.get_model("DatasetFile").objects.filter(version_id=update.id, blob_hash="b"*64).exists()
+    with pytest.raises(service.Conflict, match="已有分支"):
+        service.start_external_tree_import(actor, ExternalTreeImportStart(
+            version="v3", **common, **target))
+    branch.is_locked = True
+    branch.save(update_fields=["is_locked"])
+    with pytest.raises(service.Conflict, match="锁定"):
+        service.start_external_tree_import(actor, ExternalTreeImportStart(
+            version="v3", **common, **dict(target, source_version_id=update.id, bootstrap_main=False)))

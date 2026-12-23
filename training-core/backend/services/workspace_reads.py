@@ -10,6 +10,7 @@ from ._auth import actor_required
 from .workspace_continuation import require_workspace_continuation
 
 _PERMISSIONS = {
+    "capacity": "training.scheduler.capacity.read",
     "experiments": "experiment.read", "environments": "env.read", "versions": "env.read",
     "datasets": "dataset.read", "revisions": "dataset.read", "jobs": "job.read",
     "project_jobs": "job.read", "job_detail": "job.read", "stdout": "job.read", "stderr": "job.read",
@@ -40,6 +41,33 @@ def workspace_read(actor, *, project_id, workspace_id, query):
     if type(check) is not UserPermissionCheckResponse or check.allowed is not True:
         raise PluginPermissionError("training.workspace_reader_denied")
     from . import dataset, envpreset, experiment, job_query, log_ingest
+
+    if kind == "capacity":
+        from src.plugin_sdk.data import RecordKey
+        from ..scheduler.services.plugin_apis_v3 import api_cluster_capacity
+
+        current = plugin.ctx.data.repository("Project").get(
+            key=RecordKey(project), select=("default_resource_pool_slug",),
+        )
+        if current is None:
+            raise PluginPermissionError("training.workspace_reader_denied")
+        snapshot = api_cluster_capacity(
+            {"user_id": actor.user_id, "permissions": (_PERMISSIONS[kind],)},
+            project_scoped=True, project_pool_slug=str(current.fields["default_resource_pool_slug"] or "").strip(),
+        )
+        return {"by_node": [
+            {
+                "node_uuid": node.node_uuid, "node_name": node.node_name, "cpu_model": node.cpu_model,
+                "cpu_count": node.cpu_count, "memory_bytes": node.memory_bytes,
+                "free_cpu_count": node.free_cpu_count, "free_memory_bytes": node.free_memory_bytes,
+                "devices": [
+                    {"vendor": device.vendor, "model": device.model,
+                     "memory_gb": device.memory_gb, "busy": device.busy}
+                    for device in node.devices
+                ],
+            }
+            for node in snapshot.by_node
+        ]}
 
     if kind in {"job_detail", "stdout", "stderr"}:
         job = job_query.get_job(actor, parent)
@@ -87,5 +115,6 @@ def workspace_read(actor, *, project_id, workspace_id, query):
             raise PluginPermissionError("training.workspace_reader_denied")
         label = str(row.version) if kind in {"versions", "revisions"} else row.name
         items.append({"id": str(row.id), "label": str(label or row.id)[:200],
-                      "state": row.state if kind in {"jobs", "project_jobs"} else ""})
+                      "state": row.state if kind in {"jobs", "project_jobs"} else "",
+                      **({"environment_kind": row.kind} if kind == "versions" else {})})
     return {"items": items, "more": total > page * _SIZE}

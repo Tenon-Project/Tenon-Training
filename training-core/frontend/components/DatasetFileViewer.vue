@@ -1,10 +1,12 @@
 <template>
-  <div class="dataset-file-viewer">
-    <div class="dataset-file-viewer__header">
-      <v-icon size="small" class="me-2">{{ fileIcon }}</v-icon>
-      <span class="dataset-file-viewer__name text-body-2 font-weight-medium">{{ fileName }}</span>
-      <span class="dataset-file-viewer__size text-caption text-medium-emphasis ms-2">{{ formatSize(fileSize) }}</span>
-      <v-spacer />
+  <div class="dataset-file-viewer" :class="{ 'dataset-file-viewer--embedded': embeddedBrowser }">
+    <div v-if="!embeddedBrowser || (textContent !== null && hasRichMode)" class="dataset-file-viewer__header">
+      <template v-if="!embeddedBrowser">
+        <v-icon size="small" class="me-2">{{ fileIcon }}</v-icon>
+        <span class="dataset-file-viewer__name text-body-2 font-weight-medium">{{ fileName }}</span>
+        <span class="dataset-file-viewer__size text-caption text-medium-emphasis ms-2">{{ formatSize(fileSize) }}</span>
+        <v-spacer />
+      </template>
       <div
         v-if="textContent !== null && hasRichMode"
         class="dataset-file-viewer__mode me-2"
@@ -14,29 +16,35 @@
           type="button"
           class="dataset-file-viewer__mode-btn"
           :class="{ 'is-active': textViewMode === 'rendered' }"
-          @click="textViewMode = 'rendered'"
+          :aria-pressed="textViewMode === 'rendered'"
+          @click="setTextViewMode('rendered')"
         >{{ richModeLabel }}</button>
         <button
           type="button"
           class="dataset-file-viewer__mode-btn"
           :class="{ 'is-active': textViewMode === 'raw' }"
-          @click="textViewMode = 'raw'"
+          :aria-pressed="textViewMode === 'raw'"
+          @click="setTextViewMode('raw')"
         >{{ t('training_core.datasetFileViewer.modes.raw', '源码') }}</button>
       </div>
+      <v-spacer v-if="embeddedBrowser" />
       <v-btn
-        v-if="textContent !== null"
+        v-if="!embeddedBrowser && canCopyContent"
         icon
         size="small"
         variant="text"
-        :title="textCopied ? t('training_core.common.actions.copied', '已复制') : t('training_core.datasetFileViewer.actions.copyContent', '复制内容')"
+        :aria-label="t('training_core.datasetFileViewer.actions.copyContent', '复制内容')"
+        :title="t('training_core.datasetFileViewer.actions.copyContent', '复制内容')"
         @click="copyTextContent"
       ><v-icon>{{ textCopied ? 'mdi-check' : 'mdi-content-copy' }}</v-icon></v-btn>
+      <span v-if="!embeddedBrowser" class="dataset-file-viewer__copy-feedback text-caption" role="status">{{ copyFeedback }}</span>
       <v-btn
-        v-if="objectUrl"
+        v-if="objectUrl && !embeddedBrowser"
         icon
         size="small"
         variant="text"
         @click="doDownload"
+        :aria-label="t('training_core.datasetFileViewer.actions.download', '下载')"
         :title="t('training_core.datasetFileViewer.actions.download', '下载')"
       ><v-icon>mdi-download</v-icon></v-btn>
     </div>
@@ -51,6 +59,10 @@
     <div v-else-if="isImage" class="dataset-file-viewer__image">
       <img :src="objectUrl" :alt="fileName" @error="onImageError" />
     </div>
+    <div v-else-if="(isAudio || isVideo) && !mediaLoadFailed" class="dataset-file-viewer__media">
+      <audio v-if="isAudio" :src="objectUrl" controls preload="metadata" :aria-label="fileName" @error="onMediaError" />
+      <video v-else :src="objectUrl" controls preload="metadata" playsinline :aria-label="fileName" @error="onMediaError" />
+    </div>
     <div v-else-if="textContent !== null" class="dataset-file-viewer__content">
       <p v-if="textTruncated" class="px-4 py-2 text-caption text-medium-emphasis dataset-file-viewer__truncated">{{ t('training_core.datasetFileViewer.textTruncated', '仅预览前 256 KiB，下载可查看完整文件') }}</p>
       <div v-if="isMarkdown && textViewMode === 'rendered'" class="pa-4">
@@ -60,12 +72,15 @@
         v-else-if="tabularPreview && textViewMode === 'rendered'"
         :preview="tabularPreview"
       />
-      <pre v-show="!hasRichMode || textViewMode === 'raw'" class="dataset-file-viewer__pre"><code>{{ textContent }}</code></pre>
+      <div v-show="!hasRichMode || textViewMode === 'raw'" class="dataset-file-viewer__source">
+        <p v-if="sourceRowsTruncated" class="px-4 py-2 text-caption text-medium-emphasis dataset-file-viewer__truncated">{{ t('training_core.datasetFileViewer.sourceRowsTruncated', '仅展示前 8000 行；下载可查看完整文件') }}</p>
+        <pre tabindex="0" role="region" :aria-label="fileName" class="dataset-file-viewer__pre"><code><template v-for="(row, index) in sourceRows" :key="index"><span class="dataset-file-viewer__line" :data-line="index + 1"><span v-for="(token, tokenIndex) in row" :key="tokenIndex" :class="token.kind ? 'dataset-file-viewer__token--' + token.kind : undefined">{{ token.text }}</span></span>{{ index < sourceRows.length - 1 ? '\n' : '' }}</template></code></pre>
+      </div>
     </div>
     <div v-else class="pa-4 text-center">
       <v-icon size="48" class="text-medium-emphasis mb-2">mdi-file-question-outline</v-icon>
-      <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetFileViewer.binaryUnavailable', '无法预览此文件（二进制格式）') }}</p>
-      <v-btn v-if="objectUrl" color="primary" variant="tonal" prepend-icon="mdi-download" @click="doDownload">
+      <p class="text-body-2 text-medium-emphasis">{{ mediaLoadFailed ? t('training_core.datasetFileViewer.errors.loadFailed', '加载文件失败') : t('training_core.datasetFileViewer.binaryUnavailable', '无法预览此文件（二进制格式）') }}</p>
+      <v-btn v-if="objectUrl && !embeddedBrowser" color="primary" variant="tonal" prepend-icon="mdi-download" @click="doDownload">
         {{ t('training_core.datasetFileViewer.actions.downloadFile', '下载文件') }}
       </v-btn>
     </div>
@@ -92,6 +107,7 @@ const props = defineProps<{
   mimeType?: string
   blobHash?: string
   sizeBytes?: number
+  embeddedBrowser?: boolean
 }>()
 
 const { apiCall } = useTrainingApi()
@@ -100,24 +116,31 @@ const { t } = useTrainingI18n()
 const loading = ref(false)
 const error = ref('')
 const textContent = ref<string | null>(null)
+const fullEditableText = ref<string | null>(null)
 const textTruncated = ref(false)
 const textViewMode = ref<'rendered' | 'raw'>('rendered')
 const textCopied = ref(false)
+const copyFeedback = ref('')
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 const TEXT_PREVIEW_MAX_BYTES = 256 * 1024
+const TEXT_EDIT_MAX_BYTES = 1024 * 1024
 const fileBlob = ref<Blob | null>(null)
 const objectUrl = ref('')
+const loadedMime = ref('')
+const mediaLoadFailed = ref(false)
 const fileSize = ref(Number(props.sizeBytes || 0))
 let loadSerial = 0
 let previewWindowUrl = ''
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico'])
+const AUDIO_EXTS = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus'])
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv'])
 const TEXT_EXTS = new Set([
   'py', 'js', 'ts', 'tsx', 'jsx', 'json', 'jsonl', 'ndjson', 'yaml', 'yml', 'toml', 'ini', 'cfg',
   'md', 'markdown', 'rst', 'txt', 'log', 'csv', 'tsv', 'xml', 'html', 'css', 'scss',
   'sh', 'bash', 'zsh', 'fish', 'sql', 'r', 'jl', 'go', 'rs', 'java', 'c',
   'cpp', 'h', 'hpp', 'rb', 'php', 'pl', 'lua', 'scala', 'kt', 'swift',
-  'dockerfile', 'makefile', 'gitignore', 'env', 'properties', 'conf',
+  'dockerfile', 'makefile', 'gitignore', 'env', 'properties', 'conf', 'diff', 'patch', 'srt', 'vtt',
 ])
 
 interface PresignedFileMeta {
@@ -134,15 +157,19 @@ interface ErrorResponseShape {
 }
 
 const fileExt = computed(() => {
-  const parts = props.filePath.split('.')
-  return parts.length > 1 ? parts.pop()!.toLowerCase() : ''
+  const name = props.filePath.split('/').pop() || ''
+  const parts = name.split('.')
+  return parts.length > 1 ? parts.pop()!.toLowerCase() : (TEXT_EXTS.has(name.toLowerCase()) ? name.toLowerCase() : '')
 })
 
 const fileName = computed(() => props.filePath.split('/').pop() || props.filePath)
 
-const isImage = computed(() => IMAGE_EXTS.has(fileExt.value) || (props.mimeType || '').startsWith('image/'))
-const isMarkdown = computed(() => fileExt.value === 'md' || fileExt.value === 'markdown' || (props.mimeType || '').includes('markdown'))
-const tabularKind = computed(() => detectTabularKind(props.filePath, props.mimeType || ''))
+const mime = computed(() => loadedMime.value || (props.mimeType || '').toLowerCase())
+const isImage = computed(() => IMAGE_EXTS.has(fileExt.value) || mime.value.startsWith('image/'))
+const isVideo = computed(() => VIDEO_EXTS.has(fileExt.value) || mime.value.startsWith('video/'))
+const isAudio = computed(() => !isVideo.value && (AUDIO_EXTS.has(fileExt.value) || mime.value.startsWith('audio/')))
+const isMarkdown = computed(() => fileExt.value === 'md' || fileExt.value === 'markdown' || mime.value.includes('markdown'))
+const tabularKind = computed(() => detectTabularKind(props.filePath, mime.value))
 const tabularPreview = computed(() => {
   if (!tabularKind.value || textContent.value === null) return null
   return parseDatasetTabularPreview(textContent.value, tabularKind.value)
@@ -152,7 +179,53 @@ const richModeLabel = computed(() => isMarkdown.value
   ? t('training_core.datasetFileViewer.modes.preview', '预览')
   : t('training_core.datasetFileViewer.modes.table', '表格'))
 
-const fileIcon = computed(() => presentDatasetFile(props.filePath, props.mimeType || '', false).icon)
+const fileIcon = computed(() => presentDatasetFile(props.filePath, mime.value, false).icon)
+const editableText = computed(() => !loading.value && !error.value ? fullEditableText.value : null)
+const canEditText = computed(() => editableText.value !== null)
+const canCopyContent = computed(() => !loading.value && !error.value && textContent.value !== null)
+const MAX_SOURCE_ROWS = 8000
+const HIGHLIGHT_EXTS = new Set([...TEXT_EXTS].filter(ext => !['txt', 'log', 'csv', 'tsv', 'rst', 'md', 'markdown'].includes(ext)))
+const KEYWORDS = new Set('abstract as async await break case catch class const continue def delete do else elif enum export extends false finally for foreach from func function if implements import in instanceof interface let new nil None null package pass private protected public raise return self static struct super switch this throw true try type typeof undefined use var void while with yield False True SELECT FROM WHERE JOIN INSERT UPDATE DELETE INTO CREATE TABLE VALUES AS AND OR NOT GROUP BY ORDER LIMIT'.split(' '))
+type SourceToken = { text: string; kind?: 'string' | 'comment' | 'number' | 'keyword' | 'key' }
+
+const sourceLines = computed(() => (textContent.value ?? '').split(/\r\n|\r|\n/))
+const sourceRowsTruncated = computed(() => sourceLines.value.length > MAX_SOURCE_ROWS)
+const sourceRows = computed(() => {
+  const lines = sourceLines.value.slice(0, MAX_SOURCE_ROWS)
+  const highlight = HIGHLIGHT_EXTS.has(fileExt.value) && (textContent.value?.length || 0) <= 100 * 1024
+  return lines.map(line => highlight && line.length <= 4096 ? tokenizeSourceLine(line) : [{ text: line } as SourceToken])
+})
+
+function tokenizeSourceLine(line: string): SourceToken[] {
+  const matches = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|\/\/.*$|#.*$|--.*$|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b|\b[A-Za-z_][\w]*\b/g
+  const result: SourceToken[] = []
+  let end = 0
+  const append = (text: string, kind?: SourceToken['kind']) => {
+    if (!text) return
+    const previous = result[result.length - 1]
+    if (previous && previous.kind === kind) previous.text += text
+    else result.push({ text, kind })
+  }
+  for (const match of line.matchAll(matches)) {
+    const index = match.index
+    const text = match[0]
+    append(line.slice(end, index))
+    let kind: SourceToken['kind']
+    if (/^(?:#|\/\/|--)/.test(text)) kind = 'comment'
+    else if (/^["'`]/.test(text)) kind = 'string'
+    else if (/^\d/.test(text)) kind = 'number'
+    else if (KEYWORDS.has(text)) kind = 'keyword'
+    else if (/^\s*:/.test(line.slice(index + text.length))) kind = 'key'
+    append(text, kind)
+    end = index + text.length
+  }
+  append(line.slice(end))
+  return result
+}
+
+function setTextViewMode(mode: 'rendered' | 'raw'): void {
+  textViewMode.value = mode
+}
 
 /** 加载文件元数据并通过预签名 URL 下载可预览内容。 */
 async function load(): Promise<void> {
@@ -160,7 +233,13 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   textContent.value = null
+  fullEditableText.value = null
   textTruncated.value = false
+  loadedMime.value = ''
+  mediaLoadFailed.value = false
+  textCopied.value = false
+  copyFeedback.value = ''
+  if (copyTimer) clearTimeout(copyTimer)
   fileBlob.value = null
   fileSize.value = Number(props.sizeBytes || 0)
   revokeObjectUrl()
@@ -179,14 +258,29 @@ async function load(): Promise<void> {
     fileBlob.value = blob
     objectUrl.value = URL.createObjectURL(blob)
     const ct = (meta.mime_type || props.mimeType || blob.type || '').toLowerCase()
+    loadedMime.value = ct
 
-    if (isImage.value) {
-      return
-    } else if (TEXT_EXTS.has(fileExt.value) || ct.startsWith('text/') || ct.includes('json') || ct.includes('xml')) {
-      const text = new TextDecoder().decode(await blob.slice(0, TEXT_PREVIEW_MAX_BYTES).arrayBuffer(), { stream: true })
-      if (serial === loadSerial) {
-        textContent.value = text
-        textTruncated.value = blob.size > TEXT_PREVIEW_MAX_BYTES
+    if (isImage.value || isAudio.value || isVideo.value) return
+    if (TEXT_EXTS.has(fileExt.value) || ct.startsWith('text/') || ct.includes('json') || ct.includes('xml') || (!fileExt.value && ct === 'application/octet-stream')) {
+      const truncated = blob.size > TEXT_PREVIEW_MAX_BYTES
+      const withinEditLimit = blob.size <= TEXT_EDIT_MAX_BYTES
+      const bytes = await blob.slice(0, withinEditLimit ? TEXT_EDIT_MAX_BYTES : TEXT_PREVIEW_MAX_BYTES).arrayBuffer()
+      if (serial !== loadSerial) return
+      try {
+        const controls = /[\u0000-\u0008\u000b\u000e-\u001f\u007f-\u009f]/
+        const full = withinEditLimit
+          ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+          : null
+        if (full !== null && controls.test(full)) return
+        const preview = truncated
+          ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.slice(0, TEXT_PREVIEW_MAX_BYTES), { stream: true })
+          : full
+        if (preview === null || controls.test(preview)) return
+        textContent.value = preview
+        fullEditableText.value = full
+        textTruncated.value = truncated
+      } catch {
+        // Keep the downloadable binary fallback for malformed UTF-8.
       }
     }
   } catch (err: unknown) {
@@ -241,19 +335,31 @@ async function copyPath(): Promise<void> {
   await navigator.clipboard.writeText(props.filePath)
 }
 
-async function copyTextContent(): Promise<void> {
-  if (!textContent.value || !navigator.clipboard) return
+async function copyTextContent(): Promise<boolean> {
+  if (!canCopyContent.value || textContent.value === null) return false
+  const serial = loadSerial
   try {
     await navigator.clipboard.writeText(textContent.value)
+    if (serial !== loadSerial) return false
     textCopied.value = true
-    if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { textCopied.value = false }, 1800)
-  } catch { /* ignore clipboard errors */ }
+    copyFeedback.value = t('training_core.common.actions.copied', '已复制')
+  } catch {
+    if (serial !== loadSerial) return false
+    textCopied.value = false
+    copyFeedback.value = t('training_core.credField.actions.copyFailed', '复制失败')
+  }
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => { textCopied.value = false; copyFeedback.value = '' }, 1800)
+  return textCopied.value
 }
 
 /** 图片加载失败时展示可诊断错误。 */
 function onImageError(): void {
   error.value = t('training_core.datasetFileViewer.errors.imageLoadFailed', '图片加载失败')
+}
+
+function onMediaError(): void {
+  mediaLoadFailed.value = true
 }
 
 /** 对路径的每段分别编码，避免斜杠被编码后破坏后端路由。 */
@@ -393,7 +499,7 @@ onBeforeUnmount(() => {
 })
 
 const canAccessFile = computed(() => Boolean(objectUrl.value) && !loading.value && !error.value)
-defineExpose({ doDownload, openInNewWindow, copyPath, canAccessFile })
+defineExpose({ doDownload, openInNewWindow, copyPath, canAccessFile, editableText, canEditText, textViewMode, setTextViewMode, copyTextContent, canCopyContent })
 </script>
 
 <style scoped>
@@ -417,7 +523,7 @@ defineExpose({ doDownload, openInNewWindow, copyPath, canAccessFile })
 .dataset-file-viewer__mode-btn {
   border: 0;
   padding: 2px 10px;
-  height: 24px;
+  min-height: 28px;
   background: transparent;
   color: rgba(var(--v-theme-on-surface), 0.72);
   font-size: 12px;
@@ -451,17 +557,65 @@ defineExpose({ doDownload, openInNewWindow, copyPath, canAccessFile })
   border-radius: 4px;
 }
 .dataset-file-viewer__content {
+  min-width: 0;
   max-height: 600px;
   overflow: auto;
 }
+.dataset-file-viewer--embedded .dataset-file-viewer__header {
+  padding: 4px 10px;
+  background: transparent;
+}
+.dataset-file-viewer--embedded .dataset-file-viewer__content {
+  max-height: min(680px, 72vh);
+}
+.dataset-file-viewer__media {
+  display: flex;
+  justify-content: center;
+  padding: 16px;
+}
+.dataset-file-viewer__media audio { width: min(100%, 560px); }
+.dataset-file-viewer__media video {
+  width: 100%;
+  max-height: 520px;
+  object-fit: contain;
+  background: rgb(var(--v-theme-surface-variant));
+}
+.dataset-file-viewer__copy-feedback {
+  color: rgb(var(--v-theme-on-surface));
+}
+.dataset-file-viewer__copy-feedback:empty { width: 0; }
+
 .dataset-file-viewer__pre {
   margin: 0;
-  padding: 12px 16px;
+  padding: 12px 0;
+  min-width: max-content;
   font-family: 'JetBrains Mono', 'Menlo', 'Consolas', monospace;
   font-size: 13px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-  background: rgba(var(--v-theme-surface-variant), 0.15);
+  line-height: 1.65;
+  white-space: pre;
+  tab-size: 4;
+  background: rgb(var(--v-theme-surface));
 }
+.dataset-file-viewer__pre:focus-visible, .dataset-file-viewer__mode-btn:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: -2px;
+}
+.dataset-file-viewer__line::before {
+  content: attr(data-line);
+  display: inline-block;
+  min-width: 4ch;
+  margin-inline-end: 16px;
+  padding-inline: 8px;
+  color: rgba(var(--v-theme-on-surface), 0.56);
+  text-align: end;
+  user-select: none;
+  border-inline-end: 1px solid rgba(var(--v-border-color), 0.14);
+}
+.dataset-file-viewer__line { padding-inline-end: 16px; }
+.dataset-file-viewer__token--comment { color: rgba(var(--v-theme-on-surface), 0.58); font-style: italic; }
+.dataset-file-viewer__token--keyword { color: rgb(var(--v-theme-primary)); font-weight: 600; }
+.dataset-file-viewer__token--key { color: rgb(var(--v-theme-primary)); }
+.dataset-file-viewer__token--string { color: rgb(var(--v-theme-success)); }
+.dataset-file-viewer__token--number { color: rgb(var(--v-theme-info)); }
+
 </style>

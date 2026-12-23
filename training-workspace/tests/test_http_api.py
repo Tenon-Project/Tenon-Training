@@ -383,6 +383,12 @@ def test_private_editor_selection_is_identical_for_read_prepare_and_ticket(monke
     assert workspaces.get_private_editor(_request('GET', {'repository_id': [repository_id, repository_id]}, user_id=101), project_id).status_code == 400
     assert len(calls) == 3
 
+    switch = {'repository_id': repository_id, 'stop_workspace_id': workspace_id, 'expected_version': 3}
+    for change in ({'expected_version': True}, {'stop_workspace_id': 'invalid'}, {'owner_user_id': 101}):
+        assert workspaces.ensure_private_editor(_request('POST', {**switch, **change}, user_id=101), project_id).status_code == 400
+    monkeypatch.setattr(Access, 'stop_private_editor', staticmethod(lambda actor, **kwargs: {'stopping': True}), raising=False)
+    assert workspaces.ensure_private_editor(_request('POST', switch, user_id=101), project_id).status_code == 202
+
 
 def test_http_private_editor_read_is_write_scoped_and_does_not_create(monkeypatch):
     from backend.api import _helpers as H
@@ -423,13 +429,8 @@ def test_http_private_editor_read_is_write_scoped_and_does_not_create(monkeypatc
             {
                 "name": "workspace",
                 "runtime_pool_id": "123e4567-e89b-12d3-a456-426614174001",
-                "runtime_template_version_id": "123e4567-e89b-12d3-a456-426614174002",
-                "resource_class": "cpu-small",
                 "repository_name": "workspace",
                 "idempotency_key": "http-create:unavailable",
-                "cpu_millicores": 1000,
-                "memory_bytes": 1024,
-                "disk_bytes": 4096,
             },
             503,
         ),
@@ -467,7 +468,7 @@ def test_http_workspace_mutations_report_persistence_outages_as_503(
 
     class Access:
         @staticmethod
-        def create_workspace(actor, **kwargs):
+        def create_configured_workspace(actor, **kwargs):
             raise PluginUnavailableError("database unavailable")
 
         @staticmethod
@@ -518,7 +519,7 @@ def test_http_workspace_routes_are_strict_scoped_and_audited(monkeypatch):
     audits = []
 
     class Access:
-        def create_workspace(self, actor, **kwargs):
+        def create_configured_workspace(self, actor, **kwargs):
             calls.append(("create", actor.user_id, kwargs))
             return {"workspace": {"id": workspace_id}, "operation": {"id": operation_id}}
 
@@ -558,9 +559,7 @@ def test_http_workspace_routes_are_strict_scoped_and_audited(monkeypatch):
     monkeypatch.setattr(H, "plugin_service", lambda: Plugin())
     create_body = {
         "name": "workspace", "runtime_pool_id": str(uuid.uuid4()),
-        "runtime_template_version_id": str(uuid.uuid4()), "resource_class": "cpu-small",
         "repository_name": "workspace", "idempotency_key": "http-create:workspace",
-        "cpu_millicores": 1000, "memory_bytes": 1024, "disk_bytes": 4096,
     }
 
     assert create_workspace(

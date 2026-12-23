@@ -215,6 +215,30 @@ def create_dataset_version(request: HttpRequest, dataset_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def edit_dataset_file(request: HttpRequest, dataset_id, version_id) -> JsonResponse:
+    """Append a dataset version by saving one regular UTF-8 text file."""
+    from ..services.dataset_file_edit import edit_dataset_file as edit_service
+
+    try:
+        actor = H.require_actor(request)
+        if request.GET:
+            raise UnknownFieldError(set(request.GET.keys()))
+        body = H.parse_request_body(request, allowed={'path', 'content', 'version', 'branch_id'},
+                                    required={'path', 'version'})
+        if 'content' not in body:
+            raise ValidationError('content 必填')
+        result = edit_service(
+            actor, dataset_id=str(dataset_id), version_id=str(version_id),
+            branch_id=parse_optional_uuid(body.get('branch_id'), 'branch_id') or '',
+            path=parse_str(body['path'], 'path', max_length=500),
+            content=parse_str(body['content'], 'content', max_length=1024 * 1024, allow_blank=True),
+            version=parse_str(body['version'], 'version', max_length=100),
+        )
+        return H.json_response(_version_to_response(result), status=201)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def get_dataset_version(request: HttpRequest, dataset_id, version_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)

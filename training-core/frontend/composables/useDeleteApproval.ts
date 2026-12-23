@@ -8,7 +8,7 @@ interface DeleteResult {
 }
 
 export function useDeleteApproval() {
-  const { showWarning, showError } = useTrainingApi()
+  const { showWarning, showError, confirmPendingApproval } = useTrainingApi()
   const { t } = useTrainingI18n()
   const tokens = new Map<string, string>()
 
@@ -17,7 +17,8 @@ export function useDeleteApproval() {
     return token ? { approval_token: token } : {}
   }
 
-  function completed(key: string, result: DeleteResult | null) {
+  async function completed(key: string, result: DeleteResult | null, isCurrent: () => boolean = () => true) {
+    if (!isCurrent()) return false
     if (result?.deleted === true) {
       tokens.delete(key)
       return true
@@ -28,6 +29,26 @@ export function useDeleteApproval() {
     } else if (result?.state === 'pending_approval_unavailable') {
       showWarning(t('training_core.jobStates.pendingApprovalUnavailable', '审批暂不可用'))
     } else if (result?.state === 'pending_approval') {
+      if (result.approval_id && confirmPendingApproval) {
+        const outcome = await confirmPendingApproval(String(result.approval_id))
+        if (!isCurrent()) return false
+        if (outcome === 'succeeded') {
+          tokens.delete(key)
+          return true
+        }
+        if (outcome === 'cancelled') {
+          tokens.set(key, 'retry-delete:' + result.approval_id)
+          return false
+        }
+        if (outcome === 'unavailable') {
+          showWarning(t('training_core.jobStates.pendingApprovalUnavailable', '审批暂不可用'))
+          return false
+        }
+        if (outcome === 'failed') {
+          showError(t('training_core.datasetList.messages.deleteFailed', '提交删除请求失败，请重试'))
+          return false
+        }
+      }
       showWarning(t('training_core.jobStates.pendingApproval', '等待审批'))
     } else {
       showError(t('training_core.datasetList.messages.deleteFailed', '提交删除请求失败，请重试'))

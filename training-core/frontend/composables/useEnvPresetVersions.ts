@@ -112,7 +112,7 @@ export function useEnvPresetVersions(options: {
       const result = await apiCall<DeleteResponse>(client => client.post(trainingEndpoints.envPresets.deleteVersion(preset, row.id), approval.payload(row.id)), { silent: true })
       if (!current()) return
       if (!result || (result.deleted !== undefined && typeof result.deleted !== 'boolean') || (result.version_id && !sameUuid(result.version_id, row.id))) throw new Error('Version deletion response invalid')
-      if (!approval.completed(row.id, result)) return
+      if (!await approval.completed(row.id, result, current) || !current()) return
       showSuccess(t('training_core.envPresetVersions.messages.deleted', '版本已删除'))
       const project = options.projectId.value
       const reload = load()

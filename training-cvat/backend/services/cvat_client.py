@@ -239,6 +239,7 @@ class CvatClient:
         source_id: int,
         format_name: str,
         save_images: bool,
+        *, require_new: bool = False,
     ) -> str:
         if source_kind not in {'project', 'task'}:
             raise CvatValidationError('source_kind 只能是 project 或 task')
@@ -255,7 +256,7 @@ class CvatClient:
                 'save_images': 'true' if save_images else 'false',
             },
         )
-        payload = self._response_json(response, expected_statuses={202, 409}, operation='启动导出')
+        payload = self._response_json(response, expected_statuses={202} if require_new else {202, 409}, operation='启动导出')
         request_id = payload.get('rq_id')
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id.strip()) > 120:
             raise CvatProtocolError('CVAT 导出响应缺少有效 rq_id')

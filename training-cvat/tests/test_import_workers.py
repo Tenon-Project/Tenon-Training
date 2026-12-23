@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import pytest
 import training_cvat_test_factories as F
 from import_fakes import FakeCvatClient, FakeImportPlugin
 from test_import_runs import _command, _connection
@@ -412,3 +413,56 @@ def test_template_validation_failure_aborts_core_lease():
         'training.dataset.external_tree_import.start',
         'training.dataset.external_tree_import.abort',
     ]
+
+
+@pytest.mark.parametrize("branchless", [False, True])
+def test_update_worker_starts_a_fresh_export_and_binds_exact_target(branchless):
+    from backend.repositories import CvatDataRepository
+    from backend.services import import_runs, import_workers
+
+    did = '00000000-0000-0000-0000-000000008011'
+    vid = '00000000-0000-0000-0000-000000008012'
+    import uuid
+    bid = (str(uuid.uuid5(uuid.NAMESPACE_URL, f'training-core:dataset-main:{did}'))
+           if branchless else '00000000-0000-0000-0000-000000008013')
+
+    class UpdatePlugin(FakeImportPlugin):
+        def call_plugin_api(self, target, api, *args):
+            if api == 'training.dataset.external_tree_import.source':
+                return {'dataset_name': 'road-signs', 'dataset_id': did, 'version_id': vid,
+                        'version': 'v1', 'archived': False, 'content_hash': 'a' * 64}
+            response = super().call_plugin_api(target, api, *args)
+            if api == 'training.dataset.external_tree_import.finalize':
+                response.update(dataset_id=did, branch_id=bid)
+            return response
+
+    class FreshClient(FakeCvatClient):
+        def start_export(self, *args, require_new=False):
+            assert require_new is True
+            return super().start_export(*args)
+
+    plugin = UpdatePlugin(member_user_ids=(81,))
+    project = '00000000-0000-0000-0000-000000000081'
+    actor = F.actor(81)
+    connection = _connection(plugin, 81, project)
+    old = import_runs.create_import_run(actor, _command(project, connection.id), plugin_service=plugin)
+    repo = CvatDataRepository()
+    repo.update_import_run(repo.get_import_run(old.id), {'status': 'completed',
+        'dataset_id': did, 'dataset_version_id': vid, 'content_hash': 'a' * 64,
+        'cvat_request_id': 'old-export-id'})
+    run = import_runs.update_dataset_import(actor, _command(project, connection.id, version='v2'),
+        dataset_id=did, version_id=vid, branch_id="" if branchless else bid, plugin_service=plugin)
+    client = FreshClient()
+    import_workers.export_worker_handler({'import_run_id': run.id}, plugin_service=plugin,
+                                         client_factory=lambda _: client)
+    assert client.started and repo.get_import_run(run.id).cvat_request_id != 'old-export-id'
+    client.finish()
+    result = import_workers.poll_worker_handler({'import_run_id': run.id}, plugin_service=plugin,
+                                      client_factory=lambda _: client)
+    assert result['status'] == 'completed'
+    start = next(payload for api, payload in plugin.core_payloads if api.endswith('.start'))
+    assert start['target_dataset_id'] == did and start['target_branch_id'] == bid and start['source_version_id'] == vid
+    assert start['bootstrap_main'] is branchless
+    new = repo.get_import_run(run.id)
+    assert new.dataset_id == did and new.dataset_version_id != vid
+    assert repo.get_import_run(old.id).dataset_version_id == vid

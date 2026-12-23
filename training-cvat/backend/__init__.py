@@ -25,17 +25,25 @@ def publish_import_event(event_kind: str, payload: dict[str, object]):
 
 def export_worker_handler(payload):
     from .services.import_workers import export_worker_handler as handler
-    return handler(payload)
+    from .services.import_notifications import dispatch_import_work
+    return dispatch_import_work(handler, payload)
 
 
 def poll_worker_handler(payload):
     from .services.import_workers import poll_worker_handler as handler
-    return handler(payload)
+    from .services.import_notifications import dispatch_import_work
+    return dispatch_import_work(handler, payload)
 
 
 def import_worker_handler(payload):
     from .services.import_workers import import_worker_handler as handler
-    return handler(payload)
+    from .services.import_notifications import dispatch_import_work
+    return dispatch_import_work(handler, payload)
+
+
+def notification_worker_handler(payload):
+    from .services.import_notifications import notify_import_terminal
+    return notify_import_terminal(payload)
 
 
 class TrainingCvat(PluginService):
@@ -49,6 +57,7 @@ class TrainingCvat(PluginService):
         self.host_register_worker_handler('training_cvat.export', export_worker_handler)
         self.host_register_worker_handler('training_cvat.poll', poll_worker_handler)
         self.host_register_worker_handler('training_cvat.import', import_worker_handler)
+        self.host_register_worker_handler('training_cvat.notify', notification_worker_handler)
         Log.info('[training-cvat] worker handlers registered')
 
 

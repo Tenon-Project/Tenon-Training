@@ -517,6 +517,9 @@ def create_dataset_version(
     source_uri: Optional[str] = None,
     branch_id: Optional[str] = None,
     before_write: Callable[[DataTransaction], None] | None = None,
+    after_write: Callable[[DataTransaction, object], None] | None = None,
+    expected_parent_version_id: Optional[str] = None,
+    index_already_committed: bool = False,
 ) -> DatasetVersionDTO:
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
@@ -545,7 +548,11 @@ def create_dataset_version(
                 branch_obj = repository.get('DatasetBranch', branch_id)
                 if branch_obj is None or branch_obj.dataset_id != dataset_id:
                     raise NotFound('指定的分支不存在')
+                if branch_obj.is_locked:
+                    raise Conflict('分支已锁定')
                 parent_version_id = branch_obj.head_version_id or ''
+                if expected_parent_version_id is not None and parent_version_id != expected_parent_version_id:
+                    raise Conflict('目标分支已有更新，请刷新后选择最新版本')
             dsv = repository.create('DatasetVersion', {
                 'dataset_id': dataset_id, 'project_id': ds.project_id,
                 'version': str(version), 'content_hash': content_hash,
@@ -561,6 +568,8 @@ def create_dataset_version(
                 )
             if branch_obj is not None:
                 repository.update(branch_obj, {'head_version_id': dsv.id})
+            if after_write is not None:
+                after_write(transaction_data, dsv)
             repository.emit_event(
                 event_type='training.dataset.version.created', aggregate_id=dsv.id,
                 project_id=ds.project_id, generation=dsv.id, payload={
@@ -580,7 +589,7 @@ def create_dataset_version(
                 code='training.dataset_content_exists',
             ) from exc
         raise Conflict(f'版本号「{version}」已存在，请使用其他版本号', code='training.dataset_version_exists') from exc
-    if manifest_object_key:
+    if manifest_object_key and not index_already_committed:
         _enqueue_dataset_index(dsv.id, manifest_object_key)
 
     return _C.dataset_version_to_dto(dsv)

@@ -105,22 +105,25 @@ def _expected_label_path(image_path: str) -> str:
     return str(PurePosixPath(*parts).with_suffix('.txt'))
 
 
-def _validate_yolo(paths: set[str]) -> TemplateValidation:
+def _validate_yolo(paths: set[str], *, allow_background: bool) -> TemplateValidation:
     errors: list[str] = []
     if 'data.yaml' not in paths:
         errors.append('缺少 data.yaml')
     images = sorted(path for path in paths if PurePosixPath(path).suffix.lower() in _IMAGE_EXTENSIONS)
     if not images:
         errors.append('缺少 images 数据文件')
-    for image_path in images:
-        expected = _expected_label_path(image_path)
-        if expected not in paths:
-            errors.append(f'图片缺少匹配标签: {expected}')
+    expected = {_expected_label_path(image) for image in images}
+    missing = expected - paths
+    if not allow_background:
+        errors.extend(f'图片缺少匹配标签: {path}' for path in sorted(missing))
+    summary = {'image_count': len(images), 'label_count': len(expected & paths)}
+    if allow_background:
+        summary['background_count'] = sum(_expected_label_path(image) in missing for image in images)
     return TemplateValidation(
         valid=not errors,
         errors=tuple(errors),
         data_entry_path='data.yaml' if 'data.yaml' in paths else '',
-        summary={'image_count': len(images), 'label_count': len([p for p in paths if p.endswith('.txt')])},
+        summary=summary,
     )
 
 
@@ -152,7 +155,7 @@ def validate_imported_tree(
     if len(paths) != len(normalized):
         raise CvatValidationError('导入文件树包含重复路径')
     if template.id.startswith('ultralytics-yolo-'):
-        return _validate_yolo(paths)
+        return _validate_yolo(paths, allow_background=template.id == 'ultralytics-yolo-detect')
     if template.id == 'coco-detection':
         return _validate_coco(paths)
     if template.id == 'raw-cvat':

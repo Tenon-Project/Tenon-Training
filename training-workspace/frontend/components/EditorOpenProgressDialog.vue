@@ -9,12 +9,14 @@ const props = defineProps<{
   storageRecovery?: boolean
   errorMessage?: string
   canRetry?: boolean
+  switching?: boolean
 }>()
 
 const emit = defineEmits<{
   'update:modelValue': [value: boolean]
   cancel: []
   retry: []
+  switchWorkspace: []
 }>()
 
 const { t } = useWorkspaceI18n()
@@ -60,7 +62,8 @@ function close(): void {
           <span class="editor-open-progress-dialog__icon" aria-hidden="true">
             <v-icon icon="mdi-code-tags" size="25" />
           </span>
-          <span class="editor-open-progress-dialog__title">{{ storageRecovery ? t('training_workspace.environment.recoveryOpening','正在打开文件恢复环境') : t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
+          <span v-if="switching" class="editor-open-progress-dialog__title">{{ t('training_workspace.editor.actions.switchTitle') }}</span>
+          <span v-else class="editor-open-progress-dialog__title">{{ storageRecovery ? t('training_workspace.environment.recoveryOpening','正在打开文件恢复环境') : t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
         </div>
         <v-btn icon="mdi-close" variant="text" density="comfortable" :aria-label="t('training_workspace.common.actions.close', '关闭')" @click="close" />
       </v-card-title>
@@ -85,7 +88,8 @@ function close(): void {
           </li>
         </ol>
 
-        <v-alert v-if="errorMessage" type="error" variant="tonal" role="alert">{{ errorMessage }}</v-alert>
+        <p v-if="switching" class="text-body-1">{{ errorMessage }}</p>
+        <v-alert v-else-if="errorMessage" type="error" variant="tonal" role="alert">{{ errorMessage }}</v-alert>
         <div v-else-if="storageRecovery" class="editor-open-progress-dialog__privacy" role="status">
           <v-icon icon="mdi-folder-information-outline" size="20" />
           <div><strong>{{ t('training_workspace.environment.recoveryTitle', '磁盘空间已超出新配额') }}</strong><p>{{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}</p></div>
@@ -102,7 +106,8 @@ function close(): void {
       </v-card-text>
 
       <v-card-actions class="editor-open-progress-dialog__actions justify-center">
-        <v-btn v-if="errorMessage && canRetry" color="primary" @click="emit('retry')">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
+        <v-btn v-if="switching" color="primary" variant="flat" @click="emit('switchWorkspace')">{{ t('training_workspace.editor.actions.switchWorkspace') }}</v-btn>
+        <v-btn v-else-if="errorMessage && canRetry" color="primary" @click="emit('retry')">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
         <v-btn variant="outlined" @click="close">{{ t('training_workspace.common.actions.cancel', '取消') }}</v-btn>
       </v-card-actions>
     </v-card>

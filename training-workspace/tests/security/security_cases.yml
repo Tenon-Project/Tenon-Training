@@ -145,6 +145,11 @@ mappings:
     entrypoints: [plugins/training-workspace/backend/services/snapshot_credentials.py, plugins/training-workspace/backend/repositories/git_bindings.py, plugins/training-workspace/backend/__init__.py]
     attack_types: [validation, idor, replay, privilege_escalation, information_disclosure]
     matrix_refs: [training_workspace.snapshot_credential_delegation]
+  - test_id: plugins.training-workspace.tests.test_v3_access.test_v3_access_runtime_pool_policy_filters_targets_and_defaults_members
+    surfaces: [plugin, api]
+    entrypoints: [plugins/training-workspace/backend/api/workspaces.py, plugins/training-workspace/backend/services/access.py, plugins/training-workspace/backend/repositories/lifecycle.py]
+    attack_types: [validation, idor, replay]
+    matrix_refs: [training_workspace.private_editor_repository]
   - test_id: plugins.training-workspace.tests.test_editor_repository
     surfaces: [plugin, api, worker, scm]
     entrypoints: [plugins/training-workspace/backend/services/editor_repository.py, plugins/training-workspace/backend/services/access.py, plugins/training-workspace/backend/repositories/access.py, plugins/training-workspace/backend/repositories/lifecycle.py]

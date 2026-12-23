@@ -121,6 +121,43 @@ def test_workspace_read_scopes_jobs_and_checks_current_permission(monkeypatch):
             query()
 
 
+def test_workspace_capacity_requires_permission_and_project_scope(monkeypatch):
+    import backend
+    import training_core_test_factories as factories
+    from uuid import uuid4
+    from backend.scheduler.dtos import ClusterCapacityDTO, NodeCapacityDTO
+    from backend.scheduler.services import plugin_apis_v3
+    from backend.services import workspace_reads as reads
+
+    _, _, project, plugin = setup(monkeypatch)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+    monkeypatch.setattr(reads, "_require_plugin", lambda: plugin)
+    node = str(uuid4())
+    calls = []
+
+    def capacity(actor, *, project_scoped, project_pool_slug):
+        calls.append((actor, project_scoped, project_pool_slug))
+        return ClusterCapacityDTO({}, {}, (NodeCapacityDTO(node, {}, {}, free_cpu_count=4),))
+
+    monkeypatch.setattr(plugin_apis_v3, "api_cluster_capacity", capacity)
+    with factories.sdk_call_context(caller_plugin_id="training-workspace",
+                                    callable_name="training.workspace.read", actor_user_id=7,
+                                    delegation_id="test", project_ids=(project,)):
+        def query(pid):
+            return reads.workspace_read({"user_id": 7}, project_id=pid, workspace_id=str(uuid4()),
+                                        query={"kind": "capacity", "page": 1})
+
+        assert query(project)["by_node"][0]["node_uuid"] == node
+        assert calls == [({"user_id": 7, "permissions": ("training.scheduler.capacity.read",)}, True, "")]
+        with pytest.raises(PluginPermissionError):
+            query(str(uuid4()))
+        plugin.ctx.users.check_permission = lambda **kwargs: UserPermissionCheckResponse(
+            kwargs["permissions"] != ("plugin.training-core.training.scheduler.capacity.read",))
+        with pytest.raises(PluginPermissionError):
+            query(project)
+        assert len(calls) == 1
+
+
 def test_job_detail_uses_current_job_permission_and_never_projects_secrets(monkeypatch):
     import backend
     from src.apps.plugin.core.invocation import InvocationContextManager, create_invocation_context

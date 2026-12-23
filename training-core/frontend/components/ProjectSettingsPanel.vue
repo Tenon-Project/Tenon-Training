@@ -22,13 +22,18 @@
         <v-divider v-if="canManageWebhooks && canReadSecrets" class="my-0" />
         <ProjectSecretSettings v-if="canReadSecrets" :project-id="projectId" :ready="projectReadable && canReadSecrets" :can-manage="projectReadable && canWriteSecrets" :active="active && selected === 'integrations'" />
       </div>
+        <component
+          v-for="extension in activeExtensions" :key="`${projectId}:${extension.value}`"
+          :is="extension.component" :project-id="projectId"
+          :active="active" embedded
+        />
       </template>
     </div>
     </div>
   </div>
 </template>
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onUnmounted, ref, shallowRef, watch, type Component } from 'vue'
 import { useRoute, useRouter, type RouteLocationNormalized } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
@@ -37,18 +42,53 @@ import ProjectResourcePoolSettings from './ProjectResourcePoolSettings.vue'
 import ProjectNotificationPreferences from './ProjectNotificationPreferences.vue'
 import ProjectWebhookSettings from './ProjectWebhookSettings.vue'
 import ProjectSecretSettings from './ProjectSecretSettings.vue'
-type SettingsGroup = 'resources' | 'notifications' | 'integrations'
+import { readComponentMeta, type PluginComponentLoaderHost } from '../utils/importComponents.ts'
+type SettingsGroup = string
 const props = defineProps<{ projectId: string; projectReadable: boolean; loading: boolean; active: boolean; canManageResourcePool: boolean; resourcePoolBinding: ProjectResourcePoolBinding | null; canManageWebhooks: boolean; canReadSecrets: boolean; canWriteSecrets: boolean }>()
 type NavigationAction = (current: () => boolean, authorize: (path: string) => void) => Promise<void>
 const emit = defineEmits<{ resourcePoolUpdated: [ProjectResourcePoolBinding | null]; navigationGuard: [(action: NavigationAction) => Promise<void>] }>()
-const { t } = useTrainingI18n(), { confirm } = useTrainingApi(), route = useRoute(), router = useRouter()
+const { t } = useTrainingI18n(), { confirm, hasPermission } = useTrainingApi(), route = useRoute(), router = useRouter()
+interface SettingsExtension { value: string; title: string; icon: string; permission: string; component: Component }
+const extensionHost = inject<PluginComponentLoaderHost | null>('pluginFrontendHost', null)
+const extensions = shallowRef<SettingsExtension[]>([])
+let extensionGeneration = 0
+const visibleExtensions = computed(() => extensions.value.filter(item => !item.permission || hasPermission(item.permission)))
+async function loadExtensions(): Promise<void> {
+  const generation = ++extensionGeneration
+  extensions.value = []
+  if (!props.projectReadable || props.loading || !props.active || !extensionHost?.listComponents || !extensionHost.loadComponent) return
+  const catalog = await extensionHost.listComponents('widget').catch(() => null)
+  if (!Array.isArray(catalog) || generation !== extensionGeneration) return
+  const result: SettingsExtension[] = []
+  for (const item of catalog) {
+    const meta = readComponentMeta(item)
+    const group = meta?.props?.training_project_settings_group
+    if (!meta || typeof group !== 'string' || !/^[a-z][a-z0-9-]{1,63}$/.test(group)
+        || ['resources', 'notifications', 'integrations'].includes(group)
+        || result.some(extension => extension.value === group)) continue
+    const permission = typeof meta.required_permission === 'string' ? meta.required_permission : ''
+    if (!permission || !hasPermission(permission)) continue
+    const title = meta.props?.training_project_settings_label
+    const icon = meta.props?.training_project_settings_icon
+    if (typeof title !== 'string' || !title.trim()) continue
+    const component = await extensionHost.loadComponent(meta.plugin_id!, meta.entry_file!, meta).catch(() => null)
+    if (generation !== extensionGeneration) return
+    if (component) result.push({ value: group, title: title.trim(), icon: typeof icon === 'string' ? icon : 'mdi-puzzle-outline', permission, component })
+  }
+  extensions.value = result
+}
+watch([() => props.projectId, () => props.projectReadable, () => props.loading, () => props.active], () => { void loadExtensions() }, { immediate: true, flush: 'sync' })
+onUnmounted(() => { extensionGeneration++ })
+
 const groups = computed(() => [
   ...(props.canManageResourcePool ? [{ value: 'resources' as const, icon: 'mdi-server-outline', title: t('training_core.projectDetail.settings.resources') }] : []),
   { value: 'notifications' as const, icon: 'mdi-bell-outline', title: t('training_core.projectDetail.settings.notifications') },
   ...(props.canManageWebhooks || props.canReadSecrets ? [{ value: 'integrations' as const, icon: 'mdi-connection', title: t('training_core.projectDetail.settings.integrations') }] : []),
+  ...visibleExtensions.value.map(({ value, title, icon }) => ({ value, title, icon })),
 ])
 function resolve(value: unknown): SettingsGroup { return typeof value === 'string' && groups.value.some(group => group.value === value) ? value as SettingsGroup : 'notifications' }
 const selected = ref<SettingsGroup>(resolve(route.query.settingsGroup)), changing = ref(false)
+const activeExtensions = computed(() => props.active && props.projectReadable ? visibleExtensions.value.filter(item => item.value === selected.value) : [])
 const notificationDirty = ref(false)
 let contextGeneration = 0, decisionSerial = 0, destroyed = false, pendingDecision: Promise<boolean> | null = null
 let authorizedPath: string | null = null, actionPending = false

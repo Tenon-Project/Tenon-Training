@@ -729,7 +729,8 @@ class WorkspaceAccessService:
 
         return (
             workspace.get("owner_user_id") == owner_user_id
-            and workspace.get("name") == f"private-editor-{owner_user_id}"
+            and (workspace.get("name") == f"private-editor-{owner_user_id}"
+                 or str(workspace.get("name")).startswith(f"private-editor-{owner_user_id}-"))
             and workspace.get("resource_class") == "private-editor-default"
         )
 
@@ -738,6 +739,7 @@ class WorkspaceAccessService:
         actor: ActorContext,
         *,
         project_id: str,
+        repository_id: str | None = None,
     ) -> tuple[str, Mapping[str, object] | None]:
         project_id, _role = self._role(actor, project_id)
         self._check_code_access(project_id, actor.user_id)
@@ -753,9 +755,20 @@ class WorkspaceAccessService:
             for workspace in existing
             if self._is_private_editor_workspace(workspace, owner_user_id=actor.user_id)
         )
-        if len(private_workspaces) > 1:
-            raise WorkspaceProtocolError("multiple private editor workspaces found")
-        return project_id, private_workspaces[0] if private_workspaces else None
+        active = [w for w in private_workspaces if w["state"] not in {"stopped", "dormant"}]
+        if len(active) == 1:
+            return project_id, active[0]
+        if not active:
+            if repository_id is None:
+                return project_id, max(private_workspaces, key=lambda w: str(w.get("last_activity_at") or ""), default=None)
+            for item in private_workspaces:
+                try:
+                    self._check_private_repository(item, project_id, repository_id)
+                except WorkspaceRepositoryMismatch:
+                    continue
+                return project_id, item
+            return project_id, None
+        raise WorkspaceProtocolError("multiple active private editor workspaces found")
 
     def _check_code_access(self, project_id: str, user_id: int) -> None:
         if self._require_code_access is None:
@@ -802,7 +815,7 @@ class WorkspaceAccessService:
 
         _project_id, workspace = self._private_editor_workspace(
             actor,
-            project_id=project_id,
+            project_id=project_id, repository_id=repository_id,
         )
         if workspace is None:
             return {"workspace": None}
@@ -827,7 +840,7 @@ class WorkspaceAccessService:
         """
         project_id, existing = self._private_editor_workspace(
             actor,
-            project_id=project_id,
+            project_id=project_id, repository_id=repository_id,
         )
         if existing is not None and (
             existing.get("state") != "failed"
@@ -879,7 +892,7 @@ class WorkspaceAccessService:
             raise WorkspaceConflictError("default runtime pool is not configured or unavailable")
         environment = self._environment_settings(actor, project_id, pool)
 
-        # 私有编辑器是 (project, user) 单例。确定性幂等键若在整个生命周期
+        # 确定性幂等键若在整个生命周期
         # 固定不变，跨 delete→recreate 周期复用时会与上一代已释放的 create
         # 操作 / 存储台账幂等记录冲突（重放返回已删除工作区而非新建）。以该
         # (project, user) 的工作区总数（含墓碑）作为代际判别：每删除一代总数
@@ -897,7 +910,7 @@ class WorkspaceAccessService:
                 actor,
                 project_id=project_id,
                 value={
-                    "name": f"private-editor-{actor.user_id}",
+                    "name": f"private-editor-{actor.user_id}" + (f"-{binding.repository_id}" if repository_id and generation else ""),
                     **environment,
                     "resource_class": "private-editor-default",
                     "repository_name": binding.name,
@@ -909,7 +922,7 @@ class WorkspaceAccessService:
             try:
                 _project_id, existing = self._private_editor_workspace(
                     actor,
-                    project_id=project_id,
+                    project_id=project_id, repository_id=repository_id,
                 )
             except (PluginError, TypeError, ValueError) as error:
                 raise WorkspaceProtocolError(str(error)) from error
@@ -934,6 +947,26 @@ class WorkspaceAccessService:
             "workspace": self._private_editor_view(workspace),
             "created": True,
         }
+
+    def stop_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str,
+                            workspace_id: str, expected_version: int) -> dict[str, object]:
+        project_id, current = self._private_editor_workspace(actor, project_id=project_id)
+        if not current or current["id"] != workspace_id or type(expected_version) is not int or current["version"] != expected_version:
+            raise WorkspaceConflictError("workspace changed")
+        if self._resolve_editor_repository is None:
+            raise WorkspaceDependencyUnavailable("project repository selection is unavailable")
+        binding = self._resolve_editor_repository(project_id, actor.user_id, repository_id)
+        if not isinstance(binding, EditorRepository) or (binding.project_id, binding.user_id, binding.repository_id) != (project_id, actor.user_id, repository_id):
+            raise WorkspaceProtocolError("project repository selection is invalid")
+        try:
+            self._check_private_repository(current, project_id, repository_id)
+        except WorkspaceRepositoryMismatch:
+            if current["state"] != "stopping":
+                self.request_stop(actor, project_id=project_id, workspace_id=workspace_id,
+                                  expected_version=expected_version, operation_id=str(uuid.uuid4()),
+                                  idempotency_key=f"private-editor-stop:{workspace_id}:{expected_version}")
+            return {"stopping": True}
+        raise WorkspaceConflictError("workspace changed")
 
     def open_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
         """按当前版本恢复本人的私有会话。"""

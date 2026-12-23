@@ -13,6 +13,14 @@ LEASE_ID = "123e4567-e89b-12d3-a456-426614174006"
 USAGE_ID = "123e4567-e89b-42d3-a456-426614174091"
 
 
+def _non_preview_data():
+    def repository(kind):
+        assert kind == "WorkspaceEnvPreview"
+        return SimpleNamespace(list=lambda query: SimpleNamespace(records=[]))
+
+    return SimpleNamespace(repository=repository)
+
+
 def traffic_event(**payload_overrides):
     payload = {
         "protocol": "http", "window_started_at_ms": 1_752_355_200_000,
@@ -52,6 +60,8 @@ def test_runtime_event_handler_only_enqueues_valid_traffic_usage(monkeypatch):
     calls = []
 
     class Plugin:
+        ctx = SimpleNamespace(data=_non_preview_data())
+
         def host_enqueue_task(self, queue, task_type, payload, *, idempotency_key):
             calls.append((queue, task_type, payload, idempotency_key))
 
@@ -76,7 +86,7 @@ def test_runtime_event_handler_broker_admission_resolves_transient_secret_only(m
     actor = ActorContext(user_id=42, username="workspace-user")
 
     class Plugin:
-        ctx = SimpleNamespace(data=object())
+        ctx = SimpleNamespace(data=_non_preview_data())
 
         def host_resolve_secret(self, namespace, key):
             calls.append(("resolve", namespace, key))
@@ -158,7 +168,7 @@ def test_runtime_event_handler_broker_admission_rejects_mismatched_capability_wi
     calls = []
 
     class Plugin:
-        ctx = SimpleNamespace(data=object())
+        ctx = SimpleNamespace(data=_non_preview_data())
 
         def host_resolve_secret(self, *_args):
             calls.append("resolve")
@@ -212,7 +222,7 @@ def test_runtime_event_handler_broker_settlement_uses_agent_bound_workspace(monk
     calls = []
 
     class Plugin:
-        ctx = SimpleNamespace(data=object())
+        ctx = SimpleNamespace(data=_non_preview_data())
 
         @staticmethod
         def host_get_system_audit_user_id():
@@ -266,7 +276,7 @@ def test_runtime_event_handler_broker_settlement_rejects_extra_capability(monkey
     from backend.services import runtime_events
 
     class Plugin:
-        ctx = SimpleNamespace(data=object())
+        ctx = SimpleNamespace(data=_non_preview_data())
 
     class RuntimeHost:
         resolve_runtime_lease = staticmethod(lambda _workspace_id: {})
@@ -298,15 +308,32 @@ def test_runtime_event_handler_broker_settlement_rejects_extra_capability(monkey
         })
 
 
+def _traffic_host():
+    from test_v3_traffic_usage import _host
+
+    host = _host()
+    host.declare_cache_namespace(
+        "traffic_alerts", operations=("get", "add", "delete"),
+        key_fields=(("workspace_id", "str"), ("slot", "str")),
+        default_ttl_seconds=600, max_ttl_seconds=600, max_value_bytes=256,
+        recovery="recompute_from_traffic_events",
+    )
+    host.gateway.declared_v3_models["Workspace"].rows.append({
+        "id": WORKSPACE_ID, "project_id": PROJECT_ID, "owner_user_id": 42,
+        "runtime_pool_id": str(uuid4()), "deleted_at": None,
+    })
+    return host
+
+
 def test_traffic_worker_records_anomaly_audit_and_owner_notification(monkeypatch):
     import backend
     from backend.services import traffic_usage
-    from test_v3_lifecycle import _host
+    from time import time
 
     calls = []
 
     class Plugin:
-        ctx = SimpleNamespace(data=_host().context().data)
+        ctx = _traffic_host().context()
 
         def get_setting(self, key, default=None):
             return {
@@ -337,7 +364,8 @@ def test_traffic_worker_records_anomaly_audit_and_owner_notification(monkeypatch
     monkeypatch.setattr(backend, "get_plugin", lambda _plugin_id: Plugin())
     monkeypatch.setattr(traffic_usage, "WorkspaceTrafficUsageService", Service)
 
-    result = backend.traffic_usage_worker_handler(traffic_event())
+    now = int(time() * 1000)
+    result = backend.traffic_usage_worker_handler(traffic_event(window_started_at_ms=now-1000, window_ended_at_ms=now))
 
     from backend.repositories import WorkspaceTrafficUsageRepository
 
@@ -352,3 +380,42 @@ def test_traffic_worker_records_anomaly_audit_and_owner_notification(monkeypatch
     )
     assert calls[3][0] == "notification"
     assert calls[3][1] == [42]
+    assert calls[3][2] == "工作区访问触发限流"
+
+
+def test_traffic_worker_groups_disconnects_and_limits_separately(monkeypatch):
+    import backend
+    from time import time
+
+    host = _traffic_host()
+    sent = []
+    plugin = SimpleNamespace(
+        ctx=host.context(), get_setting=lambda _, default: default,
+        host_get_system_audit_user_id=lambda: 1, write_audit=lambda *_: None,
+        host_send_notification=lambda *args: sent.append(args),
+    )
+    monkeypatch.setattr(backend, "get_plugin", lambda _: plugin)
+    now = int(time() * 1000)
+
+    def report(offset, limited=False, lease=LEASE_ID):
+        end = now + offset * 1000
+        event = traffic_event(window_started_at_ms=end-1000, window_ended_at_ms=end,
+                              rate_limit_events=int(limited), http_429_count=int(limited),
+                              abnormal_disconnects=int(not limited), http_503_count=int(not limited))
+        event.update(nonce=str(uuid4()), lease_id=lease)
+        return backend.traffic_usage_worker_handler(event)["alert"]
+
+    assert not report(-180)
+    assert not report(-120)
+    assert not report(-120)
+    assert not report(-60)
+    assert not report(0, lease=str(uuid4()))
+    assert not sent
+    assert report(0)
+    assert not report(0)
+    assert report(0, True)
+    assert not report(0, True)
+    assert [item[1] for item in sent] == ["工作区连接持续异常", "工作区访问触发限流"]
+    host.gateway.fixed_time += 601
+    assert not report(-601, True)
+    assert report(0, True)

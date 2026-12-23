@@ -4,10 +4,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ProjectSettingsPanel from '@plugin/components/ProjectSettingsPanel.vue'
 type RouteLike = { path: string; query: Record<string, unknown> }
 type Guard = (to: RouteLike, from: RouteLike) => Promise<boolean>
-const state = vi.hoisted(() => ({ route: null as RouteLike | null, guard: null as Guard | null, leaveGuard: null as Guard | null, push: vi.fn(), applied: vi.fn(), confirm: vi.fn(), dirty: false }))
+const state = vi.hoisted(() => ({ route: null as RouteLike | null, guard: null as Guard | null, leaveGuard: null as Guard | null, push: vi.fn(), applied: vi.fn(), confirm: vi.fn(), dirty: false, allowed: true }))
 vi.mock('vue-router', () => ({ useRoute: () => state.route, useRouter: () => ({ push: state.push, beforeEach: (guard: Guard) => { state.guard = guard; state.leaveGuard = guard; return () => { state.guard = null; state.leaveGuard = null } } }) }))
 vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({ useTrainingI18n: () => ({ t: (key: string) => key }) }))
-vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ useTrainingApi: () => ({ confirm: state.confirm }) }))
+vi.mock('@plugin/composables/useTrainingApi.ts', () => ({ useTrainingApi: () => ({ confirm: state.confirm, hasPermission: () => state.allowed }) }))
 const child = (name: string) => ({ name, props: ['active', 'ready'], template: '<div />' })
 const notification = defineComponent({ name: 'ProjectNotificationPreferences', props: ['active', 'ready'], emits: ['dirty'], setup(_, { emit }) { emit('dirty', state.dirty); return () => h('div') } })
 const stubs = { VList: { template: '<div><slot /></div>' }, VListItem: { props: ['title', 'disabled'], template: '<button :disabled="disabled">{{ title }}</button>' }, VSelect: true, VDivider: true, VProgressLinear: true, ProjectResourcePoolSettings: child('ProjectResourcePoolSettings'), ProjectNotificationPreferences: notification, ProjectWebhookSettings: child('ProjectWebhookSettings'), ProjectSecretSettings: child('ProjectSecretSettings') }
@@ -15,7 +15,7 @@ const projectId = 'f0050000-0000-4000-8000-000000000001'
 const create = (overrides = {}, extra: Record<string, unknown> = {}) => mount(ProjectSettingsPanel, { props: { projectId, projectReadable: true, loading: false, active: true, canManageResourcePool: true, resourcePoolBinding: null, canManageWebhooks: true, canReadSecrets: true, canWriteSecrets: true, ...overrides }, global: { stubs }, ...extra })
 beforeEach(() => {
   state.route = reactive({ path: '/plugins/training-core/projects/' + projectId, query: { tab: 'settings' } })
-  state.guard = null; state.leaveGuard = null; state.applied.mockReset(); state.confirm.mockReset().mockResolvedValue(true); state.dirty = false
+  state.guard = null; state.leaveGuard = null; state.applied.mockReset(); state.confirm.mockReset().mockResolvedValue(true); state.dirty = false; state.allowed = true
   state.push.mockReset().mockImplementation(async ({ query }: { query: Record<string, unknown> }) => {
     const from = { path: state.route!.path, query: { ...state.route!.query } }, to = { path: state.route!.path, query }
     if (state.guard && !await state.guard(to, from)) return
@@ -102,5 +102,38 @@ describe('项目设置分组导航', () => {
   it('项目加载时不挂载表单，不显示伪无权限字段', () => {
     const wrapper = create({ loading: true, projectReadable: false })
     expect(wrapper.findComponent({ name: 'ProjectNotificationPreferences' }).exists()).toBe(false); expect(wrapper.findAll('button').every(button => button.attributes('disabled') !== undefined)).toBe(true); wrapper.unmount()
+  })
+})
+
+describe('插件项目设置扩展', () => {
+  const plugin = defineComponent({ props: ['projectId', 'active', 'embedded'], setup(props) { return () => h('p', { 'data-test': 'extension-panel' }, String(props.projectId)) } })
+  const component = { plugin_id: 'example', component_name: 'TestConnectorSettings', entry_file: 'TestConnectorSettings.vue', required_permission: 'plugin.example.read', props: { training_project_settings_group: 'example-connector', training_project_settings_label: '外部连接', training_project_settings_icon: 'mdi-connection' } }
+  it('通过插件元数据恢复深链接，对应项目切换后重新挂载，离开设置则卸载', async () => {
+    const listComponents = vi.fn().mockResolvedValue([component, { ...component, props: {} }])
+    const loadComponent = vi.fn().mockResolvedValue(plugin)
+    state.route!.query.settingsGroup = 'example-connector'
+    const wrapper = create({}, { global: { stubs, provide: { pluginFrontendHost: { listComponents, loadComponent } } } })
+    await flushPromises()
+    expect(listComponents).toHaveBeenCalledWith('widget')
+    expect(loadComponent).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-test="extension-panel"]').text()).toBe(projectId)
+    const nextProject = 'f0050000-0000-4000-8000-000000000099'
+    await wrapper.setProps({ projectId: nextProject }); await flushPromises()
+    expect(wrapper.get('[data-test="extension-panel"]').text()).toBe(nextProject)
+    await wrapper.setProps({ active: false }); await flushPromises()
+    expect(wrapper.find('[data-test="extension-panel"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+  it('拒绝无权限组件及迟到的跨项目读取', async () => {
+    state.route!.query.settingsGroup = 'example-connector'
+    state.allowed = false
+    const listComponents = vi.fn().mockResolvedValue([component])
+    const loadComponent = vi.fn().mockResolvedValue(plugin)
+    const wrapper = create({}, { global: { stubs, provide: { pluginFrontendHost: { listComponents, loadComponent } } } })
+    await flushPromises()
+    expect(loadComponent).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="extension-panel"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('外部连接')
+    wrapper.unmount()
   })
 })

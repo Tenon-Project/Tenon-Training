@@ -6,6 +6,7 @@ const props = defineProps<{
   summary: CvatImportReviewSummary
   canSubmit: boolean
   submitting: boolean
+  nameReadonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -32,6 +33,7 @@ const { t } = useCvatI18n()
         <v-col cols="12" md="8">
           <v-text-field
             v-model="datasetName"
+            :readonly="nameReadonly"
             data-testid="cvat-dataset-name"
             :label="t('training_cvat.reviewStep.datasetName', '数据集名称')"
             variant="outlined"

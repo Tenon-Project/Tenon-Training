@@ -422,6 +422,8 @@
         "text": "Restores your latest session automatically; editing state and files are visible only to you."
       },
       "actions": {
+        "switchTitle": "Switch workspaces?",
+        "switchWorkspace": "Close and switch",
         "start": "Start Editing",
         "checkAgain": "Check Again",
         "retry": "Retry",
@@ -433,7 +435,7 @@
         "cancelled": "Opening the editor was cancelled",
         "runtimePoolUnavailable": "No editing runtime is available. Ask an administrator to finish configuration, then try again.",
         "invalidRepository": "Invalid repository link",
-        "repositoryMismatch": "Your editing session uses another repository. Resume it from the project code page.",
+        "repositoryMismatch": "Another repository is open. Switching ends terminal processes and keeps saved files, including uncommitted changes. Save your edits first.",
         "selectRepository": "Select a repository from the project code page.",
         "repositoryUnavailable": "No project repository is available to edit",
         "unavailable": "The editing environment could not be prepared. Try again or contact an administrator."

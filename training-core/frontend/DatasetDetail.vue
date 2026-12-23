@@ -79,6 +79,7 @@
 
           <div class="dataset-detail__actions">
             <DatasetBranchSelector
+              v-if="detailTab !== 'files'"
               v-model="selectedBranchId"
               :project-id="projectId"
               :dataset-id="datasetId"
@@ -116,7 +117,7 @@
           </div>
         </header>
 
-        <v-tabs v-model="detailTab" color="primary" align-tabs="start" hide-slider class="dataset-detail__tabs" density="comfortable" show-arrows>
+        <v-tabs :model-value="detailTab" @update:model-value="switchDetailTab" color="primary" align-tabs="start" hide-slider class="dataset-detail__tabs" density="comfortable" show-arrows>
           <v-tab :rounded="0" :ripple="false" value="overview">
             <v-icon start size="16">mdi-book-open-variant-outline</v-icon>
             {{ t('training_core.datasetDetail.tabs.overview', '概览') }}
@@ -350,6 +351,13 @@
                   </dl>
                 </section>
 
+                <DatasetImportSourcePanel v-if="latestVersion && projectId"
+                  :project-id="projectId" :dataset-id="datasetId" :version-id="latestVersion.id"
+                  :branch-id="selectedBranchId" :branch-name="selectedBranch?.name || dataset.default_branch?.name" :allow-branch-bootstrap="branchesVerified && !branches.length" :branch-locked="selectedBranch?.is_locked"
+                  :dataset-name="dataset.name" :version-names="versions.map(version => version.version)"
+                  :can-write="canWrite && !dataset.archived" @update="openSourceUpdate"
+                />
+
                 <section v-if="latestVersion" class="dataset-detail__section dataset-detail__side-card">
                   <div class="dataset-detail__side-title">
                     <v-icon size="17" color="primary">mdi-code-tags</v-icon>
@@ -412,19 +420,26 @@
             :files-loading="activeBrowserFilesLoading"
             :files-error="activeBrowserFilesError"
             :versions-count="dataset.counts?.versions ?? versions.length"
-            :can-write="canWrite"
+            :can-write="canWrite && !dataset.archived && canEditProjectFiles"
+            :branch-id="selectedBranchId"
+            :branch-name="selectedBranch?.name || dataset.default_branch?.name || 'main'"
+            :branch-locked="Boolean(selectedBranch?.is_locked)"
+            :branch-verified="branchesVerified"
+            :head-version-id="latestVersion?.id || ''"
+            @edited="onFileEdited"
             @update:version-id="onBrowserVersionChange"
             @refresh-files="refreshBrowserFiles"
             @open-explorer="openResourceExplorer"
             @upload="uploadDialog = true"
             @view-versions="detailTab = 'versions'"
           >
-            <template #branch-selector>
+            <template #branch-selector="{ allowNavigation }">
               <DatasetBranchSelector
-                v-model="selectedBranchId"
+                :model-value="selectedBranchId"
                 :project-id="projectId"
                 :dataset-id="datasetId"
                 class="dataset-detail__branch-inline"
+                @update:model-value="async value => { if (value !== selectedBranchId && await allowNavigation()) selectedBranchId = value }"
                 @branches-loaded="onBranchesLoaded"
               />
             </template>
@@ -530,6 +545,10 @@
       </section>
     </template>
 
+    <DatasetImportDialog v-if="canWrite && sourceUpdateSeed"
+      v-model="sourceUpdateDialog" :project-id="projectId" :edit-seed="sourceUpdateSeed"
+      @imported="onSourceUpdateSubmitted"
+    />
     <DatasetUploadDialog
       v-if="canWrite"
       v-model="uploadDialog"
@@ -563,6 +582,9 @@ import { findReadmeEntry, presentDatasetFile } from './utils/datasetFileIcons.ts
 import DatasetVersions from './components/DatasetVersions.vue'
 import DatasetVersionHistory from './components/DatasetVersionHistory.vue'
 import DatasetUploadDialog from './components/DatasetUploadDialog.vue'
+import DatasetImportSourcePanel from './components/DatasetImportSourcePanel.vue'
+import DatasetImportDialog from './components/DatasetImportDialog.vue'
+import type { DatasetImportEditSeed } from './utils/importComponents.ts'
 import DatasetTagList from './components/DatasetTagList.vue'
 import DatasetMergeDialog from './components/DatasetMergeDialog.vue'
 import DatasetBranchSelector from './components/DatasetBranchSelector.vue'
@@ -655,6 +677,7 @@ interface SelectOption {
 
 interface FilesBrowserExpose {
   navigateToTarget: (targetPath: string, isDir?: boolean) => void
+  allowNavigation?: () => Promise<boolean>
 }
 
 const governanceTabs = ['schema', 'profile', 'quality', 'slices'] as const
@@ -680,13 +703,31 @@ const { t } = useTrainingI18n()
 
 const dataset = ref<DatasetDetailItem | null>(null)
 const projectName = ref('')
+const projectRole = ref('')
+const canEditProjectFiles = computed(() => ['superuser', 'owner', 'admin', 'developer'].includes(projectRole.value))
 const branches = ref<DatasetBranchSummary[]>([])
+const branchesVerified = ref(false)
 const tags = ref<DatasetTagItem[]>([])
 const loading = ref(false)
 const loadError = ref('')
 const versionsLoadError = ref('')
 const overviewFilesError = ref('')
 const uploadDialog = ref(false)
+const sourceUpdateDialog = ref(false)
+const sourceUpdateSeed = ref<DatasetImportEditSeed | null>(null)
+function openSourceUpdate(seed: DatasetImportEditSeed) {
+  sourceUpdateSeed.value = seed
+  sourceUpdateDialog.value = true
+}
+function onSourceUpdateSubmitted(result: { provider?: string; run_id?: string; job?: { id?: string }; id?: string }) {
+  sourceUpdateDialog.value = false
+  showSuccess(t('training_core.datasetDetail.importSource.submitted', '更新任务已提交，可在数据集列表查看进度'))
+  if (projectId.value) {
+    const provider = result.provider || sourceUpdateSeed.value?.provider || ''
+    const id = result.run_id || result.job?.id || result.id || ''
+    void router.push({ path: `/plugins/training-core/projects/${projectId.value}/datasets`, query: id ? { importProvider: provider, importRunId: id } : {} })
+  }
+}
 const mergeDialog = ref(false)
 const selectedBranchId = ref('')
 const selectedVersionId = ref('')
@@ -708,6 +749,10 @@ const copiedRepoId = ref(false)
 const copiedSnippet = ref(false)
 
 const filesBrowserRef = ref<FilesBrowserExpose | null>(null)
+const removeDraftRouteGuard = typeof router.beforeEach === 'function' ? router.beforeEach(async () => {
+  if (detailTab.value === 'files' && filesBrowserRef.value?.allowNavigation) return filesBrowserRef.value.allowNavigation()
+  return true
+}) : undefined
 const customBrowserVersionId = ref('')
 const customBrowserFiles = ref<RepoFileEntry[]>([])
 const customBrowserFilesLoading = ref(false)
@@ -896,10 +941,11 @@ async function load(): Promise<void> {
     dataset.value = detail ?? null
     tags.value = detail?.tags ?? []
     branches.value = []
+    branchesVerified.value = false
     selectedBranchId.value = selectedBranchId.value || String(detail?.default_branch?.id || '')
     const projectRequest = detail?.project_id
-      ? apiCall<{ name?: string } | null>(
-          c => c.get<{ name?: string }>(trainingEndpoints.projects.detail(detail.project_id)),
+      ? apiCall<{ name?: string; current_user_role?: string } | null>(
+          c => c.get<{ name?: string; current_user_role?: string }>(trainingEndpoints.projects.detail(detail.project_id)),
           { silent: true },
         ).catch(() => null)
       : Promise.resolve(null)
@@ -913,7 +959,9 @@ async function load(): Promise<void> {
     const [projectResp, , branchesResp] = await Promise.all([projectRequest, loadVersions(detail), branchesRequest])
     if (datasetId.value !== targetDatasetId) return
     projectName.value = typeof projectResp?.name === 'string' ? projectResp.name : ''
-    branches.value = Array.isArray(branchesResp?.list) ? branchesResp.list : []
+    projectRole.value = typeof projectResp?.current_user_role === 'string' ? projectResp.current_user_role : ''
+    branchesVerified.value = Array.isArray(branchesResp?.list)
+    branches.value = branchesVerified.value ? branchesResp!.list! : []
     if (!branches.value.some(branch => branch.id === selectedBranchId.value)) {
       selectedBranchId.value = String(detail?.default_branch?.id || branches.value[0]?.id || '')
     }
@@ -922,6 +970,7 @@ async function load(): Promise<void> {
   } catch (err: unknown) {
     dataset.value = null
     projectName.value = ''
+    projectRole.value = ''
     tags.value = []
     branches.value = []
     versions.value = []
@@ -939,6 +988,7 @@ async function load(): Promise<void> {
 }
 
 function onBranchesLoaded(nextBranches: DatasetBranchSummary[]): void {
+  branchesVerified.value = true
   branches.value = nextBranches
   if (branches.value.some(branch => branch.id === selectedBranchId.value)) return
   selectedBranchId.value = String(dataset.value?.default_branch?.id || branches.value[0]?.id || '')
@@ -1166,6 +1216,21 @@ function fileNameOf(path: string): string {
   return path.split('/').pop() || path
 }
 
+async function onFileEdited(result: { id: string; branch_id?: string; version?: string }, path: string) {
+  if (!result.id) return
+  const currentDataset = datasetId.value
+  if (result.branch_id) selectedBranchId.value = result.branch_id
+  customBrowserVersionId.value = ''
+  versionsRefreshKey.value += 1
+  await load()
+  if (datasetId.value !== currentDataset || detailTab.value !== 'files') return
+  if (latestVersion.value?.id !== result.id && findVersion(result.id)) {
+    customBrowserVersionId.value = result.id
+    await loadCustomBrowserFiles(result.id)
+  }
+  await nextTick()
+  filesBrowserRef.value?.navigateToTarget(path)
+}
 function onUploadCommitted(): void {
   uploadDialog.value = false
   mergeDialog.value = false
@@ -1190,9 +1255,13 @@ function openCompare(): void {
   void router.push({ path: `/plugins/training-core/datasets/${datasetId.value}/compare`, query })
 }
 
-function openGovernance(): void {
-  detailTab.value = 'schema'
+async function switchDetailTab(value: unknown) {
+  const next = accessibleDatasetTab(value, canReadGovernance.value)
+  if (next === detailTab.value) return
+  if (detailTab.value === 'files' && filesBrowserRef.value?.allowNavigation && !await filesBrowserRef.value.allowNavigation()) return
+  detailTab.value = next
 }
+function openGovernance(): void { void switchDetailTab('schema') }
 
 function openLineage(): void {
   const versionId = latestVersion.value?.id
@@ -1249,6 +1318,7 @@ function revokeThumbnailUrls(): void {
 
 onMounted(load)
 onBeforeUnmount(() => {
+  removeDraftRouteGuard?.()
   ++versionLoadSerial
   ++thumbnailLoadToken.value
   ++overviewReadmeToken
@@ -1256,7 +1326,9 @@ onBeforeUnmount(() => {
   revokeThumbnailUrls()
 })
 
+watch(datasetId, () => { sourceUpdateDialog.value = false; sourceUpdateSeed.value = null })
 watch(selectedBranchId, (branchId, previousBranchId) => {
+  sourceUpdateDialog.value = false; sourceUpdateSeed.value = null
   if (!branchId || !previousBranchId || branchId === previousBranchId) return
   customBrowserVersionId.value = ''
   selectedVersionId.value = latestVersion.value?.id || ''
@@ -2149,13 +2221,23 @@ watch(canReadGovernance, allowed => {
   }
 
   .dataset-detail__actions > * {
-    flex: 1 1 0;
+    flex: 1 1 auto;
+    min-width: max-content;
+  }
+  .dataset-detail__actions :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
+    min-width: max-content;
+    min-height: 44px;
   }
 
   .dataset-detail__action-wrap .v-btn {
     width: 100%;
   }
 
+  .dataset-detail__branch-inline {
+    flex: 1 1 100px;
+    width: auto;
+    min-width: 0;
+  }
   .dataset-detail__branch {
     flex: 1 1 100%;
     width: 100%;

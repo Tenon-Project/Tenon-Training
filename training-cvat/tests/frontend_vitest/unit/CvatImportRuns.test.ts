@@ -70,9 +70,10 @@ function mountRuns(
   items: unknown,
   permissions = ['plugin.training-cvat.import.read', 'plugin.training-cvat.import.write'],
   router?: Router,
+  embedded = false,
 ) {
   return mount(CvatImportRuns, {
-    props: { projectId: '90fd3c0f-a3cb-41da-b07c-25e0e06629bb' },
+    props: { embedded, projectId: '90fd3c0f-a3cb-41da-b07c-25e0e06629bb' },
     global: {
       plugins: router ? [router] : [],
       provide: {
@@ -95,6 +96,72 @@ function mountRuns(
 }
 
 describe('CvatImportRuns', () => {
+  it('数据集页显示导入进度，完成后通知列表刷新', async () => {
+    const run = { id: '94802e79-a693-4351-9603-b4a8975eaca1', source_kind: 'task', source_id: 19,
+      source_name_snapshot: '道路标注', dataset_name: '道路数据集', template_id: 'ultralytics-yolo-detect',
+      requested_version: 'v1', status: 'importing', progress: 64 }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const wrapper = mountRuns([run], undefined, undefined, true)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="dataset-import-progress"]').text()).toContain('64%')
+    expect(wrapper.text()).toContain('道路数据集')
+    run.status = 'completed'
+    run.progress = 100
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="dataset-import-progress"]').exists()).toBe(false)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('刷新后保留最近一次失败原因，不重复展示历史失败', async () => {
+    const run = { id: '94802e79-a693-4351-9603-b4a8975eaca1', source_kind: 'task', source_id: 47,
+      source_name_snapshot: 'CVAT task 47', dataset_name: '专项训练2', template_id: 'ultralytics-yolo-detect',
+      requested_version: 'v1', status: 'failed', progress: 45, error_summary: '图片缺少匹配标签: labels/train/frame_000509.txt' }
+    const wrapper = mountRuns([run, { ...run, id: 'ee2f3ae4-e2dc-42c4-8844-2daa43bc1c71', dataset_name: '旧任务' }], undefined, undefined, true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('专项训练2')
+    expect(wrapper.text()).toContain('frame_000509.txt')
+    expect(wrapper.text()).not.toContain('旧任务')
+    wrapper.unmount()
+  })
+
+  it('新任务进行中也显示最新未解决的失败及明确详情入口，重试成功后不展示旧错误', async () => {
+    const failed = { id: '94802e79-a693-4351-9603-b4a8975eaca1', source_kind: 'task', source_id: 47,
+      source_name_snapshot: 'CVAT task 47', dataset_name: '专项训练2', template_id: 'ultralytics-yolo-detect',
+      requested_version: 'v1', status: 'failed', progress: 45, error_summary: 'CVAT 导出失败' }
+    const running = { ...failed, id: 'ee2f3ae4-e2dc-42c4-8844-2daa43bc1c71', dataset_name: '新项目数据', status: 'importing', progress: 64 }
+    const wrapper = mountRuns([running, failed], undefined, undefined, true)
+    await flushPromises()
+    expect(wrapper.text()).toContain('64%')
+    expect(wrapper.text()).toContain('CVAT 导出失败')
+    expect(wrapper.findAll('a').some(link => link.text() === '查看原因并处理' && link.attributes('href')?.endsWith(failed.id))).toBe(true)
+    wrapper.unmount()
+    const retry = mountRuns([{ ...running, dataset_name: failed.dataset_name, status: 'completed', progress: 100 }, failed], undefined, undefined, true)
+    await flushPromises()
+    expect(retry.find('[data-testid="dataset-import-progress"]').exists()).toBe(false)
+    retry.unmount()
+  })
+
+  it('运行中转为失败时保留进度，切换项目后清除旧任务', async () => {
+    const run = { id: '94802e79-a693-4351-9603-b4a8975eaca1', source_kind: 'task', source_id: 19,
+      source_name_snapshot: '道路标注', dataset_name: '道路数据集', template_id: 'ultralytics-yolo-detect',
+      requested_version: 'v1', status: 'waiting_cvat', progress: 30 }
+    const wrapper = mountRuns([run], undefined, undefined, true)
+    await flushPromises()
+    run.status = 'failed'
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('导入失败')
+    expect(wrapper.text()).toContain('30%')
+    expect(wrapper.emitted('completed')).toBeUndefined()
+    await wrapper.setProps({ projectId: '34c03559-588b-47bc-9bbc-f33e6cacb108' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('道路数据集')
+    wrapper.unmount()
+  })
+
   it('URL恢复筛选/页长/详情，并在关闭和后退后恢复原详情', async () => {
     const path = '/plugins/training-cvat/projects/90fd3c0f-a3cb-41da-b07c-25e0e06629bb/imports'
     const id = '94802e79-a693-4351-9603-b4a8975eaca1'

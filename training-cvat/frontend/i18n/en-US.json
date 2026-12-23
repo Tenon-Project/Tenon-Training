@@ -151,6 +151,7 @@
       }
     },
     "wizard": {
+      "updateUnavailable": "The original connection or source could not be verified. Check the connection and try again.",
       "title": "Import training data from CVAT",
       "subtitle": "Select annotated data and a template to create a dataset version.",
       "note": "The dataset is exported and created in the background after submission.",

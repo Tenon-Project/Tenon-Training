@@ -3,7 +3,6 @@
     <header v-if="!props.embedded" class="training-datasets__header">
       <div class="training-datasets__heading">
         <h1 class="training-datasets__title">{{ t('training_core.datasetList.title', '数据集') }}</h1>
-        <span class="training-datasets__count-chip">{{ datasets.length }}</span>
       </div>
       <div class="training-datasets__header-actions">
         <v-btn
@@ -12,7 +11,7 @@
           size="small"
           rounded="lg"
           prepend-icon="mdi-cloud-download-outline"
-          @click="importDialog = true"
+          @click="openImport()"
         >
           {{ t('training_core.datasetList.actions.import', '从外部导入') }}
         </v-btn>
@@ -113,7 +112,7 @@
             size="small"
             rounded="lg"
             prepend-icon="mdi-cloud-download-outline"
-            @click="importDialog = true"
+            @click="openImport()"
           >
             {{ t('training_core.datasetList.actions.import', '从外部导入') }}
           </v-btn>
@@ -193,18 +192,33 @@
       {{ t('training_core.datasetList.messages.indexDelayed', '文件索引尚未完成，请刷新重试') }}
     </v-alert>
 
-    <div v-if="filteredDatasets.length || loading" class="training-datasets__content">
+    <template v-if="props.active && projectId">
+      <component
+        v-for="source in progressSources"
+        :key="[projectId, source.provider, submittedRuns[source.provider]].join(':')"
+        :is="source.component"
+        :project-id="projectId"
+        :submitted-run-id="submittedRuns[source.provider]"
+        embedded
+        cards-only
+        @import-cards="(cards, pid) => setImportCards(source.provider, cards, pid)"
+        @activity="setActivity(source.provider, $event)"
+        @completed="load"
+      />
+    </template>
+
+    <div v-if="hubEntries.length || loading" class="training-datasets__content">
       <section v-if="viewMode === 'cards'" class="training-datasets__hub-grid" aria-live="polite">
         <PluginStateView
-          v-if="loading && !filteredDatasets.length"
+          v-if="loading && !hubEntries.length"
           state="loading"
           skeleton-variant="cards"
           :skeleton-rows="6"
           style="grid-column: 1 / -1;"
         />
-        <article
-          v-for="(item, index) in filteredDatasets"
-          :key="datasetEntryKey(item, index)"
+        <template v-for="entry in hubEntries" :key="entry.key">
+        <DatasetImportCard v-if="entry.kind === 'import'" :item="entry.card" @edit="openImportEdit" />
+        <article v-else v-for="item in entry.kind === 'dataset' ? [entry.dataset] : []"
           class="dataset-hub-card"
         >
           <div class="dataset-hub-card__head">
@@ -250,6 +264,7 @@
             />
           </footer>
         </article>
+        </template>
       </section>
 
       <v-card variant="outlined" class="datasets-table-card" :class="{ 'datasets-table-card--desktop-hidden': viewMode === 'cards' }">
@@ -269,6 +284,11 @@
           :class="['custom-datasets-table', 'sm-list-table', { 'custom-datasets-table--compact': compactDesktop }]"
           :style="{ '--dataset-actions-width': canWrite ? '184px' : '128px' }"
         >
+        <template #body.prepend>
+          <tr v-for="card in filteredImportCards" :key="card.id">
+            <td :colspan="headers.length"><DatasetImportCard :item="card" compact @edit="openImportEdit" /></td>
+          </tr>
+        </template>
         <template #loading>
           <PluginStateView state="loading" skeleton-variant="table-rows" :skeleton-rows="5" :columns="headers.length + 1" />
         </template>
@@ -386,6 +406,7 @@
 
         <section class="training-datasets__mobile-list d-md-none" aria-live="polite">
         <v-progress-linear v-if="loading" indeterminate color="primary" class="mb-3" />
+        <DatasetImportCard v-for="card in filteredImportCards" :key="card.id" :item="card" @edit="openImportEdit" />
         <v-card
           v-for="(item, index) in filteredDatasets"
           :key="datasetEntryKey(item, index)"
@@ -459,7 +480,7 @@
       <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetList.empty.noMatchText', '尝试更换关键词重新搜索') }}</p>
     </div>
 
-    <div v-else-if="!loadError" class="training-datasets__empty mt-4">
+    <div v-else-if="!loadError && !hasActiveImports" class="training-datasets__empty mt-4">
       <v-icon icon="mdi-database-outline" size="48" color="medium-emphasis" />
       <h3 class="text-h6 mt-2">{{ t('training_core.datasetList.empty.noDataTitle', '还没有数据集') }}</h3>
       <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetList.empty.noDataText', '数据集承载训练所需的数据，可以通过 SFTP / Git / Web 上传') }}</p>
@@ -479,14 +500,19 @@
     <DatasetImportDialog
       v-if="canWrite"
       v-model="importDialog"
+      :edit-seed="importEditSeed"
       :project-id="projectId"
       @imported="onImported"
     />
 
     <DatasetImportJobsPanel
-      v-if="projectId"
+      v-if="projectId && props.active"
+      :key="projectId"
       ref="importJobs"
-      class="mt-6"
+      cards-only
+      :submitted-job-id="submittedRuns.hf || submittedRuns.modelscope"
+      @import-cards="(cards, pid) => setImportCards('host', cards, pid)"
+      @completed="load"
       :project-id="projectId"
       :can-write="canWrite"
     />
@@ -494,7 +520,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { readComponentMeta, type DatasetImportCardItem, type DatasetImportEditSeed, type PluginComponentLoaderHost } from './utils/importComponents.ts'
+import { inject, shallowRef, type Component, ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { PluginStateView } from '@tenon/plugin-ui'
 import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
@@ -508,6 +535,7 @@ import { useDatasetExpansion } from './composables/useDatasetExpansion.ts'
 import { useDatasetIndexRefresh } from './composables/useDatasetIndexRefresh.ts'
 import DatasetUploadDialog from './components/DatasetUploadDialog.vue'
 import DatasetImportDialog from './components/DatasetImportDialog.vue'
+import DatasetImportCard from './components/DatasetImportCard.vue'
 import DatasetImportJobsPanel from './components/DatasetImportJobsPanel.vue'
 import DatasetRowActions from './components/DatasetRowActions.vue'
 import { trainingRouteParam } from './utils/routeParams.ts'
@@ -564,6 +592,64 @@ interface UploadState {
 }
 const uploadDialog = ref<UploadState>({ show: false, mode: 'create', dataset: null })
 const importDialog = ref(false)
+const importEditSeed = shallowRef<DatasetImportEditSeed | null>(null)
+function openImport() { importEditSeed.value = null; importDialog.value = true }
+function openImportEdit(seed: DatasetImportEditSeed) { importEditSeed.value = seed; importDialog.value = true }
+
+const importHost = inject<PluginComponentLoaderHost | null>('pluginFrontendHost', null)
+const progressSources = shallowRef<{ provider: string; component: Component }[]>([])
+const submittedRuns = ref<Record<string, string>>(
+  typeof route.query.importProvider === 'string' && typeof route.query.importRunId === 'string'
+    ? { [route.query.importProvider]: route.query.importRunId } : {},
+)
+const importCardsBySource = shallowRef<Record<string, DatasetImportCardItem[]>>({})
+const settledImportIds = ref(new Set<string>())
+const importPositions = ref<Record<string, number>>({})
+const completedDatasetPositions = ref<Record<string, number>>({})
+watch(sortBy, () => { importPositions.value = {}; completedDatasetPositions.value = {} })
+
+function setImportCards(source: string, cards: DatasetImportCardItem[], pid: string) {
+  if (pid !== projectId.value || !props.active) return
+  for (const card of cards) {
+    if (card.status !== 'completed') {
+      settledImportIds.value.delete(card.id)
+      if (!(card.id in importPositions.value)) importPositions.value[card.id] = timestampFor({ updated_at: card.updatedAt })
+    }
+  }
+  importCardsBySource.value = { ...importCardsBySource.value, [source]: cards }
+}
+const visibleImportCards = computed(() => Object.values(importCardsBySource.value).flat().filter(card => {
+  return card.status !== 'completed' || (!settledImportIds.value.has(card.id) && !datasets.value.some(dataset => card.versionId && dataset.latest_version_id === card.versionId))
+}))
+const filteredImportCards = computed(() => {
+  const q = (searchQuery.value ?? '').trim().toLowerCase()
+  if (statusFilter.value !== 'all' || governanceFilter.value !== 'all') return []
+  return visibleImportCards.value.filter(card =>
+    (!q || [card.name, card.provider, card.version].some(value => value.toLowerCase().includes(q)))
+    && isWithinRecentWindow({ updated_at: card.updatedAt }, recentFilter.value))
+})
+const importActivity = ref<Record<string, boolean>>({})
+const hasActiveImports = computed(() => Object.values(importActivity.value).some(Boolean))
+
+function setActivity(provider: string, active: boolean) {
+  importActivity.value[provider] = active === true
+}
+
+async function loadProgressSources() {
+  if (!importHost?.listComponents || !importHost.loadComponent) return
+  const pages = await importHost.listComponents('page').catch(() => null)
+  if (!Array.isArray(pages)) return
+  const sources: typeof progressSources.value = []
+  for (const page of pages) {
+    const meta = readComponentMeta(page)
+    const provider = meta?.props?.external_import_progress
+    if (!meta || typeof provider !== 'string' || !provider || sources.some(item => item.provider === provider)) continue
+    if (typeof meta.required_permission === 'string' && meta.required_permission && !hasPermission(meta.required_permission)) continue
+    const component = await importHost.loadComponent(meta.plugin_id!, meta.entry_file!, meta).catch(() => null)
+    if (component) sources.push({ provider, component })
+  }
+  progressSources.value = sources
+}
 const importJobs = ref<{ refresh: () => Promise<void> } | null>(null)
 
 const compactDesktop = ref(false)
@@ -636,6 +722,7 @@ const filteredDatasets = computed<DatasetListItem[]>(() => {
   const q = (searchQuery.value ?? '').trim().toLowerCase()
   const matched = datasets.value.filter(
     (item) => {
+      if (filteredImportCards.value.some(card => card.targetDatasetId === item.id || (!item.latest_version_id && card.datasetId === item.id))) return false
       const matchesSearch = !q || item.name.toLowerCase().includes(q)
       const matchesStatus = statusFilter.value === 'all'
         || (statusFilter.value === 'archived' ? item.archived : !item.archived)
@@ -656,6 +743,23 @@ const filteredDatasets = computed<DatasetListItem[]>(() => {
   })
 })
 
+type HubEntry = { kind: 'dataset'; key: string; dataset: DatasetListItem } | { kind: 'import'; key: string; card: DatasetImportCardItem }
+const hubEntries = computed<HubEntry[]>(() => {
+  const entries: HubEntry[] = [
+    ...filteredDatasets.value.map(dataset => ({ kind: 'dataset' as const, key: 'dataset:' + dataset.id, dataset })),
+    ...filteredImportCards.value.map(card => ({ kind: 'import' as const, key: 'import:' + card.id, card })),
+  ]
+  return entries.sort((a, b) => {
+    if (sortBy.value === 'name') return (a.kind === 'dataset' ? a.dataset.name : a.card.name).localeCompare(b.kind === 'dataset' ? b.dataset.name : b.card.name)
+    if (sortBy.value === 'updated_at') {
+      const position = (entry: HubEntry) => entry.kind === 'dataset'
+        ? completedDatasetPositions.value[entry.dataset.id] ?? timestampFor(entry.dataset)
+        : importPositions.value[entry.card.id] ?? timestampFor({ updated_at: entry.card.updatedAt })
+      return position(b) - position(a)
+    }
+    return Number(a.kind === 'import') - Number(b.kind === 'import')
+  })
+})
 /**
  * 表格每页条数。
  *
@@ -675,12 +779,12 @@ function clearFilters(): void {
   recentFilter.value = 'all'
 }
 
-function timestampFor(item: DatasetListItem): number {
+function timestampFor(item: Pick<DatasetListItem, 'updated_at' | 'created_at'>): number {
   const value = Date.parse(item.updated_at || item.created_at || '')
   return Number.isFinite(value) ? value : 0
 }
 
-function isWithinRecentWindow(item: DatasetListItem, filter: RecentFilter): boolean {
+function isWithinRecentWindow(item: Pick<DatasetListItem, 'updated_at' | 'created_at'>, filter: RecentFilter): boolean {
   if (filter === 'all') return true
   const updatedAt = timestampFor(item)
   if (!updatedAt) return false
@@ -731,6 +835,13 @@ async function load(): Promise<void> {
     const items = await loadDatasetList(apiCall, pid, () => requestSerial === listRequestSerial)
     if (requestSerial !== listRequestSerial) return
     datasets.value = items
+    for (const card of Object.values(importCardsBySource.value).flat()) {
+      if (card.status === 'completed') {
+        const dataset = items.find(item => (card.datasetId && item.id === card.datasetId) || (card.versionId && item.latest_version_id === card.versionId))
+        if (dataset && card.id in importPositions.value) completedDatasetPositions.value[dataset.id] = importPositions.value[card.id]
+        settledImportIds.value.add(card.id)
+      }
+    }
     indexRefreshFailed.value = false
   } catch (err: unknown) {
     if (requestSerial !== listRequestSerial) return
@@ -820,7 +931,7 @@ function onImported(result: {
   // 导入是异步排队：此处只表示任务已受理，下载尚未开始。用「完成」会误导
   // 用户以为已有数据可用，真失败时也不会再被告知。
   if (result.run_id) {
-    // 插件贡献的外部来源：由该来源自己跟踪进度，列表与任务面板按需刷新。
+    if (result.provider) submittedRuns.value[result.provider] = result.run_id
     showSuccess(t(
       'training_core.datasetList.messages.externalImportStarted',
       '导入任务已提交，完成后会出现在列表中',
@@ -856,9 +967,26 @@ function observeTablePanel(): void {
   syncCompactDesktop()
 }
 
-watch(() => props.active, active => { if (!active) uploadDialog.value.show = false })
+watch(() => props.active, active => { if (!active) { uploadDialog.value.show = false; importDialog.value = false } })
+
+watch([projectId, () => props.active], ([pid, active], [previous]) => {
+  importActivity.value = {}
+  importCardsBySource.value = {}
+  settledImportIds.value.clear()
+  importPositions.value = {}
+  completedDatasetPositions.value = {}
+  if (pid !== previous) {
+    submittedRuns.value = {}
+    importDialog.value = false
+    importEditSeed.value = null
+    datasets.value = []
+    ++listRequestSerial
+  }
+  if (active && pid === previous) void load()
+})
 
 onMounted(() => {
+  void loadProgressSources()
   void nextTick(observeTablePanel)
   void load()
 })
@@ -932,21 +1060,6 @@ watch(() => route.path, (n, o) => {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.training-datasets__count-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: rgba(var(--v-theme-surface-variant), 0.85);
-  color: rgba(var(--v-theme-on-surface), 0.72);
-  font-size: 11.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
 }
 
 .training-datasets__title {

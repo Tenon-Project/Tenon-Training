@@ -357,6 +357,17 @@ class WorkspaceLifecycleRepository:
         if _version(locked, "workspace admission") != version + 1:
             raise ValueError("workspace admission CAS 响应无效")
 
+    @staticmethod
+    def _check_private_slot(transaction, project_id, owner_user_id):
+        rows = transaction.repository("Workspace").list(DataQuery(page_size=500, filters=(
+            DataFilter("project_id", "eq", project_id),
+            DataFilter("owner_user_id", "eq", owner_user_id),
+            DataFilter("deleted_at", "is_null", True),
+            DataFilter("state", "in", (*_RUNNING_SLOT_STATES, "provisioning")),
+        )))
+        if any(row.fields["resource_class"] == "private-editor-default" for row in _records(rows, maximum=500)):
+            raise ValueError("private editor already active")
+
     def create(
         self,
         values: Mapping[str, object],
@@ -469,6 +480,7 @@ class WorkspaceLifecycleRepository:
 
             self._lock_admission(transaction, owner_user_id)
             if values.get("resource_class") == "private-editor-default":
+                self._check_private_slot(transaction, values["project_id"], owner_user_id)
                 # 私有编辑器单例重建：同 (project, owner, name) 的已删除墓碑仍占用
                 # (project_id, name) 唯一槽位，会阻断同名重建。在持有准入锁的同一
                 # 事务内先丢弃墓碑残留，释放槽位（幂等键已按代际区分，不会误伤
@@ -882,6 +894,8 @@ class WorkspaceLifecycleRepository:
                 ):
                     raise ValueError("workspace storage limit exceeded")
                 self._lock_admission(transaction, owner_user_id)
+                if fields.get("resource_class") == "private-editor-default":
+                    self._check_private_slot(transaction, project_id, owner_user_id)
                 active = workspaces.count(DataQuery(filters=(
                     DataFilter("owner_user_id", "eq", owner_user_id),
                     DataFilter("deleted_at", "is_null", True),

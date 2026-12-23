@@ -86,6 +86,7 @@ describe('TrainingJobSubmit submission intent', () => {
     await flushPromises()
     expect(post).toHaveBeenCalledTimes(1)
     const first = post.mock.calls[0][1]
+    expect(first.entrypoint).toBe('python train.py')
     expect(first.idempotency_key).toMatch(/^ui-job-[0-9a-f-]{36}$/)
     expect(first).not.toHaveProperty('code_snapshot_id')
     wrapper.unmount()

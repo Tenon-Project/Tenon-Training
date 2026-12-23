@@ -4,6 +4,8 @@ import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 
+from src.plugin_sdk.cache_namespace import CacheKey
+
 from ..repositories import WorkspaceTrafficUsageRepository
 
 
@@ -126,6 +128,33 @@ def parse_traffic_usage_event(value: object) -> dict[str, object]:
         )
     event["payload"] = payload
     return event
+
+
+def claim_traffic_warning(cache, event, *, now_ms: int):
+    payload = event["payload"]
+    ended = payload["window_ended_at_ms"]
+    if not -60_000 <= now_ms - ended < 600_000:
+        return None
+
+    def key(slot):
+        return CacheKey({"workspace_id": event["workspace_id"], "slot": slot})
+
+    if payload["rate_limit_events"] or payload["http_429_count"]:
+        kind = "traffic_limited"
+    else:
+        kind = "connection_unstable"
+        minute = ended // 60_000
+        prefix = event["lease_id"] + ":"
+        cache.add(key=key(prefix + str(minute)), value=ended, ttl_seconds=300)
+        previous = [cache.get(key=key(prefix + str(minute - offset))) for offset in (1, 2, 3)]
+        if not all(isinstance(value, int) and not isinstance(value, bool) for value in previous):
+            return None
+        if ended - previous[-1] < 180_000:
+            return None
+    cooldown = key(kind)
+    if not cache.add(key=cooldown, value=event["nonce"], ttl_seconds=600):
+        return None
+    return kind, cooldown
 
 
 class WorkspaceTrafficUsageService:

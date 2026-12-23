@@ -320,3 +320,53 @@ async def test_gateway_proxy_accounts_for_upstream_503_and_aborted_upload(tmp_pa
     assert payload["http_503_count"] == 1
     assert payload["abnormal_disconnects"] == 1
     assert payload["aborted_uploads"] == 1
+
+
+@pytest.mark.asyncio
+async def test_gateway_static_http_burst_does_not_exhaust_websocket_admission(tmp_path):
+    from dataclasses import replace
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
+    from .test_gateway_proxy import (
+        StaticResolver, exchange_cookie, gateway_fixture, proxy_policy,
+        running_app, workspace_headers,
+    )
+
+    async def static(_request):
+        return web.Response(body=b"ok")
+
+    async def ws_echo(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        async for _ in socket:
+            pass
+        return socket
+
+    upstream = web.Application()
+    upstream.router.add_get("/ws", ws_echo)
+    upstream.router.add_get("/asset", static)
+    signing_key = MLDSA87PrivateKey.generate()
+    async with AsyncExitStack() as stack:
+        upstream_url = await stack.enter_async_context(running_app(upstream))
+        base = proxy_policy()
+        policy = replace(base, data=replace(base.data, new_connections=60, http_requests=65))
+        gateway_url = await stack.enter_async_context(running_app(gateway_fixture(
+            tmp_path / "gateway.sqlite3", signing_key=signing_key,
+            resolver=StaticResolver(upstream_url), policy=policy,
+        )))
+        client = await stack.enter_async_context(aiohttp.ClientSession())
+        cookie = await exchange_cookie(client, gateway_url, signing_key)
+        for _ in range(65):
+            async with client.get(f"{gateway_url}/asset", headers=workspace_headers(cookie)) as response:
+                assert response.status == 200
+                assert await response.read() == b"ok"
+        async with client.get(f"{gateway_url}/asset", headers=workspace_headers(cookie)) as response:
+            assert response.status == 429
+            assert "http_request_rate_limit" in await response.text()
+        headers = workspace_headers(cookie, Origin="https://ws-123e4567e89b12d3a456426614174001.panel.example.com")
+        for _ in range(60):
+            async with client.ws_connect(f"{gateway_url}/ws", headers=headers) as ws:
+                assert not ws.closed
+            await asyncio.sleep(0)
+        with pytest.raises(aiohttp.WSServerHandshakeError) as rejected:
+            await client.ws_connect(f"{gateway_url}/ws", headers=headers)
+        assert rejected.value.status == 429

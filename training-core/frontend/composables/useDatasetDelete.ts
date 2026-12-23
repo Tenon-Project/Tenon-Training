@@ -39,7 +39,7 @@ export function useDatasetDelete(options: {
         trainingEndpoints.datasets.delete(item.id), approval.payload(item.id),
       ), { silent: true })
       if (!current()) return
-      if (!approval.completed(item.id, response)) return
+      if (!await approval.completed(item.id, response, current) || !current()) return
       showSuccess(t('training_core.datasetList.messages.deleted', '数据集已删除'))
       await options.reload()
     } catch {

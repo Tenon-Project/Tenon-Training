@@ -2,11 +2,54 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Training external tree import plugin API contracts",
   "operations": [
+    "training.dataset.external_tree_import.source",
     "training.dataset.external_tree_import.start",
     "training.dataset.external_tree_import.finalize",
     "training.dataset.external_tree_import.abort"
   ],
   "plugin_api": [
+    {
+      "name": "training.dataset.external_tree_import.source",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actor", "payload"],
+        "properties": {
+          "actor": { "$ref": "#/$defs/actor" },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["project_id", "dataset_id", "version_id", "source_uri"],
+            "properties": {
+              "project_id": { "$ref": "#/$defs/uuid" },
+              "dataset_id": { "$ref": "#/$defs/uuid" },
+              "version_id": { "$ref": "#/$defs/uuid" },
+              "branch_id": { "$ref": "#/$defs/uuid" },
+              "bootstrap_main": { "type": "boolean" },
+              "source_uri": { "type": "string", "maxLength": 500 }
+            }
+          }
+        }
+      },
+      "response_schema": {
+        "oneOf": [
+          { "type": "null" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["dataset_name", "archived", "version", "version_id", "dataset_id", "content_hash"],
+            "properties": {
+              "dataset_name": { "type": "string" },
+              "archived": { "type": "boolean" },
+              "version": { "type": "string" },
+              "version_id": { "$ref": "#/$defs/uuid" },
+              "dataset_id": { "$ref": "#/$defs/uuid" },
+              "content_hash": { "$ref": "#/$defs/sha256" }
+            }
+          }
+        ]
+      }
+    },
     {
       "name": "training.dataset.external_tree_import.start",
       "request_schema": {
@@ -79,7 +122,16 @@
         "caller_plugin_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" },
         "actor_user_id": { "type": "integer", "minimum": 1 },
         "source_uri": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "egress": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" }
+        "egress": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$" },
+        "target_dataset_id": { "$ref": "#/$defs/uuid" },
+        "target_branch_id": { "$ref": "#/$defs/uuid" },
+        "source_version_id": { "$ref": "#/$defs/uuid" },
+        "bootstrap_main": { "type": "boolean" }
+      },
+      "dependentRequired": {
+        "target_dataset_id": ["target_branch_id", "source_version_id"],
+        "target_branch_id": ["target_dataset_id", "source_version_id"],
+        "source_version_id": ["target_dataset_id", "target_branch_id"]
       }
     },
     "start_response": {

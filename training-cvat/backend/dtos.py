@@ -114,6 +114,13 @@ class CvatImportRunDTO:
     created_at: datetime
     updated_at: datetime
     completed_at: Optional[datetime]
+    dismissed: bool = False
+    card_cancelled: bool = False
+    superseded_by_id: Optional[str] = None
+    target_dataset_id: Optional[str] = None
+    target_branch_id: Optional[str] = None
+    source_version_id: Optional[str] = None
+    bootstrap_main: bool = False
 
 
 @dataclass(frozen=True)

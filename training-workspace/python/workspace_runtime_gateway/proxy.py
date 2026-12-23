@@ -915,7 +915,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
             stream_id=f"stream-{secrets.token_hex(16)}",
         )
         try:
-            admission = await self._admission.acquire(identity, plane="data")
+            admission = await self._admission.acquire(identity, plane="data", http_request=not websocket)
         except AdmissionRejected as exc:
             protocol = "websocket" if websocket else "http"
             self._metrics.connection_rejected(
@@ -941,7 +941,8 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
             return _json_error(
                 429,
                 exc.code,
-                "Workspace connection limit exceeded",
+                ("Workspace HTTP request rate exceeded" if exc.code == "http_request_rate_limit"
+                 else "Workspace connection limit exceeded"),
                 retry_after=exc.retry_after,
             )
         protocol = "websocket" if websocket else "http"

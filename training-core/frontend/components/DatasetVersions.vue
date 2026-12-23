@@ -100,6 +100,9 @@
             <td class="text-body-2 text-medium-emphasis">{{ v.created_by_name || emptyText }}</td>
             <td class="text-end">
               <div class="d-flex align-center justify-end ga-1">
+                <v-tooltip v-if="externalImportReference(v.source_uri)" :text="t('training_core.datasetDetail.importSource.title', '导入来源')" location="top">
+                  <template #activator="{ props: tipProps }"><v-btn v-bind="tipProps" icon size="small" variant="text" @click="originVersionId = v.id; originOpen = true"><v-icon>mdi-cloud-download-outline</v-icon></v-btn></template>
+                </v-tooltip>
                 <v-tooltip :text="t('training_core.datasetVersions.tooltips.browseFiles', '浏览文件')" location="top">
                   <template #activator="{ props }">
                     <v-btn v-bind="props" icon size="small" variant="text" color="primary" @click="browseVersion(v)">
@@ -120,6 +123,13 @@
         </tbody>
       </v-table>
     </section>
+    <v-dialog v-model="originOpen" max-width="560">
+      <v-card>
+        <v-card-title>{{ t('training_core.datasetDetail.importSource.title', '导入来源') }}</v-card-title>
+        <v-card-text><DatasetImportSourcePanel v-if="originOpen && originVersionId" :project-id="projectId" :dataset-id="dataset.id" :version-id="originVersionId" history /></v-card-text>
+        <v-card-actions><v-spacer /><v-btn variant="text" @click="originOpen=false">{{ t('training_core.common.actions.close', '关闭') }}</v-btn></v-card-actions>
+      </v-card>
+    </v-dialog>
 
   </div>
 </template>
@@ -131,6 +141,7 @@ import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { loadDatasetVersions } from '../composables/loadDatasetVersions.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
+import DatasetImportSourcePanel from './DatasetImportSourcePanel.vue'
 import { formatSize, formatTime } from '../composables/useFormatting.ts'
 
 interface DatasetVersionsDataset {
@@ -148,6 +159,7 @@ interface DatasetVersionItem {
   total_size_bytes?: number
   file_count?: number
   sample_count?: number | null
+  source_uri?: string
   content_hash?: string
   created_by_name?: string
   created_at?: string | null
@@ -169,6 +181,11 @@ interface ListResponse<TItem> {
   list?: TItem[]
 }
 
+function externalImportReference(value?: string) {
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(value || '')?.[1]?.toLowerCase()
+  return Boolean(scheme && !['s3-object', 'git-bundle', 'file', 'http', 'https'].includes(scheme))
+}
+
 const props = defineProps<{
   dataset: DatasetVersionsDataset
   projectId: string
@@ -178,6 +195,8 @@ const emit = defineEmits<{ (event: 'loaded', versions: DatasetVersionItem[]): vo
 const { apiCall, showSuccess } = useTrainingApi()
 const { t } = useTrainingI18n()
 const router = useRouter()
+const originOpen = ref(false)
+const originVersionId = ref('')
 
 const emptyText = t('training_core.common.empty', '-')
 const versions = ref<DatasetVersionItem[]>([])

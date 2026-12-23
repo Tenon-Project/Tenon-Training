@@ -211,7 +211,7 @@ describe('Training dataset frontend wiring', () => {
     expect(readPluginSource('components/DatasetResourcePreviewPanel.vue')).toContain(':size-bytes="file.size_bytes"')
     expect(source).toContain('XMLHttpRequest')
     expect(source).toContain('onBeforeUnmount(')
-    expect(source).toContain('defineExpose({ doDownload, openInNewWindow, copyPath, canAccessFile })')
+    expect(source).toContain('defineExpose({ doDownload, openInNewWindow, copyPath, canAccessFile, editableText, canEditText, textViewMode, setTextViewMode, copyTextContent, canCopyContent })')
     expect(source).not.toContain('fetch(url')
   })
 
@@ -311,7 +311,8 @@ describe('Training dataset frontend wiring', () => {
     expect(versions).toContain('border: 0 !important;')
 
     expect(branchesTags).toContain('refs-empty-wrap')
-    expect(filesBrowser).toContain('repo-files__empty-well')
+    expect(filesBrowser).toContain('repo-files__empty')
+    expect(filesBrowser).toContain('repo-files__tree-scroll')
 
     for (const panel of [schema, profile, quality, slices]) {
       expect(panel).toContain('border: 0 !important;')

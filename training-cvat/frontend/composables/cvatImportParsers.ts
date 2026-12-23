@@ -16,8 +16,8 @@ function optionalFieldsValid(value: Record<string, unknown>): boolean {
   const stringKeys = ['project_id', 'connection_id', 'format_name_snapshot', 'error_code', 'error_summary',
     'content_hash', 'data_entry_path', 'created_at', 'updated_at']
   return stringKeys.every(key => value[key] === undefined || typeof value[key] === 'string')
-    && ['dataset_version_id', 'completed_at'].every(key => value[key] === undefined || value[key] === null || typeof value[key] === 'string')
-    && (value.include_images === undefined || typeof value.include_images === 'boolean')
+    && ['dataset_id', 'dataset_version_id', 'superseded_by_id', 'completed_at'].every(key => value[key] === undefined || value[key] === null || typeof value[key] === 'string')
+    && ['include_images', 'dismissed', 'card_cancelled'].every(key => value[key] === undefined || typeof value[key] === 'boolean')
     && (value.validation_summary === undefined || isRecord(value.validation_summary))
 }
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { cvatProjectSettingsUrl } from '../composables/cvatProjectSettings.ts'
 import { computed } from 'vue'
 import type { CvatConnectionSummary } from '../cvatImportTypes.ts'
 import { useCvatI18n } from '../composables/useCvatI18n.ts'
@@ -26,7 +27,7 @@ const connectionId = defineModel<string>({ default: '' })
 const { t } = useCvatI18n()
 const selectedConnection = computed(() => props.connections.find(item => item.id === connectionId.value) || null)
 const connectionManagementUrl = computed(() =>
-  `/plugins/training-cvat/projects/${encodeURIComponent(props.projectId)}/connections`,
+  cvatProjectSettingsUrl(props.projectId),
 )
 </script>
 

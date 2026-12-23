@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from uuid import NAMESPACE_URL, uuid5
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -18,7 +19,7 @@ _LEASE_FIELDS = (
     "project_id", "dataset_name", "version", "caller_plugin_id", "actor_user_id",
     "source_uri", "status", "lease_token_hash", "expires_at", "dataset_version_id",
     "candidate_blob_hashes_json", "created_at", "updated_at", "row_version",
-    "idempotency_key",
+    "idempotency_key", "target_dataset_id", "target_branch_id", "source_version_id", "bootstrap_main",
 )
 _VERSION_FIELDS = (
     "dataset_id", "project_id", "version", "content_hash", "manifest_object_key",
@@ -55,6 +56,10 @@ class ExternalImportLeaseRecord:
     created_at: datetime
     updated_at: datetime
     version: int
+    target_dataset_id: str | None = None
+    target_branch_id: str | None = None
+    source_version_id: str | None = None
+    bootstrap_main: bool = False
 
     @classmethod
     def from_dto(cls, value) -> "ExternalImportLeaseRecord":
@@ -80,6 +85,10 @@ class ExternalImportLeaseRecord:
             candidate_blob_hashes=tuple(str(item) for item in hashes),
             created_at=_time(fields["created_at"], "created_at"),
             updated_at=_time(fields["updated_at"], "updated_at"), version=value.version,
+            target_dataset_id=str(fields["target_dataset_id"] or "") or None,
+            target_branch_id=str(fields["target_branch_id"] or "") or None,
+            source_version_id=str(fields["source_version_id"] or "") or None,
+            bootstrap_main=bool(fields["bootstrap_main"]),
         )
 
 
@@ -125,6 +134,10 @@ class ExternalTreeImportRepository:
             "status": "issuing", "lease_token_hash": placeholder_hash,
             "expires_at": expires_at, "dataset_version_id": None,
             "candidate_blob_hashes_json": [],
+            "target_dataset_id": request.target_dataset_id or None,
+            "target_branch_id": request.target_branch_id or None,
+            "source_version_id": request.source_version_id or None,
+            "bootstrap_main": request.bootstrap_main,
         }), idempotency_key=f"external-import-start:{placeholder_hash}", select=_LEASE_FIELDS)
         return ExternalImportLeaseRecord.from_dto(value)
 
@@ -159,6 +172,57 @@ class ExternalTreeImportRepository:
         )
         return None if value is None else version_dto(value)
 
+    @classmethod
+    def verified_source(cls, data, *, project_id, dataset_id, version_id, source_uri, caller_plugin_id):
+        dataset = data.repository("Dataset").get(key=RecordKey(dataset_id), select=("project_id", "name", "archived", "version"))
+        version = data.repository("DatasetVersion").get(key=RecordKey(version_id), select=_VERSION_FIELDS)
+        if not dataset or not version or str(dataset.fields["project_id"]) != project_id or str(version.fields["project_id"]) != project_id or str(version.fields["dataset_id"]) != dataset_id:
+            return None
+        if version.fields["source_uri"] != source_uri:
+            return None
+        lease = cls._find(data.repository("DatasetExternalImportLease"), (
+            DataFilter("dataset_version_id", "eq", version_id),
+            DataFilter("caller_plugin_id", "eq", caller_plugin_id),
+            DataFilter("status", "eq", "completed"),
+        ), _LEASE_FIELDS)
+        if not lease or str(lease.fields["project_id"]) != project_id or lease.fields["source_uri"] != source_uri:
+            return None
+        return dataset, version_dto(version)
+
+    @classmethod
+    def update_target(cls, data, *, project_id, dataset_id, branch_id, source_version_id, source_uri, caller_plugin_id, bootstrap_main=False):
+        info = cls.verified_source(data, project_id=project_id, dataset_id=dataset_id,
+            version_id=source_version_id, source_uri=source_uri, caller_plugin_id=caller_plugin_id)
+        if not info:
+            raise Conflict("数据集原始导入来源未核验或已变更")
+        dataset, source_version = info
+        if dataset.fields["archived"]:
+            raise Conflict("归档数据集不能更新")
+        if bootstrap_main:
+            if branch_id != str(uuid5(NAMESPACE_URL, f"training-core:dataset-main:{dataset_id}")):
+                raise Conflict("默认分支标识不匹配")
+            existing_branch = cls._find(data.repository("DatasetBranch"),
+                (DataFilter("dataset_id", "eq", dataset_id),), ("dataset_id",))
+            if existing_branch is not None:
+                raise Conflict("数据集已有分支，请刷新后选择更新目标")
+            recent = data.repository("DatasetVersion").list(DataQuery(
+                filters=(DataFilter("dataset_id", "eq", dataset_id),),
+                ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+                page_size=1, select=("dataset_id",)))
+            if not recent.records or str(recent.records[0].key.id) != source_version_id:
+                raise Conflict("来源版本不是最新版本，请刷新")
+            return dataset, None, source_version
+        branch = data.repository("DatasetBranch").get(key=RecordKey(branch_id),
+            select=("dataset_id", "head_version_id", "is_locked", "version"))
+        if not branch or str(branch.fields["dataset_id"]) != dataset_id:
+            raise NotFound("指定的数据集分支不存在")
+        if branch.fields["is_locked"]:
+            raise Conflict("目标分支已锁定")
+        head = str(branch.fields["head_version_id"] or "")
+        if head and head != source_version_id:
+            raise Conflict("目标分支的最新版本已变化，请刷新后更新")
+        return dataset, branch, source_version
+
     def finalize(
         self, lease: ExternalImportLeaseRecord, *, entries: tuple[ExternalTreeImportEntry, ...],
         content_hash: str, manifest_object_key: str, total_size_bytes: int,
@@ -179,25 +243,52 @@ class ExternalTreeImportRepository:
                 raise Conflict(f"lease 状态不允许 finalize: {current.status}")
 
             datasets = transaction.repository("Dataset")
-            dataset = self._find(datasets, (
-                DataFilter("project_id", "eq", current.project_id),
-                DataFilter("name", "eq", current.dataset_name),
-            ), ("project_id", "name", "archived", "version", "idempotency_key"))
-            if dataset is None:
-                dataset = datasets.create(CreateRecord({
-                    "project_id": current.project_id, "name": current.dataset_name,
-                    "archived": False,
-                }), idempotency_key=(
-                    "external-dataset:" + hashlib.sha256(
-                        f"{current.project_id}:{current.dataset_name}".encode(),
-                    ).hexdigest()
-                ), select=("project_id", "name", "archived", "version", "idempotency_key"))
+            branch = None
+            if current.target_dataset_id:
+                dataset, branch, _ = self.update_target(transaction, project_id=current.project_id,
+                    dataset_id=current.target_dataset_id, branch_id=current.target_branch_id,
+                    source_version_id=current.source_version_id, source_uri=current.source_uri,
+                    caller_plugin_id=current.caller_plugin_id, bootstrap_main=current.bootstrap_main)
+                if current.bootstrap_main:
+                    # Serialize with the ordinary branch-creation path, which also CASes Dataset.
+                    datasets.update(dataset.key, UpdateRecord({"archived": False}),
+                        expected_version=dataset.version, select=("project_id", "name", "archived", "version"))
+                    dataset, branch, _ = self.update_target(transaction, project_id=current.project_id,
+                        dataset_id=current.target_dataset_id, branch_id=current.target_branch_id,
+                        source_version_id=current.source_version_id, source_uri=current.source_uri,
+                        caller_plugin_id=current.caller_plugin_id, bootstrap_main=True)
+            else:
+                dataset = self._find(datasets, (
+                    DataFilter("project_id", "eq", current.project_id),
+                    DataFilter("name", "eq", current.dataset_name),
+                ), ("project_id", "name", "archived", "version", "idempotency_key"))
+                if dataset is not None:
+                    if dataset.fields["archived"]:
+                        raise Conflict("归档数据集不能导入")
+                    source = self._find(transaction.repository("DatasetVersion"), (
+                        DataFilter("dataset_id", "eq", str(dataset.key.id)),
+                        DataFilter("source_uri", "eq", current.source_uri),
+                    ), _VERSION_FIELDS)
+                    if not source or not self.verified_source(transaction, project_id=current.project_id,
+                        dataset_id=str(dataset.key.id), version_id=str(source.key.id),
+                        source_uri=current.source_uri, caller_plugin_id=current.caller_plugin_id):
+                        raise Conflict("同名数据集已存在，请更改名称或从数据集详情更新")
+                else:
+                    dataset = datasets.create(CreateRecord({
+                        "project_id": current.project_id, "name": current.dataset_name, "archived": False,
+                    }), idempotency_key=("external-dataset:" + hashlib.sha256(
+                        f"{current.project_id}:{current.dataset_name}".encode()).hexdigest()),
+                        select=("project_id", "name", "archived", "version", "idempotency_key"))
+                    if not dataset.created:
+                        raise Conflict("同名数据集已存在，请从数据集详情更新")
 
             versions = transaction.repository("DatasetVersion")
             existing = self._find(versions, (
                 DataFilter("dataset_id", "eq", str(dataset.key.id)),
                 DataFilter("content_hash", "eq", content_hash),
             ), _VERSION_FIELDS)
+            if existing is not None and current.target_dataset_id:
+                raise Conflict("源数据暂无变化，未创建新版本", code="training.dataset_content_exists")
             if existing is None:
                 conflict = self._find(versions, (
                     DataFilter("dataset_id", "eq", str(dataset.key.id)),
@@ -205,14 +296,30 @@ class ExternalTreeImportRepository:
                 ), _VERSION_FIELDS)
                 if conflict is not None:
                     raise Conflict("Dataset 版本号已存在且内容不同")
+                if current.bootstrap_main:
+                    branch = transaction.repository("DatasetBranch").create(CreateRecord({
+                        "dataset_id": current.target_dataset_id, "name": "main",
+                        "parent_version_id": current.source_version_id, "head_version_id": current.source_version_id,
+                        "is_locked": False, "created_by_id": actor_user_id,
+                    }), key=RecordKey(current.target_branch_id),
+                        idempotency_key=f"external-main-branch:{current.target_dataset_id}",
+                        select=("dataset_id", "head_version_id", "is_locked", "version"))
+                    if not branch.created:
+                        raise Conflict("默认分支已存在，请刷新后重试")
                 value = versions.create(CreateRecord({
                     "dataset_id": str(dataset.key.id), "project_id": current.project_id,
                     "version": current.version_name, "content_hash": content_hash,
                     "manifest_object_key": manifest_object_key,
                     "total_size_bytes": total_size_bytes, "source_uri": current.source_uri,
-                    "branch_id": "", "parent_version_id": "", "created_by_id": actor_user_id,
+                    "branch_id": current.target_branch_id or "", "parent_version_id": str(branch.fields["head_version_id"] or "") if branch else "", "created_by_id": actor_user_id,
                 }), idempotency_key=f"external-version:{current.id}", select=_VERSION_FIELDS)
                 version = version_dto(value)
+                if not value.created:
+                    raise Conflict("Dataset 版本号已存在，未创建新版本")
+                if branch is not None:
+                    transaction.repository("DatasetBranch").update(branch.key,
+                        UpdateRecord({"head_version_id": version.id}), expected_version=branch.version,
+                        select=("dataset_id", "head_version_id", "is_locked", "version"))
                 files = transaction.repository("DatasetFile")
                 blobs = transaction.repository("DatasetBlobReference")
                 for entry in entries:

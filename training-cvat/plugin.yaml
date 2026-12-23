@@ -39,6 +39,13 @@ permissions:
   effect:
     zh-CN: 页面仅位于 training-cvat 插件路由下
     en: Pages stay under training-cvat plugin routes
+- permission: frontend.widget
+  purpose:
+    zh-CN: 在训练项目设置和数据集详情注册 CVAT 连接与导入来源组件
+    en: Register CVAT connection and import source widgets in training project settings and dataset details
+  effect:
+    zh-CN: 仅展示当前项目且最终用户有相应读取权限的连接与导入来源，不增加访问权限
+    en: Shows connections and import provenance in the current project subject to the final user's existing read permissions
 - permission: network.access
   purpose:
     zh-CN: 访问用户配置的 CVAT API
@@ -97,6 +104,13 @@ permissions:
   effect:
     zh-CN: 仅读取调用用户有权访问的项目摘要
     en: Reads only project summaries visible to the calling user
+- permission: plugin.api:training-core.training.dataset.external_tree_import.source
+  purpose:
+    zh-CN: 核验 CVAT 数据集版本来源
+    en: Verify CVAT imported dataset version provenance
+  effect:
+    zh-CN: 仅返回当前用户项目已核验的 CVAT 导入版本信息
+    en: Returns verified CVAT import version information in the current user's project
 - permission: plugin.api:training-core.training.dataset.external_tree_import.start
   purpose:
     zh-CN: 申请外部数据树导入 lease
@@ -141,6 +155,13 @@ permissions:
   effect:
     zh-CN: 仅发布 training.cvat.* 事件
     en: Publishes only training.cvat.* events
+- permission: notification.send
+  purpose:
+    zh-CN: 向 CVAT 导入发起人发送终态站内通知
+    en: Send CVAT import outcome notifications to the initiating user
+  effect:
+    zh-CN: 仅通知持久化导入记录中的发起人，不向其他项目成员群发
+    en: Notifies only the persisted import initiator, not other project members
 - permission: audit.define
   purpose:
     zh-CN: 声明 CVAT 审计动作
@@ -179,6 +200,40 @@ network:
     purpose:
       zh-CN: 访问用户配置的内网或公网 CVAT
       en: Access user-configured private or public CVAT instances
+message_categories:
+- id: import
+  label: CVAT 数据集导入
+  description: CVAT 数据集导入结果
+  icon: mdi-database-import-outline
+  color: info
+  order: 130
+message_templates:
+- key: import_completed
+  name: CVAT 导入成功
+  category: import
+  level: success
+  title_template: CVAT 数据集导入成功
+  content_template: "数据集 {dataset_name} 的 {version} 版本已成功导入。"
+  link_label_template: 查看数据集
+  variables:
+  - name: dataset_name
+    required: true
+  - name: version
+    required: true
+- key: import_failed
+  name: CVAT 导入失败
+  category: import
+  level: error
+  title_template: CVAT 数据集导入失败
+  content_template: "数据集 {dataset_name} 的 {version} 版本导入失败：{error_summary}"
+  link_label_template: 查看原因并重试
+  variables:
+  - name: dataset_name
+    required: true
+  - name: version
+    required: true
+  - name: error_summary
+    required: true
 permission_items:
 - permission: connection.read
   translate: 查看 CVAT 连接
@@ -462,10 +517,34 @@ database_models:
       type: bool
       default: false
       index: true
+    dismissed:
+      type: bool
+      default: false
+      retain_db_default: true
+    card_cancelled:
+      type: bool
+      default: false
+      retain_db_default: true
+    superseded_by_id:
+      type: uuid
+      'null': true
     dataset_id:
       type: uuid
       'null': true
       index: true
+    bootstrap_main:
+      type: bool
+      default: false
+      retain_db_default: true
+    target_dataset_id:
+      type: uuid
+      'null': true
+    target_branch_id:
+      type: uuid
+      'null': true
+    source_version_id:
+      type: uuid
+      'null': true
     dataset_version_id:
       type: uuid
       'null': true
@@ -553,8 +632,15 @@ database_models:
     - progress_changed_at
     - poll_count
     - cancel_requested
+    - dismissed
+    - card_cancelled
+    - superseded_by_id
     - dataset_id
     - dataset_version_id
+    - bootstrap_main
+    - target_dataset_id
+    - target_branch_id
+    - source_version_id
     - consumption_profile_id
     - content_hash
     - data_entry_path
@@ -585,8 +671,15 @@ database_models:
     - progress_changed_at
     - poll_count
     - cancel_requested
+    - dismissed
+    - card_cancelled
+    - superseded_by_id
     - dataset_id
     - dataset_version_id
+    - bootstrap_main
+    - target_dataset_id
+    - target_branch_id
+    - source_version_id
     - consumption_profile_id
     - content_hash
     - data_entry_path
@@ -597,6 +690,14 @@ database_models:
     - completed_at
     filters:
       project_id:
+      - eq
+      dataset_id:
+      - eq
+      dataset_version_id:
+      - eq
+      target_dataset_id:
+      - eq
+      target_branch_id:
       - eq
       connection_id:
       - eq

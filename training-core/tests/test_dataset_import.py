@@ -12,6 +12,7 @@ from backend.dtos import ActorContext
 from backend.exceptions import NotFound, UpstreamUnavailable, ValidationError
 from backend.services import dataset as dataset_service
 from backend.services import dataset_import
+from backend.services.dataset_file_edit import edit_dataset_file
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -147,6 +148,7 @@ def _declared_plugin(monkeypatch):
         已绑定的测试插件。
     """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
+    monkeypatch.setattr(plugin, 'get_setting', lambda key, default=None: default, raising=False)
     monkeypatch.setattr(dataset_service, '_get_plugin', lambda: plugin, raising=False)
     return plugin
 
@@ -770,3 +772,315 @@ def test_cancel_after_successful_download_does_not_commit(monkeypatch, project):
     assert PluginModelRegistry.get('training-core', 'Dataset').objects.count() == 0
     assert PluginModelRegistry.get('training-core', 'DatasetVersion').objects.count() == 0
     assert stub.objects == {}
+
+
+def test_import_target_persists_across_reload_and_resubmit(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    dataset_import.start_import(
+        _actor(), project_id=str(project.id), provider='hf', repo_id='org/remote',
+        revision='main', dataset_name='local-target', version_label='v-custom',
+    )
+    job = dataset_import.list_imports(_actor(), project_id=str(project.id))['list'][0]
+    assert (job['dataset_name'], job['version_label']) == ('local-target', 'v-custom')
+    dataset_import.cancel_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    dataset_import.resubmit_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    assert stub.enqueued[-1]['payload']['dataset_name'] == 'local-target'
+    assert stub.enqueued[-1]['payload']['version_label'] == 'v-custom'
+
+
+def test_cancel_before_dismiss_and_preserve_failed_result(monkeypatch, project):
+    Conflict = dataset_import.Conflict
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    dataset_import.start_import(_actor(), project_id=str(project.id), provider='hf',
+                                repo_id='org/demo', dataset_name='close-test', version_label='v2')
+    job = dataset_import.list_imports(_actor(), project_id=str(project.id))['list'][0]
+    with pytest.raises(Conflict):
+        dataset_import.dismiss_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    with pytest.raises(Conflict):
+        dataset_import.assert_import_modifiable(_actor(), project_id=str(project.id), job_id=job['id'])
+    cancelled = dataset_import.cancel_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    assert cancelled['state'] == 'cancelled'
+    dataset_import.assert_import_modifiable(_actor(), project_id=str(project.id), job_id=job['id'])
+    dismissed = dataset_import.dismiss_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    assert dismissed['dismissed'] and dismissed['dataset_name'] == 'close-test' and dismissed['version_label'] == 'v2'
+    again = dataset_import.resubmit_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    assert again['state'] == 'queued' and not again['dismissed']
+    from src.apps.plugin.core.database import PluginModelRegistry
+    model = PluginModelRegistry.get('training-core', 'DatasetImportJob')
+    model.objects.filter(id=job['id']).update(state='failed', error_message='original failure')
+    with pytest.raises(Conflict):
+        dataset_import.dismiss_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    closed = dataset_import.cancel_import(_actor(), project_id=str(project.id), job_id=job['id'])
+    assert closed['state'] == 'failed' and closed['card_cancelled'] and closed['error_message'] == 'original failure'
+    assert dataset_import.dismiss_import(_actor(), project_id=str(project.id), job_id=job['id'])['dismissed']
+
+
+def test_modify_import_keeps_original_until_new_job_is_accepted(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'1'}])
+    actor = _actor()
+    pid = str(project.id)
+    dataset_import.start_import(actor, project_id=pid, provider='hf', repo_id='org/demo', dataset_name='old', version_label='v1')
+    original = dataset_import.list_imports(actor, project_id=pid)['list'][0]
+    dataset_import.cancel_import(actor, project_id=pid, job_id=original['id'])
+    with pytest.raises(dataset_import.ValidationError):
+        dataset_import.modify_import(actor, project_id=pid, job_id=original['id'], provider='modelscope', repo_id='org/demo', dataset_name='new', version_label='v2')
+    assert not dataset_import.list_imports(actor, project_id=pid)['list'][0]['superseded_by_id']
+    result = dataset_import.modify_import(actor, project_id=pid, job_id=original['id'], provider='hf', repo_id='org/demo', dataset_name='new', version_label='v2')
+    new_id = result['job']['id']
+    rows = {row['id']: row for row in dataset_import.list_imports(actor, project_id=pid)['list']}
+    assert rows[original['id']]['superseded_by_id'] == new_id
+    assert rows[original['id']]['state'] == 'cancelled' and not rows[original['id']]['dismissed']
+    assert rows[new_id]['dataset_name'] == 'new'
+    result2 = dataset_import.modify_import(actor, project_id=pid, job_id=original['id'], provider='hf', repo_id='org/demo', dataset_name='new', version_label='v2')
+    assert (result2.get('job') or result2)['id'] == new_id
+
+
+def test_verified_source_update_adds_version_to_target_branch(monkeypatch, project):
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    actor = _actor()
+    pid = str(project.id)
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'first'}])
+    first = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='linked')
+    dataset_id, version_id = first['dataset_id'], first['version_id']
+    source = dataset_import.get_import_source(actor, project_id=pid, dataset_id=dataset_id, version_id=version_id)
+    assert source['provider'] == 'hf' and source['source_url'] == 'https://huggingface.co/datasets/org/demo'
+    assert source['run_id'] == first['job']['id']
+    assert first['job']['dataset_version_id'] == version_id
+    branch = dataset_import.dataset_service.create_branch(actor, dataset_id, 'main', parent_version_id=version_id)
+
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'changed'}])
+    with pytest.raises(dataset_import.ValidationError):
+        dataset_import.update_import(actor, project_id=pid, dataset_id=dataset_id, version_id=version_id,
+                                     branch_id=branch['id'], provider='hf', repo_id='org/unrelated')
+    update = dataset_import.update_import(actor, project_id=pid, dataset_id=dataset_id, version_id=version_id,
+                                         branch_id=branch['id'], provider='hf', repo_id='org/demo',
+                                         revision='main', version_label='updated')
+    assert update['job']['target_dataset_id'] == dataset_id
+    assert update['job']['target_branch_id'] == branch['id']
+    latest = dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert latest['dataset_id'] == dataset_id and latest['version_id'] != version_id
+    version_model = PluginModelRegistry.get('training-core', 'DatasetVersion')
+    new_version = version_model.objects.get(pk=latest['version_id'])
+    assert str(new_version.branch_id) == branch['id']
+    assert str(new_version.parent_version_id) == version_id
+    assert version_model.objects.filter(dataset_id=dataset_id).count() == 2
+    assert PluginModelRegistry.get('training-core', 'Dataset').objects.count() == 1
+    old_source = dataset_import.get_import_source(actor, project_id=pid, dataset_id=dataset_id, version_id=version_id)
+    assert old_source['run_id'] == first['job']['id']
+    assert old_source['can_update'] is False
+
+    unchanged = dataset_import.update_import(actor, project_id=pid, dataset_id=dataset_id, version_id=latest['version_id'],
+                                            branch_id=branch['id'], provider='hf', repo_id='org/demo',
+                                            version_label='different-label')
+    repeated = dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert repeated['result_status'] == 'no_change'
+    assert repeated['job']['dataset_version_id'] == ''
+    assert version_model.objects.filter(dataset_id=dataset_id).count() == 2
+
+
+def test_unrelated_manual_version_cannot_impersonate_import(monkeypatch, project):
+    from src.apps.plugin.core.database import PluginModelRegistry
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'first'}])
+    first = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='linked')
+    original = PluginModelRegistry.get('training-core', 'DatasetVersion').objects.get(pk=first['version_id'])
+    manual = dataset_import.dataset_service.create_dataset_version(
+        _actor(), dataset_id=first['dataset_id'], version='fake-origin',
+        content_hash='8'*64, source_uri=original.source_uri,
+    )
+    assert dataset_import.get_import_source(_actor(), project_id=str(project.id), dataset_id=first['dataset_id'], version_id=str(manual.id)) is None
+
+
+def test_legacy_origin_requires_manifest_session_and_completed_job(monkeypatch, project):
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'legacy'}])
+    first = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='legacy')
+    job_model = PluginModelRegistry.get('training-core', 'DatasetImportJob')
+    job_model.objects.filter(pk=first['job']['id']).update(dataset_version_id=None, result_status='')
+    monkeypatch.setattr(stub.ctx.object_storage, 'read', lambda key, max_bytes: stub.objects[key], raising=False)
+    source = dataset_import.get_import_source(_actor(), project_id=str(project.id),
+                                              dataset_id=first['dataset_id'], version_id=first['version_id'])
+    assert source['run_id'] == first['job']['id']
+    job_model.objects.filter(pk=first['job']['id']).update(state='failed')
+    assert dataset_import.get_import_source(_actor(), project_id=str(project.id),
+                                           dataset_id=first['dataset_id'], version_id=first['version_id']) is None
+
+
+def test_modelscope_explicit_update_preserves_target(monkeypatch, project):
+    pid = str(project.id)
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'old'}], provider='modelscope')
+    first = _start_and_run(stub, project_id=project.id, provider='modelscope', repo_id='org/demo',
+                           revision='master', dataset_name='modelscope-linked')
+    source = dataset_import.get_import_source(_actor(), project_id=pid,
+                                              dataset_id=first['dataset_id'], version_id=first['version_id'])
+    assert source['source_url'] == 'https://www.modelscope.cn/datasets/org/demo'
+    from src.apps.plugin.core.database import PluginModelRegistry
+    branch_model = PluginModelRegistry.get('training-core', 'DatasetBranch')
+    version_model = PluginModelRegistry.get('training-core', 'DatasetVersion')
+    assert branch_model.objects.filter(dataset_id=first['dataset_id']).count() == 0
+    dataset_import.update_import(_actor(), project_id=pid, dataset_id=first['dataset_id'],
+                                 version_id=first['version_id'], branch_id='', provider='modelscope',
+                                 repo_id='org/demo', revision='master', version_label='no-change')
+    unchanged = dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert unchanged['result_status'] == 'no_change'
+    assert branch_model.objects.filter(dataset_id=first['dataset_id']).count() == 0
+    assert version_model.objects.filter(dataset_id=first['dataset_id']).count() == 1
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'new'}], provider='modelscope')
+    dataset_import.update_import(_actor(), project_id=pid, dataset_id=first['dataset_id'],
+                                 version_id=first['version_id'], branch_id='', provider='modelscope',
+                                 repo_id='org/demo', revision='master', version_label='v2')
+    updated = dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert updated['dataset_id'] == first['dataset_id']
+    assert updated['version_id'] != first['version_id']
+    assert updated['job']['dataset_version_id'] == updated['version_id']
+    branch = PluginModelRegistry.get('training-core', 'DatasetBranch').objects.get(dataset_id=updated['dataset_id'])
+    assert branch.name == 'main'
+    assert str(branch.parent_version_id) == first['version_id'] and str(branch.head_version_id) == updated['version_id']
+    assert updated['job']['target_branch_id'] == str(branch.id)
+    assert dataset_import.get_import_source(_actor(), project_id=pid, dataset_id=updated['dataset_id'],
+                                            version_id=updated['version_id'])['provider'] == 'modelscope'
+
+
+def test_unresolved_tag_retains_requested_download_revision(monkeypatch, project):
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'tagged'}])
+    result = _start_and_run(stub, project_id=project.id, repo_id='org/demo',
+                            revision='release-v2', dataset_name='tagged')
+    assert '/resolve/release-v2/' in stub.transfer_calls[0]['sources'][0]['url']
+    source = dataset_import.get_import_source(_actor(), project_id=str(project.id), dataset_id=result['dataset_id'],
+                                              version_id=result['version_id'])
+    assert source['revision'] == 'release-v2'
+    assert source['resolved_revision'] == 'release-v2'
+
+
+def test_update_fails_when_target_branch_head_advanced(monkeypatch, project):
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    actor = _actor()
+    pid = str(project.id)
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'initial'}])
+    first = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='head-test')
+    dataset_id, version_id = first['dataset_id'], first['version_id']
+    branch = dataset_import.dataset_service.create_branch(actor, dataset_id, 'main', parent_version_id=version_id)
+    stub = _wire_plugin(monkeypatch, files=[{'path': 'a.csv', 'content': b'update'}])
+    queued = dataset_import.update_import(actor, project_id=pid, dataset_id=dataset_id, version_id=version_id,
+                                         branch_id=branch['id'], provider='hf', repo_id='org/demo',
+                                         version_label='queued-update')
+    advanced = dataset_import.dataset_service.create_dataset_version(
+        actor, dataset_id=dataset_id, version='manual-advanced', content_hash='c'*64, branch_id=branch['id'],
+    )
+    with pytest.raises(dataset_import.Conflict):
+        dataset_import.update_import(actor, project_id=pid, dataset_id=dataset_id, version_id=version_id,
+                                     branch_id=branch['id'], provider='hf', repo_id='org/demo',
+                                     version_label='another')
+    with pytest.raises(dataset_import.Conflict):
+        dataset_import.run_import_job(stub, stub.enqueued[-1]['payload'])
+    assert dataset_import._job(queued['job']['id'])['state'] == 'failed'
+    branch_model = PluginModelRegistry.get('training-core', 'DatasetBranch')
+    assert str(branch_model.objects.get(pk=branch['id']).head_version_id) == str(advanced.id)
+    version_model = PluginModelRegistry.get('training-core', 'DatasetVersion')
+    assert version_model.objects.filter(dataset_id=dataset_id).count() == 2
+
+
+def test_edit_dataset_file_appends_immutable_branch_version(monkeypatch, project):
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    original_files = [
+        {'path': 'data.yaml', 'content': b'path: old\n'},
+        {'path': 'images/frame.png', 'content': b'\x89PNG\x00binary'},
+        {'path': 'README.md', 'content': b'keep this\n'},
+    ]
+    stub = _wire_plugin(monkeypatch, files=original_files)
+    first = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='edit-safe')
+    models = {name: PluginModelRegistry.get('training-core', name) for name in ('DatasetVersion', 'DatasetBranch', 'DatasetFile', 'DatasetBlobReference')}
+    original = models['DatasetVersion'].objects.get(pk=first['version_id'])
+    dataset_service._consume_pending_directory_index(first['version_id'], original.manifest_object_key)
+    monkeypatch.setattr(dataset_service, '_resolve_storage_plugin', lambda: stub)
+    monkeypatch.setattr(stub.ctx.object_storage, 'read', lambda key, max_bytes: stub.objects[key], raising=False)
+    dataset_id, old_id = first['dataset_id'], first['version_id']
+    original_hashes = dict(models['DatasetFile'].objects.filter(version_id=old_id).values_list('path','blob_hash'))
+    assert len(original_hashes) == 3
+
+    edited = edit_dataset_file(_actor(), dataset_id=dataset_id, version_id=old_id, branch_id='',
+                               path='data.yaml', content='path: new\n', version='edited')
+    assert edited.id != old_id and edited.dataset_id == dataset_id
+    assert edited.parent_version_id == old_id
+    branch = models['DatasetBranch'].objects.get(dataset_id=dataset_id)
+    assert branch.name == 'main'
+    assert str(branch.head_version_id) == str(edited.id)
+    assert str(branch.parent_version_id) == old_id
+    assert models['DatasetVersion'].objects.filter(dataset_id=dataset_id).count() == 2
+    new_hashes = dict(models['DatasetFile'].objects.filter(version_id=edited.id).values_list('path','blob_hash'))
+    assert set(new_hashes) == set(original_hashes)
+    assert new_hashes['images/frame.png'] == original_hashes['images/frame.png']
+    assert new_hashes['README.md'] == original_hashes['README.md']
+    assert new_hashes['data.yaml'] != original_hashes['data.yaml']
+    assert dict(models['DatasetFile'].objects.filter(version_id=old_id).values_list('path','blob_hash')) == original_hashes
+    old_hash = original_hashes['data.yaml']
+    new_hash = new_hashes['data.yaml']
+    assert stub.objects[f'cas/{old_hash[:2]}/{old_hash}'] == b'path: old\n'
+    assert stub.objects[f'cas/{new_hash[:2]}/{new_hash}'] == b'path: new\n'
+    assert models['DatasetBlobReference'].objects.get(pk=new_hash).ref_count == 1
+    assert models['DatasetBlobReference'].objects.get(pk=original_hashes['README.md']).ref_count == 1
+
+    # Stale old HEAD, binary target, traversal, invalid UTF-8 / NUL content,
+    # cross-project membership and locked HEAD all reject without version mutation.
+    with pytest.raises(dataset_import.Conflict):
+        edit_dataset_file(_actor(), dataset_id=dataset_id, version_id=old_id, branch_id=str(branch.id),
+                          path='data.yaml', content='stale', version='stale')
+    for path, content in [('images/frame.png', 'binary edit'), ('../data.yaml','traversal'),
+                          ('data.yaml', 'invalid\x00'), ('data.yaml', 'x' * (1024 * 1024 + 1))]:
+        with pytest.raises(dataset_import.ValidationError):
+            edit_dataset_file(_actor(), dataset_id=dataset_id, version_id=edited.id, branch_id=str(branch.id),
+                              path=path, content=content, version='invalid')
+    with pytest.raises(dataset_import.Conflict):
+        edit_dataset_file(_actor(), dataset_id=dataset_id, version_id=edited.id, branch_id=str(branch.id),
+                          path='data.yaml', content='path: new\n', version='unchanged')
+    with pytest.raises(dataset_import.IDORError):
+        edit_dataset_file(_actor(user_id=99), dataset_id=dataset_id, version_id=edited.id, branch_id=str(branch.id),
+                          path='data.yaml', content='other', version='unauthorized')
+    F.add_member(project.id, 98, role='viewer')
+    with pytest.raises(dataset_import.IDORError):
+        edit_dataset_file(_actor(user_id=98), dataset_id=dataset_id, version_id=edited.id, branch_id=str(branch.id),
+                          path='data.yaml', content='viewer edit', version='viewer')
+    models['DatasetBranch'].objects.filter(pk=branch.id).update(is_locked=True)
+    with pytest.raises(dataset_import.Conflict):
+        edit_dataset_file(_actor(), dataset_id=dataset_id, version_id=edited.id, branch_id=str(branch.id),
+                          path='data.yaml', content='locked', version='locked')
+    assert models['DatasetVersion'].objects.filter(dataset_id=dataset_id).count() == 2
+    assert str(models['DatasetBranch'].objects.get(pk=branch.id).head_version_id) == str(edited.id)
+
+
+def test_text_edit_external_manifest_preserves_other_cas_references(monkeypatch, project):
+    from backend.services.external_tree_import import compute_tree_content_hash
+    from backend.dtos import ExternalTreeImportEntry
+    from src.apps.plugin.core.database import PluginModelRegistry
+
+    stub = _wire_plugin(monkeypatch, files=[{'path':'data.yaml','content':b'a: 1\n'},
+                                         {'path':'labels/frame.txt','content':b'label\n'}])
+    initial = _start_and_run(stub, project_id=project.id, repo_id='org/demo', dataset_name='external-shape')
+    version_model = PluginModelRegistry.get('training-core', 'DatasetVersion')
+    original = version_model.objects.get(pk=initial['version_id'])
+    dataset_service._consume_pending_directory_index(initial['version_id'], original.manifest_object_key)
+    files_model = PluginModelRegistry.get('training-core', 'DatasetFile')
+    entries = [ExternalTreeImportEntry(path=row.path, blob_hash=row.blob_hash, size_bytes=row.size_bytes,
+                object_key=f'plugin/training-core/cas/{row.blob_hash[:2]}/{row.blob_hash}',
+                mime_type=row.mime_type or 'text/plain') for row in files_model.objects.filter(version_id=original.id)]
+    content_hash = compute_tree_content_hash(entries)
+    manifest_key = f'manifests/external/{content_hash}.json'
+    from dataclasses import asdict
+    stub.objects[manifest_key] = json.dumps({'format':'tenon.training.external-tree.v1', 'content_hash':content_hash,
+        'total_size_bytes':sum(item.size_bytes for item in entries), 'files':[asdict(item) for item in entries]}).encode()
+    version_model.objects.filter(pk=original.id).update(content_hash=content_hash, manifest_object_key=manifest_key)
+    reference_model = PluginModelRegistry.get('training-core', 'DatasetBlobReference')
+    for entry in entries:
+        reference_model.objects.create(blob_hash=entry.blob_hash, size_bytes=entry.size_bytes, ref_count=1)
+    monkeypatch.setattr(dataset_service, '_resolve_storage_plugin', lambda: stub)
+    monkeypatch.setattr(stub.ctx.object_storage, 'read', lambda key, max_bytes: stub.objects[key], raising=False)
+    edited = edit_dataset_file(_actor(), dataset_id=initial['dataset_id'], version_id=initial['version_id'],
+                               branch_id='', path='data.yaml', content='a: 2\n', version='edited')
+    unchanged = next(item for item in entries if item.path == 'labels/frame.txt')
+    assert files_model.objects.get(version_id=edited.id, path=unchanged.path).blob_hash == unchanged.blob_hash
+    assert reference_model.objects.get(pk=unchanged.blob_hash).ref_count == 2
+    assert files_model.objects.filter(version_id=initial['version_id']).count() == 2
+    assert files_model.objects.filter(version_id=edited.id).count() == 2

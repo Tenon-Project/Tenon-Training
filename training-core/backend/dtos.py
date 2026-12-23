@@ -196,6 +196,10 @@ class ExternalTreeImportStart:
     actor_user_id: int
     source_uri: str
     egress: str = 'external_api'
+    target_dataset_id: str = ''
+    target_branch_id: str = ''
+    source_version_id: str = ''
+    bootstrap_main: bool = False
 
     def __post_init__(self) -> None:
         if not str(self.project_id or '').strip():
@@ -210,6 +214,10 @@ class ExternalTreeImportStart:
             raise ValueError('actor_user_id 必须是正整数')
         if not str(self.source_uri or '').strip() or len(self.source_uri) > 500:
             raise ValueError('source_uri 必填且不能超过 500 字符')
+        if type(self.bootstrap_main) is not bool or (self.bootstrap_main and not all((self.target_dataset_id, self.target_branch_id, self.source_version_id))):
+            raise ValueError('创建默认分支必须绑定更新目标')
+        if any((self.target_dataset_id, self.target_branch_id, self.source_version_id)) and not all((self.target_dataset_id, self.target_branch_id, self.source_version_id)):
+            raise ValueError('更新导入必须指定数据集、分支及来源版本')
         if not _PLUGIN_ID_RE.fullmatch(str(self.egress or '').strip()):
             raise ValueError('egress 格式非法')
 
