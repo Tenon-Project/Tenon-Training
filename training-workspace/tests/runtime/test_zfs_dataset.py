@@ -270,3 +270,55 @@ def test_mount_namespace_scan_rejects_foreign_mount(tmp_path):
     (process/"mountinfo").write_text("12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n")
     with pytest.raises(ManagedVolumeBackendError,match="foreign"):
         ZfsDatasetManager._no_foreign_mounts(m,"pool/workspace/ws-test",root,allow_expected=True,proc_root=proc)
+
+
+def test_empty_never_initialized_quarantine_delete_is_guarded(tmp_path):
+    root,zfs,m=fixture(tmp_path)
+    r=replace(record(),state="quarantined")
+    layout=ManagedVolumeLayout.from_data_root(root)
+    backend=ZfsManagedVolumeBackend(layout=layout,manager=m)
+    layout.state_path(r.workspace_id).mkdir()
+    backend._write_record(r)
+    m.create(r)
+    name=f"{zfs.parent}/ws-{r.volume_id}"
+    with pytest.raises(ManagedVolumeBackendError):
+        backend.delete_volume(r.workspace_id,expected_volume_id=str(uuid4()))
+    zfs.datasets[name]["org.tenon:initialized"]="1"
+    with pytest.raises(ManagedVolumeBackendError):
+        backend.delete_volume(r.workspace_id,expected_volume_id=r.volume_id)
+    zfs.datasets[name]["org.tenon:initialized"]="0"
+    zfs.snapshots.append(name+"@foreign")
+    with pytest.raises(ManagedVolumeBackendError):
+        backend.delete_volume(r.workspace_id,expected_volume_id=r.volume_id)
+    zfs.snapshots.clear()
+    zfs.datasets[name]["mounted"]="yes"
+    with pytest.raises(ManagedVolumeBackendError):
+        backend.delete_volume(r.workspace_id,expected_volume_id=r.volume_id)
+    zfs.datasets[name]["mounted"]="no"
+    backend.delete_volume(r.workspace_id,expected_volume_id=r.volume_id)
+    assert name not in zfs.datasets and backend.read_record(r.workspace_id) is None
+
+
+def test_quarantine_nonempty_root_and_foreign_mount_not_deleted(tmp_path):
+    root,zfs,m=fixture(tmp_path)
+    r=replace(record(),state="quarantined")
+    m.create(r)
+    name=f"{zfs.parent}/ws-{r.volume_id}"
+    path=root/"workspaces"/r.workspace_id
+    def nonempty(exe,args):
+        result=zfs(exe,args)
+        if args[0]=="mount" and result.returncode==0:
+            (path/"file").write_text("unexpected user data")
+        return result
+    m.runner=nonempty
+    with pytest.raises(ManagedVolumeBackendError,match="contains data"):
+        m.delete(r)
+    assert name in zfs.datasets and zfs.datasets[name]["mounted"]=="no"
+    (path/"file").unlink()
+    m.runner=zfs
+    def foreign(*args,**kwargs):
+        raise ManagedVolumeBackendError("foreign mount")
+    m._no_foreign_mounts=foreign
+    with pytest.raises(ManagedVolumeBackendError,match="foreign"):
+        m.delete(r)
+    assert name in zfs.datasets

@@ -358,6 +358,27 @@ class ZfsDatasetManager:
         self._mount(dataset, path, expected=False)
         self._no_dependents(dataset)
         self._no_foreign_mounts(dataset, path, allow_expected=False)
+        if record.state == "quarantined":
+            # A failed first attach may leave an owned, never-initialized
+            # dataset. Inspect its *actual* root read-only before disposal;
+            # the initialization flag alone does not prove absence of data.
+            if values["initialized"] or record.writer_epoch or record.read_only:
+                raise ManagedVolumeBackendError("quarantined ZFS dataset is not disposable")
+            _secure_directory(self.layout.mount_root)
+            os.chmod(self.layout.mount_root, 0o710, follow_symlinks=False)
+            _secure_directory(path)
+            if any(path.iterdir()):
+                raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
+            self._zfs("mount", "-o", "ro", dataset)
+            try:
+                self._mount(dataset, path, expected=True, read_only=True)
+                if any(path.iterdir()):
+                    raise ManagedVolumeBackendError("quarantined ZFS dataset contains data")
+            finally:
+                self.detach(record)
+            # Repeat dependent and namespace checks before nonrecursive delete.
+            self._no_dependents(dataset)
+            self._no_foreign_mounts(dataset, path, allow_expected=False)
         # Never use force, -r or -R. Refuse any unexpected dependent object.
         self._zfs("destroy", dataset)
         _remove_owned_mount_directory(path)
@@ -661,8 +682,13 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
             return
         with self._lock(workspace_id, create=False):
             record = self._read_record_unlocked(workspace_id)
-            if record is None or record.volume_id != expected_volume_id or record.state != "formatted" or record.writer_epoch:
+            if (record is None or record.volume_id != expected_volume_id or record.state not in {"formatted", "quarantined"}
+                    or record.writer_epoch or record.read_only):
                 raise ManagedVolumeBackendError("ZFS dataset is not disposable")
+            if record.state == "quarantined":
+                values = self.manager.inspect(record)
+                if values["mounted"] or values["initialized"]:
+                    raise ManagedVolumeBackendError("quarantined ZFS dataset is not disposable")
             if self._resize_journal(workspace_id).exists() or self._replacement_path(workspace_id).exists():
                 raise ManagedVolumeBackendError("ZFS pending transition prevents delete")
             parent = self._layout.state_path(workspace_id)
