@@ -18,6 +18,7 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.x509.oid import ExtendedKeyUsageOID
+from workspace_runtime_contracts import parse_runtime_host_capability
 
 from workspace_runtime_pki import (
     is_allowed_runtime_pki_public_key,
@@ -320,6 +321,7 @@ class ControlHello:
     challenge: str
     nonce: str
     sent_at: int
+    capability: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -334,6 +336,7 @@ class RuntimeControlSession:
     certificate_serial: str
     authenticated_at: int
     reconnected: bool
+    capability: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -646,7 +649,7 @@ def parse_control_hello(value: object) -> ControlHello:
     if not isinstance(value, Mapping):
         raise ControlHandshakeError("control_hello must be an object")
     payload = dict(value)
-    unknown = sorted(set(payload) - _CONTROL_HELLO_FIELDS)
+    unknown = sorted(set(payload) - (_CONTROL_HELLO_FIELDS | {"capability"}))
     if unknown:
         raise ControlHandshakeError(f"control_hello unknown field: {unknown[0]}")
     missing = sorted(_CONTROL_HELLO_FIELDS - set(payload))
@@ -670,6 +673,17 @@ def parse_control_hello(value: object) -> ControlHello:
     sent_at = payload["sent_at"]
     if isinstance(sent_at, bool) or not isinstance(sent_at, int) or sent_at < 1:
         raise ControlHandshakeError("sent_at is invalid")
+    capability = None
+    if "capability" in payload:
+        try:
+            parsed = parse_runtime_host_capability(payload["capability"])
+        except (TypeError, ValueError) as error:
+            raise ControlHandshakeError("control capability report is invalid") from error
+        if (parsed.storage_backend is None or parsed.host_id != payload["host_id"] or parsed.host_instance_id != payload["host_instance_id"]
+                or parsed.agent_version != payload["agent_version"] or parsed.agent_digest != payload["agent_digest"]
+                or parsed.challenge != payload["challenge"] or parsed.reported_at != sent_at):
+            raise ControlHandshakeError("control capability report binding differs")
+        capability = parsed.to_dict()
     return ControlHello(
         schema_version=1,
         protocol="workspace-runtime-control.v1",
@@ -682,6 +696,7 @@ def parse_control_hello(value: object) -> ControlHello:
         challenge=payload["challenge"],
         nonce=payload["nonce"],
         sent_at=sent_at,
+        capability=capability,
     )
 
 
@@ -868,6 +883,7 @@ class ControlHandshakeStore:
             certificate_serial=identity.certificate_serial,
             authenticated_at=now,
             reconnected=reconnected,
+            capability=hello.capability,
         )
 
     @staticmethod

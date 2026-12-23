@@ -339,6 +339,7 @@ describe('TrainingEnvPresetList', () => {
     const title = wrapper.find('[data-test="env-preset-detail-title"]')
     expect(title.exists()).toBe(true)
     expect(title.text()).toBe('PyTorch CUDA')
+    expect(wrapper.get('[data-test="env-preset-status-chip"]').text()).toBe('构建中')
     expect(wrapper.find('[data-test="env-preset-detail"]').attributes('data-referenced-count')).toBe('5')
 
     // 切换到第二个预设（无引用）后抽屉标题与引用数同步更新
@@ -346,6 +347,7 @@ describe('TrainingEnvPresetList', () => {
     await nameButtons[1].trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="env-preset-detail-title"]').text()).toBe('CPU 工具')
+    expect(wrapper.get('[data-test="env-preset-status-chip"]').text()).toBe('已归档')
     expect(wrapper.find('[data-test="env-preset-detail"]').attributes('data-referenced-count')).toBe('0')
   })
 

@@ -6,6 +6,7 @@ from src.plugin_sdk.http import HttpRequest, JsonResponse
 from src.plugin_sdk.runtime import get_context
 
 from ..exceptions import TrainingCoreError
+from ..uuid_identifiers import canonical_uuid_text
 from ..serializers import parse_int, parse_optional_str, parse_str, parse_str_list, parse_uuid_list
 from ..services import experiment as experiment_service
 from ..dtos import ExperimentDTO
@@ -56,7 +57,7 @@ def list_experiments(request: HttpRequest, project_id) -> JsonResponse:
                 _exp_to_response(
                     row, created_by=identities.get(row.created_by_id),
                     running_job_count=(
-                        result.running_job_counts.get(row.id, 0)
+                        result.running_job_counts.get(canonical_uuid_text(str(row.id)), 0)
                         if include_running_jobs else None
                     ),
                 )

@@ -599,7 +599,7 @@
         },
         "headers": {
           "name": "任务",
-          "experiment": "实验",
+          "experiment": "所属实验",
           "state": "状态",
           "createdAt": "创建时间",
           "updatedAt": "更新时间"

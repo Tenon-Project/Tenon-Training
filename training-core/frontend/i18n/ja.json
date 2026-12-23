@@ -599,7 +599,7 @@
         },
         "headers": {
           "name": "ジョブ",
-          "experiment": "実験",
+          "experiment": "所属実験",
           "state": "ステータス",
           "createdAt": "作成日時",
           "updatedAt": "更新日時"

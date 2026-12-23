@@ -69,7 +69,7 @@ def _workspace_row(
     })
 
 
-def _service(host, *, role: str = "admin", user_summaries=None):
+def _service(host, *, role: str = "admin", user_summaries=None, resolve_runtime_placement=None):
     from backend.repositories import WorkspaceAccessRepository
     from backend.services.access import WorkspaceAccessService
 
@@ -80,6 +80,7 @@ def _service(host, *, role: str = "admin", user_summaries=None):
         list_runtime_pools=lambda _actor: [],
         list_user_summaries=user_summaries,
         require_code_access=lambda _project, _user: 1,
+        resolve_runtime_placement=resolve_runtime_placement,
     )
 
 
@@ -470,6 +471,36 @@ def test_list_and_detail_attach_owner_summaries() -> None:
     )
     assert missing["owner_name"] == ""
     assert missing["owner_email"] == ""
+
+
+def test_workspace_detail_reports_only_matching_verified_storage_metric() -> None:
+    host = _host()
+    project_id, workspace_id = str(uuid4()), str(uuid4())
+    _workspace_row(host, workspace_id=workspace_id, project_id=project_id)
+    row = host.gateway.declared_v3_models["Workspace"].rows[0]
+    row.update(storage_logical_bytes=8192, storage_physical_bytes=4096, storage_measured_at=NOW)
+    placement = {"workspace_id": workspace_id, "pool_id": row["runtime_pool_id"],
+                 "architecture": "x86_64", "disk_hard_quota": True,
+                 "storage_backend": "zfs_dataset", "disk_quota_metric": "referenced_bytes",
+                 "storage_backend_verified_at": int(NOW.timestamp())}
+    service = _service(host, resolve_runtime_placement=lambda _id: placement)
+    def detail():
+        return service.get_workspace(_actor(9), project_id=project_id, workspace_id=workspace_id)
+    facts = detail()
+    assert facts["storage_backend"] == "zfs_dataset" and facts["disk_hard_quota"] is True
+    assert facts["disk_quota_metric"] == "referenced_bytes"
+    assert facts["storage_referenced_usage_verified"] is False
+    assert (facts["storage_logical_bytes"], facts["storage_physical_bytes"]) == (8192, 4096)
+    row["storage_measured_at"] = NOW + timedelta(seconds=2)
+    assert detail()["storage_referenced_usage_verified"] is True
+    placement["disk_quota_metric"] = "logical_bytes"
+    assert "storage_backend" not in detail()
+    placement["disk_quota_metric"] = "referenced_bytes"
+    placement["pool_id"] = str(uuid4())
+    assert "storage_backend" not in detail()
+    placement["pool_id"] = row["runtime_pool_id"]
+    placement["disk_hard_quota"] = None
+    assert "storage_backend" not in detail()
 
 
 def _local_request_helper():

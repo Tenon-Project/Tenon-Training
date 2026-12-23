@@ -20,7 +20,7 @@ from ..exceptions import (
     WorkspaceRepositoryMismatch,
 )
 from ..repositories import WorkspaceAccessRepository
-from ..storage import usage_is_fresh
+from ..storage import referenced_usage_matches_backend, usage_is_fresh
 from .external_url import is_https_or_loopback_http
 from .lifecycle import WorkspaceConflict, WorkspaceLifecycleService
 from .editor_repository import EditorRepository
@@ -440,6 +440,30 @@ class WorkspaceAccessService:
             raise WorkspaceNotFound("workspace not found")
         if self._repo().environment() is not None:
             result = {**result, "environment_managed": True, "can_resize": False}
+        # The storage accounting fields remain logical/physical usage facts;
+        # the host's freshly verified hard limit may use a different metric.
+        # A stale or inaccessible host probe must never create a hard-quota claim.
+        if self._resolve_runtime_placement is not None:
+            try:
+                placement = self._resolve_runtime_placement(workspace_id)
+            except (PluginError, TypeError, ValueError, LookupError):
+                placement = None
+            if (isinstance(placement, Mapping)
+                    and placement.get("workspace_id") == workspace_id
+                    and placement.get("pool_id") == result.get("runtime_pool_id")
+                    and type(placement.get("disk_hard_quota")) is bool):
+                backend = placement.get("storage_backend")
+                metric = placement.get("disk_quota_metric")
+                if (backend in ("named", "loop_ext4", "zfs_dataset")
+                        and metric == ("referenced_bytes" if backend == "zfs_dataset" else "logical_bytes")
+                        and (backend != "named" or placement["disk_hard_quota"] is False)):
+                    result = {**result, "storage_backend": backend, "disk_quota_metric": metric,
+                              "disk_hard_quota": placement["disk_hard_quota"]}
+                    if backend == "zfs_dataset":
+                        epoch = placement.get("storage_backend_verified_at")
+                        result["storage_backend_verified_at"] = epoch if type(epoch) is int and epoch > 0 else None
+                        result["storage_referenced_usage_verified"] = referenced_usage_matches_backend(
+                            result.get("storage_measured_at"), epoch)
         return self._attach_owner_summaries(
             (self._storage_view(result, now=self._now()),)
         )[0]
@@ -1229,6 +1253,8 @@ class WorkspaceAccessService:
         start_environment = None
         storage_recovery = False
         desired_disk_bytes = None
+        quota_metric = "logical_bytes"
+        quota_epoch = None
         if kind == "start" and self._storage_accounting is not None:
             try:
                 facts = self._storage_accounting.volume_facts(
@@ -1245,9 +1271,17 @@ class WorkspaceAccessService:
             if environment and workspace["state"] in {"stopped", "dormant", "failed"}:
                 start_environment = environment.revision_id
                 desired_disk_bytes = environment.resources.disk_bytes
+                if workspace.get("storage_backend") == "zfs_dataset" and workspace.get("disk_quota_metric") == "referenced_bytes":
+                    quota_metric = "referenced_bytes"
+                    quota_epoch = workspace.get("storage_backend_verified_at")
+                    if type(quota_epoch) is not int or quota_epoch < 1:
+                        raise WorkspaceConflictError("ZFS storage measurement provenance is unavailable")
                 old_capacity = workspace.get("volume_capacity_bytes") or facts.disk_bytes
                 # 降额前测量过期时先使用受限恢复会话复测原卷；未知数据不得直接复制/缩卷。
                 storage_recovery = (facts.logical_bytes >= desired_disk_bytes
+                    or (quota_metric == "referenced_bytes" and (facts.physical_bytes >= desired_disk_bytes
+                        or ((facts.generation > 0 or workspace.get("last_started_at") is not None)
+                            and not referenced_usage_matches_backend(facts.measured_at, quota_epoch))))
                     or facts.inodes >= facts.disk_inodes
                     or (old_capacity > desired_disk_bytes and workspace["state"] == "failed")
                     or (old_capacity > desired_disk_bytes and (facts.generation > 0 or workspace.get("last_started_at") is not None)
@@ -1294,7 +1328,9 @@ class WorkspaceAccessService:
                 allow_project_admin=role in _ADMIN_ROLES,
                 **({"environment_revision": start_environment,
                     "desired_disk_bytes": desired_disk_bytes,
-                    "storage_recovery": storage_recovery} if kind == "start" and start_environment else {}),
+                    "storage_recovery": storage_recovery,
+                    "storage_quota_metric": quota_metric,
+                    "storage_backend_verified_at": quota_epoch} if kind == "start" and start_environment else {}),
             )
         except WorkspaceConflict as error:
             raise _lifecycle_error(error) from error

@@ -2330,7 +2330,7 @@ security_matrix:
   - 缺失观测字段不伪造零与未绑定
 - id: training_job.manifest_experiment_scope
   area: training_job
-  surface: project job list experiment labels and locate-experiment navigation
+  surface: project job navigation, experiment activity counts and deletion approval
   required_permissions:
   - plugin.training-core.job.read
   - plugin.training-core.experiment.read
@@ -2340,6 +2340,9 @@ security_matrix:
   - 定位实验仅导航到当前任务集合中的所属实验
   - 项目页不再提供隐式选择最近实验的提交入口
   - 实验详情页仍保留明确的提交训练任务入口
+  - 实验运行数量仅统计当前项目未归档的活动任务，无任务读取权限时不返回数量
+  - 实验列表行内删除校验实验写权限和项目管理权限，审批前不得移除记录
+  - 删除确认期间重复点击、权限撤销和切换项目不得重复提交或污染新页面
 - id: training_job.result_lists
   area: training_job
   surface: job result list loading and tab navigation

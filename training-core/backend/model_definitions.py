@@ -2037,7 +2037,7 @@ DATABASE_MODELS_BY_NAME["TrainingJob"]["access"] = _plugin_access(
         "started_at", "finished_at", "exit_code", "archived_at", "archived_by_user_id",
     ),
     filters={
-        "id": ["eq", "in"], "project_id": ["eq", "in"], "experiment_id": ["eq"],
+        "id": ["eq", "in"], "project_id": ["eq", "in"], "experiment_id": ["eq", "in"],
         # name_source 用于「仅当仍为自动生成时才回写名称」的条件更新。
         "name_source": ["eq"],
         "submitted_by_user_id": ["eq"], "source_workspace_id": ["eq"],

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import platform
 import secrets
 import ssl
 
@@ -14,6 +15,7 @@ from workspace_runtime_gateway.control import (
 )
 
 from .tunnel import AgentRuntimeBindingRegistry, AgentTunnelEndpoint
+from .enrollment import capability_report
 
 
 class AgentReverseTunnelClient:
@@ -33,6 +35,7 @@ class AgentReverseTunnelClient:
         bindings: AgentRuntimeBindingRegistry,
         endpoint: AgentTunnelEndpoint,
         clock,
+        capability_checks: dict[str, object] | None = None,
     ) -> None:
         self._gateway_host = gateway_host
         self._gateway_port = gateway_port
@@ -47,6 +50,7 @@ class AgentReverseTunnelClient:
         self._bindings = bindings
         self._endpoint = endpoint
         self._clock = clock
+        self._capability_checks = dict(capability_checks) if capability_checks is not None else None
         self._writer: asyncio.StreamWriter | None = None
 
     async def run_once(self) -> None:
@@ -71,6 +75,17 @@ class AgentReverseTunnelClient:
             )
             challenge = await read_control_wire_message(reader)
             self._validate_challenge(challenge)
+            sent_at = int(self._clock())
+            capability = None
+            if self._capability_checks is not None:
+                architecture = {"amd64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64", "arm64": "arm64",
+                                "loongarch64": "loongarch64", "loong64": "loongarch64"}.get(platform.machine().lower())
+                if architecture is None:
+                    raise ValueError("Runtime Host capability architecture is unsupported")
+                capability = capability_report(host_id=self._host_id, host_instance_id=self._host_instance_id,
+                    agent_version=self._agent_version, agent_digest=self._agent_digest, architecture=architecture,
+                    challenge=challenge["challenge"], storage_modes=("node_local",),
+                    reported_at=sent_at, checks=self._capability_checks)
             await write_control_wire_message(
                 writer,
                 {
@@ -82,7 +97,8 @@ class AgentReverseTunnelClient:
                     "agent_digest": self._agent_digest,
                     "challenge": challenge["challenge"],
                     "nonce": secrets.token_urlsafe(32),
-                    "sent_at": int(self._clock()),
+                    "sent_at": sent_at,
+                    **({"capability": capability} if capability is not None else {}),
                 },
             )
             await write_control_wire_message(

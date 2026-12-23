@@ -1,6 +1,5 @@
 <template>
-  <v-chip :color="entry.color" size="small" variant="tonal">
-    <v-icon v-if="entry.icon" start size="x-small">{{ entry.icon }}</v-icon>
+  <v-chip :color="entry.color" :prepend-icon="entry.icon" size="small" variant="tonal">
     {{ t(entry.labelKey, entry.fallback) }}
   </v-chip>
 </template>

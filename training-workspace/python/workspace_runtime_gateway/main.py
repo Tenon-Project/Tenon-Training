@@ -375,6 +375,7 @@ async def run(config: GatewayConfig) -> None:
                             "certificate_fingerprint_sha256": session.certificate_fingerprint_sha256,
                             "certificate_serial": session.certificate_serial,
                             "observed_at": observed_at,
+                            **({"capability": session.capability} if session.capability is not None else {}),
                         }
                     )
                 except Exception:

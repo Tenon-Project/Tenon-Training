@@ -328,8 +328,10 @@ def load_config() -> AgentConfig:
     if mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
         raise ValueError("Workspace Runtime Agent security mode is invalid")
     volume_backend = os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND", "named")
-    if volume_backend not in {"named", "loop_ext4"}:
+    if volume_backend not in {"named", "loop_ext4", "zfs_dataset"}:
         raise ValueError("Workspace Runtime volume backend is invalid")
+    if volume_backend == "zfs_dataset" and mode != "trusted_single_tenant":
+        raise ValueError("ZFS dataset backend cannot provide per-workspace inode quotas for hostile multi-tenant hosts")
     agent_digest = _required("WORKSPACE_RUNTIME_AGENT_DIGEST")
     agent_image_reference = _required("WORKSPACE_RUNTIME_AGENT_IMAGE")
     if not agent_image_reference.endswith(f"@{agent_digest}"):
@@ -528,8 +530,8 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         layout.data_root,
         runtime_executable,
     )
-    if config.volume_backend == "loop_ext4" and daemon_data_root != layout.data_root:
-        raise ValueError("Workspace Runtime loop volume requires one shared absolute host path")
+    if config.volume_backend in {"loop_ext4", "zfs_dataset"} and daemon_data_root != layout.data_root:
+        raise ValueError("Workspace Runtime hard-quota volume requires one shared absolute host path")
     # 旧命名卷不能仅靠修改配置变成 loop 镜像：缺少源镜像时停止部署，不创建空卷。
     for state in layout.state_root.glob("*/volume.json"):
         if state.is_symlink() or state.parent.is_symlink() or state.stat().st_size > 64 * 1024:
@@ -537,11 +539,11 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         record = ManagedVolumeRecord.from_json(json.loads(state.read_text(encoding="utf-8")))
         image_path = layout.image_path(record.volume_id)
         exists = image_path.is_file() and not image_path.is_symlink()
-        if exists != (config.volume_backend == "loop_ext4"):
+        if (record.storage_backend == "zfs_dataset") != (config.volume_backend == "zfs_dataset") or exists != (config.volume_backend == "loop_ext4"):
             raise ValueError("Workspace Runtime storage backend change requires explicit data migration")
-    checks = (probe_system(data_root=layout.data_root, volume_backend="loop_ext4",
+    checks = (probe_system(data_root=layout.data_root, volume_backend=config.volume_backend,
                            daemon_data_root=daemon_data_root, agent_image=config.agent_image_reference)
-              if config.volume_backend == "loop_ext4" else probe_system(data_root=layout.data_root))
+              if config.volume_backend in {"loop_ext4", "zfs_dataset"} else probe_system(data_root=layout.data_root))
     require_security_capabilities(config.security_mode, checks)
     recovery_script = _install_storage_recovery_script(layout.control_root)
     policy = AgentRuntimePolicy(
@@ -632,13 +634,18 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         settlement_handler=forward_broker_settlement,
         clock_milliseconds=lambda: int(time.time() * 1000),
     )
-    managed_backend = PortableManagedVolumeBackend(
-        layout=layout,
-        helper=LocalLoopVolumeHelper(layout) if config.volume_backend == "loop_ext4" else None,
-        docker_volume_manager=(DockerNamedVolumeManager(docker_executable=policy.runtime_executable,
-                                                        scanner_image=config.agent_image_reference)
-                               if config.volume_backend == "named" else None),
-    )
+    if config.volume_backend == "zfs_dataset":
+        from .zfs_dataset import ZfsDatasetClient, ZfsManagedVolumeBackend
+        manager = ZfsDatasetClient(Path(os.environ.get("WORKSPACE_RUNTIME_ZFS_SOCKET", "/run/workspace-zfs/helper.sock")))
+        managed_backend = ZfsManagedVolumeBackend(layout=layout, manager=manager)
+    else:
+        managed_backend = PortableManagedVolumeBackend(
+            layout=layout,
+            helper=LocalLoopVolumeHelper(layout) if config.volume_backend == "loop_ext4" else None,
+            docker_volume_manager=(DockerNamedVolumeManager(docker_executable=policy.runtime_executable,
+                                                            scanner_image=config.agent_image_reference)
+                                   if config.volume_backend == "named" else None),
+        )
     volume_controller = WorkspaceVolumeController(
         layout=layout,
         managed_backend=managed_backend,
@@ -880,6 +887,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         bindings=bindings,
         endpoint=endpoint,
         clock=lambda: int(time.time()),
+        capability_checks=checks if config.volume_backend in {'loop_ext4', 'zfs_dataset'} else None,
     )
     stopped = asyncio.Event()
 

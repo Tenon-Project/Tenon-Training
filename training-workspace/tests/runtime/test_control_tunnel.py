@@ -393,6 +393,24 @@ def test_control_handshake_challenge_nonce_replay_survives_gateway_restart(tmp_p
         parse_control_hello(control_hello(protocol="workspace-runtime-control.v2"))
 
 
+def test_control_hello_rejects_capability_with_different_challenge_or_identity():
+    from workspace_runtime_gateway.control import ControlHandshakeError, parse_control_hello
+    from workspace_runtime_agent.enrollment import capability_report
+
+    hello = control_hello(challenge="challenge-token-000000000000000000001")
+    report = capability_report(host_id=HOST_ID, host_instance_id=HOST_INSTANCE_ID,
+        agent_version=hello["agent_version"], agent_digest=hello["agent_digest"], architecture="x86_64",
+        challenge=hello["challenge"], storage_modes=("node_local",), reported_at=hello["sent_at"],
+        checks={"container": True, "non_root": True, "cgroup_v2": True, "disk_hard_quota": True,
+                "inode_quota": False, "io_limit": True, "network_namespace": True, "reverse_proxy": True,
+                "reverse_tunnel": True, "storage_backend": "zfs_dataset", "disk_quota_metric": "referenced_bytes"})
+    assert parse_control_hello({**hello, "capability": report}).capability == report
+    for field, bad in (("challenge", "different-challenge-0123456789abcdef"),
+                       ("agent_digest", "sha256:" + "b" * 64), ("reported_at", hello["sent_at"] - 1)):
+        with pytest.raises(ControlHandshakeError, match="binding differs"):
+            parse_control_hello({**hello, "capability": {**report, field: bad}})
+
+
 def test_control_handshake_future_schema_fails_before_writes(tmp_path):
     from workspace_runtime_gateway.control import ControlHandshakeError, ControlHandshakeStore
 

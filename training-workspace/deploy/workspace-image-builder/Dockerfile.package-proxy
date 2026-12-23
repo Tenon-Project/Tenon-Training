@@ -1,0 +1,9 @@
+# Dedicated HTTPS package egress; no runtime/Panel credentials or Docker socket.
+ARG PYTHON_IMAGE
+FROM ${PYTHON_IMAGE}
+WORKDIR /opt/tenon/package-proxy
+COPY python/workspace_image_builder/package_proxy.py python/workspace_image_builder/package_proxy.py
+COPY python/workspace_runtime_agent/egress_proxy.py python/workspace_runtime_agent/egress_proxy.py
+ENV PYTHONPATH=/opt/tenon/package-proxy/python PYTHONDONTWRITEBYTECODE=1
+USER 10001:10001
+ENTRYPOINT ["python","-m","workspace_image_builder.package_proxy"]

@@ -63,9 +63,17 @@ def usage_is_fresh(
     return current - maximum_age <= measured <= current + timedelta(seconds=30)
 
 
+def referenced_usage_matches_backend(measured_at: object, backend_verified_at: object) -> bool:
+    """Legacy physical measurements are not ZFS referenced-byte evidence."""
+    return (isinstance(measured_at, datetime) and measured_at.tzinfo is not None
+            and measured_at.utcoffset() is not None and type(backend_verified_at) is int
+            and backend_verified_at > 0 and int(measured_at.timestamp()) > backend_verified_at)
+
+
 __all__ = [
     "STORAGE_STATUSES",
     "STORAGE_USAGE_MAX_AGE",
     "classify_storage_usage",
     "usage_is_fresh",
+    "referenced_usage_matches_backend",
 ]

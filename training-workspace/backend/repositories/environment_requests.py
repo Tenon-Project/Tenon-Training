@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, UpdateRecord
 
 from ..exceptions import WorkspaceConflictError, WorkspaceNotFound, WorkspaceForbidden
+from ..environment_guard_contract import LEGACY_GUARD_KIND_ID, full_guard_kind
 
 _TERMINAL = frozenset(("succeeded", "failed", "rejected", "expired", "cancelled",
                        "invalidated", "withdrawn", "errored", "denied"))
@@ -37,6 +38,18 @@ class EnvironmentRequestRepository:
             raise WorkspaceConflictError("请求标识已用于其他操作")
         return row
 
+    @staticmethod
+    def _kind_matches(row):
+        # Blank rows were written before the split (or by the old image after
+        # rollback). They are HIGH environment_change, never new build grants.
+        stored = row.fields.get("guard_kind") or LEGACY_GUARD_KIND_ID
+        return stored == full_guard_kind(row.fields["action"])
+
+    @classmethod
+    def _assert_kind(cls, row):
+        if not cls._kind_matches(row):
+            raise WorkspaceForbidden("旧版操作审批不可复用，请重新发起请求")
+
     def begin(self, actor_id, payload):
         key = payload["request_id"]
         with self.data.transaction() as tx:
@@ -46,6 +59,7 @@ class EnvironmentRequestRepository:
                 row = repo.create(CreateRecord({
                     "actor_id": actor_id, "action": payload["action"], "key": key,
                     "payload_hash": payload_digest(payload), "state": "submitting",
+                    "guard_kind": full_guard_kind(payload["action"]),
                 }), idempotency_key="environment-request:"+key)
             return self.view(self._check(row, actor_id, payload))
 
@@ -57,6 +71,8 @@ class EnvironmentRequestRepository:
         with self.data.transaction() as tx:
             repo = tx.repository("WorkspaceEnvRequest")
             row = self._check(self._find(repo, payload["request_id"]), actor_id, payload)
+            if row.fields["state"] not in _TERMINAL:
+                self._assert_kind(row)
             old = row.fields.get("guard_ref")
             if old and old != guard_ref and row.fields["state"] not in _TERMINAL:
                 raise WorkspaceConflictError("操作审批标识不一致")
@@ -70,6 +86,8 @@ class EnvironmentRequestRepository:
         with self.data.transaction() as tx:
             repo = tx.repository("WorkspaceEnvRequest")
             row = self._check(self._find(repo, payload["request_id"]), actor_id, payload)
+            if row.fields["state"] not in _TERMINAL:
+                self._assert_kind(row)
             existing = row.fields.get("guard_ref")
             if existing and existing != guard_ref:
                 raise WorkspaceForbidden("操作授权与申请不一致")
@@ -94,6 +112,8 @@ class EnvironmentRequestRepository:
         with self.data.transaction() as tx:
             repo = tx.repository("WorkspaceEnvRequest")
             row = self._check(self._find(repo, payload["request_id"]), actor_id, payload)
+            if row.fields["state"] not in _TERMINAL:
+                self._assert_kind(row)
             if row.fields.get("guard_ref") != guard_ref:
                 raise WorkspaceForbidden("操作授权与申请不一致")
             if row.fields["state"] in _TERMINAL:
@@ -105,12 +125,15 @@ class EnvironmentRequestRepository:
                 "result_ref": result_id, "error_code": error_code,
             }), expected_version=row.version))
 
-    @staticmethod
-    def view(row):
+    @classmethod
+    def view(cls, row):
         fields = row.fields
+        stale = fields["state"] not in _TERMINAL and not cls._kind_matches(row)
         return {
             "request_id": fields["key"], "action": fields["action"],
-            "guard_id": fields.get("guard_ref"), "state": fields["state"],
-            "result_id": fields.get("result_ref"), "error_code": fields.get("error_code"),
+            "guard_id": fields.get("guard_ref"),
+            "state": "invalidated" if stale else fields["state"],
+            "result_id": fields.get("result_ref"),
+            "error_code": "stale_guard_kind" if stale else fields.get("error_code"),
             "outcome": None,
         }

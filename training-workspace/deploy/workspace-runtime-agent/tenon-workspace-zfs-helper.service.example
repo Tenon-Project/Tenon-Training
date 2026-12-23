@@ -1,0 +1,25 @@
+# Install only after verifying the host's dedicated parent and matching data path.
+# Root-owned source deployment at /opt/tenon/workspace-zfs; Python >=3.11.
+[Unit]
+Description=Tenon dedicated ZFS workspace dataset helper
+After=zfs-import.target local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+RuntimeDirectory=tenon-workspace-zfs
+RuntimeDirectoryMode=0700
+Environment=PYTHONPATH=/opt/tenon/workspace-zfs
+EnvironmentFile=/etc/tenon/workspace-zfs-helper.env
+ExecStart=/usr/bin/python3 -m workspace_runtime_agent.zfs_dataset --parent ${TENON_ZFS_PARENT} --data-root ${TENON_ZFS_DATA_ROOT} --socket /run/tenon-workspace-zfs/helper.sock
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+# Deliberately stay in the host mount namespace: isolated systemd filesystem
+# protections would make native dataset mounts invisible to Docker.
+PrivateMounts=no
+
+[Install]
+WantedBy=multi-user.target

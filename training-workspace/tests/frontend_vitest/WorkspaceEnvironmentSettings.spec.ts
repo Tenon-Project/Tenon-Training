@@ -21,6 +21,10 @@ const stubs = {
     template:
       '<button :disabled="disabled||loading" :type="type||\'button\'" :form="form" @click="$emit(\'click\')"><slot /></button>',
   },
+  VDialog: {
+    props: ["modelValue"],
+    template: '<div v-if="modelValue" role="dialog"><slot /></div>',
+  },
   VAlert: pass,
   VCard: pass,
   VCardTitle: pass,
@@ -82,6 +86,7 @@ function snapshot(): EnvironmentSnapshot {
 function mountSettings(
   options: {
     permission?: boolean;
+    embedded?: boolean;
     snapshot?: EnvironmentSnapshot;
     get?: ReturnType<typeof vi.fn>;
     post?: ReturnType<typeof vi.fn>;
@@ -105,6 +110,7 @@ function mountSettings(
   const remove = options.delete || vi.fn(async () => ({}));
   const hasPermission = vi.fn(() => options.permission !== false);
   const wrapper = mount(WorkspaceEnvironmentSettings, {
+    props: { embedded: options.embedded },
     attachTo: document.body,
     global: {
       provide: {
@@ -127,17 +133,6 @@ beforeEach(() => {
   exchangeWorkspaceSession.mockReset();
   exchangeWorkspaceSession.mockResolvedValue(undefined);
   document.body.innerHTML = "";
-  vi.spyOn(HTMLDialogElement.prototype, "showModal").mockImplementation(
-    function (this: HTMLDialogElement) {
-      this.setAttribute("open", "");
-    },
-  );
-  vi.spyOn(HTMLDialogElement.prototype, "close").mockImplementation(function (
-    this: HTMLDialogElement,
-  ) {
-    this.removeAttribute("open");
-    this.dispatchEvent(new Event("close"));
-  });
 });
 afterEach(() => {
   for (const f of unmounts) f();
@@ -152,6 +147,15 @@ function track<T extends ReturnType<typeof mountSettings>>(m: T): T {
 }
 
 describe("WorkspaceEnvironmentSettings", () => {
+  it("keeps the embedded settings toolbar free of duplicate headings and explanations", async () => {
+    const { wrapper } = track(mountSettings({ embedded: true }));
+    await flushPromises();
+    expect(wrapper.find("header h1").exists()).toBe(false);
+    expect(wrapper.find("header p").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain("资源变更对所有架构");
+    expect(wrapper.text()).not.toContain("保留最近三次");
+    expect(wrapper.find("input[name=cpu]").exists()).toBe(true);
+  });
   it("does not request environment data without the dedicated permission", async () => {
     const { get, wrapper, hasPermission } = track(
       mountSettings({ permission: false }),
@@ -240,7 +244,7 @@ describe("WorkspaceEnvironmentSettings", () => {
     await button(wrapper, "应用环境").trigger("click");
     expect(post).not.toHaveBeenCalled();
     expect(button(wrapper, "确认").attributes("disabled")).toBeDefined();
-    await wrapper.find("dialog input").setValue(true);
+    await wrapper.find("[role=dialog] input").setValue(true);
     await button(wrapper, "确认").trigger("click");
     await flushPromises();
     const payload = post.mock.calls[0][1] as unknown as Record<string, unknown>;
@@ -313,7 +317,7 @@ describe("WorkspaceEnvironmentSettings", () => {
       button(wrapper, "确认并导入旧版映射").attributes("disabled"),
     ).toBeUndefined();
     await button(wrapper, "确认并导入旧版映射").trigger("click");
-    expect(wrapper.find("dialog[open]").text()).toContain("code-server v3");
+    expect(wrapper.find("[role=dialog]").text()).toContain("code-server v3");
     expect(post).not.toHaveBeenCalled();
     await button(wrapper, "确认").trigger("click");
     await flushPromises();
@@ -391,7 +395,7 @@ describe("WorkspaceEnvironmentSettings", () => {
         .value,
     ).toBe("4.151.1");
     expect(wrapper.text()).not.toContain("服务器上的草稿已变更");
-    expect(wrapper.text()).toContain("旧镜像的软件配方未知");
+    expect(wrapper.text()).not.toContain("旧镜像的软件配方未知");
   });
   it("loads read-only exact revision configuration, packages, scripts and architecture source", async () => {
     const s = snapshot();
@@ -446,7 +450,7 @@ describe("WorkspaceEnvironmentSettings", () => {
     await flushPromises();
     await wrapper.find('button[aria-label="查看 v1 配置"]').trigger("click");
     await flushPromises();
-    const modal = wrapper.find("dialog[open]");
+    const modal = wrapper.find("[role=dialog]");
     expect(modal.text()).toContain("numpy");
     expect(modal.text()).toContain("code-server 4.149.0");
     expect(modal.text()).toContain(digest);
@@ -458,7 +462,7 @@ describe("WorkspaceEnvironmentSettings", () => {
     );
     expect(post).not.toHaveBeenCalled();
     await button(wrapper, "关闭详情").trigger("click");
-    expect(wrapper.find("dialog[open]").exists()).toBe(false);
+    expect(wrapper.find("[role=dialog]").exists()).toBe(false);
   });
   it("allows guarded rollback from an imported unknown recipe without saved draft and reloads canonical result", async () => {
     const s = snapshot();
@@ -497,7 +501,7 @@ describe("WorkspaceEnvironmentSettings", () => {
     await wrapper.find("input[name=code_server]").setValue("4.151.0");
     expect(button(wrapper, "回滚").attributes("disabled")).toBeUndefined();
     await button(wrapper, "回滚").trigger("click");
-    expect(wrapper.find("dialog[open]").text()).toContain("尚未保存的本地修改");
+    expect(wrapper.find("[role=dialog]").text()).toContain("尚未保存的本地修改");
     expect(post).not.toHaveBeenCalled();
     await button(wrapper, "确认").trigger("click");
     await flushPromises();

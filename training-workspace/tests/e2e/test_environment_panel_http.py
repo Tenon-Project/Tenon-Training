@@ -95,9 +95,13 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
                             HTTP_IF_MATCH=str(baseline["draft_seq"]), **headers)
         assert response.status_code==200,response.content
         saved=response.json()["data"]
-        # A fixture-only policy requests real click confirmation without step-up
-        # or cooling. It exercises Guard's genuine submit/confirm/outbox path;
-        # production default policy remains high risk with stronger confirmation.
+        # Personal preset's actual MEDIUM build policy requires a real click,
+        # not a password/MFA step-up. For apply/rollback only, the isolated test
+        # uses an explicit fixture override to exercise the same real outbox.
+        from src.apps.core.guard.services import policy as guard_policy
+        from src.apps.core.guard.services import routing as guard_routing
+        monkeypatch.setattr(guard_policy, "get_preset", lambda: "personal")
+        monkeypatch.setattr(guard_routing, "get_preset", lambda: "personal")
         kind="plugin:training-workspace/environment_change"
         for risk in (1,2,3,4):
             GuardPolicyOverride.objects.create(kind_id=kind, risk=risk, policy={
@@ -112,7 +116,10 @@ def test_environment_live_http_guard_and_role_gate(client, workspace_database, m
         state=response.json()["data"]
         assert state["state"]=="challenged"
         assert not workspace_database["WorkspaceEnvBuild"].objects.exists()
-        assert GuardConfirmation.objects.filter(id=state["guard_id"], actor_user_id=admin.id).exists()
+        confirmation_row = GuardConfirmation.objects.get(id=state["guard_id"], actor_user_id=admin.id)
+        assert confirmation_row.kind_id == "plugin:training-workspace/environment_build"
+        assert not confirmation_row.step_up_required and confirmation_row.mfa_required is False
+        assert workspace_database["WorkspaceEnvRequest"].objects.get(key=body["request_id"]).guard_kind == confirmation_row.kind_id
         # The HTTP API must enforce ownership and request permission independently.
         assert client.get(path+"requests/"+body["request_id"], **viewer_headers).status_code == 403
         confirmation=client.post("/api/guard/confirm/"+state["guard_id"], data="{}",

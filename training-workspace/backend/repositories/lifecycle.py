@@ -738,6 +738,8 @@ class WorkspaceLifecycleRepository:
         environment_revision: str | None = None,
         desired_disk_bytes: int | None = None,
         storage_recovery: bool = False,
+        storage_quota_metric: str = "logical_bytes",
+        storage_backend_verified_at: int | None = None,
     ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             if system_reason == 'membership_changed':
@@ -838,6 +840,16 @@ class WorkspaceLifecycleRepository:
                             ))):
                         raise ValueError("workspace Git binding is unavailable")
                 storage_bytes = fields.get("storage_logical_bytes")
+                referenced_bytes = fields.get("storage_physical_bytes")
+                if storage_quota_metric == "referenced_bytes":
+                    from ..storage import referenced_usage_matches_backend
+                    if type(storage_bytes) is not int or type(referenced_bytes) is not int or referenced_bytes < 0:
+                        raise ValueError("workspace referenced storage usage is unavailable")
+                    if (not storage_recovery and (fields.get("storage_usage_generation", 0) > 0 or fields.get("last_started_at") is not None)
+                            and not referenced_usage_matches_backend(fields.get("storage_measured_at"), storage_backend_verified_at)):
+                        raise ValueError("workspace referenced storage usage is from a previous backend")
+                    # Keep the independent logical governance limit as well as ZFS refquota.
+                    storage_bytes = max(storage_bytes, referenced_bytes)
                 storage_inodes = fields.get("storage_inodes")
                 disk_bytes = reservation.fields.get("disk_bytes")
                 disk_inodes = reservation.fields.get("disk_inodes")
@@ -896,9 +908,13 @@ class WorkspaceLifecycleRepository:
                     **({"reason": system_reason} if system_reason else {}),
                     **({"environment_revision": environment_revision, "desired_disk_bytes": desired_disk_bytes,
                         "storage_recovery": storage_recovery} if environment_revision else {}),
-                    **({"recovery_minimum_decrease_from": fields["storage_logical_bytes"]}
+                    **({"storage_quota_metric": "referenced_bytes", "storage_backend_verified_at": storage_backend_verified_at}
+                        if storage_quota_metric == "referenced_bytes" else {}),
+                    **({"recovery_minimum_decrease_from": storage_bytes}
                        if storage_recovery and fields.get("state") == "failed"
-                       and fields.get("volume_capacity_bytes") and fields["volume_capacity_bytes"] > desired_disk_bytes else {}),
+                       and fields.get("volume_capacity_bytes") and fields["volume_capacity_bytes"] > desired_disk_bytes
+                       and (storage_quota_metric != "referenced_bytes" or referenced_usage_matches_backend(
+                           fields.get("storage_measured_at"), storage_backend_verified_at)) else {}),
                 },
                 "result_json": {},
                 "error_code": "",

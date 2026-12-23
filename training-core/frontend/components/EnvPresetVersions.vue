@@ -14,9 +14,7 @@
           <div class="env-preset-versions__title-row">
             <v-icon :icon="preset.archived ? 'mdi-archive-outline' : 'mdi-package-variant'" />
             <h3>{{ preset.name || emptyText }}</h3>
-            <v-chip size="small" :color="presetStatusColor" variant="tonal" data-test="env-preset-status-chip">
-              {{ presetStatusLabel }}
-            </v-chip>
+            <EnvPresetStatus :preset="preset" size="small" data-test="env-preset-status-chip" />
           </div>
         </div>
         <v-btn
@@ -231,6 +229,7 @@ import { queryPage } from '../composables/useEnvPresetNavigation.ts'
 import { useEnvPresetVersionNavigation } from '../composables/useEnvPresetVersionNavigation.ts'
 import { useEnvPresetVersions } from '../composables/useEnvPresetVersions.ts'
 import { useWheelhouseBuildLog } from '../composables/useWheelhouseBuildLog.ts'
+import EnvPresetStatus from './EnvPresetStatus.vue'
 import EnvPresetVersionActions from './EnvPresetVersionActions.vue'
 import WheelhouseBuildLogDialog from './WheelhouseBuildLogDialog.vue'
 import type { EnvPresetSummary, EnvPresetVersionItem } from '../types/envPresetVersions.ts'
@@ -286,22 +285,6 @@ const versionNavigation = props.linkSelection ? useEnvPresetVersionNavigation({ 
   projectId: toRef(props, 'projectId'), presetId: computed(() => props.preset?.id ?? ''), page }) : null
 const versionUnavailable = versionNavigation?.unavailable ?? ref(false)
 
-const presetStatusLabel = computed(() => {
-  const status = props.preset?.status
-  if (status === 'building') return t('training_core.envPresetList.status.building', '构建中')
-  if (status === 'failed') return t('training_core.envPresetList.status.failed', '构建失败')
-  if (status === 'not_built') return t('training_core.envPresetList.status.notBuilt', '未构建')
-  if (status === 'archived' || props.preset?.archived) return t('training_core.envPresetList.status.archived', '已归档')
-  return t('training_core.envPresetList.status.available', '可用')
-})
-
-const presetStatusColor = computed(() => {
-  const status = props.preset?.status
-  if (status === 'building') return 'info'
-  if (status === 'failed') return 'error'
-  if (status === 'not_built' || status === 'archived' || props.preset?.archived) return 'grey'
-  return 'success'
-})
 function selectVersion(row: EnvPresetVersionItem): void {
   if (versionNavigation) void versionNavigation.select(row)
   else selectedVersionId.value = row.id

@@ -95,7 +95,34 @@ describe('WorkspaceRuntimeStatus', () => {
 
     expect(wrapper.text()).toContain('当前用量已超出存储上限')
     expect(wrapper.text()).toContain('新的启动和上传已暂停')
-    expect(wrapper.text()).toContain('不会即时返回 ENOSPC')
+    expect(wrapper.text()).toContain('实际文件系统限制需根据已核实的存储能力判断')
+    expect(wrapper.text()).not.toContain('命名卷不会即时返回 ENOSPC')
+  })
+
+  function mountStorage(overrides: Partial<import('../../frontend/types/workspaceRuntime.ts').WorkspaceRuntimeFacts>) {
+    return mount(WorkspaceRuntimeStatus, {props:{nowMs:Date.parse('2026-07-13T08:00:00Z'),workspace:{state:'running',idle_deadline:null,max_run_deadline:null,storage_logical_bytes:15*1024**3,storage_physical_bytes:18*1024**3,storage_inodes:75_000,storage_usage_generation:1,storage_measured_at:'2026-07-13T07:59:30Z',storage_status:'within_limit',storage_freshness:'fresh',disk_quota_bytes:20*1024**3,disk_quota_inodes:100_000,dirty_state:'unknown',unsaved_file_count:0,git_change_count:0,active_terminal_count:0,active_task_count:0,debug_active:false,runtime_status_at:null,...overrides}},global:{plugins:[i18n],stubs}})
+  }
+  it('reports ZFS referenced usage against the physical hard quota separately from logical governance',()=>{
+    const wrapper=mountStorage({storage_backend:'zfs_dataset',disk_quota_metric:'referenced_bytes',disk_hard_quota:true,storage_referenced_usage_verified:true})
+    expect(wrapper.text()).toContain('逻辑存储 15 GiB / 20 GiB');expect(wrapper.text()).toContain('75%');expect(wrapper.text()).toContain('ZFS 引用字节 18 GiB / 硬配额 20 GiB');expect(wrapper.text()).toContain('90%');expect(wrapper.text()).toContain('inode 75,000 / 100,000（逻辑治理）');expect(wrapper.text()).toContain('引用字节包含元数据和压缩后的实际引用数据');expect(wrapper.text()).not.toContain('ENOSPC')
+  })
+  it('does not misrepresent desired quota as the active ZFS hard limit in recovery mode',()=>{
+    const wrapper=mountStorage({storage_backend:'zfs_dataset',disk_quota_metric:'referenced_bytes',disk_hard_quota:true,storage_referenced_usage_verified:true,storage_recovery_mode:true,desired_disk_bytes:10*1024**3})
+    expect(wrapper.text()).toContain('逻辑存储 15 GiB / 10 GiB');expect(wrapper.text()).toContain('ZFS 引用字节 18 GiB / 硬配额 20 GiB');expect(wrapper.text()).toContain('逻辑用量和 ZFS 实际引用字节均符合新额度后恢复正常编辑');expect(wrapper.text()).not.toContain('ENOSPC')
+  })
+  it('shows no stale referenced usage as a fresh ZFS hard-quota fraction',()=>{
+    const wrapper=mountStorage({storage_backend:'zfs_dataset',disk_quota_metric:'referenced_bytes',disk_hard_quota:true,storage_referenced_usage_verified:true,storage_freshness:'stale'})
+    expect(wrapper.text()).toContain('ZFS 引用用量待采集 / 硬配额 20 GiB');expect(wrapper.text()).not.toContain('ZFS 引用字节 18 GiB')
+  })
+  it('does not display a pre-conversion physical sample as verified ZFS referenced usage',()=>{
+    const wrapper=mountStorage({storage_backend:'zfs_dataset',disk_quota_metric:'referenced_bytes',disk_hard_quota:true,storage_referenced_usage_verified:false,storage_freshness:'fresh'})
+    expect(wrapper.text()).toContain('ZFS 引用用量待采集 / 硬配额 20 GiB');expect(wrapper.text()).not.toContain('ZFS 引用字节 18 GiB');expect(wrapper.text()).not.toContain('90%')
+  })
+  it('only describes named-volume ENOSPC semantics with a verified matching backend',()=>{
+    const wrapper=mountStorage({storage_backend:'named',disk_quota_metric:'logical_bytes',disk_hard_quota:false,storage_status:'over_limit'})
+    expect(wrapper.text()).toContain('命名卷仅提供逻辑用量治理');expect(wrapper.text()).toContain('命名卷不会即时返回 ENOSPC');expect(wrapper.text()).not.toContain('ZFS 引用字节')
+    const unknown=mountStorage({storage_backend:'zfs_dataset',disk_quota_metric:'referenced_bytes',storage_status:'over_limit'})
+    expect(unknown.text()).toContain('当前文件系统硬配额能力未核实');expect(unknown.text()).not.toContain('ZFS 引用字节');expect(unknown.text()).not.toContain('ENOSPC')
   })
 
   it('shows the new target quota and restricted recovery mode instead of normal editor/process status', () => {

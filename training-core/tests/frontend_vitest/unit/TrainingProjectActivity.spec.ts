@@ -353,25 +353,8 @@ describe('项目活动父页真实读取状态接线', () => {
     expect(wrapper.findComponent(ProjectDetailHero).props('project')).toEqual({ id: secondProject, name: 'Second project' })
     wrapper.unmount()
   })
-  it('工作区路由未通过前保持设置激活，不提前清空通知草稿', async () => {
-    state.manage = true
-    state.route!.query = { tab: 'settings' }
-    let release!: () => void
-    const pending = new Promise<void>(resolve => { release = resolve })
-    state.push.mockImplementation(() => pending)
-    const wrapper = shallowMount(TrainingProjectDetail, { global: { renderStubDefaultSlot: true,
-      stubs: { ProjectSettingsPanel: defineComponent({ name: 'ProjectSettingsPanel', props: ['projectId', 'active'], template: '<section />' }) },
-      provide: { pluginFrontendHost: { listComponents: async () => [{ plugin_id: 'training-workspace', component_name: 'WorkspaceManager', route_path: '/plugins/training-workspace/sessions' }] } } } })
-    await flushPromises()
-    wrapper.findComponent({ name: 'VTabs' }).vm.$emit('update:modelValue', 'workspace')
-    await flushPromises()
-    expect(state.push).toHaveBeenCalledWith('/plugins/training-workspace/sessions')
-    expect(wrapper.findComponent({ name: 'ProjectSettingsPanel' }).props('active')).toBe(true)
-    release(); await flushPromises()
-    expect(wrapper.findComponent({ name: 'ProjectSettingsPanel' }).props('active')).toBe(true)
-    wrapper.unmount()
-  })
-  it('仅有私有编辑权限的普通用户不显示工作区，伪造tab也不进入管理入口', async () => {
+  it.each([false, true])('项目详情不显示工作区跳转并回退旧链接，管理权限 %s', async manage => {
+    state.manage = manage
     state.route!.query = { tab: 'workspace' }
     const wrapper = render(); await flushPromises()
     expect(wrapper.find('v-tab-stub[value="workspace"]').exists()).toBe(false)
@@ -523,6 +506,17 @@ describe('项目活动父页真实读取状态接线', () => {
     expect(table().props('deletingId')).toBe(experiment.id)
     pending[1]!({ deleted: true }); await flushPromises()
     expect(state.showSuccess).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+  it.each([['expired', '确认已失效'], ['pending_approval_unavailable', '审批暂不可用']])('删除实验返回 %s 时保留原列表', async (status, label) => {
+    state.manage = true
+    const wrapper = render(); await flushPromises()
+    state.get.mockClear()
+    state.post.mockResolvedValueOnce({ deleted: false, state: status })
+    wrapper.findAllComponents(ProjectActivityTable)[0]!.vm.$emit('delete', experiment.id)
+    await flushPromises()
+    expect(state.showError).toHaveBeenCalledWith(label)
+    expect(state.get).not.toHaveBeenCalled()
     wrapper.unmount()
   })
   it('实验删除取消、审批待定与过期重试均按后端状态反馈且不误刷新', async () => {

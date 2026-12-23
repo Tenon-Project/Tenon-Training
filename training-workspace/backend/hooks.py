@@ -524,18 +524,12 @@ def _frontend_workspace_project_selector():
     name="WorkspaceEnvironmentSettings",
     entry="WorkspaceEnvironmentSettings.vue",
     route="/plugins/training-workspace/environment",
-    menu_title="工作区环境设置",
-    menu_title_key="training_workspace.menu.environment",
-    menu_icon="mdi-tune",
-    menu_order=98,
+    # Old guarded deep link is retained; the visible entry is the plugin's
+    # registered System Settings config_entry, never a duplicate sidebar item.
+    title="工作区环境设置",
+    icon="mdi-tune",
     required_permission="plugin.training-workspace.workspace.environment.manage",
     frontend_dependencies=["vue-router"],
-    menu_section="training",
-    menu_parent="workspace-runtime",
-    menu_parent_title="开发工作区",
-    menu_parent_title_key="training_workspace.menu.workspaceRuntime",
-    menu_parent_icon="mdi-server",
-    menu_parent_order=99,
 )
 def _frontend_workspace_environment_settings():
     return None
@@ -548,18 +542,10 @@ def _frontend_workspace_environment_settings():
     name="WorkspaceAiGovernance",
     entry="WorkspaceAiGovernance.vue",
     route="/plugins/training-workspace/ai-governance",
-    menu_title="工作区 AI 与扩展",
-    menu_title_key="training_workspace.menu.aiGovernance",
-    menu_icon="mdi-brain",
-    menu_order=100,
+    title="工作区 AI 与扩展",
+    icon="mdi-brain",
     required_permission="plugin.training-workspace.workspace.inference.use",
     frontend_dependencies=["vue-router"],
-    menu_section="training",
-    menu_parent="workspace-runtime",
-    menu_parent_title="开发工作区",
-    menu_parent_title_key="training_workspace.menu.workspaceRuntime",
-    menu_parent_icon="mdi-server",
-    menu_parent_order=99,
 )
 def _frontend_workspace_ai_governance():
     return None
@@ -594,20 +580,12 @@ def _frontend_workspace_project_summary():
     name="WorkspaceManager",
     entry="WorkspaceManager.vue",
     route="/plugins/training-workspace/sessions",
-    menu_title="编辑会话运行管理",
-    menu_title_key="training_workspace.menu.sessions",
-    menu_icon="mdi-monitor-edit",
-    menu_order=98,
+    title="编辑会话运行管理",
+    icon="mdi-monitor-edit",
     required_permission="plugin.manage",
     # WorkspaceManager 的子组件使用 useI18n；运行时加载器只注入在入口
     # 元数据中显式声明的宿主模块，须将传递依赖一并声明。
     frontend_dependencies=["vue-i18n", "vue-router"],
-    menu_section="training",
-    menu_parent="workspace-runtime",
-    menu_parent_title="开发工作区",
-    menu_parent_title_key="training_workspace.menu.workspaceRuntime",
-    menu_parent_icon="mdi-server",
-    menu_parent_order=99,
 )
 def _frontend_workspace_manager():
     return None

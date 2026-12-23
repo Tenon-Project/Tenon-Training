@@ -29,9 +29,10 @@ COPY deploy/code-server/Dockerfile.environment deploy/code-server/install_enviro
 ENV PYTHONPATH=/opt/tenon/workspace-builder/python \
     PYTHONDONTWRITEBYTECODE=1 \
     TRIVY_CACHE_DIR=/var/cache/workspace-builder/trivy \
+    TMPDIR=/var/cache/workspace-builder/tmp \
     DOCKER_CONFIG=/run/docker-client
 USER 10001:10001
 # Buildx updates local instance activity/locks even for remote builders. Copy
 # the read-only operator seed into private tmpfs; never mutate the deployment
 # credential/config source or place it in a build context.
-ENTRYPOINT ["/bin/sh", "-ec", "umask 077; cp -R /run/config/docker/. \"$DOCKER_CONFIG\"; exec python -m workspace_image_builder.service"]
+ENTRYPOINT ["/bin/sh", "-ec", "umask 077; mkdir -p \"$TMPDIR\"; cp -R /run/config/docker/. \"$DOCKER_CONFIG\"; exec python -m workspace_image_builder.service"]

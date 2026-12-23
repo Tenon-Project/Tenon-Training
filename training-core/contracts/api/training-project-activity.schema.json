@@ -30,7 +30,14 @@
           "sortDesc": { "type": "boolean", "default": true }
         }
       },
-      "response_schema": { "$ref": "#/$defs/page" }
+      "response_schema": {
+        "allOf": [
+          { "$ref": "#/$defs/page" },
+          { "properties": { "list": { "type": "array", "items": {
+            "type": "object", "properties": { "running_job_count": { "type": "integer", "minimum": 0 } }
+          } } } }
+        ]
+      }
     },
     {
       "path": "jobs",
@@ -55,7 +62,7 @@
       "response_schema": {
         "allOf": [
           { "$ref": "#/$defs/page" },
-          { "properties": { "list": { "type": "array", "items": { "$ref": "#/$defs/diagnosis_summary" } } } }
+          { "properties": { "list": { "type": "array", "items": { "$ref": "#/$defs/job_summary" } } } }
         ]
       }
     },
@@ -65,13 +72,21 @@
       "request_schema": { "type": "object", "additionalProperties": false },
       "response_schema": {
         "allOf": [
-          { "$ref": "#/$defs/diagnosis_summary" },
+          { "$ref": "#/$defs/job_summary" },
           { "type": "object", "required": ["id", "project_id"], "properties": { "id": { "$ref": "#/$defs/id" }, "project_id": { "$ref": "#/$defs/id" } } }
         ]
       }
     }
   ],
   "$defs": {
+    "job_summary": {
+      "allOf": [
+        { "$ref": "#/$defs/diagnosis_summary" },
+        { "type": "object", "required": ["experiment_name"], "properties": {
+          "experiment_name": { "type": ["string", "null"] }
+        } }
+      ]
+    },
     "diagnosis_summary": {
       "type": "object", "required": ["diagnosis_available", "diagnosis_count", "diagnosis_severity"],
       "properties": {

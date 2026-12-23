@@ -98,6 +98,16 @@ describe('项目活动列表分层与读取状态', () => {
     expect(readable.table.emitted('locateExperiment')).toEqual([[experimentId]])
     readable.wrapper.unmount()
   })
+  it('移动端从任务卡片定位所属实验，不打开任务详情', async () => {
+    const { wrapper, table } = await render('jobs', 'available', false, 390, false, 1, {
+      items: [jobWithExperiment], experimentReadable: true,
+    })
+    expect(wrapper.get('dl').text()).toContain('所属实验')
+    await wrapper.get('button[aria-label="定位实验"]').trigger('click')
+    expect(table.emitted('locateExperiment')).toEqual([[experimentId]])
+    expect(table.emitted('details')).toBeUndefined()
+    wrapper.unmount()
+  })
   it('缺少实验名称或标识时不显示定位实验入口', async () => {
     const { wrapper } = await render('jobs', 'available', false, 1280, false, 1, {
       items: [{ ...item, experiment_id: experimentId, experiment_name: null }],

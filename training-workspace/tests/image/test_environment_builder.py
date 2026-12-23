@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import tarfile
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,6 +141,11 @@ def test_builder_records_actual_digest_and_scan_evidence(monkeypatch, tmp_path, 
     cfg["bases"]["arm64"]["4.150.0"] = "registry.test/workspace/base@" + digest
     service.store(folder / "input.json", {"request": request(), "base": cfg["bases"]["arm64"]["4.150.0"]})
     objects = {}
+    cache = tmp_path / "trivy"
+    (cache / "db").mkdir(parents=True)
+    now = datetime.now(timezone.utc)
+    (cache / "db" / "metadata.json").write_text(json.dumps({"UpdatedAt": now.isoformat(), "NextUpdate": (now + timedelta(hours=24)).isoformat()}))
+    monkeypatch.setenv("TRIVY_CACHE_DIR", str(cache))
 
     def fake_build(*args, **kwargs):
         assert "--push" in args and "--platform" in args and "linux/arm64" in args
@@ -234,3 +240,48 @@ def test_http_service_auth_idempotency_and_redacted_cursor(monkeypatch, tmp_path
             await client.close()
 
     asyncio.run(exercise())
+
+
+def test_operator_proxy_and_fresh_database_fail_closed(tmp_path):
+    cfg = settings(tmp_path)
+    cfg["package_proxy"] = "http://172.31.240.3:3128"
+    protocol.validate_settings(cfg)
+    args = protocol.package_proxy_args(cfg)
+    assert "HTTPS_PROXY=http://172.31.240.3:3128" in args
+    for value in ("https://172.31.240.3:3128", "http://user:pass@host:3128", "http://host:8080"):
+        cfg["package_proxy"] = value
+        with pytest.raises(ValueError):
+            protocol.validate_settings(cfg)
+    cfg["package_proxy"] = "http://172.31.240.3:3128"
+    cfg["build_network"] = "none"
+    with pytest.raises(ValueError):
+        protocol.validate_settings(cfg)
+    now = datetime.now(timezone.utc)
+    (tmp_path / "db").mkdir()
+    metadata = tmp_path / "db" / "metadata.json"
+    with pytest.raises(ValueError):
+        protocol.validate_scan_database(tmp_path, now)
+    metadata.write_text(json.dumps({"UpdatedAt": (now - timedelta(hours=25)).isoformat(),
+                                    "NextUpdate": (now - timedelta(hours=1)).isoformat()}))
+    with pytest.raises(ValueError):
+        protocol.validate_scan_database(tmp_path, now)
+    metadata.write_text(json.dumps({"UpdatedAt": (now - timedelta(hours=1)).isoformat(),
+                                    "NextUpdate": (now + timedelta(hours=23)).isoformat()}))
+    protocol.validate_scan_database(tmp_path, now)
+
+
+def test_preheated_database_provenance_must_match_raw_files(tmp_path):
+    db = tmp_path / "db"
+    db.mkdir()
+    now = datetime.now(timezone.utc)
+    raw = b"test database"
+    metadata = json.dumps({"UpdatedAt": (now - timedelta(hours=1)).isoformat(),
+                           "NextUpdate": (now + timedelta(hours=23)).isoformat()}).encode()
+    (db / "trivy.db").write_bytes(raw)
+    (db / "metadata.json").write_bytes(metadata)
+    (db / "provenance.json").write_text(json.dumps({"layer_digest": "sha256:" + "a" * 64,
+        "db_sha256": hashlib.sha256(raw).hexdigest(), "metadata_sha256": hashlib.sha256(metadata).hexdigest()}))
+    protocol.validate_scan_database_provenance(tmp_path)
+    (db / "trivy.db").write_bytes(b"corrupt")
+    with pytest.raises(ValueError):
+        protocol.validate_scan_database_provenance(tmp_path)

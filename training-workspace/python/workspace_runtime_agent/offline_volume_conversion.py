@@ -46,16 +46,25 @@ def _read_json(path: Path) -> dict[str, object]:
     return value
 
 
-def assert_no_unfinished_conversion(control_root: Path) -> None:
-    """未提交迁移禁止普通 Agent 启动；不允许在候选卷产生新用户写入。"""
-    root = control_root / "named-to-loop"
+def _assert_conversion_root_finished(control_root: Path, name: str) -> None:
+    root = control_root / name
+    if root.is_symlink():
+        raise ManagedVolumeBackendError("offline migration journal directory is invalid")
     if not root.exists():
         return
-    if root.is_symlink() or not root.is_dir():
+    if not root.is_dir():
         raise ManagedVolumeBackendError("offline migration journal directory is invalid")
     for path in root.glob("*.json"):
-        if _read_json(path).get("stage") not in {"finalized", "rolled_back"}:
+        journal = _read_json(path)
+        if (journal.get("schema_version") != 1 or journal.get("workspace_id") != path.stem
+                or journal.get("stage") not in {"finalized", "rolled_back"}):
             raise ManagedVolumeBackendError("offline volume migration requires finalize or rollback")
+
+
+def assert_no_unfinished_conversion(control_root: Path) -> None:
+    """Any unfinished physical backend conversion fences ordinary Agent start."""
+    for name in ("named-to-loop", "named-to-zfs"):
+        _assert_conversion_root_finished(control_root, name)
 
 
 def _image_sha(path: Path) -> str:
@@ -256,18 +265,32 @@ class OfflineVolumeConverter:
 
 def main() -> int:
     """管理员显式离线执行，不接受业务 API 或节点随机命令。"""
-    parser = argparse.ArgumentParser(description="Offline named volume to ext4 migration")
+    parser = argparse.ArgumentParser(description="Offline named volume to ext4 or native ZFS Dataset migration")
     parser.add_argument("action", choices=("prepare", "finalize", "rollback"))
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--agent-image", required=True)
+    parser.add_argument("--target", choices=("loop_ext4", "zfs_dataset"), default="loop_ext4")
+    parser.add_argument("--zfs-parent", help="Exact operator-owned ZFS Dataset parent (zfs_dataset only)")
     parser.add_argument("--confirm-offline", action="store_true", required=True)
     args = parser.parse_args()
+    if (args.target == "zfs_dataset") != bool(args.zfs_parent):
+        parser.error("--zfs-parent is required exactly when --target=zfs_dataset")
     docker = shutil.which("docker")
     if not docker:
         raise SystemExit("Docker is unavailable")
     layout = ManagedVolumeLayout.from_data_root(args.data_root)
     with deployment_lock(layout.control_root):
-        converter = OfflineVolumeConverter(layout, NamedVolumeCopier(docker, args.agent_image))
+        if args.target == "zfs_dataset":
+            _assert_conversion_root_finished(layout.control_root, "named-to-loop")
+            # Execute the fixed ZFS host manager from the trusted native host,
+            # not from the IDE or through an unrestricted Docker/ZFS shell.
+            from .offline_zfs_conversion import OfflineZfsVolumeConverter, ZfsNamedVolumeCopier
+            from .zfs_dataset import ZfsDatasetManager
+            manager = ZfsDatasetManager(args.zfs_parent, layout.data_root)
+            converter = OfflineZfsVolumeConverter(layout, ZfsNamedVolumeCopier(docker, args.agent_image), manager)
+        else:
+            _assert_conversion_root_finished(layout.control_root, "named-to-zfs")
+            converter = OfflineVolumeConverter(layout, NamedVolumeCopier(docker, args.agent_image))
         if args.action == "prepare":
             outcome = converter.prepare_all()
         elif args.action == "finalize":

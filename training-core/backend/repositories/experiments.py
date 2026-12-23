@@ -254,6 +254,11 @@ class ExperimentRepository:
         ))
         if not normalized:
             return {}
+        if len(normalized) > 200:
+            counts = {}
+            for start in range(0, len(normalized), 200):
+                counts.update(self.running_job_counts_by_experiment(project_id, normalized[start:start + 200]))
+            return counts
         response = self.__data.repository("TrainingJob").query_named(NamedQueryRequest(
             name="experiment_list_running_job_count_by_experiment",
             filters=DataPredicate.all_of(
@@ -269,7 +274,7 @@ class ExperimentRepository:
         for record in response.records:
             experiment_id = canonical_uuid_text(str(record.fields.get("experiment_id") or ""))
             count = record.fields.get("value")
-            if not experiment_id or type(count) is not int or count < 0:
+            if experiment_id not in normalized or experiment_id in counts or type(count) is not int or count < 0:
                 raise ValueError("experiment_list_running_job_count_by_experiment Host 返回分组计数无效")
             counts[experiment_id] = count
         return counts

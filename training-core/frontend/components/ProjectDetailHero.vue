@@ -55,6 +55,7 @@
           </dl>
         </div>
         <div class="project-detail-hero__actions">
+          <slot name="primary" />
           <v-btn
             icon="mdi-refresh"
             color="default"
@@ -114,7 +115,7 @@ const emit = defineEmits<{
   remove: []
 }>()
 
-defineSlots<{ tools?: () => VNodeChild }>()
+defineSlots<{ primary?: () => VNodeChild; tools?: () => VNodeChild }>()
 
 const { t } = useTrainingI18n()
 const memberTotal = computed(() => props.memberReadState === 'available' && props.memberCount !== null ? Math.max(props.memberCount || props.members.length, props.members.length) : null)

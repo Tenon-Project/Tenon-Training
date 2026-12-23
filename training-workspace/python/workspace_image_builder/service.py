@@ -22,6 +22,7 @@ from aiohttp import web
 from .protocol import (
     DIGEST, VERSION, PLATFORMS, MAX_LOG_EVENTS, STAGES, canonical, job_parts, validate,
     validate_settings, pinned_base, verify_manifest, extract_lock, put_evidence, clean_scan,
+    validate_scan_database, validate_scan_database_provenance, package_proxy_args,
 )
 ASSETS = Path(__file__).resolve().parents[2] / "deploy" / "code-server"
 
@@ -204,7 +205,7 @@ def build(directory, settings):
             phase("build")
             run_build("docker", "buildx", "build", "--builder", settings["builders"][arch],
                 "--build-arg", "WORKSPACE_BASE=" + base, "--platform", PLATFORMS[arch],
-                "--network", settings.get("build_network", "default"), "--provenance=false",
+                "--network", settings.get("build_network", "default"), *package_proxy_args(settings), "--provenance=false",
                 "--progress", "plain", "--metadata-file", str(directory / "metadata.json"),
                 "--push", "-t", name, ".", cwd=tmp, timeout=5400,
                 log=lambda line: record_event(directory, status, line))
@@ -220,8 +221,12 @@ def build(directory, settings):
             raise ValueError("Invalid runtime")
         phase("scan")
         report_path = directory / "scan.json"
+        cache_path = Path(os.environ.get("TRIVY_CACHE_DIR", str(Path.home() / ".cache" / "trivy")))
+        if os.environ.get("TRIVY_SKIP_DB_UPDATE", "").lower() == "true":
+            validate_scan_database_provenance(cache_path)
         run("trivy", "image", "--quiet", "--image-src", "remote", "--exit-code", "0", "--format", "json",
             "--scanners", "vuln", "--output", str(report_path), image, timeout=900)
+        validate_scan_database(cache_path)
         if report_path.stat().st_size > 32 * 1024 * 1024:
             raise ValueError("Scanner report exceeds limit")
         report = report_path.read_bytes()

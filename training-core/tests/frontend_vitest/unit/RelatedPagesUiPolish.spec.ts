@@ -74,7 +74,7 @@ afterAll(() => vi.unstubAllGlobals())
 const vuetify = createVuetify({ components })
 
 describe('ProjectDetailHero and ExperimentDetailHeader UI polish', () => {
-  it('renders clickable root breadcrumb and compact rounded-lg primary action on ProjectDetailHero', async () => {
+  it('renders a clickable root breadcrumb and compact refresh action on ProjectDetailHero', async () => {
     const wrapper = mount(ProjectDetailHero, {
       props: {
         project: { name: 'yolo-e2e', description: 'YOLO CPU E2E 验收' },

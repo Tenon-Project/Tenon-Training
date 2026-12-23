@@ -11,6 +11,11 @@ export interface WorkspaceRuntimeFacts {
   storage_status: 'unknown' | 'within_limit' | 'warning' | 'over_limit'
   storage_freshness: 'unknown' | 'fresh' | 'stale'
   disk_quota_bytes: number
+  storage_backend?: 'named' | 'loop_ext4' | 'zfs_dataset'
+  disk_quota_metric?: 'logical_bytes' | 'referenced_bytes'
+  disk_hard_quota?: boolean
+  storage_referenced_usage_verified?: boolean
+  storage_backend_verified_at?: number
   desired_disk_bytes?: number | null
   storage_recovery_mode?: boolean
   environment_managed?: boolean

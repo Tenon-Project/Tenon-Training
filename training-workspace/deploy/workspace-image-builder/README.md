@@ -58,3 +58,15 @@ Python 软件包在独立镜像级虚拟环境中安装。普通配方的 pip �
 3. 使用临时隔离工作区预览，确认实际 code-server 版本、软件包和启动脚本。不可使用真实用户卷、Git 或推理密钥。
 4. 管理员确认应用，验证当前发布保留目标 digest，未选择/失败架构继承原产物，资源配置全局统一。
 5. 验证旧运行中的会话不受影响，下一次启动采用新配置。不要在缺少相关架构的真实构建、扫描、拉取和运行能力时标记该架构已验收。
+
+协调器的 Trivy 临时解包文件写入独立持久缓存卷内的 `TMPDIR=/var/cache/workspace-builder/tmp`，避免 128MiB 私有 tmpfs 在完整 IDE 二进制扫描时不足；缓存和状态须独立限额，禁止扩大可写根文件系统。
+
+在线包安装只允许部署到无直接 LAN/Internet 路由的独立执行网桥（Docker internal + IPv4/IPv6 isolated gateway）。单独双网卡、非 root、无凭据的包 HTTPS CONNECT 代理仅绑定执行网桥内部 IP，提供精确厂商域名、443 端口、TLS SNI 验证与公开 DNS 地址固定连接；任何私有、混合或保留地址均拒绝。配置 `"build_network":"default","package_proxy":"http://<执行网桥代理IP>:3128"` 将无凭据的标准代理构建参数注入 RUN，禁止管理员配方指定代理 URL、私钥或凭证。扫描缓存每次实际扫描后独立验证 DB 更新时间及有效期，过期或缺失直接失败。
+
+## 独立生产拓扑示例
+
+`production.compose.example.yml` 是单机 Panel Local 的固定私有拓扑示例，不包含密钥。按现场地址池预检无冲突后，创建专用 internal/isolated execution、control、scanner 和后端网桥；执行网桥禁止 IPv6，只有包代理和扫描代理分别连接出口桥。Registry Proxy 在执行桥监听构建读写，在独立 host-access internal 桥监听只读账户，后端没有公开端口。Docker 宿主只设置精确 Registry 域名和该域名:端口的 CA（`host-trust.example.sh`，移除用 `host-trust-remove.example.sh`）；TrueNAS 使用受支持的 POSTINIT 脚本持久化，禁止全局 insecure registry、全局 CA 或 Docker daemon 重启。正式安装前以实际宿主 Docker 只读凭据进行不可变摘要拉取验证。
+
+独立配置目录由 root 持有，Runner、协调器、证据服务分别使用其实际非 root UID；镜像全部按摘要固定。生产示例要求 `ROOT`、`BUILDKIT_IMAGE`、`BUILDER_IMAGE`、`PROXY_IMAGE`、`REGISTRY_IMAGE`、`NGINX_IMAGE`、`EVIDENCE_IMAGE` 等环境变量。Registry 控制写与宿主读使用不同凭据；S3 证据专用实例只经 TLS 代理开放 `/resource-releases/workspace/builds/` 的 GET/HEAD/PUT，禁止其他桶/管理/删除。扫描代理仅供协调器访问官方 Trivy DB 镜像仓库，RUN 无扫描代理路径。Builder state、Trivy cache、BuildKit cache、Registry 和 S3 分别独立限额，限额耗尽明确失败。启动顺序：专用存储和代理 → Native mTLS BuildKit → 导入既有可信基础镜像摘要、初始化证据桶 → 远端 buildx 配置 → 协调器健康/目录 → 实际构建、扫描报告和宿主摘要拉取 → 授权 Panel/Worker 和 Agent。未验证架构不得列入生产目录。
+
+生产示例使用预热数据库模式：仅当官方 OCI layer 摘要、解包后的数据库/metadata SHA-256 与运维记录一致，且 metadata 未过期时才允许实际扫描；缺失、篡改或过期直接失败。运维通过独立 scanner-only 代理运行 `db-refresh.example.sh`，每小时检查，当前有效期剩余 8 小时以内才抓取官方 Trivy DB 的固定 manifest/layer 并重新校验。若构建任务仍在运行则延迟提升；只有协调器无活动任务并停止时才原子替换已完整验证的 DB，保留上一代用于回滚。此模式不是跳过漏洞检查；镜像仍必须真实扫描且零 HIGH/CRITICAL 才能成功。

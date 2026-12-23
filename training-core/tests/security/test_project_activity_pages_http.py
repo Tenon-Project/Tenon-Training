@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 
 import pytest
 from django.test import Client
@@ -240,3 +241,9 @@ def test_job_experiment_names_drops_missing_or_foreign_project_experiment() -> N
     assert names[str(own_job.job_id)] == 'Own Experiment'
     assert names[str(foreign_job.job_id)] is None
     assert names[str(missing_job.job_id)] is None
+
+    malformed = [replace(rows[0], id=str(uuid.uuid4()), experiment_id=value) for value in (None, '', 'invalid')]
+    assert job_experiment_names(malformed) == {item.id: None for item in malformed}
+    batch = [replace(rows[0], id=str(uuid.uuid4()), experiment_id=str(uuid.uuid4())) for _ in range(200)]
+    batch.append(replace(rows[0], id=str(uuid.uuid4()), experiment_id=str(experiment.id)))
+    assert job_experiment_names(batch)[batch[-1].id] == 'Own Experiment'

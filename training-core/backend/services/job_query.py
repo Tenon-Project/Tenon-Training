@@ -178,19 +178,24 @@ def job_experiment_names(jobs: Iterable[TrainingJobDTO], *, data=None) -> dict[s
     """
     items = tuple(jobs)
     result: dict[str, str | None] = {str(job.id): None for job in items}
-    experiment_ids = tuple(dict.fromkeys(
-        str(job.experiment_id) for job in items if str(job.experiment_id).strip()
-    ))
+    unique_ids: dict[str, None] = {}
+    for job in items:
+        try:
+            identifier = str(uuid_mod.UUID(str(job.experiment_id).strip()))
+        except ValueError:
+            continue
+        unique_ids[identifier] = None
+    experiment_ids = tuple(unique_ids)
     if not experiment_ids:
         return result
     repository = ExperimentRepository(_data(data))
     resolved: dict[str, tuple[str, str]] = {}
     for start in range(0, len(experiment_ids), 200):
         for key, record in repository.get_many(experiment_ids[start:start + 200]).items():
-            resolved[key] = (str(record.project_id), record.name)
+            resolved[key] = (_canonical_uuid_text(record.project_id), record.name)
     for job in items:
         entry = resolved.get(_canonical_uuid_text(job.experiment_id))
-        if entry is not None and entry[0] == str(job.project_id):
+        if entry is not None and entry[0] == _canonical_uuid_text(job.project_id):
             result[str(job.id)] = entry[1]
     return result
 

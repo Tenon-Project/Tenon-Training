@@ -196,6 +196,33 @@ def test_recovery_ready_only_after_fresh_under_target_usage() -> None:
     assert task["resolved_at"] == now
 
 
+def test_zfs_recovery_requires_both_logical_and_referenced_usage_below_target() -> None:
+    from backend.repositories import WorkspaceStorageGovernanceRepository
+
+    host = _host()
+    now = datetime(2026, 7, 20, 1, tzinfo=timezone.utc)
+    workspace_id, _project_id, _task_id = _seed_over_limit(host, now=now)
+    rows = host.gateway.declared_v3_models
+    workspace = rows["Workspace"].rows[0]
+    workspace.update(storage_recovery_mode=True, desired_disk_bytes=4000, storage_logical_bytes=3000,
+                     storage_physical_bytes=4100, storage_status="within_limit", storage_measured_at=now)
+    op_id = str(uuid4())
+    rows["WorkspaceReservation"].rows[0].update(disk_bytes=5000, disk_inodes=100, operation_id=op_id)
+    rows["WorkspaceOperation"].rows.append({"id": op_id, "workspace_id": workspace_id, "version": 1,
+        "request_json": {"storage_recovery": True, "storage_quota_metric": "referenced_bytes",
+                         "storage_backend_verified_at": int(now.timestamp())}})
+    repository = WorkspaceStorageGovernanceRepository(host.context().data)
+    assert repository.ready_recovery(now=now, limit=10) == ()
+    workspace["storage_physical_bytes"] = 4000
+    assert repository.ready_recovery(now=now, limit=10) == ()
+    workspace["storage_physical_bytes"] = 3999
+    assert repository.ready_recovery(now=now, limit=10) == ()  # sample predates backend proof
+    rows["WorkspaceOperation"].rows[0]["request_json"]["storage_backend_verified_at"] -= 1
+    assert len(repository.ready_recovery(now=now, limit=10)) == 1
+    workspace["storage_logical_bytes"] = 4001
+    assert repository.ready_recovery(now=now, limit=10) == ()
+
+
 def test_recovery_restart_uses_owner_and_same_idempotency_key(monkeypatch) -> None:
     """仅系统恢复就绪停止会自动恢复；保留属主身份和幂等。"""
     import backend

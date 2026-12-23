@@ -46,7 +46,7 @@ const hasRunningColumn = computed(() => props.kind === 'experiments' && props.jo
 const headers = computed(() => [
   { title: t(`training_core.projectDetail.${props.kind}.headers.name`), key: 'name' },
   ...(props.kind === 'experiments' ? [
-    ...(hasRunningColumn.value ? [{ title: t('training_core.projectDetail.experiments.headers.running', '运行中'), key: 'running_job_count', sortable: false }] : []),
+    ...(hasRunningColumn.value ? [{ title: t('training_core.projectDetail.experiments.headers.running', '运行状态'), key: 'running_job_count', sortable: false }] : []),
     { title: t('training_core.projectDetail.experiments.headers.description'), key: 'description' },
     { title: t('training_core.projectDetail.experiments.headers.createdBy'), key: 'created_by_id' },
   ] : [

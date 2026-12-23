@@ -1,14 +1,11 @@
 <template>
-  <v-container fluid class="env-settings">
+  <v-container
+    fluid
+    class="env-settings"
+    :class="{ 'env-settings--embedded': embedded }"
+  >
     <header class="d-flex align-center flex-wrap ga-3 mb-4">
-      <div>
-        <h1 class="text-h6">{{ tr("title", "工作区环境设置") }}</h1>
-        <p class="text-body-2 text-medium-emphasis mt-1">
-          {{
-            tr("subtitle", "全局资源配置与各架构镜像在工作区下次启动时生效。")
-          }}
-        </p>
-      </div>
+      <h1 v-if="!embedded" class="text-h6">{{ tr("title", "工作区环境设置") }}</h1>
       <v-spacer />
       <v-chip
         v-if="ready && activeRevision"
@@ -68,18 +65,6 @@
       tabindex="-1"
       ref="errorSummary"
       >{{ error }}</v-alert
-    >
-    <v-alert
-      v-if="ready && legacyBaseline"
-      type="info"
-      variant="tonal"
-      class="mb-4"
-      >{{
-        tr(
-          "legacyHint",
-          "当前运行的是已验证的旧版镜像；旧镜像的软件配方未知。请保存新草稿并完成构建后再应用新环境，现有工作区不会被修改。",
-        )
-      }}</v-alert
     >
     <v-card
       v-if="ready && legacyMigration?.state === 'choose' && !forbidden"
@@ -201,10 +186,6 @@
                 name="code_server"
                 :items="versions"
                 :label="tr('version', 'code-server 版本')"
-                :hint="
-                  tr('versionHint', '也可输入指定的主版本.次版本.修订版本。')
-                "
-                persistent-hint
                 required
               />
             </div>
@@ -243,14 +224,6 @@
                   }}
                 </li>
               </ul>
-              <p class="text-body-2 text-medium-emphasis">
-                {{
-                  tr(
-                    "archHint",
-                    "只构建选中的架构；未成功更新的架构继续使用其上一可用镜像。没有可用镜像时无法启动。",
-                  )
-                }}
-              </p>
             </fieldset>
             <div v-if="targets.length" class="mt-5">
               <h2 class="text-subtitle-2 mb-2">
@@ -280,14 +253,6 @@
             </div>
           </section>
           <section v-show="tab === 'packages'">
-            <p class="text-body-2 text-medium-emphasis mb-4">
-              {{
-                tr(
-                  "packageHint",
-                  "选择系统软件、pip、npm 或 VS Code 扩展。版本留空时由构建器选择。",
-                )
-              }}
-            </p>
             <div v-for="(pkg, i) in form.packages" :key="i" class="package-row">
               <v-select
                 v-model="pkg.kind"
@@ -372,12 +337,6 @@
                 required
               />
             </div>
-            <v-alert type="info" variant="tonal" class="mb-4">{{
-              tr(
-                "resourceHint",
-                "资源变更对所有架构统一生效，不会影响正在运行的工作区。磁盘降额不会删除已有文件。",
-              )
-            }}</v-alert>
             <v-btn
               v-if="active"
               type="button"
@@ -393,12 +352,9 @@
             >
           </section>
           <section v-show="tab === 'scripts'">
-            <v-alert type="info" variant="tonal" class="mb-4">{{
-              tr(
-                "scriptsHint",
-                "构建脚本会在隔离的镜像构建环境中运行；启动脚本只在工作区启动时运行。请勿写入密码或令牌。",
-              )
-            }}</v-alert>
+            <p class="text-body-2 text-medium-emphasis mb-4">
+              {{ tr("scriptsHint", "请勿在脚本中写入密码或令牌。") }}
+            </p>
             <v-textarea
               v-model="form.scripts.build"
               name="build_script"
@@ -424,14 +380,6 @@
             />
           </section>
           <section v-show="tab === 'history'">
-            <p class="text-body-2 text-medium-emphasis mb-4">
-              {{
-                tr(
-                  "historyHint",
-                  "保留最近三次成功应用的配置（包括仅资源变更）。回滚恢复全部配置，不删除用户文件。",
-                )
-              }}
-            </p>
             <div
               v-if="history.length"
               class="table-scroll"
@@ -696,11 +644,12 @@
         </li>
       </ul>
     </v-card>
-    <dialog
-      ref="revisionDialog"
-      class="confirm-dialog revision-dialog"
+    <v-dialog
+      :model-value="Boolean(revisionSelection)"
+      max-width="760"
+      scrollable
       aria-labelledby="environment-revision-title"
-      @close="closeRevisionState"
+      @update:model-value="!$event && closeRevisionState()"
     >
       <v-card>
         <v-card-title
@@ -835,17 +784,18 @@
           ><v-spacer /><v-btn
             type="button"
             autofocus
-            @click="revisionDialog?.close()"
+            @click="closeRevisionState"
             >{{ tr("closeDetails", "关闭详情") }}</v-btn
           ></v-card-actions
         >
       </v-card>
-    </dialog>
-    <dialog
-      ref="confirmDialog"
-      class="confirm-dialog"
+    </v-dialog>
+    <v-dialog
+      :model-value="confirmOpen"
+      max-width="490"
+      :persistent="saving"
       aria-labelledby="environment-confirm-title"
-      @close="onDialogClose"
+      @update:model-value="!$event && closeConfirm()"
     >
       <v-card>
         <v-card-title
@@ -853,9 +803,9 @@
             {{ tr("confirmTitle", "确认环境变更") }}
           </h1></v-card-title
         >
-        <v-card-text
-          >{{ prompt
-          }}<label
+        <v-card-text class="text-break">
+          {{ prompt }}
+          <label
             v-if="
               pending?.action === 'apply' &&
               pending.options.confirm_partial === true
@@ -867,12 +817,12 @@
           ></v-card-text
         >
         <v-card-actions
-          ><v-spacer /><v-btn autofocus type="button" @click="closeConfirm">{{
+          ><v-spacer /><v-btn autofocus :disabled="saving" type="button" @click="closeConfirm">{{
             tr("cancel", "取消")
           }}</v-btn
           ><v-btn
             color="primary"
-            type="button"
+            type="button" variant="flat"
             :disabled="
               pending?.options.confirm_partial === true && !partialConfirmed
             "
@@ -882,7 +832,7 @@
           ></v-card-actions
         >
       </v-card>
-    </dialog>
+    </v-dialog>
   </v-container>
 </template>
 
@@ -924,6 +874,13 @@ import {
   type EnvironmentTarget,
 } from "./types/workspaceEnvironment.ts";
 
+// The settings hub supplies embedded=true through the plugin config-entry contract.
+const props = defineProps<{
+  embedded?: boolean;
+  pluginId?: string;
+  apiBase?: string;
+}>();
+const embedded = computed(() => props.embedded === true);
 const { apiCall, notify, hasPermission } = useWorkspaceApi();
 const { t } = useWorkspaceI18n();
 function tr(key: string, fallback: string, params?: WorkspaceI18nParams) {
@@ -960,8 +917,7 @@ const ready = ref(false),
   conflict = ref(false);
 const history = ref<EnvironmentRevision[]>([]),
   targets = ref<EnvironmentTarget[]>([]),
-  resourceOnly = ref<boolean | undefined>(),
-  legacyBaseline = ref(false);
+  resourceOnly = ref<boolean | undefined>();
 const legacyMigration = ref<LegacyEnvironmentMigration | null>(null),
   migrationSelections = ref<Record<string, string>>({});
 const catalog = ref<Record<string, string[]> | null>(null),
@@ -972,15 +928,14 @@ const build = ref<EnvironmentBuild | null>(null),
 const dirty = ref(false),
   prompt = ref(""),
   pending = ref<EnvironmentChange | null>(null),
-  confirmDialog = ref<HTMLDialogElement | null>(null),
+  confirmOpen = ref(false),
   partialConfirmed = ref(false);
 const requestStatus = ref(""),
   trackingRequest = ref<{ id: string; payload?: EnvironmentChange } | null>(
     null,
   ),
   retryRequest = ref(false);
-const revisionDialog = ref<HTMLDialogElement | null>(null),
-  revisionSelection = ref<EnvironmentRevision | null>(null),
+const revisionSelection = ref<EnvironmentRevision | null>(null),
   revisionDetail = ref<EnvironmentRevisionDetail | null>(null),
   revisionLoading = ref(false),
   revisionError = ref("");
@@ -1202,9 +1157,6 @@ async function refresh(force = false) {
     targets.value = data.targets || [];
     build.value = data.build;
     resourceOnly.value = data.resource_only;
-    legacyBaseline.value = Boolean(
-      data.active_revision_id && data.active_recipe_hash === null,
-    );
     const migration = data.legacy_migration || null;
     if (
       migration?.selection_hash !== legacyMigration.value?.selection_hash ||
@@ -1259,7 +1211,6 @@ async function refresh(force = false) {
       trackingRequest.value = null;
       requestStatus.value = "";
       retryRequest.value = false;
-      revisionDialog.value?.close();
       closeRevisionState();
       closeLog();
     } else if (force || !ready.value)
@@ -1314,7 +1265,7 @@ function reload() {
     discardDraft = true;
     pending.value = null;
     prompt.value = tr("confirmReload", "放弃尚未保存的修改并重新加载？");
-    confirmDialog.value?.showModal();
+    confirmOpen.value = true;
   } else void load();
 }
 function ask(
@@ -1341,7 +1292,7 @@ function ask(
     action === "rollback" && dirty.value
       ? `${title}。${tr("rollbackUnsaved", "尚未保存的本地修改也将被放弃。")}`
       : title;
-  confirmDialog.value?.showModal();
+  confirmOpen.value = true;
 }
 async function openRevision(item: EnvironmentRevision) {
   if (
@@ -1357,7 +1308,6 @@ async function openRevision(item: EnvironmentRevision) {
   revisionDetail.value = null;
   revisionLoading.value = true;
   revisionError.value = "";
-  revisionDialog.value?.showModal();
   try {
     const result = await apiCall<EnvironmentRevisionDetail>(
       (client) =>
@@ -1431,12 +1381,10 @@ function askLegacyImport() {
         .join("; "),
     },
   );
-  confirmDialog.value?.showModal();
+  confirmOpen.value = true;
 }
 function closeConfirm() {
-  confirmDialog.value?.close();
-}
-function onDialogClose() {
+  confirmOpen.value = false;
   pending.value = null;
   discardDraft = false;
   partialConfirmed.value = false;
@@ -1612,7 +1560,7 @@ async function submitChange(payload: EnvironmentChange) {
         }),
       true,
     );
-    if (confirmDialog.value?.open) closeConfirm();
+    if (confirmOpen.value) closeConfirm();
     trackingRequest.value = null;
     requestStatus.value = "";
     const end = terminal(result);
@@ -1634,7 +1582,7 @@ async function submitChange(payload: EnvironmentChange) {
       );
     }
   } catch (e) {
-    if (confirmDialog.value?.open) closeConfirm();
+    if (confirmOpen.value) closeConfirm();
     const status = workspaceErrorStatus(e);
     // A lost response may represent an already accepted operation. Retain the
     // exact immutable payload and query its ID instead of creating another one.
@@ -1916,7 +1864,7 @@ watch(canManage, (allowed) => {
     trackingRequest.value = null;
     requestStatus.value = "";
     retryRequest.value = false;
-    revisionDialog.value?.close();
+    closeConfirm();
     closeRevisionState();
     legacyMigration.value = null;
     migrationSelections.value = {};
@@ -1937,6 +1885,10 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.env-settings.env-settings--embedded {
+  padding: 0;
+  max-inline-size: none;
+}
 .env-settings {
   max-inline-size: 1100px;
   margin: auto;
@@ -2066,20 +2018,6 @@ onUnmounted(() => {
   inset-inline-start: 0;
   background: rgb(var(--v-theme-surface));
 }
-.confirm-dialog {
-  padding: 0;
-  border: 0;
-  border-radius: 0.5rem;
-  max-inline-size: min(90vw, 490px);
-  inline-size: 100%;
-  color: rgb(var(--v-theme-on-surface));
-  background: rgb(var(--v-theme-surface));
-}
-.revision-dialog {
-  max-inline-size: min(94vw, 760px);
-  max-block-size: 90vh;
-  overflow: auto;
-}
 .revision-detail {
   overflow-wrap: anywhere;
 }
@@ -2095,17 +2033,6 @@ onUnmounted(() => {
 .revision-resources dd {
   margin: 0;
   font-weight: 600;
-}
-.confirm-dialog :deep(.v-card-text) {
-  overflow-wrap: anywhere;
-}
-.confirm-dialog::backdrop {
-  background: #0008;
-  overflow: hidden;
-  overscroll-behavior: contain;
-}
-.confirm-dialog:modal {
-  overscroll-behavior: contain;
 }
 @container (width < 700px) {
   .fields,

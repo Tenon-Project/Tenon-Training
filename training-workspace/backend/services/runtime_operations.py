@@ -17,6 +17,7 @@ from ..exceptions import (
     WorkspaceProtocolError,
 )
 from ..repositories import WorkspaceRuntimeOperationRepository
+from ..storage import referenced_usage_matches_backend
 from ..repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository, RuntimeStartCancellation
 from .capability import (
     workspace_capability_secret_ref,
@@ -344,6 +345,7 @@ class WorkspaceRuntimeOperationService:
         self._require_workspace_code_policy(workspace['id'], access_version)
         recovery = (operation.get("request_json", {}).get("storage_recovery") is True
                     and workspace.get("storage_recovery_mode") is True)
+        facts = None
         if self._storage_accounting is not None and not recovery:
             facts = self._storage_accounting.volume_facts(
                 workspace_id=workspace["id"],
@@ -385,13 +387,26 @@ class WorkspaceRuntimeOperationService:
         preferred_digest = None
         if self._resolve_placement is not None:
             placement = self._resolve_placement(workspace["id"])
-            if (not isinstance(placement, Mapping) or set(placement) != {"workspace_id", "pool_id", "architecture", "disk_hard_quota"}
+            placement_fields = {"workspace_id", "pool_id", "architecture", "disk_hard_quota"}
+            storage_fields = {"storage_backend", "disk_quota_metric", "storage_backend_verified_at"}
+            if (not isinstance(placement, Mapping) or set(placement) not in (placement_fields, placement_fields | storage_fields)
                     or placement["workspace_id"] != workspace["id"]
                     or (placement["architecture"] is None) != (placement["pool_id"] is None)
                     or placement["pool_id"] not in (None, workspace["runtime_pool_id"])):
                 raise WorkspaceProtocolError("Workspace Runtime placement differs")
             if placement["disk_hard_quota"] is not None and type(placement["disk_hard_quota"]) is not bool:
                 raise WorkspaceProtocolError("Workspace Runtime storage capacity capability is invalid")
+            if "storage_backend" in placement:
+                backend, metric = placement["storage_backend"], placement["disk_quota_metric"]
+                if (backend not in ("named", "loop_ext4", "zfs_dataset")
+                        or metric != ("referenced_bytes" if backend == "zfs_dataset" else "logical_bytes")
+                        or type(placement["storage_backend_verified_at"]) is not int or placement["storage_backend_verified_at"] < 1
+                        or (backend == "named" and placement["disk_hard_quota"] is not False)):
+                    raise WorkspaceProtocolError("Workspace Runtime disk quota metric is invalid")
+                if (not recovery and facts is not None and backend == "zfs_dataset"
+                        and (facts.physical_bytes >= facts.disk_bytes or (facts.generation > 0
+                            and not referenced_usage_matches_backend(facts.measured_at, placement["storage_backend_verified_at"])))):
+                    raise WorkspaceConflictError("ZFS dataset referenced storage capacity requires a current measurement")
             architecture = placement["architecture"]
             if architecture is not None and architecture not in {"x86_64", "arm64", "loongarch64"}:
                 raise WorkspaceProtocolError("Workspace Runtime placement architecture is invalid")

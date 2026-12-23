@@ -1,0 +1,124 @@
+x-proxy: &proxy
+  restart: unless-stopped
+  cpus: .5
+  mem_limit: 128m
+  pids_limit: 64
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+services:
+  workspace-builder-registry:
+    image: ${REGISTRY_IMAGE}
+    restart: unless-stopped
+    cpus: .5
+    mem_limit: 256m
+    pids_limit: 128
+    environment: {REGISTRY_HTTP_RELATIVEURLS: "true"}
+    volumes: ["${ROOT}/registry:/var/lib/registry"]
+    networks: [registry-backend]
+  workspace-builder-evidence:
+    image: ${EVIDENCE_IMAGE}
+    restart: unless-stopped
+    cpus: .5
+    mem_limit: 384m
+    pids_limit: 128
+    env_file: ${ROOT}/config/evidence.env
+    volumes: ["${ROOT}/evidence:/data"]
+    networks: [evidence-backend]
+  workspace-registry-proxy:
+    <<: *proxy
+    image: ${NGINX_IMAGE}
+    user: "1000:1000"
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=32m,uid=1000,gid=1000,mode=0700"]
+    entrypoint: ["nginx","-c","/run/proxy/nginx.conf","-g","daemon off;"]
+    volumes: ["${ROOT}/config/registry-proxy:/run/proxy:ro"]
+    networks:
+      exec: {ipv4_address: 172.31.240.4, aliases: [workspace-managed-registry.tenon.internal]}
+      registry-access: {ipv4_address: 172.31.244.4}
+      registry-backend: {}
+      evidence-backend: {}
+  workspace-package-proxy:
+    <<: *proxy
+    image: ${PROXY_IMAGE}
+    environment:
+      WORKSPACE_PACKAGE_PROXY_BIND: 172.31.240.3
+      WORKSPACE_PACKAGE_PROXY_PROFILE: packages
+      WORKSPACE_PACKAGE_PROXY_HOSTS: pypi.org,files.pythonhosted.org,packages.wolfi.dev,registry.npmjs.org,open-vsx.org
+    networks:
+      exec: {ipv4_address: 172.31.240.3}
+      egress: {}
+  workspace-scanner-proxy:
+    <<: *proxy
+    image: ${PROXY_IMAGE}
+    environment:
+      WORKSPACE_PACKAGE_PROXY_BIND: 172.31.245.3
+      WORKSPACE_PACKAGE_PROXY_PROFILE: scanner
+      WORKSPACE_PACKAGE_PROXY_HOSTS: ghcr.io,pkg-containers.githubusercontent.com
+    networks:
+      scanner: {ipv4_address: 172.31.245.3}
+      egress: {}
+  workspace-buildkit:
+    image: ${BUILDKIT_IMAGE}
+    restart: unless-stopped
+    cpus: 2
+    mem_limit: 3g
+    memswap_limit: 3g
+    pids_limit: 256
+    security_opt: ["seccomp=unconfined","apparmor=unconfined","systempaths=unconfined"]
+    command: ["--config","/run/buildkit-pki/buildkitd.toml","--addr","tcp://0.0.0.0:1234","--tlscacert","/run/buildkit-pki/ca.pem","--tlscert","/run/buildkit-pki/cert.pem","--tlskey","/run/buildkit-pki/key.pem","--oci-worker-snapshotter=native"]
+    volumes: ["${ROOT}/config/runner:/run/buildkit-pki:ro","${ROOT}/runner:/home/user/.local/share/buildkit"]
+    networks: [exec]
+  workspace-builder:
+    image: ${BUILDER_IMAGE}
+    restart: unless-stopped
+    cpus: 1
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 256
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    sysctls: {net.ipv4.ip_unprivileged_port_start: "0"}
+    environment:
+      WORKSPACE_BUILDER_CONFIG: /run/config/builder.json
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/builder-s3-credentials
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_CA_BUNDLE: /run/config/ca-bundle.pem
+      SSL_CERT_FILE: /run/config/ca-bundle.pem
+      TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
+      TRIVY_SKIP_DB_UPDATE: "true"
+      HTTPS_PROXY: http://172.31.245.3:3128
+      HTTP_PROXY: http://172.31.245.3:3128
+      https_proxy: http://172.31.245.3:3128
+      http_proxy: http://172.31.245.3:3128
+      NO_PROXY: "workspace-managed-registry.tenon.internal,workspace-registry-proxy,workspace-buildkit,workspace-builder,127.0.0.1,localhost"
+      no_proxy: "workspace-managed-registry.tenon.internal,workspace-registry-proxy,workspace-buildkit,workspace-builder,127.0.0.1,localhost"
+    volumes:
+      - ${ROOT}/config/builder.json:/run/config/builder.json:ro
+      - ${ROOT}/config/docker:/run/config/docker:ro
+      - ${ROOT}/config/coordinator/ca-bundle.pem:/run/config/ca-bundle.pem:ro
+      - ${ROOT}/config/coordinator/server.pem:/run/secrets/builder-tls-crt:ro
+      - ${ROOT}/config/coordinator/server-key.pem:/run/secrets/builder-tls-key:ro
+      - ${ROOT}/config/coordinator/token:/run/secrets/builder-token:ro
+      - ${ROOT}/config/evidence-aws/credentials:/run/secrets/builder-s3-credentials:ro
+      - ${ROOT}/state:/var/lib/workspace-builder
+      - ${ROOT}/cache:/var/cache/workspace-builder
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=128m,mode=1777","/run/docker-client:rw,noexec,nosuid,size=32m,uid=10001,gid=10001,mode=0700"]
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('https://127.0.0.1/healthz',timeout=3).read(1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      exec: {}
+      scanner: {}
+      control: {aliases: [workspace-builder]}
+networks:
+  exec: {external: true, name: tenon_builder_exec}
+  control: {external: true, name: tenon_builder_control}
+  registry-access: {external: true, name: tenon_builder_registry_access}
+  registry-backend: {external: true, name: tenon_builder_registry_backend}
+  evidence-backend: {external: true, name: tenon_builder_evidence_backend}
+  scanner: {external: true, name: tenon_builder_scanner}
+  egress: {external: true, name: tenon_builder_egress}

@@ -601,8 +601,11 @@ mappings:
       - plugins/training-core/frontend/TrainingProjectDetail.vue
     attack_types: [forbidden, validation, cross_session_leakage]
   - test_id: plugins.training-core.tests.security.test_project_activity_pages_http
-    surfaces: [plugin, api]
+    surfaces: [plugin, api, database]
     entrypoints:
+      - plugins/training-core/backend/services/job_query.py
+      - plugins/training-core/backend/services/experiment.py
+      - plugins/training-core/backend/model_definitions.py
       - plugins/training-core/backend/api/experiments.py
       - plugins/training-core/backend/api/jobs.py
       - plugins/training-core/backend/api/_helpers.py
@@ -618,6 +621,13 @@ mappings:
       - plugins/training-core/frontend/composables/projectActivityPages.ts
       - plugins/training-core/frontend/TrainingProjectDetail.vue
     attack_types: [forbidden, validation, cross_session_leakage]
+  - test_id: plugins/training-core/tests/frontend_vitest/unit/TrainingProjectActivity.spec.ts
+    surfaces: [plugin, frontend]
+    entrypoints:
+      - plugins/training-core/frontend/TrainingProjectDetail.vue
+      - plugins/training-core/frontend/components/ProjectActivityTable.vue
+    attack_types: [forbidden, race, replay, cross_session_leakage]
+    matrix_refs: [training_job.manifest_experiment_scope]
   - test_id: plugins/training-core/tests/security/projectActivityNavigation.spec.ts
     surfaces: [plugin, frontend]
     entrypoints:

@@ -1175,9 +1175,12 @@ onMounted(() => { void load() })
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="editorOpen" max-width="760">
+    <v-dialog v-model="editorOpen" scrollable max-width="760">
       <v-card>
-        <v-card-title>{{ editorMode === 'create' ? t('training_scheduler.gpuPools.editor.createTitle', '新建 GPU 资源池') : t('training_scheduler.gpuPools.editor.editTitle', '编辑 GPU 资源池') }}</v-card-title>
+        <v-card-title class="d-flex align-center justify-space-between flex-wrap ga-2">
+          <span>{{ editorMode === 'create' ? t('training_scheduler.gpuPools.editor.createTitle', '新建 GPU 资源池') : t('training_scheduler.gpuPools.editor.editTitle', '编辑 GPU 资源池') }}</span>
+          <v-switch class="flex-grow-0 text-body-2" v-model="form.enabled" color="primary" density="compact" inset hide-details :label="t('training_scheduler.gpuPools.editor.enabled', '启用调度')" />
+        </v-card-title>
         <v-card-text class="scheduler-gpu-pools__editor">
           <div class="scheduler-gpu-pools__editor-grid">
             <v-text-field
@@ -1201,34 +1204,34 @@ onMounted(() => { void load() })
             />
           </div>
           <v-textarea v-model="form.description" :label="t('training_scheduler.gpuPools.editor.description', '描述')" variant="outlined" density="comfortable" hide-details="auto" rows="2" auto-grow />
-          <div class="d-flex align-center justify-space-between flex-wrap ga-3">
-            <v-switch v-model="form.enabled" color="primary" density="compact" inset hide-details :label="t('training_scheduler.gpuPools.editor.enabled', '启用调度')" />
-            <span class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.editor.selectedSummary', '已选 {nodes} 台整机、{devices} 张指定 GPU', { nodes: form.nodeMembers.length, devices: form.deviceMembers.length }) }}</span>
-          </div>
           <v-divider />
           <v-alert v-if="!selectableNodeOptions.length" type="warning" variant="tonal" density="compact">{{ t('training_scheduler.gpuPools.editor.catalogUnavailable', '暂无可配置节点') }}</v-alert>
-          <div v-if="selectableNodeOptions.length" class="scheduler-gpu-pools__quick-chips">
-            <v-btn size="x-small" rounded="lg" variant="tonal" color="primary" prepend-icon="mdi-check-all" @click="selectAllOnlineNodes">{{ t('training_scheduler.gpuPools.editor.selectAllOnline', '全选在线 GPU 节点') }}</v-btn>
-            <v-btn
-              v-for="item in catalogGpuModels"
-              :key="item.model"
-              size="x-small"
-              rounded="lg"
-              variant="outlined"
-              prepend-icon="mdi-plus"
-              @click="addFormNodesByModel(item.model)"
-            >
-              {{ t('training_scheduler.gpuPools.editor.addByModel', '按型号添加：{model} ({count})', { model: item.model, count: item.count }) }}
-            </v-btn>
-            <v-btn v-if="form.nodeMembers.length" size="x-small" rounded="lg" variant="text" @click="clearFormNodes">{{ t('training_scheduler.gpuPools.editor.clearNodes', '清空整机') }}</v-btn>
+          <div class="scheduler-gpu-pools__node-picker">
+            <v-select prepend-inner-icon="mdi-server" v-model="form.nodeMembers" :items="nodeOptions" :label="t('training_scheduler.gpuPools.editor.nodeMembers', '整机成员')" item-title="title" item-value="value" variant="outlined" density="comfortable" hide-details="auto" multiple chips closable-chips clearable />
+            <div v-if="selectableNodeOptions.length" class="scheduler-gpu-pools__quick-chips">
+              <v-btn size="small" rounded="lg" variant="tonal" color="primary" prepend-icon="mdi-check-all" @click="selectAllOnlineNodes">{{ t('training_scheduler.gpuPools.editor.selectAllOnline', '全选在线 GPU 节点') }}</v-btn>
+              <v-btn
+                v-for="item in catalogGpuModels"
+                :key="item.model"
+                size="small"
+                rounded="lg"
+                variant="outlined"
+                prepend-icon="mdi-plus"
+                @click="addFormNodesByModel(item.model)"
+              >
+                {{ t('training_scheduler.gpuPools.editor.addByModel', '按型号添加：{model} ({count})', { model: item.model, count: item.count }) }}
+              </v-btn>
+              <v-btn v-if="form.nodeMembers.length" size="small" rounded="lg" variant="text" @click="clearFormNodes">{{ t('training_scheduler.gpuPools.editor.clearNodes', '清空整机') }}</v-btn>
+            </div>
           </div>
-          <v-select v-model="form.nodeMembers" :items="nodeOptions" :label="t('training_scheduler.gpuPools.editor.nodeMembers', '整机成员')" item-title="title" item-value="value" variant="outlined" density="comfortable" hide-details="auto" multiple chips closable-chips clearable />
-          <v-select v-model="form.deviceMembers" :items="deviceOptions" :label="t('training_scheduler.gpuPools.editor.deviceMembers', '指定 GPU 成员')" item-title="title" item-value="key" variant="outlined" density="comfortable" hide-details="auto" return-object multiple chips closable-chips clearable />
+          <v-select prepend-inner-icon="mdi-expansion-card" v-model="form.deviceMembers" :items="deviceOptions" :label="t('training_scheduler.gpuPools.editor.deviceMembers', '指定 GPU 成员')" item-title="title" item-value="key" variant="outlined" density="comfortable" hide-details="auto" return-object multiple chips closable-chips clearable />
         </v-card-text>
-        <v-card-actions>
-          <v-spacer />
-          <v-btn variant="text" rounded="lg" :disabled="savingPool" @click="editorOpen = false">{{ t('training_scheduler.common.cancel', '取消') }}</v-btn>
-          <v-btn color="primary" variant="flat" rounded="lg" :loading="savingPool" :disabled="savingPool" @click="savePool">{{ t('training_scheduler.common.save', '保存') }}</v-btn>
+        <v-card-actions class="flex-wrap">
+          <span aria-live="polite" class="text-caption text-medium-emphasis">{{ t('training_scheduler.gpuPools.editor.selectedSummary', '已选 {nodes} 台整机、{devices} 张指定 GPU', { nodes: form.nodeMembers.length, devices: form.deviceMembers.length }) }}</span>
+          <div class="d-flex ga-2 ms-auto">
+            <v-btn variant="text" rounded="lg" :disabled="savingPool" @click="editorOpen = false">{{ t('training_scheduler.common.cancel', '取消') }}</v-btn>
+            <v-btn color="primary" variant="flat" rounded="lg" :loading="savingPool" :disabled="savingPool" @click="savePool">{{ t('training_scheduler.common.save', '保存') }}</v-btn>
+          </div>
         </v-card-actions>
       </v-card>
     </v-dialog>
@@ -1863,13 +1866,35 @@ onMounted(() => { void load() })
 .scheduler-gpu-pools__state-form,
 .scheduler-gpu-pools__editor {
   display: grid;
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  gap: 18px;
+}
+
+.scheduler-gpu-pools__node-picker {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.scheduler-gpu-pools__quick-chips :deep(.v-btn) {
+  max-width: 100%;
+  min-height: 32px;
+  height: auto;
+  padding-block: 6px;
+}
+
+.scheduler-gpu-pools__quick-chips :deep(.v-btn__content) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 
 .scheduler-gpu-pools__editor-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  align-items: start;
+  gap: 16px;
 }
 
 .min-w-0 {
@@ -1922,10 +1947,6 @@ onMounted(() => { void load() })
     display: grid;
     gap: 10px;
     padding: 12px;
-  }
-
-  .scheduler-gpu-pools__editor-grid {
-    grid-template-columns: 1fr;
   }
 }
 

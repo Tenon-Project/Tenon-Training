@@ -599,7 +599,7 @@
         },
         "headers": {
           "name": "任務",
-          "experiment": "實驗",
+          "experiment": "所屬實驗",
           "state": "狀態",
           "createdAt": "建立時間",
           "updatedAt": "更新時間"

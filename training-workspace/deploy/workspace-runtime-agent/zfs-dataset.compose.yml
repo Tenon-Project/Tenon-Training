@@ -1,0 +1,17 @@
+# Opt-in native ZFS datasets. The privileged helper runs on the Linux host,
+# outside Docker; only the trusted Runtime Agent receives the root-only socket.
+services:
+  workspace_runtime_agent:
+    environment:
+      WORKSPACE_RUNTIME_VOLUME_BACKEND: zfs_dataset
+      WORKSPACE_RUNTIME_ZFS_SOCKET: /run/workspace-zfs/helper.sock
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_RUNTIME_ZFS_SOCKET_DIR_HOST_PATH:?dedicated host ZFS helper socket directory is required}
+        target: /run/workspace-zfs
+        read_only: true
+      - type: bind
+        source: ${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?dedicated shared data root is required}
+        target: ${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?dedicated shared data root is required}
+        bind:
+          propagation: rshared

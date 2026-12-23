@@ -28,6 +28,36 @@ async function login(page: Page, identity: string): Promise<string> {
   return envelope.data.access
 }
 
+test.describe('项目活动列表', () => {
+  const id = process.env.TRAINING_E2E_ACTIVITY_PROJECT
+  test.skip(!id, '需要包含活动任务和实验的验收项目')
+  for (const identity of ['apiadmin', 'member']) {
+    test(`实验权限与任务定位 ${identity}`, async ({ page }) => {
+      await login(page, identity)
+      await page.goto(`/plugins/training-core/projects/${id}?tab=experiments`)
+      const main = page.getByRole('main')
+      const remove = main.getByRole('button', { name: '删除实验', exact: true })
+      await expect(main.getByText(/^运行中\s+\d+$/).first()).toBeVisible()
+      if (identity === 'apiadmin') {
+        await remove.first().click()
+        await expect(page.getByText(/确定删除实验/)).toBeVisible()
+        await page.getByRole('button', { name: '取消', exact: true }).click()
+        await expect(remove.first()).toBeEnabled()
+      } else {
+        await expect(remove).toHaveCount(0)
+      }
+      await page.getByRole('tab', { name: /^训练任务/ }).click()
+      await expect(main.getByRole('button', { name: '提交训练任务' })).toHaveCount(0)
+      const locate = main.getByRole('button', { name: '定位实验', exact: true }).first()
+      await expect(locate).toBeVisible()
+      await page.setViewportSize({ width: 390, height: 844 })
+      await expect(main.locator('dt').filter({ hasText: /^所属实验$/ }).first()).toBeVisible()
+      await locate.click()
+      await expect(page).toHaveURL(/\/experiments\/[a-f0-9-]+/)
+    })
+  }
+})
+
 for (const width of [1440, 1024, 390]) {
   test(`真实创建、搜索、刷新、键盘操作与布局 ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })

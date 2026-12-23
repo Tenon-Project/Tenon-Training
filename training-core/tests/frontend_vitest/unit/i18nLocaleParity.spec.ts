@@ -4,7 +4,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 const i18nRoot = frontendPath(__dirname, 'i18n')
-const LOCALES = ['zh-CN.json', 'en.json', 'en-US.json'] as const
+const LOCALES = ['zh-CN.json', 'en.json', 'en-US.json', 'zh-TW.json', 'ja.json'] as const
 
 type LocaleDict = Record<string, unknown>
 
@@ -56,14 +56,14 @@ describe('training-core i18n locale parity', () => {
       expect([...dynamicPrefixes].filter(prefix => ![...keys].some(key => key.startsWith(prefix))), `${file} missing dynamic branches`).toEqual([])
     }
   })
-  it('loads all three locale files as JSON objects', async () => {
+  it('loads all locale files as JSON objects', async () => {
     for (const file of LOCALES) {
       locales[file] = await loadLocale(file)
       expect(locales[file], file).toEqual(expect.any(Object))
     }
   })
 
-  it('keeps identical key sets across zh-CN / en / en-US', async () => {
+  it('keeps identical key sets across locales', async () => {
     const byLocale = Object.fromEntries(
       (await Promise.all(LOCALES.map(async (file) => [file, flattenKeys(await loadLocale(file))]))),
     ) as Record<string, string[]>
@@ -74,7 +74,7 @@ describe('training-core i18n locale parity', () => {
     const base = byLocale['zh-CN.json']
     expect(base.length, 'zh-CN must declare keys').toBeGreaterThan(0)
 
-    for (const file of ['en.json', 'en-US.json'] as const) {
+    for (const file of LOCALES.slice(1)) {
       const missing = base.filter((key) => !byLocale[file].includes(key))
       const extra = byLocale[file].filter((key) => !base.includes(key))
       expect(missing, `${file} missing keys`).toEqual([])
@@ -100,7 +100,7 @@ describe('training-core i18n locale parity', () => {
       if (typeof value !== 'string') continue
       const basePlaceholders = placeholders(value)
       if (basePlaceholders.length === 0) continue
-      for (const other of ['en.json', 'en-US.json'] as const) {
+      for (const other of LOCALES.slice(1)) {
         const otherEntry = loaded[other].find(([k]) => k === key)
         if (!otherEntry || typeof otherEntry[1] !== 'string') {
           mismatches.push(`${key} -> ${other} (missing)`);

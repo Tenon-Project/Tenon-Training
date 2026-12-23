@@ -2,6 +2,7 @@ import re
 from uuid import UUID
 
 from ..exceptions import WorkspaceConflictError, WorkspaceValidationError
+from ..environment_guard_contract import guard_kind_for_action
 from ..repositories.environment import EnvironmentRepository
 from ..repositories.environment_build import EnvironmentBuildRepository
 
@@ -41,7 +42,7 @@ def validate_action(payload):
             _uuid(artifact_id)
     if action == "retry":
         _uuid(opts["build_id"])
-        if type(opts["number"]) is not int or opts["arch"] not in ("arm64", "loongarch64", "x86_64"):
+        if type(opts["number"]) is not int or opts["number"] < 1 or opts["arch"] not in ("arm64", "loongarch64", "x86_64"):
             raise WorkspaceValidationError("重试参数无效")
     if action == "apply":
         if opts["build_id"] is not None:
@@ -50,6 +51,11 @@ def validate_action(payload):
                 or any(a not in ("arm64", "loongarch64", "x86_64") for a in opts["accepted"])
                 or len(set(opts["accepted"])) != len(opts["accepted"])):
             raise WorkspaceValidationError("确认架构无效")
+
+
+def guard_kind_for_payload(payload):
+    validate_action(payload)
+    return guard_kind_for_action(payload["action"])
 
 
 def execute_change(data, actor_id, payload):

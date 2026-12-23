@@ -1366,16 +1366,15 @@ def test_job_submit_exposes_secret_refs_selector():
         assert expected in src
 
 
-def test_project_detail_uses_role_scoped_workspace_entry():
+def test_project_detail_has_no_workspace_redirect_tab():
     detail = (FRONTEND_DIR / 'TrainingProjectDetail.vue').read_text(encoding='utf-8')
     overview = (FRONTEND_DIR / 'components' / 'ProjectOverview.vue').read_text(encoding='utf-8')
 
     assert "hasPermission('plugin.training-workspace.workspace.write')" not in detail
-    assert "const canOpenWorkspace = computed(() => canManageProject.value && hasPermission('plugin.manage'))" in detail
+    assert 'value="workspace"' not in detail
     assert "hasPermission('plugin.training-core.project.admin')" in detail
-    assert 'if (!canOpenWorkspace.value || !projectId.value) return' in detail
     assert "componentName: 'WorkspacePrivateEditorEntry'" not in detail
-    assert "componentName: 'WorkspaceManager'" in detail
+    assert "componentName: 'WorkspaceManager'" not in detail
     assert 'v-if="props.canOpenCode"' in overview
 
 
@@ -1389,14 +1388,12 @@ def test_project_detail_hides_unreadable_tabs_and_recovers_restricted_deep_links
         '<v-window-item v-if="canReadDatasets" value="datasets" eager :transition="false" :reverse-transition="false">',
         'v-if="canReadEnvPresets" value="env-presets"',
         '<v-window-item v-if="canReadEnvPresets" value="env-presets" eager :transition="false" :reverse-transition="false">',
-        'v-if="canOpenWorkspace" value="workspace"',
         "const canReadExperiments = computed(() => hasPermission('plugin.training-core.experiment.read'))",
         "const canReadEnvPresets = computed(() => hasPermission('plugin.training-core.env.read'))",
         'function accessibleProjectTab(value: unknown): string',
         "if (tab === 'experiments' && !canReadExperiments.value) return 'overview'",
         "if (tab === 'datasets' && !canReadDatasets.value) return 'overview'",
         "if (tab === 'env-presets' && !canReadEnvPresets.value) return 'overview'",
-        "if (tab === 'workspace' && !canOpenWorkspace.value) return 'overview'",
         'const next = accessibleProjectTab(tab)',
     ):
         assert expected in detail

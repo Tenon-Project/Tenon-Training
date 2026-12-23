@@ -1,0 +1,24 @@
+{
+  "type":"object",
+  "additionalProperties":false,
+  "required":["action","request_id","draft_hash","base_revision_id","options"],
+  "properties":{
+    "action":{"enum":["build","retry"]},
+    "request_id":{"type":"string","pattern":"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"},
+    "draft_hash":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+    "base_revision_id":{"type":["string","null"],"pattern":"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"},
+    "options":{"type":"object"}
+  },
+  "oneOf":[
+    {"properties":{"action":{"const":"build"},"options":{"type":"object","additionalProperties":false,"properties":{}}}},
+    {"properties":{"action":{"const":"retry"},"options":{
+      "type":"object","additionalProperties":false,
+      "required":["build_id","arch","number"],
+      "properties":{
+        "build_id":{"type":"string","pattern":"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"},
+        "arch":{"enum":["x86_64","arm64","loongarch64"]},
+        "number":{"type":"integer","minimum":1}
+      }
+    }}}
+  ]
+}

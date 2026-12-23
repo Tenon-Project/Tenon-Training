@@ -599,7 +599,7 @@
         },
         "headers": {
           "name": "Job",
-          "experiment": "Experiment",
+          "experiment": "Associated experiment",
           "state": "State",
           "createdAt": "Created",
           "updatedAt": "Updated"

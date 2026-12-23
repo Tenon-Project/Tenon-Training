@@ -225,6 +225,7 @@ class ManagedVolumeRecord:
     read_only: bool
     state: str
     updated_at: int
+    storage_backend: str = "legacy"
 
     @property
     def geometry(self) -> ManagedVolumeGeometry:
@@ -235,7 +236,11 @@ class ManagedVolumeRecord:
 
     @classmethod
     def from_json(cls, value: object) -> ManagedVolumeRecord:
-        payload = _record(value, fields=_RECORD_FIELDS, name="managed volume record")
+        fields = _RECORD_FIELDS | ({"storage_backend"} if isinstance(value, dict) and "storage_backend" in value else set())
+        payload = _record(value, fields=frozenset(fields), name="managed volume record")
+        storage_backend = payload.get("storage_backend", "legacy")
+        if storage_backend not in {"legacy", "zfs_dataset"}:
+            raise ManagedVolumeContractError("storage_backend is invalid")
         if payload["schema_version"] != MANAGED_VOLUME_SCHEMA_VERSION:
             raise ManagedVolumeContractError("schema_version is invalid")
         if payload["format_version"] != MANAGED_VOLUME_FORMAT_VERSION:
@@ -273,7 +278,9 @@ class ManagedVolumeRecord:
             raise ManagedVolumeContractError("ready state binding is invalid")
         if state == "ready" and read_only:
             raise ManagedVolumeContractError("ready state mode is invalid")
-        if not loop_device and read_only:
+        if storage_backend == "zfs_dataset" and loop_device:
+            raise ManagedVolumeContractError("dataset record cannot have a loop device")
+        if not loop_device and read_only and storage_backend != "zfs_dataset":
             raise ManagedVolumeContractError("detached state mode is invalid")
         updated_at = _integer(
             payload["updated_at"],
@@ -297,6 +304,7 @@ class ManagedVolumeRecord:
             read_only=read_only,
             state=state,
             updated_at=updated_at,
+            storage_backend=storage_backend,
         )
 
     def to_json(self) -> dict[str, object]:
@@ -316,6 +324,7 @@ class ManagedVolumeRecord:
             "read_only": self.read_only,
             "state": self.state,
             "updated_at": self.updated_at,
+            **({"storage_backend": self.storage_backend} if self.storage_backend != "legacy" else {}),
         }
 
 

@@ -39,7 +39,6 @@ def _dto_to_response(
     submitted_by: dict[str, object] | None = None,
     include_node_summaries: bool = False,
     diagnosis_summary: dict[str, object] | None = None,
-    experiment_name: str | None = None,
 ):
     node_summaries = node_summary_map(dto.assigned_node_uuids) if include_node_summaries else {}
     reference_labels = job_query_service._job_reference_labels(dto)
@@ -48,7 +47,6 @@ def _dto_to_response(
     return {
         'id': dto.id,
         'experiment_id': dto.experiment_id,
-        'experiment_name': experiment_name,
         'project_id': dto.project_id,
         'name': dto.name,
         'submitted_by_user_id': dto.submitted_by_user_id,
@@ -271,7 +269,8 @@ def get_job(request: HttpRequest, job_id) -> JsonResponse:
             if H.has_permission(request, 'plugin.training-core.experiment.read') else {}
         )
         response = {
-            **_dto_to_response(dto, include_node_summaries=True, experiment_name=experiment_names.get(str(dto.id))),
+            **_dto_to_response(dto, include_node_summaries=True),
+            'experiment_name': experiment_names.get(str(dto.id)),
             'artifact_outputs': output_results(dto),
         }
         if len(dto.node_constraint_json.get('node_uuids', ())) > 1 and dto.runner_exec_handle:
@@ -429,8 +428,7 @@ def list_jobs(request: HttpRequest) -> JsonResponse:
                     item,
                     submitted_by=summaries.get(item.submitted_by_user_id),
                     diagnosis_summary=diagnosis_summaries[str(item.id)],
-                    experiment_name=experiment_names.get(str(item.id)),
-                ), can_archive=archive_permissions.get(item.id, False))
+                ), experiment_name=experiment_names.get(str(item.id)), can_archive=archive_permissions.get(item.id, False))
                 for item in items
             ],
             total=total,

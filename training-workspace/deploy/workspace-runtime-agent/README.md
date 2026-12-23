@@ -119,6 +119,48 @@ Workspace/epoch 子目录，不开放额外 TCP 端口。该管理卷不保存 W
    仍只能通过显式离线迁移转换，而不是让 Agent 创建空的新卷。独立硬后端镜像必须重新
    走正常 Agent 发布、扫描及主机身份校验；登记、硬件及挂载传播验收不可跳过。
 
+### 可选：原生 ZFS Dataset 硬磁盘容量后端（推荐 ZFS 主机）
+
+`zfs_dataset` 不创建 loop 镜像或 ZVOL。可信 Linux 宿主上的独立 Python helper
+直接管理专用 ZFS filesystem Dataset；Agent 只访问受保护的本地 Unix socket，
+Workspace/IDE 容器没有 ZFS CLI、/dev/zfs、helper socket 或额外挂载能力。
+每个物理卷名称固定为专用父数据集下 `ws-<volume UUID>`，本地
+`org.tenon:workspace-id`、`org.tenon:volume-id` 与初始化标记严格绑定。
+外来属性、挂载、快照或子数据集导致操作失败；不递归、不强制销毁。
+
+* 默认仍为 `named`；切换必须先备份、停写、显式迁移旧卷并确认数据完整，
+  不能用修改环境变量的方式接管旧数据。
+* 每卷使用 `refquota` 和等容量 `refreservation`（需实际可用池空间）。
+  禁用压缩和 dedup、固定 copies=1 避免物理计费和逻辑文件大小差距被放大。
+  原生限额按 ZFS referenced 空间执行，不是文件逻辑字节的严格等价；元数据
+  会占空间，触发 EDQUOT 时 reported referenced 可略超 refquota。
+  Agent 分别报告文件逻辑用量和 ZFS referenced 用量，helper 同时提供
+  ZFS logicalreferenced。稀疏文件与 inode 数量没有原生硬 inode 配额；
+  仅支持经过验收的 `trusted_single_tenant` + `node_local`，不作为 hostile 多租户后端。
+* 先创建 **空且明确专供此 Agent**、不挂载的父 Dataset，设置
+  `mountpoint=none`、`canmount=off`、本地 `org.tenon:workspace-root=1`；
+  总额度按生产容量计算，不给任何现有生产 Dataset 增加标记或改变属性。
+  TrueNAS 池 altroot（例如 /mnt）由 helper 探测并转换为原始属性；
+  实际 zfs mountpoint 和宿主挂载路径仍必须精确匹配。
+* 部署 root-owned、不可由 Workspace 写入的 helper Python 源和依赖（Python >=3.11）。
+  参考 `tenon-workspace-zfs-helper.service.example` 及独立 root-owned
+  环境文件中 `TENON_ZFS_PARENT`、`TENON_ZFS_DATA_ROOT`。helper 必须在
+  宿主挂载命名空间中运行并建立 root:root 0600 socket（父目录 0700）。
+  TrueNAS 应使用平台支持的持久化启动方式或经批准的系统服务，
+  先确保 helper 就绪，再启动/预检 Agent；不能把生产 Docker daemon/socket
+  或 ZFS 设备交给 Workspace 容器。
+* 使用 `zfs-dataset.compose.yml`，设置 `WORKSPACE_RUNTIME_VOLUME_BACKEND=zfs_dataset`
+  与 `WORKSPACE_RUNTIME_ZFS_SOCKET_DIR_HOST_PATH`（例如 /run/tenon-workspace-zfs），
+  同一个绝对数据根必须对宿主与 Agent 可见、挂载可传播。
+  ZFS Agent 启动/登记会真实创建小型临时 Dataset、检查非 root Docker sibling
+  能访问并写至 ENOSPC/EDQUOT、完全清理后才报告硬磁盘配额能力。
+* 降额必须停止原 writer，使用新鲜 referenced 测量；达到或超过目标时保留旧配额
+  和数据、进入受限恢复。降额先降低 reservation 后降低 quota；增额先 quota
+  后 reservation，持久化 journal 在异常时恢复旧额度或确认已提交额度。
+  native ZFS 降额为同一 Dataset 原位修改属性，无需复制数据；只有恢复归档等
+  替换操作使用独立候选 Dataset 和 durable journal，内容成功验证并卸载后才切换。
+  不自动删除旧命名卷或外部快照。
+
 #### 旧命名卷离线迁移（不自动删除源）
 
 此工具只供有维护窗口权限的管理员执行。首先停止相关主机的旧 Agent 及所有工作区
@@ -155,7 +197,11 @@ python3 -m workspace_runtime_agent.offline_volume_conversion finalize \
 临时外层 ext4 镜像也不是生产的厚预留存储。Agent 容器内实际 loop mount 在该面板
 返回 EBUSY，尚未通过完整 Agent 注册/启动自检。生产应准备可验证物理预留的专用
 后端（例如专用厚预留块设备上的 ext4），并独立验收完整容器挂载传播、主机登记连续性
-和实际数据规模；不要据此直接切换生产。
+和实际数据规模；不要据此直接切换生产。x86_64 训练节点的原生 XFS 临时目录已通过
+32 MiB 全物理预分配、真实 loop ext4/inode 容量、共享挂载传播至非 root Docker 子容器的
+ENOSPC、降额恢复和合成命名卷只读迁移/撤回/提交测试；未对在运行的 GPU 服务进行
+更改，也未启动第二个 Agent 或验证完整 Agent 容器挂载/登记。该节点仍须独立完成完整
+Agent 验收后才能用于生产。
 
 ### 自动构建镜像仓库
 
@@ -313,3 +359,21 @@ S3存储 scanner quota 或周期项目核算描述为实时对象硬配额。
 后撤销旧证书。主机维护前先在 Panel 排空 Host，确认没有活动 Lease 再停 Agent。
 主机丢失或重装时使用 Panel 的“撤销 Host”，Gateway 会关闭旧隧道并拒绝旧证书；
 不得复制旧 `agent.key` 到新机器冒充恢复。
+
+### Panel 重启后的真实硬配额能力恢复（运维注意事项）
+
+生产验收中，Panel 单独重启且停机超过主机探针有效期后，静态 bootstrap
+会保守地重置硬配额能力为 false；Gateway 仍可能持有旧 mTLS 会话探针，
+此时 heartbeat 因旧能力报告已超过 90 秒而返回 409，不能伪造能力或直接
+修改数据库。保持相关 Pool draining，确认该主机无 active/acquiring/revoking
+租约、运行中/启动中工作区或维护写入；经维护授权仅重启该 Workspace Agent
+（不重启 Gateway、训练节点或其他业务）。Agent 原生启动探针完成后应报告
+新的 mTLS challenge、真实后端/计费指标与硬配额能力，且后续 heartbeat
+持续续期。确认健康和探针数据清理后才恢复接纳。
+
+后续可靠性改进：在 Gateway 的 `host_heartbeat_loop`（runtime gateway
+`main.py`）收到明确的 stale-capability 拒绝时，针对该 mTLS host session
+安全触发重连至 Agent（`client.py` 新 challenge/report；必要时由 Agent
+本地重新探针）；严格区分 stale-proof 与其他 409/网络错误并限速重试。
+Panel 的 `runtime_control/heartbeat.py` 保留新报告时效、身份和 challenge
+校验，不放宽可信证据或从静态配置生成 hard=true。

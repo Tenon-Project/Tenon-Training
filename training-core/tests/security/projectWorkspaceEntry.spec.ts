@@ -43,15 +43,13 @@ describe('项目工作区入口最小权限', () => {
     expect(state.push).toHaveBeenCalledWith({ query: { tab: 'code' } })
     wrapper.unmount()
   })
-  it.each([[false, false], [false, true], [true, false], [true, true]])('系统管理权限%s仍需真实项目管理归属%s', async (systemManager, scoped) => {
+  it.each([[false, false], [false, true], [true, false], [true, true]])('系统管理权限%s和项目管理归属%s均不显示工作区跳转', async (systemManager, scoped) => {
     state.permissions.push('plugin.training-core.project.admin'); state.scopedManager = scoped
     if (systemManager) state.permissions.push('plugin.manage')
     state.route.query = { tab: 'settings' }
     const wrapper = render(); await flushPromises()
-    expect(wrapper.find('v-tab-stub[value="workspace"]').exists()).toBe(systemManager && scoped)
-    wrapper.findComponent({ name: 'VTabs' }).vm.$emit('update:modelValue', 'workspace'); await flushPromises()
-    if (systemManager && scoped) expect(state.push).toHaveBeenCalledWith('/plugins/training-workspace/sessions')
-    else expect(state.list).not.toHaveBeenCalled()
+    expect(wrapper.find('v-tab-stub[value="workspace"]').exists()).toBe(false)
+    expect(state.list).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

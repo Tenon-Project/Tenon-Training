@@ -3,7 +3,7 @@
   "additionalProperties":false,
   "required":["action","request_id","draft_hash","base_revision_id","options"],
   "properties":{
-    "action":{"enum":["build","apply","retry","rollback","legacy_import"]},
+    "action":{"enum":["apply","rollback","legacy_import"]},
     "request_id":{"type":"string","maxLength":36},
     "draft_hash":{"type":"string","pattern":"^[0-9a-f]{64}$"},
     "base_revision_id":{"type":["string","null"]},

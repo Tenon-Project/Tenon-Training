@@ -113,8 +113,9 @@ def capability_report(
     reported_at: int,
     checks: dict[str, bool],
 ) -> dict[str, object]:
-    if set(checks) != _CHECK_FIELDS or any(
-        not isinstance(value, bool) for value in checks.values()
+    optional = {"storage_backend", "disk_quota_metric"} if "storage_backend" in checks else set()
+    if set(checks) != _CHECK_FIELDS | optional or any(
+        not isinstance(checks[field], bool) for field in _CHECK_FIELDS
     ):
         raise ValueError("Runtime Host probe checks are invalid")
     value = {
@@ -143,7 +144,7 @@ def probe_system(*, data_root: Path, volume_backend: str | None = None,
     controllers = _read_text(Path("/sys/fs/cgroup/cgroup.controllers"))
     cgroup_v2 = bool(controllers)
     backend = volume_backend or os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND", "named")
-    if backend not in {"named", "loop_ext4"}:
+    if backend not in {"named", "loop_ext4", "zfs_dataset"}:
         raise ValueError("Runtime volume backend is invalid")
     hard_quota = False
     if backend == "loop_ext4":
@@ -154,6 +155,15 @@ def probe_system(*, data_root: Path, volume_backend: str | None = None,
         verify_loop_backend(data_root=data_root, daemon_data_root=daemon_data_root or data_root,
                             docker_executable=docker, agent_image=agent_image or os.environ.get("WORKSPACE_RUNTIME_AGENT_IMAGE", ""))
         hard_quota = True
+    if backend == "zfs_dataset":
+        from .zfs_dataset import ZfsDatasetClient, verify_zfs_backend
+        docker = shutil.which("docker")
+        if not docker or (daemon_data_root is not None and daemon_data_root != data_root):
+            raise ValueError("ZFS Runtime Host requires Docker and a shared absolute data path")
+        helper = ZfsDatasetClient(Path(os.environ.get("WORKSPACE_RUNTIME_ZFS_SOCKET", "/run/workspace-zfs/helper.sock")))
+        verify_zfs_backend(data_root=data_root, manager=helper, docker_executable=docker,
+                           agent_image=agent_image or os.environ.get("WORKSPACE_RUNTIME_AGENT_IMAGE", ""))
+        hard_quota = True
     return {
         "container": docker_ready,
         # The immutable, allowlisted Agent compiler always supplies a numeric
@@ -163,7 +173,8 @@ def probe_system(*, data_root: Path, volume_backend: str | None = None,
         # Docker named volumes deliberately support every local Linux filesystem.
         # They do not provide filesystem-level per-volume ENOSPC isolation.
         "disk_hard_quota": hard_quota,
-        "inode_quota": hard_quota,
+        "inode_quota": hard_quota and backend != "zfs_dataset",
+        **({"storage_backend": "zfs_dataset", "disk_quota_metric": "referenced_bytes"} if backend == "zfs_dataset" else {}),
         "io_limit": cgroup_v2 and "io" in controllers.split(),
         "network_namespace": docker_ready and Path("/proc/self/ns/net").exists(),
         "reverse_proxy": True,
@@ -177,8 +188,9 @@ def require_security_capabilities(
 ) -> None:
     if security_mode not in {"trusted_single_tenant", "hostile_multi_tenant"}:
         raise ValueError("Runtime Host security mode is invalid")
-    if set(checks) != _CHECK_FIELDS or any(
-        not isinstance(value, bool) for value in checks.values()
+    optional = {"storage_backend", "disk_quota_metric"} if "storage_backend" in checks else set()
+    if set(checks) != _CHECK_FIELDS | optional or any(
+        not isinstance(checks[field], bool) for field in _CHECK_FIELDS
     ):
         raise ValueError("Runtime Host security capability set is invalid")
     base_required = {"container", "non_root", "cgroup_v2", "reverse_proxy"}
@@ -254,8 +266,8 @@ def enroll_runtime_host(
     if expires_at.tzinfo is None or expires_at <= now:
         raise ValueError("Runtime Host enrollment is expired")
     architecture = enrollment["architecture"]
-    if os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND") == "loop_ext4" and tuple(enrollment["storage_modes"]) != ("node_local",):
-        raise ValueError("loop ext4 Runtime Host only supports node_local storage")
+    if os.environ.get("WORKSPACE_RUNTIME_VOLUME_BACKEND") in {"loop_ext4", "zfs_dataset"} and tuple(enrollment["storage_modes"]) != ("node_local",):
+        raise ValueError("hard-quota Runtime Host only supports node_local storage")
     if checks is None:
         actual_architecture = _ARCHITECTURE_ALIASES.get(platform.machine().lower())
         expected_architecture = _ARCHITECTURE_ALIASES.get(str(architecture).lower())

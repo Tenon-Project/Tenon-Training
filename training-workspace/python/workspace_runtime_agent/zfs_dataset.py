@@ -1,0 +1,695 @@
+"""Native ZFS datasets managed by a narrowly scoped trusted host service.
+
+Only the host service invokes ZFS. The Agent receives a local root-only Unix
+socket; user containers never receive the socket, ZFS CLI or /dev/zfs.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import socketserver
+import signal
+import stat
+import struct
+import subprocess
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+from .managed_volume_contracts import ManagedVolumeGeometry, ManagedVolumeLayout, ManagedVolumeRecord
+from .managed_volume_backend import (
+    ManagedVolumeAttachment, ManagedVolumeBackendError, ManagedVolumeUsage,
+    PortableManagedVolumeBackend, _atomic_json, _fsync_directory, _measure_live_loop_tree,
+    _remove_owned_mount_directory, _secure_directory,
+)
+
+_ROOT = "org.tenon:workspace-root"
+_OWNER = "org.tenon:workspace-id"
+_VOLUME = "org.tenon:volume-id"
+_INITIALIZED = "org.tenon:initialized"
+_PROPS = (
+    "type", "mountpoint", "canmount", "mounted", "readonly", "refquota", "refreservation",
+    "referenced", "logicalreferenced", "compression", "dedup", "copies", "setuid",
+    "devices", "atime", "sharenfs", "sharesmb", "snapdir", _OWNER, _VOLUME, _INITIALIZED,
+)
+_FIXED = {
+    "canmount": "noauto", "readonly": "off", "compression": "off", "dedup": "off",
+    "copies": "1", "setuid": "off", "devices": "off", "atime": "off",
+    "sharenfs": "off", "sharesmb": "off", "snapdir": "hidden",
+}
+_DATASET = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.:-]*)+\Z")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_RPC_MAX = 64 * 1024
+
+
+def _uuid(value: object) -> str:
+    if not isinstance(value, str) or not _UUID.fullmatch(value) or str(UUID(value)) != value:
+        raise ManagedVolumeBackendError("ZFS dataset identity is invalid")
+    return value
+
+
+def _number(value: str) -> int:
+    if not value.isascii() or not value.isdecimal() or len(value) > 20:
+        raise ManagedVolumeBackendError("ZFS numeric property is invalid")
+    return int(value)
+
+
+def _run(executable: str, args: tuple[str, ...]):
+    return subprocess.run(
+        (executable, *args), check=False, text=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"},
+    )
+
+
+class ZfsDatasetManager:
+    """Fixed child names and locally set ownership properties under a dedicated parent."""
+
+    def __init__(self, parent: str, data_root: Path, runner=None):
+        if not isinstance(parent, str) or not _DATASET.fullmatch(parent) or len(parent) > 180:
+            raise ManagedVolumeBackendError("dedicated ZFS dataset parent is invalid")
+        self.parent = parent
+        self.layout = ManagedVolumeLayout.from_data_root(data_root)
+        if any(ch.isspace() or ch in ",@" for ch in str(data_root)):
+            raise ManagedVolumeBackendError("ZFS data root is invalid")
+        self.runner = runner or _run
+
+    def _zfs(self, *args: str, allow_error: bool = False):
+        result = self.runner("/usr/sbin/zfs", tuple(args))
+        if len(result.stdout) > 2**20 or len(result.stderr) > 2**20:
+            raise ManagedVolumeBackendError("ZFS command response is too large")
+        if result.returncode and not allow_error:
+            raise ManagedVolumeBackendError("ZFS dataset operation failed")
+        return result
+
+    def _get(self, dataset: str, props: tuple[str, ...]):
+        result = self._zfs("get", "-Hp", "-o", "property,value,source", ",".join(props), dataset)
+        values = {}
+        for line in result.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) != 3 or fields[0] not in props or fields[0] in values:
+                raise ManagedVolumeBackendError("ZFS property response differs")
+            values[fields[0]] = (fields[1], fields[2])
+        if set(values) != set(props):
+            raise ManagedVolumeBackendError("ZFS property response is incomplete")
+        return values
+
+    def _parent(self):
+        p = self._get(self.parent, ("type", "canmount", "mountpoint", "mounted", _ROOT))
+        if (p["type"][0] != "filesystem" or p["canmount"][0] != "off" or
+            p["mountpoint"][0] != "none" or p["mounted"][0] != "no" or p[_ROOT] != ("1", "local")):
+            raise ManagedVolumeBackendError("ZFS dedicated parent ownership differs")
+
+    def _identity(self, record: ManagedVolumeRecord) -> tuple[str, Path]:
+        if record.storage_backend != "zfs_dataset" or record.loop_device:
+            raise ManagedVolumeBackendError("ZFS volume record backend differs")
+        wid, vid = _uuid(record.workspace_id), _uuid(record.volume_id)
+        path = self.layout.mount_path(wid)
+        # All ancestors are deployment-selected and must not traverse symlinks.
+        for candidate in (self.layout.data_root, self.layout.mount_root, path):
+            if candidate.is_symlink() or candidate.resolve(strict=False) != candidate:
+                raise ManagedVolumeBackendError("ZFS mount path is unsafe")
+        return f"{self.parent}/ws-{vid}", path
+
+    def _mountpoint_property(self, path: Path) -> str:
+        result = self.runner("/usr/sbin/zpool", ("get", "-Hp", "-o", "value", "altroot", self.parent.split("/", 1)[0]))
+        if result.returncode or len(result.stdout.splitlines()) != 1:
+            raise ManagedVolumeBackendError("ZFS pool altroot cannot be verified")
+        value = result.stdout.strip()
+        if value in {"-", "/"}:
+            return str(path)
+        altroot = Path(value)
+        if not altroot.is_absolute() or altroot.resolve(strict=False) != altroot:
+            raise ManagedVolumeBackendError("ZFS pool altroot is invalid")
+        try:
+            relative = path.relative_to(altroot)
+        except ValueError as error:
+            raise ManagedVolumeBackendError("ZFS mount path is outside pool altroot") from error
+        if not relative.parts:
+            raise ManagedVolumeBackendError("ZFS mount path equals pool altroot")
+        return "/" + relative.as_posix()
+
+    def exists(self, record: ManagedVolumeRecord) -> bool:
+        self._parent()
+        dataset, path = self._identity(record)
+        listed = self._zfs("list", "-H", "-r", "-d", "1", "-t", "filesystem,volume", "-o", "name", self.parent)
+        names = listed.stdout.splitlines()
+        if self.parent not in names or len(names) != len(set(names)):
+            raise ManagedVolumeBackendError("ZFS parent dataset inventory differs")
+        if dataset not in names:
+            self._mount(dataset, path, expected=False)
+            return False
+        self._properties(record)
+        return True
+
+    def _properties(self, record: ManagedVolumeRecord, *, geometry=True):
+        self._parent()
+        dataset, path = self._identity(record)
+        p = self._get(dataset, _PROPS)
+        if p["mountpoint"] != (str(path), "local"):
+            raise ManagedVolumeBackendError("ZFS mountpoint property differs")
+        for key, expected in {**_FIXED, _OWNER: record.workspace_id, _VOLUME: record.volume_id,
+                              }.items():
+            if key == "readonly" and p["mounted"][0] == "yes" and p[key] == ("on", "temporary"):
+                # zfs mount -o ro exposes the read-only mount override as temporary,
+                # not a mutation of the verified local readonly=off setting.
+                continue
+            if p[key] != (expected, "local"):
+                raise ManagedVolumeBackendError("ZFS dataset ownership or properties differ")
+        if p[_INITIALIZED] not in {("0", "local"), ("1", "local")}:
+            raise ManagedVolumeBackendError("ZFS initialization identity differs")
+        if p["type"][0] != "filesystem" or p["mounted"][0] not in {"yes", "no"}:
+            raise ManagedVolumeBackendError("ZFS dataset type differs")
+        quota, reserve = _number(p["refquota"][0]), _number(p["refreservation"][0])
+        if p["refquota"][1] != "local" or p["refreservation"][1] != "local":
+            raise ManagedVolumeBackendError("ZFS quotas are not local")
+        if geometry and (quota != record.bytes_logical_limit or reserve != record.bytes_logical_limit):
+            raise ManagedVolumeBackendError("ZFS dataset quota differs")
+        return dataset, path, {
+            "mounted": p["mounted"][0] == "yes", "initialized": p[_INITIALIZED][0] == "1", "refquota": quota, "refreservation": reserve,
+            "referenced": _number(p["referenced"][0]),
+            "logicalreferenced": _number(p["logicalreferenced"][0]),
+        }
+
+    def _no_dependents(self, dataset: str):
+        # List exact child/subordinate filesystem, volume and snapshot identities.
+        result = self._zfs("list", "-H", "-r", "-t", "filesystem,volume,snapshot", "-o", "name", dataset)
+        if result.stdout.splitlines() != [dataset]:
+            raise ManagedVolumeBackendError("ZFS dataset has snapshots or dependent datasets")
+
+    def _no_foreign_mounts(self, dataset: str, path: Path, *, allow_expected: bool):
+        # The host helper sees all PID mount namespaces. An IDE bind mount at
+        # /workspace may outlive the original mount; never detach/destroy it.
+        for process in Path("/proc").iterdir():
+            if not process.name.isdecimal():
+                continue
+            try:
+                lines = (process / "mountinfo").read_text(encoding="utf-8").splitlines()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError as error:
+                raise ManagedVolumeBackendError("ZFS mount namespaces cannot be verified") from error
+            for line in lines:
+                fields = line.split()
+                try:
+                    separator = fields.index("-")
+                except ValueError:
+                    raise ManagedVolumeBackendError("ZFS mount namespace information differs")
+                if len(fields) <= separator + 2 or fields[separator+1:separator+3] != ["zfs", dataset]:
+                    continue
+                if not allow_expected or fields[3] != "/" or fields[4] != str(path):
+                    raise ManagedVolumeBackendError("ZFS dataset has a foreign or active bind mount")
+
+    def _mount(self, dataset: str, path: Path, *, expected: bool, read_only: bool | None = None):
+        result = self.runner("/usr/bin/findmnt", ("-rn", "-o", "SOURCE,TARGET,FSTYPE,OPTIONS", "--mountpoint", str(path)))
+        if not expected:
+            if result.returncode not in {1, 32} or result.stdout.strip():
+                raise ManagedVolumeBackendError("ZFS mountpoint is unexpectedly mounted")
+            return
+        if result.returncode or len(result.stdout.splitlines()) != 1:
+            raise ManagedVolumeBackendError("ZFS mount is not visible")
+        fields = result.stdout.strip().split()
+        if len(fields) != 4 or fields[:3] != [dataset, str(path), "zfs"]:
+            raise ManagedVolumeBackendError("ZFS mount identity differs")
+        opts = set(fields[3].split(","))
+        if read_only is not None and (("ro" in opts) != read_only or ("rw" in opts) == read_only):
+            raise ManagedVolumeBackendError("ZFS mount mode differs")
+
+    def create(self, record: ManagedVolumeRecord) -> None:
+        self._parent()
+        dataset, path = self._identity(record)
+        # A failed list cannot prove non-existence; create never overwrites anything.
+        if self.exists(record):
+            # Idempotent only for an already-owned, fully configured detached candidate.
+            _, _, values = self._properties(record)
+            if values["mounted"]:
+                raise ManagedVolumeBackendError("ZFS existing dataset is mounted")
+            self._mount(dataset, path, expected=False)
+            return
+        self._mount(dataset, path, expected=False)
+        if path.exists() and (not path.is_dir() or any(path.iterdir())):
+            raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
+        properties = {**_FIXED, _OWNER: record.workspace_id, _VOLUME: record.volume_id, _INITIALIZED: "0",
+                      "mountpoint": self._mountpoint_property(path), "refquota": str(record.bytes_logical_limit),
+                      "refreservation": str(record.bytes_logical_limit)}
+        args = tuple(item for key, val in properties.items() for item in ("-o", f"{key}={val}"))
+        self._zfs("create", "-u", *args, dataset)
+        self._properties(record)
+
+    def inspect(self, record: ManagedVolumeRecord, *, geometry=True) -> dict:
+        dataset, path, values = self._properties(record, geometry=geometry)
+        self._mount(dataset, path, expected=values["mounted"])
+        return values
+
+    def attach(self, record: ManagedVolumeRecord, *, read_only: bool = False) -> Path:
+        dataset, path, values = self._properties(record)
+        if values["mounted"]:
+            raise ManagedVolumeBackendError("ZFS dataset already mounted")
+        self._mount(dataset, path, expected=False)
+        self._no_dependents(dataset)
+        self._no_foreign_mounts(dataset, path, allow_expected=False)
+        _secure_directory(self.layout.mount_root)
+        os.chmod(self.layout.mount_root, 0o710, follow_symlinks=False)
+        _secure_directory(path)
+        if any(path.iterdir()):
+            raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
+        self._zfs("mount", *(("-o", "ro") if read_only else ()), dataset)
+        try:
+            self._mount(dataset, path, expected=True, read_only=read_only)
+            if not values["initialized"]:
+                if read_only or any(path.iterdir()):
+                    raise ManagedVolumeBackendError("ZFS uninitialized dataset is not empty or writable")
+                os.chown(path, record.uid, record.gid, follow_symlinks=False)
+                os.chmod(path, 0o700, follow_symlinks=False)
+                self._zfs("set", f"{_INITIALIZED}=1", dataset)
+                if not self._properties(record)[2]["initialized"]:
+                    raise ManagedVolumeBackendError("ZFS initialization marker differs")
+        except BaseException:
+            self._zfs("unmount", dataset)
+            raise
+        return path
+
+    def verify(self, record: ManagedVolumeRecord, *, read_only: bool = False) -> dict:
+        dataset, path, values = self._properties(record)
+        if not values["mounted"]:
+            raise ManagedVolumeBackendError("ZFS dataset is not mounted")
+        self._mount(dataset, path, expected=True, read_only=read_only)
+        return values
+
+    def detach(self, record: ManagedVolumeRecord) -> None:
+        dataset, path, values = self._properties(record)
+        if values["mounted"]:
+            self._mount(dataset, path, expected=True)
+            self._no_foreign_mounts(dataset, path, allow_expected=True)
+            self._zfs("unmount", dataset)  # never force an active or foreign mount
+        self._mount(dataset, path, expected=False)
+        self._no_foreign_mounts(dataset, path, allow_expected=False)
+        if self._properties(record)[2]["mounted"]:
+            raise ManagedVolumeBackendError("ZFS dataset still mounted")
+
+    def resize(self, record: ManagedVolumeRecord, new_bytes: int, *, restore: bool=False) -> None:
+        # Agent journals both old and target before calling. Intermediate values are
+        # only accepted if equal to one of these two authenticated limits.
+        ManagedVolumeGeometry(new_bytes, record.inodes_logical_limit)
+        dataset, path, values = self._properties(record, geometry=False)
+        if values["mounted"]:
+            raise ManagedVolumeBackendError("active ZFS writer prevents quota change")
+        self._mount(dataset, path, expected=False)
+        self._no_dependents(dataset)
+        self._no_foreign_mounts(dataset, path, allow_expected=False)
+        old = record.bytes_logical_limit
+        if values["refquota"] not in {old, new_bytes} or values["refreservation"] not in {old, new_bytes}:
+            raise ManagedVolumeBackendError("ZFS quota transition differs")
+        target = old if restore else new_bytes
+        if values["referenced"] >= target and values["refquota"] != target:
+            raise ManagedVolumeBackendError("ZFS referenced usage equals or exceeds target quota")
+        # Lower reserve before lowering quota; enlarge quota before reserve.
+        order = ("refreservation", "refquota") if target < values["refquota"] or target < values["refreservation"] else ("refquota", "refreservation")
+        for key in order:
+            if values[key] != target:
+                self._zfs("set", f"{key}={target}", dataset)
+        updated = replace(record, bytes_logical_limit=target)
+        self._properties(updated)
+
+    def delete(self, record: ManagedVolumeRecord) -> None:
+        if not self.exists(record):
+            return
+        dataset, path, values = self._properties(record)
+        if values["mounted"] or record.state == "ready" or record.writer_epoch:
+            raise ManagedVolumeBackendError("active ZFS dataset cannot be destroyed")
+        self._mount(dataset, path, expected=False)
+        self._no_dependents(dataset)
+        self._no_foreign_mounts(dataset, path, allow_expected=False)
+        # Never use force, -r or -R. Refuse any unexpected dependent object.
+        self._zfs("destroy", dataset)
+        _remove_owned_mount_directory(path)
+
+
+class ZfsDatasetClient:
+    def __init__(self, socket_path: Path):
+        if not socket_path.is_absolute() or socket_path.is_symlink():
+            raise ManagedVolumeBackendError("ZFS helper socket path is invalid")
+        self.socket_path = socket_path
+
+    def _call(self, action: str, record=None, **kwargs):
+        request = {"action": action, **kwargs}
+        if record is not None:
+            request["record"] = record.to_json()
+        raw = json.dumps(request, separators=(",", ":")).encode() + b"\n"
+        if len(raw) > _RPC_MAX:
+            raise ManagedVolumeBackendError("ZFS helper request is too large")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(120)
+                conn.connect(str(self.socket_path))
+                conn.sendall(raw)
+                with conn.makefile("rb") as stream:
+                    response = json.loads(stream.readline(_RPC_MAX + 1))
+        except (OSError, ValueError) as error:
+            raise ManagedVolumeBackendError("ZFS host helper unavailable") from error
+        if not isinstance(response, dict) or set(response) != {"ok", "value"} or response["ok"] is not True:
+            raise ManagedVolumeBackendError(str(response.get("value", "ZFS host operation failed")) if isinstance(response, dict) else "ZFS host operation failed")
+        return response["value"]
+
+    def health(self): return self._call("health")
+    def exists(self, record): return self._call("exists", record)
+    def create(self, record): self._call("create", record)
+    def inspect(self, record, *, geometry=True): return self._call("inspect", record, geometry=geometry)
+    def attach(self, record, *, read_only=False): return Path(self._call("attach", record, read_only=read_only))
+    def verify(self, record, *, read_only=False): return self._call("verify", record, read_only=read_only)
+    def detach(self, record): self._call("detach", record)
+    def delete(self, record): self._call("delete", record)
+    def resize(self, record, new_bytes, *, restore=False): self._call("resize", record, new_bytes=new_bytes, restore=restore)
+
+
+def _dispatch(manager: ZfsDatasetManager, value: object):
+    if not isinstance(value, dict) or type(value.get("action")) is not str:
+        raise ManagedVolumeBackendError("invalid ZFS helper request")
+    action = value["action"]
+    if action == "health" and set(value) == {"action"}:
+        manager._parent()
+        return {"parent": manager.parent, "data_root": str(manager.layout.data_root)}
+    extras = {"attach": {"read_only"}, "verify": {"read_only"}, "inspect": {"geometry"}, "resize": {"new_bytes", "restore"}}
+    if action not in {"exists", "create", "attach", "verify", "inspect", "resize", "detach", "delete"} or set(value) != {"action", "record"} | extras.get(action, set()):
+        raise ManagedVolumeBackendError("invalid ZFS helper operation")
+    record = ManagedVolumeRecord.from_json(value["record"])
+    kwargs = {key: value[key] for key in extras.get(action, set())}
+    if any(type(kwargs[key]) is not bool for key in set(kwargs) & {"read_only", "geometry", "restore"}) or ("new_bytes" in kwargs and type(kwargs["new_bytes"]) is not int):
+        raise ManagedVolumeBackendError("invalid ZFS helper arguments")
+    result = getattr(manager, action)(record, **kwargs)
+    return str(result) if isinstance(result, Path) else result
+
+
+def serve(parent: str, data_root: Path, socket_path: Path) -> None:
+    if os.geteuid() != 0 or not socket_path.is_absolute() or socket_path.is_symlink():
+        raise ManagedVolumeBackendError("ZFS helper requires a root-owned Unix socket")
+    if socket_path.parent.resolve(strict=False) != socket_path.parent:
+        raise ManagedVolumeBackendError("ZFS helper socket directory is unsafe")
+    _secure_directory(socket_path.parent)
+    if socket_path.parent.stat().st_uid != 0 or socket_path.parent.stat().st_mode & 0o077:
+        raise ManagedVolumeBackendError("ZFS helper socket directory must be private and root-owned")
+    if socket_path.exists():
+        info = socket_path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+            raise ManagedVolumeBackendError("ZFS helper socket identity differs")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(1)
+            try:
+                conn.connect(str(socket_path))
+            except ConnectionRefusedError:
+                socket_path.unlink()
+            except OSError as error:
+                raise ManagedVolumeBackendError("ZFS helper socket liveness cannot be verified") from error
+            else:
+                raise ManagedVolumeBackendError("ZFS helper is already running")
+    manager = ZfsDatasetManager(parent, data_root)
+    manager._parent()
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(120)
+            try:
+                _, uid, _ = struct.unpack("3i", self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+                if uid != 0:
+                    raise ManagedVolumeBackendError("ZFS helper requires a trusted root peer")
+                raw = self.rfile.readline(_RPC_MAX + 1)
+                if len(raw) > _RPC_MAX or not raw.endswith(b"\n"):
+                    raise ManagedVolumeBackendError("invalid ZFS helper request size")
+                result = {"ok": True, "value": _dispatch(manager, json.loads(raw))}
+            except (ManagedVolumeBackendError, ValueError, OSError, subprocess.SubprocessError) as error:
+                result = {"ok": False, "value": str(error) if isinstance(error, ManagedVolumeBackendError) else "ZFS host operation failed"}
+            self.wfile.write(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+
+    # Single-threaded host service: dataset changes are serialized. Socket only
+    # becomes visible inside a root-owned 0700 directory.
+    def stop_handler(_signum, _frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop_handler)
+    try:
+        with socketserver.UnixStreamServer(str(socket_path), Handler) as server:
+            os.chmod(socket_path, 0o600)
+            server.serve_forever()
+    finally:
+        if socket_path.is_socket():
+            socket_path.unlink()
+
+
+class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
+    def __init__(self, *, layout, manager, **kwargs):
+        super().__init__(layout=layout, **kwargs)
+        self.manager = manager
+
+    def _write_record(self, record):
+        return super()._write_record(replace(record, storage_backend="zfs_dataset", loop_device=""))
+
+    def _read_record_unlocked(self, workspace_id):
+        record = super()._read_record_unlocked(workspace_id)
+        if record is not None and (record.storage_backend != "zfs_dataset" or record.workspace_id != workspace_id):
+            raise ManagedVolumeBackendError("ZFS volume state differs; explicit migration required")
+        return record
+
+    def _run_helper(self, action, record, *, maintenance_id=None, read_only=False):
+        from types import SimpleNamespace
+        record = replace(record, storage_backend="zfs_dataset", loop_device="")
+        if action == "create":
+            self.manager.create(record)
+            state = "formatted"
+        elif action == "attach":
+            path = self.manager.attach(record, read_only=read_only)
+            if path != self._layout.mount_path(record.workspace_id):
+                raise ManagedVolumeBackendError("ZFS helper mount path differs")
+            state = "mounted"
+        elif action == "inspect":
+            state = "mounted" if self.manager.inspect(record)["mounted"] else "detached"
+        elif action in {"verify", "sync"}:
+            self.manager.verify(record, read_only=read_only)
+            state = "verified" if action == "verify" else "synced"
+        elif action == "detach":
+            self.manager.detach(record)
+            state = "detached"
+        else:
+            raise ManagedVolumeBackendError("unsupported ZFS helper action")
+        return SimpleNamespace(state=state, loop_device="")
+
+    def _resize_journal(self, wid): return self._layout.state_path(wid) / "zfs-resize.json"
+
+    def _restore_resize(self, record):
+        path = self._resize_journal(record.workspace_id)
+        if not path.exists():
+            return
+        if path.is_symlink() or path.stat().st_size > 4096:
+            raise ManagedVolumeBackendError("ZFS resize journal invalid")
+        data = json.loads(path.read_text())
+        if set(data) != {"volume_id", "old", "target"} or data["volume_id"] != record.volume_id:
+            raise ManagedVolumeBackendError("ZFS resize journal identity differs")
+        if record.bytes_logical_limit == data["target"]:
+            self.manager.inspect(record)
+        elif record.bytes_logical_limit == data["old"]:
+            self.manager.resize(record, data["target"], restore=True)
+        else:
+            raise ManagedVolumeBackendError("ZFS resize journal geometry differs")
+        path.unlink()
+        _fsync_directory(path.parent)
+
+    def _resize_unlocked(self, original, geometry):
+        self._restore_resize(original)
+        if geometry.bytes_logical_limit == original.bytes_logical_limit:
+            return self._write_record(replace(original, inodes_logical_limit=geometry.inodes_logical_limit))
+        data = {"volume_id": original.volume_id, "old": original.bytes_logical_limit, "target": geometry.bytes_logical_limit}
+        path = self._resize_journal(original.workspace_id)
+        # On quota overage do not open a journal or change properties.
+        props = self.manager.inspect(original)
+        if props["mounted"] or props["referenced"] >= geometry.bytes_logical_limit:
+            raise ManagedVolumeBackendError("ZFS referenced usage equals or exceeds target quota")
+        _atomic_json(path, data, mode=0o600)
+        try:
+            self.manager.resize(original, geometry.bytes_logical_limit)
+        except ManagedVolumeBackendError:
+            self._restore_resize(original)
+            raise
+        updated = self._write_record(replace(original, bytes_logical_limit=geometry.bytes_logical_limit,
+                                             inodes_logical_limit=geometry.inodes_logical_limit))
+        self._restore_resize(updated)
+        return updated
+
+    def _reconcile_replacement_unlocked(self, record):
+        self._restore_resize(record)
+        path = self._replacement_path(record.workspace_id)
+        if not path.exists():
+            return record
+        if path.is_symlink() or path.stat().st_size > 128*1024:
+            raise ManagedVolumeBackendError("ZFS replacement journal invalid")
+        data = json.loads(path.read_text())
+        if set(data) != {"schema_version", "stage", "operation_id", "original", "target"} or data["schema_version"] != 1:
+            raise ManagedVolumeBackendError("ZFS replacement journal invalid")
+        _uuid(data["operation_id"])
+        original = ManagedVolumeRecord.from_json(data["original"])
+        target = ManagedVolumeRecord.from_json(data["target"])
+        if (original.workspace_id != record.workspace_id or target.workspace_id != record.workspace_id
+            or original.volume_id == target.volume_id or original.storage_backend != "zfs_dataset"
+            or target.storage_backend != "zfs_dataset" or data["stage"] not in {"allocating", "mounted", "swapping", "swapped"}):
+            raise ManagedVolumeBackendError("ZFS replacement identity differs")
+        if record.volume_id == original.volume_id:
+            if self.manager.exists(target):
+                self.manager.detach(target)
+                self.manager.delete(target)
+            record = self._write_record(replace(original, state="formatted", writer_epoch=0))
+        elif record.volume_id == target.volume_id and data["stage"] in {"swapping", "swapped"}:
+            if self.manager.inspect(target)["mounted"]:
+                raise ManagedVolumeBackendError("ZFS replacement still mounted")
+            self.manager.delete(original)
+            record = self._write_record(replace(target, state="formatted", writer_epoch=0))
+        else:
+            raise ManagedVolumeBackendError("ZFS replacement authority differs")
+        path.unlink()
+        _fsync_directory(path.parent)
+        return record
+
+    def attach(self, *, geometry, workspace_id, uid, gid, writer_epoch):
+        if self._resize_journal(workspace_id).exists() or self._replacement_path(workspace_id).exists():
+            with self._lock(workspace_id):
+                record = self._read_record_unlocked(workspace_id)
+                if record is None:
+                    raise ManagedVolumeBackendError("ZFS resize journal has no record")
+                self._reconcile_replacement_unlocked(record)
+        return super().attach(geometry=geometry, workspace_id=workspace_id, uid=uid, gid=gid, writer_epoch=writer_epoch)
+
+    def _recover_transient_unlocked(self, record):
+        if record.state == "allocating":
+            try:
+                self.manager.create(record)
+                return self._write_record(replace(record, state="formatted"))
+            except ManagedVolumeBackendError:
+                return self._write_record(replace(record, state="quarantined", writer_epoch=0))
+        return super()._recover_transient_unlocked(record)
+
+    def usage(self, workspace_id):
+        with self._lock(workspace_id, create=False):
+            record = self._read_record_unlocked(workspace_id)
+            if record is None or record.state != "ready":
+                raise ManagedVolumeBackendError("ZFS dataset usage requires a mounted writer")
+            props = self.manager.verify(record)
+            measurement = _measure_live_loop_tree(self._layout.mount_path(workspace_id))
+            previous = self._read_usage_unlocked(workspace_id)
+            return self._write_usage_unlocked(ManagedVolumeUsage(
+                schema_version=1, workspace_id=workspace_id, volume_id=record.volume_id,
+                logical_bytes_used=measurement.logical_bytes_used, physical_bytes_used=props["referenced"],
+                inodes_used=measurement.inodes_used, generation=1 if previous is None else previous.generation+1,
+                measured_at=int(self._clock()), delivered_generation=0 if previous is None else previous.delivered_generation))
+
+    @contextmanager
+    def replacement_mount(self, workspace_id, operation_id, *, geometry=None):
+        _uuid(workspace_id); _uuid(operation_id)
+        with self._lock(workspace_id, create=False):
+            original = self._read_record_unlocked(workspace_id)
+            if original is None or original.state != "formatted" or original.writer_epoch:
+                raise ManagedVolumeBackendError("ZFS dataset writer must be absent for replacement")
+            if self._replacement_path(workspace_id).exists() or self._resize_journal(workspace_id).exists():
+                raise ManagedVolumeBackendError("ZFS replacement already pending")
+            target_geometry = geometry or original.geometry
+            if not isinstance(target_geometry, ManagedVolumeGeometry):
+                raise ManagedVolumeBackendError("ZFS replacement geometry invalid")
+            vid = str(self._uuid_factory())
+            target = replace(original, volume_id=vid, image_name=f"{vid}.img", state="formatted",
+                             bytes_logical_limit=target_geometry.bytes_logical_limit,
+                             inodes_logical_limit=target_geometry.inodes_logical_limit)
+            path = self._replacement_path(workspace_id)
+            def journal(stage):
+                _atomic_json(path, {"schema_version": 1, "stage": stage, "operation_id": operation_id,
+                                   "original": original.to_json(), "target": target.to_json()}, mode=0o600)
+            journal("allocating")
+            migrating = self._write_record(replace(original, state="migrating"))
+            try:
+                self.manager.create(target)
+                mount = self.manager.attach(target)
+                if mount != self._layout.mount_path(workspace_id):
+                    raise ManagedVolumeBackendError("ZFS replacement mount path differs")
+                journal("mounted")
+                try:
+                    yield ManagedVolumeAttachment(workspace_id, vid, mount, "", 0)
+                finally:
+                    self.manager.detach(target)
+            except BaseException:
+                self._reconcile_replacement_unlocked(migrating)
+                raise
+            journal("swapping")
+            record = self._write_record(target)
+            journal("swapped")
+            self._reconcile_replacement_unlocked(record)
+
+    def delete_volume(self, workspace_id, *, expected_volume_id):
+        _uuid(workspace_id); _uuid(expected_volume_id)
+        if not self._layout.state_path(workspace_id).exists():
+            return
+        with self._lock(workspace_id, create=False):
+            record = self._read_record_unlocked(workspace_id)
+            if record is None or record.volume_id != expected_volume_id or record.state != "formatted" or record.writer_epoch:
+                raise ManagedVolumeBackendError("ZFS dataset is not disposable")
+            if self._resize_journal(workspace_id).exists() or self._replacement_path(workspace_id).exists():
+                raise ManagedVolumeBackendError("ZFS pending transition prevents delete")
+            parent = self._layout.state_path(workspace_id)
+            if {p.name for p in parent.iterdir()} - {"volume.json", "usage.json", "operation.lock"}:
+                raise ManagedVolumeBackendError("ZFS state contains unknown entries")
+            self.manager.delete(record)
+            self._record_path(workspace_id).unlink()
+            self._usage_path(workspace_id).unlink(missing_ok=True)
+            (parent / "operation.lock").unlink()
+            parent.rmdir()
+            _fsync_directory(self._layout.state_root)
+
+
+def verify_zfs_backend(*, data_root: Path, manager, docker_executable: str, agent_image: str):
+    """Real native quota + non-root sibling bind probe; no inode quota assertion."""
+    from .managed_volume_backend import SubprocessDockerCommandRunner
+    if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", agent_image):
+        raise ManagedVolumeBackendError("ZFS probe requires immutable Agent image")
+    layout = ManagedVolumeLayout.from_data_root(data_root)
+    wid, vid = str(uuid4()), str(uuid4())
+    record = ManagedVolumeRecord.from_json({
+        "schema_version": 2, "format_version": "managed-volume.v1",
+        "workspace_id": wid, "volume_id": vid, "image_name": f"{vid}.img", "mount_name": wid,
+        "bytes_logical_limit": 32*1024**2, "inodes_logical_limit": 2048, "uid": 1000, "gid": 1000,
+        "writer_epoch": 0, "loop_device": "", "read_only": False, "state": "formatted",
+        "updated_at": 0, "storage_backend": "zfs_dataset",
+    })
+    manager.create(record)
+    try:
+        path = manager.attach(record)
+        try:
+            if path != layout.mount_path(wid):
+                raise ManagedVolumeBackendError("ZFS probe mount path differs")
+            script = ("import os,errno; from pathlib import Path; p=Path('/probe'); "
+                      "(p/'marker').write_bytes(b'zfs-probe'); "
+                      "\ntry:\n with (p/'payload').open('wb') as f:\n  for _ in range(48):\n   f.write(os.urandom(1048576)); f.flush(); os.fsync(f.fileno())"
+                      "\nexcept OSError as e:\n assert e.errno in (errno.ENOSPC,errno.EDQUOT),e; n=(p/'payload').stat().st_size; assert 24*1048576<=n<=32*1048576,n; print('ZFS_QUOTA_OK')"
+                      "\nelse:\n raise RuntimeError('quota not enforced')")
+            result = SubprocessDockerCommandRunner().run((docker_executable, "run", "--rm", "--pull=never",
+                "--network=none", "--read-only", "--cap-drop=ALL", "--user=1000:1000",
+                "--cpus", "0.5", "--memory", "128m", "--memory-swap", "128m", "--pids-limit", "32",
+                "--security-opt=no-new-privileges:true", "--mount", f"type=bind,src={path},dst=/probe",
+                agent_image, "python3", "-I", "-c", f"exec({script!r})"), timeout=90)
+            if result.returncode or result.stdout.strip() != "ZFS_QUOTA_OK" or (path/"marker").read_bytes() != b"zfs-probe":
+                raise ManagedVolumeBackendError("ZFS quota or Docker mount visibility probe failed")
+            manager.verify(record)
+        finally:
+            manager.detach(record)
+    finally:
+        manager.delete(record)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Trusted native ZFS workspace helper")
+    parser.add_argument("--parent", required=True)
+    parser.add_argument("--data-root", required=True, type=Path)
+    parser.add_argument("--socket", required=True, type=Path)
+    args = parser.parse_args()
+    serve(args.parent, args.data_root, args.socket)
+
+
+if __name__ == "__main__":
+    main()

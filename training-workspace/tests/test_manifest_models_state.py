@@ -298,11 +298,11 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
     assert pages["WorkspaceManager"]["required_permission"] == (
         "plugin.manage"
     )
-    # 编辑会话运行管理是系统级管理员页面（跨项目会话总览），
-    # 挂在训练中心的 Workspace 运行时分组下。
-    assert pages["WorkspaceManager"]["menu_title"] == "编辑会话运行管理"
-    assert pages["WorkspaceManager"]["menu_section"] == "training"
-    assert pages["WorkspaceManager"]["menu_parent"] == "workspace-runtime"
+    for name in ("WorkspaceManager", "WorkspaceAiGovernance"):
+        assert not pages[name].get("menu_title")
+        assert not pages[name].get("menu_title_key")
+        assert not pages[name].get("menu_section")
+        assert not pages[name].get("menu_parent")
     # 入口页面的子组件使用 vue-i18n。运行时加载器只暴露清单中声明的
     # 宿主依赖，遗漏会让裸模块名被解析成插件静态资源并在真实浏览器中 404。
     assert pages["WorkspaceManager"]["frontend_dependencies"] == [
@@ -663,3 +663,27 @@ def test_registered_models_enforce_workspace_operation_and_reservation_uniquenes
             disk_inodes=100_000,
             expires_at=datetime.now() + timedelta(minutes=5),
         )
+
+
+def test_environment_settings_registered_in_system_settings_without_duplicate_menu():
+    manifest = _effective_manifest()
+    required = "plugin.training-workspace.workspace.environment.manage"
+    entry = manifest["config_entry"]
+    assert entry["name"] == "WorkspaceSettings"
+    assert entry["entry"] == "WorkspaceSettings.vue"
+    assert entry["required_permission"] == required
+    assert entry["title_key"] == "training_workspace.menu.workspaceRuntime"
+    assert "vue-i18n" in entry["frontend_dependencies"]
+    assert "vue-router" in entry["frontend_dependencies"]
+    assert any(
+        p.get("permission") == "frontend.component"
+        for p in manifest["permissions"] if isinstance(p, dict)
+    )
+    pages = [item for item in manifest["frontend"] if item.get("name") == "WorkspaceEnvironmentSettings"]
+    assert len(pages) == 1
+    page = pages[0]
+    assert page["route"] == "/plugins/training-workspace/environment"
+    assert page["required_permission"] == required
+    assert page["entry"] == "WorkspaceEnvironmentSettings.vue"
+    assert not page.get("menu_title") and not page.get("menu_title_key")
+    assert not page.get("menu_parent") and not page.get("menu_section")

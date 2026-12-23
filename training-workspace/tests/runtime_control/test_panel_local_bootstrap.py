@@ -120,6 +120,21 @@ def test_panel_local_bootstrap_creates_one_ready_host_certificate_and_pool(tmp_p
     assert pool.allowed_image_digests == [IMAGE_DIGEST]
     assert pool.max_running == 8
 
+    from src.apps.core.runtime_control.heartbeat import RuntimeHostHeartbeatService
+    now = dt.datetime.now(dt.UTC)
+    report = {**host.capabilities, "challenge": "challenge-live-0123456789abcdef0123456789abcdef",
+              "reported_at": int(now.timestamp()), "disk_hard_quota": True, "inode_quota": False,
+              "storage_backend": "zfs_dataset", "disk_quota_metric": "referenced_bytes"}
+    RuntimeHostHeartbeatService(clock=lambda: now).touch({
+        "schema_version": 1, "host_id": HOST_ID, "host_instance_id": HOST_INSTANCE_ID,
+        "agent_version": host.agent_version, "agent_digest": host.agent_digest,
+        "certificate_fingerprint_sha256": host.client_cert_sha256, "certificate_serial": host.certificate_serial,
+        "observed_at": int(now.timestamp()), "capability": report,
+    })
+    service.sync(_config(tmp_path / "runtime"))
+    host.refresh_from_db()
+    assert host.capabilities == report and int(host.capability_verified_at.timestamp()) == report["reported_at"]
+
 
 @pytest.mark.django_db(transaction=True)
 def test_panel_local_bootstrap_rejects_tampered_trust_without_partial_rows(tmp_path):

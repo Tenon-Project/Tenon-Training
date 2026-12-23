@@ -99,7 +99,17 @@ class WorkspaceStorageGovernanceRepository:
             if operation_id:
                 operation = self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
                 if operation is not None:
-                    baseline = (operation.fields.get("request_json") or {}).get("recovery_minimum_decrease_from")
+                    request = operation.fields.get("request_json") or {}
+                    if request.get("storage_quota_metric") == "referenced_bytes":
+                        from ..storage import referenced_usage_matches_backend
+                        referenced = workspace.get("storage_physical_bytes")
+                        if (type(referenced) is not int or referenced < 0 or not referenced_usage_matches_backend(
+                                parse_datetime_value(workspace.get("storage_measured_at")), request.get("storage_backend_verified_at"))):
+                            continue
+                        logical = max(logical, referenced)
+                        if logical >= target:
+                            continue
+                    baseline = request.get("recovery_minimum_decrease_from")
                     if type(baseline) is int and logical >= baseline:
                         continue
             if type(inode_limit) is int and type(old_limit) is int and inodes < inode_limit and logical < old_limit:

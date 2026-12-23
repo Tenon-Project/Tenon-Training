@@ -321,12 +321,18 @@ class WorkspaceLifecycleService:
         environment_revision: str | None = None,
         desired_disk_bytes: int | None = None,
         storage_recovery: bool = False,
+        storage_quota_metric: str = "logical_bytes",
+        storage_backend_verified_at: int | None = None,
     ) -> dict[str, object]:
         workspace_id = _uuid(workspace_id, "workspace_id")
         project_id = _uuid(project_id, "project_id")
         if (type(storage_recovery) is not bool or (environment_revision is None) != (desired_disk_bytes is None)
                 or (environment_revision is not None and (kind != "start" or type(desired_disk_bytes) is not int or desired_disk_bytes < 1))
-                or (storage_recovery and environment_revision is None)):
+                or (storage_recovery and environment_revision is None)
+                or storage_quota_metric not in ("logical_bytes", "referenced_bytes")
+                or (storage_quota_metric == "referenced_bytes" and (environment_revision is None
+                    or type(storage_backend_verified_at) is not int or storage_backend_verified_at < 1))
+                or (storage_quota_metric == "logical_bytes" and storage_backend_verified_at is not None)):
             raise WorkspaceConflict("workspace environment start request invalid")
         if system_reason:
             if (
@@ -363,6 +369,8 @@ class WorkspaceLifecycleService:
             accounting_required=self._storage_accounting is not None,
             environment_revision=environment_revision, desired_disk_bytes=desired_disk_bytes,
             storage_recovery=storage_recovery,
+            storage_quota_metric=storage_quota_metric,
+            storage_backend_verified_at=storage_backend_verified_at,
         ))
         self._dispatch(result)
         return result

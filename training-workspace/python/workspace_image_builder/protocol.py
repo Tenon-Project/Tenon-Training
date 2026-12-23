@@ -6,6 +6,7 @@ import json
 import re
 import tarfile
 import tempfile
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -121,6 +122,11 @@ def validate_settings(settings):
         raise ValueError("Invalid evidence bucket")
     if settings.get("build_network", "default") not in ("default", "none"):
         raise ValueError("Invalid builder network policy")
+    proxy = settings.get("package_proxy")
+    if proxy is not None and (settings.get("build_network", "default") != "default"
+            or type(proxy) is not str or not re.fullmatch(r"http://[a-z0-9][a-z0-9.-]{0,252}:3128", proxy)
+            or ".." in proxy):
+        raise ValueError("Invalid operator package proxy")
     wheelhouse = settings.get("pip_wheelhouse")
     wheel_hashes = settings.get("pip_wheelhouse_hashes")
     if wheelhouse is not None or wheel_hashes is not None:
@@ -211,3 +217,53 @@ def clean_scan(report):
     if not has_os:
         raise ValueError("Scanner omitted operating-system package coverage")
     return clean
+
+
+def validate_scan_database(cache: Path, now: datetime | None = None):
+    """Fail closed on stale, missing or impossible vulnerability DB metadata."""
+    now = datetime.now(timezone.utc) if now is None else now
+    try:
+        metadata = json.loads((cache / "db" / "metadata.json").read_bytes())
+        updated = datetime.fromisoformat(metadata["UpdatedAt"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(metadata["NextUpdate"].replace("Z", "+00:00"))
+        if (updated.tzinfo is None or expires.tzinfo is None
+                or not now - timedelta(hours=48) <= updated <= now + timedelta(minutes=5)
+                or not now < expires <= updated + timedelta(hours=48)):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Vulnerability database is unavailable or expired") from None
+
+
+def package_proxy_args(settings):
+    """Predefined BuildKit proxy args are not persisted in image history.
+
+    The proxy is operator configured, credential-free and reachable only on
+    the isolated execution bridge. The recipe cannot choose an egress endpoint.
+    """
+    proxy = settings.get("package_proxy")
+    if proxy is None:
+        return []
+    return [item for name, value in (
+        ("HTTP_PROXY", proxy), ("HTTPS_PROXY", proxy),
+        ("http_proxy", proxy), ("https_proxy", proxy),
+        ("NO_PROXY", "127.0.0.1,localhost"), ("no_proxy", "127.0.0.1,localhost"),
+    ) for item in ("--build-arg", name + "=" + value)]
+
+
+def validate_scan_database_provenance(cache: Path):
+    """A preheated DB must match operator-recorded official layer and raw hashes."""
+    database = cache / "db"
+    validate_scan_database(cache)
+    try:
+        proof = json.loads((database / "provenance.json").read_bytes())
+        if (type(proof) is not dict or set(proof) != {"layer_digest", "db_sha256", "metadata_sha256"}
+                or not DIGEST.fullmatch(proof["layer_digest"])
+                or any(not re.fullmatch(r"[0-9a-f]{64}", proof[key])
+                       for key in ("db_sha256", "metadata_sha256"))):
+            raise ValueError
+        for name, key in (("trivy.db", "db_sha256"), ("metadata.json", "metadata_sha256")):
+            with (database / name).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != proof[key]:
+                    raise ValueError
+    except (OSError, ValueError, TypeError, KeyError):
+        raise ValueError("Preheated vulnerability database provenance mismatch") from None

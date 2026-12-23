@@ -15,6 +15,16 @@ i18n:
   en:
     name: Training Workspace
     description: Manages persistent code, online IDE runtimes, Git repositories, and training submission entrypoints.
+config_entry:
+  name: WorkspaceSettings
+  entry: WorkspaceSettings.vue
+  title: 开发工作区
+  title_key: training_workspace.menu.workspaceRuntime
+  icon: mdi-server
+  required_permission: plugin.training-workspace.workspace.environment.manage
+  frontend_dependencies:
+  - vue-router
+  - vue-i18n
 dependencies:
 - id: training-core
   version: '>=0.1.0'
@@ -39,6 +49,12 @@ system_services:
       en: Issue a host LLM relay session ticket for the inference Broker (upstream credentials never leave the host)
 guard:
   kinds:
+  - id: environment_build
+    label: {zh-CN: 构建工作区环境镜像（不应用）, en: Build workspace environment image (without applying)}
+    payload_schema: contracts/guard/environment_build.json
+    base_risk: medium
+    scope_kind: system
+    grant_match_fields: [action, request_id, draft_hash, base_revision_id, options]
   - id: environment_change
     label: {zh-CN: 工作区环境变更, en: Workspace environment change}
     payload_schema: contracts/guard/environment.json
@@ -248,6 +264,7 @@ database_models:
     storage_recovery_mode:
       type: bool
       default: false
+      retain_db_default: true
     resource_class:
       type: str
       max_length: 64
@@ -653,26 +670,32 @@ database_models:
       type: str
       max_length: 32
       default: ''
+      retain_db_default: true
     recipe_hash:
       type: str
       max_length: 64
       default: ''
+      retain_db_default: true
     base_image_digest:
       type: str
       max_length: 71
       default: ''
+      retain_db_default: true
     lock_ref:
       type: str
       max_length: 500
       default: ''
+      retain_db_default: true
     scan_ref:
       type: str
       max_length: 500
       default: ''
+      retain_db_default: true
     startup_digest:
       type: str
       max_length: 71
       default: ''
+      retain_db_default: true
     architectures_json:
       type: json
       default: '[]'
@@ -900,6 +923,7 @@ database_models:
       type: str
       max_length: 32
       default: ''
+      retain_db_default: true
     current_config_schema_version:
       type: int
       default: 1
@@ -1225,9 +1249,11 @@ database_models:
       type: str
       max_length: 32
       default: ''
+      retain_db_default: true
     resource_snapshot_json:
       type: json
       default: '{}'
+      retain_db_default: true
     request_json:
       type: json
       default: '{}'
@@ -4298,6 +4324,11 @@ database_models:
     payload_hash:
       type: str
       max_length: 64
+    guard_kind:
+      type: str
+      max_length: 128
+      default: ''
+      retain_db_default: true
     guard_ref:
       type: str
       max_length: 256
@@ -4343,6 +4374,7 @@ database_models:
     - action
     - key
     - payload_hash
+    - guard_kind
     - guard_ref
     - state
     - result_ref
@@ -4356,6 +4388,7 @@ database_models:
     - action
     - key
     - payload_hash
+    - guard_kind
     - guard_ref
     - state
     - result_ref
@@ -4617,6 +4650,13 @@ permissions:
   effect:
     zh-CN: 页面仅通过宿主注入的 HTTP 客户端访问插件管理 API，并通过 Gateway 兑换 IDE 会话
     en: The page uses the host-injected HTTP client for management APIs and exchanges IDE sessions through the Gateway
+- permission: frontend.component
+  purpose:
+    zh-CN: 在系统设置注册工作区环境管理配置入口
+    en: Register Workspace environment management in System Settings
+  effect:
+    zh-CN: 仅复用已有管理组件及原有权限与 Guard 审批，不新增环境操作能力
+    en: Reuses the existing administrator component, permission and Guard approvals without adding environment operations
 - permission: frontend.widget
   purpose:
     zh-CN: 在训练项目概览中注册按权限收敛的工作区摘要

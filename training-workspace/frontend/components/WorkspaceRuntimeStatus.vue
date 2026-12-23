@@ -16,6 +16,13 @@ const idleCountdown = computed(() => countdown(props.workspace.idle_deadline, pr
 const idleTimeoutLabel = computed(() => formatIdleTimeout(props.workspace.idle_timeout_seconds))
 const maxRunCountdown = computed(() => countdown(props.workspace.max_run_deadline, props.nowMs))
 const storageRecovery = computed(() => props.workspace.storage_recovery_mode === true)
+// Only the complete, authenticated host capability trio establishes quota semantics.
+const zfsQuota = computed(() => props.workspace.storage_backend === 'zfs_dataset' && props.workspace.disk_quota_metric === 'referenced_bytes' && props.workspace.disk_hard_quota === true)
+const namedStorage = computed(() => props.workspace.storage_backend === 'named' && props.workspace.disk_quota_metric === 'logical_bytes' && props.workspace.disk_hard_quota === false)
+const ext4Quota = computed(() => props.workspace.storage_backend === 'loop_ext4' && props.workspace.disk_quota_metric === 'logical_bytes' && props.workspace.disk_hard_quota === true)
+const referencedMeasured = computed(() => zfsQuota.value && props.workspace.storage_referenced_usage_verified === true && props.workspace.storage_freshness === 'fresh' && Number.isSafeInteger(props.workspace.storage_physical_bytes) && props.workspace.storage_physical_bytes >= 0)
+const referencedPercent = computed(() => props.workspace.disk_quota_bytes > 0 && referencedMeasured.value ? Math.min(100, Math.round(props.workspace.storage_physical_bytes / props.workspace.disk_quota_bytes * 100)) : 0)
+const referencedColor = computed(() => props.workspace.storage_physical_bytes >= props.workspace.disk_quota_bytes ? 'error' : props.workspace.storage_physical_bytes >= props.workspace.disk_quota_bytes * .9 ? 'warning' : 'success')
 const displayedQuota = computed(() => storageRecovery.value && typeof props.workspace.desired_disk_bytes === 'number' && props.workspace.desired_disk_bytes > 0 ? props.workspace.desired_disk_bytes : props.workspace.disk_quota_bytes)
 const storageOverLimit = computed(() => storageRecovery.value || props.workspace.storage_status === 'over_limit')
 const bytePercent = computed(() => {
@@ -145,7 +152,7 @@ function formatIdleTimeout(value: number | undefined): string {
 
     <div v-if="displayedQuota > 0" class="runtime-status__storage">
       <div class="runtime-status__storage-heading">
-        <span>{{ t('training_workspace.runtime_status.storage.heading', '存储 {used} / {quota}', { used: formatBytes(workspace.storage_logical_bytes), quota: formatBytes(displayedQuota) }) }}</span>
+        <span>{{ t('training_workspace.runtime_status.storage.heading', '逻辑存储 {used} / {quota}', { used: formatBytes(workspace.storage_logical_bytes), quota: formatBytes(displayedQuota) }) }}</span>
         <span>{{ bytePercent }}%</span>
       </div>
       <v-progress-linear
@@ -155,17 +162,29 @@ function formatIdleTimeout(value: number | undefined): string {
         rounded
       />
       <div class="runtime-status__storage-detail">
-        <span v-if="workspace.disk_quota_inodes > 0">{{ t('training_workspace.runtime_status.storage.inodes', 'inode {used} / {quota}', { used: formatInteger(workspace.storage_inodes), quota: formatInteger(workspace.disk_quota_inodes) }) }}</span>
-        <span>{{ t('training_workspace.runtime_status.storage.physical', '物理 {value}', { value: formatBytes(workspace.storage_physical_bytes) }) }}</span>
+        <span v-if="workspace.disk_quota_inodes > 0">{{ zfsQuota || namedStorage ? t('training_workspace.runtime_status.storage.inodesPolicy', 'inode {used} / {quota}（逻辑治理）', { used: formatInteger(workspace.storage_inodes), quota: formatInteger(workspace.disk_quota_inodes) }) : t('training_workspace.runtime_status.storage.inodes', 'inode {used} / {quota}', { used: formatInteger(workspace.storage_inodes), quota: formatInteger(workspace.disk_quota_inodes) }) }}</span>
+        <span v-if="!zfsQuota">{{ t('training_workspace.runtime_status.storage.physical', '物理 {value}', { value: formatBytes(workspace.storage_physical_bytes) }) }}</span>
         <span>{{ storageFreshnessLabel }} {{ formatMeasuredAt(workspace.storage_measured_at) }}</span>
       </div>
+      <div v-if="zfsQuota && workspace.disk_quota_bytes > 0" class="runtime-status__native-quota">
+        <div class="runtime-status__storage-heading">
+          <span v-if="referencedMeasured">{{ t('training_workspace.runtime_status.storage.zfsHeading', 'ZFS 引用字节 {used} / 硬配额 {quota}', { used: formatBytes(workspace.storage_physical_bytes), quota: formatBytes(workspace.disk_quota_bytes) }) }}</span>
+          <span v-else>{{ t('training_workspace.runtime_status.storage.zfsPending', 'ZFS 引用用量待采集 / 硬配额 {quota}', { quota: formatBytes(workspace.disk_quota_bytes) }) }}</span>
+          <span v-if="referencedMeasured">{{ referencedPercent }}%</span>
+        </div>
+        <v-progress-linear v-if="referencedMeasured" :model-value="referencedPercent" :color="referencedColor" height="6" rounded />
+        <p class="runtime-status__storage-detail">{{ t('training_workspace.runtime_status.storage.zfsExplain', '引用字节包含元数据和压缩后的实际引用数据；独立于逻辑文件用量，inode 数量仅为逻辑治理。') }}</p>
+      </div>
+      <p v-else-if="namedStorage" class="runtime-status__storage-detail">{{ t('training_workspace.runtime_status.storage.namedExplain', '命名卷仅提供逻辑用量治理，不具备已验证的文件系统硬配额。') }}</p>
+      <p v-else-if="ext4Quota" class="runtime-status__storage-detail">{{ t('training_workspace.runtime_status.storage.ext4Explain', '运行节点已验证 ext4 存储硬配额能力；逻辑文件用量与实际文件系统占用可能不同。') }}</p>
+      <p v-else class="runtime-status__storage-detail">{{ t('training_workspace.runtime_status.storage.quotaUnknown', '当前文件系统硬配额能力未核实，以上为逻辑用量治理参考。') }}</p>
     </div>
 
     <v-alert v-if="storageRecovery" type="warning" density="compact" variant="tonal" class="mb-2">
-      {{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}
+      {{ zfsQuota ? t('training_workspace.runtime_status.recoveryZfs', '文件不会自动删除。可以导出或确认删除指定文件，逻辑用量和 ZFS 实际引用字节均符合新额度后恢复正常编辑。') : t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}
     </v-alert>
     <v-alert v-else-if="storageOverLimit" type="error" density="compact" variant="tonal" class="mb-2">
-      {{ t('training_workspace.runtime_status.overLimit', '当前用量已超出存储上限，新的启动和上传已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。') }}
+      {{ namedStorage ? t('training_workspace.runtime_status.overLimitNamed', '当前用量已超出存储上限，新的启动和上传已暂停。命名卷不会即时返回 ENOSPC，请清理文件或联系管理员扩容。') : zfsQuota ? t('training_workspace.runtime_status.overLimitZfs', '逻辑用量已超出治理额度，正常启动和上传已暂停。ZFS 硬配额按引用字节独立限制，请清理文件或联系管理员。') : t('training_workspace.runtime_status.overLimit', '当前用量已超出存储上限，新的启动和上传已暂停。实际文件系统限制需根据已核实的存储能力判断，请清理文件或联系管理员扩容。') }}
     </v-alert>
 
     <v-alert
@@ -193,6 +212,7 @@ function formatIdleTimeout(value: number | undefined): string {
 .runtime-status__processes { color: rgba(var(--v-theme-on-surface), .62); font-size: .78rem; margin: 0 0 12px; }
 .runtime-status__storage { margin: 12px 0; }
 .runtime-status__storage-heading { color: rgba(var(--v-theme-on-surface), .68); display: flex; font-size: .78rem; justify-content: space-between; margin-bottom: 6px; }
+.runtime-status__native-quota { margin-top: 12px; }
 .runtime-status__storage-detail { color: rgba(var(--v-theme-on-surface), .58); display: flex; flex-wrap: wrap; font-size: .73rem; gap: 4px 11px; line-height: 1.45; margin-top: 6px; }
 .runtime-status__recovery { margin: 12px 0 0; }
 </style>

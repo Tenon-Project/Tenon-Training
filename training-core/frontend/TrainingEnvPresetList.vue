@@ -220,9 +220,7 @@
                     </td>
                     <td class="training-envpresets__mono text-medium-emphasis">{{ jobCount(item) }}</td>
                     <td>
-                      <v-chip size="x-small" :color="presetStatusColor(item)" variant="tonal" :data-status="presetRowStatus(item)">
-                        {{ presetStatusLabel(item) }}
-                      </v-chip>
+                      <EnvPresetStatus :preset="item" size="x-small" />
                     </td>
                     <td class="text-medium-emphasis">
                       <span class="training-envpresets__time">{{ timeParts(item.latest_version_at || item.created_at).date }}</span>
@@ -273,9 +271,7 @@
                   </span>
                 </button>
                 <div class="training-envpresets__mobile-trailing">
-                  <v-chip size="small" :color="presetStatusColor(item)" variant="tonal" :data-status="presetRowStatus(item)">
-                    {{ presetStatusLabel(item) }}
-                  </v-chip>
+                  <EnvPresetStatus :preset="item" size="small" />
 
                 </div>
                 <div class="training-envpresets__mobile-actions">
@@ -433,6 +429,7 @@ import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { formatFramework } from './composables/useFormatting.ts'
 import EnvPresetEditDialog from './components/EnvPresetEditDialog.vue'
 import EnvPresetDetailPanel from './components/EnvPresetDetailPanel.vue'
+import EnvPresetStatus from './components/EnvPresetStatus.vue'
 import EnvPresetRowActions from './components/EnvPresetRowActions.vue'
 import { useEnvPresetDelete } from './composables/useEnvPresetDelete.ts'
 import { useEnvPresetCatalog } from './composables/useEnvPresetCatalog.ts'
@@ -442,7 +439,7 @@ import type { EnvPresetListItem, EnvPresetRuntimeStatus } from './types/envPrese
 import { trainingRouteParam } from './utils/routeParams.ts'
 
 type EnvPresetDialogMode = 'create' | 'new-version'
-type EnvPresetStatus = 'all' | EnvPresetRuntimeStatus
+type EnvPresetStatusFilter = 'all' | EnvPresetRuntimeStatus
 
 interface EnvPresetSummary {
   id: string
@@ -473,7 +470,7 @@ interface LatestVersionResponse {
 
 interface SelectOption {
   title: string
-  value: EnvPresetStatus
+  value: EnvPresetStatusFilter
 }
 
 interface FrameworkOption {
@@ -509,7 +506,7 @@ const isDetailSheet = ref(detailSheetBreakpoint?.matches ?? false)
 const searchDraft = ref('')
 const search = ref('')
 const frameworkFilter = ref('')
-const statusFilter = ref<EnvPresetStatus>('all')
+const statusFilter = ref<EnvPresetStatusFilter>('all')
 const mobileFilterOpen = ref(false)
 const openingVersionPresetId = ref('')
 
@@ -745,30 +742,6 @@ function kindLabel(kind: string | null | undefined): string {
   if (kind === 'docker') return t('training_core.envPresetList.kind.docker', 'Docker 镜像')
   if (kind === 'venv') return t('training_core.envPresetList.kind.venv', 'Python venv')
   return emptyText
-}
-
-function presetRowStatus(item: EnvPresetListItem): EnvPresetRuntimeStatus {
-  const status = item.status
-  if (status === 'available' || status === 'building' || status === 'failed'
-    || status === 'not_built' || status === 'archived') return status
-  return item.archived ? 'archived' : 'available'
-}
-
-function presetStatusLabel(item: EnvPresetListItem): string {
-  const status = presetRowStatus(item)
-  if (status === 'building') return t('training_core.envPresetList.status.building', '构建中')
-  if (status === 'failed') return t('training_core.envPresetList.status.failed', '构建失败')
-  if (status === 'not_built') return t('training_core.envPresetList.status.notBuilt', '未构建')
-  if (status === 'archived') return t('training_core.envPresetList.status.archived', '已归档')
-  return t('training_core.envPresetList.status.available', '可用')
-}
-
-function presetStatusColor(item: EnvPresetListItem): string {
-  const status = presetRowStatus(item)
-  if (status === 'building') return 'info'
-  if (status === 'failed') return 'error'
-  if (status === 'not_built' || status === 'archived') return 'grey'
-  return 'success'
 }
 
 function latestVersionLabel(version: number | null | undefined): string {

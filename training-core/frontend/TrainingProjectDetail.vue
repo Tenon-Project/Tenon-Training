@@ -17,6 +17,15 @@
       @refresh="refreshProject"
       @remove="confirmDelete = true"
     >
+      <template #primary>
+        <ProjectJobLauncher
+          v-if="!loadingProject && project && sameUuid(project.id, projectId)"
+          :key="projectId"
+          :project-id="projectId"
+          :can-create="canCreateExperiment"
+          @create="creatingExp = true"
+        />
+      </template>
       <template #tools>
         <ProjectToolsMenu :project-id="project?.id || ''" :readable="canOpenCode && !loadingProject" :can-manage="canManageProject" @remove="confirmDelete = true" />
       </template>
@@ -64,10 +73,6 @@
         <v-tab :rounded="0" :ripple="false" value="code">
           <v-icon start size="18">mdi-source-branch</v-icon>
           <span>{{ t('training_core.projectDetail.tabs.code', '代码') }}</span>
-        </v-tab>
-        <v-tab :rounded="0" :ripple="false" v-if="canOpenWorkspace" value="workspace">
-          <v-icon start size="18">mdi-monitor-dashboard</v-icon>
-          <span>{{ t('training_core.projectDetail.tabs.workspace', '工作区') }}</span>
         </v-tab>
         <v-tab :rounded="0" :ripple="false" value="members">
           <v-icon start size="18">mdi-account-group-outline</v-icon>
@@ -211,7 +216,6 @@
                 :can-read-secrets="canReadSecrets"
                 :can-write-secrets="canWriteSecrets"
                 @resource-pool-updated="updateResourcePoolBinding"
-                @navigation-guard="guardSettingsNavigation = $event"
               >
                 <template #resources>
                   <form v-if="canEditThreshold" class="training-project-detail__threshold" @submit.prevent="saveThreshold">
@@ -266,6 +270,7 @@ import TrainingProjectPoolConfig from './TrainingProjectPoolConfig.vue'
 import { ref, computed, defineAsyncComponent, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ProjectDetailHero from './components/ProjectDetailHero.vue'
+import ProjectJobLauncher from './components/ProjectJobLauncher.vue'
 import ProjectToolsMenu from './components/ProjectToolsMenu.vue'
 import ProjectPanelPlaceholder from './components/ProjectPanelPlaceholder.vue'
 const ProjectCodeWorkspace = defineAsyncComponent({ loader: () => import('./components/ProjectCodeWorkspace.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
@@ -282,7 +287,6 @@ const TrainingEnvPresetList = defineAsyncComponent({ loader: () => import('./Tra
 import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
-import { useTrainingPluginNavigation } from './composables/useTrainingPluginNavigation.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { canLocateJobExperiment, canOpenProjectActivity } from './composables/projectActivityNavigation.ts'
 import { useProjectActivityPage } from './composables/useProjectActivityPage.ts'
@@ -355,7 +359,6 @@ const route = useRoute()
 const router = useRouter()
 const { apiCall, confirm, showSuccess, showInfo, showError, hasPermission } = useTrainingApi()
 const { t } = useTrainingI18n()
-const { navigateToPluginPage } = useTrainingPluginNavigation(router)
 const projectId = computed(() => trainingRouteParam(route, 'projectId'))
 const canReadExperiments = computed(() => hasPermission('plugin.training-core.experiment.read'))
 const canReadJobs = computed(() => hasPermission('plugin.training-core.job.read'))
@@ -423,7 +426,6 @@ function mayDeleteExperiment() {
     && hasPermission('plugin.training-core.experiment.write')
 }
 const canDeleteExperiment = computed(mayDeleteExperiment)
-const canOpenWorkspace = computed(() => canManageProject.value && hasPermission('plugin.manage'))
 const canOpenCode = computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value)))
 watch([activeTab, canOpenCode, projectId], ([tab, readable], previous) => {
   if (!readable || (previous && previous[2] !== projectId.value)) codeVisited.value = false
@@ -484,6 +486,7 @@ function deleteStateLabel(state: string | null | undefined): string {
     pending_approval_unavailable: { key: 'approvalUnavailable', fallback: '审批暂不可用' },
     approved: { key: 'approved', fallback: '审批已通过' },
     denied: { key: 'denied', fallback: '审批已拒绝' },
+    expired: { key: 'expired', fallback: '确认已失效' },
     deleted: { key: 'deleted', fallback: '已删除' },
   }
   const entry = labels[String(state || '')]
@@ -506,37 +509,12 @@ function openProjectSettings() {
   void router.push({ query: { ...route.query, tab: 'settings', settingsGroup: 'resources' } })
 }
 
-async function openWorkspacePage(current: () => boolean = () => true, authorize: (path: string) => void = () => undefined): Promise<void> {
-  if (!canOpenWorkspace.value || !projectId.value) return
-  const id = projectId.value
-  const canNavigate = () => current() && projectId.value === id && canOpenWorkspace.value
-  try {
-    const navigated = await navigateToPluginPage(
-      { pluginId: 'training-workspace', componentName: 'WorkspaceManager', params: {} },
-      canNavigate,
-      authorize,
-    )
-    if (!navigated) {
-      showError(t('training_core.projectDetail.workspace.navigationUnavailable'))
-    }
-  } catch {
-    showError(t('training_core.projectDetail.workspace.navigationFailed'))
-  }
-}
-
-const guardSettingsNavigation = ref<((action: (current: () => boolean, authorize: (path: string) => void) => Promise<void>) => Promise<void>) | null>(null)
-function openWorkspaceTab(): void {
-  if (activeTab.value === 'settings' && guardSettingsNavigation.value) void guardSettingsNavigation.value(openWorkspacePage)
-  else void openWorkspacePage()
-}
-
 function normalizeProjectTab(value: unknown): string {
   return value === 'experiments'
     || value === 'jobs'
     || value === 'datasets'
     || value === 'env-presets'
     || value === 'code'
-    || value === 'workspace'
     || value === 'members'
     || value === 'settings'
     ? String(value)
@@ -550,14 +528,12 @@ function accessibleProjectTab(value: unknown): string {
   if (tab === 'jobs' && !canReadJobs.value) return 'overview'
   if (tab === 'datasets' && !canReadDatasets.value) return 'overview'
   if (tab === 'env-presets' && !canReadEnvPresets.value) return 'overview'
-  if (tab === 'workspace' && !canOpenWorkspace.value) return 'overview'
   return tab
 }
 
 function selectProjectTab(value: unknown): void {
   const tab = accessibleProjectTab(value)
   if (tab === activeTab.value || !project.value) return
-  if (tab === 'workspace') { openWorkspaceTab(); return }
   void router.push({ query: tab === 'overview' ? {} : { tab } })
 }
 
@@ -896,7 +872,7 @@ watch(() => [loadingProject.value, experimentPage.page.value, experimentPage.loa
   const options = parseProjectActivityQuery(route.query, tab)
   if (options.page === catalog.requestedPage.value && options.page !== catalog.page.value) void router.replace({ query: { tab, ...projectActivityQuery({ ...options, page: catalog.page.value }) } })
 })
-watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPresets, canOpenWorkspace], () => {
+watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPresets], () => {
   const next = accessibleProjectTab(activeTab.value)
   if (activeTab.value !== next) activeTab.value = next
 })

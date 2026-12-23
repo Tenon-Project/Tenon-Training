@@ -124,7 +124,7 @@ def test_guard_confirm_request_is_pending_until_executor(monkeypatch):
     calls = []
     guard_id = str(uuid4())
     monkeypatch.setattr(environment.guard, "submit", lambda **kwargs: {"outcome": "confirm", "guard_id": guard_id, "status": "challenged"})
-    monkeypatch.setattr(environment.guard, "get_status", lambda gid: {"guard_id": gid, "status": "confirmed", "subsystem": "confirm"})
+    monkeypatch.setattr(environment.guard, "get_status", lambda gid: {"guard_id": gid, "kind_id": "plugin:training-workspace/environment_build", "status": "confirmed", "subsystem": "confirm"})
     monkeypatch.setattr(environment_requests, "execute_change", lambda _data, actor, payload: calls.append((actor, payload)) or "build-id")
     body = {"action": "build", "request_id": str(uuid4()), "draft_hash": saved["draft_hash"],
             "base_revision_id": rid, "options": {}}
@@ -283,3 +283,86 @@ def test_live_managed_recheck_rejects_missing_registry_image_before_commit(monke
     assert state["state"]=="failed"
     assert len(calls)==1
     assert env.current().revision_id==baseline
+
+
+def test_build_kind_crash_upgrade_cannot_rebind_old_request_or_receipt(monkeypatch):
+    from src.plugin_sdk.data import CreateRecord
+    from backend.api import environment
+    from backend.exceptions import WorkspaceForbidden
+    from backend.repositories.environment_requests import EnvironmentRequestRepository, payload_digest
+    from backend.services.environment_requests import execute_authorized
+    from backend.environment_guard_contract import full_guard_kind
+
+    host, _ = _host_with_legacy()
+    data = host.context().data
+    reqs = EnvironmentRequestRepository(data)
+    rows = data.repository("WorkspaceEnvRequest")
+    monkeypatch.setattr(environment.H, "plugin_service", lambda: SimpleNamespace(ctx=SimpleNamespace(data=data)))
+    monkeypatch.setattr(environment.guard, "submit", lambda **_kw: pytest.fail("old request must not be rebound"))
+    for state, old_guard in (("submitting", None), ("challenged", str(uuid4())), ("executing", str(uuid4()))):
+        body = {"action": "build", "request_id": str(uuid4()), "draft_hash": "1" * 64,
+                "base_revision_id": str(uuid4()), "options": {}}
+        row = rows.create(CreateRecord({
+            "actor_id": 1, "action": "build", "key": body["request_id"],
+            "payload_hash": payload_digest(body), "state": state, "guard_ref": old_guard,
+            # Omitted guard_kind exactly models pre-split writer / migration.
+        }), idempotency_key="environment-request:" + body["request_id"])
+        response = environment.environment_change(_request(body))
+        assert response.status_code == 200
+        assert json.loads(response.content)["data"]["state"] == "invalidated"
+        assert reqs.get(1, body["request_id"])["error_code"] == "stale_guard_kind"
+        status = environment.environment_request(_request(method="GET"), body["request_id"])
+        assert json.loads(status.content)["data"]["state"] == "invalidated"
+        with pytest.raises(WorkspaceForbidden):
+            reqs.submitted(1, body, str(uuid4()), "challenged")
+        with pytest.raises(WorkspaceForbidden):
+            execute_authorized(data, 1, body, old_guard or str(uuid4()))
+        after = rows.get(key=row.key).fields
+        assert after["state"] == state and after.get("guard_ref") == old_guard
+        assert not after.get("guard_kind")
+
+    # Existing HIGH apply/rollback/legacy requests retain the same kind.
+    old_apply = {"action": "rollback", "request_id": str(uuid4()), "draft_hash": "1" * 64,
+                 "base_revision_id": str(uuid4()), "options": {"target_id": str(uuid4())}}
+    old_guard = str(uuid4())
+    rows.create(CreateRecord({
+        "actor_id": 1, "action": "rollback", "key": old_apply["request_id"],
+        "payload_hash": payload_digest(old_apply), "state": "challenged", "guard_ref": old_guard,
+    }), idempotency_key="environment-request:" + old_apply["request_id"])
+    assert reqs.begin(1, old_apply)["state"] == "challenged"
+
+    new_build = {"action": "build", "request_id": str(uuid4()), "draft_hash": "1" * 64,
+                 "base_revision_id": str(uuid4()), "options": {}}
+    assert reqs.begin(1, new_build)["state"] == "submitting"
+    row = reqs._find(rows, new_build["request_id"])
+    assert row.fields["guard_kind"] == full_guard_kind("build")
+    assert reqs.begin(1, new_build)["state"] == "submitting"
+
+
+def test_new_build_api_routes_exact_kind_and_checks_pending_host_kind(monkeypatch):
+    from test_environment import config
+    from backend.api import environment
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.services.environment_legacy import seed_legacy_environment
+
+    host, _ = _host_with_legacy()
+    data = host.context().data
+    rid = seed_legacy_environment(data, 1)
+    saved = EnvironmentRepository(data).save(1, 0, config())
+    monkeypatch.setattr(environment.H, "plugin_service", lambda: SimpleNamespace(ctx=SimpleNamespace(data=data)))
+    calls = []
+    gid = str(uuid4())
+    def submit(**kwargs):
+        calls.append(kwargs)
+        return {"outcome": "confirm", "guard_id": gid, "status": "challenged"}
+    monkeypatch.setattr(environment.guard, "submit", submit)
+    body = {"action": "build", "request_id": str(uuid4()), "draft_hash": saved["draft_hash"],
+            "base_revision_id": rid, "options": {}}
+    assert environment.environment_change(_request(body)).status_code == 202
+    assert calls[0]["kind"] == "environment_build" and calls[0]["payload"] == body
+    monkeypatch.setattr(environment.guard, "get_status", lambda _gid: {
+        "guard_id": gid, "kind_id": "plugin:training-workspace/environment_change",
+        "status": "confirmed", "subsystem": "confirm"})
+    assert environment.environment_change(_request(body)).status_code == 403
+    assert environment.environment_request(_request(method="GET"), body["request_id"]).status_code == 403
+    assert len(calls) == 1

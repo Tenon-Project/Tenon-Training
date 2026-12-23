@@ -22,7 +22,8 @@ from .test_control_tunnel import (
 
 
 @pytest.mark.asyncio
-async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp_path):
+@pytest.mark.parametrize("with_capability", (False, True))
+async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp_path, with_capability):
     from workspace_runtime_agent.client import AgentReverseTunnelClient
     from workspace_runtime_agent.control import LeaseLostPolicy, RuntimeLeaseWatchdog
     from workspace_runtime_agent.runtime import (
@@ -223,6 +224,10 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
         bindings=bindings,
         endpoint=agent_endpoint,
         clock=lambda: 1_752_355_200,
+        capability_checks={"container": True, "non_root": True, "cgroup_v2": True,
+            "disk_hard_quota": True, "inode_quota": False, "io_limit": True,
+            "network_namespace": True, "reverse_proxy": True, "reverse_tunnel": True,
+            "storage_backend": "zfs_dataset", "disk_quota_metric": "referenced_bytes"} if with_capability else None,
     )
     agent_task = asyncio.create_task(agent.run_once())
     start_command = parse_runtime_start_command(
@@ -260,6 +265,14 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
                 await asyncio.sleep(0.01)
         else:
             raise AssertionError("Agent did not accept the Runtime start command")
+        authenticated = control.authenticated_sessions
+        assert len(authenticated) == 1
+        if with_capability:
+            report = authenticated[0].capability
+            assert report["storage_backend"] == "zfs_dataset" and report["disk_quota_metric"] == "referenced_bytes"
+            assert report["host_id"] == HOST_ID and report["agent_digest"] == "sha256:" + "a" * 64
+        else:
+            assert authenticated[0].capability is None
         connected_metrics = metrics.render()
         assert (
             f'workspace_gateway_active_connections{{host="{HOST_ID}",protocol="tunnel"}} 1'

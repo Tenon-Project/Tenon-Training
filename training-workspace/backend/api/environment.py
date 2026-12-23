@@ -2,10 +2,25 @@ from ..exceptions import TrainingWorkspaceError, WorkspaceForbidden, WorkspaceVa
 from ..repositories.environment import EnvironmentRepository
 from . import _helpers as H
 from ..repositories.environment_build import EnvironmentBuildRepository
-from ..services.environment_actions import validate_action
+from ..services.environment_actions import guard_kind_for_payload
+from ..environment_guard_contract import full_guard_kind
 from src.plugin_sdk import guard
 from ..repositories.environment_requests import EnvironmentRequestRepository, _TERMINAL
 from ..services.environment_requests import execute_authorized
+
+
+def _bound_guard_status(state):
+    try:
+        status = guard.get_status(state["guard_id"])
+    except Exception as exc:
+        # A PASS decision may have no Guard status object. Do not restart an
+        # interrupted PASS execution solely on a request replay without proof.
+        raise WorkspaceDependencyUnavailable("暂时无法读取审批状态") from exc
+    if status.get("guard_id") != state["guard_id"]:
+        raise WorkspaceDependencyUnavailable("审批状态响应不一致")
+    if status.get("kind_id") != full_guard_kind(state["action"]):
+        raise WorkspaceForbidden("操作授权类型不一致，请重新发起请求")
+    return status
 
 
 def environment_change(request):
@@ -17,7 +32,7 @@ def environment_change(request):
             raise WorkspaceValidationError("不支持查询参数")
         names = {"action", "request_id", "draft_hash", "base_revision_id", "options"}
         payload = H.parse_body(request, allowed=names, required=names)
-        validate_action(payload)
+        guard_kind = guard_kind_for_payload(payload)
         key = request.headers.get("Idempotency-Key")
         if key is not None and key != payload["request_id"]:
             raise WorkspaceValidationError("幂等键与请求标识不一致")
@@ -31,11 +46,13 @@ def environment_change(request):
         if state["state"] == "executing" and state["guard_id"]:
             # Retry an already-approved exact actor-bound request; the executor
             # lease/recovery logic prevents duplicate in-flight work.
+            _bound_guard_status(state)
             state = execute_authorized(data, actor.user_id, payload, state["guard_id"], plugin=plugin)
             return H.success(state, status=200 if state["state"] in _TERMINAL else 202)
         if state["state"] in _TERMINAL:
             return H.success(state)
         if state["guard_id"] and state["state"] != "submitting":
+            _bound_guard_status(state)
             return H.success(state, status=202)
         if payload["action"] == "legacy_import":
             from ..services.environment_legacy import legacy_migration_status
@@ -55,7 +72,7 @@ def environment_change(request):
                     or current["active_revision_id"] != payload["base_revision_id"]):
                 raise WorkspaceValidationError("草稿或生效版本已更新，请重新加载")
         try:
-            result = guard.submit(kind="environment_change", payload=payload,
+            result = guard.submit(kind=guard_kind, payload=payload,
                                   idempotency_key="environment:" + payload["request_id"])
         except guard.GuardError:
             raise
@@ -94,12 +111,7 @@ def environment_request(request, request_id, *args, **kwargs):
             # A PASS decision log is not a Guard object; PASS execution records
             # its own result here and will be terminal before ordinary polling.
             if state["state"] != "executing":
-                try:
-                    status = guard.get_status(state["guard_id"])
-                except Exception as exc:
-                    raise WorkspaceDependencyUnavailable("暂时无法读取审批状态") from exc
-                if status.get("guard_id") != state["guard_id"]:
-                    raise WorkspaceDependencyUnavailable("审批状态响应不一致")
+                status = _bound_guard_status(state)
                 # Executor may have completed while status was fetched.
                 current = requests.get(actor.user_id, str(request_id))
                 if current["state"] not in _TERMINAL and current["state"] != "executing":

@@ -1,0 +1,23 @@
+# Tenon managed TrueNAS ZFS helper, installed in /run/systemd/system by the
+# root-owned middleware init hook. The source/config/socket directory is on pool.
+[Unit]
+Description=Tenon native ZFS workspace dataset helper
+After=zfs-import.target local-fs.target
+RequiresMountsFor=/mnt/Application_Pool/tenon-workspace-zfs-helper
+ConditionPathIsDirectory=/mnt/Application_Pool/tenon-workspace-zfs-helper/current
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+Environment=PYTHONPATH=/mnt/Application_Pool/tenon-workspace-zfs-helper/current
+EnvironmentFile=/mnt/Application_Pool/tenon-workspace-zfs-helper/config.env
+ExecStart=/usr/bin/python3 -m workspace_runtime_agent.zfs_dataset --parent ${TENON_ZFS_PARENT} --data-root ${TENON_ZFS_DATA_ROOT} --socket /mnt/Application_Pool/tenon-workspace-zfs-helper/socket/helper.sock
+NoNewPrivileges=true
+PrivateMounts=no
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+StandardOutput=journal
+StandardError=journal
