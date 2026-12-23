@@ -206,6 +206,7 @@ class AgentConfig:
     ready_file: Path
     managed_image_repository: str = ""
     volume_backend: str = "named"
+    workspace_trust_enabled: bool = False
 
 
 def _integer_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
@@ -381,6 +382,9 @@ def load_config() -> AgentConfig:
         ),
         managed_image_repository=os.environ.get("WORKSPACE_RUNTIME_MANAGED_IMAGE_REPOSITORY", ""),
         volume_backend=volume_backend,
+        workspace_trust_enabled=bool(_integer_env(
+            "WORKSPACE_RUNTIME_WORKSPACE_TRUST_ENABLED", 0, minimum=0, maximum=1
+        )),
         ca_file=_path_env(
             "WORKSPACE_RUNTIME_CA_FILE",
             "/run/secrets/workspace_runtime_ca",
@@ -550,6 +554,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         runtime_executable=runtime_executable,
         image_references=load_image_catalog(config.image_catalog_file),
         managed_image_repository=config.managed_image_repository,
+        workspace_trust_enabled=config.workspace_trust_enabled,
         storage_recovery_script=str(daemon_data_root / "control" / recovery_script.name),
         network_name="sm-workspace",
         workspace_root=str(layout.mount_root),
@@ -1012,6 +1017,7 @@ def main() -> int:
         runtime_executable=runtime_executable,
         image_references=catalog,
         managed_image_repository=config.managed_image_repository,
+        workspace_trust_enabled=config.workspace_trust_enabled,
         network_name="sm-workspace",
         workspace_root=str(layout.mount_root),
         secret_root=str(layout.control_root / "secrets"),

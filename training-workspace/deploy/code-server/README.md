@@ -30,4 +30,6 @@ Git LFS 使用受限 HTTPS basic transfer；SSH remote 的 git-lfs-authenticate 
 
 平台扩展在镜像构建时生成确定性 VSIX 和 SHA-256 文件；entrypoint 校验 digest 后，仅在持久扩展目录尚未安装时执行安装。code-server 在线更新和遥测均关闭。
 
+普通 Tenon 托管工作区由 Runtime Agent 默认注入固定的 `VSCODE_OPTIONS=--disable-workspace-trust`，避免容器中的 VS Code 受限模式阻止平台扩展加载。code-server 将该受支持的参数传给当前 VS Code Server 进程，不改写用户持久设置、仓库数据或本地 VS Code，也不改变容器、网络、租约、项目权限、训练审批等隔离和授权边界。独立预览仍保持原有信任行为并禁用 Tenon 工作区扩展。由宿主运维在 Agent 配置中设置 `WORKSPACE_RUNTIME_WORKSPACE_TRUST_ENABLED=1` 可恢复原有信任行为；默认 `0`。已运行的工作区不被强制重启，无需更改全局环境镜像版本。
+
 Runtime Agent 已实现 mTLS 一次性 Secret bundle、request/lease/epoch 绑定、单次消费、临时文件物化、只读挂载和停止/失败清理。当前剩余发布阻断项是 `training-workspace` start Worker 到 Gateway 私有管理 API 的完整编排：在该链路完成前，生产请求仍不能把“已有 SecretRef”当作 Runtime 已经实际启动。

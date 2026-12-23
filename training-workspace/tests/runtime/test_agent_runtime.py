@@ -1535,6 +1535,7 @@ async def test_cancelled_start_still_cleans_runtime_writer_and_durable_state(tmp
 
 
 def test_docker_plan_uses_immutable_image_and_hardened_explicit_argv(tmp_path):
+    from dataclasses import replace
     import shutil
     import socket
 
@@ -1579,11 +1580,21 @@ def test_docker_plan_uses_immutable_image_and_hardened_explicit_argv(tmp_path):
                 host_socket=ipc_socket_path,
             ),
         )
+        trust_enabled_plan = DockerRuntimePlanCompiler(
+            replace(policy, workspace_trust_enabled=True)
+        ).compile(command, mount, ipc_mount=RuntimeIpcMount(
+            host_directory=ipc_directory, host_socket=ipc_socket_path
+        ))
     finally:
         ipc_socket.close()
         shutil.rmtree(ipc_root, ignore_errors=True)
 
     argv = plan.argv
+    assert argv.count("VSCODE_OPTIONS=--disable-workspace-trust") == 1
+    assert not any(item.startswith("VSCODE_OPTIONS=") for item in trust_enabled_plan.argv)
+    flag_index = argv.index("VSCODE_OPTIONS=--disable-workspace-trust")
+    assert argv[flag_index - 1] == "--env"
+    assert argv[:flag_index - 1] + argv[flag_index + 1:] == trust_enabled_plan.argv
     assert argv[0:2] == ("/usr/bin/docker", "create")
     assert f"registry.internal/code-server@{IMAGE_DIGEST}" == argv[-1]
     assert "--read-only" in argv
@@ -1662,6 +1673,16 @@ def test_docker_plan_uses_immutable_image_and_hardened_explicit_argv(tmp_path):
     assert "SM_INGRESS_TARGET_PORT=3000" in plan.egress_proxy_argv
     assert "SM_INGRESS_LISTEN_PORT=3000" in plan.egress_proxy_argv
     assert not any("latest" in item for item in argv)
+
+
+@pytest.mark.parametrize("field", ["environment", "plugin_environment"])
+def test_workspace_vscode_options_cannot_be_supplied_by_runtime_spec(field):
+    from workspace_runtime_contracts import parse_runtime_start_command
+
+    spec = runtime_spec_payload()
+    spec[field]["VSCODE_OPTIONS"] = "--disable-extension tenon.tenon-workspace-control"
+    with pytest.raises(ValueError):
+        parse_runtime_start_command(start_payload(spec=spec))
 
 
 def test_git_ssh_broker_template_never_mounts_agent_ssh_keys_or_raw_connect(tmp_path):

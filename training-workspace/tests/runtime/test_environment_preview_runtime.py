@@ -24,6 +24,7 @@ def test_preview_plan_uses_deny_all_and_never_injects_storage_gateway():
         local_storage_host_gateway_host="storage.localhost",
     )).compile(command, mount)
     assert "SM_WORKSPACE_ENV_PREVIEW=1" in plan.argv
+    assert not any(arg.startswith("VSCODE_OPTIONS=") for arg in plan.argv)
     assert "--read-only" in plan.argv
     assert plan.local_storage_host_gateway_host is None
     assert not any("SM_EGRESS_HOST_GATEWAY_MAP" in arg or "storage.localhost" in arg for arg in plan.egress_proxy_argv)

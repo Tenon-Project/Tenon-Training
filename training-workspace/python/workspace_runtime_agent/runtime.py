@@ -1680,6 +1680,7 @@ class AgentRuntimePolicy:
     local_storage_host_gateway_host: str | None = None
     managed_image_repository: str = ""
     storage_recovery_script: str = ""
+    workspace_trust_enabled: bool = False
 
     def __post_init__(self) -> None:
         executable = Path(self.runtime_executable)
@@ -1724,6 +1725,8 @@ class AgentRuntimePolicy:
                 raise RuntimePolicyError(f"{label} is invalid")
         if not isinstance(self.require_ipc, bool):
             raise RuntimePolicyError("runtime IPC policy is invalid")
+        if type(self.workspace_trust_enabled) is not bool:
+            raise RuntimePolicyError("runtime Workspace Trust policy is invalid")
         if self.local_git_host_gateway_host is not None and (
             not isinstance(self.local_git_host_gateway_host, str)
             or self.local_git_host_gateway_host != self.local_git_host_gateway_host.lower()
@@ -1818,6 +1821,9 @@ class DockerRuntimePlanCompiler:
     ) -> RuntimeLaunchPlan:
         spec = command.spec
         recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(spec.environment)
+        preview = dict(spec.environment).get("SM_WORKSPACE_ENV_PREVIEW") == "1"
+        if "VSCODE_OPTIONS" in dict(spec.environment):
+            raise RuntimePolicyError("runtime VS Code options are host-owned")
         if recovery and (not self._policy.storage_recovery_script or spec.secret_files
                          or spec.network.dns_policy != "deny_all" or spec.network.allowed_hosts
                          or spec.network.allowed_ports or set(dict(spec.plugin_environment)) != {"SM_WORKSPACE_RECOVERY_LIMIT_BYTES"}
@@ -2051,6 +2057,11 @@ class DockerRuntimePlanCompiler:
             ))
         for name, value in spec.environment:
             argv.extend(("--env", f"{name}={value}"))
+        if not recovery and not preview and not self._policy.workspace_trust_enabled:
+            # The pinned code-server CLI forwards VSCODE_OPTIONS into the
+            # current VS Code Server invocation. This host-owned constant
+            # leaves all persisted user settings and image admission intact.
+            argv.extend(("--env", "VSCODE_OPTIONS=--disable-workspace-trust"))
         if git_mirror_path:
             mirror_source = self._daemon_git_mirror_path(Path(git_mirror_path))
             argv.extend((
