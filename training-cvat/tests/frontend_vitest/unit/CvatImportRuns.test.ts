@@ -10,7 +10,10 @@ const vuetifyMocks = vi.hoisted(() => ({
   // 该测试不关心主题，返回一个稳定的明暗状态即可。
   useTheme: () => ({ global: { current: { value: { dark: false } }, name: { value: 'light' } } }),
   // 宿主 vuetify 插件实例在导入链上会调用 createVuetify，这里给出最小桩。
-  createVuetify: () => ({ install: () => undefined, theme: { global: { name: { value: 'light' } } } }),
+  createVuetify: () => {
+    const name = { value: 'light' }
+    return { install: () => undefined, theme: { global: { name }, change: (next: string) => { name.value = next } } }
+  },
 }))
 
 vi.mock('vuetify', () => vuetifyMocks)
