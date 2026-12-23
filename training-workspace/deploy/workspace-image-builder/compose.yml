@@ -1,0 +1,54 @@
+# Separate opt-in coordinator. No /var/run/docker.sock, privileged container,
+# Panel data, signing key, production user volume or host PID namespace.
+services:
+  workspace-builder:
+    image: ${WORKSPACE_BUILDER_IMAGE:?Supply a built coordinator image}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    user: "10001:10001"
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    environment:
+      WORKSPACE_BUILDER_CONFIG: /run/config/builder.json
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/builder-s3-credentials
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_CA_BUNDLE: /run/config/ca-bundle.pem
+      SSL_CERT_FILE: /run/config/ca-bundle.pem
+    volumes:
+      - ${WORKSPACE_BUILDER_CONFIG_FILE:?}:/run/config/builder.json:ro
+      - ${WORKSPACE_BUILDER_DOCKER_CONFIG_DIR:?}:/run/config/docker:ro
+      - ${WORKSPACE_BUILDER_TLS_CERT_FILE:?}:/run/secrets/builder-tls-crt:ro
+      - ${WORKSPACE_BUILDER_TLS_KEY_FILE:?}:/run/secrets/builder-tls-key:ro
+      - ${WORKSPACE_BUILDER_TOKEN_FILE:?}:/run/secrets/builder-token:ro
+      - ${WORKSPACE_BUILDER_S3_CREDENTIALS_FILE:?}:/run/secrets/builder-s3-credentials:ro
+      - ${WORKSPACE_BUILDER_CA_BUNDLE_FILE:?}:/run/config/ca-bundle.pem:ro
+      - builder_state:/var/lib/workspace-builder
+      - builder_cache:/var/cache/workspace-builder
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m,mode=1777
+      - /run/docker-client:rw,noexec,nosuid,size=32m,mode=0700,uid=10001,gid=10001
+    expose: ["443"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('https://workspace-builder/healthz',timeout=3).read(1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      control:
+        aliases: [workspace-builder]
+      builder_egress: {}
+    pids_limit: 256
+    mem_limit: 2g
+volumes:
+  builder_state: {}
+  builder_cache: {}
+networks:
+  control:
+    external: true
+    name: ${WORKSPACE_BUILDER_CONTROL_NETWORK:?}
+  builder_egress:
+    external: true
+    name: ${WORKSPACE_BUILDER_EGRESS_NETWORK:?}

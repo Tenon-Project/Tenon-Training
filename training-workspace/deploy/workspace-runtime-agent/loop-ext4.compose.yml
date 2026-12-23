@@ -1,0 +1,20 @@
+# 仅独立可信 Linux Runtime Host 使用；先准备空的、专用的 rshared 数据根。
+# 不得用此覆盖直接接管已有命名卷的数据根。
+services:
+  workspace_runtime_agent:
+    environment:
+      WORKSPACE_RUNTIME_VOLUME_BACKEND: loop_ext4
+    cap_add:
+      - SYS_ADMIN
+      - MKNOD
+      - DAC_READ_SEARCH
+    devices:
+      - /dev/loop-control:/dev/loop-control:rwm
+    device_cgroup_rules:
+      - 'b 7:* rwm'
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH is required}
+        target: ${WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH:?WORKSPACE_RUNTIME_DATA_ROOT_HOST_PATH is required}
+        bind:
+          propagation: rshared

@@ -1,0 +1,10 @@
+**
+!python/
+!python/workspace_image_builder/
+!python/workspace_image_builder/*.py
+!deploy/
+!deploy/code-server/
+!deploy/code-server/Dockerfile.environment
+!deploy/code-server/install_environment.py
+!deploy/code-server/entrypoint.sh
+!deploy/code-server/run_startup.py

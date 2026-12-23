@@ -1,0 +1,75 @@
+from src.plugin_sdk.errors import PluginPermissionError, PluginValidationError
+from src.plugin_sdk.runtime import get_caller_plugin_id
+from src.plugin_sdk.system.users import UserPermissionCheckResponse
+
+from .. import _require_plugin
+from ..managed_repository_contracts import canonical_id
+from ..repositories.datasets import DatasetRepository
+from ..repositories.job_queries import JobQueryRepository
+from ._auth import actor_required
+from .workspace_continuation import require_workspace_continuation
+
+_PERMISSIONS = {
+    "experiments": "experiment.read", "environments": "env.read", "versions": "env.read",
+    "datasets": "dataset.read", "revisions": "dataset.read", "jobs": "job.read",
+    "project_jobs": "job.read", "stdout": "job.read", "stderr": "job.read",
+}
+_SIZE = 25
+
+
+@actor_required()
+def workspace_read(actor, *, project_id, workspace_id, query):
+    if get_caller_plugin_id() != "training-workspace":
+        raise PluginPermissionError("training.workspace_reader_denied")
+    project = canonical_id(project_id)
+    workspace = canonical_id(workspace_id)
+    if type(query) is not dict or type(query.get("kind")) is not str or query["kind"] not in _PERMISSIONS:
+        raise PluginValidationError("training.workspace_query_invalid")
+    kind = query["kind"]
+    fields = {"kind", "page"}
+    if kind in {"versions", "revisions", "stdout", "stderr"}:
+        fields.add("id")
+    if set(query) != fields or type(query["page"]) is not int or not 1 <= query["page"] <= 10000:
+        raise PluginValidationError("training.workspace_query_invalid")
+    page = query["page"]
+    parent = canonical_id(query["id"]) if "id" in fields else None
+    require_workspace_continuation(actor, project, write=False)
+    plugin = _require_plugin()
+    permission = "plugin.training-core." + _PERMISSIONS[kind]
+    check = plugin.ctx.users.check_permission(user_id=actor.user_id, permissions=(permission,))
+    if type(check) is not UserPermissionCheckResponse or check.allowed is not True:
+        raise PluginPermissionError("training.workspace_reader_denied")
+    from . import dataset, envpreset, experiment, job_query, log_ingest
+
+    if kind in {"stdout", "stderr"}:
+        job = job_query.get_job(actor, parent)
+        if str(job.project_id) != project:
+            raise PluginPermissionError("training.workspace_reader_denied")
+        history = log_ingest.read_job_log_history(actor, parent, stream=kind, limit=8,
+                                                   max_bytes=log_ingest.MAX_LOG_CHUNK_READ_BYTES)
+        return {"state": job.state, "text": "".join(chunk["text"] for chunk in history["chunks"])[-16000:]}
+    if kind == "datasets":
+        result = DatasetRepository(plugin.ctx.data).active_page(project, page=page, page_size=_SIZE)
+    elif kind == "experiments":
+        result = experiment.list_experiments(actor, project, page=page, page_size=_SIZE)
+    elif kind == "environments":
+        result = envpreset.list_presets(actor, project, page=page, page_size=_SIZE, archived=False)
+    elif kind == "versions":
+        result = envpreset.list_preset_versions(actor, parent, project_id=project, page=page, page_size=_SIZE)
+    elif kind == "revisions":
+        result = dataset.list_dataset_version_page(actor, parent, expected_project_id=project,
+                                                   page=page, page_size=_SIZE)
+    else:
+        result = JobQueryRepository(plugin.ctx.data).list(
+            project_id=project, source_workspace_id=workspace if kind == "jobs" else None,
+            page=page, page_size=_SIZE,
+        )
+    rows, total = result.records, result.total
+    items = []
+    for row in rows:
+        if str(row.project_id) != project:
+            raise PluginPermissionError("training.workspace_reader_denied")
+        label = str(row.version) if kind in {"versions", "revisions"} else row.name
+        items.append({"id": str(row.id), "label": str(label or row.id)[:200],
+                      "state": row.state if kind in {"jobs", "project_jobs"} else ""})
+    return {"items": items, "more": total > page * _SIZE}

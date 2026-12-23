@@ -1,0 +1,23 @@
+{
+  "listen": "0.0.0.0",
+  "port": 443,
+  "state": "/var/lib/workspace-builder",
+  "repository": "registry.example.internal:5000/tenon/workspace-environment",
+  "cert_file": "/run/secrets/builder-tls-crt",
+  "key_file": "/run/secrets/builder-tls-key",
+  "token_file": "/run/secrets/builder-token",
+  "s3_endpoint": "https://object-store.example.internal",
+  "bucket": "resource-releases",
+  "builders": {
+    "x86_64": "workspace-amd64",
+    "arm64": "workspace-arm64"
+  },
+  "bases": {
+    "x86_64": {
+      "4.150.0": "registry.example.internal:5000/tenon/ide-base@sha256:<validated-amd64-digest>"
+    },
+    "arm64": {
+      "4.150.0": "registry.example.internal:5000/tenon/ide-base@sha256:<validated-arm64-digest>"
+    }
+  }
+}

@@ -1,0 +1,285 @@
+import json
+from copy import deepcopy
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from django.test import RequestFactory
+
+
+def _host_with_legacy(arches=("x86_64",)):
+    import test_v3_lifecycle as fixture
+    from unittest.mock import patch
+    from test_v3_image_rollout import _template_row
+
+    with patch.object(fixture, "_LIFECYCLE_MODELS", tuple(dict.fromkeys(fixture._LIFECYCLE_MODELS + ("WorkspaceEnvPreview", "WorkspaceEnvRequest")))):
+        host = fixture._host()
+    row = _template_row(template_id=str(uuid4()), version=2, state="active")
+    row["architectures_json"] = list(arches)
+    host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows.append(row)
+    return host, row
+
+
+def test_legacy_import_pins_actual_signed_image_and_never_guesses_recipe():
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.services.environment_legacy import seed_legacy_environment, LEGACY_GLOBAL_RESOURCES
+    from backend.exceptions import WorkspaceConflictError
+
+    host, legacy = _host_with_legacy(("amd64", "aarch64"))
+    data = host.context().data
+    models = host.gateway.declared_v3_models
+    untouched_models = {n: deepcopy(models[n].rows) for n in
+                        ("Workspace", "WorkspaceImageBinding", "WorkspaceReservation", "WorkspaceRuntimeTemplateVersion")}
+    rid = seed_legacy_environment(data, 1)
+    assert seed_legacy_environment(data, 5) == rid
+    repo = EnvironmentRepository(data)
+    assert repo.read()["draft"] is None
+    assert repo.history()[0]["code_server"] is None
+    current = repo.current()
+    assert current.revision_id == rid
+    assert current.resources.__dict__ == LEGACY_GLOBAL_RESOURCES
+    assert {t.arch for t in current.targets} == {"x86_64", "arm64"}
+    for t in current.targets:
+        assert t.artifact_id == legacy["id"]
+        assert repo.artifact_digest(t.artifact_id, t.arch) == legacy["image_digest"]
+    assert repo.current_details()["resource_only"] is False
+    assert {n: models[n].rows for n in untouched_models} == untouched_models
+    legacy["image_digest"] = "sha256:" + "c" * 64
+    with pytest.raises(WorkspaceConflictError):
+        repo.artifact_digest(legacy["id"], "x86_64")
+
+
+def test_legacy_ambiguous_arch_or_absent_attestation_fails_closed():
+    from test_v3_image_rollout import _template_row
+    from backend.services.environment_legacy import seed_legacy_environment
+    from backend.exceptions import WorkspaceConflictError
+
+    host, legacy = _host_with_legacy()
+    data = host.context().data
+    other = _template_row(template_id=str(uuid4()), version=3, state="active")
+    rows = host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows
+    rows.append(other)
+    with pytest.raises(WorkspaceConflictError, match="多个"):
+        seed_legacy_environment(data, 1)
+    rows = host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows
+    rows[:] = [row for row in rows if row["id"] != other["id"]]
+    rows[0]["attestation_hash"] = None
+    with pytest.raises(WorkspaceConflictError, match="有效验证"):
+        seed_legacy_environment(data, 1)
+    assert not host.gateway.declared_v3_models["WorkspaceEnvHead"].rows
+
+
+def _request(body=None, *, user=1, admin=True, method="POST"):
+    request = RequestFactory().generic(method, "/admin/environment/changes", HTTP_IDEMPOTENCY_KEY=body["request_id"] if body else "")
+    request.context = None
+    request.jwt_payload = SimpleNamespace(user_id=user, username="actor", is_superuser=admin)
+    request.data = body
+    return request
+
+
+def test_guard_pass_executes_once_and_request_poll_is_actor_bound(monkeypatch):
+    from test_environment import config
+    from backend.api import environment
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.services.environment_legacy import seed_legacy_environment
+    from backend.services import environment_requests
+
+    host, _ = _host_with_legacy()
+    data = host.context().data
+    rid = seed_legacy_environment(data, 1)
+    saved = EnvironmentRepository(data).save(1, 0, config())
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=data))
+    monkeypatch.setattr(environment.H, "plugin_service", lambda: plugin)
+    calls = []
+    operation_id, guard_id = str(uuid4()), str(uuid4())
+    monkeypatch.setattr(environment.guard, "submit", lambda **kwargs: {"outcome": "pass", "guard_id": guard_id, "status": "pass"})
+    monkeypatch.setattr(environment_requests, "execute_change", lambda _data, actor, payload: calls.append((actor, payload)) or operation_id)
+    body = {"action": "build", "request_id": str(uuid4()), "draft_hash": saved["draft_hash"],
+            "base_revision_id": rid, "options": {}}
+    for _ in range(2):
+        response = environment.environment_change(_request(body))
+        assert response.status_code == 200
+        assert json.loads(response.content)["data"]["result_id"] == operation_id
+    assert calls == [(1, body)]
+    response = environment.environment_request(_request(method="GET"), body["request_id"])
+    assert response.status_code == 200
+    assert json.loads(response.content)["data"]["state"] == "succeeded"
+    assert environment.environment_request(_request(user=2, method="GET"), body["request_id"]).status_code == 404
+    assert environment.environment_request(_request(admin=False, method="GET"), body["request_id"]).status_code == 403
+
+
+def test_guard_confirm_request_is_pending_until_executor(monkeypatch):
+    from test_environment import config
+    from backend.api import environment
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.services.environment_legacy import seed_legacy_environment
+    from backend.services import environment_requests
+
+    host, _ = _host_with_legacy()
+    data = host.context().data
+    rid = seed_legacy_environment(data, 1)
+    saved = EnvironmentRepository(data).save(1, 0, config())
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=data))
+    monkeypatch.setattr(environment.H, "plugin_service", lambda: plugin)
+    calls = []
+    guard_id = str(uuid4())
+    monkeypatch.setattr(environment.guard, "submit", lambda **kwargs: {"outcome": "confirm", "guard_id": guard_id, "status": "challenged"})
+    monkeypatch.setattr(environment.guard, "get_status", lambda gid: {"guard_id": gid, "status": "confirmed", "subsystem": "confirm"})
+    monkeypatch.setattr(environment_requests, "execute_change", lambda _data, actor, payload: calls.append((actor, payload)) or "build-id")
+    body = {"action": "build", "request_id": str(uuid4()), "draft_hash": saved["draft_hash"],
+            "base_revision_id": rid, "options": {}}
+    response = environment.environment_change(_request(body))
+    assert response.status_code == 202
+    assert not calls
+    status = environment.environment_request(_request(method="GET"), body["request_id"])
+    assert json.loads(status.content)["data"]["state"] == "confirmed"
+    from backend.exceptions import WorkspaceForbidden
+    with pytest.raises(WorkspaceForbidden):
+        environment_requests.execute_authorized(data, 1, body, str(uuid4()))
+    assert environment_requests.execute_authorized(data, 1, body, guard_id)["state"] == "succeeded"
+    assert environment_requests.execute_authorized(data, 1, body, guard_id)["state"] == "succeeded"
+    assert calls == [(1, body)]
+
+
+def test_gc_keeps_active_arch_sources_historical_bindings_and_external_aliases():
+    from backend.services.environment_gc import image_reclamation_plan
+    from backend.services.environment_legacy import seed_legacy_environment
+    from test_v3_image_rollout import _template_row
+
+    host, legacy = _host_with_legacy()
+    data = host.context().data
+    seed_legacy_environment(data, 1)
+    repo = host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows
+    def managed(version, digest):
+        row = _template_row(template_id=str(uuid4()), version=version, state="active")
+        row.update(origin="environment_builder", image_digest=digest)
+        repo.append(row)
+        return row
+    shared = managed(3, legacy["image_digest"])
+    free = managed(4, "sha256:"+"c"*64)
+    bound = managed(5, "sha256:"+"d"*64)
+    host.gateway.declared_v3_models["WorkspaceImageBinding"].rows.append({
+        "id": str(uuid4()), "version": 1, "current_template_id": bound["id"],
+    })
+    snapshot = deepcopy(repo)
+    plan = image_reclamation_plan(data)
+    assert plan["physical_reclamation"] == "not_supported"
+    assert {i["artifact_id"] for i in plan["candidates"]} == {free["id"]}
+    assert set(plan["protected"]) >= {legacy["id"], shared["id"], bound["id"]}
+    assert repo == snapshot
+
+
+def test_partial_apply_preserves_imported_arch_and_full_rollback_restores_legacy():
+    from backend.services.environment_legacy import seed_legacy_environment, LEGACY_GLOBAL_RESOURCES
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.services.environment import EnvironmentRecipe
+    from test_environment import config
+    from test_v3_image_rollout import _template_row
+    from uuid import uuid4
+
+    host, legacy = _host_with_legacy()
+    data = host.context().data
+    env = EnvironmentRepository(data)
+    baseline = seed_legacy_environment(data, 1)
+    saved = env.save(1, 0, config())
+    recipe = EnvironmentRecipe.parse(config())
+    rows = host.gateway.declared_v3_models
+    artifact = _template_row(template_id=str(uuid4()), version=3, state="draft")
+    artifact.update(origin="environment_builder", recipe_hash=recipe.digest,
+                    image_digest="sha256:"+"c"*64, architectures_json=["arm64"],
+                    signature_ref="", attestation_hash=None, scan_ref="minio-object://fixture/scan",
+                    lock_ref="minio-object://fixture/packages", startup_digest="sha256:"+"d"*64,
+                    base_image_digest="sha256:"+"e"*64)
+    rows["WorkspaceRuntimeTemplateVersion"].rows.append(artifact)
+    bid = str(uuid4())
+    rows["WorkspaceEnvBuild"].rows.append({
+        "id":bid, "input_hash":saved["draft_hash"], "input_json":config(), "state":"partial", "version":1,
+    })
+    for arch, state in (("arm64","succeeded"),("loongarch64","failed")):
+        rows["WorkspaceEnvAttempt"].rows.append({
+            "id":str(uuid4()), "build_id":bid, "arch":arch, "attempt":1, "version":1, "state":state,
+            "artifact_id":artifact["id"] if state == "succeeded" else None,
+            "image_digest":artifact["image_digest"] if state == "succeeded" else None,
+        })
+    active = env.apply_verified(actor_id=1, request_id=str(uuid4()), build_id=bid,
+                                expected_hash=saved["draft_hash"],base_revision_id=baseline,
+                                accepted=["arm64"],confirm_partial=True)
+    current=env.current()
+    assert {t.arch:t.artifact_id for t in current.targets}=={"x86_64":legacy["id"],"arm64":artifact["id"]}
+    assert current.resources.memory_bytes==8<<30
+    assert env.artifact_digest(legacy["id"],"x86_64")==legacy["image_digest"]
+    assert env.artifact_digest(artifact["id"],"arm64")==artifact["image_digest"]
+    # The same original signed image with its original resource values is
+    # restored; unverifiable software recipe remains explicitly unavailable.
+    restored=env.rollback(actor_id=1,request_id=str(uuid4()),base_revision_id=active,
+                          target_id=baseline,expected_hash=saved["draft_hash"])
+    assert restored!=baseline
+    assert env.current().resources.__dict__==LEGACY_GLOBAL_RESOURCES
+    assert len(env.current().targets)==1
+    assert env.current().resolve("x86_64")[0].artifact_id==legacy["id"]
+    assert env.read()["draft"] is None
+    assert env.history()[0]["code_server"] is None
+    assert env.artifact_digest(artifact["id"],"arm64")==artifact["image_digest"]
+
+
+def test_ambiguous_legacy_requires_exact_guarded_selection_and_catalog_hash():
+    from backend.services.environment_legacy import seed_legacy_environment, legacy_migration_status
+    from backend.services.environment_actions import execute_change
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.exceptions import WorkspaceConflictError
+    from test_v3_image_rollout import _template_row
+
+    host, initial = _host_with_legacy()
+    data = host.context().data
+    competing = _template_row(template_id=str(uuid4()), version=3, state="active")
+    host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows.append(competing)
+    choices=legacy_migration_status(data)
+    assert choices["state"]=="choose"
+    assert {a["artifact_id"] for a in choices["candidates"][0]["artifacts"]}=={initial["id"],competing["id"]}
+    body={"action":"legacy_import","request_id":str(uuid4()),"draft_hash":choices["selection_hash"],
+          "base_revision_id":None,"options":{"targets":{"x86_64":competing["id"]}}}
+    with pytest.raises(WorkspaceConflictError):
+        execute_change(data,1,body|{"draft_hash":"f"*64})
+    assert EnvironmentRepository(data).current() is None
+    chosen=execute_change(data,1,body)
+    env=EnvironmentRepository(data)
+    assert env.current().revision_id==chosen
+    assert env.current().targets[0].artifact_id==competing["id"]
+    with pytest.raises(WorkspaceConflictError):
+        execute_change(data,1,body|{"request_id":str(uuid4())})
+
+
+def test_live_managed_recheck_rejects_missing_registry_image_before_commit(monkeypatch):
+    from backend.services import environment_requests
+    from backend.services.environment_legacy import seed_legacy_environment
+    from backend.repositories.environment import EnvironmentRepository
+    from backend.repositories.environment_requests import EnvironmentRequestRepository
+    from backend.services.environment import EnvironmentRecipe
+    from test_environment import config
+    from test_v3_image_rollout import _template_row
+    host,_=_host_with_legacy()
+    data=host.context().data
+    baseline=seed_legacy_environment(data,1)
+    env=EnvironmentRepository(data)
+    saved=env.save(1,0,config())
+    artifact=_template_row(template_id=str(uuid4()),version=3,state="draft")
+    artifact.update(origin="environment_builder",image_digest="sha256:"+"c"*64,
+                    architectures_json=["arm64"])
+    host.gateway.declared_v3_models["WorkspaceRuntimeTemplateVersion"].rows.append(artifact)
+    build=str(uuid4())
+    host.gateway.declared_v3_models["WorkspaceEnvAttempt"].rows.append({
+        "id":str(uuid4()),"build_id":build,"arch":"arm64","attempt":1,"state":"succeeded",
+        "artifact_id":artifact["id"],"image_digest":artifact["image_digest"],"version":1})
+    from backend import runtime_host
+    calls=[]
+    monkeypatch.setattr(runtime_host,"workspace_runtime_host",lambda _:SimpleNamespace(
+        check_runtime_image=lambda request:dict(admitted=True,**request),
+        verify_runtime_image=lambda request:calls.append(request) or dict(verified=False,**request)))
+    body={"action":"apply","request_id":str(uuid4()),"draft_hash":saved["draft_hash"],
+          "base_revision_id":baseline,"options":{"build_id":build,"accepted":["arm64"],"confirm_partial":True}}
+    EnvironmentRequestRepository(data).begin(1,body)
+    monkeypatch.setattr(environment_requests,"execute_change",lambda *args:pytest.fail("must not move pointer"))
+    state=environment_requests.execute_authorized(data,1,body,str(uuid4()),plugin=object())
+    assert state["state"]=="failed"
+    assert len(calls)==1
+    assert env.current().revision_id==baseline
