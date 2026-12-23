@@ -322,3 +322,38 @@ def test_quarantine_nonempty_root_and_foreign_mount_not_deleted(tmp_path):
     with pytest.raises(ManagedVolumeBackendError,match="foreign"):
         m.delete(r)
     assert name in zfs.datasets
+
+
+def test_fenced_retry_rehydrates_only_vacant_uninitialized_quarantine(tmp_path):
+    root,zfs,m=fixture(tmp_path)
+    r=replace(record(),state="quarantined")
+    layout=ManagedVolumeLayout.from_data_root(root)
+    backend=ZfsManagedVolumeBackend(layout=layout,manager=m)
+    layout.state_path(r.workspace_id).mkdir()
+    backend._write_record(r)
+    m.create(r)
+    name=f"{zfs.parent}/ws-{r.volume_id}"
+    def retry(**changes):
+        values=dict(geometry=r.geometry,workspace_id=r.workspace_id,uid=r.uid,gid=r.gid,writer_epoch=5)
+        values.update(changes)
+        return backend.attach(**values)
+    with pytest.raises(ManagedVolumeBackendError):
+        retry(writer_epoch=0)
+    with pytest.raises(ManagedVolumeBackendError):
+        retry(uid=r.uid+1)
+    with pytest.raises(ManagedVolumeBackendError):
+        retry(geometry=ManagedVolumeGeometry(32*MIB,2048))
+    zfs.datasets[name]["org.tenon:initialized"]="1"
+    with pytest.raises(ManagedVolumeBackendError):
+        retry()
+    assert backend.read_record(r.workspace_id).state=="quarantined"
+    zfs.datasets[name]["org.tenon:initialized"]="0"
+    zfs.snapshots.append(name+"@foreign")
+    with pytest.raises(ManagedVolumeBackendError):
+        retry()
+    zfs.snapshots.clear()
+    result=retry()
+    assert result.volume_id==r.volume_id and result.workspace_id==r.workspace_id
+    assert result.writer_epoch==5 and backend.read_record(r.workspace_id).state=="ready"
+    assert zfs.datasets[name]["org.tenon:initialized"]=="1"
+    backend.detach(r.workspace_id,writer_epoch=5)

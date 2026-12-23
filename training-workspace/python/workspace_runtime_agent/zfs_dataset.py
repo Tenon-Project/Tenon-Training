@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import logging
 import os
 import re
 import socket
@@ -349,6 +350,33 @@ class ZfsDatasetManager:
         updated = replace(record, bytes_logical_limit=target)
         self._properties(updated)
 
+    def verify_empty_quarantine(self, record: ManagedVolumeRecord) -> None:
+        """Prove a never-initialized quarantined dataset is vacant and detached.
+        This does not change its ownership, initialization or data.
+        """
+        if record.state != "quarantined" or record.writer_epoch or record.read_only:
+            raise ManagedVolumeBackendError("ZFS quarantine recovery identity differs")
+        dataset, path, values = self._properties(record)
+        if values["mounted"] or values["initialized"]:
+            raise ManagedVolumeBackendError("quarantined ZFS dataset is not disposable or recoverable")
+        self._mount(dataset, path, expected=False)
+        self._no_dependents(dataset)
+        self._no_foreign_mounts(dataset, path, allow_expected=False)
+        _secure_directory(self.layout.mount_root)
+        os.chmod(self.layout.mount_root, 0o710, follow_symlinks=False)
+        _secure_directory(path)
+        if any(path.iterdir()):
+            raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
+        self._zfs("mount", "-o", "ro", dataset)
+        try:
+            self._mount(dataset, path, expected=True, read_only=True)
+            if any(path.iterdir()):
+                raise ManagedVolumeBackendError("quarantined ZFS dataset contains data")
+        finally:
+            self.detach(record)
+        self._no_dependents(dataset)
+        self._no_foreign_mounts(dataset, path, allow_expected=False)
+
     def delete(self, record: ManagedVolumeRecord) -> None:
         if not self.exists(record):
             return
@@ -359,26 +387,7 @@ class ZfsDatasetManager:
         self._no_dependents(dataset)
         self._no_foreign_mounts(dataset, path, allow_expected=False)
         if record.state == "quarantined":
-            # A failed first attach may leave an owned, never-initialized
-            # dataset. Inspect its *actual* root read-only before disposal;
-            # the initialization flag alone does not prove absence of data.
-            if values["initialized"] or record.writer_epoch or record.read_only:
-                raise ManagedVolumeBackendError("quarantined ZFS dataset is not disposable")
-            _secure_directory(self.layout.mount_root)
-            os.chmod(self.layout.mount_root, 0o710, follow_symlinks=False)
-            _secure_directory(path)
-            if any(path.iterdir()):
-                raise ManagedVolumeBackendError("ZFS mountpoint is not empty")
-            self._zfs("mount", "-o", "ro", dataset)
-            try:
-                self._mount(dataset, path, expected=True, read_only=True)
-                if any(path.iterdir()):
-                    raise ManagedVolumeBackendError("quarantined ZFS dataset contains data")
-            finally:
-                self.detach(record)
-            # Repeat dependent and namespace checks before nonrecursive delete.
-            self._no_dependents(dataset)
-            self._no_foreign_mounts(dataset, path, allow_expected=False)
+            self.verify_empty_quarantine(record)
         # Never use force, -r or -R. Refuse any unexpected dependent object.
         self._zfs("destroy", dataset)
         _remove_owned_mount_directory(path)
@@ -418,6 +427,7 @@ class ZfsDatasetClient:
     def verify(self, record, *, read_only=False): return self._call("verify", record, read_only=read_only)
     def detach(self, record): self._call("detach", record)
     def delete(self, record): self._call("delete", record)
+    def verify_empty_quarantine(self, record): self._call("verify_empty_quarantine", record)
     def resize(self, record, new_bytes, *, restore=False): self._call("resize", record, new_bytes=new_bytes, restore=restore)
 
 
@@ -429,7 +439,7 @@ def _dispatch(manager: ZfsDatasetManager, value: object):
         manager._parent()
         return {"parent": manager.parent, "data_root": str(manager.layout.data_root)}
     extras = {"attach": {"read_only"}, "verify": {"read_only"}, "inspect": {"geometry"}, "resize": {"new_bytes", "restore"}}
-    if action not in {"exists", "create", "attach", "verify", "inspect", "resize", "detach", "delete"} or set(value) != {"action", "record"} | extras.get(action, set()):
+    if action not in {"exists", "create", "attach", "verify", "inspect", "resize", "detach", "delete", "verify_empty_quarantine"} or set(value) != {"action", "record"} | extras.get(action, set()):
         raise ManagedVolumeBackendError("invalid ZFS helper operation")
     record = ManagedVolumeRecord.from_json(value["record"])
     kwargs = {key: value[key] for key in extras.get(action, set())}
@@ -611,6 +621,19 @@ class ZfsManagedVolumeBackend(PortableManagedVolumeBackend):
                 if record is None:
                     raise ManagedVolumeBackendError("ZFS resize journal has no record")
                 self._reconcile_replacement_unlocked(record)
+        if self._layout.state_path(workspace_id).exists():
+            with self._lock(workspace_id, create=False):
+                record = self._read_record_unlocked(workspace_id)
+                if record is not None and record.state == "quarantined":
+                    if (type(writer_epoch) is not int or writer_epoch < 1 or record.writer_epoch
+                            or record.read_only or record.uid != uid or record.gid != gid
+                            or record.geometry != geometry
+                            or self._resize_journal(workspace_id).exists()
+                            or self._replacement_path(workspace_id).exists()):
+                        raise ManagedVolumeBackendError("ZFS quarantine recovery fence differs")
+                    self.manager.verify_empty_quarantine(record)
+                    self._write_record(replace(record, state="formatted"))
+                    logging.getLogger(__name__).info("Recovered vacant uninitialized ZFS quarantine workspace=%s volume=%s fence=%s", workspace_id, record.volume_id, writer_epoch)
         return super().attach(geometry=geometry, workspace_id=workspace_id, uid=uid, gid=gid, writer_epoch=writer_epoch)
 
     def _recover_transient_unlocked(self, record):
