@@ -6,6 +6,7 @@ socket; user containers never receive the socket, ZFS CLI or /dev/zfs.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -182,10 +183,40 @@ class ZfsDatasetManager:
         if result.stdout.splitlines() != [dataset]:
             raise ManagedVolumeBackendError("ZFS dataset has snapshots or dependent datasets")
 
-    def _no_foreign_mounts(self, dataset: str, path: Path, *, allow_expected: bool):
+    @staticmethod
+    def _dead_mount_namespace(process: Path) -> bool:
+        """An EINVAL mountinfo read can mean a zombie has released its namespace.
+        Require two matching identities (PID starttime) and a missing mount
+        namespace. Permission failures or a live/reused PID never pass.
+        """
+        def identity():
+            # comm may contain spaces/parentheses; fields after its last ')'
+            # begin with state (field 3); starttime is field 22.
+            raw = (process / "stat").read_text(encoding="utf-8")
+            fields = raw.rsplit(")", 1)[1].split()
+            return fields[0], fields[19]
+        try:
+            before = identity()
+            if before[0] not in {"Z", "X", "x"}:
+                return False
+            try:
+                (process / "ns/mnt").readlink()
+            except FileNotFoundError:
+                pass
+            else:
+                return False
+            return identity() == before
+        except (FileNotFoundError, ProcessLookupError):
+            # A re-used PID is not a disappearance: require the proc directory
+            # itself to be gone rather than assuming a missing subfile is safe.
+            return not process.exists()
+        except (OSError, ValueError, IndexError):
+            return False
+
+    def _no_foreign_mounts(self, dataset: str, path: Path, *, allow_expected: bool, proc_root: Path = Path("/proc")):
         # The host helper sees all PID mount namespaces. An IDE bind mount at
         # /workspace may outlive the original mount; never detach/destroy it.
-        for process in Path("/proc").iterdir():
+        for process in proc_root.iterdir():
             if not process.name.isdecimal():
                 continue
             try:
@@ -193,6 +224,8 @@ class ZfsDatasetManager:
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError as error:
+                if error.errno == errno.EINVAL and self._dead_mount_namespace(process):
+                    continue
                 raise ManagedVolumeBackendError("ZFS mount namespaces cannot be verified") from error
             for line in lines:
                 fields = line.split()

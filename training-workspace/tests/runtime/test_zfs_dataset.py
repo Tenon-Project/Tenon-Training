@@ -231,3 +231,42 @@ def test_client_arguments_and_legacy_record_shape(tmp_path):
     legacy=replace(r,storage_backend="legacy")
     assert "storage_backend" not in legacy.to_json()
     assert ManagedVolumeRecord.from_json(r.to_json()).storage_backend=="zfs_dataset"
+
+
+def test_zombie_mountinfo_einval_only_when_namespace_proven_dead(tmp_path, monkeypatch):
+    import errno
+    from workspace_runtime_agent.zfs_dataset import ZfsDatasetManager
+    root,zfs,m=fixture(tmp_path)
+    proc=tmp_path/"proc"; process=proc/"123"; (process/"ns").mkdir(parents=True)
+    (process/"mountinfo").write_text("")
+    def state(value, start="42"):
+        (process/"stat").write_text("123 (name with ) spaces) "+value+" "+" ".join(["0"]*18+[start])+"\n")
+    state("Z")
+    original=Path.read_text
+    err=errno.EINVAL
+    def read(path,*args,**kwargs):
+        if path==process/"mountinfo":
+            raise OSError(err,"mountinfo unavailable")
+        return original(path,*args,**kwargs)
+    monkeypatch.setattr(Path,"read_text",read)
+    scan=lambda: ZfsDatasetManager._no_foreign_mounts(m,"pool/workspace/ws-test",root,allow_expected=False,proc_root=proc)
+    scan()
+    state("S")
+    with pytest.raises(ManagedVolumeBackendError,match="namespaces"):
+        scan()
+    state("Z")
+    (process/"ns/mnt").symlink_to("mnt:[123]")
+    with pytest.raises(ManagedVolumeBackendError,match="namespaces"):
+        scan()
+    (process/"ns/mnt").unlink()
+    err=errno.EACCES
+    with pytest.raises(ManagedVolumeBackendError,match="namespaces"):
+        scan()
+
+
+def test_mount_namespace_scan_rejects_foreign_mount(tmp_path):
+    root,zfs,m=fixture(tmp_path)
+    proc=tmp_path/"proc"; process=proc/"123"; process.mkdir(parents=True)
+    (process/"mountinfo").write_text("12 1 0:22 / /foreign rw - zfs pool/workspace/ws-test rw\n")
+    with pytest.raises(ManagedVolumeBackendError,match="foreign"):
+        ZfsDatasetManager._no_foreign_mounts(m,"pool/workspace/ws-test",root,allow_expected=True,proc_root=proc)
