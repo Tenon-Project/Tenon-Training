@@ -197,6 +197,8 @@ DATABASE_MODELS = [{'name': 'UserResourcePool',
              'title': {'type': 'str', 'max_length': 100},
              'public_key': {'type': 'text'},
              'fingerprint': {'type': 'str', 'max_length': 64, 'unique': True, 'index': True},
+             'sync_state': {'type': 'str', 'max_length': 16, 'default': 'pending', 'retain_db_default': True},
+             'native_key_id': {'type': 'int', 'null': True},
              'last_used_at': {'type': 'datetime', 'null': True},
              'created_at': {'type': 'datetime', 'auto_now_add': True, 'index': True}}},
  {'name': 'CodeUploadPackage',
@@ -3577,12 +3579,12 @@ DATABASE_MODELS_BY_NAME["GitAccessToken"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["GitSshKey"]["access"] = _plugin_access(
-    operations=("get", "list", "count", "create", "delete"),
+    operations=("get", "list", "count", "create", "update", "delete"),
     readable_fields=(
         "id", "user_id", "title", "public_key", "fingerprint", "last_used_at",
-        "created_at", "version", "idempotency_key",
+        "created_at", "version", "idempotency_key", "sync_state", "native_key_id",
     ),
-    writable_fields=("user_id", "title", "public_key", "fingerprint", "last_used_at"),
+    writable_fields=("user_id", "title", "public_key", "fingerprint", "last_used_at", "sync_state", "native_key_id"),
     filters={
         "id": ["eq"], "user_id": ["eq"], "fingerprint": ["eq"], "idempotency_key": ["eq"],
     }, ordering=("created_at", "id"), max_page_size=200,
@@ -3698,6 +3700,7 @@ DATABASE_MODELS_BY_NAME["TrainingJobLogChunk"]["access"] = _plugin_access(
     ),
     filters={
         "idempotency_key": ["eq"], "job_id": ["eq", "in"], "level": ["eq", "in"], "object_key": ["startswith"],
+        "seq": ["lt", "gt"],
     },
     ordering=("created_at", "seq", "id"), max_page_size=500,
     idempotency_field="idempotency_key",

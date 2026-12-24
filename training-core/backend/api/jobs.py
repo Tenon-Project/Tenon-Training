@@ -464,7 +464,7 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
         actor = H.require_actor(request)
         enforce_field_shape(
             request.GET,
-            allowed={'stream', 'limit', 'max_bytes', 'exec_handle_id'},
+            allowed={'stream', 'limit', 'max_bytes', 'exec_handle_id', 'before_seq', 'after_seq'},
         )
         stream = parse_optional_str(request.GET, 'stream', max_length=20) or 'stdout'
         exec_handle_id = parse_optional_str(request.GET, 'exec_handle_id', max_length=128) or ''
@@ -480,6 +480,8 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
             minimum=log_ingest_service.MAX_LOG_CHUNK_READ_BYTES,
             maximum=log_ingest_service.MAX_LOG_HISTORY_BYTES,
         )
+        before_seq = parse_int(request.GET['before_seq'], 'before_seq', minimum=0, maximum=2**31 - 1) if 'before_seq' in request.GET else None
+        after_seq = parse_int(request.GET['after_seq'], 'after_seq', minimum=-1, maximum=2**31 - 1) if 'after_seq' in request.GET else None
         return H.json_response(log_ingest_service.read_job_log_history(
             actor,
             str(job_id),
@@ -487,6 +489,8 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
             limit=limit,
             max_bytes=max_bytes,
             exec_handle_id=exec_handle_id,
+            before_seq=before_seq,
+            after_seq=after_seq,
         ))
     except TrainingCoreError as exc:
         return H.from_exception(exc)

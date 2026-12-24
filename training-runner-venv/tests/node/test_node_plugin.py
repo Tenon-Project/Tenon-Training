@@ -12,6 +12,7 @@ import shutil
 import sys
 import tarfile
 import uuid
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -228,6 +229,76 @@ def test_node_materializes_dataset_files_inside_owned_workload_scope() -> None:
         "https://objects.invalid/a?signature=test",
         "a" * 64,
     )
+
+
+@pytest.mark.parametrize("failure", ["none", "digest", "archive"])
+def test_code_preparation_events_follow_real_download_and_extraction(tmp_path: Path, failure: str) -> None:
+    from aiohttp import web
+    from node_agent.plugins.runtime_port import NodePluginRuntimePort
+    from unittest.mock import AsyncMock
+    from utils.security import SecurityError
+
+    module = _load_handler_module()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("train.py", "print('fixture')\n")
+    body = b"not a zip" if failure == "archive" else buffer.getvalue()
+    digest = "0" * 64 if failure == "digest" else hashlib.sha256(body).hexdigest()
+    job = "job-code-log"
+    data = {"request_id": "dispatch-" + "a" * 64 + "-prepare", "job_id": job,
+            "progress_token": "b" * 32}
+
+    async def scenario() -> None:
+        app = web.Application()
+        async def serve(_request):
+            return web.Response(body=body)
+        app.router.add_get("/code.zip", serve)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            port = runner.addresses[0][1]
+            runtime = NodePluginRuntimePort(plugin_id="training-runner-venv", websocket=object(),
+                config_getter=lambda: {"safe": {"trusted_download_hosts": "127.0.0.1",
+                    "allow_insecure_trusted_download_http": True},
+                    "plugin_runtime": {"cache_profiles": {
+                        "training-runner-venv": {"path": str(tmp_path.resolve() / "cache")},
+                    }}},
+                permissions=("runtime.workspace", "runtime.artifact.download"),
+                capabilities=("workspace", "artifact.download", "archive.extract", "cache.managed"),
+                root=tmp_path / "runtime")
+            plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+            plugin.set_runtime(runtime)
+            plugin.send_to_server = AsyncMock()
+            ref = {"presigned_url": f"http://127.0.0.1:{port}/code.zip?secret=fixture-only",
+                   "content_hash": digest, "archive_format": "zip"}
+            try:
+                await plugin._preparation_stage(data, "code")
+                if failure == "none":
+                    await plugin._prepare_code(job, ref, data=data)
+                    assert runtime.exists("workload", job, "workspace/train.py")
+                else:
+                    with pytest.raises(SecurityError if failure == "digest" else zipfile.BadZipFile):
+                        await plugin._prepare_code(job, ref, data=data)
+                    assert not runtime.exists("workload", job, "workspace/train.py")
+                output = [call.args[1] for call in plugin.send_to_server.await_args_list]
+                expected = {"none": ["code", "code_verified", "code_extracted"],
+                            "digest": ["code", "code_download_failed"],
+                            "archive": ["code", "code_verified", "code_extract_failed"]}[failure]
+                assert [event["stage"] for event in output] == expected
+                if failure != "digest":
+                    assert output[1]["size_bytes"] == len(body)
+                if failure != "none":
+                    assert output[-1]["stream"] == "stderr"
+                assert "fixture-only" not in str(output)
+                assert "http://" not in str(output)
+            finally:
+                await runtime.close()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
 
 
 def test_launch_resolves_console_entrypoint_only_from_owned_venv() -> None:

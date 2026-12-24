@@ -20,7 +20,7 @@
         :disabled="loading" :loading="loading" @update:model-value="onBranch"
       />
       <v-text-field
-        ref="searchField" v-model="query" prepend-inner-icon="mdi-magnify" append-inner-icon="mdi-arrow-right" maxlength="128" variant="outlined" density="compact" hide-details
+        ref="searchField" v-model="query" :disabled="!commit || loading || !Object.hasOwn(trees, '')" prepend-inner-icon="mdi-magnify" append-inner-icon="mdi-arrow-right" maxlength="128" variant="outlined" density="compact" hide-details
         :aria-label="t('training_core.codeWorkspace.tree.filter', '搜索仓库文件')"
         :placeholder="t('training_core.codeWorkspace.tree.filter', '搜索仓库文件')" clearable @click:append-inner="submitSearch()" @keydown.enter.prevent="submitSearch()"
       />
@@ -48,7 +48,7 @@
           </li>
         </ul>
         <p v-if="searchError" class="repo-tree__empty" role="alert">{{ t('training_core.codeWorkspace.tree.searchFailed', '搜索失败，请重试') }}</p>
-        <p v-else-if="!searchLoading && !loading && !rows.length && !searchTruncated" class="repo-tree__empty">{{ t('training_core.codeWorkspace.files.emptyFilter', '没有匹配的文件') }}</p>
+        <p v-else-if="!searchLoading && !loading && !rows.length && !searchTruncated && (activeQuery || Object.hasOwn(trees, ''))" class="repo-tree__empty">{{ t('training_core.codeWorkspace.files.emptyFilter', '没有匹配的文件') }}</p>
         <button v-if="nextPage && !searchLoading" class="repo-tree__retry" type="button" @click="submitSearch(nextPage)">{{ t('training_core.codeWorkspace.tree.moreSearch', '继续搜索') }}</button>
         <p v-if="searchTruncated && !nextPage && !searchLoading" class="repo-tree__empty">{{ t('training_core.codeWorkspace.tree.searchLimit', '已达到搜索上限，结果可能不完整。') }}</p>
       </nav>
@@ -97,7 +97,7 @@ function resetSearch() {
 watch(query, resetSearch)
 async function submitSearch(page = 1) {
   const text = (query.value || '').trim()
-  if (!text || !props.searchEntries || searchLoading.value) return
+  if (!text || !props.searchEntries || searchLoading.value || props.loading || !props.commit || !Object.hasOwn(props.trees, '')) return
   if (page === 1) resetSearch()
   activeQuery.value = text
   searchLoading.value = true

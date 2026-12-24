@@ -56,6 +56,7 @@ _OUTPUT_FIELDS = frozenset({
     "records",
     "skipped_lines",
     "installer",
+    "size_bytes",
 })
 # probe 回传的可选进程资源字段，与节点运行时端口 probe_process 返回约定一致。
 _RESOURCE_FIELDS = (
@@ -156,6 +157,7 @@ _PREP_STAGES = {
     "archive_download": 6, "archive_extract": 7, "venv_create": 8, "venv_verify": 9,
     "requirements": 10, "wheelhouse_download": 11, "wheelhouse_extract": 12,
     "pip_install": 13, "pip_complete": 14, "launch_isolation": 15,
+    "code_verified": 16, "code_extracted": 17, "code_download_failed": 18, "code_extract_failed": 19,
 }
 _PROCESS_STAGES = frozenset({"venv_create", "venv_verify", "pip_install"})
 _PREP_MARKER = "[TENON_PREP_V1] "
@@ -233,8 +235,14 @@ def _handle_preparation_output(plugin, data: Mapping[str, object]) -> dict[str, 
     records = []
     stream = "stdout"
     if phase == "preparation.stage":
-        if (sequence != 0 or data.get("stream") != "stdout"
-                or set(data) != {"request_id", "job_id", "progress_token", "stage", "phase", "stream", "seq"}):
+        fields = {"request_id", "job_id", "progress_token", "stage", "phase", "stream", "seq"}
+        if stage == "code_verified" and "size_bytes" in data:
+            size = _bounded_counter(data, "size_bytes", 2**40)
+            fields.add("size_bytes")
+            text = _prep_record(stage=stage, size_bytes=size)
+        if stage in {"code_download_failed", "code_extract_failed"}:
+            stream = "stderr"
+        if (sequence != 0 or data.get("stream") != stream or set(data) != fields):
             raise ValueError("invalid preparation stage shape")
     elif phase == "preparation.process":
         if (stage not in _PROCESS_STAGES or sequence < 1 or data.get("stream") != "stdout"

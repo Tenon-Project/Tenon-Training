@@ -1002,6 +1002,39 @@ def test_b5_update_member_role_invalid(actor, project, declared_project_plugin):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_member_management_cannot_assign_or_downgrade_owner(actor, project, declared_project_plugin):
+    from backend.services import project as proj
+    from backend.exceptions import Conflict, IDORError
+    from backend.dtos import ActorContext
+    project_id = str(project.id)
+    owner_id = project.owner_user_id
+    member_id = 6301
+    proj.add_member(actor, project_id, user_id=member_id, role='developer')
+    project.refresh_from_db()
+    version = project.membership_version
+    for action in (
+        lambda: proj.update_member_role(actor, project_id, user_id=owner_id, new_role='viewer'),
+        lambda: proj.add_member(actor, project_id, user_id=owner_id, role='admin'),
+        lambda: proj.update_member_role(actor, project_id, user_id=member_id, new_role='owner'),
+        lambda: proj.add_member(actor, project_id, user_id=6302, role='owner'),
+        lambda: proj.remove_member(actor, project_id, user_id=owner_id),
+    ):
+        with pytest.raises(Conflict):
+            action()
+    with pytest.raises(IDORError):
+        proj.update_member_role(ActorContext(user_id=member_id), project_id, user_id=owner_id, new_role='admin')
+    project.refresh_from_db()
+    assert project.membership_version == version
+    roles = {row['user_id']: row['role'] for row in proj.list_members(actor, project_id)}
+    assert roles[owner_id] == 'owner'
+    assert roles[member_id] == 'developer'
+    assert 6302 not in roles
+    assert proj.update_member_role(actor, project_id, user_id=member_id, new_role='viewer')['changed'] is True
+    assert proj.update_member_role(actor, project_id, user_id=member_id, new_role='admin')['changed'] is True
+    assert proj.remove_member(actor, project_id, user_id=member_id) is True
+
+
+@pytest.mark.django_db(transaction=True)
 def test_b3_directory_upload_reuses_unchanged_blobs(actor, project, monkeypatch):
     """未变更文件在新版本里只增加引用行，不重复占用对象存储。
 

@@ -127,9 +127,6 @@
         </v-card-title>
         <v-divider />
         <v-card-text class="job-resource-charts__body">
-          <p v-if="precision.accelerator === 'allocated_device'" class="job-resource-charts__hint">
-            {{ t('training_core.jobDetail.resourceCharts.allocatedDeviceHint', '仅展示任务已分配 GPU 的设备总量；同设备上的其他进程也可能影响数值。') }}
-          </p>
           <div
             v-for="group in acceleratorGroups"
             :key="group.acceleratorId"
@@ -460,15 +457,6 @@ watch(
 
 .job-resource-charts__body {
   padding: 14px 16px;
-}
-
-.job-resource-charts__hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 12px;
-  font-size: 0.75rem;
-  color: rgba(var(--v-theme-on-surface), 0.6);
 }
 
 .job-resource-charts__chart-stack {

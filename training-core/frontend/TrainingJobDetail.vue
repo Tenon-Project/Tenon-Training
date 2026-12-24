@@ -66,10 +66,6 @@
         :steps="timelineSteps"
         :label="t('training_core.jobDetail.lifecycleLabel', '任务生命周期')"
       />
-      <p v-if="environmentPending" class="training-job-detail__preparation-note" role="status">
-        <v-icon icon="mdi-information-outline" size="18" aria-hidden="true" />
-        {{ t('training_core.jobDetail.configuration.preparingEnvironment', '已分配资源，正在等待运行环境就绪。首次启动可能需要下载代码和安装依赖，训练尚未开始。') }}
-      </p>
     </section>
 
     <v-tabs v-model="activeTab" color="primary" align-tabs="start" hide-slider density="compact" show-arrows class="training-job-detail__tabs">
@@ -182,7 +178,7 @@
                   </div>
                   <div class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-format-list-numbered" size="18" />{{ t('training_core.jobDetail.configuration.priority', '优先级') }}</dt>
-                    <dd class="training-job-detail__mono">{{ job.priority ?? 0 }}</dd>
+                    <dd>{{ formatJobPriority(job.priority, t) }}</dd>
                   </div>
                   <div class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-expansion-card-variant" size="18" />{{ t('training_core.jobDetail.configuration.gpu', 'GPU') }}</dt>
@@ -665,6 +661,7 @@ import { useJobDelete } from './composables/useJobDelete.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { resolveEnvironmentPresetPages } from './utils/environmentPresetLocation.ts'
 import { sameUuid } from './utils/uuid.ts'
+import { formatJobPriority } from './utils/jobPriority.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 
 const route = useRoute()
@@ -1054,11 +1051,6 @@ const publicExecutionPhase = computed(() => {
   const phase = job.value?.execution_phase
   return phase || String(job.value?.state || 'queued')
 })
-const environmentPending = computed(() => (
-  publicExecutionPhase.value === 'initializing'
-  || (!job.value?.execution_phase && ['allocating', 'dispatching'].includes(String(job.value?.state))
-    && Boolean(job.value?.runner_exec_handle && job.value?.assigned_node_uuids?.length) && !job.value?.started_at)
-))
 const assignedNodeSummary = computed(() => {
   const names = job.value?.assigned_nodes
     ?.map(node => String(node.name || '').trim())
@@ -1574,10 +1566,16 @@ function formatDuration(value: number | string | null | undefined): string {
 /** 生成 checkpoint 恢复选择器标题。 */
 function checkpointOptionTitle(item: CheckpointItem): string {
   const prefix = item.is_best ? 'best · ' : item.is_latest ? 'latest · ' : ''
+  const step = item.display_step !== undefined ? item.display_step : Number(item.step) > 0 ? item.step : null
+  const path = item.artifact?.metadata?.logical_path || item.artifact?.name || item.artifact?.object_key || ''
+  const file = path.split('/').at(-1) || ''
+  const label = item.step_source === 'filename' || step === null
+    ? file || t('training_core.jobDetail.checkpoints.stepUnknown', '训练未报告 Step')
+    : `step ${step}`
   const metric = item.metric_name
     ? ` · ${item.metric_name}=${item.metric_value ?? ''}`
     : ''
-  return `${prefix}step ${item.step}${metric}`
+  return `${prefix}${label}${metric}`
 }
 
 /** 将诊断严重级别映射到 Vuetify Alert 类型。 */
@@ -2830,5 +2828,4 @@ watch(() => job.value?.id, id => {
 
 .training-job-detail__env-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; overflow-wrap: anywhere; }
 .training-job-detail__env-list li { min-width: 0; }
-.training-job-detail__preparation-note { display: flex; align-items: flex-start; gap: 8px; padding: 12px 16px; margin: 0; color: rgb(var(--v-theme-on-surface)); font-size: .875rem; }
 </style>

@@ -35,10 +35,10 @@ import GitCredentials from '@plugin/GitCredentials.vue'
 beforeAll(() => vi.stubGlobal('visualViewport', undefined))
 afterAll(() => vi.unstubAllGlobals())
 
-function render(tokens: unknown[], sshKeys: unknown[], repositories: unknown[] = []) {
+function render(tokens: unknown[], sshKeys: unknown[], repositories: unknown[] = [], gitIdentity?: { name: string; email: string }) {
   const get = vi.fn(async (url: string) => {
     if (url.includes('code-repositories')) return { status: 1, data: { list: repositories } }
-    return { status: 1, data: url.includes('ssh') ? { list: sshKeys } : { list: tokens } }
+    return { status: 1, data: url.includes('ssh') ? { list: sshKeys } : { list: tokens, git_identity: gitIdentity } }
   })
   const post = vi.fn(async () => ({ status: 1, data: {} }))
   const wrapper = mount(defineComponent({
@@ -67,6 +67,19 @@ describe('Git 访问凭据页', () => {
     expect(wrapper.text()).toContain('笔记本')
     expect(wrapper.text()).toContain('smpgit_ab')
     wrapper.unmount()
+  })
+
+  it('仅展示宿主已核的本人 Git 提交配置', async () => {
+    const { wrapper } = render([], [], [], { name: 'sm-u-7', email: 'actual@example.test' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('sm-u-7')
+    expect(wrapper.text()).toContain('actual@example.test')
+    expect(wrapper.text()).toContain('复制 Git 配置')
+    wrapper.unmount()
+    const absent = render([], [])
+    await flushPromises()
+    expect(absent.wrapper.text()).not.toContain('Git 提交身份')
+    absent.wrapper.unmount()
   })
 
   it('没有凭据时展示空状态而不是空白表格', async () => {

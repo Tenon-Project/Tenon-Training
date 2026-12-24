@@ -243,12 +243,25 @@ describe('TrainingRunList', () => {
     wrapper.unmount()
   })
 
-  it('only splits the high-density comparison workbench when the desktop has room', () => {
-    const source = readFileSync(resolve(process.cwd(), '../src/plugins/training/training-core/frontend/TrainingRunList.vue'), 'utf8')
-
-    expect(source).toContain('@container (min-width: 1280px)')
-    expect(source).toContain('grid-template-columns: minmax(500px, 0.88fr) minmax(520px, 1.12fr)')
-    expect(source).toContain('.training-run-list__comparison-card {\n    position: sticky;')
+  it('keeps a full-width run list until two different records are selected', async () => {
+    const rows = ['run-1', 'run-2'].map((id, index) => ({ id, project_id: 'project-1', experiment_id: 'experiment-1', name: `venv:00000000-0000-4000-8000-00000000000${index}`, display_name: '真实训练任务', attempt_no: index + 1, status: 'finished', source: 'sdk', framework: 'pytorch', created_by_user_id: 1, tags: {} }))
+    const get = vi.fn(async (url: string) => url.includes('/experiments/') ? { id: 'experiment-1', project_id: 'project-1' } : { items: rows, total: 2, limit: 20, offset: 0 })
+    const post = vi.fn().mockResolvedValue({ runs: rows, params: [], tags: [], metrics: [], rankings: {} })
+    const { wrapper } = await mountRunList(get, post)
+    expect(wrapper.text()).toContain('真实训练任务 #1')
+    expect(wrapper.text()).toContain('真实训练任务 #2')
+    expect(wrapper.text()).not.toContain('venv:')
+    expect(wrapper.find('.training-run-list__comparison-card').exists()).toBe(false)
+    await wrapper.findAll('.training-run-list__table tbody input')[0]!.setValue(true)
+    await flushPromises()
+    expect(post).not.toHaveBeenCalled()
+    expect(wrapper.find('.training-run-list__comparison-card').exists()).toBe(false)
+    await wrapper.findAll('.training-run-list__table tbody input')[1]!.setValue(true)
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.training-run-list__comparison-card').exists()).toBe(true)
+    expect(wrapper.find('.training-run-list__comparison-card').text()).toContain('真实训练任务 #2')
+    wrapper.unmount()
   })
 
   it('does not turn an invalid list response into an empty state', async () => {

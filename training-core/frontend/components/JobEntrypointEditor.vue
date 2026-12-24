@@ -64,7 +64,7 @@
           </button>
         </div>
       </div>
-      <div class="text-caption" role="status">{{ statusText }}</div>
+      <div v-if="statusText" class="text-caption" role="status">{{ statusText }}</div>
     </div>
   </div>
 </template>
@@ -72,6 +72,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
+import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { DATASET_PLACEHOLDER_PREFIX, type DatasetPlaceholder } from '../utils/datasetPlaceholder.ts'
 import { canInsertCommandLiteral, commandCompletionRange, type CommandCompletionRange } from '../utils/commandCompletion.ts'
 
@@ -83,6 +84,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 const { t } = useTrainingI18n()
+const { showSuccess, showWarning } = useTrainingApi()
 const editorId = useId()
 const listId = editorId + '-dataset-completions'
 const helpId = editorId + '-dataset-help'
@@ -198,11 +200,12 @@ function complete(reference: DatasetPlaceholder) {
 }
 async function copy(reference: DatasetPlaceholder) {
   if (!selectedReference(reference)) return
+  statusText.value = ''
   try {
     await navigator.clipboard.writeText(reference.token)
-    statusText.value = t('training_core.jobSubmit.datasets.placeholderCopied', '已复制 {name} 变量', { name: reference.label })
+    if (selectedReference(reference)) showSuccess(t('training_core.jobSubmit.datasets.placeholderCopied', '已复制 {name} 变量', { name: reference.label }))
   } catch {
-    statusText.value = t('training_core.jobSubmit.datasets.placeholderCopyFailed', '无法复制，请在命令框输入 {prefix} 后选择补全。', { prefix: DATASET_PLACEHOLDER_PREFIX })
+    if (selectedReference(reference)) showWarning(t('training_core.jobSubmit.datasets.placeholderCopyFailed', '无法复制，请在命令框输入 {prefix} 后选择补全。', { prefix: DATASET_PLACEHOLDER_PREFIX }))
   }
 }
 </script>

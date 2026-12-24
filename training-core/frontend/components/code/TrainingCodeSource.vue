@@ -8,9 +8,6 @@
         <optgroup v-if="repositories.length" :label="t('training_core.codeSource.gitBranches', '项目代码仓库')">
           <option v-for="repo in repositories" :key="repo.id" :value="'git:' + repo.id">{{ repositoryLabel(repo) }}</option>
         </optgroup>
-        <optgroup v-if="legacyRows.length" :label="t('training_core.codeSource.historical', '历史代码版本')">
-          <option v-for="row in legacyRows" :key="row.id" :value="'legacy:' + row.id">{{ historicalLabel(row) }}</option>
-        </optgroup>
       </select>
       <div v-if="repository" class="training-code-source__choices mt-3">
         <div>
@@ -42,17 +39,15 @@ import { trainingApiErrorMessage, useTrainingApi } from '../../composables/useTr
 import { useTrainingI18n } from '../../composables/useTrainingI18n.ts'
 import { trainingEndpoints } from '../../composables/trainingEndpoints.ts'
 
-interface LegacyVersion { id: string; source_kind: string; content_hash?: string; commit_sha?: string; status: string; created_at?: string }
 interface Repository { id: string; url?: string; default_branch: string; can_browse_refs: boolean; managed: boolean }
 interface Commit { sha: string; subject: string }
 interface GitCodeSelection { repository_id: string; commit_sha: string }
-const props = withDefaults(defineProps<{ projectId: string; modelValue?: string; disabled?: boolean }>(), { modelValue: '', disabled: false })
-const emit = defineEmits<{ 'update:modelValue': [value: string]; 'update:gitSource': [value: GitCodeSelection | null]; busy: [value: boolean] }>()
+const props = withDefaults(defineProps<{ projectId: string; disabled?: boolean }>(), { disabled: false })
+const emit = defineEmits<{ 'update:gitSource': [value: GitCodeSelection | null]; busy: [value: boolean] }>()
 const { apiCall } = useTrainingApi()
 const { t } = useTrainingI18n()
 const id = useId()
 const sourceId = `${id}-source`, branchId = `${id}-branch`, commitId = `${id}-commit`
-const legacyRows = ref<LegacyVersion[]>([])
 const repositories = ref<Repository[]>([])
 const selection = ref('')
 const repository = computed(() => repositories.value.find(item => selection.value === 'git:' + item.id))
@@ -61,10 +56,6 @@ const branch = ref(''), commit = ref('')
 const loadingBranches = ref(false), loadingCommits = ref(false)
 const error = ref('')
 let generation = 0, catalogGeneration = 0
-function historicalLabel(row: LegacyVersion) {
-  const date = row.created_at ? new Date(row.created_at).toLocaleString() : ''
-  return [t('training_core.codeSource.historicalVersion', '历史版本'), (row.commit_sha || row.content_hash || row.id).slice(0, 12), date].filter(Boolean).join(' · ')
-}
 function repositoryLabel(row: Repository) {
   return (row.url || '').split('/').filter(Boolean).at(-1)?.replace(/\.git$/, '') || row.id.slice(0, 8)
 }
@@ -80,22 +71,19 @@ async function refresh() {
   const project = props.projectId, request = ++catalogGeneration
   if (!project) return
   error.value = ''
-  const [repoResult, historical] = await Promise.allSettled([
+  emit('busy', true)
+  const [repoResult] = await Promise.allSettled([
     apiCall<{ list: Repository[] }>(c => c.get(trainingEndpoints.code.repositories(project)), { silent: true }),
-    apiCall<{ list: LegacyVersion[] }>(c => c.get(trainingEndpoints.code.snapshots(project)), { silent: true }),
   ])
   if (request !== catalogGeneration || project !== props.projectId) return
   repositories.value = repoResult.status === 'fulfilled' && Array.isArray(repoResult.value?.list)
     ? repoResult.value.list.filter(row => row.managed && row.can_browse_refs) : []
-  legacyRows.value = historical.status === 'fulfilled' && Array.isArray(historical.value?.list)
-    ? historical.value.list.filter(row => ['upload', 'git'].includes(row.source_kind) && row.status === 'ready') : []
   if (repoResult.status === 'rejected') showError(repoResult.reason)
-  else if (historical.status === 'rejected') showError(historical.reason)
-  if (props.modelValue && legacyRows.value.some(row => row.id === props.modelValue)) selection.value = 'legacy:' + props.modelValue
+  else if (!repositories.value.length) showError(new Error(t('training_core.codeSource.noRepositories', '当前项目暂无可用代码仓库，请先配置项目代码')))
   if (selection.value.startsWith('git:')) {
     if (repository.value) await selectVersion(selection.value)
     else { emit('update:gitSource', null); emit('busy', true); showError(new Error(t('training_core.codeSource.loadFailed', '无法读取项目代码版本，请重试'))) }
-  }
+  } else emit('busy', repositories.value.length !== 1)
 }
 async function loadCommits(repo: Repository, name: string, request: number) {
   const project = props.projectId
@@ -113,11 +101,9 @@ async function loadCommits(repo: Repository, name: string, request: number) {
 }
 async function selectVersion(value: string) {
   const request = ++generation, project = props.projectId
-  selection.value = value; error.value = ''; resetGit(); emit('update:modelValue', '')
-  const legacy = legacyRows.value.find(row => value === 'legacy:' + row.id)
-  if (legacy) { emit('update:modelValue', legacy.id); emit('busy', false); return }
+  selection.value = value; error.value = ''; resetGit()
   const repo = repository.value
-  if (!repo) { selection.value = ''; emit('busy', false); return }
+  if (!repo) { selection.value = ''; emit('busy', repositories.value.length !== 1); return }
   loadingBranches.value = true; emit('busy', true)
   try {
     const result = await apiCall<{ list: { name: string }[] }>(c => c.get(trainingEndpoints.code.branches(repo.id, project, { page: 1, limit: 50 })), { silent: true })
@@ -141,8 +127,8 @@ function selectCommit(event: Event) {
   }
 }
 watch(() => props.projectId, () => {
-  generation++; catalogGeneration++; selection.value = ''; repositories.value = []; legacyRows.value = []
-  resetGit(); emit('busy', false); void refresh()
+  generation++; catalogGeneration++; selection.value = ''; repositories.value = []
+  resetGit(); emit('busy', true); void refresh()
 }, { immediate: true })
 onBeforeUnmount(() => { generation++; catalogGeneration++; emit('busy', false) })
 </script>

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 
 from src.plugin_sdk.data import DataFilter, DataQuery, DataSort, PageDTO, RecordDTO
 
 from ..uuid_identifiers import canonical_uuid_text
+from .run_presentation import project_run_presentations
 
 
 _MAX_IDENTIFIER_LENGTH = 64
@@ -62,6 +63,9 @@ class TrackingRunReadRecord:
     ended_at: str | None
     created_at: str | None
     updated_at: str | None
+    display_name: str = ""
+    job_name: str = ""
+    attempt_no: int | None = None
 
     @classmethod
     def from_dto(cls, record: RecordDTO) -> "TrackingRunReadRecord":
@@ -110,6 +114,10 @@ class TrackingRunReadRepository:
     def __init__(self, data):
         self.__data = data
 
+    def _present(self, records: tuple[TrackingRunReadRecord, ...]) -> tuple[TrackingRunReadRecord, ...]:
+        labels = project_run_presentations(self.__data, [asdict(record) for record in records])
+        return tuple(replace(record, **labels[record.id]) for record in records)
+
     def list_for_project(
         self,
         project_id: object,
@@ -128,7 +136,8 @@ class TrackingRunReadRepository:
             page=normalized_page,
             page_size=normalized_page_size,
         ))
-        return TrackingRunReadPage.from_dto(result)
+        page_value = TrackingRunReadPage.from_dto(result)
+        return replace(page_value, records=self._present(page_value.records))
 
     def get_for_project(
         self,
@@ -142,7 +151,7 @@ class TrackingRunReadRepository:
             ),
             page_size=1,
         ))
-        return TrackingRunReadRecord.from_dto(result.records[0]) if result.records else None
+        return self._present((TrackingRunReadRecord.from_dto(result.records[0]),))[0] if result.records else None
 
     def require_for_project(
         self,
@@ -162,7 +171,7 @@ class TrackingRunReadRepository:
         by_id = {record.id: record for record in records}
         if set(by_id) != set(normalized_run_ids):
             raise PermissionError("运行记录不存在或不属于当前项目")
-        return tuple(by_id[run_id] for run_id in normalized_run_ids)
+        return self._present(tuple(by_id[run_id] for run_id in normalized_run_ids))
 
 
 __all__ = (

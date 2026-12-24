@@ -71,7 +71,7 @@ def _declare_simple(
     return host.declare_model(
         name,
         fields=fields,
-        operations=("list", "create"),
+        operations=("list", "create", "get") if name == "Experiment" else ("list", "create"),
         readable_fields=readable,
         writable_fields=writable,
         filters=filters,
@@ -83,6 +83,17 @@ def _declare_simple(
 
 def _host() -> FakeHost:
     host = FakeHost(plugin_id="training-core")
+    from backend.model_definitions import DATABASE_MODELS_BY_NAME
+    model = DATABASE_MODELS_BY_NAME["ProjectDeletionIntent"]
+    access = model["access"]
+    host.declare_model(
+        "ProjectDeletionIntent", fields={key: value["type"] for key, value in model["fields"].items()},
+        operations=tuple(access["operations"]), readable_fields=tuple(access["readable_fields"]),
+        writable_fields=tuple(access["writable_fields"]),
+        filters={key: tuple(value) for key, value in access["filters"].items()},
+        ordering=tuple(access["ordering"]), version_field=access["concurrency"]["version_field"],
+        idempotency_field=access["concurrency"]["idempotency_field"],
+    )
     host.declare_model(
         "Project",
         fields={
@@ -366,6 +377,48 @@ def test_default_branch_pins_current_project_commit(monkeypatch, status):
     else:
         with pytest.raises(ValidationError, match="正在准备"):
             code_delivery.default_training_snapshot(actor, "project")
+
+
+def test_selected_git_commit_verified_and_materialized_internally(monkeypatch):
+    from types import SimpleNamespace
+    from backend.dtos import ActorContext
+    from backend.exceptions import NotFound, ValidationError
+    from backend.services import code_delivery, code_refs
+
+    actor = ActorContext(user_id=7)
+    sha = "a" * 40
+    source = {"repository_id": "repo", "commit_sha": sha}
+    repo = SimpleNamespace(project_id="project", status="active")
+    monkeypatch.setattr(code_delivery, "_repository", lambda: SimpleNamespace(repository=lambda rid: repo))
+    monkeypatch.setattr(code_delivery, "_require_member", lambda a, p: None)
+    monkeypatch.setattr(code_delivery, "_require_snapshot_membership", lambda a, p: None)
+
+    def commits(user, **values):
+        assert user is actor
+        assert values == dict(project_id="project", repository_id="repo", ref=sha, page=1, limit=1)
+        return {"list": [{"sha": sha}]}
+
+    status = "ready"
+    def snapshot(user, **values):
+        assert user is actor
+        assert values == dict(repository_id="repo", commit_sha=sha)
+        return {"status": status, "id": "current"}
+
+    monkeypatch.setattr(code_refs, "list_commits", commits)
+    monkeypatch.setattr(code_delivery, "ensure_snapshot_for_commit", snapshot)
+    assert code_delivery.selected_training_snapshot(actor, "project", source) == "current"
+    status = "pending"
+    with pytest.raises(ValidationError) as caught:
+        code_delivery.selected_training_snapshot(actor, "project", source)
+    assert caught.value.code == "training.code.preparing"
+    assert caught.value.http_status == 409
+    repo.project_id = "other"
+    with pytest.raises(NotFound):
+        code_delivery.selected_training_snapshot(actor, "project", source)
+    repo.project_id = "project"
+    monkeypatch.setattr(code_refs, "list_commits", lambda *a, **kw: {"list": [{"sha": "b" * 40}]})
+    with pytest.raises(ValidationError, match="重新选择"):
+        code_delivery.selected_training_snapshot(actor, "project", source)
 
 
 def test_unready_venv_rejects_submission_before_writes(monkeypatch) -> None:

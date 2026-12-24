@@ -36,14 +36,14 @@ vi.mock('@plugin/composables/useTrainingApi.ts', () => {
     const client = {
       get: async (url: string) => {
         apiCalls.push(url)
-        const value = matchResult(url)
+        const value = await matchResult(url)
         if (value instanceof Error) throw value
         if (isApiError(value)) throw apiError(value.code)
         return value
       },
       post: async (url: string) => {
         apiCalls.push(url)
-        const value = matchResult(url)
+        const value = await matchResult(url)
         if (value instanceof Error) throw value
         if (isApiError(value)) throw apiError(value.code)
         return value
@@ -185,6 +185,156 @@ describe('项目代码页真实挂载', () => {
     expect(wrapper.text()).toContain('train.py')
     wrapper.unmount()
   }, 60000)
+
+  it('展示已验证的宿主显示名，但未知 Git 作者仍保留原名', async () => {
+    seedCatalog()
+    const page = apiResults.get('/commits') as { list: Array<Record<string, unknown>> }
+    Object.assign(page.list[0], { author_name: 'Admin', author_kind: 'user', author_avatar: '' })
+    const linked = await mountWorkspace()
+    await flushPromises()
+    expect(linked.get('.project-code-workspace__commit-author').text()).toBe('Admin')
+    expect(linked.find('.project-code-workspace__commit-avatar').exists()).toBe(false)
+    linked.unmount()
+
+    seedCatalog()
+    const unknownPage = apiResults.get('/commits') as { list: Array<Record<string, unknown>> }
+    unknownPage.list[0].author_name = 'sm-u-2'
+    const unknown = await mountWorkspace()
+    await flushPromises()
+    expect(unknown.get('.project-code-workspace__commit-author').text()).toBe('sm-u-2')
+    expect(unknown.find('.project-code-workspace__commit-avatar').exists()).toBe(true)
+    unknown.unmount()
+  })
+
+  it('切分支时等待真实提交和目录，绝不显示旧历史标签或空目录', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    const old = 'abcdef1234567890abcdef1234567890abcdef12'
+    const next = '1'.repeat(40)
+    const later = '2'.repeat(40)
+    let resolveCommits!: (v: unknown) => void
+    let resolveOldTree!: (v: unknown) => void
+    apiResults.set('/commits', new Promise(resolve => { resolveCommits = resolve }))
+    apiResults.set('/tree', new Promise(resolve => { resolveOldTree = resolve }))
+    const header = wrapper.getComponent({ name: 'CodeRepositoryHeader' })
+    header.vm.$emit('selectBranch', 'dev')
+    await flushPromises()
+    expect(wrapper.text()).toContain('training_core.codeWorkspace.state.loading')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.state.emptyDirectory')
+    expect(wrapper.text()).not.toContain('历史提交')
+    expect(wrapper.text()).not.toContain(old.slice(0, 7))
+    const commit = (sha: string) => ({ sha, short_sha: sha.slice(0, 7), subject: 'Fixture', message: 'Fixture', author_name: 'Fixture', committed_at: '' })
+    resolveCommits({ list: [commit(next), commit(old)], ref: 'dev', page: 1, limit: 30, has_more: false })
+    await flushPromises()
+    expect(wrapper.text()).toContain('1111111')
+    expect(wrapper.text()).not.toContain('历史提交')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.state.emptyDirectory')
+    apiResults.set('/commits', { list: [commit(later)], ref: 'main', page: 1, limit: 30, has_more: false })
+    apiResults.set('/tree', { commit: later, path: '', entries: [{ name: 'new.py', path: 'new.py', kind: 'file', size_bytes: 1 }] })
+    header.vm.$emit('selectBranch', 'main')
+    await flushPromises()
+    expect(wrapper.text()).toContain('new.py')
+    resolveOldTree({ commit: next, path: '', entries: [{ name: 'foreign.py', path: 'foreign.py', kind: 'file', size_bytes: 1 }] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('new.py')
+    expect(wrapper.text()).not.toContain('foreign.py')
+    expect(wrapper.text()).not.toContain('历史提交')
+    wrapper.unmount()
+  })
+
+  it('同分支快速前进刷新最新HEAD，同时保留主动历史浏览直到回到最新', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    const old = 'abcdef1234567890abcdef1234567890abcdef12'
+    const head = '3'.repeat(40), newer = '4'.repeat(40)
+    const commit = (sha: string) => ({ sha, short_sha: sha.slice(0, 7), subject: sha.slice(0, 7), message: 'Fixture', author_name: 'Fixture', committed_at: '' })
+    const page = (shas: string[]) => ({ list: shas.map(commit), ref: 'main', page: 1, limit: 30, has_more: false })
+    const tree = (sha: string, name: string) => ({ commit: sha, path: '', entries: [{ name, path: name, kind: 'file', size_bytes: 1 }] })
+    apiResults.set('/commits', page([head, old]))
+    apiResults.set('/tree', tree(head, 'new.py'))
+    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(wrapper.text()).toContain('3333333')
+    expect(wrapper.text()).toContain('new.py')
+    expect(wrapper.text()).not.toContain('历史提交')
+
+    await wrapper.get('.project-code-workspace__history-btn').trigger('click')
+    await flushPromises()
+    apiResults.set('/tree', tree(old, 'historical.py'))
+    const row = wrapper.findAll('.code-commit-list__select').find(x => x.text().includes(old.slice(0, 7)))
+    expect(row).toBeTruthy()
+    await row!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('历史提交')
+    expect(wrapper.text()).toContain('historical.py')
+
+    apiResults.set('/commits', page([newer, head, old]))
+    apiResults.set('/tree', tree(newer, 'latest.py'))
+    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(wrapper.text()).toContain('historical.py')
+    expect(wrapper.text()).toContain('历史提交')
+    await wrapper.get('.project-code-workspace__latest-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('latest.py')
+    expect(wrapper.text()).not.toContain('历史提交')
+    wrapper.unmount()
+  })
+
+  it('无实体304或错误响应显示重试而非空目录，真实空数组才显示空目录', async () => {
+    seedCatalog()
+    apiResults.set('/tree', new Error('304 without entity'))
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    expect(wrapper.text()).toContain('training_core.codeWorkspace.errors.treeFailed')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.state.emptyDirectory')
+    apiResults.set('/tree', { commit: 'abcdef1234567890abcdef1234567890abcdef12', path: '', entries: [] })
+    const retry = wrapper.findAll('button').find(x => x.text().includes('training_core.codeWorkspace.actions.retry'))
+    expect(retry).toBeTruthy()
+    await retry!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('training_core.codeWorkspace.state.emptyDirectory')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.errors.treeFailed')
+    wrapper.unmount()
+  })
+
+  it('切分支时旧文件响应不能写入新目录，即使HTTP客户端忽略abort', async () => {
+    seedCatalog()
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    const old = 'abcdef1234567890abcdef1234567890abcdef12'
+    const next = '5'.repeat(40)
+    let resolveFile!: (v: unknown) => void
+    apiResults.set('/file', new Promise(resolve => { resolveFile = resolve }))
+    await wrapper.findAll('.code-file-panel__entry-button').find(x => x.text().includes('train.py'))!.trigger('click')
+    await flushPromises()
+    expect(apiCalls.some(url => url.includes('/file'))).toBe(true)
+    apiResults.set('/commits', { list: [{ sha: next, short_sha: next.slice(0, 7), subject: 'New', message: 'New', author_name: 'Fixture', committed_at: '' }], ref: 'dev', page: 1, limit: 30, has_more: false })
+    apiResults.set('/tree', { commit: next, path: '', entries: [{ name: 'new.py', path: 'new.py', kind: 'file', size_bytes: 1 }] })
+    wrapper.getComponent({name:'CodeRepositoryHeader'}).vm.$emit('selectBranch', 'dev')
+    await flushPromises()
+    resolveFile({ commit:old, path:'train.py', content:'cHJpbnQoMSk=', encoding:'base64', size_bytes:8 })
+    await flushPromises()
+    expect(wrapper.text()).toContain('new.py')
+    expect(wrapper.find('.code-file-panel__code').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('真实无分支仓库显示尚无提交，随后首次外部push刷新出文件', async () => {
+    seedCatalog()
+    apiResults.set('/branches', { list: [], page: 1, limit: 50, has_more: false, default_branch: 'main' })
+    const wrapper = await mountWorkspace()
+    await flushPromises()
+    expect(wrapper.text()).toContain('该分支尚无可用提交')
+    expect(wrapper.text()).not.toContain('training_core.codeWorkspace.state.emptyDirectory')
+    seedCatalog()
+    await (wrapper.vm as unknown as { refresh: () => Promise<void> }).refresh()
+    await flushPromises()
+    expect(wrapper.text()).toContain('train.py')
+    wrapper.unmount()
+  })
 
   it('渲染仓库头部不会因名称遮蔽而抛错', async () => {
     seedCatalog()

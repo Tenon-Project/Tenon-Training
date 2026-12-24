@@ -55,7 +55,7 @@
           <thead>
             <tr>
               <th>{{ t('training_core.reportWorkspace.metric', '指标') }}</th>
-              <th v-for="run in comparison.runs" :key="run.id">{{ run.name }}</th>
+              <th v-for="run in comparison.runs" :key="run.id">{{ formatRunDisplayName(run, t('training_core.runList.unnamed', '未命名记录')) }}</th>
               <th>{{ t('training_core.reportWorkspace.bestRun', '最佳运行') }}</th>
             </tr>
           </thead>
@@ -116,7 +116,7 @@
               <thead>
                 <tr>
                   <th>{{ t('training_core.reportWorkspace.parameters') }}</th>
-                  <th v-for="run in comparison?.runs" :key="run.id">{{ run.name }}</th>
+                  <th v-for="run in comparison?.runs" :key="run.id">{{ formatRunDisplayName(run, t('training_core.runList.unnamed', '未命名记录')) }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -152,6 +152,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatRunDisplayName } from '../utils/runTracking.ts'
 import { computed } from 'vue'
 import ExperimentReportMetricChart from './ExperimentReportMetricChart.vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'

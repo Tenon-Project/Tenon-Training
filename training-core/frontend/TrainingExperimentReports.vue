@@ -215,7 +215,7 @@
             <div v-if="includedRuns.length > 0" class="training-reports__run-list">
               <div v-for="run in includedRuns" :key="run.id" class="training-reports__run-item">
                 <i class="training-reports__run-dot" :class="`training-reports__run-dot--${run.status}`" />
-                <span class="training-reports__run-name">{{ run.name }}</span>
+                <span class="training-reports__run-name">{{ formatRunDisplayName(run, t('training_core.runList.unnamed', '未命名记录')) }}</span>
                 <span class="training-reports__run-status">{{ statusLabel(run.status) }}</span>
               </div>
             </div>
@@ -289,6 +289,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatDistinctRunDisplayName, formatRunDisplayName } from './utils/runTracking.ts'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ExperimentReportContent from './components/ExperimentReportContent.vue'
@@ -381,7 +382,7 @@ const reportSections = computed<ReportSection[]>(() => [
 ])
 const includedRuns = computed(() => currentSnapshot.value?.comparison?.runs ?? [])
 const runOptions = computed(() => availableRuns.value.map(run => ({
-  title: run.name,
+  title: formatDistinctRunDisplayName(run, availableRuns.value, t('training_core.runList.unnamed', '未命名记录')),
   value: run.id,
   subtitle: `${statusLabel(run.status)} · ${run.framework || '-'}`,
 })))

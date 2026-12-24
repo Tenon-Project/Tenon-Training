@@ -93,6 +93,8 @@ def read_job_log_history(
     limit: int = MAX_LOG_HISTORY_CHUNKS,
     max_bytes: int = DEFAULT_LOG_HISTORY_BYTES,
     exec_handle_id: str = "",
+    before_seq: int | None = None,
+    after_seq: int | None = None,
 ) -> dict[str, object]:
     return log_ingest_service_v3(_plugin()).history(
         actor,
@@ -101,6 +103,8 @@ def read_job_log_history(
         limit=limit,
         max_bytes=max_bytes,
         exec_handle_id=exec_handle_id,
+        before_seq=before_seq,
+        after_seq=after_seq,
     )
 
 

@@ -100,6 +100,11 @@ describe('ProjectMembers UI polish and dropdown behavior', () => {
     const ownerBadge = wrapper.get('.project-members__desktop-table .project-members__role-badge')
     expect(ownerBadge.text()).toContain('所有者')
     expect(ownerBadge.classes()).toContain('project-members__role-badge--owner')
+    const rows = wrapper.get('.project-members__desktop-table').findAll('tbody tr')
+    expect(rows[0].get('td:last-child').text()).toBe('—')
+    expect(rows[0].get('td:last-child span').attributes('title')).toContain('所有者')
+    expect(rows[0].find('button').exists()).toBe(false)
+    expect(rows[1].find('.project-members__remove-btn').exists()).toBe(true)
 
     wrapper.unmount()
   })
@@ -172,6 +177,22 @@ describe('ProjectMembers UI polish and dropdown behavior', () => {
 
     expect(wrapper.find('.project-members__empty-filter').exists()).toBe(false)
     expect(wrapper.find('.project-members__desktop-table').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('retains the ordinary member remove action and hides all write controls without management permission', async () => {
+    io.confirm.mockResolvedValue(true)
+    const wrapper = mount(ProjectMembers, {
+      props: { projectId: 'project-1', project: { owner_user_id: 1 }, canManage: true, active: true },
+      global: { plugins: [vuetify], stubs: { PluginUserAvatar: true } },
+    })
+    await flushPromises()
+    await wrapper.get('.project-members__desktop-table tbody tr:nth-child(2) .project-members__remove-btn').trigger('click')
+    await flushPromises()
+    expect(io.post).toHaveBeenCalledWith(trainingEndpoints.projects.removeMember('project-1', 2), {})
+    await wrapper.setProps({ canManage: false })
+    expect(wrapper.get('.project-members__desktop-table').findAllComponents({ name: 'VSelect' })).toHaveLength(0)
+    expect(wrapper.findAll('.project-members__remove-btn')).toHaveLength(0)
     wrapper.unmount()
   })
 })

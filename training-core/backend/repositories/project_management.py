@@ -967,11 +967,18 @@ class ProjectManagementRepository:
         self, *, project_id: str, user_id: int, role: str, actor_user_id: int,
     ) -> tuple[ProjectMemberRecord, bool, str | None]:
         with self.__data.transaction() as transaction:
+            project = transaction.repository("Project").get(key=RecordKey(project_id), select=("owner_user_id",))
+            if project is None:
+                raise PluginConflictError("project membership scope is unavailable")
+            owner_user_id = project.fields["owner_user_id"]
             members = transaction.repository("ProjectMember")
             value = _one(members, (
                 DataFilter("project_id", "eq", project_id),
                 DataFilter("user_id", "eq", user_id),
             ), _MEMBER_FIELDS)
+            if ((user_id == owner_user_id or value is not None and value.fields["role"] == "owner") and role != "owner"
+                    or role == "owner" and user_id != owner_user_id):
+                raise PluginConflictError("project owner role cannot be reassigned")
             created = value is None
             previous_role = None
             if value is None:
@@ -1013,6 +1020,9 @@ class ProjectManagementRepository:
         self, member: ProjectMemberRecord, *, actor_user_id: int,
     ) -> None:
         with self.__data.transaction() as transaction:
+            project = transaction.repository("Project").get(key=RecordKey(member.project_id), select=("owner_user_id",))
+            if project is None or project.fields["owner_user_id"] == member.user_id or member.role == "owner":
+                raise PluginConflictError("project owner cannot be removed")
             transaction.repository("ProjectMember").delete(
                 RecordKey(member.id), expected_version=member.version,
             )

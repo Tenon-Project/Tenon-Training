@@ -17,20 +17,31 @@
         />
         <v-select
           :model-value="selectedRunIds"
+          class="report-generate-dialog__runs mb-3"
           :items="runOptions"
           item-title="title"
           item-value="value"
           multiple
-          chips
-          closable-chips
           variant="outlined"
           density="comfortable"
-          class="mb-3"
           :label="t('training_core.reports.formRuns')"
           hide-details="auto"
           :loading="runsLoading"
           @update:model-value="updateRuns"
-        />
+        >
+          <template #selection="{ item, index }">
+            <div v-if="index === 0" class="report-generate-dialog__selection">
+              <span class="report-generate-dialog__selection-name" :title="item.title">{{ item.title }}</span>
+              <v-chip v-if="selectedRunIds.length > 1" size="x-small" variant="tonal" :title="t('training_core.runList.selection.selected', '已选 {count}', { count: selectedRunIds.length })">+{{ selectedRunIds.length - 1 }}</v-chip>
+            </div>
+          </template>
+          <template #item="{ props: optionProps, item }">
+            <v-list-item v-bind="optionProps" role="option" :subtitle="item.raw.subtitle">
+              <template #prepend="{ isSelected }"><v-checkbox-btn :model-value="isSelected" :ripple="false" tabindex="-1" aria-hidden="true" @click.prevent /></template>
+              <template #title><span :title="item.title" style="display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; overflow-wrap: anywhere">{{ item.title }}</span></template>
+            </v-list-item>
+          </template>
+        </v-select>
         <v-btn v-if="hasMoreRuns || runsError" variant="text" size="small" :loading="runsLoading"
           :disabled="generating" data-test="report-load-runs" @click="emit('loadRuns')">
           {{ runsError ? t('training_core.common.actions.retry') : t('training_core.reports.moreRuns') }}
@@ -118,5 +129,10 @@ function updateRuns(value: unknown): void {
   background: rgb(var(--v-theme-surface));
   color: rgb(var(--v-theme-on-surface));
 }
+.report-generate-dialog__runs :deep(.v-field__input) { flex-wrap: nowrap; min-width: 0; }
+.report-generate-dialog__runs :deep(.v-select__selection) { min-width: 0; max-width: 100%; }
+.report-generate-dialog__selection { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.report-generate-dialog__selection-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.report-generate-dialog__selection :deep(.v-chip) { flex: none; }
 .report-generate-dialog__card :deep(.v-btn) { text-transform: none; }
 </style>

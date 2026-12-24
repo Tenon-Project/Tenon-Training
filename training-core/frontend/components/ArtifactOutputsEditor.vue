@@ -24,6 +24,10 @@
           :readonly="readonly || item.mode === 'directory'" density="compact" variant="outlined" hide-details
           @update:model-value="update(index, { type: $event })" />
       </v-col>
+      <v-col v-if="!readonly" cols="4" sm="1" class="artifact-output-fields__remove">
+        <v-btn type="button" icon="mdi-delete-outline" size="small" color="error" variant="text" rounded="lg"
+          :aria-label="t('training_core.artifactDelivery.remove')" @click="remove(index)" />
+      </v-col>
       <v-col v-if="item.mode === 'files'" cols="12" sm="3">
         <v-select :model-value="item.pattern_kind || 'glob'" :items="filterOptions" :label="t('training_core.artifactDelivery.filterKind')"
           :readonly="readonly" density="compact" variant="outlined" hide-details @update:model-value="update(index, { pattern_kind: $event })" />
@@ -33,10 +37,6 @@
           maxlength="128" :readonly="readonly" :required="item.mode === 'files'" density="compact" variant="outlined"
           :hint="t(item.mode === 'directory' ? 'training_core.artifactDelivery.archiveLimit' : 'training_core.artifactDelivery.matchLimit')" persistent-hint @update:model-value="update(index, { pattern: String($event || '') })" />
         <div class="text-caption text-medium-emphasis">{{ t('training_core.artifactDelivery.filterHint') }}</div>
-      </v-col>
-      <v-col v-if="!readonly" cols="4" sm="1">
-        <v-btn type="button" icon="mdi-close" size="small" color="default" variant="text" density="compact" rounded="lg"
-          :aria-label="t('training_core.artifactDelivery.remove')" @click="remove(index)" />
       </v-col>
       <v-col cols="12">
         <v-checkbox :model-value="item.required" :readonly="readonly" hide-details density="compact"
@@ -101,5 +101,19 @@ function remove(index: number) {
 .artifact-output-fields legend {
   font-weight: 600;
   margin-block-end: 0.5rem;
+}
+/* Match the compact outlined field height, not the helper/error row beneath it. */
+.artifact-output-fields__remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 48px;
+}
+@media (pointer: coarse) {
+  .artifact-output-fields__remove { padding-block: 0; }
+  .artifact-output-fields__remove :deep(.v-btn) {
+    min-inline-size: 48px;
+    min-block-size: 48px;
+  }
 }
 </style>

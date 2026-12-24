@@ -9,7 +9,21 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _host() -> FakeHost:
+    from backend.model_definitions import DATABASE_MODELS_BY_NAME
+
+    intent = DATABASE_MODELS_BY_NAME["ProjectDeletionIntent"]
+    access = intent["access"]
     return FakeHost(plugin_id="training-core").declare_model(
+        "ProjectDeletionIntent",
+        fields={key: value["type"] for key, value in intent["fields"].items()},
+        operations=tuple(access["operations"]),
+        readable_fields=tuple(access["readable_fields"]),
+        writable_fields=tuple(access["writable_fields"]),
+        filters={key: tuple(value) for key, value in access["filters"].items()},
+        ordering=tuple(access["ordering"]),
+        version_field=access["concurrency"]["version_field"],
+        idempotency_field=access["concurrency"]["idempotency_field"],
+    ).declare_model(
         "Project",
         fields={"id": "uuid", "owner_user_id": "int", "name": "str", "membership_version":"int"},
         operations=("list", "create", "get", "update"),

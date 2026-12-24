@@ -216,6 +216,64 @@ describe('Audit fixes UI coverage (U-24, U-28, U-32, E31, E126, E145)', () => {
     expect(wrapper.find('[data-test="resources-to-metrics-hint"]').exists()).toBe(true)
   })
 
+  it.each([
+    { phase: 'initializing', state: 'dispatching', label: '初始化' },
+    { phase: undefined, state: 'dispatching', label: '初始化' },
+    { phase: 'running', state: 'running', label: '运行' },
+    { phase: 'completed', state: 'completed', label: '完成' },
+  ])('TrainingJobDetail retains lifecycle $state ($phase) without the redundant preparation message', async ({ phase, state, label }) => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/plugins/training-core/jobs/:jobId', component: defineComponent({ template: '<div />' }) }],
+    })
+    await router.push('/plugins/training-core/jobs/job-phase')
+    await router.isReady()
+    const get = vi.fn(async (url: string) => {
+      if (url.endsWith('/jobs/job-phase')) {
+        return {
+          status: 1,
+          data: {
+            id: 'job-phase', project_id: 'p1', experiment_id: 'e1', submitted_by_user_id: 1,
+            state, execution_phase: phase, runner_exec_handle: 'fixture-runner', assigned_node_uuids: ['fixture-node'],
+            entrypoint: 'train.py',
+            gpu_request: { count: 1, kind: 'gpu', vendor: 'nvidia', min_memory_gb: 0 },
+            priority: 0, max_runtime_seconds: 3600,
+          },
+        }
+      }
+      if (url.endsWith('/timeline')) return { status: 1, data: { timeline: [], diagnostics: [] } }
+      return { status: 1, data: { list: [] } }
+    })
+    const wrapper = mount(TrainingJobDetail, {
+      global: {
+        plugins: [router],
+        provide: {
+          pluginSDK: { i18n: translate },
+          httpClient: { get },
+          pluginFrontendHost: { hasPermission: () => true, notify: vi.fn() },
+        },
+        stubs: {
+          VContainer: slot, VProgressLinear: true, VSkeletonLoader: true, VIcon: true,
+          VChip: { template: '<span><slot /></span>' }, VTabs: slot, VTab: slot,
+          VWindow: slot, VWindowItem: slot, VCard: slot, VCardTitle: slot,
+          VCardText: slot, VCardActions: slot, VDivider: true, VTable: slot,
+          VRow: slot, VCol: slot, VDialog: true, VSpacer: true, VTextField: true,
+          VSelect: true, VForm: slot, VAlert: slot,
+          VBtn: { emits: ['click'], template: '<button @click="$emit(\'click\')"><slot /></button>' },
+          JobDetailHeader: true, JobStateBadge: true,
+          LogTail: true, UserIdentity: true, UnifiedTimelinePanel: true,
+          JobResourceCharts: true, RunMetricPanel: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.find('.training-job-lifecycle [aria-current="step"]').text()).toContain(label)
+    expect(wrapper.find('.training-job-detail__preparation-note').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('首次启动可能需要下载代码和安装依赖')
+    expect(wrapper.find('[data-test="job-failure-summary"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('U-32: TrainingJobDetail does NOT render red failure alert on user-cancelled jobs', async () => {
     const router = createRouter({
       history: createMemoryHistory(),

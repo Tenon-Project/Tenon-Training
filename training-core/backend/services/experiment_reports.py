@@ -11,6 +11,7 @@ from ..dtos import ActorContext
 from ..exceptions import IDORError, NotFound, ValidationError
 from ..repositories.experiment_reports import ExperimentReportDraft, ExperimentReportRecord
 from ..repositories.project_access import ProjectAccessRepository
+from ..repositories.run_presentation import format_run_name
 from ..uuid_identifiers import canonical_uuid_text
 from .v3_experiment_reports import ExperimentReportV3Service
 
@@ -92,7 +93,7 @@ def _format_markdown_report(
     if comparison:
         runs = comparison.get("runs", [])
         run_names = {
-            str(run.get("id")): run.get("name") or "运行"
+            str(run.get("id")): format_run_name(run)
             for run in runs
         }
         if runs:
@@ -103,7 +104,7 @@ def _format_markdown_report(
             ))
             for run in runs:
                 lines.append(
-                    f"| {run.get('name') or '运行'} | "
+                    f"| {format_run_name(run)} | "
                     f"{run.get('status', '')} | {run.get('framework', '')} |"
                 )
             lines.append("")

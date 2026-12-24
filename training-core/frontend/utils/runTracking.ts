@@ -1,4 +1,34 @@
-export interface TrackingRunListItem {
+export interface RunDisplayIdentity {
+  id: string
+  name: string
+  display_name?: string
+  job_name?: string
+  attempt_no?: number | null
+}
+
+export function parseRunDisplayIdentity(value: Record<string, unknown>): Pick<RunDisplayIdentity, 'display_name' | 'job_name' | 'attempt_no'> {
+  return {
+    ...(typeof value.display_name === 'string' ? { display_name: value.display_name } : {}),
+    ...(typeof value.job_name === 'string' ? { job_name: value.job_name } : {}),
+    ...(typeof value.attempt_no === 'number' && Number.isSafeInteger(value.attempt_no) && value.attempt_no > 0 ? { attempt_no: value.attempt_no } : value.attempt_no === null ? { attempt_no: null } : {}),
+  }
+}
+
+const automaticRunName = /^(?:venv|docker|runner):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function formatRunDisplayName(run: RunDisplayIdentity, unnamed: string): string {
+  const raw = typeof run.name === 'string' ? run.name.trim() : ''
+  const display = typeof run.display_name === 'string' ? run.display_name.trim() : ''
+  const base = display || (run.display_name === undefined && raw && !automaticRunName.test(raw) ? raw : '') || `${unnamed}${run.id ? ` · ${run.id.slice(0, 8)}` : ''}`
+  return Number.isSafeInteger(run.attempt_no) && Number(run.attempt_no) > 0 ? `${base} #${run.attempt_no}` : base
+}
+
+export function formatDistinctRunDisplayName(run: RunDisplayIdentity, peers: RunDisplayIdentity[], unnamed: string): string {
+  const label = formatRunDisplayName(run, unnamed)
+  return peers.some(peer => peer.id !== run.id && formatRunDisplayName(peer, unnamed) === label) ? `${label} · ${run.id.slice(0, 8)}` : label
+}
+
+export interface TrackingRunListItem extends RunDisplayIdentity {
   id: string
   project_id: string
   experiment_id: string
@@ -29,7 +59,7 @@ export interface TrackingRunSearchPage {
   offset: number
 }
 
-export interface ComparisonRun {
+export interface ComparisonRun extends RunDisplayIdentity {
   id: string
   name: string
   status: string
@@ -161,6 +191,7 @@ function parseRunItem(value: unknown): TrackingRunListItem | null {
     experiment_id: value.experiment_id,
     job_id: jobId,
     name: value.name,
+    ...parseRunDisplayIdentity(value),
     status: value.status,
     source: value.source,
     framework: value.framework,
@@ -210,6 +241,7 @@ function parseComparisonRun(value: unknown): ComparisonRun | null {
   return {
     id: value.id,
     name: value.name,
+    ...parseRunDisplayIdentity(value),
     status: value.status,
     framework: value.framework,
     source: value.source,

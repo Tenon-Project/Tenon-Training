@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import json
 import uuid
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -397,6 +399,32 @@ def test_job_log_history_returns_latest_chunks_in_original_order(monkeypatch):
     assert result['truncated'] is True
     assert [chunk['offset'] for chunk in result['chunks']] == [6, 13]
     assert [chunk['text'] for chunk in result['chunks']] == ['second\n', 'third\n']
+    assert result['has_more'] and result['next_before_seq'] == 1
+    older = log_ingest.read_job_log_history(F.actor(3207), str(job.id), stream='stdout', limit=2, before_seq=1)
+    assert [chunk['seq'] for chunk in older['chunks']] == [0] and not older['has_more']
+    job.runner_exec_handle = 'execution-2'
+    job.save(update_fields=['runner_exec_handle'])
+    with F.sdk_call_context(caller_plugin_id='training-runner-docker'):
+        log_ingest.api_store_runner_log_chunk(str(job.id), stream='stderr', offset=0,
+            data_base64=base64.b64encode(b'late\n').decode('ascii'), exec_handle_id='execution-2')
+    newer = log_ingest.read_job_log_history(F.actor(3207), str(job.id), stream='all', limit=2, after_seq=1)
+    assert [(chunk['seq'], chunk['stream']) for chunk in newer['chunks']] == [(2, 'stdout'), (3, 'stderr')]
+    assert not newer['has_more'] and newer['next_after_seq'] is None
+
+    from django.test import RequestFactory
+    from backend.api.jobs import get_job_log_history
+    def request(path):
+        req = RequestFactory().get(path)
+        req.context = SimpleNamespace(principal=SimpleNamespace(user_id=3207, username='user3207',
+            is_superuser=False, is_anonymous=False))
+        return req
+    response = get_job_log_history(request('/?stream=all&limit=2&after_seq=1'), str(job.id))
+    assert response.status_code == 200
+    assert [row['seq'] for row in json.loads(response.content)['data']['chunks']] == [2, 3]
+    for path in ('/?before_seq=1&after_seq=0', '/?before_seq=-1', '/?after_seq=foo',
+                 '/?exec_handle_id=execution-2&before_seq=1'):
+        response = get_job_log_history(request(path), str(job.id))
+        assert response.status_code == 400
 
 
 @pytest.mark.django_db(transaction=True)

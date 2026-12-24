@@ -7,8 +7,19 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def host():
+    from backend.model_definitions import DATABASE_MODELS_BY_NAME
     common = {'id': 'uuid', 'version': 'int', 'idempotency_key': 'str', 'created_at': 'datetime', 'updated_at': 'datetime'}
     result = FakeHost(plugin_id='training-core')
+    intent = DATABASE_MODELS_BY_NAME['ProjectDeletionIntent']
+    access = intent['access']
+    result.declare_model(
+        'ProjectDeletionIntent', fields={key: value['type'] for key, value in intent['fields'].items()},
+        operations=tuple(access['operations']), readable_fields=tuple(access['readable_fields']),
+        writable_fields=tuple(access['writable_fields']),
+        filters={key: tuple(value) for key, value in access['filters'].items()},
+        ordering=tuple(access['ordering']), version_field=access['concurrency']['version_field'],
+        idempotency_field=access['concurrency']['idempotency_field'],
+    )
     result.declare_model('Project', fields={**common, 'owner_user_id': 'int', 'membership_version': 'bigint'}, operations=('get', 'list', 'create', 'update'),
                          readable_fields=tuple(common) + ('owner_user_id', 'membership_version'), writable_fields=('owner_user_id', 'membership_version'), filters={}, ordering=('id',))
     result.declare_model('ProjectMember', fields={**common, 'project_id': 'uuid', 'user_id': 'int', 'role': 'str'}, operations=('get', 'list', 'create', 'update', 'delete'),
@@ -103,3 +114,21 @@ def test_membership_change_rolls_back_when_project_fencing_fails(source, monkeyp
         ProjectManagementRepository(client).set_member(project_id=project, user_id=42, role='developer', actor_user_id=7)
     assert client.repository('ProjectMember').list(DataQuery()).total == 0
     assert client.repository('JobOutboxEvent').list(DataQuery()).total == 0
+
+
+def test_repository_rejects_owner_mutations_without_membership_event(source):
+    _, client, project = source
+    from backend.repositories.project_management import ProjectManagementRepository
+    from src.plugin_sdk.errors import PluginConflictError
+    repository = ProjectManagementRepository(client)
+    owner, _, _ = repository.set_member(project_id=project, user_id=7, role='owner', actor_user_id=7)
+    version = client.repository('Project').get(key=RecordKey(project)).fields['membership_version']
+    events = client.repository('JobOutboxEvent').list(DataQuery()).total
+    with pytest.raises(PluginConflictError):
+        repository.set_member(project_id=project, user_id=7, role='viewer', actor_user_id=7)
+    with pytest.raises(PluginConflictError):
+        repository.set_member(project_id=project, user_id=42, role='owner', actor_user_id=7)
+    with pytest.raises(PluginConflictError):
+        repository.remove_member(owner, actor_user_id=7)
+    assert client.repository('Project').get(key=RecordKey(project)).fields['membership_version'] == version
+    assert client.repository('JobOutboxEvent').list(DataQuery()).total == events

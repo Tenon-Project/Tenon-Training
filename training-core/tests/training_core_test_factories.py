@@ -350,7 +350,7 @@ def bind_sdk_context(plugin):
     return plugin
 
 
-def bind_declared_data_context(plugin):
+def bind_declared_data_context(plugin, *, final_user_id=1):
     """Bind the effective API-v2 grants through the real Host data gateway."""
     from src.apps.core.plugin_services.contracts import PluginInvocationIdentity
     from src.apps.plugin.core.manifest_v2 import normalize_api_v2_data_contract
@@ -367,7 +367,7 @@ def bind_declared_data_context(plugin):
         plugin_id="training-core",
         identity=PluginInvocationIdentity(
             caller_plugin_id="training-core",
-            final_user_id=1,
+            final_user_id=final_user_id,
             project_ids=(),
             invocation_id=str(uuid.uuid4()),
             source="worker",

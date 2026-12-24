@@ -44,6 +44,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
   let sidebarGeneration = 0
   const sidebarRequests = new Map<string, AbortController>()
   const file = ref<CodeFileContent | null>(null)
+  const requestedFilePath = ref('')
   const readmeContent = ref<string | null>(null)
   const readmeLoading = ref(false)
 
@@ -55,6 +56,11 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
   const branchesLoading = ref(false)
   const commitsLoading = ref(false)
   const treeLoading = ref(false)
+  const treeReady = ref(false)
+  const branchesReady = ref(false)
+  const commitsReady = ref(false)
+  const historicalSelection = ref(false)
+  const selectedCommitRecord = ref<CodeCommit | null>(null)
   const fileLoading = ref(false)
   const branchesError = ref('')
   const commitsError = ref('')
@@ -79,11 +85,18 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     () => repositories.value.find(item => item.status === 'provisioning') || null,
   )
   const selectedCommitRow = computed(
-    () => commits.value.find(item => item.sha === selectedCommit.value) || null,
+    () => commits.value.find(item => item.sha === selectedCommit.value)
+      || (selectedCommitRecord.value?.sha === selectedCommit.value ? selectedCommitRecord.value : null),
   )
   const isLatestCommit = computed(
-    () => Boolean(commits.value.length && selectedCommit.value === commits.value[0]?.sha),
+    () => Boolean(commitsReady.value && !historicalSelection.value && selectedCommit.value
+      && selectedCommit.value === commits.value[0]?.sha),
   )
+  const browsingLoading = computed(() => loading.value || branchesLoading.value || commitsLoading.value || treeLoading.value)
+  const emptyRepository = computed(() => branchesReady.value && !branchesLoading.value && !branchesError.value
+    && branches.value.length === 0 && !branchesHasMore.value && !selectedBranch.value)
+  const emptyBranch = computed(() => commitsReady.value && !commitsLoading.value && !commitsError.value
+    && Boolean(selectedBranch.value) && commits.value.length === 0 && !selectedCommit.value)
   const readmeEntry = computed(() => findCodeReadmeEntry(entries.value))
   const breadcrumbs = computed(() =>
     currentPath.value
@@ -146,8 +159,14 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     commits.value = []
     entries.value = []
     file.value = null
+    requestedFilePath.value = ''
     selectedBranch.value = ''
     selectedCommit.value = ''
+    selectedCommitRecord.value = null
+    historicalSelection.value = false
+    branchesReady.value = false
+    commitsReady.value = false
+    treeReady.value = false
     currentPath.value = ''
     branchesLoading.value = false
     commitsLoading.value = false
@@ -187,7 +206,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     errorMessage.value = ''
     try {
       const response = await apiCall<unknown>(
-        client => client.get(trainingEndpoints.code.repositories(project), { signal: controller.signal }),
+        client => client.get(trainingEndpoints.code.repositories(project), { signal: controller.signal, headers: { 'Cache-Control': 'no-cache' } }),
         { silent: true },
       )
       if (!current()) return
@@ -225,19 +244,21 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   async function loadBranches(target: CodeRepository, preferredBranch?: string): Promise<void> {
     const project = options.projectId.value
-    if (!project || destroyed) return
+    if (!project || destroyed || !options.active.value) return
+    branchAbort?.abort()
     const request = ++branchSerial
     const controller = new AbortController()
     branchAbort = controller
     const current = () => !destroyed && request === branchSerial
-      && project === options.projectId.value && selectedRepositoryId.value === target.id
+      && project === options.projectId.value && selectedRepositoryId.value === target.id && options.active.value
+    branchesReady.value = false
     branchesLoading.value = true
     branchesError.value = ''
     try {
       const response = await apiCall<unknown>(
         client => client.get(
           trainingEndpoints.code.branches(target.id, project, { limit: 50 }),
-          { signal: controller.signal },
+          { signal: controller.signal, headers: { 'Cache-Control': 'no-cache' } },
         ),
         { silent: true },
       )
@@ -245,6 +266,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       const parsed = parseCodeBranchList(response)
       branches.value = parsed.list
       branchesHasMore.value=parsed.has_more
+      branchesReady.value = true
       const preferred = parsed.list.find(item => item.name === preferredBranch)
         || parsed.list.find(item => item.name === target.default_branch)
         || parsed.list.find(item => item.name === parsed.default_branch)
@@ -262,43 +284,75 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     }
   }
 
-  async function loadCommits(target: CodeRepository, branch: string): Promise<void> {
-    const project = options.projectId.value
-    if (!project || destroyed) return
-    commitAbort?.abort()
+  function cancelTreeAndFile(): void {
     treeSerial += 1
     fileSerial += 1
     treeAbort?.abort()
     fileAbort?.abort()
     resetReadme()
+    treeLoading.value = false
+    treeReady.value = false
+    fileLoading.value = false
+    treeError.value = ''
+    fileError.value = ''
+    entries.value = []
+    file.value = null
+    requestedFilePath.value = ''
+  }
+
+  async function loadCommits(target: CodeRepository, branch: string, mode: 'switch' | 'refresh' | 'latest' = 'switch'): Promise<void> {
+    const project = options.projectId.value
+    if (!project || destroyed || !options.active.value) return
+    const sameBranch = selectedBranch.value === branch
+    const preserve = sameBranch && mode !== 'switch'
+    const preserveHistorical = preserve && mode === 'refresh' && historicalSelection.value
+    const previousCommit = selectedCommit.value
+    commitAbort?.abort()
     const request = ++commitSerial
     const controller = new AbortController()
     commitAbort = controller
-    const current = () => !destroyed && request === commitSerial
-      && project === options.projectId.value
-      && selectedRepositoryId.value === target.id
-    resetSidebar()
+    if (!preserve) {
+      cancelTreeAndFile()
+      resetSidebar()
+      commits.value = []
+      commitsReady.value = false
+      selectedCommit.value = ''
+      selectedCommitRecord.value = null
+      historicalSelection.value = false
+      currentPath.value = ''
+    }
     selectedBranch.value = branch
-    selectedCommit.value = ''
-    entries.value = []
-    file.value = null
-    currentPath.value = ''
-    commitAbort = controller
+    const current = () => !destroyed && request === commitSerial && !controller.signal.aborted
+      && project === options.projectId.value && selectedRepositoryId.value === target.id
+      && selectedBranch.value === branch && options.active.value
     commitsLoading.value = true
     commitsError.value = ''
     try {
       const response = await apiCall<unknown>(
-        client => client.get(
-          trainingEndpoints.code.commits(target.id, project, { ref: branch, limit: 30 }),
-          { signal: controller.signal },
-        ),
+        client => client.get(trainingEndpoints.code.commits(target.id, project, { ref: branch, limit: 30 }),
+          { signal: controller.signal, headers: { 'Cache-Control': 'no-cache' } }),
         { silent: true },
       )
       if (!current()) return
       const parsed = parseCodeCommitList(response)
+      if (parsed.ref !== branch) throw new Error('Commit branch scope invalid')
       commits.value = parsed.list
+      commitsReady.value = true
       const head = parsed.list[0]
-      if (head) await loadTree(target, head.sha, '')
+      if (preserveHistorical && historicalSelection.value && selectedCommit.value === previousCommit) return
+      if (!head) {
+        cancelTreeAndFile()
+        resetSidebar()
+        selectedCommit.value = ''
+        selectedCommitRecord.value = null
+        historicalSelection.value = false
+        currentPath.value = ''
+        return
+      }
+      historicalSelection.value = false
+      if (selectedCommit.value === head.sha && treeReady.value && mode === 'refresh') return
+      selectedCommitRecord.value = head
+      await loadTree(target, head.sha, '')
     } catch {
       if (current()) commitsError.value = t('training_core.codeWorkspace.errors.commitsFailed')
     } finally {
@@ -308,15 +362,18 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   async function loadReadme(target: CodeRepository, commit: string, path: string): Promise<void> {
     const project = options.projectId.value
-    if (!project || destroyed || !path) return
+    if (!project || destroyed || !path || !options.active.value) return
     readmeAbort?.abort()
+    const branch = selectedBranch.value
+    const directory = currentPath.value
     const request = ++readmeSerial
     const controller = new AbortController()
     readmeAbort = controller
     const current = () => !destroyed && request === readmeSerial
       && project === options.projectId.value
       && selectedRepositoryId.value === target.id
-      && selectedCommit.value === commit
+      && selectedCommit.value === commit && selectedBranch.value === branch && currentPath.value === directory
+      && options.active.value && !controller.signal.aborted
     readmeLoading.value = true
     readmeContent.value = null
     try {
@@ -329,6 +386,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       )
       if (!current()) return
       const parsed = parseCodeFileContent(response)
+      if (parsed.commit !== commit || parsed.path !== path) throw new Error('README scope invalid')
       const text = decodeUtf8Text(decodeBase64Bytes(parsed.content))
       readmeContent.value = text
     } catch {
@@ -340,23 +398,23 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   async function loadTree(target: CodeRepository, commit: string, path: string): Promise<void> {
     const project = options.projectId.value
-    if (!project || destroyed) return
-    fileAbort?.abort()
-    resetReadme()
+    if (!project || !commit || destroyed || !options.active.value) return
+    const branch = selectedBranch.value
+    cancelTreeAndFile()
+    if (selectedCommit.value !== commit) resetSidebar()
+    selectedCommit.value = commit
+    currentPath.value = path
     const request = ++treeSerial
     const controller = new AbortController()
     treeAbort = controller
-    const current = () => !destroyed && request === treeSerial
-      && project === options.projectId.value
-      && selectedRepositoryId.value === target.id
+    const current = () => !destroyed && request === treeSerial && !controller.signal.aborted
+      && project === options.projectId.value && selectedRepositoryId.value === target.id
+      && selectedBranch.value === branch && selectedCommit.value === commit
+      && currentPath.value === path && options.active.value
     treeLoading.value = true
-    treeError.value = ''
     try {
       const response = await apiCall<unknown>(
-        client => client.get(
-          trainingEndpoints.code.tree(target.id, project, { commit, path }),
-          { signal: controller.signal },
-        ),
+        client => client.get(trainingEndpoints.code.tree(target.id, project, { commit, path }), { signal: controller.signal }),
         { silent: true },
       )
       if (!current()) return
@@ -364,13 +422,9 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       if (parsed.commit !== commit || parsed.path !== path) throw new Error('Tree scope invalid')
       cacheTree(commit, path, parsed.entries)
       entries.value = parsed.entries
-      selectedCommit.value = commit
-      currentPath.value = path
-      file.value = null
+      treeReady.value = true
       const readme = findCodeReadmeEntry(parsed.entries)
-      if (readme && readme.size_bytes <= 512 * 1024) {
-        void loadReadme(target, commit, readme.path)
-      }
+      if (readme && readme.size_bytes <= 512 * 1024) void loadReadme(target, commit, readme.path)
     } catch {
       if (current()) treeError.value = t('training_core.codeWorkspace.errors.treeFailed')
     } finally {
@@ -380,13 +434,18 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   async function loadFile(target: CodeRepository, commit: string, path: string): Promise<void> {
     const project = options.projectId.value
-    if (!project || destroyed || !path) return
+    if (!project || destroyed || !path || !options.active.value) return
+    const branch = selectedBranch.value, directory = currentPath.value
+    fileAbort?.abort()
+    file.value = null
+    requestedFilePath.value = path
     const request = ++fileSerial
     const controller = new AbortController()
     fileAbort = controller
     const current = () => !destroyed && request === fileSerial
       && project === options.projectId.value
-      && selectedRepositoryId.value === target.id
+      && selectedRepositoryId.value === target.id && selectedBranch.value === branch
+      && selectedCommit.value === commit && currentPath.value === directory && options.active.value && !controller.signal.aborted
     fileLoading.value = true
     fileError.value = ''
     try {
@@ -421,14 +480,42 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   async function selectCommit(sha: string): Promise<void> {
     const target = repository.value
-    if (!target || !sha || !commits.value.some(item => item.sha === sha)) return
-    currentPath.value = ''
+    const row = commits.value.find(item => item.sha === sha)
+    if (!target || !sha || !row) return
+    if (commitsLoading.value) {
+      commitSerial += 1
+      commitAbort?.abort()
+      commitsLoading.value = false
+    }
+    historicalSelection.value = sha !== commits.value[0]?.sha
+    selectedCommitRecord.value = row
     await loadTree(target, sha, '')
   }
 
   async function resetToLatestCommit(): Promise<void> {
-    const head = commits.value[0]
-    if (head) await selectCommit(head.sha)
+    const target = repository.value
+    if (target && selectedBranch.value) await loadCommits(target, selectedBranch.value, 'latest')
+  }
+
+  async function refreshHead(): Promise<void> {
+    const target = repository.value
+    if (!target || loading.value || branchesLoading.value || commitsLoading.value || treeLoading.value || fileLoading.value) return
+    if (selectedBranch.value) await loadCommits(target, selectedBranch.value, 'refresh')
+    else if (emptyRepository.value) await loadBranches(target)
+  }
+
+  async function retryTree(): Promise<void> {
+    if (commitsError.value) {
+      const target = repository.value
+      if (target && selectedBranch.value) await loadCommits(target, selectedBranch.value, 'refresh')
+      return
+    }
+    if (fileError.value && requestedFilePath.value && treeReady.value) {
+      await openFile(requestedFilePath.value)
+      return
+    }
+    const target = repository.value
+    if (target && selectedCommit.value) await loadTree(target, selectedCommit.value, currentPath.value)
   }
 
   function hasTreeEntry(path: string, kind: 'directory' | 'file'): boolean {
@@ -439,7 +526,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     const target = repository.value
     const commit = selectedCommit.value
     const project = options.projectId.value
-    if (!target || !commit || !project || destroyed || !options.active.value || treeCacheCommit !== commit
+    if (!target || !commit || !project || destroyed || !options.active.value || !treeReady.value || treeCacheCommit !== commit
       || (path && !hasTreeEntry(path, 'directory')) || Object.hasOwn(treeByPath.value, path) || sidebarRequests.has(path)) return
     const generation = sidebarGeneration
     const controller = new AbortController()
@@ -465,19 +552,19 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
   }
 
   async function searchTree(query: string, page: number, signal: AbortSignal) {
-    const target = repository.value, commit = selectedCommit.value, project = options.projectId.value
-    if (!target || !commit || !project || destroyed || !options.active.value) throw new Error('Search scope unavailable')
+    const target = repository.value, commit = selectedCommit.value, project = options.projectId.value, branch = selectedBranch.value
+    if (!target || !commit || !project || destroyed || !options.active.value || !treeReady.value) throw new Error('Search scope unavailable')
     const result = parseCodeTreeSearch(await apiCall<unknown>(client => client.get(
       trainingEndpoints.code.tree(target.id, project, { commit, q: query, page }), { signal }
     ), { silent:true }))
-    if (signal.aborted || destroyed || project !== options.projectId.value || target.id !== selectedRepositoryId.value || commit !== selectedCommit.value || result.commit !== commit || result.query !== query || result.page !== page) throw new Error('Search scope changed')
+    if (signal.aborted || destroyed || project !== options.projectId.value || target.id !== selectedRepositoryId.value || commit !== selectedCommit.value || branch !== selectedBranch.value || !options.active.value || result.commit !== commit || result.query !== query || result.page !== page) throw new Error('Search scope changed')
     return result
   }
 
   async function openSearchEntry(entry: CodeTreeEntry): Promise<boolean> {
-    const target = repository.value, commit = selectedCommit.value, project = options.projectId.value
-    if (!target || !commit || !project) return false
-    const current = () => !destroyed && options.active.value && project === options.projectId.value && target.id === selectedRepositoryId.value && commit === selectedCommit.value
+    const target = repository.value, commit = selectedCommit.value, project = options.projectId.value, branch = selectedBranch.value
+    if (!target || !commit || !project || !treeReady.value) return false
+    const current = () => !destroyed && options.active.value && project === options.projectId.value && target.id === selectedRepositoryId.value && commit === selectedCommit.value && branch === selectedBranch.value
     const parts = entry.path.split('/')
     for (let index = 1; index < parts.length; index++) {
       const directory = parts.slice(0,index).join('/')
@@ -486,14 +573,14 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
       if (!current() || !Object.hasOwn(treeByPath.value,directory)) return false
     }
     if (!current() || !hasTreeEntry(entry.path,entry.kind)) return false
-    if (entry.kind === 'directory') { await openDirectory(entry.path); return current() && currentPath.value === entry.path }
+    if (entry.kind === 'directory') { await openDirectory(entry.path); return current() && treeReady.value && currentPath.value === entry.path }
     await openFile(entry.path)
     return current() && file.value?.path === entry.path
   }
 
   async function openDirectory(path: string): Promise<void> {
     const target = repository.value
-    if (!target || !selectedCommit.value) return
+    if (!target || !selectedCommit.value || !treeReady.value) return
     if (path && !hasTreeEntry(path, 'directory')) {
       const parent = currentPath.value.split('/').slice(0, -1).join('/')
       if (path !== parent) return
@@ -503,11 +590,12 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
 
   async function openFile(path: string): Promise<void> {
     const target = repository.value
-    const commit = selectedCommit.value
-    if (!target || !commit || !hasTreeEntry(path, 'file')) return
+    const commit = selectedCommit.value, branch = selectedBranch.value, project = options.projectId.value
+    if (!target || !commit || !treeReady.value || !hasTreeEntry(path, 'file')) return
     const parent = path.split('/').slice(0, -1).join('/')
     if (parent !== currentPath.value) await loadTree(target, commit, parent)
-    if (selectedCommit.value !== commit || target.id !== selectedRepositoryId.value || currentPath.value !== parent
+    if (!treeReady.value || !options.active.value || selectedBranch.value !== branch || options.projectId.value !== project
+      || selectedCommit.value !== commit || target.id !== selectedRepositoryId.value || currentPath.value !== parent
       || !entries.value.some(item => item.path === path && item.kind === 'file')) return
     await loadFile(target, commit, path)
   }
@@ -536,6 +624,7 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     fileSerial += 1
     fileAbort?.abort()
     file.value = null
+    requestedFilePath.value = ''
     fileError.value = ''
     fileLoading.value = false
   }
@@ -587,6 +676,11 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     branchesLoading,
     commitsLoading,
     treeLoading,
+    treeReady,
+    browsingLoading,
+    emptyRepository,
+    emptyBranch,
+    historicalSelection,
     fileLoading,
     branchesError,
     commitsError,
@@ -610,6 +704,8 @@ export function useCodeWorkspace(options: CodeWorkspaceOptions) {
     selectBranch,
     selectCommit,
     resetToLatestCommit,
+    refreshHead,
+    retryTree,
     openDirectory,
     openFile,
     closeFile,

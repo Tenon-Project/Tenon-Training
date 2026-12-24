@@ -29,6 +29,9 @@ async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unk
     if (url.endsWith('/experiments/experiment-1')) data = { id: 'experiment-1', project_id: 'project-1' }
     else if (url.endsWith('/projects/project-1')) data = { id: 'project-1', name: '训练项目' }
     else if (url.endsWith('/code-snapshots')) data = { list: [{ id: 'snapshot-1', source_kind: 'upload', content_hash: 'aa', status: 'ready' }] }
+    else if (url.includes('/code-repositories') && url.includes('/branches')) data = { list: [{ name: 'main' }] }
+    else if (url.includes('/code-repositories') && url.includes('/commits')) data = { list: [{ sha: 'a'.repeat(40), subject: 'Current commit' }] }
+    else if (url.includes('/code-repositories')) data = { list: [{ id: 'repo-1', managed: true, can_browse_refs: true, default_branch: 'main', url: 'ssh://git@example.com/repo' }] }
     else if (url.endsWith('/env-presets')) data = { list: [{ id: 'preset-1', name: 'PyTorch' }, { id: 'preset-2', name: 'CPU' }] }
     else if (url.endsWith('/env-presets/preset-1/versions')) data = firstVersions ? await firstVersions : { list: [{ id: 'version-1', version: 1 }] }
     else if (url.endsWith('/env-presets/preset-2/versions')) data = { list: [{ id: 'version-2', version: 2 }] }
@@ -104,13 +107,34 @@ describe('TrainingJobSubmit submission intent', () => {
     wrapper.unmount()
   })
 
-  it('submits an explicitly selected immutable uploaded code snapshot', async () => {
+  it('never offers an uploaded snapshot as a selectable new-task code source', async () => {
     const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
     const wrapper = await setup(post)
-    await wrapper.get('select[name="code_version"]').setValue('legacy:snapshot-1')
+    expect(wrapper.get('select[name="code_version"]').findAll('option').map(option => option.element.value)).toEqual(['', 'git:repo-1'])
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(post.mock.calls[0][1].code_snapshot_id).toBe('snapshot-1')
+    expect(post.mock.calls[0][1]).not.toHaveProperty('code_snapshot_id')
+    wrapper.unmount()
+  })
+
+  it('pins a selected Git commit and retries internal preparation with the same intent', async () => {
+    vi.useFakeTimers()
+    const post = vi.fn()
+      .mockRejectedValueOnce({ response: { status: 409, data: { code: 'training.code.preparing' } } })
+      .mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
+    const wrapper = await setup(post)
+    await wrapper.get('select[name="code_version"]').setValue('git:repo-1')
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1500)
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(2)
+    const first = post.mock.calls[0][1], second = post.mock.calls[1][1]
+    expect(first.code_git_ref).toEqual({ repository_id: 'repo-1', commit_sha: 'a'.repeat(40) })
+    expect(first).not.toHaveProperty('code_snapshot_id')
+    expect(second).toEqual(first)
     wrapper.unmount()
   })
 
@@ -124,7 +148,7 @@ describe('TrainingJobSubmit submission intent', () => {
     expect(post).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('连接中断')
     expect(post.mock.calls[0][1].idempotency_key).toBe(post.mock.calls[1][1].idempotency_key)
-    await wrapper.get('input[aria-label="入口命令"]').setValue('other.py')
+    await wrapper.get('textarea[aria-label="入口命令"]').setValue('other.py')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(post.mock.calls[2][1].idempotency_key).not.toBe(post.mock.calls[0][1].idempotency_key)
@@ -160,7 +184,7 @@ describe('TrainingJobSubmit submission intent', () => {
     const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
     const wrapper = await setup(post)
     // 清空入口命令，验证未满足条件时的可见阻塞说明与禁用按钮
-    await wrapper.get('input[aria-label="入口命令"]').setValue('')
+    await wrapper.get('textarea[aria-label="入口命令"]').setValue('')
     await flushPromises()
 
     const submitBtn = wrapper.get('button.training-job-submit__actions-submit')
@@ -180,7 +204,7 @@ describe('TrainingJobSubmit submission intent', () => {
     const post = vi.fn().mockRejectedValue(new Error('后端配额不足'))
     const wrapper = await setup(post)
     const nameInput = wrapper.get('input[aria-label="任务名称（可选）"]')
-    const entryInput = wrapper.get('input[aria-label="入口命令"]')
+    const entryInput = wrapper.get('textarea[aria-label="入口命令"]')
     await nameInput.setValue('exp-run-preserve')
     await entryInput.setValue('train_custom.py --epochs 3')
     await flushPromises()

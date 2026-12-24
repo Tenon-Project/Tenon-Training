@@ -20,7 +20,7 @@
           </v-btn>
         </template>
         <template v-else>
-          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :disabled="lines.length === 0" @click="exportLogs">
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :disabled="exportLines.length === 0" @click="exportLogs">
             {{ t('training_core.log.export', '导出日志') }}
           </v-btn>
           <v-btn
@@ -44,9 +44,11 @@
       <template v-if="!accessError" #append><v-btn color="default" rounded="lg" size="small" variant="text" :loading="retrying" :disabled="retrying" @click="retry">{{ t('training_core.common.actions.retry') }}</v-btn></template>
     </v-alert>
     <v-alert v-if="copyState === 'failed'" type="warning" variant="tonal" density="compact" class="ma-2">{{ t('training_core.log.errors.copyFailed') }}</v-alert>
-    <p v-if="truncated && !compact" class="text-caption text-medium-emphasis ma-3">{{ t('training_core.log.windowNotice', { count: visibleLines.length }) }}</p>
-    <pre v-if="visibleLines.length" ref="logBox" class="training-log-tail__content" :class="{ 'training-log-tail__content--paused': paused }" @scroll.passive="onLogScroll"><template v-for="(record, index) in visibleRecords" :key="index"><template v-if="index > 0">{{ '\n' }}</template><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></template></pre>
-    <div v-if="visibleLines.length === 0 && !accessError && !historyFailed && !streamFailed && (cleared || (!loading && status !== 'connecting'))" class="training-log-tail__empty" role="status">
+    <div v-if="hasOlder && !compact && !paused && !scrollable" class="d-flex justify-center">
+      <v-btn variant="text" size="small" :loading="olderLoading" :disabled="olderLoading" @click="requestOlder">{{ t('training_core.log.loadOlder', '加载更早日志') }}</v-btn>
+    </div>
+    <pre v-if="visibleLines.length" ref="logBox" class="training-log-tail__content" :class="{ 'training-log-tail__content--paused': paused }" tabindex="0" @scroll.passive="onLogScroll" @wheel.passive="onLogWheel" @touchstart.passive="onLogTouchStart" @touchmove.passive="onLogTouchMove" @keydown="onLogKeydown"><template v-for="(record, index) in visibleRecords" :key="record.key ?? index"><template v-if="index > 0">{{ '\n' }}</template><span :data-log-line-key="record.key"><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></span></template></pre>
+    <div v-if="visibleLines.length === 0 && !accessError && !historyFailed && !streamFailed && (cleared || (!loading && status !== 'connecting')) && (!finished || currentRecords.length === 0)" class="training-log-tail__empty" role="status">
       <v-icon icon="mdi-console-line" size="28" />
       <span>
         {{ cleared ? t('training_core.log.clearedWindow') : finished ? t('training_core.log.emptyFinished') : t('training_core.log.waiting') }}
@@ -66,19 +68,27 @@ import { formatPreparationLog } from '../composables/preparationLogLocale.ts'
 const props = withDefaults(defineProps<{ jobId: string; compact?: boolean; finished?: boolean }>(), { compact: false, finished: false })
 const { t } = useTrainingI18n()
 const route = useRoute(), router = useRouter()
-const { lines, records, loading, historyFailed, status, accessError, truncated, cleared, retry, clear } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
+const { records, loading, historyFailed, status, accessError, hasOlder, olderLoading, olderFailed, cleared, retry, clear, loadOlder } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
 const following = ref(true)
+const scrollable = ref(false)
+let scrollEpoch = 0
+let touchStartY: number | null = null
 const paused = ref(false), frozenLines = ref<JobLogLine[]>([])
 const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
 const logBox = ref<HTMLPreElement | null>(null)
 let copyGeneration = 0
 let logResizeObserver: ResizeObserver | null = null
+const currentRecords = computed(() => accessError.value ? [] : paused.value ? frozenLines.value : records.value)
 const visibleRecords = computed<JobLogLine[]>(() => {
-  if (accessError.value) return []
-  const current = paused.value ? frozenLines.value : records.value
-  const visible = props.compact ? current.slice(-100) : current
-  return visible.map(record => record.preparation ? { text: formatPreparationLog(record.text, t), preparation: true } : record)
+  const visible = currentRecords.value.flatMap(record => {
+    if (!record.preparation) return [record]
+    const text = formatPreparationLog(record.text, t, 'primary')
+    return text === null ? [] : [{ ...record, text }]
+  })
+  return props.compact ? visible.slice(-100) : visible
 })
+const exportLines = computed(() => currentRecords.value.map(record =>
+  record.preparation ? formatPreparationLog(record.text, t) : record.text))
 const visibleLines = computed(() => visibleRecords.value.map(record => record.text))
 const retrying = computed(() => loading.value || status.value === 'connecting')
 const streamFailed = computed(() => status.value === 'failed' || status.value === 'reconnecting')
@@ -88,22 +98,66 @@ const errorText = computed(() => accessError.value
 watch(paused, value => { if (value) frozenLines.value = [...records.value] })
 watch(() => props.jobId, () => { paused.value = false; following.value = true; frozenLines.value = []; copyState.value = 'idle' }, { flush: 'sync' })
 watch(accessError, value => { if (value) { paused.value = false; following.value = true; frozenLines.value = []; copyState.value = 'idle' } }, { flush: 'sync' })
+function updateScrollable(): void {
+  const box = logBox.value
+  scrollable.value = Boolean(box && box.scrollHeight > box.clientHeight + 2)
+}
+function requestOlder(): void {
+  if (props.compact || paused.value || olderLoading.value || !hasOlder.value) return
+  following.value = false
+  void loadOlder()
+}
 function onLogScroll(): void {
   const box = logBox.value
   if (!box || paused.value) return
+  scrollEpoch++
+  updateScrollable()
   following.value = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
+  if (scrollable.value && box.scrollTop <= 32 && !following.value && !olderFailed.value) requestOlder()
+}
+function requestAtTop(): void {
+  if (logBox.value && logBox.value.scrollTop <= 32 && !olderFailed.value) requestOlder()
+}
+function onLogWheel(event: WheelEvent): void { if (event.deltaY < 0) requestAtTop() }
+function onLogTouchStart(event: TouchEvent): void { touchStartY = event.touches.length === 1 ? event.touches[0]!.clientY : null }
+function onLogTouchMove(event: TouchEvent): void {
+  if (touchStartY !== null && event.touches.length === 1 && event.touches[0]!.clientY - touchStartY > 8) {
+    touchStartY = event.touches[0]!.clientY
+    requestAtTop()
+  }
+}
+function onLogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') requestAtTop()
 }
 function togglePause(): void {
   paused.value = !paused.value
   if (!paused.value) { following.value = true; void nextTick(scrollToLatest) }
 }
 function scrollToLatest(): void { if (!paused.value && following.value && logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
-watch(visibleLines, () => { if (!paused.value) void nextTick(scrollToLatest) })
+watch(visibleRecords, () => {
+  const box = logBox.value
+  const epoch = scrollEpoch
+  const top = box?.getBoundingClientRect().top ?? 0
+  const anchor = box && !following.value && !paused.value
+    ? [...box.querySelectorAll<HTMLElement>('[data-log-line-key]')].find(line => line.getBoundingClientRect().bottom > top)
+    : undefined
+  const key = anchor?.dataset.logLineKey
+  const offset = anchor ? anchor.getBoundingClientRect().top - top : 0
+  void nextTick(() => {
+    updateScrollable()
+    if (paused.value) return
+    if (following.value) { scrollToLatest(); return }
+    if (!box || box !== logBox.value || epoch !== scrollEpoch || !key) return
+    const match = [...box.querySelectorAll<HTMLElement>('[data-log-line-key]')].find(line => line.dataset.logLineKey === key)
+    if (match) box.scrollTop += match.getBoundingClientRect().top - box.getBoundingClientRect().top - offset
+  })
+})
 watch(logBox, box => {
   logResizeObserver?.disconnect()
   logResizeObserver = null
+  updateScrollable()
   if (!box || typeof ResizeObserver === 'undefined') return
-  logResizeObserver = new ResizeObserver(() => { if (logBox.value === box) scrollToLatest() })
+  logResizeObserver = new ResizeObserver(() => { if (logBox.value === box) { updateScrollable(); scrollToLatest() } })
   logResizeObserver.observe(box)
 }, { flush: 'post' })
 onBeforeUnmount(() => { copyGeneration++; logResizeObserver?.disconnect() })
@@ -119,8 +173,8 @@ async function copyLogs(): Promise<void> {
 watch(visibleLines, () => { copyGeneration++; copyState.value = 'idle' }, { flush: 'sync' })
 function openFullLogs(): void { void router.push({ path: route.path, query: { ...route.query, tab: 'logs' }, hash: route.hash }) }
 function exportLogs(): void {
-  if (!visibleLines.value.length) return
-  const blob = new Blob([`${visibleLines.value.join('\n')}\n`], { type: 'text/plain;charset=utf-8' })
+  if (!exportLines.value.length) return
+  const blob = new Blob([`${exportLines.value.join('\n')}\n`], { type: 'text/plain;charset=utf-8' })
   const url = URL.createObjectURL(blob), link = document.createElement('a')
   link.href = url
   link.download = `training-job-${props.jobId.replace(/[^A-Za-z0-9._-]+/g, '-') || 'logs'}.log`
@@ -202,6 +256,7 @@ function exportLogs(): void {
   margin: 0;
   max-height: min(55dvh, 26rem);
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-width: thin;
   white-space: pre-wrap;
   word-break: break-all;

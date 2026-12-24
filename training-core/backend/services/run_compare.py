@@ -6,6 +6,7 @@ from dataclasses import asdict
 
 from ..dtos import ActorContext
 from ..exceptions import IDORError, ValidationError
+from ..repositories.run_presentation import format_run_name
 from .v3_run_comparison import (
     ParallelCoordinatesDTO,
     RunComparisonDTO,
@@ -188,7 +189,7 @@ def build_scatter_plot(
         "points": [
             {
                 "run_id": run["id"],
-                "run_name": run["name"],
+                "run_name": format_run_name(run),
                 "x": values_by_run[str(run["id"])].get(x[0]),
                 "y": values_by_run[str(run["id"])].get(y[0]),
                 "color": values_by_run[str(run["id"])].get(color[0]) if color else None,

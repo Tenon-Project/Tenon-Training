@@ -183,6 +183,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatDistinctRunDisplayName } from '../utils/runTracking.ts'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import ExperimentReportContent from './ExperimentReportContent.vue'
 import ReportGenerateDialog from './ReportGenerateDialog.vue'
@@ -253,7 +254,7 @@ const maxPointErrors = computed(() => (
 ))
 
 const runOptions = computed(() => availableRuns.value.map(run => ({
-  title: run.name,
+  title: formatDistinctRunDisplayName(run, availableRuns.value, t('training_core.runList.unnamed', '未命名记录')),
   value: run.id,
   subtitle: `${statusLabel(run.status)} · ${run.framework || '—'}`,
 })))

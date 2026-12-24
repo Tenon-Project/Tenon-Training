@@ -293,13 +293,31 @@ def artifact_to_response(row) -> dict:
 
 
 def checkpoint_to_response(row, artifact=None) -> dict:
+    step = int(row.step or 0)
+    display_step, step_source = (step, 'reported') if step > 0 else (None, 'unknown')
+    if artifact is not None:
+        metadata = _json_value(artifact.metadata_json, {})
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if metadata.get('checkpoint_step_reported') is True:
+            display_step, step_source = step, 'reported'
+        elif step == 0 and artifact.source == 'runner':
+            # Historical runner output rules did not report a structured step.
+            # Only recognize the exact checkpoint filename convention, not arbitrary paths.
+            logical_path = metadata.get('logical_path')
+            if isinstance(logical_path, str):
+                matched = re.fullmatch(r'(?:[^/]+/)*checkpoints/step_([1-9][0-9]{0,14})\.zip', logical_path)
+                if matched and not any(part in {'.', '..'} for part in logical_path.split('/')):
+                    display_step, step_source = int(matched.group(1)), 'filename'
     payload = {
         'id': _C.to_uuid_str(row.id),
         'artifact_id': _C.to_uuid_str(row.artifact_id),
         'project_id': _C.to_uuid_str(row.project_id),
         'experiment_id': _C.to_uuid_str(row.experiment_id),
         'job_id': _C.to_uuid_str(row.job_id),
-        'step': int(row.step or 0),
+        'step': step,
+        'display_step': display_step,
+        'step_source': step_source,
         'metric_name': row.metric_name or '',
         'metric_value': str(row.metric_value) if row.metric_value is not None else None,
         'is_latest': bool(row.is_latest),
@@ -570,6 +588,7 @@ def register_artifact(
     checkpoint_values = None
     if artifact_type == 'checkpoint' or checkpoint:
         checkpoint_values = _checkpoint_values(checkpoint or {})
+        metadata_payload['checkpoint_step_reported'] = checkpoint is not None and 'step' in checkpoint
     now = system_now()
     tensorboard_event = (
         _tensorboard_event_values(

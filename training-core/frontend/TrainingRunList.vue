@@ -95,7 +95,7 @@
       </p>
     </div>
     <div v-else class="training-run-list__workspace">
-      <section class="training-run-list__runs-card sm-list-table--page-frame" :aria-label="t('training_core.runList.aria.list', '实验记录列表')">
+      <section class="training-run-list__runs-card" :class="comparisonEnabled && selectedRunIds.length >= 2 ? 'training-run-list__runs-card--comparing' : 'sm-list-table--page-frame'" :aria-label="t('training_core.runList.aria.list', '实验记录列表')">
         <div class="training-run-list__runs-card-header">
           <strong>{{ t('training_core.runList.listCount', '共 {count} 条记录', { count: serverTotal }) }}</strong>
           <div class="training-run-list__list-actions">
@@ -141,8 +141,8 @@
                   <span class="text-primary" :title="runDisplayName(item)">{{ runDisplayName(item) }}</span>
                 </td>
                 <td>
-                  <v-chip size="x-small" :color="statusColor(item.status)" variant="tonal">
-                    <span class="training-run-list__status-dot" />{{ statusLabel(item.status) }}
+                  <v-chip size="x-small" :color="statusColor(item.status)" variant="tonal" class="training-run-list__status-chip">
+                    {{ statusLabel(item.status) }}
                   </v-chip>
                 </td>
                 <td class="training-run-list__lineage-cell" :title="experimentLabel(item)">
@@ -191,7 +191,7 @@
                 @click.stop
                 @change.stop="toggleSelection(item.id)"
               />
-              <span class="text-primary text-truncate">{{ runDisplayName(item) }}</span>
+              <span class="text-primary text-truncate" :title="runDisplayName(item)">{{ runDisplayName(item) }}</span>
               <v-chip size="small" :color="statusColor(item.status)" variant="tonal">{{ statusLabel(item.status) }}</v-chip>
             </div>
             <div class="training-run-list__mobile-context text-caption text-medium-emphasis">
@@ -242,7 +242,7 @@
         </footer>
       </section>
 
-      <section v-if="comparisonEnabled" class="training-run-list__comparison-card">
+      <section v-if="comparisonEnabled && selectedRunIds.length >= 2" class="training-run-list__comparison-card">
         <RunComparisonPanel
           :result="comparisonResult"
           :selected-runs="selectedRuns"
@@ -285,6 +285,7 @@ import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingDetailSelection } from './composables/useTrainingDetailSelection.ts'
 import { sameUuid } from './utils/uuid.ts'
 import {
+  formatDistinctRunDisplayName,
   parseRunComparisonResponse,
   parseTrackingRunSearchPage,
   type RunComparisonResponse,
@@ -553,7 +554,7 @@ function closeDetailDrawer(): void {
 }
 
 function runDisplayName(item: TrackingRunListItem): string {
-  return item.name.trim() || t('training_core.runList.unnamed', '未命名 Run')
+  return formatDistinctRunDisplayName(item, items.value, t('training_core.runList.unnamed', '未命名 Run'))
 }
 
 function experimentLabel(item: TrackingRunListItem): string {
@@ -711,6 +712,7 @@ onMounted(() => { void load() })
 }
 
 .training-run-list__comparison-card { min-width: 0; overflow: hidden; }
+.training-run-list__runs-card--comparing .sm-page-table__body { max-height: min(45vh, 480px); overflow: auto; }
 .training-run-list__runs-card-header { justify-content: space-between; padding: 0.85rem 1.1rem; border-bottom: 1px solid rgb(var(--v-theme-outline-variant)); }
 .training-run-list__list-actions { display: flex; align-items: center; gap: 0.35rem; }
 .training-run-list__table-wrap { overflow-x: auto; }
@@ -756,7 +758,7 @@ onMounted(() => { void load() })
 .training-run-list__mobile-tags { display: flex; flex-wrap: wrap; gap: 0.25rem; min-width: 0; }
 .training-run-list__tags :deep(.v-chip) { max-width: 100%; overflow: hidden; }
 .training-run-list__tags :deep(.v-chip__content) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.training-run-list__status-dot { display: inline-block; width: 0.42rem; height: 0.42rem; margin-right: 0.3rem; border-radius: 999px; background: currentColor; }
+.training-run-list__status-chip { white-space: nowrap; max-width: 100%; }
 .training-run-list__pagination { justify-content: space-between; flex-wrap: wrap; padding: 0.8rem 1.1rem; }
 .training-run-list__pagination-controls { display: flex; min-width: 0; align-items: center; justify-content: flex-end; gap: 0.55rem; }
 .training-run-list__page-size { flex: 0 0 112px; min-width: 0; }
@@ -798,17 +800,6 @@ input[type='checkbox'] { width: 1.1rem; height: 1.1rem; accent-color: rgb(var(--
   background: rgb(var(--v-theme-surface));
   color: rgb(var(--v-theme-on-surface));
   border-left: 1px solid rgb(var(--v-theme-outline-variant));
-}
-
-@container (min-width: 1280px) {
-  .training-run-list__workspace {
-    grid-template-columns: minmax(500px, 0.88fr) minmax(520px, 1.12fr);
-  }
-
-  .training-run-list__comparison-card {
-    position: sticky;
-    top: 16px;
-  }
 }
 
 @container (max-width: 767px) {

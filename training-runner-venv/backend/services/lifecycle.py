@@ -283,6 +283,35 @@ def _startup_failure_label(exc: Exception) -> str:
     return "generic"
 
 
+def _prepare_failure_label(exc: Exception) -> str:
+    """Return a known diagnostic category without including command arguments."""
+    detail = str(exc).lower()
+    known = (
+        ("package install failed:", "package_install"),
+        ("environment create failed:", "venv_create"),
+        ("environment python version verification failed:", "venv_verify"),
+        ("requirements must not reference direct urls or local paths", "requirements_direct"),
+        ("requirements must contain only pep508", "requirements_invalid"),
+        ("requirements file exceeds bounded installer input", "requirements_invalid"),
+        ("requirements artifact is not verified", "requirements_invalid"),
+        ("wheel metadata", "wheel_metadata"),
+        ("wheel dependency", "wheel_metadata"),
+        ("wheel is not verified", "wheel_unverified"),
+        ("offline installer requires verified wheels", "wheel_unverified"),
+        ("offline install requires wheel directories", "wheel_unverified"),
+        ("wheelhouse archive contains no wheel files", "wheel_unverified"),
+        ("pep508 validator unavailable", "installer_unavailable"),
+        ("installer output delivery failed", "installer_output"),
+        ("installer output exceeded bounded sequence range", "installer_output"),
+    )
+    for marker, category in known:
+        if marker in detail:
+            return category
+    if "quota" in detail or "配额" in detail:
+        return "quota"
+    return "generic"
+
+
 def _preparation_log(deps, job_id, handle_id, stream, offset, text) -> None:
     if deps.publish_preparation_log is not None:
         try:
@@ -380,7 +409,7 @@ def do_prepare(
         # never advertise compensation or replay another preparation automatically.
         _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
         raise
-    except Exception:
+    except Exception as prepare_exc:
         try:
             check_cancel(force=True)
             _cleanup_bound_attempt(deps, actor=state["actor_context"], job_id=str(job.job_id),
@@ -390,7 +419,7 @@ def do_prepare(
             raise
         if dispatch_id:
             _preparation_log(deps, str(job.job_id), handle_id, "stderr", 90000000,
-                             _prep_record(stage="prepare_failed"))
+                             _prep_record(stage="prepare_failed", reason=_prepare_failure_label(prepare_exc)))
             _drop_progress_binding(handle_id, "prepare")
         # A4 修复：prepare 失败时清理 prep state，避免孤儿状态残留（TTL 1h）。
         if dispatch_id:

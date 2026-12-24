@@ -205,6 +205,45 @@ def test_v3_launch_defers_running_event_until_scheduler_commit(in_memory_cache):
     assert rec["published"] == []
 
 
+@pytest.mark.parametrize("has_code", [False, True])
+@pytest.mark.parametrize("create_ok", [False, True])
+def test_formal_docker_preparation_logs_only_confirmed_rpc_results(in_memory_cache, has_code, create_ok):
+    import json
+    from backend.services.lifecycle import DockerDispatchUncertainError, do_launch, do_prepare
+
+    dispatch_id = "d" * 64
+    handle = "dispatch-" + dispatch_id
+    events = []
+    deps, _ = _make_deps(
+        dispatch_responses=[
+            {"request_id": "req-create", "status": "dispatched"},
+            {"request_id": "req-start", "status": "dispatched"},
+        ],
+        result_responses={
+            "req-create": [{"status": "completed", "result": {"container_id": "c-v3"}}]
+                if create_ok else [{"status": "failed", "error": "private-url-secret"}],
+            "req-start": [{"status": "completed", "result": {"ok": True}}],
+        },
+    )
+    deps.publish_preparation_log = lambda *args: events.append(args)
+    code = {"snapshot_id": "snapshot-1", "content_hash": "a" * 64, "archive_format": "zip",
+            "presigned_url": "https://objects.invalid/code.zip?secret=private-url-secret"} if has_code else {}
+    prep = do_prepare(make_job_spec(code_repo_ref=code), make_allocation(), deps,
+        handle_id=handle, dispatch_id=dispatch_id, request_digest="e" * 64)
+    if create_ok:
+        assert do_launch(prep.handle_id, deps, exec_handle_id=handle).container_id == "c-v3"
+    else:
+        with pytest.raises(DockerDispatchUncertainError):
+            do_launch(prep.handle_id, deps, exec_handle_id=handle)
+    stages = [json.loads(event[-1].split(" ", 1)[1])["stage"] for event in events]
+    assert stages[0] == ("docker_code_requested" if has_code else "docker_container_requested")
+    assert stages[1] == (("docker_code_ready" if has_code else "docker_container_ready")
+                         if create_ok else "docker_prepare_unconfirmed")
+    assert events[1][2] == ("stdout" if create_ok else "stderr")
+    assert all(event[1] == handle for event in events)
+    assert "private-url-secret" not in str(events)
+
+
 def test_v1_launch_keeps_active_registry_failure_observable(
     in_memory_cache,
     monkeypatch,

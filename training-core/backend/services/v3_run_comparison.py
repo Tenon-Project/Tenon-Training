@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 
 from ._v3_actor import require_actor_user_id
 from ..repositories.project_access import ProjectAccessRepository
+from ..repositories.run_presentation import format_run_name
 from ..repositories.run_comparison_reads import RunComparisonReadRepository
 from ..repositories.tracking_run_reads import TrackingRunReadRecord, TrackingRunReadRepository
 from ..uuid_identifiers import canonical_uuid_text
@@ -92,6 +93,9 @@ class RunSummaryDTO:
     source: str
     started_at: str | None
     ended_at: str | None
+    display_name: str = ""
+    job_name: str = ""
+    attempt_no: int | None = None
 
     @classmethod
     def from_record(cls, record: TrackingRunReadRecord) -> "RunSummaryDTO":
@@ -103,6 +107,9 @@ class RunSummaryDTO:
             source=record.source,
             started_at=record.started_at,
             ended_at=record.ended_at,
+            display_name=record.display_name,
+            job_name=record.job_name,
+            attempt_no=record.attempt_no,
         )
 
 
@@ -458,7 +465,7 @@ class RunVisualizationV3Service:
                     else:
                         selected = max(samples)
                 values.append((f"metric.{name}", str(selected) if selected is not None else None))
-            points.append(VisualizationPointDTO(run.id, run.name, tuple(values)))
+            points.append(VisualizationPointDTO(run.id, format_run_name(asdict(run)), tuple(values)))
         return ParallelCoordinatesDTO(
             runs=tuple(RunSummaryDTO.from_record(run) for run in runs),
             dimensions=dimensions,

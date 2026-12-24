@@ -124,7 +124,7 @@
           {{ formatTime(item.submitted_at_ts) }}
         </template>
         <template #[`item.priority`]="{ item }">
-          <span class="training-queue-view__priority">{{ item.priority ?? emptyText }}</span>
+          <span class="training-queue-view__priority">{{ formatJobPriority(item.priority, t, emptyText) }}</span>
         </template>
         <template #[`item.actions`]="{ item }">
           <div class="training-queue-view__row-actions">
@@ -234,7 +234,7 @@
             </div>
             <div class="d-flex align-center ga-2">
               <v-chip size="small" :color="stateColor(displayPhase(item))" variant="tonal">{{ stateLabel(displayPhase(item)) }}</v-chip>
-              <span v-if="item.priority !== null && item.priority !== undefined" class="training-queue-view__priority-badge">P{{ item.priority }}</span>
+              <span v-if="item.priority !== null && item.priority !== undefined" class="training-queue-view__priority-badge">{{ formatJobPriority(item.priority, t, emptyText) }}</span>
               <v-icon :icon="selectedEntry !== null && sameQueueEntry(selectedEntry, item) ? 'mdi-chevron-up' : 'mdi-chevron-down'" aria-hidden="true" />
             </div>
           </v-card-title>
@@ -324,7 +324,7 @@
       <div v-if="selectedEntry" class="training-queue-view__detail-body">
         <div class="training-queue-view__detail-status">
           <v-chip size="small" :color="stateColor(displayPhase(selectedEntry))" variant="tonal" :prepend-icon="stateIcon(displayPhase(selectedEntry))">{{ stateLabel(displayPhase(selectedEntry)) }}</v-chip>
-          <span v-if="selectedEntry.priority !== null && selectedEntry.priority !== undefined" class="training-queue-view__priority-badge">P{{ selectedEntry.priority }}</span>
+          <span v-if="selectedEntry.priority !== null && selectedEntry.priority !== undefined" class="training-queue-view__priority-badge">{{ formatJobPriority(selectedEntry.priority, t, emptyText) }}</span>
         </div>
 
         <v-progress-linear v-if="detailLoading" indeterminate color="primary" class="mb-4" />
@@ -459,6 +459,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
+import { formatJobPriority } from './utils/jobPriority.ts'
 
 type QueueStateKey = 'waiting' | 'allocating' | 'ready' | 'dispatched'
 type PriorityFilter = 'all' | 'positive' | 'zero' | 'negative'

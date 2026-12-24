@@ -5,7 +5,7 @@ const MAX_JOB_LOG_CHUNKS = 5000
 const MAX_LINE_STYLES = 256
 const MAX_WINDOW_STYLES = 10000
 type LogStream = 'stdout' | 'stderr'
-export interface JobLogLine { text: string; preparation: boolean; spans?: LogSpan[] }
+export interface JobLogLine { key?: string; text: string; preparation: boolean; spans?: LogSpan[] }
 type Range = { start: number; end: number; style: LogStyle; key: string }
 
 class Line {
@@ -95,9 +95,32 @@ export class JobLogBuffer {
   private offsets: number[] = []
   private characters = 0
   private discardedThrough = -1
+  private clearedThrough = -1
+  private maxCharacters = MAX_JOB_LOG_CHARACTERS
+  private maxChunks = MAX_JOB_LOG_CHUNKS
+  private maxLines = MAX_JOB_LOG_LINES
   private latestOffset = -1
   private limited = false
   private terminalStates: Record<LogStream, TerminalState> = { stdout: initialTerminalState(), stderr: initialTerminalState() }
+
+  get firstSequence(): number | null { return this.offsets[0] ?? null }
+  get lastSequence(): number | null { return this.offsets.at(-1) ?? null }
+
+  /** Expand only for explicitly requested history; normal live log bursts remain a bounded tail. */
+  retainHistoryPage(chunks: readonly { text: string; offset: number }[]): void {
+    const missing = chunks.filter(chunk => chunk.offset > this.clearedThrough && !this.chunks.has(chunk.offset))
+    if (!missing.length) return
+    if (missing.some(chunk => chunk.offset <= this.discardedThrough)) {
+      this.discardedThrough = this.clearedThrough
+      this.terminalStates = { stdout: initialTerminalState(), stderr: initialTerminalState() }
+    }
+    this.maxCharacters += missing.reduce((count, chunk) => count + chunk.text.length, 0)
+    this.maxChunks += missing.length
+    for (const { text } of missing) {
+      this.maxLines++
+      for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) this.maxLines++
+    }
+  }
 
   append(text: string, offset: number, stream: LogStream = 'stdout', preparation = false): boolean {
     if (!text || offset <= this.discardedThrough || this.chunks.has(offset)) return false
@@ -111,11 +134,11 @@ export class JobLogBuffer {
       else high = middle
     }
     this.offsets.splice(low, 0, offset)
-    while (this.characters > MAX_JOB_LOG_CHARACTERS || this.offsets.length > MAX_JOB_LOG_CHUNKS) {
+    while (this.characters > this.maxCharacters || this.offsets.length > this.maxChunks) {
       const oldest = this.offsets[0]!
       const chunk = this.chunks.get(oldest)!
       if (this.offsets.length === 1) {
-        let cut = chunk.text.length - MAX_JOB_LOG_CHARACTERS
+        let cut = chunk.text.length - this.maxCharacters
         const first = chunk.text.charCodeAt(cut)
         if (first >= 0xdc00 && first <= 0xdfff) cut++
         if (!chunk.preparation) parseTerminal(chunk.text.slice(0, cut), this.terminalStates[chunk.stream])
@@ -143,35 +166,38 @@ export class JobLogBuffer {
   snapshotWithSource(): { lines: string[]; records: JobLogLine[]; truncated: boolean } {
     const states = { stdout: cloneTerminalState(this.terminalStates.stdout), stderr: cloneTerminalState(this.terminalStates.stderr) }
     const records: JobLogLine[] = []
-    let line = new Line(), styles = 0, count = 0, styleHead = 0
+    let line = new Line(), lineKey = '', styles = 0, count = 0, styleHead = 0
     const finish = () => {
-      const record = line.record(true)
-      const slot = count % MAX_JOB_LOG_LINES
+      const record = { ...line.record(true), key: lineKey }
+      const slot = count % this.maxLines
       styles -= records[slot]?.spans?.length ?? 0
       records[slot] = record
       styles += record.spans?.length ?? 0
       count++
-      styleHead = Math.max(styleHead, count - MAX_JOB_LOG_LINES)
+      styleHead = Math.max(styleHead, count - this.maxLines)
       while (styles > MAX_WINDOW_STYLES && styleHead < count) {
-        const old = records[styleHead++ % MAX_JOB_LOG_LINES]!
+        const old = records[styleHead++ % this.maxLines]!
         styles -= old.spans?.length ?? 0
         delete old.spans
       }
       line = new Line()
+      lineKey = ''
     }
     for (const offset of this.offsets) {
       const chunk = this.chunks.get(offset)!
+      let lineIndex = 0
       parseTerminal(chunk.text, chunk.preparation ? initialTerminalState() : states[chunk.stream], token => {
         // Trusted preparation stages are literal display text and never emit
         // terminal styling or overwrite a previous process log with CR / EL.
         if (chunk.preparation && (token.kind === 'erase' || token.kind === 'cr')) return
-        if (line.consume(token, chunk.preparation)) finish()
+        if (!lineKey) lineKey = `${offset}:${lineIndex}`
+        if (line.consume(token, chunk.preparation)) { finish(); lineIndex++ }
       })
     }
     if (line.text.length) finish()
-    const start = count > MAX_JOB_LOG_LINES ? count % MAX_JOB_LOG_LINES : 0
+    const start = count > this.maxLines ? count % this.maxLines : 0
     const visible = start ? records.slice(start).concat(records.slice(0, start)) : records
-    return { lines: visible.map(record => record.text), records: visible, truncated: this.limited || count > MAX_JOB_LOG_LINES }
+    return { lines: visible.map(record => record.text), records: visible, truncated: this.limited || count > this.maxLines }
   }
 
   clear(): void {
@@ -183,6 +209,10 @@ export class JobLogBuffer {
     this.offsets = []
     this.characters = 0
     this.discardedThrough = this.latestOffset
+    this.clearedThrough = this.latestOffset
+    this.maxCharacters = MAX_JOB_LOG_CHARACTERS
+    this.maxChunks = MAX_JOB_LOG_CHUNKS
+    this.maxLines = MAX_JOB_LOG_LINES
     this.limited = false
   }
 
@@ -191,5 +221,6 @@ export class JobLogBuffer {
     this.terminalStates = { stdout: initialTerminalState(), stderr: initialTerminalState() }
     this.latestOffset = -1
     this.discardedThrough = -1
+    this.clearedThrough = -1
   }
 }

@@ -72,6 +72,27 @@ def _command_payload(shell: str) -> dict:
     return json.loads(raw)["payload"]
 
 
+@pytest.mark.parametrize(("detail", "category"), [
+    ("RuntimeError: package install failed: 1; stderr_tail: fixture", "package_install"),
+    ("environment create failed: 1", "venv_create"),
+    ("environment Python version verification failed: 1", "venv_verify"),
+    ("requirements must not reference direct URLs or local paths", "requirements_direct"),
+    ("requirements artifact is not verified inside workload", "requirements_invalid"),
+    ("wheel metadata missing, ambiguous or oversized", "wheel_metadata"),
+    ("offline installer requires verified wheels", "wheel_unverified"),
+    ("PEP508 validator unavailable", "installer_unavailable"),
+    ("installer output delivery failed", "installer_output"),
+    ("unexpected failure", "generic"),
+])
+def test_prepare_failure_log_contains_only_known_diagnostic_category(detail, category):
+    from backend.services.lifecycle import _prepare_failure_label, _prep_record
+
+    sensitive = "https://objects.invalid/private?token=secret-value"
+    result = _prep_record(stage="prepare_failed", reason=_prepare_failure_label(RuntimeError(f"{detail}: {sensitive}")))
+    assert result == '[TENON_PREP_V1] ' + json.dumps({"stage": "prepare_failed", "reason": category}, separators=(",", ":"))
+    assert sensitive not in result
+
+
 def test_prepare_saves_prep_state_and_dispatches(in_memory_cache):
     from backend.services import state_cache
     from backend.services.lifecycle import do_prepare

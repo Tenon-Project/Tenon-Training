@@ -93,3 +93,22 @@ describe('任务日志尾部窗口', () => {
     expect(buffer.snapshot()).toEqual(view)
   })
 })
+
+describe('显式请求的历史页缓冲', () => {
+  it('向上加载不会被自动尾窗立即截断，已存在行key稳定，清除后不复活', () => {
+    const buffer = new JobLogBuffer()
+    buffer.append('latest\n', 20)
+    const key = buffer.snapshotWithSource().records[0]!.key
+    const text = Array.from({ length: MAX_JOB_LOG_LINES + 1 }, (_, i) => `old-${i}\n`).join('')
+    buffer.retainHistoryPage([{ text, offset: 10 }])
+    buffer.append(text, 10)
+    const view = buffer.snapshotWithSource()
+    expect(view.lines[0]).toBe('old-0')
+    expect(view.lines.at(-1)).toBe('latest')
+    expect(view.records.at(-1)!.key).toBe(key)
+    buffer.clear()
+    buffer.retainHistoryPage([{ text, offset: 10 }])
+    expect(buffer.append(text, 10)).toBe(false)
+    expect(buffer.snapshot().lines).toEqual([])
+  })
+})

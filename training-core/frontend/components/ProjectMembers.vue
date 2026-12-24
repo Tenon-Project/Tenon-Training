@@ -67,6 +67,7 @@
               class="project-members__role-badge"
               :class="roleBadgeClass(m.role)"
               :aria-label="`${t('training_core.projectMembers.headers.role')} ${roleLabel(m.role)}`"
+              :title="isOwner(m) ? t('training_core.projectMembers.ownerProtected', '所有者角色不可直接修改或移除') : undefined"
             >
               <v-icon :icon="roleIcon(m.role)" size="14" start aria-hidden="true" />
               <span>{{ roleLabel(m.role) }}</span>
@@ -184,6 +185,7 @@
                 variant="tonal"
                 class="project-members__role-badge"
                 :class="roleBadgeClass(m.role)"
+                :title="isOwner(m) ? t('training_core.projectMembers.ownerProtected', '所有者角色不可直接修改或移除') : undefined"
               >
                 <v-icon :icon="roleIcon(m.role)" size="14" start aria-hidden="true" />
                 <span>{{ roleLabel(m.role) }}</span>
@@ -204,6 +206,7 @@
                 :aria-label="t('training_core.projectMembers.actions.removeWithName', '移除 {name}', { name: memberDisplayName(m) })"
                 :title="t('training_core.projectMembers.actions.removeWithName', '移除 {name}', { name: memberDisplayName(m) })"
               />
+              <span v-else class="text-medium-emphasis" :title="isOwner(m) ? t('training_core.projectMembers.ownerProtected', '所有者角色不可直接修改或移除') : undefined" :aria-label="isOwner(m) ? t('training_core.projectMembers.ownerProtected', '所有者角色不可直接修改或移除') : undefined">—</span>
             </td>
           </tr>
         </tbody>
@@ -508,14 +511,17 @@ function roleBadgeClass(role: string): string {
   return isProjectRole(role) ? `project-members__role-badge--${role}` : 'project-members__role-badge--viewer'
 }
 
+function isOwner(member: ProjectMemberItem): boolean {
+  return member.role === 'owner' || Number(member.user_id) === Number(props.project?.owner_user_id ?? 0)
+}
+
 function canEdit(member: ProjectMemberItem): boolean {
   const context = memberContexts.get(member)
   return Boolean(props.canManage)
     && context?.projectId === props.projectId
     && context.generation === readGeneration
     && members.value.includes(member)
-    && member.role !== 'owner'
-    && Number(member.user_id) !== Number(props.project?.owner_user_id ?? 0)
+    && !isOwner(member)
 }
 
 function formatTime(value: string | null | undefined): string {

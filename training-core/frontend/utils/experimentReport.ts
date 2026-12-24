@@ -1,6 +1,7 @@
 import { sameUuid } from './uuid.ts'
+import { parseRunDisplayIdentity, type RunDisplayIdentity } from './runTracking.ts'
 
-export interface ReportRun {
+export interface ReportRun extends RunDisplayIdentity {
   id: string
   name: string
   status: string
@@ -16,7 +17,7 @@ export function mergeReportRuns(previous: ReportRun[], rows: unknown[], experime
     }
     if (experimentId && row.experiment_id != null &&
       (typeof row.experiment_id !== 'string' || !sameUuid(row.experiment_id, experimentId))) continue
-    runs.set(row.id, { id: row.id, name: row.name, status: row.status, framework: row.framework })
+    runs.set(row.id, { id: row.id, name: row.name, ...parseRunDisplayIdentity(row), status: row.status, framework: row.framework })
   }
   return [...runs.values()]
 }
@@ -35,7 +36,7 @@ export interface ExperimentReportRecord {
   updated_at?: string | null
 }
 
-export interface ReportRunSummary {
+export interface ReportRunSummary extends RunDisplayIdentity {
   id: string
   name: string
   status: string
@@ -164,6 +165,7 @@ function parseRun(value: unknown): ReportRunSummary {
   return {
     id: requiredString(value.id, 'run.id'),
     name: requiredString(value.name, 'run.name'),
+    ...parseRunDisplayIdentity(value),
     status: requiredString(value.status, 'run.status'),
     framework: requiredString(value.framework, 'run.framework'),
     source: optionalString(value.source, 'run.source'),

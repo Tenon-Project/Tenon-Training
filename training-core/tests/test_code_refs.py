@@ -230,7 +230,7 @@ def test_commit_author_only_projects_current_member_visible_summary(monkeypatch)
     def summaries(ids):
         calls.extend(ids)
         return {7: {"username": "alice", "avatar": "/api/avatar/alice", "email": "private@example.invalid"}, 8: {"username": "", "avatar": "/api/avatar/hidden"}}
-    monkeypatch.setattr(identity, "user_summary_map", summaries)
+    monkeypatch.setattr(identity, "commit_author_summary_map", summaries)
     def entry(name, **kw):
         return {"sha": COMMIT, "author_name": name, **kw}
     payload = {"list": [entry("sm-u-7", author_user_id=7), entry("sm-u-8", author_user_id=8),
@@ -243,3 +243,34 @@ def test_commit_author_only_projects_current_member_visible_summary(monkeypatch)
     for i in [1, 2, 3, 5, 6]:
         assert "author_kind" not in result[i] and "author_avatar" not in result[i]
     assert all("author_user_id" not in row and "email" not in row for row in result)
+
+
+def test_commit_author_projection_uses_authorized_display_name_only(monkeypatch):
+    import backend
+    from backend.repositories import project_access
+
+    monkeypatch.setattr(project_access, 'ProjectAccessRepository', lambda data: SimpleNamespace(
+        is_member=lambda project_id, user_id: project_id == PROJECT_ID and user_id in {2, 3, 4},
+    ))
+    requested = []
+    def summaries(ids):
+        requested.extend(ids)
+        return {2: {'display_name': 'Admin'}, 3: {'email': 'hidden@example.invalid'}, 4: {'display_name': 'external@example.invalid'}}
+
+    monkeypatch.setattr(backend, 'get_user_summaries', summaries)
+    payload = {'list': [
+        {'sha': COMMIT, 'author_name': 'sm-u-2', 'author_user_id': 2},
+        {'sha': COMMIT, 'author_name': 'sm-u-3', 'author_user_id': 3},
+        {'sha': COMMIT, 'author_name': 'sm-u-4', 'author_user_id': 4},
+        {'sha': COMMIT, 'author_name': 'sm-u-5', 'author_user_id': 5},
+        {'sha': COMMIT, 'author_name': 'sm-u-2'},
+        {'sha': COMMIT, 'author_name': 'other name', 'author_user_id': 2},
+    ]}
+    result = code_refs._parse_commits(payload, 'main', project_id=PROJECT_ID, plugin=SimpleNamespace(ctx=SimpleNamespace(data=object())))['list']
+    assert requested == [2, 3, 4]
+    assert result[0]['author_name'] == 'Admin'
+    assert result[0]['author_kind'] == 'user'
+    assert result[0]['author_avatar'] == ''
+    assert [row['author_name'] for row in result[1:]] == ['sm-u-3', 'sm-u-4', 'sm-u-5', 'sm-u-2', 'other name']
+    assert all('author_kind' not in row for row in result[1:])
+    assert all('author_user_id' not in row and 'email' not in row for row in result)

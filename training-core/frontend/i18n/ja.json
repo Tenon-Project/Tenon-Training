@@ -14,8 +14,7 @@
     "codeSource": {
       "automaticCodeVersion": "既定ブランチの最新コミット",
       "gitBranches": "プロジェクトのリポジトリ",
-      "historical": "以前のコードバージョン",
-      "historicalVersion": "以前のバージョン",
+      "noRepositories": "利用可能なコードリポジトリがありません。先にプロジェクトのコードを設定してください。",
       "branch": "ブランチ",
       "commit": "コミット",
       "selectBranch": "ブランチを選択",
@@ -129,8 +128,18 @@
       "preparation": {
         "prefix": "環境準備",
         "invalid": "認識できない準備ログ",
+        "downloadSize": "{size} バイト",
         "stages": {
           "code": "コードのスナップショットを取得・検証中",
+          "code_verified": "コードの取得・検証が完了",
+          "code_extracted": "コードの展開が完了",
+          "code_download_failed": "コードの取得またはチェックサム検証に失敗",
+          "code_extract_failed": "コードの展開に失敗",
+          "docker_code_requested": "ノードにコードの取得・検証とコンテナ準備を要求中",
+          "docker_container_requested": "ノードにコンテナの準備を要求中",
+          "docker_code_ready": "コードの検証・展開とコンテナの準備が完了",
+          "docker_container_ready": "コンテナの準備が完了",
+          "docker_prepare_unconfirmed": "コンテナの準備結果は未確認",
           "datasets": "データセットを取得・検証中",
           "inputs": "入力アーティファクトを取得・検証中",
           "cache_hit": "検証済み Python 環境キャッシュを再利用",
@@ -158,6 +167,21 @@
           "account": "ノードの隔離アカウントが利用できません",
           "generic": "隔離されたトレーニングプロセスの起動に失敗しました"
         },
+        "prepareFailures": {
+          "package_install": "Python 依存関係のインストールに失敗しました",
+          "venv_create": "仮想環境の作成に失敗しました",
+          "venv_verify": "Python 環境の検証に失敗しました",
+          "requirements_invalid": "依存関係の定義が無効です",
+          "requirements_direct": "未対応の直接依存関係ソースです",
+          "wheel_metadata": "オフラインパッケージのメタデータが無効です",
+          "wheel_unverified": "オフラインパッケージの検証に失敗しました",
+          "installer_unavailable": "依存関係インストーラーを利用できません",
+          "installer_output": "インストーラーの出力を読み取れません",
+          "code_download": "コードの取得または検証に失敗しました",
+          "code_extract": "コードの展開に失敗しました",
+          "quota": "リソース割り当ての初期化に失敗しました",
+          "generic": "実行環境の準備に失敗しました"
+        },
         "projection": {
           "0": "検証済み依存パッケージを処理中",
           "1": "依存パッケージをインストール中",
@@ -171,7 +195,10 @@
         },
         "activeSummary": "{stage}：実行中、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行",
         "finishedSummary": "{stage}：終了（終了コード {exit}）、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行",
-        "timeoutSummary": "{stage}：タイムアウト（終了コード {exit}）、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行"
+        "timeoutSummary": "{stage}：タイムアウト（終了コード {exit}）、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行",
+        "primaryFailed": "{stage}：失敗（終了コード {exit}）",
+        "primaryTimeout": "{stage}：タイムアウト（終了コード {exit}）",
+        "primarySkipped": "{stage}：未表示の出力 {skipped} 行"
       },
       "title": "ログ",
       "previewTitle": "ログ（最新 {count} 行）",
@@ -180,7 +207,7 @@
       "reconnecting": "再接続中",
       "emptyFinished": "ログ記録はありません",
       "clearedWindow": "現在のウィンドウをクリアしました",
-      "windowNotice": "最新の {count} 行のみ表示しています。エクスポート対象は現在のウィンドウのみです。",
+      "loadOlder": "以前のログを読み込む",
       "disconnected": "切断済み",
       "lineUnit": "行",
       "export": "ログをエクスポート",
@@ -1085,6 +1112,7 @@
     "projectMembers": {
       "loadFailed": "メンバー一覧を読み込めませんでした。再試行してください。",
       "title": "プロジェクトメンバー",
+      "ownerProtected": "所有者の役割は直接変更または削除できません",
       "count": "{count} 名",
       "loading": "読み込み中...",
       "empty": "プロジェクトメンバーはまだいません",
@@ -1235,7 +1263,6 @@
         "memory": "メモリ {size} GiB",
         "automaticCompute": "自動割り当て（指定なし）",
         "released": "解放済み",
-        "preparingEnvironment": "リソースは割り当て済みです。実行環境の準備を待っています。初回起動ではコードの取得や依存関係のインストールが必要な場合があり、学習はまだ開始されていません。",
         "environmentPending": "実行環境の準備待ち",
         "automaticGpu": "自動選択",
         "unknownGpu": "モデル不明",
@@ -1511,11 +1538,16 @@
       "checkpoints": {
         "empty": "チェックポイントはありません",
         "loadFailed": "チェックポイントを読み込めませんでした。再試行してください。",
+        "stepFromFilename": "ファイル名から表示しています。学習ステップは報告されていません。",
+        "stepUnknown": "学習ステップは報告されていません。",
+        "fileDetails": "パスの詳細",
+        "copyPath": "パスをコピー",
         "headers": {
           "step": "Step",
           "metric": "メトリクス",
           "policy": "ポリシー",
           "object": "オブジェクト",
+          "file": "ファイル",
           "mark": "マーク"
         },
         "latest": "最新",

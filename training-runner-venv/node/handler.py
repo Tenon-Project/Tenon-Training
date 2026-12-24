@@ -245,7 +245,7 @@ def parse_prepare_payload(payload: object) -> dict[str, object]:
                   for item in input_refs)
     if guarded:
         project_id = data.get("project_id")
-        if (type(project_id) is not str
+        if (not isinstance(project_id, str)
                 or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", project_id)
                 or not _attempt_binding(data)):
             raise ValueError("guarded input requires exact project and attempt")
@@ -399,17 +399,22 @@ def _resolve_dataset_argument(token: str, allowed_ids, resolve_path) -> str:
 class TrainingRunnerVenvNodePlugin(NodePluginBase):
     """通过通用运行时 Port 实现 Venv Runner 节点动作。"""
 
-    async def _preparation_stage(self, data: Mapping[str, object], stage: str) -> None:
+    async def _preparation_stage(self, data: Mapping[str, object], stage: str, *, size_bytes: int | None = None) -> None:
         self.runtime.assert_workload_open(str(data["job_id"]))
         token = str(data.get("progress_token") or "")
         if not token:
             return
         try:
-            await self.send_to_server("output", {
+            output = {
                 "request_id": str(data["request_id"]), "job_id": str(data["job_id"]),
-                "phase": "preparation.stage", "stream": "stdout", "seq": 0,
+                "phase": "preparation.stage",
+                "stream": "stderr" if stage in {"code_download_failed", "code_extract_failed"} else "stdout",
+                "seq": 0,
                 "stage": stage, "progress_token": token,
-            })
+            }
+            if stage == "code_verified" and isinstance(size_bytes, int) and not isinstance(size_bytes, bool) and 0 <= size_bytes <= 2**40:
+                output["size_bytes"] = size_bytes
+            await self.send_to_server("output", output)
         except Exception:
             pass
 
@@ -442,6 +447,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         job_id = str(data["job_id"])
         cache_id = ""
         leased = False
+        completed = False
+        failure = None
         try:
             self.runtime.assert_workload_open(job_id)
             await self._send_state(request_id, job_id, "preparing", "prepare")
@@ -449,7 +456,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             self.runtime.ensure_directory("workload", job_id, "workspace")
             if data["code_repo_ref"]:
                 await self._preparation_stage(data, "code")
-            await self._prepare_code(job_id, data["code_repo_ref"])
+            await self._prepare_code(job_id, data["code_repo_ref"], data=data)
             self.runtime.assert_workload_open(job_id)
             if data["dataset_version_refs"]:
                 await self._preparation_stage(data, "datasets")
@@ -492,19 +499,25 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 dataset_version_ids=tuple(str(ref["version_id"]) for ref in data["dataset_version_refs"]),
             )
             await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=reused)
+            completed = True
             return {"ok": True, "cache_reused": reused}
-        except BaseException as exc:
-            if leased:
+        except Exception as exc:
+            failure = exc
+            raise
+        finally:
+            if not completed and leased:
                 try:
                     self.runtime.release_cache(job_id, cache_id, discard=not self._cache_ready(cache_id, str(data["python_version"])))
                 except Exception:
                     # Fail closed: keep the lease if cleanup cannot safely remove it.
                     pass
-            if isinstance(exc, Exception):
-                await self._send_state(request_id, job_id, "failed", "prepare", error=str(exc))
-            # 异步 state_changed 事件不保证送达，必须把失败作为动作结果
-            # 回传，否则 Panel 会把 prepare 当成功并继续 launch。
-            raise
+            if failure is not None:
+                try:
+                    await self._send_state(request_id, job_id, "failed", "prepare", error=str(failure))
+                except Exception:
+                    # The original action failure remains authoritative even
+                    # if the advisory asynchronous state update is unavailable.
+                    pass
 
     async def handle_launch(self, payload: dict[str, object]) -> dict[str, object]:
         """启动训练进程。"""
@@ -816,27 +829,44 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
     async def handle_collect_chunk(self, payload: dict[str, object]) -> dict[str, object]:
         raise RuntimeError("host guarded artifact chunk port unavailable")
 
-    async def _prepare_code(self, job_id: str, raw_code_ref: object) -> None:
+    async def _prepare_code(self, job_id: str, raw_code_ref: object, *, data: Mapping[str, object]) -> None:
         """把可选代码快照交付到插件工作区。"""
         code_ref = dict(raw_code_ref) if isinstance(raw_code_ref, Mapping) else {}
         if not code_ref:
             return
-        await self.runtime.download(
-            scope="workload",
-            resource_id=job_id,
-            relative_path="code.archive",
-            url=str(code_ref["presigned_url"]),
-            sha256=str(code_ref["content_hash"]),
-        )
-        extract = self.runtime.extract_zip if code_ref["archive_format"] == "zip" else self.runtime.extract_tar
-        extract(
-            source_scope="workload",
-            source_id=job_id,
-            source_relative="code.archive",
-            target_scope="workload",
-            target_id=job_id,
-            target_relative="workspace",
-        )
+        try:
+            downloaded = await self.runtime.download(
+                scope="workload",
+                resource_id=job_id,
+                relative_path="code.archive",
+                url=str(code_ref["presigned_url"]),
+                sha256=str(code_ref["content_hash"]),
+            )
+        except Exception:
+            try:
+                await self._preparation_stage(data, "code_download_failed")
+            except Exception:
+                pass
+            raise
+        size = downloaded.get("size_bytes") if isinstance(downloaded, Mapping) else None
+        await self._preparation_stage(data, "code_verified", size_bytes=size)
+        try:
+            extract = self.runtime.extract_zip if code_ref["archive_format"] == "zip" else self.runtime.extract_tar
+            extract(
+                source_scope="workload",
+                source_id=job_id,
+                source_relative="code.archive",
+                target_scope="workload",
+                target_id=job_id,
+                target_relative="workspace",
+            )
+        except Exception:
+            try:
+                await self._preparation_stage(data, "code_extract_failed")
+            except Exception:
+                pass
+            raise
+        await self._preparation_stage(data, "code_extracted")
         self.runtime.remove("workload", job_id, "code.archive")
 
     async def _prepare_datasets(self, job_id: str, refs) -> None:

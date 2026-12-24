@@ -49,11 +49,11 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
             "created_at": "datetime", "idempotency_key": "str",
         }, operations=("list", "create"),
         readable_fields=(
-            "project_id", "seq", "object_key", "byte_size", "lines_count", "level",
+            "project_id", "job_id", "seq", "object_key", "byte_size", "lines_count", "level",
             "created_at", "idempotency_key",
         ), writable_fields=(
             "job_id", "project_id", "seq", "object_key", "byte_size", "lines_count", "level",
-        ), filters={"idempotency_key": ("eq",), "job_id": ("eq",), "level": ("eq", "in"), "object_key": ("startswith",)},
+        ), filters={"idempotency_key": ("eq",), "job_id": ("eq",), "level": ("eq", "in"), "object_key": ("startswith",), "seq": ("lt", "gt")},
         ordering=("seq", "id"), version_field="", idempotency_field="idempotency_key",
         auto_now_add_fields=("created_at",),
         named_queries=({
@@ -283,3 +283,94 @@ def test_v3_combined_logs_preserve_sequence_stream_and_scope() -> None:
         service.store(job_id, stream='all', offset=0, data_base64='YQ==',
             exec_handle_id='execution-1', runner_kind='docker')
     assert len(objects) == 2
+
+
+def test_job_history_cursor_paginates_both_directions_without_reading_extra_objects():
+    from backend.dtos import ActorContext
+    from backend.exceptions import IDORError, ValidationError
+
+    class CountedObjects(dict):
+        reads = []
+
+        def get(self, key, default=None):
+            self.reads.append(key)
+            return super().get(key, default)
+
+    host = _host()
+    job_id = _facts(host)
+    objects = CountedObjects()
+    service = _service(host, objects)
+    actor = ActorContext(user_id=7)
+    for offset in range(6):
+        service.store(job_id, stream='stderr' if offset % 2 else 'stdout', offset=offset,
+            data_base64=base64.b64encode(f'{offset}\n'.encode()).decode(), exec_handle_id='execution-1', runner_kind='docker')
+    objects.reads.clear()
+    latest = service.history(actor, job_id, stream='all', limit=2)
+    assert [row['seq'] for row in latest['chunks']] == [4, 5]
+    assert latest['has_more'] and latest['next_before_seq'] == 4 and latest['next_after_seq'] is None
+    assert len(objects.reads) == 2
+    older = service.history(actor, job_id, stream='all', limit=2, before_seq=4)
+    assert [row['seq'] for row in older['chunks']] == [2, 3]
+    service.store(job_id, stream='stdout', offset=9, data_base64='bmV3Cg==', exec_handle_id='execution-1', runner_kind='docker')
+    oldest = service.history(actor, job_id, stream='all', limit=2, before_seq=2)
+    assert [row['seq'] for row in oldest['chunks']] == [0, 1] and not oldest['has_more']
+    newer = service.history(actor, job_id, stream='all', limit=2, after_seq=3)
+    assert [row['seq'] for row in newer['chunks']] == [4, 5]
+    assert newer['has_more'] and newer['next_after_seq'] == 5
+    tail = service.history(actor, job_id, stream='all', limit=2, after_seq=5)
+    assert [row['seq'] for row in tail['chunks']] == [6] and not tail['has_more']
+    assert not service.history(actor, job_id, before_seq=0)['chunks']
+    first = service.history(actor, job_id, stream='stderr', limit=1, after_seq=-1)
+    assert [row['seq'] for row in first['chunks']] == [1] and first['next_after_seq'] == 1
+    reads_before = len(objects.reads)
+    with pytest.raises(IDORError):
+        service.history(ActorContext(user_id=8), job_id, before_seq=4)
+    for kwargs in ({'before_seq': True}, {'after_seq': -2}, {'before_seq': 1, 'after_seq': 0},
+                   {'exec_handle_id': 'execution-1', 'after_seq': 0}):
+        with pytest.raises(ValidationError):
+            service.history(actor, job_id, **kwargs)
+    assert len(objects.reads) == reads_before
+
+
+def test_cursor_byte_budget_checks_metadata_before_next_object_read():
+    from backend.dtos import ActorContext
+    from backend.repositories.log_ingest import LogIngestRepository
+
+    class CountedObjects(dict):
+        reads = []
+
+        def get(self, key, default=None):
+            self.reads.append(key)
+            return super().get(key, default)
+
+    host = _host()
+    job_id = _facts(host)
+    objects = CountedObjects()
+    service = _service(host, objects)
+    repo = LogIngestRepository(host.context().data)
+    content = b'x' * (1500 * 1024)
+    for offset in range(3):
+        key = f'jobs/{job_id}/logs/stdout/{offset}.bin'
+        objects[key] = content
+        repo.ingest(job_id=job_id, object_key=key, byte_size=len(content), lines_count=1, level='stdout', metrics=())
+    page = service.history(ActorContext(user_id=7), job_id, stream='all', limit=3, max_bytes=2 * 1024 * 1024)
+    assert [row['seq'] for row in page['chunks']] == [2] and page['has_more'] and page['next_before_seq'] == 2
+    assert len(objects.reads) == 1
+
+
+def test_job_history_rejects_mismatched_legacy_object_without_reading():
+    from backend.dtos import ActorContext
+    from backend.exceptions import IDORError
+    from backend.repositories.log_ingest import LogIngestRepository
+
+    class NoReads(dict):
+        def get(self, *_):
+            pytest.fail('cross-job object must not be requested')
+
+    host = _host()
+    job_id = _facts(host)
+    repo = LogIngestRepository(host.context().data)
+    repo.ingest(job_id=job_id, object_key='jobs/another-job/logs/stdout/0.bin',
+                byte_size=1, lines_count=1, level='stdout', metrics=())
+    with pytest.raises(IDORError):
+        _service(host, NoReads()).history(ActorContext(user_id=7), job_id)

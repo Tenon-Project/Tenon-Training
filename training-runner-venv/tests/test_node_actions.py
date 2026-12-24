@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 
 import pytest
 
@@ -148,3 +150,41 @@ def test_output_rejects_invalid_base64() -> None:
             "seq": 0,
             "bytes_b64": "not-base64",
         })
+
+
+def test_code_preparation_result_is_bound_and_cannot_carry_url_or_fake_stage_size():
+    handle = "dispatch-" + "a" * 64
+    proof = "b" * 32
+    job = "job-1"
+    state_cache.save_prep_state(f"log-{handle}-prepare", {
+        "job_id": job, "token_sha256": hashlib.sha256(proof.encode()).hexdigest(),
+    })
+    events = []
+
+    class Plugin(_Plugin):
+        def call_plugin_api(self, plugin_id, api, job_id, **kwargs):
+            assert (plugin_id, api, job_id) == ("training-core", "training.logs.store_chunk", job)
+            assert kwargs["exec_handle_id"] == handle and kwargs["preparation"] is True
+            events.append(kwargs)
+            return {}
+
+    payload = {"request_id": f"{handle}-prepare", "job_id": job, "progress_token": proof,
+               "stage": "code_verified", "phase": "preparation.stage", "stream": "stdout",
+               "seq": 0, "size_bytes": 12345}
+    plugin = Plugin()
+    assert handle_output(plugin, payload) == {"accepted": True}
+    text = base64.b64decode(events[-1]["data_base64"]).decode()
+    assert json.loads(text.split(" ", 1)[1]) == {"stage": "code_verified", "size_bytes": 12345}
+    assert events[-1]["offset"] == 16_000_000
+    assert handle_output(plugin, {**payload, "progress_token": "c" * 32}) == {"accepted": False}
+    with pytest.raises(ValueError):
+        handle_output(plugin, {**payload, "stage": "code_extracted"})
+    with pytest.raises(ValueError):
+        handle_output(plugin, {**payload, "size_bytes": "https://private.example/?token=secret"})
+    with pytest.raises(ValueError):
+        handle_output(plugin, {**payload, "url": "https://private.example/?token=secret"})
+    failed = {key: val for key, val in payload.items() if key != "size_bytes"}
+    failed.update(stage="code_download_failed", stream="stderr")
+    assert handle_output(plugin, failed) == {"accepted": True}
+    assert events[-1]["stream"] == "stderr" and events[-1]["offset"] == 18_000_000
+    assert "private.example" not in str(events)

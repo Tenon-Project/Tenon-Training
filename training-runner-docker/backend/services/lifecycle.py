@@ -115,6 +115,7 @@ class LifecycleDeps:
     launch/signal/cleanup）、状态转换与日志刷盘经此回调落审计。回调必须
     吞掉自身异常（审计失败不得影响训练容器生命周期），由调用方保证。
     """
+    publish_preparation_log: Optional[Callable[[str, str, str, int, str], None]] = None
 
     def audit(self, action_id: str, detail: str) -> None:
         """写一条 runner.docker.* 审计（回调缺失时静默跳过）。
@@ -127,6 +128,17 @@ class LifecycleDeps:
         if self.write_audit is None:
             return
         self.write_audit(action_id, "TrainingRunnerDocker", detail)
+
+
+def _preparation_log(deps: LifecycleDeps, job_id: str, handle: str,
+                     stream: str, offset: int, stage: str) -> None:
+    if deps.publish_preparation_log is None:
+        return
+    try:
+        deps.publish_preparation_log(job_id, handle, stream, offset,
+                                     '[TENON_PREP_V1] {"stage":"' + stage + '"}')
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] preparation log unavailable: {type(exc).__name__}")
 
 
 class DockerDispatchError(RuntimeError):
@@ -315,6 +327,10 @@ def do_launch(
                 "exec_handle_id":chosen_exec_handle_id, "attempt_generation":generation,
             }
 
+    code_requested = bool(spec_payload.get("code_repo_ref"))
+    if formal_singleton:
+        _preparation_log(deps, job_id, chosen_exec_handle_id, "stdout", 1_000_000,
+                         "docker_code_requested" if code_requested else "docker_container_requested")
     try:
         create_resp = _dispatch_and_wait(
             deps,
@@ -326,6 +342,8 @@ def do_launch(
         )
     except Exception as exc:
         if formal_singleton:
+            _preparation_log(deps, job_id, chosen_exec_handle_id, "stderr", 18_000_000,
+                             "docker_prepare_unconfirmed")
             # Even a business rejection may follow real workspace preparation;
             # no post-create cleanup or zero-frame proof has been returned.
             raise DockerDispatchUncertainError("Docker formal create and cleanup unconfirmed") from exc
@@ -341,6 +359,9 @@ def do_launch(
         else _extract_container_id(create_resp)
     )
     if not container_id:
+        if formal_singleton:
+            _preparation_log(deps, job_id, chosen_exec_handle_id, "stderr", 18_000_000,
+                             "docker_prepare_unconfirmed")
         if is_v3_dispatch or before_launch is not None:
             raise DockerDispatchUncertainError(
                 "Docker create 已接受但 container identity 不确定"
@@ -350,6 +371,8 @@ def do_launch(
         )
 
     if formal_singleton:
+        _preparation_log(deps, job_id, chosen_exec_handle_id, "stdout", 16_000_000,
+                         "docker_code_ready" if code_requested else "docker_container_ready")
         # Write exact provisional identity before issuing start. A node label
         # remains durable even when the shared cache is temporarily unavailable.
         provisional = {

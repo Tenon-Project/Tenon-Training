@@ -74,6 +74,18 @@
     <v-skeleton-loader v-if="loading && !loaded" type="article" class="git-credentials__skeleton" />
 
     <template v-else>
+      <section v-if="gitIdentity" class="git-credentials__section">
+        <div class="git-credentials__section-head">
+          <div>
+            <h2 class="git-credentials__section-title">{{ t('training_core.gitCredentials.identity.title', 'Git 提交身份') }}</h2>
+            <p class="git-credentials__section-hint">{{ gitIdentity.name }} · {{ gitIdentity.email }}</p>
+            <p class="git-credentials__section-hint">{{ t('training_core.gitCredentials.identity.hint', '在本地仓库执行配置后，后续提交可关联平台账户。') }}</p>
+          </div>
+          <v-btn size="small" variant="text" prepend-icon="mdi-content-copy" @click="copyText(gitIdentityCommand)">
+            {{ t('training_core.gitCredentials.identity.copyConfig', '复制 Git 配置') }}
+          </v-btn>
+        </div>
+      </section>
       <section class="git-credentials__section">
         <div class="git-credentials__section-head">
           <div>
@@ -81,7 +93,7 @@
               {{ t('training_core.gitCredentials.tokens.title', 'Access Token（HTTPS）') }}
             </h2>
             <p class="git-credentials__section-hint">
-              {{ t('training_core.gitCredentials.tokens.hint', '克隆时把 Token 作为密码使用。明文只在创建后显示一次。') }}
+              {{ t('training_core.gitCredentials.tokens.hint', '克隆或推送时，用户名填写 tenon-git，密码填写此令牌。明文只在创建后显示一次。') }}
             </p>
           </div>
           <v-btn
@@ -182,11 +194,16 @@
           </thead>
           <tbody>
             <tr v-for="item in sshKeys" :key="item.id">
-              <td>{{ item.title }}</td>
+              <td>{{ item.title }} <span v-if="item.sync_state !== 'active'" class="text-medium-emphasis text-caption">{{ keyState(item) }}</span></td>
               <td><code class="git-credentials__fingerprint">{{ item.fingerprint }}</code></td>
               <td>{{ formatDate(item.created_at) }}</td>
               <td class="git-credentials__col-actions">
+                <v-btn v-if="['pending', 'syncing', 'conflict'].includes(item.sync_state)"
+                  size="small" variant="text" :loading="syncingKeyId === item.id"
+                  :disabled="Boolean(deletingKeyId)" @click="syncKey(item)"
+                >{{ t('training_core.gitCredentials.sshKeys.sync', '同步') }}</v-btn>
                 <v-btn
+                  v-if="!['syncing', 'external'].includes(item.sync_state)"
                   size="small"
                   variant="text"
                   color="error"
@@ -330,12 +347,16 @@ interface GitSshKey {
   title: string
   fingerprint: string
   public_key: string
+  sync_state: string
   last_used_at: string | null
   created_at: string | null
 }
 
+interface GitIdentity { name: string; email: string }
+
 interface ListPayload<T> {
   list: T[]
+  git_identity?: GitIdentity
 }
 
 const route = useRoute()
@@ -346,6 +367,11 @@ const loading = ref(false)
 const loaded = ref(false)
 const loadError = ref('')
 const tokens = ref<GitAccessToken[]>([])
+const gitIdentity = ref<GitIdentity | null>(null)
+const shellQuote = (value: string): string => "'" + value.replace(/'/g, "'\\''") + "'"
+const gitIdentityCommand = computed(() => gitIdentity.value
+  ? `git config --local user.name ${shellQuote(gitIdentity.value.name)}\ngit config --local user.email ${shellQuote(gitIdentity.value.email)}`
+  : '')
 const sshKeys = ref<GitSshKey[]>([])
 const repositories = ref<Array<{ id: string; name?: string; url: string; managed?: boolean }>>([])
 const copiedId = ref('')
@@ -354,6 +380,7 @@ const probeResults = ref<Record<string, { ok: boolean; detail: string }>>({})
 const createdToken = ref('')
 const revokingTokenId = ref('')
 const deletingKeyId = ref('')
+const syncingKeyId = ref('')
 
 const tokenDialog = ref(false)
 const tokenName = ref('')
@@ -394,7 +421,16 @@ async function reload(): Promise<void> {
       apiCall<ListPayload<GitSshKey>>(client => client.get(trainingEndpoints.code.gitSshKeys()), { silent: true }),
     ])
     tokens.value = Array.isArray(tokenPayload?.list) ? tokenPayload.list : []
+    const verifiedIdentity = tokenPayload?.git_identity
+    gitIdentity.value = verifiedIdentity && typeof verifiedIdentity.name === 'string' && typeof verifiedIdentity.email === 'string'
+      ? verifiedIdentity : null
     sshKeys.value = Array.isArray(keyPayload?.list) ? keyPayload.list : []
+    for (const key of sshKeys.value.filter(item => item.sync_state === 'pending')) {
+      try {
+        const current = await apiCall<GitSshKey>(client => client.post(trainingEndpoints.code.syncGitSshKey(key.id), {}), { silent: true })
+        if (current?.id === key.id) sshKeys.value = sshKeys.value.map(item => item.id === key.id ? current : item)
+      } catch { /* A pending key remains visible and can be retried. */ }
+    }
     await loadRepositories()
     loaded.value = true
   } catch {
@@ -540,6 +576,27 @@ async function submitSshKey(): Promise<void> {
     showError(t('training_core.gitCredentials.errors.keyCreateFailed', '公钥添加失败，请检查格式'))
   } finally {
     submittingKey.value = false
+  }
+}
+
+function keyState(item: GitSshKey): string {
+  const states: Record<string, string> = {
+    pending: '待同步', syncing: '同步结果待确认', conflict: '公钥冲突',
+    external: '已存在于外部账户', revoking: '等待撤销确认',
+  }
+  return t(`training_core.gitCredentials.sshKeys.states.${item.sync_state}`, states[item.sync_state] || '待同步')
+}
+
+async function syncKey(item: GitSshKey): Promise<void> {
+  if (syncingKeyId.value) return
+  syncingKeyId.value = item.id
+  try {
+    await apiCall(client => client.post(trainingEndpoints.code.syncGitSshKey(item.id), {}), { silent: true })
+    await reload()
+  } catch {
+    showError(t('training_core.gitCredentials.errors.keyCreateFailed', '公钥同步失败，请重试'))
+  } finally {
+    syncingKeyId.value = ''
   }
 }
 

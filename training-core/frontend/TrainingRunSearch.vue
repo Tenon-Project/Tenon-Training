@@ -252,11 +252,12 @@
         <template #[`item.data-table-select`]="{ item, internalItem, toggleSelect }">
           <v-checkbox-btn
             :model-value="selectedRunIds.includes(item.id)"
-            :aria-label="item.name || item.id"
+            :aria-label="displayIdentity(item)"
             @click.stop
             @update:model-value="toggleSelect(internalItem)"
           />
         </template>
+        <template #[`item.name`]="{ item }"><span class="d-block text-truncate" style="max-width: 20rem" :title="displayIdentity(item)">{{ displayIdentity(item) }}</span></template>
         <template #[`item.status`]="{ item }">
           <v-chip size="small" :color="statusColor(item.status)" variant="tonal">{{ statusLabel(item.status) }}</v-chip>
         </template>
@@ -303,7 +304,7 @@
               </thead>
               <tbody>
                 <tr v-for="run in compareResult.runs" :key="run.id">
-                  <td>{{ runDisplayName(run.name, compareResult.runs.indexOf(run)) }}</td>
+                  <td>{{ displayIdentity(run) }}</td>
                   <td><v-chip size="x-small" :color="statusColor(run.status)" variant="tonal">{{ statusLabel(run.status) }}</v-chip></td>
                   <td>{{ run.framework || '-' }}</td>
                 </tr>
@@ -315,7 +316,7 @@
               <thead>
                 <tr>
                   <th>{{ t('training_core.runSearch.paramKey', '参数') }}</th>
-                  <td v-for="run in compareResult.runs" :key="run.id">{{ runDisplayName(run.name, compareResult.runs.indexOf(run)) }}</td>
+                  <td v-for="run in compareResult.runs" :key="run.id">{{ displayIdentity(run) }}</td>
                 </tr>
               </thead>
               <tbody>
@@ -530,8 +531,9 @@ import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectDatasetReferences } from './composables/loadProjectDatasetReferences.ts'
 import { parseModelVersions, parseRegisteredModels } from './composables/modelRegistryParsers.ts'
 import type { ModelVersion, RegisteredModel } from './types/modelRegistry.ts'
+import { formatRunDisplayName, type RunDisplayIdentity } from './utils/runTracking.ts'
 
-interface RunItem {
+interface RunItem extends RunDisplayIdentity {
   id: string
   project_id: string
   experiment_id: string
@@ -648,7 +650,7 @@ interface SavedView {
 }
 
 interface CompareResult {
-  runs: Array<{ id: string; name: string; status: string; framework: string }>
+  runs: Array<RunDisplayIdentity & { status: string; framework: string }>
   params: Array<{ key: string; values: Record<string, string> }>
   rankings: Record<string, { direction: string; items: Array<{ run_id: string; value: string }>; best_run_id: string | null }>
 }
@@ -1392,6 +1394,10 @@ function formatTime(value?: string | null): string {
   }
 }
 
+function displayIdentity(run: RunDisplayIdentity): string {
+  return formatRunDisplayName(run, t('training_core.runList.unnamed', '未命名记录'))
+}
+
 function runDisplayName(name: string | null | undefined, ordinal: number): string {
   const normalized = typeof name === 'string' ? name.trim() : ''
   return normalized || t('training_core.runSearch.unnamedRun', '未命名运行 {number}', { number: ordinal + 1 })
@@ -1399,7 +1405,7 @@ function runDisplayName(name: string | null | undefined, ordinal: number): strin
 
 function runLabelById(runId: string, runs: CompareResult['runs']): string {
   const index = runs.findIndex(run => run.id === runId)
-  return runDisplayName(index >= 0 ? runs[index]?.name : '', index >= 0 ? index : 0)
+  return displayIdentity(runs[index] ?? { id: runId, name: '' })
 }
 
 function prevPage() {

@@ -163,7 +163,7 @@
                     <dt>{{ t('training_core.runDetail.endedAt', '结束时间') }}</dt>
                     <dd class="training-run-detail__time">{{ formatTime(run.ended_at) || '-' }}</dd>
                   </div>
-                  <div v-if="run.job" class="training-run-detail__meta-item training-run-detail__meta-item--wide">
+                  <div v-if="run.job" class="training-run-detail__meta-item">
                     <dt>{{ t('training_core.runDetail.job', '关联任务') }}</dt>
                     <dd>
                       <v-btn
@@ -174,12 +174,13 @@
                         class="training-run-detail__job-link"
                         :disabled="!canReadJob"
                         :to="canReadJob ? `/plugins/training-core/jobs/${run.job.id}` : undefined"
+                        :title="linkedJobName"
                       >
-                        {{ t('training_core.runDetail.openLinkedJob', '打开关联训练任务') }}
+                        <span>{{ linkedJobName }}</span>
                       </v-btn>
                     </dd>
                   </div>
-                  <div v-if="run.attempt" class="training-run-detail__meta-item training-run-detail__meta-item--wide">
+                  <div v-if="run.attempt" class="training-run-detail__meta-item">
                     <dt>{{ t('training_core.runDetail.attempt', '执行尝试') }}</dt>
                     <dd>
                       <div>
@@ -266,6 +267,7 @@
 </template>
 
 <script setup lang="ts">
+import { formatRunDisplayName, type RunDisplayIdentity } from './utils/runTracking.ts'
 import { computed, onMounted, ref, watch } from 'vue'
 import { PluginExpandableTitle } from '@tenon/plugin-ui'
 import { useRoute, useRouter } from 'vue-router'
@@ -298,7 +300,7 @@ interface RunArtifactRef {
 }
 interface RunInputDataset { dataset_version_id: string; role: string; schema_hash: string; slice_ref: string }
 interface RunAttempt { id: string; attempt_no: number; runner_kind: string; state: string; runner_exec_handle: string; started_at?: string | null; finished_at?: string | null; exit_code: number | null }
-interface RunDetail {
+interface RunDetail extends RunDisplayIdentity {
   id: string
   project_id: string
   experiment_id: string
@@ -308,7 +310,7 @@ interface RunDetail {
   framework: string
   started_at?: string | null
   ended_at?: string | null
-  job?: { id: string; state: string } | null
+  job?: { id: string; state: string; name?: string } | null
   attempt?: RunAttempt | null
   params: RunParam[]
   tags: RunTag[]
@@ -332,9 +334,10 @@ let latestLoadRequest = 0
 const hasRun = computed(() => run.value.id.length > 0)
 const detailTitle = computed(() => (
   hasRun.value
-    ? (run.value.name || t('training_core.runDetail.unnamed', '未命名记录'))
+    ? formatRunDisplayName(run.value, t('training_core.runDetail.unnamed', '未命名记录'))
     : t('training_core.runDetail.title', '记录详情')
 ))
+const linkedJobName = computed(() => run.value.job_name || run.value.job?.name || t('training_core.runDetail.openLinkedJob', '打开关联训练任务'))
 const canReadJob = computed(() => hasPermission('plugin.training-core.job.read'))
 const canReadTensorBoard = computed(() => hasPermission('plugin.training-core.tensorboard.read'))
 const canManageTensorBoard = computed(() => hasPermission('plugin.training-core.tensorboard.admin'))
@@ -719,10 +722,6 @@ onMounted(() => { void load() })
   min-width: 0;
 }
 
-.training-run-detail__meta-item--wide {
-  grid-column: 1 / -1;
-}
-
 .training-run-detail__meta-item dt {
   margin: 0 0 3px;
   font-size: 0.75rem;
@@ -742,14 +741,18 @@ onMounted(() => { void load() })
 }
 
 .training-run-detail__job-link {
-  height: 24px !important;
-  min-height: 24px !important;
+  height: 1.45em !important;
+  min-height: 1.45em !important;
   padding-inline: 0 !important;
-  margin-inline-start: -8px;
+  justify-content: flex-start;
+  max-width: 100%;
+  min-width: 0;
   font-size: 0.8125rem;
   text-transform: none;
   letter-spacing: normal;
 }
+
+.training-run-detail__job-link :deep(.v-btn__content), .training-run-detail__job-link span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .training-run-detail__resource-section + .training-run-detail__resource-section {
   border-top: 1px solid rgba(var(--v-border-color), 0.14);

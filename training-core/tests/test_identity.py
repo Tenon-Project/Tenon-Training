@@ -30,3 +30,28 @@ def test_user_summary_map_uses_one_scoped_batch_and_keeps_denied_users_redacted(
     assert set(result) == {7, 8}
     assert result[7]['display_name'] == 'owner'
     assert result[8]['display_name'] == ''
+
+
+def test_commit_author_summary_uses_explicit_display_name_but_never_email(monkeypatch):
+    import backend
+    from backend.services.identity import commit_author_summary_map
+
+    calls = []
+    def summaries(ids):
+        calls.extend(ids)
+        return {
+            7: {'username': 'alice', 'email': 'private@example.invalid', 'avatar': '/avatar/alice'},
+            8: {'display_name': 'Admin'},
+            9: {'email': 'hidden@example.invalid'},
+            10: {'display_name': 'hidden@example.invalid'},
+            99: {'display_name': 'unrequested'},
+        }
+
+    monkeypatch.setattr(backend, 'get_user_summaries', summaries)
+    result = commit_author_summary_map([7, 8, 9, 10, 11])
+    assert calls == [7, 8, 9, 10, 11]
+    assert result == {
+        7: {'username': 'alice', 'avatar': '/avatar/alice'},
+        8: {'username': 'Admin', 'avatar': ''},
+    }
+    assert 'email' not in str(result)

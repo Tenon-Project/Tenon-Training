@@ -14,8 +14,7 @@
     "codeSource": {
       "automaticCodeVersion": "Latest commit on the default branch",
       "gitBranches": "Project repositories",
-      "historical": "Previous code versions",
-      "historicalVersion": "Previous version",
+      "noRepositories": "No available code repository. Configure the project's code first.",
       "branch": "Branch",
       "commit": "Commit",
       "selectBranch": "Choose a branch",
@@ -129,8 +128,18 @@
       "preparation": {
         "prefix": "Preparation",
         "invalid": "Unrecognized preparation message",
+        "downloadSize": "{size} bytes",
         "stages": {
           "code": "Downloading and verifying code snapshot",
+          "code_verified": "Code downloaded and verified",
+          "code_extracted": "Code extracted",
+          "code_download_failed": "Code download or checksum verification failed",
+          "code_extract_failed": "Code extraction failed",
+          "docker_code_requested": "Requesting code download, verification and container preparation",
+          "docker_container_requested": "Requesting container preparation",
+          "docker_code_ready": "Code verified and extracted; container prepared",
+          "docker_container_ready": "Container prepared",
+          "docker_prepare_unconfirmed": "Container preparation result unconfirmed",
           "datasets": "Downloading and verifying datasets",
           "inputs": "Downloading and verifying input artifacts",
           "cache_hit": "Reusing verified Python environment cache",
@@ -158,6 +167,21 @@
           "account": "Isolation account unavailable",
           "generic": "Isolated process startup failed"
         },
+        "prepareFailures": {
+          "package_install": "Python dependency installation failed",
+          "venv_create": "Virtual environment creation failed",
+          "venv_verify": "Python environment verification failed",
+          "requirements_invalid": "Invalid requirements",
+          "requirements_direct": "Unsupported direct dependency source",
+          "wheel_metadata": "Invalid offline package metadata",
+          "wheel_unverified": "Offline package verification failed",
+          "installer_unavailable": "Dependency installer unavailable",
+          "installer_output": "Unable to read dependency installer output",
+          "code_download": "Code download or verification failed",
+          "code_extract": "Code extraction failed",
+          "quota": "Resource quota initialization failed",
+          "generic": "Environment preparation failed"
+        },
         "projection": {
           "0": "Processing verified dependency",
           "1": "Installing collected packages",
@@ -171,7 +195,10 @@
         },
         "activeSummary": "{stage} — active, {elapsed}s, stdout {stdout} B, stderr {stderr} B, hidden lines {skipped}",
         "finishedSummary": "{stage} — finished (exit {exit}), {elapsed}s, stdout {stdout} B, stderr {stderr} B, hidden lines {skipped}",
-        "timeoutSummary": "{stage} — timed out (exit {exit}), {elapsed}s, stdout {stdout} B, stderr {stderr} B, hidden lines {skipped}"
+        "timeoutSummary": "{stage} — timed out (exit {exit}), {elapsed}s, stdout {stdout} B, stderr {stderr} B, hidden lines {skipped}",
+        "primaryFailed": "{stage} — failed (exit {exit})",
+        "primaryTimeout": "{stage} — timed out (exit {exit})",
+        "primarySkipped": "{stage} — {skipped} lines not displayed"
       },
       "title": "Logs",
       "previewTitle": "Logs (latest {count} lines)",
@@ -180,7 +207,7 @@
       "reconnecting": "Reconnecting",
       "emptyFinished": "No log records",
       "clearedWindow": "Current window cleared",
-      "windowNotice": "Showing the latest {count} log lines. Exports include the current window only.",
+      "loadOlder": "Load earlier logs",
       "disconnected": "Disconnected",
       "lineUnit": "lines",
       "export": "Export Logs",
@@ -1085,6 +1112,7 @@
     "projectMembers": {
       "loadFailed": "Unable to load project members. Try again.",
       "title": "Project Members",
+      "ownerProtected": "The owner role cannot be changed or removed directly",
       "count": "{count}",
       "loading": "Loading...",
       "empty": "No project members yet",
@@ -1235,7 +1263,6 @@
         "memory": "{size} GiB memory",
         "automaticCompute": "Automatic (no specification requested)",
         "released": "Released",
-        "preparingEnvironment": "Resources have been allocated. Waiting for the execution environment to be ready. The first launch may require code downloads and dependency installation; training has not started.",
         "environmentPending": "Waiting for execution environment",
         "automaticGpu": "Auto select",
         "unknownGpu": "Unknown model",
@@ -1511,11 +1538,16 @@
       "checkpoints": {
         "empty": "No checkpoints",
         "loadFailed": "Could not load checkpoints. Try again.",
+        "stepFromFilename": "Displayed from the checkpoint filename; training did not report a step.",
+        "stepUnknown": "Training did not report a step.",
+        "fileDetails": "Path details",
+        "copyPath": "Copy path",
         "headers": {
           "step": "Step",
           "metric": "Metric",
           "policy": "Policy",
           "object": "Object",
+          "file": "File",
           "mark": "Mark"
         },
         "latest": "Latest",
@@ -5513,9 +5545,10 @@
         "cancel": "Cancel",
         "confirm": "Confirm"
       },
+      "identity": {"title": "Git author identity", "hint": "Apply this configuration in your local repository to associate future commits with your account.", "copyConfig": "Copy Git configuration"},
       "tokens": {
         "title": "Access tokens (HTTPS)",
-        "hint": "Use the token as the password when cloning. The plaintext is shown only once after creation.",
+        "hint": "Use tenon-git as the username and this token as the password when cloning or pushing. The plaintext is shown only once after creation.",
         "create": "New token",
         "createTitle": "New access token",
         "createdOnce": "Token created. Copy it now; it cannot be shown again after you leave this page.",
@@ -5535,6 +5568,8 @@
         "projectLabel": "Project"
       },
       "sshKeys": {
+        "sync": "Sync",
+        "states": {"pending": "Pending sync", "syncing": "Sync outcome unconfirmed", "conflict": "SSH key conflict", "external": "Existing native key", "revoking": "Revocation unconfirmed"},
         "title": "SSH public keys",
         "hint": "After adding a key you can clone over SSH. Your private key never leaves your machine.",
         "add": "Add key",
@@ -5560,7 +5595,7 @@
       },
       "clone": {
         "title": "Clone URLs",
-        "hint": "Clone with these URLs; use an access token as the password, or your registered key for SSH.",
+        "hint": "Use username tenon-git and an access token as the password for HTTPS, or your registered key for SSH.",
         "managed": "Platform managed",
         "test": "Test connection",
         "testFailed": "Connection test failed"

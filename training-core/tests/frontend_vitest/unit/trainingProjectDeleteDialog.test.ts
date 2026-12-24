@@ -153,7 +153,20 @@ describe('TrainingProjectDeleteDialog', () => {
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   })
 
-  it('formats approval result states', () => {
+  it.each(['approved', 'awaiting_execution', 'reclaiming', 'deleted'])('does not render redundant progress messages for %s', (state) => {
+    const { wrapper } = mountHarness({ result: { state } })
+    expect(wrapper.find('.training-project-delete-dialog__result').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('preserves the actual failure reason', () => {
+    const { wrapper } = mountHarness({ result: { state: 'failed', reason: '正在运行的任务' } })
+    expect(wrapper.text()).toContain('正在运行的任务')
+    expect(wrapper.find('.training-project-delete-dialog__result').attributes('data-type')).toBe('error')
+    wrapper.unmount()
+  })
+
+  it('shows necessary pending approval guidance without a generic status caption', () => {
     const { wrapper } = mountHarness({
       result: {
         deleted: false,
@@ -162,7 +175,8 @@ describe('TrainingProjectDeleteDialog', () => {
       },
     })
 
-    expect(wrapper.text()).toContain('审批结果状态：等待审批')
+    expect(wrapper.text()).toContain('等待审批')
+    expect(wrapper.text()).not.toContain('审批结果状态')
     expect(wrapper.text()).toContain('删除请求已提交，请等待审批结果。')
     expect(wrapper.text()).not.toContain('apv-training-2026-0001')
   })

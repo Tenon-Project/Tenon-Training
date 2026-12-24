@@ -13,8 +13,8 @@ class Source extends EventTarget {
   static instances: Source[] = []
   constructor() { super(); Source.instances.push(this) }
   close(): void {}
-  message(text: string, offset: number, seq = offset, payloadSeq = seq): void {
-    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ stream_id: `plugin/training-core/jobs/${id}/all`, seq, event_type: 'training.log.chunk', data: { text, offset, seq: payloadSeq, job_id: id, stream: 'stdout' } }) }))
+  message(text: string, offset: number, seq = offset, payloadSeq = seq, stream: 'stdout' | 'stderr' = 'stdout', preparationKind: 'stage' | 'installer' | null = null): void {
+    this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ stream_id: `plugin/training-core/jobs/${id}/all`, seq, event_type: 'training.log.chunk', data: { text, offset, seq: payloadSeq, job_id: id, stream, preparation: preparationKind !== null, preparation_kind: preparationKind } }) }))
   }
 }
 const wrappers: Array<ReturnType<typeof mount>> = []
@@ -52,9 +52,103 @@ describe('日志区域反馈与正文操作', () => {
     await flushPromises()
     Source.instances[0]!.message('second execution\n', 0, 1)
     Source.instances[0]!.message('invalid\n', 0, 2, 3)
+    await vi.advanceTimersByTimeAsync(100)
     await flushPromises()
     expect(wrapper.get('pre').text()).toBe('first execution\nsecond execution')
   })
+  it('真实日志事件合同保留初始化阶段、安装输出、训练正文及错误', async () => {
+    const wrapper = await render()
+    await flushPromises()
+    const source = Source.instances[0]!
+    source.dispatchEvent(new Event('open'))
+    await flushPromises()
+    source.message('[TENON_PREP_V1] {"stage":"node_allocated"}\n', 0, 0, 0, 'stdout', 'stage')
+    source.message('Collecting verified-package\n', 20000000, 1, 1, 'stdout', 'installer')
+    source.message('[TENON_PREP_V1] {"stage":"prepare_complete"}\n', 90000000, 2, 2, 'stdout', 'stage')
+    source.message('epoch 1\n', 0, 3)
+    source.message('RuntimeError: CUDA OOM\n', 0, 4, 4, 'stderr')
+    source.message('[TENON_PREP_V1] {"stage":"prepare_failed"}\n', 12, 5, 5, 'stdout')
+    await vi.advanceTimersByTimeAsync(100)
+    await flushPromises()
+    const text = wrapper.get('pre').text()
+    expect(text.split('\n')).toEqual([
+      '[环境准备] 节点已分配，开始准备运行环境',
+      'Collecting verified-package',
+      '[环境准备] 环境准备完成',
+      'epoch 1',
+      'RuntimeError: CUDA OOM',
+      '[TENON_PREP_V1] {"stage":"prepare_failed"}',
+    ])
+  })
+  it('主日志精简可信内部统计、保留实际输出顺序与重试，并导出完整窗口', async () => {
+    const wrapper = await render()
+    await flushPromises()
+    const source = Source.instances[0]!
+    source.dispatchEvent(new Event('open'))
+    await flushPromises()
+    function stage(value: Record<string, unknown>, seq: number): void {
+      source.message('[TENON_PREP_V1] ' + JSON.stringify(value) + '\n', seq, seq, seq, 'stdout', 'stage')
+    }
+    const quiet = { stage: 'venv_create', state: 'finished', elapsed: 2, stdout: 0, stderr: 0, skipped: 0, exit: 0, timeout: false }
+    stage({ stage: 'node_allocated' }, 0)
+    stage({ stage: 'code_verified', size_bytes: 2048 }, 1)
+    stage({ stage: 'code_extracted' }, 2)
+    stage({ stage: 'venv_create' }, 3)
+    stage(quiet, 4)
+    stage({ stage: 'pip_install' }, 5)
+    source.message('Collecting real-package\n', 20000000, 6, 6, 'stdout', 'installer')
+    source.message('ERROR: actual installer error\n', 20000001, 7, 7, 'stderr', 'installer')
+    stage({ ...quiet, stage: 'pip_install', exit: 1 }, 8)
+    stage({ stage: 'prepare_failed', reason: 'package_install' }, 9)
+    stage({ stage: 'node_allocated' }, 10)
+    source.message('[TENON_PREP_V1] ' + JSON.stringify({ stage: 'venv_create' }) + '\n', 0, 11)
+    stage({ stage: 'pip_complete' }, 12)
+    stage({ stage: 'prepare_complete' }, 13)
+    source.message('epoch 1\n', 1, 14)
+    await vi.advanceTimersByTimeAsync(100)
+    await flushPromises()
+    expect(wrapper.get('pre').text().split('\n')).toEqual([
+      '[环境准备] 节点已分配，开始准备运行环境',
+      '[环境准备] 代码下载及摘要校验完成 — 2048 字节',
+      '[环境准备] 开始离线安装 Python 依赖',
+      'Collecting real-package',
+      'ERROR: actual installer error',
+      '[环境准备] 开始离线安装 Python 依赖：失败（退出码 1）',
+      '[环境准备] Python 依赖安装失败',
+      '[环境准备] 节点已分配，开始准备运行环境',
+      '[TENON_PREP_V1] {"stage":"venv_create"}',
+      '[环境准备] Python 依赖安装成功',
+      '[环境准备] 环境准备完成',
+      'epoch 1',
+    ])
+    const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:fixture')
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      await wrapper.findAll('button').find(button => button.text() === '导出日志')!.trigger('click')
+      const blob = create.mock.calls[0]![0] as Blob
+      const exported = await blob.text()
+      expect(exported).toContain('代码解包完成')
+      expect(exported).toContain('创建 Python 虚拟环境：执行结束（退出码 0）')
+      expect(exported).toContain('ERROR: actual installer error')
+      expect(exported).toContain('epoch 1')
+      expect(exported).toContain('[TENON_PREP_V1] {"stage":"venv_create"}')
+      expect(revoke).toHaveBeenCalledWith('blob:fixture')
+    } finally {
+      create.mockRestore(); revoke.mockRestore(); click.mockRestore()
+    }
+  })
+
+  it('仅可信内部记录的结束任务可导出，且不谎称没有历史', async () => {
+    const payload = history('[TENON_PREP_V1] {"stage":"venv_create"}\n')
+    const chunks = payload.data.chunks.map(chunk => ({ ...chunk, preparation: true, preparation_kind: 'stage' }))
+    const wrapper = await render(vi.fn().mockResolvedValue({ ...payload, data: { ...payload.data, chunks } }), undefined, undefined, true)
+    await flushPromises()
+    expect(wrapper.find('pre').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('暂无日志记录')
+    expect(wrapper.findAll('button').find(button => button.text() === '导出日志')!.attributes('disabled')).toBeUndefined()
+  })
+
   it('完整日志不重复 Tab 标题，概览预览保留独立标题', async () => {
     const wrapper = await render(vi.fn().mockResolvedValue(history('actual\n')), undefined, undefined, true)
     await flushPromises()
@@ -108,6 +202,7 @@ describe('日志区域反馈与正文操作', () => {
     await flushPromises()
     expect(wrapper.find('pre').exists()).toBe(false)
     Source.instances[0]!.message('fresh\n', 20)
+    await vi.advanceTimersByTimeAsync(100)
     await flushPromises()
     expect(wrapper.get('pre').text()).toBe('fresh')
     expect(wrapper.text()).not.toContain('已清空当前窗口')
@@ -167,6 +262,7 @@ describe('日志区域反馈与正文操作', () => {
     await flushPromises()
     await wrapper.get('[aria-label="暂停"]').trigger('click')
     Source.instances[0]!.message('next\n', 10)
+    await vi.advanceTimersByTimeAsync(100)
     await flushPromises()
     expect(wrapper.get('pre').text()).toBe('first')
     await wrapper.get('[aria-label="继续"]').trigger('click')
@@ -205,10 +301,100 @@ describe('日志区域反馈与正文操作', () => {
     expect(wrapper.text()).not.toContain('private output')
     expect(wrapper.text()).toContain(zhCN.training_core.jobDetail.accessDenied)
   })
-  it('历史窗口截断时说明可见范围与导出边界', async () => {
+  it('历史窗口只显示实际正文和导出操作，不显示冗长窗口说明', async () => {
     const payload = history('first\nsecond\n')
     const wrapper = await render(vi.fn().mockResolvedValue({ ...payload, data: { ...payload.data, truncated: true } }))
     await flushPromises()
-    expect(wrapper.text()).toContain('仅显示最近 2 行日志，导出内容限于当前窗口。')
+    expect(wrapper.get('pre').text()).toBe('first\nsecond')
+    expect(wrapper.text()).not.toContain('日志窗口保留')
+    expect(wrapper.findAll('button').find(button => button.text() === '导出日志')!.attributes('disabled')).toBeUndefined()
+  })
+})
+
+const paged = (seqs: number[], direction: 'latest' | 'before' | 'after', more: boolean, jobId = id) => ({
+  status: 1, data: {
+    job_id: jobId, stream: 'all',
+    chunks: seqs.map(seq => ({ seq, offset: seq, text: `line-${seq}\n`, available: true, stream: 'stdout' })),
+    has_more: more,
+    next_before_seq: direction !== 'after' && more ? seqs[0] : null,
+    next_after_seq: direction === 'after' && more ? seqs.at(-1) : null,
+    truncated: more,
+  },
+})
+const query = (url: string) => new URL(url, 'https://fixture.invalid').searchParams
+
+describe('日志真实游标分页', () => {
+  it('历史首屏未完成时实时日志可先显示，按after补洞并去重', async () => {
+    let finish!: (value: ReturnType<typeof paged>) => void
+    const pending = new Promise<ReturnType<typeof paged>>(resolve => { finish = resolve })
+    const get = vi.fn((url: string) => query(url).has('after_seq') ? Promise.resolve(paged([42, 43], 'after', false)) : pending)
+    const wrapper = await render(get)
+    await flushPromises()
+    expect(Source.instances).toHaveLength(1)
+    expect(query(get.mock.calls[0]![0]).get('limit')).toBe('16')
+    const source = Source.instances[0]!
+    source.dispatchEvent(new Event('open'))
+    source.message('line-43\n', 0, 43)
+    await vi.advanceTimersByTimeAsync(100)
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('line-43')
+    finish(paged([40, 41], 'latest', true))
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('line-40\nline-41\nline-42\nline-43')
+    expect(get.mock.calls.some(([url]) => query(url).get('after_seq') === '41')).toBe(true)
+  })
+
+  it('更早分页单飞、逐页游标、真实最早停止，保留顺序', async () => {
+    let resolve!: (value: ReturnType<typeof paged>) => void
+    const pending = new Promise<ReturnType<typeof paged>>(done => { resolve = done })
+    const get = vi.fn((url: string) => {
+      const before = query(url).get('before_seq')
+      if (before === '40') return pending
+      if (before === '20') return Promise.resolve(paged([0, 1], 'before', false))
+      return Promise.resolve(paged([40, 41], 'latest', true))
+    })
+    const wrapper = await render(get, undefined, undefined, true)
+    await flushPromises()
+    const older = () => wrapper.findAll('button').find(button => button.text() === '加载更早日志')!
+    expect(wrapper.get('pre').text()).toBe('line-40\nline-41')
+    await older().trigger('click')
+    await older().trigger('click')
+    expect(get.mock.calls.filter(([url]) => query(url).get('before_seq') === '40')).toHaveLength(1)
+    resolve(paged([20, 21], 'before', true))
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('line-20\nline-21\nline-40\nline-41')
+    await older().trigger('click')
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('line-0\nline-1\nline-20\nline-21\nline-40\nline-41')
+    expect(older()).toBeUndefined()
+    expect(get.mock.calls.filter(([url]) => query(url).has('before_seq'))).toHaveLength(2)
+  })
+
+  it('较早分页失败保留现有正文，重试相同游标，切任务迟响应不污染', async () => {
+    let failures = 0
+    let resolve!: (value: ReturnType<typeof paged>) => void
+    const pending = new Promise<ReturnType<typeof paged>>(done => { resolve = done })
+    const other = 'f0050000-0000-4000-8000-000000000002'
+    const get = vi.fn((url: string) => {
+      if (url.includes(other)) return Promise.resolve(paged([5], 'latest', false, other))
+      if (query(url).get('before_seq') === '40') {
+        if (failures++ === 0) return Promise.reject({ response: { status: 503 } })
+        return pending
+      }
+      return Promise.resolve(paged([40, 41], 'latest', true))
+    })
+    const wrapper = await render(get, undefined, undefined, true)
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text() === '加载更早日志')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('line-40\nline-41')
+    await wrapper.findAll('button').find(button => button.text() === '重试')!.trigger('click')
+    await flushPromises()
+    expect(get.mock.calls.filter(([url]) => query(url).get('before_seq') === '40')).toHaveLength(2)
+    await wrapper.setProps({ jobId: other })
+    await flushPromises()
+    resolve(paged([20, 21], 'before', false))
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('line-5')
   })
 })

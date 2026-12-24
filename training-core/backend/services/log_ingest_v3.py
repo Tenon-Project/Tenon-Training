@@ -350,7 +350,7 @@ class LogIngestV3Service:
             raise ValidationError("执行句柄非法")
         storage_handle = exec_handle_id
         if preparation:
-            if (runner_kind != "venv" or re.fullmatch(r'dispatch-[0-9a-f]{64}', exec_handle_id) is None
+            if (runner_kind not in ("venv", "docker") or re.fullmatch(r'dispatch-[0-9a-f]{64}', exec_handle_id) is None
                     or len(data) > 2048 or offset > 100_000_000):
                 raise ValidationError("准备日志执行身份或分块范围无效")
             from .guarded_platform_logs import GuardedPlatformLogStore
@@ -461,19 +461,45 @@ class LogIngestV3Service:
         self, actor: ActorContext, job_id: str, *, stream: str = "stdout",
         limit: int = MAX_LOG_HISTORY_CHUNKS, max_bytes: int = DEFAULT_LOG_HISTORY_BYTES,
         exec_handle_id: str = "",
+        before_seq: int | None = None, after_seq: int | None = None,
     ) -> dict[str, object]:
         level = _history_stream(stream)
         if not level or type(limit) is not int or not 1 <= limit <= MAX_LOG_HISTORY_CHUNKS:
             raise ValidationError("日志历史参数无效")
         if type(max_bytes) is not int or not MAX_LOG_CHUNK_READ_BYTES <= max_bytes <= MAX_LOG_HISTORY_BYTES:
             raise ValidationError("max_bytes 范围无效")
+        if (before_seq is not None and (type(before_seq) is not int or not 0 <= before_seq <= 2**31-1)
+                or after_seq is not None and (type(after_seq) is not int or not -1 <= after_seq <= 2**31-1)
+                or before_seq is not None and after_seq is not None):
+            raise ValidationError("日志历史游标无效")
         project_id, _owner = self.__repository.job_identity(job_id)
         self._authorize(actor, project_id)
         if exec_handle_id:
+            if before_seq is not None or after_seq is not None:
+                raise ValidationError("按执行回执读取日志不支持任务序号游标")
             return self._receipt_history(job_id,project_id,exec_handle_id,level,limit,max_bytes)
-        candidates, total = self.__repository.history(job_id, level=level, limit=limit)
+        candidates, total = self.__repository.history(job_id, level=level, limit=limit,
+            project_id=project_id, before_seq=before_seq, after_seq=after_seq)
         selected, used, byte_truncated = [], 0, False
         for row in candidates[:limit]:
+            # Guarded object length is authenticated; legacy reads are bounded
+            # by the storage adapter, even for older imperfect metadata rows.
+            expected = min(max(0, row.byte_size), MAX_LOG_CHUNK_READ_BYTES)
+            if selected and used + expected > max_bytes:
+                byte_truncated = True
+                break
+            if is_guarded_key(row.object_key):
+                try:
+                    stored_job, _handle, source, stored_stream, _digest, _offset_value = parse_guarded_log_key(row.object_key)
+                except ValueError as exc:
+                    raise TrainingCoreError('历史日志对象身份无效', code='training.log_storage_unavailable', http_status=503) from exc
+                if stored_job != job_id or stored_stream != row.level:
+                    raise IDORError("可靠日志历史对象身份不匹配")
+                preparation = source == 'prep'
+            else:
+                if not row.object_key.startswith(f"jobs/{job_id}/"):
+                    raise IDORError("日志历史对象任务不匹配")
+                preparation = bool(re.fullmatch(r"jobs/[^/]+/executions/prep-dispatch-[0-9a-f]{64}/logs/(?:stdout|stderr)/[0-9a-f]{64}/[0-9]{20}\.bin", row.object_key))
             try:
                 data = self._read_log_chunk(row)
             except Exception as exc:
@@ -482,12 +508,9 @@ class LogIngestV3Service:
                 byte_truncated = True
                 break
             if len(data) > max_bytes:
-                data, byte_truncated = data[-max_bytes:], True
+                # A bounded cursor must not silently skip bytes inside one row.
+                raise TrainingCoreError('历史日志分块超过读取上限', code='training.log_storage_unavailable', http_status=503)
             used += len(data)
-            preparation = bool(re.fullmatch(r"jobs/[^/]+/executions/prep-dispatch-[0-9a-f]{64}/logs/(?:stdout|stderr)/[0-9a-f]{64}/[0-9]{20}\.bin", row.object_key))
-            if is_guarded_key(row.object_key):
-                _j,_h,source,_l,_d,_o=parse_guarded_log_key(row.object_key)
-                preparation=source=='prep'
             offset = _offset(row.object_key, row.seq)
             selected.append({
                 "seq": row.seq, "offset": offset, "stream": row.level,
@@ -499,11 +522,15 @@ class LogIngestV3Service:
                 "available": bool(data) or row.byte_size == 0,
                 "created_at": row.created_at.isoformat() if isinstance(row.created_at, datetime) else str(row.created_at),
             })
-        selected.reverse()
+        if after_seq is None:
+            selected.reverse()
+        has_more = byte_truncated or total > len(selected) or len(candidates) > len(selected)
         return {
             "job_id": job_id, "stream": level, "chunks": selected, "total_chunks": total,
             "returned_chunks": len(selected), "returned_bytes": used,
-            "truncated": byte_truncated or total > len(selected),
+            "truncated": has_more, "has_more": has_more,
+            "next_before_seq": selected[0]['seq'] if selected and has_more and after_seq is None else None,
+            "next_after_seq": selected[-1]['seq'] if selected and has_more and after_seq is not None else None,
         }
 
     def ticket(self, actor: ActorContext, job_id: str, *, stream: str = 'stdout') -> dict[str, object]:

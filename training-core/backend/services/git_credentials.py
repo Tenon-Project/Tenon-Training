@@ -44,7 +44,7 @@ _TOKEN_FIELDS = (
 )
 _KEY_FIELDS = (
     'id', 'user_id', 'title', 'public_key', 'fingerprint', 'last_used_at',
-    'created_at', 'version',
+    'created_at', 'version', 'sync_state', 'native_key_id',
 )
 
 
@@ -210,6 +210,7 @@ def _key_payload(
         'public_key': str(fields.get('public_key') or ''),
         'last_used_at': _iso(fields.get('last_used_at')),
         'created_at': _iso(created_at),
+        'sync_state': str(fields.get('sync_state') or 'pending'),
     }
 
 
@@ -278,7 +279,20 @@ def list_tokens(actor: ActorContext) -> dict[str, object]:
         if expires_at is not None and expires_at <= now:
             continue
         active.append(_token_payload(fields, record_id=_record_id(row)))
-    return {'list': active}
+    result = {'list': active}
+    try:
+        from .. import _get_plugin
+        identity = _get_plugin().host_call_scm_provider(
+            'training.credential.git_identity', {'actor': {'user_id': user_id}},
+        )
+    except Exception:
+        identity = None
+    if (type(identity) is dict and set(identity) == {'name', 'email'}
+            and identity.get('name') == f'sm-u-{user_id}' and isinstance(identity.get('email'), str)
+            and 0 < len(identity['email']) <= 254 and identity['email'].count('@') == 1
+            and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in identity['email'])):
+        result['git_identity'] = identity
+    return result
 
 
 def create_token(
@@ -317,6 +331,10 @@ def create_token(
         raise ValidationError(f'ttl_days 必须在 1..{_MAX_TTL_DAYS}')
     delivery._project_or_404(str(project_id))
     delivery._require_member(actor, str(project_id))
+    if normalized_scope == "write":
+        from ..repositories.project_access import ProjectAccessRepository
+        if not ProjectAccessRepository(delivery._data()).can_edit_code(str(project_id),user_id=user_id):
+            raise Forbidden("没有项目代码写入权限")
     existing = _token_store().list(DataQuery(
         filters=(
             DataFilter('user_id', 'eq', user_id),
@@ -409,7 +427,7 @@ def verify_token(token: str) -> dict[str, object] | None:
     if fields.get('revoked_at') is not None:
         return None
     expires_at = _as_datetime(fields.get('expires_at'))
-    if expires_at is not None and expires_at <= _now():
+    if expires_at is None or expires_at.tzinfo is None or expires_at <= _now():
         return None
     return {
         'user_id': int(fields.get('user_id') or 0),
@@ -450,6 +468,56 @@ def ssh_fingerprint(public_key: str) -> str:
         raise ValidationError('public_key 类型与内容不一致')
     digest = hashlib.sha256(decoded).digest()
     return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
+
+
+def _native_key_call(actor,row,operation):
+    from .. import _get_plugin
+    fields=_record_fields(row)
+    payload={"actor":{"user_id":_require_actor(actor)},"key_id":_record_id(row),
+             "fingerprint":str(fields.get("fingerprint") or "")}
+    if operation=="ensure":payload["public_key"]=str(fields.get("public_key") or "")
+    if operation=="revoke":payload["native_key_id"]=fields.get("native_key_id")
+    return _get_plugin().host_call_scm_provider(f"training.credential.user_ssh.{operation}",payload)
+
+
+def sync_ssh_key(actor: ActorContext,*,key_id: str):
+    user=_require_actor(actor)
+    store=_key_store()
+    row=store.get(key=RecordKey(str(key_id)),select=_KEY_FIELDS)
+    if row is None or int(_record_fields(row).get("user_id") or 0)!=user:
+        raise NotFound("SSH 公钥不存在")
+    state=str(_record_fields(row).get("sync_state") or "pending")
+    if state in {"active","external","revoking"}:
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    # One durable claim before any external key creation. Other retries
+    # may read back, but cannot perform a concurrent native create.
+    if state in {"pending", "conflict"}:
+        try:
+            row=store.update(RecordKey(str(key_id)),UpdateRecord({"sync_state":"syncing"}),
+                expected_version=row.version,select=_KEY_FIELDS)
+        except Exception:
+            row=store.get(key=RecordKey(str(key_id)),select=_KEY_FIELDS)
+            return _key_payload(_record_fields(row),record_id=str(key_id))
+        operation="ensure"
+    elif state=="syncing":
+        operation="status"
+    else:
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    try:
+        result=_native_key_call(actor,row,operation)
+    except Exception:
+        # Preserve an unknown remote outcome rather than retrying a create
+        # or deleting a key whose native operation may still be in flight.
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    if result == {"conflict": True}:
+        updated = store.update(RecordKey(str(key_id)), UpdateRecord({"sync_state": "conflict"}), expected_version=row.version, select=_KEY_FIELDS)
+        return _key_payload(_record_fields(updated), record_id=str(key_id))
+    if (type(result) is not dict or type(result.get("native_key_id")) is not int
+            or result["native_key_id"]<=0 or type(result.get("managed")) is not bool):
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    updated=store.update(RecordKey(str(key_id)),UpdateRecord({"sync_state":"active" if result["managed"] else "external",
+            "native_key_id":result["native_key_id"]}),expected_version=row.version,select=_KEY_FIELDS)
+    return _key_payload(_record_fields(updated),record_id=str(key_id))
 
 
 def list_ssh_keys(actor: ActorContext) -> dict[str, object]:
@@ -510,10 +578,10 @@ def add_ssh_key(
         'public_key': text,
         'fingerprint': fingerprint,
         'last_used_at': None,
+        'sync_state':'pending',
+        'native_key_id':None,
     }), idempotency_key=f'git-ssh-key:{user_id}:{fingerprint}', select=_KEY_FIELDS)
-    return _key_payload(
-        _record_fields(created), record_id=_record_id(created), created_fallback=_now(),
-    )
+    return sync_ssh_key(actor,key_id=_record_id(created))
 
 
 def delete_ssh_key(actor: ActorContext, *, key_id: str) -> dict[str, object]:
@@ -536,8 +604,27 @@ def delete_ssh_key(actor: ActorContext, *, key_id: str) -> dict[str, object]:
     fields = _record_fields(row)
     if int(fields.get('user_id') or 0) != user_id:
         raise NotFound('SSH 公钥不存在')
-    _key_store().delete(RecordKey(str(key_id)), expected_version=getattr(row, 'version', None))
-    return _key_payload(fields, record_id=str(key_id))
+    state=str(fields.get("sync_state") or "pending")
+    if state=="syncing":
+        raise Forbidden("SSH 公钥同步尚未确认，请先重试同步检查")
+    if state=="external":
+        raise Forbidden("该公钥由代码平台其他入口管理，不能从这里撤销原有公钥")
+    store=_key_store()
+    if state!="revoking":
+        row=store.update(RecordKey(str(key_id)),UpdateRecord({"sync_state":"revoking"}),
+                         expected_version=row.version,select=_KEY_FIELDS)
+    try:
+        result=_native_key_call(actor,row,"revoke")
+    except Exception:
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    if result=={"revoked":False,"external":True}:
+        row=store.update(RecordKey(str(key_id)),UpdateRecord({"sync_state":"external"}),
+                         expected_version=row.version,select=_KEY_FIELDS)
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    if result!={"revoked":True}:
+        return _key_payload(_record_fields(row),record_id=str(key_id))
+    store.delete(RecordKey(str(key_id)),expected_version=row.version)
+    return {**_key_payload(_record_fields(row),record_id=str(key_id)),"sync_state":"revoked"}
 
 
 __all__ = (

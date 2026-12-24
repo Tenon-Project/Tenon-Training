@@ -14,8 +14,7 @@
     "codeSource": {
       "automaticCodeVersion": "預設分支最新提交",
       "gitBranches": "專案程式碼儲存庫",
-      "historical": "歷史程式碼版本",
-      "historicalVersion": "歷史版本",
+      "noRepositories": "目前專案沒有可用的程式碼儲存庫，請先設定專案程式碼",
       "branch": "分支",
       "commit": "提交",
       "selectBranch": "選擇分支",
@@ -129,8 +128,18 @@
       "preparation": {
         "prefix": "環境準備",
         "invalid": "無法辨識的準備日誌",
+        "downloadSize": "{size} 位元組",
         "stages": {
           "code": "下載並驗證程式碼快照",
+          "code_verified": "程式碼下載及摘要驗證完成",
+          "code_extracted": "程式碼解包完成",
+          "code_download_failed": "程式碼下載或摘要驗證失敗",
+          "code_extract_failed": "程式碼解包失敗",
+          "docker_code_requested": "正在請求節點下載並驗證程式碼、準備容器",
+          "docker_container_requested": "正在請求節點準備容器",
+          "docker_code_ready": "程式碼驗證與解包、容器準備完成",
+          "docker_container_ready": "容器準備完成",
+          "docker_prepare_unconfirmed": "容器準備結果未確認",
           "datasets": "下載並驗證資料集",
           "inputs": "下載並驗證輸入製品",
           "cache_hit": "重用已驗證的 Python 環境快取",
@@ -158,6 +167,21 @@
           "account": "節點隔離帳戶無法使用",
           "generic": "隔離訓練程序啟動失敗"
         },
+        "prepareFailures": {
+          "package_install": "Python 相依套件安裝失敗",
+          "venv_create": "建立 Python 虛擬環境失敗",
+          "venv_verify": "Python 環境驗證失敗",
+          "requirements_invalid": "相依性宣告無效",
+          "requirements_direct": "不支援的直接相依性來源",
+          "wheel_metadata": "離線套件中繼資料無效",
+          "wheel_unverified": "離線套件驗證失敗",
+          "installer_unavailable": "相依套件安裝程式無法使用",
+          "installer_output": "無法讀取相依套件安裝輸出",
+          "code_download": "程式碼下載或驗證失敗",
+          "code_extract": "程式碼解包失敗",
+          "quota": "資源配額初始化失敗",
+          "generic": "環境準備失敗"
+        },
         "projection": {
           "0": "處理已驗證相依套件",
           "1": "正在安裝相依套件",
@@ -171,7 +195,10 @@
         },
         "activeSummary": "{stage}：正在執行，耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行",
         "finishedSummary": "{stage}：執行結束（結束碼 {exit}），耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行",
-        "timeoutSummary": "{stage}：執行逾時（結束碼 {exit}），耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行"
+        "timeoutSummary": "{stage}：執行逾時（結束碼 {exit}），耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行",
+        "primaryFailed": "{stage}：失敗（結束碼 {exit}）",
+        "primaryTimeout": "{stage}：執行逾時（結束碼 {exit}）",
+        "primarySkipped": "{stage}：{skipped} 行輸出未顯示"
       },
       "title": "日誌",
       "previewTitle": "日誌（最新 {count} 行）",
@@ -180,7 +207,7 @@
       "reconnecting": "正在重連",
       "emptyFinished": "暫無日誌記錄",
       "clearedWindow": "已清空當前視窗",
-      "windowNotice": "僅顯示最近 {count} 行日誌，匯出內容限於當前視窗。",
+      "loadOlder": "載入較早日誌",
       "disconnected": "斷開",
       "lineUnit": "行",
       "export": "匯出日誌",
@@ -1085,6 +1112,7 @@
     "projectMembers": {
       "loadFailed": "成員列表載入失敗，請重試。",
       "title": "專案成員",
+      "ownerProtected": "所有者角色不可直接修改或移除",
       "count": "{count} 人",
       "loading": "載入中...",
       "empty": "還沒有專案成員",
@@ -1235,7 +1263,6 @@
         "memory": "{size} GiB 記憶體",
         "automaticCompute": "自動分配（未指定規格）",
         "released": "已釋放",
-        "preparingEnvironment": "已分配資源，正在等待執行環境就緒。首次啟動可能需要下載程式碼和安裝相依套件，訓練尚未開始。",
         "environmentPending": "等待執行環境就緒",
         "automaticGpu": "自動選擇",
         "unknownGpu": "型號未知",
@@ -1511,11 +1538,16 @@
       "checkpoints": {
         "empty": "暫無 Checkpoint",
         "loadFailed": "無法載入 Checkpoint，請重試",
+        "stepFromFilename": "根據檢查點檔名顯示，訓練未回報實際 Step",
+        "stepUnknown": "訓練未回報 Step",
+        "fileDetails": "路徑詳細資料",
+        "copyPath": "複製路徑",
         "headers": {
           "step": "Step",
           "metric": "指標",
           "policy": "策略",
           "object": "物件",
+          "file": "檔案",
           "mark": "標記"
         },
         "latest": "最新",

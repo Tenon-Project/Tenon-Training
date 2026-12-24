@@ -7,10 +7,11 @@ describe('JobCheckpointsTable (U-27)', () => {
     JobResultTable: { template: '<table><slot /></table>' },
     VBtn: true,
     VChip: true,
+    VIcon: true,
   }
 
-  it('displays logical_path as primary label and truncated object hash as secondary caption', () => {
-    const hash = '1b263a9700112233445566778899aabbccddeeff00112233445566778899cdd6'
+  it('displays the filename with an expandable logical path and truncated hash', () => {
+    const hash = '1b263a97' + '0'.repeat(50) + '99cdd6'
     const wrapper = mount(JobCheckpointsTable, {
       props: {
         items: [{
@@ -40,7 +41,10 @@ describe('JobCheckpointsTable (U-27)', () => {
     })
 
     const text = wrapper.text()
-    expect(text).toContain('outputs/a12repro/weights/best.pt')
+    expect(wrapper.get('.checkpoint-filename').text()).toBe('best.pt')
+    expect(wrapper.get('.checkpoint-filename').attributes('title')).toContain('outputs/a12repro/weights/best.pt')
+    expect(wrapper.get('details').attributes('open')).toBeUndefined()
+    expect(wrapper.get('.checkpoint-path__detail').text()).toBe('outputs/a12repro/weights/best.pt')
     expect(text).toContain('1b263a97…99cdd6')
     expect(text).not.toContain(hash)
   })
@@ -80,5 +84,24 @@ describe('JobCheckpointsTable (U-27)', () => {
 
     expect(wrapper.text()).toContain('last.pt')
     expect(wrapper.text()).toContain('plain.pt')
+  })
+
+  it('renders a reported zero, a filename projection with provenance, and an unknown step distinctly', () => {
+    const wrapper = mount(JobCheckpointsTable, {
+      props: {
+        items: [
+          { id: 'reported', step: 0, display_step: 0, step_source: 'reported' },
+          { id: 'from-filename', step: 0, display_step: 128, step_source: 'filename' },
+          { id: 'unknown', step: 0, display_step: null, step_source: 'unknown' },
+        ],
+        canWrite: false, busy: false, downloadingId: '', markingId: '',
+      },
+      global: { stubs },
+    })
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows[0].get('.checkpoint-step-cell').text()).toBe('0')
+    expect(rows[1].get('.checkpoint-step-cell').text()).toBe('128')
+    expect(rows[1].get('.checkpoint-step-cell span').attributes('title')).toBeTruthy()
+    expect(rows[2].get('.checkpoint-step-cell').text()).not.toBe('0')
   })
 })

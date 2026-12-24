@@ -66,9 +66,9 @@
             <ul><li v-for="blocker in preview.blockers" :key="blocker">{{ blocker }}</li></ul>
           </v-alert>
         </template>
-        <v-alert v-if="result" :type="resultAlertType" variant="tonal" density="comfortable" class="training-project-delete-dialog__result">
+        <v-alert v-if="showResultNotice" :type="resultAlertType" variant="tonal" density="comfortable" class="training-project-delete-dialog__result">
           <template #prepend><v-icon :icon="resultIcon" /></template>
-          <div><strong>{{ resultTitle }}</strong><p>{{ resultDescription }}</p></div>
+          <div><strong>{{ stateText }}</strong><p>{{ resultDescription }}</p></div>
         </v-alert>
       </v-card-text>
 
@@ -164,6 +164,7 @@ onBeforeUnmount(() => { readGeneration++; controller?.abort(); clearTimeout(expi
 
 const canCloseInBackground = computed(() => ['awaiting_execution', 'reclaiming'].includes(props.result?.state || ''))
 const displayProjectName = computed(() => props.projectName?.trim() || t('training_core.projectDelete.defaultProjectName', '当前训练项目'))
+const showResultNotice = computed(() => !props.result?.deleted && ['pending_approval', 'pending_approval_unavailable', 'denied', 'failed', 'expired'].includes(props.result?.state || ''))
 const stateText = computed(() => {
   const state = props.result?.state || ''
   if (props.result?.deleted) return t('training_core.projectDelete.states.deleted', '已删除')
@@ -180,19 +181,15 @@ const stateText = computed(() => {
     : t('training_core.projectDelete.states.submitted', '已提交')
 })
 const resultAlertType = computed(() => {
-  if (props.result?.deleted) return 'success'
   if (props.result?.state === 'failed') return 'error'
-  if (['expired', 'pending_approval_unavailable'].includes(props.result?.state || '')) return 'warning'
+  if (['denied', 'expired', 'pending_approval_unavailable'].includes(props.result?.state || '')) return 'warning'
   return 'info'
 })
 const resultIcon = computed(() => {
-  if (props.result?.deleted) return 'mdi-check-circle-outline'
   if (['failed', 'pending_approval_unavailable'].includes(props.result?.state || '')) return 'mdi-alert-circle-outline'
   return 'mdi-progress-clock'
 })
-const resultTitle = computed(() => t('training_core.projectDelete.result.title', '审批结果状态：{state}', { state: stateText.value }))
 const resultDescription = computed(() => {
-  if (props.result?.state === 'reclaiming') return t('training_core.projectDelete.result.reclaimingDescription', '正在安全回收工作区、存储和专属托管仓库。完成后自动删除项目。')
   if (props.result?.state === 'expired') {
     return t('training_core.projectDelete.result.expiredDescription', '请重新提交删除申请。')
   }

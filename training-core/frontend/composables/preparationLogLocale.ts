@@ -4,6 +4,15 @@ const MARKER = '[TENON_PREP_V1] '
 const LEGACY_PREFIX = '[环境准备 / Preparation] '
 const S = {
   code: ['下载并校验代码快照 / Downloading verified code', 'Downloading verified code'],
+  code_verified: ['代码下载及摘要校验完成', 'Code downloaded and verified'],
+  code_extracted: ['代码解包完成', 'Code extracted'],
+  code_download_failed: ['代码下载或摘要校验失败', 'Code download or checksum verification failed'],
+  code_extract_failed: ['代码解包失败', 'Code extraction failed'],
+  docker_code_requested: ['正在请求节点下载并校验代码、准备容器', 'Requesting code download, verification and container preparation'],
+  docker_container_requested: ['正在请求节点准备容器', 'Requesting container preparation'],
+  docker_code_ready: ['代码校验与解包、容器准备完成', 'Code verified and extracted; container prepared'],
+  docker_container_ready: ['容器准备完成', 'Container prepared'],
+  docker_prepare_unconfirmed: ['容器准备结果未确认', 'Container preparation result unconfirmed'],
   datasets: ['下载并校验数据集 / Downloading verified datasets', 'Downloading verified datasets'],
   inputs: ['下载并校验输入制品 / Downloading verified inputs', 'Downloading verified inputs'],
   cache_hit: ['复用已校验的 Python 环境缓存 / Reusing verified environment cache', 'Reusing verified Python environment cache'],
@@ -31,6 +40,21 @@ const FAILURE = {
   account: ['节点隔离账户不可用 / Isolation account unavailable', 'Isolation account unavailable'],
   generic: ['隔离训练进程启动失败 / Isolated process startup failed', 'Isolated process startup failed'],
 } as const
+const PREPARE_FAILURE = {
+  'package_install': 'Python dependency installation failed',
+  'venv_create': 'Virtual environment creation failed',
+  'venv_verify': 'Python environment verification failed',
+  'requirements_invalid': 'Invalid requirements',
+  'requirements_direct': 'Unsupported direct dependency source',
+  'wheel_metadata': 'Invalid offline package metadata',
+  'wheel_unverified': 'Offline package verification failed',
+  'installer_unavailable': 'Dependency installer unavailable',
+  'installer_output': 'Unable to read dependency installer output',
+  'code_download': 'Code download or verification failed',
+  'code_extract': 'Code extraction failed',
+  'quota': 'Resource quota initialization failed',
+  'generic': 'Environment preparation failed'
+} as const
 const P = [
   ['处理已校验依赖 / Processing verified dependency', 'Processing verified dependency'],
   ['安装依赖 / Installing collected packages', 'Installing collected packages'],
@@ -43,6 +67,8 @@ const P = [
   ['已安装 / Successfully installed', 'Successfully installed'],
 ] as const
 const PROCESS = new Set(['venv_create', 'venv_verify', 'pip_install'])
+const INTERNAL_STAGES = new Set(['code_extracted', 'archive_extract', 'venv_create', 'venv_verify', 'requirements', 'wheelhouse_extract'])
+type PreparationLogMode = 'detail' | 'primary'
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9_.+-]{0,112}$/
 const MAX_COUNTER = 2 ** 40
 const KEY = 'training_core.log.preparation.'
@@ -56,15 +82,25 @@ function tokens(value: unknown): value is string[] { return Array.isArray(value)
 function stageText(stage: keyof typeof S, t: T): string { return t(KEY + 'stages.' + stage, S[stage][1]) }
 function prefix(t: T): string { return t(KEY + 'prefix', 'Preparation') }
 function invalid(t: T): string { return `[${prefix(t)}] ${t(KEY + 'invalid', 'Unrecognized preparation message')}` }
-function render(value: unknown, t: T): string {
+function render(value: unknown, t: T, mode: PreparationLogMode): string | null {
   if (!record(value) || typeof value.stage !== 'string') return invalid(t)
   const stage = value.stage
   if (stage === 'startup_failed' && exact(value, ['stage', 'reason']) && typeof value.reason === 'string' && own(FAILURE, value.reason)) {
     const reason = value.reason as keyof typeof FAILURE
     return `[${prefix(t)}] ${t(KEY + 'failures.' + reason, FAILURE[reason][1])}`
   }
+  if (stage === 'prepare_failed' && exact(value, ['stage', 'reason']) && typeof value.reason === 'string' && own(PREPARE_FAILURE, value.reason)) {
+    const reason = value.reason as keyof typeof PREPARE_FAILURE
+    return `[${prefix(t)}] ${t(KEY + 'prepareFailures.' + reason, PREPARE_FAILURE[reason])}`
+  }
   if (!own(S, stage)) return invalid(t)
-  if (exact(value, ['stage'])) return `[${prefix(t)}] ${stageText(stage as keyof typeof S, t)}`
+  if (exact(value, ['stage'])) {
+    if (mode === 'primary' && INTERNAL_STAGES.has(stage)) return null
+    return `[${prefix(t)}] ${stageText(stage as keyof typeof S, t)}`
+  }
+  if (stage === 'code_verified' && exact(value, ['stage', 'size_bytes']) && number(value.size_bytes, 0, MAX_COUNTER)) {
+    return `[${prefix(t)}] ${stageText(stage, t)} — ${t(KEY + 'downloadSize', '{size} bytes', { size: value.size_bytes })}`
+  }
   if (stage === 'pip_install' && value.state === 'projection' && exact(value, ['stage', 'state', 'kind', 'tokens']) && number(value.kind, 0, 8) && tokens(value.tokens)) {
     const label = t(KEY + 'projection.' + value.kind, P[value.kind]![1])
     return `[${value.kind === 8 ? 'uv' : 'pip'}] ${label}${value.tokens.length ? ': ' + value.tokens.join(', ') : ''}`
@@ -75,6 +111,13 @@ function render(value: unknown, t: T): string {
     const isFinished = value.state === 'finished' && number(value.exit, -255, 2 ** 32)
     if (isActive || isFinished) {
       const params = { stage: stageText(stage as keyof typeof S, t), elapsed: value.elapsed, stdout: value.stdout, stderr: value.stderr, skipped: value.skipped, exit: String(value.exit ?? '') }
+      if (mode === 'primary') {
+        if (isActive) return null
+        if (value.timeout) return `[${prefix(t)}] ${t(KEY + 'primaryTimeout', '{stage} — timed out ({exit})', params)}`
+        if (value.exit !== 0) return `[${prefix(t)}] ${t(KEY + 'primaryFailed', '{stage} — failed ({exit})', params)}`
+        if (value.skipped > 0) return `[${prefix(t)}] ${t(KEY + 'primarySkipped', '{stage} — {skipped} lines not displayed', params)}`
+        return null
+      }
       return `[${prefix(t)}] ${t(KEY + (isFinished ? (value.timeout ? 'timeoutSummary' : 'finishedSummary') : 'activeSummary'),
         isFinished ? '{stage} — completed ({exit}), {elapsed}s, stdout {stdout} B, stderr {stderr} B, hidden lines {skipped}' : '{stage} — active, {elapsed}s, stdout {stdout} B, stderr {stderr} B, hidden lines {skipped}', params)}`
     }
@@ -83,31 +126,34 @@ function render(value: unknown, t: T): string {
 }
 
 /** Only call for trusted preparation-stage source metadata, never raw installer/training output. */
-export function formatPreparationLog(text: string, t: T): string {
+export function formatPreparationLog(text: string, t: T): string
+export function formatPreparationLog(text: string, t: T, mode: 'detail'): string
+export function formatPreparationLog(text: string, t: T, mode: 'primary'): string | null
+export function formatPreparationLog(text: string, t: T, mode: PreparationLogMode = 'detail'): string | null {
   if (text.startsWith(MARKER)) {
     if (text.length > 2048) return invalid(t)
-    try { return render(JSON.parse(text.slice(MARKER.length)), t) } catch { return invalid(t) }
+    try { return render(JSON.parse(text.slice(MARKER.length)), t, mode) } catch { return invalid(t) }
   }
   if (text.startsWith(LEGACY_PREFIX)) {
     const rest = text.slice(LEGACY_PREFIX.length)
     for (const [stage, [legacy]] of Object.entries(S)) {
-      if (rest === legacy + '。') return render({ stage }, t)
+      if (rest === legacy + '。') return render({ stage }, t, mode)
       if (!PROCESS.has(stage) || !rest.startsWith(legacy + '。')) continue
       const tail = rest.slice(legacy.length + 1)
       const active = /^ 正在执行 \/ Process active: (\d+)s, stdout (\d+) B, stderr (\d+) B; 未展示 \/ skipped (\d+) lines\.$/.exec(tail)
-      if (active) return render({ stage, state: 'active', elapsed: Number(active[1]), stdout: Number(active[2]), stderr: Number(active[3]), skipped: Number(active[4]), exit: null, timeout: false }, t)
+      if (active) return render({ stage, state: 'active', elapsed: Number(active[1]), stdout: Number(active[2]), stderr: Number(active[3]), skipped: Number(active[4]), exit: null, timeout: false }, t, mode)
       const finished = /^ exit=(-?\d+)( timeout)? 进程输出汇总 \/ Final process output: (\d+)s, stdout (\d+) B, stderr (\d+) B; 未展示 \/ skipped (\d+) lines\.$/.exec(tail)
-      if (finished) return render({ stage, state: 'finished', elapsed: Number(finished[3]), stdout: Number(finished[4]), stderr: Number(finished[5]), skipped: Number(finished[6]), exit: Number(finished[1]), timeout: Boolean(finished[2]) }, t)
+      if (finished) return render({ stage, state: 'finished', elapsed: Number(finished[3]), stdout: Number(finished[4]), stderr: Number(finished[5]), skipped: Number(finished[6]), exit: Number(finished[1]), timeout: Boolean(finished[2]) }, t, mode)
     }
-    for (const [reason, [legacy]] of Object.entries(FAILURE)) if (rest === legacy + '。') return render({ stage: 'startup_failed', reason }, t)
+    for (const [reason, [legacy]] of Object.entries(FAILURE)) if (rest === legacy + '。') return render({ stage: 'startup_failed', reason }, t, mode)
     return text
   }
   for (let kind = 0; kind < P.length; kind++) {
     const legacy = `[${kind === 8 ? 'uv' : 'pip'}] ${P[kind]![0]}`
-    if (text === legacy + '。') return render({ stage: 'pip_install', state: 'projection', kind, tokens: [] }, t)
+    if (text === legacy + '。') return render({ stage: 'pip_install', state: 'projection', kind, tokens: [] }, t, mode)
     if (text.startsWith(legacy + ': ')) {
       const values = text.slice(legacy.length + 2).split(', ')
-      if (tokens(values)) return render({ stage: 'pip_install', state: 'projection', kind, tokens: values }, t)
+      if (tokens(values)) return render({ stage: 'pip_install', state: 'projection', kind, tokens: values }, t, mode)
     }
   }
   return text

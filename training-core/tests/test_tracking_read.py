@@ -138,6 +138,62 @@ def _started_run_with_data(user_id: int = 801):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_run_names_use_exact_task_and_attempt_across_read_search_compare_and_reports():
+    from backend.services.experiment_reports import _format_markdown_report
+    from backend.services.run_compare import compare_runs
+    from backend.services.run_search_executor import search_runs
+
+    project, experiment, job = _submitted_job(804)
+    job.name = "目标检测训练"
+    job.save(update_fields=["name"])
+    tracking = _tracking_service()
+    actor = F.actor(804)
+    Attempt = F.get_model("TrainingJobAttempt")
+    Run = F.get_model("TrackingRun")
+    first = Attempt.objects.create(project_id=project.id, experiment_id=experiment.id, job_id=job.id,
+                                  attempt_no=1, runner_kind="venv", idempotency_key="presentation-first")
+    second = Attempt.objects.create(project_id=project.id, experiment_id=experiment.id, job_id=job.id,
+                                   attempt_no=2, runner_kind="venv", idempotency_key="presentation-second")
+    auto_name = f"venv:{job.id}"
+    one = tracking.start_run(actor, str(project.id), str(experiment.id), job_id=str(job.id),
+                             attempt_id=str(first.id), name=auto_name, source="runner")
+    two = tracking.start_run(actor, str(project.id), str(experiment.id), job_id=str(job.id),
+                             attempt_id=str(second.id), name=auto_name, source="runner")
+    named = tracking.start_run(actor, str(project.id), str(experiment.id), name="用户定义运行", source="sdk")
+    unnamed = tracking.start_run(actor, str(project.id), str(experiment.id), source="sdk")
+    # Historical broken association must never resolve a foreign project's name/attempt.
+    foreign_project, foreign_experiment, foreign_job = _submitted_job(805)
+    foreign_job.name = "其他项目绝密名称"
+    foreign_job.save(update_fields=["name"])
+    foreign_attempt = Attempt.objects.create(project_id=foreign_project.id, experiment_id=foreign_experiment.id,
+                                             job_id=foreign_job.id, attempt_no=9, runner_kind="venv",
+                                             idempotency_key="presentation-foreign")
+    foreign_link = Run.objects.create(project_id=project.id, experiment_id=experiment.id, job_id=foreign_job.id,
+                                      attempt_id=foreign_attempt.id, name=f"venv:{foreign_job.id}", source="runner")
+    results = {r["id"]: r for r in tracking.list_runs(actor, str(project.id))}
+    assert one["id"] != two["id"]
+    assert [(results[r["id"]]["display_name"], results[r["id"]]["attempt_no"]) for r in (one, two)] == [
+        ("目标检测训练", 1), ("目标检测训练", 2)]
+    assert results[named["id"]]["display_name"] == "用户定义运行"
+    assert results[unnamed["id"]]["display_name"] == ""
+    assert results[str(foreign_link.id)]["display_name"] == ""
+    assert results[str(foreign_link.id)]["attempt_no"] is None
+    detail = tracking.get_run_detail(actor, two["id"])
+    assert (detail["display_name"], detail["job_name"], detail["attempt_no"]) == ("目标检测训练", "目标检测训练", 2)
+    assert detail["job"]["name"] == "目标检测训练"
+    foreign_detail = tracking.get_run_detail(actor, str(foreign_link.id))
+    assert foreign_detail["job"] is None and foreign_detail["attempt"] is None
+    searched = search_runs(actor, str(project.id), text="目标检测", data=tracking._data())
+    assert {r["id"] for r in searched["items"]} == {one["id"], two["id"]}
+    assert sorted(r["attempt_no"] for r in searched["items"]) == [1, 2]
+    comparison = compare_runs(tracking._data(), actor, str(project.id), run_ids=[one["id"], two["id"]])
+    assert [r["id"] for r in comparison["runs"]] == [one["id"], two["id"]]
+    report = _format_markdown_report("回归", None, None, comparison, 804)
+    assert "目标检测训练 · 第1次" in report and "目标检测训练 · 第2次" in report
+    assert "venv:" not in report and "其他项目绝密名称" not in report
+
+
+@pytest.mark.django_db(transaction=True)
 def test_get_run_detail_returns_params_metrics_artifacts_datasets_attempt():
     project, _exp, started = _started_run_with_data(801)
     tracking = _tracking_service()

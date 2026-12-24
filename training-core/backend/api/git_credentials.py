@@ -139,6 +139,16 @@ def add_ssh_key(request: HttpRequest) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def sync_ssh_key(request: HttpRequest, key_id: object) -> JsonResponse:
+    """Synchronize the current user's SSH key with its native account."""
+    try:
+        actor = H.require_actor(request)
+        H.parse_request_body(request, allowed=set())
+        return H.json_response(service.sync_ssh_key(actor, key_id=str(key_id)))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def delete_ssh_key(request: HttpRequest, key_id: object) -> JsonResponse:
     """删除 SSH 公钥。
 

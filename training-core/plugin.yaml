@@ -564,12 +564,11 @@ permissions:
     en: Reclaim only the exact approval scope and verify remote absence; retain external and shared repositories
 - permission: scm.provider.use
   purpose:
-    zh-CN: 通过宿主中性 SCM Provider 只读浏览项目仓库的分支、提交与目录内容
-    en: Read project repository branches, commits and tree entries through the neutral host SCM provider
+    zh-CN: 通过宿主 SCM Provider 浏览授权项目仓库并同步本人 Git SSH 公钥
+    en: Read authorized project repositories and synchronize the current user’s Git SSH public keys through the host SCM provider
   effect:
-    zh-CN: 宿主注入可信调用插件身份；仅能读取同项目内可读仓库绑定，不能创建或归档仓库
-    en: The host injects the trusted caller identity; only same-project readable bindings are accessible and repositories
-      cannot be created or archived
+    zh-CN: 宿主注入可信调用插件身份；Git 操作按令牌范围及真实仓库权限校验，SSH 公钥仅同步当前本人原生账号
+    en: The host injects the trusted caller identity; Git access checks token scope and native repository permissions, and SSH keys are synchronized only to the current user’s native account
 - permission: plugin.api:training-workspace.workspace.code_snapshot.source_prepare
   purpose:
     zh-CN: 为已排队托管快照获取短期只读凭据

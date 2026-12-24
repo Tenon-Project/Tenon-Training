@@ -812,6 +812,12 @@ _JOB_TERMINAL_TO_RUN_STATUS: dict[str, str] = {
 def _reconcile_run_payloads(rows: Sequence[object]) -> list[dict[str, object]]:
     """对历史仍标记 running 但关联任务已终态的 TrackingRun 在读取时对账终态。"""
     payloads = [_run_to_response(row) for row in rows]
+    if not payloads:
+        return payloads
+    from ..repositories.run_presentation import project_run_presentations
+    presentation = project_run_presentations(_data(), payloads)
+    for item in payloads:
+        item.update(presentation[str(item["id"])])
     running_job_ids = tuple(dict.fromkeys(
         str(item['job_id'])
         for item in payloads
@@ -1951,7 +1957,7 @@ def get_run_detail(actor: ActorContext, run_id: str) -> dict[str, object]:
     """读取 TrackingRun 详情，包含参数、标签、指标摘要、产物引用、输入数据集和 attempt。"""
     run = _get_run_row(str(run_id))
     _authorize_project(actor, run.project_id)
-    run_payload = _run_to_response(run)
+    run_payload = _reconcile_run_payloads([run])[0]
     repository = _repo()
     run_filter = (DataFilter('run_id', 'eq', run.id),)
     params = repository.all(
@@ -2011,15 +2017,19 @@ def get_run_detail(actor: ActorContext, run_id: str) -> dict[str, object]:
     attempt_id = run.attempt_id
     if attempt_id:
         attempt_row = repository.get('TrainingJobAttempt', attempt_id)
-        if attempt_row is not None:
+        if (attempt_row is not None and str(attempt_row.project_id) == str(run.project_id)
+                and str(attempt_row.job_id) == str(run.job_id)
+                and str(attempt_row.experiment_id) == str(run.experiment_id)):
             attempt_payload = _attempt_to_response(attempt_row)
     job_payload: dict[str, object] | None = None
     job_id = run.job_id
     if job_id:
         job_row = JobQueryRepository(_data()).get(job_id)
-        if job_row is not None:
+        if (job_row is not None and str(job_row.project_id) == str(run.project_id)
+                and str(job_row.experiment_id) == str(run.experiment_id)):
             job_payload = {
                 'id': _C.to_uuid_str(job_row.id),
+                'name': str(job_row.name or ''),
                 'state': str(job_row.state or ''),
             }
             if run_payload.get('status') == 'running' and str(job_row.project_id) == str(run.project_id):

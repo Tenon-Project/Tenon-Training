@@ -15,12 +15,16 @@ export interface JobCheckpointArtifactRef {
   id: string
   name?: string | null
   object_key?: string | null
+  sha256?: string | null
+  source?: string | null
   metadata?: { logical_path?: string | null } | null
 }
 
 export interface JobCheckpointItem {
   id: string
   step: number | string
+  display_step?: number | null
+  step_source?: 'reported' | 'filename' | 'unknown'
   metric_name?: string | null
   metric_value?: number | string | null
   retention_policy?: string | null

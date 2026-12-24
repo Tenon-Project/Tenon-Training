@@ -358,7 +358,7 @@ def _parse_commits(result: object, ref: str, *, project_id: str | None = None, p
     identities: dict[int, dict] = {}
     if project_id is not None and plugin is not None:
         from ..repositories.project_access import ProjectAccessRepository
-        from .identity import user_summary_map
+        from .identity import commit_author_summary_map
         candidate_ids = {
             item['author_user_id'] for item in result['list']
             if isinstance(item, dict) and type(item.get('author_user_id')) is int
@@ -368,7 +368,7 @@ def _parse_commits(result: object, ref: str, *, project_id: str | None = None, p
         if candidate_ids:
             access = ProjectAccessRepository(plugin.ctx.data)
             allowed_ids = [uid for uid in candidate_ids if access.is_member(project_id, user_id=uid)]
-            identities = user_summary_map(allowed_ids)
+            identities = commit_author_summary_map(allowed_ids)
     for item in result['list']:
         if not isinstance(item, dict):
             raise UpstreamUnavailable('代码平台返回的提交条目无效')

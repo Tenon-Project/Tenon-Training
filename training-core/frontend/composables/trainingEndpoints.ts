@@ -112,6 +112,7 @@ export const trainingEndpoints = {
     revokeGitToken: (tokenId: string): string => path('git-credentials', 'tokens', tokenId, 'revoke'),
     gitSshKeys: (): string => path('git-credentials', 'ssh-keys'),
     createGitSshKey: (): string => path('git-credentials', 'ssh-keys', 'create'),
+    syncGitSshKey: (keyId: string): string => path('git-credentials', 'ssh-keys', keyId, 'sync'),
     deleteGitSshKey: (keyId: string): string => path('git-credentials', 'ssh-keys', keyId, 'delete'),
   },
   jobs: {
@@ -121,7 +122,8 @@ export const trainingEndpoints = {
     metrics: (jobId: string): string => path('jobs', jobId, 'metrics'),
     resourceSeries: (jobId: string, params?: Record<string, QueryValue>): string =>
       path('jobs', jobId, 'resource-series') + queryString(params),
-    logs: (jobId: string, stream?: 'stdout' | 'stderr' | 'all'): string => path('jobs', jobId, 'logs') + queryString({ stream }),
+    logs: (jobId: string, stream?: 'stdout' | 'stderr' | 'all', params?: { limit?: number; max_bytes?: number; before_seq?: number; after_seq?: number }): string =>
+      path('jobs', jobId, 'logs') + queryString({ stream, ...params }),
     logStreamTicket: (jobId: string): string => path('jobs', jobId, 'log-stream-ticket'),
     resolveDiagnosis: (jobId: string, code: string): string => path('jobs', jobId, 'diagnostics', code, 'resolve'),
     replayCleanupDiagnosis: (jobId: string, code: string): string => path('jobs', jobId, 'diagnostics', code, 'cleanup-replay'),

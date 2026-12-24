@@ -37,7 +37,7 @@
         :repository-options="showFileLayout ? [] : repositoryOptions"
         :selected-repository-id="workspace.selectedRepositoryId.value"
         :can-add-files="canAddFiles"
-        :show-go-to-file="Boolean(workspace.selectedCommit.value)"
+        :show-go-to-file="Boolean(workspace.selectedCommit.value && workspace.treeReady.value)"
         @add-files="openAddFiles"
         @go-to-file="focusRepositorySearch"
         @select-repository="onSelectRepository"
@@ -54,7 +54,7 @@
           :repository-id="workspace.selectedRepositoryId.value" @select-repository="onSelectRepository"
           :branches="workspace.branches.value" :branch="workspace.selectedBranch.value" :commit="workspace.selectedCommit.value"
           :trees="workspace.treeByPath.value" :selected-path="editContext?.file.path || workspace.file.value?.path || workspace.currentPath.value"
-          :loading="workspace.treeLoading.value || workspace.branchesLoading.value"
+          :loading="!workspace.treeReady.value && workspace.browsingLoading.value"
           :loading-paths="workspace.sidebarLoading.value" :error-paths="workspace.sidebarErrors.value"
           :search-scope="`${projectId}:${workspace.selectedRepositoryId.value}:${workspace.selectedBranch.value}:${workspace.selectedCommit.value}`"
           :search-entries="workspace.searchTree" :open-search-entry="openSearchEntry"
@@ -163,9 +163,11 @@
             :current-path="workspace.currentPath.value"
             :breadcrumbs="workspace.breadcrumbs.value"
             :file="workspace.file.value"
-            :loading="workspace.treeLoading.value"
+            :loading="workspace.treeLoading.value || (!workspace.treeReady.value && workspace.browsingLoading.value)"
+            :tree-ready="workspace.treeReady.value"
+            :empty-repository="workspace.emptyRepository.value || workspace.emptyBranch.value"
             :file-loading="workspace.fileLoading.value"
-            :error-message="workspace.treeError.value || workspace.fileError.value"
+            :error-message="workspace.treeError.value || workspace.fileError.value || workspace.commitsError.value"
             :repository-name="actions.repositoryLabel(actions.repository.value)"
             @open-directory="openTreeDirectory"
             @open-file="openTreeFile"
@@ -228,7 +230,7 @@
             ref="repositorySearch" search-only hide-branch
             :branches="workspace.branches.value" :branch="workspace.selectedBranch.value" :commit="workspace.selectedCommit.value"
             :trees="workspace.treeByPath.value" :selected-path="workspace.currentPath.value"
-            :loading="workspace.treeLoading.value" :loading-paths="workspace.sidebarLoading.value" :error-paths="workspace.sidebarErrors.value"
+            :loading="!workspace.treeReady.value && workspace.browsingLoading.value" :loading-paths="workspace.sidebarLoading.value" :error-paths="workspace.sidebarErrors.value"
             :search-scope="`${projectId}:${workspace.selectedRepositoryId.value}:${workspace.selectedBranch.value}:${workspace.selectedCommit.value}`"
             :search-entries="workspace.searchTree" :open-search-entry="openRepositorySearchEntry"
           />
@@ -335,7 +337,7 @@
 
 <script setup lang="ts">
 import { PluginUserAvatar } from '@tenon/plugin-ui'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
@@ -387,12 +389,11 @@ const historyOpen = ref(false)
 const repositoryOptions = computed(() => workspace.repositories.value.filter(item => item.status === 'active').map(item => ({ title: actions.repositoryLabel(item), value: item.id })))
 const addEditor = ref<InstanceType<typeof RepositoryAddFiles> | null>(null)
 const addContext=ref<{mode:'create'|'upload';projectId:string;repositoryId:string;repositoryName:string;branch:string;baseCommit:string;directory:string}|null>(null)
-const emptyRepository=computed(()=>!workspace.branchesLoading.value&&!workspace.branchesError.value
-  &&workspace.branches.value.length===0&&!workspace.selectedCommit.value&&Boolean(workspace.repository.value?.default_branch))
+const emptyRepository = computed(() => workspace.emptyRepository.value && Boolean(workspace.repository.value?.default_branch))
 const canAddFiles=computed(()=>Boolean(props.active&&actions.canEditFile.value&&workspace.repository.value?.can_add_files===true
   &&workspace.repository.value?.managed===true&&!workspace.branchesLoading.value&&!workspace.branchesError.value
   &&!workspace.commitsLoading.value&&!workspace.commitsError.value&&
-  ((workspace.selectedBranch.value&&workspace.selectedCommit.value&&workspace.isLatestCommit.value)||emptyRepository.value)))
+  ((workspace.treeReady.value&&workspace.selectedBranch.value&&workspace.selectedCommit.value&&workspace.isLatestCommit.value)||emptyRepository.value)))
 const canAddCurrentContext=computed(()=>Boolean(addContext.value&&props.active&&actions.canEditFile.value
   &&workspace.repository.value?.can_add_files===true&&workspace.repository.value?.managed===true
   &&addContext.value.projectId===props.projectId&&addContext.value.repositoryId===workspace.repository.value?.id))
@@ -427,6 +428,7 @@ async function focusRepositorySearch(): Promise<void> {
   await repositorySearch.value?.focusSearch()
 }
 const canEditFile = computed(() => Boolean(props.active && actions.canEditFile.value && workspace.repository.value?.can_edit
+  && workspace.treeReady.value && !workspace.commitsLoading.value && !workspace.commitsError.value
   && workspace.selectedBranch.value && workspace.isLatestCommit.value && !workspace.fileLoading.value
   && workspace.file.value?.commit === workspace.selectedCommit.value && editableCodeText(workspace.file.value) !== null))
 const canEditCurrentContext = computed(() => Boolean(editContext.value && props.active && actions.canEditFile.value
@@ -539,12 +541,7 @@ const provisioningStatus = computed(() =>
   || (workspace.provisioningFailed.value ? 'provisioning_failed' : ''),
 )
 
-const activeCommit = computed(() =>
-  workspace.selectedCommitRow.value
-  || workspace.commits.value.find(item => item.sha === workspace.selectedCommit.value)
-  || workspace.commits.value[0]
-  || null,
-)
+const activeCommit = computed(() => workspace.selectedCommitRow.value)
 
 const commitBodyText = computed(() => {
   const commit = activeCommit.value
@@ -554,7 +551,7 @@ const commitBodyText = computed(() => {
 })
 
 const isHistoricalCommit = computed(() =>
-  Boolean(activeCommit.value && workspace.commits.value.length > 1 && !workspace.isLatestCommit.value),
+  Boolean(activeCommit.value && workspace.historicalSelection.value),
 )
 
 const showReadmeCard = computed(() =>
@@ -618,8 +615,7 @@ async function onResetToLatest(): Promise<void> {
 }
 
 async function reloadCommits(): Promise<void> {
-  const branch = workspace.selectedBranch.value
-  if (branch) await workspace.selectBranch(branch)
+  await workspace.refreshHead()
 }
 
 async function retryProvisioning(): Promise<void> {
@@ -673,11 +669,25 @@ async function openCredentials(): Promise<void> {
 }
 
 async function retryFilePanel(): Promise<void> {
-  if (workspace.currentPath.value) await workspace.openDirectory(workspace.currentPath.value)
-  else if (workspace.selectedCommit.value) await workspace.selectCommit(workspace.selectedCommit.value)
+  await workspace.retryTree()
 }
 
+let headRefreshTimer: ReturnType<typeof setInterval> | undefined
+function refreshVisibleHead(): void {
+  if (!props.active || editContext.value || addContext.value || searchDialog.value
+    || document.visibilityState === 'hidden') return
+  void workspace.refreshHead()
+}
+onMounted(() => {
+  window.addEventListener('focus', refreshVisibleHead)
+  document.addEventListener('visibilitychange', refreshVisibleHead)
+  headRefreshTimer = setInterval(refreshVisibleHead, 30000)
+})
+
 onBeforeUnmount(() => {
+  if (headRefreshTimer) clearInterval(headRefreshTimer)
+  window.removeEventListener('focus', refreshVisibleHead)
+  document.removeEventListener('visibilitychange', refreshVisibleHead)
   layoutObserver?.disconnect()
   cancelAnimationFrame(measureFrame)
   window.removeEventListener('resize', measureLayout)
@@ -690,7 +700,10 @@ onBeforeUnmount(() => {
 
 defineExpose({
   refresh: async () => {
-    if (!editContext.value && !addContext.value) await workspace.load()
+    if (!editContext.value && !addContext.value) {
+      if (workspace.repository.value && workspace.selectedBranch.value) await workspace.refreshHead()
+      else await workspace.load()
+    }
   },
 })
 </script>

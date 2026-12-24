@@ -39,7 +39,7 @@
       <div class="run-comparison-panel__runs">
         <article v-for="(run, index) in result.runs" :key="run.id" class="run-comparison-panel__run-chip">
           <span class="run-comparison-panel__dot" :style="{ backgroundColor: colors[index % colors.length] }" />
-          <span class="text-body-2 text-truncate">{{ displayRunName(run.name, index) }}</span>
+          <span class="text-body-2 text-truncate" :title="displayRunName(run)">{{ displayRunName(run) }}</span>
           <v-chip size="x-small" :color="statusColor(run.status)" variant="tonal">{{ statusLabel(run.status) }}</v-chip>
         </article>
       </div>
@@ -49,12 +49,12 @@
           <span>{{ t('training_core.runList.comparison.params', '参数差异') }}</span>
           <span class="text-caption text-medium-emphasis">{{ result.params.length }} {{ t('training_core.runList.comparison.fields', '项') }}</span>
         </div>
-        <div class="run-comparison-panel__table-wrap">
+        <div class="run-comparison-panel__table-wrap" tabindex="0" role="region" :aria-label="comparisonTitle">
           <table class="run-comparison-panel__table">
             <thead>
               <tr>
                 <th>{{ t('training_core.runList.comparison.parameter', '参数') }}</th>
-                <th v-for="(run, index) in result.runs" :key="run.id">{{ displayRunName(run.name, index) }}</th>
+                <th v-for="run in result.runs" :key="run.id" :title="displayRunName(run)">{{ displayRunName(run) }}</th>
               </tr>
             </thead>
             <tbody>
@@ -71,7 +71,7 @@
         <div class="run-comparison-panel__section-title">{{ t('training_core.runList.comparison.tags', '标签') }}</div>
         <div class="run-comparison-panel__tags-grid">
           <div v-for="(run, index) in result.runs" :key="run.id" class="run-comparison-panel__tag-column">
-            <div class="text-caption text-medium-emphasis mb-2">{{ displayRunName(run.name, index) }}</div>
+            <div class="text-caption text-medium-emphasis mb-2">{{ displayRunName(run) }}</div>
             <div class="d-flex flex-wrap ga-1">
               <v-chip v-for="tag in tagsForRun(run.id)" :key="`${tag.key}-${tag.value}`" size="x-small" variant="tonal">
                 {{ tag.key }}={{ tag.value }}
@@ -111,12 +111,12 @@
 
       <section v-if="result.metrics.length" class="run-comparison-panel__section">
         <div class="run-comparison-panel__section-title">{{ t('training_core.runList.comparison.summary', '指标摘要') }}</div>
-        <div class="run-comparison-panel__table-wrap">
+        <div class="run-comparison-panel__table-wrap" tabindex="0" role="region" :aria-label="comparisonTitle">
           <table class="run-comparison-panel__table run-comparison-panel__summary-table">
             <thead>
               <tr>
                 <th>{{ t('training_core.runList.comparison.metric', '指标') }}</th>
-                <th v-for="(run, index) in result.runs" :key="run.id">{{ displayRunName(run.name, index) }}</th>
+                <th v-for="run in result.runs" :key="run.id" :title="displayRunName(run)">{{ displayRunName(run) }}</th>
                 <th>{{ t('training_core.runList.comparison.best', '最佳') }}</th>
               </tr>
             </thead>
@@ -144,6 +144,7 @@
 import { computed } from 'vue'
 import { PluginChart } from '@tenon/plugin-ui'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
+import { formatDistinctRunDisplayName, type RunDisplayIdentity } from '../utils/runTracking.ts'
 import type {
   ComparisonMetric,
   ComparisonSeries,
@@ -229,14 +230,14 @@ const comparisonTitle = computed(() => {
   return t('training_core.runList.comparison.titleCount', '比较 {count} 条记录', { count })
 })
 
-function displayRunName(name: string, index: number): string {
-  return name.trim() || t('training_core.runList.unnamed', '未命名记录') + ` ${index + 1}`
+function displayRunName(run: RunDisplayIdentity): string {
+  return formatDistinctRunDisplayName(run, props.result?.runs ?? [], t('training_core.runList.unnamed', '未命名记录'))
 }
 
 function runNameById(runId: string): string {
   const index = props.result?.runs.findIndex(run => run.id === runId) ?? -1
   const run = index >= 0 ? props.result?.runs[index] : undefined
-  return displayRunName(run?.name || '', Math.max(0, index))
+  return displayRunName(run ?? { id: runId, name: '' })
 }
 
 function valueForRun(values: ComparisonValue[], runId: string): string {
@@ -337,6 +338,8 @@ function bestMetricValue(metric: ComparisonMetric): string {
   padding: 1rem 1.1rem 0;
 }
 
+.run-comparison-panel__run-chip > .text-truncate { flex: 1; min-width: 0; }
+.run-comparison-panel__run-chip > :deep(.v-chip) { flex: none; }
 .run-comparison-panel__run-chip {
   display: flex;
   min-width: 0;
@@ -379,6 +382,7 @@ function bestMetricValue(metric: ComparisonMetric): string {
 .run-comparison-panel__table {
   width: 100%;
   min-width: 430px;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 0.8125rem;
 }
@@ -396,6 +400,8 @@ function bestMetricValue(metric: ComparisonMetric): string {
   color: rgb(var(--v-theme-on-surface-variant));
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .run-comparison-panel__table tbody tr:last-child th,

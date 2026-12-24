@@ -14,8 +14,7 @@
     "codeSource": {
       "automaticCodeVersion": "默认分支最新提交",
       "gitBranches": "项目代码仓库",
-      "historical": "历史代码版本",
-      "historicalVersion": "历史版本",
+      "noRepositories": "当前项目暂无可用代码仓库，请先配置项目代码",
       "branch": "分支",
       "commit": "提交",
       "selectBranch": "选择分支",
@@ -129,8 +128,18 @@
       "preparation": {
         "prefix": "环境准备",
         "invalid": "无法识别的准备日志",
+        "downloadSize": "{size} 字节",
         "stages": {
           "code": "下载并校验代码快照",
+          "code_verified": "代码下载及摘要校验完成",
+          "code_extracted": "代码解包完成",
+          "code_download_failed": "代码下载或摘要校验失败",
+          "code_extract_failed": "代码解包失败",
+          "docker_code_requested": "正在请求节点下载并校验代码、准备容器",
+          "docker_container_requested": "正在请求节点准备容器",
+          "docker_code_ready": "代码校验与解包、容器准备完成",
+          "docker_container_ready": "容器准备完成",
+          "docker_prepare_unconfirmed": "容器准备结果未确认",
           "datasets": "下载并校验数据集",
           "inputs": "下载并校验输入制品",
           "cache_hit": "复用已校验的 Python 环境缓存",
@@ -158,6 +167,21 @@
           "account": "节点隔离账户不可用",
           "generic": "隔离训练进程启动失败"
         },
+        "prepareFailures": {
+          "package_install": "Python 依赖安装失败",
+          "venv_create": "创建 Python 虚拟环境失败",
+          "venv_verify": "Python 环境校验失败",
+          "requirements_invalid": "依赖声明无效",
+          "requirements_direct": "不支持的直接依赖来源",
+          "wheel_metadata": "离线依赖包元数据无效",
+          "wheel_unverified": "离线依赖包校验失败",
+          "installer_unavailable": "依赖安装程序不可用",
+          "installer_output": "无法读取依赖安装输出",
+          "code_download": "代码下载或校验失败",
+          "code_extract": "代码解包失败",
+          "quota": "资源配额初始化失败",
+          "generic": "环境准备失败"
+        },
         "projection": {
           "0": "处理已校验依赖",
           "1": "正在安装依赖",
@@ -171,7 +195,10 @@
         },
         "activeSummary": "{stage}：正在执行，耗时 {elapsed} 秒，标准输出 {stdout} 字节，标准错误 {stderr} 字节，未展示 {skipped} 行",
         "finishedSummary": "{stage}：执行结束（退出码 {exit}），耗时 {elapsed} 秒，标准输出 {stdout} 字节，标准错误 {stderr} 字节，未展示 {skipped} 行",
-        "timeoutSummary": "{stage}：执行超时（退出码 {exit}），耗时 {elapsed} 秒，标准输出 {stdout} 字节，标准错误 {stderr} 字节，未展示 {skipped} 行"
+        "timeoutSummary": "{stage}：执行超时（退出码 {exit}），耗时 {elapsed} 秒，标准输出 {stdout} 字节，标准错误 {stderr} 字节，未展示 {skipped} 行",
+        "primaryFailed": "{stage}：失败（退出码 {exit}）",
+        "primaryTimeout": "{stage}：执行超时（退出码 {exit}）",
+        "primarySkipped": "{stage}：{skipped} 行输出未展示"
       },
       "title": "日志",
       "previewTitle": "日志（最新 {count} 行）",
@@ -180,7 +207,7 @@
       "reconnecting": "正在重连",
       "emptyFinished": "暂无日志记录",
       "clearedWindow": "已清空当前窗口",
-      "windowNotice": "仅显示最近 {count} 行日志，导出内容限于当前窗口。",
+      "loadOlder": "加载更早日志",
       "disconnected": "断开",
       "lineUnit": "行",
       "export": "导出日志",
@@ -1085,6 +1112,7 @@
     "projectMembers": {
       "loadFailed": "成员列表加载失败，请重试。",
       "title": "项目成员",
+      "ownerProtected": "所有者角色不可直接修改或移除",
       "count": "{count} 人",
       "loading": "加载中...",
       "empty": "还没有项目成员",
@@ -1235,7 +1263,6 @@
         "memory": "{size} GiB 内存",
         "automaticCompute": "自动分配（未指定规格）",
         "released": "已释放",
-        "preparingEnvironment": "已分配资源，正在等待运行环境就绪。首次启动可能需要下载代码和安装依赖，训练尚未开始。",
         "environmentPending": "等待运行环境就绪",
         "automaticGpu": "自动选择",
         "unknownGpu": "型号未知",
@@ -1511,11 +1538,16 @@
       "checkpoints": {
         "empty": "暂无 Checkpoint",
         "loadFailed": "无法加载 Checkpoint，请重试",
+        "stepFromFilename": "根据检查点文件名显示，训练未报告实际 Step",
+        "stepUnknown": "训练未报告 Step",
+        "fileDetails": "路径详情",
+        "copyPath": "复制路径",
         "headers": {
           "step": "Step",
           "metric": "指标",
           "policy": "策略",
           "object": "对象",
+          "file": "文件",
           "mark": "标记"
         },
         "latest": "最新",
@@ -5517,9 +5549,10 @@
         "cancel": "取消",
         "confirm": "确认"
       },
+      "identity": {"title": "Git 提交身份", "hint": "在本地仓库执行配置后，后续提交可关联平台账户。", "copyConfig": "复制 Git 配置"},
       "tokens": {
         "title": "访问令牌（HTTPS）",
-        "hint": "克隆时把令牌作为密码使用。明文只在创建后显示一次。",
+        "hint": "克隆或推送时，用户名填写 tenon-git，密码填写此令牌。明文只在创建后显示一次。",
         "create": "新建令牌",
         "createTitle": "新建访问令牌",
         "createdOnce": "令牌已创建，请立即复制；离开本页后无法再次查看。",
@@ -5539,6 +5572,8 @@
         "projectLabel": "项目"
       },
       "sshKeys": {
+        "sync": "同步",
+        "states": {"pending": "待同步", "syncing": "同步结果待确认", "conflict": "公钥冲突", "external": "已有的原生公钥", "revoking": "等待撤销确认"},
         "title": "SSH 公钥",
         "hint": "登记公钥后可用 SSH 地址克隆，私钥始终只保存在你自己的机器上。",
         "add": "添加公钥",

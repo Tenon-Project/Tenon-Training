@@ -826,6 +826,12 @@ def _r_code_repository_refs(request, *a, **kw):
     from .api.code_commits import resolve_ref
     return resolve_ref(request, *a, **kw)
 
+@route(path="git-http/auth", methods=["GET"], required_permission="allowAny")
+def _r_git_access_http(request, *args, **kwargs):
+    from .api.git_access_http import authenticate_git_http
+    return authenticate_git_http(request)
+
+
 @route(path="git-credentials/tokens", methods=["GET"], required_permission="plugin.training-core.git.token.read")
 def _r_git_tokens(request, *a, **kw):
     """列出当前用户的 Git 访问令牌。"""
@@ -855,6 +861,11 @@ def _r_git_ssh_key_create(request, *a, **kw):
     """登记 SSH 公钥。"""
     from .api.git_credentials import add_ssh_key
     return add_ssh_key(request, *a, **kw)
+
+@route(path="git-credentials/ssh-keys/<uuid:key_id>/sync", methods=["POST"], required_permission="plugin.training-core.git.ssh_key.write")
+def _r_git_ssh_key_sync(request, *a, **kw):
+    from .api.git_credentials import sync_ssh_key
+    return sync_ssh_key(request, *a, **kw)
 
 @route(path="git-credentials/ssh-keys/<uuid:key_id>/delete", methods=["POST"], required_permission="plugin.training-core.git.ssh_key.write")
 def _r_git_ssh_key_delete(request, *a, **kw):
@@ -3222,19 +3233,19 @@ def _audit_job_settled(): pass
 @frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", frontend_version="project-delete-preview-v3", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_projects_list(): pass
 
-@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-delete-preview-v3", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-detail-v5-code-workspace-state", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
 def _fe_project_detail(): pass
 
 @frontend_component(component_type="page", name="TrainingExperimentDetail", entry="TrainingExperimentDetail.vue", route="/plugins/training-core/experiments/:experimentId", menu_active_route="/plugins/training-core/projects", title="实验详情", icon="mdi-flask", required_permission="plugin.training-core.experiment.read", frontend_dependencies=["vue-router"])
 def _fe_experiment_detail(): pass
 
-@frontend_component(component_type="page", name="TrainingJobSubmit", entry="TrainingJobSubmit.vue", route="/plugins/training-core/experiments/:experimentId/jobs/submit", menu_active_route="/plugins/training-core/projects", title="提交训练任务", icon="mdi-send", required_permission="plugin.training-core.job.submit", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingJobSubmit", entry="TrainingJobSubmit.vue", frontend_version="code-source-version-v3", route="/plugins/training-core/experiments/:experimentId/jobs/submit", menu_active_route="/plugins/training-core/projects", title="提交训练任务", icon="mdi-send", required_permission="plugin.training-core.job.submit", frontend_dependencies=["vue-router"])
 def _fe_job_submit(): pass
 
-@frontend_component(component_type="page", name="TrainingJobDetail", entry="TrainingJobDetail.vue", route="/plugins/training-core/jobs/:jobId", menu_active_route="/plugins/training-core/projects", title="训练任务详情", icon="mdi-console-line", required_permission="plugin.training-core.job.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingJobDetail", entry="TrainingJobDetail.vue", frontend_version="checkpoint-presentation-v5", route="/plugins/training-core/jobs/:jobId", menu_active_route="/plugins/training-core/projects", title="训练任务详情", icon="mdi-console-line", required_permission="plugin.training-core.job.read", frontend_dependencies=["vue-router"])
 def _fe_job_detail(): pass
 
-@frontend_component(component_type="page", name="GitCredentials", entry="GitCredentials.vue", route="/plugins/training-core/git-credentials", menu_active_route="/plugins/training-core/projects", title="Git 访问凭据", icon="mdi-key-chain", required_permission="plugin.training-core.git.token.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="GitCredentials", entry="GitCredentials.vue", frontend_version="git-identity-v1", route="/plugins/training-core/git-credentials", menu_active_route="/plugins/training-core/projects", title="Git 访问凭据", icon="mdi-key-chain", required_permission="plugin.training-core.git.token.read", frontend_dependencies=["vue-router"])
 def _fe_git_credentials(): pass
 
 @frontend_component(component_type="page", name="TrainingEnvPresetList", entry="TrainingEnvPresetList.vue", route="/plugins/training-core/projects/:projectId/env-presets", menu_active_route="/plugins/training-core/projects", title="环境预设", icon="mdi-package-variant", required_permission="plugin.training-core.env.read", frontend_dependencies=["vue-router"])

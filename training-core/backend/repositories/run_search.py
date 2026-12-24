@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Mapping, Sequence
 from uuid import UUID
 
 from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
+from .run_presentation import project_run_presentations
 
 
 MAX_SEARCH_FACTS = 50_000
@@ -44,6 +45,9 @@ class SearchRunRecord:
     started_at: datetime | None
     ended_at: datetime | None
     created_at: datetime | None
+    attempt_id: str = ""
+    display_name: str = ""
+    job_name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +58,7 @@ class SearchRunPresentation:
     datasets: tuple[tuple[str, str], ...]
     environment: tuple[str, int] | None
     latest_metric: tuple[str, Decimal] | None
+    attempt_no: int | None = None
 
 
 class RunSearchRepository:
@@ -85,7 +90,7 @@ class RunSearchRepository:
 
     def runs(self, project_id: str) -> tuple[SearchRunRecord, ...]:
         fields = (
-            "project_id", "experiment_id", "job_id", "name", "status", "source", "framework",
+            "project_id", "experiment_id", "job_id", "attempt_id", "name", "status", "source", "framework",
             "created_by_user_id", "tags_json", "started_at", "ended_at", "created_at",
         )
         rows = self._all(
@@ -133,8 +138,11 @@ class RunSearchRepository:
                 created_by_user_id=int(item.get("created_by_user_id") or 0), tags=dict(tags),
                 started_at=_datetime(item.get("started_at")), ended_at=ended_at,
                 created_at=_datetime(item.get("created_at")),
+                attempt_id=str(item.get("attempt_id") or ""),
             ))
-        return tuple(output)
+        labels = project_run_presentations(self.__data, [asdict(row) for row in output], include_attempts=False)
+        return tuple(replace(row, display_name=str(labels[row.id]["display_name"]),
+                             job_name=str(labels[row.id]["job_name"])) for row in output)
 
     def presentation(
         self, project_id: str, runs: Sequence[SearchRunRecord],
@@ -187,6 +195,7 @@ class RunSearchRepository:
             select=("name",),
         )
         latest_metrics = self._latest_metrics(project_id, run_ids)
+        labels = project_run_presentations(self.__data, [asdict(row) for row in runs])
 
         result: dict[str, SearchRunPresentation] = {}
         for run in runs:
@@ -215,6 +224,7 @@ class RunSearchRepository:
                 datasets=tuple(items),
                 environment=environment,
                 latest_metric=latest_metrics.get(run.id),
+                attempt_no=labels[run.id]["attempt_no"],
             )
         return result
 

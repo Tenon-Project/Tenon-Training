@@ -65,6 +65,13 @@ def _require_admin(repository, project, actor: ActorContext) -> str:
     return role
 
 
+def _require_assignable_member_role(project, user_id: int, current, role: str) -> None:
+    if (project.owner_user_id == user_id or current is not None and current.role == ProjectRole.OWNER) and role != ProjectRole.OWNER:
+        raise Conflict('项目所有者角色不可直接修改')
+    if role == ProjectRole.OWNER and project.owner_user_id != user_id:
+        raise Conflict('不能通过成员角色设置项目所有者')
+
+
 def _agent_threshold(value) -> Decimal | None:
     if value is None:
         return None
@@ -418,6 +425,7 @@ def add_member(
     if project is None:
         raise NotFound('项目不存在')
     _require_admin(repository, project, actor)
+    _require_assignable_member_role(project, int(user_id), repository.member(project_id, int(user_id)), role)
     try:
         member, created, _previous = repository.set_member(
             project_id=project_id, user_id=int(user_id), role=role,
@@ -514,6 +522,7 @@ def update_member_role(
     current = repository.member(project_id, int(user_id))
     if current is None:
         raise NotFound('成员不存在')
+    _require_assignable_member_role(project, int(user_id), current, new_role)
     if current.role == new_role:
         return {
             'project_id': project_id, 'user_id': int(user_id),
@@ -546,6 +555,8 @@ def remove_member(actor: ActorContext, project_id: str, *, user_id: int) -> bool
     member = repository.member(project_id, int(user_id))
     if member is None:
         return False
+    if member.role == ProjectRole.OWNER:
+        raise Conflict('项目所有者不可移除')
     try:
         repository.remove_member(member, actor_user_id=actor.user_id)
     except PluginConflictError as exc:

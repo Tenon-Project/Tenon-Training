@@ -67,6 +67,30 @@ def user_summary_map(user_ids: Iterable[int]) -> dict[int, dict[str, object]]:
     }
 
 
+def commit_author_summary_map(user_ids: Iterable[int]) -> dict[int, dict[str, str]]:
+    """Return the host's authorized username or explicit display name, never an email fallback."""
+    from .. import get_user_summaries
+
+    requested = sorted({int(value) for value in user_ids if value is not None})
+    if not requested:
+        return {}
+    summaries = get_user_summaries(requested)
+    result = {}
+    for user_id in requested:
+        raw = summaries.get(user_id)
+        if not isinstance(raw, Mapping):
+            continue
+        username = str(raw.get('userName') or raw.get('username') or '').strip()
+        public_name = str(raw.get('display_name') or '').strip()
+        if not username and (not public_name or '@' in public_name):
+            continue
+        result[user_id] = {
+            'username': username or public_name,
+            'avatar': str(raw.get('avatar') or '').strip() if username else '',
+        }
+    return result
+
+
 def node_summary_map(node_uuids: Iterable[str]) -> dict[str, dict[str, object]]:
     """通过宿主公共节点端口解析节点名称和在线状态。"""
     from .. import _get_plugin

@@ -27,11 +27,12 @@ def _parse_checkpoint(body: dict) -> dict | None:
         allowed={'step', 'metric_name', 'metric_value', 'is_latest', 'is_best', 'retention_policy'},
     )
     parsed = {
-        'step': parse_int(checkpoint.get('step', 0), 'checkpoint.step', minimum=0),
         'metric_name': parse_optional_str(checkpoint, 'metric_name', max_length=100) or '',
         'metric_value': checkpoint.get('metric_value'),
         'retention_policy': parse_optional_str(checkpoint, 'retention_policy', max_length=32) or 'keep',
     }
+    if 'step' in checkpoint:
+        parsed['step'] = parse_int(checkpoint['step'], 'checkpoint.step', minimum=0)
     if 'is_latest' in checkpoint:
         parsed['is_latest'] = parse_bool(checkpoint['is_latest'], 'checkpoint.is_latest')
     if 'is_best' in checkpoint:

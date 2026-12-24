@@ -27,6 +27,19 @@ def _declared_plugin(monkeypatch):
     """
     plugin = F.bind_declared_worker_plugin(monkeypatch)
     monkeypatch.setattr(git_credentials.delivery, '_get_plugin', lambda: plugin)
+    native = {}
+    def call(operation, payload):
+        identity = (payload["actor"]["user_id"], payload["key_id"])
+        if operation.endswith(".ensure"):
+            native[identity] = {"native_key_id": len(native) + 1, "managed": True}
+            return native[identity]
+        if operation.endswith(".status"):
+            return native.get(identity, {"absent": True})
+        if operation.endswith(".revoke"):
+            native.pop(identity, None)
+            return {"revoked": True}
+        raise AssertionError(operation)
+    monkeypatch.setattr(plugin, "host_call_scm_provider", call, raising=False)
     return plugin
 
 
@@ -187,6 +200,7 @@ def test_add_and_delete_ssh_key():
         _actor(), title='workstation', public_key=_ed25519_key(),
     )
 
+    assert created['sync_state'] == 'active'
     listed = git_credentials.list_ssh_keys(_actor())
     assert [item['fingerprint'] for item in listed['list']] == [created['fingerprint']]
 
@@ -264,3 +278,71 @@ def test_probe_repository_access_requires_project_membership(monkeypatch, projec
         service.probe_repository_access(
             F.actor(9999), project_id=str(project.id), repository_id=str(repository.id),
         )
+
+
+def test_platform_git_token_checks_live_repository_binding(monkeypatch, project, _declared_plugin):
+    import uuid
+    from backend.services import git_access_http
+
+    external_id = str(uuid.uuid4())
+    url = 'https://git.example.test/team/repo.git'
+    ssh = 'ssh://git@git.example.test/team/repo.git'
+    row = F.get_model('CodeRepository').objects.create(
+        project_id=project.id, created_by_id=7, external_id=external_id, url=ssh,
+        web_url='', default_branch='main', status='active',
+    )
+    assert str(row.id) != external_id
+    calls = []
+
+    def provider(operation, payload):
+        calls.append((operation, payload))
+        if operation == 'training.repository.get':
+            assert payload['code_repository_id'] == external_id
+            return {
+                'owner_plugin_id': 'training-workspace', 'project_id': str(project.id),
+                'code_repository_id': external_id, 'https_clone_url': url, 'ssh_clone_url': ssh,
+                'state': 'active',
+            }
+        assert operation == 'training.repository.git_access'
+        assert payload['repository_id'] == external_id
+        return {'authorized': True}
+
+    monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', provider)
+    token = git_credentials.create_token(_actor(), project_id=str(project.id), name='cli', scope='write')
+    def authorize(secret, uri='/team/repo.git/info/refs?service=git-upload-pack', method='GET'):
+        return git_access_http.authorize(secret, authority='git.example.test', uri=uri, method=method)
+    assert authorize(token['token']) == 7
+    assert calls[-1][1]['operation'] == 'read'
+    assert authorize(token['token'], '/team/repo.git/git-receive-pack', 'POST') == 7
+    assert calls[-1][1]['operation'] == 'write'
+    with pytest.raises(PermissionError):
+        authorize(token['token'], '/team/other.git/git-receive-pack', 'POST')
+    git_credentials.revoke_token(_actor(), token_id=token['id'])
+    with pytest.raises(PermissionError):
+        authorize(token['token'])
+
+
+def test_ssh_uncertain_create_never_claims_success_or_deletes(monkeypatch, _declared_plugin):
+    def unavailable(operation, payload):
+        raise RuntimeError('native transport unavailable')
+    monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', unavailable)
+    created = git_credentials.add_ssh_key(_actor(), title='pending', public_key=_ed25519_key())
+    assert created['sync_state'] == 'syncing'
+    with pytest.raises(Forbidden):
+        git_credentials.delete_ssh_key(_actor(), key_id=created['id'])
+    assert git_credentials.sync_ssh_key(_actor(), key_id=created['id'])['sync_state'] == 'syncing'
+    assert len(git_credentials.list_ssh_keys(_actor())['list']) == 1
+
+
+def test_list_tokens_includes_only_verified_own_git_config(monkeypatch, _declared_plugin):
+    calls = []
+    def provider(operation, payload):
+        calls.append((operation, payload))
+        return {'name': 'sm-u-7', 'email': 'actual@example.test'}
+    monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', provider)
+    assert git_credentials.list_tokens(_actor())['git_identity'] == {'name': 'sm-u-7', 'email': 'actual@example.test'}
+    assert calls == [('training.credential.git_identity', {'actor': {'user_id': 7}})]
+    monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', lambda *a: {'name': 'sm-u-8', 'email': 'foreign@example.test'})
+    assert 'git_identity' not in git_credentials.list_tokens(_actor())
+    monkeypatch.setattr(_declared_plugin, 'host_call_scm_provider', lambda *a: {'name': 'sm-u-7', 'email': ''})
+    assert 'git_identity' not in git_credentials.list_tokens(_actor())

@@ -6,13 +6,14 @@ vi.mock('@plugin/composables/useTrainingI18n.ts', () => ({
   useTrainingI18n: () => ({ t: (_key: string, fallback?: string) => fallback ?? _key }),
 }))
 
+const resourceFixture = vi.hoisted(() => ({ gpu: false }))
 vi.mock('@plugin/composables/useJobResourceSeries.ts', () => ({
   useJobResourceSeries: () => ({
     series: ref({
-      precision: { node: 'none', accelerator: 'none', task: 'none' },
+      precision: { node: 'none', accelerator: resourceFixture.gpu ? 'allocated_device' : 'none', task: 'none' },
       node_series: [],
       task_series: [],
-      accelerator_series: [],
+      accelerator_series: resourceFixture.gpu ? [{ ts: 1000, accelerator_id: 'gpu-1', label: 'Tesla V100', gpu_util: 25, memory_used: 1024 ** 3, memory_usage: 5 }] : [],
       degraded: [],
     }),
     loading: ref(false),
@@ -48,6 +49,23 @@ const stubs = {
 }
 
 describe('JobResourceCharts CPU empty state', () => {
+  it('keeps the allocated-device precision chip and actual curves without the redundant paragraph', () => {
+    resourceFixture.gpu = true
+    try {
+      const wrapper = mount(JobResourceCharts, {
+        props: { jobId: 'job-3', jobState: 'completed' },
+        global: { stubs },
+      })
+      expect(wrapper.text()).toContain('加速器占用')
+      expect(wrapper.text()).toContain('已分配 GPU 总量')
+      expect(wrapper.text()).toContain('Tesla V100')
+      expect(wrapper.findAll('.chart-stub').length).toBeGreaterThan(0)
+      expect(wrapper.text()).not.toContain('同设备上的其他进程')
+      wrapper.unmount()
+    } finally {
+      resourceFixture.gpu = false
+    }
+  })
   it('uses CPU-specific wording instead of implying the job ran outside managed nodes', () => {
     const wrapper = mount(JobResourceCharts, {
       props: { jobId: 'job-1', jobState: 'completed', cpuOnly: true },

@@ -119,10 +119,9 @@
           <TrainingCodeSource
             v-if="projectId"
             :project-id="projectId"
-            v-model="codeSnapshotId"
             @update:git-source="gitCodeSelection = $event"
             :disabled="submitting"
-            @busy="codeUploadBusy = $event"
+            @busy="codeSelectionBusy = $event"
             class="mb-4"
           />
           <v-card variant="outlined" class="training-job-submit__card training-job-submit__run-config-card mb-4">
@@ -560,6 +559,7 @@ import { trainingRouteParam } from './utils/routeParams.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 import { resolveDatasetVersionPrefill } from './utils/datasetVersionDeepLink.ts'
 import { sameUuid } from './utils/uuid.ts'
+import { formatJobPriority, jobPriorityOptions } from './utils/jobPriority.ts'
 
 const route = useRoute()
 const router = useRouter()
@@ -607,11 +607,6 @@ interface SecretItem {
 interface SecretOption {
   name: string
   label: string
-}
-
-interface SelectOption {
-  label: string
-  value: number
 }
 
 interface DatasetVersionOption {
@@ -669,7 +664,6 @@ interface RetryPolicyPayload {
 
 interface SubmitJobPayload {
   idempotency_key: string
-  code_snapshot_id?: string
   code_git_ref?: { repository_id: string; commit_sha: string }
   name?: string
   entrypoint?: string
@@ -708,9 +702,8 @@ interface SubmitJobResponse {
 }
 
 const submitting = ref(false)
-const codeSnapshotId = ref('')
 const gitCodeSelection = ref<{ repository_id: string; commit_sha: string } | null>(null)
-const codeUploadBusy = ref(false)
+const codeSelectionBusy = ref(true)
 const artifactOutputs = ref<ArtifactOutputRule[]>([])
 const submitError = ref('')
 let submitIntent: { fingerprint: string; key: string } | null = null
@@ -756,11 +749,7 @@ const runtimePresets = computed(() => [
   { label: t('training_core.jobSubmit.runtime.threeDays', '3 天'), seconds: 259200 },
 ])
 
-const priorityOptions = computed<SelectOption[]>(() => [
-  { label: t('training_core.jobSubmit.priority.normal', '普通'), value: 0 },
-  { label: t('training_core.jobSubmit.priority.high', '高'), value: 5 },
-  { label: t('training_core.jobSubmit.priority.urgent', '紧急'), value: 10 },
-])
+const priorityOptions = computed(() => jobPriorityOptions(t))
 
 const form = ref<JobSubmitFormState>({
   envPresetId: null,
@@ -780,7 +769,7 @@ const form = ref<JobSubmitFormState>({
 })
 
 const projectId = computed(() => experiment.value?.project_id || '')
-watch(projectId, () => { codeSnapshotId.value = ''; gitCodeSelection.value = null })
+watch(projectId, () => { gitCodeSelection.value = null; codeSelectionBusy.value = true })
 const submitExperimentId = computed(() => trainingRouteParam(route, 'experimentId'))
 const { goBack } = useTrainingPageBack({
   fallback: () => {
@@ -872,10 +861,9 @@ const summaryGpuCapacity = computed(() => resourceSelection.value.manualNodes
   : gpuCapacity.value)
 const selectedFreeGpuCount = computed(() => isCpuMode.value ? 0 : summaryGpuCapacity.value.free)
 const selectedTotalGpuCount = computed(() => isCpuMode.value ? 0 : summaryGpuCapacity.value.total)
-const selectedPriorityLabel = computed(() => (
-  priorityOptions.value.find(option => option.value === form.value.priority)?.label
-  ?? t('training_core.jobSubmit.selection.pending', '待选择')
-))
+const selectedPriorityLabel = computed(() =>
+  formatJobPriority(form.value.priority, t, t('training_core.jobSubmit.selection.pending', '待选择'))
+)
 const argsPanelTitle = computed(() => t(
   'training_core.jobSubmit.advanced.argsSummary',
   '启动参数 · {count} 项',
@@ -933,7 +921,7 @@ const datasetReferenceError = computed(() => {
 const submitBlockers = computed<string[]>(() => {
   const blockers: string[] = []
   if (dependencyBlocker.value) blockers.push(dependencyBlocker.value)
-  if (codeUploadBusy.value) blockers.push(t('training_core.codeSource.loadingSelection', '请选择有效的代码版本'))
+  if (codeSelectionBusy.value) blockers.push(t('training_core.codeSource.loadingSelection', '请选择有效的代码版本'))
   if (!form.value.envPresetVersionId) {
     blockers.push(t('training_core.jobSubmit.validation.envPresetRequired', '请选择运行环境'))
   }
@@ -1391,7 +1379,7 @@ function buildEnvVars(pairs: KeyValuePair[]): Record<string, string> {
 
 /** 提交训练任务，所有多模型写入和资源预留由后端 service 事务处理。 */
 async function submit(): Promise<void> {
-  if (submitting.value || dependencyBlocker.value || codeUploadBusy.value) return
+  if (submitting.value || dependencyBlocker.value || codeSelectionBusy.value) return
   submitError.value = ''
   const expId = trainingRouteParam(route, 'experimentId')
   if (!expId) {
@@ -1439,7 +1427,6 @@ async function submit(): Promise<void> {
   try {
     const payload: SubmitJobPayload = {
       idempotency_key: '',
-      ...(codeSnapshotId.value ? { code_snapshot_id: codeSnapshotId.value } : {}),
       ...(gitCodeSelection.value ? { code_git_ref: gitCodeSelection.value } : {}),
       name: form.value.name.trim() || undefined,
       dataset_consumption_profile_id: selectedProfileId.value || undefined,

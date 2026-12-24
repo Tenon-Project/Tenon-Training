@@ -171,10 +171,8 @@ describe('Job result table enhancements', () => {
             source: 'runner',
           },
         ],
-        canDelete: true,
         busy: false,
         downloadingId: '',
-        deletingId: '',
       },
       global: { stubs: commonStubs },
     })
@@ -185,13 +183,14 @@ describe('Job result table enhancements', () => {
 
     await wrapper.setProps({ busy: true })
     const buttons = wrapper.findAll('button')
-    expect(buttons.length).toBeGreaterThanOrEqual(3)
+    expect(buttons).toHaveLength(2)
+    expect(buttons.map(button => button.attributes('aria-label'))).toEqual(['已复制', 'training_core.jobDetail.actions.download'])
     for (const button of buttons) {
       expect(button.attributes('disabled')).toBeDefined()
     }
   })
 
-  it('aligns checkpoint markers horizontally alongside actions while keeping column 3 policy intact', () => {
+  it('separates checkpoint markers and actions while keeping the policy column', async () => {
     const wrapper = mount(JobCheckpointsTable, {
       props: {
         items: [
@@ -214,7 +213,15 @@ describe('Job result table enhancements', () => {
       global: { stubs: commonStubs },
     })
 
-    expect(wrapper.find('.checkpoint-cell__trailing').exists()).toBe(true)
+    expect(wrapper.find('tbody td:nth-child(5) .checkpoint-markers').exists()).toBe(true)
+    expect(wrapper.find('tbody td:nth-child(5) .job-result-table__actions').exists()).toBe(false)
+    expect(wrapper.find('tbody td:nth-child(6) .job-result-table__actions').exists()).toBe(true)
     expect(wrapper.find('tbody td:nth-child(3)').text()).toBeTruthy()
+    const actions = wrapper.get('tbody td:nth-child(6)').findAll('button')
+    await actions[0].trigger('click')
+    await actions[1].trigger('click')
+    await actions[2].trigger('click')
+    expect(wrapper.emitted('download')).toEqual([['art-cp-1']])
+    expect(wrapper.emitted('mark')).toEqual([['cp-1', 'latest'], ['cp-1', 'best']])
   })
 })

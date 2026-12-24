@@ -49,6 +49,43 @@ def test_register_checkpoint_artifact_and_list():
     checkpoints = artifacts.list_checkpoints(F.actor(701), str(job.id))
     assert len(checkpoints) == 1
     assert checkpoints[0]['artifact']['object_key'].endswith('step-10.pt')
+    assert checkpoints[0]['display_step'] == 10
+    assert checkpoints[0]['step_source'] == 'reported'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_checkpoint_step_projection_retains_record_and_distinguishes_unknown_and_reported_zero():
+    _, _, _, job = _submitted_job(user_id=742)
+    from backend.services import artifacts
+    from backend.api.artifacts import _parse_checkpoint
+
+    known_path = 'rl-smoke/sb3_lesson_first_star_regular_92f9631cbb/checkpoints/step_128.zip'
+    artifact = F.make_artifact(job=job, metadata={'logical_path': known_path})
+    checkpoint = F.make_checkpoint(artifact=artifact, step=0)
+    checkpoint.metric_name = ''
+    checkpoint.metric_value = None
+    checkpoint.save(update_fields=['metric_name', 'metric_value'])
+    projected = artifacts.checkpoint_to_response(checkpoint, artifact)
+    assert (projected['step'], projected['display_step'], projected['step_source']) == (0, 128, 'filename')
+    checkpoint.refresh_from_db()
+    assert checkpoint.step == 0
+    assert projected['metric_value'] is None
+
+    artifact.metadata_json = {'logical_path': 'some/step_128.zip'}
+    projected = artifacts.checkpoint_to_response(checkpoint, artifact)
+    assert projected['display_step'] is None
+    assert projected['step_source'] == 'unknown'
+    artifact.metadata_json = {'logical_path': known_path}
+    artifact.source = 'user'
+    assert artifacts.checkpoint_to_response(checkpoint, artifact)['display_step'] is None
+
+    assert 'step' not in _parse_checkpoint({'checkpoint': {}})
+    explicit_zero = artifacts.register_artifact(
+        F.actor(742), str(job.id), artifact_type='checkpoint', name='reported-zero',
+        object_key=f'checkpoints/{job.id}/explicit-zero.zip',
+        metadata={'logical_path': known_path}, checkpoint={'step': 0},
+    )['checkpoint']
+    assert (explicit_zero['step'], explicit_zero['display_step'], explicit_zero['step_source']) == (0, 0, 'reported')
 
 
 @pytest.mark.django_db(transaction=True)
@@ -90,12 +127,27 @@ def test_mark_checkpoint_latest_and_best_are_job_local():
 
 @pytest.mark.django_db(transaction=True)
 def test_delete_artifact_soft_deletes_and_removes_checkpoint():
-    _, _, _, job = _submitted_job(user_id=703)
-    artifact = F.make_artifact(job=job, created_by_user_id=703)
+    from training_core_test_security import bootstrap_plain_user, grant_permissions
+    from backend import _get_plugin
+    owner, _ = bootstrap_plain_user('checkpoint-delete-owner')
+    grant_permissions(owner, ('plugin.training-core.artifact.delete', 'plugin.training-core.job.delete'))
+    F.bind_declared_data_context(_get_plugin(), final_user_id=owner.id)
+    _, _, _, job = _submitted_job(user_id=owner.id)
+    artifact = F.make_artifact(job=job, created_by_user_id=owner.id)
     F.make_checkpoint(artifact=artifact, step=1, is_latest=True)
     from backend.services import artifacts
+    from backend.exceptions import Conflict
 
-    deleted = artifacts.delete_artifact(F.actor(703), str(artifact.id))
+    with pytest.raises(Conflict, match='任务产出物随任务删除'):
+        artifacts.delete_artifact(F.actor(owner.id), str(artifact.id))
+    artifact.refresh_from_db()
+    assert artifact.deleted is False
+    assert F.get_model('Checkpoint').objects.filter(artifact_id=artifact.id).count() == 1
+    # Only an independently registered user artifact can be deregistered.
+    artifact.source = 'user'
+    artifact.save(update_fields=['source'])
+
+    deleted = artifacts.delete_artifact(F.actor(owner.id), str(artifact.id))
     assert deleted['deleted'] is True
     artifact.refresh_from_db()
     assert artifact.deleted is True
@@ -156,6 +208,14 @@ def test_cleanup_latest_only_deletes_non_latest_checkpoint_artifact(monkeypatch)
     deleted_keys = []
     monkeypatch.setattr(artifacts, '_delete_object_after_commit', lambda key: deleted_keys.append(key))
 
+    protected = artifacts.cleanup_artifact_retention(limit=10)
+    assert protected['deleted'] == 0
+    assert protected['candidates'] == 1
+    assert deleted_keys == []
+    old_artifact.refresh_from_db()
+    assert old_artifact.deleted is False
+    old_artifact.source = 'user'
+    old_artifact.save(update_fields=['source'])
     result = artifacts.cleanup_artifact_retention(limit=10)
 
     assert result['deleted'] == 1
@@ -206,6 +266,12 @@ def test_cleanup_ttl_uses_artifact_metadata_and_supports_dry_run(monkeypatch):
     old_artifact.refresh_from_db()
     assert old_artifact.deleted is False
 
+    protected = artifacts.cleanup_artifact_retention(limit=10)
+    assert protected['deleted'] == 0
+    assert protected['candidates'] == 1
+    assert deleted_keys == []
+    old_artifact.source = 'user'
+    old_artifact.save(update_fields=['source'])
     result = artifacts.cleanup_artifact_retention(limit=10)
     assert result['deleted'] == 1
     old_artifact.refresh_from_db()

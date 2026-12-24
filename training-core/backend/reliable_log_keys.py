@@ -101,6 +101,11 @@ def parse_archive_key(key):
 PLATFORM_LOG_LIMIT = 64 * 1024
 PLATFORM_LOG_INTENT_EVENT = 'training.job.guarded_platform_log.write_intent'
 PLATFORM_LOG_PUSH_EVENT = 'training.job.guarded_platform_log.committed'
+DOCKER_PREPARATION_STAGES = {
+    ('stdout', 1_000_000): ('docker_code_requested', 'docker_container_requested'),
+    ('stdout', 16_000_000): ('docker_code_ready', 'docker_container_ready'),
+    ('stderr', 18_000_000): ('docker_prepare_unconfirmed',),
+}
 _PLATFORM_SOURCE = re.compile(r'prep|collection-[0-9a-f]{64}')
 _PLATFORM_RE = re.compile(r'guarded/jobs/([^/]+)/executions/([^/]+)/platform-logs/([^/]+)/(stdout|stderr)/([0-9a-f]{64})/([0-9]{20})\.bin')
 
@@ -139,8 +144,10 @@ def validate_platform_intent(payload,*,job,project):
     size=bounded_int(payload['size'],lower=1,upper=PLATFORM_LOG_LIMIT)
     if payload['key'] != platform_log_key(job,handle,source,stream,digest,offset):
         raise ValueError('platform log intent key mismatch')
-    if source=='prep' and (payload['runner_kind']!='venv' or size>2048 or offset>100_000_000):
-        raise ValueError('invalid preparation log intent')
+    if source=='prep':
+        if size>2048 or offset>100_000_000 or (
+                payload['runner_kind']=='docker' and (stream,offset) not in DOCKER_PREPARATION_STAGES):
+            raise ValueError('invalid preparation log intent')
     if source.startswith('collection-') and offset!=0:
         raise ValueError('invalid collection log offset')
     if payload['state']=='pending':

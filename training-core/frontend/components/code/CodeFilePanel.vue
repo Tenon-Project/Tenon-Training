@@ -217,7 +217,11 @@
       </div>
     </template>
 
-    <div v-else-if="!entries.length" class="code-file-panel__state">
+    <div v-else-if="emptyRepository" class="code-file-panel__state">
+      <v-icon icon="mdi-folder-open-outline" size="30" aria-hidden="true" />
+      <span>{{ t('training_core.codeSource.noCommits', '该分支尚无可用提交') }}</span>
+    </div>
+    <div v-else-if="treeReady && !entries.length" class="code-file-panel__state">
       <v-icon icon="mdi-folder-open-outline" size="30" aria-hidden="true" />
       <span>{{ t('training_core.codeWorkspace.state.emptyDirectory') }}</span>
     </div>
@@ -230,7 +234,7 @@
       </v-btn>
     </div>
 
-    <div v-else class="code-file-panel__table">
+    <div v-else-if="treeReady" class="code-file-panel__table">
       <div class="code-file-panel__table-head" aria-hidden="true">
         <span>{{ t('training_core.codeWorkspace.files.headers.name', '名称') }}</span>
         <span class="code-file-panel__col-type">{{ t('training_core.codeWorkspace.files.headers.type', '类型') }}</span>
@@ -307,6 +311,8 @@ const props = withDefaults(defineProps<{
   breadcrumbs: { name: string; path: string }[]
   file: CodeFileContent | null
   loading?: boolean
+  treeReady?: boolean
+  emptyRepository?: boolean
   fileLoading?: boolean
   errorMessage?: string
   repositoryName?: string
@@ -315,6 +321,8 @@ const props = withDefaults(defineProps<{
   compactDirectory?: boolean
 }>(), {
   loading: false,
+  treeReady: true,
+  emptyRepository: false,
   fileLoading: false,
   errorMessage: '',
   repositoryName: '',

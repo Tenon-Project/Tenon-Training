@@ -51,6 +51,8 @@ def _response(
     result: dict[str, object] = {
         'id': row.id, 'project_id': row.project_id, 'experiment_id': row.experiment_id,
         'job_id': row.job_id, 'name': row.name, 'status': row.status,
+        'display_name': row.display_name, 'job_name': row.job_name,
+        'attempt_id': row.attempt_id, 'attempt_no': presentation.attempt_no if presentation is not None else None,
         'source': row.source, 'framework': row.framework,
         'created_by_user_id': row.created_by_user_id, 'tags': dict(row.tags),
         'started_at': row.started_at.isoformat() if row.started_at else None,
@@ -92,7 +94,7 @@ def _matches_search_text(row: SearchRunRecord, text: str) -> bool:
     """匹配 Run 名称、框架、来源及标签键值，不暴露内部 ID 搜索语义。"""
     if not text:
         return True
-    searchable = [row.name, row.framework, row.source]
+    searchable = [row.display_name, row.framework, row.source]
     for key, value in row.tags.items():
         searchable.extend((str(key), str(value)))
     return text in ' '.join(searchable).casefold()
@@ -106,7 +108,7 @@ def _run_field(row: SearchRunRecord, field: str):
     if field == 'source':
         return row.source
     if field == 'name':
-        return row.name
+        return row.display_name
     if field == 'created_at':
         return row.created_at
     if field == 'started_at':

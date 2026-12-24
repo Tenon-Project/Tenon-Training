@@ -10,7 +10,7 @@ from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, RecordKey, 
 from src.plugin_sdk.errors import PluginConflictError
 from ..exceptions import Conflict, IDORError, NotFound
 from ..reliable_log_keys import (PLATFORM_LOG_INTENT_EVENT, PLATFORM_LOG_PUSH_EVENT,
-    platform_log_key, validate_platform_intent)
+    DOCKER_PREPARATION_STAGES, platform_log_key, validate_platform_intent)
 
 _FIELDS=('aggregate_id','project_id','event_type','payload_json','published')
 def _sha(data):return hashlib.sha256(data).hexdigest()
@@ -92,6 +92,11 @@ class GuardedPlatformLogStore:
 
     def store(self,*,job_id,handle,runner_kind,source,stream,offset,body):
         from .log_ingest_v3 import _line_count
+        if source == 'prep' and runner_kind == 'docker':
+            allowed = DOCKER_PREPARATION_STAGES.get((stream, offset), ())
+            if body not in tuple(('[TENON_PREP_V1] {"stage":"' + stage + '"}\n').encode('ascii')
+                                 for stage in allowed):
+                raise Conflict('Docker 准备日志只能记录已认可的固定阶段')
         for _ in range(3):
             try: row=self._claim(job_id=job_id,handle=handle,runner_kind=runner_kind,source=source,stream=stream,offset=offset,body=body);break
             except PluginConflictError:continue

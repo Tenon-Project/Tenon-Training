@@ -23,7 +23,7 @@ _CHUNK_FIELDS = frozenset({
     "project_id", "seq", "object_key", "byte_size", "lines_count", "level",
     "created_at", "idempotency_key",
 })
-_HISTORY_FIELDS = frozenset({"seq", "object_key", "byte_size", "level", "created_at"})
+_HISTORY_FIELDS = frozenset({"job_id", "project_id", "seq", "object_key", "byte_size", "level", "created_at"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,9 +263,14 @@ class LogIngestRepository:
 
     def history(
         self, job_id: str, *, level: str, limit: int, exec_handle_id: str = '',
+        before_seq: int | None = None, after_seq: int | None = None, project_id: str | None = None,
     ) -> tuple[tuple[LogHistoryChunk, ...], int]:
         filters = (DataFilter("job_id", "eq", job_id),
             DataFilter("level", "in", ('stdout', 'stderr')) if level == 'all' else DataFilter("level", "eq", level))
+        if before_seq is not None:
+            filters += (DataFilter("seq", "lt", before_seq),)
+        if after_seq is not None:
+            filters += (DataFilter("seq", "gt", after_seq),)
         predicate = None
         if exec_handle_id:
             # Formal framework data only; legacy and guarded namespaces are
@@ -274,9 +279,10 @@ class LogIngestRepository:
                 DataFilter("object_key", "startswith", f"jobs/{job_id}/executions/{exec_handle_id}/logs/{level}/"),
                 DataFilter("object_key", "startswith", reliable_log_prefix(job_id,exec_handle_id,level)),
             )
+        direction = "asc" if after_seq is not None else "desc"
         page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
             filters=filters, predicate=predicate,
-            ordering=(DataSort("seq", "desc"), DataSort("id", "desc")),
+            ordering=(DataSort("seq", direction), DataSort("id", direction)),
             page_size=limit + 1, select=tuple(sorted(_HISTORY_FIELDS)),
         ))
         if type(page) is not PageDTO or len(page.records) > limit + 1:
@@ -285,6 +291,9 @@ class LogIngestRepository:
         for record in page.records:
             if set(record.fields) != _HISTORY_FIELDS:
                 raise ValueError("TrainingJobLogChunk history 字段无效")
+            if (str(record.fields["job_id"]) != job_id
+                    or (project_id is not None and str(record.fields["project_id"]) != project_id)):
+                raise IDORError("日志历史任务归属不匹配")
             rows.append(LogHistoryChunk(
                 seq=int(record.fields["seq"]), object_key=str(record.fields["object_key"]),
                 byte_size=int(record.fields["byte_size"]), level=str(record.fields["level"]),

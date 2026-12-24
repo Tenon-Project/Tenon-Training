@@ -109,6 +109,12 @@ def _default_build_lifecycle_deps(plugin, actor_context: dict):
         read_gpu_sampling=bind_context(plugin.host_get_per_process_gpu_config),
         # 审计写入：6 个 runner.docker.* 动作的真实写入方。
         write_audit=_build_audit_writer(plugin, actor_context),
+        publish_preparation_log=bind_context(
+            lambda job_id, handle, stream, offset, text: plugin.call_plugin_api(
+                "training-core", "training.logs.store_chunk", job_id,
+                stream=stream, offset=offset, exec_handle_id=handle, preparation=True,
+                data_base64=base64.b64encode((text + "\n").encode()).decode("ascii"),
+            )),
     )
 
 
