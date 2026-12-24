@@ -91,8 +91,18 @@ def configure(*, user_data_dir: Path, language_pack_dir: Path, control_extension
     bundle = _read_object(control_extension_dir / "l10n" / "bundle.l10n.zh-cn.json", "workspace control translation")
     if not bundle or not all(isinstance(key, str) and isinstance(value, str) for key, value in bundle.items()):
         raise LanguagePackError("workspace control translation is invalid")
-    custom_translation = language_pack_dir / "translations" / "extensions" / f"{_CONTROL_EXTENSION_ID}.i18n.json"
-    _atomic_json(custom_translation, {"contents": {"bundle": bundle}})
+    package = _read_object(control_extension_dir / "package.nls.zh-cn.json", "workspace control manifest translation")
+    default_package = _read_object(control_extension_dir / "package.nls.json", "workspace control default manifest translation")
+    if (not package or package.keys() != default_package.keys()
+            or not all(isinstance(key, str) and isinstance(value, str) and value for key, value in package.items())):
+        raise LanguagePackError("workspace control manifest translation is invalid")
+    payload = {"contents": {"package": package, "bundle": bundle}}
+    # VS Code validates the built-in extension cache against the translations
+    # mapping, not the translated file contents. A content-addressed Tenon-only
+    # path invalidates stale cached manifest titles without clearing user data.
+    content_hash = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    custom_translation = language_pack_dir / "translations" / "extensions" / f"{_CONTROL_EXTENSION_ID}.{content_hash}.i18n.json"
+    _atomic_json(custom_translation, payload)
     translations[_CONTROL_EXTENSION_ID] = str(custom_translation)
 
     languagepacks_path = user_data_dir / "languagepacks.json"
@@ -105,6 +115,10 @@ def configure(*, user_data_dir: Path, language_pack_dir: Path, control_extension
     digest = hashlib.md5(usedforsecurity=False)
     digest.update(_LANGUAGE_PACK_ID.encode("utf-8"))
     digest.update(version.encode("utf-8"))
+    # NLS configuration also caches the translation map in clp/<hash>/tcf.json.
+    # A package version alone does not reflect our injected immutable translation.
+    digest.update(b"\0tenon-control-translation\0")
+    digest.update(content_hash.encode("ascii"))
     existing[_LANGUAGE_ID] = {
         "hash": digest.hexdigest(),
         "extensions": [{"extensionIdentifier": {"id": _LANGUAGE_PACK_ID}, "version": version}],

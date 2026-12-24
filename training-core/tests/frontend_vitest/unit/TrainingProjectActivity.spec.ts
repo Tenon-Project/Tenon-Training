@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   get: vi.fn<(url: string, config?: { signal?: AbortSignal }) => Promise<unknown>>(),
   post: vi.fn<(url: string, payload: unknown, config?: unknown) => Promise<unknown>>(),
   confirm: vi.fn<() => Promise<boolean>>(),
+  confirmPendingApproval: vi.fn(),
   showSuccess: vi.fn(), showError: vi.fn(), showInfo: vi.fn(),
   push: vi.fn(), replace: vi.fn(),
   manage: false,
@@ -30,6 +31,8 @@ vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
     },
     hasPermission: (name: string) => name === 'plugin.training-core.job.read' ? state.jobRead : ['plugin.training-core.project.read', 'plugin.training-core.experiment.read', 'plugin.training-workspace.workspace.write'].includes(name) || (state.manage && ['plugin.training-core.project.admin', 'plugin.training-core.experiment.write', 'plugin.manage'].includes(name)) || (state.datasetRead && name === 'plugin.training-core.dataset.read'),
     confirm: state.confirm,
+    confirmPendingApproval: state.confirmPendingApproval,
+    showWarning: state.showInfo,
     showSuccess: state.showSuccess, showError: state.showError, showInfo: state.showInfo,
   }),
 }))
@@ -65,6 +68,22 @@ function render() {
   } } })
 }
 describe('项目活动父页真实读取状态接线', () => {
+  it('删除项目时直接打开本人确认，执行成功后返回列表', async () => {
+    state.manage = true
+    const wrapper = render()
+    await flushPromises()
+    state.post.mockResolvedValueOnce({ deleted: false, state: 'pending_approval', approval_id: 'request-1' })
+    state.confirmPendingApproval.mockResolvedValueOnce('succeeded')
+    wrapper.findComponent(ProjectDetailHero).vm.$emit('remove')
+    await flushPromises()
+    await vi.dynamicImportSettled()
+    wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm', { preview_token: 'preview-token' })
+    await flushPromises()
+    expect(state.confirmPendingApproval).toHaveBeenCalledWith('request-1', expect.any(Function))
+    expect(state.post).toHaveBeenCalledTimes(1)
+    expect(state.push).toHaveBeenCalledWith('/plugins/training-core/projects')
+    wrapper.unmount()
+  })
   it('同项目刷新保留实验与成员摘要直到新响应返回', async () => {
     const wrapper = render(); await flushPromises()
     const initialHero = wrapper.findComponent(ProjectDetailHero).props()
@@ -107,10 +126,10 @@ describe('项目活动父页真实读取状态接线', () => {
     let finish!: (value: unknown) => void
     state.post.mockImplementation(() => new Promise(yes => { finish = yes }))
     const wrapper = render(); await flushPromises()
-    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(): Promise<void> }
+    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(payload: {preview_token:string}): Promise<void> }
     vm.expForm = { name: '原项目实验', description: '' }
-    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete()
-    if (action === 'delete') { void vm.onDelete(); expect(state.post).toHaveBeenCalledTimes(1) }
+    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete({preview_token:'preview-token'})
+    if (action === 'delete') { void vm.onDelete({preview_token:'preview-token'}); expect(state.post).toHaveBeenCalledTimes(1) }
     state.route!.params.projectId = secondProject; state.route!.path = `/plugins/training-core/projects/${secondProject}`
     await flushPromises(); state.get.mockClear(); state.push.mockClear()
     vm.expForm = { name: '新项目草稿', description: '' }
@@ -125,9 +144,9 @@ describe('项目活动父页真实读取状态接线', () => {
     state.manage = true
     const wrapper = render(); await flushPromises()
     state.manage = false
-    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(): Promise<void> }
+    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(payload: {preview_token:string}): Promise<void> }
     vm.expForm = { name: '被拒绝的实验', description: '' }
-    await vm.onCreateExp(); await vm.onDelete()
+    await vm.onCreateExp(); await vm.onDelete({preview_token:'preview-token'})
     expect(state.post).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -137,9 +156,9 @@ describe('项目活动父页真实读取状态接线', () => {
     let finish!: (value: unknown) => void
     state.post.mockImplementation(() => new Promise(resolve => { finish = resolve }))
     const wrapper = render(); await flushPromises()
-    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(): Promise<void> }
+    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(payload: {preview_token:string}): Promise<void> }
     vm.expForm = { name: '在途实验', description: '' }
-    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete()
+    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete({preview_token:'preview-token'})
     state.manage = false; state.get.mockClear(); state.push.mockClear()
     finish({ id: experiment.id, deleted: true }); await pending; await flushPromises()
     expect(state.get).not.toHaveBeenCalled()
@@ -155,9 +174,9 @@ describe('项目活动父页真实读取状态接线', () => {
     let finish!: (value: unknown) => void
     state.post.mockImplementation(() => new Promise(resolve => { finish = resolve }))
     const wrapper = render(); await flushPromises()
-    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(): Promise<void> }
+    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(payload: {preview_token:string}): Promise<void> }
     vm.expForm = { name: '未提交草稿', description: '' }
-    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete()
+    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete({preview_token:'preview-token'})
     wrapper.unmount(); state.get.mockClear(); state.push.mockClear()
     finish({ id: experiment.id, deleted: true }); await pending; await flushPromises()
     expect(state.get).not.toHaveBeenCalled()
@@ -184,9 +203,9 @@ describe('项目活动父页真实读取状态接线', () => {
     state.manage = true
     state.post.mockRejectedValue(new Error('操作失败'))
     const wrapper = render(); await flushPromises()
-    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(): Promise<void> }
+    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(payload: {preview_token:string}): Promise<void> }
     vm.expForm = { name: '待重试实验', description: '' }
-    await (action === 'create' ? vm.onCreateExp() : vm.onDelete())
+    await (action === 'create' ? vm.onCreateExp() : vm.onDelete({preview_token:'preview-token'}))
     expect(state.showError).toHaveBeenCalledExactlyOnceWith('操作失败')
     expect(vm.expForm.name).toBe('待重试实验')
     wrapper.unmount()
@@ -197,9 +216,9 @@ describe('项目活动父页真实读取状态接线', () => {
     let reject!: (error: Error) => void
     state.post.mockImplementation(() => new Promise((_resolve, no) => { reject = no }))
     const wrapper = render(); await flushPromises()
-    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(): Promise<void> }
+    const vm = wrapper.vm as unknown as { expForm: { name: string; description: string }; onCreateExp(): Promise<void>; onDelete(payload: {preview_token:string}): Promise<void> }
     vm.expForm = { name: '旧草稿', description: '' }
-    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete()
+    const pending = action === 'create' ? vm.onCreateExp() : vm.onDelete({preview_token:'preview-token'})
     if (scope === 'unmount') wrapper.unmount()
     else if (scope === 'revoke') state.manage = false
     else { state.route!.params.projectId = secondProject; state.route!.path = `/plugins/training-core/projects/${secondProject}` }

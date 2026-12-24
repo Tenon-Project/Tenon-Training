@@ -1,0 +1,231 @@
+"""Durable exact Venv dispatch cancellation and authenticated cleanup receipt.
+
+All writes use existing JobOutboxEvent storage; internal facts are pre-published,
+while the cleanup receipt is a normal durable outbox event for restart replay.
+"""
+from __future__ import annotations
+
+import re
+from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, RecordKey, UpdateRecord
+from src.plugin_sdk.errors import PluginConflictError
+from src.plugin_sdk.time import system_now, parse_datetime_value
+
+MARKER = "__scheduler_cancel_intent_v1__:cleanup"
+ACK_EVENT = "training.job.cancel_cleanup_confirmed"
+_DISPATCH_EVENT = "training.job.dispatch_identity"
+_FENCE_EVENT = "training.job.cancel_cleanup_pending"
+_HANDLE = re.compile(r"dispatch-[a-f0-9]{64}\Z")
+_FIELDS = ("id", "aggregate_id", "project_id", "event_type", "payload_json", "idempotency_key")
+
+
+def _row(data, key, event):
+    page = data.repository("JobOutboxEvent").list(DataQuery(
+        filters=(DataFilter("idempotency_key", "eq", key),), page_size=2, select=_FIELDS,
+    ))
+    if not page.records:
+        return None
+    if len(page.records) != 1:
+        raise ValueError("ambiguous cancellation fact")
+    row = page.records[0]
+    if row.fields["idempotency_key"] != key or row.fields["event_type"] != event:
+        raise ValueError("cancellation fact identity mismatch")
+    return row
+
+
+def _payload(row, job_id):
+    if row is None:
+        return None
+    payload = dict(row.fields["payload_json"])
+    if str(row.fields["aggregate_id"]) != job_id or payload.get("job_id") != job_id:
+        raise ValueError("cancellation fact job mismatch")
+    if str(row.fields["project_id"]) != payload.get("project_id"):
+        raise ValueError("cancellation fact project mismatch")
+    return payload
+
+
+def _create(transaction, payload, key, event, *, published):
+    repo = transaction.repository("JobOutboxEvent")
+    existing = _row(transaction, key, event)
+    if existing is not None:
+        if _payload(existing, payload["job_id"]) != payload:
+            raise ValueError("cancellation fact changed")
+        return str(existing.key.id)
+    row = repo.create(CreateRecord({
+        "aggregate_id": payload["job_id"], "project_id": payload["project_id"],
+        "event_type": event, "payload_json": payload, "published": published,
+    }), idempotency_key=key, select=("event_type",))
+    return str(row.key.id)
+
+
+def pending_fence(data, job_id):
+    return _payload(_row(data, "cancel-cleanup:" + job_id, _FENCE_EVENT), job_id)
+
+
+def cleanup_receipt(data, job_id):
+    return _payload(_row(data, "cancel-cleanup-ack:" + job_id, ACK_EVENT), job_id)
+
+
+def require_cleanup(data, job_id):
+    fence = pending_fence(data, job_id)
+    if fence is not None:
+        receipt = cleanup_receipt(data, job_id)
+        if receipt is None or any(receipt.get(key) != value for key, value in fence.items()):
+            raise PluginConflictError("训练环境仍在停止及清理，确认完成前不得释放资源")
+
+
+def record_dispatch(transaction, *, entry, job_id, project_id, dispatch_id, node_uuid, queue_entry_version):
+    handle = "dispatch-" + dispatch_id
+    if (not _HANDLE.fullmatch(handle) or entry.state != "allocating"
+            or entry.version != queue_entry_version or entry.job_id != job_id):
+        raise PluginConflictError("派发队列版本已变化")
+    if pending_fence(transaction, job_id) is not None:
+        raise PluginConflictError("训练任务已请求取消")
+    job = transaction.repository("TrainingJob").get(
+        key=RecordKey(job_id), select=("project_id", "state", "runner_exec_handle", "runner_kind", "assigned_node_uuids_json"),
+    )
+    if (job is None or str(job.fields["project_id"]) != project_id or job.fields["state"] not in {"allocating", "dispatching"}
+            or job.fields["runner_exec_handle"] != handle or job.fields["runner_kind"] != "venv"
+            or tuple(job.fields["assigned_node_uuids_json"]) != (node_uuid,)):
+        raise PluginConflictError("派发执行绑定已经变化")
+    payload = {
+        "job_id": job_id, "project_id": project_id, "entry_id": entry.id,
+        "queue_entry_version": queue_entry_version, "dispatch_id": dispatch_id,
+        "exec_handle": handle, "node_uuid": node_uuid, "runner_kind": "venv",
+        "reserved_started_at": int(entry.state_changed_at.timestamp()) if entry.state_changed_at else None,
+    }
+    _create(transaction, payload, "dispatch-identity:" + dispatch_id, _DISPATCH_EVENT, published=True)
+
+
+def prepare_fence(transaction, entry, *, job_id):
+    """Capture exact active Venv execution, never infer a later queue generation.
+
+    Return None for non-Venv or not-yet-bound jobs. Legacy live executions with
+    no persisted dispatch identity may be fenced but not released without proof.
+    """
+    if entry is None or entry.gang_id is not None or entry.state not in {"allocating", "dispatched"}:
+        return None
+    if entry.last_error == MARKER:
+        current = pending_fence(transaction, job_id)
+        if current is None or current["entry_id"] != entry.id:
+            raise ValueError("cancel fence queue identity changed")
+        return current
+    job = transaction.repository("TrainingJob").get(
+        key=RecordKey(job_id),
+        select=("project_id", "state", "runner_kind", "runner_exec_handle", "assigned_node_uuids_json", "started_at"),
+    )
+    if job is None or job.fields.get("runner_kind") != "venv":
+        return None
+    if job.fields.get("state") not in {"allocating", "dispatching", "running"}:
+        return None
+    handle = str(job.fields.get("runner_exec_handle") or "")
+    nodes = job.fields.get("assigned_node_uuids_json") or []
+    if not _HANDLE.fullmatch(handle) or len(nodes) != 1:
+        raise PluginConflictError("运行环境仍在初始化，无法确认取消目标")
+    dispatch_id = handle[len("dispatch-"):]
+    project_id = str(job.fields["project_id"])
+    identity = _payload(_row(transaction, "dispatch-identity:" + dispatch_id, _DISPATCH_EVENT), job_id)
+    actual_started = parse_datetime_value(job.fields.get("started_at"))
+    reservation_started = int(actual_started.timestamp()) if actual_started else None
+    if identity is not None:
+        if (identity["entry_id"] != entry.id or identity["node_uuid"] != str(nodes[0])
+                or identity["project_id"] != project_id or identity["exec_handle"] != handle
+                or identity["queue_entry_version"] > entry.version):
+            raise ValueError("cancel dispatch binding mismatch")
+        generation = identity["queue_entry_version"]
+        if reservation_started is None:
+            reservation_started = identity.get("reserved_started_at")
+    else:
+        # Older releases may lack the exact dispatch receipt. The allocation
+        # transaction's lifecycle marker is the only trustworthy generation
+        # evidence; do not guess based on the latest mutable QueueEntry version.
+        from ..scheduler.lifecycle_facts import fact_key, _version
+        page = transaction.repository("TrainingJobTimelineEvent").list(DataQuery(
+            filters=(DataFilter("source_key", "eq", fact_key(job_id, entry.id, "initializing")),),
+            page_size=2, select=("job_id", "project_id", "phase", "source", "actor", "started_at"),
+        ))
+        generation = None
+        if len(page.records) == 1:
+            marker = page.records[0].fields
+            value = _version(marker)
+            if (str(marker["job_id"]) == job_id and str(marker["project_id"]) == project_id
+                    and marker["phase"] == "initializing" and marker["source"] == "scheduler-lifecycle"
+                    and value is not None and value <= entry.version):
+                generation = value
+                if reservation_started is None:
+                    at = parse_datetime_value(marker.get("started_at"))
+                    reservation_started = int(at.timestamp()) if at else None
+    attempts = transaction.repository("TrainingJobAttempt").list(DataQuery(
+        filters=(DataFilter("job_id", "eq", job_id), DataFilter("runner_exec_handle", "eq", handle)),
+        page_size=2, select=("job_id", "project_id", "runner_exec_handle"),
+    ))
+    if len(attempts.records) > 1:
+        raise ValueError("取消目标存在多个相同执行尝试")
+    attempt_id = None
+    if attempts.records:
+        attempt = attempts.records[0]
+        if str(attempt.fields["project_id"]) != project_id:
+            raise ValueError("取消尝试不属于当前项目")
+        attempt_id = str(attempt.key.id)
+    payload = {
+        "job_id": job_id, "project_id": project_id, "entry_id": entry.id,
+        "queue_entry_version": generation, "dispatch_id": dispatch_id,
+        "exec_handle": handle, "node_uuid": str(nodes[0]), "runner_kind": "venv",
+        "attempt_id": attempt_id, "reserved_started_at": reservation_started,
+    }
+    _create(transaction, payload, "cancel-cleanup:" + job_id, _FENCE_EVENT, published=True)
+    return payload
+
+
+def wire_fence(fence):
+    if not fence or type(fence.get("queue_entry_version")) is not int:
+        raise PluginConflictError("取消目标的派发代次不确定，保留资源等待安全清理")
+    return {key: fence[key] for key in (
+        "job_id", "runner_kind", "exec_handle", "dispatch_id", "queue_entry_version", "node_uuid",
+    )}
+
+
+def mark_pending(transaction, entry, fence):
+    if entry.last_error == MARKER:
+        return entry
+    rows = transaction.repository("QueueEntry")
+    return rows.update(RecordKey(entry.id), UpdateRecord({"last_error": MARKER}), expected_version=entry.version)
+
+
+def accept_cleanup(transaction, *, job_id, data):
+    fence = pending_fence(transaction, job_id)
+    if fence is None:
+        raise ValueError("取消清理回执没有持久请求")
+    expected = wire_fence(fence)
+    if (data.get("state") != "cancelled" or data.get("cancel_cleanup_ack") is not True
+            or data.get("handle_id") != expected["exec_handle"]
+            or any(data.get(k) != expected[k] for k in ("job_id", "dispatch_id", "queue_entry_version", "node_uuid", "runner_kind"))
+            or type(data.get("queue_entry_version")) is not int):
+        raise ValueError("取消清理回执与当前派发不匹配")
+    job = transaction.repository("TrainingJob").get(
+        key=RecordKey(job_id), select=("project_id", "runner_exec_handle", "runner_kind"),
+    )
+    if (job is None or str(job.fields["project_id"]) != fence["project_id"]
+            or job.fields["runner_exec_handle"] != fence["exec_handle"] or job.fields["runner_kind"] != "venv"):
+        raise ValueError("取消清理回执不属于当前执行")
+    if fence.get("attempt_id"):
+        attempt = transaction.repository("TrainingJobAttempt").get(
+            key=RecordKey(fence["attempt_id"]), select=("job_id", "project_id", "runner_exec_handle"),
+        )
+        if (attempt is None or str(attempt.fields["job_id"]) != job_id
+                or str(attempt.fields["project_id"]) != fence["project_id"]
+                or attempt.fields["runner_exec_handle"] != fence["exec_handle"]):
+            raise ValueError("取消清理回执不属于原执行尝试")
+    prior = _row(transaction, "cancel-cleanup-ack:" + job_id, ACK_EVENT)
+    if prior is not None:
+        receipt = _payload(prior, job_id)
+        if any(receipt.get(k) != v for k, v in fence.items()):
+            raise ValueError("取消清理回执代次冲突")
+        return str(prior.key.id)
+    entry = transaction.repository("QueueEntry").get(
+        key=RecordKey(fence["entry_id"]), select=("job_id", "state", "last_error"),
+    )
+    if (entry is None or str(entry.fields["job_id"]) != job_id or entry.fields["state"] not in {"allocating", "dispatched"}
+            or entry.fields["last_error"] != MARKER):
+        raise ValueError("取消清理回执不属于当前等待清理的队列")
+    payload = dict(fence, cancel_cleanup_ack=True, confirmed_at=int(system_now().timestamp()))
+    return _create(transaction, payload, "cancel-cleanup-ack:" + job_id, ACK_EVENT, published=False)

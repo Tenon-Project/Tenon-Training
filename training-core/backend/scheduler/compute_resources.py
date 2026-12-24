@@ -39,12 +39,13 @@ class ComputeCapacityUnavailable(ValueError):
     pass
 
 
-def active_reservations(data, *filters):
+def compute_reservations(data, *filters):
+    """遍历任务计算资源预留，包括已释放的记录。"""
     repository = data.repository("NodeComputeReservation")
     page_number = 1
     while True:
         page = repository.list(DataQuery(
-            filters=(DataFilter("active", "eq", True), *filters),
+            filters=filters,
             ordering=(DataSort("id"),),
             page=page_number,
             page_size=500,
@@ -53,6 +54,10 @@ def active_reservations(data, *filters):
         if page_number * 500 >= page.total or not page.records:
             return
         page_number += 1
+
+
+def active_reservations(data, *filters):
+    return compute_reservations(data, DataFilter("active", "eq", True), *filters)
 
 
 def compute_usage(data, *filters) -> dict[str, ComputeResources]:

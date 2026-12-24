@@ -334,12 +334,16 @@ class ArtifactRepository:
         transaction=None,
     ):
         with (self.__data.transaction() if transaction is None else nullcontext(transaction)) as transaction:
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction,project_id=str(job.project_id),experiment_id=str(job.experiment_id))
             artifacts = transaction.repository("TrainingArtifact")
             current_value = _one(artifacts, (
                 DataFilter("job_id", "eq", job.id), DataFilter("object_key", "eq", values["object_key"]),
             ), _ARTIFACT_FIELDS)
             created = current_value is None
             if current_value is None:
+                from ..services.job_deletion import touch_job
+                touch_job(transaction, str(job.id), str(job.project_id))
                 idem = _key("artifact", job.id, values["object_key"])
                 current_value = artifacts.create(
                     CreateRecord(values), idempotency_key=idem, select=_ARTIFACT_FIELDS,
@@ -347,6 +351,10 @@ class ArtifactRepository:
             else:
                 current = ArtifactRecord.from_dto(current_value)
                 if current.deleted:
+                    from ..services.job_deletion import touch_job
+                    touch_job(transaction,str(job.id),str(job.project_id))
+                    if str(values["object_key"]).startswith("guarded/"):
+                        raise ValueError("guarded artifact cannot be resurrected")
                     changes = dict(values)
                     changes.pop("project_id", None)
                     changes.pop("experiment_id", None)
@@ -543,6 +551,10 @@ class ArtifactRepository:
 
     def register_model_version(self, values: dict):
         with self.__data.transaction() as transaction:
+            from ..services.job_deletion import touch_artifact_reference, touch_project_scope
+            touch_project_scope(transaction,project_id=str(values["project_id"]),experiment_id=str(values.get("experiment_id") or "") or None)
+            touch_artifact_reference(transaction,str(values["artifact_id"]),str(values["project_id"]))
+
             models = transaction.repository("ModelVersion")
             existing = _one(models, (
                 DataFilter("project_id", "eq", values["project_id"]),

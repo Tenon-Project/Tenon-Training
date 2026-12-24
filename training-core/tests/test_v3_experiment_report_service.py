@@ -11,12 +11,15 @@ from src.plugin_sdk.testing import FakeHost
 def _host() -> FakeHost:
     return FakeHost(plugin_id="training-core").declare_model(
         "Project",
-        fields={"id": "uuid", "owner_user_id": "int", "name": "str"},
-        operations=("list", "create"),
-        readable_fields=("owner_user_id", "name"),
-        writable_fields=("owner_user_id", "name"),
+        fields={"id": "uuid", "owner_user_id": "int", "name": "str", "membership_version":"int"},
+        operations=("list", "create", "get", "update"),
+        readable_fields=("owner_user_id", "name", "membership_version"),
+        writable_fields=("owner_user_id", "name", "membership_version"),
         filters={"id": ("eq",), "owner_user_id": ("eq",)},
         ordering=("id",),
+    ).declare_model(
+        "Experiment", fields={"id":"str","project_id":"str"},
+        operations=("get",), readable_fields=("project_id",), writable_fields=(),
     ).declare_model(
         "ProjectMember",
         fields={"id": "uuid", "project_id": "str", "user_id": "int", "role": "str"},
@@ -88,10 +91,12 @@ def _host() -> FakeHost:
 
 def _project(host: FakeHost, *, owner_user_id: int) -> str:
     record = host.context().data.repository("Project").create(
-        CreateRecord({"owner_user_id": owner_user_id, "name": "project"}),
+        CreateRecord({"owner_user_id": owner_user_id, "name": "project", "membership_version":1}),
         idempotency_key=f"project-{owner_user_id}",
     )
-    return str(record.key.id)
+    project_id=str(record.key.id)
+    host.gateway.declared_v3_models["Experiment"].rows.append({"id":f"experiment-{project_id}","project_id":project_id})
+    return project_id
 
 
 def _member(host: FakeHost, *, project_id: str, user_id: int, role: str = "developer") -> None:
@@ -106,7 +111,7 @@ def _draft(project_id: str, *, created_by_user_id: int, title: str = "report"):
 
     return ExperimentReportDraft(
         project_id=project_id,
-        experiment_id="experiment-a",
+        experiment_id=f"experiment-{project_id}",
         title=title,
         snapshot={"markdown": f"# {title}"},
         created_by_user_id=created_by_user_id,

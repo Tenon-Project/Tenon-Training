@@ -3,6 +3,8 @@ from types import SimpleNamespace
 import pytest
 
 from src.plugin_sdk.errors import PluginPermissionError, PluginQuotaError, PluginUnavailableError
+from src.plugin_sdk.system.users import UserAccountStatusResponse, UserPermissionCheckResponse
+from unittest.mock import patch
 
 from test_managed_repository_requests import environment, request, remote
 
@@ -11,7 +13,9 @@ class Plugin:
     plugin_id = 'training-core'
 
     def __init__(self, host, repository):
-        self.ctx = SimpleNamespace(data=host.context().data)
+        self.ctx = SimpleNamespace(data=host.context().data, users=SimpleNamespace(
+            get_account_status=lambda *, user_id: UserAccountStatusResponse(user_id=user_id, is_active=True),
+            check_permission=lambda **_: UserPermissionCheckResponse(allowed=True)))
         self.repository = repository
         self.delegations = []
         self.calls = []
@@ -22,17 +26,35 @@ class Plugin:
 
     def host_issue_invocation_delegation(self, **kwargs):
         self.delegations.append(kwargs)
-        return SimpleNamespace(reference='opaque-unit-test-reference')
+        return SimpleNamespace(reference='opaque-core-self-delegation')
 
     def call_plugin_api_delegated(self, target, api, reference, purpose, payload):
-        self.calls.append((target, api, reference, purpose, payload))
+        from backend.services import managed_native_repository as native
+        scope = self.delegations[-1]
+        assert target == 'training-core' and api == 'training.code_repository.native_operation'
+        assert scope['purpose'] == purpose and scope['api_name'] == api and scope['target_plugin_id'] == target
+        assert reference == 'opaque-core-self-delegation'
+        actor, projects = scope['final_user_id'], scope['project_ids']
+        with patch.object(native, '_require_plugin', lambda: self), patch.object(native, 'get_caller_plugin_id', lambda: 'training-core'), patch.object(native, 'get_actor_user_id', lambda default=None: actor), patch.object(native, 'get_invocation_delegation_id', lambda: 'delegated'), patch.object(native, 'get_invocation_project_ids', lambda: projects), patch('backend.services.managed_repository_access.get_actor_user_id', lambda default=None: actor), patch('backend.services.managed_repository_access.get_invocation_project_ids', lambda: projects):
+            return native.native_operation(payload)
+
+    def host_call_scm_provider(self, operation, payload):
+        self.calls.append((operation, payload))
         if self.error is not None:
             raise self.error
-        record = self.repository.get(payload['operation_id'])
-        if api == 'workspace.code_repository.provision':
-            return remote(record).payload()
-        return {'operation_id': record.id, 'project_id': record.project_id, 'repository_id': record.repository_id,
-            'generation': record.generation, 'membership_version': 1, 'ready': self.ready}
+        project_id = payload['project_id']
+        if operation == 'training.repository.create':
+            return {'project_id': project_id, 'code_repository_id': payload['code_repository_id'],
+                'owner_plugin_id': 'training-workspace', 'state': 'active', 'webhook_ready': True,
+                'default_branch': 'main', 'ssh_clone_url': 'ssh://git@git.example.test/team/classifier.git',
+                'https_clone_url': 'https://git.example.test/team/classifier.git'}
+        if operation == 'training.membership.directory':
+            return {'project_id': project_id, 'members': [{'user_id': 7, 'membership_version': 1}]}
+        if operation == 'training.membership.progress':
+            members = [{'user_id': 7, 'version': 1, 'synced_version': int(self.ready),
+                'role': 'admin', 'state': 'synced' if self.ready else 'pending'}]
+            return {'project_id': project_id, 'page': 1, 'total': 1, 'members': members}
+        raise AssertionError(operation)
 
     def host_enqueue_task(self, *args, **kwargs):
         if self.queue_error:
@@ -57,8 +79,12 @@ def test_worker_creates_pending_metadata_then_waits_for_real_permission_progress
     completed = worker(plugin, payload)
     assert completed['state'] == 'completed'
     assert host.gateway.declared_v3_models['CodeRepository'].rows[0]['status'] == 'active'
-    assert [item[1] for item in plugin.calls] == ['workspace.code_repository.provision', 'workspace.code_repository.synchronize', 'workspace.code_repository.synchronize']
-    assert all(item['final_user_id'] == 7 and item['project_ids'] == (project_id,) and item['caller_plugin_id'] == 'training-core' for item in plugin.delegations)
+    assert host.gateway.declared_v3_models['CodeRepository'].rows[0]['web_url'] == 'https://git.example.test/team/classifier.git'
+    assert [item[0] for item in plugin.calls] == ['training.repository.create', 'training.membership.directory', 'training.membership.progress', 'training.membership.directory', 'training.membership.progress']
+    assert plugin.calls[0][1]['actor'] == {'user_id': 7}
+    assert all(item['target_plugin_id'] == 'training-core' and item['final_user_id'] == 7 and item['project_ids'] == (project_id,) for item in plugin.delegations)
+    assert all(item[1]['project_id'] == project_id for item in plugin.calls)
+    assert any(task[0][1] == 'training_core.native_scm_member_sync' for task in plugin.tasks)
     assert 'opaque-unit-test-reference' not in repr(completed)
 
 

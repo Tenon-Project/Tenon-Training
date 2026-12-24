@@ -12,6 +12,9 @@ from src.plugin_sdk.time import ensure_aware_datetime
 from ..dtos import ActorContext, RuntimePoolPolicy
 from ..exceptions import (
     WorkspaceConflictError,
+    WorkspaceStorageQuotaExceeded,
+    WorkspaceStopIntentStale,
+    WorkspaceRuntimeStartUnavailable,
     WorkspaceDependencyUnavailable,
     WorkspaceForbidden,
     WorkspaceNotFound,
@@ -123,6 +126,7 @@ class WorkspaceAccessService:
         storage_accounting: WorkspaceStorageAccountingService | None = None,
         list_user_summaries: Callable[[tuple[int, ...]], Mapping[int, Mapping[str, object]]] | None = None,
         resolve_runtime_placement: Callable[[str], object] | None = None,
+        stop_intents=None,
     ) -> None:
         if repository is not None and type(repository) is not WorkspaceAccessRepository:
             raise TypeError("repository 必须是精确 WorkspaceAccessRepository")
@@ -155,6 +159,7 @@ class WorkspaceAccessService:
         self._storage_accounting = storage_accounting
         self._list_user_summaries = list_user_summaries
         self._resolve_runtime_placement = resolve_runtime_placement
+        self._stop_intents = stop_intents
 
     def _attach_owner_summaries(
         self, rows: tuple[dict[str, object], ...]
@@ -232,6 +237,7 @@ class WorkspaceAccessService:
         actor: ActorContext,
         *,
         project_id: str,
+        include_unavailable: bool = False,
     ) -> tuple[dict[str, object], ...]:
         self._role(actor, project_id)
         raw_pools = self._list_runtime_pools(actor)
@@ -262,11 +268,24 @@ class WorkspaceAccessService:
             if (
                 pool["target_kind"]
                 in self._runtime_pool_policy.allowed_target_kinds
-                and pool["available"]
-                and not pool["draining"]
+                and (include_unavailable or (pool["available"] and not pool["draining"]))
             ):
                 result.append(pool)
         return tuple(result)
+
+    def _configured_private_pool(self, actor: ActorContext, project_id: str) -> dict[str, object]:
+        pools = self._available_pools(actor, project_id=project_id, include_unavailable=True)
+        pool = next((item for item in pools if item['id'] == self._runtime_pool_policy.default_pool_id), None)
+        if pool is None:
+            raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_missing', 'details': {}})
+        if pool['draining']:
+            raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_draining', 'details': {}})
+        if pool['health'] != 'healthy':
+            raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_down', 'details': {}})
+        if not pool['available']:
+            # The API's read capability only supplies a coarse scheduling probe. Do not allocate storage or invent quantities.
+            raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_placement_unavailable', 'details': {}})
+        return pool
 
     def list_pools(
         self,
@@ -425,7 +444,7 @@ class WorkspaceAccessService:
         except (PluginError, TypeError, ValueError) as error:
             raise WorkspaceProtocolError(str(error)) from error
 
-    def get_workspace(self, actor: ActorContext, *, project_id: str, workspace_id: str) -> dict[str, object]:
+    def get_workspace(self, actor: ActorContext, *, project_id: str, workspace_id: str, include_stop_intent: bool = False) -> dict[str, object]:
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         try:
@@ -464,9 +483,19 @@ class WorkspaceAccessService:
                         result["storage_backend_verified_at"] = epoch if type(epoch) is int and epoch > 0 else None
                         result["storage_referenced_usage_verified"] = referenced_usage_matches_backend(
                             result.get("storage_measured_at"), epoch)
-        return self._attach_owner_summaries(
-            (self._storage_view(result, now=self._now()),)
-        )[0]
+        result = self._attach_owner_summaries((self._storage_view(result, now=self._now()),))[0]
+        if include_stop_intent and self._stop_intents is not None:
+            intent = self._stop_intents.issue(workspace_id=workspace_id, project_id=project_id,
+                actor_user_id=actor.user_id, allow_project_admin=role in _ADMIN_ROLES, expected_version=result['version'])
+            if intent is None and result.get('state') in {'running', 'idle'}:
+                refreshed = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+                if refreshed['version'] != result['version']:
+                    result = refreshed
+                    intent = self._stop_intents.issue(workspace_id=workspace_id, project_id=project_id,
+                        actor_user_id=actor.user_id, allow_project_admin=role in _ADMIN_ROLES, expected_version=result['version'])
+            if intent is not None:
+                result = {**result, 'stop_intent': intent}
+        return result
 
     @staticmethod
     def _storage_view(
@@ -810,19 +839,34 @@ class WorkspaceAccessService:
         if actual != expected:
             raise WorkspaceRepositoryMismatch()
 
+    def _private_editor_current_failure(self, workspace: Mapping[str, object], project_id: str, owner_user_id: int) -> dict[str, object]:
+        if workspace.get('state') != 'failed':
+            return {}
+        try:
+            failure = self._repo().current_start_failure(workspace_id=str(workspace['id']), project_id=project_id,
+                owner_user_id=owner_user_id, expected_version=workspace['version'])
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError('workspace start failure is invalid') from error
+        return {'start_failure': failure} if failure is not None else {}
+
     def get_private_editor(self, actor: ActorContext, *, project_id: str, repository_id: str | None = None) -> dict[str, object]:
         """返回当前用户的私有编辑会话，不创建新的运行时资源。"""
 
-        _project_id, workspace = self._private_editor_workspace(
-            actor,
-            project_id=project_id, repository_id=repository_id,
-        )
-        if workspace is None:
-            return {"workspace": None}
-        self._check_private_repository(workspace, _project_id, repository_id)
-        return {"workspace": self._private_editor_view(
-            self._storage_view(workspace, now=self._now())
-        )}
+        _project_id, workspace = self._private_editor_workspace(actor, project_id=project_id, repository_id=repository_id)
+        for attempt in range(3):
+            if workspace is None:
+                return {"workspace": None}
+            self._check_private_repository(workspace, _project_id, repository_id)
+            failure = self._private_editor_current_failure(workspace, _project_id, actor.user_id)
+            if workspace.get('state') != 'failed' or failure or attempt == 2:
+                return {"workspace": self._private_editor_view(self._storage_view(workspace, now=self._now())), **failure}
+            # A late telemetry update or a concurrent explicit retry can change the original snapshot.
+            _, refreshed = self._private_editor_workspace(actor, project_id=_project_id, repository_id=repository_id)
+            if refreshed is None or (refreshed.get('id'), refreshed.get('version')) != (workspace.get('id'), workspace.get('version')):
+                workspace = refreshed
+                continue
+            return {"workspace": self._private_editor_view(self._storage_view(workspace, now=self._now()))}
+        raise AssertionError('private editor read did not converge')
 
     def _private_editor_creation_succeeded(self, workspace: Mapping[str, object]) -> bool:
         try:
@@ -852,6 +896,7 @@ class WorkspaceAccessService:
                     self._storage_view(existing, now=self._now())
                 ),
                 "created": False,
+                **self._private_editor_current_failure(existing, project_id, actor.user_id),
             }
         if existing is not None:
             # failed 会话不可用且不能原地启动；终态失败的 create 不能直接用同一
@@ -885,11 +930,7 @@ class WorkspaceAccessService:
         if type(binding) is not EditorRepository or binding.project_id != project_id or binding.user_id != actor.user_id or repository_id is not None and binding.repository_id != repository_id:
             raise WorkspaceProtocolError('project repository selection is invalid')
 
-        pools = self.list_pools(actor, project_id=project_id)
-        pool_id = self._runtime_pool_policy.default_pool_id
-        pool = next((item for item in pools if item["id"] == pool_id), None)
-        if pool is None:
-            raise WorkspaceConflictError("default runtime pool is not configured or unavailable")
+        pool = self._configured_private_pool(actor, project_id)
         environment = self._environment_settings(actor, project_id, pool)
 
         # 确定性幂等键若在整个生命周期
@@ -918,6 +959,8 @@ class WorkspaceAccessService:
                 },
                 repository_binding=binding,
             )
+        except WorkspaceStorageQuotaExceeded:
+            raise
         except WorkspaceConflictError:
             try:
                 _project_id, existing = self._private_editor_workspace(
@@ -1279,10 +1322,17 @@ class WorkspaceAccessService:
         expected_version: int,
         operation_id: str,
         idempotency_key: str,
+        stop_intent: str | None = None,
     ) -> dict[str, object]:
         project_id, role = self._role(actor, project_id)
         workspace_id = _uuid(workspace_id, "workspace_id")
         workspace = self.get_workspace(actor, project_id=project_id, workspace_id=workspace_id)
+        intent_proof = None
+        if stop_intent is not None:
+            if kind != 'stop' or self._stop_intents is None:
+                raise WorkspaceStopIntentStale()
+            intent_proof = self._stop_intents.proof(token=stop_intent, workspace_id=workspace_id,
+                project_id=project_id, actor_user_id=actor.user_id, expected_version=expected_version)
         start_environment = None
         storage_recovery = False
         desired_disk_bytes = None
@@ -1359,6 +1409,7 @@ class WorkspaceAccessService:
                 operation_id=operation_id,
                 idempotency_key=idempotency_key,
                 allow_project_admin=role in _ADMIN_ROLES,
+                **({'stop_intent': intent_proof} if intent_proof is not None else {}),
                 **({"environment_revision": start_environment,
                     "desired_disk_bytes": desired_disk_bytes,
                     "storage_recovery": storage_recovery,

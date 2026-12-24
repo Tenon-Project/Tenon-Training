@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import time
+from dataclasses import replace
 
 import aiohttp
 import pytest
@@ -23,13 +24,17 @@ from .test_control_tunnel import (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_capability", (False, True))
-async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp_path, with_capability):
+@pytest.mark.parametrize("save_blocked", (False, True))
+async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(
+    tmp_path, with_capability, save_blocked
+):
     from workspace_runtime_agent.client import AgentReverseTunnelClient
     from workspace_runtime_agent.control import LeaseLostPolicy, RuntimeLeaseWatchdog
     from workspace_runtime_agent.runtime import (
         RuntimeCacheObservation,
         RuntimeLifecycleResult,
         RuntimeStartupObservation,
+        RuntimeStopSaveBlocked,
     )
     from workspace_runtime_agent.ipc import RuntimeIpcBinding
     from workspace_runtime_agent.tunnel import (
@@ -39,6 +44,7 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
     )
     from workspace_runtime_gateway.control import (
         ControlHandshakeStore,
+        LeaseRenewalBinding,
         RuntimePeerCertificateVerifier,
         TrustedRuntimeHost,
         create_agent_client_ssl_context,
@@ -47,7 +53,9 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
     from workspace_runtime_gateway.routes import GatewayRoute
     from workspace_runtime_gateway.server import GatewayControlEndpoint
     from workspace_runtime_gateway.metrics import GatewayMetrics
-    from workspace_runtime_gateway.upstreams import GatewayTunnelUpstreamResolver
+    from workspace_runtime_gateway.upstreams import (
+        GatewayTunnelUpstreamResolver, RuntimeStopSaveBlocked as GatewayStopSaveBlocked,
+    )
     from workspace_runtime_contracts import (
         parse_runtime_start_command,
         parse_runtime_stop_command,
@@ -136,11 +144,15 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
                 ),
             )
 
+    rejected_stops = []
     async def stop_runtime(command):
+        if save_blocked and command.workspace_id == WORKSPACE_ID and not rejected_stops:
+            rejected_stops.append(command)
+            raise RuntimeStopSaveBlocked("runtime-0007")
         return RuntimeLifecycleResult(
             workspace_id=command.workspace_id,
             state="stopped",
-            runtime_id="runtime-0007",
+            runtime_id=f"runtime-{command.fencing_epoch:04d}",
             container_id=None,
             fencing_epoch=command.fencing_epoch,
             reused=False,
@@ -317,6 +329,82 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
                 "payload": {"kind": "focus"},
             }
         ]
+        if save_blocked:
+            other_workspace_id = "123e4567-e89b-12d3-a456-426614174091"
+            other_lease_id = "123e4567-e89b-12d3-a456-426614174092"
+            other_placement_id = "123e4567-e89b-12d3-a456-426614174093"
+            other_spec = runtime_spec_payload(
+                resource_id=other_workspace_id, container_port=runtime_port,
+            )
+            other_spec["volume"]["volume_ref"] = f"resource-volume://{other_workspace_id}"
+            other_start = start_payload(
+                epoch=8, lease_id=other_lease_id,
+                idempotency_key="agent-start-other-workspace",
+                spec=other_spec,
+            )
+            other_start["lease"]["resource_id"] = other_workspace_id
+            other_start["lease"]["placement_id"] = other_placement_id
+            await resolver.start_runtime(
+                host_id=HOST_ID, host_instance_id=HOST_INSTANCE_ID,
+                command=parse_runtime_start_command(other_start),
+            )
+            other_route = replace(
+                route, workspace_id=other_workspace_id, lease_id=other_lease_id,
+                placement_id=other_placement_id, fencing_epoch=8,
+                route_id="123e4567-e89b-12d3-a456-426614174094",
+                endpoint_ref=f"runtime-endpoint://{HOST_ID}/{other_workspace_id}",
+            )
+            with pytest.raises(GatewayStopSaveBlocked, match="unsaved documents"):
+                await resolver.stop_runtime(
+                    host_id=HOST_ID,
+                    host_instance_id=HOST_INSTANCE_ID,
+                    command=parse_runtime_stop_command(stop_payload()),
+                )
+            assert len(rejected_stops) == 1
+            assert bindings.route(WORKSPACE_ID) is not None
+            assert not watchdog.get(WORKSPACE_ID).route_revoked
+            assert control.authenticated_connections == 1
+            assert not disconnects and not agent_task.done()
+            upstream = await resolver.resolve(route)
+            async with aiohttp.ClientSession() as client:
+                async with client.get(f"{upstream.origin}/") as response:
+                    assert response.status == 200
+                    assert await response.text() == "mtls-runtime-ok"
+            assert await agent_endpoint.send_runtime_event(
+                RuntimeIpcBinding(
+                    workspace_id=WORKSPACE_ID,
+                    lease_id=LEASE_ID,
+                    fencing_epoch=7,
+                    placement_version=3,
+                    uid=1000, gid=1000,
+                    host_directory=tmp_path / "ipc",
+                    host_socket=tmp_path / "ipc" / "control.sock",
+                ),
+                "activity", {"kind": "focus"},
+                "123e4567-e89b-42d3-a456-426614174098",
+                int(time.time() * 1000) + 5_000,
+            ) == {"accepted": True}
+            assert len(runtime_events) == 2
+            other_upstream = await resolver.resolve(other_route)
+            async with aiohttp.ClientSession() as client:
+                async with client.get(f"{other_upstream.origin}/") as response:
+                    assert response.status == 200
+                    assert await response.text() == "mtls-runtime-ok"
+            expiry = 1_752_355_390
+            await resolver.renew_runtime(
+                host_id=HOST_ID, host_instance_id=HOST_INSTANCE_ID,
+                binding=LeaseRenewalBinding(
+                    workspace_id=WORKSPACE_ID, host_id=HOST_ID, lease_id=LEASE_ID,
+                    fencing_epoch=7, placement_version=3, expires_at=1_752_355_380,
+                ),
+                expires_at=expiry,
+            )
+            for _ in range(200):
+                if watchdog.get(WORKSPACE_ID).expires_at == expiry:
+                    break
+                await asyncio.sleep(0.01)
+            assert watchdog.get(WORKSPACE_ID).expires_at == expiry
+            assert bindings.route(other_workspace_id) is not None
         await resolver.stop_runtime(
             host_id=HOST_ID,
             host_instance_id=HOST_INSTANCE_ID,
@@ -326,6 +414,17 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(tmp
             await resolver.resolve(route)
         assert bindings.route(WORKSPACE_ID) is None
         assert control.authenticated_connections == 1
+        if save_blocked:
+            other_stop = stop_payload(
+                epoch=8, lease_id=other_lease_id,
+                idempotency_key="agent-stop-other-workspace",
+            )
+            other_stop["resource_id"] = other_workspace_id
+            await resolver.stop_runtime(
+                host_id=HOST_ID, host_instance_id=HOST_INSTANCE_ID,
+                command=parse_runtime_stop_command(other_stop),
+            )
+            assert bindings.route(other_workspace_id) is None
         await agent.close()
         for _ in range(200):
             if disconnects:

@@ -6,7 +6,13 @@ from src.plugin_sdk.testing import FakeHost
 
 
 def _report_host() -> FakeHost:
-    return FakeHost(plugin_id="training-core").declare_model(
+    host = FakeHost(plugin_id="training-core").declare_model(
+        "Project", fields={"id":"str","membership_version":"int"},
+        operations=("get","update"), readable_fields=("membership_version",), writable_fields=("membership_version",),
+    ).declare_model(
+        "Experiment", fields={"id":"str","project_id":"str"},
+        operations=("get",), readable_fields=("project_id",), writable_fields=(),
+    ).declare_model(
         "ExperimentReport",
         fields={
             "id": "uuid",
@@ -67,6 +73,9 @@ def _report_host() -> FakeHost:
             },
         ),
     )
+    host.gateway.declared_v3_models["Project"].rows.extend({"id":p,"membership_version":1} for p in ("project-a","project-b"))
+    host.gateway.declared_v3_models["Experiment"].rows.append({"id":"experiment-a","project_id":"project-a"})
+    return host
 
 
 def test_v3_experiment_report_repository_scopes_list_and_delete_to_project():

@@ -2,8 +2,9 @@ import { computed, onUnmounted, ref, watch, type ComputedRef, type Ref } from 'v
 import { trainingEndpoints } from './trainingEndpoints.ts'
 import { trainingApiErrorCode, useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
-import { parseJobArtifactDeletion, parseJobArtifactDownload, parseJobCheckpointMark, type JobArtifactScope } from './jobArtifactParsers.ts'
+import { parseJobArtifactDownload, parseJobCheckpointMark, type JobArtifactScope } from './jobArtifactParsers.ts'
 import { sameUuid } from '../utils/uuid.ts'
+import { useGuardedArtifactDownload, openArtifactDownload } from './useGuardedArtifactDownload.ts'
 
 interface ArtifactReference {
   id: string
@@ -17,10 +18,8 @@ interface CheckpointReference {
 
 export interface JobArtifactActions {
   downloadingArtifactId: Ref<string>
-  deletingArtifactId: Ref<string>
   markingCheckpointId: Ref<string>
   busy: ComputedRef<boolean>
-  onDeleteArtifact: (id: string) => Promise<void>
   onDownloadArtifact: (id: string) => Promise<void>
   onMarkCheckpoint: (id: string, kind: 'latest' | 'best') => Promise<void>
 }
@@ -32,15 +31,14 @@ export function useJobArtifactActions(options: {
   checkpoints: Readonly<Ref<CheckpointReference[]>>
   canRead: Readonly<Ref<boolean>>
   canWrite: Readonly<Ref<boolean>>
-  canDelete: Readonly<Ref<boolean>>
   reload: () => Promise<void>
 }): JobArtifactActions {
-  const { apiCall, confirm, showSuccess, showError } = useTrainingApi()
+  const { apiCall, showSuccess, showError } = useTrainingApi()
   const { t } = useTrainingI18n()
+  const guardedDownload = useGuardedArtifactDownload()
   const downloadingArtifactId = ref('')
-  const deletingArtifactId = ref('')
   const markingCheckpointId = ref('')
-  const busy = computed(() => Boolean(downloadingArtifactId.value || deletingArtifactId.value || markingCheckpointId.value))
+  const busy = computed(() => Boolean(downloadingArtifactId.value || markingCheckpointId.value))
   let generation = 0
   let destroyed = false
 
@@ -59,28 +57,6 @@ export function useJobArtifactActions(options: {
       || options.checkpoints.value.some(item => item.artifact && sameUuid(item.artifact.id, id))
   }
 
-  async function onDeleteArtifact(id: string): Promise<void> {
-    const item = options.artifacts.value.find(artifact => sameUuid(artifact.id, id))
-    if (destroyed || busy.value || !options.canDelete.value || !item) return
-    const { scope, current } = context(id)
-    if (!current()) return
-    deletingArtifactId.value = id
-    try {
-      if (!await confirm(t('training_core.common.confirmAction'),
-        t('training_core.jobDetail.confirm.deleteArtifact', { name: item.name || t('training_core.jobDetail.tabs.artifacts') }), 'error')) return
-      if (!current() || !options.canDelete.value || !options.artifacts.value.some(artifact => sameUuid(artifact.id, id))) return
-      const response = await apiCall<unknown>(client => client.post(trainingEndpoints.artifacts.delete(id), {}), { silent: true })
-      if (!current() || !options.canDelete.value) return
-      parseJobArtifactDeletion(response, scope)
-      showSuccess(t('training_core.jobDetail.messages.artifactDeleted'))
-      await options.reload()
-    } catch {
-      if (current() && options.canDelete.value) showError(t('training_core.jobDetail.messages.artifactDeleteFailed'))
-    } finally {
-      if (current()) deletingArtifactId.value = ''
-    }
-  }
-
   async function onDownloadArtifact(id: string): Promise<void> {
     if (destroyed || busy.value || !options.canRead.value || !artifactExists(id)) return
     const { scope, current } = context(id)
@@ -89,7 +65,8 @@ export function useJobArtifactActions(options: {
     try {
       const response = await apiCall<unknown>(client => client.post(trainingEndpoints.artifacts.downloadUrl(id), { expires_seconds: 600 }), { silent: true })
       if (!current() || !options.canRead.value || !artifactExists(id)) return
-      window.open(parseJobArtifactDownload(response, scope), '_blank', 'noopener,noreferrer')
+      const url = await guardedDownload(response, parseJobArtifactDownload(response, scope), 'artifacts', id)
+      if (current() && options.canRead.value && artifactExists(id)) openArtifactDownload(response,url)
     } catch (error: unknown) {
       if (current() && options.canRead.value) showError(trainingApiErrorCode(error) === 'training.artifact.object_missing'
         ? t('training_core.jobDetail.messages.artifactMissing', '存储对象缺失，请重新上传或重新生成产物')
@@ -121,11 +98,10 @@ export function useJobArtifactActions(options: {
   function reset(): void {
     generation += 1
     downloadingArtifactId.value = ''
-    deletingArtifactId.value = ''
     markingCheckpointId.value = ''
   }
 
-  watch([options.jobId, options.projectId, options.canRead, options.canWrite, options.canDelete], reset, { flush: 'sync' })
+  watch([options.jobId, options.projectId, options.canRead, options.canWrite], reset, { flush: 'sync' })
   onUnmounted(() => { destroyed = true; reset() })
-  return { downloadingArtifactId, deletingArtifactId, markingCheckpointId, busy, onDeleteArtifact, onDownloadArtifact, onMarkCheckpoint }
+  return { downloadingArtifactId, markingCheckpointId, busy, onDownloadArtifact, onMarkCheckpoint }
 }

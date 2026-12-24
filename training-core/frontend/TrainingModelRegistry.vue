@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch 
 import { useRoute, useRouter } from 'vue-router'
 import { trainingApiErrorCode, trainingApiErrorStatus, trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { useGuardedArtifactDownload, openArtifactDownload } from './composables/useGuardedArtifactDownload.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import {
   classifyTransitionResponse,
@@ -37,6 +38,7 @@ import type {
 const props = defineProps<{ projectId: string }>()
 const { apiCall, confirm, hasPermission, showError, showSuccess, showWarning, showInfo } = useTrainingApi()
 const { t } = useTrainingI18n()
+const guardedDownload = useGuardedArtifactDownload()
 const route = useRoute()
 const router = useRouter()
 
@@ -653,7 +655,8 @@ async function downloadVersion(version: ModelVersion): Promise<void> {
       { expires_seconds: 600 },
     ), { silent: true })
     const download = parseDownloadUrlResponse(response)
-    window.open(download.download_url, '_blank', 'noopener,noreferrer')
+    const url = await guardedDownload(response, download.download_url, 'model-versions', version.id)
+    openArtifactDownload(response,url)
   } catch (error: unknown) {
     showError(trainingApiErrorMessage(error, t('training_core.modelRegistry.errors.downloadFailed')))
   }

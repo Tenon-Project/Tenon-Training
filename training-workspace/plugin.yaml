@@ -18,13 +18,19 @@ i18n:
 config_entry:
   name: WorkspaceSettings
   entry: WorkspaceSettings.vue
-  title: 开发工作区
-  title_key: training_workspace.menu.workspaceRuntime
-  icon: mdi-server
-  required_permission: plugin.training-workspace.workspace.environment.manage
+  title: 工作区 AI 与扩展
+  title_key: training_workspace.menu.aiGovernance
+  icon: mdi-brain
+  required_permission: plugin.training-workspace.workspace.inference.use
   frontend_dependencies:
   - vue-router
   - vue-i18n
+host_slots:
+- slot_id: settings.workspace-runtime.environment-images
+  component_path: WorkspaceEnvironmentSettings.vue
+  required_permissions:
+  - plugin.training-workspace.workspace.environment.manage
+  slot_priority: 50
 dependencies:
 - id: training-core
   version: '>=0.1.0'
@@ -153,6 +159,18 @@ cache_namespaces:
   max_value_bytes: 256
   loss_tolerance: recoverable
   recovery: recompute_from_traffic_events
+  sensitive: false
+- name: stop_intents
+  operations: [get, add]
+  key_fields:
+  - name: token_hash
+    type: str
+    max_length: 64
+  default_ttl_seconds: 120
+  max_ttl_seconds: 120
+  max_value_bytes: 2048
+  loss_tolerance: recoverable
+  recovery: require_new_stop_confirmation
   sensitive: false
 database_models:
 - name: WorkspaceCodeAccessPolicy
@@ -4702,6 +4720,13 @@ permissions:
     zh-CN: 快照仅复制最多五分钟的只读副本并保留本人的长期密钥，期限持久化且重试不续期；插件间不传递明文
     en: Snapshot delegation copies a read-only credential for at most five minutes while preserving the owner's long-lived
       key; persisted expiry is not extended by retries and no plaintext crosses plugins
+- permission: plugin.api:training-core.training.project_delete.verify_workspace_scope
+  purpose:
+    zh-CN: 回收项目工作区前复核原项目删除审批
+    en: Revalidate the approved project deletion before reclaiming workspaces
+  effect:
+    zh-CN: 校验审批、原请求者及精确工作区范围，不授予管理员身份
+    en: Verify approval, original requester and exact workspace scope without granting administrator privileges
 - permission: plugin.api:training-core.training.project.access
   purpose:
     zh-CN: 解析最终用户在训练项目中的成员角色
@@ -5523,6 +5548,37 @@ security_matrix:
   - 删除事件仅接受Core且只派发身份不采用事件角色
   - 删除事件丢失可从原生项目目录重新同步
   - 原生仓库和代码不被删除
+- id: training_workspace.terminal_storage_receipt
+  area: training_workspace
+  surface: native deletion receipt and ordered durable zero measurement
+  required_permissions:
+  - runtime.volume.delete
+  - runtime.lease.read
+  - plugin.api:training-core.training.storage.publish
+  must_cover:
+  - 原生销毁成功且工作区具备精确卷引用、无活动租约后方可登记终态零用量
+  - 先零用量回执后释放，历史已释放仅复用原生销毁和审批范围精确验证
+  - 只接受Training Core读取精确已完成操作及终态零用量持久回执
+- id: training_workspace.project_delete_reclaim
+  area: training_workspace
+  surface: Approved project-scoped workspace and recovery-point retirement
+  required_permissions:
+  - database.read
+  - database.write
+  - plugin.api
+  - plugin.api:training-core.training.project_delete.verify_workspace_scope
+  - runtime.lease.read
+  - runtime.volume.migrate
+  - runtime.volume.delete
+  - worker.enqueue
+  must_cover:
+  - 仅可信Core调用且审批当前有效原请求者匹配
+  - 原批准工作区和恢复点清单与版本批量事务CAS
+  - 拒绝活动运行或无法确认缺席的工作区
+  - 正规删除操作重试不扩大原批准范围
+  - 已验证恢复点与物理卷销毁并等待存储账本释放回执
+  - 跨项目工作区与恢复点不受影响
+  - 进度仅使用批准清单内已验证恢复点墓碑和实际卷销毁、终态零用量及释放回执
 - id: training_workspace.control_plane
   area: training_workspace
   surface: Workspace lifecycle, placement, Git binding, credentials and training submission

@@ -89,7 +89,7 @@
       </div>
       <div class="d-none d-lg-block">
         <v-data-table
-          class="sm-list-table"
+          class="sm-list-table sm-list-table--page"
           :items="filteredProjects"
           :loading="loading && filteredProjects.length === 0"
           :loading-text="t('training_core.common.loading', '加载中...')"
@@ -113,26 +113,26 @@
             </div>
           </template>
           <template #[`item.default_resource_pool`]="{ item }">
-            <v-chip v-if="item.default_resource_pool?.name" size="x-small" variant="tonal" color="primary" class="training-projects__truncate">
-              {{ item.default_resource_pool.name }}
+            <v-chip v-if="item.default_resource_pool?.name" size="x-small" variant="tonal" color="primary" class="training-projects__pool-chip" :title="item.default_resource_pool.name">
+              <span class="training-projects__pool-chip-label">{{ item.default_resource_pool.name }}</span>
             </v-chip>
             <span v-else class="text-medium-emphasis">—</span>
           </template>
           <template #[`item.status`]="{ item }">
-            <v-chip size="small" :color="statusColor(item)" variant="tonal">
-              {{ statusLabel(item) }}
-            </v-chip>
+            <v-chip size="small" :color="statusColor(item)" variant="tonal" :title="item.deletion_reason || undefined">{{ statusLabel(item) }}</v-chip>
+            <ProjectDeletionProgressView v-if="isDeletionActive(item)" :progress="item.deletion_progress" :state="item.deletion_state" />
           </template>
           <template #[`item.updated_at`]="{ item }"><span class="training-projects__mono">{{ formatDateTime(item.updated_at) }}</span></template>
           <template #[`item.actions`]="{ item }">
-            <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting"
-              @open="goDetail(item)" @delete="openDelete(item)" />
+            <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
+              :deletion-active="isDeletionActive(item)"
+              @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
           </template>
         </v-data-table>
       </div>
 
-      <div class="d-none d-md-block d-lg-none training-projects__compact-table-wrap">
-        <v-table density="comfortable" class="training-projects__compact-table sm-list-table">
+      <div class="d-none d-md-flex d-lg-none training-projects__compact-table-wrap sm-list-table--page-frame">
+        <v-table density="comfortable" class="training-projects__compact-table sm-list-table sm-page-table__body">
           <thead>
             <tr>
               <th>{{ t('training_core.projects.headers.name', '项目名称/描述') }}</th>
@@ -153,15 +153,27 @@
               </td>
               <td><UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="true" /></td>
               <td class="text-no-wrap">{{ item.running_job_count ?? 0 }} / {{ item.total_job_count ?? 0 }}</td>
-              <td><v-chip size="small" :color="statusColor(item)" variant="tonal">{{ statusLabel(item) }}</v-chip></td>
+              <td><v-chip size="small" :color="statusColor(item)" variant="tonal" :title="item.deletion_reason || undefined">{{ statusLabel(item) }}</v-chip><ProjectDeletionProgressView v-if="isDeletionActive(item)" :progress="item.deletion_progress" :state="item.deletion_state" /></td>
               <td class="text-no-wrap">{{ formatDateTime(item.updated_at) }}</td>
               <td>
-                <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting"
-                  @open="goDetail(item)" @delete="openDelete(item)" />
+                <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
+              :deletion-active="isDeletionActive(item)"
+                  @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
               </td>
             </tr>
           </tbody>
         </v-table>
+      <div v-if="mobilePages > 1" class="training-projects__compact-pagination d-none d-md-flex d-lg-none">
+        <v-btn size="small" variant="text" :disabled="mobilePage <= 1" data-test="training-projects-compact-prev" @click="mobilePage -= 1">
+          <v-icon start>mdi-chevron-left</v-icon>{{ t('training_core.projects.mobile.prevPage', '上一页') }}
+        </v-btn>
+        <span class="training-projects__mobile-pagination-info">
+          {{ t('training_core.projects.mobile.pageInfo', '{page} / {total}', { page: mobilePage, total: mobilePages }) }}
+        </span>
+        <v-btn size="small" variant="text" :disabled="mobilePage >= mobilePages" data-test="training-projects-compact-next" @click="mobilePage += 1">
+          {{ t('training_core.projects.mobile.nextPage', '下一页') }}<v-icon end>mdi-chevron-right</v-icon>
+        </v-btn>
+      </div>
       </div>
 
       <div class="d-md-none training-projects__mobile-list">
@@ -180,8 +192,9 @@
             <div class="training-projects__mobile-card-body">
               <div class="training-projects__mobile-card-title">
                 <span class="training-projects__mobile-card-name" :title="item.name || t('training_core.common.unset', '未设置')">{{ item.name || t('training_core.common.unset', '未设置') }}</span>
-                <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting"
-                  @open="goDetail(item)" @delete="openDelete(item)" />
+                <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
+              :deletion-active="isDeletionActive(item)"
+                  @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
               </div>
               <p v-if="item.description" class="training-projects__mobile-card-desc">{{ item.description }}</p>
               <div class="training-projects__mobile-card-meta">
@@ -202,6 +215,7 @@
                   <span>{{ formatRelativeTime(item.updated_at) }}</span>
                 </span>
               </div>
+              <ProjectDeletionProgressView v-if="isDeletionActive(item)" :progress="item.deletion_progress" :state="item.deletion_state" />
             </div>
           </div>
         </div>
@@ -218,20 +232,10 @@
         </div>
       </div>
 
-      <div v-if="mobilePages > 1" class="training-projects__compact-pagination d-none d-md-block d-lg-none">
-        <v-btn size="small" variant="text" :disabled="mobilePage <= 1" data-test="training-projects-compact-prev" @click="mobilePage -= 1">
-          <v-icon start>mdi-chevron-left</v-icon>{{ t('training_core.projects.mobile.prevPage', '上一页') }}
-        </v-btn>
-        <span class="training-projects__mobile-pagination-info">
-          {{ t('training_core.projects.mobile.pageInfo', '{page} / {total}', { page: mobilePage, total: mobilePages }) }}
-        </span>
-        <v-btn size="small" variant="text" :disabled="mobilePage >= mobilePages" data-test="training-projects-compact-next" @click="mobilePage += 1">
-          {{ t('training_core.projects.mobile.nextPage', '下一页') }}<v-icon end>mdi-chevron-right</v-icon>
-        </v-btn>
-      </div>
+
     </section>
 
-    <div v-else class="training-projects__empty">
+    <div v-else class="training-projects__empty sm-list-table--page">
       <v-icon icon="mdi-rocket-launch-outline" size="48" />
       <h3 class="text-h6 mt-2">
         {{ searchQuery ? t('training_core.projects.empty.noMatchTitle', '没有找到匹配的项目') : t('training_core.projects.empty.noProjectsTitle', '还没有训练项目') }}
@@ -255,10 +259,22 @@
       :model-value="deleteTarget !== null"
       :deleting="deleteSubmitting"
       :project-name="deleteTarget ? String(deleteTarget.name || '') : ''"
+      :project-id="deleteTarget ? String(deleteTarget.id) : ''"
+      :preview-refresh="deletePreviewRefresh"
       :result="deleteResult"
       @update:model-value="onDeleteDialogModelUpdate"
       @confirm="onDeleteConfirm"
     />
+    <v-dialog :model-value="Boolean(progressTarget)" max-width="440" @update:model-value="value => { if (!value) progressTargetId = '' }">
+      <v-card v-if="progressTarget" data-test="project-deletion-progress-dialog">
+        <v-card-title>{{ t('training_core.projectDelete.progress.view', '查看进度') }}</v-card-title>
+        <v-card-text>
+          <h3 class="text-subtitle-1 mb-3">{{ progressTarget.name }}</h3>
+          <ProjectDeletionProgressView :progress="progressDetails || progressTarget.deletion_progress" :state="progressTarget.deletion_state" detailed />
+        </v-card-text>
+        <v-card-actions class="justify-end"><v-btn variant="text" @click="progressTargetId = ''">{{ t('training_core.common.actions.close', '关闭') }}</v-btn></v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-container>
 </template>
 
@@ -266,12 +282,14 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { PluginStateView } from '@tenon/plugin-ui'
-import { trainingApiErrorMessage, useTrainingApi } from './composables/useTrainingApi.ts'
+import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
+import { activeProjectDeletionStates, approvedProjectDeletion, useProjectDeletion, type ProjectDeletionSubmission } from './composables/useProjectDeletion.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectPages, type ProjectListPage } from './composables/projectListPages.ts'
 import TrainingProjectFormDialog from './TrainingProjectFormDialog.vue'
 import TrainingProjectDeleteDialog from './TrainingProjectDeleteDialog.vue'
+import ProjectDeletionProgressView, { type ProjectDeletionProgress } from './components/ProjectDeletionProgress.vue'
 import UserIdentity, { type UserIdentitySnapshot } from './components/UserIdentity.vue'
 import ProjectRowActions from './components/ProjectRowActions.vue'
 
@@ -295,6 +313,10 @@ interface TrainingProjectListItem {
   experiment_count?: number
   running_job_count?: number
   total_job_count?: number
+  deletion_state?: string | null
+  deletion_approval_id?: string | null
+  deletion_reason?: string | null
+  deletion_progress?: ProjectDeletionProgress | null
   project_status?: ProjectStatus
   runtime_status?: 'running' | 'stopped' | 'archived'
   job_status_counts?: ProjectJobStatusCounts
@@ -364,6 +386,31 @@ const projects = ref<TrainingProjectListItem[]>([])
 const canCreateProject = computed(() => hasPermission('plugin.training-core.project.write'))
 const deleteTarget = ref<TrainingProjectListItem | null>(null)
 const deleteSubmitting = ref(false)
+const activeDeletionId = ref('')
+const deletePreviewRefresh = ref(0)
+const progressTargetId = ref('')
+const progressTarget = computed(() => projects.value.find(item => String(item.id) === progressTargetId.value) || null)
+const progressDetails = ref<ProjectDeletionProgress | null>(null)
+let progressRead: AbortController | null = null
+let progressReadTimer: ReturnType<typeof setInterval> | undefined
+async function refreshDeletionProgress() {
+  const target = progressTarget.value
+  if (!target?.deletion_approval_id || progressRead) return
+  const id = String(target.id)
+  const controller = new AbortController()
+  progressRead = controller
+  try {
+    const result = await apiCall<{ deletion_progress?: ProjectDeletionProgress }>(c => c.get(trainingEndpoints.projects.deleteStatus(id, String(target.deletion_approval_id)), { signal: controller.signal }), { silent: true })
+    if (progressTargetId.value === id && !controller.signal.aborted) progressDetails.value = result?.deletion_progress ?? null
+  } catch { /* A list projection remains available when detailed status cannot be read. */ }
+  finally { if (progressRead === controller) progressRead = null }
+}
+watch(progressTargetId, id => {
+  progressRead?.abort(); progressRead = null
+  clearInterval(progressReadTimer); progressDetails.value = null
+  if (id) { void refreshDeletionProgress(); progressReadTimer = setInterval(() => { void refreshDeletionProgress() }, 3000) }
+})
+let deletionRefresh: ReturnType<typeof setInterval> | undefined
 const deleteResult = ref<ProjectDeleteResult | null>(null)
 const mobilePage = ref(1)
 const mobilePageSize = 10
@@ -450,13 +497,22 @@ function projectStatus(item: TrainingProjectListItem): ProjectStatus {
   return 'available'
 }
 
+function isDeletionActive(item: TrainingProjectListItem): boolean {
+  return activeProjectDeletionStates.includes(item.deletion_state || '')
+}
 function statusLabel(item: TrainingProjectListItem): string {
+  if (item.deletion_state === 'awaiting_execution') return t('training_core.projectDelete.states.awaitingExecution', '已批准，等待执行')
+  if (item.deletion_state === 'pending_approval') return t('training_core.projectDelete.states.pendingApproval', '等待审批')
+  if (item.deletion_state === 'reclaiming') return t('training_core.projectDelete.states.reclaiming', '正在回收项目资源')
+  if (item.deletion_state === 'failed') return t('training_core.projectDelete.states.failed', '无法删除')
   if (item.archived) return t('training_core.projects.status.archived', '已归档')
   if (item.over_committed) return t('training_core.projects.status.overCommitted', '资源额度超额')
   return t(`training_core.projects.status.${projectStatus(item)}`)
 }
 
 function statusColor(item: TrainingProjectListItem): string {
+  if (isDeletionActive(item)) return 'warning'
+  if (item.deletion_state === 'failed') return 'error'
   if (item.archived) return 'default'
   if (item.over_committed) return 'warning'
   const colors: Record<ProjectStatus, string> = {
@@ -466,6 +522,8 @@ function statusColor(item: TrainingProjectListItem): string {
 }
 
 function statusIcon(item: TrainingProjectListItem): string {
+  if (isDeletionActive(item)) return 'mdi-progress-clock'
+  if (item.deletion_state === 'failed') return 'mdi-alert-circle-outline'
   if (item.archived) return 'mdi-pause-circle-outline'
   if (item.over_committed) return 'mdi-alert-circle-outline'
   const icons: Record<ProjectStatus, string> = {
@@ -476,6 +534,8 @@ function statusIcon(item: TrainingProjectListItem): string {
 }
 
 function statusIconClass(item: TrainingProjectListItem): string {
+  if (isDeletionActive(item)) return 'training-projects__status--queued'
+  if (item.deletion_state === 'failed') return 'training-projects__status--error'
   if (item.archived) return 'training-projects__status--archived'
   if (item.over_committed) return 'training-projects__status--over'
   return `training-projects__status--${projectStatus(item)}`
@@ -523,14 +583,13 @@ async function load(): Promise<void> {
   await loadProjects()
 }
 
-async function loadProjects(): Promise<void> {
-  if (destroyed) return
+async function loadProjects(background = false): Promise<void> {
+  if (destroyed || (background && loading.value)) return
   const request = ++listRequest
   listController?.abort()
   const controller = new AbortController()
   listController = controller
-  loading.value = true
-  loadError.value = false
+  if (!background) { loading.value = true; loadError.value = false }
   try {
     const rows = await loadProjectPages<TrainingProjectListItem>(
       page => apiCall<TrainingProjectListResponse>(
@@ -539,23 +598,34 @@ async function loadProjects(): Promise<void> {
       ),
       () => !destroyed && request === listRequest,
     )
-    if (request === listRequest) projects.value = rows
+    if (request === listRequest) {
+      projects.value = rows
+      if (progressTargetId.value && !rows.some(item => String(item.id) === progressTargetId.value)) progressTargetId.value = ''
+    }
   } catch {
-    if (request === listRequest) loadError.value = true
+    if (request === listRequest && !background) loadError.value = true
   }
   finally { if (request === listRequest) loading.value = false }
 }
 
-onUnmounted(() => { destroyed = true; listRequest++; listController?.abort() })
+watch(() => projects.value.some(isDeletionActive), (active) => {
+  clearInterval(deletionRefresh)
+  if (active) deletionRefresh = setInterval(() => { void loadProjects(true) }, 3000)
+}, { immediate: true })
+onUnmounted(() => { destroyed = true; listRequest++; listController?.abort(); clearInterval(deletionRefresh); clearInterval(progressReadTimer); progressRead?.abort() })
 
 function onReset(): void {
   searchQuery.value = ''
   statusFilter.value = 'all'
 }
 
+function openDeletionProgress(item: TrainingProjectListItem): void {
+  if (isDeletionActive(item)) progressTargetId.value = String(item.id)
+}
+
 function openDelete(item: TrainingProjectListItem): void {
   const current = projects.value.find(project => project.id === item.id)
-  if (current?.can_manage_project !== true || deleteSubmitting.value) return
+  if (current?.can_manage_project !== true || deleteSubmitting.value || isDeletionActive(current)) return
   deleteTarget.value = current
   deleteResult.value = null
 }
@@ -567,35 +637,44 @@ function onDeleteDialogModelUpdate(value: boolean): void {
   }
 }
 
-const deleteTokens = new Map<string, string>()
-async function onDeleteConfirm(): Promise<void> {
+const projectDeletion = useProjectDeletion()
+async function onDeleteConfirm(payload: ProjectDeletionSubmission): Promise<void> {
   const target = deleteTarget.value
-  if (destroyed || !target || deleteSubmitting.value || !hasPermission('plugin.training-core.project.admin') || !projects.value.some(project => project.id === target.id && project.can_manage_project === true)) return
-  const current = () => !destroyed && deleteTarget.value?.id === target.id
-    && hasPermission('plugin.training-core.project.admin')
-    && projects.value.some(project => project.id === target.id && project.can_manage_project === true)
+  if (destroyed || !target || !payload?.preview_token || deleteSubmitting.value || !hasPermission('plugin.training-core.project.admin') || !projects.value.some(project => project.id === target.id && project.can_manage_project === true)) return
+  const id = String(target.id)
+  activeDeletionId.value = id
+  const current = () => !destroyed && activeDeletionId.value === id && hasPermission('plugin.training-core.project.admin')
   deleteSubmitting.value = true
   try {
-    const result = await apiCall<ProjectDeleteResult>(
-      c => c.post<ProjectDeleteResult>(trainingEndpoints.projects.delete(String(target.id)), { approval_token: deleteTokens.get(String(target.id)) || '' }),
-      { silent: true },
-    )
+    const submitted = await projectDeletion.submit(id, payload)
     if (!current()) return
+    deleteResult.value = submitted
+    const result = await projectDeletion.resolve(id, submitted, current)
+    if (!result || !current()) return
     deleteResult.value = result
-    if (result?.state === 'expired' && result.approval_id) {
-      deleteTokens.set(String(target.id), 'retry-delete-project:' + result.approval_id)
-    }
-    if (result?.deleted) {
-      deleteTokens.delete(String(target.id))
+    if (result.deleted) {
+      deleteTarget.value = null; deleteResult.value = null
+      projects.value = projects.value.filter(project => String(project.id) !== id)
       showSuccess(t('training_core.projects.messages.deleted', '项目已删除'))
-      deleteTarget.value = null
-      deleteResult.value = null
-      await load()
+    } else if (approvedProjectDeletion(result)) {
+      deleteTarget.value = null; deleteResult.value = null
+    }
+    if (activeProjectDeletionStates.includes(result.state || '')) {
+      projects.value = projects.value.map(project => String(project.id) === id ? {...project, deletion_state: result.state} : project)
+    }
+    if (current()) {
+      deleteSubmitting.value = false
+      activeDeletionId.value = ''
+      void loadProjects(true)
     }
   } catch (error) {
-    if (current()) showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
-  }
-  finally { if (!destroyed) deleteSubmitting.value = false }
+    if (current()) {
+      if (trainingApiErrorStatus(error) === 409) deletePreviewRefresh.value++
+      const reason = trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误'))
+      deleteResult.value = { state: 'failed', reason }
+      showError(reason)
+    }
+  } finally { if (!destroyed && activeDeletionId.value === id) { deleteSubmitting.value = false; activeDeletionId.value = '' } }
 }
 
 async function onCreate(): Promise<void> {
@@ -992,12 +1071,19 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   white-space: nowrap;
 }
 
-.training-projects__truncate {
-  display: inline-block;
-  max-width: 160px;
+.training-projects__pool-chip {
+  max-inline-size: 160px;
+}
+
+.training-projects__pool-chip :deep(.v-chip__content) {
+  min-inline-size: 0;
+}
+
+.training-projects__pool-chip-label {
+  display: block;
+  min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  vertical-align: bottom;
   white-space: nowrap;
 }
 

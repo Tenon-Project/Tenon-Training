@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Mapping, Sequence
 
 from src.plugin_sdk.data import DataClient
+from src.plugin_sdk.errors import PluginValidationError
 from src.plugin_sdk.time import system_now
 
 from ..dtos import ActorContext, SubmissionResult
@@ -48,6 +49,8 @@ class SubmissionDependencies:
         [ActorContext, str, Sequence[Mapping[str, str]]], tuple[dict[str, str], ...]
     ]
     publish: Callable[[dict[str, object]], None]
+    default_snapshot: Callable[[ActorContext, str], str | None] | None = None
+    selected_snapshot: Callable[[ActorContext, str, dict[str, str]], str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +95,11 @@ def _validate_spec(actor: ActorContext, spec: JobSpec) -> None:
         raise ValidationError(f"submitted_via 只能是 {sorted(SubmittedVia.ALL)}")
     if spec.lineage_kind not in _LINEAGE_KINDS:
         raise ValidationError(f"lineage_kind 只能是 {sorted(_LINEAGE_KINDS)}")
+    if spec.code_git_ref is not None and (
+            type(spec.code_git_ref) is not dict or set(spec.code_git_ref) != {"repository_id", "commit_sha"}
+            or spec.code_snapshot_id or spec.parent_job_id or spec.source_workspace_id
+            or spec.submitted_via != SubmittedVia.HUMAN or actor._is_service):
+        raise ValidationError("只能选择一个代码来源")
     if type(spec.retry_attempt) is not int or spec.retry_attempt < 0:
         raise ValidationError("retry_attempt 不能为负数")
     if type(spec.auto_retry_max_attempts) is not int or not 0 <= spec.auto_retry_max_attempts <= 10:
@@ -270,7 +278,10 @@ class SubmissionV3Service:
             }.difference(allowed, _VENV_UNCONDITIONAL_ENV_NAMES)
             if blocked:
                 raise ValidationError("请先在 venv 环境预设中允许以下变量：" + "、".join(sorted(blocked)))
-            require_ready_dependencies(env_version.id, env_spec)
+            try:
+                require_ready_dependencies(env_version.id, env_spec)
+            except PluginValidationError as exc:
+                raise ValidationError(exc.message) from exc
         if len(spec.node_constraint.get("node_uuids", ())) > 1:
             if runner_kind != "docker":
                 raise ValidationError("多节点任务需要 Docker 运行环境")
@@ -338,6 +349,10 @@ class SubmissionV3Service:
         if not isinstance(command, str) or not command.strip():
             raise ValidationError("entrypoint 不能为空")
         validate_entrypoint(command, "entrypoint")
+        from .dataset_command import bind_dataset_command
+        # Validate using the authorized immutable selected versions. Keep
+        # effective_spec (and all audit/retry fields) as the literal user command.
+        bind_dataset_command(command, effective_spec.args, datasets)
 
         if ExperimentReadRepository(self.__data).get_for_project(
             spec.project_id, spec.experiment_id,
@@ -360,6 +375,17 @@ class SubmissionV3Service:
 
         code_snapshot: dict[str, str] = {}
         copies = CodeSnapshotReadRepository(self.__data)
+        if effective_spec.code_git_ref is not None:
+            if dependencies.selected_snapshot is None:
+                raise ValidationError("项目代码暂不可用")
+            snapshot_id = dependencies.selected_snapshot(actor, effective_spec.project_id, effective_spec.code_git_ref)
+            effective_spec = replace(effective_spec, code_snapshot_id=snapshot_id)
+        if (dependencies.default_snapshot and not effective_spec.code_snapshot_id
+                and not effective_spec.parent_job_id and not effective_spec.source_workspace_id
+                and effective_spec.submitted_via == SubmittedVia.HUMAN and not actor._is_service):
+            snapshot_id = dependencies.default_snapshot(actor, effective_spec.project_id)
+            if snapshot_id:
+                effective_spec = replace(effective_spec, code_snapshot_id=snapshot_id)
         if effective_spec.code_snapshot_id:
             snapshot = copies.get_ready_for_project(
                 effective_spec.project_id, effective_spec.code_snapshot_id,
@@ -492,7 +518,7 @@ class SubmissionV3Service:
             idempotency_key=str(effective_spec.idempotency_key),
             automatic_code_ref=(
                 str(spec.repro_bundle_input.get("git_commit_sha") or "")
-                if not spec.code_snapshot_id and snapshot is not None else None
+                if not spec.code_snapshot_id and spec.code_git_ref is None and snapshot is not None else None
             ),
         ), outbox_payload=outbox_payload)
 

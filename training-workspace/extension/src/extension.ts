@@ -45,6 +45,18 @@ const GIT_REPOSITORY_SUFFIX = '.git';
 const GIT_LOOPBACK_HOST_PATTERN = /^workspace-[0-9a-f]{12}\.localhost$/;
 const DEFAULT_ZH_HANS: Readonly<Record<string, string>> = {
   'End workspace': '结束工作区',
+  'Save and end workspace': '保存并结束工作区',
+  'Unsaved documents: {0}; active terminals: {1}; active tasks: {2}.': '未保存文档：{0}；运行中终端：{1}；运行中任务：{2}。',
+  'Unable to save all documents. Save them in the editor and retry. The workspace is still running.': '仍有文档未保存，请在编辑器中保存后重试。工作区仍在运行。',
+  'Workspace state changed. Check the current workspace and retry.': '工作区状态已变化，请检查后重试。',
+  'Cannot end this workspace right now. The workspace was not confirmed stopped.': '暂时无法结束工作区，尚未确认停止。',
+  'Workspace stop requested. Waiting for the result…': '已申请结束工作区，正在等待结果…',
+  'Workspace stopped. Your saved files and Git data are kept.': '工作区已结束，已保存文件和 Git 数据已保留。',
+  'The stop request was accepted, but the session disconnected before the result could be confirmed.': '停止请求已受理，但会话在确认结果前断开。',
+  'The stop request is still being processed.': '停止请求仍在处理，请等待。',
+  'Return to training project': '返回训练项目',
+  'Use the End workspace command in the editor status bar.': '请使用编辑器状态栏中的结束工作区命令。',
+
   'End workspace from the status bar': '从状态栏结束工作区',
   'End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.': '结束此工作区？已保存的文件和 Git 数据会保留，但终端、任务和调试会话会结束。',
   'Submit training': '提交训练任务',
@@ -170,6 +182,7 @@ type DirtySummary = {
   dirty_documents_truncated: boolean;
   repositories: GitRepositorySummary[];
   repositories_truncated: boolean;
+  repositories_collection_failed?: boolean;
   active_terminals: number;
   active_tasks: number;
   debug_active: boolean;
@@ -218,16 +231,6 @@ function panelRootUrl(): URL {
   return panel;
 }
 
-function workspaceDashboardUrl(action?: 'stop'): URL {
-  const identity = runtimeIdentity();
-  const projectId = String(process.env.SM_WORKSPACE_PROJECT_ID || '');
-  const panel = panelRootUrl();
-  const page = new URL(`plugins/training-workspace/projects/${projectId}/workspaces`, panel);
-  page.searchParams.set('workspace', identity.workspace_id);
-  if (action) page.searchParams.set('action', action);
-  return page;
-}
-
 function trainingProjectUrl(): URL {
   const identity = runtimeIdentity();
   const projectId = String(process.env.SM_WORKSPACE_PROJECT_ID || '');
@@ -237,22 +240,100 @@ function trainingProjectUrl(): URL {
 }
 
 async function openWorkspaceDashboard(): Promise<boolean> {
-  return vscode.env.openExternal(vscode.Uri.parse(workspaceDashboardUrl().toString()));
+  await vscode.window.showInformationMessage(localize('Use the End workspace command in the editor status bar.'));
+  return false;
 }
 
 async function openTrainingProject(): Promise<boolean> {
   return vscode.env.openExternal(vscode.Uri.parse(trainingProjectUrl().toString()));
 }
 
-async function endWorkspace(): Promise<boolean> {
-  const confirm = localize('End workspace');
-  const selection = await vscode.window.showWarningMessage(
-    localize('End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.'),
-    {modal: true},
-    confirm,
-  );
-  if (selection !== confirm) return false;
-  return vscode.env.openExternal(vscode.Uri.parse(workspaceDashboardUrl('stop').toString()));
+let endWorkspaceInProgress = false;
+export async function endWorkspace(): Promise<boolean> {
+  if (endWorkspaceInProgress) return false;
+  endWorkspaceInProgress = true;
+  let accepted = false;
+  try {
+    const identity = runtimeIdentity();
+    const confirm = localize('Save and end workspace');
+    const selection = await vscode.window.showWarningMessage(
+      localize('End this workspace? Saved files and Git data are kept, but terminals, tasks and debug sessions end.'),
+      {modal: true, detail: localize('Unsaved documents: {0}; active terminals: {1}; active tasks: {2}.', vscode.workspace.textDocuments.filter(document=>document.isDirty).length, vscode.window.terminals.length, vscode.tasks.taskExecutions.length)},
+      confirm,
+    );
+    if (selection !== confirm) return false;
+    const snapshot = await prepareStopSnapshot(Date.now() + IPC_TIMEOUT_MS, identity, true);
+    const dirty = snapshot.dirty as DirtySummary & {collection_failed?: boolean};
+    if (!snapshot.saved || dirty.collection_failed || dirty.dirty_documents_truncated || dirty.dirty_documents.length) {
+      await showStopFailure('workspace_stop_save_required');
+      return false;
+    }
+    const status = activityStatus(dirty);
+    const gitUnknown = status.dirty_state === 'unknown';
+    if (!confirmedSavedDocuments(identity)) { await showStopFailure('workspace_stop_save_required'); return false; }
+    await sendIpc('activity', {kind:'editor',occurred_at:new Date().toISOString(),status});
+    if (!confirmedSavedDocuments(identity)) { await showStopFailure('workspace_stop_save_required'); return false; }
+    const intent = await sendIpc('action',{name:'workspace_stop_intent',input:gitUnknown ? {document_proof: stopDocumentProof(identity)} : {}},20_000);
+    if (!isRecord(intent) || intent.ok !== true || !isRecord(intent.stop_intent) || !isRecord(intent.workspace)) {
+      await showStopFailure(isRecord(intent) ? intent.error_code : undefined);
+      return false;
+    }
+    const version = intent.stop_intent.workspace_version;
+    const token = intent.stop_intent.token;
+    if (!Number.isSafeInteger(version) || version !== intent.workspace.version || typeof token !== 'string' || !token || token.length > 4096 || !['running','idle'].includes(String(intent.workspace.state))) {
+      await showStopFailure(undefined);
+      return false;
+    }
+    if (!confirmedSavedDocuments(identity)) {
+      await showStopFailure('workspace_stop_save_required');
+      return false;
+    }
+    const operationId = crypto.randomUUID();
+    const result = await sendIpc('action',{name:'workspace_stop_request',input:{
+      expected_version:version,operation_id:operationId,idempotency_key:crypto.randomUUID(),stop_intent:token,
+      ...(gitUnknown ? {document_proof: stopDocumentProof(identity)} : {}),
+    }},20_000);
+    if (!isRecord(result) || result.ok !== true || result.accepted !== true || result.operation_id !== operationId) {
+      await showStopFailure(isRecord(result) ? result.error_code : undefined);
+      return false;
+    }
+    accepted = true;
+    let state: unknown = result.state;
+    if (state === 'failed' || state === 'cancelled') { await showStopFailure(result.error_code); return false; }
+    if (state !== 'succeeded') {
+      void vscode.window.showInformationMessage(localize('Workspace stop requested. Waiting for the result…'));
+      for (let attempt = 0; attempt < 15; attempt++) {
+        await new Promise<void>(resolve=>setTimeout(resolve,2000));
+        const current = await sendIpc('action',{name:'workspace_stop_status',input:{operation_id:operationId}},5000);
+        if (!isRecord(current) || current.ok !== true) { await showStopFailure(isRecord(current)?current.error_code:undefined); return false; }
+        state = current.state;
+        if (state === 'failed' || state === 'cancelled') { await showStopFailure(current.error_code); return false; }
+        if (state === 'succeeded') break;
+        if (state !== 'pending' && state !== 'running') { await showStopFailure(undefined); return false; }
+      }
+    }
+    if (state !== 'succeeded') {
+      await vscode.window.showInformationMessage(localize('The stop request is still being processed.'));
+      return false;
+    }
+    const returnLabel = localize('Return to training project');
+    if (await vscode.window.showInformationMessage(localize('Workspace stopped. Your saved files and Git data are kept.'),returnLabel) === returnLabel) await openTrainingProject();
+    return true;
+  } catch {
+    if (accepted) await vscode.window.showInformationMessage(localize('The stop request was accepted, but the session disconnected before the result could be confirmed.'));
+    else await showStopFailure(undefined);
+    return false;
+  } finally {
+    endWorkspaceInProgress = false;
+  }
+}
+
+async function showStopFailure(code: unknown): Promise<void> {
+  const message = code === 'workspace_stop_save_required' || code === 'runtime_stop_save_blocked'
+    ? 'Unable to save all documents. Save them in the editor and retry. The workspace is still running.'
+    : code === 'stop_intent_stale' ? 'Workspace state changed. Check the current workspace and retry.'
+    : 'Cannot end this workspace right now. The workspace was not confirmed stopped.';
+  await vscode.window.showErrorMessage(localize(message));
 }
 
 function registerWorkspaceStopStatusItem(context: vscode.ExtensionContext): void {
@@ -260,9 +341,9 @@ function registerWorkspaceStopStatusItem(context: vscode.ExtensionContext): void
   item.command = 'workspace.endWorkspace';
   item.text = `$(stop-circle) ${localize('End workspace')}`;
   item.tooltip = localize('End workspace from the status bar');
+  item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
   try {
     runtimeIdentity();
-    panelRootUrl();
     item.show();
   } catch {
     item.hide();
@@ -339,6 +420,7 @@ function sendIpc(type: string, payload: unknown, timeoutMs = IPC_TIMEOUT_MS): Pr
     };
     socket.setTimeout(timeoutMs, () => finish(new Error('Workspace IPC timed out')));
     socket.once('error', (error) => finish(error));
+    socket.once('close', () => finish(new Error('Workspace IPC disconnected')));
     socket.once('connect', () => writeIpcRequest(socket, endpoint, request));
     socket.on('data', (chunk) => {
       response += chunk.toString('utf8');
@@ -935,6 +1017,33 @@ function submittedOperation(
   return {accepted: true, operation_id: value.operation_id, state: value.state};
 }
 
+type RendererGeneration = {
+  renderer_id: string;
+  management_id: string;
+  generation: number;
+  extension_id: string;
+  session_id: string;
+};
+
+function rendererGeneration(): RendererGeneration | undefined {
+  const raw = [
+    process.env.SM_WORKSPACE_RENDERER_ID,
+    process.env.SM_WORKSPACE_MANAGEMENT_ID,
+    process.env.SM_WORKSPACE_RENDERER_GENERATION,
+    process.env.SM_WORKSPACE_EXTENSION_CONNECTION_ID,
+    process.env.SM_WORKSPACE_EXTENSION_SESSION_ID,
+  ];
+  if (raw.every(value => value === undefined)) return undefined;
+  const [renderer_id, management_id, rawGeneration, extension_id, session_id] = raw;
+  const generation = Number(rawGeneration);
+  if (!renderer_id || !management_id || !extension_id || !session_id ||
+      ![renderer_id, management_id, extension_id, session_id].every(value => UUID_PATTERN.test(value)) ||
+      !Number.isSafeInteger(generation) || generation < 1 || String(generation) !== rawGeneration) {
+    throw new Error('Workspace renderer binding is invalid');
+  }
+  return {renderer_id, management_id, generation, extension_id, session_id};
+}
+
 class RegisteredIpcConnection implements vscode.Disposable {
   private socket: net.Socket | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
@@ -943,6 +1052,10 @@ class RegisteredIpcConnection implements vscode.Disposable {
   private disposed = false;
   private registered = false;
   private registrationNonce = '';
+  private readonly legacySessionId = crypto.randomUUID();
+  private generation: RendererGeneration | undefined;
+  private registeredIdentity: RuntimeIdentity | undefined;
+  private finalCleanPending: {nonce: string; finish: (accepted: boolean) => void} | undefined;
   private stopNoticeNonce = '';
   private stopNoticeTimer: NodeJS.Timeout | undefined;
   private stopNoticeStatusBar: vscode.StatusBarItem | undefined;
@@ -956,8 +1069,44 @@ class RegisteredIpcConnection implements vscode.Disposable {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.clearStopNotice();
-    this.socket?.destroy();
-    this.socket = undefined;
+    // VS Code invokes deactivate(), then immediately disposes subscriptions
+    // before awaiting the returned promise. Permit only the already-issued
+    // final proof to drain; no reconnect or new action is possible.
+    if (!this.finalCleanPending) {
+      this.socket?.destroy();
+      this.socket = undefined;
+    }
+  }
+
+  // A final clean sample is only a candidate. The Agent retires it only with
+  // independently authenticated server terminal/fencing evidence and EOF.
+  finalClean(): Promise<boolean> {
+    const socket = this.socket;
+    const identity = this.registeredIdentity;
+    const generation = this.generation;
+    if (this.disposed || !socket || !this.registered || !identity || !generation ||
+        this.finalCleanPending || !sameRuntimeIdentity(identity) ||
+        !confirmedSavedDocuments(identity)) return Promise.resolve(false);
+    return new Promise(resolve => {
+      const nonce = crypto.randomUUID();
+      const finish = (accepted: boolean) => {
+        if (this.finalCleanPending?.nonce !== nonce) return;
+        this.finalCleanPending = undefined;
+        clearTimeout(timer);
+        if (this.disposed && this.socket === socket) {
+          socket.end();
+          this.socket = undefined;
+        }
+        resolve(accepted);
+      };
+      const timer = setTimeout(() => finish(false), 400);
+      this.finalCleanPending = {nonce, finish};
+      socket.write(JSON.stringify({
+        ...identity, nonce, deadline: Date.now() + 400,
+        type: 'session_final_clean',
+        payload: {session_id: generation.session_id, unsaved_file_count: 0, collection_complete: true},
+      }) + '\n', error => {if (error) finish(false);});
+    });
   }
 
   private clearStopNotice(): void {
@@ -975,6 +1124,7 @@ class RegisteredIpcConnection implements vscode.Disposable {
     try {
       identity = runtimeIdentity();
       endpoint = ipcEndpoint();
+      this.generation = rendererGeneration();
     } catch {
       console.error('[Tenon Workspace Control] IPC_IDENTITY_UNAVAILABLE');
       this.scheduleReconnect();
@@ -994,11 +1144,14 @@ class RegisteredIpcConnection implements vscode.Disposable {
     socket.once('close', () => {
       if (this.socket === socket) this.socket = undefined;
       this.registered = false;
+      this.registeredIdentity = undefined;
+      this.finalCleanPending?.finish(false);
       this.buffer = '';
       this.scheduleReconnect();
     });
     socket.once('connect', () => {
       this.registrationNonce = crypto.randomUUID();
+      this.registeredIdentity = identity;
       writeIpcRequest(socket, endpoint, JSON.stringify({
         ...identity,
         nonce: this.registrationNonce,
@@ -1007,6 +1160,7 @@ class RegisteredIpcConnection implements vscode.Disposable {
         payload: {
           protocol_version: IPC_PROTOCOL_VERSION,
           extension_version: EXTENSION_VERSION,
+          ...(this.generation ?? {session_id: this.legacySessionId}),
         },
       }) + '\n');
     });
@@ -1071,6 +1225,11 @@ class RegisteredIpcConnection implements vscode.Disposable {
       socket.setTimeout(0);
       return;
     }
+    if (this.finalCleanPending && message.nonce === this.finalCleanPending.nonce) {
+      this.finalCleanPending.finish(message.ok === true);
+      return;
+    }
+    if (this.disposed) return; // Only the matched final proof response is relevant after deactivate.
     if (message.type !== 'prepare_stop' && message.type !== 'stop_notice') {
       socket.destroy();
       return;
@@ -1090,7 +1249,7 @@ class RegisteredIpcConnection implements vscode.Disposable {
         socket.destroy();
         return;
       }
-      const result = await prepareStopSnapshot(request.deadline);
+      const result = await prepareStopSnapshot(request.deadline, identity);
       if (this.socket !== socket || !this.registered || request.deadline < Date.now()) return;
       socket.write(JSON.stringify({
         ...identity,
@@ -1181,12 +1340,26 @@ class RegisteredIpcConnection implements vscode.Disposable {
   }
 }
 
-async function getDirtySummary(): Promise<DirtySummary> {
-  const allDirtyDocuments = vscode.workspace.textDocuments
+function collectDocumentSummary(): Pick<DirtySummary, 'dirty_documents' | 'dirty_documents_truncated' | 'active_terminals' | 'active_tasks' | 'debug_active'> {
+  const currentDocuments = vscode.workspace.textDocuments;
+  if (!Array.isArray(currentDocuments) || currentDocuments.some(document => typeof document?.isDirty !== 'boolean')) {
+    throw new Error('Workspace documents are unavailable');
+  }
+  const allDirtyDocuments = currentDocuments
     .filter((document) => document.isDirty)
     .map((document, index) => document.isUntitled
       ? `untitled:${index + 1}`
       : vscode.workspace.asRelativePath(document.uri, false).slice(0, MAX_SUMMARY_TEXT));
+  return {
+    dirty_documents: allDirtyDocuments.slice(0, MAX_DIRTY_DOCUMENTS),
+    dirty_documents_truncated: allDirtyDocuments.length > MAX_DIRTY_DOCUMENTS,
+    active_terminals: vscode.window.terminals.length,
+    active_tasks: vscode.tasks.taskExecutions.length,
+    debug_active: vscode.debug.activeDebugSession !== undefined,
+  };
+}
+
+async function collectRepositorySummary(): Promise<Pick<DirtySummary, 'repositories' | 'repositories_truncated'>> {
   const repositories = await getGitRepositories();
   const allRepositories: GitRepositorySummary[] = repositories.map((repository: any) => ({
     root: vscode.workspace.asRelativePath(repository.rootUri, false).slice(0, MAX_SUMMARY_TEXT),
@@ -1201,30 +1374,34 @@ async function getDirtySummary(): Promise<DirtySummary> {
     untracked_changes: Number(repository.state?.untrackedChanges?.length || 0),
   }));
   return {
-    dirty_documents: allDirtyDocuments.slice(0, MAX_DIRTY_DOCUMENTS),
-    dirty_documents_truncated: allDirtyDocuments.length > MAX_DIRTY_DOCUMENTS,
     repositories: allRepositories.slice(0, MAX_GIT_REPOSITORIES),
     repositories_truncated: allRepositories.length > MAX_GIT_REPOSITORIES,
-    active_terminals: vscode.window.terminals.length,
-    active_tasks: vscode.tasks.taskExecutions.length,
-    debug_active: vscode.debug.activeDebugSession !== undefined,
   };
 }
 
+async function getDirtySummary(): Promise<DirtySummary> {
+  const repositories = await collectRepositorySummary();
+  return {...collectDocumentSummary(), ...repositories};
+}
+
+type StopStep<T> = {ok: true; value: T} | {ok: false; reason: 'timeout' | 'failed'};
+
 async function beforePrepareStopDeadline<T>(
-  operation: Promise<T>,
+  operation: () => PromiseLike<T>,
   deadline: number,
-  fallback: T,
-): Promise<T> {
+): Promise<StopStep<T>> {
   const remaining = deadline - Date.now() - PREPARE_STOP_DEADLINE_MARGIN_MS;
-  if (remaining <= 0) return fallback;
+  if (remaining <= 0) return {ok: false, reason: 'timeout'};
   const timeoutMs = Math.min(PREPARE_STOP_STEP_TIMEOUT_MS, remaining);
   let timer: NodeJS.Timeout | undefined;
   try {
-    return await Promise.race([
-      operation.catch(() => fallback),
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), timeoutMs);
+    return await Promise.race<StopStep<T>>([
+      Promise.resolve().then(operation).then(
+        value => ({ok: true as const, value}),
+        () => ({ok: false as const, reason: 'failed' as const}),
+      ),
+      new Promise<StopStep<T>>(resolve => {
+        timer = setTimeout(() => resolve({ok: false, reason: 'timeout'}), timeoutMs);
       }),
     ]);
   } finally {
@@ -1237,32 +1414,95 @@ const FAILED_DIRTY_SUMMARY = {
   dirty_documents_truncated: false,
   repositories: [],
   repositories_truncated: false,
+  repositories_collection_failed: true,
   active_terminals: 0,
   active_tasks: 0,
   debug_active: false,
   collection_failed: true,
 };
 
+function sameRuntimeIdentity(expected: RuntimeIdentity): boolean {
+  try {
+    const current = runtimeIdentity();
+    return current.workspace_id === expected.workspace_id && current.lease_id === expected.lease_id && current.fencing_epoch === expected.fencing_epoch;
+  } catch { return false; }
+}
+
+function confirmedSavedDocuments(identity: RuntimeIdentity): boolean {
+  if (!sameRuntimeIdentity(identity)) return false;
+  try {
+    const documents = collectDocumentSummary();
+    return !documents.dirty_documents_truncated && documents.dirty_documents.length === 0;
+  } catch { return false; }
+}
+
+function stopDocumentProof(identity: RuntimeIdentity): object {
+  if (!confirmedSavedDocuments(identity)) throw new Error('Workspace document proof is unavailable');
+  return {
+    version: 1,
+    ...identity,
+    checked_at: new Date().toISOString(),
+    unsaved_file_count: 0,
+    dirty_documents_truncated: false,
+    document_collection_failed: false,
+    save_all_succeeded: true,
+    git_summary_state: 'unknown',
+  };
+}
+
+type SaveCheckReason = 'identity_unavailable' | 'identity_changed' | 'documents_unavailable' |
+  'dirty_documents' | 'save_timeout' | 'save_failed' | 'save_rejected' | 'deadline_elapsed';
+
 async function prepareStopSnapshot(
   deadline = Date.now() + IPC_TIMEOUT_MS,
+  expectedIdentity?: RuntimeIdentity,
+  requireSaveAll = false,
 ): Promise<{saved: boolean; dirty: object}> {
-  const saved = await beforePrepareStopDeadline(
-    Promise.resolve(
-      vscode.commands.executeCommand('workbench.action.files.saveAll'),
-    ).then(() => true),
-    deadline,
-    false,
-  );
-  const dirty = await beforePrepareStopDeadline(
-    getDirtySummary(),
-    deadline,
-    FAILED_DIRTY_SUMMARY,
-  );
-  return {saved, dirty};
+  const fail = (reason: SaveCheckReason) => {
+    console.warn(`[Tenon Workspace Control] PREPARE_STOP_BLOCKED:${reason}`);
+    return {saved: false, dirty: {...FAILED_DIRTY_SUMMARY, save_check_reason: reason}};
+  };
+  let identity: RuntimeIdentity;
+  try { identity = expectedIdentity ?? runtimeIdentity(); } catch { return fail('identity_unavailable'); }
+  if (!sameRuntimeIdentity(identity)) return fail('identity_changed');
+  let documents: ReturnType<typeof collectDocumentSummary>;
+  try { documents = collectDocumentSummary(); } catch { return fail('documents_unavailable'); }
+  if (documents.dirty_documents_truncated) {
+    console.warn(`[Tenon Workspace Control] PREPARE_STOP_BLOCKED:dirty_documents count=${documents.dirty_documents.length} truncated=true`);
+    return {saved: false, dirty: {...FAILED_DIRTY_SUMMARY, ...documents, collection_failed: false, save_check_reason: 'dirty_documents'}};
+  }
+  // A disconnected workbench cannot answer Save All RPC. If this host's
+  // authoritative local text documents are already clean, there is nothing
+  // to save. Native user-initiated stop still requires a successful Save All.
+  if (requireSaveAll || documents.dirty_documents.length) {
+    const save = await beforePrepareStopDeadline(() => vscode.workspace.saveAll(true), deadline);
+    if (!save.ok) return fail(`save_${save.reason}`);
+    if (save.value !== true) return fail('save_rejected');
+    if (!sameRuntimeIdentity(identity)) return fail('identity_changed');
+    try { documents = collectDocumentSummary(); } catch { return fail('documents_unavailable'); }
+  }
+  if (documents.dirty_documents_truncated || documents.dirty_documents.length) {
+    console.warn(`[Tenon Workspace Control] PREPARE_STOP_BLOCKED:dirty_documents count=${documents.dirty_documents.length} truncated=${documents.dirty_documents_truncated}`);
+    return {saved: false, dirty: {...FAILED_DIRTY_SUMMARY, ...documents, collection_failed: false, save_check_reason: 'dirty_documents'}};
+  }
+
+  const repositoryResult = await beforePrepareStopDeadline(collectRepositorySummary, deadline);
+  const repositories = repositoryResult.ok ? repositoryResult.value : {
+    repositories: [], repositories_truncated: false, repositories_collection_failed: true,
+  };
+  if (!repositoryResult.ok) console.warn(`[Tenon Workspace Control] PREPARE_STOP_GIT_UNKNOWN:${repositoryResult.reason}`);
+  if (!sameRuntimeIdentity(identity)) return fail('identity_changed');
+  if (Date.now() >= deadline) return fail('deadline_elapsed');
+  // The user may edit while the Git extension starts. Always re-read the
+  // authoritative text documents immediately before certifying a clean save.
+  try { documents = collectDocumentSummary(); } catch { return fail('documents_unavailable'); }
+  const saved = !documents.dirty_documents_truncated && !documents.dirty_documents.length;
+  if (!saved) console.warn(`[Tenon Workspace Control] PREPARE_STOP_BLOCKED:dirty_documents count=${documents.dirty_documents.length} truncated=${documents.dirty_documents_truncated}`);
+  return {saved, dirty: {...documents, ...repositories, ...(saved ? {} : {save_check_reason: 'dirty_documents'})}};
 }
 
 async function prepareStop(): Promise<unknown> {
-  return prepareStopSnapshot();
+  return prepareStopSnapshot(Date.now() + IPC_TIMEOUT_MS, undefined, true);
 }
 
 function submissionRepository(dirty: DirtySummary): GitRepositorySummary {
@@ -1402,7 +1642,7 @@ function activityStatus(summary: DirtySummary): ActivityStatus {
     repository.merge_changes +
     repository.untracked_changes, 0);
   const dirtyCount = summary.dirty_documents.length + gitChangeCount;
-  const complete = !summary.dirty_documents_truncated && !summary.repositories_truncated && summary.repositories.length === 1;
+  const complete = !summary.dirty_documents_truncated && !summary.repositories_truncated && !summary.repositories_collection_failed && summary.repositories.length === 1;
   return {
     dirty_state: dirtyCount > 0 ? 'dirty' : complete ? 'clean' : 'unknown',
     unsaved_file_count: summary.dirty_documents.length,
@@ -1447,6 +1687,8 @@ async function notifyDeferredGitLfs(): Promise<void> {
   }
 }
 
+let activeRegisteredIpc: RegisteredIpcConnection | undefined;
+
 export function activate(context: vscode.ExtensionContext): void {
   console.log('[Tenon Workspace Control] EXTENSION_ACTIVATED');
   void initializeWorkspaceRepository().then(notifyDeferredGitLfs).catch(() => {
@@ -1456,9 +1698,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const trainingConsole = new TrainingConsole(context.extensionUri, {
     read: readTraining, submit: submitTraining,
     status: operationId => sendIpc('action', {name:'training_status',input:{operation_id:operationId}},20000),
-    openJob: openTrainingJob, openProject: openTrainingProject, openDashboard: openWorkspaceDashboard,
+    openJob: openTrainingJob, openProject: openTrainingProject,
   });
   const registeredIpc = new RegisteredIpcConnection();
+  activeRegisteredIpc = registeredIpc;
   registeredIpc.start();
   registerWorkspaceStopStatusItem(context);
   context.subscriptions.push(
@@ -1487,4 +1730,8 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 }
 
-export function deactivate(): void {}
+export async function deactivate(): Promise<void> {
+  const connection = activeRegisteredIpc;
+  activeRegisteredIpc = undefined;
+  await connection?.finalClean();
+}

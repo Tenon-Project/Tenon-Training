@@ -223,6 +223,35 @@ class CodeDeliveryRepository:
             raise ValueError('editor repository candidate scope is invalid')
         return records, page.total
 
+    def repair_editor_web_url(self, expected: CodeRepositoryRecord, web_url: str) -> CodeRepositoryRecord:
+        """Fill the missing address of the exact active binding under project fencing."""
+        from ..exceptions import Conflict
+        from ..services.job_deletion import touch_project_scope
+        from ..services.project_deletion_saga import fence_repository_attachment
+
+        with self.__data.transaction() as tx:
+            touch_project_scope(tx, project_id=expected.project_id)
+            fence_repository_attachment(tx, expected.project_id, expected.url, web_url)
+            repositories = tx.repository("CodeRepository")
+            row = repositories.get(key=RecordKey(expected.id), select=_REPOSITORY_FIELDS)
+            current = CodeRepositoryRecord.from_dto(row) if row is not None else None
+            if (current is None or current.external_id != expected.external_id
+                    or current.project_id != expected.project_id or current.status != "active"
+                    or current.url != expected.url or current.default_branch != expected.default_branch):
+                raise Conflict(code="training.repository.operation_changed")
+            if current.web_url == web_url:
+                return current
+            if current.web_url or current.version != expected.version:
+                raise Conflict(code="training.repository.operation_changed")
+            try:
+                updated = repositories.update(
+                    RecordKey(current.id), UpdateRecord({"web_url": web_url}),
+                    expected_version=current.version, select=_REPOSITORY_FIELDS,
+                )
+            except PluginConflictError as error:
+                raise Conflict(code="training.repository.operation_changed") from error
+            return CodeRepositoryRecord.from_dto(updated)
+
     def repositories(self, project_id: str):
         values = _all(
             self.__data.repository("CodeRepository"),
@@ -258,6 +287,15 @@ class CodeDeliveryRepository:
         return result
 
     def create_repository(self, values: dict, *, external_id: str | None = None):
+        from ..services.job_deletion import touch_project_scope
+        from ..services.project_deletion_saga import fence_repository_attachment
+        with self.__data.transaction() as tx:
+            project_id = str(values["project_id"])
+            touch_project_scope(tx, project_id=project_id)
+            fence_repository_attachment(tx, project_id, values["url"], values.get("web_url", ""))
+            return CodeDeliveryRepository(tx)._create_repository(values, external_id=external_id)
+
+    def _create_repository(self, values: dict, *, external_id: str | None = None):
         repositories = self.__data.repository("CodeRepository")
         if external_id:
             current = self.repository(external_id)
@@ -475,6 +513,18 @@ class CodeDeliveryRepository:
         Returns:
             镜像记录与是否新建的二元组。
         """
+        from ..services.job_deletion import touch_project_scope
+        with self.__data.transaction() as tx:
+            touch_project_scope(tx, project_id=repository.project_id)
+            return CodeDeliveryRepository(tx)._create_git_snapshot(
+                repository, ref=ref, created_by_id=created_by_id, deduplicate=deduplicate,
+                commit_sha=commit_sha, branch_name=branch_name, commit_id=commit_id,
+            )
+
+    def _create_git_snapshot(
+        self, repository: CodeRepositoryRecord, *, ref: str, created_by_id: int,
+        deduplicate: bool, commit_sha: str = '', branch_name: str = '', commit_id: str | None = None,
+    ) -> tuple[CodeSnapshotRecord, bool]:
         snapshots = self.__data.repository("CodeSnapshot")
         if deduplicate:
             current = None

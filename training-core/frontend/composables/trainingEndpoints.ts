@@ -44,6 +44,9 @@ export const trainingEndpoints = {
     detail: (projectId: string): string => path('projects', projectId),
     update: (projectId: string): string => path('projects', projectId, 'update'),
     delete: (projectId: string): string => path('projects', projectId, 'delete'),
+    deletePreview: (projectId: string): string => path('projects', projectId, 'delete-preview'),
+    deleteStatus: (projectId: string, approvalId: string): string =>
+      path('projects', projectId, 'delete-status') + queryString({approval_id: approvalId}),
     experiments: (projectId: string, params?: Record<string, QueryValue>): string => `${path('projects', projectId, 'experiments')}${queryString(params)}`,
     createExperiment: (projectId: string): string => path('projects', projectId, 'experiments', 'create'),
     datasets: (projectId: string, params?: Record<string, QueryValue>): string =>
@@ -83,6 +86,9 @@ export const trainingEndpoints = {
     submitJob: (experimentId: string): string => path('experiments', experimentId, 'jobs', 'submit'),
   },
   code: {
+    snapshots: (projectId: string): string => path('projects', projectId, 'code-snapshots'),
+    prepareUpload: (projectId: string): string => path('projects', projectId, 'code-uploads', 'prepare'),
+    completeUpload: (projectId: string, uploadId: string): string => path('projects', projectId, 'code-uploads', uploadId, 'complete'),
     managedOperations: (projectId: string, page = 1): string => `${path('projects', projectId, 'code-repository-operations')}${queryString({ page })}`,
     managedOperation: (projectId: string, operationId: string): string => path('projects', projectId, 'code-repository-operations', operationId),
     managedRetry: (projectId: string, operationId: string): string => path('projects', projectId, 'code-repository-operations', operationId, 'retry'),
@@ -95,6 +101,8 @@ export const trainingEndpoints = {
       `${path('code-repositories', repositoryId, 'tree')}${queryString({ project_id: projectId, ...params })}`,
     file: (repositoryId: string, projectId: string, params?: Record<string, QueryValue>): string =>
       `${path('code-repositories', repositoryId, 'file')}${queryString({ project_id: projectId, ...params })}`,
+    commitFile: (repositoryId: string): string => path('code-repositories', repositoryId, 'file', 'commit'),
+    commitFiles: (repositoryId: string): string => path('code-repositories', repositoryId, 'files', 'commit'),
     commitHistory: (repositoryId: string, projectId: string, params?: Record<string, QueryValue>): string =>
       `${path('code-repositories', repositoryId, 'commit-history')}${queryString({ project_id: projectId, ...params })}`,
     resolveRef: (repositoryId: string, projectId: string, ref: string): string =>
@@ -110,6 +118,7 @@ export const trainingEndpoints = {
     list: (params?: Record<string, QueryValue>): string => `${path('jobs')}${queryString(params)}`,
     detail: (jobId: string): string => path('jobs', jobId),
     timeline: (jobId: string): string => path('jobs', jobId, 'timeline'),
+    metrics: (jobId: string): string => path('jobs', jobId, 'metrics'),
     resourceSeries: (jobId: string, params?: Record<string, QueryValue>): string =>
       path('jobs', jobId, 'resource-series') + queryString(params),
     logs: (jobId: string, stream?: 'stdout' | 'stderr' | 'all'): string => path('jobs', jobId, 'logs') + queryString({ stream }),
@@ -122,6 +131,7 @@ export const trainingEndpoints = {
     modelVersions: (jobId: string): string => path('jobs', jobId, 'model-versions'),
     cancel: (jobId: string): string => path('jobs', jobId, 'cancel'),
     archive: (jobId: string): string => path('jobs', jobId, 'archive'),
+    delete: (jobId: string): string => path('jobs', jobId, 'delete'),
     retry: (jobId: string): string => path('jobs', jobId, 'retry'),
     clone: (jobId: string): string => path('jobs', jobId, 'clone'),
   },

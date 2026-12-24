@@ -775,7 +775,7 @@ def test_private_editor_retries_start_on_existing_volume_after_runtime_failure()
 
 
 @pytest.mark.parametrize("quota_failure", [False, True])
-def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: bool) -> None:
+def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: bool, monkeypatch) -> None:
     """failed 私有编辑会话先走删除清理，墓碑后由幂等重放丢弃残留并重建。"""
     from test_v3_lifecycle import _complete_delete_operation
     from backend.dtos import RuntimePoolPolicy
@@ -786,7 +786,11 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
     )
     from backend.services.access import WorkspaceAccessService
     from backend.services.editor_repository import EditorRepository
-    from backend.exceptions import WorkspaceConflictError
+    from backend.api import _helpers as H
+    from backend.api.workspaces import ensure_private_editor
+    from test_http_api import _request
+    from test_storage_accounting_contract import _quota_scope
+    import json
     from backend.services.lifecycle import WorkspaceConflict, WorkspaceLifecycleService
     from backend.services.storage_accounting import WorkspaceStorageAccountingService
     from src.plugin_sdk.errors import PluginQuotaError, PluginUnavailableError
@@ -857,6 +861,14 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
     def no_op(_actor, _payload):
         return {}
 
+    def summary(actor, payload):
+        assert actor["user_id"] == payload["user_id"] == 7
+        assert payload["project_id"] == project_id
+        limit, remaining = 50 << 30, 10724108856
+        return {"consistency": "transactional", "freshness": {}, "current_usage": None,
+                "user_scope": _quota_scope("user:7", limit=limit, allocated=limit-remaining),
+                "project_scope": _quota_scope(f"project:{project_id}", limit=2*limit, allocated=limit)}
+
     lifecycle_repo = WorkspaceLifecycleRepository(host.context().data)
     lifecycle_service = WorkspaceLifecycleService(
         lifecycle_repo,
@@ -867,7 +879,7 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
             commit=commit,
             release=no_op,
             publish=no_op,
-            summary=no_op,
+            summary=summary,
             clock=lambda: now,
         ),
     )
@@ -886,10 +898,16 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
         require_code_access=lambda _project, _user: 1,
     )
 
-    expected_error = WorkspaceConflictError if quota_failure else PluginUnavailableError
-    expected_message = "exceeds quota" if quota_failure else "用户存储额度未配置"
-    with pytest.raises(expected_error, match=expected_message):
-        service.open_private_editor(_actor(7), project_id=project_id)
+    if quota_failure:
+        monkeypatch.setattr(H, "access_service", lambda: service)
+        response = ensure_private_editor(_request("POST", user_id=7), project_id)
+        assert response.status_code == 409
+        assert json.loads(response.content) == {"status": 0, "code": "training_workspace.storage_quota_exceeded",
+            "message": "Workspace storage quota is insufficient", "details": {"requested_bytes": 20 << 30,
+            "remaining_bytes": 10724108856, "scope": "user"}, "retryable": False}
+    else:
+        with pytest.raises(PluginUnavailableError, match="用户存储额度未配置"):
+            service.open_private_editor(_actor(7), project_id=project_id)
 
     models = host.gateway.declared_v3_models
     failed_workspace_id = str(models["Workspace"].rows[0]["id"])

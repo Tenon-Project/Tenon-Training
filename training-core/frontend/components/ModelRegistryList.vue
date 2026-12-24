@@ -185,7 +185,7 @@ function formatDate(value?: string | null): string {
           :items-per-page="20"
           density="compact"
           hover
-          class="model-registry-list__table sm-list-table sm-list-table--pinned-actions"
+          class="model-registry-list__table sm-list-table sm-list-table--pinned-actions sm-list-table--page"
         >
           <template #[`item.name`]="{ item }">
             <button

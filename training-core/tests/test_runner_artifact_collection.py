@@ -88,8 +88,8 @@ def _runner_job(*, outputs, state: str = 'completed', runner_kind: str = 'venv')
     spec = dc_replace(
         F.make_job_spec(project_id=project.id, experiment_id=exp.id, env_version_id=env.id),
         outputs=tuple(
-            ArtifactOutput(name=name, path=path, type=kind, required=required)
-            for name, path, kind, required in outputs
+            item if isinstance(item, ArtifactOutput) else ArtifactOutput(*item)
+            for item in outputs
         ),
     )
     from backend.services.submission import SubmissionService

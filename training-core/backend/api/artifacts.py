@@ -108,9 +108,11 @@ def get_artifact_download_url(request: HttpRequest, artifact_id) -> JsonResponse
         actor = H.require_actor(request)
         body = H.parse_request_body(request, allowed={'expires_seconds'})
         expires_seconds = parse_int(body.get('expires_seconds', 600), 'expires_seconds', minimum=60, maximum=3600)
-        return H.json_response(
-            artifact_service.get_artifact_download_url(actor, str(artifact_id), expires_seconds=expires_seconds)
-        )
+        result=artifact_service.get_artifact_download_url(actor, str(artifact_id), expires_seconds=expires_seconds)
+        if result.get('download_mode')=='guarded_stream':
+            from src.plugin_sdk.download import issue_stream_download_ticket
+            result.update(issue_stream_download_ticket(request,result['download_url']))
+        return H.json_response(result)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -219,3 +221,13 @@ __all__ = (
     'list_model_evaluations',
     'register_evaluation',
 )
+
+
+def download_guarded_artifact(request, artifact_id):
+    try:
+        actor=H.require_actor(request)
+        artifact=artifact_service._artifact_visible(actor,str(artifact_id))
+        from ..services.guarded_artifact_read import response
+        return response(artifact_service._artifact_storage(),artifact,request)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)

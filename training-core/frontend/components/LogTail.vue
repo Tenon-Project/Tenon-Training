@@ -8,9 +8,6 @@
       <v-spacer />
       <div class="training-log-tail__actions">
         <v-chip v-if="finished" size="small" variant="tonal" color="grey">{{ t('training_core.log.ended', '已结束') }}</v-chip>
-        <v-chip v-else-if="status === 'open'" size="small" variant="tonal" color="success">
-          <v-icon start size="x-small">mdi-circle</v-icon>{{ t('training_core.log.realtime', '实时') }}
-        </v-chip>
         <v-chip v-else-if="streamFailed && !accessError" size="small" variant="tonal" :color="status === 'reconnecting' ? 'warning' : 'error'">
           {{ status === 'reconnecting' ? t('training_core.log.reconnecting') : t('training_core.log.disconnected') }}
         </v-chip>
@@ -35,7 +32,7 @@
             variant="text"
             :title="paused ? t('training_core.log.resume', '继续') : t('training_core.log.pause', '暂停')"
             :aria-label="paused ? t('training_core.log.resume') : t('training_core.log.pause')"
-            @click="paused = !paused"
+            @click="togglePause"
           />
           <v-btn class="training-log-tail__btn" color="error" rounded="lg" icon="mdi-delete-sweep-outline" size="small" variant="text" :disabled="visibleLines.length === 0" :title="t('training_core.log.clear')" :aria-label="t('training_core.log.clear')" @click="clearLogs" />
         </template>
@@ -48,7 +45,7 @@
     </v-alert>
     <v-alert v-if="copyState === 'failed'" type="warning" variant="tonal" density="compact" class="ma-2">{{ t('training_core.log.errors.copyFailed') }}</v-alert>
     <p v-if="truncated && !compact" class="text-caption text-medium-emphasis ma-3">{{ t('training_core.log.windowNotice', { count: visibleLines.length }) }}</p>
-    <pre v-if="visibleLines.length" ref="logBox" class="training-log-tail__content" :class="{ 'training-log-tail__content--paused': paused }">{{ visibleLines.join('\n') }}</pre>
+    <pre v-if="visibleLines.length" ref="logBox" class="training-log-tail__content" :class="{ 'training-log-tail__content--paused': paused }" @scroll.passive="onLogScroll"><template v-for="(record, index) in visibleRecords" :key="index"><template v-if="index > 0">{{ '\n' }}</template><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></template></pre>
     <div v-if="visibleLines.length === 0 && !accessError && !historyFailed && !streamFailed && (cleared || (!loading && status !== 'connecting'))" class="training-log-tail__empty" role="status">
       <v-icon icon="mdi-console-line" size="28" />
       <span>
@@ -63,30 +60,44 @@ import { ref, computed, watch, toRef, nextTick, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { useJobLogs } from '../composables/useJobLogs.ts'
+import { type JobLogLine } from '../composables/jobLogBuffer.ts'
+import { formatPreparationLog } from '../composables/preparationLogLocale.ts'
 
 const props = withDefaults(defineProps<{ jobId: string; compact?: boolean; finished?: boolean }>(), { compact: false, finished: false })
 const { t } = useTrainingI18n()
 const route = useRoute(), router = useRouter()
-const { lines, loading, historyFailed, status, accessError, truncated, cleared, retry, clear } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
-const paused = ref(false), frozenLines = ref<string[]>([])
+const { lines, records, loading, historyFailed, status, accessError, truncated, cleared, retry, clear } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
+const following = ref(true)
+const paused = ref(false), frozenLines = ref<JobLogLine[]>([])
 const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
 const logBox = ref<HTMLPreElement | null>(null)
 let copyGeneration = 0
 let logResizeObserver: ResizeObserver | null = null
-const visibleLines = computed(() => {
+const visibleRecords = computed<JobLogLine[]>(() => {
   if (accessError.value) return []
-  const current = paused.value ? frozenLines.value : lines.value
-  return props.compact ? current.slice(-100) : current
+  const current = paused.value ? frozenLines.value : records.value
+  const visible = props.compact ? current.slice(-100) : current
+  return visible.map(record => record.preparation ? { text: formatPreparationLog(record.text, t), preparation: true } : record)
 })
+const visibleLines = computed(() => visibleRecords.value.map(record => record.text))
 const retrying = computed(() => loading.value || status.value === 'connecting')
 const streamFailed = computed(() => status.value === 'failed' || status.value === 'reconnecting')
 const errorText = computed(() => accessError.value
   ? t(accessError.value === 'denied' ? 'training_core.jobDetail.accessDenied' : 'training_core.jobDetail.notFound')
   : historyFailed.value ? t('training_core.log.errors.historyFailed') : t('training_core.log.errors.ticketFailed'))
-watch(paused, value => { if (value) frozenLines.value = [...lines.value] })
-watch(() => props.jobId, () => { paused.value = false; frozenLines.value = []; copyState.value = 'idle' }, { flush: 'sync' })
-watch(accessError, value => { if (value) { paused.value = false; frozenLines.value = []; copyState.value = 'idle' } }, { flush: 'sync' })
-function scrollToLatest(): void { if (!paused.value && logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
+watch(paused, value => { if (value) frozenLines.value = [...records.value] })
+watch(() => props.jobId, () => { paused.value = false; following.value = true; frozenLines.value = []; copyState.value = 'idle' }, { flush: 'sync' })
+watch(accessError, value => { if (value) { paused.value = false; following.value = true; frozenLines.value = []; copyState.value = 'idle' } }, { flush: 'sync' })
+function onLogScroll(): void {
+  const box = logBox.value
+  if (!box || paused.value) return
+  following.value = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
+}
+function togglePause(): void {
+  paused.value = !paused.value
+  if (!paused.value) { following.value = true; void nextTick(scrollToLatest) }
+}
+function scrollToLatest(): void { if (!paused.value && following.value && logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
 watch(visibleLines, () => { if (!paused.value) void nextTick(scrollToLatest) })
 watch(logBox, box => {
   logResizeObserver?.disconnect()
@@ -96,7 +107,7 @@ watch(logBox, box => {
   logResizeObserver.observe(box)
 }, { flush: 'post' })
 onBeforeUnmount(() => { copyGeneration++; logResizeObserver?.disconnect() })
-function clearLogs(): void { clear(); frozenLines.value = []; copyState.value = 'idle' }
+function clearLogs(): void { following.value = true; clear(); frozenLines.value = []; copyState.value = 'idle' }
 async function copyLogs(): Promise<void> {
   if (!visibleLines.value.length) return
   const serial = copyGeneration

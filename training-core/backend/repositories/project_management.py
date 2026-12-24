@@ -16,6 +16,7 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.errors import PluginConflictError
 
 from ..dtos import ProjectDTO
+from .reliable_output_retention import assert_no_reliable_output, purge_guarded_owned_job_objects
 
 
 _PROJECT_FIELDS = (
@@ -697,11 +698,49 @@ class ProjectManagementRepository:
             result.total,
         )
 
+    def assert_project_delete_ready(self, project_id: str, *, approved_workspace_scope: tuple = ()) -> None:
+        """Explain current blockers before creating a destructive approval."""
+        from ..exceptions import Conflict
+        from ..services.job_deletion import assert_scope_independent_assets
+        assert_scope_independent_assets(self.__data, project_id=project_id, include_assets=True,
+                                        approved_workspace_scope=approved_workspace_scope)
+        active_jobs = self.__data.repository("TrainingJob").list(DataQuery(
+            predicate=DataPredicate.all_of(
+                DataFilter("project_id", "eq", project_id),
+                DataPredicate.negate(DataFilter("state", "in", ("completed", "failed", "cancelled", "preempted"))),
+            ), page_size=1, select=("state",),
+        ))
+        if active_jobs.records:
+            raise Conflict("项目下仍有未结束任务，请先停止或等待任务结束")
+
     def delete_project_tree(
         self, project: ProjectRecord, *, approval_id: str, actor_user_id: int,
+        include_assets: bool,
+        approved_workspace_scope: tuple = (),
+        approval_repository_scope: tuple = (),
+        deletion_approval_id: str = "",
+        dry_run: bool = False,
+        workspace_usage_scope: tuple = (),
+        expected_asset_digest: str = "",
     ) -> None:
         terminal_states = ("completed", "failed", "cancelled", "preempted")
+        from ..exceptions import Conflict
+        from ..services.job_deletion import (touch_project_scope, assert_scope_independent_assets,
+                                             assert_scope_no_retained_artifacts, delete_project_assets,
+                                             retire_project_artifacts)
         with self.__data.transaction() as transaction:
+            parent_version=touch_project_scope(transaction,project_id=project.id,expected_version=project.version,
+                                               deletion_approval_id=deletion_approval_id)
+            if expected_asset_digest:
+                from ..services.project_delete_preview import assert_asset_digest
+                assert_asset_digest(transaction, project.id, expected_asset_digest)
+            if workspace_usage_scope:
+                from ..services.project_deletion_saga import workspace_usage_cleared
+                from src.plugin_sdk.errors import PluginUnavailableError
+                if not workspace_usage_cleared(transaction, project.id, workspace_usage_scope):
+                    raise PluginUnavailableError("工作区存储账本尚未归零，等待可信回执")
+            assert_scope_independent_assets(transaction, project_id=project.id, include_assets=include_assets,
+                                            approved_workspace_scope=approved_workspace_scope)
             active_jobs = transaction.repository("TrainingJob").list(DataQuery(
                 predicate=DataPredicate.all_of(
                     DataFilter("project_id", "eq", project.id),
@@ -711,12 +750,24 @@ class ProjectManagementRepository:
             ))
             if active_jobs.records:
                 raise ActiveProjectJobs
+            if include_assets:
+                delete_project_assets(transaction, project.id)
             job_values = _all(
                 transaction.repository("TrainingJob"),
                 filters=(DataFilter("project_id", "eq", project.id),),
                 fields=("state", "version"), max_rows=100_000,
             )
             job_ids = tuple(str(value.key.id) for value in job_values)
+            # Prepare all guarded child tombstones and retire metadata in the
+            # same transaction as owned job deletion. Unknown capture blocks.
+            versions = {str(value.key.id): purge_guarded_owned_job_objects(transaction,
+                project_id=project.id, job_id=str(value.key.id), state=value.fields['state'], version=value.version,
+                deleting_job_ids=frozenset(job_ids) if include_assets else frozenset())
+                for value in job_values}
+            assert_no_reliable_output(transaction, project_id=project.id)  # orphaned rows are not silently ignored
+            if include_assets:
+                retire_project_artifacts(transaction, project.id, frozenset(job_ids))
+            assert_scope_no_retained_artifacts(transaction,project_id=project.id)
             if job_ids:
                 _delete_rows(
                     transaction, "TrainingJobMetric",
@@ -733,8 +784,29 @@ class ProjectManagementRepository:
                 )
                 for value in job_values:
                     transaction.repository("TrainingJob").delete(
-                        RecordKey(value.key.id), expected_version=value.version,
+                        RecordKey(value.key.id), expected_version=versions[str(value.key.id)],
                     )
+            if include_assets:
+                from ..repositories.datasets import DatasetRepository
+                from ..services.dataset import _release_external_blob_references
+                versions = _all(
+                    transaction.repository("DatasetVersion"),
+                    filters=(DataFilter("project_id", "eq", project.id),),
+                    fields=("project_id",), max_rows=100_000,
+                )
+                version_ids = tuple(str(row.key.id) for row in versions)
+                if version_ids:
+                    from ..services.job_deletion import _rows, _matches
+                    references = set(version_ids)
+                    for job in _rows(transaction, "TrainingJob", fields=("dataset_version_ids_json", "repro_bundle_json")):
+                        if (_matches(job.fields["dataset_version_ids_json"], references)
+                                or _matches(job.fields["repro_bundle_json"], references)):
+                            from ..exceptions import Conflict
+                            raise Conflict("其他项目任务仍引用该数据集版本，无法删除")
+                    # Retire only the exact indexed files in this project. Raw
+                    # historical CAS bytes remain subject to independent GC proof.
+                    for batch in _batches(version_ids):
+                        _release_external_blob_references(DatasetRepository(transaction), batch)
             for model, select in (
                 ("Experiment", ("id", "version")),
                 ("EnvPresetVersion", ("id", "row_version")),
@@ -747,6 +819,22 @@ class ProjectManagementRepository:
                     transaction, model,
                     filters=(DataFilter("project_id", "eq", project.id),), select=select,
                 )
+            if approval_repository_scope:
+                # Separate SCM deletion receipts are required before committing
+                # this tree; the dry-run exercises the same exact local binding.
+                from ..services.project_deletion_saga import _repo_bindings
+                _repo_bindings(transaction, project.id, approval_repository_scope, allow_deleted=True)
+                code_repositories = transaction.repository("CodeRepository")
+                for item in approval_repository_scope:
+                    row = _one(code_repositories, (
+                        DataFilter("project_id", "eq", project.id),
+                        DataFilter("external_id", "eq", item["code_repository_id"]),
+                    ), ("status",))
+                    if row is None or row.fields["status"] not in {"active", "deleted"}:
+                        raise Conflict("项目托管仓库归属已变化")
+                    if row.fields["status"] == "active":
+                        code_repositories.update(row.key, UpdateRecord({"status": "deleted"}),
+                                                 expected_version=row.version, select=("status",))
             transaction.repository("JobOutboxEvent").create(
                 CreateRecord({
                     "aggregate_id": project.id, "project_id": project.id,
@@ -759,8 +847,11 @@ class ProjectManagementRepository:
                 select=("event_type",),
             )
             transaction.repository("Project").delete(
-                RecordKey(project.id), expected_version=project.version,
+                RecordKey(project.id), expected_version=parent_version,
             )
+            if dry_run:
+                from ..services.project_deletion_saga import DeleteDryRunComplete
+                raise DeleteDryRunComplete
 
     def create_project(
         self, *, actor_user_id: int, values: dict, idempotency_key: str,

@@ -54,6 +54,83 @@ export function workspaceErrorStatus(error: unknown): number | null {
   return null
 }
 
+export interface WorkspaceStorageQuotaError {
+  code: 'training_workspace.storage_quota_exceeded' | 'training_workspace.storage_quota_unavailable'
+  scope?: 'user' | 'project'
+  requestedBytes?: number
+  remainingBytes?: number
+}
+
+export function workspaceStorageQuotaError(error: unknown): WorkspaceStorageQuotaError | null {
+  if (workspaceErrorStatus(error) !== 409 || !isRecord(error) || !isRecord(error.response) || !isRecord(error.response.data)) return null
+  const data = error.response.data
+  const code = data.code
+  if (code !== 'training_workspace.storage_quota_exceeded' && code !== 'training_workspace.storage_quota_unavailable') return null
+  const quota: WorkspaceStorageQuotaError = { code }
+  if (isRecord(data.details)) {
+    const scope = data.details.scope
+    const trustedScope = scope === 'user' || scope === 'project'
+    const requested = data.details.requested_bytes
+    if ((scope === undefined || trustedScope) && typeof requested === 'number' && Number.isSafeInteger(requested) && requested > 0) {
+      quota.requestedBytes = requested
+    }
+    if (trustedScope) {
+      quota.scope = scope
+      const remaining = data.details.remaining_bytes
+      if (typeof remaining === 'number' && Number.isSafeInteger(remaining) && remaining >= 0) quota.remainingBytes = remaining
+    }
+  }
+  return quota
+}
+
+const runtimeFailureCodes = ['runtime_pool_capacity_unavailable', 'runtime_pool_missing',
+  'runtime_pool_down', 'runtime_pool_draining', 'runtime_pool_placement_unavailable'] as const
+const runtimeDimensions = ['cpu', 'memory', 'disk', 'running_slots', 'starting_slots'] as const
+type RuntimeFailureCode = typeof runtimeFailureCodes[number]
+type RuntimeDimension = typeof runtimeDimensions[number]
+type RuntimeAmount = 'cpu_millicores' | 'memory_bytes' | 'disk_bytes' | 'running_slots' | 'starting_slots'
+
+export interface WorkspaceRuntimeStartFailure {
+  code: RuntimeFailureCode
+  dimensions: RuntimeDimension[]
+  requested: Partial<Record<RuntimeAmount, number>>
+  available: Partial<Record<RuntimeAmount, number>>
+}
+
+function safeRuntimeAmounts(value: unknown, keys: RuntimeAmount[]): Partial<Record<RuntimeAmount, number>> {
+  const result: Partial<Record<RuntimeAmount, number>> = {}
+  if (!isRecord(value)) return result
+  for (const key of keys) {
+    const amount = value[key]
+    if (typeof amount === 'number' && Number.isSafeInteger(amount) && amount >= 0) result[key] = amount
+  }
+  return result
+}
+
+/** Interpret only the bounded, owner-scoped error contract; never render server messages or addresses. */
+export function workspaceRuntimeStartFailure(value: unknown): WorkspaceRuntimeStartFailure | null {
+  if (!isRecord(value) || typeof value.code !== 'string') return null
+  const code = value.code
+  if (!runtimeFailureCodes.some(item => item === code)) return null
+  const result: WorkspaceRuntimeStartFailure = { code: code as RuntimeFailureCode, dimensions: [], requested: {}, available: {} }
+  if (code !== 'runtime_pool_capacity_unavailable' || !isRecord(value.details)) return result
+  const details = value.details
+  const dimensions = details.dimensions
+  if (Array.isArray(dimensions)) result.dimensions = runtimeDimensions.filter(dimension => dimensions.includes(dimension))
+  result.requested = safeRuntimeAmounts(details.requested, ['cpu_millicores', 'memory_bytes', 'disk_bytes'])
+  if (details.scope === 'pool' || details.scope === 'eligible_hosts') {
+    result.available = safeRuntimeAmounts(details.available, ['cpu_millicores', 'memory_bytes', 'disk_bytes', 'running_slots', 'starting_slots'])
+  }
+  return result
+}
+
+export function workspaceRuntimeStartError(error: unknown): WorkspaceRuntimeStartFailure | null {
+  if (workspaceErrorStatus(error) !== 409 || !isRecord(error) || !isRecord(error.response) || !isRecord(error.response.data)) return null
+  const data = error.response.data
+  if (typeof data.code !== 'string' || !data.code.startsWith('training_workspace.')) return null
+  return workspaceRuntimeStartFailure({ code: data.code.slice('training_workspace.'.length), details: data.details })
+}
+
 function safeErrorText(value: unknown): string {
   if (typeof value !== 'string') return ''
   const normalized = value.trim()

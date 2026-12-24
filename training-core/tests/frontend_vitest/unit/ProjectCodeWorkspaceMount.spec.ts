@@ -180,7 +180,7 @@ describe('项目代码页真实挂载', () => {
     expect(apiCalls.some(url => url.includes('/branches'))).toBe(true)
     expect(apiCalls.some(url => url.includes('/commits'))).toBe(true)
     expect(apiCalls.some(url => url.includes('/tree'))).toBe(true)
-    expect(wrapper.text()).toContain('demo')
+    expect(wrapper.find('.project-code-workspace__path').exists()).toBe(false)
     expect(wrapper.text()).toContain('abcdef1')
     expect(wrapper.text()).toContain('train.py')
     wrapper.unmount()
@@ -195,7 +195,8 @@ describe('项目代码页真实挂载', () => {
     await flushPromises()
 
     expect(errors).toEqual([])
-    expect(wrapper.get('.code-repository-header__repo-name strong').text()).toBe('demo')
+    expect(wrapper.find('.code-repository-header__repo-name').exists()).toBe(false)
+    expect(wrapper.find('.project-code-workspace__path').exists()).toBe(false)
     wrapper.unmount()
   }, 60000)
 

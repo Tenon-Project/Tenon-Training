@@ -12,6 +12,9 @@ from src.plugin_sdk.time import system_now
 from ...dtos import SchedulerServiceActor
 from ...repositories.job_queries import JobQueryRepository
 from ..repositories import CANCEL_RUNNER_REQUESTED_MARKER, SchedulerDataRepository
+from ...repositories.cancellation_fence import (
+    ACK_EVENT, accept_cleanup, cleanup_receipt, pending_fence, wire_fence,
+)
 from .cancellation_v3 import JobCancellationRequest, request_job_or_gang_cancellation
 from .completion_v3 import TerminalJobCompletion, complete_terminal_job
 
@@ -44,6 +47,7 @@ _RUNNER_FIELDS = frozenset({
     # 终态日志未完整落盘：runner 等待日志存储超过宽限后放行结算时置为 True，
     # 调度侧同样只放行不消费，由时间线诊断向用户呈现。
     "logs_incomplete",
+    "cancel_cleanup_ack", "dispatch_id", "queue_entry_version",
 })
 _CANCEL_FIELDS = frozenset({
     "job_id",
@@ -55,6 +59,7 @@ _CANCEL_FIELDS = frozenset({
     "runner_exec_handle",
     "exec_handle",
     "reason",
+    "cancel_cleanup_required", "dispatch_id", "queue_entry_version", "node_uuid",
 })
 _TERMINAL_MAP = {
     "completed": "completed",
@@ -153,10 +158,14 @@ def _push_terminal_state(
         "runner_kind": runner_kind,
         "started_at_ts": started_at,
     }
-    try:
-        _core_call(plugin, "training.job.update_state", new_state="running", **common)
-    except Exception:
-        pass
+    # A terminal preparation failure/cancellation is not evidence that a
+    # training process ever started. Only a real process start may repair a
+    # fast running→terminal event race.
+    if started_at > 0:
+        try:
+            _core_call(plugin, "training.job.update_state", new_state="running", **common)
+        except Exception:
+            pass
     _core_call(
         plugin,
         "training.job.update_state",
@@ -278,13 +287,14 @@ def _handle_gang_runner_state(
             "handle_id": root_handle,
             "state": repository.gang_terminal_outcome(gang_id),
         }
-        terminal = handle_runner_exec_state_changed_v3(plugin, terminal_data)
+        terminal = handle_runner_exec_state_changed_v3(plugin, terminal_data, gang_root=True)
         _release_gang_rendezvous(plugin, repository, gang_id)
         return {**terminal, "gang_id": gang_id, "gang_completed": True}
     return {"job_id": job_id, "gang_id": gang_id, "state": state, "terminal": False}
 
 
-def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[str, object]:
+def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_root: bool = False,
+                                        verified_cleanup: bool = False) -> dict[str, object]:
     data = _data(
         value,
         event_name="runner.exec.state_changed",
@@ -304,6 +314,34 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
     if type(state) is not str:
         raise ValueError("runner state 无效")
     actor = _actor(data)
+    billing_reserved_at = None
+    fence = pending_fence(plugin.ctx.data, job_id)
+    if fence is not None:
+        if not verified_cleanup:
+            if data.get("cancel_cleanup_ack") is not True:
+                # Any old terminal/running frame may predate cancellation.
+                return {"job_id": job_id, "state": state, "terminal": False,
+                        "cancel_cleanup_pending": True}
+            if type(value) is not PluginEvent or value.source_plugin != "training-runner-venv":
+                raise ValueError("取消清理回执必须来自可信 Venv Runner")
+            repository = SchedulerDataRepository(plugin.ctx.data)
+            with plugin.ctx.data.transaction() as transaction:
+                repository._acquire_job_allocation_guard(transaction, job_id)
+                accept_cleanup(transaction, job_id=job_id, data=data)
+            # The persisted receipt is published by outbox after commit; if
+            # this call crashes, the durable event converges the same cleanup.
+            verified_cleanup = True
+        if verified_cleanup:
+            receipt = cleanup_receipt(plugin.ctx.data, job_id)
+            if not receipt or any(receipt.get(key) != val for key, val in fence.items()):
+                raise ValueError("取消清理回执没有持久凭据")
+            state = "cancelled"
+            billing_reserved_at = receipt.get("reserved_started_at") or receipt["confirmed_at"]
+            data = dict(data, state=state, error="", failure_type="user_cancelled",
+                        failure_reason="用户已取消训练任务", finished_at=receipt["confirmed_at"],
+                        started_at=0)
+    elif data.get("cancel_cleanup_ack"):
+        raise ValueError("取消清理回执没有匹配的持久请求")
     if state == "running":
         try:
             _core_call(
@@ -351,6 +389,20 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
     if state not in _TERMINAL_MAP:
         return {"job_id": job_id, "state": state, "terminal": False}
 
+    if state == "completed":
+        from ...services.artifact_delivery import stage_process_terminal
+        job = JobQueryRepository(plugin.ctx.data).get(job_id)
+        if job is not None:
+            # Normalize timestamps before freezing the actual process exit.
+            normalized_event = dict(data)
+            normalized_event['finished_at'] = _exact_nonnegative_int(data.get('finished_at', 0), field_name='finished_at') or int(system_now().timestamp())
+            normalized_event['started_at'] = _exact_nonnegative_int(data.get('started_at', 0), field_name='started_at')
+            decision = stage_process_terminal(job, normalized_event, data=plugin.ctx.data, gang_root=gang_root)
+            if decision is None:
+                return {"job_id": job_id, "state": "collecting", "terminal": False, "deferred": True}
+            data = decision
+            state = data['state']
+
     repository = SchedulerDataRepository(plugin.ctx.data)
     allocations = tuple(
         allocation
@@ -370,18 +422,30 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object) -> dict[s
     finished_at = _exact_nonnegative_int(data.get("finished_at", 0), field_name="finished_at")
     if finished_at == 0:
         finished_at = int(system_now().timestamp())
+    # Distinguish observed training start from the duration of reserved GPU
+    # resources. A prep failure may have a real allocation but no process.
+    entry = repository.get_queue_entry_by_job(job_id)
     started_at = _exact_nonnegative_int(data.get("started_at", 0), field_name="started_at")
+    job = None
     if started_at == 0:
-        started_at = (
-            int(min(item.reserved_at for item in allocations).timestamp())
-            if allocations
-            else finished_at
+        from src.plugin_sdk.time import parse_datetime_value
+        job = JobQueryRepository(plugin.ctx.data).get(job_id)
+        observed = parse_datetime_value(job.started_at) if job is not None else None
+        started_at = int(observed.timestamp()) if observed is not None else 0
+    billing_started_at = billing_reserved_at or started_at
+    if not billing_started_at and allocations and entry is not None:
+        # The current allocation claim timestamps are durable and version
+        # scoped, unlike GpuAllocation.reserved_at reused on retries.
+        from ..lifecycle_facts import read_queue_lifecycle
+        facts = read_queue_lifecycle(plugin.ctx.data, job, entry) if job is not None else {}
+        reserved = facts.get("initializing") or (
+            entry.state_changed_at if entry.state in {"allocating", "ready", "dispatched"} else None
         )
-    duration = max(0, finished_at - started_at)
+        billing_started_at = int(reserved.timestamp()) if reserved is not None else 0
+    duration = max(0, finished_at - (billing_started_at or finished_at))
     actual_gpu_hours = Decimal(len(allocations)) * Decimal(duration) / Decimal(3600)
     target = _TERMINAL_MAP[state]
     normalized = dict(data)
-    entry = repository.get_queue_entry_by_job(job_id)
     if entry and entry.state == "done" and not allocations:
         job = JobQueryRepository(plugin.ctx.data).get(job_id)
         handle = data.get("handle_id") or data.get("exec_handle") or data.get("runner_exec_handle")
@@ -460,6 +524,22 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
     actor = _actor(data)
     repository = SchedulerDataRepository(plugin.ctx.data)
     entry = repository.get_queue_entry_by_job(job_id)
+    if event_name == "training.job.cancel_requested" and data.get("runner_kind") == "venv":
+        current_handle = str(data.get("runner_exec_handle") or data.get("exec_handle") or "")
+        if data.get("cancel_cleanup_required") is True:
+            if type(value) is not PluginEvent or value.source_plugin != "training-core":
+                raise ValueError("取消清理请求必须来自 Core 持久事件")
+            fence = pending_fence(plugin.ctx.data, job_id)
+            if (fence is None or fence["project_id"] != data.get("project_id")
+                    or fence["exec_handle"] != current_handle
+                    or fence["dispatch_id"] != data.get("dispatch_id")
+                    or fence["queue_entry_version"] != data.get("queue_entry_version")
+                    or fence["node_uuid"] != data.get("node_uuid")):
+                raise ValueError("迟到的取消请求与当前执行不匹配")
+        else:
+            current = JobQueryRepository(plugin.ctx.data).get(job_id)
+            if current is None or current.runner_exec_handle != current_handle:
+                return {"job_id": job_id, "gang": False, "action": "stale_cancel_ignored"}
     if event_name == "training.job.cancel_requested" and entry is not None and entry.gang_id is not None:
         count = _cancel_gang_runners(plugin, repository, entry.gang_id, (), "gang_cancelled")
         return {"job_id": job_id, "gang": True, "gang_id": entry.gang_id, "runner_cancellations": count}
@@ -484,13 +564,20 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
         raise
     if result.single is not None:
         if result.single.request_runner_cancellation_after_commit:
-            plugin.publish_event("training.scheduler.job.cancel_requested", {
-                "job_id": job_id,
-                "runner_kind": str(data.get("runner_kind") or ""),
-                "exec_handle": str(
-                    data.get("runner_exec_handle") or data.get("exec_handle") or ""
-                ),
-            })
+            fence = pending_fence(plugin.ctx.data, job_id)
+            if fence is not None:
+                if (str(data.get("runner_exec_handle") or data.get("exec_handle") or "") != fence["exec_handle"]
+                        or data.get("project_id") != fence["project_id"]):
+                    raise ValueError("取消请求不是当前派发")
+                # The urgent dispatch and periodic scan enqueue the same exact
+                # durable generation task. No duplicate in-flight Node cleanup.
+                from .cancellation_reconcile import enqueue_cancel_fence
+                enqueue_cancel_fence(plugin, job_id)
+            else:
+                request = {"job_id": job_id,
+                           "runner_kind": str(data.get("runner_kind") or ""),
+                           "exec_handle": str(data.get("runner_exec_handle") or data.get("exec_handle") or "")}
+                plugin.publish_event("training.scheduler.job.cancel_requested", request)
             action = "runner_cancel_requested"
         elif result.single.settle_budget_after_commit:
             _core_call(
@@ -522,6 +609,20 @@ def handle_training_job_cancelled_v3(plugin: object, value: object) -> dict[str,
         "runner_cancellations": runner_cancellations,
         "rendezvous_release_required": result.release_rendezvous_after_commit,
     }
+
+
+def handle_cancel_cleanup_confirmed_v3(plugin: object, value: object) -> dict[str, object]:
+    if type(value) is not PluginEvent or value.source_plugin != "training-core" or value.name != ACK_EVENT:
+        raise ValueError("取消清理确认必须来自 Core 持久事件")
+    job_id = _identity(value.data.get("job_id"), field_name="job_id")
+    receipt = cleanup_receipt(plugin.ctx.data, job_id)
+    if receipt is None or dict(value.data) != receipt:
+        raise ValueError("取消清理确认与持久凭据不匹配")
+    data = {"job_id": job_id, "state": "cancelled", "runner_kind": "venv",
+            "handle_id": receipt["exec_handle"], "node_uuid": receipt["node_uuid"],
+            "dispatch_id": receipt["dispatch_id"], "queue_entry_version": receipt["queue_entry_version"],
+            "cancel_cleanup_ack": True}
+    return handle_runner_exec_state_changed_v3(plugin, data, verified_cleanup=True)
 
 
 def apply_runner_running_handler_v3(plugin: object, value: object) -> dict[str, object]:

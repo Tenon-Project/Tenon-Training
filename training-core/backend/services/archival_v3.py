@@ -14,6 +14,9 @@ from decimal import Decimal
 
 from src.plugin_sdk.data import DataClient
 from ..repro_bundle import public_repro_bundle
+from ..exceptions import Conflict
+from ..reliable_log_keys import is_guarded_key, parse_guarded_log_key
+from .guarded_archive import build_archive_plan
 
 from ..repositories.archive_materialization import (
     ArchiveJobSnapshot, ArchiveMaterializationRepository, ArchiveMetric,
@@ -58,7 +61,7 @@ def _metrics(metrics: tuple[ArchiveMetric, ...]) -> bytes:
 
 
 def _bundle(job: ArchiveJobSnapshot, metrics: bytes, stdout: bytes, stderr: bytes,
-            summary: dict[str, object]) -> tuple[bytes, str]:
+            summary: dict[str, object], late_files=()) -> tuple[bytes, str]:
     raw = io.BytesIO()
     with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w") as archive:
@@ -73,7 +76,7 @@ def _bundle(job: ArchiveJobSnapshot, metrics: bytes, stdout: bytes, stderr: byte
                     summary, ensure_ascii=False, sort_keys=True, default=_json_default,
                 ).encode()),
             )
-            for name, payload in members:
+            for name, payload in (*members,*late_files):
                 info = tarfile.TarInfo(name)
                 info.size = len(payload)
                 info.mtime = 0
@@ -95,12 +98,16 @@ class ArchivalDependencies:
     read: object
     delete: object
     retention_days: object
+    immutable_write: object | None = None
+    immutable_read: object | None = None
 
     def __post_init__(self) -> None:
         if not all(callable(value) for value in (
             self.upload, self.read, self.delete, self.retention_days,
         )):
             raise TypeError("ArchivalDependencies 必须全部可调用")
+        if any(value is not None and not callable(value) for value in (self.immutable_write,self.immutable_read)):
+            raise TypeError('保护归档存储依赖必须可调用')
 
 
 class ArchivalV3Service:
@@ -129,29 +136,74 @@ class ArchivalV3Service:
         experiment_id = str(claim.job.fields["experiment_id"])
         object_key = f"archives/{experiment_id}/{job_id}/claim-{claim.version}.tar.gz"
         uploaded = False
+        intent = None
         try:
             stdout_parts: list[bytes] = []
             stderr_parts: list[bytes] = []
-            chunks = self.__repository.log_chunks(job_id)
+            chunks = self.__repository.log_chunks(job_id,guarded=claim.guarded)
+            late_parts={}
+            used=0
             for chunk in chunks:
-                try:
-                    content = bytes(self.__dependencies.read(chunk.object_key) or b"")
-                except Exception:
-                    content = b""
-                (stderr_parts if chunk.level.lower() == "stderr" else stdout_parts).append(content)
+                if claim.guarded and (chunk.byte_size<0 or used+chunk.byte_size>64*1024*1024):
+                    raise Conflict('可靠归档输入超过有界读取上限')
+                if is_guarded_key(chunk.object_key):
+                    if not claim.guarded or self.__dependencies.immutable_read is None:
+                        raise Conflict('可靠归档保护读取不可用')
+                    j,_h,_source,stream,d,_o=parse_guarded_log_key(chunk.object_key)
+                    if j!=job_id or stream!=chunk.level:
+                        raise Conflict('可靠归档日志归属不匹配')
+                    content=self.__dependencies.immutable_read(chunk.object_key,d,chunk.byte_size)
+                    if type(content) is not bytes or len(content)!=chunk.byte_size or hashlib.sha256(content).hexdigest()!=d:
+                        raise Conflict('可靠归档日志读取校验失败')
+                else:
+                    try:
+                        content = bytes(self.__dependencies.read(chunk.object_key) or b"")
+                    except Exception:
+                        if claim.guarded: raise
+                        content = b""
+                    if claim.guarded and len(content)!=chunk.byte_size:
+                        raise Conflict('可靠归档普通准备日志长度不匹配')
+                used+=len(content)
+                if claim.guarded and used>64*1024*1024:
+                    raise Conflict('可靠归档输入超过有界读取上限')
+                if chunk.attempt_handle:
+                    late_parts.setdefault((chunk.attempt_handle,chunk.level),[]).append(content)
+                else:
+                    (stderr_parts if chunk.level.lower() == "stderr" else stdout_parts).append(content)
             summary = _summary(claim.job)
+            if claim.guarded:
+                summary["capture_incomplete"] = claim.capture_incomplete
             payload_bytes, digest = _bundle(
                 claim.job, _metrics(self.__repository.metrics(job_id)),
                 b"".join(stdout_parts), b"".join(stderr_parts), summary,
+                tuple((f"attempts/{handle}/late-{stream}.log",b"".join(parts)) for (handle,stream),parts in sorted(late_parts.items())),
             )
-            self.__dependencies.upload(object_key, payload_bytes, "application/gzip")
+            if claim.guarded:
+                if self.__dependencies.immutable_write is None or self.__dependencies.immutable_read is None:
+                    raise Conflict('可靠归档保护存储不可用')
+                object_key,intent,writes=build_archive_plan(job=job_id,project=str(claim.job.fields['project_id']),
+                    experiment=experiment_id,claim_id=claim.id,claim_version=claim.version,data=payload_bytes)
+                self.__repository.reserve_guarded_write(claim,intent)
+                for item,data in writes:
+                    result=self.__dependencies.immutable_write(item['key'],data,item['digest'])
+                    if (not isinstance(result,Mapping) or result.get('status') not in ('committed','exists_same')
+                            or result.get('size_bytes')!=item['size'] or result.get('sha256')!=item['digest']):
+                        raise Conflict('可靠归档保护写入未确认')
+                    verified=self.__dependencies.immutable_read(item['key'],item['digest'],item['size'])
+                    if type(verified) is not bytes or len(verified)!=item['size'] or hashlib.sha256(verified).hexdigest()!=item['digest']:
+                        raise Conflict('可靠归档保护写入校验失败')
+            else:
+                self.__dependencies.upload(object_key, payload_bytes, "application/gzip")
             uploaded = True
             committed = self.__repository.complete(
                 claim, object_key=object_key, size_bytes=len(payload_bytes),
                 digest=digest, summary=summary,
             )
             if committed.superseded:
-                self.__dependencies.delete(object_key)
+                if claim.guarded:
+                    self.__repository.abandon_guarded_write(claim,intent)
+                else:
+                    self.__dependencies.delete(object_key)
                 return {"archived": False, "reason": "superseded", "retryable": True, "job_id": job_id}
             deleted = self._cleanup_logs(chunks)
             return {
@@ -161,7 +213,12 @@ class ArchivalV3Service:
                 "log_chunks_deleted": deleted,
             }
         except Exception as exc:
-            if uploaded:
+            if claim.guarded and intent is not None:
+                try:
+                    self.__repository.abandon_guarded_write(claim,intent)
+                except Exception:
+                    pass  # durable intent retained for owned purge, no generic fallback
+            elif uploaded:
                 try:
                     self.__dependencies.delete(object_key)
                 except Exception:
@@ -181,6 +238,8 @@ class ArchivalV3Service:
             return 0
         deleted = []
         for chunk in chunks:
+            if is_guarded_key(chunk.object_key):
+                continue  # exact receipt/Node ACK + tombstone protocol owns guarded retention
             try:
                 self.__dependencies.delete(chunk.object_key)
             except Exception:

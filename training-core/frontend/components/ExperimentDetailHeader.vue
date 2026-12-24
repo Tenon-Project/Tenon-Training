@@ -42,6 +42,8 @@ const { t } = useTrainingI18n()
         </div>
       </div>
       <div class="sm-page-header__tools sm-row-actions">
+        <v-btn v-if="canSubmit" class="experiment-detail-header__submit" data-help-id="training.experiment.submit-job" color="primary" variant="flat" rounded="lg" size="small" prepend-icon="mdi-play-circle-outline"
+          :disabled="loading || failed || !experiment" @click="emit('submit')">{{ t('training_core.experimentDetail.actions.submitJob', '提交训练任务') }}</v-btn>
         <v-btn
           class="experiment-detail-header__icon-btn"
           icon="mdi-refresh"
@@ -87,14 +89,14 @@ const { t } = useTrainingI18n()
         <span>{{ item.label }}</span><v-chip size="small" variant="tonal" :prepend-icon="item.icon" :title="item.fullValue">{{ item.value }}</v-chip>
       </div>
     </div>
-    <v-btn v-if="canSubmit" class="sm-page-header__primary experiment-detail-header__submit" data-help-id="training.experiment.submit-job" color="primary" variant="flat" rounded="lg" size="small" prepend-icon="mdi-play-circle-outline"
-      :disabled="loading || failed || !experiment" @click="emit('submit')">{{ t('training_core.experimentDetail.actions.submitJob', '提交训练任务') }}</v-btn>
+
   </header>
 </template>
 
 <style scoped>
-.experiment-detail-header { margin-bottom: 16px; gap: 8px; }
-.experiment-detail-header :deep(.sm-page-header__row) { align-items: center; }
+.experiment-detail-header { margin-bottom: 16px; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.experiment-detail-header :deep(.sm-page-header__row) { align-items: center; flex-wrap: wrap; }
+.experiment-detail-header :deep(.sm-page-header__tools) { align-items: center; margin-inline-start: auto; flex-wrap: wrap; }
 .experiment-detail-header :deep(.sm-page-header__summary) { margin: 2px 0 0; font-size: 13px; color: rgba(var(--v-theme-on-surface), .68); }
 .experiment-detail-header :deep(.sm-page-header__meta) { gap: 8px 18px; margin-top: 2px; }
 .experiment-detail-header__icon-btn {

@@ -2,9 +2,8 @@
 
 数据来源全部经宿主受控 ``TelemetryPort``，插件不直接访问 TDengine：
 
-- ``st_node_usage``：任务分配节点的整机 CPU / 内存 / swap / loadavg 采样，
-  写入粒度由宿主 ``node_usage.data_save_interval`` 决定（默认 5 分钟）。
-- ``st_node_accelerator``：任务分配节点的加速器利用率 / 显存 / 温度 / 功耗。
+- ``st_node_accelerator``：仅实际分配设备的总利用率 / 显存 / 温度 / 功耗（可能含其它进程）。
+- 不读取整机 CPU / 内存；仅使用任务自身采样。
 - ``st_node_accelerator_process``：按 ``job_id_hint``（容器与 venv 进程注入的
   ``SM_WORKLOAD_ID``）归因到本任务的加速器占用，保留期 7 天。
 - ``st_plugin_metric``（``stream='resource'``）：runner 心跳上报的容器 / 进程级
@@ -53,7 +52,7 @@ TASK_MEMORY_TOTAL_METRIC = 'memory_total_bytes'
 # 归因粒度取值。
 PRECISION_PROCESS = 'process'
 PRECISION_CONTAINER = 'container'
-PRECISION_NODE = 'node'
+PRECISION_ALLOCATED_DEVICE = 'allocated_device'
 PRECISION_NONE = 'none'
 
 # 失败降级段名。
@@ -102,7 +101,7 @@ def resource_series(
         except PermissionError as exc:
             raise IDORError('不是项目成员') from exc
 
-    window_start, window_end = _resolve_time_window(job, start_ts, end_ts)
+    window_start, window_end = _resolve_time_window(job, start_ts, end_ts, data=client)
     safe_interval = _validate_interval(interval)
     interval_ms = _interval_to_ms(safe_interval)
 
@@ -116,39 +115,30 @@ def resource_series(
     task_series: list[dict] = []
     task_precision = PRECISION_NONE
 
-    if assigned_nodes:
-        node_series = _guarded_segment(
-            degraded, SEGMENT_NODE,
-            lambda: _node_series(
-                degraded,
-                actor, assigned_nodes, window_start, window_end,
-                interval_ms, client=client,
-            ),
+    if assigned_nodes and window_start < window_end:
+        task_series, task_precision = _guarded_task_segment(
+            degraded, actor, job_id_text, str(job.project_id), window_start, window_end, interval_ms,
         )
-        process_rows = _guarded_optional(
-            lambda: _query_accelerator_process(
-                degraded,
-                actor, assigned_nodes, window_start, window_end, job_id_text,
-                interval_ms,
-            ),
-        )
-        if process_rows:
-            accelerator_series = process_rows
-            accelerator_precision = PRECISION_PROCESS
-        else:
-            accelerator_series = _guarded_segment(
-                degraded, SEGMENT_ACCELERATOR,
-                lambda: _accelerator_series(
-                    degraded,
-                    actor, assigned_nodes, window_start, window_end, interval_ms,
+        devices = _guarded_segment(degraded, SEGMENT_ACCELERATOR, lambda: _assigned_devices(job, assigned_nodes, client)) or {}
+        if devices:
+            process_rows = _guarded_optional(
+                lambda: _query_accelerator_process(
+                    degraded, actor, devices, window_start, window_end, job_id_text,
+                    interval_ms,
                 ),
             )
-            if accelerator_series:
-                accelerator_precision = PRECISION_NODE
-
-        task_series, task_precision = _guarded_task_segment(
-            degraded, actor, job_id_text, window_start, window_end, interval_ms,
-        )
+            if process_rows:
+                accelerator_series = process_rows
+                accelerator_precision = PRECISION_PROCESS
+            else:
+                accelerator_series = _guarded_segment(
+                    degraded, SEGMENT_ACCELERATOR,
+                    lambda: _accelerator_series(
+                        degraded, actor, devices, window_start, window_end, interval_ms,
+                    ),
+                )
+                if accelerator_series:
+                    accelerator_precision = PRECISION_ALLOCATED_DEVICE
 
     return {
         'job_id': job_id_text,
@@ -159,7 +149,7 @@ def resource_series(
         'accelerator_series': accelerator_series,
         'task_series': task_series,
         'precision': {
-            'node': PRECISION_NODE if node_series else PRECISION_NONE,
+            'node': PRECISION_NONE,
             'accelerator': accelerator_precision,
             'task': task_precision,
         },
@@ -171,27 +161,23 @@ def _resolve_time_window(
     job: object,
     start_ts: Optional[object],
     end_ts: Optional[object],
+    *, data=None,
 ) -> tuple[int, int]:
     """把任务与入参归一为毫秒时间窗，并校验区间合法。"""
-    if start_ts is None:
-        baseline = job.started_at or job.submitted_at
-        window_start = int(baseline.timestamp() * 1000)
-    else:
-        window_start = _coerce_to_ms(start_ts)
-
-    if end_ts is None:
-        finished = job.finished_at
-        window_end = (
-            int(finished.timestamp() * 1000)
-            if finished is not None
-            else int(_utcnow().timestamp() * 1000)
-        )
-    else:
-        window_end = _coerce_to_ms(end_ts)
-
-    if window_end <= window_start:
+    requested_start = _coerce_to_ms(start_ts) if start_ts is not None else None
+    requested_end = _coerce_to_ms(end_ts) if end_ts is not None else None
+    if requested_start is not None and requested_end is not None and requested_end <= requested_start:
         raise ValidationError('end_ts 必须大于 start_ts')
-    return window_start, window_end
+    from .execution_phase import confirmed_run_start
+    started_at = confirmed_run_start(job, data)
+    if started_at is None:
+        return 0, 0
+    actual_start = int(started_at.timestamp() * 1000)
+    actual_end = int((job.finished_at or _utcnow()).timestamp() * 1000)
+    window_start = max(actual_start, requested_start) if requested_start is not None else actual_start
+    window_end = min(actual_end, requested_end) if requested_end is not None else actual_end
+    # Non-overlapping historic ranges and not-yet-started tasks are empty, not errors.
+    return min(window_start, window_end), window_end
 
 
 def _validate_interval(interval: object) -> str:
@@ -275,48 +261,57 @@ def _bucket_rows(
     return buckets
 
 
-def _node_series(
-    degraded: list[str],
-    actor: ActorContext,
-    node_uuids: list[str],
-    start_ts: int,
-    end_ts: int,
-    interval_ms: int,
-    *,
-    client,
-) -> list[dict]:
-    """查询分配节点的整机 CPU / 内存 / loadavg 曲线。
+def _assigned_devices(job, assigned_nodes: list[str], client) -> dict[tuple[str, str], str]:
+    """Resolve only current task allocation identities; never infer all devices on a node."""
+    from ..scheduler.repositories import SchedulerDataRepository
 
-    ``memory_total`` 取自宿主节点端口；缺失时返回 ``None``，前端退化为只画
-    绝对值曲线而不是伪造百分比。
-    """
-    rows = _telemetry_rows(
-        degraded, SEGMENT_NODE,
-        actor,
-        'st_node_usage',
-        (TelemetryFilter('node_uuid', 'in', tuple(node_uuids)),),
-        start_ts,
-        end_ts,
-    )
-    buckets = _bucket_rows(rows, start_ts, end_ts, interval_ms)
-    points: list[dict] = []
-    for bucket_ts in sorted(buckets):
-        items = buckets[bucket_ts]
-        memory_used = _average_field(items, 'memory_used')
-        points.append({
-            'timestamp': _ms_to_datetime(bucket_ts),
-            'ts': bucket_ts,
-            'cpu_usage': _average_field(items, 'cpu_usage'),
-            'memory_used': memory_used,
-            # 节点端口契约不提供内存总量，因此不换算百分比，由前端按字节展示。
-            'memory_total': None,
-            'memory_usage': None,
-            'swap_used': _average_field(items, 'swap_used'),
-            'loadavg_1m': _average_field(items, 'loadavg_1m'),
-            'loadavg_5m': _average_field(items, 'loadavg_5m'),
-            'loadavg_15m': _average_field(items, 'loadavg_15m'),
-        })
-    return points
+    request = getattr(job, 'gpu_request_json', {}) or {}
+    if request.get('kind') == 'cpu' or request.get('vendor') == 'cpu':
+        return {}
+    ids = set(getattr(job, 'assigned_gpu_alloc_ids', ()) or ())
+    if not ids:
+        return {}
+    repository = SchedulerDataRepository(client)
+    result = {}
+    for allocation in repository.list_job_gpu_allocations(str(job.id)):
+        if allocation.id not in ids or str(allocation.job_id) != str(job.id):
+            continue
+        device = repository.get_gpu_device(allocation.gpu_device_id)
+        if device is None or device.node_uuid not in assigned_nodes:
+            continue
+        accelerator_id = str(device.accelerator_id or '').strip()
+        if accelerator_id:
+            result[(device.node_uuid, accelerator_id)] = str(device.model or '')
+    return result
+
+
+def _device_rows(degraded, actor, table, devices, start_ts, end_ts, *, job_id=None):
+    """Filter each exact node/device set at the host port and again after decoding."""
+    from collections import defaultdict
+    by_node = defaultdict(list)
+    for node, accelerator_id in devices:
+        by_node[node].append(accelerator_id)
+    result = []
+    for node, accelerator_ids in by_node.items():
+        filters = [TelemetryFilter('node_uuid', 'eq', node),
+                   TelemetryFilter('accelerator_id', 'in', tuple(accelerator_ids))]
+        if job_id is not None:
+            filters.append(TelemetryFilter('job_id_hint', 'eq', job_id))
+        permitted = set(accelerator_ids)
+        for row in _telemetry_rows(degraded, SEGMENT_ACCELERATOR, actor, table, tuple(filters), start_ts, end_ts):
+            if row.get('node_uuid') != node or row.get('accelerator_id') not in permitted:
+                continue
+            if job_id is not None and row.get('job_id_hint') != job_id:
+                continue
+            result.append(row)
+    return result
+
+
+def _device_series_key(row, devices):
+    node = str(row['node_uuid'])
+    accelerator_id = str(row['accelerator_id'])
+    # Legacy device ids such as gpu-0 are only unique within one node.
+    return f'{node}/{accelerator_id}' if sum(key[1] == accelerator_id for key in devices) > 1 else accelerator_id
 
 
 def _ratio_percent(used, total):
@@ -332,24 +327,17 @@ def _ratio_percent(used, total):
 def _accelerator_series(
     degraded: list[str],
     actor: ActorContext,
-    node_uuids: list[str],
+    devices: dict[tuple[str, str], str],
     start_ts: int,
     end_ts: int,
     interval_ms: int,
 ) -> list[dict]:
     """查询分配节点的整机加速器曲线，按设备分别成组。"""
-    rows = _telemetry_rows(
-        degraded, SEGMENT_ACCELERATOR,
-        actor,
-        'st_node_accelerator',
-        (TelemetryFilter('node_uuid', 'in', tuple(node_uuids)),),
-        start_ts,
-        end_ts,
-    )
+    rows = _device_rows(degraded, actor, 'st_node_accelerator', devices, start_ts, end_ts)
     grouped: dict[str, dict[int, list[dict]]] = {}
     labels: dict[str, str] = {}
     for row in rows:
-        accelerator_id = str(row.get('accelerator_id') or '').strip()
+        accelerator_id = _device_series_key(row, devices)
         if not accelerator_id:
             continue
         labels.setdefault(accelerator_id, _accelerator_label(row, accelerator_id))
@@ -390,7 +378,7 @@ def _accelerator_label(row: dict, accelerator_id: str) -> str:
 def _query_accelerator_process(
     degraded: list[str],
     actor: ActorContext,
-    node_uuids: list[str],
+    devices: dict[tuple[str, str], str],
     start_ts: int,
     end_ts: int,
     job_id: str,
@@ -399,19 +387,14 @@ def _query_accelerator_process(
     """按 ``job_id_hint`` 读取归因到本任务的加速器进程采样。
 
     该表保留期由宿主设为 7 天，超出窗口或节点未启用采样时返回空列表，
-    调用方回落到整机曲线。
+    调用方仅回落到实际已分配设备的曲线。
     """
-    filters = (
-        TelemetryFilter('node_uuid', 'in', tuple(node_uuids)),
-        TelemetryFilter('job_id_hint', 'eq', job_id),
-    )
-    rows = _telemetry_rows(
-        degraded, SEGMENT_ACCELERATOR,
-        actor, 'st_node_accelerator_process', filters, start_ts, end_ts,
-    )
+    rows = _device_rows(degraded, actor, 'st_node_accelerator_process', devices, start_ts, end_ts, job_id=job_id)
+    labels: dict[str, str] = {}
     grouped: dict[str, dict[int, list[dict]]] = {}
     for row in rows:
-        accelerator_id = str(row.get('accelerator_id') or '').strip()
+        accelerator_id = _device_series_key(row, devices)
+        labels[accelerator_id] = devices[(row['node_uuid'], row['accelerator_id'])] or accelerator_id
         if not accelerator_id:
             continue
         ts = _coerce_row_ts_to_ms(row.get('ts'))
@@ -426,17 +409,28 @@ def _query_accelerator_process(
             items = grouped[accelerator_id][bucket_ts]
             points.append({
                 'accelerator_id': accelerator_id,
-                'label': accelerator_id,
+                'label': labels[accelerator_id],
                 'timestamp': _ms_to_datetime(bucket_ts),
                 'ts': bucket_ts,
-                'gpu_util': _average_field(items, 'sm_util_pct'),
-                'memory_used': _average_field(items, 'gpu_mem_used_bytes'),
+                'gpu_util': _process_sample_average(items, 'sm_util_pct', cap=100),
+                'memory_used': _process_sample_average(items, 'gpu_mem_used_bytes'),
                 'memory_total': None,
                 'memory_usage': None,
                 'temperature': None,
                 'power_usage': None,
             })
     return points
+
+
+def _process_sample_average(items, field: str, *, cap=None):
+    samples = {}
+    for row in items:
+        value = _average_field([row], field)
+        if value is None:
+            continue
+        timestamp = _coerce_row_ts_to_ms(row.get('ts'))
+        samples[timestamp] = samples.get(timestamp, 0.0) + value
+    return _mean_values([min(value, cap) if cap is not None else value for value in samples.values()])
 
 
 def _guarded_segment(degraded: list[str], name: str, loader) -> list[dict]:
@@ -455,7 +449,7 @@ def _guarded_optional(loader):
     try:
         return loader()
     except Exception as exc:
-        Log.debug(f'可选资源曲线段不可用，回落整机数据: {exc}')
+        Log.debug(f'可选资源曲线段不可用，可能回落到已分配设备总量: {exc}')
         return []
 
 
@@ -463,6 +457,7 @@ def _guarded_task_segment(
     degraded: list[str],
     actor: ActorContext,
     job_id: str,
+    project_id: str,
     start_ts: int,
     end_ts: int,
     interval_ms: int,
@@ -471,7 +466,7 @@ def _guarded_task_segment(
     try:
         points, sources = _task_series(
             degraded,
-            actor, job_id, start_ts, end_ts, interval_ms,
+            actor, job_id, project_id, start_ts, end_ts, interval_ms,
         )
     except Exception as exc:
         Log.warning(f'资源曲线段 {SEGMENT_TASK} 查询失败，返回空序列: {exc}')
@@ -488,6 +483,7 @@ def _task_series(
     degraded: list[str],
     actor: ActorContext,
     job_id: str,
+    project_id: str,
     start_ts: int,
     end_ts: int,
     interval_ms: int,
@@ -504,6 +500,7 @@ def _task_series(
         (
             TelemetryFilter('stream', 'eq', RESOURCE_STREAM),
             TelemetryFilter('entity_id', 'eq', job_id),
+            TelemetryFilter('project_id', 'eq', project_id),
         ),
         start_ts,
         end_ts,
@@ -524,8 +521,9 @@ def _task_series(
         if ts < start_ts or ts > end_ts:
             continue
         source = str(row.get('source') or '').strip()
-        if source:
-            sources.add(source)
+        if source not in {'docker', 'venv'} or row.get('entity_id') != job_id or row.get('stream') != RESOURCE_STREAM or row.get('project_id') != project_id:
+            continue
+        sources.add(source)
         bucket = start_ts + ((ts - start_ts) // interval_ms) * interval_ms
         buckets.setdefault(bucket, {}).setdefault(metric_name, []).append(numeric_value)
 

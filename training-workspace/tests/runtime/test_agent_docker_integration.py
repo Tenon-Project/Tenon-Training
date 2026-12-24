@@ -518,11 +518,18 @@ async def test_real_docker_failure_restart_process_group_and_orphan_reconcile(tm
         resumed = await restarted_manager.start(healthy_start_command)
         assert resumed.reused is True
         assert resumed.container_id == started.container_id
-        await restarted_manager.stop(
-            parse_runtime_stop_command(
-                workspace_stop_payload(healthy_start)
-            )
-        )
+        # The Nginx test image has no editor extension, so only an explicitly
+        # forced teardown can certify container removal (not a safe save).
+        from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
+
+        stop_request = workspace_stop_payload(healthy_start)
+        with pytest.raises(RuntimeStopSaveBlocked):
+            await restarted_manager.stop(parse_runtime_stop_command(stop_request))
+        forced = await restarted_manager.stop(parse_runtime_stop_command({
+            **stop_request, "reason": "admin_forced",
+            "idempotency_key": f"docker-forced-stop-{healthy_workspace}",
+        }))
+        assert forced.forced_with_unsaved_risk
         await adapter.assert_absent(healthy_workspace, 7)
         assert docker(executable, "inspect", started.container_id, check=False).returncode != 0
 

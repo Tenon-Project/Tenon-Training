@@ -151,13 +151,13 @@ def clone_job(
     )
 
 
-def cancel_job(actor: ActorContext, job_id: str) -> TrainingJobDTO:
+def cancel_job(actor: ActorContext, job_id: str, *, transaction=None) -> TrainingJobDTO:
     cancellation_service_v3(_plugin(), publish=_publish_urgent_outbox_event).cancel(
-        actor, str(job_id), now=system_now(),
+        actor, str(job_id), now=system_now(), transaction=transaction,
     )
     from .job_query import get_job
 
-    return get_job(actor, str(job_id))
+    return get_job(actor, str(job_id), data=transaction)
 
 
 __all__ = (

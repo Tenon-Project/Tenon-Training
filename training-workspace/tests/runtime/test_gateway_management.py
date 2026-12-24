@@ -924,7 +924,8 @@ async def test_stop_notice_rejects_stale_route_binding_without_dispatch(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_stop_failure_keeps_route_available_for_save_retry(tmp_path):
+@pytest.mark.parametrize("blocked", (False, True))
+async def test_stop_failure_keeps_route_available_for_save_retry(tmp_path, blocked):
     from workspace_runtime_contracts import parse_runtime_start_command
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -949,6 +950,11 @@ async def test_stop_failure_keeps_route_available_for_save_retry(tmp_path):
     ).encode()
     path = "/_internal/runtime/stop"
     resolver = Resolver(database=database, fail_stop=True)
+    if blocked:
+        from workspace_runtime_gateway.upstreams import RuntimeStopSaveBlocked
+        async def reject_save(**kwargs):
+            raise RuntimeStopSaveBlocked("Workspace still has unsaved documents")
+        resolver.stop_runtime = reject_save
 
     async with running_app(app(database, resolver)) as url, aiohttp.ClientSession() as client:
         response = await client.post(
@@ -962,7 +968,10 @@ async def test_stop_failure_keeps_route_available_for_save_retry(tmp_path):
             ),
         )
 
-    assert response.status == 503
+        assert response.status == (409 if blocked else 503)
+        assert await response.json() == {
+            "code": "runtime_stop_save_blocked" if blocked else "runtime_stop_failed"
+        }
     current = GatewayRouteRegistry(database).current_route(start.spec.workspace_id)
     assert current is not None
     assert current.route_id == route["route_id"]

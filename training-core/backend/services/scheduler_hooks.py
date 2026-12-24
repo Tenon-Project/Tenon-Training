@@ -154,6 +154,18 @@ def on_runner_state_changed(*args, **kwargs):
     return {'observed': True}
 
 
+def on_verified_runner_cleanup(event: object) -> dict[str, bool]:
+    """Only a host-attested runner event proves environment reclamation."""
+    if type(event) is not PluginEvent or event.name not in {'runner.cleanup.completed', 'runner.cleanup.failed'} or type(event.data) is not dict:
+        return {'observed': False}
+    payload = event.data
+    source = event.source_plugin
+    if source not in {'training-runner-docker', 'training-runner-venv'} or payload.get('source_plugin') != source or payload.get('runner_kind') != source.removeprefix('training-runner-'):
+        return {'observed': False}
+    _record_observation(event.name + '.verified', {**payload, 'verified_source_plugin': source})
+    return {'observed': True}
+
+
 def on_runner_cleanup_completed(*args: object, **kwargs: object) -> dict[str, bool]:
     """记录 Runner 清理成功事件，供时间线和故障诊断物化使用。"""
     _record_observation('runner.cleanup.completed', kwargs or (args[0] if args else {}))

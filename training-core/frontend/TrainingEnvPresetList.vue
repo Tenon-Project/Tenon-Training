@@ -164,9 +164,9 @@
 
     <div v-if="hasResults || loading" class="training-envpresets__workspace">
       <section class="training-envpresets__main-surface">
-        <v-card variant="outlined" class="training-envpresets__list-card">
+        <v-card variant="outlined" class="training-envpresets__list-card sm-list-table--page-frame">
           <v-progress-linear v-if="loading" indeterminate height="2" color="primary" />
-          <div class="training-envpresets__table-list">
+          <div class="training-envpresets__table-list sm-page-table__body">
             <v-table density="compact" class="training-envpresets__table sm-list-table" :style="{ '--preset-actions-width': `${56 + (canDelete ? 48 : 0) + (canWrite ? 48 : 0)}px` }">
               <thead>
                 <tr>
@@ -237,7 +237,7 @@
             </v-table>
           </div>
 
-          <div class="training-envpresets__mobile-list">
+          <div class="training-envpresets__mobile-list sm-page-table__body">
             <article
               v-for="item in presets"
               :key="item.id"
@@ -331,6 +331,7 @@
       v-model="detailOpen"
       location="right"
       temporary
+      :scrim="false"
       disable-route-watcher
       width="432"
       class="training-envpresets__detail-drawer"

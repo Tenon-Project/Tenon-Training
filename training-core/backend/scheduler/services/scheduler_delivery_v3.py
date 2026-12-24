@@ -195,6 +195,7 @@ def _schedule_compensated_retry(
     job_id: str,
     exc: BaseException,
     deliver_core: Callable[[str, dict[str, object]], object],
+    *, ledger_handle: str | None = None, error_type_override: str | None = None,
 ) -> bool:
     """按次数上限决定补偿失败是否还能安全重试。
 
@@ -204,7 +205,7 @@ def _schedule_compensated_retry(
     Returns:
         是否已成功安排重试，或已可靠地将任务收敛为失败终态。
     """
-    error_type = _compensated_dispatch_type(exc)
+    error_type = error_type_override or _compensated_dispatch_type(exc)
     permanent = _PERMANENT_LAUNCH_FAILURES.get(error_type)
     try:
         def _reset_job_execution(active_transaction: DataTransaction) -> None:
@@ -223,12 +224,14 @@ def _schedule_compensated_retry(
                 "assigned_gpu_alloc_ids": (),
                 "transaction": active_transaction,
             })
+            if ledger_handle is not None:repository.complete_dispatch_compensation_in_transaction(active_transaction,ledger_handle)
 
         outcome = repository.retry_compensated_queue_entry(
             job_id=job_id,
             error_message=f"{type(exc).__name__}: {exc}",
             retry_limit=1 if permanent else _COMPENSATED_RETRY_LIMIT,
             sync_job=_reset_job_execution,
+            **({"ledger_handle":ledger_handle} if ledger_handle is not None else {}),
         )
     except Exception as retry_exc:
         Log.error(
@@ -266,6 +269,7 @@ def _schedule_compensated_retry(
                 job_id=job_id,
                 last_error=failure_reason[:1_000],
             )
+            if ledger_handle is not None:repository.finalize_terminal_dispatch_compensation(ledger_handle)
         except Exception as terminal_exc:
             Log.error(
                 "[training-scheduler] 派发补偿重试耗尽后终态记账失败 "
@@ -279,6 +283,9 @@ def _schedule_compensated_retry(
         )
         return True
     elif outcome.get("already_terminal"):
+        if ledger_handle is not None:
+            try:repository.finalize_terminal_dispatch_compensation(ledger_handle)
+            except Exception:return False
         return True
     else:
         Log.error(
@@ -1019,6 +1026,7 @@ def deliver_prepared_single_entries(
     build_envelope: Callable[[SingleEntryDispatchIntent], RunnerDispatchEnvelope],
     deliver_core: Callable[[str, dict[str, object]], object],
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
+    durable_dispatch: bool = False,
 ) -> SchedulerDeliveryBatch:
     """按 Core ensure、Runner、Core commit、Queue ACK 顺序协调派发。"""
 
@@ -1167,6 +1175,26 @@ def deliver_prepared_single_entries(
             ))
             continue
         try:
+            if runner_intent.runner_kind == "venv":
+                repository.record_venv_dispatch_identity(
+                    entry_id=runner_intent.entry_id, job_id=runner_intent.job_id,
+                    project_id=runner_intent.project_id, dispatch_id=current_envelope.dispatch_id,
+                    node_uuid=runner_intent.node_uuid, queue_entry_version=runner_intent.entry_version,
+                )
+        except Exception as exc:
+            _log_delivery_exception(phase="cancel_dispatch_fence", job_id=prepared.job_id, exc=exc)
+            results.append(SchedulerDeliveryItem(prepared.entry_id, prepared.job_id, prepared.status,
+                                                 "in_progress", None, None))
+            continue
+        try:
+            if durable_dispatch and not repository.begin_dispatch_ledger(runner_intent,ensure_request):
+                results.append(SchedulerDeliveryItem(prepared.entry_id,prepared.job_id,prepared.status,'in_progress',None,None))
+                continue
+        except Exception as exc:
+            _log_delivery_exception(phase='dispatch_ledger',job_id=prepared.job_id,exc=exc)
+            results.append(SchedulerDeliveryItem(prepared.entry_id,prepared.job_id,prepared.status,'in_progress',None,None))
+            continue
+        try:
             runner_result = deliver_runner(
                 runner_intent.runner_plugin_id,
                 _RUNNER_DISPATCH_API,
@@ -1192,12 +1220,12 @@ def deliver_prepared_single_entries(
             # allocating（实测 4 个失败任务泄漏了 4 张卡）。
             # 释放失败时不能继续按可重试处理：预留会挂在非终态任务上，而泄漏
             # 回收只扫终态任务，重试只会把同一张卡越占越久。
-            status = (
-                "compensated"
-                if _release_compensated_reservation(repository, prepared.job_id)
-                and _schedule_compensated_retry(repository, prepared.job_id, exc, deliver_core)
-                else "uncertain"
-            )
+            if durable_dispatch:
+                handle=f'dispatch-{current_envelope.dispatch_id}'
+                repository.begin_dispatch_compensation(handle,_compensated_dispatch_type(exc))
+                status='compensated' if _schedule_compensated_retry(repository,prepared.job_id,exc,deliver_core,ledger_handle=handle) else 'uncertain'
+            else:
+                status=('compensated' if _release_compensated_reservation(repository,prepared.job_id) and _schedule_compensated_retry(repository,prepared.job_id,exc,deliver_core) else 'uncertain')
         except RunnerDispatchUncertainError as exc:
             _log_delivery_exception(
                 phase="runner_uncertain",
@@ -1219,12 +1247,12 @@ def deliver_prepared_single_entries(
                 # Claimed dispatch is still preparing; poll the same dispatch identity.
                 status = "in_progress"
             elif _compensated_dispatch_type(exc):
-                status = (
-                    "compensated"
-                    if _release_compensated_reservation(repository, prepared.job_id)
-                    and _schedule_compensated_retry(repository, prepared.job_id, exc, deliver_core)
-                    else "uncertain"
-                )
+                if durable_dispatch:
+                    handle=f'dispatch-{current_envelope.dispatch_id}'
+                    repository.begin_dispatch_compensation(handle,_compensated_dispatch_type(exc))
+                    status='compensated' if _schedule_compensated_retry(repository,prepared.job_id,exc,deliver_core,ledger_handle=handle) else 'uncertain'
+                else:
+                    status=('compensated' if _release_compensated_reservation(repository,prepared.job_id) and _schedule_compensated_retry(repository,prepared.job_id,exc,deliver_core) else 'uncertain')
             else:
                 status = "uncertain"
         else:
@@ -1249,10 +1277,14 @@ def deliver_prepared_single_entries(
                     intent=commit_intent,
                     envelope=current_envelope,
                 )
-                commit_callback_request = _core_request(
-                    intent=commit_intent,
-                    envelope=current_envelope,
-                )
+                try:
+                    if durable_dispatch:
+                        commit_request=repository.rebase_dispatch_commit(commit_request)
+                    commit_callback_request = {**commit_request,'allocation_ids':list(commit_request['allocation_ids'])}
+                except Exception as exc:
+                    _log_delivery_exception(phase='dispatch_version_proof',job_id=prepared.job_id,exc=exc)
+                    results.append(SchedulerDeliveryItem(prepared.entry_id,prepared.job_id,prepared.status,'core_commit_retryable',committed_receipt,None))
+                    continue
                 try:
                     commit_result = deliver_core(
                         _CORE_COMMIT_API,
@@ -1313,6 +1345,8 @@ def deliver_prepared_single_entries(
                         None,
                     ))
                     continue
+                if durable_dispatch:
+                    repository.finish_dispatch_ledger(f'dispatch-{current_envelope.dispatch_id}','done')
                 status = (
                     "ack_replayed"
                     if acknowledgement.replayed

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from src.plugin_sdk.hooks import audit_action, event, plugin_api, scheduler_job
+from src.plugin_sdk.hooks import audit_action, event, node_action, plugin_api, scheduler_job
 from src.plugin_sdk.runtime import (
     get_actor_user_id,
     get_caller_plugin_id,
@@ -16,6 +16,42 @@ from src.plugin_sdk.runtime import (
 def _plugin():
     return get_plugin("training-runner-docker")
 
+
+@node_action(name="output_frame", needs_signature=True, direction="node_to_panel",
+             protocol_version=8, channel="command")
+def on_node_output_frame(payload):
+    from src.plugin_sdk.runtime import get_node_action_origin
+    from .event_handlers import _restore_secret_redactions, _LOG_REDACTORS
+    from .services import state_cache
+    from .services.reliable_log_ingress import on_output_frame
+    plugin = _plugin()
+    origin=get_node_action_origin()
+    def load_execution(handle):
+        execution=state_cache.load_exec_state(handle)
+        if execution is not None:
+            return execution
+        # Ingress has already validated signed origin and frame identity before
+        # this callback; recover only the exact durable Core scope.
+        if (not isinstance(origin,tuple) or len(origin)!=2
+                or origin[1]!="plugin:training-runner-docker:output_frame"):
+            return None
+        scope=plugin.call_plugin_api("training-core","training.logs.output_scope",
+            payload["job_id"],exec_handle_id=handle,node_uuid=origin[0])
+        if (not isinstance(scope,dict) or scope.get("job_id")!=payload["job_id"]
+                or scope.get("exec_handle_id")!=handle or scope.get("node_uuid")!=origin[0]
+                or scope.get("runner_kind")!="docker" or type(scope.get("owner_user_id")) is not int
+                or scope["owner_user_id"]<=0 or type(scope.get("history_only")) is not bool
+                or scope["history_only"] and (type(scope.get("terminal_final_sequence")) is not int
+                    or scope["terminal_final_sequence"] < -1)):
+            return None
+        return {"job_id":scope["job_id"],"node_uuid":scope["node_uuid"],"handle_id":handle,
+                "actor_context":{"user_id":scope["owner_user_id"],"is_superuser":False}}
+    def load_redactor(handle):
+        if _restore_secret_redactions(plugin, handle):
+            return _LOG_REDACTORS.get(handle)
+        return None
+    return on_output_frame(plugin, payload, origin=origin,
+                           load_execution=load_execution, load_redactor=load_redactor)
 
 @event("training.scheduler.job.dispatched")
 def on_scheduler_job_dispatched(event_payload):
@@ -70,6 +106,17 @@ def dispatch_runner_v3(payload: object) -> dict[str, str]:
         invocation_actor_user_id=get_actor_user_id(default=None),
     ).to_payload()
 
+
+
+@plugin_api(
+    name="training.runner.dispatch.reconcile.v3",
+    description="仅核验已存在的单节点 Docker 执行并恢复原 V3 回执，绝不启动或重放执行",
+)
+def reconcile_runner_v3(payload: object) -> dict[str,str]:
+    from .services.dispatch_v3 import dispatch_runner_envelope_v3
+    return dispatch_runner_envelope_v3(_plugin(),payload,
+        trusted_caller_plugin_id=get_caller_plugin_id(), invocation_actor_user_id=get_actor_user_id(default=None),
+        reconcile_only=True).to_payload()
 
 @plugin_api(name="training.runner.gang.network.prepare")
 def prepare_gang_network(payload):

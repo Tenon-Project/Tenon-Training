@@ -10,6 +10,8 @@ from src.plugin_sdk.runtime import get_plugin
 from ..dtos import ActorContext, RuntimePoolPolicy
 from ..exceptions import (
     TrainingWorkspaceError,
+    WorkspaceStorageQuotaExceeded,
+    WorkspaceRuntimeStartUnavailable,
     WorkspaceForbidden,
     WorkspaceProtocolError,
     WorkspaceValidationError,
@@ -111,7 +113,9 @@ def success(data, *, status: int = 200) -> JsonResponse:
 
 def failure(error: TrainingWorkspaceError) -> JsonResponse:
     return JsonResponse(
-        {"status": 0, "code": error.code, "message": error.message},
+        {"status": 0, "code": error.code, "message": error.message,
+         **({"details": error.details, "retryable": False}
+            if isinstance(error, (WorkspaceStorageQuotaExceeded, WorkspaceRuntimeStartUnavailable)) else {})},
         status=error.http_status,
         safe=False,
     )
@@ -205,6 +209,7 @@ def storage_accounting_service() -> WorkspaceStorageAccountingService:
 def access_service() -> WorkspaceAccessService:
     from ..services.code_access import require_code_access
     from ..services.editor_repository import resolve_editor_repository
+    from ..services.stop_intent import WorkspaceStopIntentService
     plugin = plugin_service()
     data = plugin.ctx.data
     storage_accounting = storage_accounting_service()
@@ -248,6 +253,10 @@ def access_service() -> WorkspaceAccessService:
         resolve_editor_repository=lambda project, user, repository: resolve_editor_repository(plugin, project, user, repository),
         list_runtime_pools=_list_runtime_pools,
         resolve_runtime_placement=workspace_runtime_host(plugin).resolve_runtime_placement,
+        stop_intents=WorkspaceStopIntentService(WorkspaceLifecycleRepository(data),
+            cache=plugin.ctx.cache.namespace('stop_intents'),
+            resolve_lease=workspace_runtime_host(plugin).resolve_runtime_lease,
+            resolve_usage_lease=workspace_runtime_host(plugin).resolve_runtime_usage_lease),
         resolve_project_web_entry=lambda _actor, project_id: (
             plugin.host_call_scm_provider(
                 "project.web_entry",

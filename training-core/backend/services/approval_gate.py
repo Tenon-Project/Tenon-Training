@@ -33,7 +33,12 @@ _KIND_BY_OPERATION = {
     'training.delete.dataset_tag': 'dataset_delete',
     'training.delete.dataset_branch': 'dataset_delete',
     'training.delete.project': 'project_delete',
+    'training.delete.project_assets': 'project_delete',
+    'training.delete.project_assets_workspaces': 'project_delete',
+    'training.delete.project_assets_repositories': 'project_delete',
+    'training.delete.project_assets_resume': 'project_delete',
     'training.delete.experiment': 'experiment_delete',
+    'training.delete.job': 'job_delete',
     'training.transfer_budget_source': 'project_budget_transfer',
     'training.runner.cleanup.replay': 'runner_cleanup_replay',
     'training.hpo.study.start': 'hpo_study_start',
@@ -141,7 +146,8 @@ def request_approval(
     approval_id = str(raw.approval_id or '')
     status = (
         STATUS_EXPIRED
-        if raw.source_status in {'expired', 'cancelled'} and operation.startswith('training.delete.')
+        if (raw.source_status in {'expired', 'cancelled'} and operation.startswith('training.delete.'))
+        or (operation in {'training.delete.project_assets', 'training.delete.project_assets_workspaces', 'training.delete.project_assets_repositories', 'training.delete.project_assets_resume'} and raw.source_status in {'failed', 'errored'})
         else _normalize_status(raw.status)
     )
 

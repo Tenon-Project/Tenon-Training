@@ -24,9 +24,22 @@
   const classify=s=>['completed','succeeded'].includes(s)?'good':['failed','cancelled','canceled','stopped','preempted'].includes(s)?'bad':['running','starting','allocating','dispatching','scheduled'].includes(s)?'running':'waiting';
   const active=s=>!['completed','succeeded','failed','cancelled','canceled','stopped','preempted'].includes(s);
   const badge=s=>el('span','badge '+classify(s),labelState(s));
-  const errText=e=>e?.message==='busy'?t('已有操作正在处理，请稍后重试。','An operation is already in progress. Try again shortly.'):e?.message==='invalid_request'?t('输入无效，请检查后重试。','Invalid input. Please review and retry.'):t('暂时无法连接训练服务，权限或会话可能已失效。','Training service is unavailable. Permissions or the workspace session may have expired.');
+  const errText=e=>{
+    switch(e?.message){
+      case 'busy':return t('已有操作正在处理，请稍后重试。','An operation is already in progress. Try again shortly.');
+      case 'invalid_request':return t('输入无效，请检查后重试。','Invalid input. Please review and retry.');
+      case 'rate_limited':return t('请求过于频繁，请约一分钟后重试。','Too many requests. Try again in about a minute.');
+      case 'session_stale':return t('工作区会话已变化，请重新打开训练控制台。','The workspace session has changed. Reopen the training console.');
+      default:return t('暂时无法连接训练服务，请稍后重试。','Training service is unavailable. Try again shortly.');
+    }
+  };
   function notice(n,txt,retry,error=false){const box=el('div','notice'+(error?' error':''));box.setAttribute('role',error?'alert':'status');box.append(el('div','',txt));if(retry)box.append(button(t('重试','Retry'),retry,'secondary'));n.replaceChildren(box);}
-  const read=(kind,page=1,id)=>rpc('read',{kind,page,...(id?{id}:{})});
+  const reads=new Map();
+  function read(kind,page=1,id){
+    const key=JSON.stringify([kind,page,id||null]);
+    if(!reads.has(key))reads.set(key,rpc('read',{kind,page,...(id?{id}:{})}).finally(()=>reads.delete(key)));
+    return reads.get(key);
+  }
   function cleanup(){life++;clearTimeout(logTimer);clearTimeout(statusTimer);logTimer=statusTimer=0;}
   function navigate(view){cleanup();state.view=view;state.job=null;persist();view==='submit'?formPage():jobsPage();}
   function header(view){const wrap=el('div','wrap'), mast=el('header','mast'), left=el('div');
@@ -39,7 +52,7 @@
     button(t('+ 新建训练','+ New training'),()=>rpc('openConsole',{view:'submit'}).catch(()=>{}),'sidebar-main'),
     button(t('训练任务与日志','Jobs & live logs'),()=>rpc('openConsole',{view:'jobs'}).catch(()=>{}),'secondary'),el('hr'));
     const head=el('div','recent-head'), list=el('div');head.append(el('h3','',t('最近项目任务','Recent project jobs')),button('↻',load,'link',{'aria-label':t('刷新','Refresh')}));n.append(head,list);
-    const foot=el('div','footer');foot.append(button(t('工作区控制中心 ↗','Workspace controls ↗'),()=>rpc('openDashboard').catch(()=>{}),'link'));n.append(foot);app.replaceChildren(n);
+    app.replaceChildren(n);
     async function load(){notice(list,t('正在加载任务…','Loading jobs…'));try{const data=await read('project_jobs');list.replaceChildren();
       for(const item of data.items.slice(0,5)){const row=el('div','job-small');row.append(button(item.label,()=>rpc('openConsole',{view:'jobs',jobId:item.id}).catch(()=>{}),'job-name'),badge(item.state));list.append(row);}
       if(!data.items.length)list.append(placeholder(t('暂无训练','No jobs'),t('提交第一个训练任务，即可在这里查看。','Submit your first training job to see it here.')));
@@ -96,7 +109,7 @@
         log.scrollTop=follow?log.scrollHeight:priorScroll;
       status.className='badge '+classify(d.state);status.textContent=labelState(d.state);stat.textContent=t('最近更新：','Updated: ')+new Date().toLocaleTimeString()+t(' · 每路最多显示最近 16,000 个字符',' · Showing the latest 16,000 characters per stream');
       if(d.terminal&&errors.terminal){paused=true;stat.textContent+=' · '+t('任务已结束','Job finished');void loadDetail();return;}delay=changed?3000:Math.min(30000,delay*2);
-    }catch(e){if(epoch===life){stat.textContent=errText(e)+t(' 自动重试中。',' Retrying automatically.');delay=Math.min(30000,delay*2);}}
+    }catch(e){if(epoch===life){stat.textContent=errText(e)+t(' 自动重试中。',' Retrying automatically.');delay=e?.message==='rate_limited'?60000:Math.min(30000,delay*2);if(e?.message==='session_stale'){paused=true;stat.textContent=errText(e);}}}
     finally{inflight=false;if(epoch===life&&!paused)schedule(delay);}}
     document.addEventListener('visibilitychange',()=>{if(epoch===life&&!document.hidden&&!paused)schedule(0);},{once:true});void loadDetail();void poll(true);
   }
@@ -296,7 +309,7 @@
           if(free)vendor.value=free.vendor;
         }
         ready=true;renderCapacity();
-      }catch{availability.textContent=t('资源加载失败，请重试','Could not load resources. Try again.');}
+      }catch(e){if(epoch===life)availability.textContent=errText(e);}
       finally{reload.disabled=false;}
     }
 

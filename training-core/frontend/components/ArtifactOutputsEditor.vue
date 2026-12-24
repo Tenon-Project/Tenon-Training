@@ -5,20 +5,34 @@
       {{ t('training_core.artifactDelivery.outputRoot') }}
     </p>
     <v-row v-for="(item, index) in modelValue" :key="index" dense align="start">
-      <v-col cols="12" sm="4">
+      <v-col cols="12" sm="3">
         <v-text-field :model-value="item.name" :label="t('training_core.artifactDelivery.name')"
           :name="`output-name-${index}`" maxlength="64" :readonly="readonly" required hide-details="auto"
           density="compact" variant="outlined" @update:model-value="update(index, { name: String($event || '') })" />
       </v-col>
-      <v-col cols="12" sm="4">
-        <v-text-field :model-value="item.path" :label="t('training_core.artifactDelivery.path')"
+      <v-col cols="12" sm="3">
+        <v-select :model-value="item.mode || 'file'" :items="modeOptions" :label="t('training_core.artifactDelivery.mode')"
+          :readonly="readonly" density="compact" variant="outlined" hide-details @update:model-value="setMode(index, $event)" />
+      </v-col>
+      <v-col cols="12" sm="3">
+        <v-text-field :model-value="item.path" :label="t(item.mode && item.mode !== 'file' ? 'training_core.artifactDelivery.directoryPath' : 'training_core.artifactDelivery.path')"
           :name="`output-path-${index}`" maxlength="500" :readonly="readonly" required hide-details="auto"
           density="compact" variant="outlined" @update:model-value="update(index, { path: String($event || '') })" />
       </v-col>
-      <v-col cols="8" sm="3">
+      <v-col cols="8" sm="2">
         <v-select :model-value="item.type" :items="typeOptions" :label="t('training_core.artifactDelivery.type')"
-          :readonly="readonly" density="compact" variant="outlined" hide-details
+          :readonly="readonly || item.mode === 'directory'" density="compact" variant="outlined" hide-details
           @update:model-value="update(index, { type: $event })" />
+      </v-col>
+      <v-col v-if="item.mode === 'files'" cols="12" sm="3">
+        <v-select :model-value="item.pattern_kind || 'glob'" :items="filterOptions" :label="t('training_core.artifactDelivery.filterKind')"
+          :readonly="readonly" density="compact" variant="outlined" hide-details @update:model-value="update(index, { pattern_kind: $event })" />
+      </v-col>
+      <v-col v-if="item.mode === 'directory' || item.mode === 'files'" cols="12" sm="9">
+        <v-text-field :model-value="item.pattern || ''" :label="t(item.mode === 'directory' ? 'training_core.artifactDelivery.optionalRegex' : 'training_core.artifactDelivery.filter')"
+          maxlength="128" :readonly="readonly" :required="item.mode === 'files'" density="compact" variant="outlined"
+          :hint="t(item.mode === 'directory' ? 'training_core.artifactDelivery.archiveLimit' : 'training_core.artifactDelivery.matchLimit')" persistent-hint @update:model-value="update(index, { pattern: String($event || '') })" />
+        <div class="text-caption text-medium-emphasis">{{ t('training_core.artifactDelivery.filterHint') }}</div>
       </v-col>
       <v-col v-if="!readonly" cols="4" sm="1">
         <v-btn type="button" icon="mdi-close" size="small" color="default" variant="text" density="compact" rounded="lg"
@@ -47,6 +61,22 @@ const { t } = useTrainingI18n()
 const typeOptions = computed(() => artifactOutputTypes.map(value => ({
   value, title: t(`training_core.artifactDelivery.types.${value}`),
 })))
+const modeOptions = computed(() => (['file', 'files', 'directory'] as const).map(value => ({
+  value, title: t(`training_core.artifactDelivery.modes.${value}`),
+})))
+const filterOptions = computed(() => (['glob', 'regex'] as const).map(value => ({
+  value, title: t(`training_core.artifactDelivery.${value}`),
+})))
+
+function setMode(index: number, mode: NonNullable<ArtifactOutputRule['mode']>) {
+  const item = props.modelValue[index]
+  const { name, required, type, path } = item
+  const next: ArtifactOutputRule = mode === 'file'
+    ? { name, required, type, path: '' }
+    : { name, required, type: mode === 'directory' ? 'archive' : type, path: item.mode === 'files' || item.mode === 'directory' ? path : '.', mode,
+        pattern: '', pattern_kind: mode === 'directory' ? 'regex' : 'glob' }
+  emit('update:modelValue', props.modelValue.map((rule, i) => i === index ? next : rule))
+}
 
 function update(index: number, changes: Partial<ArtifactOutputRule>) {
   emit('update:modelValue', props.modelValue.map((item, position) => position === index ? { ...item, ...changes } : item))

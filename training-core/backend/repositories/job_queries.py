@@ -459,16 +459,19 @@ class JobQueryRepository:
             output.extend(job_dto(item) for item in result.records)
         return tuple(output)
 
-    def metrics(self, job_id: str, *, name: str | None = None) -> tuple[dict[str, object], ...]:
+    def metrics(self, job_id: str, *, name: str | None = None, last_n: int | None = None) -> tuple[dict[str, object], ...]:
         filters = [DataFilter("job_id", "eq", job_id)]
         if name:
             filters.append(DataFilter("name", "eq", name))
         output = []
         page = 1
+        reverse = last_n is not None and last_n > 0
+        ordering = (DataSort("recorded_at", "desc"), DataSort("id", "desc")) if reverse else (
+            DataSort("recorded_at"), DataSort("id"))
+        page_size = min(500, last_n) if reverse else 500
         while True:
             result = self.__data.repository("TrainingJobMetric").list(DataQuery(
-                filters=tuple(filters), ordering=(DataSort("recorded_at"), DataSort("id")),
-                page=page, page_size=500,
+                filters=tuple(filters), ordering=ordering, page=page, page_size=page_size,
             ))
             output.extend({
                 "step": int(item.fields.get("step") or 0), "name": str(item.fields["name"]),
@@ -478,8 +481,10 @@ class JobQueryRepository:
                     if item.fields.get("recorded_at") else None
                 ),
             } for item in result.records)
+            if reverse and len(output) >= last_n:
+                return tuple(reversed(output[:last_n]))
             if page * result.page_size >= result.total:
-                return tuple(output)
+                return tuple(reversed(output)) if reverse else tuple(output)
             page += 1
 
     def budget_snapshot(self, project_id: str) -> BudgetSnapshotDTO | None:

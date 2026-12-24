@@ -202,6 +202,7 @@ class MonitorContext:
     terminal_log_failed_since_ms: int = 0
     # 最近一次 stats 归一后的资源用量，随心跳上报。
     last_resource: dict | None = None
+    gang_compatibility: bool = False
     # 运行时长上限（秒）；0 表示不限制。
     timeout_seconds: int = 0
     # 因超出运行时长上限首次请求终止、随后请求强制终止的墙钟毫秒；0 表示尚未发生。
@@ -242,6 +243,8 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         Log.warning(f"[training-runner-docker] logs fetch failed for "
                     f"container={ctx.container_id}: {exc}")
         if new_state in TERMINAL_STATES:
+            if str(ctx.handle_id).startswith("dispatch-") and not ctx.gang_compatibility:
+                return outcome
             if _wait_for_terminal_logs(ctx):
                 return outcome
             outcome["logs_incomplete"] = True
@@ -275,17 +278,35 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
             _emit_artifact_ready(ctx, deps, r)
 
     if new_state in TERMINAL_STATES and logs.get("has_more") is True:
+        if ctx.gang_compatibility or logs.get("capture_closed") is not True or _wait_for_terminal_logs(ctx):
+            return outcome
+        # Capture fully drained to encrypted Node journal; ACK wait is bounded.
+        outcome["logs_incomplete"] = True
+    if new_state not in TERMINAL_STATES and logs.get("logs_incomplete") is True:
+        # The authenticated capture has closed with an integrity/rotation
+        # failure. The exact managed container must not continue producing
+        # output indefinitely. Existing scoped runner signal path is used.
+        if deps.request_termination is not None:
+            try:
+                deps.request_termination("TERM")
+            except Exception:
+                Log.warning(f"[training-runner-docker] log-integrity stop deferred handle={ctx.handle_id}")
         return outcome
+    if new_state in TERMINAL_STATES and logs.get("logs_incomplete") is True:
+        outcome["logs_incomplete"] = True
+        if new_state == STATE_COMPLETED:
+            new_state = STATE_FAILED
+            outcome["state"] = new_state
 
     if new_state != ctx.last_state or new_state in TERMINAL_STATES:
         outcome["transitions"].append((ctx.last_state, new_state))
         if _emit_state_changed(ctx, deps, new_state, exit_code,
                 finished_at=_container_finished_at(inspect, ctx) if new_state in TERMINAL_STATES else 0,
                 stdout_tail=_log_tail_text(stdout_data) if new_state in TERMINAL_STATES else '',
-                stderr_tail=_log_tail_text(stderr_data) if new_state in TERMINAL_STATES else '',
+                stderr_tail=(logs.get('stderr_tail','') if isinstance(logs.get('stderr_tail'),str) else '') or (_log_tail_text(stderr_data) if new_state in TERMINAL_STATES else ''),
                 logs_incomplete=bool(outcome.get("logs_incomplete")),
-                failure_type=RUNTIME_LIMIT_FAILURE_TYPE if timed_out else '',
-                failure_reason=_runtime_limit_reason(ctx) if timed_out else ''):
+                failure_type=RUNTIME_LIMIT_FAILURE_TYPE if timed_out else ('logs_incomplete' if outcome.get('logs_incomplete') else ''),
+                failure_reason=_runtime_limit_reason(ctx) if timed_out else ('训练日志捕获不完整' if outcome.get('logs_incomplete') else '')):
             ctx.last_state = new_state
             outcome["terminal_committed"] = new_state in TERMINAL_STATES
     if timed_out:

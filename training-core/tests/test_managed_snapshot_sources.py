@@ -120,7 +120,7 @@ def test_remote_cleanup_failure_does_not_skip_target_secret_revocation(monkeypat
         calls.append('native')
         raise RuntimeError('provider unavailable')
 
-    plugin.call_plugin_api = fail_remote
+    plugin.host_call_scm_provider = fail_remote
     with pytest.raises(RuntimeError, match='cleanup is incomplete'):
         service._cleanup_one(plugin, store, ready)
     assert calls == ['target', 'native']
@@ -134,7 +134,7 @@ def test_completed_cleanup_replay_does_not_repeat_remote_calls_or_reopen_state(m
     cleanup = store.cleanup(source.id)
     completed = store.update(cleanup, state='completed')
     plugin.host_delete_claimed_secret = lambda *_args: pytest.fail('completed cleanup does not delete again')
-    plugin.call_plugin_api = lambda *_args: pytest.fail('completed cleanup does not call SCM again')
+    plugin.host_call_scm_provider = lambda *_args: pytest.fail('completed cleanup does not call SCM again')
     assert service._cleanup_one(plugin, store, completed) == completed
     assert store.get(source.id).version == completed.version
     with pytest.raises(Conflict):
@@ -152,7 +152,9 @@ def test_invalid_target_delete_receipt_still_attempts_native_cleanup(monkeypatch
     ready, _, _ = ready_source(store, source)
     calls = []
     plugin.host_delete_claimed_secret = lambda *_args: receipt
-    plugin.call_plugin_api = lambda *_args: calls.append('native') or {'snapshot_id': source.id, 'revoked': True}
+    plugin.host_call_scm_provider = lambda *_args: calls.append('native') or {
+        'code_repository_id': source.repository_id, 'consumer_resource_id': source.id, 'purpose': 'code_snapshot',
+        'access': 'read', 'state': 'revoked'}
     with pytest.raises(RuntimeError, match='cleanup is incomplete'):
         service._cleanup_one(plugin, store, ready)
     assert calls == ['native']
@@ -171,7 +173,7 @@ def test_reconcile_does_not_remark_row_already_cleaned_up(monkeypatch):
     def boom(*_args):
         raise RuntimeError('provider unavailable')
 
-    plugin.call_plugin_api = boom
+    plugin.host_call_scm_provider = boom
     monkeypatch.setattr(store, 'due', lambda *_args, **_kwargs: (ready,))
     monkeypatch.setattr(store, 'get', lambda _id: cleaned)
     monkeypatch.setattr(store, 'update', lambda *_args, **_kwargs: pytest.fail('cleanup 行不得重复标记'))
@@ -258,33 +260,60 @@ def test_old_worker_finish_cannot_revoke_a_new_snapshot_claim(monkeypatch):
     service, host, plugin, snapshot, _, store, _ = environment(monkeypatch)
     records = host.context().data.repository('CodeSnapshot')
     records.update(RecordKey(snapshot.id), UpdateRecord({'error_message': ''}), expected_version=snapshot.version)
-    plugin.call_plugin_api = lambda *_args: pytest.fail('old claim cannot revoke new credentials')
+    plugin.host_call_scm_provider = lambda *_args: pytest.fail('old claim cannot revoke new credentials')
     service.finish(plugin, SimpleNamespace(snapshot_id=snapshot.id, version=snapshot.version))
     assert store.get(snapshot.id).state == 'preparing'
 
 
 @pytest.mark.parametrize('retain_source', [True, 1])
 def test_broker_accepts_only_a_scoped_short_copy_and_persists_the_complete_claim(monkeypatch, retain_source):
-    from src.plugin_sdk.service import SecretDelegationAcceptance
-
+    import json
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from backend.exceptions import Conflict
     service, host, plugin, snapshot, remote, store, source = environment(monkeypatch)
-    receipt = {'snapshot_id': source.id, 'project_id': source.project_id, 'repository_id': source.repository_id,
-        'expires_at': int(source.expires_at.timestamp()), 'grant_id': str(uuid4()), 'fingerprint': 'SHA256:public', 'delegation': 'opaque'}
-    accepted = SecretDelegationAcceptance(plugin_id='training-core', namespace=source.namespace, key=source.key,
-        secret_ref=f'plugin-secret://training-core/{source.namespace}/{source.key}', key_version=1, masked_value='***',
+    pair = Ed25519PrivateKey.generate()
+    private = pair.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()).decode()
+    pub = pair.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    fingerprint = 'SHA256:' + base64.b64encode(hashlib.sha256(base64.b64decode(pub.split()[1])).digest()).decode().rstrip('=')
+    accepted = SimpleNamespace(plugin_id='training-core', namespace=source.namespace, key=source.key,
         metadata={'secret_delegation_issuer': 'training-workspace', 'secret_delegation_purpose': 'git-source-archive',
             'secret_delegation_retain_source': retain_source}, expires_at=source.expires_at, revoked=False,
-        claim_token='delegation-token', claim_id=str(uuid4()), claim_generation=1)
-    issued = []
+        claim_token='delegation-token', claim_id=str(uuid4()), claim_generation=1, key_version=1,
+        value=json.dumps({'kind': 'ssh_key', 'private_key': private, 'known_hosts': 'host-key'}))
+    plugin.host_resolve_secret = lambda *_: accepted
+    plugin.host_describe_secret = lambda *_: {'plugin_id': accepted.plugin_id, 'namespace': accepted.namespace,
+        'key': accepted.key, 'revoked': accepted.revoked, 'expires_at': accepted.expires_at,
+        'metadata': accepted.metadata, 'key_version': accepted.key_version}
+    calls = []
+    def provider(operation, payload):
+        calls.append((operation, payload))
+        if operation == 'training.snapshot.key.policy':
+            return {'project_id': source.project_id, 'code_repository_id': source.repository_id,
+                'ssh_clone_url': remote.url, 'ssh_known_hosts': 'host-key'}
+        assert operation == 'training.snapshot.key.ensure'
+        assert payload['actor'] == {'user_id': 7} and payload['access'] == 'read'
+        assert payload['code_repository_id'] == source.repository_id
+        return {'code_repository_id': source.repository_id, 'consumer_resource_id': source.id,
+            'purpose': 'code_snapshot', 'access': 'read', 'state': 'active', 'fingerprint': fingerprint,
+            'ssh_known_hosts': 'host-key', 'grant_id': str(uuid4())}
+    plugin.host_call_scm_provider = provider
     plugin.plugin_id = 'training-core'
-    plugin.host_issue_invocation_delegation = lambda **kwargs: issued.append(kwargs) or SimpleNamespace(reference='user-delegation')
-    plugin.call_plugin_api_delegated = lambda *_args: receipt
-    plugin.host_accept_secret_delegation = lambda *_args, **_kwargs: accepted
+    issued = []
+    plugin.host_issue_invocation_delegation = lambda **kwargs: issued.append(kwargs) or SimpleNamespace(reference='native-delegation')
+    def delegated(target, api, reference, purpose, payload):
+        assert target == 'training-core' and api == 'training.code_snapshot.native_prepare'
+        assert issued[-1]['final_user_id'] == source.actor_user_id and issued[-1]['project_ids'] == (source.project_id,)
+        return service.native_prepare(payload)
+    plugin.call_plugin_api_delegated = delegated
+    monkeypatch.setattr(service, 'get_caller_plugin_id', lambda: 'training-core')
+    monkeypatch.setattr(service, 'get_invocation_delegation_id', lambda: 'delegated')
     claim = SimpleNamespace(snapshot_id=snapshot.id, project_id=snapshot.project_id,
         repository_url=remote.url, ref=snapshot.ref, version=snapshot.version)
     if retain_source is not True:
-        from backend.exceptions import ValidationError
-        with pytest.raises(ValidationError):
+        with pytest.raises(PluginConflictError):
             service.resolve(plugin, claim)
         assert store.get(snapshot.id).state == 'preparing'
         return
@@ -293,8 +322,7 @@ def test_broker_accepts_only_a_scoped_short_copy_and_persists_the_complete_claim
     assert saved.state == 'ready'
     assert (saved.claim_id, saved.claim_generation, saved.claim_token) == (accepted.claim_id, 1, accepted.claim_token)
     assert binding.namespace == source.namespace and binding.key == source.key
-    assert issued[0]['final_user_id'] == 7 and issued[0]['project_ids'] == (snapshot.project_id,)
-    assert issued[0]['api_name'] == 'workspace.code_snapshot.source_prepare'
+    assert [operation for operation, _ in calls] == ['training.snapshot.key.policy', 'training.snapshot.key.ensure']
     assert not host.gateway.declared_v3_models.get('TrainingProjectSecret')
     assert all('claim_token' not in row['payload_json'] for row in host.gateway.declared_v3_models['JobOutboxEvent'].rows)
 

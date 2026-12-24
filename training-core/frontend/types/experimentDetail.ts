@@ -39,6 +39,7 @@ export interface TrainingJobListItem {
   dataset_version_ids: string[]
   dataset_version_labels: Array<string | null>
   gpu_request: unknown
+  assigned_gpus?: unknown
   diagnosis_available: boolean
   diagnosis_count: number
   diagnosis_severity: 'error' | 'warning' | 'info' | null

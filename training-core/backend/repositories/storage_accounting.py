@@ -263,6 +263,10 @@ class StorageAccountingRepository:
         raise Conflict("存储额度发生并发冲突，请重试") from last_error
 
     def _project_facts(self, transaction, identity: StorageIdentity) -> tuple[int, int]:
+        owner, budget_source, _project_token, _member_token = self._project_snapshot(transaction, identity)
+        return owner, budget_source
+
+    def _project_snapshot(self, transaction, identity: StorageIdentity) -> tuple[int, int, tuple, tuple | None]:
         projects = transaction.repository("Project")
         project = _one(projects, DataQuery(
             filters=(DataFilter("id", "eq", identity.project_id),),
@@ -275,6 +279,7 @@ class StorageAccountingRepository:
             raise Conflict("项目已归档")
         owner_user_id = int(project.fields["owner_user_id"])
         budget_source_user_id = int(project.fields["budget_source_user_id"])
+        member_token = None
         if identity.user_id != owner_user_id:
             member = _one(transaction.repository("ProjectMember"), DataQuery(
                 filters=(
@@ -286,7 +291,9 @@ class StorageAccountingRepository:
             ), label="ProjectMember")
             if member is None:
                 raise IDORError("用户不属于目标项目")
-        return owner_user_id, budget_source_user_id
+            member_token = (str(member.key.id), member.version)
+        return (owner_user_id, budget_source_user_id,
+                (str(project.key.id), project.version), member_token)
 
     def project_budget_identity(self, project_id: str) -> dict[str, object]:
         with self.__data.transaction() as transaction:
@@ -362,6 +369,11 @@ class StorageAccountingRepository:
 
     @staticmethod
     def _pool_limit(transaction, user_id: int) -> int:
+        limit, _id, _version = StorageAccountingRepository._pool_snapshot(transaction, user_id)
+        return limit
+
+    @staticmethod
+    def _pool_snapshot(transaction, user_id: int) -> tuple[int, str, int | None]:
         pool = _one(transaction.repository("UserResourcePool"), DataQuery(
             filters=(DataFilter("user_id", "eq", user_id),),
             page_size=1,
@@ -369,7 +381,7 @@ class StorageAccountingRepository:
         ), label="UserResourcePool")
         if pool is None:
             raise UpstreamUnavailable("用户资源池不存在")
-        return _quota_bytes(pool.fields["storage_gb_limit"])
+        return _quota_bytes(pool.fields["storage_gb_limit"]), str(pool.key.id), pool.version
 
     @staticmethod
     def _scope_key(kind: str, value: object) -> str:
@@ -626,6 +638,8 @@ class StorageAccountingRepository:
                     raise Conflict("幂等键已绑定不同的存储预留请求")
                 return self._reservation_result(replay, replayed=True)
 
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=identity.project_id)
             user_scope, project_scope = self._scopes(transaction, identity)
             active_reservation = _one(reservations, DataQuery(
                 filters=(*self._identity_filters(identity), DataFilter("state", "eq", "active")),
@@ -753,6 +767,8 @@ class StorageAccountingRepository:
     ) -> dict[str, object]:
         now = self.__now()
         with self.__data.transaction() as transaction:
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=identity.project_id)
             reservations = transaction.repository("StorageReservation")
             reservation = reservations.get(key=RecordKey(reservation_id), select=_RESERVATION_SELECT)
             if reservation is None:
@@ -1002,6 +1018,94 @@ class StorageAccountingRepository:
                 "replayed": False,
             }
 
+    def _workspace_deleted_ledger(self, transaction, identity: StorageIdentity):
+        if identity.owner_plugin_id != "training-workspace" or identity.resource_kind != "workspace_volume":
+            return None
+        return _one(transaction.repository("StorageUsageLedger"), DataQuery(
+            filters=(DataFilter("scope_kind", "eq", "user"),
+                     DataFilter("owner_plugin_id", "eq", identity.owner_plugin_id),
+                     DataFilter("project_id", "eq", identity.project_id),
+                     DataFilter("user_id", "eq", identity.user_id),
+                     DataFilter("workspace_id", "eq", identity.workspace_id),
+                     DataFilter("resource_kind", "eq", identity.resource_kind),
+                     DataFilter("event_type", "eq", "workspace_destroyed")),
+            page_size=1,
+        ), label="Workspace deletion storage receipt")
+
+    def publish_workspace_destroyed(self, identity: StorageIdentity, measurement: UsageMeasurement, *,
+                                    reservation_id: str, allocation_id: str, idempotency_key: str) -> dict:
+        """Clear only the exact terminal workspace accounting; retain immutable ledger fencing."""
+        if (identity.owner_plugin_id != "training-workspace" or identity.resource_kind != "workspace_volume"
+                or measurement.logical_bytes != 0 or measurement.physical_bytes != 0 or measurement.inodes != 0
+                or measurement.accounting_complete is not True or measurement.allocation_id != allocation_id):
+            raise IDORError("invalid workspace destruction measurement")
+        return self._retry(lambda: self._publish_workspace_destroyed_once(identity, measurement,
+            reservation_id=reservation_id, allocation_id=allocation_id, idempotency_key=idempotency_key))
+
+    def _publish_workspace_destroyed_once(self, identity, measurement, *, reservation_id, allocation_id, idempotency_key):
+        now = self.__now()
+        with self.__data.transaction() as transaction:
+            reservation = transaction.repository("StorageReservation").get(key=RecordKey(reservation_id), select=_RESERVATION_SELECT)
+            allocation = transaction.repository("StorageAllocation").get(key=RecordKey(allocation_id), select=_ALLOCATION_SELECT)
+            if (reservation is None or allocation is None or not _same_identity(reservation.fields, identity)
+                    or not _same_identity(allocation.fields, identity)
+                    or str(reservation.fields.get("allocation_id")) != allocation_id
+                    or str(allocation.fields.get("reservation_id")) != reservation_id
+                    or allocation.fields.get("state") not in {"active", "released"}):
+                raise IDORError("workspace destruction allocation identity differs")
+            released = allocation.fields["state"] == "released"
+            if released != (reservation.fields.get("state") == "released"):
+                raise Conflict("workspace destruction reservation state differs")
+            current = self._current_usage(transaction, identity)
+            tombstone = self._workspace_deleted_ledger(transaction, identity)
+            if tombstone is not None:
+                if (str(tombstone.fields.get("allocation_id")) != allocation_id
+                        or str(tombstone.fields.get("reservation_id")) != reservation_id
+                        or tombstone.fields.get("generation") != measurement.generation
+                        or current is None or current.fields.get("generation") != measurement.generation
+                        or any(current.fields.get(field) != 0 for field in ("logical_bytes", "physical_bytes", "inodes", "charged_logical_bytes", "charged_inodes"))
+                        or current.fields.get("accounting_complete") is not True):
+                    raise Conflict("workspace destruction receipt differs")
+                return {"accepted": True, "stale": False, "generation": measurement.generation,
+                        "quota_state": "within_limit", "replayed": True}
+            if current is not None and (str(current.fields.get("allocation_id") or "") not in {"", allocation_id}
+                    or int(current.fields["generation"]) >= measurement.generation
+                    or current.fields.get("physical_scope") != "project"):
+                raise Conflict("workspace destruction generation or allocation differs")
+            # Existing allocations already establish both exact accounting scopes. This also permits
+            # correcting a released historical reservation after its project/member row was removed.
+            scopes = []
+            for kind, value in (("user", identity.user_id), ("project", identity.project_id)):
+                record = _one(transaction.repository("StorageQuotaScope"), DataQuery(
+                    filters=(DataFilter("scope_key", "eq", self._scope_key(kind, value)),),
+                    page_size=1, select=_SCOPE_SELECT), label="StorageQuotaScope")
+                if record is None:
+                    raise Conflict("workspace destruction accounting scope is absent")
+                scopes.append(_Scope.from_dto(record))
+            deltas = {"unallocated_logical_bytes": -int(current.fields["charged_logical_bytes"]) if current else 0,
+                      "unallocated_inodes": -int(current.fields["charged_inodes"]) if current else 0,
+                      "physical_bytes": -int(current.fields.get("physical_bytes") or 0) if current else 0,
+                      "incomplete_usage_count": -1 if current and not current.fields["accounting_complete"] else 0}
+            updated = [self._update_scope(transaction, scope, self._scope_values(scope, **deltas)) for scope in scopes]
+            values = {"usage_key": _usage_key(identity), "owner_plugin_id": identity.owner_plugin_id,
+                      "project_id": identity.project_id, "user_id": identity.user_id, "workspace_id": identity.workspace_id,
+                      "resource_kind": identity.resource_kind, "allocation_id": None if released else allocation_id,
+                      "generation": measurement.generation, "logical_bytes": 0, "physical_scope": "project",
+                      "physical_bytes": 0, "inodes": 0, "charged_logical_bytes": 0, "charged_inodes": 0,
+                      "accounting_complete": True, "measured_at": measurement.measured_at}
+            usages = transaction.repository("StorageUsageCurrent")
+            usage = usages.create(CreateRecord(values), idempotency_key=idempotency_key, select=_USAGE_SELECT) if current is None else usages.update(
+                current.key, UpdateRecord({key: value for key, value in values.items() if key != "usage_key"}),
+                expected_version=current.version, select=_USAGE_SELECT)
+            self._write_ledgers(transaction, identity=identity, operation_key=idempotency_key,
+                event_type="workspace_destroyed", occurred_at=now, reservation_id=reservation_id,
+                allocation_id=allocation_id, usage_id=str(usage.key.id), generation=measurement.generation,
+                logical_bytes=0, physical_scope="project", physical_bytes=0, inodes=0, accounting_complete=True,
+                physical_bytes_delta=deltas["physical_bytes"],
+                **{key: value for key, value in deltas.items() if key != "physical_bytes"})
+            return {"accepted": True, "stale": False, "generation": measurement.generation,
+                    "quota_state": self._combined_quota_state(*updated), "replayed": False}
+
     def publish(
         self,
         identity: StorageIdentity,
@@ -1067,6 +1171,13 @@ class StorageAccountingRepository:
         idempotency_key: str,
         now: datetime,
     ) -> dict[str, object]:
+        tombstone = self._workspace_deleted_ledger(transaction, identity)
+        if tombstone is not None:
+            generation = int(tombstone.fields["generation"])
+            if measurement.generation < generation:
+                return {"accepted": False, "stale": True, "generation": generation,
+                        "quota_state": "within_limit", "replayed": False}
+            raise Conflict("已销毁工作区禁止恢复用量记录")
         user_scope, project_scope = self._scopes(transaction, identity)
         allocation = None
         if measurement.allocation_id:
@@ -1195,27 +1306,42 @@ class StorageAccountingRepository:
             "replayed": False,
         }
 
-    def summary(self, identity: StorageIdentity) -> dict[str, object]:
-        now = self.__now()
-        user_scope = self._find_scope(self._scope_key("user", identity.user_id))
-        project_scope = self._find_scope(self._scope_key("project", identity.project_id))
-        usage = _one(self.__data.repository("StorageUsageCurrent"), DataQuery(
+    def _summary_snapshot(self, transaction, identity: StorageIdentity) -> tuple:
+        project = self._project_snapshot(transaction, identity)
+        budget_source = project[1]
+        if identity.owner_plugin_id not in _INTERNAL_STORAGE_OWNERS and identity.user_id != budget_source:
+            raise IDORError("外部项目核算必须绑定项目预算来源用户")
+        user_pool = self._pool_snapshot(transaction, identity.user_id)
+        project_pool = user_pool if budget_source == identity.user_id else self._pool_snapshot(transaction, budget_source)
+        user_scope = self._find_scope(transaction, self._scope_key("user", identity.user_id))
+        project_scope = self._find_scope(transaction, self._scope_key("project", identity.project_id))
+        usage = _one(transaction.repository("StorageUsageCurrent"), DataQuery(
             filters=(DataFilter("usage_key", "eq", _usage_key(identity)),),
             page_size=1,
             select=_USAGE_SELECT,
         ), label="StorageUsageCurrent")
-        current_usage = self._usage_summary(usage)
-        freshness = self._freshness(current_usage, now=now)
-        return {
-            "consistency": "transactional",
-            "freshness": freshness,
-            "user_scope": self._scope_summary(user_scope),
-            "project_scope": self._scope_summary(project_scope),
-            "current_usage": current_usage,
-        }
+        return project, user_pool, project_pool, user_scope, project_scope, usage
 
-    def _find_scope(self, scope_key: str) -> _Scope | None:
-        value = _one(self.__data.repository("StorageQuotaScope"), DataQuery(
+    def summary(self, identity: StorageIdentity) -> dict[str, object]:
+        def read():
+            with self.__data.transaction() as transaction:
+                snapshot = self._summary_snapshot(transaction, identity)
+                # READ COMMITTED can change between statements. Comparing a second
+                # complete versioned read detects concurrent pool/ledger changes.
+                if snapshot != self._summary_snapshot(transaction, identity):
+                    raise PluginConflictError("存储额度摘要发生并发冲突")
+                _, user_pool, project_pool, user_scope, project_scope, usage = snapshot
+                return {
+                    "consistency": "transactional",
+                    "freshness": self._freshness(self._usage_summary(usage), now=self.__now()),
+                    "user_scope": self._scope_summary(self._scope_with_limit(user_scope, limit=user_pool[0]) if user_scope is not None else None),
+                    "project_scope": self._scope_summary(self._scope_with_limit(project_scope, limit=project_pool[0]) if project_scope is not None else None),
+                    "current_usage": self._usage_summary(usage),
+                }
+        return self._retry(read)
+
+    def _find_scope(self, transaction, scope_key: str) -> _Scope | None:
+        value = _one(transaction.repository("StorageQuotaScope"), DataQuery(
             filters=(DataFilter("scope_key", "eq", scope_key),),
             page_size=1,
             select=_SCOPE_SELECT,

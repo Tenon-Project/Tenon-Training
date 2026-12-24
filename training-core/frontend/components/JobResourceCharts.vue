@@ -82,7 +82,7 @@
         <div class="job-resource-charts__state-icon">
           <v-icon icon="mdi-chart-areaspline" size="22" />
         </div>
-        <span class="job-resource-charts__state-text">{{ emptyMessage }}</span>
+        <span class="job-resource-charts__state-text" role="status">{{ emptyMessage }}</span>
         <v-btn color="default" variant="tonal" rounded="lg" size="small" prepend-icon="mdi-refresh" @click="reload">
           {{ t('training_core.jobDetail.resourceCharts.refresh', '刷新') }}
         </v-btn>
@@ -106,40 +106,10 @@
         <v-card-text class="job-resource-charts__body">
           <ResourceLineChart
             :series="taskCharts"
-            :y-max="100"
             :y-suffix="'%'"
             :empty-text="t('training_core.jobDetail.resourceCharts.task.empty', '任务运行后出现容器/进程级采样')"
           />
-        </v-card-text>
-      </v-card>
-
-      <v-card
-        v-if="nodePoints.length"
-        variant="outlined"
-        class="job-resource-charts__card"
-      >
-        <v-card-title class="job-resource-charts__title">
-          <span class="job-resource-charts__title-group">
-            <v-icon icon="mdi-server-outline" size="18" class="job-resource-charts__title-icon" />
-            <span>{{ t('training_core.jobDetail.resourceCharts.node.title', '节点资源占用') }}</span>
-          </span>
-          <v-chip size="x-small" variant="tonal" color="grey">{{ precisionLabel(precision.node) }}</v-chip>
-        </v-card-title>
-        <v-divider />
-        <v-card-text class="job-resource-charts__body">
-          <div class="job-resource-charts__hint">
-            <v-icon icon="mdi-information-outline" size="15" />
-            <span>{{ t('training_core.jobDetail.resourceCharts.node.hint', '节点级采样粒度受系统设置中的存储间隔限制') }}</span>
-          </div>
-          <div class="job-resource-charts__chart-stack">
-            <ResourceLineChart
-              :series="nodeCpuChart"
-              :y-max="100"
-              :y-suffix="'%'"
-              :empty-text="t('training_core.jobDetail.resourceCharts.node.empty', '暂无节点资源采样')"
-            />
-            <ResourceLineChart :series="nodeMemoryChart" />
-          </div>
+          <ResourceLineChart v-if="taskMemoryChart[0]?.points.length" :series="taskMemoryChart" />
         </v-card-text>
       </v-card>
 
@@ -157,6 +127,9 @@
         </v-card-title>
         <v-divider />
         <v-card-text class="job-resource-charts__body">
+          <p v-if="precision.accelerator === 'allocated_device'" class="job-resource-charts__hint">
+            {{ t('training_core.jobDetail.resourceCharts.allocatedDeviceHint', '仅展示任务已分配 GPU 的设备总量；同设备上的其他进程也可能影响数值。') }}
+          </p>
           <div
             v-for="group in acceleratorGroups"
             :key="group.acceleratorId"
@@ -169,6 +142,7 @@
               :y-suffix="'%'"
               :empty-text="t('training_core.jobDetail.resourceCharts.accelerator.empty', '暂无加速器采样')"
             />
+            <ResourceLineChart v-if="group.memoryChart[0]?.points.length" :series="group.memoryChart" />
           </div>
         </v-card-text>
       </v-card>
@@ -207,12 +181,13 @@ const props = withDefaults(defineProps<Props>(), {
 
 const { t } = useTrainingI18n()
 
-const ACTIVE_STATES = ['allocating', 'dispatching', 'running']
+const ACTIVE_STATES = ['queued', 'allocating', 'dispatching', 'running']
+const PRE_START_STATES = ['queued', 'allocating', 'dispatching', 'pending_approval', 'pending_approval_unavailable', 'blocked_no_runner']
 
 const jobIdRef = toRef(props, 'jobId')
 const activeRef = computed(() => props.active || ACTIVE_STATES.includes(props.jobState))
 
-const { series, loading, loadError, range, interval, hasData, isDegraded, reload } =
+const { series, loading, loadError, range, interval, isDegraded, reload } =
   useJobResourceSeries(jobIdRef, activeRef)
 
 const rangeOptions = computed<Array<{ value: ResourceRangeKey; label: string }>>(() => [
@@ -229,11 +204,15 @@ const intervalOptions = computed<Array<{ value: '1m' | '5m'; label: string }>>((
 
 const precision = computed<JobResourcePrecision>(() => series.value.precision)
 
-const nodePoints = computed(() => series.value.node_series)
-const taskPoints = computed(() => series.value.task_series)
-const acceleratorPoints = computed(() => series.value.accelerator_series)
+const waitingForStart = computed(() => PRE_START_STATES.includes(props.jobState))
+const taskPoints = computed(() => waitingForStart.value ? [] : series.value.task_series)
+const acceleratorPoints = computed(() => waitingForStart.value || props.cpuOnly ? [] : series.value.accelerator_series)
+const hasData = computed(() => taskPoints.value.length > 0 || acceleratorPoints.value.length > 0)
 
 const emptyMessage = computed(() => {
+  if (waitingForStart.value || (!activeRef.value && series.value.start_ts === 0 && series.value.end_ts === 0)) {
+    return t('training_core.jobDetail.resourceCharts.emptyNotStarted', '训练尚未开始，实际运行后才记录资源采样')
+  }
   if (activeRef.value) {
     return t(
       'training_core.jobDetail.resourceCharts.emptyRunning',
@@ -263,43 +242,6 @@ const degradedMessage = computed(() => {
   )
 })
 
-const nodeCpuChart = computed<ResourceChartSeries[]>(() => buildPercentCharts(
-  nodePoints.value,
-  [
-    {
-      key: 'cpu_usage',
-      label: t('training_core.jobDetail.resourceCharts.node.cpu', 'CPU 使用率'),
-    },
-  ],
-))
-
-/**
- * 节点内存曲线：有总量时画百分比，否则退化到绝对字节。
- *
- * 节点详情契约不保证返回内存总量，此时用百分比会失真，因此按 GiB
- * 展示实际占用，Y 轴自适应。
- */
-const nodeMemoryChart = computed<ResourceChartSeries[]>(() => {
-  const hasRatio = nodePoints.value.some(point => point.memory_usage !== null)
-  const label = t('training_core.jobDetail.resourceCharts.node.memory', '内存使用')
-  const unit = hasRatio ? '%' : 'GiB'
-  const points = hasRatio
-    ? nodePoints.value
-      .map(point => ({ ts: point.ts, value: point.memory_usage }))
-    : nodePoints.value
-      .map(point => ({
-        ts: point.ts,
-        value: point.memory_used === null ? null : point.memory_used / (1024 ** 3),
-      }))
-  return [{
-    label,
-    unit,
-    points: points.filter(
-      (item): item is { ts: number; value: number } => item.value !== null,
-    ),
-  }]
-})
-
 const taskCharts = computed<ResourceChartSeries[]>(() => buildPercentCharts(
   taskPoints.value,
   [
@@ -314,6 +256,13 @@ const taskCharts = computed<ResourceChartSeries[]>(() => buildPercentCharts(
   ],
 ))
 
+function memoryChart(points: Array<JobResourcePoint | JobAcceleratorPoint>, label: string): ResourceChartSeries[] {
+  return [{ label, unit: 'GiB', points: points
+    .map(point => ({ ts: point.ts, value: point.memory_used == null ? null : point.memory_used / (1024 ** 3) }))
+    .filter((point): point is { ts: number; value: number } => point.value !== null) }]
+}
+const taskMemoryChart = computed(() => memoryChart(taskPoints.value, t('training_core.jobDetail.resourceCharts.task.memoryAbsolute', '任务内存占用')))
+
 const acceleratorGroups = computed(() => {
   const grouped = new Map<string, JobAcceleratorPoint[]>()
   for (const point of acceleratorPoints.value) {
@@ -324,6 +273,7 @@ const acceleratorGroups = computed(() => {
   return [...grouped.entries()].map(([acceleratorId, points]) => ({
     acceleratorId,
     label: points[0]?.label || acceleratorId,
+    memoryChart: memoryChart(points, t('training_core.jobDetail.resourceCharts.accelerator.memoryAbsolute', '显存占用')),
     charts: buildPercentCharts(points, [
       {
         key: 'gpu_util',
@@ -365,7 +315,7 @@ function readNumericField(source: object, key: string): number | null {
 function precisionLabel(value: string): string {
   if (value === 'process') return t('training_core.jobDetail.resourceCharts.precision.process', '进程级归因')
   if (value === 'container') return t('training_core.jobDetail.resourceCharts.precision.container', '容器级归因')
-  if (value === 'node') return t('training_core.jobDetail.resourceCharts.precision.node', '节点整机')
+  if (value === 'allocated_device') return t('training_core.jobDetail.resourceCharts.precision.allocatedDevice', '已分配 GPU 总量')
   return t('training_core.jobDetail.resourceCharts.precision.none', '暂无数据')
 }
 
@@ -393,7 +343,7 @@ function onIntervalChange(value: unknown): void {
 onMounted(reload)
 
 watch(
-  () => props.jobId,
+  () => [props.jobId, props.jobState],
   () => reload(),
 )
 </script>

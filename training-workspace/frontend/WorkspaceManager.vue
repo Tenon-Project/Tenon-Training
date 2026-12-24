@@ -30,6 +30,8 @@ import { parseWorkspaceCatalog } from './composables/workspaceSessionDetailParse
 
 
 interface OperationResult { workspace: Workspace }
+interface StopIntent { workspace_version: number; token: string }
+interface StopWorkspaceDetail extends SessionRow { stop_intent?: unknown }
 
 type WorkspaceOperationKind = 'start' | 'stop' | 'delete'
 
@@ -70,6 +72,8 @@ const resizeWorkspace = ref<SessionRow | null>(null)
 const resizing = ref(false)
 const stopConfirmDialog = ref(false)
 const stopConfirmWorkspace = ref<SessionRow | null>(null)
+const stopConfirmIntent = ref<string | null>(null)
+let stopReadSerial = 0
 const stopForced = ref(false)
 const deleteConfirmDialog = ref(false)
 const deleteConfirmWorkspace = ref<SessionRow | null>(null)
@@ -99,7 +103,7 @@ function handleSessionAction(action: WorkspaceSessionAction, workspace: SessionR
   switch (action) {
     case 'diagnostics': showDiagnostics(workspace); break
     case 'start': void startWorkspace(workspace); break
-    case 'stop': stopWorkspace(workspace); break
+    case 'stop': void stopWorkspace(workspace); break
     case 'policy': openPolicy(workspace); break
     case 'resize': openResize(workspace); break
     case 'runtime': openRuntimeStatus(workspace); break
@@ -206,12 +210,13 @@ watch([() => navigation.state.workspace, () => navigation.state.panel, initialLo
   void details.open(panel, workspace)
 }, { flush: 'post' })
 
-function operationPayload(workspace: Workspace, kind: string) {
+function operationPayload(workspace: Workspace, kind: string, stopIntent?: string) {
   const operationId = crypto.randomUUID()
   return {
     expected_version: workspace.version,
     operation_id: operationId,
     idempotency_key: `workspace-${kind}:${workspace.id}:${workspace.version}:${operationId}`,
+    ...(kind === 'stop' && stopIntent ? { stop_intent: stopIntent } : {}),
   }
 }
 
@@ -265,8 +270,8 @@ function scheduleRefresh() {
   lifecyclePolling.schedule(!destroyed && transitional)
 }
 
-async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind) {
-  if (destroyed || operatingIds.value.has(workspace.id)) return
+async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind, stopIntent?: string) {
+  if (destroyed || !canWrite.value || operatingIds.value.has(workspace.id)) return
   operationFailure.value = null
   operatingIds.value = new Set([...operatingIds.value, workspace.id])
   const endpoint = kind === 'start'
@@ -275,22 +280,27 @@ async function runOperation(workspace: SessionRow, kind: WorkspaceOperationKind)
       ? workspaceEndpoints.stop(workspace.project_id, workspace.id)
       : workspaceEndpoints.deleteWorkspace(workspace.project_id, workspace.id)
   try {
-    await apiCall<OperationResult>(client => client.post(endpoint, operationPayload(workspace, kind)))
+    await apiCall<OperationResult>(client => client.post(endpoint, operationPayload(workspace, kind, stopIntent)))
     const notificationKey = kind === 'start' ? 'startSubmitted' : kind === 'stop' ? 'stopSubmitted' : 'reclaimSubmitted'
     const notificationFallback = kind === 'start' ? '启动请求已提交' : kind === 'stop' ? '停止请求已提交' : '回收请求已提交'
     notify(t(`training_workspace.manager.notifications.${notificationKey}`, notificationFallback), 'success')
     await refresh(true, true)
   } catch (error) {
-    operationFailure.value = {
-      workspaceId: workspace.id,
-      kind,
-      message: workspaceErrorMessage(
-        error,
-        t('training_workspace.manager.operationFailed', '操作{operation}失败，请检查会话状态后重试。', {
-          operation: operationKindLabel(kind),
-        }),
-      ),
+    let message = workspaceErrorMessage(
+      error,
+      t('training_workspace.manager.operationFailed', '操作{operation}失败，请检查会话状态后重试。', {
+        operation: operationKindLabel(kind),
+      }),
+    )
+    if (kind === 'stop' && workspaceErrorStatus(error) === 409) {
+      const response = error && typeof error === 'object' && 'response' in error ? error.response : null
+      const data = response && typeof response === 'object' && 'data' in response ? response.data : null
+      const code = data && typeof data === 'object' && 'code' in data ? data.code : null
+      if (code === 'training_workspace.stop_intent_stale' || message === 'workspace version differs') {
+        message = t('training_workspace.manager.notifications.stopIntentChanged', '工作区状态已更新，请重新确认停止。')
+      }
     }
+    operationFailure.value = { workspaceId: workspace.id, kind, message }
   } finally {
     const next = new Set(operatingIds.value)
     next.delete(workspace.id)
@@ -308,6 +318,10 @@ async function retryFailedOperation() {
     operationFailure.value = null
     return
   }
+  if (failure.kind === 'stop') {
+    await stopWorkspace(currentWorkspace)
+    return
+  }
   await runOperation(currentWorkspace, failure.kind)
 }
 
@@ -322,10 +336,48 @@ function isStopForced(workspace: Workspace): boolean {
   return Number.isFinite(parsed) && parsed <= nowMs.value
 }
 
-function stopWorkspace(workspace: SessionRow) {
-  stopConfirmWorkspace.value = workspace
-  stopForced.value = isStopForced(workspace)
-  stopConfirmDialog.value = true
+function parseStopIntent(value: unknown, version: number): StopIntent | null {
+  if (!value || typeof value !== 'object' || !('workspace_version' in value) || !('token' in value)) return null
+  if (value.workspace_version !== version || typeof value.token !== 'string'
+      || value.token.length < 32 || value.token.length > 256 || !/^[A-Za-z0-9_-]+$/.test(value.token)) return null
+  return { workspace_version: version, token: value.token }
+}
+
+async function stopWorkspace(workspace: SessionRow) {
+  if (destroyed || !canWrite.value || operatingIds.value.has(workspace.id)) return
+  const serial = ++stopReadSerial
+  stopConfirmDialog.value = false
+  stopConfirmWorkspace.value = null
+  stopConfirmIntent.value = null
+  operationFailure.value = null
+  operatingIds.value = new Set([...operatingIds.value, workspace.id])
+  try {
+    const current = await apiCall<StopWorkspaceDetail>(client => client.get(workspaceEndpoints.workspace(workspace.project_id, workspace.id)), true)
+    if (destroyed || serial !== stopReadSerial || !canWrite.value) return
+    if (!current || !sameWorkspaceUuid(current.id, workspace.id) || !sameWorkspaceUuid(current.project_id, workspace.project_id)
+        || current.owner_user_id !== workspace.owner_user_id || !Number.isSafeInteger(current.version) || current.version < 1
+        || current.version < workspace.version || !isStoppable(current)) {
+      throw new Error('stop target changed')
+    }
+    const intent = parseStopIntent(current.stop_intent, current.version)
+    if (current.stop_intent != null && !intent) throw new Error('stop intent invalid')
+    // The dialog describes a fresh, exact session. Legacy unenriched details
+    // remain strictly versioned; an intent may only be submitted as issued.
+    const { stop_intent: _intent, ...details } = current
+    const fresh = { ...workspace, ...details }
+    stopConfirmWorkspace.value = fresh
+    stopConfirmIntent.value = intent?.token ?? null
+    stopForced.value = isStopForced(fresh)
+    stopConfirmDialog.value = true
+  } catch {
+    if (destroyed || serial !== stopReadSerial) return
+    operationFailure.value = { workspaceId: workspace.id, kind: 'stop',
+      message: t('training_workspace.manager.notifications.stopIntentRefreshFailed', '无法确认当前工作区状态，请刷新后重新确认停止。') }
+  } finally {
+    const next = new Set(operatingIds.value)
+    next.delete(workspace.id)
+    operatingIds.value = next
+  }
 }
 
 function consumeStopDeepLink() {
@@ -336,14 +388,17 @@ function consumeStopDeepLink() {
     notify(t('training_workspace.manager.notifications.stopUnavailable', '此编辑会话当前不能停止，可能已结束或你没有操作权限'), 'warning')
     return
   }
-  stopWorkspace(workspace)
+  void stopWorkspace(workspace)
 }
 
 async function confirmStopWorkspace() {
   const workspace = stopConfirmWorkspace.value
-  if (!workspace) return
+  if (!workspace || !stopConfirmDialog.value || !canWrite.value) return
+  const intent = stopConfirmIntent.value ?? undefined
   stopConfirmDialog.value = false
-  await runOperation(workspace, 'stop')
+  stopConfirmWorkspace.value = null
+  stopConfirmIntent.value = null
+  await runOperation(workspace, 'stop', intent)
 }
 
 function deleteWorkspace(workspace: SessionRow) {
@@ -456,7 +511,12 @@ function applyMobileFilters() {
 onMounted(() => {
   void refresh()
 })
+watch(stopConfirmDialog, open => {
+  if (!open) { stopConfirmWorkspace.value = null; stopConfirmIntent.value = null }
+})
+
 onUnmounted(() => {
+  stopReadSerial++
   destroyed = true
 })
 </script>
@@ -466,7 +526,7 @@ onUnmounted(() => {
     <div class="d-flex flex-wrap align-center ga-2 mb-4">
       <div>
         <div class="d-flex flex-wrap align-center ga-2">
-          <h2 class="text-h5">{{ t('training_workspace.manager.title', '编辑会话运行管理') }}</h2>
+          <h2 class="text-h5">{{ t('training_workspace.manager.title', '工作区管理') }}</h2>
           <v-chip size="small" variant="outlined" color="error">
             {{ t('training_workspace.manager.adminOnly', '仅管理员') }}
           </v-chip>
@@ -557,7 +617,9 @@ onUnmounted(() => {
         <span>{{ operationFailure.message }}</span>
         <v-spacer />
         <v-btn variant="text" :loading="operatingIds.has(operationFailure.workspaceId)" @click="retryFailedOperation">
-          {{ t('training_workspace.manager.actions.retry', '重试') }}
+          {{ operationFailure.kind === 'stop'
+            ? t('training_workspace.manager.notifications.stopIntentReconfirm', '重新确认')
+            : t('training_workspace.manager.actions.retry', '重试') }}
         </v-btn>
       </div>
     </v-alert>

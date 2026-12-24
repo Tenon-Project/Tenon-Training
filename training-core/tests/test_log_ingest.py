@@ -290,6 +290,8 @@ def test_runner_log_store_api_owns_object_and_metadata(monkeypatch):
             'offset': 0,
             'seq': 0,
             'text': payload.decode('utf-8'),
+            'preparation': False,
+            'preparation_kind': None,
         },
         'seq': 0,
         'ts_ms': None,

@@ -50,7 +50,7 @@ function actionLabel(run: CvatImportRunSummary) {
 
 <template>
       <v-card variant="outlined">
-      <v-data-table class="cvat-runs__table" :headers="headers" :items="items" :loading="busy" item-value="id"
+      <v-data-table class="cvat-runs__table sm-list-table--page" :headers="headers" :items="items" :loading="busy" item-value="id"
         :page="page" :items-per-page="pageSize" :sort-by="sortBy"
         @update:page="emit('update:page', $event)" @update:items-per-page="emit('update:pageSize', $event)" @update:sort-by="emit('update:sortBy', $event)"
         :no-data-text="t('training_cvat.runs.filters.noMatch', '没有匹配的导入记录')">

@@ -258,6 +258,7 @@ def test_v3_lifecycle_delete_completion_reuses_failed_create_release_outbox() ->
         expected_version=int(deleting["workspace"]["version"]),
         now=later,
     )
+    models = host.gateway.declared_v3_models
 
     assert models["Workspace"].rows[0]["state"] == "deleted"
     assert models["WorkspaceOperation"].rows[-1]["state"] == "succeeded"
@@ -460,6 +461,13 @@ def test_v3_lifecycle_create_reused_generation_key_gets_distinct_ledger_keys() -
     assert models["Workspace"].rows[0]["id"] == workspace_first
     assert len([item for item in keys if item["op"] == "reserve"]) == 1
     outbox = WorkspaceStorageAccountingRepository(host.context().data)
+    zero = outbox.claim(now=now)
+    assert zero is not None and zero.event_kind == "usage_publish"
+    assert zero.payload["logical_bytes"] == zero.payload["physical_bytes"] == zero.payload["inodes"] == 0
+    assert zero.payload["deletion_receipt"]["operation_id"] == str(delete_op["id"])
+    outbox.complete(zero, now=now)
+    with pytest.raises(WorkspaceConflict, match="storage release is pending"):
+        service.create(dict(base))
     claim = outbox.claim(now=now)
     assert claim is not None and claim.event_kind == "reservation_release"
     outbox.complete(claim, now=now)
@@ -928,13 +936,18 @@ def _complete_delete_operation(
     now: datetime,
 ) -> None:
     """模拟 worker 收尾：完成删除操作，工作区 deleting→deleted 落墓碑。"""
+    with pytest.raises(ValueError, match="native volume deletion receipt is invalid"):
+        repo.complete_operation(
+            kind="delete", target_state="deleted", operation_id=operation_id,
+            workspace_id=workspace_id, expected_version=expected_version, result={}, now=now,
+        )
     repo.complete_operation(
         kind="delete",
         target_state="deleted",
         operation_id=operation_id,
         workspace_id=workspace_id,
         expected_version=expected_version,
-        result={},
+        result={"volume_deleted": True},
         now=now,
     )
 
@@ -1014,6 +1027,7 @@ def test_v3_lifecycle_create_failed_is_terminal_until_delete_then_discards() -> 
         expected_version=int(deleting["workspace"]["version"]),
         now=now,
     )
+    models = host.gateway.declared_v3_models
     tombstone = models["Workspace"].rows[0]
     assert tombstone["state"] == "deleted"
     assert tombstone["deleted_at"] is not None
@@ -1103,6 +1117,7 @@ def test_v3_lifecycle_create_committed_reserve_keeps_conflict_even_after_delete(
         expected_version=int(deleting["workspace"]["version"]),
         now=now,
     )
+    models = host.gateway.declared_v3_models
     assert models["Workspace"].rows[0]["state"] == "deleted"
 
     # 中央存储预留仍在账（本地行持有 reservation id），禁止丢弃重建，防止存储泄漏
@@ -1110,3 +1125,35 @@ def test_v3_lifecycle_create_committed_reserve_keeps_conflict_even_after_delete(
         service.create(payload)
     assert len(models["Workspace"].rows) == 1
     assert models["WorkspaceReservation"].rows[0]["storage_reservation_id"] == reservation_id
+
+
+def test_quota_create_failure_remains_terminal_no_dispatch_and_idempotent_replay():
+    from backend.repositories import WorkspaceLifecycleRepository, WorkspaceStorageAccountingRepository
+    from backend.exceptions import WorkspaceStorageQuotaExceeded
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+    from src.plugin_sdk.errors import PluginQuotaError
+
+    host = _host()
+    now = datetime(2026, 7, 17, 10, tzinfo=timezone.utc)
+    calls = []
+    def reject(*args):
+        calls.append(args)
+        raise PluginQuotaError("target plugin call failed: do not expose private trace")
+    accounting = WorkspaceStorageAccountingService(WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=reject, commit=lambda *_: pytest.fail("must not commit"), release=lambda *_: {},
+        publish=lambda *_: {}, summary=lambda *_: {}, clock=lambda: now)
+    service = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data),
+        lambda *_: pytest.fail("must not dispatch failed workspace"), clock=lambda: now, storage_accounting=accounting)
+    payload = _create_payload(now)
+    for _ in range(2):
+        with pytest.raises(WorkspaceStorageQuotaExceeded) as error:
+            service.create(payload)
+        assert error.value.details == {"requested_bytes": payload["disk_bytes"]}
+    assert len(calls) == 1
+    operation = host.gateway.declared_v3_models["WorkspaceOperation"].rows[0]
+    workspace = host.gateway.declared_v3_models["Workspace"].rows[0]
+    assert operation["state"] == "failed" and operation["error_code"] == "storage_quota_exceeded"
+    assert workspace["state"] == "failed" and workspace["desired_state"] == "deleted"
+    assert "private trace" not in operation["error_message"]
+    assert not host.gateway.declared_v3_models["WorkspaceStorageAccountingOutbox"].rows

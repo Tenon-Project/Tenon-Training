@@ -32,6 +32,10 @@ class TunnelUpstreamUnavailable(RuntimeError):
     pass
 
 
+class RuntimeStopSaveBlocked(TunnelUpstreamUnavailable):
+    pass
+
+
 class RuntimeStartFailed(TunnelUpstreamUnavailable):
     """Agent rejected a start after returning bounded rollback observations."""
 
@@ -787,6 +791,18 @@ class GatewayHostTunnelConnection:
                     or not isinstance(payload["error_code"], str)
                     or not payload["error_code"]
                     or payload["reused"] is not False
+                    or (
+                        binding is not None
+                        and payload["container_port"] != binding.container_port
+                    )
+                    or type(payload["container_port"]) is not int
+                    or not 1 <= payload["container_port"] <= 65_535
+                    or not isinstance(payload["runtime_id"], str)
+                    or not payload["runtime_id"]
+                    or (
+                        expected_runtime_id is not None
+                        and payload["runtime_id"] != expected_runtime_id
+                    )
                     or payload["observability"]
                     != {
                         "startup_phases": [],
@@ -797,9 +813,20 @@ class GatewayHostTunnelConnection:
                 ):
                     raise TunnelProtocolError("Runtime stop failure binding differs")
                 if not pending.future.done():
-                    pending.future.set_exception(
-                        TunnelUpstreamUnavailable("Runtime stop failed")
-                    )
+                    if payload["error_code"] == "runtime_stop_save_blocked":
+                        if (
+                            binding is None
+                            or self._bindings.route_binding(command.workspace_id) != binding
+                            or command.reason not in {"user_requested", "idle_timeout"}
+                        ):
+                            raise TunnelProtocolError("Runtime stop refusal binding differs")
+                        pending.future.set_exception(
+                            RuntimeStopSaveBlocked("Workspace still has unsaved documents")
+                        )
+                    else:
+                        pending.future.set_exception(
+                            TunnelUpstreamUnavailable("Runtime stop failed")
+                        )
                 return
             if (
                 payload["operation"] != "stop"

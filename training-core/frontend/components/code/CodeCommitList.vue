@@ -95,9 +95,10 @@
             </div>
             <p v-if="commitBody(item)" class="code-commit-list__body">{{ commitBody(item) }}</p>
             <div class="code-commit-list__meta">
-              <span class="code-commit-list__avatar" aria-hidden="true">{{ authorInitial(item.author_name) }}</span>
-              <span class="code-commit-list__author" :title="item.author_name || undefined">
-                {{ item.author_name || t('training_core.common.empty') }}
+              <PluginUserAvatar v-if="item.author_kind === 'user'" :size="18" :seed="item.author_name" :src="item.author_avatar || ''" :alt="item.author_name" />
+              <span v-else class="code-commit-list__avatar" aria-hidden="true">{{ item.author_kind === 'system' ? 'S' : authorInitial(item.author_name) }}</span>
+              <span class="code-commit-list__author" :title="item.author_kind === 'system' ? authorLabel(item) : item.author_name || undefined">
+                {{ authorLabel(item) }}
               </span>
               <span aria-hidden="true">·</span>
               <time class="code-commit-list__time">
@@ -123,6 +124,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
+import { PluginUserAvatar } from '@tenon/plugin-ui'
 import { useTrainingI18n } from '../../composables/useTrainingI18n.ts'
 import { useTrainingApi } from '../../composables/useTrainingApi.ts'
 import { formatTime } from '../../composables/useFormatting.ts'
@@ -159,9 +161,14 @@ const filteredCommits = computed(() => {
     item.subject.toLowerCase().includes(q)
     || item.short_sha.toLowerCase().includes(q)
     || item.sha.toLowerCase().includes(q)
-    || item.author_name.toLowerCase().includes(q),
+    || item.author_name.toLowerCase().includes(q)
+    || authorLabel(item).toLowerCase().includes(q),
   )
 })
+
+function authorLabel(item: CodeCommit): string {
+  return item.author_kind === 'system' ? t('training_core.codeWorkspace.commit.systemAuthor', '系统') : item.author_name || t('training_core.common.empty')
+}
 
 function authorInitial(name: string | undefined): string {
   const trimmed = (name || '').trim()

@@ -124,7 +124,7 @@
           </dl>
         </article>
       </div>
-      <v-table class="project-members__desktop-table sm-list-table" density="compact">
+      <v-table class="project-members__desktop-table sm-list-table sm-list-table--page" density="compact">
         <thead>
           <tr>
             <th class="project-members__col-user">{{ t('training_core.projectMembers.headers.user', '用户') }}</th>

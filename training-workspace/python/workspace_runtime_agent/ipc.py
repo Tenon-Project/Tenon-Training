@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import socket
@@ -16,6 +17,10 @@ from pathlib import Path
 from workspace_runtime_contracts import RuntimeStartCommand
 from workspace_git_ssh import GitSshRequest
 from .git_ssh_broker import GitBootstrapIdentity, GitSshBroker, GitSshRateLimit
+from .renderer_lifecycle import RendererLifecycle, RendererLifecycleError, generation_key
+
+
+logger = logging.getLogger(__name__)
 
 
 class RuntimeIpcError(RuntimeError):
@@ -24,6 +29,12 @@ class RuntimeIpcError(RuntimeError):
 
 class RuntimeIpcUnavailable(RuntimeIpcError):
     pass
+
+
+class RuntimeEventRejected(RuntimeIpcError):
+    def __init__(self, error_code: str) -> None:
+        self.error_code = error_code
+        super().__init__(f'Runtime event rejected: {error_code}')
 
 
 class _RequestRejected(RuntimeIpcError):
@@ -73,10 +84,24 @@ _MAXIMUM_DEADLINE_MILLISECONDS = 30_000
 # stop_notice ack 是即时响应，仍受 30 秒上限；stop_notice 倒计时必须至少
 # 保留 120 秒，才能满足 UI、扩展和终端的提前预警契约。
 _STOP_NOTICE_ACK_TIMEOUT_SECONDS = 30
-_MAXIMUM_CONNECTIONS_PER_RUNTIME = 8
+_SAVE_CHECK_FAILURE_REASONS = frozenset({
+    "identity_unavailable", "identity_changed", "documents_unavailable",
+    "dirty_documents", "save_timeout", "save_failed", "save_rejected",
+    "deadline_elapsed",
+})
+_MAXIMUM_EXTENSION_SESSIONS = 8
+_MAXIMUM_CONNECTIONS_PER_RUNTIME = 16
 _MAXIMUM_REPLAY_NONCES = 2048
 _EVENT_RATE_WINDOW_MILLISECONDS = 60_000
 _MAXIMUM_ACTIONS_PER_WINDOW = 12
+_MAXIMUM_TRAINING_READS_PER_WORKSPACE = 60
+_MAXIMUM_TRAINING_READS_PER_OWNER = 90
+_MAXIMUM_TRAINING_READS_PER_HOST = 240
+_TRAINING_READ_KINDS = frozenset({
+    'capacity', 'experiments', 'environments', 'versions', 'datasets', 'revisions',
+    'jobs', 'project_jobs', 'job_detail', 'stdout', 'stderr',
+})
+_TRAINING_READ_PARENT_KINDS = frozenset({'versions', 'revisions', 'job_detail', 'stdout', 'stderr'})
 _MAXIMUM_ACTIVITIES_PER_WINDOW = 120
 _MAXIMUM_ACTIVITY_COUNT = 1_000_000
 _ACTIVITY_STATUS_FIELDS = frozenset(
@@ -124,20 +149,30 @@ class _RegisteredExtension:
     writer: asyncio.StreamWriter
     write_lock: asyncio.Lock
     extension_version: str
+    session_id: str
+    renderer_bound: bool = False
 
 
 @dataclass
 class _RuntimeServer:
     binding: RuntimeIpcBinding
+    owner_user_id: int
     server: asyncio.AbstractServer
     connections: set[asyncio.StreamWriter]
     replay_nonces: dict[str, int]
     action_timestamps: deque[int]
+    training_read_timestamps: deque[int]
     activity_timestamps: deque[int]
-    pending_prepare_stop: dict[str, asyncio.Future]
-    pending_stop_notices: dict[str, asyncio.Future]
+    pending_prepare_stop: dict[str, tuple[_RegisteredExtension, asyncio.Future]]
+    pending_stop_notices: dict[str, tuple[_RegisteredExtension, asyncio.Future]]
     registered_event: asyncio.Event
-    registered: _RegisteredExtension | None = None
+    sessions: dict[str, _RegisteredExtension | None] = field(default_factory=dict)
+    registration_generation: int = 0
+    registration_overflow: bool = False
+    renderer_history_incomplete: bool = False
+    renderer_lifecycle: RendererLifecycle = field(default_factory=RendererLifecycle)
+    server_authority_identity: tuple[int, int] | None = None
+    pending_renderer_events: int = 0
     git_broker_enabled: bool = False
     bootstrap_git: GitBootstrapIdentity | None = None
     git_streams: set[asyncio.Task] = field(default_factory=set)
@@ -149,6 +184,10 @@ RuntimeEventHandler = Callable[
 ]
 PeerUidResolver = Callable[[asyncio.StreamWriter], int]
 OwnerApplier = Callable[[Path, int, int], None]
+ServerAuthorityVerifier = Callable[[RuntimeIpcBinding, asyncio.StreamWriter], Awaitable[tuple[int, int] | None]]
+ExtensionAuthorityVerifier = Callable[
+    [RuntimeIpcBinding, asyncio.StreamWriter, tuple[int, int], tuple[int, int]], Awaitable[bool]
+]
 
 
 def _canonical_uuid(value: object) -> str:
@@ -195,6 +234,8 @@ class AgentRuntimeIpcManager:
         clock_milliseconds: Callable[[], int],
         peer_uid_resolver: PeerUidResolver = _default_peer_uid,
         apply_owner: OwnerApplier = os.chown,
+        server_authority_verifier: ServerAuthorityVerifier | None = None,
+        extension_authority_verifier: ExtensionAuthorityVerifier | None = None,
     ) -> None:
         if (
             not isinstance(root, Path)
@@ -210,8 +251,73 @@ class AgentRuntimeIpcManager:
         self._clock = clock_milliseconds
         self._peer_uid = peer_uid_resolver
         self._apply_owner = apply_owner
+        self._server_authority_verifier = server_authority_verifier
+        self._extension_authority_verifier = extension_authority_verifier
         self._runtimes: dict[str, _RuntimeServer] = {}
+        self._recovered_epochs: set[tuple[str, int]] = set()
+        # Owner is established by the authenticated start specification, never
+        # a client IPC field. The host-wide deque is bounded by its own limit.
+        self._training_read_history: deque[tuple[int, int]] = deque()
         self._lock = asyncio.Lock()
+
+    def mark_recovered_epoch(self, workspace_id: str, fencing_epoch: int) -> None:
+        workspace = _canonical_uuid(workspace_id)
+        if type(fencing_epoch) is not int or fencing_epoch < 1 or workspace in self._runtimes:
+            raise RuntimeIpcError("Workspace recovered IPC identity is invalid")
+        self._recovered_epochs.add((workspace, fencing_epoch))
+
+    def set_server_authority_verifier(
+        self, verifier: ServerAuthorityVerifier, extension_verifier: ExtensionAuthorityVerifier,
+    ) -> None:
+        if (self._runtimes or self._server_authority_verifier is not None
+                or self._extension_authority_verifier is not None
+                or not callable(verifier) or not callable(extension_verifier)):
+            raise RuntimeIpcError("Workspace renderer authority cannot be replaced")
+        self._server_authority_verifier = verifier
+        self._extension_authority_verifier = extension_verifier
+
+    @staticmethod
+    def _retire_renderer_sessions(runtime: _RuntimeServer) -> None:
+        disconnected = {session for session, extension in runtime.sessions.items() if extension is None}
+        for session in runtime.renderer_lifecycle.retire_disconnected(disconnected):
+            runtime.sessions.pop(session)
+            runtime.registration_generation += 1
+
+    async def _renderer_server_event(
+        self, runtime: _RuntimeServer, writer: asyncio.StreamWriter, payload: Mapping[str, object],
+    ) -> None:
+        verifier = self._server_authority_verifier
+        if verifier is None:
+            raise _RequestRejected("renderer_authority_unavailable")
+        runtime.pending_renderer_events += 1
+        try:
+            try:
+                identity = await verifier(runtime.binding, writer)
+            except (OSError, RuntimeError, ValueError):
+                identity = None
+        finally:
+            runtime.pending_renderer_events -= 1
+        if (
+            self._runtimes.get(runtime.binding.workspace_id) is not runtime
+            or not isinstance(identity, tuple) or len(identity) != 2
+            or any(type(value) is not int or value < 1 for value in identity)
+            or (
+                runtime.server_authority_identity is not None
+                and runtime.server_authority_identity != identity
+            )
+        ):
+            raise _RequestRejected("renderer_authority_unavailable")
+        runtime.server_authority_identity = identity
+        try:
+            runtime.renderer_lifecycle.server_event(payload)
+        except RendererLifecycleError as error:
+            if payload.get("event") in {"renderer_open", "generation_open"}:
+                runtime.registration_overflow = True
+                runtime.registration_generation += 1
+            logger.warning("Workspace renderer authority event rejected")
+            raise _RequestRejected("renderer_lifecycle_invalid") from error
+        runtime.registration_generation += 1
+        self._retire_renderer_sessions(runtime)
 
     async def prepare(self, command: RuntimeStartCommand) -> RuntimeIpcMount:
         if not isinstance(command, RuntimeStartCommand):
@@ -241,10 +347,13 @@ class AgentRuntimeIpcManager:
         async with self._lock:
             current = self._runtimes.get(workspace_id)
             if current is not None:
-                if current.binding == binding:
+                if current.binding == binding and current.owner_user_id == command.spec.owner_user_id:
                     return self._mount(current.binding)
                 raise RuntimeIpcError("Workspace already has another IPC epoch")
-            self._recover_orphaned_binding(binding)
+            orphan_recovered = self._recover_orphaned_binding(binding)
+            history_incomplete = orphan_recovered or (
+                (workspace_id, binding.fencing_epoch) in self._recovered_epochs
+            )
             self._create_binding_directory(binding)
             try:
                 server = await asyncio.start_unix_server(
@@ -261,14 +370,17 @@ class AgentRuntimeIpcManager:
                 raise
             self._runtimes[workspace_id] = _RuntimeServer(
                 binding=binding,
+                owner_user_id=command.spec.owner_user_id,
                 server=server,
                 connections=set(),
                 replay_nonces={},
                 action_timestamps=deque(),
+                training_read_timestamps=deque(),
                 activity_timestamps=deque(),
                 pending_prepare_stop={},
                 pending_stop_notices={},
                 registered_event=asyncio.Event(),
+                renderer_history_incomplete=history_incomplete,
                 git_broker_enabled=dict(command.spec.environment).get("SM_WORKSPACE_GIT_SSH_BROKER") == "1",
                 git_bandwidth=GitSshRateLimit(command.spec.network.egress_bps),
             )
@@ -328,12 +440,9 @@ class AgentRuntimeIpcManager:
                 "Workspace platform extension registration timed out"
             ) from error
         current = self._runtimes.get(workspace)
-        extension = runtime.registered
-        if (
-            current is not runtime
-            or extension is None
-            or extension.writer.is_closing()
-        ):
+        extension = next((item for item in runtime.sessions.values()
+                          if item is not None and not item.writer.is_closing()), None)
+        if current is not runtime or extension is None:
             raise RuntimeIpcUnavailable("Workspace platform extension is unavailable")
         return extension.extension_version
 
@@ -364,35 +473,152 @@ class AgentRuntimeIpcManager:
             or runtime.binding.fencing_epoch != fencing_epoch
         ):
             raise RuntimeIpcUnavailable("Workspace IPC runtime binding is unavailable")
-        extension = runtime.registered
-        if extension is None or extension.writer.is_closing():
-            raise RuntimeIpcUnavailable("Workspace platform extension is unavailable")
         if runtime.pending_prepare_stop:
             raise RuntimeIpcError("Workspace prepare_stop is already pending")
-        nonce = str(uuid.uuid4())
+        if runtime.renderer_history_incomplete:
+            logger.warning("Workspace stop save check reason=renderer_history_incomplete")
+            raise RuntimeIpcUnavailable("Workspace renderer history unavailable after recovery")
+        self._retire_renderer_sessions(runtime)
+        extensions = tuple(runtime.sessions.values())
+        complete = runtime.renderer_lifecycle.complete(set(runtime.sessions))
+        if (
+            not complete or runtime.registration_overflow or runtime.pending_renderer_events
+            or any(item is None or item.writer.is_closing() for item in extensions)
+            or (not extensions and not runtime.renderer_lifecycle.confirmed_retirement)
+        ):
+            logger.warning(
+                "Workspace stop save check reason=session_coverage_incomplete known_sessions=%d disconnected_sessions=%d overflow=%s",
+                len(extensions), sum(item is None or item.writer.is_closing() for item in extensions),
+                runtime.registration_overflow,
+            )
+            raise RuntimeIpcUnavailable("Workspace extension session coverage is incomplete")
+        if not extensions:
+            # Every observed renderer has a proven terminal retirement.
+            return {"saved": True, "dirty": {"dirty_documents": [], "collection_failed": False}}
+        generation = runtime.registration_generation
+        results = await self._exchange_registered(
+            runtime, tuple(item for item in extensions if item is not None),
+            runtime.pending_prepare_stop, "prepare_stop", {"reason": reason}, timeout_seconds,
+        )
+        if (
+            self._runtimes.get(workspace) is not runtime
+            or runtime.registration_generation != generation
+            or runtime.registration_overflow or runtime.pending_renderer_events
+            or not runtime.renderer_lifecycle.complete(set(runtime.sessions))
+            or any(item is None or item.writer.is_closing() for item in runtime.sessions.values())
+        ):
+            logger.warning("Workspace stop save check reason=session_membership_changed")
+            raise RuntimeIpcUnavailable("Workspace extension sessions changed during prepare_stop")
+        return self._aggregate_prepare_stop(results)
+
+    async def _exchange_registered(
+        self, runtime: _RuntimeServer, extensions: tuple[_RegisteredExtension, ...],
+        pending: dict[str, tuple[_RegisteredExtension, asyncio.Future]],
+        message_type: str, payload: Mapping[str, object], timeout_seconds: int,
+    ) -> list[Mapping[str, object]]:
         deadline = self._now() + timeout_seconds * 1000
-        future = asyncio.get_running_loop().create_future()
-        runtime.pending_prepare_stop[nonce] = future
-        request = {
-            "workspace_id": workspace,
-            "lease_id": lease,
-            "fencing_epoch": fencing_epoch,
-            "nonce": nonce,
-            "deadline": deadline,
-            "type": "prepare_stop",
-            "payload": {"reason": reason},
-        }
-        try:
+        requests = []
+        for extension in extensions:
+            nonce = str(uuid.uuid4())
+            future = asyncio.get_running_loop().create_future()
+            pending[nonce] = (extension, future)
+            requests.append((extension, nonce, future))
+
+        async def exchange(extension, nonce, future):
+            request = {
+                "workspace_id": runtime.binding.workspace_id,
+                "lease_id": runtime.binding.lease_id,
+                "fencing_epoch": runtime.binding.fencing_epoch,
+                "nonce": nonce,
+                "deadline": deadline,
+                "type": message_type,
+                "payload": dict(payload),
+            }
             async with extension.write_lock:
                 await self._write(extension.writer, request)
-            result = await asyncio.wait_for(future, timeout=timeout_seconds)
-        except asyncio.TimeoutError as error:
-            raise RuntimeIpcUnavailable("Workspace prepare_stop timed out") from error
+            result = await future
+            if not isinstance(result, Mapping):
+                raise RuntimeIpcError("Workspace extension response is invalid")
+            return result
+
+        tasks = [asyncio.create_task(exchange(*request)) for request in requests]
+        try:
+            return await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout_seconds)
+        except (asyncio.TimeoutError, ConnectionError, OSError) as error:
+            if message_type == "prepare_stop":
+                logger.warning("Workspace stop save check reason=%s",
+                               "response_timeout" if isinstance(error, asyncio.TimeoutError) else "response_transport_failed")
+            raise RuntimeIpcUnavailable("Workspace extension response unavailable") from error
+        except RuntimeIpcUnavailable:
+            if message_type == "prepare_stop":
+                logger.warning("Workspace stop save check reason=extension_disconnected")
+            raise
         finally:
-            runtime.pending_prepare_stop.pop(nonce, None)
-        if not isinstance(result, Mapping):
-            raise RuntimeIpcError("Workspace prepare_stop result is invalid")
-        return dict(result)
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for _, nonce, future in requests:
+                pending.pop(nonce, None)
+                if not future.done():
+                    future.cancel()
+                elif not future.cancelled():
+                    future.exception()
+
+    @staticmethod
+    def _aggregate_prepare_stop(results: list[Mapping[str, object]]) -> Mapping[str, object]:
+        # Preserve the single-session response contract. For multiple sessions
+        # report only aggregate, bounded diagnostic state, never document paths.
+        saved = True
+        document_dirty = False
+        collection_failed = False
+        failures: dict[str, int] = {}
+        for result in results:
+            dirty = result.get("dirty")
+            if not isinstance(dirty, Mapping):
+                raise RuntimeIpcError("Workspace dirty summary is invalid")
+            documents = dirty.get("dirty_documents")
+            truncated = dirty.get("dirty_documents_truncated", False)
+            failed = dirty.get("collection_failed", False)
+            if (
+                not isinstance(documents, list)
+                or any(not isinstance(item, str) for item in documents)
+                or not isinstance(truncated, bool)
+                or not isinstance(failed, bool)
+            ):
+                raise RuntimeIpcError("Workspace dirty summary is invalid")
+            document_dirty = document_dirty or bool(documents) or truncated
+            collection_failed = collection_failed or failed
+            session_saved = result.get("saved") is True
+            if not session_saved or documents or truncated or failed:
+                reported_reason = dirty.get("save_check_reason")
+                if isinstance(reported_reason, str) and reported_reason in _SAVE_CHECK_FAILURE_REASONS:
+                    reason = reported_reason
+                elif documents or truncated:
+                    reason = "dirty_documents"
+                elif failed:
+                    reason = "documents_collection_failed"
+                else:
+                    reason = "save_refused"
+                failures[reason] = failures.get(reason, 0) + 1
+            saved = saved and session_saved
+        saved = saved and not document_dirty and not collection_failed
+        if not saved:
+            logger.warning(
+                "Workspace stop save check reason=unsafe_documents sessions=%d failed_sessions=%d dirty=%s collection_failed=%s reasons=%s",
+                len(results), sum(failures.values()), document_dirty, collection_failed,
+                ",".join(f"{reason}:{count}" for reason, count in sorted(failures.items())),
+            )
+        if len(results) == 1:
+            return {**results[0], "saved": saved}
+        return {
+            "saved": saved,
+            "dirty": {
+                "dirty_documents": [],
+                "dirty_documents_truncated": document_dirty,
+                "collection_failed": collection_failed,
+            },
+        }
 
     async def send_stop_notice(
         self,
@@ -439,41 +665,23 @@ class AgentRuntimeIpcManager:
         ):
             # lease_lost / workspace_deleted 等不可达场景：返回空字典，不阻塞 reconcile。
             return {}
-        extension = runtime.registered
-        if extension is None or extension.writer.is_closing():
+        extensions = tuple(item for item in runtime.sessions.values()
+                           if item is not None and not item.writer.is_closing())
+        if not extensions:
             return {}
         if runtime.pending_stop_notices:
             raise RuntimeIpcError("Workspace stop_notice is already pending")
-        nonce = str(uuid.uuid4())
-        deadline = self._now() + timeout_seconds * 1000
-        future = asyncio.get_running_loop().create_future()
-        runtime.pending_stop_notices[nonce] = future
-        request = {
-            "workspace_id": workspace,
-            "lease_id": lease,
-            "fencing_epoch": fencing_epoch,
-            "nonce": nonce,
-            "deadline": deadline,
-            "type": "stop_notice",
-            "payload": {
-                "reason": reason,
-                "countdown_seconds": countdown_seconds,
-                "cancellable": cancellable,
-                "effective_at": self._now(),
-            },
-        }
         try:
-            async with extension.write_lock:
-                await self._write(extension.writer, request)
-            result = await asyncio.wait_for(future, timeout=timeout_seconds)
-        except (asyncio.TimeoutError, RuntimeError):
-            # 扩展未在窗口内回 ack：静默跳过，不阻塞 reconcile。
+            results = await self._exchange_registered(
+                runtime, extensions, runtime.pending_stop_notices, "stop_notice",
+                {
+                    "reason": reason, "countdown_seconds": countdown_seconds,
+                    "cancellable": cancellable, "effective_at": self._now(),
+                }, timeout_seconds,
+            )
+        except RuntimeError:
             return {}
-        finally:
-            runtime.pending_stop_notices.pop(nonce, None)
-        if not isinstance(result, Mapping):
-            return {}
-        return dict(result)
+        return {"received": all(result.get("received") is True for result in results)}
 
     async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None:
         workspace = _canonical_uuid(workspace_id)
@@ -497,13 +705,13 @@ class AgentRuntimeIpcManager:
             runtime.registered_event.set()
         runtime.server.close()
         await runtime.server.wait_closed()
-        for future in runtime.pending_prepare_stop.values():
+        for _, future in runtime.pending_prepare_stop.values():
             if not future.done():
                 future.set_exception(
                     RuntimeIpcUnavailable("Workspace IPC runtime was cleaned up")
                 )
         runtime.pending_prepare_stop.clear()
-        for future in runtime.pending_stop_notices.values():
+        for _, future in runtime.pending_stop_notices.values():
             if not future.done():
                 future.set_exception(
                     RuntimeIpcUnavailable("Workspace IPC runtime was cleaned up")
@@ -607,8 +815,13 @@ class AgentRuntimeIpcManager:
             )
             if len(workspaces) > 100_000:
                 raise RuntimeIpcError("Workspace IPC root exceeds hard limit")
+            skipped = 0
             for workspace in workspaces:
-                workspace_id = _canonical_uuid(workspace.name)
+                try:
+                    workspace_id = _canonical_uuid(workspace.name)
+                except _RequestRejected:
+                    skipped += 1
+                    continue
                 if workspace.is_symlink() or not workspace.is_dir():
                     raise RuntimeIpcError("Workspace IPC entry is unsafe")
                 epochs = tuple(
@@ -634,6 +847,8 @@ class AgentRuntimeIpcManager:
                         continue
                     self._remove_epoch_if_present(workspace_id, fencing_epoch)
                     removed += 1
+            if skipped:
+                logger.debug("Skipped %d entries outside workspace IPC namespace", skipped)
             return removed
 
     def _schedule_client(
@@ -643,7 +858,17 @@ class AgentRuntimeIpcManager:
         writer: asyncio.StreamWriter,
     ) -> None:
         runtime = self._runtimes.get(workspace_id)
-        if runtime is None or len(runtime.connections) >= _MAXIMUM_CONNECTIONS_PER_RUNTIME:
+        if runtime is None:
+            writer.close()
+            return
+        if len(runtime.connections) >= _MAXIMUM_CONNECTIONS_PER_RUNTIME:
+            try:
+                same_owner = self._peer_uid(writer) == runtime.binding.uid
+            except Exception:
+                same_owner = False
+            if same_owner:
+                runtime.registration_overflow = True
+                runtime.registration_generation += 1
             writer.close()
             return
         runtime.connections.add(writer)
@@ -665,7 +890,8 @@ class AgentRuntimeIpcManager:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        registered = False
+        extension: _RegisteredExtension | None = None
+        disconnect_reason = "peer_eof"
         raw: bytes = b""
         request: Mapping[str, object] | None = None
         try:
@@ -680,16 +906,56 @@ class AgentRuntimeIpcManager:
             message_type = request["type"]
             if message_type == "register":
                 self._validate_payload(message_type, request["payload"])
-                if runtime.registered is not None:
+                payload = request["payload"]
+                session_id = payload.get("session_id") or str(uuid.uuid4())
+                if runtime.sessions.get(session_id) is not None:
                     raise _RequestRejected("extension_already_registered")
+                if session_id not in runtime.sessions and len(runtime.sessions) >= _MAXIMUM_EXTENSION_SESSIONS:
+                    runtime.registration_overflow = True
+                    runtime.registration_generation += 1
+                    logger.warning("Workspace extension registration rejected reason=session_capacity known_sessions=%d", len(runtime.sessions))
+                    raise _RequestRejected("extension_session_limit")
+                renderer_bound = "renderer_id" in payload
+                if not renderer_bound and runtime.renderer_lifecycle.has_session(session_id):
+                    raise _RequestRejected("renderer_lifecycle_invalid")
+                if renderer_bound:
+                    try:
+                        expected = runtime.renderer_lifecycle.expected_process(payload)
+                    except RendererLifecycleError as error:
+                        raise _RequestRejected("renderer_lifecycle_invalid") from error
+                    verifier = self._extension_authority_verifier
+                    server_identity = runtime.server_authority_identity
+                    if verifier is None or server_identity is None:
+                        raise _RequestRejected("renderer_authority_unavailable")
+                    runtime.pending_renderer_events += 1
+                    try:
+                        accepted = await verifier(runtime.binding, writer, server_identity, expected)
+                    finally:
+                        runtime.pending_renderer_events -= 1
+                    if (
+                        accepted is not True or self._runtimes.get(runtime.binding.workspace_id) is not runtime
+                        or runtime.server_authority_identity != server_identity
+                        or runtime.sessions.get(session_id) is not None
+                    ):
+                        raise _RequestRejected("renderer_authority_unavailable")
+                    try:
+                        if runtime.renderer_lifecycle.expected_process(payload) != expected:
+                            raise RendererLifecycleError("renderer process identity changed")
+                        runtime.renderer_lifecycle.bind_session(payload)
+                        if session_id in runtime.sessions:
+                            runtime.renderer_lifecycle.session_reconnected(session_id)
+                    except RendererLifecycleError as error:
+                        raise _RequestRejected("renderer_lifecycle_invalid") from error
                 extension = _RegisteredExtension(
                     reader=reader,
                     writer=writer,
                     write_lock=asyncio.Lock(),
                     extension_version=request["payload"]["extension_version"],
+                    session_id=session_id,
+                    renderer_bound=renderer_bound,
                 )
-                runtime.registered = extension
-                registered = True
+                runtime.sessions[session_id] = extension
+                runtime.registration_generation += 1
                 await self._write(
                     writer,
                     self._response(runtime.binding, request, data={"registered": True}),
@@ -698,9 +964,15 @@ class AgentRuntimeIpcManager:
                 await self._serve_registered(runtime, extension)
                 return
             self._validate_payload(message_type, request["payload"])
+            if message_type == "renderer_lifecycle":
+                await self._renderer_server_event(runtime, writer, request["payload"])
+                await self._write(writer, self._response(runtime.binding, request, data={"accepted": True}))
+                return
+            if message_type in {"session_final_clean", "session_ready"}:
+                raise _RequestRejected("registered_message_required")
             if message_type == "prepare_stop_result":
                 raise _RequestRejected("prepare_stop_not_pending")
-            self._enforce_event_rate(runtime, message_type)
+            self._enforce_event_rate(runtime, message_type, request["payload"])
             if message_type == "git_ssh_stream":
                 if not runtime.git_broker_enabled:
                     raise _RequestRejected("git_ssh_broker_unavailable")
@@ -729,18 +1001,32 @@ class AgentRuntimeIpcManager:
                 finally:
                     runtime.git_streams.discard(task)
                 return
-            data = await self._event_handler(
-                runtime.binding,
-                message_type,
-                request["payload"],
-                request["nonce"],
-                request["deadline"],
-            )
+            try:
+                data = await self._event_handler(
+                    runtime.binding,
+                    message_type,
+                    request["payload"],
+                    request["nonce"],
+                    request["deadline"],
+                )
+            except RuntimeEventRejected as error:
+                if message_type == 'action' and self._is_training_read(request["payload"]):
+                    code = {
+                        'runtime_event_binding_stale': 'workspace_session_stale',
+                        'runtime_event_payload_invalid': 'invalid_request',
+                    }.get(error.error_code, 'runtime_unavailable')
+                    raise _RequestRejected(code) from error
+                raise
+            except RuntimeIpcUnavailable as error:
+                if message_type == 'action' and self._is_training_read(request["payload"]):
+                    raise _RequestRejected('runtime_unavailable') from error
+                raise
             await self._write(
                 writer,
                 self._response(runtime.binding, request, data=data),
             )
         except _RequestRejected as error:
+            disconnect_reason = "protocol_rejected"
             request_value = request
             if not isinstance(request_value, Mapping):
                 try:
@@ -761,27 +1047,31 @@ class AgentRuntimeIpcManager:
                     )
                 except (ConnectionError, RuntimeIpcError):
                     pass
-        except (asyncio.IncompleteReadError, ConnectionError, RuntimeIpcError):
-            pass
+        except (asyncio.IncompleteReadError, ConnectionError):
+            disconnect_reason = "transport_error"
+        except RuntimeIpcError:
+            disconnect_reason = "peer_eof" if reader.at_eof() else "stream_invalid"
         finally:
-            if registered and runtime.registered is not None:
-                if runtime.registered.writer is writer:
-                    runtime.registered = None
+            if extension is not None and runtime.sessions.get(extension.session_id) is extension:
+                # A closed Unix socket does not prove its editor buffers are gone.
+                # Only re-registration of the same session restores coverage.
+                runtime.sessions[extension.session_id] = None
+                runtime.registration_generation += 1
+                if self._runtimes.get(runtime.binding.workspace_id) is runtime:
+                    logger.warning(
+                        "Workspace extension session unavailable reason=%s known_sessions=%d active_sessions=%d",
+                        disconnect_reason, len(runtime.sessions),
+                        sum(item is not None and not item.writer.is_closing() for item in runtime.sessions.values()),
+                    )
+                self._retire_renderer_sessions(runtime)
+                if not any(runtime.sessions.values()):
                     runtime.registered_event.clear()
-                    for future in runtime.pending_prepare_stop.values():
-                        if not future.done():
-                            future.set_exception(
-                                RuntimeIpcUnavailable(
-                                    "Workspace platform extension disconnected"
-                                )
-                            )
-                    for future in runtime.pending_stop_notices.values():
-                        if not future.done():
-                            future.set_exception(
-                                RuntimeIpcUnavailable(
-                                    "Workspace platform extension disconnected"
-                                )
-                            )
+                for pending in (runtime.pending_prepare_stop, runtime.pending_stop_notices):
+                    for owner, future in pending.values():
+                        if owner is extension and not future.done():
+                            future.set_exception(RuntimeIpcUnavailable(
+                                "Workspace platform extension disconnected"
+                            ))
             runtime.connections.discard(writer)
             writer.close()
             try:
@@ -811,16 +1101,35 @@ class AgentRuntimeIpcManager:
             request = self._parse_message(runtime, raw)
             if request["type"] == "prepare_stop_result":
                 self._validate_payload("prepare_stop_result", request["payload"])
-                future = runtime.pending_prepare_stop.get(request["nonce"])
-                if future is None or future.done():
+                pending = runtime.pending_prepare_stop.get(request["nonce"])
+                if pending is None or pending[0] is not extension or pending[1].done():
                     raise _RequestRejected("prepare_stop_not_pending")
-                future.set_result(dict(request["payload"]))
+                pending[1].set_result(dict(request["payload"]))
+            elif request["type"] in {"session_final_clean", "session_ready"}:
+                message_type = request["type"]
+                payload = request["payload"]
+                self._validate_payload(message_type, payload)
+                if not extension.renderer_bound or payload["session_id"] != extension.session_id:
+                    raise _RequestRejected("renderer_lifecycle_invalid")
+                try:
+                    if message_type == "session_final_clean":
+                        runtime.renderer_lifecycle.session_final_clean(extension.session_id)
+                    else:
+                        runtime.renderer_lifecycle.session_ready(extension.session_id)
+                except RendererLifecycleError as error:
+                    raise _RequestRejected("renderer_lifecycle_invalid") from error
+                runtime.registration_generation += 1
+                self._retire_renderer_sessions(runtime)
+                async with extension.write_lock:
+                    await self._write(extension.writer, self._response(
+                        runtime.binding, request, data={"accepted": True},
+                    ))
             elif request["type"] == "stop_notice_ack":
                 self._validate_payload("stop_notice_ack", request["payload"])
-                future = runtime.pending_stop_notices.get(request["nonce"])
-                if future is None or future.done():
+                pending = runtime.pending_stop_notices.get(request["nonce"])
+                if pending is None or pending[0] is not extension or pending[1].done():
                     raise _RequestRejected("stop_notice_not_pending")
-                future.set_result(dict(request["payload"]))
+                pending[1].set_result(dict(request["payload"]))
             else:
                 raise _RequestRejected("registered_message_unsupported")
 
@@ -888,6 +1197,9 @@ class AgentRuntimeIpcManager:
         message_type = request["type"]
         if not isinstance(message_type, str) or message_type not in {
             "register",
+            "renderer_lifecycle",
+            "session_final_clean",
+            "session_ready",
             "activity",
             "action",
             "prepare_stop_result",
@@ -907,8 +1219,20 @@ class AgentRuntimeIpcManager:
             raise _RequestRejected("payload_invalid")
         value = dict(payload)
         if message_type == "register":
-            if set(value) != {"protocol_version", "extension_version"}:
+            if set(value) not in (
+                {"protocol_version", "extension_version"},
+                {"protocol_version", "extension_version", "session_id"},
+                {"protocol_version", "extension_version", "session_id", "renderer_id",
+                 "management_id", "generation", "extension_id"},
+            ):
                 raise _RequestRejected("payload_invalid")
+            if "session_id" in value:
+                _canonical_uuid(value["session_id"])
+            if "renderer_id" in value:
+                try:
+                    generation_key(value)
+                except RendererLifecycleError as error:
+                    raise _RequestRejected("payload_invalid") from error
             version = value["extension_version"]
             if (
                 value["protocol_version"] != 1
@@ -916,6 +1240,23 @@ class AgentRuntimeIpcManager:
                 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
             ):
                 raise _RequestRejected("extension_incompatible")
+            return
+        if message_type == "renderer_lifecycle":
+            # The authority validates the exact event shape after kernel peer verification.
+            return
+        if message_type == "session_final_clean":
+            if (
+                set(value) != {"session_id", "unsaved_file_count", "collection_complete"}
+                or type(value.get("unsaved_file_count")) is not int
+                or value["unsaved_file_count"] != 0 or value["collection_complete"] is not True
+            ):
+                raise _RequestRejected("payload_invalid")
+            _canonical_uuid(value["session_id"])
+            return
+        if message_type == "session_ready":
+            if set(value) != {"session_id", "collection_complete"} or value.get("collection_complete") is not True:
+                raise _RequestRejected("payload_invalid")
+            _canonical_uuid(value["session_id"])
             return
         if message_type == "activity":
             if set(value) not in (
@@ -989,11 +1330,53 @@ class AgentRuntimeIpcManager:
             return
         raise _RequestRejected("message_type_unsupported")
 
+    @staticmethod
+    def _is_training_read(payload: object) -> bool:
+        if (not isinstance(payload, Mapping) or set(payload) != {'name', 'input'}
+                or payload.get('name') != 'training_read' or not isinstance(payload.get('input'), Mapping)):
+            return False
+        query = payload['input']
+        kind = query.get('kind')
+        if type(kind) is not str or kind not in _TRAINING_READ_KINDS:
+            return False
+        parent = kind in _TRAINING_READ_PARENT_KINDS
+        if set(query) != ({'kind', 'page', 'id'} if parent else {'kind', 'page'}):
+            return False
+        if type(query['page']) is not int or not 1 <= query['page'] <= 10_000:
+            return False
+        if parent:
+            try:
+                _canonical_uuid(query['id'])
+            except _RequestRejected:
+                return False
+        return True
+
+    def _enforce_training_read_rate(self, runtime: _RuntimeServer) -> None:
+        now = self._now()
+        window_start = now - _EVENT_RATE_WINDOW_MILLISECONDS
+        history = self._training_read_history
+        timestamps = runtime.training_read_timestamps
+        while history and history[0][0] <= window_start:
+            history.popleft()
+        while timestamps and timestamps[0] <= window_start:
+            timestamps.popleft()
+        owner_user_id = runtime.owner_user_id
+        if (len(timestamps) >= _MAXIMUM_TRAINING_READS_PER_WORKSPACE
+                or len(history) >= _MAXIMUM_TRAINING_READS_PER_HOST
+                or sum(owner == owner_user_id for _, owner in history) >= _MAXIMUM_TRAINING_READS_PER_OWNER):
+            raise _RequestRejected('training_read_rate_limited')
+        timestamps.append(now)
+        history.append((now, owner_user_id))
+
     def _enforce_event_rate(
         self,
         runtime: _RuntimeServer,
         message_type: str,
+        payload: object,
     ) -> None:
+        if message_type == 'action' and self._is_training_read(payload):
+            self._enforce_training_read_rate(runtime)
+            return
         if message_type in {"action", "git_ssh_stream"}:
             timestamps = runtime.action_timestamps
             limit = _MAXIMUM_ACTIONS_PER_WINDOW
@@ -1056,17 +1439,17 @@ class AgentRuntimeIpcManager:
             raise RuntimeIpcError("Workspace IPC epoch directory already exists") from error
         self._apply_owner(binding.host_directory, binding.uid, binding.gid)
 
-    def _recover_orphaned_binding(self, binding: RuntimeIpcBinding) -> None:
+    def _recover_orphaned_binding(self, binding: RuntimeIpcBinding) -> bool:
         try:
             metadata = binding.host_directory.lstat()
         except FileNotFoundError:
-            return
+            return False
         if not stat.S_ISDIR(metadata.st_mode) or binding.host_directory.is_symlink():
             raise RuntimeIpcError("Workspace IPC epoch directory is unsafe")
         entries = tuple(binding.host_directory.iterdir())
         if not entries:
             self._remove_binding_directory(binding)
-            return
+            return True
         if len(entries) != 1 or entries[0] != binding.host_socket:
             raise RuntimeIpcError("Workspace IPC epoch contains an unsafe entry")
         socket_metadata = binding.host_socket.lstat()
@@ -1087,6 +1470,7 @@ class AgentRuntimeIpcManager:
         finally:
             probe.close()
         self._remove_binding_directory(binding)
+        return True
 
     @staticmethod
     def _ensure_directory(path: Path, *, mode: int) -> None:

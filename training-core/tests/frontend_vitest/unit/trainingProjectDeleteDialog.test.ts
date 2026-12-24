@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 import { describe, expect, it, vi } from 'vitest'
 import TrainingProjectDeleteDialog from '@plugin/TrainingProjectDeleteDialog.vue'
@@ -26,6 +26,7 @@ const stubs = {
     template: '<div v-if="modelValue" role="dialog" :data-persistent="persistent ? \'true\' : \'false\'"><slot /></div>',
   },
   VDivider: { template: '<hr />' },
+  VProgressLinear: { template: '<div />' },
   VIcon: { props: ['icon'], template: '<i :data-icon="icon" />' },
 }
 
@@ -34,6 +35,9 @@ function mountHarness(options: {
   projectName?: string
   result?: Record<string, unknown> | null
   confirm?: ReturnType<typeof vi.fn>
+  blockers?: string[]
+  previewToken?: string | null
+  unknown?: boolean
 } = {}) {
   const confirm = options.confirm || vi.fn()
   const Harness = defineComponent({
@@ -55,12 +59,13 @@ function mountHarness(options: {
         v-model="open"
         :deleting="deleting"
         :project-name="projectName"
+        project-id="project-1"
         :result="result"
         @confirm="confirm"
       />
     `,
   })
-  const wrapper = mount(Harness, { global: { stubs } })
+  const wrapper = mount(Harness, { global: { stubs, provide: { httpClient: { get: vi.fn().mockResolvedValue({ project_id: 'project-1', project_name: 'ResNet 图像分类基线项目', groups: [{key: 'datasets', count: 2, items: [{id:'one',name:'真实数据集'}], remaining: 1}, ...(options.unknown ? [{key:'workspaces', count:0, items:[], remaining:0, unknown:true}] : [])], storage:{logical_bytes:'1024',reserved_bytes:'2048',allocated_bytes:'4096',observed_physical_bytes:null,physical_release_known:false,workspace_count:0, uncertain_usage_bytes: options.unknown ? '10240' : '0'}, blockers: options.blockers ?? [], preview_token: options.previewToken === undefined ? 'preview-token' : options.previewToken, expires_in_seconds: 120 }) } } } })
   return { wrapper, confirm }
 }
 
@@ -71,12 +76,15 @@ function findButtonByText(wrapper: ReturnType<typeof mount>, text: string) {
 }
 
 describe('TrainingProjectDeleteDialog', () => {
-  it('renders the destructive confirmation content', () => {
+  it('renders the destructive confirmation content', async () => {
     const { wrapper } = mountHarness()
 
     expect(wrapper.text()).toContain('删除训练项目')
     expect(wrapper.text()).toContain('ResNet 图像分类基线项目')
-    expect(wrapper.text()).toContain('审批结果状态')
+    await flushPromises()
+    expect(wrapper.text()).toContain('真实数据集')
+    expect(wrapper.text()).toContain('1.0 KB')
+    expect(wrapper.text()).not.toContain('当前审批状态将在提交后更新')
     expect(wrapper.find('[role="dialog"]').attributes('data-persistent')).toBe('true')
     expect(findButtonByText(wrapper, '提交删除').attributes('disabled')).toBeUndefined()
   })
@@ -85,9 +93,29 @@ describe('TrainingProjectDeleteDialog', () => {
     const confirm = vi.fn()
     const { wrapper } = mountHarness({ confirm })
 
+    await flushPromises()
     await findButtonByText(wrapper, '提交删除').trigger('click')
 
-    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(confirm).toHaveBeenCalledWith({ preview_token: 'preview-token' })
+  })
+
+  it('shows unknown resource counts and separately reports uncertain ledger usage', async () => {
+    const { wrapper } = mountHarness({ unknown: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('workspaces (暂无法确认)')
+    expect(wrapper.text()).toContain('尚无法确认可释放的用量')
+    expect(wrapper.text()).toContain('10 KB')
+    wrapper.unmount()
+  })
+
+  it('blocks submission when no authenticated preview token is available', async () => {
+    const {wrapper,confirm} = mountHarness({ blockers: ['有运行任务'], previewToken: null })
+    await flushPromises()
+    expect(wrapper.text()).toContain('有运行任务')
+    expect(findButtonByText(wrapper, '提交删除').attributes('disabled')).toBeDefined()
+    await findButtonByText(wrapper, '提交删除').trigger('click')
+    expect(confirm).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('closes from cancel without confirming', async () => {
@@ -113,6 +141,16 @@ describe('TrainingProjectDeleteDialog', () => {
 
     expect(confirm).not.toHaveBeenCalled()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+  })
+
+  it('allows closing the dialog once the backend confirms reclamation without resubmitting', async () => {
+    const confirm = vi.fn()
+    const { wrapper } = mountHarness({ deleting: true, confirm, result: { state: 'reclaiming' } })
+    expect(findButtonByText(wrapper, '关闭').attributes('disabled')).toBeUndefined()
+    expect(findButtonByText(wrapper, '提交删除').attributes('disabled')).toBeDefined()
+    await findButtonByText(wrapper, '关闭').trigger('click')
+    expect(confirm).not.toHaveBeenCalled()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   })
 
   it('formats approval result states', () => {

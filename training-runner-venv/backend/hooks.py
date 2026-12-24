@@ -76,7 +76,7 @@ def dispatch_runner_v3(payload: object) -> dict[str, str]:
     name="state_changed",
     needs_signature=True,
     direction="node_to_panel",
-    protocol_version=7,
+    protocol_version=9,
     channel="command",
 )
 def on_node_state_changed(payload: object):
@@ -88,12 +88,19 @@ def on_node_state_changed(payload: object):
     name="output",
     needs_signature=True,
     direction="node_to_panel",
-    protocol_version=6,
+    protocol_version=8,
     channel="command",
 )
 def on_node_output(payload: object):
     """处理节点插件输出回传。"""
     return _plugin().on_node_output(payload)
+
+
+@node_action(name="output_frame", needs_signature=True, direction="node_to_panel",
+             protocol_version=8, channel="command")
+def on_node_output_frame(payload: object):
+    from .node_actions import handle_output_frame
+    return handle_output_frame(_plugin(), payload)
 
 
 _CLEANUP_REPLAY_FIELDS = frozenset({

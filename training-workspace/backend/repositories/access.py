@@ -349,6 +349,45 @@ class WorkspaceAccessRepository:
         )), maximum=500)
         return tuple(_record(row) for row in rows)
 
+    def current_start_failure(self, *, workspace_id: str, project_id: str, owner_user_id: int,
+                              expected_version: int) -> dict[str, object] | None:
+        from ..exceptions import RUNTIME_START_FAILURE_CODES, runtime_start_failure
+        with self.__data.transaction() as transaction:
+            workspaces = transaction.repository('Workspace')
+            workspace = workspaces.get(key=RecordKey(workspace_id))
+            if (workspace is None or workspace.fields.get('project_id') != project_id
+                    or workspace.fields.get('owner_user_id') != owner_user_id
+                    or type(workspace.version) is not int or workspace.version < expected_version
+                    or workspace.fields.get('state') != 'failed' or workspace.fields.get('desired_state') != 'running'
+                    or workspace.fields.get('deleted_at') is not None):
+                return None
+            operations = transaction.repository('WorkspaceOperation')
+            lifecycle = (DataFilter('workspace_id', 'eq', workspace_id), DataFilter('kind', 'in', ('create', 'start', 'stop', 'delete')))
+            page = operations.list(DataQuery(filters=lifecycle, ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')), page_size=1))
+            if type(page) is not PageDTO or len(page.records) != min(page.total, 1):
+                raise ValueError('workspace lifecycle query is invalid')
+            if not page.records:
+                return None
+            operation = page.records[0]
+            fields = operation.fields
+            if fields.get('kind') != 'start' or fields.get('state') != 'failed' or fields.get('error_code') not in RUNTIME_START_FAILURE_CODES:
+                return None
+            lineage = fields.get('expected_workspace_version')
+            if type(lineage) is not int or lineage < 1:
+                return None
+            newer = operations.list(DataQuery(filters=(*lifecycle, DataFilter('expected_workspace_version', 'gt', lineage)), page_size=1, select=('kind',)))
+            if type(newer) is not PageDTO or len(newer.records) != min(newer.total, 1) or newer.records:
+                return None
+            result = fields.get('result_json')
+            details = result.get('start_failure_details') if isinstance(result, Mapping) else None
+            try:
+                failure = runtime_start_failure({'code': fields['error_code'], 'details': details if details is not None else {}})
+            except (TypeError, ValueError):
+                failure = {'code': fields['error_code'], 'details': {}}
+            # Do not return a stale failure after a concurrent accepted start.
+            current = workspaces.get(key=RecordKey(workspace_id))
+            return failure if current is not None and current.version == workspace.version else None
+
     def create_operation_state(self, workspace_id: str) -> str | None:
         """Return the terminal creation fact without leaking operation details."""
         operation = _one(

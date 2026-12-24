@@ -1,8 +1,10 @@
 """lifecycle — venv prepare/launch/signal/probe/log/cleanup orchestration."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 import shlex
 import time
 import uuid
@@ -12,12 +14,19 @@ from typing import Callable, Mapping, Optional
 from src.plugin_sdk import Log
 
 
+def _prep_record(**fields: object) -> str:
+    return "[TENON_PREP_V1] " + json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
+
+
 NODE_VENV_PREPARE = "plugin:training-runner-venv:prepare"
 NODE_VENV_LAUNCH = "plugin:training-runner-venv:launch"
 NODE_VENV_SIGNAL = "plugin:training-runner-venv:signal"
 NODE_VENV_PROBE = "plugin:training-runner-venv:probe"
 NODE_VENV_CLEANUP = "plugin:training-runner-venv:cleanup"
+NODE_VENV_CANCEL_PREPARE = "plugin:training-runner-venv:cancel_prepare"
 NODE_VENV_COLLECT = "plugin:training-runner-venv:collect"
+NODE_VENV_COLLECT_MANIFEST = "plugin:training-runner-venv:collect_manifest"
+NODE_VENV_COLLECT_CHUNK = "plugin:training-runner-venv:collect_chunk"
 
 SIGNAL_TO_NODE_SIGNAL = {
     "TERM": "TERM",
@@ -35,7 +44,10 @@ _DISPATCH_TIMEOUT_BY_ACTION = {
     NODE_VENV_PREPARE: 2500,
     NODE_VENV_LAUNCH: 600,
     NODE_VENV_CLEANUP: 600,
+    NODE_VENV_CANCEL_PREPARE: 60,
     NODE_VENV_COLLECT: 600,
+    NODE_VENV_COLLECT_MANIFEST: 600,
+    NODE_VENV_COLLECT_CHUNK: 30,
 }
 SECRET_REDACTED_VALUE = "[REDACTED_SECRET]"
 _RUNTIME_LAUNCH_SPECS: dict[str, dict] = {}
@@ -76,6 +88,13 @@ class LifecycleDeps:
     read_gpu_sampling: Optional[Callable[[dict, str], object]] = None
     """host_get_per_process_gpu_config(actor, node_uuid)"""
 
+    publish_preparation_log: Optional[Callable[[str, str, str, int, str], None]] = None
+    check_cancellation: Optional[Callable[[str, str, int, str], bool]] = None
+    publish_cancellation_receipt: Optional[Callable[[str, dict], None]] = None
+    reliable_output_enabled: Optional[Callable[[str, str, str], bool]] = None
+    open_reliable_output: Optional[Callable[[str,str,str], None]] = None
+    seal_cleanup_output: Optional[Callable[[str,str,str,dict], None]] = None
+
     dispatch_timeout_seconds: int = DEFAULT_DISPATCH_TIMEOUT_SECONDS
     dispatch_poll_interval_seconds: float = DEFAULT_DISPATCH_POLL_INTERVAL_SECONDS
     sleep: Callable[[float], None] = time.sleep
@@ -88,6 +107,116 @@ class VenvDispatchError(RuntimeError):
 
 class VenvDispatchUncertainError(VenvDispatchError):
     """外部进程可能仍存在，调用方不得自动重放 dispatch。"""
+
+
+def _attempt_fields(handle_id: str, generation: int | None) -> dict[str, object]:
+    if generation is None:
+        return {}
+    if type(generation) is not int or not 1 <= generation <= 2**63 - 1 or re.fullmatch(r"dispatch-[0-9a-f]{64}", handle_id) is None:
+        raise ValueError("invalid dispatch attempt binding")
+    return {"attempt_id": handle_id, "attempt_generation": generation}
+
+
+def cancel_proven_attempt(deps: LifecycleDeps, *, actor: dict, job_id: str, node_uuid: str,
+                          handle_id: str, generation: int) -> None:
+    """取得宿主快停及串行清理回执后才发出可信精确取消确认。"""
+    attempt = _attempt_fields(handle_id, generation)
+    expected = {"job_id": job_id, **attempt}
+    try:
+        stop = _dispatch_and_wait(deps, actor, node_uuid, NODE_VENV_CANCEL_PREPARE,
+            {"request_id": f"{handle_id}-cancel-{uuid.uuid4().hex}", **expected}, uncertain_after_dispatch_attempt=True)
+        if stop.get("ok") is not True or stop.get("stopped") is not True or any(stop.get(k) != v for k, v in expected.items()):
+            raise VenvDispatchUncertainError("节点取消快停回执与任务绑定不匹配")
+        cleaned = _dispatch_and_wait(deps, actor, node_uuid, NODE_VENV_CLEANUP,
+            {"request_id": f"{handle_id}-cancel-cleanup-{uuid.uuid4().hex}", **expected, "retain_artifacts": False},
+            uncertain_after_dispatch_attempt=True)
+        if cleaned.get("ok") is not True or cleaned.get("cleaned") is not True or any(cleaned.get(k) != v for k, v in expected.items()):
+            raise VenvDispatchUncertainError("节点未提供匹配的任务清理回执")
+        _apply_cleanup_capture_proof(deps,actor,job_id,node_uuid,handle_id,cleaned)
+        # The Core fence retains exact identity for ACK retry; local monitoring
+        # must not keep probing a positively cleaned workload. Preserve bounded
+        # output/redaction metadata for delayed or reliable final log delivery.
+        from . import state_cache
+        _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
+        _drop_progress_binding(handle_id, "prepare")
+        _drop_progress_binding(handle_id, "launch")
+        try:
+            state_cache.remove_active_exec(handle_id)
+            state_cache.delete_prep_state(handle_id)
+            if not (state_cache.load_exec_state(handle_id) or {}).get("reliable_output_ack_pending"):
+                state_cache.delete_exec_state(handle_id)
+        except Exception as local_exc:
+            Log.warning(f"cancelled attempt local state cleanup deferred: {type(local_exc).__name__}")
+        if deps.publish_cancellation_receipt is None:
+            raise VenvDispatchUncertainError("trusted cancellation receipt publication unavailable")
+        deps.publish_cancellation_receipt("runner.exec.state_changed", {
+            "job_id": job_id, "handle_id": handle_id, "runner_kind": "venv", "node_uuid": node_uuid,
+            "state": "cancelled", "cancel_cleanup_ack": True, "dispatch_id": handle_id.removeprefix("dispatch-"),
+            "queue_entry_version": generation, "ts": _now_ms(),
+        })
+    except Exception as exc:
+        raise VenvDispatchUncertainError("Venv取消清理尚未确认，保留资源租约") from exc
+
+
+def _apply_cleanup_capture_proof(deps, actor, job_id, node_uuid, handle_id, result):
+    if (deps.seal_cleanup_output is None or result.get("reliable_output") is not True
+            or result.get("output_capture_closed") is not True):
+        return
+    final,ack=result.get("output_final_seq"),result.get("output_ack_seq")
+    partial=result.get("output_capture_incomplete")
+    if type(final) is not int or type(ack) is not int or not -1<=ack<=final or type(partial) is not bool:
+        raise VenvDispatchUncertainError("invalid signed output cleanup proof")
+    deps.seal_cleanup_output(job_id,handle_id,node_uuid,dict(result))
+    if ack<final:
+        from . import state_cache
+        existing=state_cache.load_exec_state(handle_id) or {}
+        state_cache.save_exec_state(handle_id,{**existing,"handle_id":handle_id,"job_id":job_id,
+            "node_uuid":node_uuid,"actor_context":dict(actor),"reliable_output":True,
+            "reliable_output_ack_pending":True,"reliable_output_final_seq":final})
+
+
+def _cleanup_bound_attempt(deps: LifecycleDeps, *, actor: dict, job_id: str, node_uuid: str,
+                           handle_id: str, generation: int | None) -> None:
+    if generation is None:
+        return
+    identity = {"job_id": job_id, **_attempt_fields(handle_id, generation)}
+    try:
+        result = _dispatch_and_wait(deps, actor, node_uuid, NODE_VENV_CLEANUP,
+            {"request_id": str(uuid.uuid4()), **identity, "retain_artifacts": False},
+            uncertain_after_dispatch_attempt=True)
+        if result.get("ok") is not True or result.get("cleaned") is not True or any(result.get(k) != v for k, v in identity.items()):
+            raise VenvDispatchUncertainError("节点清理回执不匹配")
+        _apply_cleanup_capture_proof(deps,actor,job_id,node_uuid,handle_id,result)
+    except Exception as exc:
+        raise VenvDispatchUncertainError("旧派发世代未经清理确认，禁止自动重试") from exc
+
+
+def _cancel_check(deps: LifecycleDeps, *, actor: dict, job_id: str, node_uuid: str,
+                  handle_id: str, generation: int | None):
+    """新的确定性派发周期性检查持久取消状态；失败时禁止继续 launch。"""
+    if generation is None:
+        return lambda **_kwargs: None
+    if deps.check_cancellation is None:
+        raise VenvDispatchUncertainError("确定性派发缺少取消状态检查")
+    last = [float("-inf")]
+
+    def check(*, force: bool = False):
+        now = deps.clock()
+        if not force and now - last[0] < 2.0:
+            return
+        last[0] = now
+        try:
+            cancelled = deps.check_cancellation(job_id, handle_id, generation, node_uuid)
+        except Exception as exc:
+            raise VenvDispatchUncertainError("任务取消状态无法确认") from exc
+        if type(cancelled) is not bool:
+            raise VenvDispatchUncertainError("任务取消状态无效")
+        if cancelled:
+            cancel_proven_attempt(deps, actor=actor, job_id=job_id, node_uuid=node_uuid,
+                                  handle_id=handle_id, generation=generation)
+            raise VenvDispatchUncertainError("Venv任务已按取消意图完成清理，禁止派发重放")
+
+    return check
 
 
 class _VenvDispatchRejectedError(VenvDispatchError):
@@ -109,6 +238,59 @@ class ExecHandleData:
     started_at_ms: int
 
 
+def _progress_token(handle_id: str, job_id: str, operation: str) -> str:
+    from . import state_cache
+    token = uuid.uuid4().hex
+    try:
+        state_cache.save_prep_state(f"log-{handle_id}-{operation}", {
+            "job_id": job_id, "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
+        })
+    except Exception as exc:
+        Log.warning(f"preparation log binding unavailable: {type(exc).__name__}")
+        return ""
+    return token
+
+
+def _drop_progress_binding(handle_id: str, operation: str) -> None:
+    from . import state_cache
+    try:
+        key = f"log-{handle_id}-{operation}"
+        binding = state_cache.load_prep_state(key)
+        if binding:
+            # Gateway asynchronous delivery may arrive just after operation
+            # completion. Keep proof only for a short bounded drain window.
+            state_cache.save_prep_state(key, {**binding, "closed_at": time.time()})
+    except Exception:
+        # The binding is proof-hash-only, expires automatically, and still
+        # requires training-core current-execution authorization.
+        pass
+
+
+def _startup_failure_label(exc: Exception) -> str:
+    # Match known fixed failure categories. Never echo the underlying error,
+    # whose message can contain private command arguments or environment values.
+    detail = str(exc).lower()
+    if "native account isolation startup failed" in detail or "systemd" in detail:
+        return "isolation"
+    if "cap_sys_admin" in detail or "quota" in detail or "配额卷" in detail:
+        return "quota"
+    if "entrypoint" in detail or "训练入口文件不存在" in detail:
+        return "entrypoint"
+    if "modulenotfounderror" in detail:
+        return "dependency"
+    if "隔离账户" in detail or "系统账户" in detail:
+        return "account"
+    return "generic"
+
+
+def _preparation_log(deps, job_id, handle_id, stream, offset, text) -> None:
+    if deps.publish_preparation_log is not None:
+        try:
+            deps.publish_preparation_log(job_id, handle_id, stream, offset, text)
+        except Exception as exc:
+            Log.warning(f"preparation log unavailable: {type(exc).__name__}")
+
+
 def do_prepare(
     job,
     allocation,
@@ -117,6 +299,7 @@ def do_prepare(
     handle_id: str | None = None,
     dispatch_id: str = "",
     request_digest: str = "",
+    attempt_generation: int | None = None,
 ) -> PrepHandleData:
     from .venv_spec import build_venv_run_spec
     from . import state_cache
@@ -125,6 +308,13 @@ def do_prepare(
     spec = build_venv_run_spec(job, allocation, requirements_url=req_url)
     handle_id = str(handle_id or uuid.uuid4())
     spec_payload = spec.to_node_payload()
+    attempt = _attempt_fields(handle_id, attempt_generation)
+    spec_payload.update(attempt)
+    if any(item.get('transfer_protocol')=='guarded_chunk_v1' for item in spec_payload.get('input_file_refs',[])):
+        spec_payload['project_id']=str(job.project_id)
+    check_cancel = _cancel_check(deps, actor=dict(deps.actor_context or {}), job_id=str(job.job_id),
+                                 node_uuid=spec.node_uuid, handle_id=handle_id, generation=attempt_generation)
+    check_cancel(force=True)
     # prepare / launch 各自使用独立的 operation request_id，避免 v3 dispatch 下
     # 两者共用 dispatch-<id> 造成 operation 结果互相串台。
     # 后缀是跨端契约：节点 bundle 的 output 事件会剥离 `-launch` 还原 exec_handle
@@ -141,6 +331,7 @@ def do_prepare(
         "collect_artifacts": spec_payload.get("collect_artifacts") is True,
         "actor_context": dict(deps.actor_context or {}),
         "created_at_ms": _now_ms(),
+        **attempt,
     }
     if dispatch_id:
         state["dispatch_id"] = str(dispatch_id)
@@ -169,18 +360,38 @@ def do_prepare(
             _pop_runtime_launch_spec(handle_id, secret_env_keys)
             state_cache.delete_prep_state(handle_id)
             raise
+    prepare_payload = _prepare_payload(spec_payload)
+    if dispatch_id:
+        token = _progress_token(handle_id, str(job.job_id), "prepare")
+        if token:
+            prepare_payload["progress_token"] = token
+        _preparation_log(deps, str(job.job_id), handle_id, "stdout", 0,
+                         _prep_record(stage="node_allocated"))
     try:
+        check_cancel(force=True)
         _dispatch_and_wait(
             deps, state["actor_context"], spec.node_uuid, NODE_VENV_PREPARE,
-            _prepare_payload(spec_payload), uncertain_after_dispatch_attempt=bool(dispatch_id),
+            prepare_payload, uncertain_after_dispatch_attempt=bool(dispatch_id), before_poll=check_cancel,
         )
+        check_cancel(force=True)
     except VenvDispatchUncertainError:
         # The node may still be installing dependencies after a transport failure.
         # Drop raw secrets but retain the deterministic, redacted prep identity;
         # never advertise compensation or replay another preparation automatically.
-        _pop_runtime_launch_spec(handle_id, secret_env_keys)
+        _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
         raise
     except Exception:
+        try:
+            check_cancel(force=True)
+            _cleanup_bound_attempt(deps, actor=state["actor_context"], job_id=str(job.job_id),
+                                   node_uuid=spec.node_uuid, handle_id=handle_id, generation=attempt_generation)
+        except VenvDispatchUncertainError:
+            _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
+            raise
+        if dispatch_id:
+            _preparation_log(deps, str(job.job_id), handle_id, "stderr", 90000000,
+                             _prep_record(stage="prepare_failed"))
+            _drop_progress_binding(handle_id, "prepare")
         # A4 修复：prepare 失败时清理 prep state，避免孤儿状态残留（TTL 1h）。
         if dispatch_id:
             try:
@@ -195,6 +406,9 @@ def do_prepare(
                 f"handle={handle_id}: {cleanup_exc}"
             )
         raise
+    if dispatch_id:
+        _preparation_log(deps, str(job.job_id), handle_id, "stdout", 91000000,
+                         _prep_record(stage="prepare_complete"))
     return PrepHandleData(handle_id=handle_id, node_uuid=spec.node_uuid)
 
 
@@ -221,6 +435,11 @@ def do_launch(
     request_digest = str(prep.get("request_digest") or "")
     is_v3_dispatch = exec_handle_id is not None
     chosen_exec_handle_id = str(exec_handle_id or uuid.uuid4())
+    generation = prep.get("attempt_generation")
+    attempt = _attempt_fields(chosen_exec_handle_id, generation)
+    check_cancel = _cancel_check(deps, actor=actor, job_id=job_id, node_uuid=node_uuid,
+                                 handle_id=chosen_exec_handle_id, generation=generation)
+    check_cancel(force=True)
     if exec_handle_id:
         existing = state_cache.load_exec_state(chosen_exec_handle_id)
         if existing is not None:
@@ -246,6 +465,7 @@ def do_launch(
         prep_handle_id,
         secret_env_keys,
     ) or dict(prep.get("spec") or {})
+    spec_payload.update(attempt)
     exec_handle_id = chosen_exec_handle_id
     # prepare 与 launch 必须使用不同的节点 operation request_id：两者共用
     # 同一个 id 时，launch 轮询会读到 prepare 遗留的 completed/ready 结果
@@ -254,21 +474,50 @@ def do_launch(
     spec_payload["request_id"] = (
         f"{exec_handle_id}-launch" if is_v3_dispatch else exec_handle_id
     )
+    launch_payload = _launch_payload(spec_payload)
+    reliable_output = False
+    if is_v3_dispatch:
+        token = _progress_token(exec_handle_id, job_id, "launch")
+        if token:
+            launch_payload["progress_token"] = token
+        _preparation_log(deps, job_id, exec_handle_id, "stdout", 92000000,
+                         _prep_record(stage="launch_start"))
     try:
+        check_cancel(force=True)
+        reliable_output = bool(is_v3_dispatch and generation is not None
+            and deps.reliable_output_enabled is not None and deps.reliable_output_enabled(job_id,exec_handle_id,node_uuid))
+        if reliable_output:
+            if deps.open_reliable_output is None:
+                raise VenvDispatchError("durable reliable output intent unavailable")
+            deps.open_reliable_output(job_id,exec_handle_id,node_uuid)
+            launch_payload["reliable_output"] = True
+        check_cancel(force=True)
         launch_result = _dispatch_and_wait(
             deps,
             actor,
             node_uuid,
             NODE_VENV_LAUNCH,
-            _launch_payload(spec_payload),
+            launch_payload,
             uncertain_after_dispatch_attempt=is_v3_dispatch or before_launch is not None,
+            before_poll=check_cancel,
         )
-    except Exception:
+        check_cancel(force=True)
+    except Exception as exc:
+        if not isinstance(exc, VenvDispatchUncertainError):
+            check_cancel(force=True)
+            _cleanup_bound_attempt(deps, actor=actor, job_id=job_id, node_uuid=node_uuid,
+                                   handle_id=exec_handle_id, generation=generation)
         if is_v3_dispatch:
-            try:
-                state_cache.delete_prep_state(prep_handle_id)
-            except Exception:
-                pass
+            if not isinstance(exc, VenvDispatchUncertainError):
+                _preparation_log(deps, job_id, exec_handle_id, "stderr", 93000000,
+                                 _prep_record(stage="startup_failed", reason=_startup_failure_label(exc)))
+                _drop_progress_binding(prep_handle_id, "prepare")
+                _drop_progress_binding(exec_handle_id, "launch")
+            if generation is None or not isinstance(exc, VenvDispatchUncertainError):
+                try:
+                    state_cache.delete_prep_state(prep_handle_id)
+                except Exception:
+                    pass
         raise
     process_id = (
         _extract_v3_process_id(launch_result)
@@ -295,9 +544,11 @@ def do_launch(
         "actor_context": actor,
         "last_known_state": "running",
         "collect_artifacts": spec_payload.get("collect_artifacts") is True,
+        "reliable_output": reliable_output,
         "exit_code": None,
         "spec": _redact_spec_env(spec_payload, secret_env_keys),
         "secret_env_keys": list(secret_env_keys),
+        **attempt,
     }
     if dispatch_id:
         exec_state["dispatch_id"] = dispatch_id
@@ -308,7 +559,7 @@ def do_launch(
         if not is_v3_dispatch:
             raise
         try:
-            _dispatch_and_wait(
+            cleanup_result = _dispatch_and_wait(
                 deps,
                 actor,
                 node_uuid,
@@ -317,8 +568,11 @@ def do_launch(
                     "request_id": str(uuid.uuid4()),
                     "job_id": job_id,
                     "retain_artifacts": False,
+                    **attempt,
                 },
             )
+            if attempt and (cleanup_result.get("cleaned") is not True or cleanup_result.get("job_id") != job_id or any(cleanup_result.get(k) != v for k, v in attempt.items())):
+                raise VenvDispatchUncertainError("cleanup attempt proof mismatch")
         except Exception as cleanup_exc:
             raise VenvDispatchUncertainError(
                 "Venv 已启动但 exec state 与清理结果不确定"
@@ -447,7 +701,7 @@ def _redact_spec_env(spec_payload: dict, secret_env_keys: tuple[str, ...]) -> di
     redacted = dict(spec_payload or {})
     if "input_file_refs" in redacted:
         redacted["input_file_refs"] = [
-            {**item, "presigned_url": SECRET_REDACTED_VALUE} for item in redacted["input_file_refs"]
+            ({**item, "presigned_url": SECRET_REDACTED_VALUE} if "presigned_url" in item else dict(item)) for item in redacted["input_file_refs"]
         ]
     if redacted.get("code_repo_ref"):
         redacted["code_repo_ref"] = {**redacted["code_repo_ref"], "presigned_url": SECRET_REDACTED_VALUE}
@@ -656,17 +910,29 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
         "request_id": str(uuid.uuid4()),
         "job_id": str(exec_state.get("job_id") or ""),
         "retain_artifacts": bool(retain_artifacts),
+        **_attempt_fields(exec_handle_id, exec_state.get("attempt_generation")),
     }
     try:
-        _dispatch_and_wait(deps, actor, str(exec_state.get("node_uuid") or ""), NODE_VENV_CLEANUP, payload)
+        result = _dispatch_and_wait(deps, actor, str(exec_state.get("node_uuid") or ""), NODE_VENV_CLEANUP, payload)
+        if payload.get("attempt_id") and (result.get("cleaned") is not True or any(result.get(k) != payload[k] for k in ("job_id", "attempt_id", "attempt_generation"))):
+            raise VenvDispatchError("cleanup attempt proof mismatch")
+        _apply_cleanup_capture_proof(deps,actor,job_id,str(exec_state.get("node_uuid") or ""),exec_handle_id,result)
     except VenvDispatchError as exc:
         Log.error(
             f"[training-runner-venv] cleanup dispatch failed "
             f"handle={exec_handle_id}: {exc}"
         )
         cleanup_errors.append(f"node_cleanup_failed: {exc}")
-    state_cache.delete_exec_state(exec_handle_id)
-    state_cache.delete_log_offsets(exec_handle_id)
+    if not cleanup_errors or exec_state.get("attempt_generation") is None:
+        latest = state_cache.load_exec_state(exec_handle_id)
+        if latest and latest.get("reliable_output_ack_pending") is True:
+            state_cache.save_exec_state(exec_handle_id, {key: latest[key] for key in (
+                "handle_id", "job_id", "project_id", "node_uuid", "actor_context", "reliable_output",
+                "reliable_output_ack_pending", "reliable_output_final_seq", "attempt_generation", "attempt_id",
+            ) if key in latest})
+        else:
+            state_cache.delete_exec_state(exec_handle_id)
+        state_cache.delete_log_offsets(exec_handle_id)
 
     # 进程已清理，若节点上再无其它任务则关闭按进程加速器采样。
     _release_gpu_sampling_if_available(
@@ -738,8 +1004,17 @@ def do_replay_cleanup(
         "job_id": job_id,
         "retain_artifacts": retain_artifacts,
     }
+    persisted = state_cache.load_exec_state(exec_handle_id) if exec_handle_id else None
+    if persisted is not None:
+        if str(persisted.get("job_id") or "") != job_id or str(persisted.get("node_uuid") or "") != node_uuid:
+            raise VenvDispatchError("cleanup replay attempt identity mismatch")
+        cleanup_payload.update(_attempt_fields(exec_handle_id, persisted.get("attempt_generation")))
     try:
-        _dispatch_and_wait(deps, actor, node_uuid, NODE_VENV_CLEANUP, cleanup_payload)
+        result = _dispatch_and_wait(deps, actor, node_uuid, NODE_VENV_CLEANUP, cleanup_payload)
+        if cleanup_payload.get("attempt_id") and (result.get("cleaned") is not True or any(result.get(k) != cleanup_payload[k] for k in ("job_id", "attempt_id", "attempt_generation"))):
+            raise VenvDispatchError("cleanup replay attempt proof mismatch")
+        if exec_handle_id:
+            _apply_cleanup_capture_proof(deps,actor,job_id,node_uuid,exec_handle_id,result)
     except VenvDispatchError as exc:
         Log.error(
             f"[training-runner-venv] replay cleanup dispatch failed "
@@ -747,8 +1022,15 @@ def do_replay_cleanup(
         )
         cleanup_errors.append(f"node_cleanup_failed: {exc}")
 
-    if exec_handle_id:
-        state_cache.delete_exec_state(exec_handle_id)
+    if exec_handle_id and (not cleanup_errors or not cleanup_payload.get("attempt_id")):
+        latest = state_cache.load_exec_state(exec_handle_id)
+        if latest and latest.get("reliable_output_ack_pending") is True:
+            state_cache.save_exec_state(exec_handle_id, {key: latest[key] for key in (
+                "handle_id", "job_id", "project_id", "node_uuid", "actor_context", "reliable_output",
+                "reliable_output_ack_pending", "reliable_output_final_seq", "attempt_generation", "attempt_id",
+            ) if key in latest})
+        else:
+            state_cache.delete_exec_state(exec_handle_id)
         state_cache.delete_log_offsets(exec_handle_id)
 
     event_payload = _cleanup_event_payload(
@@ -854,6 +1136,17 @@ def _extract_failed_reason(result: dict, payload_result: object) -> str:
     return str(result)
 
 
+def _exact_cleanup_payload(action: str, request_id: str, result: dict) -> dict:
+    """Decode the authenticated HostOps RPC envelope for exact cleanup proofs."""
+    if action not in {NODE_VENV_CLEANUP, NODE_VENV_CANCEL_PREPARE} or "result" not in result:
+        return result
+    if (result.get("ok") is not True or result.get("plugin_id") != "training-runner-venv"
+            or result.get("action") != action or result.get("request_id") != request_id
+            or type(result.get("result")) is not dict):
+        raise VenvDispatchUncertainError("节点清理回执 RPC 绑定无效")
+    return result["result"]
+
+
 def _dispatch_and_wait(
     deps: LifecycleDeps,
     actor: dict,
@@ -862,6 +1155,7 @@ def _dispatch_and_wait(
     payload: dict,
     *,
     uncertain_after_dispatch_attempt: bool = False,
+    before_poll: Callable[[], None] | None = None,
 ) -> dict:
     try:
         if deps.dispatch_node_action is not None:
@@ -898,13 +1192,15 @@ def _dispatch_and_wait(
             if uncertain_after_dispatch_attempt and _is_transport_level_venv_failure(immediate, immediate.get("result")):
                 raise VenvDispatchUncertainError(f"{action} 传输级失败: {reason}")
             raise _VenvDispatchRejectedError(f"{action} failed: {reason}")
-        return immediate
+        return _exact_cleanup_payload(action, str(payload.get("request_id") or ""), immediate)
     wait_seconds = _DISPATCH_TIMEOUT_BY_ACTION.get(
         action, deps.dispatch_timeout_seconds
     )
     deadline = deps.clock() + max(1, int(wait_seconds))
     try:
         while True:
+            if before_poll is not None:
+                before_poll()
             result = deps.get_node_operation_result(actor, request_id) or {}
             status = str(result.get("status") or "").lower()
             if status == "completed":
@@ -923,7 +1219,7 @@ def _dispatch_and_wait(
                         raise _VenvDispatchRejectedError(
                             f"{action} failed: {rejected}"
                         )
-                return payload_result if isinstance(payload_result, dict) else {}
+                return _exact_cleanup_payload(action, request_id, payload_result) if isinstance(payload_result, dict) else {}
             if status == "failed":
                 payload_result = result.get("result")
                 reason = _extract_failed_reason(result, payload_result)
@@ -1012,6 +1308,7 @@ def _prepare_payload(spec_payload: dict) -> dict:
         "dataset_version_refs",
     )
     return {
+        **({"attempt_id": spec_payload["attempt_id"], "attempt_generation": spec_payload["attempt_generation"]} if spec_payload.get("attempt_id") else {}),
         **({"input_file_refs": spec_payload["input_file_refs"]} if spec_payload.get("input_file_refs") else {}),
         **({"code_repo_ref": spec_payload["code_repo_ref"]} if spec_payload.get("code_repo_ref") else {}),
         **{field: spec_payload.get(field, [] if field == "dataset_version_refs" else "") for field in fields},
@@ -1032,6 +1329,7 @@ def _launch_payload(spec_payload: dict) -> dict:
         "user_identity",
     )
     return {
+        **({"attempt_id": spec_payload["attempt_id"], "attempt_generation": spec_payload["attempt_generation"]} if spec_payload.get("attempt_id") else {}),
         **({"collect_artifacts": True} if spec_payload.get("collect_artifacts") is True else {}),
         # user_identity 缺省是 ""（旧 spec / 关闭持久 home）：空串同样下发，
         # 节点侧把它当「回退旧行为」处理。

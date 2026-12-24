@@ -1,6 +1,7 @@
 {
   "training_workspace": {
     "environment": {
+      "confirmLeave": "放弃尚未保存的环境草稿并离开？",
       "revisionDetailsFor": "查看 v{seq} 配置",
       "revisionDetails": "查看配置",
       "revisionDetailsTitle": "环境版本 v{seq} 配置",
@@ -131,6 +132,7 @@
       "collapseTitle": "收起标题"
     },
     "menu": {
+      "workspaceManagement": "工作区管理",
       "workspaceRuntime": "开发工作区",
       "environment": "工作区环境设置",
       "templateReleases": "运行环境模板发布",
@@ -411,6 +413,7 @@
       "subtitle": "项目专属私有编辑环境",
       "states": {
         "loading": "正在检查你的编辑环境…",
+        "openedInNewTab": "编辑器已在新标签页打开。",
         "emptyTitle": "编辑环境尚未准备好",
         "emptyText": "管理员配置完成后，编辑代码会自动恢复你的专属会话。",
         "noPermissionTitle": "没有打开编辑环境的权限",
@@ -422,6 +425,7 @@
         "text": "自动恢复最近一次会话，编辑状态与文件仅本人可见。"
       },
       "actions": {
+        "quotaSettings": "查看用户额度",
         "switchTitle": "切换工作区？",
         "switchWorkspace": "关闭并切换",
         "start": "开始编辑",
@@ -433,6 +437,31 @@
       "messages": {
         "resuming": "正在恢复你的专属编辑环境",
         "cancelled": "已取消打开编辑器",
+        "popupUnavailable": "编辑器标签页未能打开或已关闭，请点击重试并允许打开新标签页。",
+        "storageQuotaExceeded": "存储额度不足。",
+        "userStorageQuotaExceeded": "用户存储额度不足。",
+        "projectStorageQuotaExceeded": "项目存储额度不足。",
+        "storageQuotaRequested": "本次申请：{amount} GiB。",
+        "storageQuotaRemaining": "当前剩余：{amount} GiB。",
+        "storageQuotaManage": "请检查存储额度，调整后重试。",
+        "storageQuotaContact": "请联系管理员调整存储额度后重试。",
+        "runtimeCapacityUnavailable": "编辑环境资源暂时不足。",
+        "runtimePoolMissing": "当前工作区配置的编辑运行环境已不存在。",
+        "runtimePoolDown": "当前编辑运行环境不可用。",
+        "runtimePoolDraining": "当前编辑运行环境正在维护排空，暂不接受新的会话。",
+        "runtimePlacementUnavailable": "暂无符合当前编辑环境要求的可用节点。",
+        "runtimeCapacityCpu": "CPU（核）",
+        "runtimeCapacityMemory": "内存（GiB）",
+        "runtimeCapacityDisk": "存储空间（GiB）",
+        "runtimeCapacityRunning": "运行名额",
+        "runtimeCapacityStarting": "启动名额",
+        "runtimeCapacityPair": "{resource}：本次需要 {requested}，当前可用 {available}。",
+        "runtimeCapacityRequest": "{resource}：本次需要 {requested}，可用容量不足。",
+        "runtimeCapacityDimension": "{resource}可用容量不足。",
+        "runtimeCapacitySlots": "{resource}：当前可用 {available}。",
+        "runtimeCapacityRetry": "请等待资源释放或维护完成后手动重试。",
+        "runtimePlacementRetry": "请稍后手动重试，若仍不可用请联系管理员。",
+        "runtimeCapacityContact": "请联系管理员检查运行环境配置后重试。",
         "runtimePoolUnavailable": "暂时没有可用的编辑运行环境，请联系管理员完成配置后重试。",
         "invalidRepository": "仓库链接无效",
         "repositoryMismatch": "当前工作区打开的是另一个仓库。切换会结束终端进程，已保存的文件和未提交的修改会保留。请先保存编辑器中的修改。",
@@ -460,7 +489,7 @@
       }
     },
     "manager": {
-      "title": "编辑会话运行管理",
+      "title": "工作区管理",
       "subtitle": "查看并管理各项目的用户私有编辑会话",
       "loading": "正在加载编辑会话",
       "loadError": "无法加载编辑会话，请重试",
@@ -502,6 +531,9 @@
         "startSubmitted": "启动请求已提交",
         "stopSubmitted": "停止请求已提交",
         "reclaimSubmitted": "回收请求已提交",
+        "stopIntentReconfirm": "重新确认",
+        "stopIntentChanged": "工作区状态已更新，请重新确认停止。",
+        "stopIntentRefreshFailed": "无法确认当前工作区状态，请刷新后重新确认停止。",
         "stopUnavailable": "此编辑会话当前不能停止，可能已结束或你没有操作权限",
         "storageUpdated": "存储配额已更新",
         "policyUpdated": "运行策略已更新",
@@ -587,6 +619,7 @@
         "reason": "调整原因：",
         "errors": {
           "workerRetryExhausted": "运行时暂时不可用，操作未完成。请检查运行池后重试。",
+          "stopSaveBlocked": "工作区仍在运行。请保存所有文档后重试停止。",
           "storageAccountingFailed": "存储用量同步失败，操作未完成。请稍后重试。",
           "generic": "操作未完成，请检查运行时状态后重试。"
         }

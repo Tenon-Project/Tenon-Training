@@ -64,6 +64,7 @@ def test_external_tree_import_plugin_apis_and_contract_are_declared():
     manifest = effective_manifest()
     api_names = {item["name"] for item in manifest.get("plugin_apis") or []}
     assert {
+        "training.dataset.external_tree_import.inspect",
         "training.dataset.external_tree_import.start",
         "training.dataset.external_tree_import.finalize",
         "training.dataset.external_tree_import.abort",
@@ -75,6 +76,7 @@ def test_external_tree_import_plugin_apis_and_contract_are_declared():
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
     assert contract["$schema"] == "https://json-schema.org/draft/2020-12/schema"
     assert set(contract["operations"]) == {
+        "training.dataset.external_tree_import.inspect",
         "training.dataset.external_tree_import.source",
         "training.dataset.external_tree_import.start",
         "training.dataset.external_tree_import.finalize",

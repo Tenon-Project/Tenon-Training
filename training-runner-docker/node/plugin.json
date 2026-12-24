@@ -1,0 +1,135 @@
+{
+  "id": "training-runner-docker",
+  "name": "Training Runner Docker Node Log Follow",
+  "version": "0.1.1",
+  "description": "Signed, scoped durable Docker log capture and ACK.",
+  "permissions": [
+    "node.action",
+    "node.action.critical",
+    "runtime.docker.logs",
+    "runtime.docker.artifacts",
+    "runtime.artifact.guarded_input"
+  ],
+  "runtime_capabilities": [
+    "docker.logs.follow",
+    "docker.artifacts.collect",
+    "artifact.guarded_input.stage"
+  ],
+  "node_actions": [
+    {
+      "name": "follow",
+      "handler": "handle_follow",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "output_ack",
+      "handler": "handle_output_ack",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "follow_status",
+      "handler": "handle_follow_status",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "follow_stop",
+      "handler": "handle_follow_stop",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "output_frame",
+      "direction": "node_to_panel",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command"
+    },
+    {
+      "name": "collect_manifest",
+      "handler": "handle_collect_manifest",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "collect_chunk",
+      "handler": "handle_collect_chunk",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "collect_release",
+      "handler": "handle_collect_release",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
+      "name": "stage_input_begin",
+      "handler": "handle_stage_input_begin",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "stage_input_chunk",
+      "handler": "handle_stage_input_chunk",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "stage_input_finish",
+      "handler": "handle_stage_input_finish",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "stage_input_abort",
+      "handler": "handle_stage_input_abort",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "launch_probe",
+      "handler": "handle_launch_probe",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
+    }
+  ]
+}

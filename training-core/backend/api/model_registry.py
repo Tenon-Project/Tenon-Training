@@ -199,14 +199,12 @@ def get_version_download_url(request: HttpRequest, version_id) -> JsonResponse:
         actor = H.require_actor(request)
         project_id = model_registry.resolve_version_project_id(actor, str(version_id))
         body = H.parse_request_body(request, allowed=('expires_seconds',))
-        return H.json_response(
-            model_registry.get_model_version_download_url(
-                actor,
-                str(project_id),
-                str(version_id),
-                expires_seconds=int(body.get('expires_seconds') or 600),
-            )
-        )
+        result=model_registry.get_model_version_download_url(actor,str(project_id),str(version_id),
+            expires_seconds=int(body.get('expires_seconds') or 600))
+        if result.get('download_mode')=='guarded_stream':
+            from src.plugin_sdk.download import issue_stream_download_ticket
+            result.update(issue_stream_download_ticket(request,result['download_url']))
+        return H.json_response(result)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -445,3 +443,21 @@ __all__ = [
     'list_promotion_requests', 'get_promotion_request',
     'approve_promotion', 'reject_promotion',
 ]
+
+
+def download_guarded_version(request,version_id):
+    try:
+        actor=H.require_actor(request)
+        project=str(model_registry.resolve_version_project_id(actor,str(version_id)))
+        from ..services import model_registry_operations as operations
+        from ..services.artifacts import _artifact_storage
+        from ..services.guarded_artifact_read import response
+        row=operations.visible_version(actor,project,str(version_id))
+        key=operations._version_object_key(project,row.source_job_id,row.source_artifact_id,row.object_key)
+        artifact=operations.ArtifactRepository(operations.facade._get_plugin().ctx.data).artifact(row.source_artifact_id) if row.source_artifact_id else None
+        if artifact is None or artifact.object_key!=key:
+            from ..exceptions import Forbidden
+            raise Forbidden('模型未绑定可下载的保护产物')
+        return response(_artifact_storage(),artifact,request)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)

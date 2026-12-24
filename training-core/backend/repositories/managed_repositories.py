@@ -37,6 +37,8 @@ class ManagedRepositoryRepository:
             raise NotFound(code='training.repository.project_not_found')
         if project.fields['archived'] is not False:
             raise Conflict(code='training.repository.project_archived')
+        from ..services.project_deletion_saga import assert_no_pending_intent
+        assert_no_pending_intent(transaction, project_id)
         return project
 
     @staticmethod

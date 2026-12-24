@@ -311,7 +311,7 @@ export function isDownloadUrlResponse(value: unknown): value is DownloadUrlRespo
 
 export function parseDownloadUrlResponse(value: unknown): DownloadUrlResponse {
   if (!isDownloadUrlResponse(value)) throw new Error('invalid model download response')
-  const url = new URL(value.download_url)
+  const url = (value as DownloadUrlResponse & { download_mode?: string }).download_mode === 'guarded_stream' ? new URL(value.download_url, window.location.origin) : new URL(value.download_url)
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('invalid model download protocol')
   return value
 }

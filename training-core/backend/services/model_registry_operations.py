@@ -351,6 +351,8 @@ def _version_object_key(project_id: str, job_id: str | None, artifact_id: str | 
     """从可见的源产物解析下载对象，禁止用别的对象冒充该产物。"""
     from .artifacts import _validate_object_key
     if not artifact_id:
+        if str(supplied or '').startswith('guarded/'):
+            raise IDORError('保护产物必须绑定可见来源产物')
         return _validate_object_key(supplied) if supplied else ''
     artifact = ArtifactRepository(facade._get_plugin().ctx.data).artifact(artifact_id)
     if artifact is None or not _same_reference(artifact.project_id, project_id):
@@ -418,7 +420,8 @@ def get_model_version(actor, project_id, version_id):
     row = visible_version(actor, project_id, version_id)
     from .artifacts import probe_stored_object_status
     safe_key = _version_object_key(project_id, row.source_job_id, row.source_artifact_id, row.object_key)
-    object_status = probe_stored_object_status(safe_key) if safe_key else 'missing'
+    artifact = ArtifactRepository(facade._get_plugin().ctx.data).artifact(row.source_artifact_id) if row.source_artifact_id else None
+    object_status = probe_stored_object_status(safe_key, artifact=artifact) if safe_key else 'missing'
     return {
         **facade._version_to_response(row),
         'object_status': object_status,
@@ -433,6 +436,15 @@ def get_model_version_download_url(actor, project_id, version_id, *, expires_sec
     safe_key = _version_object_key(project_id, row.source_job_id, row.source_artifact_id, row.object_key)
     if not safe_key:
         raise Conflict('模型版本未绑定可下载对象', code='training.model.object_unbound')
+    from .guarded_artifact_read import is_guarded, manifest, download_path
+    if is_guarded(safe_key):
+        artifact = ArtifactRepository(facade._get_plugin().ctx.data).artifact(row.source_artifact_id)
+        if artifact is None or not _same_reference(artifact.project_id, project_id) or artifact.object_key != safe_key:
+            raise IDORError('保护产物来源不匹配')
+        manifest(_artifact_storage(), artifact)
+        return {**facade._version_to_response(row), 'object_key':safe_key,
+                'download_url':download_path('model-versions',row.id),'expires_seconds':min(expires,600),
+                'download_mode':'guarded_stream'}
     require_stored_object(safe_key)
     return {
         **facade._version_to_response(row),

@@ -46,7 +46,38 @@ def editor_binding(payload: object) -> dict[str, object]:
     if repository is None or repository.project_id != project_id or repository.status != 'active' or repository.external_id is None or selected is not None and repository.external_id != selected:
         raise NotFound(code='training.repository.editor_repository_not_found')
     name = repository_name(urlsplit(repository.url).path.rsplit('/', 1)[-1].removesuffix('.git'))
-    if not repository.web_url or validate_git_url(repository.url, allow_loopback_ssh=True) != repository.url or validate_git_url(repository.web_url) != repository.web_url:
+    if validate_git_url(repository.url, allow_loopback_ssh=True) != repository.url:
+        raise ValidationError(code='training.repository.invalid_remote')
+    if not repository.web_url:
+        # The native provisioning path used to omit the provider's web URL.
+        # Recover it only from the exact active managed binding, never by
+        # converting the SSH URL or accepting a web URL from the user.
+        binding = plugin.host_call_scm_provider('training.repository.get', {
+            'actor': {'user_id': user_id}, 'project_id': project_id,
+            'code_repository_id': repository.external_id,
+        })
+        if (type(binding) is not dict or binding.get('owner_plugin_id') != 'training-workspace'
+                or binding.get('project_id') != project_id
+                or binding.get('code_repository_id') != repository.external_id
+                or binding.get('state') != 'active' or binding.get('webhook_ready') is not True
+                or binding.get('ssh_clone_url') != repository.url
+                or binding.get('default_branch') != repository.default_branch):
+            raise ValidationError(code='training.repository.invalid_remote')
+        web_url = binding.get('https_clone_url')
+        if (type(web_url) is not str or not web_url
+                or validate_git_url(web_url) != web_url
+                or urlsplit(web_url).scheme not in {'http', 'https'}):
+            raise ValidationError(code='training.repository.invalid_remote')
+        clone_path = urlsplit(repository.url).path.rstrip('/').split('/')
+        web_path = urlsplit(web_url).path.rstrip('/').split('/')
+        if (len(clone_path) < 3 or len(web_path) < 3
+                or clone_path[-2] != web_path[-2]
+                or clone_path[-1].removesuffix('.git') != web_path[-1].removesuffix('.git')):
+            raise ValidationError(code='training.repository.invalid_remote')
+        if _membership_snapshot(query, managed=False) != membership:
+            raise Conflict(code='training.repository.membership_changed')
+        repository = repositories.repair_editor_web_url(repository, web_url)
+    if validate_git_url(repository.web_url) != repository.web_url:
         raise ValidationError(code='training.repository.invalid_remote')
     current = _membership_snapshot(query, managed=False)
     if current != membership:

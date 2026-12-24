@@ -18,6 +18,7 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PREPARE_FIELDS = frozenset({
     "request_id",
     "job_id",
+    "progress_token",
     "python_version",
     "requirements_url",
     "requirements_sha256",
@@ -29,10 +30,14 @@ _PREPARE_FIELDS = frozenset({
     "code_repo_ref",
     "dataset_version_refs",
     "input_file_refs",
+    "project_id",
+    "attempt_id", "attempt_generation",
 })
 _LAUNCH_FIELDS = frozenset({
+    "reliable_output", "output_envelope_key",
     "request_id",
     "job_id",
+    "progress_token",
     "entrypoint",
     "args",
     "env",
@@ -42,6 +47,7 @@ _LAUNCH_FIELDS = frozenset({
     "isolation",
     "collect_artifacts",
     "user_identity",
+    "attempt_id", "attempt_generation",
 })
 _ISOLATION_FIELDS = frozenset({
     "mode",
@@ -68,7 +74,7 @@ _PROBE_FIELDS = frozenset({
     "stdout_offset",
     "stderr_offset",
 })
-_CLEANUP_FIELDS = frozenset({"request_id", "handle_id", "job_id", "retain_artifacts"})
+_CLEANUP_FIELDS = frozenset({"request_id", "handle_id", "job_id", "retain_artifacts", "attempt_id", "attempt_generation"})
 _CODE_REF_FIELDS = frozenset({"snapshot_id", "presigned_url", "content_hash", "archive_format", "object_key"})
 _DATASET_REF_FIELDS = frozenset({"version_id", "content_hash", "files"})
 _DATASET_FILE_FIELDS = frozenset({"path", "sha256", "size_bytes", "presigned_url"})
@@ -209,10 +215,42 @@ def _parse_dataset_refs(value: object) -> tuple[dict[str, object], ...]:
     return tuple(refs)
 
 
+def _parse_progress_token(data: Mapping[str, object]) -> str:
+    token = str(data.get("progress_token") or "")
+    if token and re.fullmatch(r"[0-9a-f]{32}", token) is None:
+        raise ValueError("progress_token is invalid")
+    return token
+
+
+def _attempt_binding(data: Mapping[str, object]) -> dict[str, object]:
+    if "attempt_id" not in data and "attempt_generation" not in data:
+        return {}
+    attempt = data.get("attempt_id")
+    generation = data.get("attempt_generation")
+    if not isinstance(attempt, str) or re.fullmatch(r"dispatch-[0-9a-f]{64}", attempt) is None:
+        raise ValueError("attempt_id is invalid")
+    if isinstance(generation, bool) or not isinstance(generation, int) or not 1 <= generation <= 2**63 - 1:
+        raise ValueError("attempt_generation is invalid")
+    return {"attempt_id": attempt, "attempt_generation": generation}
+
+
 def parse_prepare_payload(payload: object) -> dict[str, object]:
     """严格解析 prepare payload。"""
     data = _object(payload, "prepare")
     _reject_unknown(data, _PREPARE_FIELDS, "prepare")
+    input_refs = data.get("input_file_refs", [])
+    if not isinstance(input_refs, list):
+        raise ValueError("invalid input file references")
+    guarded = any(isinstance(item, dict) and ("transfer_protocol" in item or "guarded_artifact_id" in item)
+                  for item in input_refs)
+    if guarded:
+        project_id = data.get("project_id")
+        if (type(project_id) is not str
+                or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", project_id)
+                or not _attempt_binding(data)):
+            raise ValueError("guarded input requires exact project and attempt")
+    elif "project_id" in data:
+        raise ValueError("project_id requires guarded inputs")
     python_version = _required_text(data, "python_version")
     if not _PYTHON_VERSION_RE.fullmatch(python_version):
         raise ValueError("python_version is invalid")
@@ -227,6 +265,8 @@ def parse_prepare_payload(payload: object) -> dict[str, object]:
     return {
         "request_id": _token(data, "request_id"),
         "job_id": _token(data, "job_id"),
+        **_attempt_binding(data),
+        **({"progress_token": _parse_progress_token(data)} if data.get("progress_token") else {}),
         "python_version": python_version,
         "requirements_url": requirements_url,
         "requirements_sha256": requirements_hash,
@@ -269,6 +309,12 @@ def parse_launch_payload(payload: object) -> dict[str, object]:
     timeout_seconds = data.get("timeout_seconds")
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or timeout_seconds < 1:
         raise ValueError("timeout_seconds must be a positive integer")
+    reliable_output = data.get("reliable_output", False)
+    if not isinstance(reliable_output, bool):
+        raise ValueError("reliable_output must be a boolean")
+    if reliable_output and (not isinstance(data.get("output_envelope_key"),str) or
+            re.fullmatch(r"[0-9a-f]{64}",data.get("output_envelope_key")) is None):
+        raise ValueError("authenticated output envelope key missing")
     collect_artifacts = data.get("collect_artifacts", False)
     # 节点插件沙箱的受限 builtins 不暴露 type()，这里用 isinstance 做等价严格校验。
     if not isinstance(collect_artifacts, bool):
@@ -281,6 +327,8 @@ def parse_launch_payload(payload: object) -> dict[str, object]:
     return {
         "request_id": _token(data, "request_id"),
         "job_id": _token(data, "job_id"),
+        **_attempt_binding(data),
+        **({"progress_token": _parse_progress_token(data)} if data.get("progress_token") else {}),
         "entrypoint": _relative_path(data.get("entrypoint"), "entrypoint"),
         "args": tuple(raw_args),
         "env": environment,
@@ -289,6 +337,7 @@ def parse_launch_payload(payload: object) -> dict[str, object]:
         "timeout_seconds": timeout_seconds,
         "isolation": isolation,
         "collect_artifacts": collect_artifacts,
+        "reliable_output": reliable_output,
         "user_identity": user_identity,
     }
 
@@ -319,8 +368,66 @@ def _expand_workspace_args(args, workspace_root: str) -> tuple[str, ...]:
     return tuple(expanded)
 
 
+
+_DATASET_BOUND_RE = re.compile(
+    r"([A-Za-z0-9_.-]+=)?\{@d:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\}(.*)"
+)
+
+
+def _resolve_dataset_argument(token: str, allowed_ids, resolve_path) -> str:
+    """Resolve a dispatcher-bound dataset reference in a single argv element."""
+    if "{dataset" in token:
+        raise ValueError("unbound dataset reference")
+    if "{@d" not in token:
+        return token
+    match = _DATASET_BOUND_RE.fullmatch(token)
+    if not match:
+        raise ValueError("invalid bound dataset reference")
+    prefix, version_id, suffix = match.groups()
+    if version_id not in allowed_ids:
+        raise ValueError("dataset version was not prepared for this job")
+    if suffix and (not suffix.startswith("/") or any(
+        part in ("", ".", "..") or part.endswith((" ", ".")) or any(
+            ord(character) < 32 or ord(character) == 127 or character in "\\{}$:"
+            for character in part
+        ) for part in suffix[1:].split("/")
+    )):
+        raise ValueError("invalid dataset relative path")
+    return (prefix or "") + resolve_path(version_id, suffix)
+
+
 class TrainingRunnerVenvNodePlugin(NodePluginBase):
     """通过通用运行时 Port 实现 Venv Runner 节点动作。"""
+
+    async def _preparation_stage(self, data: Mapping[str, object], stage: str) -> None:
+        self.runtime.assert_workload_open(str(data["job_id"]))
+        token = str(data.get("progress_token") or "")
+        if not token:
+            return
+        try:
+            await self.send_to_server("output", {
+                "request_id": str(data["request_id"]), "job_id": str(data["job_id"]),
+                "phase": "preparation.stage", "stream": "stdout", "seq": 0,
+                "stage": stage, "progress_token": token,
+            })
+        except Exception:
+            pass
+
+    def _process_output_kwargs(self, request_id: str, job_id: str,
+                               data: Mapping[str, object], stage: str) -> dict:
+        token = str(data.get("progress_token") or "")
+        if not token:
+            # Compatibility with missing progress proof: never request raw
+            # arbitrary preparation subprocess output.
+            return {"output_action": "output", "output_summary": True,
+                    "output_context": {"request_id": request_id, "job_id": job_id, "phase": "prepare"}}
+        context = {"request_id": request_id, "job_id": job_id, "phase": "preparation.process",
+                   "stage": stage, "progress_token": token}
+        if stage == "pip_install":
+            context["phase"] = "preparation.installer"
+            return {"output_action": "output", "output_context": context,
+                    "output_installer_stream": True}
+        return {"output_action": "output", "output_context": context, "output_summary": True}
 
     async def handle_prepare(self, payload: dict[str, object]) -> dict[str, object]:
         """准备代码工作区和 Python 环境。"""
@@ -333,20 +440,45 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             return {"ok": False, "message": f"环境准备参数无效: {exc}"}
         request_id = str(data["request_id"])
         job_id = str(data["job_id"])
+        cache_id = ""
+        leased = False
         try:
+            self.runtime.assert_workload_open(job_id)
             await self._send_state(request_id, job_id, "preparing", "prepare")
+            policy = self.runtime.cache_policy()
             self.runtime.ensure_directory("workload", job_id, "workspace")
+            if data["code_repo_ref"]:
+                await self._preparation_stage(data, "code")
             await self._prepare_code(job_id, data["code_repo_ref"])
+            self.runtime.assert_workload_open(job_id)
+            if data["dataset_version_refs"]:
+                await self._preparation_stage(data, "datasets")
             await self._prepare_datasets(job_id, data["dataset_version_refs"])
+            self.runtime.assert_workload_open(job_id)
             if data["input_file_refs"]:
+                await self._preparation_stage(data, "inputs")
                 await self.runtime.download_files(workload_id=job_id, directory="workspace/inputs",
                                                   files=data["input_file_refs"])
+            self.runtime.assert_workload_open(job_id)
             cache_id = self._cache_id(data)
-            # 并发冷启动使用独立构建目录，不能替换另一个任务正在安装的解释器。
-            if cache_id in _BUILDING_CACHES:
+            if policy.get("discard_on_release") is True:
                 cache_id = hashlib.sha256(f"{cache_id}:{job_id}".encode("utf-8")).hexdigest()
+            other = self.runtime.lease_cache(job_id, cache_id)
+            leased = True
             reused = self._cache_ready(cache_id, str(data["python_version"]))
+            if not reused and (other or cache_id in _BUILDING_CACHES):
+                self.runtime.release_cache(job_id, cache_id)
+                leased = False
+                cache_id = hashlib.sha256(f"{cache_id}:{job_id}".encode("utf-8")).hexdigest()
+                other = self.runtime.lease_cache(job_id, cache_id)
+                leased = True
+                reused = self._cache_ready(cache_id, str(data["python_version"]))
+                if other and not reused:
+                    raise RuntimeError("environment build already in progress")
+            if reused:
+                await self._preparation_stage(data, "cache_hit")
             if not reused:
+                await self._preparation_stage(data, "cache_miss")
                 if cache_id in _BUILDING_CACHES:
                     raise RuntimeError("environment build already in progress")
                 _BUILDING_CACHES.add(cache_id)
@@ -354,11 +486,22 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     await self._build_environment(request_id, job_id, cache_id, data)
                 finally:
                     _BUILDING_CACHES.discard(cache_id)
-            self._write_workload_metadata(job_id, cache_id, str(data["cache_key"]))
+            self.runtime.assert_workload_open(job_id)
+            self._write_workload_metadata(
+                job_id, cache_id, str(data["cache_key"]),
+                dataset_version_ids=tuple(str(ref["version_id"]) for ref in data["dataset_version_refs"]),
+            )
             await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=reused)
             return {"ok": True, "cache_reused": reused}
-        except Exception as exc:
-            await self._send_state(request_id, job_id, "failed", "prepare", error=str(exc))
+        except BaseException as exc:
+            if leased:
+                try:
+                    self.runtime.release_cache(job_id, cache_id, discard=not self._cache_ready(cache_id, str(data["python_version"])))
+                except Exception:
+                    # Fail closed: keep the lease if cleanup cannot safely remove it.
+                    pass
+            if isinstance(exc, Exception):
+                await self._send_state(request_id, job_id, "failed", "prepare", error=str(exc))
             # 异步 state_changed 事件不保证送达，必须把失败作为动作结果
             # 回传，否则 Panel 会把 prepare 当成功并继续 launch。
             raise
@@ -375,6 +518,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         user_identity = str(data.get("user_identity") or "")
         platform_user: dict[str, object] | None = None
         try:
+            self.runtime.assert_workload_open(job_id)
+            await self._preparation_stage(data, "launch_isolation")
             metadata = self.runtime.read_json("workload", job_id, "runtime.json")
             metadata["working_dir"] = str(data["working_dir"])
             self.runtime.write_json("workload", job_id, "runtime.json", metadata)
@@ -382,7 +527,11 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             working_dir = str(data["working_dir"])
             entrypoint = str(data["entrypoint"])
             try:
-                launch_argv = self._resolve_launch_argv(job_id, cache_id, working_dir, entrypoint)
+                dataset_version_ids = tuple(metadata.get("dataset_version_ids") or ())
+                launch_argv = self._resolve_launch_argv(
+                    job_id, cache_id, working_dir, entrypoint,
+                    dataset_version_ids=dataset_version_ids,
+                )
             except FileNotFoundError as exc:
                 await self.runtime.cleanup_workload(job_id, ())
                 raise FileNotFoundError("训练入口文件不存在或环境中未安装对应命令") from exc
@@ -390,8 +539,12 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 await self.runtime.cleanup_workload(job_id, ())
                 raise ValueError("训练启动参数无效") from exc
             workspace_root = self.runtime.resolve_path("workload", job_id, "workspace")
-            launch_args = _expand_workspace_args(data["args"], workspace_root)
+            launch_args = self._resolve_dataset_args(
+                job_id, _expand_workspace_args(data["args"], workspace_root), dataset_version_ids,
+            )
             environment = dict(data["env"])
+            # 默认及时输出 Python stdout/stderr；显式用户值继续保留。
+            environment.setdefault("PYTHONUNBUFFERED", "1")
             # 平台用户（temp:platform）：同一提交人的任务共享持久 home，
             # pip/HF 缓存跨任务复用。ensure 失败按任务失败处理——venv 场景下
             # 「隔离降级为共享」绝不能静默发生。
@@ -438,6 +591,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 "YOLO_CONFIG_DIR": config_root,
                 "XDG_CONFIG_HOME": config_root + "/.config",
                 "MPLCONFIGDIR": config_root + "/.matplotlib",
+                "PYTHONUNBUFFERED": environment["PYTHONUNBUFFERED"],
             }
             if data["gpu_indices"]:
                 artifact_env["SM_ASSIGNED_GPU_INDICES"] = environment["CUDA_VISIBLE_DEVICES"]
@@ -478,8 +632,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 cwd=working_dir,
                 env=environment,
                 timeout_seconds=int(data["timeout_seconds"]),
-                output_action="output",
+                output_action="output_frame" if data["reliable_output"] else "output",
                 state_action="state_changed",
+                **({"reliable_output": True} if data["reliable_output"] else {}),
                 event_context={
                     "request_id": output_request_id,
                     "job_id": job_id,
@@ -550,6 +705,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 cpu_usage_pct=result.get("cpu_usage_pct"),
                 memory_used_bytes=result.get("memory_used_bytes"),
                 memory_limit_bytes=result.get("memory_limit_bytes"),
+                **{k: result[k] for k in ("reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete") if k in result},
             )
             # Monitor 以动作结果判定进程终态；异步 state_changed 在 gRPC
             # 节点链路上不保证送达，必须同步回传探测结果。
@@ -559,17 +715,27 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 "status": str(result["status"]),
                 "exit_code": result.get("exit_code"),
                 "finished_at": result.get("finished_at"),
+                **{k: result[k] for k in ("reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete") if k in result},
             }
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "probe", pid=pid, error=str(exc))
             raise
 
-    async def handle_cleanup(self, payload: dict[str, object]) -> None:
+    async def handle_output_ack(self, payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("node host reliable output fast lane unavailable")
+
+    async def handle_cancel_prepare(self, payload: dict[str, object]) -> dict[str, object]:
+        # New nodes intercept this signed action in the host supervision port,
+        # outside the serial plugin worker. An older runtime must not fake proof.
+        raise RuntimeError("node host cancellation fast lane unavailable")
+
+    async def handle_cleanup(self, payload: dict[str, object]) -> dict[str, object] | None:
         """清理插件工作负载。"""
         data = _object(payload, "cleanup")
         _reject_unknown(data, _CLEANUP_FIELDS, "cleanup")
         request_id = _token(data, "request_id")
         job_id = _token(data, "job_id")
+        attempt = _attempt_binding(data)
         retain_artifacts = data.get("retain_artifacts", False)
         if not isinstance(retain_artifacts, bool):
             raise ValueError("retain_artifacts must be bool")
@@ -587,6 +753,10 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             await self.runtime.cleanup_workload(job_id, retain_paths)
             if user_identity:
                 await self._release_platform_user(user_identity, job_id)
+            if attempt:
+                # Only the host supervisor can seal the exact durable cleanup
+                # proof. Never send an earlier independent completion event.
+                return {"ok": True, "cleaned": True, "job_id": job_id, **attempt}
             await self._send_state(
                 request_id,
                 job_id,
@@ -617,12 +787,34 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         request_id, job_id = _token(data, "request_id"), _token(data, "job_id")
         try:
             directory = _relative_path(data.get("directory"), "directory")
-            receipts = await self.runtime.upload_files(workload_id=job_id, directory=directory, files=data["files"])
+            files = data["files"]
+            if directory != "workspace/tb-logs" or not isinstance(files, list) or len(files)>1:
+                raise ValueError("direct upload is restricted to tracking event files")
+            for item in files:
+                path = str(item.get("path") or "")
+                if "*" in path or not path.split("/")[-1].startswith("events.out.tfevents."):
+                    raise ValueError("direct upload is restricted to tracking event files")
+            receipts = await self.runtime.upload_files(workload_id=job_id, directory=directory, files=files)
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "collect", error="工作负载产物上传失败")
             raise RuntimeError("工作负载产物上传失败") from exc
         await self._send_state(request_id, job_id, "completed", "collect", receipts=receipts)
         return {"receipts": receipts}
+
+    async def handle_stage_input_begin(self, payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("host guarded input staging port unavailable")
+
+    async def handle_stage_input_chunk(self, payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("host guarded input staging port unavailable")
+
+    async def handle_stage_input_finish(self, payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("host guarded input staging port unavailable")
+
+    async def handle_collect_manifest(self, payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("host guarded artifact manifest port unavailable")
+
+    async def handle_collect_chunk(self, payload: dict[str, object]) -> dict[str, object]:
+        raise RuntimeError("host guarded artifact chunk port unavailable")
 
     async def _prepare_code(self, job_id: str, raw_code_ref: object) -> None:
         """把可选代码快照交付到插件工作区。"""
@@ -662,12 +854,33 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     sha256=str(item["sha256"]),
                 )
 
+    def _resolve_dataset_args(self, job_id: str, args, dataset_version_ids) -> tuple[str, ...]:
+        def resolve_path(version_id: str, suffix: str) -> str:
+            root = f"workspace/datasets/{version_id}"
+            relative = root + suffix
+            if not self.runtime.exists("workload", job_id, root):
+                raise ValueError("prepared dataset directory is unavailable")
+            # The present Runtime Port resolves symlinks and confines the plugin
+            # root, so also require an exact lexical job-local dataset path.
+            # This rejects links to another workload or a sibling dataset.
+            job_root = self.runtime.resolve_path("workload", job_id, "").replace("\\", "/").rstrip("/")
+            dataset_root = self.runtime.resolve_path("workload", job_id, root).replace("\\", "/")
+            expected_root = job_root + "/" + root
+            resolved = self.runtime.resolve_path("workload", job_id, relative)
+            if dataset_root != expected_root or resolved.replace("\\", "/") != expected_root + suffix:
+                raise ValueError("dataset path escaped its prepared directory")
+            return resolved
+
+        return tuple(_resolve_dataset_argument(token, dataset_version_ids, resolve_path) for token in args)
+
     def _resolve_launch_argv(
         self,
         job_id: str,
         cache_id: str,
         working_dir: str,
         entrypoint: str,
+        *,
+        dataset_version_ids=(),
     ) -> tuple[str, ...]:
         """把入口命令解析为可执行 argv 前缀。
 
@@ -683,10 +896,14 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         if not command:
             raise ValueError("entrypoint 不能为空")
         executable, *command_args = command
+        if "{dataset" in executable or "{@d" in executable:
+            raise ValueError("dataset reference cannot be an executable")
         prefix = self._resolve_executable_argv(job_id, cache_id, working_dir, executable)
         args = self._absolutize_script_args(job_id, working_dir, command_args)
         root = self.runtime.resolve_path("workload", job_id, "workspace")
-        return (*prefix, *_expand_workspace_args(args, root))
+        return (*prefix, *self._resolve_dataset_args(
+            job_id, _expand_workspace_args(args, root), dataset_version_ids,
+        ))
 
     def _absolutize_script_args(
         self,
@@ -789,6 +1006,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         data: Mapping[str, object],
     ) -> None:
         """构建或解包插件环境缓存。"""
+        data = {**data, "job_id": job_id, "request_id": request_id}
         # 临时缓存目录名必须落在 Runtime Port 的资源 ID 长度上限内（128）。
         # 直接拼接完整 request_id 会超限（dispatch-<64hex>-prepare 已占 80 字符），
         # 因此只取 request_id 的摘要前缀作为区分，既保持唯一又受控。
@@ -797,17 +1015,15 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         # 同一 request_id 会重放（v3 下 prepare 的 operation id 是稳定的
         # ``dispatch-<hex>-prepare``）。若每次先删后建，重放会抹掉正在使用的
         # 目录：面板超时重试时节点侧 pip 可能仍在写。改为「已存在即复用」。
-        if not self.runtime.exists("cache", temporary_id):
-            self.runtime.ensure_directory("cache", temporary_id)
+        if self.runtime.lease_cache(job_id, temporary_id, counted=False, discard=True):
+            self.runtime.release_cache(job_id, temporary_id)
+            raise RuntimeError("temporary environment is leased by another job")
         try:
             await self._populate_environment(
                 request_id, job_id, cache_id, temporary_id, data
             )
-        except Exception:
-            # 失败时清掉半成品，避免占用空间并让下一次重放从干净目录开始。
-            if self.runtime.exists("cache", temporary_id):
-                self.runtime.remove("cache", temporary_id)
-            raise
+        finally:
+            self.runtime.release_cache(job_id, temporary_id, discard=True)
 
     async def _populate_environment(
         self,
@@ -818,8 +1034,10 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         data: Mapping[str, object],
     ) -> None:
         """归档解压后移动；新建的 venv 必须直接使用最终路径，最后发布就绪标记。"""
+        data = {**data, "job_id": job_id, "request_id": request_id}
         archive_url = str(data.get("venv_archive_url") or "")
         if archive_url:
+            await self._preparation_stage(data, "archive_download")
             await self.runtime.download(
                 scope="workload",
                 resource_id=job_id,
@@ -827,6 +1045,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 url=archive_url,
                 sha256=str(data["venv_archive_sha256"]),
             )
+            await self._preparation_stage(data, "archive_extract")
             self.runtime.extract_tar(
                 source_scope="workload",
                 source_id=job_id,
@@ -847,27 +1066,31 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             source_relative = candidates[0]
         else:
             source_relative = ""
-        if self.runtime.exists("cache", cache_id):
-            self.runtime.remove("cache", cache_id)
+        self.runtime.assert_workload_open(job_id)
+        # Atomic replacement in cache scope preserves the destination lease.
         self.runtime.move("cache", temporary_id, source_relative, "cache", cache_id, "")
+        # An archive is input only; the plugin exclusively publishes readiness after proof.
+        if self.runtime.exists("cache", cache_id, "runtime.json"):
+            self.runtime.remove("cache", cache_id, "runtime.json")
         python_version = str(data["python_version"])
         if not archive_url:
             interpreter_name = "python" + ".".join(python_version.split(".")[:2])
             interpreter = self.runtime.host_executable(interpreter_name)
             cache_path = self.runtime.resolve_path("cache", cache_id)
+            await self._preparation_stage(data, "venv_create")
             create_result = await self.runtime.run_process(
                 workload_id=job_id,
                 argv=(interpreter, "-m", "venv", "--copies", cache_path),
                 cwd="workspace",
                 env={},
                 timeout_seconds=600,
-                output_action="output",
-                output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
+                **self._process_output_kwargs(request_id, job_id, data, "venv_create"),
             )
             if create_result["exit_code"] != 0:
                 raise self._process_failure("environment create", create_result)
         # 不能仅把请求版本写入标记：验证实际环境（包括归档）后才安装或发布。
         version_parts = tuple(int(part) for part in python_version.split("."))
+        await self._preparation_stage(data, "venv_verify")
         verification = await self.runtime.run_process(
             workload_id=job_id,
             argv=(
@@ -880,14 +1103,14 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             cwd="workspace",
             env={},
             timeout_seconds=30,
-            output_action="output",
-            output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
+            **self._process_output_kwargs(request_id, job_id, data, "venv_verify"),
         )
         if verification["exit_code"] != 0:
             raise self._process_failure("environment Python version verification", verification)
         if not archive_url:
             await self._install_requirements(request_id, job_id, cache_id, data)
-        self.runtime.write_json("cache", cache_id, "runtime.json", {
+        self.runtime.assert_workload_open(job_id)
+        self.runtime.publish_cache_ready(job_id, cache_id, {
             "python_version": python_version,
             "verified_python_version": python_version,
             "cache_key": str(data["cache_key"]),
@@ -902,9 +1125,11 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         data: Mapping[str, object],
     ) -> None:
         """仅从签名 wheelhouse 安装 requirements。"""
+        data = {**data, "job_id": job_id, "request_id": request_id}
         requirements_url = str(data.get("requirements_url") or "")
         if not requirements_url:
             return
+        await self._preparation_stage(data, "requirements")
         await self.runtime.download(
             scope="workload",
             resource_id=job_id,
@@ -912,6 +1137,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             url=requirements_url,
             sha256=str(data["requirements_sha256"]),
         )
+        await self._preparation_stage(data, "wheelhouse_download")
         await self.runtime.download(
             scope="workload",
             resource_id=job_id,
@@ -919,6 +1145,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             url=str(data["wheelhouse_url"]),
             sha256=str(data["wheelhouse_sha256"]),
         )
+        await self._preparation_stage(data, "wheelhouse_extract")
         self.runtime.extract_tar(
             source_scope="workload",
             source_id=job_id,
@@ -934,21 +1161,37 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             raise ValueError("wheelhouse archive contains no wheel files")
         pip_path = self._environment_executable(temporary_id, "pip")
         requirements_path = self.runtime.resolve_path("workload", job_id, "requirements.txt")
-        argv = [pip_path, "install", "--only-binary", ":all:"]
+        uv = str(self.runtime.cache_policy().get("uv_executable") or "")
+        uv_cache_id = ""
+        if uv:
+            uv_cache_id = "uv-" + str(data["wheelhouse_sha256"])
+            self.runtime.lease_cache(job_id, uv_cache_id, counted=False, discard=False, launchable=False)
+            argv = [uv, "--offline", "--no-config", "--no-python-downloads", "--cache-dir",
+                    self.runtime.resolve_path("cache", uv_cache_id), "pip", "install", "--link-mode",
+                    "hardlink", "--python", self._environment_python(temporary_id),
+                    "--only-binary", ":all:", "--no-index"]
+        else:
+            argv = [pip_path, "--isolated", "--disable-pip-version-check", "--no-cache-dir", "install", "--only-binary", ":all:", "--no-index"]
         for directory in wheel_directories:
             argv.extend(("--find-links", directory))
-        argv.extend(("--no-index", "-r", requirements_path))
-        result = await self.runtime.run_process(
-            workload_id=job_id,
-            argv=tuple(argv),
-            cwd="workspace",
-            env={},
-            timeout_seconds=1800,
-            output_action="output",
-            output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
-        )
+        argv.extend(("-r", requirements_path))
+        await self._preparation_stage(data, "pip_install")
+        try:
+            result = await self.runtime.run_process(
+                workload_id=job_id,
+                argv=tuple(argv),
+                cwd="workspace",
+                env={},
+                timeout_seconds=1800,
+                **self._process_output_kwargs(request_id, job_id, data, "pip_install"),
+            )
+        finally:
+            if uv_cache_id:
+                self.runtime.release_cache(job_id, uv_cache_id)
         if result["exit_code"] != 0:
+            # Never fall back after dependency / integrity failure.
             raise self._process_failure("package install", result)
+        await self._preparation_stage(data, "pip_complete")
 
     def _process_failure(self, label: str, result: Mapping[str, object]) -> RuntimeError:
         """构造进程执行失败异常，携带 stderr 尾部使失败原因可定位。
@@ -982,6 +1225,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         cache_id: str,
         cache_key: str,
         user_identity: str = "",
+        *,
+        dataset_version_ids=(),
     ) -> None:
         """记录工作负载与环境缓存绑定。
 
@@ -991,6 +1236,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         self.runtime.write_json("workload", job_id, "runtime.json", {
             "cache_id": cache_id,
             "cache_key": cache_key,
+            "dataset_version_ids": list(dataset_version_ids),
             **({"user_identity": user_identity} if user_identity else {}),
             "updated_at": time.time(),
         })

@@ -47,6 +47,7 @@ class JobSpec:
     source_workspace_id: Optional[str] = None
     outputs: tuple[ArtifactOutput, ...] = ()
     inputs: tuple[ResolvedArtifactInput, ...] = ()
+    code_git_ref: Optional[dict[str, str]] = None
 
 
 __all__ = ("JobSpec",)

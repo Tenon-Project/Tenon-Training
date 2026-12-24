@@ -31,7 +31,7 @@ export interface JobAcceleratorPoint {
 /** 各段曲线的归因粒度。 */
 export interface JobResourcePrecision {
   node: 'node' | 'none'
-  accelerator: 'process' | 'node' | 'none'
+  accelerator: 'process' | 'allocated_device' | 'none'
   task: 'container' | 'process' | 'none'
 }
 
@@ -90,7 +90,6 @@ export function useJobResourceSeries(
 
   const hasData = computed(
     () =>
-      series.value.node_series.length > 0 ||
       series.value.accelerator_series.length > 0 ||
       series.value.task_series.length > 0,
   )
@@ -126,7 +125,7 @@ export function useJobResourceSeries(
           ),
         { silent: true },
       )
-      if (result) series.value = normalizeSeries(result)
+      if (result && !signal?.aborted && id === jobId.value) series.value = normalizeSeries(result)
     } catch (error) {
       loadError.value = String(
         (error as { message?: string } | null)?.message || '',
@@ -185,18 +184,18 @@ function normalizeSeries(payload: JobResourceSeries): JobResourceSeries {
     start_ts: Number(payload?.start_ts || 0),
     end_ts: Number(payload?.end_ts || 0),
     interval: String(payload?.interval || '1m'),
-    node_series: Array.isArray(payload?.node_series) ? payload.node_series : [],
-    accelerator_series: Array.isArray(payload?.accelerator_series)
+    node_series: [],
+    accelerator_series: ['process', 'allocated_device'].includes(payload?.precision?.accelerator) && Array.isArray(payload?.accelerator_series)
       ? payload.accelerator_series
       : [],
-    task_series: Array.isArray(payload?.task_series) ? payload.task_series : [],
+    task_series: ['process', 'container'].includes(payload?.precision?.task) && Array.isArray(payload?.task_series) ? payload.task_series : [],
     precision: {
-      node: payload?.precision?.node === 'node' ? 'node' : 'none',
+      node: 'none',
       accelerator:
         payload?.precision?.accelerator === 'process'
           ? 'process'
-          : payload?.precision?.accelerator === 'node'
-            ? 'node'
+          : payload?.precision?.accelerator === 'allocated_device'
+            ? 'allocated_device'
             : 'none',
       task:
         payload?.precision?.task === 'container'

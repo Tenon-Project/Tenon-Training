@@ -106,6 +106,7 @@ class DockerRunSpec:
     dataset_version_refs: tuple = ()
     service_endpoints: tuple = ()
     input_file_refs: tuple = ()
+    guarded_input_refs: tuple = ()
     network: str = ""
     gang_id: str = ""
 
@@ -160,6 +161,7 @@ class DockerRunSpec:
             "code_repo_ref": dict(self.code_repo_ref),
             "dataset_version_refs": [dict(item) for item in self.dataset_version_refs],
             **({"input_file_refs": list(self.input_file_refs)} if self.input_file_refs else {}),
+            **({"guarded_input_refs": list(self.guarded_input_refs)} if self.guarded_input_refs else {}),
             "managed_workspace": {
                 "workspace_id": workspace_id(self.job_id, self.gang_id, self.node_uuid),
                 # 空串表示工作区根（挂到 /workspace），必须可写：镜像内该目录
@@ -197,7 +199,8 @@ def build_docker_run_spec(job, allocation) -> DockerRunSpec:
     env.setdefault("TMPDIR", WORKSPACE_CONTAINER_PATH)
     repro = job.repro_bundle or {}
     inputs = tuple(repro.get("input_file_refs") or ())
-    if inputs:
+    guarded_inputs = tuple(repro.get("guarded_input_refs") or ())
+    if inputs or guarded_inputs:
         env["SM_INPUT_DIR"] = INPUT_CONTAINER_PATH
     if repro.get("artifact_outputs"):
         env["SM_OUTPUT_DIR"] = OUTPUT_CONTAINER_PATH
@@ -232,6 +235,7 @@ def build_docker_run_spec(job, allocation) -> DockerRunSpec:
             str(value).replace("${SM_WORKSPACE_ROOT}", WORKSPACE_CONTAINER_PATH)
             for value in job.args
         ),
+        dataset_version_ids=tuple(str(ref.get("version_id") or "") for ref in job.dataset_version_refs),
     )
 
     return DockerRunSpec(
@@ -258,14 +262,45 @@ def build_docker_run_spec(job, allocation) -> DockerRunSpec:
         dataset_version_refs=tuple(dict(value) for value in job.dataset_version_refs),
         service_endpoints=tuple(job.service_endpoints or ()),
         input_file_refs=inputs,
+        guarded_input_refs=guarded_inputs,
         network=network,
         gang_id=rendezvous.gang_id if rendezvous else "",
     )
 
 
+
+_DATASET_BOUND_RE = re.compile(
+    r"([A-Za-z0-9_.-]+=)?\{@d:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\}(.*)"
+)
+
+
+def _resolve_dataset_argument(token: str, allowed_ids, resolve_path) -> str:
+    """Resolve a dispatcher-bound dataset reference in a single argv element."""
+    if "{dataset" in token:
+        raise ValueError("unbound dataset reference")
+    if "{@d" not in token:
+        return token
+    match = _DATASET_BOUND_RE.fullmatch(token)
+    if not match:
+        raise ValueError("invalid bound dataset reference")
+    prefix, version_id, suffix = match.groups()
+    if version_id not in allowed_ids:
+        raise ValueError("dataset version was not prepared for this job")
+    if suffix and (not suffix.startswith("/") or any(
+        part in ("", ".", "..") or part.endswith((" ", ".")) or any(
+            ord(character) < 32 or ord(character) == 127 or character in "\\{}$:"
+            for character in part
+        ) for part in suffix[1:].split("/")
+    )):
+        raise ValueError("invalid dataset relative path")
+    return (prefix or "") + resolve_path(version_id, suffix)
+
+
 def _resolve_process_argv(
     entrypoint: str,
     args: Tuple[str, ...],
+    *,
+    dataset_version_ids: Tuple[str, ...] = (),
 ) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
     """把任务入口转换为 Docker ``Entrypoint`` 与 ``Cmd``。
 
@@ -274,10 +309,18 @@ def _resolve_process_argv(
     要求用户代码包为脚本设置可执行位，同时保留原有可执行入口语义。
     """
     command = shlex.split(str(entrypoint or ''))
+    def resolve(token: str) -> str:
+        return _resolve_dataset_argument(
+            token, dataset_version_ids,
+            lambda version_id, suffix: f"{DATASET_CONTAINER_PATH}/{version_id}{suffix}",
+        )
+    normalized_args = tuple(resolve(str(value)) for value in args)
     if not command:
-        return (), tuple(str(value) for value in args)
+        return (), normalized_args
     executable, *command_args = command
-    normalized_args = tuple(str(value) for value in args)
+    if "{dataset" in executable or "{@d" in executable:
+        raise ValueError("dataset reference cannot be an executable")
+    command_args = [resolve(token) for token in command_args]
     if executable.lower().endswith('.py'):
         return ('python',), (executable, *command_args, *normalized_args)
     argv = (*command_args, *normalized_args)
@@ -390,7 +433,7 @@ def _build_mounts(job) -> Tuple[Tuple[str, str], ...]:
     mounts.append(("checkpoints", CHECKPOINT_CONTAINER_PATH))
     if (job.repro_bundle or {}).get("artifact_outputs"):
         mounts.append(("outputs", OUTPUT_CONTAINER_PATH))
-    if (job.repro_bundle or {}).get("input_file_refs"):
+    if ((job.repro_bundle or {}).get("input_file_refs") or (job.repro_bundle or {}).get("guarded_input_refs")):
         mounts.append(("inputs", INPUT_CONTAINER_PATH))
     if job.code_repo_ref:
         mounts.append(("code", CODE_CONTAINER_PATH))

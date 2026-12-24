@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 import json
 import re
 from urllib.parse import quote
@@ -86,6 +87,15 @@ def _is_stale_job(fields: dict[str, object]) -> bool:
 def _store(data=None):
     """返回导入作业的声明式仓储。"""
     return (data or dataset_service._data()).repository('DatasetImportJob')
+
+
+@contextmanager
+def _admission_store(project_id: str):
+    """Serialize new import admission with project deletion."""
+    from .job_deletion import touch_project_scope
+    with dataset_service._data().transaction() as transaction:
+        touch_project_scope(transaction, project_id=str(project_id))
+        yield _store(transaction)
 
 
 def _fields(row) -> dict[str, object]:
@@ -549,26 +559,27 @@ def start_import(
         ):
             return _job_payload(fields, record_id=_record_id(existing))
         try:
-            job = _store().update(
-                RecordKey(_record_id(existing)),
-                UpdateRecord({
-                    'provider': source.provider,
-                    'dataset_name': label,
-                    'version_label': version_label,
-                    'resolved_revision': tree.resolved_revision,
-                    'state': _STATE_QUEUED,
-                    'dismissed': False,
-                    'card_cancelled': False,
-                    'superseded_by_id': None,
-                    'result_status': '',
-                    'total_files': len(tree.files),
-                    'total_bytes': total_bytes,
-                    'processed_files': 0,
-                    'error_message': '',
-                }),
-                expected_version=getattr(existing, 'version', None),
-                select=_IMPORT_FIELDS,
-            )
+            with _admission_store(project_id) as admission:
+                job = admission.update(
+                    RecordKey(_record_id(existing)),
+                    UpdateRecord({
+                        'provider': source.provider,
+                        'dataset_name': label,
+                        'version_label': version_label,
+                        'resolved_revision': tree.resolved_revision,
+                        'state': _STATE_QUEUED,
+                        'dismissed': False,
+                        'card_cancelled': False,
+                        'superseded_by_id': None,
+                        'result_status': '',
+                        'total_files': len(tree.files),
+                        'total_bytes': total_bytes,
+                        'processed_files': 0,
+                        'error_message': '',
+                    }),
+                    expected_version=getattr(existing, 'version', None),
+                    select=_IMPORT_FIELDS,
+                )
         except PluginConflictError:
             # 并发请求已经把这行重置并入队：直接读回现状，不重复入队。
             concurrent = _job_for_key(str(project_id), source.provider, key)
@@ -577,26 +588,27 @@ def start_import(
             return _job_payload(_fields(concurrent), record_id=_record_id(concurrent))
     else:
         try:
-            job = _store().create(CreateRecord({
-                'project_id': str(project_id),
-                'dataset_id': target_dataset_id or None,
-                'target_dataset_id': target_dataset_id or None,
-                'target_branch_id': target_branch_id or None,
-                'source_version_id': source_version_id or None,
-                'dataset_name': label,
-                'version_label': version_label,
-                'provider': source.provider,
-                'repo_id': str(repo_id),
-                'revision': str(revision),
-                'resolved_revision': tree.resolved_revision,
-                'state': _STATE_QUEUED,
-                'total_files': len(tree.files),
-                'total_bytes': total_bytes,
-                'processed_files': 0,
-                'error_message': '',
-                'created_by_id': actor.user_id,
-            }), idempotency_key=key,
-                select=_IMPORT_FIELDS)
+            with _admission_store(project_id) as admission:
+                job = admission.create(CreateRecord({
+                    'project_id': str(project_id),
+                    'dataset_id': target_dataset_id or None,
+                    'target_dataset_id': target_dataset_id or None,
+                    'target_branch_id': target_branch_id or None,
+                    'source_version_id': source_version_id or None,
+                    'dataset_name': label,
+                    'version_label': version_label,
+                    'provider': source.provider,
+                    'repo_id': str(repo_id),
+                    'revision': str(revision),
+                    'resolved_revision': tree.resolved_revision,
+                    'state': _STATE_QUEUED,
+                    'total_files': len(tree.files),
+                    'total_bytes': total_bytes,
+                    'processed_files': 0,
+                    'error_message': '',
+                    'created_by_id': actor.user_id,
+                }), idempotency_key=key,
+                    select=_IMPORT_FIELDS)
         except PluginConflictError:
             # 并发请求抢先建了同一来源的作业：复用那一行而不是报 500，
             # 也不重复入队（对方已经入队）。
@@ -1314,20 +1326,21 @@ def resubmit_import(actor: ActorContext, *, project_id: str, job_id: str) -> dic
         dataset_name = (repo_id.split('/')[-1] or repo_id or 'dataset').strip()[:120]
 
     try:
-        updated = store.update(
-            row.key,
-            UpdateRecord({
-                'state': _STATE_QUEUED,
-                'dismissed': False,
-                'card_cancelled': False,
-                'superseded_by_id': None,
-                'result_status': '',
-                'processed_files': 0,
-                'error_message': '',
-            }),
-            expected_version=row.version,
-            select=_IMPORT_FIELDS,
-        )
+        with _admission_store(project_id) as admission:
+            updated = admission.update(
+                row.key,
+                UpdateRecord({
+                    'state': _STATE_QUEUED,
+                    'dismissed': False,
+                    'card_cancelled': False,
+                    'superseded_by_id': None,
+                    'result_status': '',
+                    'processed_files': 0,
+                    'error_message': '',
+                }),
+                expected_version=row.version,
+                select=_IMPORT_FIELDS,
+            )
     except PluginConflictError as exc:
         raise Conflict('导入作业状态已变化，请刷新后重试') from exc
 

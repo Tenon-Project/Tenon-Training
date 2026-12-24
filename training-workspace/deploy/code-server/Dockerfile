@@ -276,6 +276,21 @@ RUN language_pack_version="$(cat /opt/tenon/etc/zh-hans-version)" \
     && grep -Fq 'tenon-workspace-disconnect.js' "$workbench" \
     && grep -Fq 'nls.messages.zh-cn.js' "$workbench"
 
+# Pin the upstream renderer lifecycle integration to the reviewed code-server
+# 4.150.0 artifacts. Unsupported upstream changes must be reviewed rather than
+# silently enabling an untracked remote editor.
+COPY src/plugins/training/training-workspace/deploy/code-server/apply_renderer_lifecycle.py \
+     src/plugins/training/training-workspace/deploy/code-server/renderer_lifecycle_client.mjs \
+     src/plugins/training/training-workspace/deploy/code-server/renderer_lifecycle_server.mjs \
+     /tmp/renderer-lifecycle/
+RUN python3 /tmp/renderer-lifecycle/apply_renderer_lifecycle.py /usr/lib/code-server \
+    && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/server-main.js \
+    && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/vs/code/browser/workbench/workbench.js \
+    && /usr/lib/code-server/lib/node --input-type=module --check < /usr/lib/code-server/lib/vscode/out/tenon-renderer-lifecycle-client.js \
+    && /usr/lib/code-server/lib/node --check /usr/lib/code-server/lib/vscode/out/tenon-renderer-lifecycle-server.mjs \
+    && /usr/lib/code-server/lib/node --check /usr/lib/code-server/out/node/routes/vscode.js \
+    && rm -rf /tmp/renderer-lifecycle
+
 # Use GNU tar with the already installed and updated Wolfi ACL/SELinux/PCRE
 # libraries; never overwrite them with the older Debian stage copies. Unlink
 # the BusyBox tar symlink before copying to preserve the BusyBox binary.

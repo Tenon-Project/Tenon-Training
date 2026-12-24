@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 from uuid import NAMESPACE_URL, uuid5
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+
+from src.plugin_sdk.errors import PluginConflictError
 
 from src.plugin_sdk.data import (
     CreateRecord, DataFilter, DataQuery, DataSort, RecordKey, UpdateRecord,
@@ -127,18 +129,21 @@ class ExternalTreeImportRepository:
     def create_lease(
         self, request: ExternalTreeImportStart, *, placeholder_hash: str, expires_at: datetime,
     ) -> ExternalImportLeaseRecord:
-        value = self.__data.repository("DatasetExternalImportLease").create(CreateRecord({
-            "project_id": request.project_id, "dataset_name": request.dataset_name.strip(),
-            "version": request.version.strip(), "caller_plugin_id": request.caller_plugin_id,
-            "actor_user_id": request.actor_user_id, "source_uri": request.source_uri.strip(),
-            "status": "issuing", "lease_token_hash": placeholder_hash,
-            "expires_at": expires_at, "dataset_version_id": None,
-            "candidate_blob_hashes_json": [],
-            "target_dataset_id": request.target_dataset_id or None,
-            "target_branch_id": request.target_branch_id or None,
-            "source_version_id": request.source_version_id or None,
-            "bootstrap_main": request.bootstrap_main,
-        }), idempotency_key=f"external-import-start:{placeholder_hash}", select=_LEASE_FIELDS)
+        from ..services.job_deletion import touch_project_scope
+        with self.__data.transaction() as transaction:
+            touch_project_scope(transaction, project_id=str(request.project_id))
+            value = transaction.repository("DatasetExternalImportLease").create(CreateRecord({
+                "project_id": request.project_id, "dataset_name": request.dataset_name.strip(),
+                "version": request.version.strip(), "caller_plugin_id": request.caller_plugin_id,
+                "actor_user_id": request.actor_user_id, "source_uri": request.source_uri.strip(),
+                "status": "issuing", "lease_token_hash": placeholder_hash,
+                "expires_at": expires_at, "dataset_version_id": None,
+                "candidate_blob_hashes_json": [],
+                "target_dataset_id": request.target_dataset_id or None,
+                "target_branch_id": request.target_branch_id or None,
+                "source_version_id": request.source_version_id or None,
+                "bootstrap_main": request.bootstrap_main,
+            }), idempotency_key=f"external-import-start:{placeholder_hash}", select=_LEASE_FIELDS)
         return ExternalImportLeaseRecord.from_dto(value)
 
     def update_lease(
@@ -150,16 +155,51 @@ class ExternalTreeImportRepository:
         )
         return ExternalImportLeaseRecord.from_dto(value)
 
+    def expire_lease_if_due(self, lease_id: str, *, now: datetime) -> ExternalImportLeaseRecord:
+        """Return only a durable expired state; CAS loss means re-read the actual winner."""
+        for _ in range(3):
+            try:
+                with self.__data.transaction() as transaction:
+                    leases = transaction.repository("DatasetExternalImportLease")
+                    current = self._lease(leases, lease_id)
+                    if current is None:
+                        raise NotFound("外部导入 lease 不存在")
+                    if current.status not in {"issuing", "issued"} or current.expires_at > now:
+                        return current
+                    value = leases.update(RecordKey(current.id), UpdateRecord({"status": "expired"}),
+                        expected_version=current.version, select=_LEASE_FIELDS)
+                    return ExternalImportLeaseRecord.from_dto(value)
+            except PluginConflictError:
+                continue
+        raise Conflict("外部导入 lease 状态持续变化，请重试")
+
     def claim_finalize(
-        self, lease: ExternalImportLeaseRecord, hashes: tuple[str, ...],
+        self, lease: ExternalImportLeaseRecord, hashes: tuple[str, ...], *, clock=None,
     ) -> ExternalImportLeaseRecord:
-        if lease.status == "finalizing":
-            return lease
-        if lease.status != "issued":
-            raise Conflict(f"lease 状态不允许 finalize: {lease.status}")
-        return self.update_lease(lease, {
-            "status": "finalizing", "candidate_blob_hashes_json": list(hashes),
-        })
+        clock = clock or (lambda: datetime.now(timezone.utc))
+        with self.__data.transaction() as transaction:
+            leases = transaction.repository("DatasetExternalImportLease")
+            current = self._lease(leases, lease.id)
+            if current is None:
+                raise NotFound("外部导入 lease 不存在")
+            if current.status == "completed" and current.dataset_version_id:
+                return current
+            if current.status not in {"issued", "finalizing"}:
+                raise Conflict(f"lease 状态不允许 finalize: {current.status}")
+            # Do not trust the earlier receipt validation time: derived file I/O
+            # may take long enough for the lease to expire or be claimed elsewhere.
+            if current.expires_at <= clock():
+                raise Conflict("外部导入 lease 已过期")
+            if current.version != lease.version:
+                raise Conflict("外部导入 lease 已发生变化，请核对原提交")
+            if current.status == "finalizing":
+                if set(current.candidate_blob_hashes) != set(hashes):
+                    raise Conflict("外部导入 lease 正在提交其他文件集合")
+                return current
+            value = leases.update(RecordKey(current.id),
+                UpdateRecord({"status": "finalizing", "candidate_blob_hashes_json": list(hashes)}),
+                expected_version=current.version, select=_LEASE_FIELDS)
+            return ExternalImportLeaseRecord.from_dto(value)
 
     @staticmethod
     def _find(repository, filters, select):
@@ -386,7 +426,7 @@ class ExternalTreeImportRepository:
             ))
             for value in page.records:
                 lease = ExternalImportLeaseRecord.from_dto(value)
-                self.update_lease(lease, {"status": "expired"})
+                self.expire_lease_if_due(lease.id, now=now)
         filters = [DataFilter("status", "in", ("aborted", "expired"))]
         if lease_id:
             filters.append(DataFilter("id", "eq", lease_id))

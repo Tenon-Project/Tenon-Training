@@ -25,6 +25,10 @@ from ._auth import _current_caller_plugin_id, actor_required
 
 DATASET_EXTERNAL_IMPORT_GC_TASK_TYPE = 'training_core.dataset_external_import_gc'
 _LEASE_TTL_SECONDS = 30 * 60
+# CVAT downloads can legitimately start within 30 minutes but need hours to
+# extract and store. The signed download token remains short-lived; only the
+# authenticated, receipt-bound database finalization window is extended.
+_CVAT_FINALIZE_TTL_SECONDS = 6 * 60 * 60
 # 归档导入尺寸守卫采用 1 TiB 天花板：CVAT 等大项目含镜像导出归档实测可达 50 GiB 级，
 # 过小默认值会把合法大归档在下载阶段截断报 archive_download_size_exceeded。
 _MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024 * 1024
@@ -385,13 +389,17 @@ def start_external_tree_import(
             caller_plugin_id=request.caller_plugin_id, bootstrap_main=request.bootstrap_main)
         if dataset.fields["name"] != request.dataset_name:
             raise Conflict("更新目标数据集名称已变化，请刷新")
-    expires_at_epoch = int((_utcnow() + timedelta(seconds=_LEASE_TTL_SECONDS)).timestamp())
+    now = _utcnow()
+    expires_at_epoch = int((now + timedelta(seconds=_LEASE_TTL_SECONDS)).timestamp())
+    finalize_expires_at = (now + timedelta(seconds=_CVAT_FINALIZE_TTL_SECONDS)
+        if request.caller_plugin_id == 'training-cvat' and request.egress == 'cvat_api'
+        else datetime.fromtimestamp(expires_at_epoch, tz=timezone.utc))
     placeholder_hash = hashlib.sha256(
         f'issuing:{request.project_id}:{request.actor_user_id}:{_utcnow().isoformat()}'.encode(),
     ).hexdigest()
     lease_record = repository.create_lease(
         request, placeholder_hash=placeholder_hash,
-        expires_at=datetime.fromtimestamp(expires_at_epoch, tz=timezone.utc),
+        expires_at=finalize_expires_at,
     )
     lease_id = lease_record.id
 
@@ -519,7 +527,12 @@ def finalize_external_tree_import(
     created_hashes = _normalize_hashes(created_hashes + derived_created)
 
     repository = _repository()
-    lease = repository.claim_finalize(lease, created_hashes)
+    lease = repository.claim_finalize(lease, created_hashes, clock=_utcnow)
+    if lease.status == 'completed' and lease.dataset_version_id:
+        version = repository.version(lease.dataset_version_id)
+        if version is None:
+            raise Conflict('已完成 lease 缺少 DatasetVersion')
+        return version
 
     try:
         manifest_object_key = _write_import_manifest(
@@ -679,6 +692,26 @@ def api_external_tree_import_finalize(actor, payload: Mapping[str, object]) -> d
 
 
 @actor_required(allow_observer=False)
+def api_external_tree_import_inspect(actor, payload: Mapping[str, object]) -> dict[str, object]:
+    """Read one scoped lease, atomically expiring it if due; never expose its token or import data."""
+    data = _strict_payload(payload, required={'lease_id'})
+    lease = _load_lease_for_actor(str(data['lease_id']), actor)
+    _require_trusted_caller(lease.caller_plugin_id)
+    # Persist expiry with the same lease CAS used by finalization. A projection
+    # of an expired-looking issued row is not sufficient authorization to retry.
+    lease = _repository().expire_lease_if_due(lease.id, now=_utcnow())
+    status = lease.status
+    version = None
+    if status == 'completed':
+        version = _repository().version(lease.dataset_version_id)
+        if version is None:
+            raise Conflict('已完成 lease 缺少 DatasetVersion')
+    return {'lease_id': lease.id, 'status': status,
+        'expires_at': int(lease.expires_at.timestamp()),
+        'dataset_version': dataclasses.asdict(version) if version else None}
+
+
+@actor_required(allow_observer=False)
 def api_external_tree_import_abort(actor, payload: Mapping[str, object]) -> dict[str, object]:
     data = _strict_payload(
         payload,
@@ -701,6 +734,7 @@ __all__ = [
     'abort_external_tree_import',
     'api_external_tree_import_abort',
     'api_external_tree_import_finalize',
+    'api_external_tree_import_inspect',
     'api_external_tree_import_start',
     'assert_external_import_caller',
     'compute_tree_content_hash',

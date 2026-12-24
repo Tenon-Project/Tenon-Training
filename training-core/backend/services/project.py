@@ -157,12 +157,16 @@ def enforce_user_pool_resource_limits(
         raise ValidationError(f'用户资源池仅允许 runner={runner_limit}，当前为 {current_runner}')
 
     cpu_limit = user_pool.cpu_cores_limit
-    requested_cpu = _constraint_decimal(node_constraint, ('cpu_cores', 'min_cpu_cores', 'cores', 'cpu_count'))
+    compute = node_constraint.get('compute')
+    constraints = dict(node_constraint)
+    if type(compute) is dict:
+        constraints.update(compute)
+    requested_cpu = _constraint_decimal(constraints, ('cpu_cores', 'min_cpu_cores', 'cores', 'cpu_count'))
     if cpu_limit is not None and requested_cpu is not None and requested_cpu > Decimal(str(cpu_limit)):
         raise ValidationError(f'CPU 核数请求 {requested_cpu} 超出用户资源池限制 {cpu_limit}')
 
     memory_limit = user_pool.memory_gb_limit
-    requested_memory = _constraint_decimal(node_constraint, ('memory_gb', 'min_memory_gb', 'ram_gb', 'min_ram_gb'))
+    requested_memory = _constraint_decimal(constraints, ('memory_gib', 'memory_gb', 'min_memory_gb', 'ram_gb', 'min_ram_gb'))
     if memory_limit is not None and requested_memory is not None and requested_memory > _C.to_decimal(memory_limit):
         raise ValidationError(f'内存请求 {requested_memory} GB 超出用户资源池限制 {_C.to_decimal(memory_limit)} GB')
 
@@ -172,7 +176,7 @@ def enforce_user_pool_resource_limits(
         raise ValidationError(f'存储请求 {requested_storage} GB 超出用户资源池限制 {_C.to_decimal(storage_limit)} GB')
 
     cpu_model_limit = str(user_pool.cpu_model or '').strip().lower()
-    requested_cpu_model = _constraint_text(node_constraint, ('cpu_model', 'processor_model')).lower()
+    requested_cpu_model = _constraint_text(constraints, ('cpu_model', 'processor_model')).lower()
     if cpu_model_limit and requested_cpu_model and requested_cpu_model != cpu_model_limit:
         raise ValidationError(f'处理器型号请求 {requested_cpu_model} 不符合用户资源池限制 {cpu_model_limit}')
 
@@ -284,6 +288,7 @@ update_project_resource_pool = _operations.update_project_resource_pool
 get_project_for_user = _operations.get_project_for_user
 
 
+project_delete_preview = _operations.project_delete_preview
 delete_project = _operations.delete_project
 
 
@@ -314,5 +319,6 @@ __all__ = (
     'project_resource_pool_options',
     'update_project_resource_pool',
     'get_project_for_user',
+    'project_delete_preview',
     'delete_project',
 )

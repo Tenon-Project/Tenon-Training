@@ -1,12 +1,16 @@
 id: training-core
 group: training
 name: Training Core
-version: 0.3.0
+version: 0.3.2
 author: Tenon
 api_version: 2
 sdk_version: ^4.0
 description: 训练任务核心：项目、实验、任务、数据集（版本化）、环境预设（版本化）、归档、两层资源池、调度队列、GPU 资源池与 Agent 工具（原 training-scheduler / training-agent-optimizer 并入）
 auto_enable: false
+dependencies:
+- id: scm-gitea
+  version: '>=0.1.0'
+  optional: true
 test_placement: plugin_only
 # 退役插件接替声明：原 training-scheduler / training-agent-optimizer 于 2026-12
 # 并入本插件。宿主在启动同步时按此声明执行一次性、幂等的升级清理（旧表搬数、
@@ -116,6 +120,12 @@ guard:
     base_risk: high
     scope_kind: system
     grant_match_fields: [operation, resource_id]
+  - id: job_delete
+    label: { zh-CN: 永久删除训练任务, en: Permanently delete training job }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: high
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
   - id: model_promotion
     label: { zh-CN: 模型版本晋级, en: Promote model version }
     payload_schema: contracts/guard/business_approval.schema.json
@@ -180,10 +190,8 @@ system_services:
   llm:
   - operation: text.generate
     purpose:
-      zh-CN: 根据代码提交、数据集与训练参数为任务生成便于检索的名称
-      en: Generate a searchable job name from code commit
-      datasets: null
-      and training parameters: null
+      zh-CN: 根据训练参数生成任务名，在用户提交代码且未填写说明时根据实际改动生成提交说明
+      en: Generate a training job name or a commit title from the actual diff when the user submits code without a message
   nodes:
   - operation: visible.list
     purpose:
@@ -202,6 +210,22 @@ system_services:
       zh-CN: 读取全集群节点聚合数量以判断 CPU 任务是否还有可调度节点
       en: Read aggregate cluster node counts to decide CPU dispatch availability
 permissions:
+- permission: plugin.api:training-runner-docker.training.runner.dispatch.reconcile.v3
+  required: true
+  purpose:
+    zh-CN: 恢复同一正式Docker派发的已有只读节点证明
+    en: Recover existing exact Docker dispatch proof without launching a process
+  effect:
+    zh-CN: 仅当前持久派发节点和原始用户委托，不重新启动或分配资源
+    en: Only exact durable dispatch identity and scoped original actor delegation
+- permission: api.route.download_stream
+  required: true
+  purpose:
+    zh-CN: 通过用户权限校验后流式下载已验证工件
+    en: Stream verified artifacts after user authorization
+  effect:
+    zh-CN: 仅限明确声明的一次性绑定下载路由，宿主限制流大小
+    en: Only explicitly declared path-bound download routes with host size limits
 - permission: setting.define
   purpose:
     zh-CN: 声明 Hugging Face 数据源站点选择
@@ -281,6 +305,30 @@ permissions:
     zh-CN: 由宿主传输线程池按声明出口拉取，支持断点续传与重试；并发、分块大小与重试次数均受平台上限约束
     en: Downloads run on the host transfer pool against declared egress endpoints with resume and retry; concurrency, chunk
       size and retry counts are capped by the platform
+- permission: plugin.storage.guarded.read
+  required: true
+  purpose:
+    zh-CN: 读取已绑定训练日志和工件的受控存储对象
+    en: Read exact guarded training log and artifact objects
+  effect:
+    zh-CN: 仅校验读取当前插件专用存储中的已授权对象，不授予通用读取
+    en: Verify and read only authorized objects in this plugin's dedicated storage
+- permission: plugin.storage.guarded.write
+  required: true
+  purpose:
+    zh-CN: 持久保存具备不可覆盖约束的训练日志和工件分块
+    en: Persist immutable training log and artifact chunks
+  effect:
+    zh-CN: 仅条件创建精确绑定对象，不允许覆盖或直接访问存储凭据
+    en: Conditional creation of exact bound objects without overwrite or credential access
+- permission: plugin.storage.guarded.tombstone
+  required: true
+  purpose:
+    zh-CN: 对已批准删除的训练专属对象执行不可逆脱敏
+    en: Irreversibly erase approved owned training objects
+  effect:
+    zh-CN: 仅对已绑定摘要和所有权的精确对象执行条件脱敏并保留永久围栏
+    en: Conditionally erase exact digest and ownership bound objects while preserving permanent fences
 - permission: plugin.storage.read
   purpose:
     zh-CN: 读取归档对象的元数据
@@ -316,6 +364,20 @@ permissions:
   effect:
     zh-CN: Token 绑定插件、最终用户、数据集版本与对象 key，15 分钟失效；独立 Git 数据面不落临时文件、不调用 git 子进程，S3 凭据不下发前端
     en: Tokens bind the plugin, final user, dataset version, and object key for 15 minutes; the independent Git data plane writes no temporary files, runs no git subprocess, and never exposes S3 credentials to the frontend
+- permission: plugin.source.edit.commit
+  purpose:
+    zh-CN: 以真实用户短期密钥提交单个代码文本文件
+    en: Commit a single code text file with a short-lived user key
+  effect:
+    zh-CN: 仅允许基于指定分支 HEAD 的原子更新
+    en: Allows an atomic update against the specified branch head only
+- permission: plugin.source.add.commit
+  purpose:
+    zh-CN: 以真实用户短期密钥提交有限数量的新代码文件
+    en: Commit a bounded set of ordinary new files with a short-lived user key
+  effect:
+    zh-CN: 仅允许指定分支 HEAD 的原子更新或创建不存在的新分支；不覆盖已有文件，不绕过 Git LFS
+    en: Atomic update of exact branch head or creation of a previously absent branch; no overwrites or Git LFS bypass
 - permission: plugin.source.archive.create
   purpose:
     zh-CN: 通过宿主受控端口创建 Git 代码版本归档
@@ -465,6 +527,41 @@ permissions:
     zh-CN: 通过 Workspace Plugin API 获取按用户和项目归属过滤的并发与逻辑存储用量，不返回会话内部凭据
     en: Read user/project-scoped concurrency and logical storage usage through the Workspace Plugin API without exposing session
       credentials
+- permission: plugin.api:training-workspace.workspace.storage.deletion_receipt
+  purpose:
+    zh-CN: 核验明确已销毁工作区的终态用量回执
+    en: Verify the terminal usage receipt of an already destroyed workspace
+  effect:
+    zh-CN: 只读核对精确工作区、销毁操作、分配及终态零用量代际
+    en: Read only the exact destroyed workspace, operation, allocation and terminal zero generation
+- permission: plugin.api:training-workspace.workspace.project_delete.inspect
+  purpose:
+    zh-CN: 检查项目待删除的工作区范围
+    en: Inspect project workspace deletion scope
+  effect:
+    zh-CN: 只读列出项目工作区及其状态和版本
+    en: Read project workspaces, their state and version
+- permission: plugin.api:training-workspace.workspace.project_delete.reclaim
+  purpose:
+    zh-CN: 回收经项目删除审批明确确认的工作区
+    en: Reclaim workspaces explicitly approved for project deletion
+  effect:
+    zh-CN: 仅按精确审批范围正常回收停止的工作区并验证回执
+    en: Reclaim stopped workspaces within the exact approval scope and verify receipts
+- permission: plugin.api:scm-gitea.scm.project_delete.inspect
+  purpose:
+    zh-CN: 检查项目专属托管 Gitea 仓库
+    en: Inspect exclusive managed Gitea repositories
+  effect:
+    zh-CN: 仅查项目专属组织内仓库绑定及引用版本
+    en: Read only project-specific repository bindings and their refs snapshot
+- permission: plugin.api:scm-gitea.scm.project_delete.reclaim
+  purpose:
+    zh-CN: 回收经项目删除审批明确确认的专属托管仓库
+    en: Reclaim explicitly approved exclusive managed repositories
+  effect:
+    zh-CN: 仅允许精确范围回收并核实原生仓库不存在，外部及共享仓库保留
+    en: Reclaim only the exact approval scope and verify remote absence; retain external and shared repositories
 - permission: scm.provider.use
   purpose:
     zh-CN: 通过宿主中性 SCM Provider 只读浏览项目仓库的分支、提交与目录内容
@@ -820,6 +917,19 @@ permission_items:
     en: Submit Training Jobs
     ja: 訓練ジョブの投入
     zh-TW: 提交訓練任務
+- permission: job.delete
+  translate: 永久删除训练任务
+  description:
+    zh-CN: 永久删除已结束且已回收的任务及所属数据，需高风险审批
+    en: Permanently delete a terminal reclaimed training job and its owned data with approval
+    ja: 回収済みの訓練ジョブと専有データを承認の上で完全に削除する
+    zh-TW: 永久刪除已結束且已回收的訓練任務及其專屬資料，需要核准
+  risk_level: danger
+  label:
+    zh-CN: 永久删除训练任务
+    en: Permanently delete training job
+    ja: 訓練ジョブの完全削除
+    zh-TW: 永久刪除訓練任務
 - permission: job.cancel
   translate: 取消训练任务
   description:
@@ -872,6 +982,19 @@ permission_items:
     en: Manage Training Tracking
     ja: 訓練トラッキングの管理
     zh-TW: 管理訓練追蹤
+- permission: code.file.write
+  translate: 在线编辑项目代码
+  description:
+    zh-CN: 可在有仓库写权限时编辑普通文本文件并提交 Git
+    en: Edit plain text files and commit Git with repository write access
+    ja: コードファイルを編集する
+    zh-TW: 線上編輯專案程式碼
+  risk_level: write
+  label:
+    zh-CN: 在线编辑项目代码
+    en: Edit Code Files
+    ja: コードファイル編集
+    zh-TW: 線上編輯專案程式碼
 - permission: code.branch.read
   translate: 查看代码分支
   description:
@@ -1083,7 +1206,7 @@ permission_items:
 - permission: artifact.delete
   translate: 删除训练产出物
   description:
-    zh-CN: 可删除任务产出物及关联 Checkpoint 元数据
+    zh-CN: 可取消登记未被引用的独立产出物；任务产出物随任务删除
     en: Delete Training Artifacts
     ja: 訓練成果物の削除
     zh-TW: 刪除訓練產出物
@@ -1415,6 +1538,7 @@ permission_presets:
   - -plugin.training-core.outbox.admin
   - -plugin.training-core.tensorboard.admin
   - -plugin.training-core.artifact.delete
+  - -plugin.training-core.job.delete
 cache_namespaces:
 - name: gang_secret
   operations:
@@ -1460,6 +1584,25 @@ cache_namespaces:
   loss_tolerance: recoverable
   recovery: replay_runner_state_event
   sensitive: false
+- name: project_delete_preview
+  operations:
+  - get
+  - set
+  key_fields:
+  - name: project_id
+    type: str
+    max_length: 36
+  - name: user_id
+    type: int
+  - name: token
+    type: str
+    max_length: 64
+  default_ttl_seconds: 120
+  max_ttl_seconds: 120
+  max_value_bytes: 65536
+  loss_tolerance: recoverable
+  recovery: request_new_project_delete_preview
+  sensitive: true
 - name: managed_repository_backfill
   operations:
   - get
@@ -1566,6 +1709,18 @@ docs:
   - plugin.training-core.project.read
 network:
   egress:
+  - name: managed_code_editor
+    hosts:
+    - '*'
+    schemes:
+    - ssh
+    methods:
+    - GET
+    - POST
+    allow_private_network: true
+    purpose:
+      zh-CN: 以真实用户临时SSH密钥编辑已登记托管仓库，固定主机密钥与精确分支HEAD
+      en: Edit registered managed repositories with a short-lived user SSH key and pinned host key, requiring exact branch head
   - name: managed_code_sources
     hosts:
     - managed-repository-host
@@ -1636,6 +1791,73 @@ network:
       zh-CN: 读取 ModelScope 数据集文件清单并下载文件（含 LFS 重定向域）
       en: Read ModelScope dataset file listings and download files, including LFS redirect hosts
 security_matrix:
+- id: training.artifact_expansion
+  area: training
+  surface: signed host artifact expansion, bounded path matching and immutable ZIP collection
+  required_permissions:
+  - plugin.api:training-core.training.artifacts.accept_manifest
+  - runtime.artifact.upload
+  - runtime.docker.artifacts
+  must_cover:
+  - 旧节点及不支持平台在任务启动前明确拒绝新模式且旧单文件合同不变
+  - 目录与多文件只读取声明输出根目录内普通文件
+  - 排除链接、隐藏文件和路径穿越
+  - 正则复杂度、递归层级、匹配数量及归档大小有界
+  - 每个匹配文件独立冻结索引、摘要和存储身份
+  - 同目录不同必需规则逐条保留失败状态且拒绝伪造回执
+  - 重复清单幂等而冲突清单拒绝
+  - 跨进程原子归档发布与任务、节点双重暂存预算
+  - 目录归档保留相对路径并在工作区释放时回收
+- id: plugin_approval.project_asset_deletion
+  area: plugin_runtime
+  surface: project deletion with owned assets
+  required_permissions:
+  - plugin.training-core.project.admin
+  must_cover:
+  - 审批执行无需再次提交
+  - 旧审批不扩大删除范围
+  - 跨项目引用保护
+  - 关联清理失败整笔回滚
+- id: plugin_source_edit.atomic_ref_update
+  area: plugin_runtime
+  surface: single-file Git edit via actor-bound SSH and exact old-ref compare-and-swap
+  required_permissions:
+  - plugin.source.edit.commit
+  - plugin.training-core.code.file.write
+  must_cover:
+  - 用户及仓库授权即时复核
+  - 分支保护由Git原生服务执行
+  - 同一HEAD并发仅一次成功
+  - 远端回退和删除不允许覆盖
+  - 只接受普通完整UTF8文件，拒绝链接gitlink和LFS属性
+  - 权限和冲突错误分离
+  - 临时SSH私钥与公钥清理
+- id: training_core.guarded_artifact_download
+  area: training_artifact
+  surface: bounded protected artifact and registered model download authorization
+  required_permissions:
+  - api.route.download_stream
+  - plugin.storage.guarded.read
+  - plugin.training-core.artifact.read
+  - plugin.training-core.model.read
+  must_cover:
+  - 未授权角色和非项目成员拒绝访问
+  - 一次性票据精确路径用户签名绑定拒绝篡改复制和重放
+  - 流读取和关闭始终在原用户插件沙箱内且限制分块总量与区间
+  - 真实工件与模型Checkpoint下载按清单哈希核验而非开放存储链接
+  - 当前执行输入只读取同项目已声明工件路径偏移
+- id: training_core.native_scm_lifecycle
+  area: training_code
+  surface: project repository lifecycle independent of the workspace plugin
+  required_permissions:
+  - scm.provider.use
+  - plugin.training-core.code.file.write
+  must_cover:
+  - 工作区禁用后Git仓库开通和现有归属不变
+  - 创建真实仓库及原生成员同步后才激活
+  - 角色撤销后拒绝在线编辑
+  - 短期只读快照凭据与清理不需要编辑工作区
+  - 历史提交和快照不因代码提交改写
 - id: training_job.compute_placement
   area: training_job
   surface: project capacity and training hardware request
@@ -2090,6 +2312,39 @@ security_matrix:
   - 只读成员不创建快照或提交任务
   - 归档项目及跨项目拒绝
   - 原其他调用方语义不因局部接续改写
+- id: training_core.workspace_terminal_storage
+  area: training_core
+  surface: terminal zero accounting for verified native workspace deletion
+  required_permissions:
+  - plugin.api:training-workspace.workspace.storage.deletion_receipt
+  must_cover:
+  - 拒绝非Workspace调用、缺失实际销毁回执和不匹配的工作区/所有者/分配/代际
+  - 已销毁卷先确认终态零用量再释放旧分配，已释放的历史残余仅按精确回执补正
+  - 迟到的用量事件不得恢复已销毁卷计费，其他项目和工作区账本保持不变
+- id: training_core.project_delete_saga
+  area: training_core
+  surface: exact approved project workspace, recovery point and exclusive managed repository deletion with durable guard execution and storage receipts
+  required_permissions:
+  - plugin.guard.kind
+  - plugin.invocation.delegate
+  - plugin.api:training-workspace.workspace.project_delete.inspect
+  - plugin.api:training-workspace.workspace.project_delete.reclaim
+  - plugin.api:scm-gitea.scm.project_delete.inspect
+  - plugin.api:scm-gitea.scm.project_delete.reclaim
+  must_cover:
+  - 旧审批不得扩大工作区、恢复点与专属托管仓库删除权限
+  - 外部或跨项目共享仓库保留，原生仓库真实引用快照变化后拒绝旧审批
+  - 工作区回收完成后才回收专属仓库，原生仓库不存在回执后才完成项目删除
+  - 项目、原审批人、工作区及恢复点完整清单版本精确匹配
+  - 原审批人的当前项目管理权限经过受信委托重新核验
+  - 运行中资源、非审批范围存储及跨项目共享资产阻断
+  - 先完整树事务回滚预检，再回收工作区，回执和独立账本均完成后才删除项目
+  - 项目写入与后台回收并发隔离，失败可重新审批
+  - 每仓库物理缺失回执仅接受本次审批子集，全部回执完成才允许删除项目
+  - 部分回收失败保持项目冻结，旧审批终态后由同原请求者新审批接续，不扩大旧范围
+  - 删除预检只读且绑定原请求者、项目和完整资产版本，过期或资产变化必须重新查看
+  - 待审批不冻结项目，审批通过后的协调持久化独立于浏览器
+  - 持久进度仅认已批准范围内的回执，工作区必须独立核对零账本及分配释放
 - id: training_core.managed_repository_requests
   area: training_core
   surface: project-owned managed repository request, receipt and retry-generation persistence
@@ -2349,6 +2604,17 @@ security_matrix:
   - 签名上传地址仅绑定当前运行节点和执行
   - 核对存储对象的实际大小和摘要
   - 真实Docker容器发布并接收指定产物
+- id: training_job.metrics_read
+  area: training_job
+  surface: authenticated job metric series from SDK and actual runner logs
+  required_permissions:
+  - plugin.training-core.job.read
+  - plugin.training-core.tracking.read
+  must_cover:
+  - 同时校验任务和追踪读取权限与项目成员身份
+  - 查询字段闭集且指标名称与返回窗口有界
+  - 无关联运行记录时依然返回实际任务指标
+  - 历史实际日志解析不写库不伪造时间与指标
 - id: training_job.timeline_read_state
   area: training_job
   surface: job timeline and diagnostic read state

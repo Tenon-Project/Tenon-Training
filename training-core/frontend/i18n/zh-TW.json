@@ -1,5 +1,54 @@
 {
   "training_core": {
+    "jobDelete": {
+      "action": "永久刪除任務",
+      "title": "永久刪除這個任務？",
+      "confirm": "任務「{name}」及其專屬日誌和產物將一併刪除，無法復原；獨立引用會保留。須通過安全核准。",
+      "deleted": "任務已刪除",
+      "cleanupPending": "任務已刪除，專屬資料正在背景清理",
+      "preserved": "已保留 {count} 個獨立引用",
+      "pending": "核准結果尚未確認任務已刪除，請稍後查看。",
+      "failed": "任務刪除失敗，請重試",
+      "invalidReceipt": "任務刪除回執無效"
+    },
+    "codeSource": {
+      "automaticCodeVersion": "預設分支最新提交",
+      "gitBranches": "專案程式碼儲存庫",
+      "historical": "歷史程式碼版本",
+      "historicalVersion": "歷史版本",
+      "branch": "分支",
+      "commit": "提交",
+      "selectBranch": "選擇分支",
+      "selectCommit": "選擇提交",
+      "loadFailed": "無法讀取專案程式碼版本，請重試",
+      "noBranches": "程式碼儲存庫尚無分支",
+      "noCommits": "該分支尚無可用提交",
+      "loadingSelection": "請選擇有效的程式碼版本",
+      "title": "訓練程式碼來源",
+      "description": "可使用 Git 預設分支的目前提交，或選擇已驗證的不可變程式碼快照。上傳壓縮檔不會修改 Git 儲存庫。",
+      "select": "程式碼版本",
+      "automatic": "自動 · Git 預設分支目前提交",
+      "refresh": "重新整理程式碼快照",
+      "upload": "上傳程式碼壓縮檔",
+      "readyCount": "已驗證 {count} 個程式碼快照",
+      "archive": "選擇 .tar.gz、.tgz 或 .zip 檔案（最大 10 GiB）",
+      "startUpload": "上傳並驗證",
+      "cancel": "取消等待",
+      "uploadInProgress": "正在上傳或驗證程式碼，請稍候",
+      "failure": "程式碼壓縮檔操作失敗，請重試",
+      "git": "Git 提交",
+      "archiveSnapshot": "上傳程式碼壓縮檔",
+      "ready": "已驗證",
+      "failed": "驗證失敗",
+      "verifying": "待驗證",
+      "cancelled": "已取消等待，伺服器將保留已完成的快照，可重新整理查看。",
+      "invalidArchive": "請選擇非空 .tar.gz、.tgz 或 .zip 檔案，最大 10 GiB。",
+      "preparing": "正在申請上傳位址…",
+      "uploading": "正在上傳程式碼壓縮檔…",
+      "checking": "上傳完成，正在驗證並產生不可變快照…",
+      "uploaded": "壓縮檔已驗證，快照可用於提交訓練。",
+      "slow": "伺服器仍在驗證，可稍後重新整理快照狀態。"
+    },
     "artifactDelivery": {
       "requiredFailed": "必需產物收集失敗，請核對輸出目錄",
       "outputs": "釋出產物",
@@ -12,6 +61,19 @@
       "addOutput": "新增產物",
       "addInput": "新增接收項",
       "outputRoot": "路徑相對於 SM_OUTPUT_DIR。目錄名可用一個 *，須唯一匹配，如 run_*/best.pt。",
+      "mode": "收集方式",
+      "archiveMembers": "{count} 個檔案",
+      "modes": {"file":"單個檔案","files":"多個檔案","directory":"目錄壓縮（ZIP）"},
+      "directoryPath": "相對目錄（. 為輸出根目錄）",
+      "filter": "比對規則",
+      "filterKind": "比對方式",
+      "glob": "萬用字元",
+      "regex": "正規表示式",
+      "optionalRegex": "正規過濾（選填）",
+      "filterHint": "新模式僅支援 POSIX 節點；略過隱藏檔案和連結。正規表示式須完整比對，最多 128 字元，不支援重複群組或多個無限量詞。",
+      "archiveLimit": "最多 1024 個檔案、16 層；原始內容 ≤ 1 GiB，歸檔暫存每個工作 1 GiB、每節點 4 GiB。",
+      "matchLimit": "例如 run_*.pt。每條最多 64 個檔案、總計 4 GiB，單檔 ≤ 1 GiB；工作最多 128 個產物。",
+      "outputMultiple": "多檔案產物 {output} 無法作為單一輸入，請使用目錄壓縮。",
       "inputRoot": "接收路徑相對於 SM_INPUT_DIR。",
       "source": "上游產物",
       "noInputSources": "先新增依賴，並在上游步驟釋出產物。",
@@ -64,6 +126,53 @@
       "fallback": "未知使用者"
     },
     "log": {
+      "preparation": {
+        "prefix": "環境準備",
+        "invalid": "無法辨識的準備日誌",
+        "stages": {
+          "code": "下載並驗證程式碼快照",
+          "datasets": "下載並驗證資料集",
+          "inputs": "下載並驗證輸入製品",
+          "cache_hit": "重用已驗證的 Python 環境快取",
+          "cache_miss": "未命中環境快取，正在建置",
+          "archive_download": "下載並驗證環境封存檔",
+          "archive_extract": "解開環境封存檔",
+          "venv_create": "建立 Python 虛擬環境",
+          "venv_verify": "驗證 Python 版本",
+          "requirements": "下載並驗證相依套件聲明",
+          "wheelhouse_download": "下載並驗證離線相依套件",
+          "wheelhouse_extract": "解開離線相依套件",
+          "pip_install": "開始離線安裝 Python 相依套件",
+          "pip_complete": "Python 相依套件安裝成功",
+          "launch_isolation": "節點正在準備程序隔離",
+          "node_allocated": "節點已分配，開始準備執行環境",
+          "prepare_failed": "環境準備失敗，請查看先前安裝階段",
+          "prepare_complete": "環境準備完成",
+          "launch_start": "正在啟動隔離訓練程序"
+        },
+        "failures": {
+          "isolation": "節點原生程序隔離啟動失敗",
+          "quota": "節點資源配額初始化失敗",
+          "entrypoint": "訓練入口不存在或無效",
+          "dependency": "啟動相依套件缺失",
+          "account": "節點隔離帳戶無法使用",
+          "generic": "隔離訓練程序啟動失敗"
+        },
+        "projection": {
+          "0": "處理已驗證相依套件",
+          "1": "正在安裝相依套件",
+          "2": "已安裝",
+          "3": "找不到相容版本",
+          "4": "找不到相符的發行套件",
+          "5": "安裝系統錯誤",
+          "6": "相依套件解析失敗",
+          "7": "pip 回報錯誤",
+          "8": "已安裝"
+        },
+        "activeSummary": "{stage}：正在執行，耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行",
+        "finishedSummary": "{stage}：執行結束（結束碼 {exit}），耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行",
+        "timeoutSummary": "{stage}：執行逾時（結束碼 {exit}），耗時 {elapsed} 秒，標準輸出 {stdout} 位元組，標準錯誤 {stderr} 位元組，未顯示 {skipped} 行"
+      },
       "title": "日誌",
       "previewTitle": "日誌（最新 {count} 行）",
       "realtime": "實時",
@@ -127,6 +236,8 @@
       "pendingApproval": "等待審批",
       "pendingApprovalUnavailable": "審批暫不可用",
       "blockedNoRunner": "等待可用執行環境",
+      "scheduling": "調度中",
+      "initializing": "初始化中",
       "allocating": "分配資源中",
       "scheduled": "已排程",
       "dispatching": "派發中",
@@ -451,7 +562,11 @@
     "projectDelete": {
       "title": "刪除訓練專案",
       "subtitle": "刪除申請需經審批透過後生效。",
-      "warning": "刪除後將同時清理關聯的實驗、資料集和環境，需審批後生效。",
+      "warning": "永久刪除本專案及其關聯資產。",
+      "warningWorkspace": "回收已停止的工作區（含未提交檔案和復原點）及專屬程式碼儲存庫。",
+      "warningRetained": "外部和共享資源保留；此操作無法復原。",
+      "detailsLabel": "查看詳細刪除範圍",
+      "warningDetails": "審批通過後將永久刪除專案及其任務、實驗、資料集、環境、執行記錄、模型、報告、檢視、工作流程和 TensorBoard 記錄；回收已停止的工作區及復原點、持久檔案、未提交和可能可復原的未儲存內容（不可復原）。跨專案共用資料受保護；專案專屬託管 Gitea 儲存庫及全部分支、標籤和提交記錄永久刪除；外部及共用儲存庫保留。",
       "defaultProjectName": "當前訓練專案",
       "fields": {
         "project": "專案"
@@ -461,20 +576,89 @@
       },
       "states": {
         "deleted": "已刪除",
+        "reclaiming": "正在回收專案資源",
         "pendingApproval": "等待審批",
         "approvalUnavailable": "審批暫不可用",
         "approved": "審批已透過",
         "denied": "審批已拒絕",
+        "failed": "無法刪除",
         "expired": "確認已失效",
         "submitted": "已提交",
-        "unknown": "未知狀態"
+        "unknown": "未知狀態",
+        "awaitingExecution": "已核准，等待執行"
       },
       "result": {
+        "reclaimingDescription": "正在安全回收工作區、儲存空間和專屬託管儲存庫。完成後自動刪除專案。",
         "pendingTitle": "審批結果狀態",
         "pendingDescription": "當前審批狀態將在提交後更新。",
         "title": "審批結果狀態：{state}",
         "defaultDescription": "刪除請求已提交，請等待審批結果。",
+        "failedDescription": "請檢查執行中的任務、資料集匯入及未清理的工作區後重試。",
         "expiredDescription": "確認已失效，請重新提交刪除申請。"
+      },
+      "warningSummary": "核准後會永久刪除以下列出的專案資源，此操作無法復原。",
+      "preview": {
+        "retry": "重新預檢",
+        "scope": "這次刪除範圍",
+        "remaining": "另有 {count} 項",
+        "empty": "無關聯資源",
+        "storage": "預計釋放儲存配額",
+        "logical": "預計可釋放已用配額",
+        "reserved": "預留配額",
+        "allocated": "已配置配額",
+        "physical": "已觀測實體使用量",
+        "retained": "外部及跨專案共用資源保留；實際釋放量取決於共用關係和回收結果。",
+        "blocked": "以下情況需要處理後才能送出",
+        "expired": "預檢已過期，請重新預檢並確認。",
+        "failed": "無法檢查刪除範圍，請重試。",
+        "groups": {
+          "jobs": "訓練工作",
+          "experiments": "實驗",
+          "datasets": "資料集",
+          "dataset_versions": "資料集版本",
+          "environments": "環境預設",
+          "environment_versions": "環境版本",
+          "runs": "執行記錄",
+          "models": "模型",
+          "model_versions": "模型版本",
+          "reports": "報告",
+          "pipelines": "流水線",
+          "pipeline_runs": "流水線執行",
+          "views": "檢視",
+          "artifacts": "產物",
+          "workspaces": "工作區",
+          "recovery_points": "復原點",
+          "repositories": "專屬程式碼儲存庫",
+          "preserved_repositories": "保留的外部或共用儲存庫",
+          "tensorboard_sessions": "TensorBoard 工作階段"
+        },
+        "unknown": "暫無法確認",
+        "unallocated": "未配置帳本用量",
+        "uncertain": "尚無法確認可釋放的用量"
+      },
+      "progress": {
+        "view": "查看進度",
+        "awaitingApproval": "等待核准",
+        "awaitingExecution": "已核准，等待執行",
+        "workspaces": "正在回收工作區與復原點",
+        "repositories": "正在回收專屬程式碼儲存庫",
+        "finalizing": "正在清理專案關聯資料",
+        "count": "{completed}/{total} 項",
+        "unnamed": "資源",
+        "steps": {
+          "waiting": "等待處理",
+          "queued": "已排隊",
+          "recoveryPoints": "清理復原點",
+          "volume": "回收儲存磁碟區",
+          "ledger": "結算儲存配額",
+          "completed": "已完成",
+          "reserved": "已保留處理記錄",
+          "checked": "已驗證關聯",
+          "archived": "已封存",
+          "deleted": "已刪除",
+          "blocked": "處理受阻",
+          "unknown": "暫無法確認"
+        }
       }
     },
     "experimentForm": {
@@ -1024,7 +1208,7 @@
           "unknown": "系統預設"
         },
         "metricsHint": "需要檢視訓練 loss / accuracy 等純量曲線？",
-        "openMetricsTab": "檢視訓練指標"
+        "openMetricsTab": "檢視訓練曲線"
       },
       "configuration": {
         "environment": "環境預設",
@@ -1032,7 +1216,7 @@
         "networkPassed": "已透過",
         "networkFailed": "未透過",
         "networkMeasurement": "{latency} ms · {bandwidth} Mbit/s",
-        "datasets": "資料集版本",
+        "datasets": "資料集",
         "secrets": "金鑰引用",
         "entrypoint": "入口命令",
         "notConfigured": "未配置",
@@ -1040,8 +1224,24 @@
         "datasetVersionFallback": "資料集版本",
         "secretReferenceFallback": "專案憑證引用",
         "priority": "優先順序",
-        "gpu": "GPU 請求",
-        "cpuRequest": "僅使用 CPU（單節點）"
+        "gpu": "GPU",
+        "cpuRequest": "僅使用 CPU（單節點）",
+        "environmentVariables": "環境變數",
+        "encryptedVariable": "敏感變數 · 值隱藏",
+        "compute": "CPU / 記憶體配置",
+        "assignedResources": "已分配資源",
+        "minVram": "顯示記憶體 ≥ {size} GiB",
+        "cpuCores": "{count} CPU 核心",
+        "memory": "{size} GiB 記憶體",
+        "automaticCompute": "自動分配（未指定規格）",
+        "released": "已釋放",
+        "preparingEnvironment": "已分配資源，正在等待執行環境就緒。首次啟動可能需要下載程式碼和安裝相依套件，訓練尚未開始。",
+        "environmentPending": "等待執行環境就緒",
+        "automaticGpu": "自動選擇",
+        "unknownGpu": "型號未知",
+        "computePending": "等待自動分配",
+        "computeUnavailable": "—（未記錄任務限額）",
+        "environmentUnavailable": "環境預設版本不存在或無權存取"
       },
       "exit": {
         "success": "0（正常結束）",
@@ -1083,12 +1283,15 @@
         "checkpoints": "Checkpoint",
         "models": "模型",
         "resources": "資源",
-        "metrics": "訓練指標"
+        "metrics": "訓練曲線"
       },
       "metrics": {
         "openRun": "檢視 Run 詳情",
-        "empty": "暫無關聯的訓練指標記錄，任務透過 Tracking SDK 上報指標後將在此展示訓練曲線。",
-        "loadFailed": "訓練指標載入失敗，請重試"
+        "empty": "暫無訓練曲線。任務採集到的訓練指標將在此顯示。",
+        "loadFailed": "訓練曲線載入失敗，請重試",
+        "jobCurves": "任務採集曲線",
+        "sdkCurves": "SDK 回報曲線",
+        "truncated": "僅顯示最新採集點；較早的記錄未包含於目前結果中。"
       },
       "timeline": {
         "loadFailed": "無法載入診斷與階段記錄，請重試",
@@ -1099,9 +1302,9 @@
         "logs": "日誌輸出",
         "logsCollected": "已採集",
         "logsEmpty": "暫無輸出",
-        "runner": "執行環境",
+        "runner": "執行器類型",
         "runnerActive": "執行中",
-        "runnerBound": "已啟動執行",
+        "runnerBound": "已繫結執行",
         "runnerUnbound": "未啟動執行",
         "nodes": "執行節點",
         "nodeCount": "{count} 臺節點",
@@ -1159,7 +1362,9 @@
           "duration": "耗時",
           "actor": "觸發來源",
           "error": "說明"
-        }
+        },
+        "runnerVenv": "Venv",
+        "runnerDocker": "Docker"
       },
       "diagnostics": {
         "fallbackTitle": "執行異常提示",
@@ -1392,6 +1597,7 @@
       "steps": {
         "queued": "排隊",
         "allocating": "排程",
+        "initializing": "初始化",
         "dispatching": "派發",
         "running": "執行",
         "completed": "完成"
@@ -1428,6 +1634,8 @@
       "resourceCharts": {
         "interval": "取樣粒度",
         "refresh": "重新整理",
+        "emptyNotStarted": "訓練尚未開始，實際執行後才記錄資源採樣",
+        "allocatedDeviceHint": "僅展示任務已分配 GPU 的裝置總量；同裝置的其他程序也可能影響數值。",
         "emptyRunning": "任務執行中，正在等待第一批資源取樣",
         "emptyCpu": "該 CPU 任務暫無資源取樣，請確認任務已分配到節點且取樣未過保留期",
         "empty": "該任務沒有可用的資源取樣，可能未在受管節點上執行或取樣資料已過保留期",
@@ -1445,6 +1653,7 @@
           "5m": "5 分鐘"
         },
         "precision": {
+          "allocatedDevice": "已分配 GPU 總量",
           "process": "程序級歸因",
           "container": "容器級歸因",
           "node": "節點整機",
@@ -1458,12 +1667,14 @@
           "empty": "暫無節點資源取樣"
         },
         "task": {
+          "memoryAbsolute": "任務記憶體占用",
           "title": "任務資源佔用",
           "cpu": "CPU 使用率",
           "memory": "記憶體使用率",
           "empty": "任務執行後出現容器/程序級取樣"
         },
         "accelerator": {
+          "memoryAbsolute": "顯示記憶體占用",
           "title": "加速器佔用",
           "utilization": "利用率",
           "memory": "視訊記憶體使用率",
@@ -1494,7 +1705,9 @@
           "disk_quota_conflict": "節點磁碟配額衝突",
           "launch_argument_invalid": "啟動參數無效",
           "user_cancelled": "使用者已取消"
-        }
+        },
+        "expand": "檢視完整錯誤",
+        "collapse": "收起錯誤詳情"
       }
     },
     "jobSubmit": {
@@ -1563,6 +1776,15 @@
         "unnamedDataset": "未命名資料集",
         "unnamedVersion": "未命名版本 {number}",
         "profileArgsReadOnly": "啟動引數已由所選資料消費模板鎖定。",
+        "placeholderHelp": "資料集目錄變數：點擊插入游標處，也可輸入 {prefix} 後選擇補全。執行時替換為實際目錄。",
+        "insertPlaceholder": "插入 {name}",
+        "copyPlaceholder": "複製 {name} 變數",
+        "placeholderInserted": "已插入 {name}",
+        "placeholderInsertUnavailable": "編輯器尚未就緒，請重試或複製變數後手動貼上。",
+        "placeholderCopied": "已複製 {name} 變數",
+        "placeholderCopyFailed": "無法複製，請在命令框輸入 {prefix} 後選擇補全。",
+        "placeholderMalformed": "資料集目錄變數格式不完整或無效，請使用選定資料集的快速填入。",
+        "placeholderUnselected": "入口命令引用未選取的資料集版本，請重新選取或刪除該變數。",
         "consumptionProfile": "資料消費模板（可選）",
         "consumptionProfileHint": "命令和引數由所選模板設定，可在下方預覽。",
         "entrypointPreview": "模板入口命令",
@@ -1780,6 +2002,8 @@
         "viewAll": "檢視全部",
         "noActivity": "任務產生後將在此顯示狀態變化。",
         "gpuFallback": "GPU",
+        "gpuUnknown": "未知型號",
+        "gpuAutomatic": "自動選擇",
         "minimumMemory": "≥ {memory} GB",
         "headers": {
           "task": "任務名稱",
@@ -1787,7 +2011,7 @@
           "entrypoint": "入口",
           "envPreset": "環境預設",
           "envShort": "環境",
-          "dataset": "資料集版本",
+          "dataset": "資料集",
           "datasetShort": "資料集",
           "gpuShort": "GPU",
           "started": "開始時間",
@@ -3061,6 +3285,7 @@
       "summary": {
         "total": "合計",
         "waiting": "等待中",
+        "schedulingInitializing": "調度 / 初始化",
         "preparing": "準備中",
         "running": "執行中",
         "attention": "需關注"
@@ -5085,6 +5310,80 @@
     },
     "envSaveIncomplete": "環境預設未儲存",
     "codeWorkspace": {
+      "add": {
+        "addFile": "新增檔案",
+        "createFile": "建立新檔案",
+        "uploadFiles": "上傳檔案",
+        "goToFile": "移至檔案",
+        "fileName": "檔案名稱",
+        "namePlaceholder": "輸入檔案名稱或子路徑…",
+        "commit": "提交變更",
+        "commitTitle": "提交變更",
+        "message": "提交說明",
+        "description": "詳細描述（選填）",
+        "target": "提交目標",
+        "commitCurrent": "直接提交至目前分支",
+        "commitNew": "建立新分支並提交",
+        "newBranch": "新分支名稱",
+        "newBranchHint": "新分支會從目前確認的提交建立，不會自動建立合併請求。",
+        "invalidMessage": "提交標題不可含控制字元",
+        "invalidDescription": "詳細描述包含無效字元",
+        "invalidBranch": "請輸入有效且不同於目前分支的名稱",
+        "indent": "縮排類型",
+        "spaces": "空格",
+        "tabs": "定位字元",
+        "tabSize": "縮排寬度",
+        "wrap": "自動換行",
+        "noWrap": "不換行",
+        "back": "返回儲存庫",
+        "refreshBase": "查看最新提交並更新基準",
+        "refreshHint": "草稿將保留，提交時伺服器仍會檢查路徑是否與最新分支衝突。",
+        "invalidPath": "檔案路徑無效，請檢查名稱。",
+        "tooLarge": "檔案不得超過 1 MiB。",
+        "uploadHint": "檔案將透過一次 Git 提交加入目前儲存庫。",
+        "dropTitle": "將檔案拖放到此處",
+        "dropHint": "單次最多 20 個檔案，每個 1 MiB，總大小 4 MiB。",
+        "chooseFiles": "選擇檔案",
+        "selected": "已選取 {count} 個檔案",
+        "removeFile": "移除 {name}",
+        "defaultCreate": "建立 {name}",
+        "defaultUpload": "上傳 {count} 個檔案",
+        "invalidFiles": "檔案路徑無效、重複或互相衝突，請檢查後再選擇。",
+        "latestUnavailable": "暫時無法確認最新分支，草稿已保留。",
+        "saved": "檔案已提交至儲存庫",
+        "conflict": "分支或檔案路徑已發生衝突，草稿已保留。請查看最新提交後再試。",
+        "failed": "提交失敗，草稿已保留。"
+      },
+      "tree": {
+        "collapse": "收起",
+        "expand": "展開",
+        "filter": "篩選已展開的檔案"
+      },
+      "editor": {
+        "invalidMessage": "提交說明不能含控制字元。",
+        "editTab": "編輯",
+        "cancelChanges": "取消修改",
+        "autoMessage": "留空時自動產生",
+        "tooLarge": "修改內容超過 512 KiB，無法提交。",
+        "edit": "編輯檔案",
+        "commit": "提交修改",
+        "message": "提交說明",
+        "content": "檔案內容",
+        "mixed": "原檔案含混合換行符，提交時將統一為 LF。",
+        "discard": "放棄檔案修改？",
+        "discardHint": "未提交的內容將遺失。",
+        "invalidReceipt": "無法確認提交結果，請查看最新提交後再操作。",
+        "resultUncertain": "暫未確認提交結果，草稿已保留。請先查看最新內容，不要重複提交。",
+        "resultStillUncertain": "暫未發現分支更新，請稍後再次查看。目前草稿已保留。",
+        "saved": "修改已提交",
+        "conflict": "目前分支已更新，草稿已保留。請查看最新內容，複製草稿後重新編輯。",
+        "failed": "提交失敗，草稿已保留。",
+        "viewLatest": "查看最新內容",
+        "latestUnavailable": "暫時無法讀取最新內容，目前草稿已保留。",
+        "copyDraft": "複製目前草稿",
+        "copied": "已複製草稿",
+        "copyFailed": "複製失敗，請在編輯器中選擇草稿並複製。"
+      },
       "actions": {
         "edit": "線上編輯",
         "refresh": "重新整理",
@@ -5115,6 +5414,7 @@
       "commit": {
         "title": "提交歷史",
         "empty": "該分支還沒有提交",
+        "systemAuthor": "系統",
         "noSubject": "（無提交說明）",
         "headers": {
           "subject": "提交說明",

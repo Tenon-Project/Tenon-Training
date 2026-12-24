@@ -12,7 +12,6 @@ type TrainingHost = {
   status(id: string): Promise<unknown>;
   openJob(id: string): Promise<boolean>;
   openProject(): Promise<boolean>;
-  openDashboard(): Promise<boolean>;
 };
 type View = 'jobs' | 'submit';
 type Query = {id: number; action: string; payload: Value};
@@ -27,6 +26,18 @@ function shape(value: Value, keys: readonly string[]): boolean {
   return Object.keys(value).length === keys.length && Object.keys(value).every(k => keys.includes(k));
 }
 function invalid(): never { throw new Error('invalid_request'); }
+function safeFailure(error: unknown): string {
+  switch (error instanceof Error ? error.message : '') {
+    case 'invalid_request':
+    case 'Workspace IPC rejected request: invalid_request': return 'invalid_request';
+    case 'busy': return 'busy';
+    case 'Workspace IPC rejected request: action_rate_limited':
+    case 'Workspace IPC rejected request: training_read_rate_limited': return 'rate_limited';
+    case 'Workspace IPC rejected request: workspace_session_stale': return 'session_stale';
+    default: return 'unavailable';
+  }
+}
+type ReadWork = {key:string;kind:string;page:number;id?:string;resolve:(data:Value)=>void;reject:(error:Error)=>void;timer?:ReturnType<typeof setTimeout>};
 
 export function validateSubmission(raw: unknown): Value {
   if (!object(raw) || !shape(raw, ['experiment_id','name','priority','config']) ||
@@ -92,7 +103,7 @@ export function validateQuery(input: unknown): Query {
     case 'openConsole':
       if (!(shape(p,['view']) || shape(p,['view','jobId'])) || (p.view !== 'jobs' && p.view !== 'submit') || ('jobId' in p && (p.view !== 'jobs' || !uuid(p.jobId)))) invalid();
       break;
-    case 'currentSubmission': case 'openProject': case 'openDashboard':
+    case 'currentSubmission': case 'openProject':
       if (!shape(p,[])) invalid();
       break;
     default: invalid();
@@ -145,6 +156,40 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
   private posting = false;
   private activeOperation: string | undefined;
   private disposed = false;
+  private readonly readRequests = new Map<string, Promise<Value>>();
+  private readonly readQueue: ReadWork[] = [];
+  private reading = 0;
+  private readWaiters = 0;
+
+  private read(kind:string,page:number,id?:string):Promise<Value> {
+    if(this.disposed||this.readWaiters>=32)return Promise.reject(new Error('busy'));
+    const key=JSON.stringify([kind,page,id||null]);
+    let request=this.readRequests.get(key);
+    if(!request){
+      if(this.readQueue.length>=8)return Promise.reject(new Error('busy'));
+      const work:ReadWork={key,kind,page,id,resolve:()=>{},reject:()=>{}};
+      request=new Promise<Value>((resolve,reject)=>{work.resolve=resolve;work.reject=reject;});
+      this.readRequests.set(key,request);
+      work.timer=setTimeout(()=>{
+        const index=this.readQueue.indexOf(work);
+        if(index<0)return;
+        this.readQueue.splice(index,1);this.readRequests.delete(key);work.reject(new Error('busy'));
+      },8000);
+      this.readQueue.push(work);this.drainReads();
+    }
+    this.readWaiters++;
+    return request.finally(()=>{this.readWaiters--;});
+  }
+
+  private drainReads():void {
+    while(!this.disposed&&this.reading<4&&this.readQueue.length){
+      const work=this.readQueue.shift()!;
+      clearTimeout(work.timer);this.reading++;
+      void Promise.resolve().then(()=>this.host.read(work.kind,work.page,work.id))
+        .then(data=>safeRead(work.kind,data)).then(work.resolve,work.reject)
+        .finally(()=>{this.readRequests.delete(work.key);this.reading--;this.drainReads();});
+    }
+  }
   constructor(private readonly extensionUri: vscode.Uri, private readonly host: TrainingHost) {}
   resolveWebviewView(view: vscode.WebviewView): void {
     this.configure(view.webview, 'sidebar', 'jobs');
@@ -184,14 +229,26 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
     let active=0,closed=false;
     const statusOps=new Set<string>();
     const allowedJobIds=new Set<string>();
-    const allowed=new Set(sidebar?['read','openConsole','openProject','openDashboard']:['read','submit','status','currentSubmission','openConsole','openJob','openProject','openDashboard']);
+    const allowed=new Set(sidebar?['read','openConsole','openProject']:['read','submit','status','currentSubmission','openConsole','openJob','openProject']);
     const listener=webview.onDidReceiveMessage(async raw=>{
       let q:Query;
       try { q=validateQuery(raw); if(!allowed.has(q.action)) invalid(); }
       catch { return; }
       const send=(payload:Value)=>{ if (!closed) void webview.postMessage({type:'response',id:q.id,...payload}); };
-      if(active>=4) {send({ok:false,error:'busy'});return;}
       const p=q.payload;
+      if(q.action==='read'){
+        try{
+          const kind=String(p.kind);
+          if(sidebar&&kind!=='project_jobs')invalid();
+          const data=await this.read(kind,Number(p.page),p.id as string|undefined);
+          if((kind==='jobs'||kind==='project_jobs')&&Array.isArray(data.items)){
+            for(const item of data.items)if(object(item)&&uuid(item.id)&&allowedJobIds.size<5000)allowedJobIds.add(item.id);
+          }
+          send({ok:true,result:data});
+        }catch(error){send({ok:false,error:safeFailure(error)});}
+        return;
+      }
+      if(active>=4) {send({ok:false,error:'busy'});return;}
       // Bound submissions across all views. The browser cannot submit arbitrary broker actions.
       if(q.action==='submit' && (this.posting||this.activeOperation)){send({ok:false,error:'busy'});return;}
       active++;
@@ -199,15 +256,6 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
       try{
         let result:unknown;
         switch(q.action){
-          case 'read':{
-            const kind=String(p.kind);
-            if(sidebar && kind!=='project_jobs')invalid();
-            const data=safeRead(kind,await this.host.read(kind,Number(p.page),p.id as string|undefined));
-            if((kind==='jobs'||kind==='project_jobs')&&Array.isArray(data.items)) {
-              for(const item of data.items) if(object(item)&&uuid(item.id)&&allowedJobIds.size<5000)allowedJobIds.add(item.id);
-            }
-            result=data;break;
-          }
           case 'submit':{
             const operation=await this.host.submit(validateSubmission(p));
             if(!uuid(operation.operation_id))invalid();
@@ -227,20 +275,25 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
           case 'openJob':{
             if(!allowedJobIds.has(String(p.id))) {
               // Deep link: validate through the same project-scoped broker before opening Panel.
-              await this.host.read('job_detail',1,String(p.id));
+              await this.read('job_detail',1,String(p.id));
             }
             result=await this.host.openJob(String(p.id));break;
           }
           case 'openProject':result=await this.host.openProject();break;
-          case 'openDashboard':result=await this.host.openDashboard();break;
         }
         send({ok:true,result});
       }catch(error){
         // Never return remote error strings (may contain secrets or infrastructure internals).
-        send({ok:false,error:error instanceof Error&&error.message==='invalid_request'?'invalid_request':'unavailable'});
+        send({ok:false,error:safeFailure(error)});
       }finally{active--;if(q.action==='submit')this.posting=false;}
     });
     return {dispose:()=>{closed=true;listener.dispose();}};
   }
-  dispose():void{this.disposed=true;this.panel?.dispose();this.subscriptions.splice(0).forEach(d=>d.dispose());}
+  dispose():void{
+    this.disposed=true;
+    for(const work of this.readQueue.splice(0)){
+      clearTimeout(work.timer);this.readRequests.delete(work.key);work.reject(new Error('busy'));
+    }
+    this.panel?.dispose();this.subscriptions.splice(0).forEach(d=>d.dispose());
+  }
 }

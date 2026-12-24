@@ -535,3 +535,107 @@ def test_project_admin_actor_is_explicitly_delegated_to_owner_quota() -> None:
 
     assert seen[0]["user_id"] == 7
     assert seen[0]["delegated_by_user_id"] == 9
+
+
+def _quota_scope(key, *, limit, allocated, reserved=0, unallocated=0, state="within_limit"):
+    billable = allocated + reserved + unallocated
+    return {"scope_key": key, "logical_bytes_limit": limit, "reserved_logical_bytes": reserved,
+            "allocated_logical_bytes": allocated, "unallocated_logical_bytes": unallocated,
+            "used_logical_bytes": allocated + unallocated, "remaining_logical_bytes": max(0, limit-billable),
+            "billable_logical_bytes": billable, "reserved_inodes": 0, "allocated_inodes": 0,
+            "unallocated_inodes": 0, "used_inodes": 0, "physical_bytes": 0,
+            "quota_state": state, "accounting_complete": True, "version": 1}
+
+
+@pytest.mark.parametrize("summary_kind", ["user", "project", "wrong_scope", "bad_arithmetic", "denied"])
+def test_quota_reserve_typed_error_reads_only_authorized_current_scope(summary_kind):
+    from backend.repositories import WorkspaceStorageAccountingRepository
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+    from backend.exceptions import WorkspaceStorageQuotaExceeded
+    from src.plugin_sdk.errors import PluginQuotaError, PluginPermissionError
+
+    host = _host()
+    project_id, workspace_id = str(uuid4()), str(uuid4())
+    actor = {"user_id": 7, "username": "user-7", "is_superuser": False}
+    requested, remaining = 20 * 1024**3, 10724108856
+    limit = 50 * 1024**3
+    scopes = {"user_scope": _quota_scope("user:7", limit=limit, allocated=limit-remaining),
+              "project_scope": _quota_scope(f"project:{project_id}", limit=2*limit, allocated=limit)}
+    if summary_kind == "project":
+        scopes["user_scope"] = _quota_scope("user:7", limit=2*limit, allocated=limit)
+        scopes["project_scope"] = _quota_scope(f"project:{project_id}", limit=limit, allocated=limit-remaining)
+    elif summary_kind == "wrong_scope":
+        scopes["user_scope"]["scope_key"] = "user:999"
+    elif summary_kind == "bad_arithmetic":
+        scopes["user_scope"]["remaining_logical_bytes"] = 123
+    calls = []
+    def reserve(_actor, payload):
+        calls.append(("reserve", _actor, payload))
+        raise PluginQuotaError("target plugin call failed")
+    def summary(_actor, payload):
+        calls.append(("summary", _actor, payload))
+        if summary_kind == "denied":
+            raise PluginPermissionError("private internal data")
+        return {"consistency": "transactional", "freshness": {}, "current_usage": None, **scopes}
+    service = WorkspaceStorageAccountingService(WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=reserve, commit=lambda *_: pytest.fail("must not commit"), release=lambda *_: {},
+        publish=lambda *_: {}, summary=summary)
+    with pytest.raises(WorkspaceStorageQuotaExceeded) as error:
+        service.reserve(actor=actor, project_id=project_id, user_id=7, workspace_id=workspace_id,
+                        logical_bytes=requested, inodes=1, idempotency_key="quota-new-workspace", new_allocation=True)
+    assert calls[0][1] == calls[1][1] == actor
+    assert calls[1][2] == {k: calls[0][2][k] for k in ("owner_plugin_id", "project_id", "user_id", "workspace_id", "resource_kind")}
+    expected = {"requested_bytes": requested}
+    if summary_kind in {"user", "project"}:
+        expected.update(remaining_bytes=remaining, scope=summary_kind)
+    assert error.value.details == expected
+    assert error.value.http_status == 409 and error.value.code == "training_workspace.storage_quota_exceeded"
+    assert "target plugin" not in str(error.value) and "private internal" not in str(error.value)
+
+
+def test_quota_start_existing_at_exact_limit_remains_blocked_but_explains_zero_remaining():
+    from backend.repositories import WorkspaceStorageAccountingRepository
+    from backend.repositories.storage_accounting import WorkspaceStorageVolumeFacts
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+    from backend.exceptions import WorkspaceStorageQuotaUnavailable
+    from backend.api._helpers import failure
+    import json
+
+    host = _host()
+    workspace_id, project_id = str(uuid4()), str(uuid4())
+    limit = 50 * 1024**3
+    facts = WorkspaceStorageVolumeFacts(workspace_id=workspace_id, project_id=project_id, owner_user_id=7,
+        logical_bytes=0, physical_bytes=0, inodes=0, generation=0, measured_at=None, status="within_limit",
+        disk_bytes=20*1024**3, disk_inodes=1000, reservation_id=str(uuid4()), allocation_id=str(uuid4()))
+    summary = {"consistency": "transactional", "freshness": {"state": "unknown", "measured_at": None,
+        "age_seconds": None, "max_age_seconds": 300}, "current_usage": None,
+        "user_scope": _quota_scope("user:7", limit=limit, allocated=limit, state="over_limit"),
+        "project_scope": _quota_scope(f"project:{project_id}", limit=2*limit, allocated=limit)}
+    service = WorkspaceStorageAccountingService(WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=lambda *_: pytest.fail("start must not reserve"), commit=lambda *_: pytest.fail("start must not commit"),
+        release=lambda *_: {}, publish=lambda *_: {}, summary=lambda *_: summary)
+    with pytest.raises(WorkspaceStorageQuotaUnavailable) as rejected:
+        service.assert_writable(facts, actor={"user_id": 7}, allow_pristine=True)
+    response = failure(rejected.value)
+    assert response.status_code == 409
+    assert json.loads(response.content) == {"status": 0, "code": "training_workspace.storage_quota_unavailable",
+        "message": "Workspace storage quota is insufficient", "details": {"remaining_bytes": 0, "scope": "user"}, "retryable": False}
+
+
+def test_nonquota_plugin_conflict_remains_generic_without_summary_lookup():
+    from backend.repositories import WorkspaceStorageAccountingRepository
+    from backend.services.storage_accounting import WorkspaceStorageAccountingService
+    from backend.exceptions import WorkspaceConflictError, WorkspaceStorageQuotaExceeded
+    from src.plugin_sdk.errors import PluginConflictError
+
+    host = _host()
+    def reject(*_):
+        raise PluginConflictError("sensitive unknown storage constraint")
+    service = WorkspaceStorageAccountingService(WorkspaceStorageAccountingRepository(host.context().data),
+        reserve=reject, commit=lambda *_: {}, release=lambda *_: {}, publish=lambda *_: {},
+        summary=lambda *_: pytest.fail("must not read quota for unrelated conflict"))
+    with pytest.raises(WorkspaceConflictError) as rejected:
+        service.reserve(actor={"user_id": 7}, project_id=str(uuid4()), user_id=7, workspace_id=str(uuid4()),
+            logical_bytes=10, inodes=1, idempotency_key="nonquota-conflict", new_allocation=True)
+    assert not isinstance(rejected.value, WorkspaceStorageQuotaExceeded)
+    assert "sensitive unknown" not in str(rejected.value)

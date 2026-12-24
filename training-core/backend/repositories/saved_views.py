@@ -257,6 +257,8 @@ class SavedViewRepository:
         }
         data = self.__data
         with data.transaction() as transaction:
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=draft.project_id, experiment_id=draft.experiment_id)
             record = self._repository(transaction).create(CreateRecord(values), idempotency_key=key)
             if not record.created:
                 return SavedViewRecord.from_dto(record)

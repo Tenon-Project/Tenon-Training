@@ -35,7 +35,7 @@
       {{ loadError }}
     </v-alert>
 
-    <section class="training-project-detail__surface" :aria-busy="loadingProject">
+    <section class="training-project-detail__surface" :class="{ 'training-project-detail__surface--jobs': activeTab === 'jobs' }" :aria-busy="loadingProject">
       <v-progress-linear v-if="loadingProject" indeterminate height="2" color="primary" :aria-label="t('training_core.common.loading', '加载中...')" />
       <v-tabs
         hide-slider
@@ -259,6 +259,8 @@
       v-model="confirmDelete"
       :deleting="deleting"
       :project-name="project?.name"
+      :project-id="projectId"
+      :preview-refresh="deletePreviewRefresh"
       :result="lastDeleteResult"
       @confirm="onDelete"
     />
@@ -285,6 +287,7 @@ const TrainingProjectDeleteDialog = defineAsyncComponent(() => import('./Trainin
 const TrainingDatasetList = defineAsyncComponent({ loader: () => import('./TrainingDatasetList.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
 const TrainingEnvPresetList = defineAsyncComponent({ loader: () => import('./TrainingEnvPresetList.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })
 import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
+import { approvedProjectDeletion, useProjectDeletion, type ProjectDeletionSubmission } from './composables/useProjectDeletion.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
@@ -398,7 +401,8 @@ const confirmDelete = ref(false)
 const deleting = ref(false)
 const lastDeleteResult = ref<DeleteProjectResult | null>(null)
 const deletingExperimentId = ref('')
-let deleteApprovalToken = ''
+const projectDeletion = useProjectDeletion()
+const deletePreviewRefresh = ref(0)
 let experimentDeleteTokens: Record<string, string> = {}
 const loadError = ref('')
 let projectReadGeneration = 0
@@ -628,7 +632,7 @@ function changeExperimentPage(value: ProjectActivityOptions): void {
   if (!loadingProject.value && project.value && canReadExperiments.value) void router.push({ query: { tab: 'experiments', ...projectActivityQuery(value) } })
 }
 function changeJobPage(value: ProjectActivityOptions): void {
-  if (!loadingProject.value && project.value && canReadJobs.value) void router.push({ query: { tab: 'jobs', ...projectActivityQuery(value) } })
+  if (!loadingProject.value && project.value && canReadJobs.value) void router.push({ query: { tab: 'jobs', ...projectActivityQuery(value, 'jobs') } })
 }
 
 async function load(retainProject = false) {
@@ -793,38 +797,33 @@ async function onCreateExp() {
   finally { if (current()) creatingExpLoading.value = false }
 }
 
-async function onDelete() {
+async function onDelete(payload: ProjectDeletionSubmission) {
   const pid = projectId.value
-  if (destroyed || deleting.value || !pid || !hasPermission('plugin.training-core.project.admin') || !canManageProject.value || !canOpenCode.value) return
+  if (destroyed || !payload?.preview_token || deleting.value || !pid || !hasPermission('plugin.training-core.project.admin') || !canManageProject.value || !canOpenCode.value) return
   const scope = writeScope
   const current = () => !destroyed && scope === writeScope && pid === projectId.value
+  const authorized = () => current() && hasPermission('plugin.training-core.project.admin') && canManageProject.value && canOpenCode.value
   deleting.value = true
   try {
-    const payload = deleteApprovalToken ? { approval_token: deleteApprovalToken } : {}
-    const resp = await apiCall<DeleteProjectResult>(c => c.post<DeleteProjectResult>(trainingEndpoints.projects.delete(pid), payload), { silent: true })
-    if (!current() || !hasPermission('plugin.training-core.project.admin') || !canManageProject.value || !canOpenCode.value) return
-    lastDeleteResult.value = resp
-    if (resp?.deleted) {
-      showSuccess(t('training_core.projectDetail.messages.deleted', '项目已删除'))
+    const submitted = await projectDeletion.submit(pid, payload)
+    if (!authorized()) return
+    lastDeleteResult.value = submitted
+    const result = await projectDeletion.resolve(pid, submitted, authorized)
+    if (!result || !authorized()) return
+    lastDeleteResult.value = result
+    if (approvedProjectDeletion(result)) {
+      if (result.deleted) showSuccess(t('training_core.projectDetail.messages.deleted', '项目已删除'))
       confirmDelete.value = false
-      router.push('/plugins/training-core/projects')
-    } else if (resp?.state === 'expired' && resp.approval_id) {
-      deleteApprovalToken = `retry-delete-project:${resp.approval_id}`
-    } else if (resp?.state !== 'pending_approval') {
-      showError(resp?.state ? deleteStateLabel(resp.state) : t('training_core.common.errors.unknown', '未知错误'))
-    } else {
-      showInfo(t(
-        'training_core.projectDetail.messages.deleteSubmitted',
-        '删除请求已提交（{state}）',
-        { state: deleteStateLabel(resp?.state) },
-      ))
+      await router.push('/plugins/training-core/projects')
     }
   } catch (error) {
-    if (current() && hasPermission('plugin.training-core.project.admin') && canManageProject.value && canOpenCode.value) {
-      showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
+    if (authorized()) {
+      if (trainingApiErrorStatus(error) === 409) deletePreviewRefresh.value++
+      const reason = trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误'))
+      lastDeleteResult.value = { state: 'failed', reason }
+      showError(reason)
     }
-  }
-  finally { if (current()) deleting.value = false }
+  } finally { if (current()) deleting.value = false }
 }
 
 onMounted(() => {
@@ -836,7 +835,7 @@ watch(projectId, () => {
   visitedPanels.value = new Set([activeTab.value])
   writeScope++; experimentIntent = null
   creatingExp.value = false; creatingExpLoading.value = false
-  confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null; deleteApprovalToken = ''
+  confirmDelete.value = false; deleting.value = false; lastDeleteResult.value = null
   deletingExperimentId.value = ''; experimentDeleteTokens = {}
   expForm.value = defaultExpForm()
 }, { flush: 'sync' })
@@ -870,7 +869,7 @@ watch(() => [loadingProject.value, experimentPage.page.value, experimentPage.loa
   const catalog = tab === 'experiments' ? experimentPage : jobPage
   if (catalog.loading.value || catalog.readState.value !== 'available') return
   const options = parseProjectActivityQuery(route.query, tab)
-  if (options.page === catalog.requestedPage.value && options.page !== catalog.page.value) void router.replace({ query: { tab, ...projectActivityQuery({ ...options, page: catalog.page.value }) } })
+  if (options.page === catalog.requestedPage.value && options.page !== catalog.page.value) void router.replace({ query: { tab, ...projectActivityQuery({ ...options, page: catalog.page.value }, tab) } })
 })
 watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPresets], () => {
   const next = accessibleProjectTab(activeTab.value)
@@ -938,6 +937,7 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
 }
 
 .training-project-detail__surface :deep(.v-window) { min-height: 320px; }
+.training-project-detail__surface--jobs :deep(.v-window) { min-height: 0; }
 .training-project-detail__surface :deep(.v-tab--selected .v-btn__overlay) { opacity: 0; }
 .training-project-detail__surface :deep(.v-tab:focus-visible) { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
 

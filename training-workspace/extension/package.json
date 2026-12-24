@@ -17,7 +17,6 @@
   "activationEvents": [
     "onCommand:workspace.prepareStop",
     "onCommand:workspace.endWorkspace",
-    "onCommand:workspace.openWorkspaceDashboard",
     "onCommand:workspace.openTrainingProject",
     "onCommand:workspace.submitTraining",
     "onCommand:workspace.openTrainingJob",
@@ -55,11 +54,6 @@
         "icon": "$(stop-circle)"
       },
       {
-        "command": "workspace.openWorkspaceDashboard",
-        "title": "%command.openWorkspaceDashboard.title%",
-        "icon": "$(dashboard)"
-      },
-      {
         "command": "workspace.openTrainingProject",
         "title": "%command.openTrainingProject.title%",
         "icon": "$(flask)"
@@ -93,10 +87,6 @@
           "when": "true"
         },
         {
-          "command": "workspace.openWorkspaceDashboard",
-          "when": "true"
-        },
-        {
           "command": "workspace.openTrainingProject",
           "when": "true"
         },
@@ -122,6 +112,11 @@
           "command": "workspace.submitTraining",
           "when": "view == workbench.explorer.fileView",
           "group": "navigation@10"
+        },
+        {
+          "command": "workspace.endWorkspace",
+          "when": "view == tenonWorkspace.control",
+          "group": "navigation@1"
         }
       ]
     },

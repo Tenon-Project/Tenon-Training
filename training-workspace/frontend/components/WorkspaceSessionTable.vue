@@ -54,7 +54,7 @@ const headers = computed(() => [
         @update:items-per-page="emit('update:pageSize', $event)"
         :items-per-page-options="[10, 15, 20]"
         density="compact"
-        class="workspace-manager__table sm-list-table"
+        class="workspace-manager__table sm-list-table sm-list-table--page"
       >
         <template #no-data>
           <div class="pa-4 text-medium-emphasis">{{ t('training_workspace.manager.table.noResults', '没有匹配的编辑会话。') }}</div>

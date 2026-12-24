@@ -19,8 +19,10 @@ def setup(monkeypatch):
     bound.plugin_id = 'training-core'
     tasks = []
     bound.host_enqueue_task = lambda *args, **kwargs: tasks.append((args, kwargs))
-    bound.host_issue_invocation_delegation = lambda **_kwargs: SimpleNamespace(reference='unit-test-only')
-    bound.call_plugin_api_delegated = lambda *_args: {'project_id': project_id, 'available': True}
+    def provider(operation, payload):
+        assert operation == 'repository.capabilities' and payload == {'project_id': project_id}
+        return {'project_id': project_id, 'available': True}
+    bound.host_call_scm_provider = provider
     monkeypatch.setattr(service, '_require_plugin', lambda: bound)
     monkeypatch.setattr(api.H, 'require_actor', lambda _request: ActorContext(7, '', False))
     monkeypatch.setattr('backend.services.managed_repository_access.get_actor_user_id', lambda default=None: 7)

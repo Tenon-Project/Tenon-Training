@@ -11,10 +11,12 @@ import uuid
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from workspace_runtime_contracts import parse_runtime_start_command
 from .test_agent_runtime import (
     LEASE_ID,
+    PROJECT_ID,
     WORKSPACE_ID,
     start_payload,
 )
@@ -241,6 +243,128 @@ async def test_runtime_ipc_rate_limits_actions_per_workspace_epoch(ipc_root):
 
     assert len(events) == 12
     await manager.cleanup(WORKSPACE_ID, 7)
+
+
+@pytest.mark.asyncio
+async def test_training_reads_have_independent_bounded_workspace_owner_host_windows(ipc_root):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
+    from .test_agent_runtime import runtime_spec_payload
+
+    now = [1_752_355_200_000]
+    seen = []
+
+    async def handle_event(binding, message_type, payload, nonce, deadline):
+        seen.append((binding.workspace_id, message_type, payload['name']))
+        return {'items': [], 'more': False}
+
+    manager = AgentRuntimeIpcManager(root=ipc_root, event_handler=handle_event,
+        clock_milliseconds=lambda: now[0], peer_uid_resolver=lambda _writer:1000,
+        apply_owner=lambda _path,_uid,_gid:None)
+    workspaces=[]
+
+    async def prepare(owner):
+        wid=str(uuid.uuid4())
+        lease=str(uuid.uuid4())
+        spec=runtime_spec_payload(resource_id=wid, owner_user_id=owner)
+        spec['volume']['volume_ref']=f'resource-volume://{wid}'
+        command=start_payload(lease_id=lease,spec=spec)
+        command['lease']['resource_id']=wid
+        command['lease']['placement_id']=str(uuid.uuid4())
+        mount=await manager.prepare(parse_runtime_start_command(command))
+        workspaces.append(wid)
+        return wid,lease,mount.host_socket
+
+    async def rpc(ctx, name='training_read', kind='environments', page=1, **fields):
+        wid,lease,path=ctx
+        reader,writer=await asyncio.open_unix_connection(path)
+        try:
+            query={'kind':kind,'page':page,**fields}
+            request=ipc_request(message_type='action',payload={'name':name,'input':query},lease_id=lease,deadline=now[0]+5000)
+            request['workspace_id']=wid
+            await write_message(writer,request)
+            return await read_message(reader)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    try:
+        first=await prepare(42)
+        # Startup loads four lists, then changing environment/dataset and switching
+        # views reads versions/revisions/jobs. All are existing read-only actions.
+        tabs=('experiments','environments','datasets','capacity','jobs','project_jobs')
+        for index in range(60):
+            if index % 8 == 6:
+                response=await rpc(first,kind='versions',id=PROJECT_ID)
+            elif index % 8 == 7:
+                response=await rpc(first,kind='revisions',id=PROJECT_ID)
+            else:
+                response=await rpc(first,kind=tabs[index % 6],page=1+index%2)
+            assert response['ok'] is True
+        assert (await rpc(first))['error_code']=='training_read_rate_limited'
+
+        # No read-only request charges the existing 12/60 control budget.
+        control_names=['submit_training','prepare_snapshot_upload','complete_snapshot_upload']
+        for index in range(12):
+            assert (await rpc(first,name=control_names[index%3]))['ok'] is True
+        assert (await rpc(first,name='submit_training'))['error_code']=='action_rate_limited'
+        # A lookalike read with mutable/extra payload cannot evade control protection.
+        assert (await rpc(first,kind='environments',write=True))['error_code']=='action_rate_limited'
+        assert (await rpc(first,kind='submit'))['error_code']=='action_rate_limited'
+
+        same_owner=await prepare(42)
+        for _ in range(30):
+            assert (await rpc(same_owner))['ok'] is True
+        assert (await rpc(same_owner))['error_code']=='training_read_rate_limited'
+
+        # Distinct owners have independent 90/minute budgets but share the
+        # bounded 240/minute host budget. A new workspace/lease does not reset it.
+        for owner,count in [(43,60),(44,60),(45,30)]:
+            candidate=await prepare(owner)
+            for _ in range(count):
+                assert (await rpc(candidate))['ok'] is True
+        assert (await rpc(candidate))['error_code']=='training_read_rate_limited'
+        new_owner=await prepare(46)
+        assert (await rpc(new_owner))['error_code']=='training_read_rate_limited'
+        assert (await rpc(new_owner,name='submit_training'))['ok'] is True
+
+        now[0]+=60_001
+        assert (await rpc(first,kind='versions',id=PROJECT_ID))['ok'] is True
+        assert (await rpc(first,name='submit_training'))['ok'] is True
+    finally:
+        for wid in workspaces:
+            await manager.cleanup(wid,7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('failure','expected'),[
+    ('runtime_event_binding_stale','workspace_session_stale'),
+    ('runtime_event_payload_invalid','invalid_request'),
+    ('runtime_event_handler_failed','runtime_unavailable'),
+    ('runtime_event_authentication_failed','runtime_unavailable'),
+    ('unavailable','runtime_unavailable'),
+])
+async def test_training_read_returns_only_safe_bounded_runtime_error(ipc_root, failure, expected):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeEventRejected, RuntimeIpcUnavailable
+    async def handle_event(*_args):
+        if failure == 'unavailable':
+            raise RuntimeIpcUnavailable('private upstream url and diagnostics')
+        raise RuntimeEventRejected(failure)
+    manager=AgentRuntimeIpcManager(root=ipc_root,event_handler=handle_event,
+        clock_milliseconds=lambda:1_752_355_200_000,peer_uid_resolver=lambda _writer:1000,
+        apply_owner=lambda _path,_uid,_gid:None)
+    mount=await manager.prepare(parse_runtime_start_command(start_payload()))
+    try:
+        reader,writer=await asyncio.open_unix_connection(mount.host_socket)
+        try:
+            await write_message(writer,ipc_request(message_type='action',payload={'name':'training_read','input':{'kind':'environments','page':1}}))
+            response=await read_message(reader)
+            assert response['ok'] is False and response['error_code']==expected
+            assert set(response)=={'workspace_id','lease_id','fencing_epoch','nonce','ok','error_code'}
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await manager.cleanup(WORKSPACE_ID,7)
 
 
 @pytest.mark.asyncio
@@ -664,3 +788,466 @@ def test_registered_extension_channel_has_no_idle_read_timeout():
     ).read_text(encoding="utf-8")
 
     assert "await self._read(extension.reader, timeout_seconds=None)" in source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["symlink", "file", "epoch_symlink"])
+async def test_runtime_reconcile_own_namespace_rejects_unsafe_entries(ipc_root, kind):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcError
+
+    manager = AgentRuntimeIpcManager(
+        root=ipc_root,
+        event_handler=lambda *_: asyncio.sleep(0),
+        clock_milliseconds=lambda: 1_752_355_200_000,
+    )
+    ipc_root.mkdir()
+    protected = ipc_root / "unknown"
+    protected.mkdir()
+    marker = protected / "marker"
+    marker.write_text("preserve")
+    entry = ipc_root / WORKSPACE_ID
+    if kind == "symlink":
+        entry.symlink_to(protected, target_is_directory=True)
+    elif kind == "file":
+        entry.write_text("preserve")
+    else:
+        entry.mkdir()
+        (entry / "7").symlink_to(protected, target_is_directory=True)
+    with pytest.raises(RuntimeIpcError, match="unsafe"):
+        await manager.reconcile_orphans({})
+    assert marker.read_text() == "preserve"
+    assert entry.exists()
+
+
+@pytest_asyncio.fixture
+async def multi_ipc(ipc_root):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
+
+    ipc = AgentRuntimeIpcManager(
+        root=ipc_root,
+        event_handler=lambda *_: asyncio.sleep(0, result={}),
+        clock_milliseconds=lambda: 1_752_355_200_000,
+        peer_uid_resolver=lambda _: 1000,
+        apply_owner=lambda *_: None,
+    )
+    mount = await ipc.prepare(parse_runtime_start_command(start_payload()))
+    writers = []
+
+    async def register(session_id=None, lease_id=LEASE_ID, fencing_epoch=7):
+        reader, writer = await asyncio.open_unix_connection(mount.host_socket)
+        writers.append(writer)
+        payload = {"protocol_version": 1, "extension_version": "1.2.3"}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        await write_message(writer, ipc_request(
+            message_type="register", payload=payload,
+            lease_id=lease_id, fencing_epoch=fencing_epoch,
+        ))
+        return reader, writer, await read_message(reader)
+
+    try:
+        yield ipc, register
+    finally:
+        for writer in writers:
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for writer in writers), return_exceptions=True)
+        await ipc.cleanup(WORKSPACE_ID, 7)
+
+
+def _stop_request(ipc, timeout=2):
+    return asyncio.create_task(ipc.prepare_stop(
+        workspace_id=WORKSPACE_ID, lease_id=LEASE_ID, fencing_epoch=7,
+        reason="user_requested", timeout_seconds=timeout,
+    ))
+
+
+async def _stop_response(writer, request, *, saved=True, documents=(), failed=False, truncated=False):
+    await write_message(writer, {
+        **request, "type": "prepare_stop_result",
+        "payload": {"saved": saved, "dirty": {
+            "dirty_documents": list(documents), "dirty_documents_truncated": truncated,
+            "collection_failed": failed, "repositories": [],
+        }},
+    })
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_state", ["clean", "dirty", "unknown", "truncated", "rejected"])
+async def test_multiple_extension_hosts_prepare_all_and_preserve_dirty_guard(multi_ipc, old_state):
+    ipc, register = multi_ipc
+    old_reader, old_writer, old_ack = await register(str(uuid.uuid4()))
+    new_reader, new_writer, new_ack = await register(str(uuid.uuid4()))
+    assert old_ack["ok"] and new_ack["ok"]
+    task = _stop_request(ipc)
+    old_request, new_request = await asyncio.gather(read_message(old_reader), read_message(new_reader))
+    assert old_request["nonce"] != new_request["nonce"]
+    assert old_request["deadline"] == new_request["deadline"]
+    await _stop_response(new_writer, new_request)
+    await asyncio.sleep(0)
+    assert not task.done()
+    await _stop_response(
+        old_writer, old_request, saved=old_state != "rejected",
+        documents=("private/cannot-leak.py",) if old_state == "dirty" else (),
+        failed=old_state == "unknown", truncated=old_state == "truncated",
+    )
+    result = await task
+    assert result["saved"] is (old_state == "clean")
+    assert "private/cannot-leak.py" not in str(result)
+    assert result["dirty"]["collection_failed"] is (old_state == "unknown")
+
+
+@pytest.mark.asyncio
+async def test_multiple_extension_hosts_timeout_and_recover_same_session(multi_ipc):
+    from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
+
+    ipc, register = multi_ipc
+    old_id, new_id = str(uuid.uuid4()), str(uuid.uuid4())
+    old_reader, old_writer, old_ack = await register(old_id)
+    new_reader, new_writer, new_ack = await register(new_id)
+    assert old_ack["ok"] and new_ack["ok"]
+    task = _stop_request(ipc, timeout=1)
+    await read_message(old_reader)
+    new_req = await read_message(new_reader)
+    await _stop_response(new_writer, new_req)
+    with pytest.raises(RuntimeIpcUnavailable):
+        await task
+    old_writer.close()
+    await old_writer.wait_closed()
+    await asyncio.sleep(0.01)
+    with pytest.raises(RuntimeIpcUnavailable, match="coverage is incomplete"):
+        await _stop_request(ipc)
+    old_reader, old_writer, old_ack = await register(old_id)
+    assert old_ack["ok"]
+    task = _stop_request(ipc)
+    old_req, new_req = await asyncio.gather(read_message(old_reader), read_message(new_reader))
+    await asyncio.gather(_stop_response(old_writer, old_req), _stop_response(new_writer, new_req))
+    assert (await task)["saved"] is True
+
+
+@pytest.mark.asyncio
+async def test_multiple_extension_hosts_reject_cross_socket_nonce_and_duplicate_live_session(multi_ipc):
+    from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
+
+    ipc, register = multi_ipc
+    old_id = str(uuid.uuid4())
+    old_reader, old_writer, ack = await register(old_id)
+    assert ack["ok"]
+    new_reader, new_writer, ack = await register(str(uuid.uuid4()))
+    assert ack["ok"]
+    _, _, duplicate = await register(old_id)
+    assert not duplicate["ok"]
+    assert duplicate["error_code"] == "extension_already_registered"
+    _, _, other_lease = await register(str(uuid.uuid4()), lease_id=str(uuid.uuid4()))
+    assert not other_lease["ok"]
+    _, _, other_epoch = await register(str(uuid.uuid4()), fencing_epoch=8)
+    assert not other_epoch["ok"]
+    task = _stop_request(ipc)
+    old_req, new_req = await asyncio.gather(read_message(old_reader), read_message(new_reader))
+    await _stop_response(new_writer, old_req)
+    assert (await read_message(new_reader))["error_code"] == "prepare_stop_not_pending"
+    await _stop_response(old_writer, old_req)
+    with pytest.raises(RuntimeIpcUnavailable):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_extension_join_during_prepare_blocks_incomplete_snapshot(multi_ipc):
+    from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
+
+    ipc, register = multi_ipc
+    old_reader, old_writer, ack = await register(str(uuid.uuid4()))
+    assert ack["ok"]
+    task = _stop_request(ipc)
+    old_req = await read_message(old_reader)
+    new_reader, new_writer, ack = await register(str(uuid.uuid4()))
+    assert ack["ok"]
+    await _stop_response(old_writer, old_req)
+    with pytest.raises(RuntimeIpcUnavailable, match="sessions changed"):
+        await task
+    task = _stop_request(ipc)
+    old_req, new_req = await asyncio.gather(read_message(old_reader), read_message(new_reader))
+    await asyncio.gather(_stop_response(old_writer, old_req), _stop_response(new_writer, new_req))
+    assert (await task)["saved"] is True
+
+
+@pytest.mark.asyncio
+async def test_extension_session_cap_does_not_certify_incomplete_coverage(multi_ipc):
+    from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
+
+    ipc, register = multi_ipc
+    for _ in range(8):
+        _, _, ack = await register(str(uuid.uuid4()))
+        assert ack["ok"]
+    _, _, overflow = await register(str(uuid.uuid4()))
+    assert overflow["error_code"] == "extension_session_limit"
+    with pytest.raises(RuntimeIpcUnavailable, match="coverage is incomplete"):
+        await _stop_request(ipc)
+
+
+@pytest.mark.asyncio
+async def test_stop_notice_broadcasts_to_all_registered_extension_hosts(multi_ipc):
+    ipc, register = multi_ipc
+    registered = [await register(str(uuid.uuid4())) for _ in range(2)]
+    assert all(ack["ok"] for _, _, ack in registered)
+    task = asyncio.create_task(ipc.send_stop_notice(
+        workspace_id=WORKSPACE_ID, lease_id=LEASE_ID, fencing_epoch=7,
+        reason="idle_timeout", countdown_seconds=120, cancellable=True, timeout_seconds=2,
+    ))
+    requests = await asyncio.gather(*(read_message(reader) for reader, _, _ in registered))
+    assert requests[0]["nonce"] != requests[1]["nonce"]
+    for (_, writer, _), request in zip(registered, requests):
+        await write_message(writer, {**request, "type": "stop_notice_ack", "payload": {"received": True}})
+    assert await task == {"received": True}
+
+
+@pytest.mark.asyncio
+async def test_stop_save_audit_visible_at_warning_and_redacted(multi_ipc, caplog):
+    import logging
+
+    ipc, register = multi_ipc
+    old_reader, old_writer, old_ack = await register(str(uuid.uuid4()))
+    new_reader, new_writer, new_ack = await register(str(uuid.uuid4()))
+    assert old_ack["ok"] and new_ack["ok"]
+    with caplog.at_level(logging.WARNING):
+        task = _stop_request(ipc)
+        old_req, new_req = await asyncio.gather(read_message(old_reader), read_message(new_reader))
+        await _stop_response(new_writer, new_req)
+        await write_message(old_writer, {
+            **old_req, "type": "prepare_stop_result",
+            "payload": {"saved": False, "dirty": {
+                "dirty_documents": [], "collection_failed": True,
+                "save_check_reason": "save_timeout",
+            }},
+        })
+        assert not (await task)["saved"]
+        assert "reason=unsafe_documents" in caplog.text
+        assert "save_timeout:1" in caplog.text
+        caplog.clear()
+        task = _stop_request(ipc)
+        old_req, new_req = await asyncio.gather(read_message(old_reader), read_message(new_reader))
+        await _stop_response(new_writer, new_req)
+        await write_message(old_writer, {
+            **old_req, "type": "prepare_stop_result",
+            "payload": {"saved": False, "dirty": {
+                "dirty_documents": ["private/secret-path"], "collection_failed": True,
+                "save_check_reason": "secret/reason",
+            }},
+        })
+        assert not (await task)["saved"]
+        assert "dirty_documents:1" in caplog.text
+        assert "secret-path" not in caplog.text
+        assert "secret/reason" not in caplog.text
+        caplog.clear()
+        old_writer.close()
+        await old_writer.wait_closed()
+        await asyncio.sleep(.01)
+        from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
+        with pytest.raises(RuntimeIpcUnavailable):
+            await _stop_request(ipc)
+        assert "reason=session_coverage_incomplete" in caplog.text
+        assert "disconnected_sessions=1" in caplog.text
+        assert "session unavailable reason=peer_eof" in caplog.text
+        assert "active_sessions=1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_renderer_server_terminal_proof_retires_only_exact_clean_disconnected_host(ipc_root):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
+
+    permitted = True
+    permitted_extension = True
+    authority_identity = (100, 200)
+
+    async def verify_extension(binding, writer, server_identity, expected):
+        assert binding.lease_id == LEASE_ID and server_identity == (100, 200)
+        return permitted_extension and expected in {(12, 300), (13, 400)}
+
+    async def verify(binding, writer):
+        assert binding.lease_id == LEASE_ID and binding.fencing_epoch == 7
+        return authority_identity if permitted else None
+
+    ipc = AgentRuntimeIpcManager(
+        root=ipc_root, event_handler=lambda *_: asyncio.sleep(0, result={}),
+        clock_milliseconds=lambda: 1_752_355_200_000, peer_uid_resolver=lambda _: 1000,
+        apply_owner=lambda *_: None, server_authority_verifier=verify,
+        extension_authority_verifier=verify_extension,
+    )
+    mount = await ipc.prepare(parse_runtime_start_command(start_payload()))
+    writers = []
+
+    async def server_event(event, metadata, **additional):
+        reader, writer = await asyncio.open_unix_connection(mount.host_socket)
+        await write_message(writer, ipc_request(message_type="renderer_lifecycle", payload={
+            "event":event, **metadata, **additional,
+        }))
+        ack = await read_message(reader)
+        writer.close()
+        await writer.wait_closed()
+        return ack
+
+    def generation():
+        renderer = {"renderer_id":str(uuid.uuid4()), "management_id":str(uuid.uuid4())}
+        return renderer, {**renderer, "generation":1, "extension_id":str(uuid.uuid4()), "session_id":str(uuid.uuid4())}
+
+    async def register(metadata, legacy=False):
+        reader, writer = await asyncio.open_unix_connection(mount.host_socket)
+        writers.append(writer)
+        await write_message(writer, ipc_request(message_type="register", payload={
+            "protocol_version":1, "extension_version":"1.2.3",
+            **({"session_id":metadata["session_id"]} if legacy else metadata),
+        }))
+        return reader, writer, await read_message(reader)
+
+    async def final(reader, writer, metadata):
+        await write_message(writer, ipc_request(message_type="session_final_clean", payload={
+            "session_id":metadata["session_id"], "unsaved_file_count":0, "collection_complete":True,
+        }))
+        return await read_message(reader)
+
+    old_renderer, old = generation()
+    new_renderer, new = generation()
+    try:
+        permitted = False
+        assert not (await server_event("renderer_open", old_renderer))["ok"]
+        permitted = True
+        assert (await server_event("renderer_open", old_renderer))["ok"]
+        assert (await server_event("generation_open", old))["ok"]
+        _, _, no_process = await register(old)
+        assert not no_process["ok"]
+        assert (await server_event("generation_process",old,process_id=12,process_started=300))["ok"]
+        permitted_extension = False
+        _, _, false_process = await register(old)
+        assert not false_process["ok"]
+        permitted_extension = True
+        _, _, downgraded = await register(old, legacy=True)
+        assert not downgraded["ok"]
+        old_reader, old_writer, ack = await register(old)
+        assert ack["ok"]
+        assert (await server_event("renderer_open", new_renderer))["ok"]
+        assert (await server_event("generation_open", new))["ok"]
+        assert (await server_event("generation_process",new,process_id=13,process_started=400))["ok"]
+        new_reader, new_writer, ack = await register(new)
+        assert ack["ok"]
+        # Another registered socket cannot acknowledge the old host.
+        fake_reader, fake_writer = await asyncio.open_unix_connection(mount.host_socket)
+        await write_message(fake_writer, ipc_request(message_type="session_final_clean", payload={
+            "session_id":old["session_id"],"unsaved_file_count":0,"collection_complete":True,
+        }))
+        assert not (await read_message(fake_reader))["ok"]
+        fake_writer.close()
+        await fake_writer.wait_closed()
+        assert (await final(old_reader, old_writer, old))["ok"]
+        old_writer.close()
+        await old_writer.wait_closed()
+        await asyncio.sleep(.01)
+        assert (await server_event("generation_fenced",old))["ok"]
+        # A clean extension EOF + server EH fence does not prove page terminal.
+        with pytest.raises(RuntimeIpcUnavailable):
+            await _stop_request(ipc)
+        authority_identity = (101, 201)
+        forged = await server_event("renderer_terminal",old_renderer,modified_count=0,working_copies_complete=True,terminal=True)
+        assert not forged["ok"]
+        authority_identity = (100, 200)
+        with pytest.raises(RuntimeIpcUnavailable):
+            await _stop_request(ipc)
+        assert not (await server_event("renderer_terminal",old_renderer,modified_count=1,working_copies_complete=True,terminal=True))["ok"]
+        assert (await server_event("renderer_terminal",old_renderer,modified_count=0,working_copies_complete=True,terminal=True))["ok"]
+        task = _stop_request(ipc)
+        request = await read_message(new_reader)
+        await _stop_response(new_writer,request)
+        assert (await task)["saved"] is True
+        # Retired generation cannot reconnect under old or legacy metadata.
+        _, _, retired = await register(old)
+        assert not retired["ok"]
+        _, _, downgraded = await register(old,legacy=True)
+        assert not downgraded["ok"]
+        # All renderer generations actually clean terminal: manager stop may
+        # proceed with no live editor, instead of guessing from empty IPC.
+        assert (await final(new_reader,new_writer,new))["ok"]
+        new_writer.close()
+        await new_writer.wait_closed()
+        await asyncio.sleep(.01)
+        assert (await server_event("generation_fenced",new))["ok"]
+        assert (await server_event("renderer_terminal",new_renderer,modified_count=0,working_copies_complete=True,terminal=True))["ok"]
+        assert (await _stop_request(ipc))["saved"] is True
+    finally:
+        for writer in writers: writer.close()
+        await asyncio.gather(*(writer.wait_closed() for writer in writers),return_exceptions=True)
+        await ipc.cleanup(WORKSPACE_ID,7)
+
+
+@pytest.mark.asyncio
+async def test_pending_renderer_authority_verification_cannot_race_prepare_stop(ipc_root):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def verify(_binding, _writer):
+        entered.set()
+        await release.wait()
+        return (100, 200)
+
+    ipc = AgentRuntimeIpcManager(
+        root=ipc_root, event_handler=lambda *_: asyncio.sleep(0, result={}),
+        clock_milliseconds=lambda: 1_752_355_200_000, peer_uid_resolver=lambda _: 1000,
+        apply_owner=lambda *_: None, server_authority_verifier=verify,
+    )
+    mount = await ipc.prepare(parse_runtime_start_command(start_payload()))
+    reader, writer = await asyncio.open_unix_connection(mount.host_socket)
+    authority_reader, authority_writer = await asyncio.open_unix_connection(mount.host_socket)
+    try:
+        await write_message(writer, ipc_request(message_type="register",payload={
+            "protocol_version":1,"extension_version":"1.2.3","session_id":str(uuid.uuid4()),
+        }))
+        assert (await read_message(reader))["ok"]
+        await write_message(authority_writer,ipc_request(message_type="renderer_lifecycle",payload={
+            "event":"renderer_open","renderer_id":str(uuid.uuid4()),"management_id":str(uuid.uuid4()),
+        }))
+        await asyncio.wait_for(entered.wait(),2)
+        with pytest.raises(RuntimeIpcUnavailable):
+            await _stop_request(ipc)
+        release.set()
+        assert (await read_message(authority_reader))["ok"]
+        # Server knows a new renderer but its EH hasn't registered yet.
+        with pytest.raises(RuntimeIpcUnavailable):
+            await _stop_request(ipc)
+    finally:
+        release.set()
+        for item in (writer,authority_writer): item.close()
+        await asyncio.gather(writer.wait_closed(),authority_writer.wait_closed(),return_exceptions=True)
+        await ipc.cleanup(WORKSPACE_ID,7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["startup_record", "orphan_socket"])
+async def test_recovered_same_epoch_cannot_certify_only_newest_editor(ipc_root, recovery):
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
+
+    ipc = AgentRuntimeIpcManager(
+        root=ipc_root, event_handler=lambda *_: asyncio.sleep(0, result={}),
+        clock_milliseconds=lambda: 1_752_355_200_000, peer_uid_resolver=lambda _: 1000,
+        apply_owner=lambda *_: None,
+    )
+    if recovery == "startup_record":
+        ipc.mark_recovered_epoch(WORKSPACE_ID,7)
+    else:
+        stale = ipc_root / WORKSPACE_ID / "7"
+        stale.mkdir(parents=True)
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as old:
+            old.bind(str(stale/"control.sock"))
+    command = parse_runtime_start_command(start_payload())
+    mount = await ipc.prepare(command)
+    # Repeated preparation in the same live Agent never clears recovery state.
+    assert await ipc.prepare(command) == mount
+    reader, writer = await asyncio.open_unix_connection(mount.host_socket)
+    try:
+        await write_message(writer,ipc_request(message_type="register",payload={
+            "protocol_version":1,"extension_version":"1.2.3","session_id":str(uuid.uuid4()),
+        }))
+        assert (await read_message(reader))["ok"]
+        with pytest.raises(RuntimeIpcUnavailable,match="history unavailable"):
+            await _stop_request(ipc)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await ipc.cleanup(WORKSPACE_ID,7)

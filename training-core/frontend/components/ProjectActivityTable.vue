@@ -112,12 +112,12 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
       </template>
     </v-alert>
   </div>
-  <div v-else-if="items.length === 0" class="project-activity-table__empty">
+  <div v-else-if="items.length === 0" class="project-activity-table__empty sm-list-table--page">
     <v-icon :icon="kind === 'experiments' ? 'mdi-flask-outline' : 'mdi-play-circle-outline'" size="36" />
     <p>{{ t(`training_core.projectDetail.${kind}.empty`) }}</p>
     <slot name="empty-action" />
   </div>
-  <v-data-table-server v-else class="project-activity-table sm-list-table sm-list-table--pinned-actions" :items="items" :items-length="total" :page="page" :items-per-page="pageSize" :items-per-page-options="[5,10,25,50,100,200]" :sort-by="sortBy ? [{ key: sortBy, order: descending ? 'desc' : 'asc' }] : []" :headers="headers" density="compact" item-value="id" :mobile="false" @click:row="onRowClick" @update:options="onOptions">
+  <v-data-table-server v-else class="project-activity-table sm-list-table sm-list-table--pinned-actions sm-list-table--page" fixed-header :items="items" :items-length="total" :page="page" :items-per-page="pageSize" :items-per-page-options="[5,10,25,50,100,200]" :sort-by="sortBy ? [{ key: sortBy, order: descending ? 'desc' : 'asc' }] : []" :headers="headers" density="compact" item-value="id" :mobile="false" @click:row="onRowClick" @update:options="onOptions">
     <template v-if="xs" #item="{ item }">
       <tr class="project-activity-table__mobile-row"><td :colspan="headers.length">
         <article class="project-activity-table__item">
@@ -184,6 +184,7 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   padding: 44px 16px;
   text-align: center;

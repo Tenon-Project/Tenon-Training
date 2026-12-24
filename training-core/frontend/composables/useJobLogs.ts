@@ -1,8 +1,8 @@
-import { computed, inject, onBeforeUnmount, ref, watch, type Ref } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, shallowRef, watch, type Ref } from 'vue'
 import { PluginStreamClient, type PluginStreamClientStatus, type StreamTicket } from '@tenon/plugin-sdk'
 import { trainingApiErrorStatus, unwrapTrainingApiPayload, useTrainingApi, type TrainingHttpClient } from './useTrainingApi.ts'
 import { trainingEndpoints } from './trainingEndpoints.ts'
-import { JobLogBuffer } from './jobLogBuffer.ts'
+import { JobLogBuffer, type JobLogLine } from './jobLogBuffer.ts'
 import { hasUnsafeUrlCharacters } from './urlCharacters.ts'
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -14,7 +14,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
   const sdk = inject<{ pluginId?: string | null } | null>('pluginSDK', null)
   const { hasPermission } = useTrainingApi()
   const allowed = computed(() => hasPermission('plugin.training-core.job.read'))
-  const lines = ref<string[]>([]), loading = ref(false), historyFailed = ref(false)
+  const lines = ref<string[]>([]), records = shallowRef<JobLogLine[]>([]), loading = ref(false), historyFailed = ref(false)
   const truncated = ref(false)
   const cleared = ref(false)
   const status = ref<PluginStreamClientStatus>('idle')
@@ -22,19 +22,34 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
   const buffer = new JobLogBuffer()
   let generation = 0, controller: AbortController | null = null, client: PluginStreamClient | null = null
 
-  function append(text: string, offset: number, stream: 'stdout' | 'stderr'): void {
-    buffer.append(text, offset, stream)
-    const view = buffer.snapshot()
+  let frame: number | undefined, fallback: ReturnType<typeof setTimeout> | undefined
+  function cancelPublish(): void {
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    if (fallback !== undefined) clearTimeout(fallback)
+    frame = undefined; fallback = undefined
+  }
+  function publish(): void {
+    cancelPublish()
+    const view = buffer.snapshotWithSource()
     truncated.value ||= view.truncated
     lines.value = view.lines
+    records.value = view.records
     if (view.lines.length) cleared.value = false
+  }
+  function append(text: string, offset: number, stream: 'stdout' | 'stderr', preparation = false): void {
+    if (!buffer.append(text, offset, stream, preparation) || fallback !== undefined) return
+    // No polling delay: coalesce event bursts to one browser paint, with a
+    // bounded fallback when the tab is hidden and animation frames are paused.
+    if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(publish)
+    fallback = setTimeout(publish, 100)
   }
 
   function rejectAccess(error: unknown): boolean {
     const code = trainingApiErrorStatus(error)
     if (code !== 401 && code !== 403 && code !== 404) return false
+    cancelPublish()
     accessError.value = code === 404 ? 'missing' : 'denied'
-    lines.value = []
+    lines.value = []; records.value = []
     buffer.reset()
     truncated.value = false
     client?.close()
@@ -48,7 +63,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     const abort = new AbortController()
     controller = abort
     const current = () => serial === generation && id === jobId.value && !abort.signal.aborted && allowed.value
-    if (reset) { lines.value = []; buffer.reset(); truncated.value = false; cleared.value = false }
+    if (reset) { cancelPublish(); lines.value = []; records.value = []; buffer.reset(); truncated.value = false; cleared.value = false }
     accessError.value = null
     historyFailed.value = false
     status.value = 'idle'
@@ -70,11 +85,13 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
             if (!record(result) || result.job_id !== id || result.stream !== 'all' || !Array.isArray(result.chunks)) throw new Error('Invalid log history')
             const chunks = result.chunks.map((chunk: unknown) => {
               if (!record(chunk) || typeof chunk.text !== 'string' || chunk.available !== true || (chunk.stream !== 'stdout' && chunk.stream !== 'stderr') || !Number.isSafeInteger(chunk.offset) || Number(chunk.offset) < 0 || !Number.isSafeInteger(chunk.seq) || Number(chunk.seq) < 0) throw new Error('Invalid log chunk')
-              return { text: chunk.text, offset: Number(chunk.seq), stream: chunk.stream as 'stdout' | 'stderr' }
+              return { text: chunk.text, offset: Number(chunk.seq), stream: chunk.stream as 'stdout' | 'stderr', preparation: chunk.preparation === true && chunk.preparation_kind === 'stage' }
             })
             historyFailed.value = false
             if (result.truncated === true) truncated.value = true
-            for (const chunk of chunks) append(chunk.text, chunk.offset, chunk.stream)
+            let changed = false
+            for (const chunk of chunks) changed = buffer.append(chunk.text, chunk.offset, chunk.stream, chunk.preparation) || changed
+            if (changed || fallback !== undefined) publish()
           } catch (error: unknown) {
             if (current() && !rejectAccess(error)) historyFailed.value = true
           } finally {
@@ -118,17 +135,17 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
       const text = event.data.text
       const offset = event.data.offset
       const sequence = event.data.seq
-      if (typeof text === 'string' && Number.isSafeInteger(offset) && Number(offset) >= 0 && Number.isSafeInteger(sequence) && Number(sequence) >= 0 && event.seq === sequence) append(text, Number(sequence), event.data.stream)
+      if (typeof text === 'string' && Number.isSafeInteger(offset) && Number(offset) >= 0 && Number.isSafeInteger(sequence) && Number(sequence) >= 0 && event.seq === sequence) append(text, Number(sequence), event.data.stream, event.data.preparation === true && event.data.preparation_kind === 'stage')
     })
     await stream.connect()
   }
 
   function retry(): void { if (!loading.value && status.value !== 'connecting') void load(false) }
-  function clear(): void { buffer.clear(); lines.value = []; truncated.value = false; cleared.value = true }
+  function clear(): void { cancelPublish(); buffer.clear(); lines.value = []; records.value = []; truncated.value = false; cleared.value = true }
   watch([jobId, allowed, finished], ([id, access], previous) => {
     loading.value = false
     void load(!previous || id !== previous[0] || access !== previous[1])
   }, { immediate: true, flush: 'sync' })
-  onBeforeUnmount(() => { generation++; controller?.abort(); client?.close(); buffer.reset(); lines.value = [] })
-  return { lines, loading, historyFailed, status, accessError, truncated, cleared, retry, clear }
+  onBeforeUnmount(() => { cancelPublish(); generation++; controller?.abort(); client?.close(); buffer.reset(); lines.value = []; records.value = [] })
+  return { lines, records, loading, historyFailed, status, accessError, truncated, cleared, retry, clear }
 }

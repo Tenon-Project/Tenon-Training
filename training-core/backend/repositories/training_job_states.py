@@ -1675,6 +1675,18 @@ class TrainingJobDispatchStateRepository:
         binding = rebuild_scheduler_dispatch_binding(request)
         try:
             with self.__data.transaction() as transaction:
+                if binding.runner_kind == "venv":
+                    from ..scheduler.repositories import SchedulerDataRepository, CANCEL_CLEANUP_PENDING_MARKER
+                    from .cancellation_fence import pending_fence
+                    scheduler = SchedulerDataRepository(self.__data)
+                    scheduler._acquire_job_allocation_guard(transaction, binding.job_id)
+                    entry = scheduler._terminal_queue_entry_by_job(
+                        transaction.repository("QueueEntry"), binding.job_id,
+                    )
+                    if (entry is None or entry.state not in {"allocating", "dispatched"}
+                            or entry.last_error == CANCEL_CLEANUP_PENDING_MARKER
+                            or pending_fence(transaction, binding.job_id) is not None):
+                        raise TrainingJobDispatchConflict("取消或队列变化后禁止继续派发")
                 repository = transaction.repository("TrainingJob")
                 current = _strict_job_page(
                     repository.list(self._query(binding)),
@@ -1774,6 +1786,24 @@ class TrainingJobDispatchStateRepository:
         binding = rebuild_scheduler_dispatch_binding(request)
         try:
             with self.__data.transaction() as transaction:
+                from .dispatch_ledger import active, before_commit, set_phase
+                from ..scheduler.repositories import SchedulerDataRepository
+                ledger = active(transaction,binding.exec_handle_id)
+                if ledger is not None:
+                    SchedulerDataRepository(self.__data)._acquire_job_allocation_guard(transaction,binding.job_id)
+                    ledger=before_commit(transaction,binding)
+                if binding.runner_kind == "venv":
+                    from ..scheduler.repositories import SchedulerDataRepository, CANCEL_CLEANUP_PENDING_MARKER
+                    from .cancellation_fence import pending_fence
+                    scheduler = SchedulerDataRepository(self.__data)
+                    scheduler._acquire_job_allocation_guard(transaction, binding.job_id)
+                    entry = scheduler._terminal_queue_entry_by_job(
+                        transaction.repository("QueueEntry"), binding.job_id,
+                    )
+                    if (entry is None or entry.state not in {"allocating", "dispatched"}
+                            or entry.last_error == CANCEL_CLEANUP_PENDING_MARKER
+                            or pending_fence(transaction, binding.job_id) is not None):
+                        raise TrainingJobDispatchConflict("取消或队列变化后禁止继续派发")
                 job_repository = transaction.repository("TrainingJob")
                 current = _strict_job_page(
                     job_repository.list(self._query(binding)),
@@ -1846,6 +1876,8 @@ class TrainingJobDispatchStateRepository:
                     job=committed_job,
                     attempt=attempt,
                 )
+                if ledger is not None:
+                    set_phase(transaction,ledger[0],ledger[1],'committed')
                 return SchedulerJobDispatchResult(
                     _projection(committed_job, binding),
                     "committed",

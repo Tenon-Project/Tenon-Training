@@ -1,6 +1,7 @@
 {
   "training_workspace": {
     "environment": {
+      "confirmLeave": "Discard unsaved environment changes and leave?",
       "revisionDetailsFor": "View v{seq} configuration",
       "revisionDetails": "View configuration",
       "revisionDetailsTitle": "Environment version v{seq} configuration",
@@ -131,6 +132,7 @@
       "collapseTitle": "Collapse title"
     },
     "menu": {
+      "workspaceManagement": "Workspace Management",
       "workspaceRuntime": "Workspace Runtime",
       "environment": "Workspace Environment",
       "templateReleases": "Runtime Template Releases",
@@ -411,6 +413,7 @@
       "subtitle": "Private project editing environment",
       "states": {
         "loading": "Checking your editing environment…",
+        "openedInNewTab": "The editor has opened in a new tab.",
         "emptyTitle": "The editing environment is not ready",
         "emptyText": "After an administrator finishes configuration, Edit Code restores your private session automatically.",
         "noPermissionTitle": "You cannot open the editing environment",
@@ -422,6 +425,7 @@
         "text": "Restores your latest session automatically; editing state and files are visible only to you."
       },
       "actions": {
+        "quotaSettings": "View user quotas",
         "switchTitle": "Switch workspaces?",
         "switchWorkspace": "Close and switch",
         "start": "Start Editing",
@@ -433,6 +437,31 @@
       "messages": {
         "resuming": "Restoring your private editing environment",
         "cancelled": "Opening the editor was cancelled",
+        "popupUnavailable": "The editor tab could not be opened or has been closed. Retry and allow new tabs.",
+        "storageQuotaExceeded": "Insufficient storage quota.",
+        "userStorageQuotaExceeded": "Insufficient user storage quota.",
+        "projectStorageQuotaExceeded": "Insufficient project storage quota.",
+        "storageQuotaRequested": "Requested: {amount} GiB.",
+        "storageQuotaRemaining": "Currently remaining: {amount} GiB.",
+        "storageQuotaManage": "Check and adjust the storage quota, then retry.",
+        "storageQuotaContact": "Contact an administrator to adjust the storage quota, then retry.",
+        "runtimeCapacityUnavailable": "Editing resources are temporarily insufficient.",
+        "runtimePoolMissing": "The editing runtime configured for this workspace no longer exists.",
+        "runtimePoolDown": "The editing runtime is unavailable.",
+        "runtimePoolDraining": "The editing runtime is draining for maintenance and is not accepting new sessions.",
+        "runtimePlacementUnavailable": "No available node meets this editing environment’s requirements.",
+        "runtimeCapacityCpu": "CPU (cores)",
+        "runtimeCapacityMemory": "Memory (GiB)",
+        "runtimeCapacityDisk": "Storage (GiB)",
+        "runtimeCapacityRunning": "Running slots",
+        "runtimeCapacityStarting": "Starting slots",
+        "runtimeCapacityPair": "{resource}: requested {requested}, available {available}.",
+        "runtimeCapacityRequest": "{resource}: requested {requested}, available capacity is insufficient.",
+        "runtimeCapacityDimension": "Insufficient {resource} capacity.",
+        "runtimeCapacitySlots": "{resource}: available {available}.",
+        "runtimeCapacityRetry": "Retry manually after resources become available or maintenance finishes.",
+        "runtimePlacementRetry": "Retry manually later. If it is still unavailable, contact an administrator.",
+        "runtimeCapacityContact": "Contact an administrator to check the runtime configuration, then retry.",
         "runtimePoolUnavailable": "No editing runtime is available. Ask an administrator to finish configuration, then try again.",
         "invalidRepository": "Invalid repository link",
         "repositoryMismatch": "Another repository is open. Switching ends terminal processes and keeps saved files, including uncommitted changes. Save your edits first.",
@@ -460,7 +489,7 @@
       }
     },
     "manager": {
-      "title": "Editing Session Runtime Management",
+      "title": "Workspace Management",
       "subtitle": "View and manage private user editing sessions across projects",
       "loading": "Loading editing sessions",
       "loadError": "Editing sessions could not be loaded. Try again.",
@@ -502,6 +531,9 @@
         "startSubmitted": "Start request submitted",
         "stopSubmitted": "Stop request submitted",
         "reclaimSubmitted": "Reclaim request submitted",
+        "stopIntentReconfirm": "Confirm again",
+        "stopIntentChanged": "The workspace state has changed. Confirm stopping it again.",
+        "stopIntentRefreshFailed": "Could not verify the current workspace state. Refresh and confirm stopping it again.",
         "stopUnavailable": "This editing session cannot be stopped now; it may have ended or you may not have permission.",
         "storageUpdated": "Storage quota updated",
         "policyUpdated": "Runtime policy updated",
@@ -587,6 +619,7 @@
         "reason": "Reason: ",
         "errors": {
           "workerRetryExhausted": "The runtime is temporarily unavailable, so the operation was not completed. Check the runtime pool and retry.",
+          "stopSaveBlocked": "The workspace is still running. Save all documents and try stopping again.",
           "storageAccountingFailed": "Storage usage synchronization failed, so the operation was not completed. Try again later.",
           "generic": "The operation was not completed. Check the runtime status and retry."
         }

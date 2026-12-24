@@ -350,7 +350,44 @@ async def test_broker_ipc_reconcile_removes_only_safe_crash_leftovers(ipc_root):
     await ipc.reconcile_orphans()
     assert not stale.exists()
 
-    unsafe = ipc_root / "unexpected"
-    unsafe.mkdir()
-    with pytest.raises(BrokerIpcError, match="unexpected entry"):
-        await ipc.reconcile_orphans()
+    unknown = ipc_root / "unexpected"
+    unknown.mkdir()
+    assert await ipc.reconcile_orphans() == 0
+    assert unknown.is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["symlink", "file", "retry_pending", "retry_symlink", "retry_empty"])
+async def test_broker_reconcile_own_namespace_validates_before_cleanup(ipc_root, kind):
+    ipc = manager(root=ipc_root, handler=lambda *_: asyncio.sleep(0))
+    ipc_root.mkdir()
+    protected = ipc_root / "unknown"
+    protected.mkdir()
+    marker = protected / "protected"
+    marker.write_text("preserve")
+    stale = ipc_root / "b-0123456789abcdef0123456789abcdef"
+    if kind == "symlink":
+        stale.symlink_to(protected, target_is_directory=True)
+    elif kind == "file":
+        stale.write_text("preserve")
+    else:
+        stale.mkdir()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.bind(str(stale / "admit.sock"))
+        retry = stale / "settlement-retry.jsonl"
+        if kind == "retry_symlink":
+            retry.symlink_to(protected / "missing")
+        else:
+            retry.write_text("pending" if kind == "retry_pending" else "")
+    if kind == "retry_empty":
+        assert await ipc.reconcile_orphans() == 1
+        assert not stale.exists()
+    else:
+        for _ in range(2):
+            with pytest.raises(BrokerIpcError, match="unsafe|queue is not empty"):
+                await ipc.reconcile_orphans()
+            assert stale.exists()
+            if kind.startswith("retry"):
+                assert stat.S_ISSOCK((stale / "admit.sock").lstat().st_mode)
+                assert retry.is_symlink() if kind == "retry_symlink" else retry.read_text() == "pending"
+    assert marker.read_text() == "preserve"

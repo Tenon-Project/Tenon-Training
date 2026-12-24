@@ -106,13 +106,25 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
     from .lifecycle import (
         VenvDispatchError,
         VenvDispatchUncertainError,
+        _cancel_check,
         do_launch,
         do_prepare,
     )
 
     deterministic_handle = f"dispatch-{dispatch_id}"
+    generation = request["queue_entry_version"]
     redactions: tuple[str, ...] = ()
     try:
+        deps = _build_lifecycle_deps(plugin, actor)
+        check_cancel=_cancel_check(deps, actor=actor, job_id=str(job_payload["job_id"]),
+            node_uuid=allocation_payload["assignments"][0]["node_uuid"],
+            handle_id=deterministic_handle, generation=generation)
+        check_cancel(force=True)
+        if any(item.get("mode") in ("files", "directory") for item in
+               (job_payload.get("repro_bundle") or {}).get("artifact_outputs", [])):
+            from .guarded_artifact_collection import probe_expansion
+            probe_expansion(plugin,deps,actor,allocation_payload["assignments"][0]["node_uuid"],
+                            deterministic_handle+"-artifact-probe")
         job_payload, secret_redactions = _inject_secret_env_vars(
             plugin,
             job_payload,
@@ -140,13 +152,28 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
                 node_uuid=allocation_payload["assignments"][0]["node_uuid"])
             files = response["files"]
             job_payload = {**job_payload, "repro_bundle": {**repro, "input_file_refs": files}}
-            artifact_redactions = tuple(item["presigned_url"] for item in files)
+            artifact_redactions = tuple(item["presigned_url"] for item in files if "presigned_url" in item)
+            if any(item.get('transfer_protocol')=='guarded_chunk_v1' for item in files):
+                from .guarded_input_sender import stage_guarded_inputs
+                from .lifecycle import _cleanup_bound_attempt
+                project_id=str(job_payload['project_id'])
+                if response.get('project_id')!=project_id:
+                    raise VenvDispatchError('输入产物项目绑定不匹配')
+                try:
+                    stage_guarded_inputs(plugin,actor,RUNNER_PLUGIN_ID,job_id=job_payload['job_id'],project_id=project_id,
+                        node_uuid=allocation_payload['assignments'][0]['node_uuid'],exec_handle_id=deterministic_handle,
+                        attempt_generation=generation,files=files,check_cancel=check_cancel)
+                except VenvDispatchUncertainError:
+                    raise
+                except Exception as exc:
+                    _cleanup_bound_attempt(deps,actor=actor,job_id=str(job_payload['job_id']),
+                        node_uuid=allocation_payload['assignments'][0]['node_uuid'],handle_id=deterministic_handle,generation=generation)
+                    raise VenvDispatchError('输入产物安全交付失败') from None
             if response.get("code_repo_ref"):
                 job_payload["code_repo_ref"] = response["code_repo_ref"]
                 artifact_redactions += (response["code_repo_ref"]["presigned_url"],)
         redactions = tuple(secret_redactions) + tuple(tracking_redactions) + artifact_redactions
         job, allocation = _coerce_dtos(job_payload, allocation_payload)
-        deps = _build_lifecycle_deps(plugin, actor)
         _persist_secret_redactions(plugin, deterministic_handle, redactions)
         prep = do_prepare(
             job,
@@ -155,6 +182,7 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             handle_id=deterministic_handle,
             dispatch_id=dispatch_id,
             request_digest=request_digest,
+            attempt_generation=generation,
         )
     except VenvDispatchUncertainError as exc:
         detail = _safe_error_detail(exc, redactions)
@@ -291,19 +319,23 @@ def _recover_receipt_from_exec_state(
 
 def _compensate_unregistered_execution(plugin, payload, receipt: RunnerDispatchReceipt) -> bool:
     from ..event_handlers import _build_lifecycle_deps, _cleanup_compensated_redactions
-    from .lifecycle import NODE_VENV_CLEANUP, _dispatch_and_wait
+    from .lifecycle import NODE_VENV_CLEANUP, _attempt_fields, _dispatch_and_wait
 
     actor = dict(payload.get("actor_context") or {})
     try:
         deps = _build_lifecycle_deps(plugin, actor)
-        _dispatch_and_wait(
+        attempt = _attempt_fields(receipt.exec_handle_id, payload.get("queue_entry_version"))
+        cleanup = _dispatch_and_wait(
             deps, actor, receipt.node_uuid, NODE_VENV_CLEANUP,
             {
                 "request_id": receipt.exec_handle_id,
                 "job_id": receipt.job_id,
                 "retain_artifacts": False,
+                **attempt,
             },
         )
+        if attempt and (cleanup.get("cleaned") is not True or cleanup.get("job_id") != receipt.job_id or any(cleanup.get(k) != v for k, v in attempt.items())):
+            return False
         state_cache.remove_active_exec(receipt.exec_handle_id)
         state_cache.delete_exec_state(receipt.exec_handle_id)
         state_cache.delete_log_offsets(receipt.exec_handle_id)

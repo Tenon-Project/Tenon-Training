@@ -464,6 +464,8 @@ def issue_tracking_token(
     """为已有 TrackingRun 签发短期写入 token。"""
     run = get_run(actor, run_id)
     with _data().transaction() as transaction_data:
+        from .job_deletion import touch_project_scope
+        touch_project_scope(transaction_data,project_id=str(run["project_id"]),experiment_id=str(run["experiment_id"]))
         token_row, raw_token = _issue_token_row(
             _repo(transaction_data), project_id=run['project_id'],
             experiment_id=run['experiment_id'], job_id=run['job_id'] or None,
@@ -772,6 +774,8 @@ def _log_artifact_refs(
         ))
         if row is not None:
             continue
+        from .job_deletion import touch_artifact_reference
+        touch_artifact_reference(repository.data,str(artifact.id),str(run.project_id))
         repository.create('TrackingArtifactRef', {
             'run_id': run.id, 'project_id': run.project_id,
             'experiment_id': run.experiment_id, 'artifact_id': artifact.id,
@@ -1061,6 +1065,8 @@ def ensure_attempt_for_job(
         raise NotFound('训练任务不存在')
     _authorize_project(actor, job.project_id)
     with _data().transaction() as transaction_data:
+        from .job_deletion import touch_job
+        touch_job(transaction_data,str(job.id),str(job.project_id),dispatch_source="tracking-attempt")
         row, created = _ensure_attempt_row(
             _repo(transaction_data), job, attempt_no=attempt_no,
             runner_exec_handle=runner_exec_handle,
@@ -1111,6 +1117,8 @@ def update_attempt_lifecycle(
         raise NotFound('训练任务不存在')
     _authorize_project(actor, job.project_id)
     with _data().transaction() as transaction_data:
+        from .job_deletion import touch_job
+        touch_job(transaction_data,str(job.id),str(job.project_id),dispatch_source="tracking-attempt-lifecycle")
         repository = _repo(transaction_data)
         row = None
         if attempt_id:
@@ -1224,6 +1232,9 @@ def start_run(
     resume_key = _bounded_str(offline_resume_key or '', 'offline_resume_key', max_length=160)
     generation = resume_key or str(uuid_mod.uuid4())
     with _data().transaction() as transaction_data:
+        from .job_deletion import touch_project_scope,touch_job
+        touch_project_scope(transaction_data,project_id=str(project_id),experiment_id=str(experiment_id))
+        if job_id:touch_job(transaction_data,str(job_id),str(project_id),dispatch_source="tracking-run")
         repository = _repo(transaction_data)
         if resume_key:
             existing = repository.first(
@@ -1474,12 +1485,21 @@ def prepare_artifact_upload_with_token(
     _metadata_object(metadata)
     _bounded_str(logical_path or '', 'logical_path', max_length=500)
     from . import artifacts as artifact_service
+    # Preserve existing independent Tracking upload API/URL shape; record
+    # exact direct grant admission durably so job deletion never infers expiry
+    # to mean accepted writes are finished.
+    from .job_deletion import reserve_external_write,begin_external_write,close_external_write
+    _validate_token(token,required_scope="artifact:write")
+    claim=reserve_external_write(_data(),job_id=str(run.job_id),project_id=str(run.project_id),object_key=object_key,kind="sdk_presign")
+    begin_external_write(_data(),claim,job_id=str(run.job_id),project_id=str(run.project_id))
     presigned = artifact_service._artifact_storage().presigned_put(
         object_key,
         expires_seconds=900,
         content_type=upload_content_type,
         max_size_bytes=max(1, max_size_bytes),
     )
+    with _data().transaction() as transaction_data:
+        close_external_write(transaction_data,claim,job_id=str(run.job_id),project_id=str(run.project_id),issued=True)
     upload = _presigned_put_to_response(presigned)
     if not upload.get('max_size_bytes'):
         upload['max_size_bytes'] = max_size_bytes

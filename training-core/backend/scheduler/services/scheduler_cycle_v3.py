@@ -54,6 +54,7 @@ def run_single_entry_scheduler_cycle(
     build_envelope: Callable[[SingleEntryDispatchIntent], RunnerDispatchEnvelope],
     deliver_core: Callable[[str, dict[str, object]], object],
     deliver_runner: Callable[[str, str, str, dict[str, object]], object],
+    durable_dispatch: bool = False,
 ) -> SchedulerCycleResult:
     """Run one bounded cycle while keeping every external effect behind callbacks."""
     if type(repository) is not SchedulerDataRepository:
@@ -87,7 +88,7 @@ def run_single_entry_scheduler_cycle(
         repository,
         build_envelope=build_envelope,
         deliver_core=deliver_core,
-        deliver_runner=deliver_runner,
+        deliver_runner=deliver_runner, durable_dispatch=durable_dispatch,
     )
     return SchedulerCycleResult(planning, preparation, delivery)
 

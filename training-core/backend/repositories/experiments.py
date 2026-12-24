@@ -23,6 +23,7 @@ from ..exceptions import Conflict, NotFound
 from ..models import JobState
 from ..repro_bundle import public_repro_bundle
 from ..uuid_identifiers import canonical_uuid_text
+from .reliable_output_retention import purge_guarded_owned_job_objects
 
 
 _EXPERIMENT_FIELDS = (
@@ -446,7 +447,11 @@ class ExperimentRepository:
                 repository.delete(RecordKey(item.key.id), expected_version=item.version)
 
     def delete(self, current: ExperimentRecord, *, approval_id: str, actor_user_id: int) -> None:
+        from ..services.job_deletion import (touch_project_scope, assert_scope_independent_assets,
+                                             assert_scope_no_retained_artifacts)
         with self.__data.transaction() as transaction:
+            touch_project_scope(transaction,project_id=current.project_id,experiment_id=current.id)
+            assert_scope_independent_assets(transaction,project_id=current.project_id,experiment_id=current.id)
             experiments = transaction.repository("Experiment")
             locked = self.get(current.id, repository=experiments)
             if locked is None:
@@ -462,13 +467,17 @@ class ExperimentRepository:
                 raise Conflict("实验任务数超过单次安全删除上限")
             if any(str(item.fields["state"]) not in _TERMINAL_STATES for item in job_page.records):
                 raise Conflict("实验下仍有未结束任务，无法删除")
+            versions = {str(job.key.id): purge_guarded_owned_job_objects(transaction,
+                project_id=locked.project_id, job_id=str(job.key.id), state=job.fields['state'], version=job.version)
+                for job in job_page.records}
+            assert_scope_no_retained_artifacts(transaction, project_id=locked.project_id, experiment_id=locked.id)
             for job in job_page.records:
                 job_id = str(job.key.id)
                 for model in ("TrainingJobMetric", "TrainingJobLogChunk", "ExperimentArchive"):
                     self._delete_matching(
                         transaction.repository(model), (DataFilter("job_id", "eq", job_id),),
                     )
-                jobs.delete(RecordKey(job_id), expected_version=job.version)
+                jobs.delete(RecordKey(job_id), expected_version=versions[job_id])
             transaction.repository("JobOutboxEvent").create(CreateRecord({
                 "aggregate_id": locked.id, "project_id": locked.project_id,
                 "event_type": "training.experiment.deleted",

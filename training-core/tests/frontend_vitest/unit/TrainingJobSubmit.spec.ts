@@ -28,6 +28,7 @@ async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unk
     let data: unknown = { list: [] }
     if (url.endsWith('/experiments/experiment-1')) data = { id: 'experiment-1', project_id: 'project-1' }
     else if (url.endsWith('/projects/project-1')) data = { id: 'project-1', name: '训练项目' }
+    else if (url.endsWith('/code-snapshots')) data = { list: [{ id: 'snapshot-1', source_kind: 'upload', content_hash: 'aa', status: 'ready' }] }
     else if (url.endsWith('/env-presets')) data = { list: [{ id: 'preset-1', name: 'PyTorch' }, { id: 'preset-2', name: 'CPU' }] }
     else if (url.endsWith('/env-presets/preset-1/versions')) data = firstVersions ? await firstVersions : { list: [{ id: 'version-1', version: 1 }] }
     else if (url.endsWith('/env-presets/preset-2/versions')) data = { list: [{ id: 'version-2', version: 2 }] }
@@ -63,6 +64,17 @@ async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unk
 afterEach(() => { vi.useRealTimers() })
 
 describe('TrainingJobSubmit submission intent', () => {
+  it('blocks a building venv even on form submission', async () => {
+    const post = vi.fn()
+    const wrapper = await setup(post, Promise.resolve({ list: [
+      { id: 'version-1', version: 1, kind: 'venv', wheelhouse: { status: 'building' } },
+    ] }))
+    expect(wrapper.text()).toContain('正在构建环境依赖')
+    await wrapper.get('form').trigger('submit')
+    expect(post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('ignores a late version list from the previous preset', async () => {
     let resolve!: (data: unknown) => void
     const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
@@ -89,6 +101,16 @@ describe('TrainingJobSubmit submission intent', () => {
     expect(first.entrypoint).toBe('python train.py')
     expect(first.idempotency_key).toMatch(/^ui-job-[0-9a-f-]{36}$/)
     expect(first).not.toHaveProperty('code_snapshot_id')
+    wrapper.unmount()
+  })
+
+  it('submits an explicitly selected immutable uploaded code snapshot', async () => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'job-1' } })
+    const wrapper = await setup(post)
+    await wrapper.get('select[name="code_version"]').setValue('legacy:snapshot-1')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post.mock.calls[0][1].code_snapshot_id).toBe('snapshot-1')
     wrapper.unmount()
   })
 

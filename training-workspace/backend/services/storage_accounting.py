@@ -14,7 +14,8 @@ from src.plugin_sdk.errors import (
 )
 from src.plugin_sdk.time import ensure_aware_datetime
 
-from ..exceptions import WorkspaceConflictError, WorkspaceProtocolError
+from ..exceptions import (WorkspaceConflictError, WorkspaceProtocolError,
+                          WorkspaceStorageQuotaExceeded, WorkspaceStorageQuotaUnavailable)
 from ..repositories.storage_accounting import (
     WorkspaceStorageAccountingRepository,
     WorkspaceStorageOutboxClaim,
@@ -182,13 +183,54 @@ class WorkspaceStorageAccountingService:
         )
 
     @staticmethod
-    def _invoke(callback, actor, payload, *, operation: str):
+    def _quota_remaining(scope, *, scope_key: str) -> int | None:
+        if (not isinstance(scope, Mapping) or set(scope) != _SCOPE_FIELDS
+                or scope.get("scope_key") != scope_key
+                or scope.get("accounting_complete") is not True):
+            return None
+        keys = ("logical_bytes_limit", "reserved_logical_bytes", "allocated_logical_bytes",
+                "unallocated_logical_bytes", "billable_logical_bytes", "remaining_logical_bytes")
+        if any(type(scope[key]) is not int or scope[key] < 0 for key in keys):
+            return None
+        billable = sum(scope[key] for key in keys[1:4])
+        remaining = max(0, scope["logical_bytes_limit"] - billable)
+        return remaining if billable == scope["billable_logical_bytes"] and remaining == scope["remaining_logical_bytes"] else None
+
+    def reservation_quota_error(self, *, actor, identity, requested_bytes: int | None):
+        fallback = WorkspaceStorageQuotaExceeded(requested_bytes=requested_bytes)
+        if requested_bytes is None:
+            return fallback
+        try:
+            summary = self._summary(actor, identity)
+        except Exception:
+            return fallback
+        if (not isinstance(summary, Mapping) or set(summary) != _SUMMARY_FIELDS
+                or summary.get("consistency") != "transactional"):
+            return fallback
+        for scope, key in (("user", f"user:{identity['user_id']}"),
+                           ("project", f"project:{identity['project_id']}")):
+            remaining = self._quota_remaining(summary[f"{scope}_scope"], scope_key=key)
+            if remaining is not None and remaining < requested_bytes:
+                return WorkspaceStorageQuotaExceeded(requested_bytes=requested_bytes,
+                                                     remaining_bytes=remaining, scope=scope)
+        return fallback
+
+    def _invoke(self, callback, actor, payload, *, operation: str, requested_bytes: int | None = None):
         try:
             return callback(actor, payload)
         except PluginUnavailableError:
             raise
-        except (PluginQuotaError, PluginConflictError) as error:
-            raise WorkspaceConflictError(str(error)) from error
+        except PluginQuotaError as error:
+            if operation in {"reserve", "commit"}:
+                identity = {key: payload[key] for key in
+                            ("owner_plugin_id", "project_id", "user_id", "workspace_id", "resource_kind", "delegated_by_user_id")
+                            if key in payload}
+                raise self.reservation_quota_error(actor=actor, identity=identity, requested_bytes=requested_bytes) from error
+            if operation == "summary":
+                raise WorkspaceStorageQuotaUnavailable() from error
+            raise WorkspaceConflictError(f"storage accounting {operation} quota unavailable") from error
+        except PluginConflictError as error:
+            raise WorkspaceConflictError(f"storage accounting {operation} conflicts with current state") from error
         except PluginError as error:
             raise WorkspaceProtocolError(
                 f"storage accounting {operation} failed"
@@ -257,6 +299,7 @@ class WorkspaceStorageAccountingService:
         logical_bytes: int,
         inodes: int,
         idempotency_key: str,
+        new_allocation: bool = False,
     ) -> WorkspaceStorageReservation:
         if (
             not isinstance(actor, Mapping)
@@ -287,6 +330,7 @@ class WorkspaceStorageAccountingService:
                 "idempotency_key": reserve_key,
             },
             operation="reserve",
+            requested_bytes=logical_bytes if new_allocation else None,
         )
         if not isinstance(reserved, Mapping) or set(reserved) != _RESERVE_RESPONSE_FIELDS:
             raise WorkspaceProtocolError("storage reservation response fields are invalid")
@@ -499,7 +543,8 @@ class WorkspaceStorageAccountingService:
         if freshness["max_age_seconds"] != 300:
             raise WorkspaceProtocolError("storage summary freshness policy differs")
         scopes = (response["user_scope"], response["project_scope"])
-        for scope in scopes:
+        for scope, scope_kind, scope_key in zip(scopes, ("user", "project"),
+                (f"user:{facts.owner_user_id}", f"project:{facts.project_id}")):
             if not isinstance(scope, Mapping) or set(scope) != _SCOPE_FIELDS:
                 raise WorkspaceProtocolError("storage summary quota fields are invalid")
             for key in _SCOPE_FIELDS - {
@@ -512,10 +557,12 @@ class WorkspaceStorageAccountingService:
                 or not scope["scope_key"]
                 or type(scope["quota_state"]) is not str
                 or not scope["quota_state"]
-                or scope["quota_state"] in {"over_limit", "exceeded", "blocked"}
                 or scope["accounting_complete"] is not True
             ):
                 raise WorkspaceConflictError("storage summary quota is unavailable")
+            if scope["quota_state"] in {"over_limit", "exceeded", "blocked"}:
+                remaining = self._quota_remaining(scope, scope_key=scope_key)
+                raise WorkspaceStorageQuotaUnavailable(remaining_bytes=remaining, scope=scope_kind)
         current = response["current_usage"]
         if (
             allow_pristine
@@ -595,7 +642,10 @@ class WorkspaceStorageAccountingService:
                 raise WorkspaceProtocolError("storage publish response is invalid")
             if type(response["quota_state"]) is not str or not response["quota_state"]:
                 raise WorkspaceProtocolError("storage publish quota state is invalid")
-            if response["accepted"] is not True and response["stale"] is not True:
+            if "deletion_receipt" in payload:
+                if response["accepted"] is not True or response["stale"] is not False or response["generation"] != payload["generation"]:
+                    raise WorkspaceConflictError("terminal storage publish was not confirmed")
+            elif response["accepted"] is not True and response["stale"] is not True:
                 raise WorkspaceConflictError("storage publish was not accepted")
             return
         if claim.event_kind == "reservation_release":

@@ -13,7 +13,7 @@ def environment():
 
     host = FakeHost(plugin_id='training-core')
     host.gateway.fixed_time = int(datetime.now(timezone.utc).timestamp())
-    for name in ('Project', 'ProjectMember', 'ManagedCodeRepositoryOperation', 'CodeRepository', 'JobOutboxEvent', 'TrainingJob', 'Dataset'):
+    for name in ('Project', 'ProjectDeletionIntent', 'ProjectMember', 'ManagedCodeRepositoryOperation', 'CodeRepository', 'JobOutboxEvent', 'TrainingJob', 'Dataset'):
         model = DATABASE_MODELS_BY_NAME[name]
         access = model['access']
         host.declare_model(name, fields={key: value['type'] for key, value in model['fields'].items()},

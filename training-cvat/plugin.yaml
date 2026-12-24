@@ -1,7 +1,7 @@
 id: training-cvat
 group: training
 name: Training CVAT Connector
-version: 0.1.0
+version: 0.1.1
 api_version: 2
 sdk_version: ^3.0
 author: Tenon
@@ -16,7 +16,7 @@ icon:
   background: '#5C6BC0'
 dependencies:
 - id: training-core
-  version: '>=0.1.0'
+  version: '>=0.3.1'
 permissions:
 - permission: plugin.invocation.delegate
   purpose:
@@ -127,6 +127,13 @@ permissions:
   effect:
     zh-CN: 不能直接写 training-core 模型
     en: Cannot write training-core models directly
+- permission: plugin.api:training-core.training.dataset.external_tree_import.inspect
+  purpose:
+    zh-CN: 查询当前导入任务的 lease 状态以恢复中断
+    en: Inspect the current import lease for interruption recovery
+  effect:
+    zh-CN: 仅返回当前发起用户和项目范围内的状态和已提交版本，可原子终止已过期租约，不含令牌或下载地址
+    en: Returns scoped status and committed version; may atomically expire an overdue lease, never returns tokens or download URLs
 - permission: plugin.api:training-core.training.dataset.external_tree_import.abort
   purpose:
     zh-CN: 中止失败导入并清理 lease

@@ -85,7 +85,7 @@
     <section class="training-queue-view__table-panel d-none d-sm-block">
       <v-data-table
         v-model:expanded="expandedEntryKeys"
-        class="training-queue-view__table"
+        class="training-queue-view__table sm-list-table--page"
         :items="filteredItems"
         :headers="headers"
         :loading="loading"
@@ -99,7 +99,7 @@
           </div>
         </template>
         <template #[`item.state`]="{ item }">
-          <v-chip size="small" :color="stateColor(item.state)" variant="tonal" :prepend-icon="stateIcon(item.state)">{{ stateLabel(item.state) }}</v-chip>
+          <v-chip size="small" :color="stateColor(displayPhase(item))" variant="tonal" :prepend-icon="stateIcon(displayPhase(item))">{{ stateLabel(displayPhase(item)) }}</v-chip>
         </template>
         <template #[`item.project`]="{ item }">
           <span class="training-queue-view__project" :title="queueProjectLabel(item)">{{ queueProjectLabel(item) }}</span>
@@ -233,7 +233,7 @@
               </div>
             </div>
             <div class="d-flex align-center ga-2">
-              <v-chip size="small" :color="stateColor(item.state)" variant="tonal">{{ stateLabel(item.state) }}</v-chip>
+              <v-chip size="small" :color="stateColor(displayPhase(item))" variant="tonal">{{ stateLabel(displayPhase(item)) }}</v-chip>
               <span v-if="item.priority !== null && item.priority !== undefined" class="training-queue-view__priority-badge">P{{ item.priority }}</span>
               <v-icon :icon="selectedEntry !== null && sameQueueEntry(selectedEntry, item) ? 'mdi-chevron-up' : 'mdi-chevron-down'" aria-hidden="true" />
             </div>
@@ -323,7 +323,7 @@
       <v-divider />
       <div v-if="selectedEntry" class="training-queue-view__detail-body">
         <div class="training-queue-view__detail-status">
-          <v-chip size="small" :color="stateColor(selectedEntry.state)" variant="tonal" :prepend-icon="stateIcon(selectedEntry.state)">{{ stateLabel(selectedEntry.state) }}</v-chip>
+          <v-chip size="small" :color="stateColor(displayPhase(selectedEntry))" variant="tonal" :prepend-icon="stateIcon(displayPhase(selectedEntry))">{{ stateLabel(displayPhase(selectedEntry)) }}</v-chip>
           <span v-if="selectedEntry.priority !== null && selectedEntry.priority !== undefined" class="training-queue-view__priority-badge">P{{ selectedEntry.priority }}</span>
         </div>
 
@@ -473,6 +473,7 @@ interface QueueEntryItem {
   entrypoint?: string | null
   gpu_request?: QueueGpuRequest | null
   state: QueueStateKey | string
+  execution_phase?: string | null
   queue_position?: number | string | null
   priority?: number | string | null
   wait_seconds?: number | string | null
@@ -510,6 +511,7 @@ interface QueueAssignedNode {
 interface QueueJobDetailItem {
   id?: string | null
   state?: string | null
+  execution_phase?: string | null
   priority?: number | string | null
   entrypoint?: string | null
   gpu_request?: QueueGpuRequest | null
@@ -585,25 +587,27 @@ const priorityError = ref('')
 const actionSubmitting = ref(false)
 const emptyText = computed(() => t('training_core.common.empty', '-'))
 
+function displayPhase(item: QueueEntryItem): string {
+  const phase = item.execution_phase
+  if (phase) return phase
+  const fallback: Record<string, string> = { waiting: 'queued', allocating: 'scheduling', ready: 'initializing', dispatched: 'initializing' }
+  return fallback[item.state] || 'queued'
+}
 const summaryCounts = computed<Record<string, number>>(() => ({
-  waiting: counts.value.waiting ?? items.value.filter(item => item.state === 'waiting').length,
-  preparing: (counts.value.allocating ?? items.value.filter(item => item.state === 'allocating').length)
-    + (counts.value.ready ?? items.value.filter(item => item.state === 'ready').length),
-  running: counts.value.dispatched ?? items.value.filter(item => item.state === 'dispatched').length,
+  waiting: items.value.filter(item => displayPhase(item) === 'queued').length,
+  preparing: items.value.filter(item => ['scheduling', 'initializing'].includes(displayPhase(item))).length,
+  running: items.value.filter(item => displayPhase(item) === 'running').length,
   attention: items.value.filter(isAttentionItem).length,
 }))
 const stateCards = computed(() => [
   { title: t('training_core.queue.summary.waiting', '等待中'), key: 'waiting', icon: 'mdi-timer-sand' },
-  { title: t('training_core.queue.summary.preparing', '准备中'), key: 'preparing', icon: 'mdi-clock-outline' },
+  { title: t('training_core.queue.summary.schedulingInitializing', '调度 / 初始化'), key: 'preparing', icon: 'mdi-clock-outline' },
   { title: t('training_core.queue.summary.running', '运行中'), key: 'running', icon: 'mdi-play-circle-outline' },
   { title: t('training_core.queue.summary.attention', '需关注'), key: 'attention', icon: 'mdi-flag-outline' },
 ])
 const stateFilterOptions = computed<QueueStateFilterOption[]>(() => [
   { title: t('training_core.queue.filters.allStates', '全部状态'), value: 'all' },
-  { title: stateLabel('waiting'), value: 'waiting' },
-  { title: stateLabel('allocating'), value: 'allocating' },
-  { title: stateLabel('ready'), value: 'ready' },
-  { title: stateLabel('dispatched'), value: 'dispatched' },
+  ...['queued', 'scheduling', 'initializing', 'running'].map(value => ({ title: stateLabel(value), value })),
 ])
 const projectFilterOptions = computed<QueueStateFilterOption[]>(() => {
   const projects = new Set(
@@ -644,7 +648,7 @@ const filteredItems = computed(() => {
   const query = (searchQuery.value ?? '').trim().toLowerCase()
   return items.value.filter(item => {
     if (projectFilter.value !== 'all' && item.project_name !== projectFilter.value) return false
-    if (stateFilter.value !== 'all' && item.state !== stateFilter.value) return false
+    if (stateFilter.value !== 'all' && displayPhase(item) !== stateFilter.value) return false
     if (priorityFilter.value !== 'all') {
       const priority = Number(item.priority)
       if (!Number.isFinite(priority)) return false
@@ -743,18 +747,19 @@ function clearFilters() {
 }
 
 function stateColor(state: string): string {
-  if (state === 'waiting') return 'info'
-  if (state === 'allocating') return 'warning'
-  if (state === 'ready') return 'success'
-  if (state === 'dispatched') return 'primary'
+  if (state === 'queued') return 'info'
+  if (state === 'scheduling') return 'warning'
+  if (state === 'initializing') return 'primary'
+  if (state === 'running' || state === 'completed') return 'success'
+  if (state === 'failed') return 'error'
   return 'grey'
 }
 
 function stateIcon(state: string): string {
-  if (state === 'waiting') return 'mdi-timer-sand'
-  if (state === 'allocating') return 'mdi-progress-clock'
-  if (state === 'ready') return 'mdi-check-circle-outline'
-  if (state === 'dispatched') return 'mdi-send-outline'
+  if (state === 'queued') return 'mdi-timer-sand'
+  if (state === 'scheduling') return 'mdi-cog-outline'
+  if (state === 'initializing') return 'mdi-progress-clock'
+  if (state === 'running') return 'mdi-play-circle-outline'
   return 'mdi-help-circle-outline'
 }
 
@@ -781,16 +786,18 @@ function timelineStatusLabel(status: string | null | undefined): string {
     : (key || t('training_core.queue.states.unknown', '未知状态'))
 }
 
-function stateLabel(state: QueueStateKey | string): string {
-  const labels: Record<QueueStateKey, string> = {
-    waiting: t('training_core.queue.states.waiting', '等待中'),
-    allocating: t('training_core.queue.states.allocating', '准备中'),
-    ready: t('training_core.queue.states.ready', '准备中'),
-    dispatched: t('training_core.queue.states.dispatched', '运行中'),
+function stateLabel(state: string): string {
+  const labels: Record<string, string> = {
+    queued: t('training_core.jobStates.queued', '排队中'),
+    scheduling: t('training_core.jobStates.scheduling', '调度中'),
+    initializing: t('training_core.jobStates.initializing', '初始化中'),
+    running: t('training_core.jobStates.running', '运行中'),
+    completed: t('training_core.jobStates.completed', '已完成'),
+    failed: t('training_core.jobStates.failed', '失败'),
+    cancelled: t('training_core.jobStates.cancelled', '已取消'),
+    preempted: t('training_core.jobStates.preempted', '被抢占'),
   }
-  return Object.prototype.hasOwnProperty.call(labels, state)
-    ? labels[state as QueueStateKey]
-    : t('training_core.queue.states.unknown', '未知状态')
+  return labels[state] || t('training_core.queue.states.unknown', '未知状态')
 }
 
 function isAttentionItem(item: QueueEntryItem): boolean {
@@ -988,6 +995,7 @@ function parseQueueEntry(value: unknown): QueueEntryItem | null {
     entrypoint: optionalText(record.entrypoint),
     gpu_request: parseQueueGpuRequest(record.gpu_request),
     state,
+    execution_phase: optionalText(record.execution_phase),
     queue_position: optionalNumber(record.queue_position),
     priority: optionalNumber(record.priority),
     wait_seconds: optionalNumber(record.wait_seconds),
@@ -1040,6 +1048,7 @@ function parseQueueJobDetail(value: unknown): QueueJobDetailItem | null {
   return {
     id: optionalText(record.id),
     state: optionalText(record.state),
+    execution_phase: optionalText(record.execution_phase),
     priority: optionalNumber(record.priority),
     entrypoint: optionalText(record.entrypoint),
     gpu_request: gpuRequest,

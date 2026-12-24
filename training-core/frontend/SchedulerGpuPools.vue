@@ -1041,7 +1041,7 @@ onMounted(() => { void load() })
           </div>
         </div>
 
-        <v-data-table v-if="!loadingPage || filteredNodes.length" v-model="selectedNodeIds" :show-select="canManage" class="scheduler-gpu-pools__table sm-list-table" :items="filteredNodes" :headers="headers" :loading="loadingPage" item-value="node_id" density="comfortable" hover @click:row="openNodeRow">
+        <v-data-table v-if="!loadingPage || filteredNodes.length" v-model="selectedNodeIds" :show-select="canManage" class="scheduler-gpu-pools__table sm-list-table sm-list-table--page" :items="filteredNodes" :headers="headers" :loading="loadingPage" item-value="node_id" density="comfortable" hover @click:row="openNodeRow">
           <template #[`item.node`]="{ item }">
             <button type="button" class="scheduler-gpu-pools__node-link" @click.stop="openNode(item)">
               <span class="scheduler-gpu-pools__node-name-row">

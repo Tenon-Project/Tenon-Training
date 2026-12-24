@@ -477,6 +477,8 @@ function formatValidationIssue(issue: PipelineValidationIssue): string {
       return t('training_core.artifactDelivery.sourceNotDependency', { name: stepName, source: issue.from_step_key || '' })
     case 'artifact_output_not_declared':
       return t('training_core.artifactDelivery.outputNotDeclared', { source: issue.from_step_key || '', output: issue.output_name || '' })
+    case 'artifact_output_multiple':
+      return t('training_core.artifactDelivery.outputMultiple', { output: issue.output_name || '' })
     case 'step_incomplete': {
       const labels: Record<string, string> = {
         environment: t('training_core.pipelines.editor.environment'),

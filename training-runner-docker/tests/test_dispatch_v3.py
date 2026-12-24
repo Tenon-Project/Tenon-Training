@@ -13,6 +13,7 @@ from src.plugin_sdk.workload import RunnerDispatchReceipt
 DISPATCH_ID = "a" * 64
 PLUGIN_ID = "training-runner-docker"
 RUNNER_KIND = "docker"
+CONTAINER_ID = "b" * 64
 
 
 from src.tests.runner_secret_store import SecretStore
@@ -32,11 +33,13 @@ class _DefaultExecutorPlugin(_Plugin):
         self,
         *,
         fail_mode: str = "",
-        container_identity: object = "container-1",
+        container_identity: object = CONTAINER_ID,
     ) -> None:
         self.fail_mode = fail_mode
         self.container_identity = container_identity
         self.dispatch_calls: list[tuple[str, str]] = []
+        self.output_open_calls: list[dict[str, object]] = []
+        self.node_actions: list[str] = []
         self._request_operations: dict[str, str] = {}
         self.published: list[tuple[str, dict[str, object]]] = []
         self.host_open_realtime_stream = None
@@ -47,6 +50,15 @@ class _DefaultExecutorPlugin(_Plugin):
         self.host_get_per_process_gpu_config = None
 
     def call_plugin_api(self, _plugin_id, callable_name, *_args, **_kwargs):
+        if callable_name == "training.logs.open_reliable_output":
+            assert _args == ("job-1",) and _kwargs == {"exec_handle_id":f"dispatch-{DISPATCH_ID}","node_uuid":"node-1"}
+            self.output_open_calls.append(dict(_kwargs))
+            return {"opened":True,"job_id":_args[0],"exec_handle_id":_kwargs["exec_handle_id"],
+                    "node_uuid":_kwargs["node_uuid"],"cursor_id":"cursor-1","next_sequence":0}
+        if callable_name == "training.logs.existing_output_scope":
+            assert _args == ("job-1",) and _kwargs == {"exec_handle_id":f"dispatch-{DISPATCH_ID}","node_uuid":"node-1","project_id":"project-1"}
+            return {"exists":bool(self.output_open_calls),"job_id":_args[0],"exec_handle_id":_kwargs["exec_handle_id"],
+                    "node_uuid":_kwargs["node_uuid"],"cursor_id":"cursor-1","next_sequence":0}
         if callable_name == "training.secrets.resolve_for_job":
             return {
                 "items": [
@@ -71,13 +83,24 @@ class _DefaultExecutorPlugin(_Plugin):
             if self.fail_mode == "registration_response_lost":
                 return {
                     "job_id": "job-1", "exec_handle_id": f"dispatch-{DISPATCH_ID}",
-                    "resource_id": "container-1", "node_uuid": "node-1",
+                    "resource_id": CONTAINER_ID, "node_uuid": "node-1",
                     "runner_kind": RUNNER_KIND, "runner_plugin_id": PLUGIN_ID,
                 }
         raise AssertionError(f"unexpected plugin API: {callable_name}")
 
     def get_setting(self, _key, default=""):
         return default
+
+    def host_dispatch_node_action(self,actor,node,action,payload):
+        assert node=="node-1"
+        self.node_actions.append(action)
+        if action.endswith(":follow"):
+            assert self.output_open_calls and payload["container_id"]==CONTAINER_ID
+            return {"accepted":True}
+        if action.endswith(":launch_probe"):
+            # Failure fixtures have no exact proven started execution.
+            return {"status":"failed","request_id":payload["request_id"]}
+        raise AssertionError(f"unexpected signed Node action {action}")
 
     def host_dispatch_docker_action(
         self,
@@ -201,7 +224,7 @@ def _receipt(*, dispatch_id: str = DISPATCH_ID) -> RunnerDispatchReceipt:
         runner_plugin_id=PLUGIN_ID,
         exec_handle_id=f"dispatch-{dispatch_id}",
         node_uuid="node-1",
-        resource_id="container-1",
+        resource_id=CONTAINER_ID,
     )
 
 
@@ -234,7 +257,7 @@ def test_v3_dispatch_claims_once_and_replays_same_exact_receipt(in_memory_cache,
         "runner_plugin_id": PLUGIN_ID,
         "exec_handle_id": f"dispatch-{DISPATCH_ID}",
         "node_uuid": "node-1",
-        "resource_id": "container-1",
+        "resource_id": CONTAINER_ID,
     }
     assert "plaintext-secret" not in repr(in_memory_cache.store)
 
@@ -291,27 +314,47 @@ def test_v3_hook_default_executor_happy_path_replays_without_second_container(
         ("container", "create"),
         ("container", "start"),
     ]
+    assert len(plugin.output_open_calls)==1
+    assert plugin.node_actions==["plugin:training-runner-docker:follow"]*2
 
 
-def test_registration_failure_force_removes_container_and_releases_dispatch_claim(
+def test_old_node_rejects_matching_outputs_before_container_create(in_memory_cache):
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerLaunchArgumentError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin=_DefaultExecutorPlugin()
+    probes=[]
+    def old_node(actor,node,action,payload):
+        probes.append((node,action,payload))
+        return {"status":"failed","request_id":payload["request_id"]}
+    plugin.host_dispatch_node_action=old_node
+    payload=_payload();payload["job_spec"]["repro_bundle"]["artifact_outputs"]=[
+        {"name":"weights","path":".","type":"model","required":True,"mode":"files","pattern_kind":"glob","pattern":"run_*.pt"}]
+    with bind_plugin(plugin),pytest.raises(RunnerLaunchArgumentError,match="升级节点"):
+        dispatch_runner_v3(payload)
+    assert len(probes)==1 and probes[0][1]=="plugin:training-runner-docker:collect_manifest"
+    assert plugin.dispatch_calls==[]
+
+
+def test_registration_failure_retains_singleton_container_and_dispatch_claim(
     in_memory_cache,
 ) -> None:
     from backend.hooks import dispatch_runner_v3
     from backend.services import state_cache
-    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
     from src.plugin_sdk.runtime import bind_plugin
 
     plugin = _DefaultExecutorPlugin(fail_mode="registration_failure")
-    with bind_plugin(plugin), pytest.raises(RunnerDispatchCompensatedError, match="补偿清理"):
+    with bind_plugin(plugin), pytest.raises(RunnerDispatchUncertainError, match="不确定"):
         dispatch_runner_v3(_payload())
 
     assert plugin.dispatch_calls == [
         ("container", "create"),
         ("container", "start"),
-        ("container", "remove"),
     ]
-    assert state_cache.load_exec_state(f"dispatch-{DISPATCH_ID}") is None
-    assert state_cache.load_dispatch_state(DISPATCH_ID) is None
+    assert state_cache.load_exec_state(f"dispatch-{DISPATCH_ID}")["container_id"]==CONTAINER_ID
+    assert state_cache.load_dispatch_state(DISPATCH_ID) is not None
     assert state_cache.list_active_execs() == []
 
 
@@ -404,22 +447,21 @@ def test_v3_hook_create_result_failure_after_accept_is_sticky_uncertain(
     assert plugin.dispatch_calls == [("container", "create")]
 
 
-def test_v3_hook_create_negative_ack_is_compensated_and_retryable(
+def test_v3_hook_create_negative_ack_requires_exact_reconciliation(
     in_memory_cache,
 ) -> None:
     from backend.hooks import dispatch_runner_v3
-    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
     from src.plugin_sdk.runtime import bind_plugin
 
     plugin = _DefaultExecutorPlugin(fail_mode="create_negative_ack")
     with bind_plugin(plugin):
-        with pytest.raises(RunnerDispatchCompensatedError):
+        with pytest.raises(RunnerDispatchUncertainError):
             dispatch_runner_v3(_payload())
-        with pytest.raises(RunnerDispatchCompensatedError):
+        with pytest.raises(RunnerDispatchUncertainError):
             dispatch_runner_v3(deepcopy(_payload()))
 
     assert plugin.dispatch_calls == [
-        ("container", "create"),
         ("container", "create"),
     ]
 
@@ -790,7 +832,7 @@ def test_v3_dispatch_recovers_completed_receipt_from_exact_exec_state_after_mark
             f"dispatch-{DISPATCH_ID}",
             {
                 "handle_id": f"dispatch-{DISPATCH_ID}",
-                "container_id": "container-1",
+                "container_id": CONTAINER_ID,
                 "node_uuid": "node-1",
                 "job_id": "job-1",
                 "project_id": "project-1",
@@ -898,17 +940,27 @@ def test_v3_secret_resolution_failure_is_compensated_and_secret_free(
         RunnerDispatchCompensatedError,
         dispatch_runner_envelope_v3,
     )
+    from src.plugin_sdk import Log
+    records=[]
+    canary="private-provider-canary-without-token-prefix-929356"
 
     def fail_before_prepare(*_args, **_kwargs):
-        raise RuntimeError("plaintext-secret")
+        raise RuntimeError(canary)
 
     monkeypatch.setattr(event_handlers, "_inject_secret_env_vars", fail_before_prepare)
 
-    with pytest.raises(RunnerDispatchCompensatedError) as exc_info:
-        dispatch_runner_envelope_v3(_Plugin(), _payload())
+    sink=Log.add(lambda message: records.append(str(message)),level="ERROR")
+    try:
+        with pytest.raises(RunnerDispatchCompensatedError) as exc_info:
+            dispatch_runner_envelope_v3(_Plugin(), _payload())
+    finally:
+        Log.remove(sink)
 
     assert "plaintext-secret" not in str(exc_info.value)
     assert "plaintext-secret" not in repr(in_memory_cache.store)
+    assert canary not in str(exc_info.value) and canary not in repr(in_memory_cache.store)
+    assert records and canary not in "\n".join(records)
+    assert any("phase=prepare.secret_env" in m and "code=secret_provider_error" in m and "error=RuntimeError" in m for m in records)
     assert not any(
         namespace == "dispatch_state"
         for namespace, _ in in_memory_cache.store
@@ -1011,13 +1063,13 @@ def _started_docker_lifecycle(*, cleanup_succeeds: bool):
     )
 
 
-def test_v3_docker_state_save_failure_cleans_started_container_and_is_retryable(
+def test_v3_docker_provisional_state_save_failure_does_not_start_or_remove_container(
     in_memory_cache,
     monkeypatch,
 ) -> None:
     from _docker_helpers import make_allocation, make_job_spec
     from backend.services import state_cache
-    from backend.services.lifecycle import DockerDispatchError, do_launch, do_prepare
+    from backend.services.lifecycle import DockerDispatchUncertainError, do_launch, do_prepare
 
     deps, calls = _started_docker_lifecycle(cleanup_succeeds=True)
     prep = do_prepare(
@@ -1034,18 +1086,19 @@ def test_v3_docker_state_save_failure_cleans_started_container_and_is_retryable(
         lambda *_: (_ for _ in ()).throw(RuntimeError("state unavailable")),
     )
 
-    with pytest.raises(DockerDispatchError, match="已清理"):
+    with pytest.raises(DockerDispatchUncertainError, match="启动前身份持久化未确认"):
         do_launch(
             prep.handle_id,
             deps,
             exec_handle_id=f"dispatch-{DISPATCH_ID}",
         )
 
-    assert calls[-1] == ("container", "remove")
-    assert state_cache.load_prep_state(prep.handle_id) is None
+    assert calls==[("container","create")]
+    assert state_cache.load_prep_state(prep.handle_id) is not None
+    assert state_cache.load_exec_state(prep.handle_id) is None
 
 
-def test_v3_docker_state_save_and_cleanup_failure_is_uncertain(
+def test_v3_docker_final_state_save_failure_preserves_started_container(
     in_memory_cache,
     monkeypatch,
 ) -> None:
@@ -1066,23 +1119,26 @@ def test_v3_docker_state_save_and_cleanup_failure_is_uncertain(
         dispatch_id=DISPATCH_ID,
         request_digest="c" * 64,
     )
-    monkeypatch.setattr(
-        state_cache,
-        "save_exec_state",
-        lambda *_: (_ for _ in ()).throw(RuntimeError("state unavailable")),
-    )
+    original=state_cache.save_exec_state
+    def fail_final(handle,state):
+        if state.get("launch_phase")=="started":
+            raise RuntimeError("final state unavailable")
+        return original(handle,state)
+    monkeypatch.setattr(state_cache,"save_exec_state",fail_final)
 
-    with pytest.raises(DockerDispatchUncertainError, match="不确定"):
+    with pytest.raises(DockerDispatchUncertainError, match="最终执行状态持久化未确认"):
         do_launch(
             prep.handle_id,
             deps,
             exec_handle_id=f"dispatch-{DISPATCH_ID}",
         )
 
-    assert calls[-1] == ("container", "remove")
+    assert calls==[("container","create"),("container","start")]
+    assert state_cache.load_exec_state(prep.handle_id)["launch_phase"]=="created"
+    assert state_cache.load_prep_state(prep.handle_id) is not None
 
 
-def test_v3_docker_create_port_exception_removes_prep_state_and_is_uncertain(
+def test_v3_docker_create_port_exception_retains_prep_state_and_is_uncertain(
     in_memory_cache,
 ) -> None:
     from _docker_helpers import make_allocation, make_job_spec
@@ -1112,14 +1168,15 @@ def test_v3_docker_create_port_exception_removes_prep_state_and_is_uncertain(
         request_digest="c" * 64,
     )
 
-    with pytest.raises(DockerDispatchUncertainError, match="不确定"):
+    with pytest.raises(DockerDispatchUncertainError, match="unconfirmed"):
         do_launch(
             prep.handle_id,
             deps,
             exec_handle_id=f"dispatch-{DISPATCH_ID}",
         )
 
-    assert state_cache.load_prep_state(prep.handle_id) is None
+    assert state_cache.load_prep_state(prep.handle_id) is not None
+    assert state_cache.load_exec_state(prep.handle_id) is None
 
 
 def test_v3_docker_create_without_resource_identity_is_uncertain(
@@ -1190,7 +1247,7 @@ def test_v3_docker_create_timeout_after_request_id_is_uncertain(
         request_digest="c" * 64,
     )
 
-    with pytest.raises(DockerDispatchUncertainError, match="不确定|uncertain"):
+    with pytest.raises(DockerDispatchUncertainError, match="unconfirmed"):
         do_launch(
             prep.handle_id,
             deps,
@@ -1198,10 +1255,11 @@ def test_v3_docker_create_timeout_after_request_id_is_uncertain(
         )
 
 
-def test_v3_docker_start_cleanup_port_exception_is_uncertain(
+def test_v3_docker_start_failure_preserves_container_for_reconciliation(
     in_memory_cache,
 ) -> None:
     from _docker_helpers import make_allocation, make_job_spec
+    from backend.services import state_cache
     from backend.services.lifecycle import (
         DockerDispatchError,
         DockerDispatchUncertainError,
@@ -1247,7 +1305,9 @@ def test_v3_docker_start_cleanup_port_exception_is_uncertain(
             deps,
             exec_handle_id=f"dispatch-{DISPATCH_ID}",
         )
-    assert operations[-1] == "remove"
+    assert operations==["create","start"]
+    assert state_cache.load_exec_state(prep.handle_id)["launch_phase"]=="start_uncertain"
+    assert state_cache.load_prep_state(prep.handle_id) is not None
 
 
 def test_v3_dispatch_cache_bounds_claim_and_keeps_receipt_seven_days(
@@ -1315,12 +1375,14 @@ def test_v3_dispatch_cache_rejects_unbounded_or_non_json_state(
     assert in_memory_cache.store == {}
 
 
-def test_e146_docker_nested_rpc_rejection_is_compensated_not_uncertain(
+def test_e146_docker_nested_rpc_rejection_is_recognized_and_formal_execution_stays_uncertain(
     in_memory_cache,
 ) -> None:
-    """E146 对齐: Docker create 返回双层信封内层 ok=False 时应按补偿失败而非 uncertain。"""
+    """Recognize the nested rejection; formal singleton still needs cleanup proof."""
     from backend.hooks import dispatch_runner_v3
-    from backend.services.dispatch_v3 import RunnerDispatchCompensatedError
+    from backend.services.dispatch_v3 import RunnerDispatchUncertainError
+    from backend.services import state_cache
+    from backend.services.lifecycle import LifecycleDeps, _DockerDispatchRejectedError, _dispatch_and_wait
     from src.plugin_sdk.runtime import bind_plugin
 
     class _NestedRejectPlugin(_DefaultExecutorPlugin):
@@ -1336,8 +1398,17 @@ def test_e146_docker_nested_rpc_rejection_is_compensated_not_uncertain(
                 }
             return super().host_get_node_operation_result(_actor, request_id)
 
+    raw_plugin = _NestedRejectPlugin()
+    deps=LifecycleDeps(actor_context={},dispatch_docker_action=raw_plugin.host_dispatch_docker_action,
+        get_node_operation_result=raw_plugin.host_get_node_operation_result,publish_event=lambda *_:None)
+    with pytest.raises(_DockerDispatchRejectedError,match="invalid container command"):
+        _dispatch_and_wait(deps,{},"node-1",("container","create"),{},uncertain_after_dispatch_attempt=True)
     plugin = _NestedRejectPlugin()
     with bind_plugin(plugin):
-        with pytest.raises(RunnerDispatchCompensatedError):
+        with pytest.raises(RunnerDispatchUncertainError,match="create and cleanup unconfirmed"):
             dispatch_runner_v3(_payload())
-    assert in_memory_cache.store == {}
+        with pytest.raises(RunnerDispatchUncertainError):
+            dispatch_runner_v3(deepcopy(_payload()))
+    assert plugin.dispatch_calls==[("container","create")]
+    assert state_cache.load_prep_state(f"dispatch-{DISPATCH_ID}") is not None
+    assert state_cache.load_exec_state(f"dispatch-{DISPATCH_ID}") is None

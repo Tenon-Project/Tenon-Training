@@ -45,7 +45,7 @@ class TensorBoardScanService:
                 scanned += 1
                 try:
                     result = _scan_node_for_job(
-                        self._plugin, job, node_uuid
+                        self._plugin, job, node_uuid, self._repository
                     )
                     uploaded += result["uploaded"]
                 except Exception as error:
@@ -62,7 +62,7 @@ class TensorBoardScanService:
         }
 
 
-def _scan_node_for_job(plugin, job: TensorBoardScanJob, node_uuid: str) -> dict[str, int]:
+def _scan_node_for_job(plugin, job: TensorBoardScanJob, node_uuid: str, repository: TensorBoardScanRepository) -> dict[str, int]:
     def collect(files):
         result = plugin.call_plugin_api(
             f"training-runner-{job.runner_kind}", "training.runner.tensorboard.collect",
@@ -85,10 +85,13 @@ def _scan_node_for_job(plugin, job: TensorBoardScanJob, node_uuid: str) -> dict[
         identity = hashlib.sha256(f"{job.runner_exec_handle}/{node_uuid}/{path}".encode()).hexdigest()
         key = f"tb-events/{job.id}/events.out.tfevents.{identity}"
         if _metadata_size_value(plugin.host_storage_head(key)) != size:
-            grant = _presigned_put_to_response(plugin.host_storage_presigned_put(
+            claim = repository.start_upload(job, key)
+            signed = plugin.host_storage_presigned_put(
                 key, expires_seconds=600, max_size_bytes=MAX_OBJECT_READ_BYTES,
                 content_type="application/octet-stream", absolute=True,
-            ))
+            )
+            repository.record_upload_url(job, claim)
+            grant = _presigned_put_to_response(signed)
             receipt, = collect([{
                 "index": 0, "path": path, "presigned_url": grant["presigned_put_url"],
                 "headers": grant["headers"], "max_size_bytes": MAX_OBJECT_READ_BYTES,

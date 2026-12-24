@@ -25,7 +25,7 @@ export function parseJobArtifactDownload(value: unknown, scope: JobArtifactScope
     || value.expires_seconds < 60 || value.expires_seconds > 3600) {
     throw new Error('Invalid artifact download response')
   }
-  const url = new URL(value.download_url)
+  const url = value.download_mode === 'guarded_stream' ? new URL(value.download_url, window.location.origin) : new URL(value.download_url)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) {
     throw new Error('Invalid artifact download URL')
   }

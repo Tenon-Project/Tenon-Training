@@ -74,9 +74,9 @@ const stubs = {
   },
   VMenu: { template: '<div><slot name="activator" :props="{}" /><slot /></div>' },
   VNavigationDrawer: {
-    props: ['modelValue'],
+    props: ['modelValue', 'scrim'],
     emits: ['update:modelValue'],
-    template: '<aside v-if="modelValue"><slot /></aside>',
+    template: '<aside v-if="modelValue" :data-scrim="String(scrim)"><slot /></aside>',
   },
   VBottomSheet: {
     props: ['modelValue'],
@@ -242,7 +242,7 @@ describe('TrainingEnvPresetList', () => {
     expect(wrapper.find('.training-envpresets__row--selected').exists()).toBe(false)
     await wrapper.find('.training-envpresets__name-button').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-test="env-preset-detail-drawer"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="env-preset-detail-drawer"]').attributes('data-scrim')).toBe('false')
     expect(wrapper.find('[data-test="env-preset-detail"]').text()).toContain('PyTorch CUDA')
     expect(wrapper.find('[data-test="env-preset-create"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('可删除')

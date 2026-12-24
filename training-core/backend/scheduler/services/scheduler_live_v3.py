@@ -169,6 +169,8 @@ def run_scheduler_tick_v3(
         repository,
         call_training_core=core_call,
     )
+    from .dispatch_reconcile import run_due_dispatch_reconciles
+    recovered = run_due_dispatch_reconciles(plugin,adapter,repository,now=current_time)
     gang = dispatch_waiting_gangs_v3(
         plugin,
         repository,
@@ -186,7 +188,7 @@ def run_scheduler_tick_v3(
         resolve_runner=adapter.resolve_runner,
         build_envelope=adapter.build_envelope,
         deliver_core=adapter.deliver_core,
-        deliver_runner=adapter.deliver_runner,
+        deliver_runner=adapter.deliver_runner, durable_dispatch=True,
     )
     preparation = result.preparation.counts
     delivery = result.delivery.counts
@@ -199,7 +201,7 @@ def run_scheduler_tick_v3(
         "no_runner": preparation.blocked_no_runner,
         "retryable": preparation.retryable,
         "preparation_failed": preparation.failed,
-        "dispatched": delivery.acknowledged + delivery.ack_replayed,
+        "dispatched": delivery.acknowledged + delivery.ack_replayed + recovered,
         "delivery": {
             "skipped": delivery.skipped,
             "build_failed": delivery.build_failed,

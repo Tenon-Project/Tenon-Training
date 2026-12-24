@@ -138,7 +138,7 @@ def _job_request(
     )
     if runner_kind != "docker":
         raise ValueError("分布式任务只支持 Docker Runner")
-    online_nodes, compute, scope = adapter._placement(payload, constrained)
+    online_nodes, compute, scope = adapter._placement(payload, constrained, env_spec=env)
     request = GangDispatchRequest(
         entry_id=candidate.id,
         job_id=candidate.job_id,

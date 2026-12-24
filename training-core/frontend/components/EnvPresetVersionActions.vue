@@ -3,6 +3,7 @@ import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 defineProps<{
   canWrite: boolean
   canDelete: boolean
+  deleteHint?: string
   canBuild: boolean
   buildDisabled: boolean
   busy: boolean
@@ -15,7 +16,7 @@ const { t } = useTrainingI18n()
 <template>
   <div v-if="canWrite || canDelete || canViewLog" class="sm-row-actions" @click.stop>
     <v-btn v-if="canDelete" icon="mdi-delete-outline" size="small" variant="text" color="error" :disabled="busy"
-      :aria-label="t('training_core.envPresetVersions.actions.delete', '删除版本')" :title="t('training_core.envPresetVersions.actions.delete', '删除版本')" @click="emit('delete')" />
+      :aria-label="t('training_core.envPresetVersions.actions.delete', '删除版本')" :title="deleteHint || t('training_core.envPresetVersions.actions.delete', '删除版本')" @click="emit('delete')" />
     <v-menu v-if="canWrite || canViewLog" location="bottom end">
       <template #activator="{ props: menuProps }">
         <v-btn v-bind="menuProps" icon="mdi-dots-vertical" size="small" variant="text" :disabled="busy"

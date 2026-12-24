@@ -274,7 +274,7 @@ def api_storage_publish(payload: object) -> dict[str, object]:
             "generation", "logical_bytes", "physical_bytes", "inodes",
             "accounting_complete", "measured_at", "idempotency_key",
         }),
-        optional=frozenset({"allocation_id", "delegated_by_user_id"}),
+        optional=frozenset({"allocation_id", "delegated_by_user_id", "deletion_receipt"}),
     )
     caller = _caller(operation="publish", allow_unreserved=True)
     identity = _identity(values, caller=caller)
@@ -302,11 +302,35 @@ def api_storage_publish(payload: object) -> dict[str, object]:
         allocation_id=allocation_id,
         physical_scope="project",
     )
-    result = _repository().publish(
-        identity,
-        measurement,
-        idempotency_key=_idempotency(values["idempotency_key"], caller=caller, operation="publish"),
-    )
+    if "deletion_receipt" in values:
+        proof = values["deletion_receipt"]
+        if (caller != "training-workspace" or actor_user_id is not None or allocation_id is None
+                or not isinstance(proof, dict) or set(proof) != {"operation_id", "reservation_id", "volume_ref"}
+                or not isinstance(proof.get("volume_ref"), str)
+                or proof["volume_ref"] != f"workspace-volume://{identity.workspace_id}"
+                or measurement.logical_bytes != 0 or measurement.physical_bytes != 0 or measurement.inodes != 0
+                or measurement.accounting_complete is not True):
+            raise IDORError("workspace destruction receipt is invalid")
+        reservation_id = _canonical_uuid(proof["reservation_id"], field="reservation_id")
+        operation_id = _canonical_uuid(proof["operation_id"], field="operation_id")
+        if values["idempotency_key"] != f"workspace-storage-destroyed:{operation_id}":
+            raise IDORError("workspace destruction idempotency differs")
+        expected = {"workspace_id": identity.workspace_id, "project_id": identity.project_id,
+                    "user_id": identity.user_id, "operation_id": operation_id,
+                    "reservation_id": reservation_id, "allocation_id": allocation_id,
+                    "volume_ref": proof["volume_ref"], "generation": measurement.generation,
+                    "measured_at": values["measured_at"]}
+        receipt = _require_plugin().call_plugin_api("training-workspace", "workspace.storage.deletion_receipt", expected)
+        if receipt != {**expected, "confirmed": True}:
+            raise IDORError("workspace destruction receipt was not confirmed")
+        result = _repository().publish_workspace_destroyed(identity, measurement,
+            reservation_id=reservation_id, allocation_id=allocation_id,
+            idempotency_key=_idempotency(values["idempotency_key"], caller=caller, operation="publish"))
+    else:
+        result = _repository().publish(
+            identity, measurement,
+            idempotency_key=_idempotency(values["idempotency_key"], caller=caller, operation="publish"),
+        )
     return _json_value(result)
 
 

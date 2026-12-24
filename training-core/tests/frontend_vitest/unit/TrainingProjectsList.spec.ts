@@ -12,6 +12,11 @@ const stubs = {
     template: '<button type="button" :disabled="disabled || loading" @click="$emit(\'click\')"><slot /></button>',
   },
   VCard: { template: '<section><slot /></section>' },
+  VCardTitle: { template: '<header><slot /></header>' },
+  VCardText: { template: '<section><slot /></section>' },
+  VCardActions: { template: '<footer><slot /></footer>' },
+  VAlert: { template: '<aside><slot /></aside>' },
+  VDialog: { props: ['modelValue'], template: '<div v-if="modelValue"><slot /></div>' },
   VChip: { template: '<span><slot /></span>' },
   VContainer: { template: '<main><slot /></main>' },
   VDataTable: { props: ['items'], template: '<table><tbody><tr v-for="item in items" :key="item.id"><slot name="item.status" :item="item"/><slot name="item.actions" :item="item"/></tr></tbody></table>' },
@@ -21,13 +26,13 @@ const stubs = {
   VSelect: { template: '<select><slot /></select>' },
   VTable: { template: '<table><slot /></table>' },
   VTextField: { template: '<input />' },
-  TrainingProjectDeleteDialog: defineComponent({ name: 'TrainingProjectDeleteDialog', props: ['modelValue', 'projectName'], emits: ['confirm'], template: '<div />' }),
+  TrainingProjectDeleteDialog: defineComponent({ name: 'TrainingProjectDeleteDialog', props: ['modelValue', 'projectName', 'result'], emits: ['confirm', 'update:modelValue'], template: '<div />' }),
   TrainingProjectFormDialog: defineComponent({ name: 'TrainingProjectFormDialog', props: ['modelValue', 'form', 'submitting'], emits: ['update:form', 'submit'], template: '<div />' }),
   UserIdentity: defineComponent({ template: '<span />' }),
 }
 
 async function mountProjects(get: ReturnType<typeof vi.fn>, post = vi.fn(), canWrite: boolean | (() => boolean) = false,
-  notify = vi.fn()) {
+  notify = vi.fn(), confirmPendingApproval = vi.fn()) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/plugins/training-core/projects', component: TrainingProjectsList }],
@@ -50,6 +55,7 @@ async function mountProjects(get: ReturnType<typeof vi.fn>, post = vi.fn(), canW
         },
         pluginFrontendHost: {
           notify,
+          confirmPendingApproval,
           hasPermission: vi.fn(() => typeof canWrite === 'function' ? canWrite() : canWrite),
         },
       },
@@ -102,7 +108,7 @@ describe('TrainingProjectsList', () => {
       await flushPromises(); form.vm.$emit('submit')
     } else {
       wrapper.findComponent(ProjectRowActions).vm.$emit('delete'); await flushPromises()
-      wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm')
+      wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm', { preview_token: 'preview-token' })
     }
     expect(post).toHaveBeenCalledTimes(1)
     wrapper.unmount(); reject(new Error('迟到错误')); await flushPromises()
@@ -118,7 +124,7 @@ describe('TrainingProjectsList', () => {
     await flushPromises()
     wrapper.findComponent(ProjectRowActions).vm.$emit('delete'); await flushPromises()
     if (phase === 'before') allowed = false
-    wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm')
+    wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm', { preview_token: 'preview-token' })
     if (phase === 'pending') {
       expect(post).toHaveBeenCalledTimes(1)
       allowed = false; reject(new Error('过期删除错误'))
@@ -170,7 +176,7 @@ describe('TrainingProjectsList', () => {
     } else {
       wrapper.findComponent(ProjectRowActions).vm.$emit('delete')
       await flushPromises()
-      wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm')
+      wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm', { preview_token: 'preview-token' })
     }
     expect(post).toHaveBeenCalledTimes(1)
     wrapper.unmount()
@@ -255,7 +261,7 @@ describe('TrainingProjectsList', () => {
     rows = state === 'removed' ? [] : [{ ...item, can_manage_project: false }]
     await wrapper.get('.training-projects__toolbar-action').trigger('click')
     await flushPromises()
-    wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm')
+    wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' }).vm.$emit('confirm', { preview_token: 'preview-token' })
     await flushPromises()
     expect(post).not.toHaveBeenCalled()
     wrapper.unmount()
@@ -265,19 +271,80 @@ describe('TrainingProjectsList', () => {
     let resolve!: (value: unknown) => void
     const pending = new Promise<unknown>(yes => { resolve = yes })
     const post = vi.fn().mockReturnValue(pending)
-    const wrapper = await mountProjects(vi.fn().mockResolvedValue({ status: 1, data: { currentPage: 1, pageSize: 200, maxPage: 1, total: 1, list: [{
+    const confirmPendingApproval = vi.fn().mockResolvedValue('succeeded')
+    const get = vi.fn().mockResolvedValue({ status: 1, data: { currentPage: 1, pageSize: 200, maxPage: 1, total: 1, list: [{
       id: 'a932d74e-9376-4aba-8e59-7d6eccf14f89', name: '项目', can_manage_project: true,
-    }] } }), post, true)
+    }] } })
+    const wrapper = await mountProjects(get, post, true, vi.fn(), confirmPendingApproval)
     await flushPromises()
     wrapper.findComponent(ProjectRowActions).vm.$emit('delete')
     await flushPromises()
     const dialog = wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' })
-    dialog.vm.$emit('confirm')
-    dialog.vm.$emit('confirm')
+    dialog.vm.$emit('confirm', { preview_token: 'preview-token' })
+    dialog.vm.$emit('confirm', { preview_token: 'preview-token' })
     expect(post).toHaveBeenCalledTimes(1)
-    expect(post.mock.calls[0][1]).toEqual({ approval_token: '' })
-    resolve({ status: 1, data: { deleted: false } })
+    expect(post.mock.calls[0][1]).toEqual({preview_token:'preview-token'})
+    resolve({ status: 1, data: { deleted: false, state: 'pending_approval', approval_id: 'approval-1' } })
     await flushPromises()
+    expect(confirmPendingApproval).toHaveBeenCalledWith('approval-1', expect.any(Function))
+    expect(dialog.props('modelValue')).toBe(false)
+    expect(get).toHaveBeenCalledTimes(3)
+    expect(post).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+
+  it('closes on trusted reclamation before host approval settles, then refreshes durable list status', async () => {
+    let hostResolve!: (value: string) => void
+    const confirm = vi.fn(() => new Promise<string>(resolve => { hostResolve = resolve }))
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { deleted: false, state: 'pending_approval', approval_id: 'approval-1' } })
+    const project = { id: 'owned', name: '项目', can_manage_project: true }
+    let complete = false
+    const get = vi.fn(async (path: string) => {
+      if (path.includes('delete-status')) return { status: 1, data: { deleted: false, state: 'reclaiming' } }
+      return { status: 1, data: { currentPage: 1, maxPage: complete ? 0 : 1, list: complete ? [] : [{...project, deletion_state: post.mock.calls.length ? 'reclaiming' : null}] } }
+    })
+    const wrapper = await mountProjects(get, post, true, vi.fn(), confirm)
+    await flushPromises()
+    wrapper.findComponent(ProjectRowActions).vm.$emit('delete')
+    const dialog = wrapper.findComponent({ name: 'TrainingProjectDeleteDialog' })
+    await flushPromises()
+    dialog.vm.$emit('confirm', {preview_token:'preview-token'})
+    await flushPromises()
+    expect(dialog.props('modelValue')).toBe(false)
+    expect(wrapper.text()).toContain('正在回收项目资源')
+    complete = true
+    await new Promise(resolve => setTimeout(resolve, 3200))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('正在回收项目资源')
+    expect(post).toHaveBeenCalledTimes(1)
+    hostResolve('succeeded')
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('restores persisted project progress and only replaces the affected project delete action', async () => {
+    const progress = { phase: 'repositories', workspaces: {total:2,completed:2}, recovery_points: {total:2,completed:1}, repositories: {total:2,completed:0} }
+    const rows = [{id:'active',name:'回收中项目',can_manage_project:true,deletion_state:'reclaiming',deletion_progress:progress},{id:'idle',name:'正常项目',can_manage_project:true}]
+    const get = vi.fn(async () => ({list:rows,currentPage:1,maxPage:1}))
+    const post = vi.fn().mockResolvedValue({state:'pending_approval'})
+    const wrapper = await mountProjects(get,post,true)
+    await flushPromises()
+    const active = wrapper.findAllComponents(ProjectRowActions).find(row => row.props('projectId') === 'active')!
+    const idle = wrapper.findAllComponents(ProjectRowActions).find(row => row.props('projectId') === 'idle')!
+    expect(active.props('deletionActive')).toBe(true)
+    expect(active.find('[data-test="training-project-progress-active"]').exists()).toBe(true)
+    expect(active.find('[data-test="training-project-delete-active"]').exists()).toBe(false)
+    expect(idle.find('[data-test="training-project-delete-idle"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('3/6 项')
+    await active.get('[data-test="training-project-progress-active"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="project-deletion-progress-dialog"]').text()).toContain('回收中项目')
+    expect(wrapper.get('[data-test="project-deletion-progress-dialog"]').text()).toContain('3/6 项')
+    await idle.get('[data-test="training-project-delete-idle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent({name:'TrainingProjectDeleteDialog'}).props('projectName')).toBe('正常项目')
+    expect(post).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

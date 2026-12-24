@@ -63,10 +63,16 @@ def test_delete_project_approved_cascades_and_deletes():
 def test_delete_project_denied_reports_approval_rejection():
     project = F.make_project(owner_user_id=903)
     from backend.services.project import delete_project
-    from backend.exceptions import ApprovalRejected
     with _stub_gate(_decision('denied', reason='not allowed')):
-        with pytest.raises(ApprovalRejected):
-            delete_project(F.actor(903), str(project.id))
+        result = delete_project(F.actor(903), str(project.id))
+    assert result['state'] == 'denied'
+    assert result['approval_id'] == 'APP-1'
+    assert result['reason'] == 'not allowed'
+    assert result['deleted'] is False
+    with _stub_gate(_decision('pending', approval_id='APP-2')):
+        retried = delete_project(F.actor(903), str(project.id), approval_token='retry-delete:APP-1')
+    assert retried['state'] == 'pending_approval'
+    assert retried['approval_id'] == 'APP-2'
     Project = F.get_model('Project')
     assert Project.objects.filter(id=project.id).exists()
 

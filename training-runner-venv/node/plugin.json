@@ -1,7 +1,7 @@
 {
   "id": "training-runner-venv",
   "name": "Training Runner Venv Node Runtime",
-  "version": "0.1.13",
+  "version": "0.1.20",
   "description": "由 Panel 插件打包下发的 Venv Runner 节点运行时。",
   "permissions": [
     "node.action",
@@ -9,26 +9,58 @@
     "runtime.workspace",
     "runtime.process",
     "runtime.artifact.download",
+    "runtime.artifact.guarded_input",
     "runtime.artifact.upload",
     "runtime.user.managed"
   ],
   "runtime_capabilities": [
     "workspace",
     "artifact.download",
+    "artifact.guarded_input.stage",
     "artifact.upload",
     "archive.extract",
     "process.exec",
     "process.managed",
     "process.isolation",
-    "user.managed"
+    "user.managed",
+    "cache.managed",
+    "package.python.offline",
+    "process.reliable_output"
   ],
   "node_actions": [
+    {
+      "name": "stage_input_begin",
+      "handler": "handle_stage_input_begin",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "stage_input_chunk",
+      "handler": "handle_stage_input_chunk",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "stage_input_finish",
+      "handler": "handle_stage_input_finish",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 120
+    },
     {
       "name": "prepare",
       "handler": "handle_prepare",
       "direction": "panel_to_node",
       "critical": true,
-      "protocol_version": 8,
+      "protocol_version": 11,
       "channel": "command",
       "timeout_seconds": 3600
     },
@@ -37,7 +69,7 @@
       "handler": "handle_launch",
       "direction": "panel_to_node",
       "critical": true,
-      "protocol_version": 12,
+      "protocol_version": 15,
       "channel": "command",
       "timeout_seconds": 600
     },
@@ -54,7 +86,7 @@
       "handler": "handle_probe",
       "direction": "panel_to_node",
       "critical": true,
-      "protocol_version": 6,
+      "protocol_version": 8,
       "channel": "command"
     },
     {
@@ -62,13 +94,31 @@
       "handler": "handle_cleanup",
       "direction": "panel_to_node",
       "critical": true,
-      "protocol_version": 6,
+      "protocol_version": 8,
       "channel": "command",
       "timeout_seconds": 600
     },
     {
+      "name": "cancel_prepare",
+      "handler": "handle_cancel_prepare",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 60
+    },
+    {
       "name": "collect",
       "handler": "handle_collect",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 2,
+      "channel": "command",
+      "timeout_seconds": 600
+    },
+    {
+      "name": "collect_manifest",
+      "handler": "handle_collect_manifest",
       "direction": "panel_to_node",
       "critical": true,
       "protocol_version": 1,
@@ -76,18 +126,43 @@
       "timeout_seconds": 600
     },
     {
+      "name": "collect_chunk",
+      "handler": "handle_collect_chunk",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 1,
+      "channel": "command",
+      "timeout_seconds": 30
+    },
+    {
       "name": "state_changed",
       "direction": "node_to_panel",
       "critical": true,
-      "protocol_version": 7,
+      "protocol_version": 9,
       "channel": "command"
     },
     {
       "name": "output",
       "direction": "node_to_panel",
       "critical": true,
-      "protocol_version": 6,
+      "protocol_version": 8,
       "channel": "command"
+    },
+    {
+      "name": "output_frame",
+      "direction": "node_to_panel",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command"
+    },
+    {
+      "name": "output_ack",
+      "handler": "handle_output_ack",
+      "direction": "panel_to_node",
+      "critical": true,
+      "protocol_version": 8,
+      "channel": "command",
+      "timeout_seconds": 30
     }
   ],
   "boundary_tokens": [

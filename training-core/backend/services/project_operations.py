@@ -460,9 +460,13 @@ def project_access_summary(actor: ActorContext, project_id: str) -> dict[str, ob
     if project is None:
         raise NotFound('项目不存在')
     role = _member_role(repository, project, actor)
+    from .project_deletion_saga import project_projections
+    from .. import _get_plugin
+    deletion = project_projections(_get_plugin().ctx.data, actor, (project_id,))
     return {
         'current_user_role': role,
         'can_manage_project': role in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN},
+        **deletion.get(project_id, {}),
     }
 
 
@@ -572,6 +576,9 @@ def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, obj
     repository = repo()
     project_ids = tuple(str(dto.id) for dto in dtos)
     stats = repository.project_list_stats(project_ids)
+    from .project_deletion_saga import project_projections
+    from .. import _get_plugin
+    deletion = project_projections(_get_plugin().ctx.data, actor, project_ids)
     membership_project_ids = tuple(
         str(dto.id) for dto in dtos if dto.owner_user_id != actor.user_id
     )
@@ -630,6 +637,7 @@ def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, obj
             },
             'current_user_role': role,
             'can_manage_project': role in {'superuser', ProjectRole.OWNER, ProjectRole.ADMIN},
+            **deletion.get(project_id, {}),
         }
     return result
 
@@ -649,8 +657,19 @@ def get_project_for_user(actor: ActorContext, project_id: str):
     return project.to_dto()
 
 
+def project_delete_preview(actor: ActorContext, project_id: str) -> dict:
+    facade._require_actor(actor)
+    repository = repo()
+    project = repository.project(project_id)
+    if project is None:
+        raise NotFound('项目不存在')
+    _require_admin(repository, project, actor)
+    from .project_delete_preview import preview
+    return preview(actor, project, repository)
+
+
 def delete_project(
-    actor: ActorContext, project_id: str, *, approval_token: str = '',
+    actor: ActorContext, project_id: str, *, approval_token: str = '', preview_token: str | None = None,
 ) -> dict:
     facade._require_actor(actor)
     repository = repo()
@@ -658,18 +677,84 @@ def delete_project(
     if project is None:
         raise NotFound('项目不存在')
     _require_admin(repository, project, actor)
+    from .project_deletion_saga import (OPERATION, REPOSITORY_OPERATION, RESUME_OPERATION, PARTIAL, active_intent,
+                                        inspect_workspace_scope, inspect_repository_scope)
+    from .. import _get_plugin
+    existing = active_intent(_get_plugin().ctx.data, project.id)
+    supersedes = ''
+    if existing is not None:
+        if existing.fields["actor_user_id"] != actor.user_id:
+            raise Conflict("该项目已有管理员发起的删除操作，须由原请求者继续")
+        previous = str(existing.fields["approval_id"])
+        if existing.fields["state"] in PARTIAL:
+            retry = approval_token.removeprefix('retry-delete:') if approval_token.startswith('retry-delete:') else ''
+            explicit_retry = retry == previous
+            if retry and not explicit_retry:
+                # A subsequent resume can itself be denied or expire; verify
+                # its exact original requester/project/previous failed scope
+                # before allowing a fresh reapproval rather than looping.
+                try:
+                    if str(uuid.UUID(retry)) == retry:
+                        from .approval_gate import get_decision
+                        raw = get_decision(retry).raw
+                        explicit_retry = (raw is not None and raw.operation == RESUME_OPERATION
+                            and raw.requester_user_id == actor.user_id and raw.resource_id == project.id
+                            and raw.pending_context.get('supersedes_approval_id') == previous
+                            and raw.source_status in {'failed', 'errored', 'rejected', 'denied',
+                                                      'expired', 'cancelled', 'invalidated', 'withdrawn'})
+                except ValueError:
+                    pass
+            if existing.fields["state"] == "partial_reported" and explicit_retry:
+                supersedes = previous
+            else:
+                return {'deleted': False, 'state': 'failed', 'approval_id': previous,
+                        'reason': existing.fields["reason"] or '部分资源已回收，请重新审批后继续删除'}
+        else:
+            return {'deleted': False, 'state': 'reclaiming', 'approval_id': previous}
+    asset_digest = ''
+    preview_counts = {}
+    preview_quota_bytes = ''
+    if preview_token is not None:
+        from .project_delete_preview import resolve_preview
+        scope, repository_scope, asset_digest, preview_counts, preview_quota_bytes = resolve_preview(actor, project, repository, preview_token, supersedes)
+    else:
+        scope = inspect_workspace_scope(project.id)
+        repository_scope = inspect_repository_scope(project.id)
+        repository.assert_project_delete_ready(project.id, approved_workspace_scope=scope)
+    operation = RESUME_OPERATION if supersedes else REPOSITORY_OPERATION if repository_scope else OPERATION if scope else 'training.delete.project_assets'
+    context = {
+        'project_id': str(project_id), 'project_name': project.name,
+        'resource_name': project.name, 'actor_is_superuser': actor.is_superuser,
+    }
+    reason = f'删除训练项目 {project.name} 及其运行记录、模型、报告和流水线'
+    scope_token = ''
+    if asset_digest:
+        context['preview_asset_digest'] = asset_digest
+        context['preview_project_version'] = project.version
+        context['preview_counts'] = preview_counts
+        context['preview_quota_bytes'] = preview_quota_bytes
+    if scope or repository_scope or supersedes or asset_digest:
+        import json
+        import hashlib
+        if scope or repository_scope or supersedes:
+            context['workspace_scope'] = list(scope)
+        if scope:
+            reason += f'，回收 {len(scope)} 个已停止工作区及其恢复点、持久文件、未提交或可恢复的未保存内容（不可恢复）'
+        if repository_scope or supersedes:
+            context['repository_scope'] = list(repository_scope)
+        if supersedes:
+            context['supersedes_approval_id'] = supersedes
+            reason += '（继续完成先前部分回收的项目删除）'
+        if repository_scope:
+            reason += f'，永久删除 {len(repository_scope)} 个项目专属托管 Gitea 仓库（含全部分支、标签和历史，外部及共享仓库保留）'
+        scope_token = ':' + hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     from .approval_gate import STATUS_PENDING, request_approval
     decision = request_approval(
-        operation='training.delete.project', resource_id=str(project_id),
-        requester_user_id=actor.user_id, reason=f'删除训练项目 {project.name}',
+        operation=operation, resource_id=str(project_id),
+        requester_user_id=actor.user_id, reason=reason,
         urgency='high',
-        idempotency_token=approval_token or f'delete-project:{project_id}',
-        pending_context={
-            'project_id': str(project_id),
-            'project_name': project.name,
-            'resource_name': project.name,
-            'actor_is_superuser': actor.is_superuser,
-        },
+        idempotency_token=f'delete-project-assets:{project_id}:{uuid.uuid5(uuid.NAMESPACE_URL, approval_token + scope_token)}',
+        pending_context=context,
     )
     if decision.unavailable:
         return {
@@ -677,20 +762,30 @@ def delete_project(
             'approval_id': decision.approval_id, 'reason': decision.reason,
         }
     if decision.denied:
-        raise ApprovalRejected(decision.reason or '删除请求被审批拒绝')
+        return {'deleted': False, 'state': 'denied', 'approval_id': decision.approval_id,
+                'reason': decision.reason or '删除请求被审批拒绝'}
     if decision.status == STATUS_PENDING:
+        if asset_digest and decision.approval_id:
+            from .project_deletion_saga import record_review_intent
+            record_review_intent(decision.approval_id, project.id, actor.user_id, scope, repository_scope,
+                                 supersedes, asset_digest, project.version)
         return {
             'deleted': False, 'state': 'pending_approval',
-            'approval_id': decision.approval_id,
+            'approval_id': decision.approval_id, 'workspace_reclamation': bool(scope or repository_scope or supersedes or asset_digest),
         }
     if not decision.approved:
         return {
             'deleted': False, 'state': decision.status,
             'approval_id': decision.approval_id,
         }
+    if scope or repository_scope or supersedes or asset_digest:
+        # Approval dispatch owns the durable intent. The interactive endpoint
+        # never advances an approved workspace scope itself.
+        return {'deleted': False, 'state': 'reclaiming', 'approval_id': decision.approval_id}
     try:
         repository.delete_project_tree(
             project, approval_id=decision.approval_id, actor_user_id=actor.user_id,
+            include_assets=True,
         )
     except ActiveProjectJobs as exc:
         raise Conflict('项目下仍有未结束任务，无法删除') from exc

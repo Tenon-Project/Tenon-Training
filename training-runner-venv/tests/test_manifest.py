@@ -216,19 +216,33 @@ def test_node_actions_are_plugin_owned_and_directional(manifest):
     actions = {item["name"]: item for item in manifest.get("node_actions", [])}
     assert set(actions) == {
         "prepare",
+        "stage_input_begin",
+        "stage_input_chunk",
+        "stage_input_finish",
+        "cancel_prepare",
         "launch",
         "signal",
         "probe",
         "cleanup",
         "collect",
+        "collect_manifest",
+        "collect_chunk",
+        "output_frame",
+        "output_ack",
         "state_changed",
         "output",
     }
-    for name in ("prepare", "launch", "signal", "probe", "cleanup", "collect"):
+    for name in ("prepare", "stage_input_begin", "stage_input_chunk", "stage_input_finish", "cancel_prepare", "launch", "signal", "probe", "cleanup", "collect", "collect_manifest", "collect_chunk","output_ack"):
         assert actions[name]["direction"] == "panel_to_node"
         assert not actions[name].get("handler")
         assert actions[name]["needs_signature"] is True
-    for name in ("state_changed", "output"):
+    assert actions["prepare"]["protocol_version"] == 11
+    for phase in ("begin", "chunk", "finish"):
+        assert actions[f"stage_input_{phase}"]["guarded_input"] == {
+            "phase": phase, "source_plugin": "training-core", "descriptor_api": "training.artifacts.inputs",
+            "chunk_api": "training.artifacts.read_chunk",
+        }
+    for name in ("state_changed", "output", "output_frame"):
         assert actions[name]["direction"] == "node_to_panel"
         assert callable(actions[name]["handler"])
         assert actions[name]["needs_signature"] is True
@@ -250,6 +264,7 @@ def test_node_action_timeouts_cover_long_prepare(manifest):
     node_invoke_deadline = 3600.0
     expected = {
         "prepare": 2500,
+        "cancel_prepare": 60,
         "launch": 600,
         "signal": 30,
         "probe": 30,
@@ -274,18 +289,23 @@ def test_manifest_owns_panel_delivered_node_bundle(raw_manifest):
         "runtime.workspace",
         "runtime.process",
         "runtime.artifact.download",
+        "runtime.artifact.guarded_input",
         "runtime.artifact.upload",
         "runtime.user.managed",
     }
     assert set(raw_manifest["node_bundle"]["runtime_capabilities"]) == {
         "workspace",
         "artifact.download",
+        "artifact.guarded_input.stage",
         "artifact.upload",
         "archive.extract",
         "process.exec",
         "process.managed",
         "process.isolation",
         "user.managed",
+        "cache.managed",
+        "package.python.offline",
+        "process.reliable_output",
     }
     node_root = os.path.join(PLUGIN_DIR, "node")
     assert os.path.isfile(os.path.join(node_root, "plugin.json"))

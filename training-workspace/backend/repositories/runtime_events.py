@@ -392,6 +392,50 @@ class WorkspaceRuntimeEventRepository:
                 },
             }
 
+    def native_stop_context(self, *, event: Mapping[str, object]) -> dict[str, object]:
+        """Resolve only this authenticated runtime's own private workspace."""
+        workspace_id = str(event['workspace_id'])
+        with self.__data.transaction() as transaction:
+            workspace = transaction.repository('Workspace').get(key=RecordKey(workspace_id))
+            binding = _one(transaction.repository('WorkspaceRuntimeBinding'), DataFilter('workspace_id', 'eq', workspace_id))
+            if workspace is None or workspace.fields.get('deleted_at') is not None:
+                raise LookupError('workspace is unavailable')
+            fields = workspace.fields
+            owner = fields.get('owner_user_id')
+            if (type(owner) is not int or owner < 1 or fields.get('resource_class') != 'private-editor-default'
+                    or not (fields.get('name') == f'private-editor-{owner}' or str(fields.get('name')).startswith(f'private-editor-{owner}-'))
+                    or fields.get('state') not in {'running', 'idle', 'stopping', 'failed'}):
+                raise LookupError('private workspace is unavailable')
+            _runtime_identity(binding, event)
+            project_id = fields.get('project_id')
+            if type(project_id) is not str or not project_id:
+                raise ValueError('private workspace project is invalid')
+            return {'workspace_id': workspace_id, 'project_id': project_id, 'owner_user_id': owner,
+                    'version': _version(workspace, 'workspace'), **{key: fields.get(key) for key in (
+                        'name', 'state', 'desired_state', 'dirty_state', 'unsaved_file_count', 'git_change_count',
+                        'active_terminal_count', 'active_task_count', 'debug_active', 'runtime_status_at')}}
+
+    def native_stop_status(self, *, event: Mapping[str, object], context: Mapping[str, object], operation_id: str) -> dict[str, object]:
+        from .lifecycle import _stop_hash
+        row = self.__data.repository('WorkspaceOperation').get(key=RecordKey(operation_id))
+        if row is None:
+            raise LookupError('stop operation unavailable')
+        fields = row.fields
+        request = fields.get('request_json')
+        authority = _stop_hash([event['lease_id'], event['fencing_epoch'], event['placement_version']])
+        if (fields.get('kind') != 'stop' or fields.get('workspace_id') != context['workspace_id']
+                or fields.get('actor_user_id') != context['owner_user_id'] or not isinstance(request, Mapping)
+                or request.get('stop_intent_channel') != 'runtime' or request.get('stop_intent_authority_hash') != authority):
+            raise LookupError('stop operation unavailable')
+        state = fields.get('state')
+        if state not in {'pending', 'running', 'succeeded', 'failed', 'cancelled'}:
+            raise ValueError('stop operation state invalid')
+        result = {'state': state}
+        if state in {'failed', 'cancelled'}:
+            result['error_code'] = ('runtime_stop_save_blocked' if fields.get('error_code') == 'runtime_stop_save_blocked'
+                                    else 'workspace_stop_failed')
+        return result
+
     def record_activity(
         self,
         *,

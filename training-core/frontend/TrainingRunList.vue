@@ -87,7 +87,7 @@
       <v-progress-linear indeterminate color="primary" class="mb-4" />
       <span class="text-body-2 text-medium-emphasis">{{ t('training_core.common.loading', '加载中...') }}</span>
     </div>
-    <div v-else-if="!serverTotal" class="training-run-list__empty">
+    <div v-else-if="!serverTotal" class="training-run-list__empty sm-list-table--page">
       <v-icon icon="mdi-chart-timeline-variant-shimmer" size="48" color="primary" />
       <h2 class="text-subtitle-1 mt-3 mb-1">{{ hasActiveFilters ? t('training_core.runList.emptyFiltered', '没有符合当前筛选条件的记录') : t('training_core.runList.empty', '暂无实验记录') }}</h2>
       <p class="text-body-2 text-medium-emphasis mb-0">
@@ -95,7 +95,7 @@
       </p>
     </div>
     <div v-else class="training-run-list__workspace">
-      <section class="training-run-list__runs-card" :aria-label="t('training_core.runList.aria.list', '实验记录列表')">
+      <section class="training-run-list__runs-card sm-list-table--page-frame" :aria-label="t('training_core.runList.aria.list', '实验记录列表')">
         <div class="training-run-list__runs-card-header">
           <strong>{{ t('training_core.runList.listCount', '共 {count} 条记录', { count: serverTotal }) }}</strong>
           <div class="training-run-list__list-actions">
@@ -103,7 +103,7 @@
           </div>
         </div>
 
-        <div class="training-run-list__table-wrap" tabindex="0" :aria-label="t('training_core.runList.aria.list')">
+        <div class="training-run-list__table-wrap sm-page-table__body" tabindex="0" :aria-label="t('training_core.runList.aria.list')">
           <table class="training-run-list__table sm-list-table">
             <thead>
               <tr>
@@ -181,7 +181,7 @@
           </table>
         </div>
 
-        <div class="training-run-list__mobile-list">
+        <div class="training-run-list__mobile-list sm-page-table__body">
           <article v-for="item in pagedItems" :key="item.id" class="training-run-list__mobile-item" @click="openRunFromMobile(item)">
             <div class="training-run-list__mobile-top">
               <input

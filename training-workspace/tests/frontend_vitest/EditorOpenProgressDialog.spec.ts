@@ -7,6 +7,7 @@ const stubs = {
     emits: ['click'],
     template: '<button v-bind="$attrs" @click="$emit(\'click\')"><slot /></button>',
   },
+  VAlert: { template: '<div v-bind="$attrs"><slot /></div>' },
   VCard: { template: '<section><slot /></section>' },
   VCardActions: { template: '<footer><slot /></footer>' },
   VCardText: { template: '<div><slot /></div>' },
@@ -17,6 +18,19 @@ const stubs = {
 }
 
 describe('EditorOpenProgressDialog', () => {
+  it('renders an actionable quota link only when authorized and preserves alert semantics', async () => {
+    const wrapper = mount(EditorOpenProgressDialog, {
+      props: { modelValue: true, step: 1, showPrivacyHint: false, errorMessage: '存储额度不足', quotaSettings: true, canRetry: true },
+      global: { stubs },
+    })
+    expect(wrapper.get('[role="alert"]').text()).toContain('存储额度不足')
+    expect(wrapper.get('[href="/plugins/training-core/pools/users"]').attributes('rel')).toContain('noopener')
+    expect(wrapper.text()).toContain('重试')
+    await wrapper.setProps({ quotaSettings: false })
+    expect(wrapper.find('[href="/plugins/training-core/pools/users"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('shows the required stage labels, privacy hint, close action and cancel action', async () => {
     const wrapper = mount(EditorOpenProgressDialog, {
       props: { modelValue: true, step: 2, showPrivacyHint: true },

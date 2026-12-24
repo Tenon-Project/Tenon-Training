@@ -104,6 +104,21 @@ def write_resource_samples(payload: Mapping[str, object]) -> dict[str, object]:
         )
         return {'written': 0, 'skipped_reason': 'job_not_found'}
 
+    if not job.started_at or getattr(job, 'state', '') in {'queued', 'allocating', 'dispatching', 'pending_approval'} or ts_ms < int(job.started_at.timestamp() * 1000):
+        return {'written': 0, 'skipped_reason': 'not_started'}
+    if job.finished_at and ts_ms > int(job.finished_at.timestamp() * 1000):
+        return {'written': 0, 'skipped_reason': 'after_finish'}
+    if source != job.runner_kind:
+        return {'written': 0, 'skipped_reason': 'wrong_runner'}
+    if exec_handle_id != job.runner_exec_handle:
+        # Distributed Docker jobs bind several verified members beneath the root
+        # handle; ordinary retries/late heartbeats from old handles must never write.
+        if source != 'docker' or len(job.node_constraint_json.get('node_uuids', ())) < 2:
+            return {'written': 0, 'skipped_reason': 'stale_handle'}
+        from .gang_executions import _job_members
+        if not any(row.fields['handle'] == exec_handle_id for row in _job_members(plugin.ctx.data, job)):
+            return {'written': 0, 'skipped_reason': 'stale_handle'}
+
     metric_samples: list[TelemetryMetricSample] = []
     for offset, field in enumerate(_SAMPLE_FIELD_ORDER):
         if field not in samples:

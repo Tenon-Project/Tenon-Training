@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 from typing import Callable, Mapping
 
 from src.plugin_sdk.time import ensure_aware_datetime
-from src.plugin_sdk.errors import PluginError, PluginUnavailableError
+from src.plugin_sdk.errors import PluginError, PluginUnavailableError, PluginConflictError
 
 from ..repositories import WorkspaceLifecycleRepository
 from .storage_accounting import WorkspaceStorageAccountingService
+from ..exceptions import WorkspaceStorageQuotaExceeded, WorkspaceStopIntentStale, RUNTIME_START_FAILURE_CODES, runtime_start_failure
 
 
 class WorkspaceConflict(ValueError):
@@ -156,7 +157,9 @@ class WorkspaceLifecycleService:
             "operation_id": str(operation.get("id")),
             "workspace_id": str(workspace.get("id")),
             "kind": str(operation.get("kind")),
-            "workspace_version": workspace.get("version"),
+            "workspace_version": (operation['expected_workspace_version'] + 1
+                if operation.get('kind') == 'stop' and type(operation.get('expected_workspace_version')) is int
+                else workspace.get('version')),
         }
         self._dispatch_operation(payload)
 
@@ -224,6 +227,8 @@ class WorkspaceLifecycleService:
         if type(workspace) is not dict or type(operation) is not dict:
             raise WorkspaceConflict("lifecycle result is invalid")
         if operation.get("state") == "failed":
+            if operation.get("error_code") == "storage_quota_exceeded":
+                raise WorkspaceStorageQuotaExceeded(requested_bytes=int(payload["disk_bytes"]))
             raise WorkspaceConflict("workspace storage accounting previously failed")
         workspace_id = _uuid(workspace.get("id"), "workspace_id")
         actor = {
@@ -246,6 +251,7 @@ class WorkspaceLifecycleService:
                 logical_bytes=int(payload["disk_bytes"]),
                 inodes=int(payload["disk_inodes"]),
                 idempotency_key=ledger_idempotency_key,
+                new_allocation=True,
             )
             if (
                 local_reservation_id is not None
@@ -282,12 +288,13 @@ class WorkspaceLifecycleService:
                     )
                 )
         except Exception as error:
-            message = str(error).strip() or "workspace storage accounting failed"
+            quota_exceeded = isinstance(error, WorkspaceStorageQuotaExceeded)
+            message = error.message if quota_exceeded else "workspace storage accounting failed"
             try:
                 self.fail_operation(
                     operation_id=str(operation["id"]),
                     workspace_id=workspace_id,
-                    error_code="storage_accounting_failed",
+                    error_code="storage_quota_exceeded" if quota_exceeded else "storage_accounting_failed",
                     error_message=message[:500],
                     storage_reservation_id=(
                         reservation.reservation_id
@@ -323,6 +330,7 @@ class WorkspaceLifecycleService:
         storage_recovery: bool = False,
         storage_quota_metric: str = "logical_bytes",
         storage_backend_verified_at: int | None = None,
+        stop_intent: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         workspace_id = _uuid(workspace_id, "workspace_id")
         project_id = _uuid(project_id, "project_id")
@@ -351,7 +359,10 @@ class WorkspaceLifecycleService:
             operation_id=operation_id,
             idempotency_key=idempotency_key,
         )
-        result = self._translate(lambda: self._repository.request_operation(
+        if stop_intent is not None and (kind != 'stop' or system_reason):
+            raise WorkspaceStopIntentStale()
+        def request_once():
+            return self._repository.request_operation(
             kind=kind,
             target_state=target_state,
             desired_state=desired_state,
@@ -371,7 +382,19 @@ class WorkspaceLifecycleService:
             storage_recovery=storage_recovery,
             storage_quota_metric=storage_quota_metric,
             storage_backend_verified_at=storage_backend_verified_at,
-        ))
+            **({'stop_intent': stop_intent} if stop_intent is not None else {}),
+            )
+        def request_with_fence():
+            for attempt in range(3):
+                try:
+                    return request_once()
+                except PluginConflictError:
+                    if stop_intent is None:
+                        raise
+                    if attempt == 2:
+                        raise WorkspaceStopIntentStale() from None
+            raise AssertionError('stop confirmation retry exhausted')
+        result = self._translate(request_with_fence)
         self._dispatch(result)
         return result
 
@@ -474,6 +497,16 @@ class WorkspaceLifecycleService:
     def complete_delete(self, **kwargs) -> dict[str, object]:
         return self._complete_operation(kind="delete", **kwargs)
 
+    def reject_save_blocked_stop(
+        self, *, operation_id: str, workspace_id: str, checkpoint: Mapping[str, object]
+    ) -> dict[str, object]:
+        operation_id = _uuid(operation_id, "operation_id")
+        workspace_id = _uuid(workspace_id, "workspace_id")
+        return self._translate(lambda: self._repository.reject_save_blocked_stop(
+            operation_id=operation_id, workspace_id=workspace_id,
+            checkpoint=checkpoint, now=self._now(),
+        ))
+
     def fail_operation(
         self,
         *,
@@ -482,6 +515,7 @@ class WorkspaceLifecycleService:
         error_code: str,
         error_message: str,
         storage_reservation_id: object = None,
+        error_details: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         operation_id = _uuid(operation_id, "operation_id")
         workspace_id = _uuid(workspace_id, "workspace_id")
@@ -489,6 +523,13 @@ class WorkspaceLifecycleService:
             raise WorkspaceConflict("error_code is invalid")
         if type(error_message) is not str or not 1 <= len(error_message) <= 500:
             raise WorkspaceConflict("error_message is invalid")
+        if error_details is not None:
+            try:
+                error_details = runtime_start_failure({'code': error_code, 'details': dict(error_details)})['details']
+            except (TypeError, ValueError) as error:
+                raise WorkspaceConflict('runtime start failure details are invalid') from error
+        elif error_code in RUNTIME_START_FAILURE_CODES:
+            error_details = {}
         if storage_reservation_id is not None:
             storage_reservation_id = _uuid(
                 storage_reservation_id, "storage_reservation_id"
@@ -499,6 +540,7 @@ class WorkspaceLifecycleService:
             error_code=error_code,
             error_message=error_message,
             storage_reservation_id=storage_reservation_id,
+            **({"error_details": error_details} if error_details is not None else {}),
             now=self._now(),
         ))
 

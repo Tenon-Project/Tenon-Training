@@ -139,3 +139,37 @@ def test_complete_code_upload_route_rejects_wrong_project(
 
     status = getattr(response, 'status_code', None)
     assert status is not None and status >= 400
+
+
+def test_list_code_snapshots_route_projects_safe_fields(monkeypatch):
+    from types import SimpleNamespace
+    from backend.services import code_delivery as service
+    from backend.api import _helpers as H
+    from uuid import uuid4
+    import json
+
+    project_id = str(uuid4())
+    actor = SimpleNamespace(user_id=7)
+    monkeypatch.setattr(H, 'require_actor', lambda request: actor)
+    fields = {
+        'id': str(uuid4()), 'source_kind': 'upload', 'commit_sha': '',
+        'commit_subject': '', 'content_hash': 'a' * 64, 'branch': '',
+        'archive_format': 'tar.gz', 'size_bytes': 1024, 'status': 'ready',
+        'created_at': None,
+    }
+    def scoped(actual_actor, *, project_id):
+        assert actual_actor is actor
+        return [{**fields, 'object_key': 'private-storage/key', 'error_message': 'private error'}]
+    monkeypatch.setattr(service, 'list_snapshots', scoped)
+    response = _api().list_code_snapshots(_Request(), project_id=project_id)
+    assert response.status_code == 200
+    assert json.loads(response.content)['data']['list'] == [fields]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_list_code_snapshots_route_rejects_nonmember(monkeypatch):
+    project = F.make_project(owner_user_id=84055, pool_total='100')
+    F.bind_declared_data_context(F.bind_sdk_context(_StoragePlugin()))
+    _bind_actor(monkeypatch, 84999)
+    response = _api().list_code_snapshots(_Request(), project_id=str(project.id))
+    assert response.status_code >= 400

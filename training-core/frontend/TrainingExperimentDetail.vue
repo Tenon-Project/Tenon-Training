@@ -18,7 +18,7 @@
         type="button"
         class="training-experiment-detail__breadcrumb-link training-experiment-detail__breadcrumb-link--project"
         :title="project.name"
-        @click="router.push(`/plugins/training-core/projects/${exp.project_id}`)"
+        @click="goBack({ forceFallback: true })"
       >
         {{ project.name }}
       </button>
@@ -30,7 +30,7 @@
     <ExperimentDetailHeader :experiment="exp" :loading="loading" :failed="Boolean(loadError)" :deleting="deleting"
       :can-read-jobs="canReadJobs" :can-submit="canSubmitJob" :can-delete="canWriteExperiment"
       :created-at="formatTime(exp?.created_at)" :status="experimentStatus" :sources="sourceMetadata"
-      @back="goBack()" @refresh="load" @submit="goSubmit" @delete="onDelete" />
+      @back="goBack({ forceFallback: true })" @refresh="load" @submit="goSubmit" @delete="onDelete" />
 
     <v-alert v-if="loadError" type="error" variant="tonal" class="training-experiment-detail__load-error" role="alert">
       <div class="d-flex align-center justify-space-between ga-3 flex-wrap">
@@ -102,11 +102,11 @@
               <div class="training-experiment-detail__recent-cards">
                 <ExperimentJobCard v-for="item in recentJobs" :key="item.id" :job="item" :name="jobDisplayName(item)"
                   :created-at="formatCompactTime(item)" :time-label="t('training_core.experimentDetail.overview.headers.updated', '最近更新')"
-                  :secondary="formatGpuRequest(item.gpu_request)" :secondary-label="t('training_core.experimentDetail.overview.headers.gpu', 'GPU 请求')"
+                  :secondary="formatGpuSummary(item)" :secondary-label="t('training_core.experimentDetail.overview.headers.gpu', 'GPU 请求')"
                   :facts="[
                     { key: 'env', label: t('training_core.experimentDetail.overview.headers.envShort', '环境'), value: formatConfiguredResource(item, 'env') },
                     { key: 'dataset', label: t('training_core.experimentDetail.overview.headers.datasetShort', '数据集'), value: formatConfiguredResource(item, 'dataset') },
-                  ]" :footnote="jobDiagnosis(item).available ? diagnosisHint(item) : ''"
+                  ]"
                   :can-archive="false" :busy="loading || archiving" @details="goJob(item.id)" />
               </div>
               <v-table density="compact" class="training-experiment-detail__overview-table sm-list-table sm-list-table--pinned-actions">
@@ -115,7 +115,7 @@
                     <th class="training-experiment-detail__overview-column-task">{{ t('training_core.experimentDetail.overview.headers.task', '任务名称') }}</th>
                     <th>{{ t('training_core.experimentDetail.jobs.headers.state', '状态') }}</th>
                     <th>{{ t('training_core.experimentDetail.overview.headers.envPreset', '环境预设') }}</th>
-                    <th>{{ t('training_core.experimentDetail.overview.headers.dataset', '数据集版本') }}</th>
+                    <th>{{ t('training_core.experimentDetail.overview.headers.dataset', '数据集') }}</th>
                     <th>{{ t('training_core.experimentDetail.overview.headers.gpu', 'GPU 请求') }}</th>
                     <th class="training-experiment-detail__overview-column-started">{{ t('training_core.experimentDetail.overview.headers.started', '开始时间') }}</th>
                     <th class="training-experiment-detail__overview-column-updated">{{ t('training_core.experimentDetail.overview.headers.updated', '最近更新') }}</th>
@@ -127,11 +127,7 @@
                     <td class="training-experiment-detail__job-name training-experiment-detail__overview-column-task" :title="jobDisplayName(item)">{{ jobDisplayName(item) }}</td>
                     <td>
                       <JobStateBadge :state="item.state" />
-                      <span
-                        v-if="jobDiagnosis(item).available"
-                        class="training-experiment-detail__diagnosis-hint"
-                        :title="diagnosisHint(item)"
-                      >{{ diagnosisHint(item) }}</span>
+
                     </td>
                     <td>
                       <span class="training-experiment-detail__overview-resource-value" :title="formatConfiguredResource(item, 'env')">{{ formatConfiguredResource(item, 'env') }}</span>
@@ -140,7 +136,7 @@
                       <span class="training-experiment-detail__overview-resource-value" :title="formatConfiguredResource(item, 'dataset')">{{ formatConfiguredResource(item, 'dataset') }}</span>
                     </td>
                     <td>
-                      <span>{{ formatGpuRequest(item.gpu_request) }}</span>
+                      <span>{{ formatGpuSummary(item) }}</span>
                     </td>
                     <td class="training-experiment-detail__overview-column-started">{{ formatTime(item.started_at) }}</td>
                     <td class="training-experiment-detail__overview-column-updated">{{ formatRecentTime(item) }}</td>
@@ -574,7 +570,7 @@ import { trainingApiErrorStatus, useTrainingApi } from './composables/useTrainin
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { joinDatasetLabels, parseJobResourceLabels, repositoryDisplayName } from './composables/experimentJobLabels.ts'
-import { parseJobDiagnosis, type JobDiagnosisSummary } from './composables/jobDiagnosis.ts'
+import { latestSubmittedJob, jobActivityTime, gpuSummary } from './composables/experimentJobPresentation.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 
@@ -748,16 +744,8 @@ const stateCounts = computed(() => jobs.value.reduce(
   { active: 0, completed: 0, failed: 0 },
 ))
 const experimentStatus = computed<StatePresentation>(() => {
-  if (stateCounts.value.failed > 0) {
-    return {
-      color: 'error',
-      icon: 'mdi-alert-circle',
-      label: t('training_core.experimentDetail.status.attention', '存在异常任务'),
-    }
-  }
-  if (stateCounts.value.active > 0) return statePresentation('running')
-  if (stateCounts.value.completed > 0) return statePresentation('completed')
-  if (jobs.value.length > 0) return statePresentation(jobs.value[0].state)
+  const latest = latestSubmittedJob(jobs.value)
+  if (latest) return statePresentation(latest.state)
   return { color: 'default', icon: 'mdi-clock-outline', label: t('training_core.experimentDetail.notStarted', '未开始') }
 })
 const overviewMetrics = computed<OverviewMetric[]>(() => [
@@ -880,20 +868,17 @@ function formatTime(value: string | null | undefined): string {
 
 /** 按任务最后的真实生命周期时间排序，避免界面伪造“最新动态”。 */
 function jobTimestamp(item: TrainingJobListItem): number {
-  const candidate = item.finished_at || item.started_at || item.state_changed_at || item.submitted_at
-  if (!candidate) return 0
-  const timestamp = new Date(candidate).getTime()
-  return Number.isFinite(timestamp) ? timestamp : 0
+  return jobActivityTime(item)?.timestamp ?? 0
 }
 
 /** 返回最近的真实任务生命周期时间。 */
 function formatRecentTime(item: TrainingJobListItem): string {
-  return formatTime(item.finished_at || item.started_at || item.state_changed_at || item.submitted_at)
+  return formatTime(jobActivityTime(item)?.value)
 }
 
 /** 窄屏只保留月日与时分，仍来自任务真实生命周期时间。 */
 function formatCompactTime(item: TrainingJobListItem): string {
-  const value = item.finished_at || item.started_at || item.state_changed_at || item.submitted_at
+  const value = jobActivityTime(item)?.value
   if (!value) return emptyText
   try {
     const d = new Date(value)
@@ -902,19 +887,12 @@ function formatCompactTime(item: TrainingJobListItem): string {
   } catch { return String(value) }
 }
 
-/** 将已提交任务的受控 GPU 请求压缩为可读摘要，不展示不存在的节点或型号筛选。 */
-function formatGpuRequest(value: unknown): string {
-  if (!isRecord(value)) return emptyText
-  const count = typeof value.count === 'number' && Number.isFinite(value.count) ? value.count : null
-  const vendor = typeof value.vendor === 'string' ? value.vendor.trim() : ''
-  const minimumMemory = typeof value.min_memory_gb === 'number' && Number.isFinite(value.min_memory_gb)
-    ? value.min_memory_gb
-    : null
-  if (count === null) return emptyText
-  const request = `${count} × ${vendor || t('training_core.experimentDetail.overview.gpuFallback', 'GPU')}`
-  return minimumMemory && minimumMemory > 0
-    ? `${request} · ${t('training_core.experimentDetail.overview.minimumMemory', '≥ {memory} GB', { memory: minimumMemory })}`
-    : request
+function formatGpuSummary(item: TrainingJobListItem): string {
+  return gpuSummary(item.assigned_gpus, item.gpu_request, {
+    unknown: t('training_core.experimentDetail.overview.gpuUnknown', '未知型号'),
+    automatic: t('training_core.experimentDetail.overview.gpuAutomatic', '自动选择'),
+    memory: memory => t('training_core.experimentDetail.overview.minimumMemory', '≥ {memory} GB', { memory }),
+  })
 }
 
 /**
@@ -936,24 +914,6 @@ function formatConfiguredResource(item: TrainingJobListItem, kind: 'env' | 'data
   return labels.datasetVersionCount
     ? t('training_core.experimentDetail.overview.resourceConfigured.dataset', '{count} 个数据集版本', { count: labels.datasetVersionCount })
     : emptyText
-}
-
-/** 解析任务未解决失败诊断摘要（后端只读投影，字段不可信时降级为「无诊断」）。 */
-function jobDiagnosis(item: TrainingJobListItem): JobDiagnosisSummary {
-  return parseJobDiagnosis(item)
-}
-
-/**
- * 失败诊断入口提示文案；数量与最高级别均来自后端投影，不在前端推断或伪造。
- *
- * @param item 概览任务行
- * @returns 本地化提示文案
- */
-function diagnosisHint(item: TrainingJobListItem): string {
-  const diagnosis = jobDiagnosis(item)
-  const label = t('training_core.experimentDetail.overview.diagnosisAvailable', '诊断可用')
-  if (diagnosis.count <= 1) return label
-  return t('training_core.experimentDetail.overview.diagnosisAvailableCount', '诊断可用 · {count} 项', { count: diagnosis.count })
 }
 
 /** 将后端状态映射为已声明的展示语义；未知状态不被伪装成成功。 */
@@ -1284,11 +1244,6 @@ function errorMessage(err: unknown): string {
 }
 
 
-/** 判断未知值是否为普通对象。 */
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
-
 function restoreTab(): void {
   activeTab.value = parseExperimentTab(route.query.tab, { jobs: canReadJobs.value, tracking: canReadTracking.value, reports: canReadReports.value })
 }
@@ -1607,17 +1562,6 @@ onUnmounted(() => { destroyed = true; scopeGeneration++ })
 
 .training-experiment-detail__overview-table :deep(.training-experiment-detail__overview-column-task) {
   width: 13%;
-}
-
-/* 失败诊断入口提示（视觉稿状态列副标签）：沿用主题文本层级，不引入固定底色。 */
-.training-experiment-detail__diagnosis-hint {
-  display: block;
-  margin-top: 4px;
-  color: rgba(var(--v-theme-on-surface), 0.62);
-  font-size: 0.7rem;
-  line-height: 1.3;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 /* 环境预设 / 数据集版本按视觉稿单行省略展示（完整值由 title 提供），

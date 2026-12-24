@@ -43,6 +43,7 @@ from .control import (
     TrustedRuntimeHost,
 )
 from .metrics import GatewayMetrics
+from .upstreams import RuntimeStopSaveBlocked
 
 
 logger = logging.getLogger(__name__)
@@ -544,6 +545,10 @@ class GatewayManagementApi:
                 "status": "stopped",
                 "forced_with_unsaved_risk": forced_with_unsaved_risk,
             })
+        except RuntimeStopSaveBlocked:
+            return web.json_response(
+                {"code": "runtime_stop_save_blocked"}, status=409
+            )
         except (ValueError, TypeError, KeyError):
             return web.json_response({"code": "invalid_control_request"}, status=400)
         except Exception:

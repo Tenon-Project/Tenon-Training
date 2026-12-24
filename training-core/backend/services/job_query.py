@@ -307,6 +307,8 @@ def _attempt_lifecycle_changes(
             changes['started_at'] = started_at
         changes['state'] = 'running'
     if new_state in JobState.TERMINAL:
+        if started_at is not None:
+            changes['started_at'] = started_at
         if finished_at is not None:
             changes['finished_at'] = finished_at
         if exit_code is not None:
@@ -368,6 +370,14 @@ def update_state(
         else [str(allocation_id) for allocation_id in assigned_gpu_alloc_ids]
     )
 
+    from ..repositories.cancellation_fence import pending_fence, require_cleanup
+    cancel_data = _data() if transaction is None else transaction
+    if pending_fence(cancel_data, str(job_id)) is not None:
+        # No state regression/requeue or premature terminal projection after a
+        # cancellation fence. The validated receipt permits only cancellation.
+        if new_state != JobState.CANCELLED:
+            raise ValidationError("任务正在停止，拒绝迟到的运行状态")
+        require_cleanup(cancel_data, str(job_id))
     repository = JobQueryRepository(_data() if transaction is None else transaction)
     job = repository.get(job_id)
     if job is None:
@@ -396,8 +406,13 @@ def update_state(
         changes['assigned_gpu_alloc_ids_json'] = normalized_gpu_alloc_ids
     transition_started_at = None
     transition_finished_at = None
-    if new_state in ({JobState.RUNNING} | JobState.TERMINAL) and not job.started_at:
+    if not job.started_at and new_state == JobState.RUNNING:
         transition_started_at = started_at or now
+        changes['started_at'] = transition_started_at
+    elif not job.started_at and new_state in JobState.TERMINAL and is_runner_caller(caller_plugin_id) and started_at is not None:
+        # A fast terminal runner receipt may include the actual start timestamp.
+        # Scheduler-side preparation failures must never manufacture a start.
+        transition_started_at = started_at
         changes['started_at'] = transition_started_at
     if new_state in JobState.TERMINAL and not job.finished_at:
         transition_finished_at = finished_at or now
@@ -514,6 +529,13 @@ def api_job_get(actor, job_id):
             return None
         raise
     payload = _to_plain(dto)
+    from ..repositories.cancellation_fence import pending_fence
+    cancel_fence = pending_fence(_data(), str(dto.id)) if dto.runner_kind == "venv" and dto.state not in JobState.TERMINAL else None
+    payload["cancel_requested"] = cancel_fence is not None
+    if cancel_fence:
+        payload.update(cancel_attempt_id=cancel_fence["exec_handle"],
+                       cancel_attempt_generation=cancel_fence["queue_entry_version"],
+                       cancel_node_uuid=cancel_fence["node_uuid"])
     if not actor.is_service_actor:
         # 队列等管理读模型已经通过 training.job.get 读取任务本身；把同一权限
         # 边界内的项目/实验名称一并投影，避免调度器跨插件逐条补读并触发额外
@@ -524,14 +546,38 @@ def api_job_get(actor, job_id):
             experiment = get_experiment(actor, dto.experiment_id)
             payload['experiment_name'] = experiment.name
         payload.update(_job_reference_labels(dto))
+        from .execution_phase import execution_phase_projection
+        phase = execution_phase_projection(dto, data=_data())
+        payload.update(phase)
+        from .lifecycle_timestamps import lifecycle_timestamps
+        payload['lifecycle_timestamps'] = lifecycle_timestamps(dto, data=_data(), phase=phase['execution_phase'])
     if is_scheduler_service_call(actor):
         from .dataset import build_runner_dataset_refs
         from ..repositories.project_management import ProjectManagementRepository
 
-        project = ProjectManagementRepository(_data()).project(dto.project_id)
+        project_repository = ProjectManagementRepository(_data())
+        project = project_repository.project(dto.project_id)
         if project is None:
             raise NotFound('项目不存在')
         payload['default_resource_pool_slug'] = project.default_resource_pool_slug
+        pool = project_repository.user_pool(project.budget_source_user_id)
+        payload['compute_pool_limits'] = None if pool is None else {
+            'cpu_cores_limit': pool.cpu_cores_limit,
+            'memory_gib_limit': str(pool.memory_gb_limit) if pool.memory_gb_limit is not None else None,
+            'cpu_model': pool.cpu_model,
+        }
+        from .dataset_command import bind_dataset_command, has_dataset_reference
+        if has_dataset_reference(dto.entrypoint, dto.args):
+            from ..repositories.dataset_version_reads import DatasetVersionReadRepository
+            selected = (
+                DatasetVersionReadRepository(_data()).require_for_project(
+                    dto.project_id, list(dto.dataset_version_ids),
+                ) if dto.dataset_version_ids else ()
+            )
+            # Scheduler-facing display/read consumers still see the saved
+            # literal command; only the dispatch adapter picks bound fields.
+            payload['runner_entrypoint'], bound_args = bind_dataset_command(dto.entrypoint, dto.args, selected)
+            payload['runner_args'] = list(bound_args)
         payload['dataset_version_refs'] = build_runner_dataset_refs(
             actor,
             dto.dataset_version_ids,
@@ -615,6 +661,7 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
     project_id = str(dto.project_id)
     result: dict[str, object] = {
         'env_preset_version_label': None,
+        'env_preset_id': None,
         'dataset_version_labels': [],
         'secret_ref_labels': [],
     }
@@ -625,6 +672,7 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
             preset = EnvPresetRepository(client).get_preset(env_version.preset_id)
             if preset is not None and preset.project_id == project_id:
                 result['env_preset_version_label'] = f'{preset.name} v{env_version.version}'
+                result['env_preset_id'] = str(preset.id)
     except (TypeError, ValueError, KeyError, NotFound):
         pass
 
@@ -637,7 +685,7 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
             if version is not None and version.project_id == project_id:
                 dataset = dataset_repository.get('Dataset', version.dataset_id)
                 if dataset is not None and dataset.project_id == project_id:
-                    label = f'{dataset.name} {version.version_name}'.strip()
+                    label = f'{dataset.name}:{version.version_name}'
         except (TypeError, ValueError, KeyError, NotFound):
             label = None
         dataset_labels.append(label)
@@ -806,9 +854,8 @@ def gpu_series(
 ) -> list[dict]:
     """查询训练任务 GPU 使用时序数据。
 
-    1. 从 TrainingJob 获取 assigned_node_uuids / assigned_gpu_alloc_ids
-    2. 通过 TDengine st_node_accelerator 查询各 node_uuid 在时间范围内的 GPU 指标
-    3. 返回聚合时序数据
+    与任务详情共享真实开始/结束时间窗口与 assigned_gpu_alloc_ids 范围。
+    优先读取任务进程 GPU 采样；仅缺失时使用已分配设备总量，并标记 precision。
 
     Args:
         actor: 调用方身份（项目成员校验）
@@ -817,38 +864,22 @@ def gpu_series(
         end_ts: 结束时间（毫秒时间戳），默认为 now
         interval: 聚合间隔（TDengine interval 语法，如 '1m', '5m', '1h'）
     """
-    is_service = _assert_actor_authorized(actor)
-    client = _data(data)
-    job = JobQueryRepository(client).get(job_id)
-    if job is None:
-        raise NotFound('训练任务不存在')
-    if not is_service and not actor.is_superuser:
-        try:
-            ProjectAccessRepository(client).require_member(job.project_id, user_id=actor.user_id)
-        except PermissionError as exc:
-            raise IDORError('不是项目成员') from exc
-    assigned_nodes = list(job.assigned_node_uuids)
-    if not assigned_nodes:
-        return []
+    # Share the same exact allocation, actor and actual-run time-window checks
+    # as the job detail resource endpoint. The legacy list is grouped by time.
+    from .resource_series import resource_series as scoped_series
 
-    if start_ts is None:
-        start_ts = int(job.started_at.timestamp() * 1000) if job.started_at else int(job.submitted_at.timestamp() * 1000)
-    else:
-        start_ts = _coerce_to_ms(start_ts)
-    if end_ts is None:
-        end_ts = int(_utcnow().timestamp() * 1000)
-    else:
-        end_ts = _coerce_to_ms(end_ts)
-
-    if end_ts <= start_ts:
-        raise ValidationError('end_ts 必须大于 start_ts')
-
-    # 校验 interval 格式：允许 数字+时间单位（s/m/h/d）
-    import re
-    if not re.match(r'^\d+[smhd]$', interval):
-        raise ValidationError(f'interval 格式非法: {interval}，示例: 1m, 5m, 1h')
-
-    return _query_gpu_series_from_tdengine(assigned_nodes, start_ts, end_ts, interval, actor=actor)
+    scoped = scoped_series(actor, job_id, start_ts, end_ts, interval, data=data)
+    points = scoped['accelerator_series']
+    buckets: dict[int, list[dict]] = {}
+    for point in points:
+        buckets.setdefault(point['ts'], []).append(point)
+    fields = ('gpu_util', 'memory_used', 'memory_total', 'memory_usage', 'temperature', 'power_usage')
+    return [
+        {'timestamp': _ms_to_datetime(ts), 'ts': ts,
+         **{field: _average_field(buckets[ts], field) for field in fields},
+         'precision': scoped['precision']['accelerator']}
+        for ts in sorted(buckets)
+    ]
 
 
 def _coerce_to_ms(value) -> int:
@@ -1048,7 +1079,30 @@ def job_metrics(
             ProjectAccessRepository(client).require_member(job.project_id, user_id=actor.user_id)
         except PermissionError as exc:
             raise IDORError('不是项目成员') from exc
-    rows = list(repository.metrics(job_id, name=metric_name))
+    bounded = int(last_n) if last_n and int(last_n) > 0 else None
+    rows = list(repository.metrics(job_id, name=metric_name, last_n=bounded))
+    # Historical tasks may have actual framework console records predating
+    # automatic metric ingestion. A read-only bounded fallback surfaces them
+    # immediately without inventing timestamps or mutating settled jobs.
+    if (not rows and job.runner_exec_handle and job.state in {"completed", "failed", "cancelled", "preempted"}
+            and data is None):
+        from .. import _get_plugin
+        from .workers_live_v3 import log_ingest_service_v3
+        plugin = _get_plugin()
+        if plugin is not None:
+            observed = log_ingest_service_v3(plugin).preview_framework_metrics(
+                actor, job_id, exec_handle_id=job.runner_exec_handle,
+            )
+            seen = set()
+            for metric in observed:
+                if metric_name and metric.name != metric_name:
+                    continue
+                identity = (metric.step, metric.name, metric.value)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                rows.append({"step": metric.step, "name": metric.name,
+                             "value": str(metric.value), "recorded_at": None})
     return rows[-int(last_n):] if last_n and int(last_n) > 0 else rows
 
 
@@ -1148,14 +1202,14 @@ def api_job_submit(
 
 
 @actor_required(allow_observer=False)
-def api_job_cancel(actor, job_id):
+def api_job_cancel(actor, job_id, *, transaction=None):
     """Cancel a training job via plugin_api (used by training-agent-optimizer).
 
     Delegates to cancel_job which checks the actor is the submitter or a
     project admin — the same rules as the HTTP cancel endpoint.
     """
     from .submission import cancel_job
-    dto = cancel_job(actor, str(job_id))
+    dto = cancel_job(actor, str(job_id), transaction=transaction)
     return _to_plain(dto)
 
 

@@ -26,7 +26,7 @@ _DATASET_DELETE_OPERATIONS = frozenset({
     "training.delete.dataset_tag",
     "training.delete.dataset_branch",
 })
-_PROJECT_DELETE_OPERATIONS = frozenset({"training.delete.project"})
+_PROJECT_DELETE_OPERATIONS = frozenset({"training.delete.project", "training.delete.project_assets", "training.delete.project_assets_workspaces", "training.delete.project_assets_repositories", "training.delete.project_assets_resume"})
 _EXPERIMENT_DELETE_OPERATIONS = frozenset({"training.delete.experiment"})
 _ENVPRESET_MODIFY_OPERATIONS = frozenset({"training.modify.envpreset"})
 _MAX_REQUEST_CONTEXT_LENGTH = 64
@@ -60,10 +60,16 @@ class DatasetDeleteApproval:
 
 @dataclass(frozen=True, slots=True)
 class ProjectDeleteApproval:
+    include_assets: bool
+    workspace_scope: tuple
+    repository_scope: tuple
+    supersedes_approval_id: str
     approval_id: str
     requester_id: int
     project_id: str
     actor_is_superuser: bool
+    preview_asset_digest: str = ""
+    preview_project_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,17 +252,57 @@ def _parse_project_request(request: Mapping[str, object]) -> ProjectDeleteApprov
     approval_id, _operation, subject_id, requester_id, context = _approved_envelope(
         request, _PROJECT_DELETE_OPERATIONS,
     )
+    from .project_deletion_saga import OPERATION, REPOSITORY_OPERATION, RESUME_OPERATION, _scope, _optional_scope, _repo_scope
     allowed = {"project_id", "project_name", "actor_is_superuser"}
+    workspace_scope = ()
+    repository_scope = ()
+    supersedes = ""
+    if _operation == OPERATION:
+        allowed.add("workspace_scope")
+        workspace_scope = _scope(context.get("workspace_scope"))
+    elif _operation == REPOSITORY_OPERATION:
+        allowed.update({"workspace_scope", "repository_scope"})
+        workspace_scope = _optional_scope(context.get("workspace_scope"))
+        repository_scope = _repo_scope(context.get("repository_scope"))
+        if not repository_scope:
+            raise ValueError("专属仓库删除审批范围不能为空")
+    elif _operation == RESUME_OPERATION:
+        allowed.update({"workspace_scope", "repository_scope", "supersedes_approval_id"})
+        workspace_scope = _optional_scope(context.get("workspace_scope"))
+        repository_scope = _repo_scope(context.get("repository_scope"))
+        supersedes = _uuid_text(context.get("supersedes_approval_id"), "supersedes_approval_id")
+    preview_digest = context.get("preview_asset_digest", "")
+    preview_project_version = context.get("preview_project_version")
+    if "preview_asset_digest" in context or "preview_project_version" in context:
+        import re
+        if (_operation == "training.delete.project" or type(preview_digest) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", preview_digest)
+                or type(preview_project_version) is not int or preview_project_version < 0):
+            raise ValueError("删除预检范围无效")
+        counts = context.get("preview_counts")
+        quota_bytes = context.get("preview_quota_bytes")
+        if (type(counts) is not dict or len(counts) > 24
+                or not all(type(key) is str and re.fullmatch(r"[a-z_]{1,32}", key) and type(count) is int and 0 <= count <= 100000
+                           for key, count in counts.items())
+                or type(quota_bytes) is not str or not quota_bytes.isdigit() or len(quota_bytes) > 20):
+            raise ValueError("删除预检显示摘要无效")
+        allowed.update({"preview_asset_digest", "preview_project_version", "preview_counts", "preview_quota_bytes"})
     if set(context) - allowed:
         raise ValueError("审批上下文包含未知字段")
     project_id = _uuid_text(context.get("project_id"), "project_id")
     if subject_id != project_id:
         raise ValueError("项目审批对象与上下文不一致")
     return ProjectDeleteApproval(
+        include_assets=_operation != "training.delete.project",
+        workspace_scope=workspace_scope,
+        repository_scope=repository_scope,
+        supersedes_approval_id=supersedes,
         approval_id=approval_id,
         requester_id=requester_id,
         project_id=project_id,
         actor_is_superuser=_context_superuser(context),
+        preview_asset_digest=preview_digest,
+        preview_project_version=preview_project_version,
     )
 
 
@@ -449,6 +495,22 @@ def replay_approved_project_delete(request: Mapping[str, object]) -> dict[str, o
         }
     from ..models import ProjectRole
 
+    if parsed.include_assets:
+        # The expanded approval must still authorize the original requester at
+        # execution time, not rely on a historic superuser flag.
+        from .. import _get_plugin
+        users = _get_plugin().ctx.users
+        permission = users.check_permission(
+            user_id=parsed.requester_id, permissions=("plugin.training-core.project.admin",),
+        )
+        if permission.allowed is not True:
+            raise IDORError("需要当前项目管理权限")
+        if actor.is_superuser:
+            profile = users.get_current_profile()
+            actor = ActorContext(
+                user_id=parsed.requester_id,
+                is_superuser=profile.user_id == parsed.requester_id and profile.is_superuser is True,
+            )
     if actor.is_superuser:
         role = "superuser"
     elif project.owner_user_id == actor.user_id:
@@ -458,9 +520,17 @@ def replay_approved_project_delete(request: Mapping[str, object]) -> dict[str, o
         role = "" if member is None else member.role
     if role not in {"superuser", ProjectRole.OWNER, ProjectRole.ADMIN}:
         raise IDORError("需要项目管理员权限")
+    if parsed.workspace_scope or parsed.repository_scope or parsed.supersedes_approval_id or parsed.preview_asset_digest:
+        from .project_deletion_saga import begin
+        begin(parsed.approval_id, parsed.project_id, parsed.requester_id,
+              parsed.workspace_scope, parsed.repository_scope, parsed.supersedes_approval_id,
+              parsed.preview_asset_digest, parsed.preview_project_version)
+        return {"success": True, "state": "reclaiming", "approval_id": parsed.approval_id,
+                "project_id": parsed.project_id}
     try:
         repository.delete_project_tree(
             project,
+            include_assets=parsed.include_assets,
             approval_id=parsed.approval_id,
             actor_user_id=parsed.requester_id,
         )
@@ -472,6 +542,29 @@ def replay_approved_project_delete(request: Mapping[str, object]) -> dict[str, o
         "approval_id": parsed.approval_id,
         "project_id": parsed.project_id,
     }
+
+
+def replay_approved_job_delete(request: Mapping[str, object]) -> dict[str, object]:
+    approval_id, _operation, subject_id, requester_id, context = _approved_envelope(request, frozenset({'training.delete.job'}))
+    if set(context) - {'project_id', 'job_id', 'actor_is_superuser', 'resource_name'}:
+        raise ValueError('审批上下文包含未知字段')
+    # Display-only metadata from the Guard request; never use the name to
+    # identify or authorize a target. The exact subject/job/project IDs and
+    # current permission/capability are independently checked below.
+    if 'resource_name' in context:
+        name = context['resource_name']
+        if not isinstance(name, str) or len(name) > 500 or any(ord(ch) < 32 for ch in name):
+            raise ValueError('任务审批显示名称无效')
+    project_id = _uuid_text(context.get('project_id'), 'project_id')
+    job_id = _uuid_text(context.get('job_id'), 'job_id')
+    if subject_id != job_id:
+        raise ValueError('任务审批对象与上下文不一致')
+    if not _decision_is_still_approved(approval_id):
+        return {'success': False, 'error': 'approval_not_approved'}
+    from .job_deletion import _approved_delete
+    actor = ActorContext(user_id=requester_id, is_superuser=_context_superuser(context))
+    result = _approved_delete(actor, job_id, project_id, approval_id, data=_data_from_loaded_plugin())
+    return {'success': result.get('deleted') is True, **result}
 
 
 def replay_approved_experiment_delete(request: Mapping[str, object]) -> dict[str, object]:
@@ -563,5 +656,6 @@ __all__ = (
     "replay_approved_envpreset_modify",
     "replay_approved_envpreset_delete",
     "replay_approved_experiment_delete",
+    "replay_approved_job_delete",
     "replay_approved_project_delete",
 )

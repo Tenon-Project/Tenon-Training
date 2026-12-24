@@ -25,7 +25,6 @@ def test_extension_manifest_declares_required_workspace_commands():
     assert commands == {
         "workspace.prepareStop",
         "workspace.endWorkspace",
-        "workspace.openWorkspaceDashboard",
         "workspace.openTrainingProject",
         "workspace.submitTraining",
         "workspace.openTrainingJob",
@@ -43,6 +42,10 @@ def test_extension_manifest_declares_required_workspace_commands():
         "command": "workspace.submitTraining",
         "when": "view == workbench.explorer.fileView",
         "group": "navigation@10",
+    }, {
+        "command": "workspace.endWorkspace",
+        "when": "view == tenonWorkspace.control",
+        "group": "navigation@1",
     }]
     assert "view/item/context" not in package["contributes"]["menus"]
     assert package["contributes"]["viewsContainers"]["activitybar"] == [{
@@ -58,7 +61,7 @@ def test_extension_manifest_declares_required_workspace_commands():
     manifest_localization_keys = {
         "extension.displayName", "extension.description", "configuration.title",
         "command.prepareStop.title", "command.endWorkspace.title",
-        "command.openWorkspaceDashboard.title", "command.openTrainingProject.title",
+        "command.openTrainingProject.title",
         "command.submitTraining.title", "command.openTrainingJob.title",
         "command.reportActivity.title", "command.getDirtySummary.title",
         "viewContainer.workspace.title", "view.workspaceControl.name",
@@ -91,13 +94,18 @@ def test_extension_uses_public_save_all_git_api_and_bound_unix_ipc():
     source = (EXTENSION / "src/extension.ts").read_text(encoding="utf-8")
 
     assert "workbench.action.files.saveAll" in source
+    assert "vscode.workspace.saveAll(true)" in source
+
     assert "beforePrepareStopDeadline" in source
     assert "PREPARE_STOP_DEADLINE_MARGIN_MS" in source
-    assert "prepareStopSnapshot(request.deadline)" in source
+    assert "prepareStopSnapshot(request.deadline, identity)" in source
     assert "vscode.git" in source
     assert "vscode.env.openExternal" in source
     assert "SM_WORKSPACE_PROJECT_ID" in source
-    assert "workspaceDashboardUrl('stop')" in source
+    assert "workspaceDashboardUrl('stop')" not in source
+    assert "workspace_stop_intent" in source
+    assert "workspace_stop_request" in source
+    assert "workspace_stop_status" in source
     assert "registerWorkspaceStopStatusItem" in source
     assert "End workspace from the status bar" in source
     assert "workspace-end" not in source

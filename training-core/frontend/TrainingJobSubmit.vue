@@ -69,6 +69,12 @@
       </v-card-text>
     </v-card>
 
+    <v-alert v-if="dependencyBlocker" type="warning" density="compact" variant="tonal" class="mb-4">
+      {{ dependencyBlocker }}
+      <v-btn variant="text" :loading="loadingVersions" @click="refreshDependencies">
+        {{ t('training_core.jobSubmit.refreshDependencies', '刷新依赖状态') }}
+      </v-btn>
+    </v-alert>
     <v-alert v-if="submitError" type="error" density="compact" variant="tonal" class="mb-4">
       {{ submitError }}
     </v-alert>
@@ -110,6 +116,15 @@
             </v-card-text>
           </v-card>
 
+          <TrainingCodeSource
+            v-if="projectId"
+            :project-id="projectId"
+            v-model="codeSnapshotId"
+            @update:git-source="gitCodeSelection = $event"
+            :disabled="submitting"
+            @busy="codeUploadBusy = $event"
+            class="mb-4"
+          />
           <v-card variant="outlined" class="training-job-submit__card training-job-submit__run-config-card mb-4">
             <v-card-title class="training-job-submit__section-title">
               <v-icon icon="mdi-console-line" />
@@ -147,15 +162,12 @@
                       >{{ preset.label }}</v-chip>
                     </div>
                   </div>
-                  <PluginCodeEditor
+                  <JobEntrypointEditor
                     v-model="form.entrypoint"
                     class="training-job-submit__entrypoint-editor"
-                    :style="{ width: '100%', minWidth: '0' }"
-                    language="shell"
-                    :height="96"
                     :read-only="Boolean(selectedProfileId) || submitting"
+                    :references="selectedDatasetPlaceholders"
                     :error-messages="entrypointErrorMessages"
-                    :aria-label="t('training_core.jobSubmit.fields.entrypoint', '入口命令')"
                     @update:model-value="entrypointTouched = true"
                   />
                   <div class="training-job-submit__entrypoint-meta">
@@ -381,6 +393,7 @@
                 <v-col cols="12">
                   <v-autocomplete
                     v-model="form.selectedDatasetVersionIds"
+                    data-test="dataset-version-selector"
                     :items="datasetVersionOptions"
                     item-title="label"
                     item-value="id"
@@ -529,21 +542,24 @@
 <script setup lang="ts">
 import { ref, shallowRef, computed, nextTick, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { PluginCodeEditor } from '@tenon/plugin-ui'
+import JobEntrypointEditor from './components/JobEntrypointEditor.vue'
+import { datasetPlaceholder, datasetPlaceholderIssue, type DatasetPlaceholder } from './utils/datasetPlaceholder.ts'
 import JobResourceSelector from './components/JobResourceSelector.vue'
 import type { ClusterCapacitySnapshot, JobResourceSelection } from './types/jobResources.ts'
+import TrainingCodeSource from './components/code/TrainingCodeSource.vue'
 import JobSubmitSummary from './components/JobSubmitSummary.vue'
 import { matchesCompute, matchingGpuCapacity, matchingNodeGpuCapacity } from './composables/matchingGpuCapacity.ts'
 import ArtifactOutputsEditor from './components/ArtifactOutputsEditor.vue'
 import type { ArtifactOutputRule } from './types/artifactDelivery.ts'
 import KeyValueEditor, { type KeyValuePair } from './components/KeyValueEditor.vue'
-import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
+import { trainingApiErrorCode, trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectDatasetReferences } from './composables/loadProjectDatasetReferences.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 import { resolveDatasetVersionPrefill } from './utils/datasetVersionDeepLink.ts'
+import { sameUuid } from './utils/uuid.ts'
 
 const route = useRoute()
 const router = useRouter()
@@ -574,7 +590,8 @@ interface EnvPresetVersionItem {
   version?: number | string | null
   label: string
   kind?: string
-  spec_json?: { kind?: string }
+  spec_json?: { kind?: string; venv_archive_url?: string; venv_archive_object_key?: string }
+  wheelhouse?: { status: string } | null
 }
 
 interface DatasetItem {
@@ -601,6 +618,7 @@ interface DatasetVersionOption {
   id: string
   datasetId: string
   label: string
+  placeholder: DatasetPlaceholder | null
 }
 
 interface DatasetConsumptionProfile {
@@ -651,6 +669,8 @@ interface RetryPolicyPayload {
 
 interface SubmitJobPayload {
   idempotency_key: string
+  code_snapshot_id?: string
+  code_git_ref?: { repository_id: string; commit_sha: string }
   name?: string
   entrypoint?: string
   dataset_consumption_profile_id?: string
@@ -688,6 +708,9 @@ interface SubmitJobResponse {
 }
 
 const submitting = ref(false)
+const codeSnapshotId = ref('')
+const gitCodeSelection = ref<{ repository_id: string; commit_sha: string } | null>(null)
+const codeUploadBusy = ref(false)
 const artifactOutputs = ref<ArtifactOutputRule[]>([])
 const submitError = ref('')
 let submitIntent: { fingerprint: string; key: string } | null = null
@@ -757,6 +780,7 @@ const form = ref<JobSubmitFormState>({
 })
 
 const projectId = computed(() => experiment.value?.project_id || '')
+watch(projectId, () => { codeSnapshotId.value = ''; gitCodeSelection.value = null })
 const submitExperimentId = computed(() => trainingRouteParam(route, 'experimentId'))
 const { goBack } = useTrainingPageBack({
   fallback: () => {
@@ -873,8 +897,43 @@ const credentialsPanelTitle = computed(() => t(
  * 逐项列出而不是只给一个布尔，是为了让禁用按钮能用 tooltip 直接说明原因 ——
  * 否则用户只看到灰按钮，阻塞原因散落在页面其它区域。
  */
+const dependencyBlocker = computed(() => {
+  const version = envVersions.value.find(item => item.id === form.value.envPresetVersionId)
+  if (!version || (version.spec_json?.kind || version.kind) !== 'venv') return ''
+  if (version.spec_json?.venv_archive_url || version.spec_json?.venv_archive_object_key) return ''
+  const status = version.wheelhouse?.status
+  if (status === 'ready') return ''
+  return status === 'building' || status === 'pending'
+    ? t('training_core.jobSubmit.dependenciesBuilding', '正在构建环境依赖，请在构建完成后刷新状态。')
+    : t('training_core.jobSubmit.dependenciesMissing', '环境依赖不可用，请在环境预设中检查构建记录。')
+})
+
+async function refreshDependencies() {
+  const { envPresetId, envPresetVersionId } = form.value
+  await onPresetChange(envPresetId)
+  if (form.value.envPresetId === envPresetId && envVersions.value.some(item => item.id === envPresetVersionId)) {
+    form.value.envPresetVersionId = envPresetVersionId
+  }
+}
+
+const selectedDatasetPlaceholders = computed(() => {
+  const ids = new Set(form.value.selectedDatasetVersionIds)
+  return datasetVersionOptions.value.flatMap(option => ids.has(option.id) && option.placeholder ? [option.placeholder] : [])
+})
+const datasetReferenceError = computed(() => {
+  if (selectedProfileId.value) return ''
+  const issue = datasetPlaceholderIssue(form.value.entrypoint || '', selectedDatasetPlaceholders.value)
+  return issue === 'malformed'
+    ? t('training_core.jobSubmit.datasets.placeholderMalformed', '数据集目录变量格式不完整或无效，请使用选定数据集的快捷填充。')
+    : issue === 'unselected'
+      ? t('training_core.jobSubmit.datasets.placeholderUnselected', '入口命令引用了未选中的数据集版本，请重新选择或删除该变量。')
+      : ''
+})
+
 const submitBlockers = computed<string[]>(() => {
   const blockers: string[] = []
+  if (dependencyBlocker.value) blockers.push(dependencyBlocker.value)
+  if (codeUploadBusy.value) blockers.push(t('training_core.codeSource.loadingSelection', '请选择有效的代码版本'))
   if (!form.value.envPresetVersionId) {
     blockers.push(t('training_core.jobSubmit.validation.envPresetRequired', '请选择运行环境'))
   }
@@ -885,6 +944,8 @@ const submitBlockers = computed<string[]>(() => {
   if (!selectedProfileId.value && !form.value.entrypoint.trim()) {
     blockers.push(t('training_core.jobSubmit.validation.entrypointRequired', '请填写入口命令'))
   }
+  if (datasetReferenceError.value) blockers.push(datasetReferenceError.value)
+  if (!selectedProfileId.value && normalizedEntrypointLength.value > 500) blockers.push(t('training_core.jobSubmit.validation.entrypointTooLong', '规范化后的入口命令不能超过 500 个字符'))
   if (loadingCapacity.value) {
     blockers.push(t('training_core.jobSubmit.validation.capacityLoading', '正在读取集群资源，请稍候'))
   }
@@ -1079,10 +1140,12 @@ async function loadDatasets(): Promise<void> {
   try {
     const groups = await loadProjectDatasetReferences(apiCall, pid, () => serial === datasetReferenceSerial && pid === projectId.value)
     if (serial !== datasetReferenceSerial || pid !== projectId.value) return
+    if (groups.some(group => !sameUuid(group.dataset.project_id, pid))) throw new Error('Dataset project scope unavailable')
     datasets.value = groups.map(group => group.dataset)
     const versionGroups = groups.map(({dataset, versions}) => versions.map((version, index) => ({
       id: version.id,
       datasetId: dataset.id,
+      placeholder: datasetPlaceholder(version.id, dataset.id, dataset.name?.trim() || t('training_core.jobSubmit.datasets.unnamedDataset', '未命名数据集'), version.version),
       label: `${dataset.name?.trim() || t('training_core.jobSubmit.datasets.unnamedDataset', '未命名数据集')} / ${version.version.trim() || t('training_core.jobSubmit.datasets.unnamedVersion', '未命名版本 {number}', { number: index + 1 })}`,
     })))
     datasetVersionOptions.value = versionGroups.flat()
@@ -1298,7 +1361,7 @@ const entrypointErrorMessages = computed(() => {
   if (normalized.length > 500) {
     return [t('training_core.jobSubmit.validation.entrypointTooLong', '规范化后的入口命令不能超过 500 个字符')]
   }
-  return []
+  return datasetReferenceError.value ? [datasetReferenceError.value] : []
 })
 
 const entrypointPresets = [
@@ -1328,7 +1391,7 @@ function buildEnvVars(pairs: KeyValuePair[]): Record<string, string> {
 
 /** 提交训练任务，所有多模型写入和资源预留由后端 service 事务处理。 */
 async function submit(): Promise<void> {
-  if (submitting.value) return
+  if (submitting.value || dependencyBlocker.value || codeUploadBusy.value) return
   submitError.value = ''
   const expId = trainingRouteParam(route, 'experimentId')
   if (!expId) {
@@ -1346,6 +1409,10 @@ async function submit(): Promise<void> {
   }
   if (!selectedProfileId.value && normalizedEntrypoint.length > 500) {
     submitError.value = t('training_core.jobSubmit.validation.entrypointTooLong', '规范化后的入口命令不能超过 500 个字符')
+    return
+  }
+  if (datasetReferenceError.value) {
+    submitError.value = datasetReferenceError.value
     return
   }
   if (resourceError.value || loadingCapacity.value) {
@@ -1372,6 +1439,8 @@ async function submit(): Promise<void> {
   try {
     const payload: SubmitJobPayload = {
       idempotency_key: '',
+      ...(codeSnapshotId.value ? { code_snapshot_id: codeSnapshotId.value } : {}),
+      ...(gitCodeSelection.value ? { code_git_ref: gitCodeSelection.value } : {}),
       name: form.value.name.trim() || undefined,
       dataset_consumption_profile_id: selectedProfileId.value || undefined,
       env_preset_version_id: form.value.envPresetVersionId,
@@ -1432,9 +1501,19 @@ async function submit(): Promise<void> {
     }
     payload.idempotency_key = submitIntent.key
 
-    const resp = await apiCall<SubmitJobResponse>(
-      c => c.post<SubmitJobResponse>(trainingEndpoints.experiments.submitJob(expId), payload),
-    )
+    let resp: SubmitJobResponse | null = null
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (disposed || trainingRouteParam(route, 'experimentId') !== expId) return
+      try {
+        resp = await apiCall<SubmitJobResponse>(
+          c => c.post<SubmitJobResponse>(trainingEndpoints.experiments.submitJob(expId), payload), { silent: true },
+        )
+        break
+      } catch (error) {
+        if (trainingApiErrorCode(error) !== 'training.code.preparing' || attempt === 19) throw error
+        await new Promise(resolve => setTimeout(resolve, 1500))
+      }
+    }
     const jobId = resp?.job_id
     if (!jobId || typeof jobId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(jobId)) {
       submitError.value = t('training_core.jobSubmit.errors.submitFailed', '提交失败')

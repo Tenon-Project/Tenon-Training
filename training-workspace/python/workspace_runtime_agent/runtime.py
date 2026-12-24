@@ -40,6 +40,12 @@ _STATE_EXECUTOR = ThreadPoolExecutor(
 )
 
 
+class RuntimeStopSaveBlocked(RuntimeIpcError):
+    def __init__(self, runtime_id: str) -> None:
+        super().__init__("Workspace document save safety could not be confirmed")
+        self.runtime_id = runtime_id
+
+
 class RuntimePolicyError(ValueError):
     pass
 
@@ -883,7 +889,9 @@ class RuntimeLifecycleManager:
         if current is None or current.state != "stopped":
             observation = await self._runtime.inspect_workspace(command.workspace_id)
             if observation is not None and observation.running and not observation.storage_recovery:
-                forced_with_unsaved_risk = await self._prepare_stop(command)
+                forced_with_unsaved_risk = await self._prepare_stop(
+                    command, current, observation
+                )
         self._log_stop_phase(command, "prepared", stop_started_at)
         decision = await self._state_call(
             self._state.begin_stop,
@@ -1210,9 +1218,9 @@ class RuntimeLifecycleManager:
             current = current.__cause__
         return "internal"
 
-    async def _prepare_stop(self, command: RuntimeStopCommand) -> bool:
-        if self._ipcs is None or command.grace_seconds < 1:
-            return False
+    async def _prepare_stop(
+        self, command: RuntimeStopCommand, current, observation: RuntimeObservation
+    ) -> bool:
         forced = command.reason in {
             "security_update",
             "admin_forced",
@@ -1220,6 +1228,12 @@ class RuntimeLifecycleManager:
             "workspace_deleted",
             "max_runtime",
         }
+        if self._ipcs is None or command.grace_seconds < 1:
+            if not forced:
+                logger.warning("Workspace stop save check reason=%s",
+                               "ipc_controller_missing" if self._ipcs is None else "save_grace_missing")
+                self._block_unsafe_stop(command, current, observation)
+            return True
         try:
             result = await self._ipcs.prepare_stop(
                 workspace_id=command.workspace_id,
@@ -1235,30 +1249,50 @@ class RuntimeLifecycleManager:
                 raise RuntimeIpcError("Workspace prepare_stop result is invalid")
             dirty_documents = dirty.get("dirty_documents")
             collection_failed = dirty.get("collection_failed", False)
+            documents_truncated = dirty.get("dirty_documents_truncated", False)
             if (
                 not isinstance(dirty_documents, list)
                 or any(not isinstance(item, str) for item in dirty_documents)
                 or not isinstance(collection_failed, bool)
+                or not isinstance(documents_truncated, bool)
             ):
                 raise RuntimeIpcError("Workspace dirty summary is invalid")
             unsaved_risk = (
                 result["saved"] is not True
                 or bool(dirty_documents)
+                or documents_truncated
                 or collection_failed
             )
             if unsaved_risk and not forced:
-                raise RuntimeIpcError(
-                    "Workspace still has unsaved documents after prepare_stop"
-                )
+                self._block_unsafe_stop(command, current, observation)
             return bool(unsaved_risk and forced)
         except RuntimeIpcUnavailable:
-            if not forced and command.reason != "user_requested":
-                raise
+            if not forced:
+                self._block_unsafe_stop(command, current, observation)
             return True
         except RuntimeIpcError:
             if not forced:
                 raise
             return True
+
+    @staticmethod
+    def _block_unsafe_stop(command: RuntimeStopCommand, current, observation: RuntimeObservation) -> None:
+        if (
+            current is None
+            or current.state != "running"
+            or current.workspace_id != command.workspace_id
+            or current.lease_id != command.lease_id
+            or current.highest_fencing_epoch != command.fencing_epoch
+            or current.placement_version != command.placement_version
+            or not observation.managed
+            or observation.workspace_id != command.workspace_id
+            or observation.fencing_epoch != command.fencing_epoch
+            or observation.placement_version != command.placement_version
+            or observation.runtime_id != current.runtime_id
+            or observation.container_id != current.container_id
+        ):
+            raise RuntimePolicyError("Runtime stop observation binding differs")
+        raise RuntimeStopSaveBlocked(current.runtime_id)
 
     def _operation_lock(self, workspace_id: str) -> asyncio.Lock:
         return self._operation_locks[

@@ -476,6 +476,7 @@ def manager(
     secrets=None,
     ipcs=None,
     usage_reporter=True,
+    missing_ipcs=False,
     record_usage_events=False,
     git_mirror_cache=None,
     compiler=None,
@@ -503,7 +504,7 @@ def manager(
         compiler=plan_compiler,
         clock=lambda: 1_752_355_200,
         secrets=secrets,
-        ipcs=ipcs,
+        ipcs=None if missing_ipcs else ipcs or FakeIpcController([]),
         report_volume_usage=report_volume_usage if usage_reporter else None,
         git_mirror_cache=git_mirror_cache,
     )
@@ -2576,7 +2577,7 @@ async def test_stop_skips_extension_prepare_after_runtime_process_has_exited(tmp
 
 @pytest.mark.asyncio
 async def test_idle_stop_waits_for_extension_but_security_stop_forces_cleanup(tmp_path):
-    from workspace_runtime_agent.ipc import RuntimeIpcUnavailable
+    from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
 
     events = []
     ipcs = FakeIpcController(events)
@@ -2585,7 +2586,7 @@ async def test_idle_stop_waits_for_extension_but_security_stop_forces_cleanup(tm
     events.clear()
     ipcs.fail_prepare_stop = True
 
-    with pytest.raises(RuntimeIpcUnavailable, match="extension unavailable"):
+    with pytest.raises(RuntimeStopSaveBlocked):
         await lifecycle.stop(
             stop_payload(
                 idempotency_key="agent-stop-idle-0001",
@@ -2616,27 +2617,67 @@ async def test_idle_stop_waits_for_extension_but_security_stop_forces_cleanup(tm
 
 
 @pytest.mark.asyncio
-async def test_user_requested_stop_continues_when_editor_extension_is_unavailable(tmp_path):
+@pytest.mark.parametrize(
+    "result",
+    (
+        {"saved": False, "dirty": {"dirty_documents": []}},
+        {"saved": True, "dirty": {"dirty_documents": ["a.py"]}},
+        {"saved": True, "dirty": {"dirty_documents": [], "collection_failed": True}},
+        {"saved": True, "dirty": {"dirty_documents": [], "dirty_documents_truncated": True}},
+    ),
+)
+async def test_stop_save_blocked_preserves_running_record_and_writer(tmp_path, result):
+    from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
+
     events = []
     ipcs = FakeIpcController(events)
-    lifecycle, _, _, _ = manager(tmp_path, events=events, ipcs=ipcs)
+    from workspace_runtime_agent.state import AgentStateStore
+    lifecycle, runtime, _, _ = manager(tmp_path, events=events, ipcs=ipcs)
+    state = AgentStateStore(tmp_path / "agent.sqlite3")
+    await lifecycle.start(start_payload())
+    events.clear()
+    ordinary_prepare = ipcs.prepare_stop
+
+    async def prepare_stop(**kwargs):
+        await ordinary_prepare(**kwargs)
+        return result
+
+    ipcs.prepare_stop = prepare_stop
+    with pytest.raises(RuntimeStopSaveBlocked) as caught:
+        await lifecycle.stop(stop_payload())
+    assert caught.value.runtime_id == runtime.observation.runtime_id
+    assert runtime.observation.running is True
+    assert state.get(WORKSPACE_ID).state == "running"
+    assert events == ["ipc.prepare_stop:user_requested:30"]
+    ipcs.prepare_stop = ordinary_prepare
+    stopped = await lifecycle.stop(stop_payload())
+    assert stopped.state == "stopped"
+    assert stopped.forced_with_unsaved_risk is False
+
+
+@pytest.mark.asyncio
+async def test_user_requested_stop_preserves_runtime_when_editor_extension_is_unavailable(tmp_path):
+    from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
+    from workspace_runtime_agent.state import AgentStateStore
+
+    events = []
+    ipcs = FakeIpcController(events)
+    lifecycle, runtime, _, _ = manager(tmp_path, events=events, ipcs=ipcs)
     await lifecycle.start(start_payload())
     events.clear()
     ipcs.fail_prepare_stop = True
 
-    result = await lifecycle.stop(
-        stop_payload(idempotency_key="agent-stop-user-confirmed-0001")
-    )
-
+    with pytest.raises(RuntimeStopSaveBlocked):
+        await lifecycle.stop(
+            stop_payload(idempotency_key="agent-stop-user-confirmed-0001")
+        )
+    assert runtime.observation.running
+    assert AgentStateStore(tmp_path / "agent.sqlite3").get(WORKSPACE_ID).state == "running"
+    assert events == ["ipc.prepare_stop:user_requested:30"]
+    ipcs.fail_prepare_stop = False
+    result = await lifecycle.stop(stop_payload(idempotency_key="agent-stop-user-confirmed-0001"))
     assert result.state == "stopped"
-    assert result.forced_with_unsaved_risk is True
-    assert events == [
-        "ipc.prepare_stop:user_requested:30",
-        "runtime.stop:7",
-        "runtime.absent:7",
-        "ipc.cleanup:7",
-        "volume.release:7",
-    ]
+    assert not result.forced_with_unsaved_risk
 
 
 @pytest.mark.asyncio
@@ -2784,3 +2825,26 @@ def test_runtime_cache_observation_accepts_miss_with_optional_bytes() -> None:
     # 不携带字节的 miss 仍合法
     bare = RuntimeCacheObservation(cache_kind="image", result="miss")
     assert bare.to_dict() == {"cache_kind": "image", "result": "miss"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_ipcs, grace_seconds", [(True, 30), (False, 0)])
+async def test_normal_stop_cannot_skip_save_protection(tmp_path, missing_ipcs, grace_seconds):
+    from workspace_runtime_agent.runtime import RuntimeStopSaveBlocked
+    from workspace_runtime_agent.state import AgentStateStore
+
+    events = []
+    lifecycle, runtime, _, _ = manager(tmp_path, events=events, missing_ipcs=missing_ipcs)
+    await lifecycle.start(start_payload())
+    events.clear()
+    with pytest.raises(RuntimeStopSaveBlocked):
+        await lifecycle.stop({**stop_payload(), "grace_seconds": grace_seconds})
+    assert runtime.observation.running
+    assert AgentStateStore(tmp_path / "agent.sqlite3").get(WORKSPACE_ID).state == "running"
+    assert not events
+    result = await lifecycle.stop({
+        **stop_payload(reason="admin_forced", idempotency_key="force-approved-test"),
+        "grace_seconds": grace_seconds,
+    })
+    assert result.state == "stopped"
+    assert result.forced_with_unsaved_risk

@@ -90,10 +90,14 @@ def _enqueue_export(plugin_service, import_run_id: str) -> None:
 
 
 def _after_create(plugin_service, import_run_id: str) -> None:
-    _enqueue_export(plugin_service, import_run_id)
-    from .audit_events import emit_import_event
-
     row = _row(import_run_id)
+    if row.status == "waiting_cvat" or (row.status == "validating" and row.dataset_version_id):
+        task = "training_cvat.import" if row.status == "validating" else "training_cvat.poll"
+        plugin_service.host_enqueue_task("default", task, _worker_payload(import_run_id),
+            idempotency_key=f"training-cvat:{task}:{import_run_id}:0")
+    else:
+        _enqueue_export(plugin_service, import_run_id)
+    from .audit_events import emit_import_event
     emit_import_event(plugin_service, "training.cvat.import.queued", row)
 
 
@@ -515,20 +519,25 @@ def retry_import_run(actor, *, project_id: object, import_run_id: object, plugin
     old = _row(import_run_id, project_id=normalized_project_id, repository=repository)
     if old.status not in {"failed", "cancelled"}:
         raise CvatConflict("仅失败或取消的 CVAT 导入可以重试")
+    recovering_commit = (old.progress >= 45 and old.cvat_request_id and not old.cancel_requested
+        and int(actor.user_id) == old.created_by_user_id
+        and (old.external_lease_id or old.dataset_version_id))
     if old.target_dataset_id:
-        verified = _verified_import_source(actor, old.project_id, old.target_dataset_id, old.source_version_id,
-            plugin_service, branch_id=old.target_branch_id, bootstrap_main=old.bootstrap_main)
-        if verified is None:
-            raise CvatConflict("更新源或目标分支已变更，请刷新后创建新任务")
+        # A committed previous attempt advances the branch head itself. Do not
+        # reject its recovery using the old head; inspect the same scoped lease
+        # first. A new _CORE_START still revalidates the old head atomically.
+        if not recovering_commit:
+            verified = _verified_import_source(actor, old.project_id, old.target_dataset_id, old.source_version_id,
+                plugin_service, branch_id=old.target_branch_id, bootstrap_main=old.bootstrap_main)
+            if verified is None:
+                raise CvatConflict("更新源或目标分支已变更，请刷新后创建新任务")
         if repository.active_updates(old.project_id, old.target_dataset_id, old.target_branch_id):
             active = repository.find_import_runs_by_idempotency(_retry_idempotency_key(old))
             if active and active[0].status in _ACTIVE_STATES:
                 return _to_dto(active[0])
             raise CvatConflict("此数据集分支已有更新任务正在运行")
     retry_key = _retry_idempotency_key(old)
-    try:
-        row = repository.create_import_run(
-            _new_run_values(
+    values = _new_run_values(
                 project_id=old.project_id,
                 connection_id=old.connection_id,
                 source_kind=old.source_kind,
@@ -540,9 +549,19 @@ def retry_import_run(actor, *, project_id: object, import_run_id: object, plugin
                 requested_version=old.requested_version,
                 created_by_user_id=int(actor.user_id),
                 target_dataset_id=old.target_dataset_id, target_branch_id=old.target_branch_id, source_version_id=old.source_version_id, bootstrap_main=old.bootstrap_main,
-            ),
-            idempotency_key=retry_key,
-        )
+            )
+    if old.progress >= 45 and old.cvat_request_id and not old.cancel_requested:
+        if old.external_lease_id and int(actor.user_id) != old.created_by_user_id:
+            raise CvatConflict("仅原导入发起用户可恢复已开始的宿主导入")
+        values.update(status="waiting_cvat", progress=old.progress,
+            cvat_request_id=old.cvat_request_id, format_name_snapshot=old.format_name_snapshot,
+            external_lease_id=old.external_lease_id, data_entry_path=old.data_entry_path,
+            validation_summary_json=dict(old.validation_summary_json), content_hash=old.content_hash)
+        if old.dataset_version_id:
+            values.update(status="validating", progress=90, dataset_id=old.dataset_id,
+                dataset_version_id=old.dataset_version_id)
+    try:
+        row = repository.create_import_run(values, idempotency_key=retry_key)
     except PluginConflictError as exc:
         raise CvatConflict("重试导入发生并发冲突，请重试") from exc
     if row.created:

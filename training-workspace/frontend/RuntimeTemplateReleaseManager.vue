@@ -81,7 +81,7 @@
 
       <div v-else-if="!loadError" class="runtime-template-release-manager__workspace">
         <section class="runtime-template-release-manager__list-column" :aria-label="t('training_workspace.releaseManager.listTitle', '模板列表')">
-          <v-card variant="outlined" class="runtime-template-release-manager__surface runtime-template-release-manager__list-card">
+          <v-card variant="outlined" class="runtime-template-release-manager__surface runtime-template-release-manager__list-card sm-list-table--page-frame">
             <v-card-title class="runtime-template-release-manager__card-title">
               {{ t('training_workspace.releaseManager.listTitle', '模板列表') }}
             </v-card-title>
@@ -110,7 +110,7 @@
               </v-select>
             </v-card-text>
 
-            <div class="runtime-template-release-manager__responsive-list" role="list">
+            <div class="runtime-template-release-manager__responsive-list sm-page-table__body" role="list">
               <article
                 v-for="release in templateRows"
                 :key="`responsive-${release.id}`"
@@ -146,7 +146,7 @@
               </article>
             </div>
 
-            <div class="runtime-template-release-manager__desktop-table">
+            <div class="runtime-template-release-manager__desktop-table sm-page-table__body">
               <v-table density="comfortable" class="runtime-template-release-manager__table">
                 <thead>
                   <tr>

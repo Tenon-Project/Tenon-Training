@@ -180,7 +180,9 @@ def test_manifest_declares_plugin_only_database_and_cross_plugin_boundaries():
     assert "IDOR" in coverage
     assert "lease" in coverage
     assert "Django" in coverage
-    assert "429" in coverage
+    assert "连接限流" in coverage
+    traffic_model = next(item for item in manifest["database_models"] if item["name"] == "WorkspaceTrafficUsage")
+    assert traffic_model["fields"]["http_429_count"]["type"] == "int"
 
 
 def test_routes_use_narrow_permissions_and_models_are_hook_owned():
@@ -298,11 +300,15 @@ def test_routes_use_narrow_permissions_and_models_are_hook_owned():
     assert pages["WorkspaceManager"]["required_permission"] == (
         "plugin.manage"
     )
-    for name in ("WorkspaceManager", "WorkspaceAiGovernance"):
-        assert not pages[name].get("menu_title")
-        assert not pages[name].get("menu_title_key")
-        assert not pages[name].get("menu_section")
-        assert not pages[name].get("menu_parent")
+    assert pages["WorkspaceManager"]["menu_title"] == "工作区管理"
+    assert pages["WorkspaceManager"]["menu_title_key"] == "training_workspace.menu.workspaceManagement"
+    assert pages["WorkspaceManager"]["menu_section"] == "training"
+    assert pages["WorkspaceManager"]["menu_parent"] == "training-core-resources"
+    for key in ("menu_title", "menu_title_key", "menu_section", "menu_parent"):
+        assert not pages["WorkspaceAiGovernance"].get(key)
+    assert {"workspace.project_delete.inspect", "workspace.project_delete.reclaim"} <= {
+        item["name"] for item in manifest["plugin_apis"]
+    }
     # 入口页面的子组件使用 vue-i18n。运行时加载器只暴露清单中声明的
     # 宿主依赖，遗漏会让裸模块名被解析成插件静态资源并在真实浏览器中 404。
     assert pages["WorkspaceManager"]["frontend_dependencies"] == [
@@ -671,8 +677,11 @@ def test_environment_settings_registered_in_system_settings_without_duplicate_me
     entry = manifest["config_entry"]
     assert entry["name"] == "WorkspaceSettings"
     assert entry["entry"] == "WorkspaceSettings.vue"
-    assert entry["required_permission"] == required
-    assert entry["title_key"] == "training_workspace.menu.workspaceRuntime"
+    assert entry["required_permission"] == "plugin.training-workspace.workspace.inference.use"
+    assert entry["title_key"] == "training_workspace.menu.aiGovernance"
+    slot = next(item for item in manifest["host_slots"] if item["slot_id"] == "settings.workspace-runtime.environment-images")
+    assert slot["required_permissions"] == [required]
+    assert slot["component_path"] == "WorkspaceEnvironmentSettings.vue"
     assert "vue-i18n" in entry["frontend_dependencies"]
     assert "vue-router" in entry["frontend_dependencies"]
     assert any(
@@ -687,3 +696,8 @@ def test_environment_settings_registered_in_system_settings_without_duplicate_me
     assert page["entry"] == "WorkspaceEnvironmentSettings.vue"
     assert not page.get("menu_title") and not page.get("menu_title_key")
     assert not page.get("menu_parent") and not page.get("menu_section")
+    manager = next(item for item in manifest["frontend"] if item.get("name") == "WorkspaceManager")
+    assert manager["route"] == "/plugins/training-workspace/sessions"
+    assert manager["required_permission"] == "plugin.manage"
+    assert manager["menu_title"] == "工作区管理"
+    assert manager["menu_section"] == "training" and manager["menu_parent"] == "training-core-resources"

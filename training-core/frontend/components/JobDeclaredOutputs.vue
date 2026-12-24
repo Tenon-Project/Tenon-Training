@@ -49,6 +49,12 @@ function statusColor(status: string): string {
         </template>
         <template #subtitle>
           <code class="training-job-detail__path-code">{{ output.path }}</code>
+          <span v-if="output.mode && output.mode !== 'file'" class="ms-2">{{ t(`training_core.artifactDelivery.modes.${output.mode}`) }}</span>
+          <code v-if="output.pattern" class="training-job-detail__path-code ms-2">{{ output.pattern }}</code>
+          <span v-if="output.member_count" class="ms-2">{{ t('training_core.artifactDelivery.archiveMembers', { count: output.member_count }) }}</span>
+          <div v-for="match in output.matches || []" :key="match.path" class="text-caption mt-1">
+            <code>{{ match.path }}</code> · {{ t(`training_core.artifactDelivery.status.${match.status}`) }}
+          </div>
           <div v-if="output.detail" class="text-caption text-error mt-1">{{ output.detail }}</div>
         </template>
         <template #append>

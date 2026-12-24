@@ -198,7 +198,7 @@ def on_runner_artifact_ready(event):
 class TrainingCore(PluginService):
     plugin_id = 'training-core'
     plugin_name = 'Training Core'
-    version = '0.3.0'
+    version = '0.3.1'
     author = 'Tenon'
     description = '训练项目、实验、任务、数据集、环境、调度与 Agent 工具'
 
@@ -320,6 +320,14 @@ class TrainingCore(PluginService):
                     'training_core.publish_outbox_events',
                     lambda payload: publish_outbox_events_handler_v3(self, payload),
                 )
+                from .scheduler.services.cancellation_reconcile import (
+                    SCAN_TASK as CANCEL_SCAN_TASK, RETRY_TASK as CANCEL_RETRY_TASK,
+                    scan_pending_cancellations, retry_pending_cancellation,
+                )
+                _reg(CANCEL_SCAN_TASK, lambda payload: scan_pending_cancellations(self, payload))
+                _reg(CANCEL_RETRY_TASK, lambda payload: retry_pending_cancellation(self, payload),
+                     timeout_seconds=900)
+
                 from .services.job_naming import apply_job_name_handler, generate_job_name_handler
 
                 _reg('training_core.apply_job_name', apply_job_name_handler)
@@ -328,6 +336,8 @@ class TrainingCore(PluginService):
                     'training_core.generate_job_name',
                     generate_job_name_handler,
                 )
+                from .services.project_deletion_saga import reconcile as project_deletion_reconcile
+                _reg('training_core.project_deletion_reconcile', lambda payload: project_deletion_reconcile(self, payload))
                 from .services.managed_repositories import (
                     BACKFILL_TASK_TYPE as MANAGED_REPOSITORY_BACKFILL,
                     RECONCILE_TASK_TYPE as MANAGED_REPOSITORY_RECONCILE,
@@ -339,6 +349,9 @@ class TrainingCore(PluginService):
                 _reg(MANAGED_REPOSITORY_TASK, lambda payload: managed_repository_worker(self, payload))
                 _reg(MANAGED_REPOSITORY_RECONCILE, lambda payload: managed_repository_reconcile(self, payload))
                 _reg(MANAGED_REPOSITORY_BACKFILL, lambda payload: managed_repository_backfill(self, payload))
+                from .services.managed_native_repository import MEMBER_TASK, PROJECT_TASK, member_worker, project_worker
+                _reg(MEMBER_TASK, lambda payload: member_worker(self, payload))
+                _reg(PROJECT_TASK, lambda payload: project_worker(self, payload))
                 from .services.managed_snapshot_sources import TASK_TYPE as MANAGED_SNAPSHOT_CLEANUP, reconcile as managed_snapshot_cleanup
                 _reg(MANAGED_SNAPSHOT_CLEANUP, lambda payload: managed_snapshot_cleanup(self, payload))
                 from .services.code_commits import (

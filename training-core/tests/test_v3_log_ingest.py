@@ -24,6 +24,14 @@ class _FailingMetricGateway(FakeHostGateway):
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
+        "TrainingReliableOutputCursor",fields={"id":"uuid","job_id":"uuid","exec_handle_id":"str"},
+        operations=("list",),readable_fields=("job_id",),writable_fields=(),
+        filters={"job_id":("eq",),"exec_handle_id":("eq",)},ordering=("id",),version_field="",
+    ).declare_model(
+        "JobOutboxEvent",fields={"id":"uuid","aggregate_id":"uuid","event_type":"str"},
+        operations=("list",),readable_fields=("event_type",),writable_fields=(),
+        filters={"aggregate_id":("eq",),"event_type":("eq",)},ordering=("id",),version_field="",
+    ).declare_model(
         "TrainingJob",
         fields={
             "id": "uuid", "project_id": "uuid", "submitted_by_user_id": "int",
@@ -45,7 +53,7 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
             "created_at", "idempotency_key",
         ), writable_fields=(
             "job_id", "project_id", "seq", "object_key", "byte_size", "lines_count", "level",
-        ), filters={"idempotency_key": ("eq",), "job_id": ("eq",), "level": ("eq", "in")},
+        ), filters={"idempotency_key": ("eq",), "job_id": ("eq",), "level": ("eq", "in"), "object_key": ("startswith",)},
         ordering=("seq", "id"), version_field="", idempotency_field="idempotency_key",
         auto_now_add_fields=("created_at",),
         named_queries=({

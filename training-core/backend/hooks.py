@@ -201,6 +201,17 @@ def _r_projects_delete(request, *a, **kw):
     from .api.projects import delete_project
     return delete_project(request, *a, **kw)
 
+@route(path="projects/<uuid:project_id>/delete-preview", methods=["GET"], required_permission="plugin.training-core.project.admin")
+def _r_projects_delete_preview(request, *a, **kw):
+    from .api.projects import project_delete_preview
+    return project_delete_preview(request, *a, **kw)
+
+
+@route(path="projects/<uuid:project_id>/delete-status", methods=["GET"], required_permission="plugin.training-core.project.admin")
+def _r_projects_delete_status(request, *a, **kw):
+    from .api.projects import project_delete_status
+    return project_delete_status(request, *a, **kw)
+
 @route(path="projects/<uuid:project_id>/notifications/preferences", methods=["GET"], required_permission="plugin.training-core.project.read")
 def _r_notif_pref_get(request, *a, **kw):
     from .api.notifications import get_my_preferences
@@ -749,6 +760,12 @@ def _r_code_repositories(request, *a, **kw):
     return list_repositories(request, *a, **kw)
 
 
+@route(path="projects/<uuid:project_id>/code-snapshots", methods=["GET"], required_permission="plugin.training-core.project.read")
+def _r_list_code_snapshots(request, *a, **kw):
+    from .api.code_delivery import list_code_snapshots
+    return list_code_snapshots(request, *a, **kw)
+
+
 @route(path="projects/<uuid:project_id>/code-uploads/prepare", methods=["POST"], required_permission="plugin.training-core.project.write")
 def _r_prepare_code_upload(request, *a, **kw):
     """签发代码包直传地址。"""
@@ -863,6 +880,16 @@ def _r_code_repository_file(request, *a, **kw):
     from .api.code_refs import read_repository_file
     return read_repository_file(request, *a, **kw)
 
+@route(path="code-repositories/<uuid:repository_id>/file/commit", methods=["POST"], required_permission="plugin.training-core.code.file.write")
+def _r_code_repository_file_commit(request, *a, **kw):
+    from .api.code_refs import commit_repository_file
+    return commit_repository_file(request, *a, **kw)
+
+@route(path="code-repositories/<uuid:repository_id>/files/commit", methods=["POST"], required_permission="plugin.training-core.code.file.write")
+def _r_code_repository_files_commit(request, *a, **kw):
+    from .api.code_refs import commit_repository_files
+    return commit_repository_files(request, *a, **kw)
+
 @route(path="experiments/<uuid:experiment_id>/jobs/submit", methods=["POST"], required_permission="plugin.training-core.job.submit")
 def _r_job_submit(request, *a, **kw):
     from .api.jobs import submit_job
@@ -883,6 +910,11 @@ def _r_job_cancel(request, *a, **kw):
     from .api.jobs import cancel_job
     return cancel_job(request, *a, **kw)
 
+@route(path="jobs/<uuid:job_id>/delete", methods=["POST"], required_permission="plugin.training-core.job.delete")
+def _r_job_delete(request, *a, **kw):
+    from .api.jobs import delete_job
+    return delete_job(request, *a, **kw)
+
 @route(path="jobs/<uuid:job_id>/archive", methods=["POST"], required_permission="plugin.training-core.job.submit")
 def _r_job_archive(request, *a, **kw):
     from .api.jobs import archive_job
@@ -898,6 +930,13 @@ def _r_job_resource_series(request, *a, **kw):
     """返回任务运行期 CPU / 内存 / 加速器资源曲线。"""
     from .api.jobs import get_job_resource_series
     return get_job_resource_series(request, *a, **kw)
+
+@route(path="jobs/<uuid:job_id>/metrics", methods=["GET"], required_permission="plugin.training-core.job.read")
+def _r_job_metrics(request, *a, **kw):
+    """实际任务指标（同时要求 tracking.read 与任务项目归属）。"""
+    from .api.jobs import get_job_metrics
+    return get_job_metrics(request, *a, **kw)
+
 
 @route(path="jobs/<uuid:job_id>/log-stream-ticket", methods=["POST"], required_permission="plugin.training-core.job.read")
 def _r_job_log_stream_ticket(request, *a, **kw):
@@ -1216,6 +1255,11 @@ def _r_versions_transition(request, *a, **kw):
     from .api.model_registry import transition_version_stage
     return transition_version_stage(request, *a, **kw)
 
+@route(path="model-versions/<uuid:version_id>/download", methods=["GET"], required_permission="plugin.training-core.model.read", download_stream=True)
+def _r_versions_guarded_download(request,*a,**kw):
+    from .api.model_registry import download_guarded_version
+    return download_guarded_version(request,*a,**kw)
+
 @route(path="model-versions/<uuid:version_id>/download-url", methods=["POST"], required_permission="plugin.training-core.model.read")
 def _r_versions_download_url(request, *a, **kw):
     """获取注册模型版本对象的预签名下载 URL。"""
@@ -1334,6 +1378,11 @@ def _r_art_retry(request, *a, **kw):
 def _r_art_delete(request, *a, **kw):
     from .api.artifacts import delete_artifact
     return delete_artifact(request, *a, **kw)
+
+@route(path="artifacts/<uuid:artifact_id>/download", methods=["GET"], required_permission="plugin.training-core.artifact.read", download_stream=True)
+def _r_artifacts_guarded_download(request,*a,**kw):
+    from .api.artifacts import download_guarded_artifact
+    return download_guarded_artifact(request,*a,**kw)
 
 @route(path="artifacts/<uuid:artifact_id>/download-url", methods=["POST"], required_permission="plugin.training-core.artifact.read")
 def _r_art_download(request, *a, **kw):
@@ -1544,6 +1593,10 @@ class _M_Project:
 class _M_ProjectCreationIntent:
     """声明项目创建的不可变调用人与请求指纹。"""
 
+@model(**DATABASE_MODELS_BY_NAME['ProjectDeletionIntent'])
+class _M_ProjectDeletionIntent:
+    pass
+
 @model(**DATABASE_MODELS_BY_NAME["ProjectMember"])
 class _M_ProjectMember:
     pass
@@ -1695,6 +1748,16 @@ class _M_TrackingTokenGrant:
 @model(**DATABASE_MODELS_BY_NAME["TrackingIngestBatch"])
 class _M_TrackingIngestBatch:
     pass
+
+@model(**DATABASE_MODELS_BY_NAME["TrainingReliableOutputCursor"])
+class _M_TrainingReliableOutputCursor:
+    pass
+
+
+@model(**DATABASE_MODELS_BY_NAME["TrainingReliableOutputReceipt"])
+class _M_TrainingReliableOutputReceipt:
+    pass
+
 
 @model(**DATABASE_MODELS_BY_NAME["TrainingJobLogChunk"])
 class _M_TrainingJobLogChunk:
@@ -1938,6 +2001,40 @@ def _job_state_reconciler(*args, **kwargs):
     return reconcile_job_states_handler_v3(_require_plugin(), payload)
 
 
+@scheduler_job(schedule={'interval_seconds': 10}, id='project-deletion-reconciler',
+               task_type='training_core.project_deletion_reconcile', payload={}, single_instance=True)
+def _project_deletion_reconciler(payload):
+    from . import _require_plugin
+    from .services.project_deletion_saga import reconcile
+    return reconcile(_require_plugin(), payload)
+
+
+@plugin_api(name="training.project_delete.process")
+def _api_project_delete_process(payload):
+    from .services.project_deletion_saga import process
+    return process(payload)
+
+
+@plugin_api(name="training.project_delete.authorize")
+def _api_project_delete_authorize(payload):
+    from .services.project_deletion_saga import authorize
+    return authorize(payload)
+
+
+@plugin_api(name="training.project_delete.verify_repository_scope",
+            description="Verify exact approved exclusive managed repository reclamation scope")
+def _api_project_delete_verify_repository_scope(payload):
+    from .services.project_deletion_saga import verify_repository_scope
+    return verify_repository_scope(payload)
+
+
+@plugin_api(name="training.project_delete.verify_workspace_scope",
+            description="Verify exact approved workspace reclamation scope")
+def _api_project_delete_verify_workspace_scope(payload):
+    from .services.project_deletion_saga import verify_workspace_scope
+    return verify_workspace_scope(payload)
+
+
 @scheduler_job(schedule={'interval_seconds': 60}, id='managed-repository-reconciler',
     task_type='training_core.managed_repository_reconcile', payload={}, single_instance=True)
 def _managed_repository_reconciler(payload):
@@ -2101,6 +2198,19 @@ def _auto_retry_scan(*args, **kwargs):
     """自动重试扫描 — 每 60 秒"""
     from .services.auto_retry import scan_auto_retries_handler
     return scan_auto_retries_handler(*args, **kwargs)
+
+@scheduler_job(
+    schedule={"interval_seconds": 15},
+    id="pending-cancellation-reconcile",
+    task_type="training_core.scan_pending_cancellations",
+    payload={},
+    single_instance=True,
+)
+def _pending_cancellation_reconcile(payload):
+    from . import _require_plugin
+    from .scheduler.services.cancellation_reconcile import scan_pending_cancellations
+    return scan_pending_cancellations(_require_plugin(), payload)
+
 
 @scheduler_job(
     schedule={"interval_seconds": 60},
@@ -2288,6 +2398,12 @@ def _api_external_tree_import_finalize(*args, **kwargs):
     from .services.external_tree_import import api_external_tree_import_finalize
     return api_external_tree_import_finalize(*args, **kwargs)
 
+@plugin_api(name="training.dataset.external_tree_import.inspect")
+def _api_external_tree_import_inspect(*args, **kwargs):
+    from .services.external_tree_import import api_external_tree_import_inspect
+    return api_external_tree_import_inspect(*args, **kwargs)
+
+
 @plugin_api(name="training.dataset.external_tree_import.abort")
 def _api_external_tree_import_abort(*args, **kwargs):
     from .services.external_tree_import import api_external_tree_import_abort
@@ -2383,6 +2499,12 @@ def _api_create_code_snapshot(*args, **kwargs):
     return api_create_git_snapshot(*args, **kwargs)
 
 
+@plugin_api(name='training.code_snapshot.native_prepare')
+def _api_native_snapshot_prepare(payload):
+    from .services.managed_snapshot_sources import native_prepare
+    return native_prepare(payload)
+
+
 @plugin_api(name='training.code_snapshot.source_spec')
 def _managed_snapshot_source_spec(payload):
     from .services.managed_snapshot_sources import api_source_spec
@@ -2410,6 +2532,12 @@ def _api_complete_code_upload(*args, **kwargs):
 def _api_register_managed_code_repository(*args, **kwargs):
     from .services.code_delivery import api_register_managed_repository
     return api_register_managed_repository(*args, **kwargs)
+
+
+@plugin_api(name='training.code_repository.native_operation')
+def _api_native_repository_operation(payload):
+    from .services.managed_native_repository import native_operation
+    return native_operation(payload)
 
 
 @plugin_api(name='training.code_repository.provisioning_spec')
@@ -2495,6 +2623,14 @@ def _api_gang_member_terminal(*, job_id, handle, resource_id):
     mark_terminal(_data(), job_id=job_id, handle=handle, resource_id=resource_id)
 
 
+@plugin_api(name="training.artifacts.read_chunk", bulk_response={
+    "callers":["training-runner-venv","training-runner-docker"],"body_field":"body_b64",
+    "fields":["job_id","project_id","exec_handle_id","node_uuid","artifact_id","path","offset","next_offset","size_bytes","sha256","chunk_sha256","body_b64","eof"],
+    "max_raw_bytes":524288,"max_serialized_bytes":750000,"allow_empty":True})
+def _api_read_runner_artifact_chunk(*args,**kwargs):
+    from .services.artifact_delivery import api_read_runner_artifact_chunk
+    return api_read_runner_artifact_chunk(*args,**kwargs)
+
 @plugin_api(name="training.artifacts.inputs")
 def _api_runner_artifact_inputs(*args, **kwargs):
     from .services.artifact_delivery import api_runner_artifact_inputs
@@ -2505,6 +2641,23 @@ def _api_runner_artifact_inputs(*args, **kwargs):
 def _api_prepare_runner_artifacts(*args, **kwargs):
     from .services.artifact_delivery import api_prepare_runner_artifacts
     return api_prepare_runner_artifacts(*args, **kwargs)
+
+
+@plugin_api(name="training.artifacts.accept_manifest")
+def _api_accept_runner_artifacts(*args, **kwargs):
+    from .services.artifact_delivery import api_accept_runner_artifact_manifest
+    return api_accept_runner_artifact_manifest(*args, **kwargs)
+
+
+@plugin_api(name="training.artifacts.push_chunk", bulk_request={
+    "callers": ["training-runner-venv", "training-runner-docker"],
+    "body_field": "body_b64",
+    "fields": ["job_id", "exec_handle_id", "node_uuid", "transfer_id", "index", "offset", "chunk_sha256", "body_b64"],
+    "max_raw_bytes": 524288, "max_serialized_bytes": 750000,
+})
+def _api_push_runner_artifact_chunk(*args, **kwargs):
+    from .services.artifact_delivery import api_push_runner_artifact_chunk
+    return api_push_runner_artifact_chunk(*args, **kwargs)
 
 
 @plugin_api(name="training.artifacts.finish")
@@ -2529,6 +2682,35 @@ def _api_runner_execution_list_active(*args: object, **kwargs: object) -> dict[s
     from .services.tracking import api_list_active_runner_executions
 
     return api_list_active_runner_executions(*args, **kwargs)
+
+
+@plugin_api(name="training.logs.commit_frame")
+def _api_runner_log_commit_frame(*args: object, **kwargs: object) -> dict[str, object]:
+    from .services.reliable_logs import api_commit_reliable_frame
+    return api_commit_reliable_frame(*args, **kwargs)
+
+
+@plugin_api(name="training.logs.open_reliable_output")
+def _api_runner_log_open_output(*args: object, **kwargs: object) -> dict[str, object]:
+    from .services.reliable_logs import api_open_reliable_output
+    return api_open_reliable_output(*args, **kwargs)
+
+
+@plugin_api(name="training.logs.existing_output_scope")
+def _api_runner_existing_output_scope(*args: object, **kwargs: object) -> dict[str, object]:
+    from .services.reliable_logs import api_existing_output_scope
+    return api_existing_output_scope(*args, **kwargs)
+
+@plugin_api(name="training.logs.output_scope")
+def _api_runner_log_output_scope(*args: object, **kwargs: object) -> dict[str, object]:
+    from .services.reliable_logs import api_reliable_output_scope
+    return api_reliable_output_scope(*args, **kwargs)
+
+
+@plugin_api(name="training.logs.seal_output")
+def _api_runner_log_seal_output(*args: object, **kwargs: object) -> dict[str, object]:
+    from .services.reliable_logs import api_seal_reliable_output
+    return api_seal_reliable_output(*args, **kwargs)
 
 
 @plugin_api(name="training.logs.resume_offsets")
@@ -2659,6 +2841,16 @@ def _hook_runner_state_changed(*args, **kwargs):
     from .services.scheduler_hooks import on_runner_state_changed
     return on_runner_state_changed(*args, **kwargs)
 
+@event(name="runner.cleanup.completed")
+def _evt_verified_runner_cleanup_completed(value):
+    from .services.scheduler_hooks import on_verified_runner_cleanup
+    return on_verified_runner_cleanup(value)
+
+@event(name="runner.cleanup.failed")
+def _evt_verified_runner_cleanup_failed(value):
+    from .services.scheduler_hooks import on_verified_runner_cleanup
+    return on_verified_runner_cleanup(value)
+
 @plugin_hook(name="runner.cleanup.completed")
 def _hook_runner_cleanup_completed(*args: object, **kwargs: object) -> dict[str, bool]:
     """消费 Runner 清理成功事件，并写入训练可观测性 outbox。"""
@@ -2670,6 +2862,15 @@ def _hook_runner_cleanup_failed(*args: object, **kwargs: object) -> dict[str, bo
     """消费 Runner 清理失败事件，并写入训练可观测性 outbox。"""
     from .services.scheduler_hooks import on_runner_cleanup_failed
     return on_runner_cleanup_failed(*args, **kwargs)
+
+@event(name="training.project.member.added")
+@event(name="training.project.member.role_changed")
+@event(name="training.project.member.removed")
+@event(name="training.project.deleted")
+def _evt_native_scm_membership(event):
+    from .services.managed_native_repository import membership_event
+    return membership_event(event)
+
 
 @event(name="training.project.created")
 def _evt_project_created(*args, **kwargs):
@@ -2717,6 +2918,9 @@ def _audit_project_agent_threshold_updated():
 
 @audit_action(action="training.project.created", module="TrainingProjects")
 def _audit_project_created(): pass
+
+@audit_action(action='training.code_repository.file_committed', module='TrainingProjects')
+def _audit_code_repository_file_committed(): pass
 
 @audit_action(action='training.code_repository.requested', module='TrainingProjects')
 def _audit_code_repository_requested(): pass
@@ -2981,6 +3185,12 @@ def _audit_archive_completed(): pass
 @audit_action(action="training.artifact.registered", module="TrainingArtifacts")
 def _audit_artifact_registered(): pass
 
+@audit_action(action="training.job.deleted", module="TrainingJobs")
+def _audit_job_deleted(): pass
+
+@audit_action(action="training.job.storage_cleanup_requested", module="TrainingJobs")
+def _audit_job_storage_cleanup(): pass
+
 @audit_action(action="training.artifact.deleted", module="TrainingArtifacts")
 def _audit_artifact_deleted(): pass
 
@@ -3009,10 +3219,10 @@ def _audit_over_commit_cleared(): pass
 def _audit_job_settled(): pass
 
 
-@frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", frontend_version="project-delete-preview-v3", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_projects_list(): pass
 
-@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-delete-preview-v3", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
 def _fe_project_detail(): pass
 
 @frontend_component(component_type="page", name="TrainingExperimentDetail", entry="TrainingExperimentDetail.vue", route="/plugins/training-core/experiments/:experimentId", menu_active_route="/plugins/training-core/projects", title="实验详情", icon="mdi-flask", required_permission="plugin.training-core.experiment.read", frontend_dependencies=["vue-router"])

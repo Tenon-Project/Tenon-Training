@@ -162,8 +162,12 @@ def test_project_list_summaries_uses_constant_batch_queries():
 
     assert set(summaries) == {str(project.id) for project in projects}
     # 成员/实验/活动/排队/完成/异常/全部任务各一条；SDK 的一页成员角色
-    # 读取会执行 count + select 两条。
-    assert len(captured) == 9
+    # 读取会执行 count + select 两条；后台删除状态和原发起人最近失败状态
+    # 均按页批量读取，共多两组 count + select，不随项目数增长。
+    assert len(captured) == 13
+    with CaptureQueriesContext(connection) as one_project:
+        po.project_list_summaries(F.actor(531), rows[:1])
+    assert len(one_project) == len(captured)
 
 
 @pytest.mark.django_db(transaction=True)

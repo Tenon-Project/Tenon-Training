@@ -1,14 +1,21 @@
 <template>
   <header class="code-repository-header">
     <div class="code-repository-header__left">
-      <span class="code-repository-header__repo-name" :title="repositoryName">
+      <v-select v-if="repositoryOptions && repositoryOptions.length > 1"
+        class="code-repository-header__repository"
+        :model-value="selectedRepositoryId" :items="repositoryOptions"
+        :aria-label="t('training_core.codeWorkspace.fields.repository', '仓库')"
+        prepend-inner-icon="mdi-source-repository" variant="outlined" density="compact" hide-details
+        :disabled="branchesLoading" @update:model-value="value => value && emit('selectRepository', value)"
+      />
+      <span v-else-if="!hideRepository" class="code-repository-header__repo-name" :title="repositoryName">
         <v-icon icon="mdi-source-repository" size="16" aria-hidden="true" />
         <strong>{{ repositoryName }}</strong>
       </span>
 
-      <span v-if="branches.length" class="code-repository-header__divider" aria-hidden="true" />
+      <span v-if="branches.length && !hideBranch && (!hideRepository || (repositoryOptions && repositoryOptions.length > 1))" class="code-repository-header__divider" aria-hidden="true" />
 
-      <div v-if="branches.length" class="code-repository-header__branch-wrap">
+      <div v-if="branches.length && !hideBranch" class="code-repository-header__branch-wrap">
         <v-select
           class="code-repository-header__branch"
           :model-value="selectedBranch"
@@ -23,8 +30,8 @@
         />
       </div>
 
-      <span v-if="branches.length" class="code-repository-header__meta">
-        <span>{{ t('training_core.codeWorkspace.fields.branchesCount', '{count} 个分支', { count: branches.length }) }}</span>
+      <span v-if="branches.length && !hideBranch" class="code-repository-header__meta">
+        <span>{{ t('training_core.codeWorkspace.fields.branchesCount', '{count} 个分支', { count: branchesHasMore ? branches.length+'+' : branches.length }) }}</span>
       </span>
 
       <v-chip v-if="syncing" size="x-small" variant="tonal" color="info">
@@ -33,6 +40,20 @@
     </div>
 
     <div class="code-repository-header__actions">
+      <v-btn v-if="showGoToFile" type="button" size="small" variant="outlined" prepend-icon="mdi-magnify" @click="emit('goToFile')">
+        {{ t('training_core.codeWorkspace.add.goToFile','转到文件') }}
+      </v-btn>
+      <v-menu v-if="canAddFiles" location="bottom end">
+        <template #activator="{props: menuProps}">
+          <v-btn v-bind="menuProps" type="button" size="small" variant="outlined" prepend-icon="mdi-plus" append-icon="mdi-chevron-down" data-test="repo-add-menu">
+            {{ t('training_core.codeWorkspace.add.addFile','添加文件') }}
+          </v-btn>
+        </template>
+        <v-list density="comfortable" role="menu" min-width="195">
+          <v-list-item role="menuitem" prepend-icon="mdi-file-plus-outline" :title="t('training_core.codeWorkspace.add.createFile','新建文件')" @click="emit('addFiles','create')" />
+          <v-list-item role="menuitem" prepend-icon="mdi-upload" :title="t('training_core.codeWorkspace.add.uploadFiles','上传文件')" @click="emit('addFiles','upload')" />
+        </v-list>
+      </v-menu>
       <button
         v-if="cloneUrl"
         type="button"
@@ -95,10 +116,17 @@ const props = withDefaults(defineProps<{
   selectedCommit: string
   selectedCommitRow?: CodeCommit | null
   branchesLoading?: boolean
+  branchesHasMore?: boolean
   commitsLoading?: boolean
   canOpenEditor?: boolean
   openingEditor?: boolean
   showCredentialEntry?: boolean
+  canAddFiles?: boolean
+  showGoToFile?: boolean
+  hideBranch?: boolean
+  hideRepository?: boolean
+  repositoryOptions?: SelectOption[]
+  selectedRepositoryId?: string
 }>(), {
   selectedCommitRow: null,
   branchesLoading: false,
@@ -110,9 +138,12 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   selectBranch: [branch: string]
+  selectRepository: [id: string]
   selectCommit: [sha: string]
   edit: []
   openCredentials: []
+  goToFile: []
+  addFiles: [mode: 'create'|'upload']
 }>()
 
 const { t } = useTrainingI18n()
@@ -209,6 +240,12 @@ onBeforeUnmount(() => {
   max-width: 220px;
 }
 
+.code-repository-header__repository {
+  min-inline-size: min(180px, 100%);
+  max-inline-size: 260px;
+}
+.code-repository-header__repository :deep(.v-field__input) { min-block-size: 32px; }
+
 .code-repository-header__branch :deep(.v-field) {
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
@@ -303,7 +340,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-@media (max-width: 600px) {
+@container repo-code (max-width: 600px) {
   .code-repository-header__divider {
     display: none;
   }
@@ -312,6 +349,7 @@ onBeforeUnmount(() => {
     flex: 1 1 100%;
     max-width: none;
   }
+  .code-repository-header__repository { flex: 1 1 100%; max-inline-size: 100%; }
 
   .code-repository-header__actions {
     width: 100%;

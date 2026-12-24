@@ -9,6 +9,7 @@ const props = defineProps<{
   storageRecovery?: boolean
   errorMessage?: string
   canRetry?: boolean
+  quotaSettings?: boolean
   switching?: boolean
 }>()
 
@@ -63,6 +64,7 @@ function close(): void {
             <v-icon icon="mdi-code-tags" size="25" />
           </span>
           <span v-if="switching" class="editor-open-progress-dialog__title">{{ t('training_workspace.editor.actions.switchTitle') }}</span>
+          <span v-else-if="errorMessage" class="editor-open-progress-dialog__title">{{ t('training_workspace.editor.states.errorTitle', '暂时无法打开编辑环境') }}</span>
           <span v-else class="editor-open-progress-dialog__title">{{ storageRecovery ? t('training_workspace.environment.recoveryOpening','正在打开文件恢复环境') : t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
         </div>
         <v-btn icon="mdi-close" variant="text" density="comfortable" :aria-label="t('training_workspace.common.actions.close', '关闭')" @click="close" />
@@ -89,7 +91,7 @@ function close(): void {
         </ol>
 
         <p v-if="switching" class="text-body-1">{{ errorMessage }}</p>
-        <v-alert v-else-if="errorMessage" type="error" variant="tonal" role="alert">{{ errorMessage }}</v-alert>
+        <v-alert v-else-if="errorMessage" class="editor-open-progress-dialog__error" type="error" variant="tonal" role="alert">{{ errorMessage }}</v-alert>
         <div v-else-if="storageRecovery" class="editor-open-progress-dialog__privacy" role="status">
           <v-icon icon="mdi-folder-information-outline" size="20" />
           <div><strong>{{ t('training_workspace.environment.recoveryTitle', '磁盘空间已超出新配额') }}</strong><p>{{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}</p></div>
@@ -105,9 +107,10 @@ function close(): void {
         <p v-else class="editor-open-progress-dialog__status">{{ t('training_workspace.editor.progress.status', '正在恢复或初始化编辑环境…') }}</p>
       </v-card-text>
 
-      <v-card-actions class="editor-open-progress-dialog__actions justify-center">
+      <v-card-actions class="editor-open-progress-dialog__actions justify-center" :class="{ 'flex-wrap': quotaSettings }">
         <v-btn v-if="switching" color="primary" variant="flat" @click="emit('switchWorkspace')">{{ t('training_workspace.editor.actions.switchWorkspace') }}</v-btn>
-        <v-btn v-else-if="errorMessage && canRetry" color="primary" @click="emit('retry')">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
+        <v-btn v-if="errorMessage && quotaSettings && !switching" href="/plugins/training-core/pools/users" target="_blank" rel="noopener noreferrer" variant="outlined">{{ t('training_workspace.editor.actions.quotaSettings', '查看用户额度') }}</v-btn>
+        <v-btn v-if="!switching && errorMessage && canRetry" color="primary" @click="emit('retry')">{{ t('training_workspace.editor.actions.retry', '重试') }}</v-btn>
         <v-btn variant="outlined" @click="close">{{ t('training_workspace.common.actions.cancel', '取消') }}</v-btn>
       </v-card-actions>
     </v-card>
@@ -115,6 +118,7 @@ function close(): void {
 </template>
 
 <style scoped>
+.editor-open-progress-dialog__error { white-space: pre-line; overflow-wrap: anywhere; }
 .editor-open-progress-dialog__card { overflow: hidden; border: 1px solid rgba(var(--v-border-color), .6); border-radius: 12px; }
 .editor-open-progress-dialog__titlebar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 24px 16px; font-size: 22px; font-weight: 700; }
 .editor-open-progress-dialog__title-group { display: flex; align-items: center; gap: 12px; }
@@ -261,9 +265,12 @@ function close(): void {
   }
   .editor-open-progress-dialog__actions {
     padding: 0 24px 22px;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   .editor-open-progress-dialog__actions :deep(.v-btn) {
     width: min(100%, 304px);
+    margin-inline-start: 0;
   }
 }
 </style>

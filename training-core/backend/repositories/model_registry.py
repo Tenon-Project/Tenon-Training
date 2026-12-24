@@ -341,6 +341,8 @@ class ModelRegistryRepository:
             try:
                 gate = self._ensure_gate(project_id)
                 with self.__data.transaction() as transaction:
+                    from ..services.job_deletion import touch_project_scope
+                    touch_project_scope(transaction, project_id=project_id)
                     gates = transaction.repository("ModelRegistryAdmissionGate")
                     gates.atomic_update(
                         RecordKey(gate.key.id),
@@ -418,6 +420,15 @@ class ModelRegistryRepository:
         self, model_id: str, project_id: str, values: dict,
     ):
         with self.__data.transaction() as transaction:
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=project_id)
+            if str(values.get("object_key") or "").startswith("guarded/") and not values.get("source_artifact_id"):
+                raise ValueError("guarded registered model requires exact source artifact")
+            if values.get("source_artifact_id"):
+                from ..services.job_deletion import touch_artifact_reference
+                touch_artifact_reference(transaction, values["source_artifact_id"], project_id)
+                from ..services.job_deletion import touch_guarded_object_reference
+                touch_guarded_object_reference(transaction,values["source_artifact_id"],project_id,values.get("object_key"))
             models = transaction.repository("RegisteredModel")
             model_dto = _one(models, (
                 DataFilter("id", "eq", model_id),
@@ -468,6 +479,20 @@ class ModelRegistryRepository:
             return RegisteredModelVersionRecord.from_dto(created), False
 
     def update_version(self, version: RegisteredModelVersionRecord, **changes):
+        if ("source_artifact_id" in changes or "object_key" in changes):
+            with self.__data.transaction() as tx:
+                from ..services.job_deletion import touch_artifact_reference
+                artifact_id=changes.get("source_artifact_id",version.source_artifact_id)
+                key=changes.get("object_key",version.object_key)
+                if str(key or "").startswith("guarded/") and not artifact_id:
+                    raise ValueError("guarded registered model requires exact source artifact")
+                if artifact_id:
+                    touch_artifact_reference(tx,str(artifact_id),str(version.project_id))
+                    from ..services.job_deletion import touch_guarded_object_reference
+                    touch_guarded_object_reference(tx,artifact_id,version.project_id,key)
+                value=tx.repository("RegisteredModelVersion").update(RecordKey(version.id),UpdateRecord(changes),
+                    expected_version=version.row_version,select=_VERSION_FIELDS)
+                return RegisteredModelVersionRecord.from_dto(value)
         value = self.__data.repository("RegisteredModelVersion").update(
             RecordKey(version.id), UpdateRecord(changes), expected_version=version.row_version,
             select=_VERSION_FIELDS,
@@ -541,18 +566,18 @@ class ModelRegistryRepository:
         return None if value is None else ModelSignatureRecord.from_dto(value)
 
     def set_signature(self, current: ModelSignatureRecord | None, values: dict):
-        signatures = self.__data.repository("ModelSignature")
-        if current is not None:
-            updated = signatures.update(
-                RecordKey(current.id), UpdateRecord(values), expected_version=current.version,
-                select=_SIGNATURE_FIELDS,
-            )
-            return ModelSignatureRecord.from_dto(updated)
-        created = signatures.create(
-            CreateRecord(values), idempotency_key=_key("model-signature", values["version_id"]),
-            select=_SIGNATURE_FIELDS,
-        )
-        return ModelSignatureRecord.from_dto(created)
+        with self.__data.transaction() as transaction:
+            if values.get("examples_artifact_id"):
+                from ..services.job_deletion import touch_artifact_reference
+                touch_artifact_reference(transaction, values["examples_artifact_id"], values["project_id"])
+            signatures = transaction.repository("ModelSignature")
+            if current is not None:
+                updated = signatures.update(RecordKey(current.id), UpdateRecord(values), expected_version=current.version,
+                    select=_SIGNATURE_FIELDS)
+                return ModelSignatureRecord.from_dto(updated)
+            created = signatures.create(CreateRecord(values), idempotency_key=_key("model-signature", values["version_id"]),
+                select=_SIGNATURE_FIELDS)
+            return ModelSignatureRecord.from_dto(created)
 
     def card(self, version_id: str, project_id: str):
         value = _one(self.__data.repository("ModelCard"), (

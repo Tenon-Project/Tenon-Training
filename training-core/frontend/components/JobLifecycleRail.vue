@@ -1,6 +1,6 @@
 <template>
   <div class="training-job-lifecycle" :aria-label="label">
-    <div v-for="(step, index) in steps" :key="step.state" class="training-job-lifecycle__segment">
+    <div v-for="(step, index) in steps" :key="step.state" class="training-job-lifecycle__segment" :aria-current="index === currentIndex ? 'step' : undefined">
       <div class="training-job-lifecycle__marker" :class="markerClass(index)">
         <v-icon :icon="markerIcon(index, step.icon)" size="15" />
       </div>
@@ -38,6 +38,8 @@ const warningStepIndex: Record<string, number> = {
 const stateOrder = ['queued', 'allocating', 'dispatching', 'running', 'completed']
 const stateAlias: Record<string, string> = {
   scheduled: 'queued',
+  scheduling: 'allocating',
+  initializing: 'dispatching',
 }
 
 function resolveStoppedStepIndex(): number {

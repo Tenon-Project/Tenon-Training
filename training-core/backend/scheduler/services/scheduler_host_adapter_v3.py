@@ -9,7 +9,8 @@ from src.plugin_sdk.workload import (
     JobSpecForRunner,
 )
 
-from ..compute_resources import ComputePlacement, ComputeResources
+from ..compute_policy import apply_compute_limits, resolve_compute
+from ..compute_resources import ComputeCapacityUnavailable, ComputePlacement, ComputeResources
 from ..repositories import SchedulerDataRepository
 from .fair_share_v3 import JobFairShareIdentity
 from .scheduler_ordering_v3 import CandidateFairShareIdentity
@@ -325,17 +326,40 @@ class SchedulerHostAdapterV3:
         compute = self._compute_request(payload)
         catalog = self._online_catalog()
         online, scope = self._project_online_nodes(payload, constrained, catalog)
-        if compute is None:
-            if not online:
-                # 没有任何在线节点时同样属于可恢复的等待状态（节点上线后即可派发），
-                # 不能让空 tuple 变成后续 dataclass 校验的 TypeError。
-                from .scheduler_preparation_v3 import JobNotDispatchableError
+        if not online:
+            from .scheduler_preparation_v3 import JobNotDispatchableError
 
-                raise JobNotDispatchableError("当前没有在线节点可供派发")
+            raise JobNotDispatchableError("当前没有在线节点可供派发")
+        job_id = str(payload["id"])
+        reserved = self._repository.reserved_compute(job_id)
+        queue_entry = self._repository.get_queue_entry_by_job(job_id)
+        legacy_replay = compute is None and not reserved and (
+            payload.get("state") == "allocating" or (queue_entry is not None and queue_entry.state == "allocating")
+        )
+        if legacy_replay:
             online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
             self._require_constrained_online(constrained, online)
             return online, None, scope
-        request, model = compute
+        try:
+            if reserved:
+                values = set(reserved.values())
+                if len(values) != 1:
+                    raise ComputeCapacityUnavailable("同一任务已有预留规格不一致")
+                request, model = next(iter(values)), ""
+            else:
+                explicit, model = compute if compute is not None else (None, "")
+                pool = payload.get("compute_pool_limits")
+                if type(pool) is not dict or set(pool) != {"cpu_cores_limit", "memory_gib_limit", "cpu_model"}:
+                    raise ComputeCapacityUnavailable("项目资源池计算规格不可用")
+                request, model = resolve_compute(
+                    env_spec or self._env_spec(payload), explicit, model,
+                    cpu_limit=pool["cpu_cores_limit"], memory_gib_limit=pool["memory_gib_limit"],
+                    cpu_model_limit=str(pool["cpu_model"] or ""),
+                )
+        except ComputeCapacityUnavailable as exc:
+            from .scheduler_preparation_v3 import JobNotDispatchableError
+
+            raise JobNotDispatchableError(str(exc)) from exc
         online = self._filter_venv_compatible_nodes(online, catalog, env_spec)
         self._require_constrained_online(constrained, online)
         limits = tuple(
@@ -358,6 +382,14 @@ class SchedulerHostAdapterV3:
         payload = self._job_payload(job_id)
         if payload is None:
             return None
+        from ...repositories.dispatch_ledger import block_ordinary_replay
+        current_handle=payload.get('runner_exec_handle')
+        if payload.get('state')=='allocating' and block_ordinary_replay(self._plugin.ctx.data,current_handle):
+            from .scheduler_preparation_v3 import JobNotDispatchableError
+            raise JobNotDispatchableError('派发已发出，等待精确节点恢复证明')
+        if payload.get("cancel_requested") is True:
+            from .scheduler_preparation_v3 import JobNotDispatchableError
+            raise JobNotDispatchableError("任务正在停止，等待节点清理")
         gpu = self._gpu_request(payload)
         resolved_job_id = _text(payload.get("id"), field_name="job id", maximum=64)
         project_id = _text(payload.get("project_id"), field_name="project id", maximum=64)
@@ -506,24 +538,11 @@ class SchedulerHostAdapterV3:
             raise LookupError("构建 Runner 信封时任务不存在")
         env_spec = self._env_spec(payload)
         compute = self._compute_request(payload)
-        if compute is not None:
-            resources, _ = compute
-            if intent.runner_kind == "docker":
-                env_spec["cpu_limit_cores"] = resources.cpu_count
-                env_spec["memory_limit_bytes"] = resources.memory_bytes
-            elif intent.runner_kind == "venv":
-                # CPU 限额只覆写资源上限字段；allow_insecure_fallback 及其审批
-                # 凭据属于预设层的安全授权，必须原样保留。若这里硬编码 False，
-                # 用户在预设里显式开启并完成审批后仍会被覆盖，节点缺少
-                # systemd-run 时会永久拒绝启动（表现为任务卡在 allocating）。
-                env_spec["isolation"] = {
-                    **dict(env_spec.get("isolation") or {}),
-                    "mode": "restricted",
-                    "cpu_limit_percent": resources.cpu_count * 100,
-                    "memory_limit_mb": resources.memory_bytes // 1024**2,
-                }
-            else:
-                raise ValueError("当前 Runner 不支持 CPU 和内存限额")
+        reserved = self._repository.reserved_compute(intent.job_id).get(intent.node_uuid)
+        if reserved is not None:
+            apply_compute_limits(env_spec, reserved, explicit=compute is not None)
+        elif compute is not None:
+            raise ComputeCapacityUnavailable("显式任务缺少计算资源预留")
         env_vars = payload.get("env_vars", {})
         if type(env_vars) is not dict:
             raise TypeError("env_vars 必须是精确 dict")
@@ -561,8 +580,9 @@ class SchedulerHostAdapterV3:
             job_id=intent.job_id,
             project_id=intent.project_id,
             env_preset_version_spec=env_spec,
-            entrypoint=_text(payload.get("entrypoint"), field_name="entrypoint", maximum=500),
-            args=_string_tuple(payload.get("args", []), field_name="args"),
+            entrypoint=_text(payload.get("runner_entrypoint", payload.get("entrypoint")),
+                             field_name="entrypoint", maximum=500),
+            args=_string_tuple(payload.get("runner_args", payload.get("args", [])), field_name="args"),
             env_vars=tuple(sorted(
                 (
                     _text(key, field_name="env key", maximum=128),

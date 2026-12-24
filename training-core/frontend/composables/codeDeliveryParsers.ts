@@ -6,6 +6,7 @@ export interface CodeRepository {
   can_open?: boolean
   managed?: boolean
   can_edit?: boolean
+  can_add_files?: boolean
   credential_ref: string
   default_branch: string
   status: string
@@ -91,6 +92,7 @@ export function parseCodeRepositoryList(value: unknown): CodeRepository[] {
       ...(Object.prototype.hasOwnProperty.call(record, 'can_open') ? { can_open: asBoolean(record.can_open, `repositories[${index}].can_open`) } : {}),
       ...(Object.prototype.hasOwnProperty.call(record, 'managed') ? { managed: asBoolean(record.managed, `repositories[${index}].managed`) } : {}),
       ...(Object.prototype.hasOwnProperty.call(record, 'can_edit') ? { can_edit: asBoolean(record.can_edit, `repositories[${index}].can_edit`) } : {}),
+      ...(Object.prototype.hasOwnProperty.call(record, 'can_add_files') ? { can_add_files: asBoolean(record.can_add_files, `repositories[${index}].can_add_files`) } : {}),
       credential_ref: asString(record.credential_ref, `repositories[${index}].credential_ref`),
       default_branch: asString(record.default_branch, `repositories[${index}].default_branch`),
       status: asString(record.status, `repositories[${index}].status`),
@@ -122,6 +124,8 @@ export interface CodeCommit {
   subject: string
   message: string
   author_name: string
+  author_kind?: 'user' | 'system'
+  author_avatar?: string
   committed_at: string
 }
 
@@ -160,6 +164,9 @@ export interface CodeFileContent {
   size_bytes: number
   encoding: 'base64'
   content: string
+  editable?: boolean
+  kind?: string
+  mode?: string
 }
 
 export function parseCodeBranchList(value: unknown): CodeBranchList {
@@ -188,15 +195,19 @@ export function parseCodeCommitList(value: unknown): CodeCommitList {
       const commit = asRecord(item, `commits.list[${index}]`)
       rejectUnknownFields(
         commit,
-        ['sha', 'short_sha', 'subject', 'message', 'author_name', 'committed_at'],
+        ['sha', 'short_sha', 'subject', 'message', 'author_name', 'author_kind', 'author_avatar', 'committed_at'],
         `commits.list[${index}]`,
       )
+      if (commit.author_kind !== undefined && commit.author_kind !== 'user' && commit.author_kind !== 'system') throw new Error('commits.author_kind 字段格式非法')
+      if (commit.author_avatar !== undefined && commit.author_kind !== 'user') throw new Error('commits.author_avatar 字段格式非法')
       return {
         sha: asString(commit.sha, `commits.list[${index}].sha`),
         short_sha: asString(commit.short_sha, `commits.list[${index}].short_sha`),
         subject: asString(commit.subject, `commits.list[${index}].subject`),
         message: asString(commit.message, `commits.list[${index}].message`),
         author_name: asString(commit.author_name, `commits.list[${index}].author_name`),
+        ...(commit.author_kind === 'user' || commit.author_kind === 'system' ? { author_kind: commit.author_kind } : {}),
+        ...(commit.author_avatar !== undefined ? { author_avatar: asString(commit.author_avatar, `commits.list[${index}].author_avatar`) } : {}),
         committed_at: asString(commit.committed_at, `commits.list[${index}].committed_at`),
       }
     }),
@@ -227,14 +238,32 @@ export function parseCodeTreeList(value: unknown): CodeTreeList {
   }
 }
 
+export function parseCodeTreeSearch(value: unknown) {
+  const record = asRecord(value, 'tree search')
+  rejectUnknownFields(record, ['commit','path','entries','query','page','truncated','next_page'], 'tree search')
+  const parsed = parseCodeTreeList({commit:record.commit,path:record.path,entries:record.entries})
+  const page = asNumber(record.page,'tree search.page')
+  const nextPage = record.next_page === null ? null : asNumber(record.next_page,'tree search.next_page')
+  const truncated = asBoolean(record.truncated,'tree search.truncated')
+  if (!Number.isInteger(page) || page < 1 || page > 100 || (nextPage !== null && (!Number.isInteger(nextPage) || nextPage <= page || nextPage > 100 || !truncated)) || parsed.path !== '') throw new Error('Search page invalid')
+  for (const entry of parsed.entries) {
+    const parts = entry.path.split('/')
+    if (parts.some(part=>!part || part === '.' || part === '..') || entry.path.includes('\\') || entry.name !== parts.at(-1)) throw new Error('Search path invalid')
+  }
+  return {...parsed, query:asString(record.query,'tree search.query'), page, truncated, nextPage}
+}
+
 export function parseCodeFileContent(value: unknown): CodeFileContent {
   const record = asRecord(value, 'file')
-  rejectUnknownFields(record, ['commit', 'path', 'size_bytes', 'encoding', 'content'], 'file')
+  rejectUnknownFields(record, ['commit', 'path', 'size_bytes', 'encoding', 'content', 'editable', 'kind', 'mode'], 'file')
   return {
     commit: asString(record.commit, 'file.commit'),
     path: asString(record.path, 'file.path'),
     size_bytes: asNumber(record.size_bytes, 'file.size_bytes'),
     encoding: asEnum(record.encoding, 'file.encoding', ['base64'] as const),
     content: asString(record.content, 'file.content'),
+    ...(record.editable === undefined ? {} : { editable: asBoolean(record.editable, 'file.editable') }),
+    ...(record.kind === undefined ? {} : { kind: asString(record.kind, 'file.kind') }),
+    ...(record.mode === undefined ? {} : { mode: asString(record.mode, 'file.mode') }),
   }
 }

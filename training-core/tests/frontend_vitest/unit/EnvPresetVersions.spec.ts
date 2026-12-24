@@ -154,10 +154,12 @@ describe('EnvPresetVersions', () => {
     const { get, wrapper } = await mountPanel()
 
     expect(get).toHaveBeenCalledWith('/api/plugins/training-core/projects/project-1/env-presets/preset-1/versions', expect.objectContaining({ params: { page: 1, pageSize: 20 }, signal: expect.any(AbortSignal) }))
-    expect(wrapper.text()).toContain('环境预设版本不可编辑')
+    expect(wrapper.text()).not.toContain('环境预设版本不可编辑')
     expect(wrapper.text()).toContain('Python 版本')
     expect(wrapper.text()).toContain('3.11')
-    expect(wrapper.text()).toContain('已配置 2 条 requirements.txt 依赖')
+    expect(wrapper.text()).not.toContain('已配置 2 条 requirements.txt 依赖')
+    expect(wrapper.get('.env-preset-versions__facts').text()).toContain('2026')
+    expect(wrapper.get('.env-preset-versions__version-nav').text()).toContain('2026')
     const requirementsList = wrapper.find('[data-test="env-preset-requirements-list"]')
     expect(requirementsList.exists()).toBe(true)
     expect(requirementsList.findAll('li').map(item => item.text())).toEqual([
@@ -167,27 +169,26 @@ describe('EnvPresetVersions', () => {
     expect(wrapper.text()).not.toContain('删除版本')
   })
 
-  it('shows the referenced warning with the real job count when the preset is referenced', async () => {
+  it('does not show redundant referenced-version banners', async () => {
     const { wrapper } = await mountPanel({ referencedJobCount: 5 })
-
-    const warning = wrapper.find('[data-test="env-preset-referenced-warning"]')
-    expect(warning.exists()).toBe(true)
-    expect(warning.text()).toContain('已被 5 个训练任务引用')
-    expect(warning.text()).toContain('版本不可编辑')
-    expect(warning.text()).toContain('创建并发布新版本')
+    expect(wrapper.find('[data-test="env-preset-referenced-warning"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('已被 5 个训练任务引用')
+    expect(wrapper.text()).not.toContain('版本不可编辑')
   })
 
   it('does not mistake the preset reference total for selected-version usage', async () => {
     const { wrapper } = await mountPanel({ canDelete: true, referencedJobCount: 5 })
 
-    expect(wrapper.find('[aria-label="删除版本"]').exists()).toBe(true)
+    const action = wrapper.get('[aria-label="删除版本"]')
+    expect(action.attributes('disabled')).toBeUndefined()
+    expect(action.attributes('title')).toContain('被训练任务引用的版本无法删除')
   })
 
-  it('keeps the immutable hint instead of a warning when the preset is unreferenced', async () => {
+  it('keeps the unreferenced version view free of redundant banners', async () => {
     const { wrapper } = await mountPanel()
 
     expect(wrapper.find('[data-test="env-preset-referenced-warning"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('环境预设版本不可编辑')
+    expect(wrapper.text()).not.toContain('环境预设版本不可编辑')
   })
 
   it('permits new-version and wheelhouse-build controls without granting version deletion', async () => {

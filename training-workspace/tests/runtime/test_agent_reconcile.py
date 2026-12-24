@@ -193,3 +193,105 @@ async def test_agent_startup_reconcile_retains_matching_healthy_runtime():
         ("broker_ipcs",),
         ("state", 1_752_355_200, (workspace_id,)),
     ]
+
+
+@pytest.mark.asyncio
+async def test_startup_reconcile_shared_ipc_root_keeps_unrelated_entries(caplog):
+    import asyncio
+    import logging
+    import shutil
+    import socket
+    import uuid
+    from pathlib import Path
+
+    from workspace_runtime_agent.broker_ipc import AgentBrokerIpcManager
+    from workspace_runtime_agent.ipc import AgentRuntimeIpcManager
+    from workspace_runtime_agent.reconcile import AgentStartupReconciler
+
+    root = Path("/tmp") / f"ipcns-{uuid.uuid4().hex[:10]}"
+    workspace_id = str(uuid.uuid4())
+    stale_runtime = root / workspace_id / "7"
+    stale_broker = root / "b-0123456789abcdef0123456789abcdef"
+    calls = []
+
+    class Runtime:
+        async def reconcile(self, bindings):
+            assert bindings == {}
+            return (workspace_id,)
+
+    class Volumes:
+        async def reconcile_orphans(self, epochs):
+            assert epochs == {}
+            return {
+                "released_writer_workspace_ids": (workspace_id,),
+                "removed_staging_directories": 0,
+                "recovered_swap_transactions": 0,
+                "removed_recovery_temporaries": 0,
+            }
+
+    class Secrets:
+        async def reconcile_orphans(self, epochs):
+            assert epochs == {}
+            return 0
+
+    class State:
+        def list_recoverable_runtimes(self, *, now):
+            return ()
+
+        def mark_all_absent(self, *, now, keep_workspace_ids):
+            calls.append(keep_workspace_ids)
+            return (workspace_id,)
+
+    try:
+        stale_runtime.mkdir(parents=True)
+        stale_broker.mkdir()
+        unknown = root / "private-unowned-name"
+        unknown.mkdir()
+        marker = unknown / "marker"
+        marker.write_text("preserve")
+        symlink = root / "noncanonical-uuid-link"
+        symlink.symlink_to(unknown, target_is_directory=True)
+        (root / "b-NOT-OWNED").symlink_to(unknown / "missing")
+        for socket_path in (stale_runtime / "control.sock", stale_broker / "admit.sock"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(socket_path))
+        runtime_ipcs = AgentRuntimeIpcManager(
+            root=root,
+            event_handler=lambda *_: asyncio.sleep(0),
+            clock_milliseconds=lambda: 1_752_355_200_000,
+        )
+        broker_ipcs = AgentBrokerIpcManager(
+            root=root,
+            handler=lambda *_: asyncio.sleep(0),
+            clock_milliseconds=lambda: 1_752_355_200_000,
+        )
+        # The broker scanner must also leave a real live-namespace runtime
+        # control socket alone even if invoked before the runtime scanner.
+        assert await broker_ipcs.reconcile_orphans() == 1
+        assert (stale_runtime / "control.sock").exists()
+        stale_broker.mkdir()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.bind(str(stale_broker / "admit.sock"))
+        startup = AgentStartupReconciler(
+            state=State(), runtime=Runtime(), volumes=Volumes(),
+            secrets=Secrets(), ipcs=runtime_ipcs, broker_ipcs=broker_ipcs,
+            clock=lambda: 1_752_355_200,
+        )
+        with caplog.at_level(logging.DEBUG):
+            report = await startup.run()
+            assert report.removed_ipc_epochs == report.removed_broker_ipc_epochs == 1
+            assert report.failed_state_workspace_ids == (workspace_id,)
+            assert calls == [()]
+            second = await startup.run()
+            assert second.removed_ipc_epochs == second.removed_broker_ipc_epochs == 0
+        assert not stale_runtime.exists()
+        assert not stale_broker.exists()
+        assert marker.read_text() == "preserve"
+        assert symlink.is_symlink()
+        assert (root / "b-NOT-OWNED").is_symlink()
+        assert "outside workspace IPC namespace" in caplog.text
+        assert "outside broker IPC namespace" in caplog.text
+        for private in (str(root), workspace_id, unknown.name, symlink.name):
+            assert private not in caplog.text
+    finally:
+        shutil.rmtree(root)

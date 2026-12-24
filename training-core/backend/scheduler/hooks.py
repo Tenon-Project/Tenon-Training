@@ -103,6 +103,14 @@ def _event_4_training_job_cancel_requested(*args, **kwargs):
     from .services.terminal_events_v3 import handle_training_job_cancelled_v3
     return _safe_event_call('training.job.cancel_requested', handle_training_job_cancelled_v3, plugin, *args, **kwargs)
 
+@event(name='training.job.cancel_cleanup_confirmed')
+def _event_cancel_cleanup_confirmed(*args, **kwargs):
+    plugin = _require_plugin()
+    from .services.terminal_events_v3 import handle_cancel_cleanup_confirmed_v3
+    return _safe_event_call('training.job.cancel_cleanup_confirmed', handle_cancel_cleanup_confirmed_v3,
+                            plugin, *args, **kwargs)
+
+
 @event(name='node.accelerator_inventory.updated')
 def _event_5_node_accelerator_inventory_updated(*args, **kwargs):
     _require_plugin()

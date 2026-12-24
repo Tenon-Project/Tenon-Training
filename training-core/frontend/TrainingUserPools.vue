@@ -569,7 +569,7 @@
           <span>{{ t('training_core.userQuota.states.loading') }}</span>
         </div>
 
-        <div v-else class="training-user-quota__table-wrap training-user-quota__dir-table-wrap">
+        <div v-else class="training-user-quota__table-wrap training-user-quota__dir-table-wrap sm-list-table--page">
           <table class="training-user-quota__table training-user-quota__directory-table">
             <thead>
               <tr>

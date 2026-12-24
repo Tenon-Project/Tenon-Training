@@ -239,21 +239,25 @@ def _validate_resource_limits(pool: UserPoolBudgetRecord, write: SubmissionWrite
     runner = write.runner_kind.strip().lower()
     if runner_limit and runner != runner_limit:
         raise ValidationError(f"用户资源池仅允许 runner={runner_limit}，当前为 {runner}")
+    compute = write.node_constraint.get("compute")
+    constraints = dict(write.node_constraint)
+    if type(compute) is dict:
+        constraints.update(compute)
     checks = (
         (pool.cpu_cores_limit, ("cpu_cores", "min_cpu_cores", "cores", "cpu_count"), "CPU 核数"),
-        (pool.memory_gb_limit, ("memory_gb", "min_memory_gb", "ram_gb", "min_ram_gb"), "内存"),
+        (pool.memory_gb_limit, ("memory_gib", "memory_gb", "min_memory_gb", "ram_gb", "min_ram_gb"), "内存"),
         (pool.storage_gb_limit, ("storage_gb", "min_storage_gb", "disk_gb", "min_disk_gb"), "存储"),
     )
     for limit, keys, label in checks:
-        requested = _constraint_decimal(write.node_constraint, keys)
+        requested = _constraint_decimal(constraints, keys)
         if limit is not None and requested is not None and requested > Decimal(str(limit)):
             raise ValidationError(f"{label}请求 {requested} 超出用户资源池限制 {limit}")
     requested_model = str(
-        write.node_constraint.get("cpu_model")
-        or write.node_constraint.get("processor_model")
+        constraints.get("cpu_model")
+        or constraints.get("processor_model")
         or ""
     ).strip().lower()
-    if pool.cpu_model.strip().lower() and requested_model != pool.cpu_model.strip().lower():
+    if pool.cpu_model.strip().lower() and requested_model and requested_model != pool.cpu_model.strip().lower():
         raise ValidationError("处理器型号请求不符合用户资源池限制")
 
 
@@ -344,6 +348,8 @@ class SubmissionUnitOfWork:
         if project_dto is None:
             raise NotFound("项目不存在")
         project = ProjectBudgetRecord.from_dto(project_dto)
+        from ..services.project_deletion_saga import assert_no_pending_intent
+        assert_no_pending_intent(transaction, project.id)
         if project.archived:
             raise InvalidStateTransition(current="archived", requested="submit")
         if project.over_committed:
@@ -380,9 +386,15 @@ class SubmissionUnitOfWork:
                 expected_version=pool.version,
                 select=("reserved_this_cycle", "version"),
             )
-        # estimated == 0（CPU 任务）不产生 GPU·h 预留，跳过两次无意义的乐观锁更新，
-        # 避免纯 +0 写入空耗记录版本。
         job_values = dict(write.job_values)
+        from ..services.job_deletion import touch_submission_references, touch_project_scope, assert_experiment_scope
+        if estimated == 0:
+            touch_project_scope(transaction, project_id=str(write.project_id),
+                                experiment_id=str(job_values["experiment_id"]))
+        else:
+            assert_experiment_scope(transaction, project_id=str(write.project_id),
+                                    experiment_id=str(job_values["experiment_id"]))
+        touch_submission_references(transaction, job_values, str(write.project_id))
         job_values['repro_bundle_json'] = {
             **dict(job_values['repro_bundle_json']), SUBMISSION_INTENT_FIELD: write.intent_fingerprint(),
         }

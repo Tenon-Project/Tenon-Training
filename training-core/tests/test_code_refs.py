@@ -189,3 +189,57 @@ class TestResponseValidation:
         )
         assert result['list'][0]['short_sha'] == COMMIT[:7]
         assert result['ref'] == 'main'
+
+def test_search_pages_are_bounded_and_cached_by_commit_not_query(monkeypatch):
+    calls = []
+    cache = {}
+    monkeypatch.setattr(code_refs, '_get_plugin', lambda: object())
+    monkeypatch.setattr(code_refs.delivery, '_project_or_404', lambda _: None)
+    monkeypatch.setattr(code_refs.delivery, '_require_member', lambda actor,project: None)
+    monkeypatch.setattr(code_refs, '_repository_row', lambda *_: SimpleNamespace(external_id=REPOSITORY_ID))
+    monkeypatch.setattr(code_refs, '_cached', lambda _, repo,suffix:cache.get((repo,suffix)))
+    monkeypatch.setattr(code_refs, '_store_cache', lambda _,repo,suffix,value:cache.__setitem__((repo,suffix),value))
+    def provider(operation,payload):
+        page=payload['index_page']
+        calls.append((operation,page,payload['commit'],payload['project_id']))
+        return {'commit':COMMIT,'path':'','page':page,'truncated':page<5,'entries':[
+            {'name':'hidden.py','path':'src/deep/hidden.py','kind':'file','size_bytes':10}
+        ] if page==5 else []}
+    monkeypatch.setattr(code_refs,'_call_provider',provider)
+    args = dict(project_id=PROJECT_ID,repository_id=REPOSITORY_ID,commit=COMMIT)
+    first=code_refs.search_tree(_actor(),**args,query='hidden')
+    assert first['entries']==[] and first['truncated'] is True and first['next_page']==5
+    assert len(calls)==4
+    cached=code_refs.search_tree(_actor(),**args,query='other')
+    assert cached['next_page']==5 and len(calls)==4
+    second=code_refs.search_tree(_actor(),**args,query='hidden',page=5)
+    assert second['entries'][0]['path']=='src/deep/hidden.py' and not second['truncated'] and second['next_page'] is None
+    assert len(calls)==5
+    with pytest.raises(ValidationError):
+        code_refs.search_tree(_actor(),**args,query='hidden',page=101)
+    with pytest.raises(ValidationError):
+        code_refs.search_tree(_actor(),**args,query='x'*129)
+    assert len(calls)==5
+
+
+def test_commit_author_only_projects_current_member_visible_summary(monkeypatch):
+    from backend.repositories import project_access
+    from backend.services import identity
+    calls = []
+    monkeypatch.setattr(project_access, "ProjectAccessRepository", lambda data: SimpleNamespace(is_member=lambda project_id, user_id: project_id == PROJECT_ID and user_id in {7, 8}))
+    def summaries(ids):
+        calls.extend(ids)
+        return {7: {"username": "alice", "avatar": "/api/avatar/alice", "email": "private@example.invalid"}, 8: {"username": "", "avatar": "/api/avatar/hidden"}}
+    monkeypatch.setattr(identity, "user_summary_map", summaries)
+    def entry(name, **kw):
+        return {"sha": COMMIT, "author_name": name, **kw}
+    payload = {"list": [entry("sm-u-7", author_user_id=7), entry("sm-u-8", author_user_id=8),
+                        entry("sm-u-9", author_user_id=9), entry("forged", author_user_id=7),
+                        entry("sm-scm-service", author_kind="system"), entry("other", author_kind="system"), entry("external")]}
+    result = code_refs._parse_commits(payload, 'main', project_id=PROJECT_ID, plugin=SimpleNamespace(ctx=SimpleNamespace(data=object())))["list"]
+    assert set(calls) == {7, 8}
+    assert result[0]["author_name"] == "alice" and result[0]["author_avatar"] == "/api/avatar/alice" and result[0]["author_kind"] == "user"
+    assert result[4]["author_kind"] == "system"
+    for i in [1, 2, 3, 5, 6]:
+        assert "author_kind" not in result[i] and "author_avatar" not in result[i]
+    assert all("author_user_id" not in row and "email" not in row for row in result)

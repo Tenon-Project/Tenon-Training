@@ -1002,7 +1002,7 @@ onMounted(load)
             </v-alert>
           </v-card-text>
 
-          <v-table v-if="userCredentials.length" class="governance-desktop-table" density="comfortable">
+          <v-table v-if="userCredentials.length" class="governance-desktop-table sm-list-table--page" density="comfortable">
             <thead>
               <tr>
                 <th>{{ t('training_workspace.governance.table.provider', '提供方') }}</th>
@@ -1063,7 +1063,7 @@ onMounted(load)
             <v-divider />
             <v-card-text class="pb-2">
             </v-card-text>
-            <v-table v-if="extensionSources.length" class="governance-desktop-table" density="comfortable">
+            <v-table v-if="extensionSources.length" class="governance-desktop-table sm-list-table--page" density="comfortable">
               <thead>
                 <tr>
                   <th>{{ t('training_workspace.governance.sources.name', '源名称') }}</th>

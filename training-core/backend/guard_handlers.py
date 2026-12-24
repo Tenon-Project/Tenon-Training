@@ -158,7 +158,41 @@ def _execute_dataset_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
 @guard.summary("project_delete")
 def _summary_project_delete(payload: Mapping[str, object]) -> str:
-    """摘要。"""
+    context = payload.get("context")
+    counts = context.get("preview_counts") if isinstance(context, Mapping) else None
+    quota_bytes = context.get("preview_quota_bytes") if isinstance(context, Mapping) else None
+    if isinstance(counts, Mapping) and isinstance(quota_bytes, str) and quota_bytes.isdigit() and len(quota_bytes) <= 20:
+        labels = (("jobs", "任务"), ("experiments", "实验"), ("datasets", "数据集"),
+                  ("dataset_versions", "数据集版本"), ("environments", "环境"), ("models", "模型"),
+                  ("reports", "报告"), ("pipelines", "流水线"), ("workspaces", "工作区"),
+                  ("recovery_points", "恢复点"), ("repositories", "专属仓库"))
+        parts = [f"{label}{counts[key]}个" for key, label in labels
+                 if type(counts.get(key)) is int and 0 < counts[key] <= 100000]
+        size = int(quota_bytes)
+        quota = next((f"{size / scale:.2f} {unit}" for scale, unit in ((1 << 30,"GiB"),(1 << 20,"MiB"),(1 << 10,"KiB")) if size >= scale), f"{size} B")
+        action = "继续删除" if payload.get("operation") == "training.delete.project_assets_resume" else "永久删除"
+        details = "、".join(parts) or "项目及关联资产"
+        return (f"{action}训练项目 {_resource_name(payload)}：{details}。预计可释放用户存储配额 {quota}；"
+                "已停止工作区含未提交、未保存恢复内容及恢复点；专属仓库含全部Git历史；外部、共享资源保留，操作不可恢复")
+    if payload.get("operation") == "training.delete.project_assets_resume":
+        context = payload.get("context")
+        workspace_count = len(context.get("workspace_scope") or []) if isinstance(context, Mapping) else 0
+        repo_count = len(context.get("repository_scope") or []) if isinstance(context, Mapping) else 0
+        return (f"继续完成训练项目 {_resource_name(payload)} 删除；回收剩余 {workspace_count} 个已停止工作区及恢复点、"
+                f"{repo_count} 个专属托管 Gitea 仓库及其它所属资产，外部及共享数据受保护")
+    if payload.get("operation") == "training.delete.project_assets_repositories":
+        context = payload.get("context")
+        workspace_count = len(context.get("workspace_scope") or []) if isinstance(context, Mapping) else 0
+        repo_count = len(context.get("repository_scope") or []) if isinstance(context, Mapping) else 0
+        return (f"永久删除训练项目 {_resource_name(payload)} 及所属资产；"
+                f"回收 {workspace_count} 个已停止工作区、恢复点、持久文件及未提交或未保存内容；"
+                f"永久删除 {repo_count} 个专属托管 Gitea 仓库、分支、标签及提交历史（不可恢复），外部及共享仓库保留")
+    if payload.get("operation") == "training.delete.project_assets_workspaces":
+        context = payload.get("context")
+        count = len(context.get("workspace_scope") or []) if isinstance(context, Mapping) else 0
+        return f"删除训练项目 {_resource_name(payload)} 及全部所属资产；回收 {count} 个已停止工作区及其恢复点、持久文件、未提交内容与可能可恢复的未保存缓冲（不可恢复）"
+    if payload.get("operation") == "training.delete.project_assets":
+        return f"删除训练项目 {_resource_name(payload)} 及其任务、实验、数据集、环境、运行记录、模型、报告和流水线"
     return f"删除训练项目 {_resource_name(payload)}".strip()
 
 
@@ -170,7 +204,30 @@ def _execute_project_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
 
         result = replay_approved_project_delete(_replay_request(ctx))
     except Exception as exc:
+        from .services.project_deletion_saga import fail_review_intent
+        from .exceptions import TrainingCoreError
+        try:
+            fail_review_intent(str(ctx.guard_id), exc.message if isinstance(exc, TrainingCoreError) else "项目删除检查失败，请重新查看范围")
+        except Exception:
+            pass
         return _failed("project_delete_failed", exc)
+    if result.get("success") is True and result.get("state") == "reclaiming":
+        return guard.ExecuteResult(ok=True, accepted=True, status="accepted", detail=result)
+    return _result(result.get("success") is True, result)
+
+
+@guard.summary("job_delete")
+def _summary_job_delete(payload: Mapping[str, object]) -> str:
+    return f"永久删除训练任务及所属数据 {_resource_name(payload)}".strip()
+
+
+@guard.executor("job_delete")
+def _execute_job_delete(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    try:
+        from .services.approval_callback import replay_approved_job_delete
+        result = replay_approved_job_delete(_replay_request(ctx))
+    except Exception as exc:
+        return _failed("job_delete_failed", exc)
     return _result(result.get("success") is True, result)
 
 

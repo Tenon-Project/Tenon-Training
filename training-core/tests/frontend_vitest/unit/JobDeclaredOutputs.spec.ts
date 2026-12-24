@@ -23,6 +23,17 @@ const stubs = {
 }
 
 describe('JobDeclaredOutputs', () => {
+  it('shows all independently matched paths', () => {
+    const wrapper = mount(JobDeclaredOutputs, { props: {
+      outputs: [{ name: 'checkpoints', path: '.', type: 'model', required: true, mode: 'files',
+        pattern: 'run_*.pt', pattern_kind: 'glob', status: 'ready', matches: [
+          { path: 'run_1.pt', status: 'ready', artifact_id: 'a' }, { path: 'run_2.pt', status: 'ready', artifact_id: 'b' },
+        ] }], canRetry: false, busy: false,
+    }, global: { stubs } })
+    expect(wrapper.text()).toContain('run_1.pt')
+    expect(wrapper.text()).toContain('run_2.pt')
+    wrapper.unmount()
+  })
   it('shows collection failure detail next to the failed output', () => {
     const wrapper = mount(JobDeclaredOutputs, {
       props: {

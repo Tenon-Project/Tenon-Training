@@ -68,6 +68,7 @@ def api_store_runner_log_chunk(
     offset: int,
     data_base64: str,
     exec_handle_id: str,
+    preparation: bool = False,
 ) -> dict[str, object]:
     return log_ingest_service_v3(_plugin()).store(
         str(job_id),
@@ -75,6 +76,7 @@ def api_store_runner_log_chunk(
         offset=offset,
         data_base64=data_base64,
         exec_handle_id=exec_handle_id,
+        preparation=preparation,
         runner_kind={"training-runner-docker": "docker", "training-runner-venv": "venv"}[_current_caller_plugin_id()],
     )
 
@@ -90,6 +92,7 @@ def read_job_log_history(
     stream: str = "stdout",
     limit: int = MAX_LOG_HISTORY_CHUNKS,
     max_bytes: int = DEFAULT_LOG_HISTORY_BYTES,
+    exec_handle_id: str = "",
 ) -> dict[str, object]:
     return log_ingest_service_v3(_plugin()).history(
         actor,
@@ -97,6 +100,7 @@ def read_job_log_history(
         stream=stream,
         limit=limit,
         max_bytes=max_bytes,
+        exec_handle_id=exec_handle_id,
     )
 
 

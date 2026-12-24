@@ -43,7 +43,7 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
 </script>
 
 <template>
-  <v-data-table class="experiment-job-table sm-list-table sm-list-table--pinned-actions" :items="jobs" :headers="headers" density="comfortable" item-value="id" :mobile="false"
+  <v-data-table class="experiment-job-table sm-list-table sm-list-table--pinned-actions sm-list-table--page" :items="jobs" :headers="headers" density="comfortable" item-value="id" :mobile="false"
     :page="page" :items-per-page="pageSize" :sort-by="sorting" @update:options="onOptions" @click:row="onRowClick">
     <template v-if="xs" #item="{ item }">
       <tr class="experiment-job-table__mobile-row">

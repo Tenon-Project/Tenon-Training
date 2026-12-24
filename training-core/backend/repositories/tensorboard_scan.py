@@ -69,6 +69,18 @@ class TensorBoardScanRepository:
             raise TypeError("data must be exact DataClient")
         self.__data = data
 
+    def start_upload(self, job: TensorBoardScanJob, key: str) -> str:
+        from ..services.job_deletion import reserve_external_write, begin_external_write
+        identifier = reserve_external_write(self.__data, job_id=job.id, project_id=job.project_id,
+                                            object_key=key, kind='tensorboard_presign')
+        begin_external_write(self.__data, identifier, job_id=job.id, project_id=job.project_id)
+        return identifier
+
+    def record_upload_url(self, job: TensorBoardScanJob, identifier: str) -> None:
+        from ..services.job_deletion import close_external_write
+        with self.__data.transaction() as transaction:
+            close_external_write(transaction, identifier, job_id=job.id, project_id=job.project_id, issued=True)
+
     def list_running(self, *, limit: int = 500) -> tuple[TensorBoardScanJob, ...]:
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("TensorBoard scan limit must be between 1 and 500")

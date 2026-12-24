@@ -5,7 +5,8 @@
     "training.dataset.external_tree_import.source",
     "training.dataset.external_tree_import.start",
     "training.dataset.external_tree_import.finalize",
-    "training.dataset.external_tree_import.abort"
+    "training.dataset.external_tree_import.abort",
+    "training.dataset.external_tree_import.inspect"
   ],
   "plugin_api": [
     {
@@ -94,6 +95,73 @@
         "properties": {
           "lease_id": { "$ref": "#/$defs/uuid" },
           "status": { "const": "aborted" }
+        }
+      }
+    },
+    {
+      "name": "training.dataset.external_tree_import.inspect",
+      "request_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "actor",
+          "payload"
+        ],
+        "properties": {
+          "actor": {
+            "$ref": "#/$defs/actor"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "lease_id"
+            ],
+            "properties": {
+              "lease_id": {
+                "$ref": "#/$defs/uuid"
+              }
+            }
+          }
+        }
+      },
+      "response_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "lease_id",
+          "status",
+          "expires_at",
+          "dataset_version"
+        ],
+        "properties": {
+          "lease_id": {
+            "$ref": "#/$defs/uuid"
+          },
+          "status": {
+            "enum": [
+              "issuing",
+              "issued",
+              "finalizing",
+              "completed",
+              "aborted",
+              "expired"
+            ]
+          },
+          "expires_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dataset_version": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/version_response"
+              }
+            ]
+          }
         }
       }
     }

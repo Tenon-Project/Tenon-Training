@@ -326,8 +326,10 @@ def list_repositories(actor: ActorContext, *, project_id: str) -> list[dict[str,
     _require_member(actor, project_id)
     native_access = actor.user_id > 0 and ProjectAccessRepository(_data()).is_member(project_id, user_id=actor.user_id)
     editable = actor.user_id > 0 and ProjectAccessRepository(_data()).can_edit_code(project_id, user_id=actor.user_id)
+    can_add_files = 'plugin.source.add.commit' in getattr(_get_plugin().ctx, 'explicit_permissions', ())
     return [{**_response_repository(row), 'managed': row.external_id is not None,
              'can_edit': row.status == 'active' and row.external_id is not None and editable,
+             'can_add_files': row.status == 'active' and row.external_id is not None and editable and can_add_files,
              'can_open': row.status == 'active' and (row.external_id is None or native_access),
              # 只有平台托管且凭据可用的仓库才支持分支与提交浏览；上传包仓库
              # 和外部 Git 地址都不提供 refs，提交选择器据此过滤避免空列表误导。
@@ -365,6 +367,55 @@ def _require_snapshot_membership(actor: ActorContext, project_id: str) -> None:
     member = _membership_snapshot(ScmMembershipQuery(project_id, actor.user_id), managed=False)
     if member['desired_role'] not in {'admin', 'write'}:
         raise Forbidden('需要项目写权限才能发布代码镜像')
+
+
+def default_training_snapshot(actor: ActorContext, project_id: str) -> str | None:
+    from .code_refs import list_commits
+
+    managed = [row for row in list_repositories(actor, project_id=project_id) if row['managed']]
+    if not managed:
+        return None
+    active = [row for row in managed if row['can_browse_refs']]
+    if len(active) != 1:
+        raise ValidationError('无法确定项目代码仓库，请检查仓库状态')
+    repository = active[0]
+    branch = repository['default_branch']
+    commits = list_commits(actor, project_id=project_id, repository_id=repository['id'],
+                           ref=branch, page=1, limit=1)['list']
+    if not commits:
+        raise ValidationError('项目默认分支还没有提交')
+    snapshot = ensure_snapshot_for_commit(
+        actor, repository_id=repository['id'], commit_sha=commits[0]['sha'], branch_name=branch,
+    )
+    return _ready_training_code(snapshot)
+
+
+def _ready_training_code(snapshot: dict[str, object]) -> str:
+    if snapshot['status'] in {'pending', 'running'}:
+        raise ValidationError('正在准备项目代码', code='training.code.preparing', http_status=409)
+    if snapshot['status'] != 'ready':
+        raise ValidationError('项目代码暂不可用，请检查仓库状态')
+    return str(snapshot['id'])
+
+
+def selected_training_snapshot(actor: ActorContext, project_id: str, source: dict[str, str]) -> str:
+    """Bind a user-selected Git commit; materialization remains internal."""
+    from .code_refs import commit_sha, list_commits
+
+    repository_id = source['repository_id']
+    sha = commit_sha(source['commit_sha'])
+    repository = _repository().repository(repository_id)
+    if repository is None or str(repository.project_id) != project_id or repository.status != 'active':
+        raise NotFound('代码仓库不存在或不属于当前项目')
+    _require_member(actor, project_id)
+    _require_snapshot_membership(actor, project_id)
+    commits = list_commits(actor, project_id=project_id, repository_id=repository_id,
+                           ref=sha, page=1, limit=1)['list']
+    if not commits or commits[0]['sha'] != sha:
+        raise ValidationError('所选代码提交已不可用，请重新选择')
+    return _ready_training_code(ensure_snapshot_for_commit(
+        actor, repository_id=repository_id, commit_sha=sha,
+    ))
 
 
 def ensure_snapshot_for_commit(

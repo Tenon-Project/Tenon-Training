@@ -81,6 +81,6 @@ export function parseExperimentJob(value: unknown, projectId: string, experiment
     return { id, experiment_id, project_id, experiment_name: experimentName, state: row.state, can_archive: row.can_archive, submitted_by_user_id: userId(row.submitted_by_user_id), submitted_by: identity(row.submitted_by),
       estimated_gpu_hours: hours == null ? null : hours as string | number, submitted_at: time(row.submitted_at), started_at: time(row.started_at), finished_at: time(row.finished_at), state_changed_at: time(row.state_changed_at),
       entrypoint: text(row.entrypoint), name, name_source: nameSource, env_preset_version_id: row.env_preset_version_id == null ? null : uuid(row.env_preset_version_id), env_preset_version_label: text(row.env_preset_version_label),
-      dataset_version_ids: row.dataset_version_ids.map(uuid), dataset_version_labels: row.dataset_version_labels.map(value => text(value)), gpu_request: row.gpu_request,
+      dataset_version_ids: row.dataset_version_ids.map(uuid), dataset_version_labels: row.dataset_version_labels.map(value => text(value)), gpu_request: row.gpu_request, assigned_gpus: row.assigned_gpus,
       diagnosis_available: diagnosis.available, diagnosis_count: diagnosis.count, diagnosis_severity: diagnosis.severity }
 }

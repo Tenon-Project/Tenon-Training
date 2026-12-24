@@ -24,6 +24,8 @@ const STATE_MAP: Record<string, JobStateBadgeEntry> = {
   pending_approval_unavailable: { labelKey: 'training_core.jobStates.pendingApprovalUnavailable', fallback: '审批不可用', color: 'orange-darken-2', icon: 'mdi-alert-circle-outline' },
   blocked_no_runner: { labelKey: 'training_core.jobStates.blockedNoRunner', fallback: '无可用 runner', color: 'orange', icon: 'mdi-server-network-off' },
   allocating: { labelKey: 'training_core.jobStates.allocating', fallback: '分配资源中', color: 'blue', icon: 'mdi-cog-outline' },
+  scheduling: { labelKey: 'training_core.jobStates.scheduling', fallback: '调度中', color: 'blue', icon: 'mdi-cog-outline' },
+  initializing: { labelKey: 'training_core.jobStates.initializing', fallback: '初始化中', color: 'blue', icon: 'mdi-progress-clock' },
   scheduled: { labelKey: 'training_core.jobStates.scheduled', fallback: '已调度', color: 'blue', icon: 'mdi-calendar-check' },
   dispatching: { labelKey: 'training_core.jobStates.dispatching', fallback: '派发中', color: 'blue', icon: 'mdi-send-outline' },
   running: { labelKey: 'training_core.jobStates.running', fallback: '运行中', color: 'cyan', icon: 'mdi-play-circle-outline' },

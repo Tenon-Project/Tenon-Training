@@ -5,6 +5,7 @@ def test_collect_retries_failed_rpc_and_consumes_inline_receipt(in_memory_cache,
     from unittest.mock import Mock
     from backend import event_handlers
     from backend.services import lifecycle, state_cache
+    from backend.services import guarded_artifact_collection
 
     plugin, deps = Mock(), Mock()
     monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: deps)
@@ -15,18 +16,18 @@ def test_collect_retries_failed_rpc_and_consumes_inline_receipt(in_memory_cache,
         "actor_context": {}, "last_known_state": "completed",
     })
     plan = {"files": [{"path": "best.pt"}], "transfer_id": "t", "working_dir": ""}
-    plugin.call_plugin_api.side_effect = [plan, plan, {"finished": True}, {}]
-    deps.dispatch_node_action.side_effect = [
-        {"request_id": "t-0", "status": "failed", "result": {"ok": False}},
-        {"request_id": "t-1", "status": "completed", "result": {"result": {"receipts": []}}},
-    ]
+    plugin.call_plugin_api.side_effect = [plan, plan, {"finalized": True}, {}]
+    collect = Mock(side_effect=[RuntimeError("guarded chunk unconfirmed"),
+        {"pending":False,"progressed":True,"finish":{"finished":True}}])
+    monkeypatch.setattr(guarded_artifact_collection,"collect_guarded_batch",collect)
     event_handlers.cleanup_task_handler(plugin, {"exec_handle_id": "exec1"})
     retry = plugin.host_enqueue_task.call_args.args[2]
-    assert retry["collection_request_id"] is None and "未返回有效上传回执" in retry["collection_error"]
+    assert retry["collection_round"] == 1 and "RuntimeError" in retry["collection_error"]
     event_handlers.cleanup_task_handler(plugin, retry)
     deps.get_node_operation_result.assert_not_called()
-    assert deps.dispatch_node_action.call_args.args[-1]["request_id"] == "t-1"
-    assert plugin.call_plugin_api.call_args_list[2].args[1] == "training.artifacts.finish"
+    assert collect.call_count == 2
+    assert plugin.call_plugin_api.call_args_list[2].args[1] == "training.artifacts.cleanup_done"
+    assert plugin.call_plugin_api.call_args_list[2].kwargs["finalize_only"] is True
 import base64
 import hashlib
 from dataclasses import asdict
@@ -157,7 +158,7 @@ class _StubPlugin(SecretStore):
         return default
 
 
-def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch):
+def test_required_output_failure_finalizes_before_reclaim(in_memory_cache, monkeypatch):
     from unittest.mock import Mock
     from backend import event_handlers
     from backend.services import lifecycle, state_cache
@@ -171,22 +172,25 @@ def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch)
         "job_id": "job-1", "node_uuid": "node1", "collect_artifacts": True,
         "actor_context": {}, "last_known_state": "completed",
     })
-    plugin.call_plugin_api.return_value = {"finished": True, "failed_required": ["best"]}
-    deps.get_node_operation_result.return_value = {
-        "status": "completed", "result": {"result": {"receipts": [{"index": 0, "status": "missing"}]}},
-    }
+    def call(_target, api, **kwargs):
+        if api == "training.artifacts.prepare":
+            return {"finalizing_receipts":[{"index":0,"status":"missing"}],"transfer_id":"transfer","files":[{"path":"best"}]}
+        return {"finished": True, "failed_required": ["best"], "failed_paths":["best"], "finalized": True}
+    plugin.call_plugin_api.side_effect = call
     event_handlers.cleanup_task_handler(plugin, {
         "exec_handle_id": "exec1", "collection_request_id": "request", "collection_transfer_id": "transfer",
     })
-    cleaned.assert_called_once_with("exec1", True, deps)
+    cleaned.assert_called_once_with("exec1", False, deps)
     assert plugin.call_plugin_api.call_args.args[1] == "training.artifacts.cleanup_done"
     assert "best" in plugin.call_plugin_api.call_args.kwargs["reason"]
+    assert plugin.call_plugin_api.call_args_list[-2].kwargs["finalize_only"] is True
 
 
 def test_collect_consumes_rpc_receipts_before_cleanup(in_memory_cache, monkeypatch):
     from unittest.mock import Mock
     from backend import event_handlers
     from backend.services import lifecycle, state_cache
+    from backend.services import guarded_artifact_collection
 
     plugin = Mock()
     deps = Mock()
@@ -199,22 +203,17 @@ def test_collect_consumes_rpc_receipts_before_cleanup(in_memory_cache, monkeypat
         "actor_context": {}, "last_known_state": "completed",
     })
     plugin.call_plugin_api.return_value = {
-        "files": [{"path": "outputs/model/best.pt"}], "transfer_id": "transfer1", "working_dir": "",
+        "files": [{"path": "outputs/model/best.pt"}], "transfer_id": "transfer1", "working_dir": "", "finalized": True,
     }
-    deps.dispatch_node_action.return_value = {"request_id": "transfer1-0"}
+    collect = Mock(side_effect=[{"pending":True,"progressed":True},{"pending":False,"progressed":True,"finish":{"finished":True}}])
+    monkeypatch.setattr(guarded_artifact_collection,"collect_guarded_batch",collect)
     event_handlers.cleanup_task_handler(plugin, {"exec_handle_id": "exec1"})
     cleaned.assert_not_called()
-    sent = deps.dispatch_node_action.call_args.args[-1]
-    assert sent["request_id"] == "transfer1-0"
-    assert sent["directory"] == "workspace/outputs"
-    assert sent["files"] == [{"path": "model/best.pt"}]
-    receipts = [{"index": 0, "status": "uploaded", "sha256": "a" * 64, "size_bytes": 20}]
-    deps.get_node_operation_result.return_value = {
-        "status": "completed", "result": {"ok": True, "result": {"receipts": receipts}},
-    }
+    assert collect.call_args.args[-1]["files"] == [{"path":"outputs/model/best.pt"}]
     event_handlers.cleanup_task_handler(plugin, plugin.host_enqueue_task.call_args.args[2])
-    assert plugin.call_plugin_api.call_args_list[1].args[1] == "training.artifacts.finish"
-    assert plugin.call_plugin_api.call_args_list[1].kwargs["receipts"] == receipts
+    assert collect.call_count == 2
+    assert plugin.call_plugin_api.call_args_list[-2].args[1] == "training.artifacts.cleanup_done"
+    assert plugin.call_plugin_api.call_args_list[-2].kwargs["finalize_only"] is True
     cleaned.assert_called_once_with("exec1", False, deps)
 
 

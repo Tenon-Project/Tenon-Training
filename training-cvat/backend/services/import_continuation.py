@@ -7,6 +7,7 @@ from ..repositories import CvatDataRepository, CvatImportRunRecord
 
 _APIS = frozenset({'training.project.get', 'training.dataset.external_tree_import.start',
     'training.dataset.external_tree_import.finalize', 'training.dataset.external_tree_import.abort',
+    'training.dataset.external_tree_import.inspect',
     'training.dataset.consumption.register'})
 
 
@@ -37,6 +38,8 @@ def call_import_core(plugin: PluginService, row: CvatImportRunRecord, api: str, 
             and args[0].get('bootstrap_main', False) is current.bootstrap_main)
     elif api == 'training.dataset.consumption.register':
         valid = args[0].get('dataset_version_id') == current.dataset_version_id
+    elif api == 'training.dataset.external_tree_import.inspect':
+        valid = bool(current.external_lease_id) and args[0] == {'lease_id': current.external_lease_id}
     else:
         valid = bool(current.external_lease_id) and args[0].get('lease_id') == current.external_lease_id
     if not valid:

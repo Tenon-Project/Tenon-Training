@@ -180,6 +180,23 @@ class WorkspaceStorageAccountingRepository:
             if not page.records:
                 return None
             record = page.records[0]
+            if record.fields.get("event_kind") == "reservation_release":
+                wid = record.fields.get("workspace_id")
+                workspace = transaction.repository("Workspace").get(key=RecordKey(wid))
+                if workspace is not None and workspace.fields.get("state") == "deleted":
+                    terminal = _one(repository, DataFilter("workspace_id", "eq", wid),
+                                    DataFilter("event_kind", "eq", "usage_publish"),
+                                    DataFilter("generation", "eq", workspace.fields.get("storage_usage_generation")))
+                    if (terminal is not None and isinstance(terminal.fields.get("payload_json"), Mapping)
+                            and "deletion_receipt" in terminal.fields["payload_json"]
+                            and terminal.fields.get("state") != "delivered"):
+                        available = parse_datetime_value(terminal.fields.get("available_at"))
+                        if available is not None and available <= now and terminal.fields.get("state") in {"pending", "failed", "processing"}:
+                            record = terminal
+                        else:
+                            repository.update(record.key, UpdateRecord({"available_at": now + timedelta(seconds=3)}),
+                                              expected_version=_version(record, "storage outbox"))
+                            return None
             attempts = record.fields.get("attempts")
             payload = record.fields.get("payload_json")
             event_kind = record.fields.get("event_kind")

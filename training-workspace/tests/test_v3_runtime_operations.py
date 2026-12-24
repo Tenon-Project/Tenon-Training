@@ -636,9 +636,32 @@ def test_v3_runtime_start_retry_stop_and_delete_run_external_calls_between_cas_s
         "SM_WORKSPACE_GIT_AUTHOR_EMAIL": "user-7@users.noreply.localhost",
     }
 
-    stopping = lifecycle.request_stop(
+    initial_stop = lifecycle.request_stop(
         workspace_id=workspace_id, project_id=stopped["workspace"]["project_id"],
         actor_user_id=7, expected_version=result["workspace"]["version"], operation_id=str(uuid4()),
+        idempotency_key="workspace-stop:save-blocked",
+    )
+    initial_task = {"operation_id": initial_stop["operation"]["id"], "workspace_id": workspace_id,
+                    "kind": "stop", "workspace_version": initial_stop["workspace"]["version"]}
+    stop_callback = service._stop_runtime
+    stop_calls = []
+    def refuse_stop(request):
+        stop_calls.append(request)
+        return {**summary, "state": "running", "forced_with_unsaved_risk": False,
+                "error_code": "runtime_stop_save_blocked"}
+    monkeypatch.setattr(service, "_stop_runtime", refuse_stop)
+    blocked = service.process(initial_task)
+    assert blocked["workspace"]["state"] == blocked["workspace"]["desired_state"] == "running"
+    assert blocked["operation"]["state"] == "failed"
+    assert blocked["operation"]["error_code"] == "runtime_stop_save_blocked"
+    assert capabilities.revoked == []
+    assert host.gateway.declared_v3_models["WorkspaceRuntimeBinding"].rows[0]["runtime_state"] == "active"
+    assert service.process(initial_task)["operation"]["id"] == blocked["operation"]["id"]
+    assert len(stop_calls) == 1
+    monkeypatch.setattr(service, "_stop_runtime", stop_callback)
+    stopping = lifecycle.request_stop(
+        workspace_id=workspace_id, project_id=stopped["workspace"]["project_id"],
+        actor_user_id=7, expected_version=blocked["workspace"]["version"], operation_id=str(uuid4()),
         idempotency_key="workspace-stop:runtime",
     )
     stopped_result = service.process({

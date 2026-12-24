@@ -2,7 +2,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import re
 import math
+import json
+import time
+import unicodedata
 from collections.abc import Mapping
 
 from .services import state_cache
@@ -21,6 +27,8 @@ _STATE_FIELDS = frozenset({
     "error",
     "signal",
     "retain_artifacts",
+    "attempt_id", "attempt_generation", "cleaned",
+    "reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete",
     "cache_reused",
     "receipts",
     "started_at",
@@ -37,6 +45,17 @@ _OUTPUT_FIELDS = frozenset({
     "stream",
     "seq",
     "bytes_b64",
+    "stage",
+    "progress_token",
+    "stdout_bytes",
+    "stderr_bytes",
+    "elapsed_seconds",
+    "finished",
+    "exit_code",
+    "timed_out",
+    "records",
+    "skipped_lines",
+    "installer",
 })
 # probe 回传的可选进程资源字段，与节点运行时端口 probe_process 返回约定一致。
 _RESOURCE_FIELDS = (
@@ -130,10 +149,170 @@ def _apply_resource_fields(data: Mapping[str, object], result: dict[str, object]
         result[field] = value if math.isfinite(value) else None
 
 
+# Stable locale-neutral stage records. The viewer renders strictly recognized
+# metadata in the viewer locale; third-party output remains literal.
+_PREP_STAGES = {
+    "code": 1, "datasets": 2, "inputs": 3, "cache_hit": 4, "cache_miss": 5,
+    "archive_download": 6, "archive_extract": 7, "venv_create": 8, "venv_verify": 9,
+    "requirements": 10, "wheelhouse_download": 11, "wheelhouse_extract": 12,
+    "pip_install": 13, "pip_complete": 14, "launch_isolation": 15,
+}
+_PROCESS_STAGES = frozenset({"venv_create", "venv_verify", "pip_install"})
+_PREP_MARKER = "[TENON_PREP_V1] "
+_INSTALLER_OFFSET = 20_000_000
+_INSTALLER_MAX_SEQUENCE = 69_999_999
+_INSTALLER_MAX_BYTES = 1900
+_CREDENTIAL = re.compile(r"(?i)(?<![A-Za-z0-9])(?:authorization|proxy-authorization|(?:set-)?cookie|password|passwd|token|access[_-]?key(?:[_-]?id)?|secret(?:[_-]?key)?|api[_-]?key|client[_-]?secret|signature|credential|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)\s*[:=]\s*")
+_PRIVATE_PATH = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[/\\]|\\\\|/|~[/\\]|\.\.[/\\])[^\s<>\"']+")
+
+
+def _prep_record(**fields: object) -> str:
+    return _PREP_MARKER + json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
+
+_PROJECTED_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,112}")
+
+
+def _projected_records(data, stage):
+    records = data.get("records")
+    if not isinstance(records, list) or len(records) > 16 or (records and stage != "pip_install"):
+        raise ValueError("invalid preparation records")
+    result = []
+    for record in records:
+        if type(record) is not dict or set(record) != {"kind", "tokens"}:
+            raise ValueError("invalid preparation record")
+        kind = _bounded_counter(record, "kind", 8)
+        tokens = record["tokens"]
+        if (type(tokens) is not list or len(tokens) > 64
+                or any(type(token) is not str or _PROJECTED_TOKEN.fullmatch(token) is None for token in tokens)):
+            raise ValueError("invalid preparation package token")
+        # No caller-provided prefix, message, path, URL or argument is rendered.
+        for start in range(0, max(1, len(tokens)), 12):
+            batch = tokens[start:start + 12]
+            result.append(("stderr" if 3 <= kind <= 7 else "stdout",
+                           _prep_record(stage="pip_install", state="projection", kind=kind, tokens=batch)))
+    return result
+
+
+def _bounded_counter(data: Mapping[str, object], field: str, upper: int) -> int:
+    value = data.get(field)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("invalid preparation counter")
+    if not math.isfinite(value) or value < 0 or value > upper or int(value) != value:
+        raise ValueError("invalid preparation counter")
+    return int(value)
+
+
+def _handle_preparation_output(plugin, data: Mapping[str, object]) -> dict[str, object]:
+    request_id = data.get("request_id")
+    job_id = data.get("job_id")
+    proof = data.get("progress_token")
+    stage = data.get("stage")
+    phase = data.get("phase")
+    if (type(request_id) is not str or type(job_id) is not str
+            or type(proof) is not str or re.fullmatch(r"[0-9a-f]{32}", proof) is None
+            or type(stage) is not str or stage not in _PREP_STAGES):
+        raise ValueError("invalid preparation identity")
+    match = re.fullmatch(r"(dispatch-[0-9a-f]{64})-(prepare|launch)", request_id)
+    if match is None:
+        raise ValueError("invalid preparation request")
+    handle_id, operation = match.groups()
+    binding = state_cache.load_prep_state(f"log-{handle_id}-{operation}")
+    if (not binding or binding.get("job_id") != job_id
+            or not hmac.compare_digest(str(binding.get("token_sha256", "")),
+                                       hashlib.sha256(proof.encode("ascii")).hexdigest())):
+        return {"accepted": False}
+    if binding.get("closed_at") is not None and time.time() > float(binding["closed_at"]) + 120:
+        return {"accepted": False}
+    if (operation == "launch") != (stage == "launch_isolation"):
+        raise ValueError("preparation stage does not match operation")
+    stage_id = _PREP_STAGES[stage]
+    if phase == "preparation.installer":
+        return _handle_installer_output(plugin, data, job_id, handle_id, stage)
+    sequence = _bounded_counter(data, "seq", 240)
+    text = _prep_record(stage=stage)
+    records = []
+    stream = "stdout"
+    if phase == "preparation.stage":
+        if (sequence != 0 or data.get("stream") != "stdout"
+                or set(data) != {"request_id", "job_id", "progress_token", "stage", "phase", "stream", "seq"}):
+            raise ValueError("invalid preparation stage shape")
+    elif phase == "preparation.process":
+        if (stage not in _PROCESS_STAGES or sequence < 1 or data.get("stream") != "stdout"
+                or type(data.get("finished")) is not bool
+                or set(data) != {"request_id", "job_id", "progress_token", "stage", "phase", "stream", "seq",
+                                 "stdout_bytes", "stderr_bytes", "elapsed_seconds", "finished",
+                                 "exit_code", "timed_out", "records", "skipped_lines"}):
+            raise ValueError("invalid preparation process shape")
+        stdout = _bounded_counter(data, "stdout_bytes", 2**40)
+        stderr = _bounded_counter(data, "stderr_bytes", 2**40)
+        elapsed = _bounded_counter(data, "elapsed_seconds", 3600)
+        skipped = _bounded_counter(data, "skipped_lines", 2**40)
+        if type(data["timed_out"]) is not bool:
+            raise ValueError("invalid preparation timeout")
+        code = data["exit_code"]
+        if data["finished"]:
+            if (isinstance(code, bool) or not isinstance(code, (int, float))
+                    or not math.isfinite(code) or int(code) != code or not -255 <= code <= 2**32):
+                raise ValueError("invalid preparation exit code")
+            stream = "stderr" if code or data["timed_out"] else "stdout"
+        elif code is not None or data["timed_out"]:
+            raise ValueError("active process cannot have a final result")
+        records = _projected_records(data, stage)
+        text = _prep_record(stage=stage, state="finished" if data["finished"] else "active",
+                            elapsed=elapsed, stdout=stdout, stderr=stderr, skipped=skipped,
+                            exit=int(code) if code is not None else None, timeout=data["timed_out"])
+    else:
+        raise ValueError("invalid preparation phase")
+    from .event_handlers import _store_preparation_log
+    # Fixed stage offsets and sequences are idempotent, separate from training offsets.
+    offset = stage_id * 1_000_000 + sequence * 4096
+    for index, (record_stream, record_text) in enumerate(records):
+        _store_preparation_log(plugin, job_id, handle_id, record_stream, offset + index + 1, record_text)
+    _store_preparation_log(plugin, job_id, handle_id, stream, offset, text)
+    return {"accepted": True}
+
+
+def _handle_installer_output(plugin, data: Mapping[str, object], job_id: str, handle_id: str, stage: str) -> dict[str, object]:
+    # Distinct signed/bound phase, fixed shape and reserved offset range.
+    # Source bytes are already whole-line security-filtered by the Node host.
+    if (stage != "pip_install" or type(data.get("installer")) is not str or data.get("installer") not in {"pip", "uv"}
+            or type(data.get("stream")) is not str or data.get("stream") not in {"stdout", "stderr"}
+            or set(data) != {"request_id", "job_id", "progress_token", "stage", "phase", "stream", "seq", "installer", "bytes_b64"}):
+        raise ValueError("invalid installer output shape")
+    sequence = _bounded_counter(data, "seq", _INSTALLER_MAX_SEQUENCE)
+    encoded = data["bytes_b64"]
+    if type(encoded) is not str or len(encoded) > 2540:
+        raise ValueError("invalid installer output encoding")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        text = raw.decode("utf-8", errors="strict")
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("invalid installer output encoding") from exc
+    if not 0 < len(raw) <= _INSTALLER_MAX_BYTES or not text.endswith("\n"):
+        raise ValueError("invalid installer output bounds")
+    prefix = f"[{data['installer']}] "
+    for line in text[:-1].split("\n"):
+        if not line.startswith(prefix) or any(unicodedata.category(char).startswith("C") for char in line):
+            raise ValueError("invalid installer output frame")
+        if "://" in line or _PRIVATE_PATH.search(line) or re.search(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+", line):
+            raise ValueError("unredacted installer output refused")
+        # Defense in depth for credential-shaped lines; Node never ships raw
+        # header values and removes all secret inherited environment values.
+        credential = _CREDENTIAL.search(line)
+        if credential and line[credential.end():].strip() != "[REDACTED]":
+            raise ValueError("unredacted installer credential refused")
+    from .event_handlers import _store_preparation_log
+    _store_preparation_log(plugin, job_id, handle_id, str(data["stream"]),
+                           _INSTALLER_OFFSET + sequence, text[:-1])
+    return {"accepted": True}
+
+
 def handle_output(plugin, payload: object) -> dict[str, object]:
     """把节点输出保存到本插件缓存命名空间。"""
     data = _object(payload, "output")
     _reject_unknown(data, _OUTPUT_FIELDS, "output")
+    if data.get("phase") in ("preparation.stage", "preparation.process", "preparation.installer"):
+        return _handle_preparation_output(plugin, data)
     request_id = str(data.get("request_id") or "").strip()
     stream = str(data.get("stream") or "").strip()
     encoded = str(data.get("bytes_b64") or "").strip()
@@ -149,4 +328,33 @@ def handle_output(plugin, payload: object) -> dict[str, object]:
     return {"request_id": request_id, "stream": stream, "size_bytes": size}
 
 
-__all__ = ["handle_state_changed", "handle_output"]
+def handle_output_frame(plugin, payload):
+    from src.plugin_sdk.runtime import get_node_action_origin
+    from .event_handlers import _restore_secret_redactions, _LOG_REDACTORS
+    from .services.reliable_log_ingress import on_output_frame
+    def redactor(handle):
+        return _LOG_REDACTORS.get(handle) if _restore_secret_redactions(plugin, handle) else None
+    def execution(handle,job,node_uuid):
+        cached=state_cache.load_exec_state(handle)
+        if cached and cached.get("reliable_output") is True:
+            return cached
+        # Exact current open or immutable historical sealed execution is
+        # established by Core from trusted Node origin, not mutable Redis.
+        scope=plugin.call_plugin_api("training-core","training.logs.output_scope",job,
+            exec_handle_id=handle,node_uuid=node_uuid)
+        if (not isinstance(scope,Mapping) or scope.get("job_id")!=job or scope.get("exec_handle_id")!=handle
+                or scope.get("node_uuid")!=node_uuid or scope.get("runner_kind")!="venv"
+                or type(scope.get("owner_user_id")) is not int or scope["owner_user_id"]<=0
+                or type(scope.get("history_only")) is not bool):
+            return None
+        final=scope.get("terminal_final_sequence")
+        if scope["history_only"] and (type(final) is not int or final<-1):
+            return None
+        return {"handle_id":handle,"job_id":job,"node_uuid":node_uuid,"reliable_output":True,
+                "actor_context":{"user_id":scope["owner_user_id"]},
+                **({"reliable_output_ack_pending":True,"reliable_output_final_seq":final} if type(final) is int else {})}
+    return on_output_frame(plugin, payload, origin=get_node_action_origin(),
+                           load_execution=execution, load_redactor=redactor)
+
+
+__all__ = ["handle_state_changed", "handle_output", "handle_output_frame"]

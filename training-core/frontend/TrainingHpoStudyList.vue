@@ -57,7 +57,7 @@
         </div>
 
         <v-data-table
-          class="training-hpo__table"
+          class="training-hpo__table sm-list-table--page"
           :items="filteredItems"
           :headers="headers"
           :loading="loading"

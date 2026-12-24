@@ -200,6 +200,7 @@ class MonitorDeps:
     clock: Callable[[], float] = time.monotonic
     # 运行时长上限到期后请求终止（"TERM" / "KILL"）；缺失时看门狗只结算不终止。
     request_termination: Callable[[str], None] | None = None
+    seal_reliable_output: Callable[[int,bool,int], dict] | None = None
 
 
 @dataclass
@@ -226,6 +227,7 @@ class MonitorContext:
     # 两个时间点跨 tick 经执行状态缓存保留，Panel 重启后看门狗不从头计时。
     runtime_limit_requested_ms: int = 0
     runtime_kill_requested_ms: int = 0
+    reliable_output: bool = False
 
 
 def poll_once(
@@ -254,8 +256,32 @@ def poll_once(
                 and 0 < observed <= now and observed >= ctx.started_at_ms / 1000 - 5):
             ctx.terminal_finished_at = int(observed)
 
+    reliable_tails = {}
+    if ctx.reliable_output and new_state in TERMINAL_STATES:
+        nested = probe.get("result")
+        receipt = nested if isinstance(nested, dict) else probe
+        final_seq, ack_seq = receipt.get("output_final_seq"), receipt.get("output_ack_seq")
+        outcome["reliable_output_final_seq"] = final_seq if type(final_seq) is int and final_seq >= -1 else None
+        outcome["reliable_output_ack_pending"] = type(final_seq) is int and type(ack_seq) is int and ack_seq < final_seq
+        if (receipt.get("reliable_output") is True and type(final_seq) is int and final_seq>=-1
+                and type(receipt.get("output_capture_incomplete")) is bool and type(ack_seq) is int and -1<=ack_seq<=final_seq
+                and deps.seal_reliable_output is not None):
+            try:
+                sealed=deps.seal_reliable_output(final_seq,receipt["output_capture_incomplete"],ack_seq)
+                reliable_tails={field:sealed[field] for field in ("stdout_tail","stderr_tail")
+                                if isinstance(sealed,dict) and type(sealed.get(field)) is str and len(sealed[field].encode("utf-8"))<=8192}
+            except Exception:
+                Log.warning("[training-runner-venv] durable output seal deferred")
+                if _wait_for_terminal_logs(ctx):
+                    return outcome
+                outcome["logs_incomplete"]=True
+        outcome["logs_incomplete"] = bool(outcome.get("logs_incomplete")) or (
+            receipt.get("reliable_output") is not True or type(final_seq) is not int
+            or type(ack_seq) is not int or final_seq < -1 or ack_seq != final_seq
+            or receipt.get("logs_incomplete") is not False
+        )
     try:
-        logs = deps.venv_logs(ctx.node_uuid, ctx.process_id, ctx.stdout_offset_local, ctx.stderr_offset_local) or {}
+        logs = reliable_tails if ctx.reliable_output else deps.venv_logs(ctx.node_uuid, ctx.process_id, ctx.stdout_offset_local, ctx.stderr_offset_local) or {}
     except Exception as exc:
         Log.warning(f"[training-runner-venv] logs fetch failed for process={ctx.process_id}: {exc}")
         if new_state in TERMINAL_STATES:
@@ -275,7 +301,7 @@ def poll_once(
         or stdout_tail_bytes
         or stderr_tail_bytes
     )
-    if new_state in TERMINAL_STATES and empty_log_grace_seconds > 0 and not outcome.get("logs_incomplete"):
+    if not ctx.reliable_output and new_state in TERMINAL_STATES and empty_log_grace_seconds > 0 and not outcome.get("logs_incomplete"):
         if has_captured_logs:
             ctx.terminal_empty_log_since_ms = 0
         else:
@@ -291,7 +317,7 @@ def poll_once(
         ctx.stderr_offset_local += len(stderr_data)
     try:
         flush = deps.flush_terminal_buffers if new_state in TERMINAL_STATES and deps.flush_terminal_buffers is not None else deps.maybe_flush_buffers
-        flush_results = flush() or []
+        flush_results = [] if ctx.reliable_output else flush() or []
     except Exception as exc:
         Log.warning(f"[training-runner-venv] log buffer flush failed job={ctx.job_id}: {type(exc).__name__}")
         if new_state in TERMINAL_STATES:

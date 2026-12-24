@@ -21,6 +21,8 @@ PANEL_ROOT = REPOSITORY_ROOT
 
 def _resolve_node_repository_root() -> Path:
     """定位 Node 仓库：即本仓仓库内的 node 子模块。"""
+    if os.environ.get("TENON_NODE_TEST_ROOT"):
+        return Path(os.environ["TENON_NODE_TEST_ROOT"]).resolve()
     return PANEL_ROOT / "node"
 
 
@@ -51,6 +53,17 @@ def _load_handler_module():
     return module
 
 
+class _ManagedCacheRuntimeStub:
+    def publish_cache_ready(self, job_id, cache_id, payload):
+        return self.write_json("cache", cache_id, "runtime.json", payload)
+    def assert_workload_open(self, workload_id):
+        return None
+    def cache_policy(self):
+        return {"discard_on_release":False,"uv_executable":""}
+    def remove(self, scope, resource_id, relative_path=""):
+        return None
+
+
 def test_signal_ack_is_independent_of_process_exit():
     from unittest.mock import AsyncMock
     module = _load_handler_module()
@@ -76,7 +89,7 @@ def test_collect_returns_upload_receipts():
     plugin.set_runtime(runtime)
     plugin._send_state = AsyncMock()
     result = asyncio.run(plugin.handle_collect({
-        "job_id": "job-1", "request_id": "transfer1-0", "directory": "workspace/outputs", "files": [],
+        "job_id": "job-1", "request_id": "transfer1-0", "directory": "workspace/tb-logs", "files": [],
     }))
     assert result == {"receipts": receipts}
 
@@ -88,18 +101,29 @@ def test_manifest_owns_all_runtime_actions() -> None:
 
     assert set(actions) == {
         "prepare",
+        "stage_input_begin",
+        "stage_input_chunk",
+        "stage_input_finish",
+        "cancel_prepare",
         "launch",
         "signal",
         "probe",
         "cleanup",
         "collect",
+        "collect_manifest",
+        "collect_chunk",
+        "output_frame",
+        "output_ack",
         "state_changed",
         "output",
     }
-    for name in ("prepare", "launch", "signal", "probe", "cleanup", "collect"):
+    for name in ("prepare", "stage_input_begin", "stage_input_chunk", "stage_input_finish", "cancel_prepare", "launch", "signal", "probe", "cleanup", "collect", "collect_manifest", "collect_chunk","output_ack"):
         assert actions[name]["direction"] == "panel_to_node"
         assert actions[name]["handler"].startswith("handle_")
-    for name in ("state_changed", "output"):
+    assert actions["prepare"]["protocol_version"] == 11
+    assert all(actions[f"stage_input_{phase}"]["critical"] and
+               actions[f"stage_input_{phase}"]["protocol_version"]==1 for phase in ("begin","chunk","finish"))
+    for name in ("state_changed", "output", "output_frame"):
         assert actions[name]["direction"] == "node_to_panel"
         assert "handler" not in actions[name]
 
@@ -176,7 +200,7 @@ def test_node_materializes_dataset_files_inside_owned_workload_scope() -> None:
     module = _load_handler_module()
     calls = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def ensure_directory(self, scope, resource_id, relative_path=""):
             calls.append(("mkdir", scope, resource_id, relative_path))
 
@@ -209,7 +233,7 @@ def test_node_materializes_dataset_files_inside_owned_workload_scope() -> None:
 def test_launch_resolves_console_entrypoint_only_from_owned_venv() -> None:
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             return (scope, resource_id, relative_path) in {
                 ("cache", "cache-1", "bin/python"),
@@ -237,7 +261,7 @@ def test_launch_accepts_full_command_line_entrypoint() -> None:
     """
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             return (scope, resource_id, relative_path) in {
                 ("cache", "cache-1", "bin/python"),
@@ -266,7 +290,7 @@ def test_launch_resolves_venv_python_without_script_argument() -> None:
     """只写解释器时使用 venv 自身 Python，不追加任何解释器路径。"""
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             return (scope, resource_id, relative_path) == ("cache", "cache-1", "bin/python")
 
@@ -286,7 +310,7 @@ def test_missing_entry_releases_prepared_workload() -> None:
     module = _load_handler_module()
     cleaned = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def read_json(self, *args):
             return {"cache_id": "cache-1"}
 
@@ -319,7 +343,7 @@ def test_launch_rejects_missing_workspace_script_by_bare_name() -> None:
     """裸名既不在工作区也不是 venv console script 时必须显式失败。"""
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             return (scope, resource_id, relative_path) == ("cache", "cache-1", "bin/python")
 
@@ -364,7 +388,7 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace(indices) -> N
     module = _load_handler_module()
     launches: list[dict[str, object]] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def write_json(self, scope, resource_id, relative_path, payload):
             assert payload["working_dir"] == "workspace"
 
@@ -447,7 +471,7 @@ def test_launch_failure_is_returned_to_panel_instead_of_swallowed(reason, expect
     module = _load_handler_module()
     states: list[str] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def read_json(self, *_args, **_kwargs):
             return {"cache_id": "cache-1"}
 
@@ -492,12 +516,16 @@ def test_prepare_uses_venv_safe_temporary_cache_id() -> None:
     cache_ids: list[str] = []
     process_argv: list[tuple[str, ...]] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             return relative_path == "bin/python"
 
-        def ensure_directory(self, scope, resource_id, relative_path=""):
-            cache_ids.append(resource_id)
+        def lease_cache(self, job_id, cache_id, **kwargs):
+            cache_ids.append(cache_id)
+            return False
+
+        def release_cache(self, *args, **kwargs):
+            pass
 
         def host_executable(self, name):
             assert name == "python3.11"
@@ -553,15 +581,21 @@ def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
     module = _load_handler_module()
     touched: list[str] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def __init__(self, *, temporary_present: bool) -> None:
             self._temporary_present = temporary_present
 
         def exists(self, scope, resource_id, relative_path=""):
-            return self._temporary_present or relative_path == "bin/python"
+            return (self._temporary_present and relative_path != "runtime.json") or relative_path == "bin/python"
 
-        def ensure_directory(self, scope, resource_id, relative_path=""):
-            touched.append(f"ensure:{resource_id}")
+        def lease_cache(self, job_id, cache_id, **kwargs):
+            if not self._temporary_present:
+                touched.append(f"ensure:{cache_id}")
+            touched.append(f"lease:{cache_id}")
+            return False
+
+        def release_cache(self, job_id, cache_id, discard=False):
+            touched.append(f"release:{cache_id}")
 
         def remove(self, scope, resource_id, relative_path=""):
             touched.append(f"remove:{resource_id}")
@@ -597,7 +631,8 @@ def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
 
     # 已存在的临时目录既不能删也不能重建（正式缓存的原子替换不受影响）。
     temporary_entries = [entry for entry in touched if cache_id not in entry]
-    assert temporary_entries == []
+    assert len(temporary_entries) == 2
+    assert temporary_entries[0].startswith("lease:") and temporary_entries[1].startswith("release:")
 
     touched.clear()
     fresh = object.__new__(module.TrainingRunnerVenvNodePlugin)
@@ -614,7 +649,7 @@ def test_incompatible_symlink_cache_is_rebuilt() -> None:
     """旧 venv symlink 越过 owner 根时应视为缓存未就绪。"""
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             if relative_path == "runtime.json":
                 return True
@@ -630,7 +665,7 @@ def test_mismatched_venv_never_publishes_ready_marker() -> None:
     module = _load_handler_module()
     operations = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path=""):
             return relative_path == "bin/python"
 
@@ -666,7 +701,7 @@ def test_mismatched_venv_never_publishes_ready_marker() -> None:
 def test_cache_accepts_only_explicitly_verified_python_version():
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         marker = {"python_version": "3.12"}
 
         def exists(self, *args):
@@ -792,6 +827,20 @@ def test_parse_failure_reports_failed_state_instead_of_raising(handler_name: str
 
 def test_plugin_manager_loads_explicit_handlers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """通用插件管理器应从 manifest 注册 Venv 插件处理器。"""
+    if sys.platform == "darwin":
+        # External/APFS test ancestors may not carry Linux production ownership.
+        # Do not mock the new cache root, marker or any actual plugin path.
+        original_stat = Path.stat
+        outer_parents = set(tmp_path.parents)
+        def trusted_test_ancestor(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            if path in outer_parents:
+                values = list(info)
+                values[0] &= ~0o022
+                values[4] = 0
+                return os.stat_result(values)
+            return info
+        monkeypatch.setattr(Path, "stat", trusted_test_ancestor)
     class Websocket:
         async def websocket_send_json(self, payload: dict[str, object]) -> None:
             """测试中忽略回传消息。"""
@@ -837,7 +886,7 @@ def test_plugin_manager_loads_explicit_handlers(monkeypatch: pytest.MonkeyPatch,
     manager._plugins_dir = str(runtime_plugins_root)
     config = lambda: {
         "safe": {"trusted_download_hosts": ""},
-        "plugin_runtime": {"trusted_signing_keys": [signer.public_key_descriptor()]},
+        "plugin_runtime": {"trusted_signing_keys": [signer.public_key_descriptor()], "cache_profiles":{"training-runner-venv":{"path":str(tmp_path/"managed-cache")}}},
     }
     installer = NodePluginBundleInstaller(
         plugins_root=runtime_plugins_root,
@@ -853,6 +902,14 @@ def test_plugin_manager_loads_explicit_handlers(monkeypatch: pytest.MonkeyPatch,
         assert manager.get_plugin("training-runner-venv") is not None
         assert "plugin:training-runner-venv:prepare" in get_all_actions()
         assert "plugin:training-runner-venv:state_changed" in get_all_actions()
+        cancel = get_all_actions()["plugin:training-runner-venv:cancel_prepare"]
+        assert cancel.critical is True and cancel.handler_name == "handle_cancel_prepare"
+        probe = get_all_actions()["plugin:training-runner-venv:probe"]
+        assert probe.protocol_version == 8 and probe.handler_name == "handle_probe"
+        assert probe.direction == "panel_to_node" and probe.critical
+        for name in ("collect_manifest","collect_chunk"):
+            spec = get_all_actions()[f"plugin:training-runner-venv:{name}"]
+            assert spec.protocol_version == 1 and spec.critical and spec.direction == "panel_to_node"
     finally:
         manager.unload_plugin("training-runner-venv")
         NodePluginManager.reset()
@@ -868,7 +925,7 @@ def test_launch_strips_operation_suffix_for_output_handle() -> None:
     module = _load_handler_module()
     launches: list[dict] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def write_json(self, scope, resource_id, relative_path, payload):
             assert payload["working_dir"] == "workspace"
 
@@ -921,7 +978,7 @@ def test_launch_ensures_platform_user_and_injects_persistent_home() -> None:
     ensures: list[dict[str, object]] = []
     launches: list[dict[str, object]] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def write_json(self, scope, resource_id, relative_path, payload):
             pass
 
@@ -993,7 +1050,7 @@ def test_launch_failure_releases_platform_user_reference() -> None:
     releases: list[dict[str, object]] = []
     states: list[dict[str, object]] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def write_json(self, scope, resource_id, relative_path, payload):
             pass
 
@@ -1050,7 +1107,7 @@ def test_cleanup_releases_platform_user_from_metadata() -> None:
     releases: list[dict[str, object]] = []
     cleanups: list[object] = []
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         def exists(self, scope, resource_id, relative_path):
             return scope == "workload"
 
@@ -1086,6 +1143,23 @@ def test_cleanup_releases_platform_user_from_metadata() -> None:
 
     assert cleanups == ["job-1"]
     assert releases == [{"external_key": "panel-user-42-abcd1234", "ref": "job-1"}]
+
+
+def test_bound_cleanup_only_returns_proof_to_host_supervisor() -> None:
+    from unittest.mock import AsyncMock
+    module = _load_handler_module()
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    runtime = AsyncMock()
+    runtime.exists = lambda *_args: False
+    plugin.set_runtime(runtime)
+    plugin._send_state = AsyncMock()
+    result = asyncio.run(plugin.handle_cleanup({
+        "request_id": "request-1", "job_id": "job-1",
+        "attempt_id": "dispatch-" + "b" * 64, "attempt_generation": 7,
+    }))
+    assert result == {"ok": True, "cleaned": True, "job_id": "job-1",
+                      "attempt_id": "dispatch-" + "b" * 64, "attempt_generation": 7}
+    plugin._send_state.assert_not_awaited()
 
 
 def test_launch_parser_rejects_forged_user_identity() -> None:
@@ -1226,7 +1300,7 @@ def test_probe_returns_terminal_state_synchronously() -> None:
     """Monitor 依赖 probe 动作结果判定终态，不能只依赖异步状态事件。"""
     module = _load_handler_module()
 
-    class Runtime:
+    class Runtime(_ManagedCacheRuntimeStub):
         async def probe_process(self, workload_id, pid):
             assert (workload_id, pid) == ("job-1", 179)
             return {"status": "completed", "exit_code": 0, "finished_at": 1796830000}
@@ -1327,3 +1401,46 @@ def test_process_failure_truncates_long_stderr_tail_to_2048() -> None:
     )
     assert marker in error.args[0]
     assert len(error.args[0]) <= len("package install failed: 2; stderr_tail: ") + 2048
+
+
+@pytest.mark.parametrize("explicit", [None, "", "0", "1"])
+def test_unbuffered_python_default_survives_restricted_env(explicit):
+    import select
+    import subprocess
+    from node_agent.plugins.runtime_port import NodePluginRuntimePort
+    module = _load_handler_module()
+    launches = []
+    class Runtime(_ManagedCacheRuntimeStub):
+        def write_json(self, *_args): pass
+        def read_json(self, *_args): return {"cache_id": "cache-1"}
+        def resolve_path(self, scope, resource_id, relative=""):
+            return f"/owned/{resource_id}/{relative}".rstrip("/")
+        def exists(self, *_args): return False
+        async def start_process(self, **kwargs):
+            launches.append(kwargs)
+            return {"pid": 4321}
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(Runtime())
+    async def ignore_state(*args, **kwargs): pass
+    plugin._send_state = ignore_state
+    plugin._resolve_launch_argv = lambda *args, **kwargs: (sys.executable,)
+    env = [{"key":"UNRELATED_SECRET","value":"must-be-filtered"}]
+    if explicit is not None: env.append({"key":"PYTHONUNBUFFERED","value":explicit})
+    asyncio.run(plugin.handle_launch({"request_id":"dispatch-abc-launch","job_id":"job-1","entrypoint":"train.py","args":[],"env":env,"working_dir":"workspace","gpu_indices":[],"timeout_seconds":60,"isolation":{"mode":"restricted"}}))
+    l=launches[0]
+    assert l["env"]["PYTHONUNBUFFERED"] == ("1" if explicit is None else explicit)
+    assert "PYTHONUNBUFFERED" in l["isolation"]["env_allowlist"]
+    port=object.__new__(NodePluginRuntimePort)
+    filtered=port._restricted_env(l["env"],l["isolation"])
+    assert filtered["PYTHONUNBUFFERED"] == ("1" if explicit is None else explicit)
+    assert "UNRELATED_SECRET" not in filtered
+    if explicit is None and os.name != "nt":
+        # Real Python without -u emits complete formal log while process still alive.
+        with subprocess.Popen([sys.executable,"-c","import time; print('live-stdout'); time.sleep(2)"],env=filtered,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as child:
+            try:
+                ready,_,_=select.select([child.stdout],[],[],1.0)
+                assert ready and child.stdout.readline()==b"live-stdout\n"
+                assert child.poll() is None
+            finally:
+                child.terminate()
+                child.wait(timeout=5)

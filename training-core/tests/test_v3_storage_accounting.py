@@ -16,6 +16,7 @@ pytestmark = pytest.mark.unit
 
 _MODELS = (
     "Project",
+    "ProjectDeletionIntent",
     "ProjectMember",
     "UserResourcePool",
     "StorageQuotaScope",
@@ -852,3 +853,293 @@ def test_storage_live_database_serializes_competing_user_and_project_reservation
     row = scopes.records[0]
     assert int(row.fields["reserved_logical_bytes"]) == 700 * 1024 * 1024
     assert int(row.fields["reserved_logical_bytes"]) <= GIB
+
+
+def _summary_live_pool(data, user_id, limit):
+    return data.repository("UserResourcePool").create(CreateRecord({
+        "user_id": user_id, "storage_gb_limit": str(limit), "total_gpu_hours_per_month": "10",
+        "cpu_cores_limit": 4, "cpu_model": "x86", "memory_gb_limit": "8",
+        "runner_kind_limit": "docker", "used_this_cycle": "0", "reserved_this_cycle": "0",
+    }), idempotency_key=f"summary-live-pool-{user_id}")
+
+
+def _summary_live_project(data, owner, budget_source, label):
+    return data.repository("Project").create(CreateRecord({
+        "name": label, "slug": label, "description": "", "owner_user_id": owner,
+        "group_id": None, "budget_source_user_id": budget_source, "pool_total_gpu_hours": "10",
+        "pool_used_gpu_hours": "0", "pool_reserved_gpu_hours": "0", "archived": False,
+        "over_committed": False, "default_image": "", "created_by_id": owner,
+    }), idempotency_key=f"summary-live-project-{label}")
+
+
+def _ledger_snapshot(data):
+    return {name: data.repository(name).list(DataQuery(ordering=(), page_size=10)).records for name in (
+        "StorageQuotaScope", "StorageReservation", "StorageAllocation", "StorageUsageCurrent", "StorageUsageLedger")}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_summary_uses_current_user_pool_and_project_budget_without_ledger_writes():
+    import backend
+    from backend.exceptions import UpstreamUnavailable, IDORError
+    from backend.repositories.storage_accounting import GIB, StorageAccountingRepository, UsageMeasurement
+    from backend.repositories.project_management import ProjectManagementRepository
+
+    data = backend._get_plugin().ctx.data
+    _summary_live_pool(data, 3, 40)
+    _summary_live_pool(data, 7, 50)
+    member_project = _summary_live_project(data, 7, 3, "member-storage")
+    admin_project = _summary_live_project(data, 7, 7, "admin-storage")
+    member_project_id = str(member_project.key.id)
+    data.repository("ProjectMember").create(CreateRecord({"project_id": member_project_id, "user_id": 3, "role": "member"}),
+        idempotency_key="summary-live-member-3")
+    member = _identity(member_project_id, "00000000-0000-4000-8000-000000000003", user_id=3)
+    admin = _identity(str(admin_project.key.id), "00000000-0000-4000-8000-000000000007", user_id=7)
+    repo = StorageAccountingRepository(data)
+    pools = ProjectManagementRepository(data)
+    assert repo.summary(member)["user_scope"] is None and repo.summary(admin)["project_scope"] is None
+    assert not _ledger_snapshot(data)["StorageQuotaScope"]
+    for identity, amount, label in ((member, 40*GIB, "member"), (admin, 50*GIB, "admin")):
+        reserved = repo.reserve(identity, _amount(amount), idempotency_key=f"canonical-reserve-{label}")
+        repo.commit(identity, reserved["reservation_id"], _amount(amount), idempotency_key=f"canonical-commit-{label}")
+    before = _ledger_snapshot(data)
+    for identity in (member, admin):
+        assert repo.summary(identity)["user_scope"]["quota_state"] == "over_limit"
+    previous, current = pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "41"}, actor_user_id=7)
+    assert current.version == previous.version + 1
+    previous, current = pools.update_user_pool(user_id=7, changes={"storage_gb_limit": "100"}, actor_user_id=7)
+    assert current.version == previous.version + 1
+    assert repo.summary(member)["user_scope"]["logical_bytes_limit"] == 41*GIB
+    assert repo.summary(member)["project_scope"]["logical_bytes_limit"] == 41*GIB
+    assert repo.summary(admin)["user_scope"]["logical_bytes_limit"] == 100*GIB
+    assert repo.summary(admin)["project_scope"]["logical_bytes_limit"] == 100*GIB
+    assert repo.summary(member)["user_scope"]["remaining_logical_bytes"] == GIB
+    assert repo.summary(admin)["project_scope"]["remaining_logical_bytes"] == 50*GIB
+    assert repo.summary(member)["user_scope"]["quota_state"] == "within_limit"
+    assert repo.summary(admin)["project_scope"]["quota_state"] == "within_limit"
+    project = data.repository("Project").get(key=member_project.key)
+    data.repository("Project").update(project.key, UpdateRecord({"budget_source_user_id": 7}), expected_version=project.version)
+    split = repo.summary(member)
+    assert split["user_scope"]["logical_bytes_limit"] == 41*GIB
+    assert split["project_scope"]["logical_bytes_limit"] == 100*GIB
+    with pytest.raises(IDORError):
+        repo.summary(_identity(member_project_id, member.workspace_id, user_id=3, owner="external-owner"))
+    with pytest.raises(IDORError):
+        repo.summary(_identity(member_project_id, member.workspace_id, user_id=9))
+    pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "39"}, actor_user_id=7)
+    reduced = repo.summary(member)
+    assert reduced["user_scope"]["quota_state"] == "over_limit" and reduced["user_scope"]["remaining_logical_bytes"] == 0
+    assert reduced["project_scope"]["quota_state"] == "within_limit"
+    pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "0"}, actor_user_id=7)
+    with pytest.raises(UpstreamUnavailable):
+        repo.summary(member)
+    assert _ledger_snapshot(data) == before
+    pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "41"}, actor_user_id=7)
+    repo.publish(member, UsageMeasurement(generation=1, logical_bytes=1, physical_bytes=1, inodes=1,
+        accounting_complete=False, measured_at=datetime.now(timezone.utc)), idempotency_key="canonical-incomplete")
+    incomplete_before = _ledger_snapshot(data)
+    pools.update_user_pool(user_id=3, changes={"storage_gb_limit": "60"}, actor_user_id=7)
+    summary = repo.summary(member)
+    assert summary["user_scope"]["quota_state"] == "accounting_incomplete"
+    assert summary["project_scope"]["quota_state"] == "accounting_incomplete"
+    assert summary["freshness"]["state"] == "incomplete"
+    assert _ledger_snapshot(data) == incomplete_before
+
+
+def test_summary_detects_version_change_between_snapshots_and_retries(monkeypatch):
+    from backend.repositories.storage_accounting import StorageAccountingRepository
+    from backend.exceptions import Conflict
+
+    host = _host()
+    project_id, workspace_id = _facts(host)
+    repo = StorageAccountingRepository(host.context().data)
+    identity = _identity(project_id, workspace_id)
+    original = StorageAccountingRepository._summary_snapshot
+    count = []
+    def once_changed(self, transaction, target):
+        result = original(self, transaction, target)
+        count.append(len(count)+1)
+        if len(count) == 2:
+            project, users, projects, user_scope, project_scope, usage = result
+            return project, (users[0], users[1], users[2] + 1), projects, user_scope, project_scope, usage
+        return result
+    monkeypatch.setattr(StorageAccountingRepository, "_summary_snapshot", once_changed)
+    assert repo.summary(identity)["user_scope"] is None
+    assert len(count) == 4
+    assert not _scope_rows(host)
+    count.clear()
+    def always_changed(self, transaction, target):
+        result = original(self, transaction, target)
+        count.append(1)
+        project, users, projects, user_scope, project_scope, usage = result
+        return project, (users[0], users[1], users[2] + len(count)), projects, user_scope, project_scope, usage
+    monkeypatch.setattr(StorageAccountingRepository, "_summary_snapshot", always_changed)
+    with pytest.raises(Conflict, match="并发冲突"):
+        repo.summary(identity)
+    assert len(count) == 6 and not _scope_rows(host)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_live_summary_remains_consistent_during_concurrent_canonical_update(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from uuid import uuid4
+    from django.db import close_old_connections
+    import backend
+    from backend.repositories.storage_accounting import GIB, StorageAccountingRepository
+    from backend.repositories.project_management import ProjectManagementRepository
+    from src.apps.core.plugin_services.contracts import PluginInvocationIdentity
+    from src.apps.plugin.core.manifest_v2 import normalize_api_v2_data_contract
+    from src.apps.plugin.core.plugin_data import PluginDataGateway
+    from src.plugin_sdk.data import DataClient
+    from training_core_manifest_utils import effective_manifest
+
+    data = backend._get_plugin().ctx.data
+    _summary_live_pool(data, 7, 40)
+    project = _summary_live_project(data, 7, 7, "summary-concurrent-project")
+    project_id = str(project.key.id)
+    identity = _identity(project_id, "00000000-0000-4000-8000-000000000009")
+    StorageAccountingRepository(data).reserve(identity, _amount(40*GIB), idempotency_key="summary-concurrent-reserve")
+    before = _ledger_snapshot(data)
+    contract = normalize_api_v2_data_contract({"api_version": 2, "database_models": effective_manifest()["database_models"]})
+    snapshot_read = Event()
+    update_attempted = Event()
+    updated = Event()
+    original = StorageAccountingRepository._summary_snapshot
+    counter = []
+    def coordinate(self, transaction, target):
+        result = original(self, transaction, target)
+        counter.append(1)
+        if len(counter) == 1:
+            snapshot_read.set()
+            assert update_attempted.wait(5)
+        return result
+    monkeypatch.setattr(StorageAccountingRepository, "_summary_snapshot", coordinate)
+    def client():
+        gateway = PluginDataGateway(plugin_id="training-core", identity=PluginInvocationIdentity(
+            caller_plugin_id="training-core", final_user_id=7, project_ids=(project_id,),
+            invocation_id=str(uuid4()), source="worker"), grants=contract.plugin_models)
+        class Gateway:
+            def call_data(self, repository, operation, request):
+                return gateway.call(repository, operation, request)
+        return DataClient(Gateway())
+    def reader():
+        close_old_connections()
+        try:
+            repo = StorageAccountingRepository(client())
+            first = repo.summary(identity)
+            assert updated.wait(10)
+            second = repo.summary(identity)
+            return first, second
+        finally:
+            close_old_connections()
+    def writer():
+        close_old_connections()
+        try:
+            assert snapshot_read.wait(5)
+            repo = ProjectManagementRepository(client())
+            update_attempted.set()
+            repo.update_user_pool(user_id=7, changes={"storage_gb_limit": "41"}, actor_user_id=7)
+            updated.set()
+        finally:
+            close_old_connections()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        read = executor.submit(reader)
+        write = executor.submit(writer)
+        first, second = read.result(timeout=20)
+        write.result(timeout=20)
+    assert first["user_scope"]["logical_bytes_limit"] == first["project_scope"]["logical_bytes_limit"]
+    assert first["user_scope"]["logical_bytes_limit"] in {40*GIB, 41*GIB}
+    assert second["user_scope"]["logical_bytes_limit"] == second["project_scope"]["logical_bytes_limit"] == 41*GIB
+    assert second["user_scope"]["remaining_logical_bytes"] == GIB
+    assert _ledger_snapshot(data) == before
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize('legacy_released', [False, True])
+def test_workspace_destroyed_zero_keeps_unrelated_usage_and_fences_late_reports(legacy_released):
+    import backend
+    from backend.repositories.storage_accounting import StorageAccountingRepository, UsageMeasurement
+    from backend.exceptions import Conflict, IDORError
+    from uuid import uuid4
+    data = backend._get_plugin().ctx.data
+    _summary_live_pool(data, 7, 40)
+    project = _summary_live_project(data, 7, 7, 'terminal-zero-project')
+    pid = str(project.key.id)
+    target = _identity(pid, str(uuid4()))
+    control = _identity(pid, str(uuid4()))
+    repo = StorageAccountingRepository(data)
+    def seed(identity, label, logical, physical):
+        reserved = repo.reserve(identity, _amount(1000), idempotency_key='terminal-reserve-' + label)
+        committed = repo.commit(identity, reserved['reservation_id'], _amount(1000), idempotency_key='terminal-commit-' + label)
+        aid = committed['allocation_id']
+        repo.publish(identity, UsageMeasurement(generation=1, logical_bytes=logical, physical_bytes=physical, inodes=5,
+            accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid), idempotency_key='terminal-publish-' + label)
+        return reserved['reservation_id'], aid
+    rid, aid = seed(target, 'target', 50, 80)
+    _, other = seed(control, 'control', 25, 40)
+    if legacy_released:
+        repo.release(target, rid, idempotency_key='terminal-release-target')
+        assert repo.summary(target)['user_scope']['unallocated_logical_bytes'] == 50
+    zero = UsageMeasurement(generation=2, logical_bytes=0, physical_bytes=0, inodes=0,
+        accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid)
+    with pytest.raises(IDORError):
+        repo.publish_workspace_destroyed(target, zero, reservation_id=rid, allocation_id=other, idempotency_key='terminal-wrong-allocation')
+    result = repo.publish_workspace_destroyed(target, zero, reservation_id=rid, allocation_id=aid, idempotency_key='terminal-delete-target')
+    assert result['accepted'] and not result['stale']
+    if not legacy_released:
+        repo.release(target, rid, idempotency_key='terminal-release-target')
+    replay = repo.publish_workspace_destroyed(target, zero, reservation_id=rid, allocation_id=aid, idempotency_key='terminal-delete-target')
+    assert replay['replayed'] and replay['accepted']
+    scopes = repo.summary(target)
+    for name in ('user_scope','project_scope'):
+        assert scopes[name]['allocated_logical_bytes'] == 1000
+        assert scopes[name]['unallocated_logical_bytes'] == 0
+        assert scopes[name]['physical_bytes'] == 40
+    usage = data.repository('StorageUsageCurrent').list(DataQuery(filters=(DataFilter('workspace_id','eq',target.workspace_id),), page_size=1)).records[0]
+    assert usage.fields['allocation_id'] is None and usage.fields['generation'] == 2
+    assert all(usage.fields[k] == 0 for k in ('logical_bytes','physical_bytes','inodes','charged_logical_bytes','charged_inodes'))
+    late = repo.publish(target, UsageMeasurement(generation=1, logical_bytes=50, physical_bytes=80, inodes=5,
+        accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid), idempotency_key='terminal-late-old')
+    assert late['stale'] and not late['accepted']
+    with pytest.raises(Conflict):
+        repo.publish(target, UsageMeasurement(generation=3, logical_bytes=50, physical_bytes=80, inodes=5,
+            accounting_complete=True, measured_at=datetime.now(timezone.utc), allocation_id=aid), idempotency_key='terminal-late-future')
+    assert repo.summary(target)['user_scope']['unallocated_logical_bytes'] == 0
+
+
+def test_workspace_destroyed_api_requires_background_caller_and_exact_retained_receipt(monkeypatch):
+    from src.apps.plugin.core.invocation import InvocationContextManager, create_invocation_context
+    from backend.services import storage_accounting as service
+    from backend.repositories.storage_accounting import StorageAccountingRepository
+    from backend.exceptions import IDORError
+    from uuid import uuid4
+    host = _host()
+    pid, wid = _facts(host)
+    data = host.context().data
+    repo = StorageAccountingRepository(data)
+    identity = _identity(pid, wid)
+    reserved = repo.reserve(identity, _amount(1000), idempotency_key='receipt-reserve')
+    committed = repo.commit(identity,reserved['reservation_id'],_amount(1000),idempotency_key='receipt-commit')
+    rid, aid = reserved['reservation_id'], committed['allocation_id']
+    oid = str(uuid4())
+    payload = {'owner_plugin_id':'training-workspace','project_id':pid,'user_id':7,'workspace_id':wid,
+        'resource_kind':'workspace_volume','allocation_id':aid,'generation':1,'logical_bytes':0,'physical_bytes':0,'inodes':0,
+        'accounting_complete':True,'measured_at':datetime.now(timezone.utc).isoformat(),
+        'idempotency_key':f'workspace-storage-destroyed:{oid}',
+        'deletion_receipt':{'operation_id':oid,'reservation_id':rid,'volume_ref':f'workspace-volume://{wid}'}}
+    state = {'approved':False}
+    def call(plugin, api, request):
+        assert (plugin,api) == ('training-workspace','workspace.storage.deletion_receipt')
+        assert request == {key:payload[key] for key in ('workspace_id','project_id','user_id','allocation_id','generation','measured_at')} | payload['deletion_receipt']
+        return {**request,'confirmed':state['approved']}
+    monkeypatch.setattr(service,'_require_plugin',lambda: SimpleNamespace(ctx=SimpleNamespace(data=data),call_plugin_api=call))
+    def context(actor=None):
+        return InvocationContextManager(create_invocation_context(caller_plugin_id='training-workspace',target_plugin_id='training-core',capability='plugin.api',callable_name='training.storage.publish',actor_user_id=actor))
+    with context(7):
+        with pytest.raises(IDORError): service.api_storage_publish(payload)
+    with context():
+        with pytest.raises(IDORError): service.api_storage_publish(payload)
+        state['approved'] = True
+        with pytest.raises(IDORError): service.api_storage_publish({**payload,'logical_bytes':1})
+        assert service.api_storage_publish(payload)['accepted'] is True
+        assert service.api_storage_publish(payload)['replayed'] is True

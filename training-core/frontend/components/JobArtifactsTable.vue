@@ -13,15 +13,7 @@
       <td class="artifact-name-cell">
         <div>{{ item.name || objectName(item.object_key) }}</div>
         <v-chip
-          v-if="item.object_status === 'verified'"
-          size="x-small"
-          variant="tonal"
-          color="success"
-          class="mt-1"
-          data-test="artifact-object-verified"
-        >{{ t('training_core.jobDetail.artifacts.objectVerified', '对象已验证') }}</v-chip>
-        <v-chip
-          v-else-if="item.object_status === 'missing'"
+          v-if="item.object_status === 'missing'"
           size="x-small"
           variant="tonal"
           color="error"
@@ -51,7 +43,6 @@
       <td>{{ artifactSourceLabel(item.source) }}</td>
       <td><div class="job-result-table__actions">
         <v-btn icon="mdi-download" size="small" variant="text" color="default" rounded="lg" :loading="downloadingId === item.id" :disabled="busy || item.object_status === 'missing'" :title="item.object_status === 'missing' ? t('training_core.jobDetail.artifacts.objectMissing', '对象缺失') : t('training_core.jobDetail.actions.download')" :aria-label="t('training_core.jobDetail.actions.download')" @click="emit('download', item.id)" />
-        <v-btn v-if="canDelete" icon="mdi-delete-outline" size="small" variant="text" color="error" rounded="lg" :loading="deletingId === item.id" :disabled="busy" :title="t('training_core.jobDetail.actions.delete')" :aria-label="t('training_core.jobDetail.actions.delete')" @click="emit('delete', item.id)" />
       </div></td>
     </tr></tbody>
   </JobResultTable>
@@ -62,8 +53,8 @@ import { onBeforeUnmount, ref } from 'vue'
 import JobResultTable from './JobResultTable.vue'
 import { useJobResultPresentation } from '../composables/useJobResultPresentation.ts'
 import type { JobArtifactItem } from '../types/jobResults.ts'
-defineProps<{ items: readonly JobArtifactItem[]; canDelete: boolean; busy: boolean; downloadingId: string; deletingId: string }>()
-const emit = defineEmits<{ download: [id: string]; delete: [id: string] }>()
+defineProps<{ items: readonly JobArtifactItem[]; busy: boolean; downloadingId: string }>()
+const emit = defineEmits<{ download: [id: string] }>()
 const { t, objectName, formatBytes, artifactTypeLabel, artifactSourceLabel } = useJobResultPresentation()
 
 const copiedId = ref('')
@@ -87,12 +78,12 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.artifact-name { width: 29%; }
+.artifact-name { width: 35%; }
 .artifact-type { width: 15%; }
 .artifact-size { width: 10%; }
 .artifact-hash { width: 18%; }
 .artifact-source { width: 12%; }
-.artifact-actions { width: 16%; }
+.artifact-actions { width: 10%; }
 .artifact-name-cell { font-weight: 500; }
 .artifact-hash-cell {
   display: inline-flex;

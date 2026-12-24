@@ -18,6 +18,9 @@ const entry = {
   entry_file: 'WorkspaceSettings.vue', title: '开发工作区', title_key: 'training_workspace.menu.workspaceRuntime',
   required_permission: envPermission, frontend_dependencies: ['vue-router','vue-i18n'],
 }
+const contribution = { plugin_id: pluginId, slot_id:'settings.workspace-runtime.environment-images',
+  component_path:'WorkspaceEnvironmentSettings.vue',component_path_url:base+'/static/WorkspaceEnvironmentSettings.vue',
+  required_permissions:[envPermission],frontend_dependencies:['vue-router','vue-i18n'],props_schema:{},slot_priority:50 }
 const directPage = {
   plugin_id: pluginId, plugin_name: 'Training Workspace', component_name: 'WorkspaceEnvironmentSettings', component_type: 'page',
   entry_file: 'WorkspaceEnvironmentSettings.vue', route_path: oldRoute, title: '工作区环境设置', icon: 'mdi-tune',
@@ -44,7 +47,8 @@ async function setup(page:Page, allowed:boolean) {
     if(pathname==='/api/settings/server-config')return route.fulfill(apiData({init:true,installed:true,webSite_name:'Tenon',forceTwoFactorBind:false,email_configured:true}))
     if(pathname==='/api/settings/schema')return route.fulfill(apiData({navigation:[{key:'login_security',title:'登录与安全',order:10,sections:[{key:'security',title:'账户保护'}]}],sections:{security:{login_error_count:{data_type:'int',value:5,ui:{label:'登录失败上限'}}}}}))
     if(pathname==='/api/settings/')return route.fulfill(apiData({security:{login_error_count:5}}))
-    if(pathname==='/api/plugins/')return route.fulfill(apiData([{id:pluginId,name:'Training Workspace',status:'enabled',desired_status:'enabled',loaded:true,config_entry:allowed?entry:null}]))
+    if(pathname==='/api/plugins/')return route.fulfill(apiData([{id:pluginId,name:'Training Workspace',status:'enabled',desired_status:'enabled',loaded:true,config_entry:null}]))
+    if(pathname==='/api/plugins/slots/settings.workspace-runtime.environment-images/')return route.fulfill(apiData(allowed?[contribution]:[]))
     if(pathname==='/api/plugins/components')return route.fulfill(apiData([]))
     if(pathname===`${base}/frontend`)return route.fulfill(apiData(allowed?[directPage,sessionMenu]:[sessionMenu]))
     if(pathname===`${base}/config`){calls.config++;return route.fulfill(allowed?apiData({section:`plugin.${pluginId}`,schema:{},values:{},entry}):apiData({},403))}
@@ -68,17 +72,17 @@ test.describe('工作区环境设置系统设置入口',()=>{
     const calls=await setup(page,true)
     await page.goto('/admin/settings')
     await expect(page.getByRole('heading',{name:'系统设置',exact:true})).toBeVisible()
-    const settingEntry=page.locator('.setting-sidebar').getByText('开发工作区',{exact:true})
+    const settingEntry=page.locator('.setting-sidebar').getByText('工作区运行环境',{exact:true})
     await expect(settingEntry).toBeVisible({timeout:20_000});await expect(page.locator(`a[href="${oldRoute}"]`)).toHaveCount(0)
     await expect(page.locator('a[href="/plugins/training-workspace/sessions"]')).toHaveCount(0)
     await settingEntry.click()
-    await expect(page.locator('.settings-section-heading__title')).toHaveText('开发工作区')
+    await expect(page.locator('.settings-section-heading__title')).toHaveText('工作区运行环境')
     await expect(page.locator('.env-settings--embedded')).toBeVisible({timeout:45_000})
-    await expect(page.getByRole('tab',{name:'工作区环境设置',exact:true})).toBeVisible()
-    await expect(page.getByRole('tab',{name:'编辑会话运行管理',exact:true})).toBeVisible()
+    await expect(page.getByRole('tab',{name:'环境镜像',exact:true})).toBeVisible()
+    await expect(page.getByRole('tab',{name:'编辑会话运行管理',exact:true})).toHaveCount(0)
     await expect(page.locator('.env-settings--embedded header h1')).toHaveCount(0)
     await expect(page.getByLabel('code-server 版本')).toHaveValue('4.150.0')
-    expect(calls.config).toBe(1);expect(calls.draft).toBeGreaterThan(0)
+    expect(calls.config).toBe(0);expect(calls.draft).toBeGreaterThan(0)
     await page.getByRole('tab',{name:'资源分配'}).click();await page.getByLabel('CPU（核）').fill('3.5')
     await page.getByRole('button',{name:'保存草稿',exact:true}).click()
     await expect.poll(()=>calls.puts.length).toBe(1)
@@ -104,7 +108,7 @@ test.describe('工作区环境设置系统设置入口',()=>{
   test('没有专属权限的系统设置访问者看不到配置入口或旧页面',async({page})=>{
     const calls=await setup(page,false);const list=page.waitForResponse(res=>new URL(res.url()).pathname==='/api/plugins/');await page.goto('/admin/settings');await list
     await expect(page.locator('.settings-section-heading__title')).toHaveText('登录与安全')
-    await expect(page.locator('.setting-sidebar').getByText('开发工作区',{exact:true})).toHaveCount(0)
+    await expect(page.locator('.setting-sidebar').getByText('工作区运行环境',{exact:true})).toHaveCount(0)
     expect(calls.config).toBe(0);expect(calls.draft).toBe(0)
     await page.goto(oldRoute);await expect(page.locator('.env-settings')).toHaveCount(0)
     expect(calls.draft).toBe(0)

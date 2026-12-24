@@ -236,6 +236,8 @@ class ComparisonSetRepository:
         }
         data = self.__data
         with data.transaction() as transaction:
+            from ..services.job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=draft.project_id)
             record = self._repository("RunComparisonSet", transaction).create(CreateRecord(values), idempotency_key=key)
             if not record.created:
                 return ComparisonSetRecord.from_dto(record)

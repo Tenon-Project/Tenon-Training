@@ -22,21 +22,10 @@ function render(permissions: string[]) {
   })
 }
 
-it('keeps the configuration permission and filters each workspace tab', () => {
-  expect(render([ai, 'plugin.manage']).text()).toBe('')
-  expect(render([environment]).text()).toBe('environment')
-  expect(render([environment, ai]).text()).not.toContain('编辑会话运行管理')
-  expect(render([environment, 'plugin.manage']).text()).not.toContain('工作区 AI 与扩展')
-})
-
-it('opens the selected tool and preserves the environment draft component', async () => {
-  const wrapper = render([environment, 'plugin.manage', ai])
-  const tabs = wrapper.findAll('button')
-  expect(tabs.map(tab => tab.text())).toEqual(['工作区环境设置', '编辑会话运行管理', '工作区 AI 与扩展'])
-  await tabs[1].trigger('click')
-  expect(wrapper.text()).toContain('sessions')
-  await tabs[2].trigger('click')
-  expect(wrapper.text()).toContain('ai')
-  expect(wrapper.text()).not.toContain('sessions')
-  expect(wrapper.text()).toContain('environment')
+it('shows only the independently permissioned AI configuration', () => {
+  expect(render([ai, 'plugin.manage']).text()).toBe('ai')
+  expect(render([environment]).text()).toBe('')
+  expect(render([environment, 'plugin.manage']).text()).toBe('')
+  expect(render([environment, 'plugin.manage', ai]).text()).toBe('ai')
+  expect(render([]).text()).toBe('')
 })

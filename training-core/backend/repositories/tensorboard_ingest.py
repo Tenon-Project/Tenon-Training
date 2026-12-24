@@ -247,7 +247,14 @@ class TensorBoardIngestRepository:
         )
 
     def register(self, values: dict[str, object], *, idempotency_key: str) -> tuple[str, bool]:
-        repository = self.__data.repository("TensorBoardEventFile")
+        from ..services.job_deletion import touch_job, touch_project_scope
+        with self.__data.transaction() as transaction:
+            touch_project_scope(transaction, project_id=str(values['project_id']))
+            touch_job(transaction, str(values['job_id']), str(values['project_id']))
+            return self._register(transaction, values, idempotency_key=idempotency_key)
+
+    def _register(self, data, values: dict[str, object], *, idempotency_key: str) -> tuple[str, bool]:
+        repository = data.repository("TensorBoardEventFile")
         page = repository.list(DataQuery(
             filters=(
                 DataFilter("job_id", "eq", values["job_id"]),

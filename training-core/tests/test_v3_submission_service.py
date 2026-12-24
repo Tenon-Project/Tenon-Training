@@ -338,6 +338,54 @@ def test_v3_submission_service_fails_closed_for_membership_and_missing_key() -> 
     assert host.gateway.declared_v3_models["TrainingJob"].rows == []
 
 
+@pytest.mark.parametrize("status", ["pending", "ready"])
+def test_default_branch_pins_current_project_commit(monkeypatch, status):
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+    from backend.services import code_delivery, code_refs
+
+    actor = ActorContext(user_id=7)
+    monkeypatch.setattr(code_delivery, "list_repositories", lambda user, project_id: [
+        {"id": "repo", "managed": True, "can_browse_refs": True, "default_branch": "main"},
+    ])
+
+    def commits(user, **values):
+        assert user is actor
+        assert values == dict(project_id="project", repository_id="repo", ref="main", page=1, limit=1)
+        return {"list": [{"sha": "b" * 40}]}
+
+    def snapshot(user, **values):
+        assert user is actor
+        assert values == dict(repository_id="repo", branch_name="main", commit_sha="b" * 40)
+        return {"status": status, "id": "current"}
+
+    monkeypatch.setattr(code_refs, "list_commits", commits)
+    monkeypatch.setattr(code_delivery, "ensure_snapshot_for_commit", snapshot)
+    if status == "ready":
+        assert code_delivery.default_training_snapshot(actor, "project") == "current"
+    else:
+        with pytest.raises(ValidationError, match="正在准备"):
+            code_delivery.default_training_snapshot(actor, "project")
+
+
+def test_unready_venv_rejects_submission_before_writes(monkeypatch) -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import ValidationError
+    from backend.services import wheelhouse
+    from src.plugin_sdk.errors import PluginValidationError
+
+    def unavailable(*args):
+        raise PluginValidationError("venv 依赖缓存尚未就绪")
+
+    monkeypatch.setattr(wheelhouse, "require_ready_dependencies", unavailable)
+    host = _host()
+    facts = _facts(host, env_spec={"kind": "venv"})
+    with pytest.raises(ValidationError, match="依赖缓存尚未就绪") as caught:
+        _service(host, []).submit(ActorContext(user_id=7), _spec(*facts))
+    assert caught.value.http_status == 400
+    assert not host.gateway.declared_v3_models["TrainingJob"].rows
+
+
 def test_hpo_params_bypass_venv_allowlist_check(monkeypatch) -> None:
     """调参试验的超参数不经预设允许列表即可提交，其余未声明变量仍被拦下。"""
     from backend.dtos import ActorContext

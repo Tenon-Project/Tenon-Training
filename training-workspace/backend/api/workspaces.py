@@ -10,6 +10,7 @@ from src.plugin_sdk.errors import PluginUnavailableError
 from ..exceptions import (
     TrainingWorkspaceError,
     WorkspaceConflictError,
+    WorkspaceStopIntentStale,
     WorkspaceDependencyUnavailable,
     WorkspaceNotFound,
     WorkspaceProtocolError,
@@ -197,13 +198,10 @@ def get_private_editor(request: HttpRequest, project_id) -> JsonResponse:
 def get_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
-        return H.success(
-            H.access_service().get_workspace(
-                actor,
-                project_id=str(project_id),
-                workspace_id=str(workspace_id),
-            )
-        )
+        response = H.success(H.access_service().get_workspace(actor, project_id=str(project_id),
+            workspace_id=str(workspace_id), include_stop_intent=True))
+        response['Cache-Control'] = 'no-store, max-age=0'
+        return response
     except TrainingWorkspaceError as error:
         return H.failure(error)
 
@@ -282,9 +280,11 @@ def _operation(request, project_id, workspace_id, kind: str) -> JsonResponse:
         actor = H.require_actor(request)
         body = H.parse_body(
             request,
-            allowed=_OPERATION_FIELDS,
+            allowed=_OPERATION_FIELDS | ({'stop_intent'} if kind == 'stop' else set()),
             required=_OPERATION_FIELDS,
         )
+        if 'stop_intent' in body and type(body['stop_intent']) is not str:
+            raise WorkspaceStopIntentStale()
         method = {
             "start": H.access_service().request_start,
             "stop": H.access_service().request_stop,
@@ -298,6 +298,7 @@ def _operation(request, project_id, workspace_id, kind: str) -> JsonResponse:
                 expected_version=body["expected_version"],
                 operation_id=body["operation_id"],
                 idempotency_key=body["idempotency_key"],
+                **({'stop_intent': body['stop_intent']} if 'stop_intent' in body else {}),
             ),
             status=202,
         )

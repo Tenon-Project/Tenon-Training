@@ -21,6 +21,7 @@ from ..storage import usage_is_fresh
 from .storage_accounting import WorkspaceStorageAccountingService
 from .external_url import is_https_or_loopback_http
 from .git_ssh_auth import SSH_ACTIONS
+from .runtime_self_stop import NATIVE_STOP_ACTIONS
 
 
 _EVENT_FIELDS = frozenset(
@@ -250,6 +251,7 @@ class WorkspaceRuntimeEventService:
         | None = None,
         git_ssh_action: Callable[[Mapping[str, object], Mapping[str, object], Mapping[str, object]], object]
         | None = None,
+        native_stop_action: Callable[[Mapping[str, object], str, Mapping[str, object]], object] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         storage_accounting: WorkspaceStorageAccountingService | None = None,
     ) -> None:
@@ -261,7 +263,7 @@ class WorkspaceRuntimeEventService:
             raise TypeError("repository must be WorkspaceRuntimeEventRepository")
         if not callable(clock):
             raise TypeError("clock must be callable")
-        for callback in (training_read, prepare_code_upload, complete_code_upload, inference_broker_action, extension_receipt, git_ssh_action):
+        for callback in (training_read, prepare_code_upload, complete_code_upload, inference_broker_action, extension_receipt, git_ssh_action, native_stop_action):
             if callback is not None and not callable(callback):
                 raise TypeError("code upload callback must be callable")
         self._repository = repository
@@ -274,6 +276,7 @@ class WorkspaceRuntimeEventService:
         self._inference_broker_action = inference_broker_action
         self._extension_receipt = extension_receipt
         self._git_ssh_action = git_ssh_action
+        self._native_stop_action = native_stop_action
         self._clock = clock
         if (
             storage_accounting is not None
@@ -348,6 +351,7 @@ class WorkspaceRuntimeEventService:
                     "inference_broker_settle",
                     "extension_receipt",
                     *SSH_ACTIONS,
+                    *NATIVE_STOP_ACTIONS,
                 }
                 or not isinstance(action["input"], Mapping)
             ):
@@ -445,6 +449,13 @@ class WorkspaceRuntimeEventService:
             raise WorkspaceValidationError("runtime action is invalid")
         name = action["name"]
         action_input = dict(action["input"])
+        if name in NATIVE_STOP_ACTIONS:
+            if self._native_stop_action is None:
+                raise WorkspaceProtocolError('native stop action unavailable')
+            result = self._native_stop_action(event, name, action_input)
+            if not isinstance(result, dict):
+                raise WorkspaceProtocolError('native stop response invalid')
+            return result
         if name in SSH_ACTIONS:
             if self._git_ssh_action is None:
                 raise WorkspaceProtocolError("workspace Git SSH authorization is unavailable")

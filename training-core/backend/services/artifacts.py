@@ -12,7 +12,7 @@ from src.plugin_sdk import Log
 from src.plugin_sdk.time import system_now
 
 from ..dtos import ActorContext
-from ..exceptions import IDORError, NotFound, TrainingCoreError, ValidationError
+from ..exceptions import Conflict, IDORError, NotFound, TrainingCoreError, ValidationError
 from ..repositories.artifacts import ArtifactRepository
 from ..repositories.project_access import ProjectAccessRepository
 from . import _common as _C
@@ -107,6 +107,11 @@ def _validate_object_key(object_key: str) -> str:
     parts = [part for part in key.split('/') if part]
     if any(part == '..' for part in parts):
         raise ValidationError('object_key 不能包含路径穿越')
+    if key.startswith("guarded/"):
+        from .guarded_artifacts import parse_artifact_key
+        if parse_artifact_key(key)[4] != "manifest":
+            raise ValidationError("保护产物必须引用精确清单")
+        return key
     if not any(key.startswith(prefix) for prefix in OBJECT_KEY_PREFIXES):
         raise ValidationError(f'object_key 必须位于受控命名空间: {OBJECT_KEY_PREFIXES}')
     return key
@@ -344,13 +349,19 @@ def evaluation_to_response(row) -> dict:
     }
 
 
-def probe_stored_object_status(object_key: str) -> str:
+def probe_stored_object_status(object_key: str, *, artifact=None) -> str:
     """检查对象存储中产物是否存在，返回 verified / missing / unknown。"""
     key = str(object_key or '').strip()
     if not key:
         return 'missing'
     try:
         storage = _artifact_storage()
+        from .guarded_artifact_read import is_guarded, manifest
+        if is_guarded(key):
+            if artifact is None or artifact.object_key != key:
+                return 'unknown'
+            manifest(storage, artifact)
+            return 'verified'
         metadata = storage.head(key)
         return 'verified' if metadata is not None else 'missing'
     except Exception:
@@ -377,7 +388,7 @@ def list_artifacts(actor: ActorContext, job_id: str) -> list[dict]:
     for index, row in enumerate(rows):
         payload = artifact_to_response(row)
         payload['object_status'] = (
-            probe_stored_object_status(row.object_key)
+            probe_stored_object_status(row.object_key, artifact=row)
             if index < 20
             else ('unknown' if row.object_key else 'missing')
         )
@@ -421,6 +432,11 @@ def get_artifact_download_url(actor: ActorContext, artifact_id: str, *, expires_
     artifact = _artifact_visible(actor, artifact_id)
     expires = _validate_download_expires(expires_seconds)
     object_key = _validate_object_key(artifact.object_key)
+    from .guarded_artifact_read import is_guarded, manifest, download_path
+    if is_guarded(object_key):
+        manifest(_artifact_storage(), artifact)
+        return {'artifact':artifact_to_response(artifact), 'download_url':download_path('artifacts',artifact.id),
+                'expires_seconds':min(expires,600),'download_mode':'guarded_stream'}
     require_stored_object(object_key)
     url = _artifact_storage().presigned_get(object_key, expires_seconds=expires)
     if not isinstance(url, str) or not url:
@@ -528,11 +544,15 @@ def register_artifact(
     created_by_plugin: str = '',
     verify_object: bool = False,
     transaction=None,
+    guarded_verified: bool = False,
 ) -> dict:
     job = _authorize_job(actor, job_id)
     artifact_type = _validate_choice(artifact_type, 'artifact_type', ARTIFACT_TYPES, 'other')
     source = _validate_choice(source, 'source', ARTIFACT_SOURCES, 'runner')
     object_key = _validate_object_key(object_key)
+    if object_key.startswith("guarded/") and (guarded_verified is not True or source!="runner" or
+            actor.service_caller_plugin_id not in ("training-runner-venv","training-runner-docker")):
+        raise IDORError("保护产物仅能经已验证 Runner 清单登记")
     size_bytes = _validate_size(size_bytes)
     sha256 = _validate_sha256(sha256)
     if verify_object:
@@ -630,18 +650,23 @@ def _delete_object_after_commit(object_key: str) -> None:
 
 
 def delete_artifact(actor: ActorContext, artifact_id: str) -> dict:
-    artifact = _repository().artifact(artifact_id, include_deleted=True)
-    if artifact is None:
-        raise NotFound('训练产出物不存在')
-    _authorize_project(actor, artifact.project_id)
-    object_key = _validate_object_key(artifact.object_key)
-    deleted = _repository().delete_artifact(
-        artifact.id, reason='manual_delete', now=system_now(),
-    )
-    if deleted is None:
-        raise NotFound('训练产出物不存在')
-    if not artifact.deleted:
-        _delete_object_after_commit(object_key)
+    """No standalone deletion of task-owned artifacts."""
+    artifact=_repository().artifact(artifact_id,include_deleted=True)
+    if artifact is None:raise NotFound("训练产出物不存在")
+    _authorize_project(actor,artifact.project_id)
+    # Independent registration may only be deregistered, never physically
+    # removed by a job UI action.
+    if artifact.source!="user" or str(artifact.object_key).startswith("guarded/"):
+        raise Conflict("任务产出物随任务删除，不支持单独删除")
+    from .job_deletion import protected_reference,reserved_job_key
+    if reserved_job_key(artifact.object_key) is not None:
+        raise Conflict("任务产出物随任务删除")
+    if artifact.deleted:return artifact_to_response(artifact)
+    if protected_reference(_get_data(),project_id=str(artifact.project_id),job_id=str(artifact.job_id),
+        object_key=artifact.object_key,artifact_id=str(artifact.id)):
+        raise Conflict("产物仍被其他资源引用")
+    deleted=_repository().delete_artifact(artifact.id,reason="manual_deregister",now=system_now())
+    if deleted is None:raise NotFound("训练产出物不存在")
     return artifact_to_response(deleted)
 
 
@@ -721,6 +746,8 @@ def cleanup_artifact_retention(*, limit: int = 200, dry_run: bool = False, now=N
         })
         if dry_run:
             continue
+        if artifact.source in {"runner","sdk"} or str(artifact.object_key).startswith("guarded/"):
+            continue  # owned task lifecycle only; never generic delete guarded or unproven objects
         deleted_artifact = _repository().delete_artifact(
             artifact.id, reason=reason, now=now,
         )

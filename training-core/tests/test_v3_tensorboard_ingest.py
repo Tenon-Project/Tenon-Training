@@ -46,6 +46,12 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         idempotency_field="idempotency_key", auto_now_add_fields=("created_at",),
         auto_now_fields=("updated_at",),
     ).declare_model(
+        "Project", fields={"id":"uuid","membership_version":"int"},
+        operations=("get","update"), readable_fields=("membership_version",), writable_fields=("membership_version",),
+    ).declare_model(
+        "TrainingJob", fields={"id":"uuid","project_id":"uuid","state":"str"},
+        operations=("get","update"), readable_fields=("project_id","state"), writable_fields=("state",),
+    ).declare_model(
         "TrackingRun",
         fields={"id": "uuid", "job_id": "uuid", "experiment_id": "uuid", "created_at": "datetime"},
         operations=("get", "list", "create"), readable_fields=("experiment_id",),
@@ -94,6 +100,8 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
 
 
 def _run(host: FakeHost, job_id: str) -> str:
+    host.gateway.declared_v3_models["Project"].rows.append({"id":"00000000-0000-0000-0000-000000000022","membership_version":1})
+    host.gateway.declared_v3_models["TrainingJob"].rows.append({"id":job_id,"project_id":"00000000-0000-0000-0000-000000000022","state":"running"})
     run = host.context().data.repository("TrackingRun").create(CreateRecord({
         "job_id": job_id, "experiment_id": "00000000-0000-0000-0000-000000000033",
         "created_at": NOW,

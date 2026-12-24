@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import socket
@@ -18,6 +19,9 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 _MAXIMUM_MESSAGE_BYTES = 16 * 1024
@@ -312,7 +316,8 @@ class AgentBrokerIpcManager:
 
         Startup has already fenced every broker-backed runtime before this
         method runs.  The exact hashed directory form and the normal cleanup
-        shape are still required, so malformed filesystem entries fail closed.
+        shape are still required within the broker namespace; unrelated root
+        entries are left untouched.
         """
         async with self._lock:
             try:
@@ -331,11 +336,12 @@ class AgentBrokerIpcManager:
                 if path not in active_directories
                 and _BINDING_DIRECTORY_NAME.fullmatch(path.name) is not None
             )
-            if any(
-                path not in active_directories and path not in stale_directories
+            skipped = sum(
+                _BINDING_DIRECTORY_NAME.fullmatch(path.name) is None
                 for path in entries
-            ):
-                raise BrokerIpcError("broker IPC root contains unexpected entry")
+            )
+            if skipped:
+                logger.debug("Skipped %d entries outside broker IPC namespace", skipped)
             for directory in stale_directories:
                 self._remove_stale_binding_directory(directory)
             return len(stale_directories)
@@ -626,14 +632,15 @@ class AgentBrokerIpcManager:
         socket_metadata = socket_path.lstat()
         if not stat.S_ISSOCK(socket_metadata.st_mode) or socket_path.is_symlink():
             raise BrokerIpcError("broker IPC socket is unsafe")
-        socket_path.unlink()
         retry_path = directory / "settlement-retry.jsonl"
-        if retry_path.exists():
-            if retry_path.is_symlink() or not stat.S_ISREG(retry_path.lstat().st_mode):
+        if "settlement-retry.jsonl" in {entry.name for entry in entries}:
+            retry_metadata = retry_path.lstat()
+            if not stat.S_ISREG(retry_metadata.st_mode):
                 raise BrokerIpcError("broker settlement retry file is unsafe")
-            if retry_path.stat().st_size:
+            if retry_metadata.st_size:
                 raise BrokerIpcError("broker settlement retry queue is not empty")
             retry_path.unlink()
+        socket_path.unlink()
         directory.rmdir()
 
     @staticmethod

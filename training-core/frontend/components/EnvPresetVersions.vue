@@ -30,12 +30,6 @@
         </v-btn>
       </header>
 
-      <v-alert v-if="referencedJobCount > 0" type="warning" variant="tonal" density="compact" class="mb-4" data-test="env-preset-referenced-warning">
-        {{ t('training_core.envPresetVersions.referencedWarning', '已被 {count} 个训练任务引用。版本不可编辑，如需修改请创建并发布新版本。', { count: referencedJobCount }) }}
-      </v-alert>
-      <v-alert v-else type="info" variant="tonal" density="compact" class="mb-4">
-        {{ t('training_core.envPresetVersions.immutableHint', '环境预设版本不可编辑。若要调整配置，请发布新版本；被训练任务引用的版本无法删除。') }}
-      </v-alert>
       <v-alert v-if="versionUnavailable" type="warning" variant="tonal" class="mb-4">{{ t('training_core.envPresetVersions.errors.linkUnavailable') }}</v-alert>
       <v-btn v-if="linkSelection && (linkedPage > 1 || versionUnavailable)" variant="text" :disabled="loading" @click="versionNavigation?.latest()">{{ t('training_core.envPresetVersions.actions.latest') }}</v-btn>
 
@@ -108,6 +102,7 @@
               </div>
               <EnvPresetVersionActions class="flex-shrink-0" :can-write="canWrite" :can-delete="canDelete"
                 :can-build="selectedVersion.kind === 'venv'" :build-disabled="!canBuild(selectedVersion)" :busy="busy"
+                :delete-hint="referencedJobCount > 0 ? t('training_core.envPresetVersions.immutableHint', '环境预设版本不可编辑。若要调整配置，请发布新版本；被训练任务引用的版本无法删除。') : undefined"
                 :can-view-log="selectedVersion.kind === 'venv' && hasWheelhouse(selectedVersion)"
                 @delete="onDelete(selectedVersion)" @copy="copySelectedVersion" @build="onBuildWheelhouse(selectedVersion)"
                 @view-log="openBuildLog(selectedVersion)" />
@@ -185,11 +180,9 @@
             </p>
           </section>
 
-          <div v-if="requirementsSummary" class="env-preset-versions__requirements">
+          <div v-if="requirementLines.length" class="env-preset-versions__requirements">
             <p class="text-subtitle-2 mb-1">{{ t('training_core.envPresetVersions.fields.requirements', '依赖') }}</p>
-            <p class="text-body-2 text-medium-emphasis mb-2">{{ requirementsSummary }}</p>
             <ul
-              v-if="requirementLines.length"
               class="env-preset-versions__requirements-list"
               data-test="env-preset-requirements-list"
             >
@@ -236,7 +229,7 @@ import type { EnvPresetSummary, EnvPresetVersionItem } from '../types/envPresetV
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
-import { formatFramework } from '../composables/useFormatting.ts'
+import { formatFramework, formatTime } from '../composables/useFormatting.ts'
 
 interface DetailField {
   key: string
@@ -365,11 +358,6 @@ const requirementLines = computed(() => {
   return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
 })
 
-const requirementsSummary = computed(() => {
-  if (!requirementLines.value.length) return ''
-  return t('training_core.envPresetVersions.requirementsSummary', '已配置 {count} 条 requirements.txt 依赖', { count: requirementLines.value.length })
-})
-
 function publishVersion(): void {
   if (!props.canWrite || !props.preset || busy.value) return
   emit('newVersion', props.preset)
@@ -488,14 +476,6 @@ function readSpecStringList(spec: Record<string, unknown>, key: string): string[
   if (!Array.isArray(value)) return []
   return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     .map((item) => item.trim())
-}
-
-function formatTime(value: string | null | undefined): string {
-  if (!value) return emptyText
-  const date = new Date(value)
-  return Number.isNaN(date.getTime())
-    ? value
-    : date.toLocaleString(undefined, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
 </script>

@@ -265,6 +265,9 @@ class CvatClient:
     def get_request(self, request_id: str) -> CvatAsyncRequest:
         request_id = _required_string(request_id, 'request_id', max_length=120)
         response = self._request('GET', f'/api/requests/{request_id}')
+        if int(response.status_code or 0) in {404, 410}:
+            raise CvatProtocolError('CVAT 导出请求或下载结果已过期，请重新创建导入',
+                code='training_cvat.cvat_export_result_expired')
         payload = self._response_json(response, expected_statuses={200}, operation='查询异步请求')
         returned_id = _required_string(payload.get('id'), 'id', max_length=120)
         status = _required_string(payload.get('status'), 'status', max_length=20)

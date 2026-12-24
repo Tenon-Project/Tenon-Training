@@ -17,6 +17,7 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.time import parse_datetime_value
 
 from ..state import InvalidStateTransition, transition_workspace
+from .lifecycle import WorkspaceLifecycleRepository, _stop_fence_matches
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
@@ -459,7 +460,7 @@ class WorkspaceMaintenanceRepository:
         return tuple(tasks)
 
     @staticmethod
-    def _valid_retry(workspace: RecordDTO, operation: RecordDTO) -> tuple[bool, int]:
+    def _valid_retry(workspace: RecordDTO, operation: RecordDTO, transaction=None) -> tuple[bool, int]:
         initial = int(operation.fields.get("expected_workspace_version")) + 1
         kind = operation.fields.get("kind")
         state = workspace.fields.get("state")
@@ -473,7 +474,13 @@ class WorkspaceMaintenanceRepository:
                 or (state == "starting" and version == initial + 1)
             )
         ) or (
-            kind == "stop" and state == "stopping" and desired == "stopped" and version == initial
+            kind == "stop" and state == "stopping" and desired == "stopped" and (
+                (version == initial and not (isinstance(operation.fields.get('request_json'), Mapping)
+                    and 'stop_fence' in operation.fields['request_json']))
+                or (version >= initial and transaction is not None
+                    and _stop_fence_matches(transaction, workspace, operation)))
+            and (transaction is None or not WorkspaceLifecycleRepository._has_newer_operation(
+                transaction.repository('WorkspaceOperation'), operation, str(workspace.key.id)))
         )
         return valid, initial
 
@@ -501,7 +508,7 @@ class WorkspaceMaintenanceRepository:
                 )
                 if workspace is None or workspace.fields.get("deleted_at") is not None:
                     continue
-                valid, initial = self._valid_retry(workspace, operation)
+                valid, initial = self._valid_retry(workspace, operation, transaction)
                 if not valid:
                     continue
                 attempts = operation.fields.get("attempts")

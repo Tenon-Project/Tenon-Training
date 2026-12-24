@@ -1,6 +1,8 @@
 """TrainingJob HTTP views — submit + cancel + get + list."""
 from __future__ import annotations
 
+import re
+
 from ..artifact_delivery import parse_artifact_outputs
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
@@ -77,6 +79,7 @@ def _dto_to_response(
         'max_runtime_seconds': dto.max_runtime_seconds,
         'env_preset_version_id': dto.env_preset_version_id,
         'env_preset_version_label': reference_labels['env_preset_version_label'],
+        'env_preset_id': reference_labels['env_preset_id'],
         'dataset_version_ids': list(dto.dataset_version_ids),
         'dataset_version_labels': reference_labels['dataset_version_labels'],
         'waiting_reason': diagnosis_summary.get('waiting_reason'),
@@ -118,12 +121,22 @@ def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
                 'env_preset_version_id', 'dataset_version_ids', 'entrypoint', 'args', 'env_vars', 'working_dir',
                 'gpu_request', 'node_constraint', 'priority', 'timeout_seconds', 'max_runtime_seconds',
                 'repro_bundle', 'idempotency_key', 'submitted_via', 'agent_session_id', 'secret_refs',
-                'retry_policy', 'name', 'code_snapshot_id',
+                'retry_policy', 'name', 'code_snapshot_id', 'code_git_ref',
                 'dataset_consumption_profile_id', 'outputs',
             },
             required={'env_preset_version_id', 'gpu_request', 'max_runtime_seconds', 'repro_bundle'},
         )
         code_snapshot_id = parse_optional_uuid(body.get('code_snapshot_id'), 'code_snapshot_id')
+        code_git_ref = None
+        if 'code_git_ref' in body:
+            from ..services.code_refs import commit_sha
+            raw_ref = body['code_git_ref']
+            if type(raw_ref) is not dict or set(raw_ref) != {'repository_id', 'commit_sha'}:
+                raise ValidationError('代码版本必须包含仓库和完整提交摘要')
+            repository_id = parse_optional_uuid(raw_ref['repository_id'], 'code_git_ref.repository_id')
+            if not repository_id or code_snapshot_id:
+                raise ValidationError('只能选择一个代码来源')
+            code_git_ref = {'repository_id': repository_id, 'commit_sha': commit_sha(raw_ref['commit_sha'])}
         env_preset_version_id = parse_str(body['env_preset_version_id'], 'env_preset_version_id', max_length=36)
         dataset_version_ids = tuple(parse_uuid_list(body.get('dataset_version_ids', []), 'dataset_version_ids'))
         dataset_consumption_profile_id = parse_optional_uuid(
@@ -178,6 +191,7 @@ def submit_job(request: HttpRequest, experiment_id) -> JsonResponse:
             dataset_consumption_profile_id=dataset_consumption_profile_id,
             outputs=parse_artifact_outputs(body.get('outputs', [])),
             code_snapshot_id=code_snapshot_id,
+            code_git_ref=code_git_ref,
         )
         result = submission_service.SubmissionService.submit(actor, spec)
         return H.json_response({
@@ -257,6 +271,85 @@ def clone_job(request: HttpRequest, job_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def _detail_allocations(dto, *, data=None) -> dict[str, object]:
+    """Project-authorized, job-scoped resource summary; never expose allocation IDs."""
+    from src.plugin_sdk.data import DataFilter
+    from ..scheduler.repositories import SchedulerDataRepository
+    from ..scheduler.compute_resources import compute_reservations
+
+    client = job_query_service._data(data)
+    repository = SchedulerDataRepository(client)
+    assigned = set(dto.assigned_gpu_alloc_ids)
+    gpu_allocations = []
+    if assigned or dto.state in {'allocating', 'dispatching', 'running'}:
+        for allocation in repository.list_job_gpu_allocations(str(dto.id)):
+            if allocation.id not in assigned and allocation.state not in {'active', 'reserved'}:
+                continue
+            device = repository.get_gpu_device(allocation.gpu_device_id)
+            if device is None:
+                continue
+            gpu_allocations.append({
+                'vendor': device.vendor, 'model': device.model,
+                'memory_bytes': device.total_memory_bytes, 'state': allocation.state,
+                'mig_profile': device.mig_profile or '',
+            })
+    rows = tuple(compute_reservations(client, DataFilter('job_id', 'eq', str(dto.id))))
+    # 当前尝试的 active 预留优先；否则仅显示最终已分配节点的释放记录，不能将旧尝试累加。
+    assigned_nodes = {str(node) for node in dto.assigned_node_uuids}
+    active = [row for row in rows if row.fields['active']]
+    selected = active or [row for row in rows if str(row.fields['node_uuid']) in assigned_nodes]
+    compute_allocations = [
+        {'cpu_cores': int(row.fields['cpu_count']), 'memory_bytes': int(row.fields['memory_bytes']),
+         'state': 'active' if row.fields['active'] else 'released'}
+        for row in selected
+    ]
+    return {'assigned_gpus': gpu_allocations, 'assigned_compute': compute_allocations}
+
+
+_ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_SENSITIVE_DISPLAY_NAME_RE = re.compile(
+    r'(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIALS?|AUTHORIZATION)(?:_|$)', re.IGNORECASE,
+)
+
+
+def _secret_environment_names(dto, reference_labels=()) -> list[str]:
+    """Project credential references are not display names, especially legacy UUIDs."""
+    names = set()
+    for index, reference in enumerate(dto.secret_refs):
+        label = reference_labels[index] if index < len(reference_labels) else None
+        # A UUID-style reference is never exposed; an older direct env name can
+        # be displayed only if it has the shape of a normal env variable name.
+        candidate = str(label or reference or '')
+        if _ENV_NAME_RE.fullmatch(candidate):
+            names.add(candidate)
+    for item in getattr(dto, 'secret_bindings', ()):
+        candidate = str(item.get('env_name') or '')
+        if _ENV_NAME_RE.fullmatch(candidate):
+            names.add(candidate)
+    return sorted(names)
+
+
+def _detail_environment_projection(dto, reference_labels=()) -> dict[str, object]:
+    """Safe public detail view; keep raw DTO and runner/resubmit APIs unchanged."""
+    hidden = set(_secret_environment_names(dto, reference_labels))
+    ordinary = {}
+    for name, value in dto.env_vars.items():
+        if name in hidden or _SENSITIVE_DISPLAY_NAME_RE.search(name):
+            hidden.add(name)
+        else:
+            ordinary[name] = value
+    return {
+        'env_vars': ordinary,
+        'secret_env_names': sorted(hidden),
+        # Preserve legacy response shape but do not expose opaque secret IDs or
+        # duplicate them in the reproducibility bundle on this read endpoint.
+        'secret_refs': [],
+        'secret_ref_labels': [],
+        'repro_bundle': {key: value for key, value in dto.repro_bundle.items()
+                         if key not in {'code_snapshot', 'secret_refs', 'secret_bindings', 'env_vars'}},
+    }
+
+
 def get_job(request: HttpRequest, job_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
@@ -272,7 +365,21 @@ def get_job(request: HttpRequest, job_id) -> JsonResponse:
             **_dto_to_response(dto, include_node_summaries=True),
             'experiment_name': experiment_names.get(str(dto.id)),
             'artifact_outputs': output_results(dto),
+            **_detail_allocations(dto),
         }
+        response['can_delete'] = False
+        if H.has_permission(request, 'plugin.training-core.job.delete'):
+            from ..services.job_deletion import job_delete_eligibility
+            response['can_delete'], response['delete_block_reason'] = job_delete_eligibility(actor, str(job_id))
+        response.update(_detail_environment_projection(dto, response.get('secret_ref_labels') or ()))
+        from ..services.execution_phase import execution_phase_projection
+        phase = execution_phase_projection(dto, data=job_query_service._data())
+        response.update(phase)
+        from ..services.lifecycle_timestamps import lifecycle_timestamps
+        response['lifecycle_timestamps'] = lifecycle_timestamps(
+            dto, data=job_query_service._data(), phase=phase['execution_phase'])
+        # Legacy failed-before-launch records may have a synthesized start.
+        response['started_at'] = phase['actual_started_at']
         if len(dto.node_constraint_json.get('node_uuids', ())) > 1 and dto.runner_exec_handle:
             from ..services.gang_executions import job_network_report
             from ..services.tracking import _data
@@ -316,6 +423,27 @@ def get_job_resource_series(request: HttpRequest, job_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def get_job_metrics(request: HttpRequest, job_id) -> JsonResponse:
+    """Read the actual Job metrics, independent of SDK tracking-run existence.
+
+    The route enforces job.read. Tracking data also requires tracking.read;
+    membership and job identity are validated in the shared query service.
+    """
+    try:
+        actor = H.require_actor(request)
+        if not H.has_permission(request, 'plugin.training-core.tracking.read'):
+            return H.error_response('无权读取训练指标', code='training.permission_denied', status=403)
+        enforce_field_shape(request.GET, allowed={'metric_name', 'limit'})
+        name = parse_optional_str(request.GET, 'metric_name', max_length=100) or None
+        limit = parse_int(request.GET.get('limit', '5000'), 'limit', minimum=1, maximum=20000)
+        rows = job_query_service.job_metrics(actor, str(job_id), metric_name=name, last_n=limit + 1)
+        return H.json_response({
+            'list': rows[-limit:], 'limit': limit, 'truncated': len(rows) > limit,
+        })
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def get_job_log_stream_ticket(request: HttpRequest, job_id) -> JsonResponse:
     """签发当前用户可访问的 Job 实时日志 SSE 票据。"""
     try:
@@ -336,9 +464,10 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
         actor = H.require_actor(request)
         enforce_field_shape(
             request.GET,
-            allowed={'stream', 'limit', 'max_bytes'},
+            allowed={'stream', 'limit', 'max_bytes', 'exec_handle_id'},
         )
         stream = parse_optional_str(request.GET, 'stream', max_length=20) or 'stdout'
+        exec_handle_id = parse_optional_str(request.GET, 'exec_handle_id', max_length=128) or ''
         limit = parse_int(
             request.GET.get('limit') or log_ingest_service.MAX_LOG_HISTORY_CHUNKS,
             'limit',
@@ -357,6 +486,7 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
             stream=stream,
             limit=limit,
             max_bytes=max_bytes,
+            exec_handle_id=exec_handle_id,
         ))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -399,6 +529,48 @@ def replay_runner_cleanup_diagnosis(request: HttpRequest, job_id, diagnosis_code
         return H.from_exception(exc)
 
 
+def _list_job_gpu_summaries(items, *, data=None) -> dict[str, list[dict[str, object]]]:
+    """Read only already RBAC-authorized page IDs; retain last assignment, never all retry history."""
+    from src.plugin_sdk.data import DataFilter, DataQuery, DataSort, RelationPath
+    from ..scheduler.repositories import GpuAllocationRecord, GpuDeviceRecord
+
+    summaries = {str(item.id): [] for item in items}
+    assigned = {str(item.id): set(map(str, item.assigned_gpu_alloc_ids)) for item in items}
+    ids = sorted({allocation_id for values in assigned.values() for allocation_id in values})
+    if not ids:
+        return summaries
+    # Exact current/last IDs usually total less than the page size. Chunk SQL IN
+    # and relation expansion rather than issuing per-job or per-device queries.
+    repository = job_query_service._data(data).repository('GpuAllocation')
+    seen = {job_id: set() for job_id in assigned}
+    for offset in range(0, len(ids), 200):
+        chunk = tuple(ids[offset:offset + 200])
+        page = repository.list(DataQuery(
+            filters=(DataFilter('id', 'in', chunk),),
+            ordering=(DataSort('id'),), page=1, page_size=len(chunk),
+            include=(RelationPath('device'),),
+        ))
+        for row in page.records:
+            allocation = GpuAllocationRecord.from_dto(row)
+            job_id = str(allocation.job_id)
+            if allocation.id not in assigned.get(job_id, ()) or allocation.id in seen[job_id]:
+                continue
+            seen[job_id].add(allocation.id)
+            related = row.relations.get('device')
+            device = None
+            if related is not None and str(related.key.id) == allocation.gpu_device_id:
+                device = GpuDeviceRecord.from_dto(related)
+            summaries[job_id].append({
+                'model': device.model if device else '',
+                'state': allocation.state,
+            })
+    for job_id, values in assigned.items():
+        # The recorded ID proves an assignment even when the inventory or
+        # allocation row was deleted; don't replace its unknown model with a request.
+        summaries[job_id].extend({'model': '', 'state': 'unknown'} for _ in values - seen[job_id])
+    return summaries
+
+
 def list_jobs(request: HttpRequest) -> JsonResponse:
     try:
         actor = H.require_actor(request)
@@ -418,6 +590,7 @@ def list_jobs(request: HttpRequest) -> JsonResponse:
         summaries = user_summary_map(item.submitted_by_user_id for item in items)
         archive_permissions = job_query_service.job_archive_permissions(actor, items)
         diagnosis_summaries = job_query_service.job_diagnosis_summaries(items)
+        gpu_summaries = _list_job_gpu_summaries(items)
         experiment_names = (
             job_query_service.job_experiment_names(items)
             if H.has_permission(request, 'plugin.training-core.experiment.read') else {}
@@ -428,7 +601,7 @@ def list_jobs(request: HttpRequest) -> JsonResponse:
                     item,
                     submitted_by=summaries.get(item.submitted_by_user_id),
                     diagnosis_summary=diagnosis_summaries[str(item.id)],
-                ), experiment_name=experiment_names.get(str(item.id)), can_archive=archive_permissions.get(item.id, False))
+                ), experiment_name=experiment_names.get(str(item.id)), can_archive=archive_permissions.get(item.id, False), assigned_gpus=gpu_summaries[str(item.id)])
                 for item in items
             ],
             total=total,
@@ -436,6 +609,19 @@ def list_jobs(request: HttpRequest) -> JsonResponse:
             page_size=query.page_size,
         )
         return H.json_response(dict(payload, total=total, pageSize=query.page_size))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def delete_job(request: HttpRequest, job_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(request, allowed={'approval_token', 'confirm'}, required={'confirm'})
+        if body['confirm'] is not True:
+            raise ValidationError('必须确认永久删除任务')
+        from ..services.job_deletion import request_job_delete
+        return H.json_response(request_job_delete(actor, str(job_id),
+            approval_token=parse_optional_str(body, 'approval_token', max_length=128) or ''))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -486,6 +672,7 @@ __all__ = (
     'submit_job',
     'cancel_job',
     'archive_job',
+    'delete_job',
     'retry_job',
     'clone_job',
     'get_job',

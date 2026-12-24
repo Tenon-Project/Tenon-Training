@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from typing import AbstractSet, Iterator
 
 from .exceptions import MissingFieldError, UnknownFieldError, ValidationError
+from .artifact_filter import compile_path_filter
 
 
 _MAX_ARTIFACTS = 64
@@ -20,9 +21,15 @@ class ArtifactOutput:
     path: str
     type: str
     required: bool
+    mode: str = "file"
+    pattern: str = ""
+    pattern_kind: str = "regex"
 
     def to_payload(self) -> dict[str, object]:
-        return {'name': self.name, 'path': self.path, 'type': self.type, 'required': self.required}
+        result = {'name': self.name, 'path': self.path, 'type': self.type, 'required': self.required}
+        if self.mode != "file":
+            result.update(mode=self.mode, pattern=self.pattern, pattern_kind=self.pattern_kind)
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,7 +125,8 @@ def _require_distinct_paths(paths: list[str], field: str) -> None:
 def parse_artifact_outputs(value: object) -> tuple[ArtifactOutput, ...]:
     outputs = []
     names: set[str] = set()
-    for label, item in _entries(value, 'outputs', required={'name', 'path', 'type'}, optional={'required'}):
+    for label, item in _entries(value, 'outputs', required={'name', 'path', 'type'},
+                                optional={'required', 'mode', 'pattern', 'pattern_kind'}):
         name = _name(item['name'], f'{label}.name')
         if name in names:
             raise ValidationError(f'{label}.name 重复')
@@ -129,8 +137,32 @@ def parse_artifact_outputs(value: object) -> tuple[ArtifactOutput, ...]:
         required = item.get('required', True)
         if type(required) is not bool:
             raise ValidationError(f'{label}.required 必须是布尔值')
-        outputs.append(ArtifactOutput(name, _output_path(item['path'], f'{label}.path'), kind, required))
-    _require_distinct_paths([output.path for output in outputs], 'outputs')
+        mode, pattern = item.get("mode", "file"), item.get("pattern", "")
+        if type(mode) is not str or mode not in {"file", "directory", "files"}:
+            raise ValidationError(f"{label}.mode 必须是 file、files 或 directory")
+        pattern_kind = item.get("pattern_kind", "glob" if mode == "files" else "regex")
+        if mode != "file":
+            if mode == "directory" and kind != "archive":
+                raise ValidationError(f"{label}.type 目录产物必须为 archive")
+            path = "." if item["path"] == "." else _path(item["path"], f"{label}.path")
+            try:
+                if type(pattern) is not str or (mode == "files" and not pattern):
+                    raise ValueError("multiple file matches require a filter")
+                if pattern_kind not in ("glob", "regex") or (mode == "directory" and pattern_kind != "regex"):
+                    raise ValueError("invalid pattern kind")
+                if pattern:
+                    compile_path_filter(pattern_kind, pattern)
+            except ValueError as exc:
+                raise ValidationError(f"{label}.pattern 匹配规则无效或超出安全限制") from exc
+        else:
+            if type(pattern) is not str or pattern or "pattern_kind" in item:
+                raise ValidationError(f"{label}.pattern 只适用于目录或多文件产物")
+            path = _output_path(item["path"], f"{label}.path")
+        outputs.append(ArtifactOutput(name, path, kind, required, mode, pattern, pattern_kind))
+    _require_distinct_paths([output.path for output in outputs if output.mode == "file"], "outputs")
+    expanded_rules = [(o.mode, o.path, o.pattern, o.pattern_kind) for o in outputs if o.mode != "file"]
+    if len(set(expanded_rules)) != len(expanded_rules):
+        raise ValidationError("outputs 的匹配规则重复")
     return tuple(outputs)
 
 

@@ -249,9 +249,15 @@ class SettlementUnitOfWork:
     ) -> SettlementCommit:
         scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
         with scope as transaction:
+            from ..scheduler.repositories import SchedulerDataRepository
+            SchedulerDataRepository(self.__data)._acquire_job_allocation_guard(transaction, job_id)
             jobs = transaction.repository("TrainingJob")
             outboxes = transaction.repository("JobOutboxEvent")
             job = self._job(jobs, job_id)
+            from .cancellation_fence import pending_fence, require_cleanup
+            if pending_fence(transaction, job_id) is not None:
+                require_cleanup(transaction, job_id)
+                outcome = JobState.CANCELLED
             cancel_intent = outcome == JobState.FAILED and self._has_cancel_intent(outboxes, job_id)
             effective = JobState.CANCELLED if cancel_intent else outcome
             if job.fields["actual_gpu_hours"] is not None:

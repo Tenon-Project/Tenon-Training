@@ -27,10 +27,6 @@
       </template>
     </v-alert>
     <template v-else-if="job">
-    <v-alert v-if="failedRequiredOutputs.length" type="warning" variant="tonal" class="mb-3">
-      {{ t('training_core.artifactDelivery.requiredFailed', '必需产物收集失败，请核对输出目录') }}
-      <ul><li v-for="path in failedRequiredOutputs" :key="path">{{ path }}</li></ul>
-    </v-alert>
     <nav class="training-job-detail__breadcrumbs" :aria-label="t('training_core.jobDetail.breadcrumbLabel', '训练任务路径')">
       <button
         type="button"
@@ -57,26 +53,30 @@
       <span class="training-job-detail__crumb-current">{{ t('training_core.jobDetail.breadcrumbs.detail', '任务详情') }}</span>
     </nav>
 
-    <JobDetailHeader :job-id="jobId" :name="jobDisplayName" :state="job.state || 'queued'" :archived="Boolean(job.archived_at)"
+    <JobDetailHeader :job-id="jobId" :name="jobDisplayName" :state="publicExecutionPhase" :archived="Boolean(job.archived_at)"
       :submitted-at="formatTime(job.submitted_at)" :duration="runDurationText"
       :can-stop="canStop" :can-retry="canRetry" :can-clone="canSubmitJob"
-      :can-archive="canArchive"
+      :can-archive="canArchive" :can-delete="canDeleteTask" :delete-block-reason="deleteBlockReason" :deleting="deletingTask"
       :stopping="cancelling" :retrying="retrying" :archiving="archiving" :cloning="cloning"
-      @back="goBack()" @stop="requestStop" @retry="onRetry" @clone="openCloneDialog" @archive="requestArchive" />
+      @back="goBack()" @stop="requestStop" @retry="onRetry" @clone="openCloneDialog" @archive="requestArchive" @delete="requestDeleteTask" />
 
     <section class="training-job-detail__lifecycle mb-4">
       <JobLifecycleRail
-        :state="job.state || 'queued'"
+        :state="publicExecutionPhase"
         :steps="timelineSteps"
         :label="t('training_core.jobDetail.lifecycleLabel', '任务生命周期')"
       />
+      <p v-if="environmentPending" class="training-job-detail__preparation-note" role="status">
+        <v-icon icon="mdi-information-outline" size="18" aria-hidden="true" />
+        {{ t('training_core.jobDetail.configuration.preparingEnvironment', '已分配资源，正在等待运行环境就绪。首次启动可能需要下载代码和安装依赖，训练尚未开始。') }}
+      </p>
     </section>
 
     <v-tabs v-model="activeTab" color="primary" align-tabs="start" hide-slider density="compact" show-arrows class="training-job-detail__tabs">
       <v-tab :rounded="0" :ripple="false" value="overview"><v-icon start size="17">mdi-view-dashboard-outline</v-icon>{{ t('training_core.jobDetail.tabs.overview', '概览') }}</v-tab>
       <v-tab :rounded="0" :ripple="false" value="logs"><v-icon start size="17">mdi-console-line</v-icon>{{ t('training_core.jobDetail.tabs.logs', '日志') }}</v-tab>
       <v-tab :rounded="0" :ripple="false" data-help-id="training.job.resources" value="resources"><v-icon start size="17">mdi-chart-areaspline</v-icon>{{ t('training_core.jobDetail.tabs.resources', '资源') }}</v-tab>
-      <v-tab v-if="canReadTracking" :rounded="0" :ripple="false" value="metrics"><v-icon start size="17">mdi-chart-line</v-icon>{{ t('training_core.jobDetail.tabs.metrics', '训练指标') }}</v-tab>
+      <v-tab v-if="canReadTracking" :rounded="0" :ripple="false" value="metrics"><v-icon start size="17">mdi-chart-line</v-icon>{{ t('training_core.jobDetail.tabs.metrics', '训练曲线') }}</v-tab>
       <v-tab :rounded="0" :ripple="false" data-help-id="training.job.diagnostics" value="timeline">
         <v-icon start size="17">mdi-timeline-clock-outline</v-icon>
         {{ t('training_core.jobDetail.tabs.timeline', '诊断') }}
@@ -110,12 +110,16 @@
               <template #title>
                 <div class="d-flex align-center flex-wrap ga-2">
                   <span>{{ failureTypeLabel }}</span>
-                  <v-chip v-if="exitSummary !== emptyText" size="x-small" variant="tonal" color="error">
-                    {{ t('training_core.jobDetail.resources.exitCode', '退出码') }}: {{ exitSummary }}
-                  </v-chip>
                 </div>
               </template>
-              <div class="text-body-2">{{ failureSummaryText }}</div>
+              <div class="text-body-2" data-test="job-failure-summary-text">{{ failureSummaryText }}</div>
+              <details v-if="failureDetailsText" class="training-job-detail__failure-details" data-test="job-failure-details">
+                <summary>
+                  <span class="training-job-detail__failure-expand">{{ t('training_core.jobDetail.failure.expand', '查看完整错误') }}</span>
+                  <span class="training-job-detail__failure-collapse">{{ t('training_core.jobDetail.failure.collapse', '收起错误详情') }}</span>
+                </summary>
+                <pre>{{ failureDetailsText }}</pre>
+              </details>
             </v-alert>
             <v-card variant="outlined" class="training-job-detail__surface-card">
               <v-card-title class="training-job-detail__card-heading">
@@ -130,15 +134,19 @@
                 <dl class="training-job-detail__config-list">
                   <div class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-package-variant-closed" size="18" />{{ t('training_core.jobDetail.configuration.environment', '环境预设') }}</dt>
-                    <dd :class="{ 'training-job-detail__muted': !job.env_preset_version_id }">{{ configuredRef(job.env_preset_version_id, job.env_preset_version_label, 'environment') }}</dd>
+                    <dd :class="{ 'training-job-detail__muted': !job.env_preset_version_id }">
+                      <button v-if="canOpenEnvironmentPreset" type="button" class="training-job-detail__reference-link"
+                        :disabled="environmentNavigationLoading" data-test="job-environment-link" @click="openEnvironmentPreset">
+                        {{ configuredRef(job.env_preset_version_id, job.env_preset_version_label, 'environment') }}
+                      </button>
+                      <span v-else>{{ configuredRef(job.env_preset_version_id, job.env_preset_version_label, 'environment') }}</span>
+                    </dd>
                   </div>
-                  <div class="training-job-detail__config-row">
-                    <dt><v-icon icon="mdi-database-outline" size="18" />{{ t('training_core.jobDetail.configuration.datasets', '数据集版本') }}</dt>
-                    <dd :class="{ 'training-job-detail__muted': !job.dataset_version_ids?.length }">{{ configuredRefs(job.dataset_version_ids, job.dataset_version_labels, 'datasetVersion') }}</dd>
-                  </div>
-                  <div class="training-job-detail__config-row">
-                    <dt><v-icon icon="mdi-lock-outline" size="18" />{{ t('training_core.jobDetail.configuration.secrets', '密钥引用') }}</dt>
-                    <dd :class="{ 'training-job-detail__muted': !job.secret_refs?.length }">{{ configuredRefs(job.secret_refs, job.secret_ref_labels, 'secretReference') }}</dd>
+                  <div v-if="job.dataset_version_ids?.length" class="training-job-detail__config-row" data-test="job-datasets">
+                    <dt><v-icon icon="mdi-database-outline" size="18" />{{ t('training_core.jobDetail.configuration.datasets', '数据集') }}</dt>
+                    <dd class="training-job-detail__dataset-list">
+                      <span v-for="(label, index) in datasetLabels" :key="job.dataset_version_ids[index]">{{ label }}</span>
+                    </dd>
                   </div>
                   <div class="training-job-detail__config-row training-job-detail__config-row--command">
                     <dt><v-icon icon="mdi-console-line" size="18" />{{ t('training_core.jobDetail.configuration.entrypoint', '入口命令') }}</dt>
@@ -160,12 +168,29 @@
                     </dd>
                   </div>
                   <div class="training-job-detail__config-row">
+                    <dt><v-icon icon="mdi-variable" size="18" />{{ t('training_core.jobDetail.configuration.environmentVariables', '环境变量') }}</dt>
+                    <dd>
+                      <ul v-if="environmentEntries.length" class="training-job-detail__env-list">
+                        <li v-for="entry in environmentEntries" :key="entry.name">
+                          <code>{{ entry.name }}</code><span> = </span>
+                          <span v-if="entry.secret" class="training-job-detail__muted">{{ t('training_core.jobDetail.configuration.encryptedVariable', '敏感变量 · 值隐藏') }}</span>
+                          <code v-else>{{ entry.value }}</code>
+                        </li>
+                      </ul>
+                      <span v-else class="training-job-detail__muted">{{ emptyText }}</span>
+                    </dd>
+                  </div>
+                  <div class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-format-list-numbered" size="18" />{{ t('training_core.jobDetail.configuration.priority', '优先级') }}</dt>
                     <dd class="training-job-detail__mono">{{ job.priority ?? 0 }}</dd>
                   </div>
                   <div class="training-job-detail__config-row">
-                    <dt><v-icon icon="mdi-expansion-card-variant" size="18" />{{ t('training_core.jobDetail.configuration.gpu', 'GPU 请求') }}</dt>
-                    <dd :class="{ 'training-job-detail__muted': gpuRequestLabel === emptyText }">{{ gpuRequestLabel }}</dd>
+                    <dt><v-icon icon="mdi-expansion-card-variant" size="18" />{{ t('training_core.jobDetail.configuration.gpu', 'GPU') }}</dt>
+                    <dd data-test="job-configuration-gpu" :class="{ 'training-job-detail__muted': gpuConfigurationLabel === emptyText }">{{ gpuConfigurationLabel }}</dd>
+                  </div>
+                  <div class="training-job-detail__config-row">
+                    <dt><v-icon icon="mdi-cpu-64-bit" size="18" />{{ t('training_core.jobDetail.configuration.compute', 'CPU / 内存配置') }}</dt>
+                    <dd data-test="job-configuration-compute">{{ computeConfigurationLabel }}</dd>
                   </div>
                   <div v-if="job.resume_checkpoint_id" class="training-job-detail__config-row">
                     <dt><v-icon icon="mdi-map-marker-check-outline" size="18" />{{ t('training_core.jobDetail.details.checkpoint', 'Checkpoint') }}</dt>
@@ -279,28 +304,14 @@
               >{{ t('training_core.jobDetail.diagnostics.dispatchReset.action', '重置派发并重新排队') }}</v-btn>
             </div>
           </v-alert>
-          <div v-if="timeline?.observability" class="training-job-detail__obs-bar mb-4">
+          <div class="training-job-detail__obs-bar mb-4">
             <div class="training-job-detail__obs-item">
-              <span class="training-job-detail__obs-label">{{ t('training_core.jobDetail.timeline.runner', '执行环境') }}</span>
-              <v-chip
-                size="x-small"
-                variant="tonal"
-                :color="runnerContextChipColor"
-              >
-                {{ runnerContextLabel }}
-              </v-chip>
+              <span class="training-job-detail__obs-label">{{ t('training_core.jobDetail.timeline.runner', '执行器类型') }}</span>
+              <span class="training-job-detail__obs-value" data-test="job-diagnostics-runner">{{ runnerKindLabel }}</span>
             </div>
             <div class="training-job-detail__obs-item">
               <span class="training-job-detail__obs-label">{{ t('training_core.jobDetail.timeline.nodes', '运行节点') }}</span>
               <span class="training-job-detail__obs-value">{{ observabilityNodeSummary }}</span>
-            </div>
-            <div v-if="timeline.observability.log_chunk_count !== undefined" class="training-job-detail__obs-item">
-              <span class="training-job-detail__obs-label">{{ t('training_core.jobDetail.timeline.logs', '日志输出') }}</span>
-              <span class="training-job-detail__obs-value">
-                {{ Number(timeline.observability.log_chunk_count) > 0
-                  ? t('training_core.jobDetail.timeline.logsCollected', '已采集')
-                  : t('training_core.jobDetail.timeline.logsEmpty', '暂无输出') }}
-              </span>
             </div>
           </div>
 
@@ -388,7 +399,14 @@
                 >{{ t('training_core.jobDetail.actions.viewLogs', '查看日志') }}</v-btn>
               </div>
             </template>
-            <div class="text-body-2">{{ failureSummaryText }}</div>
+            <div class="text-body-2" data-test="job-failure-summary-text">{{ failureSummaryText }}</div>
+              <details v-if="failureDetailsText" class="training-job-detail__failure-details" data-test="job-failure-details">
+                <summary>
+                  <span class="training-job-detail__failure-expand">{{ t('training_core.jobDetail.failure.expand', '查看完整错误') }}</span>
+                  <span class="training-job-detail__failure-collapse">{{ t('training_core.jobDetail.failure.collapse', '收起错误详情') }}</span>
+                </summary>
+                <pre>{{ failureDetailsText }}</pre>
+              </details>
           </v-alert>
 
           <div v-if="visibleTimelineItems.length" class="training-job-detail__table-frame">
@@ -431,25 +449,15 @@
             <span>{{ t('training_core.jobDetail.timeline.empty', '暂无阶段记录') }}</span>
           </div>
 
-          <div v-if="job?.project_id" class="mt-4">
-            <UnifiedTimelinePanel :project-id="job.project_id" :job-id="jobId" compact />
-          </div>
         </div>
       </v-window-item>
       <v-window-item v-if="canReadArtifacts" value="artifacts" :transition="false" :reverse-transition="false">
-        <JobDeclaredOutputs
-          v-if="job?.artifact_outputs?.length"
-          :outputs="job.artifact_outputs"
-          :can-retry="canRetryArtifactCollection"
-          :busy="retryArtifactCollectionBusy"
-          @retry="retryArtifactCollection"
-        />
         <v-progress-linear v-if="artifactLoading" height="2" indeterminate color="primary" :aria-label="t('training_core.common.loading', '加载中...')" class="mb-3" />
         <v-alert v-if="artifactLoadError" type="warning" variant="tonal" density="compact" rounded="lg" class="mb-3">
           {{ resultListError('artifacts') }}
           <template #append><v-btn color="warning" rounded="lg" size="small" variant="text" :loading="artifactLoading" @click="retryResultList('artifacts')">{{ t('training_core.common.actions.retry', '重试') }}</v-btn></template>
         </v-alert>
-        <JobArtifactsTable v-if="artifacts.length" :items="artifacts" :can-delete="canDeleteArtifacts" :busy="artifactActionBusy" :downloading-id="downloadingArtifactId" :deleting-id="deletingArtifactId" @download="onDownloadArtifact" @delete="onDeleteArtifact" />
+        <JobArtifactsTable v-if="artifacts.length" :items="artifacts" :busy="artifactActionBusy" :downloading-id="downloadingArtifactId" @download="onDownloadArtifact" />
         <div v-else-if="!artifactLoadError && !artifactLoading" class="training-job-detail__results-empty">
           <div class="training-job-detail__empty-icon"><v-icon icon="mdi-package-variant-closed" size="22" /></div>
           <span>{{ t('training_core.jobDetail.artifacts.empty', '暂无产出物') }}</span>
@@ -512,7 +520,7 @@
             prepend-icon="mdi-chart-line"
             @click="activeTab = 'metrics'"
           >
-            {{ t('training_core.jobDetail.resources.openMetricsTab', '查看训练指标') }}
+            {{ t('training_core.jobDetail.resources.openMetricsTab', '查看训练曲线') }}
           </v-btn>
         </div>
         <JobResourceCharts
@@ -524,26 +532,27 @@
       <v-window-item v-if="canReadTracking" value="metrics" :transition="false" :reverse-transition="false">
         <v-progress-linear v-if="linkedRunLoading" height="2" indeterminate color="primary" :aria-label="t('training_core.common.loading', '加载中...')" class="mb-3" />
         <v-alert v-if="linkedRunError" type="warning" variant="tonal" density="compact" rounded="lg" class="mb-3">
-          {{ t('training_core.jobDetail.metrics.loadFailed', '训练指标加载失败，请重试') }}
+          {{ t('training_core.jobDetail.metrics.loadFailed', '训练曲线加载失败，请重试') }}
           <template #append><v-btn color="warning" rounded="lg" size="small" variant="text" :loading="linkedRunLoading" @click="loadLinkedRun">{{ t('training_core.common.actions.retry', '重试') }}</v-btn></template>
         </v-alert>
-        <template v-else-if="linkedRunId">
-          <div class="d-flex align-center justify-end mb-2">
-            <v-btn
-              size="small"
-              variant="text"
-              color="primary"
-              append-icon="mdi-open-in-new"
-              @click="router.push(`/plugins/training-core/runs/${encodeURIComponent(linkedRunId)}`)"
-            >
-              {{ t('training_core.jobDetail.metrics.openRun', '查看 Run 详情') }}
-            </v-btn>
-          </div>
-          <RunMetricPanel :run-id="linkedRunId" />
-        </template>
-        <div v-else-if="!linkedRunLoading" class="training-job-detail__results-empty">
-          <div class="training-job-detail__empty-icon"><v-icon icon="mdi-chart-line" size="22" /></div>
-          <span>{{ t('training_core.jobDetail.metrics.empty', '暂无关联的训练指标记录，任务通过 Tracking SDK 上报指标后将在此展示训练曲线。') }}</span>
+        <div class="training-job-detail__metrics-card" data-test="job-metrics-surface">
+          <JobMetricPanel v-if="activeTab === 'metrics'" :job-id="jobId" :finished="terminalStates.has(job.state)"
+            :hide-when-empty="Boolean(linkedRunId) || linkedRunLoading" />
+          <template v-if="linkedRunId">
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-2">
+              <span class="text-subtitle-2">{{ t('training_core.jobDetail.metrics.sdkCurves', 'SDK 上报曲线') }}</span>
+              <v-btn
+                size="small"
+                variant="text"
+                color="primary"
+                append-icon="mdi-open-in-new"
+                @click="router.push(`/plugins/training-core/runs/${encodeURIComponent(linkedRunId)}`)"
+              >
+                {{ t('training_core.jobDetail.metrics.openRun', '查看 Run 详情') }}
+              </v-btn>
+            </div>
+            <RunMetricPanel :run-id="linkedRunId" />
+          </template>
         </div>
       </v-window-item>
     </v-window>
@@ -630,12 +639,12 @@ import { useRoute, useRouter } from 'vue-router'
 import JobLifecycleRail from './components/JobLifecycleRail.vue'
 import JobDetailHeader from './components/JobDetailHeader.vue'
 import JobArtifactsTable from './components/JobArtifactsTable.vue'
-import JobDeclaredOutputs from './components/JobDeclaredOutputs.vue'
 import JobCheckpointsTable from './components/JobCheckpointsTable.vue'
 import type { JobArtifactItem as ArtifactItem, JobCheckpointItem as CheckpointItem } from './types/jobResults.ts'
 import LogTail from './components/LogTail.vue'
 import JobResourceCharts from './components/JobResourceCharts.vue'
 import RunMetricPanel from './RunMetricPanel.vue'
+import JobMetricPanel from './components/JobMetricPanel.vue'
 import UserIdentity, { type UserIdentitySnapshot } from './components/UserIdentity.vue'
 import {
   DIAGNOSTIC_LOG_CODES,
@@ -643,7 +652,6 @@ import {
   humanizeTimelineError,
   isRawEventIdentifier,
 } from './utils/timelinePresentation.ts'
-import UnifiedTimelinePanel from './UnifiedTimelinePanel.vue'
 import { trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
@@ -653,7 +661,10 @@ import { useJobResultList } from './composables/useJobResultList.ts'
 import { useJobTimeline } from './composables/useJobTimeline.ts'
 import { useJobArtifactActions } from './composables/useJobArtifactActions.ts'
 import { useJobLifecycleActions } from './composables/useJobLifecycleActions.ts'
+import { useJobDelete } from './composables/useJobDelete.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
+import { resolveEnvironmentPresetPages } from './utils/environmentPresetLocation.ts'
+import { sameUuid } from './utils/uuid.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 
 const route = useRoute()
@@ -668,6 +679,7 @@ interface TrainingGpuRequest {
   kind?: string
   count?: number | string
   vendor?: string
+  model?: string
   architecture?: string
   sdk?: string
   memory_gb?: number | string
@@ -676,6 +688,8 @@ interface TrainingGpuRequest {
 }
 
 interface TrainingJobDetailItem {
+  can_delete?: boolean
+  delete_block_reason?: string
   artifact_outputs?: ArtifactOutputResult[]
   id: string
   experiment_id: string
@@ -698,6 +712,10 @@ interface TrainingJobDetailItem {
   failure_reason?: string | null
   resume_checkpoint_id?: string | null
   state: TrainingJobState | string
+  execution_phase?: string
+  execution_stage?: string
+  actual_started_at?: string | null
+  lifecycle_timestamps?: Partial<Record<'queued' | 'scheduling' | 'initializing' | 'running' | 'completed', string | null>>
   waiting_reason?: string | null
   priority?: number | string | null
   version?: number | string | null
@@ -709,6 +727,7 @@ interface TrainingJobDetailItem {
   max_runtime_seconds?: number | string | null
   env_preset_version_id?: string | null
   env_preset_version_label?: string | null
+  env_preset_id?: string | null
   dataset_version_ids?: string[]
   dataset_version_labels?: Array<string | null>
   name?: string | null
@@ -717,6 +736,9 @@ interface TrainingJobDetailItem {
   env_vars?: Record<string, unknown>
   secret_refs?: string[]
   secret_ref_labels?: Array<string | null>
+  secret_env_names?: string[]
+  assigned_gpus?: Array<{ vendor: string; model: string; memory_bytes: number; state: string; mig_profile?: string }>
+  assigned_compute?: Array<{ cpu_cores: number; memory_bytes: number; state?: 'active' | 'reserved' | 'released' }>
   working_dir?: string | null
   timeout_seconds?: number | string | null
   repro_bundle?: Record<string, unknown> | null
@@ -901,16 +923,6 @@ const canSubmitJob = computed(() => hasPermission('plugin.training-core.job.subm
 const canCancelJob = computed(() => hasPermission('plugin.training-core.job.cancel'))
 const canReadArtifacts = computed(() => hasPermission('plugin.training-core.artifact.read'))
 const canWriteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.write'))
-const canDeleteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.delete'))
-const retryArtifactCollectionBusy = ref(false)
-const failedRequiredOutputs = computed(() => (job.value?.artifact_outputs ?? [])
-  .filter(output => output.required && ['missing', 'failed'].includes(output.status))
-  .map(output => output.path))
-const canRetryArtifactCollection = computed(() => (
-  canWriteArtifacts.value
-  && job.value?.state === 'completed'
-  && Boolean(job.value.artifact_outputs?.some(output => output.status === 'failed' || output.status === 'missing'))
-))
 const canReadModels = computed(() => hasPermission('plugin.training-core.model.read'))
 const canReadTracking = computed(() => hasPermission('plugin.training-core.tracking.read'))
 const linkedRunId = ref('')
@@ -918,10 +930,10 @@ const linkedRunLoading = ref(false)
 const linkedRunError = ref(false)
 let linkedRunSerial = 0
 let linkedRunController: AbortController | null = null
-const { downloadingArtifactId, deletingArtifactId, markingCheckpointId, busy: artifactActionBusy,
-  onDeleteArtifact, onDownloadArtifact, onMarkCheckpoint } = useJobArtifactActions({
+const { downloadingArtifactId, markingCheckpointId, busy: artifactActionBusy,
+  onDownloadArtifact, onMarkCheckpoint } = useJobArtifactActions({
   jobId: computed(() => job.value?.id || ''), projectId: computed(() => job.value?.project_id || ''),
-  artifacts, checkpoints, canRead: canReadArtifacts, canWrite: canWriteArtifacts, canDelete: canDeleteArtifacts,
+  artifacts, checkpoints, canRead: canReadArtifacts, canWrite: canWriteArtifacts,
   reload: loadArtifacts,
 })
 const activeTab = ref(routeTab())
@@ -935,6 +947,10 @@ const { stopDialog, archiveDialog, cloneDialog, cancelling, archiving, retrying,
   canReadCheckpoints: canReadArtifacts,
   canResume: computed(() => canReadArtifacts.value && !checkpointLoading.value && !checkpointLoadError.value),
   reload: load, navigate: path => router.push(path),
+})
+const { canDelete: canDeleteTask, blockReason: deleteBlockReason, deleting: deletingTask, requestDelete: requestDeleteTask } = useJobDelete({
+  job, canDeletePermission: computed(() => hasPermission('plugin.training-core.job.delete')),
+  lifecycleBusy, navigate: path => router.push(path),
 })
 const jobDisplayName = computed(() => {
   const name = String(job.value?.name || '').trim()
@@ -963,20 +979,86 @@ const runDurationText = computed(() => {
   return formatDuration(Math.round((endMs - startMs) / 1000))
 })
 const isCpuJob = computed(() => job.value?.gpu_request?.kind === 'cpu' || job.value?.gpu_request?.vendor === 'cpu')
-const gpuRequestLabel = computed(() => {
+function positiveNumber(value: unknown): number {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return 0
+  const result = Number(value)
+  return Number.isFinite(result) && result > 0 ? result : 0
+}
+function sizeGiB(bytes: number): number { return Math.round(bytes / (1024 ** 3) * 10) / 10 }
+
+const gpuConfigurationLabel = computed(() => {
+  const allocations = job.value?.assigned_gpus || []
+  const current = allocations.filter(item => item.state === 'active' || item.state === 'reserved')
+  const actual = current.length ? current : allocations
+  if (actual.length) {
+    const groups = new Map<string, number>()
+    for (const item of actual) {
+      const model = String(item.model || item.vendor || '').trim()
+        || t('training_core.jobDetail.configuration.unknownGpu', '型号未知')
+      groups.set(model, (groups.get(model) || 0) + 1)
+    }
+    return Array.from(groups, ([model, count]) => `${model} × ${count}`).join(' · ')
+  }
   const request = job.value?.gpu_request
   if (!request) return emptyText
   if (request.kind === 'cpu' || request.vendor === 'cpu') {
     return t('training_core.jobDetail.configuration.cpuRequest', '仅使用 CPU（单节点）')
   }
-  const values = [
-    request.vendor,
-    request.architecture,
-    request.memory_gb ? `${request.memory_gb} GB` : '',
-    request.count ? `× ${request.count}` : '',
+  const model = String(request.model || '').trim()
+    || t('training_core.jobDetail.configuration.automaticGpu', '自动选择')
+  const count = positiveNumber(request.count)
+  const minimum = positiveNumber(request.min_memory_gb ?? request.memory_gb)
+  const constraints = [request.vendor, request.architecture, request.mig_profile,
+    minimum > 0 ? t('training_core.jobDetail.configuration.minVram', '显存 ≥ {size} GiB', { size: minimum }) : '',
   ].filter(Boolean)
-  return values.length ? values.join(' / ') : emptyText
+  return [count ? `${model} × ${count}` : model, ...constraints].join(' / ')
 })
+
+const computeConfigurationLabel = computed(() => {
+  const compute = job.value?.node_constraint?.compute as Record<string, unknown> | undefined
+  const cpuModel = typeof compute?.cpu_model === 'string' ? compute.cpu_model.trim() : ''
+  const requestedCores = positiveNumber(compute?.cpu_cores)
+  const requestedMemory = positiveNumber(compute?.memory_gib)
+  const reservations = job.value?.assigned_compute || []
+  const current = reservations.filter(item => item.state !== 'released')
+  const reserved = current.length ? current : reservations
+  const actualCores = reserved.reduce((total, item) => total + positiveNumber(item.cpu_cores), 0)
+  const actualBytes = reserved.reduce((total, item) => total + positiveNumber(item.memory_bytes), 0)
+  const cores = actualCores || requestedCores
+  const memory = actualBytes > 0 ? sizeGiB(actualBytes) : requestedMemory
+  const values = [cpuModel,
+    cores > 0 ? t('training_core.jobDetail.configuration.cpuCores', '{count} CPU 核心', { count: cores }) : '',
+    memory > 0 ? t('training_core.jobDetail.configuration.memory', '{size} GiB 内存', { size: memory }) : '',
+  ].filter(Boolean)
+  if (cores > 0 || memory > 0) return values.join(' / ')
+  if (job.value?.state === 'queued' || job.value?.state === 'allocating'
+    || job.value?.state === 'pending_approval' || job.value?.state === 'blocked_no_runner'
+    || job.value?.state === 'pending_approval_unavailable') {
+    return [cpuModel, t('training_core.jobDetail.configuration.computePending', '等待自动分配')].filter(Boolean).join(' / ')
+  }
+  return [cpuModel, t('training_core.jobDetail.configuration.computeUnavailable', '—（未记录任务限额）')].filter(Boolean).join(' / ')
+})
+const environmentEntries = computed(() => {
+  const secretNames = new Set(job.value?.secret_env_names || (job.value?.secret_refs || []).filter(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)))
+  // Older submissions can contain user-typed credentials in plain env_vars.
+  for (const name of Object.keys(job.value?.env_vars || {})) {
+    if (/(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIALS?|AUTHORIZATION)(?:_|$)/i.test(name)) secretNames.add(name)
+  }
+  const plain = Object.entries(job.value?.env_vars || {})
+    .filter(([name]) => !secretNames.has(name))
+    .map(([name, value]) => ({ name, value: String(value ?? ''), secret: false }))
+  return [...plain, ...Array.from(secretNames, name => ({ name, value: '', secret: true }))]
+    .sort((a, b) => a.name.localeCompare(b.name))
+})
+const publicExecutionPhase = computed(() => {
+  const phase = job.value?.execution_phase
+  return phase || String(job.value?.state || 'queued')
+})
+const environmentPending = computed(() => (
+  publicExecutionPhase.value === 'initializing'
+  || (!job.value?.execution_phase && ['allocating', 'dispatching'].includes(String(job.value?.state))
+    && Boolean(job.value?.runner_exec_handle && job.value?.assigned_node_uuids?.length) && !job.value?.started_at)
+))
 const assignedNodeSummary = computed(() => {
   const names = job.value?.assigned_nodes
     ?.map(node => String(node.name || '').trim())
@@ -993,18 +1075,13 @@ const observabilityNodeSummary = computed(() => {
   if (assignedNodeSummary.value !== emptyText) return assignedNodeSummary.value
   return t('training_core.jobDetail.timeline.nodeUnassigned', '暂未分配')
 })
-const runnerContextChipColor = computed(() => {
-  const bound = timeline.value?.observability?.has_runner_exec_handle
-  if (bound === undefined || !bound) return 'grey'
-  return job.value?.state === 'running' ? 'primary' : 'default'
+const runnerKindLabel = computed(() => {
+  const kind = String(job.value?.runner_kind || '').trim().toLowerCase()
+  if (kind === 'venv') return t('training_core.jobDetail.timeline.runnerVenv', 'Venv')
+  if (kind === 'docker') return t('training_core.jobDetail.timeline.runnerDocker', 'Docker')
+  return emptyText
 })
-const runnerContextLabel = computed(() => {
-  const bound = timeline.value?.observability?.has_runner_exec_handle
-  if (bound === undefined) return emptyText
-  if (!bound) return t('training_core.jobDetail.timeline.runnerUnbound', '未启动执行')
-  if (job.value?.state === 'running') return t('training_core.jobDetail.timeline.runnerActive', '运行中')
-  return t('training_core.jobDetail.timeline.runnerBound', '已启动执行')
-})
+
 const lineageText = computed(() => {
   const kind = job.value?.lineage_kind
   if (kind === 'retry') {
@@ -1066,51 +1143,45 @@ const failureTypeLabel = computed(() => {
   if (matched) return t(`training_core.jobDetail.failure.types.${matched.key}`, matched.fallback)
   return t('training_core.jobDetail.failure.title', '任务执行失败')
 })
+const rawFailureText = computed(() => String(job.value?.failure_reason || '').trim())
 const failureSummaryText = computed(() => {
-  const reason = String(job.value?.failure_reason || '').trim()
-  if (reason) return reason
-  return t(
-    'training_core.jobDetail.failure.emptyFallback',
-    '未采集到具体错误输出，请查看日志排查（退出码：{exitCode}）。',
-    { exitCode: exitSummary.value },
-  )
+  const reason = rawFailureText.value
+  if (!reason) {
+    return t(
+      'training_core.jobDetail.failure.emptyFallback',
+      '未采集到具体错误输出，请查看日志排查（退出码：{exitCode}）。',
+      { exitCode: exitSummary.value },
+    )
+  }
+  const lines = reason.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const core = [...lines].reverse().find(line => /^(?:[A-Za-z_][\w.]*?(?:Error|Exception|Interrupt|Exit)|Error|Exception):\s*.+/.test(line))
+    || lines.at(-1) || reason
+  return core.length > 240 ? `${core.slice(0, 240)}…` : core
 })
+const failureDetailsText = computed(() => rawFailureText.value !== failureSummaryText.value ? rawFailureText.value : '')
 
 const timelineSteps = computed<TimelineStep[]>(() => {
-  const currentState = String(job.value?.state || 'queued')
-  const queuedDetail = timelineDetail(['queue', 'queued', 'submit'], ['training.job.submitted'])
-    || formatTime(job.value?.submitted_at)
-  const allocatingDetail = timelineDetail(['allocate', 'allocating'], ['training.observed.scheduler.gpu.allocated'])
-  const dispatchingDetail = timelineDetail(['dispatch', 'dispatching'], ['training.observed.scheduler.job.dispatched'])
-  const runningBaseDetail = timelineDetail(['run', 'running'], ['training.observed.runner.exec.state_changed'])
-    || (job.value?.started_at ? formatTime(job.value.started_at) : '')
-  const hasExitCode = job.value?.exit_code !== null && job.value?.exit_code !== undefined && job.value?.exit_code !== ''
-  const reachedRunning = Boolean(
-    job.value?.started_at
-    || job.value?.runner_exec_handle
-    || hasExitCode
-    || runningBaseDetail
-    || ['running', 'completed'].includes(currentState),
-  )
-  const reachedDispatching = Boolean(
-    reachedRunning
-    || dispatchingDetail
-    || ['dispatching'].includes(currentState),
-  )
-  const reachedAllocating = Boolean(
-    reachedDispatching
-    || allocatingDetail
-    || job.value?.assigned_node_uuids?.length
-    || ['allocating', 'blocked_no_runner'].includes(currentState),
-  )
-  const runningDetail = runningBaseDetail
-    || (reachedRunning && currentState === 'failed' && job.value?.finished_at ? formatTime(job.value.finished_at) : '')
+  const currentState = publicExecutionPhase.value
+  const order = ['queued', 'scheduling', 'initializing', 'running', 'completed']
+  const fallbackPhase = currentState === 'allocating' ? 'scheduling' : currentState === 'dispatching' ? 'initializing' : currentState
+  const stage = job.value?.execution_stage || fallbackPhase
+  const reached = Math.max(0, order.indexOf(stage))
+  const timestamps = job.value?.lifecycle_timestamps
+  const queuedDetail = formatTime(timestamps?.queued || job.value?.submitted_at)
+  const allocatingDetail = formatTime(timestamps?.scheduling)
+  const initializationDetail = formatTime(timestamps?.initializing)
+  const authoritativeStart = job.value?.actual_started_at !== undefined
+    ? job.value.actual_started_at : reached >= 3 ? job.value?.started_at : null
+  const runningDetail = formatTime(timestamps?.running || authoritativeStart)
+  const completedDetail = terminalStates.has(currentState)
+    ? formatTime(timestamps?.completed || job.value?.finished_at) : emptyText
+
   return [
     {
       state: 'queued',
       label: t('training_core.jobDetail.steps.queued', '排队'),
       icon: 'mdi-clock-outline',
-      detail: (currentState === 'queued' && job.value?.waiting_reason) || (queuedDetail === emptyText ? '' : queuedDetail),
+      detail: queuedDetail,
       reached: true,
     },
     {
@@ -1118,40 +1189,32 @@ const timelineSteps = computed<TimelineStep[]>(() => {
       label: t('training_core.jobDetail.steps.allocating', '调度'),
       icon: 'mdi-cog-outline',
       detail: allocatingDetail,
-      reached: reachedAllocating,
+      reached: reached >= 1,
     },
     {
       state: 'dispatching',
-      label: t('training_core.jobDetail.steps.dispatching', '派发'),
-      icon: 'mdi-send-outline',
-      detail: dispatchingDetail,
-      reached: reachedDispatching,
+      label: t('training_core.jobDetail.steps.initializing', '初始化'),
+      icon: 'mdi-progress-clock',
+      detail: initializationDetail,
+      reached: reached >= 2,
     },
     {
       state: 'running',
       label: t('training_core.jobDetail.steps.running', '运行'),
       icon: 'mdi-play-circle-outline',
-      detail: runningDetail === emptyText ? '' : runningDetail,
-      reached: reachedRunning,
+      detail: runningDetail,
+      reached: reached >= 3,
     },
     {
       state: 'completed',
       label: t('training_core.jobDetail.steps.completed', '完成'),
       icon: 'mdi-flag-outline',
-      detail: currentState === 'completed' && job.value?.finished_at ? formatTime(job.value.finished_at) : '',
+      detail: completedDetail,
       reached: currentState === 'completed',
     },
   ]
 })
 
-function timelineDetail(phases: string[], eventPrefixes: string[] = []): string {
-  const item = (timeline.value?.timeline || []).find(candidate => {
-    const phase = String(candidate.phase || '').toLowerCase()
-    const eventType = String(candidate.event_type || '').toLowerCase()
-    return phases.includes(phase) || eventPrefixes.some(prefix => phase.startsWith(prefix) || eventType.startsWith(prefix))
-  })
-  return item?.started_at ? formatTime(item.started_at) : ''
-}
 
 /** 详情页只展示后端解析出的友好标签，不把内部 UUID 当作用户文案。 */
 function configuredRef(
@@ -1168,22 +1231,64 @@ function configuredRef(
   )
 }
 
-function configuredRefs(
-  values: string[] | undefined,
-  labels: Array<string | null> | undefined,
-  kind: 'datasetVersion' | 'secretReference',
-): string {
-  if (!values?.length) return t('training_core.jobDetail.configuration.notConfigured', '未配置')
-  return values.map((value, index) => {
-    const resolved = String(labels?.[index] || '').trim()
-    if (resolved) return resolved
-    if (kind === 'secretReference' && !looksLikeInternalReference(value)) return value
-    return t(
-      `training_core.jobDetail.configuration.${kind}Fallback`,
-      kind === 'datasetVersion' ? '数据集版本' : '项目凭证引用',
-    )
-  }).join('、')
+const datasetLabels = computed(() => (job.value?.dataset_version_ids || []).map((_, index) => {
+  const resolved = String(job.value?.dataset_version_labels?.[index] || '').trim()
+  return resolved || t('training_core.jobDetail.configuration.datasetVersionFallback', '数据集版本')
+}))
+const environmentNavigationLoading = ref(false)
+let environmentNavigation: AbortController | null = null
+const canOpenEnvironmentPreset = computed(() => Boolean(
+  hasPermission('plugin.training-core.env.read') && job.value?.project_id
+  && job.value?.env_preset_id && job.value?.env_preset_version_id && job.value?.env_preset_version_label,
+))
+
+async function openEnvironmentPreset(): Promise<void> {
+  if (!canOpenEnvironmentPreset.value || environmentNavigationLoading.value || !job.value) return
+  const project = String(job.value.project_id)
+  const preset = String(job.value.env_preset_id)
+  const version = String(job.value.env_preset_version_id)
+  const origin = job.value.id
+  const controller = new AbortController()
+  environmentNavigation = controller
+  environmentNavigationLoading.value = true
+  const isCurrent = () => environmentNavigation === controller && !controller.signal.aborted
+    && job.value?.id === origin && sameUuid(String(job.value?.project_id || ''), project)
+    && canOpenEnvironmentPreset.value
+  try {
+    const pages = await resolveEnvironmentPresetPages(project, preset, version, {
+      readPresets: page => apiCall(client => client.get(trainingEndpoints.projects.envPresets(project, {
+        page, pageSize: 20,
+      }), { signal: controller.signal }), { silent: true }),
+      readVersions: page => apiCall(client => client.get(trainingEndpoints.projects.envPresetVersions(project, preset), {
+        params: { page, pageSize: 20 }, signal: controller.signal,
+      }), { silent: true }),
+    }, controller.signal)
+    if (!isCurrent()) return
+    if (!pages) {
+      showWarning(t('training_core.jobDetail.configuration.environmentUnavailable', '环境预设版本不存在或无权访问'))
+      return
+    }
+    await router.push({
+      path: `/plugins/training-core/projects/${encodeURIComponent(project)}`,
+      query: { tab: 'env-presets', presetId: preset, presetPage: String(pages.presetPage),
+        versionId: version, versionPage: String(pages.versionPage) },
+    })
+  } catch {
+    if (isCurrent()) showWarning(t('training_core.jobDetail.configuration.environmentUnavailable', '环境预设版本不存在或无权访问'))
+  } finally {
+    if (environmentNavigation === controller) {
+      environmentNavigationLoading.value = false
+      environmentNavigation = null
+    }
+  }
 }
+function cancelEnvironmentNavigation(): void {
+  environmentNavigation?.abort()
+  environmentNavigation = null
+  environmentNavigationLoading.value = false
+}
+watch(() => job.value?.id, cancelEnvironmentNavigation)
+onBeforeUnmount(cancelEnvironmentNavigation)
 
 function looksLikeInternalReference(value: string | null | undefined): boolean {
   const raw = String(value || '').trim()
@@ -1709,11 +1814,14 @@ function localizeRawStateTokens(text: string): string {
 }
 
 let activeLoadController: AbortController | null = null
+let activeRelatedController: AbortController | null = null
 
 /** 中止页面不可见、卸载或路由切换时尚未完成的详情读取。 */
 function abortActiveLoad(): void {
   activeLoadController?.abort()
   activeLoadController = null
+  activeRelatedController?.abort()
+  activeRelatedController = null
 }
 
 const {
@@ -1725,7 +1833,7 @@ const {
   () => load({ reschedule: true }),
   {
     baseDelayMs: 10_000,
-    maxDelayMs: 60_000,
+    maxDelayMs: 10_000,
     onInactive: abortActiveLoad,
   },
 )
@@ -1734,7 +1842,8 @@ const {
 async function load(options: LoadOptions = {}): Promise<void> {
   if (!jobId.value) return
   const initialLoad = job.value === null
-  abortActiveLoad()
+  const previousState = job.value?.state
+  activeLoadController?.abort()
   const controller = new AbortController()
   activeLoadController = controller
   if (initialLoad) pageLoading.value = true
@@ -1757,17 +1866,11 @@ async function load(options: LoadOptions = {}): Promise<void> {
     }
     job.value = resp
     if (initialLoad) pageLoading.value = false
-    await Promise.all([
-      loadArtifacts(controller.signal),
-      loadTimeline(controller.signal),
-      initialLoad ? loadRelatedContext(resp, controller.signal) : Promise.resolve(),
-    ])
-    if (controller.signal.aborted || activeLoadController !== controller) return
-    if (terminalStates.has(resp.state) && !resp.artifact_outputs?.some(output => ['pending', 'uploading'].includes(output.status))) {
-      clearScheduledReload()
-    } else if (options.reschedule) {
-      scheduleReload(true)
-    }
+    const terminal = terminalStates.has(resp.state)
+    // 状态刷新不能被产物、时间线或其他标签页的慢请求阻塞。
+    if (terminal) clearScheduledReload()
+    else scheduleReload(true)
+    refreshRelated(resp, initialLoad || (terminal && previousState !== resp.state) || !options.reschedule)
   } catch (error: unknown) {
     if (controller.signal.aborted || activeLoadController !== controller) return
     const status = trainingApiErrorStatus(error)
@@ -1791,7 +1894,34 @@ async function load(options: LoadOptions = {}): Promise<void> {
   }
 }
 
+
+/** 次要读模型独立于任务状态请求，首次/终态完整更新，运行中仅刷新当前标签页。 */
+function refreshRelated(jobItem: TrainingJobDetailItem, full = false): void {
+  if (!full && !['overview', 'timeline', 'artifacts', 'checkpoints', 'models'].includes(activeTab.value)) return
+  if (activeRelatedController && !full) return
+  activeRelatedController?.abort()
+  const controller = new AbortController()
+  activeRelatedController = controller
+  const requests: Promise<void>[] = []
+  if (full) {
+    requests.push(loadArtifacts(controller.signal), loadTimeline(controller.signal), loadRelatedContext(jobItem, controller.signal))
+  } else if (activeTab.value === 'overview' || activeTab.value === 'timeline') {
+    requests.push(loadTimeline(controller.signal))
+  } else if (activeTab.value === 'artifacts' && canReadArtifacts.value) {
+    requests.push(loadArtifactResults(controller.signal))
+  } else if (activeTab.value === 'checkpoints' && canReadArtifacts.value) {
+    requests.push(loadCheckpointResults(controller.signal))
+  } else if (activeTab.value === 'models' && canReadModels.value) {
+    requests.push(loadModelResults(controller.signal))
+  }
+  void Promise.allSettled(requests).finally(() => {
+    if (activeRelatedController === controller) activeRelatedController = null
+  })
+}
+
 function clearJobData(): void {
+  activeRelatedController?.abort()
+  activeRelatedController = null
   job.value = null
   projectName.value = ''
   experimentName.value = ''
@@ -1905,22 +2035,6 @@ function loadArtifactResults(signal?: AbortSignal): Promise<void> {
     c => c.get<ListResponse<ArtifactItem>>(trainingEndpoints.jobs.artifacts(currentJobId), { signal }),
     { silent: true },
   ), signal)
-}
-
-/** 触发 Runner 重新收集已完成任务的产物；成功后延迟刷新一次详情。 */
-async function retryArtifactCollection(): Promise<void> {
-  const current = job.value
-  if (!current || retryArtifactCollectionBusy.value) return
-  retryArtifactCollectionBusy.value = true
-  try {
-    await apiCall(c => c.post(trainingEndpoints.jobs.retryArtifactCollection(current.id), {}))
-    showSuccess(t('training_core.jobDetail.artifacts.retrySubmitted', '已提交重新收集，稍后刷新查看结果'))
-    window.setTimeout(() => { void load({ reschedule: true }) }, 8000)
-  } catch {
-    // apiCall 已向用户提示错误，这里只负责结束忙碌状态。
-  } finally {
-    retryArtifactCollectionBusy.value = false
-  }
 }
 
 function loadCheckpointResults(signal?: AbortSignal): Promise<void> {
@@ -2051,6 +2165,7 @@ watch(() => route.query.tab, () => {
   activeTab.value = routeTab()
 })
 watch(activeTab, value => {
+  if (job.value) refreshRelated(job.value)
   if (value === 'metrics' && job.value?.project_id && !linkedRunId.value && !linkedRunLoading.value) {
     void loadLinkedRun()
   }
@@ -2232,6 +2347,44 @@ watch(() => job.value?.id, id => {
   background: rgb(var(--v-theme-surface));
   font-size: 0.875rem;
   text-align: center;
+}
+
+.training-job-detail__failure-details { margin-top: 10px; }
+.training-job-detail__failure-details summary { width: fit-content; cursor: pointer; text-decoration: underline; text-underline-offset: 0.14em; font-size: 0.8125rem; }
+.training-job-detail__failure-details summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.training-job-detail__failure-details pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; margin-top: 10px; padding: 10px; border: 1px solid currentColor; border-radius: var(--sm-radius, 8px); font-size: 0.75rem; }
+.training-job-detail__failure-collapse, .training-job-detail__failure-details[open] .training-job-detail__failure-expand { display: none; }
+.training-job-detail__failure-details[open] .training-job-detail__failure-collapse { display: inline; }
+
+.training-job-detail__dataset-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.training-job-detail__reference-link {
+  color: rgb(var(--v-theme-primary));
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 0.14em;
+  overflow-wrap: anywhere;
+}
+
+.training-job-detail__reference-link:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.training-job-detail__metrics-card {
+  min-height: 240px;
+  padding: 20px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
+  border-radius: var(--sm-radius, 8px);
+  background: rgb(var(--v-theme-surface));
+}
+
+.training-job-detail__metrics-card :deep(.run-metric-panel__empty) {
+  min-height: 200px;
 }
 
 .training-job-detail__empty-icon {
@@ -2674,4 +2827,8 @@ watch(() => job.value?.id, id => {
     min-height: 38px;
   }
 }
+
+.training-job-detail__env-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.training-job-detail__env-list li { min-width: 0; }
+.training-job-detail__preparation-note { display: flex; align-items: flex-start; gap: 8px; padding: 12px 16px; margin: 0; color: rgb(var(--v-theme-on-surface)); font-size: .875rem; }
 </style>

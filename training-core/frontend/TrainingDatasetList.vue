@@ -281,7 +281,7 @@
           @update:page="settleExpansion"
           @update:items-per-page="settleExpansion"
           @update:sort-by="settleExpansion"
-          :class="['custom-datasets-table', 'sm-list-table', { 'custom-datasets-table--compact': compactDesktop }]"
+          :class="['custom-datasets-table', 'sm-list-table', 'sm-list-table--page', { 'custom-datasets-table--compact': compactDesktop }]"
           :style="{ '--dataset-actions-width': canWrite ? '184px' : '128px' }"
         >
         <template #body.prepend>

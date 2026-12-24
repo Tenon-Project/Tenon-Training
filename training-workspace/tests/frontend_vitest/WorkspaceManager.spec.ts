@@ -285,6 +285,8 @@ function defaultGet() {
       }
     }
     if (url.includes('/runtime-templates')) return { items: [templateVersion] }
+    const detail = makeAdminCatalog().items.find(row => url.endsWith(`/projects/${row.project_id}/workspaces/${row.id}`))
+    if (detail) return detail
     if (url.includes('/workspaces')) {
       if (url.includes(`/projects/${projectA.id}/`)) {
         return { items: [
@@ -505,26 +507,81 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     expect(payload.idempotency_key).toMatch(/^workspace-start:76805f10-386a-46b1-b94e-eddf28a813b4:4:/)
   })
 
-  it('终止会话先弹出真实确认链路再提交', async () => {
+  it('终止会话先 GET 最新详情和意图票据，再弹出确认并提交精确版本', async () => {
+    const workspace = makeAdminCatalog().items[1]
+    const token = 'a'.repeat(43)
     const post = vi.fn(async () => ({ workspace: makeWorkspace() }))
-    const { wrapper } = mountManager({ post })
+    const baseGet = defaultGet()
+    const get = vi.fn(async (url: string) => url.endsWith(`/workspaces/${workspace.id}`)
+      ? { ...workspace, version: 17, stop_intent: { workspace_version: 17, token } }
+      : baseGet(url))
+    const { wrapper } = mountManager({ get, post })
     await flushPromises()
 
-    const stop = rowFor(wrapper, '0d9c8b7a-6f5e-4d3c-8b7a-6f5e4d3c2b1a')
-      .findAll('button').find(button => button.text().trim() === '终止会话')
+    const stop = rowFor(wrapper, workspace.id).findAll('button').find(button => button.text().trim() === '终止会话')
     await stop!.trigger('click')
     await flushPromises()
-
+    expect(get.mock.calls.at(-1)?.[0]).toMatch(new RegExp(`/projects/${workspace.project_id}/workspaces/${workspace.id}$`))
     expect(wrapper.get('[data-testid="stop-confirm-dialog"]').exists()).toBe(true)
     expect(post).not.toHaveBeenCalled()
 
     await wrapper.get('[data-testid="confirm-stop"]').trigger('click')
     await flushPromises()
-
     expect(post).toHaveBeenCalledTimes(1)
     const [url, payload] = post.mock.calls[0]
-    expect(url).toMatch(/\/workspaces\/0d9c8b7a-6f5e-4d3c-8b7a-6f5e4d3c2b1a\/stop$/)
-    expect(payload).toMatchObject({ expected_version: 4 })
+    expect(url).toMatch(new RegExp(`/workspaces/${workspace.id}/stop$`))
+    expect(payload).toMatchObject({ expected_version: 17, stop_intent: token })
+  })
+
+  it('停止意图失效后只重新确认，不自动重试旧请求或使用新票据跳过确认', async () => {
+    const workspace = makeAdminCatalog().items[1]
+    const baseGet = defaultGet()
+    let detailReads = 0
+    const get = vi.fn(async (url: string) => {
+      if (!url.endsWith(`/workspaces/${workspace.id}`)) return baseGet(url)
+      detailReads++
+      const version = 16 + detailReads
+      return { ...workspace, version, stop_intent: { workspace_version: version, token: (detailReads === 1 ? 'a' : 'b').repeat(43) } }
+    })
+    const post = vi.fn().mockRejectedValueOnce({response:{status:409,data:{code:'training_workspace.stop_intent_stale',message:'workspace version differs'}}})
+      .mockResolvedValueOnce({workspace:makeWorkspace()})
+    const { wrapper } = mountManager({ get, post })
+    await flushPromises()
+    await rowFor(wrapper, workspace.id).findAll('button').find(button => button.text().trim() === '终止会话')!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="confirm-stop"]').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('工作区状态已更新，请重新确认停止')
+    expect(wrapper.find('[data-testid="stop-confirm-dialog"]').exists()).toBe(false)
+    await wrapper.findAll('button').find(button => button.text().trim() === '重新确认')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="stop-confirm-dialog"]').exists()).toBe(true)
+    expect(post).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="confirm-stop"]').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(post.mock.calls[1][1]).toMatchObject({expected_version:18,stop_intent:'b'.repeat(43)})
+  })
+
+  it.each([
+    ['owner', {owner_user_id:999}],
+    ['project', {project_id:projectB.id}],
+    ['no longer running', {state:'stopped',desired_state:'stopped'}],
+    ['invalid ticket', {stop_intent:{workspace_version:999,token:'a'.repeat(43)}}],
+  ])('安全确认拒绝变更/伪造目标：%s', async (_, change) => {
+    const workspace = makeAdminCatalog().items[1]
+    const baseGet = defaultGet()
+    const get = vi.fn(async (url: string) => url.endsWith(`/workspaces/${workspace.id}`)
+      ? {...workspace,version:17,...change}
+      : baseGet(url))
+    const { wrapper, post } = mountManager({ get })
+    await flushPromises()
+    await rowFor(wrapper, workspace.id).findAll('button').find(button => button.text().trim() === '终止会话')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('无法确认当前工作区状态')
+    expect(wrapper.find('[data-testid="stop-confirm-dialog"]').exists()).toBe(false)
+    expect(post).not.toHaveBeenCalled()
   })
 
   it('从 code-server 深链打开终止确认并清除查询参数', async () => {

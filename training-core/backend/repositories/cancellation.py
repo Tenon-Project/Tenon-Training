@@ -114,6 +114,10 @@ class CancellationUnitOfWork:
     ) -> CancellationResult:
         scope = self.__data.transaction() if transaction is None else nullcontext(transaction)
         with scope as transaction:
+            from ..scheduler.repositories import SchedulerDataRepository
+            from .cancellation_fence import prepare_fence, mark_pending
+            scheduler = SchedulerDataRepository(self.__data)
+            scheduler._acquire_job_allocation_guard(transaction, job_id)
             jobs = transaction.repository("TrainingJob")
             job = self._job(jobs, job_id)
             fields = job.fields
@@ -135,6 +139,20 @@ class CancellationUnitOfWork:
             }
             outboxes = transaction.repository("JobOutboxEvent")
             if state in _ACTIVE:
+                from .dispatch_ledger import require_docker_issue_resolved
+                if fields['runner_kind']=='docker':require_docker_issue_resolved(transaction,job_id)
+                if fields["runner_kind"] == "venv":
+                    queue = scheduler._terminal_queue_entry_by_job(transaction.repository("QueueEntry"), job_id)
+                    if queue is None:
+                        raise PluginConflictError("取消目标缺少队列记录，不能安全回收运行资源")
+                    fence = prepare_fence(transaction, queue, job_id=job_id)
+                    if fence is not None:
+                        mark_pending(transaction, queue, fence)
+                        # Legacy uncertain generation is kept fenced but never
+                        # accepted as proof. A request without generation is
+                        # still durable and visible to the runner.
+                        payload.update({k: fence[k] for k in ("dispatch_id", "queue_entry_version", "node_uuid")})
+                        payload["cancel_cleanup_required"] = True
                 event_type = "training.job.cancel_requested"
                 event = outboxes.create(CreateRecord({
                     "aggregate_id": job_id, "project_id": project_id,
@@ -218,7 +236,7 @@ class CancellationV3Service:
         self.__publish = publish
         self.__uow = CancellationUnitOfWork(data)
 
-    def cancel(self, actor, job_id: str, *, now: datetime) -> CancellationResult:
+    def cancel(self, actor, job_id: str, *, now: datetime, transaction: DataTransaction | None = None) -> CancellationResult:
         if actor.is_anonymous:
             raise IDORError("未授权的取消操作")
         inspected = self.__uow.inspect(job_id)
@@ -231,8 +249,8 @@ class CancellationV3Service:
             )
         if not (is_submitter or is_admin):
             raise IDORError("无权取消该任务")
-        result = self.__uow.cancel(job_id, actor_user_id=actor.user_id, now=now)
-        if result.event_id is not None and not result.replayed:
+        result = self.__uow.cancel(job_id, actor_user_id=actor.user_id, now=now, transaction=transaction)
+        if transaction is None and result.event_id is not None and not result.replayed:
             self.__publish(result.event_id)
         return result
 

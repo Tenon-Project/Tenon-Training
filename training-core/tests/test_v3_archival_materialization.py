@@ -24,6 +24,11 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
+        "TrainingReliableOutputCursor", fields={"id":"uuid","job_id":"uuid","terminal_final_sequence":"bigint",
+            "terminal_ack_sequence":"bigint","next_sequence":"bigint","capture_incomplete":"bool"},operations=("list",),
+        readable_fields=("terminal_final_sequence","terminal_ack_sequence","next_sequence","capture_incomplete"),writable_fields=(),
+        filters={"job_id":("eq",)}, ordering=("id",), version_field="",
+    ).declare_model(
         "TrainingJob",
         fields={
             "id": "uuid", "experiment_id": "uuid", "project_id": "uuid", "state": "str",
@@ -89,9 +94,9 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         filters={"job_id": ("eq",)}, ordering=("recorded_at", "id"), version_field="",
     ).declare_model(
         "TrainingJobLogChunk",
-        fields={"id": "uuid", "job_id": "uuid", "object_key": "str", "seq": "int", "level": "str"},
-        operations=("list", "create", "delete"), readable_fields=("object_key", "seq", "level"),
-        writable_fields=("job_id", "object_key", "seq", "level"),
+        fields={"id": "uuid", "job_id": "uuid", "object_key": "str", "seq": "int", "level": "str", "byte_size": "int"},
+        operations=("list", "create", "delete"), readable_fields=("object_key", "seq", "level", "byte_size"),
+        writable_fields=("job_id", "object_key", "seq", "level", "byte_size"),
         filters={"job_id": ("eq",)}, ordering=("seq", "id"), version_field="",
     ).declare_model(
         "JobOutboxEvent",
@@ -99,9 +104,10 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
             "id": "uuid", "aggregate_id": "uuid", "project_id": "uuid", "event_type": "str",
             "payload_json": "json", "published": "bool", "version": "int", "idempotency_key": "str",
         },
-        operations=("create",), readable_fields=("event_type",),
+        operations=("create","list"), readable_fields=("event_type","payload_json"),
         writable_fields=("aggregate_id", "project_id", "event_type", "payload_json", "published"),
-        filters={}, version_field="version", idempotency_field="idempotency_key",
+        filters={"aggregate_id":("eq",),"event_type":("eq",)}, ordering=("id",),
+        version_field="version", idempotency_field="idempotency_key",
     )
 
 
@@ -121,10 +127,10 @@ def _facts(host: FakeHost, *, logs: bool = True) -> str:
     }), idempotency_key="metric")
     if logs:
         data.repository("TrainingJobLogChunk").create(CreateRecord({
-            "job_id": job_id, "object_key": "logs/stdout", "seq": 1, "level": "info",
+            "job_id": job_id, "object_key": "logs/stdout", "seq": 1, "level": "info", "byte_size": 0,
         }), idempotency_key="stdout")
         data.repository("TrainingJobLogChunk").create(CreateRecord({
-            "job_id": job_id, "object_key": "logs/stderr", "seq": 2, "level": "stderr",
+            "job_id": job_id, "object_key": "logs/stderr", "seq": 2, "level": "stderr", "byte_size": 0,
         }), idempotency_key="stderr")
     return job_id
 

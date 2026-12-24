@@ -32,6 +32,7 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.errors import PluginConflictError
 
 from .guard_execution import QueueGuardExecution, read_queue_guard_result, record_queue_guard_result
+from .lifecycle_facts import persist_queue_lifecycle
 from src.plugin_sdk.runtime import get_context
 from src.plugin_sdk.time import parse_datetime_value
 from src.plugin_sdk.workload import ALLOWED_RUNNER_KINDS
@@ -104,6 +105,9 @@ def _strict_node_uuid(value: object, *, field_name: str = "node_uuid") -> str:
 
 CANCEL_INTENT_MARKER_PREFIX = "__scheduler_cancel_intent_v1__:"
 CANCEL_RUNNER_REQUESTED_MARKER = f"{CANCEL_INTENT_MARKER_PREFIX}runner"
+from ..repositories.cancellation_fence import (
+    MARKER as CANCEL_CLEANUP_PENDING_MARKER, prepare_fence, mark_pending, require_cleanup, record_dispatch, pending_fence,
+)
 CANCEL_SETTLEMENT_PENDING_MARKER = f"{CANCEL_INTENT_MARKER_PREFIX}settlement"
 
 
@@ -1488,10 +1492,11 @@ class QueueCancellationResult:
                     is not (entry.last_error == CANCEL_SETTLEMENT_PENDING_MARKER)
                 ):
                     raise ValueError("队列取消完成重放标志无效")
-            elif entry.state == "dispatched":
+            elif entry.state in {"allocating", "dispatched"}:
                 if (
-                    self.previous_state != "dispatched"
-                    or entry.last_error != CANCEL_RUNNER_REQUESTED_MARKER
+                    self.previous_state != entry.state
+                    or entry.last_error not in {CANCEL_RUNNER_REQUESTED_MARKER, CANCEL_CLEANUP_PENDING_MARKER}
+                    or (entry.state == "allocating" and entry.last_error != CANCEL_CLEANUP_PENDING_MARKER)
                     or self.released_allocations != 0
                     or not self.request_runner_cancellation_after_commit
                     or self.settle_budget_after_commit
@@ -3331,6 +3336,13 @@ class SchedulerDataRepository:
             for row in active_reservations(self.__data, DataFilter("job_id", "eq", job_id))
         )
 
+    def reserved_compute(self, job_id: str) -> dict[str, ComputeResources]:
+        """读取已经原子预留的任务规格，派发重放不得重新估算。"""
+        return {
+            str(row.fields["node_uuid"]): ComputeResources(int(row.fields["cpu_count"]), int(row.fields["memory_bytes"]))
+            for row in active_reservations(self.__data, DataFilter("job_id", "eq", job_id))
+        }
+
     def _acquire_job_allocation_guard(
         self,
         transaction,
@@ -5008,6 +5020,9 @@ class SchedulerDataRepository:
                         )
                 reserved.append(reservation)
 
+            if not already_claimed:
+                persist_queue_lifecycle(transaction, entry, claimed_entry, datetime.now(timezone.utc))
+
         return QueueAllocationClaimResult(
             entry=claimed_entry,
             allocations=tuple(reserved),
@@ -5614,6 +5629,10 @@ class SchedulerDataRepository:
             entry = self._terminal_queue_entry_by_job(repository, job_text)
             if entry is None:
                 raise LookupError("队列条目不存在")
+            if entry.last_error == CANCEL_CLEANUP_PENDING_MARKER or pending_fence(transaction, entry.job_id) is not None:
+                raise ValueError("已请求取消的任务不得重新入队")
+            from ..repositories.dispatch_ledger import require_requeue_safe
+            require_requeue_safe(transaction,job_text)
             if entry.state == "done":
                 raise ValueError("队列条目已结束")
             active_allocations = self._list_active_job_gpu_allocations(allocations, job_text)
@@ -5672,6 +5691,7 @@ class SchedulerDataRepository:
         error_message: str,
         retry_limit: int,
         sync_job: Callable[[DataTransaction], None] | None = None,
+        ledger_handle: str | None = None,
     ) -> dict[str, object]:
         """把已补偿的派发失败条目退回等待队列或判定为耗尽。
 
@@ -5706,6 +5726,12 @@ class SchedulerDataRepository:
             entry = self._terminal_queue_entry_by_job(repository, job_text)
             if entry is None:
                 raise LookupError("队列条目不存在")
+            if ledger_handle is not None:
+                from ..repositories.dispatch_ledger import require_compensating
+                require_compensating(transaction,ledger_handle,job_text,entry)
+            else:
+                from ..repositories.dispatch_ledger import require_requeue_safe
+                require_requeue_safe(transaction,job_text)
             if entry.state == "done":
                 return {
                     "retried": False,
@@ -5726,6 +5752,9 @@ class SchedulerDataRepository:
             # expected identity 比对，旧预留必然被判 stale（
             # StaleSingleEntryDispatchCandidate），同时这张卡再也不会被任何
             # 任务使用。实测一个 prepare 失败的任务就这样永久占住唯一一张 P4。
+            if entry.last_error == CANCEL_CLEANUP_PENDING_MARKER or pending_fence(transaction, entry.job_id) is not None:
+                raise ValueError("已请求取消的任务不得补偿重试")
+            if ledger_handle is not None:release_compute(transaction,job_text)
             leftover = self._list_active_job_gpu_allocations(allocations, job_text)
             self._release_active_job_gpu_allocations(allocations, leftover)
             updated = repository.update(
@@ -5952,6 +5981,7 @@ class SchedulerDataRepository:
             entry = self._queue_entry_by_job(repository, job_text)
             if entry is None:
                 raise LookupError("队列条目不存在")
+            self._guard_cancel_cleanup(transaction, entry)
             if entry.state == "done":
                 return entry
             release_compute(transaction, job_text)
@@ -5987,6 +6017,7 @@ class SchedulerDataRepository:
             entry = self._terminal_queue_entry_by_job(queues, job_text)
             if entry is None:
                 raise LookupError("队列条目不存在")
+            self._guard_cancel_cleanup(transaction, entry)
             active_allocations = self._list_active_job_gpu_allocations(allocations, job_text)
             release_compute(transaction, job_text)
             released = self._release_active_job_gpu_allocations(allocations, active_allocations)
@@ -6045,6 +6076,7 @@ class SchedulerDataRepository:
             entry = self._terminal_queue_entry_by_job(queues, job_text)
             if entry is None:
                 raise LookupError("queue orphan 队列条目不存在")
+            self._guard_cancel_cleanup(transaction, entry)
             if entry.id != expected_entry_text or entry.job_id != job_text:
                 raise ValueError("queue orphan 当前队列身份无效")
             if entry.state not in _QUEUE_ORPHAN_CANDIDATE_STATES:
@@ -6229,6 +6261,7 @@ class SchedulerDataRepository:
             )
             if entry != snapshot:
                 raise ValueError("队列失败当前记录与快照不一致")
+            self._guard_cancel_cleanup(transaction, entry)
             if entry.state == "done":
                 return QueueFailureResult(entry=entry, released_allocations=0)
             release_allocations = entry.state in {"allocating", "dispatched"}
@@ -6255,6 +6288,58 @@ class SchedulerDataRepository:
             released_allocations=released,
         )
 
+    def begin_dispatch_ledger(self, intent, request):
+        from ..repositories.dispatch_ledger import begin
+        return begin(self.__data,intent,request)
+
+    def rebase_dispatch_commit(self, request):
+        from ..repositories.dispatch_ledger import commit_request
+        return commit_request(self.__data,request)
+
+    def require_dispatch_reset_safe(self,job_id,dispatch_id):
+        from ..repositories.dispatch_ledger import require_reset_safe
+        require_reset_safe(self.__data,job_id,dispatch_id)
+
+    def begin_dispatch_compensation(self,handle,error_type):
+        from ..repositories.dispatch_ledger import begin_compensation
+        begin_compensation(self.__data,handle,error_type)
+
+    @staticmethod
+    def complete_dispatch_compensation_in_transaction(transaction,handle):
+        from ..repositories.dispatch_ledger import compensate_in_transaction
+        compensate_in_transaction(transaction,handle)
+
+    def finalize_terminal_dispatch_compensation(self,handle):
+        from ..repositories.dispatch_ledger import finish_terminal_compensation
+        finish_terminal_compensation(self.__data,handle)
+
+    def finish_dispatch_ledger(self, handle, phase):
+        from ..repositories.dispatch_ledger import finish
+        finish(self.__data,handle,phase)
+
+    def record_venv_dispatch_identity(self, *, entry_id, job_id, project_id, dispatch_id, node_uuid, queue_entry_version):
+        with self.__data.transaction() as transaction:
+            self._acquire_job_allocation_guard(transaction, job_id)
+            entry = self._terminal_queue_entry_by_job(transaction.repository("QueueEntry"), job_id)
+            if entry is None or entry.id != entry_id:
+                raise ValueError("派发队列身份已变化")
+            record_dispatch(transaction, entry=entry, job_id=job_id, project_id=project_id,
+                            dispatch_id=dispatch_id, node_uuid=node_uuid, queue_entry_version=queue_entry_version)
+
+    @staticmethod
+    def _guard_cancel_cleanup(transaction, entry, job_id=None):
+        target = entry.job_id if entry is not None else job_id
+        if target is None:
+            return
+        if entry is not None and entry.last_error == CANCEL_CLEANUP_PENDING_MARKER:
+            if pending_fence(transaction, target) is None:
+                raise ValueError("取消清理标记缺少持久凭据")
+        # Even if an old/administrative queue projection has lost its marker,
+        # the durable Core fence still prevents a release before the receipt.
+        from ..repositories.dispatch_ledger import require_issue_resolved
+        require_issue_resolved(transaction,target,allow_venv_cleanup=True)
+        require_cleanup(transaction, target)
+
     def cancel_queue_entry(
         self, *, job_id: str, transaction: DataTransaction | None = None,
     ) -> QueueCancellationResult:
@@ -6275,6 +6360,17 @@ class SchedulerDataRepository:
             entry = self._terminal_queue_entry_by_job(queues, job_text)
             if entry is None:
                 raise LookupError("队列条目不存在")
+            if entry.state in {"allocating", "dispatched"}:
+                fence = prepare_fence(transaction, entry, job_id=job_text)
+                if fence is not None:
+                    raw = mark_pending(transaction, entry, fence)
+                    marked = raw if type(raw) is QueueEntryRecord else QueueEntryRecord.from_dto(raw)
+                    return QueueCancellationResult(
+                        job_id=job_text, entry=marked, previous_state=entry.state,
+                        released_allocations=0, request_runner_cancellation_after_commit=True,
+                        settle_budget_after_commit=False, already_done=False,
+                    )
+            self._guard_cancel_cleanup(transaction, entry)
             if entry.state == "done":
                 # 条目已终态时仍可能有残留预留：派发准备失败、多次 stale
                 # 候选判定或补偿重试耗尽都可能把条目先置 done，而 GPU 预留
@@ -6541,6 +6637,8 @@ class SchedulerDataRepository:
             raise ValueError("任务 ID 不能为空")
         with self.__data.transaction() as transaction:
             self._acquire_job_allocation_guard(transaction, job_text)
+            current_queue = self._terminal_queue_entry_by_job(transaction.repository("QueueEntry"), job_text)
+            self._guard_cancel_cleanup(transaction, current_queue, job_text)
             repository = self._repository("GpuAllocation", transaction)
             allocations = self._list_active_job_gpu_allocations(repository, job_text)
             release_compute(transaction, job_text)
@@ -6560,6 +6658,8 @@ class SchedulerDataRepository:
         job_text = _strict_queue_aging_text(job_id, field_name="job_id")
         with self.__data.transaction() as transaction:
             self._acquire_job_allocation_guard(transaction, job_text)
+            current_queue = self._terminal_queue_entry_by_job(transaction.repository("QueueEntry"), job_text)
+            self._guard_cancel_cleanup(transaction, current_queue, job_text)
             queues = self._repository("QueueEntry", transaction)
             allocations = self._repository("GpuAllocation", transaction)
             active_allocations = self._list_active_job_gpu_allocations(allocations, job_text)
@@ -7089,6 +7189,7 @@ class SchedulerDataRepository:
                 )
                 reserved.append(GpuAllocationRecord.from_dto(created))
 
+            initialized_at = datetime.now(timezone.utc) if not already_prepared else None
             reserved_by_pair = {
                 (allocation.gpu_device_id, allocation.mig_slice_id): allocation
                 for allocation in reserved
@@ -7202,6 +7303,8 @@ class SchedulerDataRepository:
                 )
                 if created_identity != listed_identity:
                     raise ValueError("Gang member plan 列表响应不一致")
+            if initialized_at is not None:
+                persist_queue_lifecycle(transaction, entry, prepared_entry, initialized_at)
 
         return GangQueueAllocationPreparation(
             gang=gang,

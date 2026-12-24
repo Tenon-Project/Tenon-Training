@@ -74,7 +74,7 @@ class WorkspaceRuntimeHostCapabilities:
 
     def choose_runtime_target(self, request: dict[str, object]):
         self._plugin._require_exact_permission(RUNTIME_CONTROL_PERMISSION)
-        return self._call(RUNTIME_PLACEMENT_CHOOSE_OPERATION, request)
+        return self._call(RUNTIME_PLACEMENT_CHOOSE_OPERATION, {**request, "diagnose": True})
 
     def resolve_runtime_placement(self, workspace_id: str):
         self._plugin._require_exact_permission(RUNTIME_LEASE_READ_PERMISSION)

@@ -25,6 +25,7 @@ export function useTrainingPolling(
   let active = false
   let attempt = 0
   let generation = 0
+  let wasHidden = !isVisible()
 
   function isVisible(): boolean {
     return typeof document === 'undefined' || document.visibilityState === 'visible'
@@ -88,8 +89,15 @@ export function useTrainingPolling(
 
   function onVisibilityChange(): void {
     if (!isVisible()) {
+      wasHidden = true
       clearTimer()
       options.onInactive?.()
+      return
+    }
+    if (wasHidden) {
+      wasHidden = false
+      // 旧请求可能尚未响应 abort；新一代轮询不能等待旧 Promise。
+      if (active) restart()
       return
     }
     refreshNow()

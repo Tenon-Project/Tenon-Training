@@ -605,6 +605,25 @@ def runtime_event_handler(payload):
             "training-core", api, lease.reference, purpose, actor, **value,
         )
 
+    def native_stop_action(event, name, value):
+        from .repositories import WorkspaceLifecycleRepository
+        from .services.lifecycle import WorkspaceLifecycleService
+        from .services.stop_intent import WorkspaceStopIntentService
+        from .services.runtime_self_stop import WorkspaceNativeStopService
+        from .services.code_access import require_code_access
+
+        data = plugin_service.ctx.data
+        repository = WorkspaceLifecycleRepository(data)
+        # The stop is durable before the ACK. Short dispatch delay gives the authenticated IDE response
+        # a chance to travel back before its container is shut down; the original Worker still owns stop.
+        lifecycle = WorkspaceLifecycleService(repository,
+            lambda item: plugin_service.host_enqueue_task('default', 'training_workspace.operation', item,
+                idempotency_key=f"workspace-operation:{item['operation_id']}", delay_seconds=2))
+        intents = WorkspaceStopIntentService(repository, cache=plugin_service.ctx.cache.namespace('stop_intents'),
+            resolve_lease=runtime_host.resolve_runtime_lease, resolve_usage_lease=runtime_host.resolve_runtime_usage_lease)
+        return WorkspaceNativeStopService(WorkspaceRuntimeEventRepository(data), lifecycle=lifecycle, intents=intents,
+            require_code_access=lambda project, user: require_code_access(plugin_service, project, user)).handle(event, name, value)
+
     return WorkspaceRuntimeEventService(
         WorkspaceRuntimeEventRepository(plugin_service.ctx.data),
         resolve_runtime_lease=runtime_host.resolve_runtime_lease,
@@ -620,6 +639,7 @@ def runtime_event_handler(payload):
         extension_receipt=extension_receipt,
         git_ssh_action=lambda event, context, value: runtime_git_ssh_action(plugin_service, event, context, value),
         storage_accounting=_storage_accounting_service(plugin_service),
+        native_stop_action=native_stop_action,
     ).handle(payload)
 
 

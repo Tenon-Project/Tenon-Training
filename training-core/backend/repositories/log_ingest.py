@@ -14,6 +14,7 @@ from src.plugin_sdk.data import (
 from src.plugin_sdk.errors import PluginConflictError
 
 from ..exceptions import NotFound, IDORError, Conflict
+from ..reliable_log_keys import is_guarded_key, parse_guarded_log_key, reliable_log_prefix
 
 
 _MAX_SEQ_QUERY = "log_max_seq_by_job"
@@ -82,6 +83,12 @@ class LogIngestRepository:
 
     @staticmethod
     def _chunk_key(job_id: str, object_key: str) -> str:
+        if is_guarded_key(object_key):
+            job,handle,source,stream,_digest,offset = parse_guarded_log_key(object_key)
+            if job != job_id:
+                raise IDORError('可靠日志对象任务归属不匹配')
+            identity = object_key.rsplit('/',2)[0] + f'/{offset:020d}.bin'
+            return 'log-chunk:' + hashlib.sha256(f'{job_id}\0{identity}'.encode()).hexdigest()
         parts = object_key.split('/')
         if (len(parts) == 8 and parts[0] == 'jobs' and parts[2] == 'executions'
                 and parts[4] == 'logs' and re.fullmatch(r'[0-9a-f]{64}', parts[6])):
@@ -152,51 +159,60 @@ class LogIngestRepository:
         level: str, metrics: tuple[LogMetricDraft, ...], key: str,
     ) -> LogIngestResult:
         with self.__data.transaction() as transaction:
-            jobs = transaction.repository("TrainingJob")
-            job = self._job(jobs, job_id)
-            chunks = transaction.repository("TrainingJobLogChunk")
-            existing = self._existing(chunks, key)
-            if existing is not None:
-                self._validate_replay(existing, object_key, byte_size, level)
-                replay = self._result(existing, job, job_id=job_id, metrics_created=0)
-                return LogIngestResult(
-                    job_id=job_id, project_id=replay.project_id,
-                    owner_user_id=replay.owner_user_id, chunk_id=replay.chunk_id,
-                    seq=replay.seq, created=False, metrics_created=0,
-                )
-            scalar = chunks.query_named(NamedQueryRequest(
-                name=_MAX_SEQ_QUERY,
-                filters=DataPredicate.all_of(DataFilter("job_id", "eq", job_id)),
-            ))
-            if type(scalar) is not ScalarResultDTO or scalar.name != _MAX_SEQ_QUERY:
-                raise ValueError("TrainingJobLogChunk max seq 响应无效")
-            if scalar.value is None:
-                seq = 0
-            elif type(scalar.value) is int and scalar.value >= 0:
-                seq = scalar.value + 1
-            else:
-                raise ValueError("TrainingJobLogChunk max seq 值无效")
-            chunk = chunks.create(CreateRecord({
-                "job_id": job_id, "project_id": str(job.fields["project_id"]),
-                "seq": seq, "object_key": object_key, "byte_size": byte_size,
-                "lines_count": lines_count, "level": level,
-            }), idempotency_key=key, select=tuple(sorted(_CHUNK_FIELDS)))
-            metrics_repository = transaction.repository("TrainingJobMetric")
-            created_metrics = 0
-            for index, metric in enumerate(metrics):
-                record = metrics_repository.create(CreateRecord({
-                    "job_id": job_id, "project_id": str(job.fields["project_id"]),
-                    "step": metric.step, "name": metric.name, "value": metric.value,
-                }), idempotency_key=f"{key}:metric:{index}", select=("name",))
-                if type(record) is not RecordDTO or set(record.fields) != {"name"}:
-                    raise ValueError("TrainingJobMetric Host 返回字段无效")
-                created_metrics += int(record.created)
-            result = self._result(chunk, job, job_id=job_id, metrics_created=created_metrics)
+            return self.ingest_in_transaction(transaction, job_id=job_id, object_key=object_key,
+                byte_size=byte_size, lines_count=lines_count, level=level, metrics=metrics, key=key)
+
+    def ingest_in_transaction(
+        self, transaction, *, job_id: str, object_key: str, byte_size: int,
+        lines_count: int, level: str, metrics: tuple[LogMetricDraft, ...],
+        key: str | None = None,
+    ) -> LogIngestResult:
+        key = key or self._chunk_key(job_id, object_key)
+        jobs = transaction.repository("TrainingJob")
+        job = self._job(jobs, job_id)
+        chunks = transaction.repository("TrainingJobLogChunk")
+        existing = self._existing(chunks, key)
+        if existing is not None:
+            self._validate_replay(existing, object_key, byte_size, level)
+            replay = self._result(existing, job, job_id=job_id, metrics_created=0)
             return LogIngestResult(
-                job_id=job_id, project_id=result.project_id,
-                owner_user_id=result.owner_user_id, chunk_id=result.chunk_id,
-                seq=result.seq, created=result.created, metrics_created=result.metrics_created,
+                job_id=job_id, project_id=replay.project_id,
+                owner_user_id=replay.owner_user_id, chunk_id=replay.chunk_id,
+                seq=replay.seq, created=False, metrics_created=0,
             )
+        scalar = chunks.query_named(NamedQueryRequest(
+            name=_MAX_SEQ_QUERY,
+            filters=DataPredicate.all_of(DataFilter("job_id", "eq", job_id)),
+        ))
+        if type(scalar) is not ScalarResultDTO or scalar.name != _MAX_SEQ_QUERY:
+            raise ValueError("TrainingJobLogChunk max seq 响应无效")
+        if scalar.value is None:
+            seq = 0
+        elif type(scalar.value) is int and scalar.value >= 0:
+            seq = scalar.value + 1
+        else:
+            raise ValueError("TrainingJobLogChunk max seq 值无效")
+        chunk = chunks.create(CreateRecord({
+            "job_id": job_id, "project_id": str(job.fields["project_id"]),
+            "seq": seq, "object_key": object_key, "byte_size": byte_size,
+            "lines_count": lines_count, "level": level,
+        }), idempotency_key=key, select=tuple(sorted(_CHUNK_FIELDS)))
+        metrics_repository = transaction.repository("TrainingJobMetric")
+        created_metrics = 0
+        for index, metric in enumerate(metrics):
+            record = metrics_repository.create(CreateRecord({
+                "job_id": job_id, "project_id": str(job.fields["project_id"]),
+                "step": metric.step, "name": metric.name, "value": metric.value,
+            }), idempotency_key=f"{key}:metric:{index}", select=("name",))
+            if type(record) is not RecordDTO or set(record.fields) != {"name"}:
+                raise ValueError("TrainingJobMetric Host 返回字段无效")
+            created_metrics += int(record.created)
+        result = self._result(chunk, job, job_id=job_id, metrics_created=created_metrics)
+        return LogIngestResult(
+            job_id=job_id, project_id=result.project_id,
+            owner_user_id=result.owner_user_id, chunk_id=result.chunk_id,
+            seq=result.seq, created=result.created, metrics_created=result.metrics_created,
+        )
 
     @staticmethod
     def _validate_replay(chunk: RecordDTO, object_key: str, byte_size: int, level: str) -> None:
@@ -204,6 +220,42 @@ class LogIngestRepository:
         if (chunk.fields['object_key'] != object_key or chunk.fields['byte_size'] != byte_size
                 or chunk.fields['level'] != level):
             raise Conflict('同一日志偏移的内容不一致')
+
+    def record_framework_metrics(
+        self, job_id: str, exec_handle_id: str, metrics: tuple[LogMetricDraft, ...],
+    ) -> int:
+        """Replay-safe framework observations from one accepted execution's logs."""
+        if not metrics:
+            return 0
+        with self.__data.transaction() as transaction:
+            return self.record_framework_metrics_in_transaction(transaction, job_id, exec_handle_id, metrics)
+
+    def record_framework_metrics_in_transaction(
+        self, transaction, job_id: str, exec_handle_id: str, metrics: tuple[LogMetricDraft, ...],
+    ) -> int:
+        """Atomic projection alongside an exact durable log receipt."""
+        if not metrics:
+            return 0
+        job = self._job(transaction.repository("TrainingJob"), job_id)
+        repository = transaction.repository("TrainingJobMetric")
+        count = 0
+        seen = set()
+        for metric in metrics:
+            identity = (metric.step, metric.name, metric.value)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            digest = hashlib.sha256(
+                f"{job_id}\0{exec_handle_id}\0{metric.step}\0{metric.name}\0{metric.value}".encode()
+            ).hexdigest()
+            record = repository.create(CreateRecord({
+                "job_id": job_id, "project_id": str(job.fields["project_id"]),
+                "step": metric.step, "name": metric.name, "value": metric.value,
+            }), idempotency_key=f"framework-log:{digest}", select=("name",))
+            if type(record) is not RecordDTO or set(record.fields) != {"name"}:
+                raise ValueError("TrainingJobMetric Host 返回字段无效")
+            count += int(record.created)
+        return count
 
     def job_identity(self, job_id: str) -> tuple[str, int]:
         job = self._job(self.__data.repository("TrainingJob"), job_id)
@@ -214,10 +266,16 @@ class LogIngestRepository:
     ) -> tuple[tuple[LogHistoryChunk, ...], int]:
         filters = (DataFilter("job_id", "eq", job_id),
             DataFilter("level", "in", ('stdout', 'stderr')) if level == 'all' else DataFilter("level", "eq", level))
+        predicate = None
         if exec_handle_id:
-            filters += (DataFilter("object_key", "startswith", f"jobs/{job_id}/executions/{exec_handle_id}/logs/{level}/"),)
+            # Formal framework data only; legacy and guarded namespaces are
+            # separately reassembled by the service. Never select prep/collection.
+            predicate = DataPredicate.any_of(
+                DataFilter("object_key", "startswith", f"jobs/{job_id}/executions/{exec_handle_id}/logs/{level}/"),
+                DataFilter("object_key", "startswith", reliable_log_prefix(job_id,exec_handle_id,level)),
+            )
         page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
-            filters=filters,
+            filters=filters, predicate=predicate,
             ordering=(DataSort("seq", "desc"), DataSort("id", "desc")),
             page_size=limit + 1, select=tuple(sorted(_HISTORY_FIELDS)),
         ))

@@ -3,8 +3,7 @@ from datetime import datetime, timezone
 
 from src.plugin_sdk.data import RecordKey
 from src.plugin_sdk.errors import PluginConflictError, PluginPermissionError, PluginValidationError, PluginNotFoundError, PluginUnavailableError
-from src.plugin_sdk.runtime import get_actor_user_id, get_caller_plugin_id, get_invocation_project_ids
-from src.plugin_sdk.service import SecretDelegationAcceptance
+from src.plugin_sdk.runtime import get_actor_user_id, get_caller_plugin_id, get_invocation_delegation_id, get_invocation_project_ids
 from src.util.logger import Log
 
 from .. import _require_plugin
@@ -20,7 +19,6 @@ from .scm_membership import ScmMembershipQuery, _membership_snapshot
 
 TASK_TYPE = 'training_core.managed_snapshot_cleanup'
 _SPEC_FIELDS = {'snapshot_id', 'snapshot_version', 'cleanup'}
-_RECEIPT_FIELDS = {'snapshot_id', 'project_id', 'repository_id', 'expires_at', 'grant_id', 'fingerprint', 'delegation'}
 
 
 def _facts(plugin, snapshot_id: str, snapshot_version: int):
@@ -31,18 +29,6 @@ def _facts(plugin, snapshot_id: str, snapshot_version: int):
         raise Conflict(code='training.code_snapshot_failed')
     canonical_id(remote.external_id)
     return snapshot, remote
-
-
-def _call(plugin, source, *, snapshot_version: int, cleanup: bool):
-    api = 'workspace.code_snapshot.source_cleanup' if cleanup else 'workspace.code_snapshot.source_prepare'
-    payload = {'snapshot_id': source.id, 'snapshot_version': snapshot_version, 'cleanup': cleanup}
-    if cleanup:
-        return plugin.call_plugin_api('training-workspace', api, payload)
-    purpose = f'managed-snapshot:{source.id}'
-    lease = plugin.host_issue_invocation_delegation(caller_plugin_id=plugin.plugin_id, target_plugin_id='training-workspace',
-        api_name=api, final_user_id=source.actor_user_id, project_ids=(source.project_id,), purpose=purpose,
-        expires_at=min(int(source.expires_at.timestamp()), int(time.time()) + 300))
-    return plugin.call_plugin_api_delegated('training-workspace', api, lease.reference, purpose, payload)
 
 
 def _claim_facts(plugin, claim):
@@ -100,27 +86,46 @@ def api_source_spec(payload: object) -> dict[str, object]:
         raise PluginValidationError('training.repository.invalid_fields') from error
 
 
+def native_prepare(payload):
+    from .native_snapshot_keys import prepare
+    try:
+        if get_caller_plugin_id() != 'training-core' or not get_invocation_delegation_id():
+            raise PluginPermissionError('Core snapshot delegation required')
+        if type(payload) is not dict or set(payload) != {'snapshot_id', 'snapshot_version'}:
+            raise PluginValidationError('Snapshot preparation differs')
+        snapshot_id, version = canonical_id(payload['snapshot_id']), positive(payload['snapshot_version'])
+        plugin = _require_plugin()
+        snapshot, remote = _facts(plugin, snapshot_id, version)
+        store = ManagedSnapshotSources(plugin.ctx.data)
+        source = store.get(snapshot_id)
+        if (source is None or source.state not in {'preparing', 'ready'} or source.actor_user_id != snapshot.created_by_id
+                or source.repository_id != remote.external_id or source.project_id != snapshot.project_id
+                or get_actor_user_id(default=None) != source.actor_user_id or get_invocation_project_ids() != (source.project_id,)):
+            raise PluginPermissionError('Core snapshot delegation scope differs')
+        accepted, grant_id, fingerprint = prepare(plugin, source, remote)
+        _facts(plugin, snapshot_id, version)
+        current = store.ready(source, accepted, grant_id=grant_id, fingerprint=fingerprint)
+        return {'snapshot_id': current.id, 'state': current.state}
+    except TrainingCoreError as error:
+        kind = PluginPermissionError if error.http_status in {401, 403} else PluginConflictError if error.http_status == 409 else PluginNotFoundError if error.http_status == 404 else PluginUnavailableError if error.http_status >= 500 else PluginValidationError
+        raise kind(error.code, code=error.code) from error
+
+
 def resolve(plugin, claim) -> CredentialBinding:
     snapshot, remote = _claim_facts(plugin, claim)
     store = ManagedSnapshotSources(plugin.ctx.data)
     source = store.prepare(snapshot, remote, now=datetime.now(timezone.utc))
-    receipt = _call(plugin, source, snapshot_version=claim.version, cleanup=False)
-    if type(receipt) is not dict or set(receipt) != _RECEIPT_FIELDS or (receipt['snapshot_id'], receipt['project_id'], receipt['repository_id'], receipt['expires_at']) != (
-        source.id, source.project_id, source.repository_id, int(source.expires_at.timestamp()),
-    ) or type(receipt['expires_at']) is not int or type(receipt['delegation']) is not str or not receipt['delegation'] or len(receipt['delegation']) > 8192 or type(receipt['fingerprint']) is not str or not receipt['fingerprint'].startswith('SHA256:'):
-        raise ValidationError(code='training.code_snapshot_failed')
-    canonical_id(receipt['grant_id'])
-    accepted = plugin.host_accept_secret_delegation(receipt['delegation'], expected_target_namespace=source.namespace,
-        expected_target_key=source.key, expected_purpose='git-source-archive')
-    if type(accepted) is not SecretDelegationAcceptance or accepted.plugin_id != 'training-core' or accepted.namespace != source.namespace or accepted.key != source.key or accepted.secret_ref != f'plugin-secret://training-core/{source.namespace}/{source.key}' or accepted.revoked is not False or accepted.expires_at != source.expires_at or not accepted.claim_token or not accepted.claim_id or type(accepted.claim_generation) is not int or accepted.claim_generation < 1:
-        raise ValidationError(code='training.code_snapshot_failed')
-    metadata = accepted.metadata
-    if metadata.get('secret_delegation_retain_source') is not True or any(metadata.get(key) != value for key, value in {
-        'secret_delegation_issuer': 'training-workspace', 'secret_delegation_purpose': 'git-source-archive',
-    }.items()):
-        raise ValidationError(code='training.code_snapshot_failed')
+    name = 'training.code_snapshot.native_prepare'
+    purpose = f'managed-snapshot:{source.id}'
+    lease = plugin.host_issue_invocation_delegation(caller_plugin_id=plugin.plugin_id, target_plugin_id=plugin.plugin_id,
+        api_name=name, final_user_id=source.actor_user_id, project_ids=(source.project_id,), purpose=purpose,
+        expires_at=min(int(source.expires_at.timestamp()), int(time.time()) + 300))
+    receipt = plugin.call_plugin_api_delegated(plugin.plugin_id, name, lease.reference, purpose,
+        {'snapshot_id': source.id, 'snapshot_version': claim.version})
+    current = store.get(source.id)
+    if receipt != {'snapshot_id': source.id, 'state': 'ready'} or current is None or current.state != 'ready':
+        raise Conflict(code='training.code_snapshot_failed')
     _claim_facts(plugin, claim)
-    current = store.ready(source, accepted, grant_id=receipt['grant_id'], fingerprint=receipt['fingerprint'])
     return CredentialBinding(current.namespace, current.key, current.claim_token, current.claim_id, current.claim_generation,
         secret_id=current.id, project_id=current.project_id)
 
@@ -150,7 +155,8 @@ def _cleanup_one(plugin, store, source):
             failure = error
     native_done = False
     try:
-        response = _call(plugin, source, snapshot_version=0, cleanup=True)
+        from .native_snapshot_keys import cleanup
+        response = cleanup(plugin, source)
         if type(response) is not dict or set(response) != {'snapshot_id', 'revoked'} or response['snapshot_id'] != source.id or type(response['revoked']) is not bool:
             raise ValueError('snapshot source cleanup receipt is invalid')
         native_done = response['revoked']

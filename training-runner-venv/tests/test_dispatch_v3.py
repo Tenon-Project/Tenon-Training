@@ -35,10 +35,13 @@ class _DefaultExecutorPlugin(_Plugin):
         process_identity: object = 123,
     ) -> None:
         self.fail_mode = fail_mode
+        self.dispatch_handle = f"dispatch-{DISPATCH_ID}"
         self.process_identity = process_identity
         self.dispatch_calls: list[str] = []
+        self.output_open_calls: list[dict[str,object]] = []
         self.artifact_input_calls: list[dict[str, object]] = []
         self._request_actions: dict[str, str] = {}
+        self._request_payloads = {}
         self.published: list[tuple[str, dict[str, object]]] = []
         self.host_open_realtime_stream = None
         self.host_close_realtime_stream = None
@@ -48,6 +51,13 @@ class _DefaultExecutorPlugin(_Plugin):
         self.host_get_per_process_gpu_config = None
 
     def call_plugin_api(self, _plugin_id, callable_name, *_args, **_kwargs):
+        if callable_name == "training.job.get":
+            assert _kwargs["actor_context"] == {"user_id": 0, "service_caller_plugin_id": "training-runner-venv"}
+            return {"id": _kwargs["job_id"], "cancel_requested": False, "runner_exec_handle": self.dispatch_handle, "assigned_node_uuids": ["node-1"]}
+        if callable_name == "training.logs.open_reliable_output":
+            self.output_open_calls.append(dict(_kwargs))
+            return {"opened":True,"job_id":_args[0],"exec_handle_id":_kwargs["exec_handle_id"],
+                    "node_uuid":_kwargs["node_uuid"],"cursor_id":"cursor-1","next_sequence":0}
         if callable_name == "training.secrets.resolve_for_job":
             return {
                 "items": [
@@ -98,6 +108,8 @@ class _DefaultExecutorPlugin(_Plugin):
         _payload,
     ):
         self.dispatch_calls.append(action)
+        if action.endswith(":launch"):
+            assert _payload.get("reliable_output") is True and self.output_open_calls
         if (
             self.fail_mode == "launch_dispatch_rejected"
             and action.endswith(":launch")
@@ -105,6 +117,7 @@ class _DefaultExecutorPlugin(_Plugin):
             raise RuntimeError("launch Port rejected")
         request_id = f"request-{len(self.dispatch_calls)}"
         self._request_actions[request_id] = action
+        self._request_payloads[request_id] = dict(_payload)
         return {"request_id": request_id}
 
     def host_get_node_operation_result(self, _actor, request_id):
@@ -141,6 +154,8 @@ class _DefaultExecutorPlugin(_Plugin):
                 if self.fail_mode == "missing_process_identity"
                 else {"process_id": self.process_identity}
             )
+        elif action.endswith(":cleanup"):
+            result = {"ok": True, "cleaned": True, **{k:v for k,v in self._request_payloads[request_id].items() if k in {"job_id", "attempt_id", "attempt_generation"}}}
         else:
             result = {"ok": True}
         return {"status": "completed", "result": result}
@@ -152,6 +167,9 @@ class _DefaultExecutorPlugin(_Plugin):
         if self.fail_mode == "prestart_event_failure":
             raise RuntimeError("event port unavailable")
         self.published.append((event_name, dict(payload)))
+
+    def publish_event_strict(self, event_name, payload):
+        self.publish_event(event_name, payload)
 
 
 def _payload() -> dict[str, object]:
@@ -309,6 +327,69 @@ def test_v3_hook_default_executor_happy_path_replays_without_second_process(
         "plugin:training-runner-venv:prepare",
         "plugin:training-runner-venv:launch",
     ]
+
+
+def test_old_node_rejects_matching_outputs_before_venv_prepare(in_memory_cache):
+    from backend.hooks import dispatch_runner_v3
+    from backend.services.dispatch_v3 import RunnerLaunchArgumentError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    plugin=_DefaultExecutorPlugin()
+    payload=_default_executor_payload();payload["job_spec"]["repro_bundle"]["artifact_outputs"]=[
+        {"name":"weights","path":".","type":"model","required":True,"mode":"files","pattern_kind":"glob","pattern":"run_*.pt"}]
+    with bind_plugin(plugin),pytest.raises(RunnerLaunchArgumentError,match="升级节点"):
+        dispatch_runner_v3(payload)
+    assert plugin.dispatch_calls==["plugin:training-runner-venv:collect_manifest"]
+    assert plugin.output_open_calls==[]
+
+
+@pytest.mark.parametrize("bad_proof", [False, True])
+def test_cancel_after_prepare_dispatch_never_launches_and_requires_exact_cleanup(in_memory_cache, bad_proof):
+    from backend.hooks import dispatch_runner_v3
+    from src.plugin_sdk.runner_dispatch import RunnerDispatchUncertainError
+    from src.plugin_sdk.runtime import bind_plugin
+
+    class CancelAfterPrepare(_DefaultExecutorPlugin):
+        def call_plugin_api(self, plugin_id, callable_name, *_args, **kwargs):
+            if callable_name == "training.job.get" and self.dispatch_calls:
+                return {"id": "job-1", "cancel_requested": True,
+                        "cancel_attempt_id": f"dispatch-{DISPATCH_ID}",
+                        "cancel_attempt_generation": 7, "cancel_node_uuid": "node-1"}
+            return super().call_plugin_api(plugin_id, callable_name, *_args, **kwargs)
+
+        def host_get_node_operation_result(self, actor, request_id):
+            action = self._request_actions[request_id]
+            if action.endswith(":cancel_prepare") or action.endswith(":cleanup"):
+                payload = self._request_payloads[request_id]
+                proof = {k: payload[k] for k in ("job_id", "attempt_id", "attempt_generation")}
+                if action.endswith(":cancel_prepare"):
+                    proof["stopped"] = True
+                else:
+                    proof["cleaned"] = True
+                    if bad_proof:
+                        proof["attempt_generation"] = 6
+                return {"status": "completed", "result": {
+                    "ok": True, "plugin_id": PLUGIN_ID, "action": action,
+                    "request_id": request_id, "result": {"ok": True, **proof}}}
+            return super().host_get_node_operation_result(actor, request_id)
+
+    plugin = CancelAfterPrepare()
+    with bind_plugin(plugin), pytest.raises(RunnerDispatchUncertainError):
+        dispatch_runner_v3(_default_executor_payload())
+    assert plugin.dispatch_calls == [
+        "plugin:training-runner-venv:prepare",
+        "plugin:training-runner-venv:cancel_prepare",
+        "plugin:training-runner-venv:cleanup",
+    ]
+    receipts = [body for name, body in plugin.published
+                if name == "runner.exec.state_changed" and body.get("cancel_cleanup_ack")]
+    if bad_proof:
+        assert receipts == []
+    else:
+        assert len(receipts) == 1
+        assert receipts[0]["queue_entry_version"] == 7
+        assert receipts[0]["handle_id"] == f"dispatch-{DISPATCH_ID}"
+        assert receipts[0]["node_uuid"] == "node-1"
 
 
 def test_dispatch_fetches_code_delivery_without_artifact_declarations(
@@ -509,14 +590,20 @@ def test_v3_hook_launch_negative_ack_is_compensated_and_retryable(
     with bind_plugin(plugin):
         with pytest.raises(RunnerDispatchCompensatedError):
             dispatch_runner_v3(_default_executor_payload())
+        retry = _default_executor_payload()
+        retry["dispatch_id"] = "c" * 64
+        retry["queue_entry_version"] = 8
+        plugin.dispatch_handle = "dispatch-" + "c" * 64
         with pytest.raises(RunnerDispatchCompensatedError):
-            dispatch_runner_v3(deepcopy(_default_executor_payload()))
+            dispatch_runner_v3(retry)
 
     assert plugin.dispatch_calls == [
         "plugin:training-runner-venv:prepare",
         "plugin:training-runner-venv:launch",
+        "plugin:training-runner-venv:cleanup",
         "plugin:training-runner-venv:prepare",
         "plugin:training-runner-venv:launch",
+        "plugin:training-runner-venv:cleanup",
     ]
 
 
@@ -1514,7 +1601,12 @@ def test_e146_venv_launch_nested_rpc_validation_rejection_is_permanent_not_uncer
             dispatch_runner_v3(_default_executor_payload())
     assert isinstance(exc_info.value, RunnerDispatchValidationError)
     assert "entrypoint must be a safe relative path" in str(exc_info.value)
-    assert in_memory_cache.store == {}
+    # The progress-stream close tombstones are intentionally kept to fence late
+    # node callbacks. No dispatch claim, raw prep/exec state or secret may remain.
+    for namespace, keys in in_memory_cache.store:
+        assert namespace == "prep_state"
+        assert dict(keys)["handle_id"].startswith("log-dispatch-")
+    assert "plaintext-secret" not in repr(in_memory_cache.store)
 
 
 def test_e146_venv_launch_transport_failure_remains_sticky_uncertain(

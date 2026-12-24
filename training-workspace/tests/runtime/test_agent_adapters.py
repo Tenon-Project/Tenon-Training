@@ -949,3 +949,20 @@ def test_subprocess_runner_rejects_non_absolute_or_shell_argv():
         runner.validate(("docker", "ps"))
     with pytest.raises(RuntimeCommandError, match="shell"):
         runner.validate(("/bin/sh", "-c", "id"))
+
+
+@pytest.mark.asyncio
+async def test_subprocess_runner_bounded_stdin_and_output():
+    import asyncio
+    import sys
+    from workspace_runtime_agent.adapters import RuntimeCommandError, SubprocessCommandRunner
+    runner = SubprocessCommandRunner()
+    payload = b"x" * 9000
+    command = (sys.executable, "-c", "import sys; print(len(sys.stdin.buffer.read()))")
+    result = await runner.run(command, timeout=3, input_bytes=payload)
+    assert result.returncode == 0 and result.stdout.strip() == "9000"
+    assert (await runner.run(command, timeout=3)).stdout.strip() == "0"
+    with pytest.raises(RuntimeCommandError, match="input exceeded"):
+        await runner.run(command, timeout=3, input_bytes=b"x" * (64 * 1024 + 1))
+    with pytest.raises(asyncio.TimeoutError):
+        await runner.run((sys.executable,"-c","import time; time.sleep(10)"), timeout=0.1, input_bytes=payload)

@@ -8,11 +8,12 @@ const props = defineProps<{
   jobId: string; name: string; state: string; archived: boolean
   submittedAt: string; duration: string
   canStop: boolean; canRetry: boolean; canClone: boolean; canArchive: boolean
+  canDelete?: boolean; deleteBlockReason?: string; deleting?: boolean
   stopping: boolean; retrying: boolean; archiving: boolean; cloning?: boolean
 }>()
-const emit = defineEmits<{ back: []; stop: []; retry: []; clone: []; archive: [] }>()
+const emit = defineEmits<{ back: []; stop: []; retry: []; clone: []; archive: []; delete: [] }>()
 const { t } = useTrainingI18n()
-const busy = computed(() => props.stopping || props.retrying || props.archiving || props.cloning)
+const busy = computed(() => props.stopping || props.retrying || props.archiving || props.cloning || props.deleting)
 </script>
 
 <template>
@@ -40,7 +41,7 @@ const busy = computed(() => props.stopping || props.retrying || props.archiving 
         </div>
       </div>
     </div>
-    <div v-if="canStop || canRetry || canClone || canArchive" class="sm-page-header__primary sm-row-actions job-detail-header__primary">
+    <div v-if="canStop || canRetry || canClone || canArchive || canDelete || deleteBlockReason" class="sm-page-header__primary sm-row-actions job-detail-header__primary">
       <v-btn
         v-if="canStop"
         class="job-detail-header__action-btn"
@@ -66,7 +67,7 @@ const busy = computed(() => props.stopping || props.retrying || props.archiving 
         :disabled="busy"
         @click="!busy && canRetry && emit('retry')"
       >{{ t('training_core.jobDetail.actions.retry') }}</v-btn>
-      <v-menu v-if="canClone || canArchive" location="bottom end">
+      <v-menu v-if="canClone || canArchive || canDelete || deleteBlockReason" location="bottom end">
         <template #activator="{ props: menuProps }">
           <v-btn
             v-bind="menuProps"
@@ -84,6 +85,10 @@ const busy = computed(() => props.stopping || props.retrying || props.archiving 
         <v-list density="compact" role="menu">
           <v-list-item v-if="canClone" role="menuitem" prepend-icon="mdi-content-copy" :disabled="busy" :title="t('training_core.jobDetail.actions.clone')" @click="!busy && canClone && emit('clone')" />
           <v-list-item v-if="canArchive" role="menuitem" prepend-icon="mdi-archive-outline" :disabled="busy" :title="t('training_core.jobDetail.actions.archive')" @click="!busy && canArchive && emit('archive')" />
+          <v-divider v-if="(canClone || canArchive) && (canDelete || deleteBlockReason)" />
+          <v-list-item v-if="canDelete || deleteBlockReason" role="menuitem" prepend-icon="mdi-delete-outline"
+            :disabled="busy || !canDelete" :aria-disabled="busy || !canDelete" :title="t('training_core.jobDelete.action', '永久删除任务')" :subtitle="deleteBlockReason || undefined"
+            :class="canDelete ? 'text-error' : undefined" @click="!busy && canDelete && emit('delete')" />
         </v-list>
       </v-menu>
     </div>

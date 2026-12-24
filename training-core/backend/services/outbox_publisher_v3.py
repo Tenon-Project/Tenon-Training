@@ -19,7 +19,11 @@ from .webhook_audit_event import WEBHOOK_AUDIT_EVENTS
 from ..managed_repository_contracts import AUDIT_EVENTS as MANAGED_REPOSITORY_AUDIT_EVENTS
 from ..scheduler.guard_execution import QUEUE_GUARD_AUDIT_EVENTS
 
-AUDIT_FACT_EVENTS = WEBHOOK_AUDIT_EVENTS | MANAGED_REPOSITORY_AUDIT_EVENTS | QUEUE_GUARD_AUDIT_EVENTS
+from .reliable_logs import LOG_FRAME_EVENT
+from ..repositories.reliable_output_retention import GUARDED_PURGE_EVENT
+from ..reliable_log_keys import PLATFORM_LOG_PUSH_EVENT
+
+AUDIT_FACT_EVENTS = WEBHOOK_AUDIT_EVENTS | MANAGED_REPOSITORY_AUDIT_EVENTS | QUEUE_GUARD_AUDIT_EVENTS | {LOG_FRAME_EVENT, GUARDED_PURGE_EVENT, PLATFORM_LOG_PUSH_EVENT}
 
 
 @dataclass(frozen=True, slots=True)

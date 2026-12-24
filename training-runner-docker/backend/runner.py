@@ -49,7 +49,7 @@ class TrainingRunnerDocker(PluginService):
 
     plugin_id = "training-runner-docker"
     plugin_name = "Training Runner — Docker"
-    version = "0.1.0"
+    version = "0.1.1"
     author = "Tenon"
     description = "Docker 容器训练任务启动器。"
 
@@ -112,25 +112,12 @@ class TrainingRunnerDocker(PluginService):
         job: JobSpecForRunner,
         allocation: GpuAllocationForRunner,
     ) -> PrepHandle:
-        from .event_handlers import _build_lifecycle_deps
-        from .services.lifecycle import do_prepare
-
-        deps = _build_lifecycle_deps(self, _current_actor_context())
-        result = do_prepare(job, allocation, deps)
-        return PrepHandle(handle_id=result.handle_id, runner_kind=self.KIND)
+        from .services.lifecycle import DockerDispatchError
+        raise DockerDispatchError("Docker 新任务必须通过正式 V3 派发")
 
     def launch(self, prep_handle: PrepHandle) -> ExecHandle:
-        from .event_handlers import _build_lifecycle_deps
-        from .services.lifecycle import do_launch
-
-        deps = _build_lifecycle_deps(self, _current_actor_context())
-        result = do_launch(prep_handle.handle_id, deps)
-        return ExecHandle(
-            handle_id=result.handle_id,
-            runner_kind=self.KIND,
-            container_ids=(result.container_id,),
-            started_at=result.started_at_ms,
-        )
+        from .services.lifecycle import DockerDispatchError
+        raise DockerDispatchError("Docker 新任务必须通过正式 V3 派发")
 
     def signal(self, exec_handle: ExecHandle, signal: str) -> None:
         from .event_handlers import _build_lifecycle_deps

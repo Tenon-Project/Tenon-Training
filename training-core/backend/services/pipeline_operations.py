@@ -144,7 +144,7 @@ def _validate_definition(
 
 def _artifact_binding_issues(steps: list[dict], edges: list[dict[str, str]]) -> list[dict[str, str]]:
     outputs_by_step = {
-        step['step_key']: {output['name'] for output in step['job_spec_json'].get('outputs', [])}
+        step['step_key']: {output['name']: output.get('mode', 'file') for output in step['job_spec_json'].get('outputs', [])}
         for step in steps
     }
     dependencies = {(edge['from_step_key'], edge['to_step_key']) for edge in edges}
@@ -158,6 +158,8 @@ def _artifact_binding_issues(steps: list[dict], edges: list[dict[str, str]]) -> 
                 code = 'artifact_source_not_dependency'
             elif name not in outputs_by_step[source]:
                 code = 'artifact_output_not_declared'
+            elif outputs_by_step[source][name] == 'files':
+                code = 'artifact_output_multiple'
             else:
                 continue
             issues.append({
@@ -218,6 +220,8 @@ def create_pipeline(
     write_key = f'pipeline-create:{uuid.uuid4()}'
     try:
         with data().transaction() as transaction:
+            from .job_deletion import touch_project_scope
+            touch_project_scope(transaction, project_id=str(project_id))
             repository = repo(transaction)
             pipeline = repository.create('Pipeline', {
                 'project_id': project_id, 'name': name.strip(), 'description': description,
@@ -1295,11 +1299,17 @@ def save_cache_entry(
         system_now() + timedelta(seconds=expires_in_seconds)
         if expires_in_seconds else None
     )
-    entry = repo().create('PipelineCacheEntry', {
-        'pipeline_id': pipeline_id, 'project_id': project_id, 'step_key': step_key,
-        'cache_key': cache_key, 'job_id': job_id, 'artifact_uri': artifact_uri,
-        'cache_value_json': cache_value or {}, 'expires_at': expires_at,
-    }, write_key=key('pipeline-cache', pipeline_id, step_key, cache_key))
+    repository = repo()
+    from .job_deletion import touch_job, touch_cache_references
+    from ..repositories.pipelines import PipelineRepository
+    with repository.data.transaction() as transaction:
+        touch_job(transaction, str(job_id), str(project_id))
+        touch_cache_references(transaction, str(project_id), artifact_uri, cache_value or {})
+        entry = PipelineRepository(transaction).create('PipelineCacheEntry', {
+            'pipeline_id': pipeline_id, 'project_id': project_id, 'step_key': step_key,
+            'cache_key': cache_key, 'job_id': job_id, 'artifact_uri': artifact_uri,
+            'cache_value_json': cache_value or {}, 'expires_at': expires_at,
+        }, write_key=key('pipeline-cache', pipeline_id, step_key, cache_key))
     return {
         'cache_entry_id': entry.id, 'cache_key': cache_key,
         'expires_at': expires_at.isoformat() if expires_at else None,
@@ -1716,7 +1726,7 @@ def _resolve_artifact_inputs(repository, run, definition, values) -> tuple[Resol
         job = jobs.get(source.job_id) if source is not None and source.state == 'completed' and source.job_id else None
         if job is None or str(job.project_id) != str(run.project_id):
             raise ValidationError(f'上游步骤 {binding.from_step_key} 没有可用的任务')
-        artifact_id = next((result['artifact_id'] for result in output_results(job)
+        artifact_id = next((result.get('artifact_id') for result in output_results(job)
                             if result['name'] == binding.output_name and result['status'] == 'ready'), None)
         if not artifact_id:
             raise ValidationError(f'上游产物 {binding.output_name} 不可用')

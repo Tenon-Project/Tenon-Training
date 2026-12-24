@@ -15,8 +15,10 @@ from ..exceptions import (
     WorkspaceCodeAccessPending,
     WorkspaceConflictError,
     WorkspaceProtocolError,
+    WorkspaceRuntimeStartUnavailable,
 )
 from ..repositories import WorkspaceRuntimeOperationRepository
+from ..repositories.lifecycle import _stop_hash, _stop_workspace_identity, _stop_binding_identity
 from ..storage import referenced_usage_matches_backend
 from ..repositories.runtime_start_cleanup import WorkspaceRuntimeStartCleanupRepository, RuntimeStartCancellation
 from .capability import (
@@ -302,7 +304,14 @@ class WorkspaceRuntimeOperationService:
 
     def process(self, payload: object) -> dict[str, object]:
         data = _task(payload)
-        return {"start": self._start, "stop": self._stop, "delete": self._delete}[data["kind"]](data)
+        try:
+            return {"start": self._start, "stop": self._stop, "delete": self._delete}[data["kind"]](data)
+        except WorkspaceRuntimeStartUnavailable as error:
+            if data['kind'] != 'start':
+                raise
+            # Only pre-reservation placement outcomes enter this path. Preserve the ordinary start failure cleanup.
+            return self._lifecycle.fail_operation(operation_id=data['operation_id'], workspace_id=data['workspace_id'],
+                error_code=error.failure['code'], error_message=error.message, error_details=error.failure['details'])
 
     def _facts(self, data: Mapping[str, object]):
         try:
@@ -414,6 +423,8 @@ class WorkspaceRuntimeOperationService:
             available = self._image_rollout.start_candidates(workspace, operation, tuple(pool["architectures"]))
             if available is not None:
                 chosen = self._choose_target({"pool_id": pool["id"], "storage_mode": pool["storage_mode"], **available})
+                if isinstance(chosen, Mapping) and set(chosen) == {'architecture', 'image_digest', 'failure'} and chosen['architecture'] is None and chosen['image_digest'] is None:
+                    raise WorkspaceRuntimeStartUnavailable(chosen['failure'])
                 if (not isinstance(chosen, Mapping) or set(chosen) != {"architecture", "image_digest"}
                         or dict(chosen) not in available["candidates"]):
                     raise WorkspaceConflictError("没有可用架构和足够资源的工作区节点")
@@ -432,9 +443,10 @@ class WorkspaceRuntimeOperationService:
             "spec": spec,
         }
         self._start_cleanup.reserve(operation_id=operation['id'], workspace_id=workspace['id'])
-        prepared = _binding_summary(
-            self._prepare_runtime(dict(request)), workspace_id=workspace["id"], states={"acquiring", "active"}
-        )
+        prepared_raw = self._prepare_runtime({**request, "diagnose": True})
+        if isinstance(prepared_raw, Mapping) and set(prepared_raw) == {'failure'}:
+            raise WorkspaceRuntimeStartUnavailable(prepared_raw['failure'])
+        prepared = _binding_summary(prepared_raw, workspace_id=workspace["id"], states={"acquiring", "active"})
         if operation.get("env_revision_id") and self._resolve_placement is not None:
             actual = self._resolve_placement(workspace["id"])
             if (not isinstance(actual, Mapping) or actual.get("architecture") != operation.get("arch")
@@ -520,7 +532,9 @@ class WorkspaceRuntimeOperationService:
 
     def _stop(self, data: dict[str, object]) -> dict[str, object]:
         workspace, operation = self._facts(data)
-        if operation["state"] == "succeeded":
+        if operation["state"] == "succeeded" or (
+            operation["state"] == "failed" and operation.get("error_code") == "runtime_stop_save_blocked"
+        ):
             return {"workspace": workspace, "operation": operation}
         self._lifecycle.begin_operation(
             operation_id=data["operation_id"], workspace_id=data["workspace_id"],
@@ -529,9 +543,44 @@ class WorkspaceRuntimeOperationService:
         workspace, operation = self._facts(data)
         binding = self._repository.binding(workspace["id"])
         lease = _lease_resolution(self._resolve_lease(workspace['id']), workspace['id'])
+        request = operation.get('request_json')
+        fence = request.get('stop_fence') if isinstance(request, Mapping) else None
+        result = operation.get('result_json')
+        stored = result.get('runtime_stop_binding') if isinstance(result, Mapping) else None
+        authority_hash = request.get('stop_intent_authority_hash') if isinstance(request, Mapping) else None
+        if authority_hash is not None:
+            if lease['active']:
+                authority = _stop_hash([lease['lease_id'], lease['fencing_epoch'], lease['placement_version']])
+            elif isinstance(stored, Mapping):
+                authority = _stop_hash([stored.get('lease_id'), stored.get('fencing_epoch'), stored.get('placement_version')])
+            else:
+                raise WorkspaceConflictError('confirmed stop lease is no longer active')
+            if authority != authority_hash:
+                raise WorkspaceConflictError('confirmed stop lease differs')
+        if fence is not None:
+            if (not isinstance(fence, Mapping) or fence.get('schema') != 1
+                    or operation.get('state') != 'running' or workspace.get('state') != 'stopping'
+                    or workspace.get('desired_state') != 'stopped' or binding is None
+                    or fence.get('workspace') != _stop_workspace_identity(workspace['id'], workspace)):
+                raise WorkspaceConflictError('stop operation lifecycle differs')
+            if binding.get('runtime_state') == 'active':
+                identity = [binding.get('id'), *(binding.get(field) for field in ('workspace_id', 'pool_id',
+                    'placement_id', 'runtime_operation_id', 'runtime_state'))]
+                if (fence.get('binding') != _stop_hash(identity) or fence.get('lease') != _stop_hash([
+                    binding.get('lease_id'), binding.get('placement_version')])):
+                    raise WorkspaceConflictError('stop operation resource binding differs')
+            elif not (binding.get('runtime_state') == 'released' and binding.get('lease_id') is None
+                    and binding.get('runtime_operation_id') is None and stored is not None and not lease['active']
+                    and fence.get('binding_identity') == _stop_binding_identity(binding['id'], binding)):
+                raise WorkspaceConflictError('stop operation resource binding differs')
+            if lease['active'] and fence.get('lease') != _stop_hash([lease['lease_id'], lease['placement_version']]):
+                raise WorkspaceConflictError('stop operation Runtime lease differs')
         if lease['active'] and binding is not None and binding.get('lease_id') is not None and lease['lease_id'] != binding['lease_id']:
             raise WorkspaceConflictError('workspace Runtime lease differs')
-        if binding is None or binding.get('lease_id') is None or binding.get('runtime_state') != 'active' or not lease['active']:
+        # A lost response after a fenced stop is replayed through the original stop command,
+        # never through a new start-cancellation command. Runtime Control returns the old lease receipt.
+        replay_checkpoint = fence is not None and stored is not None and not lease['active']
+        if not replay_checkpoint and (binding is None or binding.get('lease_id') is None or binding.get('runtime_state') != 'active' or not lease['active']):
             target = self._repository.start_target(workspace['id'], binding)
             if target is None:
                 if lease['active'] or workspace.get('last_started_at') is not None:
@@ -559,7 +608,14 @@ class WorkspaceRuntimeOperationService:
                 operation_id=operation['id'], workspace_id=workspace['id'], expected_version=workspace['version'],
                 result={'runtime_absent': True, 'forced_with_unsaved_risk': risk},
             )
-        checkpoint = self._checkpoint_stop_binding(workspace, operation, binding)
+        if replay_checkpoint:
+            checkpoint = _stop_binding(stored, workspace['id'], stored.get('lease_id') if isinstance(stored, Mapping) else '')
+            if fence.get('lease') != _stop_hash([checkpoint['lease_id'], checkpoint['placement_version']]):
+                raise WorkspaceProtocolError('stop checkpoint identity differs')
+        else:
+            checkpoint = self._checkpoint_stop_binding(workspace, operation, binding)
+            if fence is not None and any(checkpoint[field] != lease[field] for field in ('lease_id', 'fencing_epoch', 'placement_version')):
+                raise WorkspaceConflictError('stop Runtime checkpoint differs')
         reason = str((operation.get("request_json") or {}).get("reason") or "user_requested")
         if reason == 'membership_changed':
             reason = 'security_update'
@@ -567,25 +623,43 @@ class WorkspaceRuntimeOperationService:
             if not workspace.get("storage_recovery_mode"):
                 raise WorkspaceConflictError("storage recovery session is unavailable")
             reason = 'user_requested'
+        stop_result = self._stop_runtime({
+            "request_id": operation["id"],
+            "idempotency_key": f"workspace-runtime-stop:{operation['id']}",
+            "workspace_id": workspace["id"],
+            "lease_id": checkpoint["lease_id"],
+            "fencing_epoch": checkpoint["fencing_epoch"],
+            "placement_version": checkpoint["placement_version"],
+            "grace_seconds": 30,
+            "reason": reason,
+        })
+        if isinstance(stop_result, Mapping) and stop_result.get("error_code") == "runtime_stop_save_blocked":
+            if reason not in {"user_requested", "idle_timeout"}:
+                raise WorkspaceProtocolError("resource-enforced stop cannot be cancelled")
+            blocked = _stopped_binding_summary(
+                {k: v for k, v in stop_result.items() if k != "error_code"},
+                workspace_id=workspace["id"], states={"running"},
+            )
+            live = _lease_summary(self._resolve_lease(workspace["id"]), workspace["id"])
+            if blocked["forced_with_unsaved_risk"] or any(
+                blocked[field] != checkpoint[field] or live[field] != checkpoint[field]
+                for field in ("lease_id", "fencing_epoch", "placement_version")
+            ):
+                raise WorkspaceProtocolError("save-blocked Runtime identity differs")
+            return self._lifecycle.reject_save_blocked_stop(
+                operation_id=operation["id"], workspace_id=workspace["id"],
+                checkpoint=checkpoint,
+            )
         stopped = _stopped_binding_summary(
-            self._stop_runtime({
-                "request_id": operation["id"],
-                "idempotency_key": f"workspace-runtime-stop:{operation['id']}",
-                "workspace_id": workspace["id"],
-                "lease_id": checkpoint["lease_id"],
-                "fencing_epoch": checkpoint["fencing_epoch"],
-                "placement_version": checkpoint["placement_version"],
-                "grace_seconds": 30,
-                "reason": reason,
-            }),
-            workspace_id=workspace["id"], states={"stopped"},
+            stop_result, workspace_id=workspace["id"], states={"stopped"},
         )
         if any(stopped[field] != checkpoint[field] for field in (
             "lease_id", "fencing_epoch", "placement_version"
         )):
             raise WorkspaceProtocolError("stopped Runtime binding differs")
         self._assert_runtime_absent(workspace['id'])
-        self._capabilities.revoke_workspace(workspace["id"], reason="workspace_stopped")
+        self._capabilities.revoke_workspace(workspace["id"], reason="workspace_stopped",
+            **({'lease_id': checkpoint['lease_id']} if fence is not None else {}))
         workspace, operation = self._facts(data)
         return self._lifecycle.complete_stop(
             operation_id=operation["id"], workspace_id=workspace["id"],
@@ -607,16 +681,29 @@ class WorkspaceRuntimeOperationService:
         workspace, operation = self._facts(data)
         if workspace["state"] != "deleting" or workspace["desired_state"] != "deleted":
             raise WorkspaceConflictError("workspace delete state differs")
+        if "approved_project_delete" in (operation.get("request_json") or {}):
+            from .project_delete import verify_delete_operation
+            verify_delete_operation(workspace, operation)
         if self._delete_volume is None:
             raise WorkspaceProtocolError("workspace volume deletion is unavailable")
         if self._revoke_deploy_key is None or self._delete_secret is None:
             raise WorkspaceProtocolError("workspace deploy key cleanup is unavailable")
         self._assert_runtime_absent(workspace['id'])
+        if int(workspace.get("storage_usage_generation") or 0) > 0:
+            if self._resolve_placement is None:
+                raise WorkspaceProtocolError("measured workspace native placement is unavailable")
+            placement = self._resolve_placement(workspace["id"])
+            if (not isinstance(placement, Mapping) or placement.get("workspace_id") != workspace["id"]
+                    or placement.get("pool_id") is None or placement.get("pool_id") != workspace["runtime_pool_id"]):
+                raise WorkspaceProtocolError("measured workspace native placement differs")
         # 先吊销 Git 凭据、后删卷：吊销是异步的（等待 SCM outbox 排空，
         # 调度粒度数十秒），期间本操作按 retryable 冲突持续退避重试。若先删卷，
         # 每次重试都会重调 volume.delete 并重复消耗其速率预算（10 次/60s），
         # 瞬态的吊销等待会被放大成速率限制死锁；密钥回收本身幂等且不受该预算约束。
         self._delete_deploy_keys(workspace, operation)
+        if "approved_project_delete" in (operation.get("request_json") or {}):
+            from .project_delete import reclaim_recovery_points
+            reclaim_recovery_points(workspace, operation)
         deleted = self._delete_volume({
             "schema_version": 1, "workspace_id": workspace["id"],
             "volume_ref": workspace["volume_ref"],
@@ -798,10 +885,19 @@ class WorkspaceRuntimeOperationService:
             isinstance(value, Mapping) and set(value) == _POOL_FIELDS and value["id"] == workspace["runtime_pool_id"]
         )]
         if len(matches) != 1:
+            if require_available and not matches:
+                raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_missing', 'details': {}})
             raise WorkspaceConflictError("Workspace Runtime Pool is unavailable")
         pool = matches[0]
-        if require_available and (pool["available"] is not True or pool["draining"] is not False):
-            raise WorkspaceConflictError("Workspace Runtime Pool is unavailable")
+        if type(pool['available']) is not bool or type(pool['draining']) is not bool or type(pool['health']) is not str:
+            raise WorkspaceProtocolError('Workspace Runtime Pool availability is invalid')
+        if require_available:
+            if pool['draining'] is True:
+                raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_draining', 'details': {}})
+            if pool['health'] != 'healthy':
+                raise WorkspaceRuntimeStartUnavailable({'code': 'runtime_pool_down', 'details': {}})
+            # "available" is an advisory 1-unit capacity probe, not configuration health. The exact
+            # resource request and atomic prepare are the authority for this workspace.
         return pool
 
     def _runtime_spec(self, workspace, pool: Mapping[str, object], *, operation_id: str) -> dict[str, object]:

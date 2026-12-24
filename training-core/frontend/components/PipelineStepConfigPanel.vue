@@ -336,8 +336,8 @@ const mobileEditing = ref(false)
 
 const jobSpec = computed<PipelineJobSpec>(() => props.modelValue?.job_spec_json as PipelineJobSpec || {})
 const inputOptions = computed(() => (props.inputSources || []).flatMap(step =>
-  ((step.job_spec_json as PipelineJobSpec).outputs || []).filter(output => output.name).map(output => {
-    const binding = { from_step_key: step.step_key, output_name: output.name, path: output.path.includes('*') ? output.path.split('/').pop()! : output.path }
+  ((step.job_spec_json as PipelineJobSpec).outputs || []).filter(output => output.name && output.mode !== 'files').map(output => {
+    const binding = { from_step_key: step.step_key, output_name: output.name, path: output.mode === 'directory' ? `${output.name}.zip` : output.path.includes('*') ? output.path.split('/').pop()! : output.path }
     return { value: inputKey(binding), title: `${step.name} / ${output.name}`, binding }
   }),
 ))

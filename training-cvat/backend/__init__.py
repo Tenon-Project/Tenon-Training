@@ -49,7 +49,7 @@ def notification_worker_handler(payload):
 class TrainingCvat(PluginService):
     plugin_id = 'training-cvat'
     plugin_name = 'Training CVAT Connector'
-    version = '0.1.0'
+    version = '0.1.1'
     author = 'Tenon'
     description = 'CVAT 连接、资源浏览与训练数据集快照导入'
 

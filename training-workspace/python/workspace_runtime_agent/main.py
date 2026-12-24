@@ -27,6 +27,7 @@ from .control import LeaseLostPolicy, RuntimeLeaseWatchdog
 from .enrollment import probe_system, require_security_capabilities
 from .git_mirror import LocalBareRepoMirrorCache
 from .ipc import AgentRuntimeIpcManager, RuntimeIpcUnavailable
+from .renderer_process import peer_process, verify_extension_peer
 from .broker_ipc import AgentBrokerIpcManager, BrokerIpcUnavailable
 from .managed_volume_backend import (
     DockerNamedVolumeManager,
@@ -668,6 +669,41 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         network_prefix=policy.network_name,
         observe_image_cache=True,
     )
+    async def verify_renderer_authority(binding, writer):
+        pid = peer_process(writer, binding.uid)
+        if pid is None:
+            return None
+        record = await asyncio.to_thread(state_store.get, binding.workspace_id)
+        if (
+            record is None or record.state != "running" or record.lease_id != binding.lease_id
+            or record.highest_fencing_epoch != binding.fencing_epoch
+            or record.placement_version != binding.placement_version
+            or not record.container_id
+        ):
+            return None
+        identity = await runtime_adapter.verify_renderer_server(record, pid, binding.uid, binding.gid)
+        current = await asyncio.to_thread(state_store.get, binding.workspace_id)
+        if (
+            current is None or current.state != "running"
+            or current.lease_id != record.lease_id
+            or current.highest_fencing_epoch != record.highest_fencing_epoch
+            or current.placement_version != record.placement_version
+            or current.container_id != record.container_id
+            or current.runtime_id != record.runtime_id
+        ):
+            return None
+        return identity
+
+    async def verify_renderer_extension(binding, writer, server_identity, expected_process):
+        pid = peer_process(writer, binding.uid)
+        if pid is None:
+            return False
+        return await asyncio.to_thread(
+            verify_extension_peer, server_identity=server_identity, peer_pid=pid,
+            expected_process=expected_process,
+        )
+
+    runtime_ipcs.set_server_authority_verifier(verify_renderer_authority, verify_renderer_extension)
     secret_controller = AgentSecretMaterializer(
         root=secret_root,
         resolve=secret_bundles.consume,
@@ -719,6 +755,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         fence_runtime=fence_runtime,
     )
     for record in startup_reconcile.recovered_runtime_records:
+        runtime_ipcs.mark_recovered_epoch(record.workspace_id, record.highest_fencing_epoch)
         observation = await runtime_adapter.inspect_workspace(record.workspace_id)
         if (
             observation is None

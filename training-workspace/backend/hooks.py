@@ -29,6 +29,12 @@ def _validate_runtime_pool_policy_settings(value):
     return validate_runtime_pool_policy_settings(value)
 
 
+@plugin_api("workspace.storage.deletion_receipt", description="核对工作区终态存储回执")
+def _storage_deletion_receipt(value):
+    from .services.terminal_storage import verify_receipt
+    return verify_receipt(value)
+
+
 @plugin_api('workspace.code_repository.capabilities')
 def _project_repository_capabilities(payload):
     from .services.project_repository_bridge import public_call
@@ -57,6 +63,18 @@ def _project_repository_provision(payload):
 def _project_repository_synchronize(payload):
     from .services.project_repository_bridge import public_call
     return public_call('synchronize', payload)
+
+
+@plugin_api("workspace.project_delete.inspect")
+def _project_delete_inspect(payload):
+    from .services.project_delete import inspect_project
+    return inspect_project(payload)
+
+
+@plugin_api("workspace.project_delete.reclaim")
+def _project_delete_reclaim(payload):
+    from .services.project_delete import reclaim_project
+    return reclaim_project(payload)
 
 
 @plugin_api(
@@ -524,12 +542,12 @@ def _frontend_workspace_project_selector():
     name="WorkspaceEnvironmentSettings",
     entry="WorkspaceEnvironmentSettings.vue",
     route="/plugins/training-workspace/environment",
-    # Old guarded deep link is retained; the visible entry is the plugin's
-    # registered System Settings config_entry, never a duplicate sidebar item.
+    # Guarded deep link and the manifest's host settings contribution share
+    # this registered page component; neither creates a duplicate menu item.
     title="工作区环境设置",
     icon="mdi-tune",
     required_permission="plugin.training-workspace.workspace.environment.manage",
-    frontend_dependencies=["vue-router"],
+    frontend_dependencies=["vue-router", "vue-i18n"],
 )
 def _frontend_workspace_environment_settings():
     return None
@@ -580,8 +598,18 @@ def _frontend_workspace_project_summary():
     name="WorkspaceManager",
     entry="WorkspaceManager.vue",
     route="/plugins/training-workspace/sessions",
-    title="编辑会话运行管理",
+    title="工作区管理",
     icon="mdi-monitor-edit",
+    menu_title="工作区管理",
+    menu_title_key="training_workspace.menu.workspaceManagement",
+    menu_icon="mdi-monitor-edit",
+    menu_order=98,
+    menu_section="training",
+    menu_parent="training-core-resources",
+    menu_parent_title="训练资源管理",
+    menu_parent_title_key="navigation.training.resources",
+    menu_parent_icon="mdi-tune-vertical",
+    menu_parent_order=97,
     required_permission="plugin.manage",
     # WorkspaceManager 的子组件使用 useI18n；运行时加载器只注入在入口
     # 元数据中显式声明的宿主模块，须将传递依赖一并声明。

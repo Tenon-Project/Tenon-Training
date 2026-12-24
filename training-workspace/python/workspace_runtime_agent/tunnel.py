@@ -5,10 +5,12 @@ import base64
 import binascii
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime
 
 from workspace_runtime_gateway.tunnel import (
     RuntimeRouteBinding,
@@ -31,12 +33,13 @@ from workspace_runtime_contracts import (
 )
 
 from .control import RuntimeLeaseWatchdog
-from .ipc import RuntimeIpcBinding, RuntimeIpcError, RuntimeIpcUnavailable
+from .ipc import RuntimeEventRejected, RuntimeIpcBinding, RuntimeIpcError, RuntimeIpcUnavailable
 from .runtime import (
     AgentRuntimeSecretBundleStore,
     RuntimeLifecycleResult,
     RuntimePolicyError,
     RuntimeStartupFailureObservation,
+    RuntimeStopSaveBlocked,
 )
 
 
@@ -72,6 +75,53 @@ class AgentRuntimeEventBinding:
     lease_id: str
     fencing_epoch: int
     placement_version: int
+
+
+def _validate_extension_receipt_action(payload: object) -> None:
+    """Accept only the installer's bounded, exact extension receipt envelope."""
+    if (not isinstance(payload, Mapping) or set(payload) != {"name", "input"}
+            or payload["name"] != "extension_receipt"
+            or not isinstance(payload["input"], Mapping)
+            or set(payload["input"]) != {"receipt"}):
+        raise RuntimeIpcError("Workspace extension receipt action is invalid")
+    receipt = payload["input"]["receipt"]
+    if (not isinstance(receipt, Mapping)
+            or set(receipt) != {"schema_version", "state", "manifest_revision", "applied_at", "extensions"}
+            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
+            or receipt["state"] != "applied"
+            or type(receipt["manifest_revision"]) is not int
+            or not 0 <= receipt["manifest_revision"] <= 2**63 - 1
+            or type(receipt["applied_at"]) is not str or not 1 <= len(receipt["applied_at"]) <= 64
+            or not isinstance(receipt["extensions"], list) or len(receipt["extensions"]) > 32):
+        raise RuntimeIpcError("Workspace extension receipt fields are invalid")
+    try:
+        applied_at = datetime.fromisoformat(receipt["applied_at"])
+        if applied_at.utcoffset() is None:
+            raise ValueError("timestamp must be timezone aware")
+    except ValueError as error:
+        raise RuntimeIpcError("Workspace extension receipt timestamp is invalid") from error
+    extension_ids: set[str] = set()
+    installation_ids: set[str] = set()
+    required = {"extension_id", "version", "sha256"}
+    for item in receipt["extensions"]:
+        if (not isinstance(item, Mapping) or set(item) not in (required, required | {"installation_id"})
+                or type(item["extension_id"]) is not str
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}\.[a-z0-9][a-z0-9-]{0,63}", item["extension_id"])
+                or item["extension_id"] in extension_ids
+                or type(item["version"]) is not str or len(item["version"]) > 64
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", item["version"])
+                or type(item["sha256"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])):
+            raise RuntimeIpcError("Workspace extension receipt entry is invalid")
+        extension_ids.add(item["extension_id"])
+        if "installation_id" in item:
+            installation_id = item["installation_id"]
+            try:
+                canonical = str(uuid.UUID(installation_id))
+                if canonical != installation_id or installation_id in installation_ids:
+                    raise ValueError("installation identity differs")
+            except (AttributeError, TypeError, ValueError) as error:
+                raise RuntimeIpcError("Workspace extension receipt installation is invalid") from error
+            installation_ids.add(installation_id)
 
 
 @dataclass(frozen=True)
@@ -683,7 +733,34 @@ class AgentControlMessageRouter:
                 or stop.placement_version != current.placement_version
             ):
                 raise AgentControlMessageError("runtime stop binding differs")
-            result = await self._stop_runtime(stop)
+            try:
+                result = await self._stop_runtime(stop)
+            except RuntimeStopSaveBlocked as error:
+                watched = self._watchdog.get(stop.workspace_id)
+                if (
+                    self._bindings.route(stop.workspace_id) != route
+                    or watched.lease_id != stop.lease_id
+                    or watched.fencing_epoch != stop.fencing_epoch
+                    or watched.placement_version != stop.placement_version
+                    or watched.route_revoked
+                    or watched.runtime_fenced
+                    or stop.reason not in {"user_requested", "idle_timeout"}
+                ):
+                    raise AgentControlMessageError("runtime stop refusal binding differs")
+                return _encode_runtime_result(
+                    operation="stop",
+                    host_id=self._host_id,
+                    host_instance_id=self._host_instance_id,
+                    request_id=stop.request_id,
+                    workspace_id=stop.workspace_id,
+                    lease_id=stop.lease_id,
+                    fencing_epoch=stop.fencing_epoch,
+                    placement_version=stop.placement_version,
+                    runtime_id=error.runtime_id,
+                    container_port=route.container_port,
+                    state="failed",
+                    error_code="runtime_stop_save_blocked",
+                )
             if (
                 not isinstance(result, RuntimeLifecycleResult)
                 or result.workspace_id != stop.workspace_id
@@ -1127,7 +1204,7 @@ class AgentTunnelEndpoint:
     ) -> object:
         if event_type not in {"activity", "action", "volume_usage"}:
             raise RuntimeIpcError("Runtime event type is unsupported")
-        event_binding = self._event_binding(binding, event_type=event_type)
+        event_binding = self._event_binding(binding, event_type=event_type, payload=payload)
         try:
             normalized_nonce = str(uuid.UUID(nonce))
         except (AttributeError, TypeError, ValueError) as error:
@@ -1154,6 +1231,11 @@ class AgentTunnelEndpoint:
             multiplexer = self._multiplexer
         if multiplexer is None or self._active_connections != 1:
             raise RuntimeIpcUnavailable("Runtime control tunnel is unavailable")
+        # An Agent-originated receipt is a live-route action, not the offline
+        # accounting re-delivery exception. A reconnect wait may have crossed a
+        # lease rotation or writer stop; repeat the exact route fence.
+        if isinstance(binding, AgentRuntimeEventBinding) and event_type == "action":
+            event_binding = self._event_binding(binding, event_type=event_type, payload=payload)
         if nonce in self._pending_runtime_events:
             raise RuntimeIpcError("Runtime event nonce is already pending")
         future = asyncio.get_running_loop().create_future()
@@ -1198,6 +1280,7 @@ class AgentTunnelEndpoint:
         binding: RuntimeIpcBinding | AgentRuntimeEventBinding,
         *,
         event_type: str,
+        payload: object = None,
     ) -> AgentRuntimeEventBinding:
         if isinstance(binding, RuntimeIpcBinding):
             route = self._bindings.route(binding.workspace_id)
@@ -1216,9 +1299,23 @@ class AgentTunnelEndpoint:
                 placement_version=route.placement_version,
             )
         elif isinstance(binding, AgentRuntimeEventBinding):
-            if event_type != "volume_usage":
+            if event_type == "volume_usage":
+                # Accounting may retry after route removal; Panel validates
+                # the retained historical lease independently.
+                normalized = binding
+            elif event_type == "action" and isinstance(payload, Mapping) and payload.get("name") == "extension_receipt":
+                _validate_extension_receipt_action(payload)
+                route = self._bindings.route(binding.workspace_id)
+                if (route is None or route.workspace_id != binding.workspace_id
+                        or route.host_id != binding.host_id or route.host_instance_id != binding.host_instance_id
+                        or route.lease_id != binding.lease_id or route.fencing_epoch != binding.fencing_epoch
+                        or route.placement_version != binding.placement_version
+                        or binding.host_id != self._control_router._host_id
+                        or binding.host_instance_id != self._control_router._host_instance_id):
+                    raise RuntimeIpcUnavailable("Runtime event binding is stale")
+                normalized = binding
+            else:
                 raise RuntimeIpcUnavailable("Runtime event binding is stale")
-            normalized = binding
         else:
             raise TypeError("binding must be a Runtime event binding")
         for value in (
@@ -1456,8 +1553,6 @@ class AgentTunnelEndpoint:
                 pending.future.set_result(payload["data"])
         elif not pending.future.done():
             pending.future.set_exception(
-                RuntimeIpcError(
-                    f"Runtime event rejected: {payload['error_code']}"
-                )
+                RuntimeEventRejected(payload['error_code'])
             )
         return True

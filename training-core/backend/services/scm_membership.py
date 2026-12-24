@@ -32,14 +32,16 @@ def _deleted_membership_version(transaction: DataTransaction, project_id: str) -
     return _DELETED_MEMBERSHIP_VERSION
 
 
-def project_scm_policy(project_id: str) -> dict[str, object]:
+def project_scm_policy(project_id: str, *, data=None) -> dict[str, object]:
     """读取同一项目版本下可用于原生仓库准备的完整成员策略。"""
     project_id = _project_id(project_id)
-    with _get_plugin().ctx.data.transaction() as transaction:
+    with (data if data is not None else _get_plugin().ctx.data).transaction() as transaction:
         projects = transaction.repository('Project')
         project = projects.get(key=RecordKey(project_id), select=('name', 'archived', 'owner_user_id', 'membership_version'))
         if project is None:
             raise NotFound(code='training.repository.project_not_found')
+        from .project_deletion_saga import assert_no_pending_intent
+        assert_no_pending_intent(transaction, project_id)
         fields = project.fields
         if fields['archived'] is not False:
             raise Conflict(code='training.repository.project_archived')
@@ -206,6 +208,8 @@ def scm_membership_snapshot(payload: object) -> dict[str, object]:
 def project_code_access(payload: object) -> dict[str, object]:
     """投影实际项目成员的代码写权限与对应版本。"""
     query = ScmMembershipQuery.parse(payload)
+    from .project_deletion_saga import assert_no_pending_intent
+    assert_no_pending_intent(_get_plugin().ctx.data, query.project_id)
     snapshot = _membership_snapshot(query, managed=False)
     return {'project_id': query.project_id, 'user_id': query.user_id,
             'can_edit': snapshot['desired_role'] in {'admin', 'write'}, 'membership_version': snapshot['membership_version']}

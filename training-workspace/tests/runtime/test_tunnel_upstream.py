@@ -1582,3 +1582,64 @@ async def test_gateway_start_failure_result_fails_only_its_pending_request():
         'error_type="none"} 1'
         in rendered
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("runtime_id", "different-runtime"),
+        ("container_port", 3001),
+        ("fencing_epoch", 6),
+        ("placement_version", 4),
+        ("lease_id", "123e4567-e89b-12d3-a456-426614174097"),
+        ("host_instance_id", "123e4567-e89b-12d3-a456-426614174097"),
+    ),
+)
+async def test_gateway_save_blocked_result_rejects_spoofed_binding(field, value):
+    from workspace_runtime_contracts import parse_runtime_stop_command
+    from workspace_runtime_agent.tunnel import _encode_runtime_result
+    from workspace_runtime_gateway.tunnel import RuntimeRouteBinding
+    from workspace_runtime_gateway.upstreams import (
+        GatewayHostTunnelConnection, GatewayTunnelBindingRegistry,
+    )
+
+    command = parse_runtime_stop_command({
+        "request_id": "123e4567-e89b-12d3-a456-426614174030",
+        "idempotency_key": "runtime-stop-save-blocked-0001",
+        "lease_id": LEASE_ID,
+        "workspace_id": WORKSPACE_ID,
+        "placement_version": 3,
+        "fencing_epoch": 7,
+        "grace_seconds": 30,
+        "reason": "user_requested",
+    })
+    connection = object.__new__(GatewayHostTunnelConnection)
+    connection.host_id = HOST_ID
+    connection.host_instance_id = HOST_INSTANCE_ID
+    connection._closed = False
+    connection._pending_controls = {}
+    connection._runtime_ids = {WORKSPACE_ID: "runtime-0007"}
+    connection._bindings = GatewayTunnelBindingRegistry(
+        host_id=HOST_ID, host_instance_id=HOST_INSTANCE_ID,
+    )
+    binding = RuntimeRouteBinding(
+        workspace_id=WORKSPACE_ID, host_id=HOST_ID,
+        host_instance_id=HOST_INSTANCE_ID, lease_id=LEASE_ID,
+        fencing_epoch=7, placement_version=3, container_port=3000,
+        transport="reverse_tunnel",
+    )
+    connection._bindings.register(binding)
+    pending = connection._new_pending("stop", command, binding=binding)
+    payload = json.loads(_encode_runtime_result(
+        operation="stop", host_id=HOST_ID, host_instance_id=HOST_INSTANCE_ID,
+        request_id=command.request_id, workspace_id=WORKSPACE_ID,
+        lease_id=LEASE_ID, fencing_epoch=7, placement_version=3,
+        runtime_id="runtime-0007", container_port=3000,
+        state="failed", error_code="runtime_stop_save_blocked",
+    ))
+    payload[field] = value
+    with pytest.raises(TunnelProtocolError):
+        await connection._handle_control_result(json.dumps(payload).encode())
+    assert not pending.future.done()
+    assert connection._bindings.route_binding(WORKSPACE_ID) == binding

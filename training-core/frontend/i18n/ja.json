@@ -1,5 +1,54 @@
 {
   "training_core": {
+    "jobDelete": {
+      "action": "タスクを完全に削除",
+      "title": "このタスクを完全に削除しますか？",
+      "confirm": "「{name}」と専有ログ・成果物を削除します。この操作は元に戻せません。独立した参照は保持されます。セキュリティ承認が必要です。",
+      "deleted": "タスクを削除しました",
+      "cleanupPending": "タスクを削除しました。専有データをバックグラウンドで消去しています",
+      "preserved": "独立した参照を {count} 件保持しました",
+      "pending": "削除はまだ確認されていません。後でもう一度確認してください。",
+      "failed": "タスクの削除に失敗しました。再試行してください。",
+      "invalidReceipt": "タスク削除の応答が無効です"
+    },
+    "codeSource": {
+      "automaticCodeVersion": "既定ブランチの最新コミット",
+      "gitBranches": "プロジェクトのリポジトリ",
+      "historical": "以前のコードバージョン",
+      "historicalVersion": "以前のバージョン",
+      "branch": "ブランチ",
+      "commit": "コミット",
+      "selectBranch": "ブランチを選択",
+      "selectCommit": "コミットを選択",
+      "loadFailed": "プロジェクトのコードバージョンを取得できません。再試行してください。",
+      "noBranches": "リポジトリにブランチがありません",
+      "noCommits": "このブランチに選択できるコミットがありません",
+      "loadingSelection": "有効なコードバージョンを選択してください",
+      "title": "学習コードのソース",
+      "description": "Git の既定ブランチの現在のコミット、または検証済みの不変スナップショットを選択します。アーカイブのアップロードで Git リポジトリは変更されません。",
+      "select": "コードバージョン",
+      "automatic": "自動 · Git 既定ブランチの現在のコミット",
+      "refresh": "コードスナップショットを更新",
+      "upload": "コードアーカイブをアップロード",
+      "readyCount": "検証済みスナップショット {count} 件",
+      "archive": ".tar.gz、.tgz または .zip ファイル（最大 10 GiB）を選択",
+      "startUpload": "アップロードして検証",
+      "cancel": "待機をキャンセル",
+      "uploadInProgress": "コードをアップロードまたは検証しています。お待ちください。",
+      "failure": "コードアーカイブ操作に失敗しました。再試行してください。",
+      "git": "Git コミット",
+      "archiveSnapshot": "アップロード済みアーカイブ",
+      "ready": "検証済み",
+      "failed": "検証失敗",
+      "verifying": "検証待ち",
+      "cancelled": "待機を中止しました。完了済みスナップショットは保持されます。更新して確認してください。",
+      "invalidArchive": "10 GiB 以下の空でない .tar.gz、.tgz または .zip を選択してください。",
+      "preparing": "アップロード先を準備中…",
+      "uploading": "コードアーカイブをアップロード中…",
+      "checking": "アップロード完了。検証して不変スナップショットを生成中…",
+      "uploaded": "アーカイブを検証しました。学習に使用できます。",
+      "slow": "サーバーで検証中です。後で状態を更新してください。"
+    },
     "artifactDelivery": {
       "requiredFailed": "必須アーティファクトの収集に失敗しました。出力ディレクトリを確認してください。",
       "outputs": "出力アーティファクト",
@@ -12,6 +61,19 @@
       "addOutput": "アーティファクトを追加",
       "addInput": "入力を追加",
       "outputRoot": "パスは SM_OUTPUT_DIR からの相対パスです。ディレクトリ名には * を 1 つだけ使用して一意に一致させることができます（例: run_*/best.pt）。",
+      "mode": "収集方式",
+      "archiveMembers": "{count} ファイル",
+      "modes": {"file":"単一ファイル","files":"複数ファイル","directory":"ディレクトリアーカイブ（ZIP）"},
+      "directoryPath": "相対ディレクトリ（. は出力ルート）",
+      "filter": "パターン",
+      "filterKind": "パターンの種類",
+      "glob": "ワイルドカード",
+      "regex": "正規表現",
+      "optionalRegex": "正規表現フィルター（任意）",
+      "filterHint": "新モードはPOSIXノード専用です。隠しファイルとリンクは除外。正規表現は全体一致、最大128文字。重複グループと複数の無限量指定子は不可。",
+      "archiveLimit": "最大1024ファイル・16階層、元データ1 GiB以下。アーカイブ一時保存はジョブ1 GiB・ノード4 GiB。",
+      "matchLimit": "例: run_*.pt。各ルール最大64ファイル・合計4 GiB、各ファイル1 GiB以下。ジョブ最大128成果物。",
+      "outputMultiple": "複数ファイルの出力 {output} は単一の入力にできません。ディレクトリアーカイブを使用してください。",
       "inputRoot": "パスは SM_INPUT_DIR からの相対パスです。",
       "source": "上流アーティファクト",
       "noInputSources": "先に依存関係を追加し、上流ステップでアーティファクトを公開してください。",
@@ -64,6 +126,53 @@
       "fallback": "不明なユーザー"
     },
     "log": {
+      "preparation": {
+        "prefix": "環境準備",
+        "invalid": "認識できない準備ログ",
+        "stages": {
+          "code": "コードのスナップショットを取得・検証中",
+          "datasets": "データセットを取得・検証中",
+          "inputs": "入力アーティファクトを取得・検証中",
+          "cache_hit": "検証済み Python 環境キャッシュを再利用",
+          "cache_miss": "キャッシュがないため環境を構築中",
+          "archive_download": "環境アーカイブを取得・検証中",
+          "archive_extract": "環境アーカイブを展開中",
+          "venv_create": "Python 仮想環境を作成中",
+          "venv_verify": "Python バージョンを検証中",
+          "requirements": "依存関係一覧を取得・検証中",
+          "wheelhouse_download": "オフライン依存パッケージを取得・検証中",
+          "wheelhouse_extract": "オフライン依存パッケージを展開中",
+          "pip_install": "Python 依存関係のオフラインインストールを開始",
+          "pip_complete": "Python 依存関係のインストール完了",
+          "launch_isolation": "ノードでプロセス隔離を準備中",
+          "node_allocated": "ノードが割り当てられました。実行環境を準備中",
+          "prepare_failed": "環境準備に失敗しました。先行するインストールログを確認してください",
+          "prepare_complete": "環境準備完了",
+          "launch_start": "隔離されたトレーニングプロセスを起動中"
+        },
+        "failures": {
+          "isolation": "ノードのネイティブプロセス隔離に失敗しました",
+          "quota": "ノードのリソースクォータ初期化に失敗しました",
+          "entrypoint": "トレーニングのエントリポイントがないか無効です",
+          "dependency": "起動に必要な依存関係がありません",
+          "account": "ノードの隔離アカウントが利用できません",
+          "generic": "隔離されたトレーニングプロセスの起動に失敗しました"
+        },
+        "projection": {
+          "0": "検証済み依存パッケージを処理中",
+          "1": "依存パッケージをインストール中",
+          "2": "インストール完了",
+          "3": "互換バージョンが見つかりません",
+          "4": "一致する配布パッケージが見つかりません",
+          "5": "インストール時のシステムエラー",
+          "6": "依存関係の解決に失敗しました",
+          "7": "pip がエラーを報告しました",
+          "8": "インストール完了"
+        },
+        "activeSummary": "{stage}：実行中、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行",
+        "finishedSummary": "{stage}：終了（終了コード {exit}）、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行",
+        "timeoutSummary": "{stage}：タイムアウト（終了コード {exit}）、経過 {elapsed} 秒、標準出力 {stdout} バイト、標準エラー {stderr} バイト、非表示 {skipped} 行"
+      },
       "title": "ログ",
       "previewTitle": "ログ（最新 {count} 行）",
       "realtime": "リアルタイム",
@@ -127,6 +236,8 @@
       "pendingApproval": "承認待ち",
       "pendingApprovalUnavailable": "承認サービス利用不可",
       "blockedNoRunner": "実行環境待機中",
+      "scheduling": "スケジュール中",
+      "initializing": "初期化中",
       "allocating": "リソース割り当て中",
       "scheduled": "スケジュール済み",
       "dispatching": "ディスパッチ中",
@@ -451,7 +562,11 @@
     "projectDelete": {
       "title": "トレーニングプロジェクトを削除",
       "subtitle": "削除申請は承認後に適用されます。",
-      "warning": "削除が承認されると、関連する実験、データセット、環境もクリーンアップされます。",
+      "warning": "このプロジェクトと関連資産を完全に削除します。",
+      "warningWorkspace": "停止済みワークスペース（未コミットのファイル、復元ポイントを含む）と専用リポジトリを削除します。",
+      "warningRetained": "外部・共有リソースは保持します。この操作は元に戻せません。",
+      "detailsLabel": "削除範囲の詳細を表示",
+      "warningDetails": "承認後、プロジェクトと所属するタスク、実験、データセット、環境、実行記録、モデル、レポート、ビュー、パイプライン、TensorBoard 記録、および停止済みワークスペースの復元ポイント・永続ファイル・未コミット内容・復元可能な未保存内容が完全に削除されます。共有データは保護されます。専用管理 Gitea リポジトリと全ブランチ、タグ、コミット履歴を完全に削除し、外部および共有リポジトリは保持します。",
       "defaultProjectName": "現在のトレーニングプロジェクト",
       "fields": {
         "project": "プロジェクト"
@@ -461,20 +576,89 @@
       },
       "states": {
         "deleted": "削除済み",
+        "reclaiming": "プロジェクトリソースを回収中",
         "pendingApproval": "承認待ち",
         "approvalUnavailable": "承認サービス利用不可",
         "approved": "承認済み",
         "denied": "却下済み",
+        "failed": "削除できません",
         "expired": "確認期限切れ",
         "submitted": "送信済み",
-        "unknown": "不明なステータス"
+        "unknown": "不明なステータス",
+        "awaitingExecution": "承認済み、実行待ち"
       },
       "result": {
+        "reclaimingDescription": "ワークスペース、ストレージ、専用管理リポジトリを安全に回収しています。完了後、プロジェクトを自動削除します。",
         "pendingTitle": "承認結果ステータス",
         "pendingDescription": "承認ステータスは送信後に更新されます。",
         "title": "承認結果ステータス：{state}",
         "defaultDescription": "削除リクエストを送信しました。承認結果をお待ちください。",
+        "failedDescription": "実行中のジョブ、データセットのインポート、未整理のワークスペースを確認してから再試行してください。",
         "expiredDescription": "確認の有効期限が切れました。削除リクエストを再度送信してください。"
+      },
+      "warningSummary": "承認後、以下のプロジェクトリソースを完全に削除します。この操作は取り消せません。",
+      "preview": {
+        "retry": "再確認",
+        "scope": "削除対象",
+        "remaining": "ほか {count} 件",
+        "empty": "関連リソースなし",
+        "storage": "解放予定のストレージ割当",
+        "logical": "解放可能な使用済み割当の見積り",
+        "reserved": "予約済み",
+        "allocated": "割当済み",
+        "physical": "観測された物理使用量",
+        "retained": "外部・共有リソースは保持します。物理解放量は共有関係と回収結果に依存します。",
+        "blocked": "送信前に以下を解決してください",
+        "expired": "事前確認の期限が切れました。再確認してください。",
+        "failed": "削除対象を確認できません。再試行してください。",
+        "groups": {
+          "jobs": "ジョブ",
+          "experiments": "実験",
+          "datasets": "データセット",
+          "dataset_versions": "データセットバージョン",
+          "environments": "環境プリセット",
+          "environment_versions": "環境バージョン",
+          "runs": "実行履歴",
+          "models": "モデル",
+          "model_versions": "モデルバージョン",
+          "reports": "レポート",
+          "pipelines": "パイプライン",
+          "pipeline_runs": "パイプライン実行",
+          "views": "ビュー",
+          "artifacts": "成果物",
+          "workspaces": "ワークスペース",
+          "recovery_points": "復元ポイント",
+          "repositories": "専用コードリポジトリ",
+          "preserved_repositories": "保持する外部・共有リポジトリ",
+          "tensorboard_sessions": "TensorBoard セッション"
+        },
+        "unknown": "未確認",
+        "unallocated": "未割当の台帳使用量",
+        "uncertain": "解放可否未確認の使用量"
+      },
+      "progress": {
+        "view": "進捗を確認",
+        "awaitingApproval": "承認待ち",
+        "awaitingExecution": "承認済み、実行待ち",
+        "workspaces": "ワークスペースと復元ポイントを回収中",
+        "repositories": "専用コードリポジトリを回収中",
+        "finalizing": "プロジェクト関連データを削除中",
+        "count": "{completed}/{total} 件",
+        "unnamed": "リソース",
+        "steps": {
+          "waiting": "処理待ち",
+          "queued": "キュー済み",
+          "recoveryPoints": "復元ポイント削除中",
+          "volume": "ストレージボリューム回収中",
+          "ledger": "ストレージ割当精算中",
+          "completed": "完了",
+          "reserved": "処理記録確保済み",
+          "checked": "関連確認済み",
+          "archived": "アーカイブ済み",
+          "deleted": "削除済み",
+          "blocked": "処理がブロックされました",
+          "unknown": "未確認"
+        }
       }
     },
     "experimentForm": {
@@ -1024,7 +1208,7 @@
           "unknown": "システムデフォルト"
         },
         "metricsHint": "loss や accuracy などの学習スカラー曲線を確認しますか？",
-        "openMetricsTab": "学習指標を表示"
+        "openMetricsTab": "学習曲線を表示"
       },
       "configuration": {
         "environment": "環境プリセット",
@@ -1032,7 +1216,7 @@
         "networkPassed": "合格",
         "networkFailed": "失敗",
         "networkMeasurement": "{latency} ms · {bandwidth} Mbit/s",
-        "datasets": "データセットバージョン",
+        "datasets": "データセット",
         "secrets": "シークレット参照",
         "entrypoint": "エントリポイント",
         "notConfigured": "未設定",
@@ -1040,8 +1224,24 @@
         "datasetVersionFallback": "データセットバージョン",
         "secretReferenceFallback": "プロジェクト認証情報参照",
         "priority": "優先度",
-        "gpu": "GPU リクエスト",
-        "cpuRequest": "CPU のみ（単一ノード）"
+        "gpu": "GPU",
+        "cpuRequest": "CPU のみ（単一ノード）",
+        "environmentVariables": "環境変数",
+        "encryptedVariable": "機密変数 · 値は非表示",
+        "compute": "CPU / メモリ構成",
+        "assignedResources": "割り当て済みリソース",
+        "minVram": "VRAM ≥ {size} GiB",
+        "cpuCores": "CPU {count} コア",
+        "memory": "メモリ {size} GiB",
+        "automaticCompute": "自動割り当て（指定なし）",
+        "released": "解放済み",
+        "preparingEnvironment": "リソースは割り当て済みです。実行環境の準備を待っています。初回起動ではコードの取得や依存関係のインストールが必要な場合があり、学習はまだ開始されていません。",
+        "environmentPending": "実行環境の準備待ち",
+        "automaticGpu": "自動選択",
+        "unknownGpu": "モデル不明",
+        "computePending": "自動割り当て待ち",
+        "computeUnavailable": "—（タスクの上限が未記録）",
+        "environmentUnavailable": "環境プリセットのバージョンが存在しないかアクセスできません"
       },
       "exit": {
         "success": "0（正常終了）",
@@ -1083,12 +1283,15 @@
         "checkpoints": "チェックポイント",
         "models": "モデル",
         "resources": "リソース",
-        "metrics": "メトリクス"
+        "metrics": "学習曲線"
       },
       "metrics": {
         "openRun": "Run 詳細を表示",
-        "empty": "関連付けられたトレーニングメトリクスはまだありません。Tracking SDK 経由でメトリクスが報告されると、ここに学習曲線が表示されます。",
-        "loadFailed": "トレーニングメトリクスの読み込みに失敗しました。再試行してください。"
+        "empty": "学習曲線はまだありません。収集された学習指標がここに表示されます。",
+        "loadFailed": "学習曲線の読み込みに失敗しました。再試行してください。",
+        "jobCurves": "タスク収集曲線",
+        "sdkCurves": "SDK 報告曲線",
+        "truncated": "最新の収集点を表示しています。以前の記録は現在の結果に含まれません。"
       },
       "timeline": {
         "loadFailed": "診断情報とステージ履歴を読み込めませんでした。再試行してください。",
@@ -1099,9 +1302,9 @@
         "logs": "ログ出力",
         "logsCollected": "収集済み",
         "logsEmpty": "出力はまだありません",
-        "runner": "実行環境",
+        "runner": "実行器の種類",
         "runnerActive": "実行中",
-        "runnerBound": "起動済み",
+        "runnerBound": "実行に関連付け済み",
         "runnerUnbound": "未起動",
         "nodes": "実行ノード",
         "nodeCount": "{count} 台のノード",
@@ -1159,7 +1362,9 @@
           "duration": "所要時間",
           "actor": "トリガー元",
           "error": "備考"
-        }
+        },
+        "runnerVenv": "Venv",
+        "runnerDocker": "Docker"
       },
       "diagnostics": {
         "fallbackTitle": "実行時エラー通知",
@@ -1392,6 +1597,7 @@
       "steps": {
         "queued": "待機中",
         "allocating": "スケジューリング",
+        "initializing": "初期化",
         "dispatching": "ディスパッチ中",
         "running": "実行中",
         "completed": "完了"
@@ -1428,6 +1634,8 @@
       "resourceCharts": {
         "interval": "サンプリング間隔",
         "refresh": "更新",
+        "emptyNotStarted": "学習はまだ開始されていません。実行中のみリソースを記録します。",
+        "allocatedDeviceHint": "割り当て済み GPU のデバイス全体の値のみを表示します。同じデバイス上の他プロセスも数値に影響する場合があります。",
         "emptyRunning": "ジョブは実行中です。最初のリソースサンプルを待機しています。",
         "emptyCpu": "この CPU ジョブのリソースサンプルがありません。ノードに割り当て済みであること、およびサンプルの保持期間内であることを確認してください。",
         "empty": "利用可能なリソースサンプルがありません。管理対象ノードで実行されなかったか、サンプルデータの保持期間が過ぎている可能性があります。",
@@ -1445,6 +1653,7 @@
           "5m": "5 分"
         },
         "precision": {
+          "allocatedDevice": "割り当て済み GPU の全体値",
           "process": "プロセス単位",
           "container": "コンテナ単位",
           "node": "ノード全体",
@@ -1458,12 +1667,14 @@
           "empty": "ノードリソースのサンプルはありません"
         },
         "task": {
+          "memoryAbsolute": "タスクのメモリ使用量",
           "title": "タスクリソース使用量",
           "cpu": "CPU 使用率",
           "memory": "メモリ使用率",
           "empty": "ジョブが実行されるとコンテナまたはプロセス単位のサンプルが表示されます"
         },
         "accelerator": {
+          "memoryAbsolute": "GPU メモリ使用量",
           "title": "アクセラレータ使用量",
           "utilization": "使用率",
           "memory": "VRAM 使用率",
@@ -1494,7 +1705,9 @@
           "disk_quota_conflict": "ノードのディスククォータが競合しています",
           "launch_argument_invalid": "起動引数が無効です",
           "user_cancelled": "ユーザーによりキャンセルされました"
-        }
+        },
+        "expand": "エラーの詳細を表示",
+        "collapse": "エラーの詳細を閉じる"
       }
     },
     "jobSubmit": {
@@ -1563,6 +1776,15 @@
         "unnamedDataset": "無題のデータセット",
         "unnamedVersion": "無題のバージョン {number}",
         "profileArgsReadOnly": "選択したデータ利用テンプレートにより起動引数はロックされています。",
+        "placeholderHelp": "データセットのパス変数：クリックでカーソル位置に挿入するか、{prefix} と入力して補完します。実行時に実際のディレクトリへ置換します。",
+        "insertPlaceholder": "{name} を挿入",
+        "copyPlaceholder": "{name} の変数をコピー",
+        "placeholderInserted": "{name} を挿入しました",
+        "placeholderInsertUnavailable": "エディターの準備ができていません。再試行するか変数をコピーして貼り付けてください。",
+        "placeholderCopied": "{name} の変数をコピーしました",
+        "placeholderCopyFailed": "コピーできません。コマンドに {prefix} と入力して補完してください。",
+        "placeholderMalformed": "データセットのパス変数が不完全または無効です。選択したデータセットのショートカットを使用してください。",
+        "placeholderUnselected": "コマンドが未選択のデータセットバージョンを参照しています。選び直すか変数を削除してください。",
         "consumptionProfile": "データ利用テンプレート（任意）",
         "consumptionProfileHint": "コマンドと引数は選択したテンプレートによって設定されます。以下でプレビューできます。",
         "entrypointPreview": "テンプレートのエントリーポイント",
@@ -1780,6 +2002,8 @@
         "viewAll": "すべて表示",
         "noActivity": "ジョブが実行されると、状態の変化がここに表示されます。",
         "gpuFallback": "GPU",
+        "gpuUnknown": "不明なモデル",
+        "gpuAutomatic": "自動選択",
         "minimumMemory": "≥ {memory} GB",
         "headers": {
           "task": "ジョブ名",
@@ -1787,7 +2011,7 @@
           "entrypoint": "エントリーポイント",
           "envPreset": "環境プリセット",
           "envShort": "環境",
-          "dataset": "データセットバージョン",
+          "dataset": "データセット",
           "datasetShort": "データセット",
           "gpuShort": "GPU",
           "started": "開始時刻",
@@ -3061,6 +3285,7 @@
       "summary": {
         "total": "合計",
         "waiting": "待機中",
+        "schedulingInitializing": "スケジューリング / 初期化",
         "preparing": "準備中",
         "running": "実行中",
         "attention": "要注意"
@@ -5085,6 +5310,80 @@
     },
     "envSaveIncomplete": "環境プリセットは保存されませんでした",
     "codeWorkspace": {
+      "add": {
+        "addFile": "ファイルを追加",
+        "createFile": "新しいファイルを作成",
+        "uploadFiles": "ファイルをアップロード",
+        "goToFile": "ファイルに移動",
+        "fileName": "ファイル名",
+        "namePlaceholder": "ファイル名またはサブパスを入力…",
+        "commit": "変更をコミット",
+        "commitTitle": "変更をコミット",
+        "message": "コミットメッセージ",
+        "description": "詳細説明（任意）",
+        "target": "コミット先",
+        "commitCurrent": "現在のブランチに直接コミット",
+        "commitNew": "新しいブランチを作成してコミット",
+        "newBranch": "新しいブランチ名",
+        "newBranchHint": "確認済みのコミットから新しいブランチを作成します。プルリクエストは作成されません。",
+        "invalidMessage": "コミットタイトルに制御文字を含めることはできません。",
+        "invalidDescription": "説明に無効な文字が含まれています。",
+        "invalidBranch": "現在のブランチと異なる有効なブランチ名を入力してください。",
+        "indent": "インデントの種類",
+        "spaces": "スペース",
+        "tabs": "タブ",
+        "tabSize": "インデント幅",
+        "wrap": "折り返し",
+        "noWrap": "折り返さない",
+        "back": "リポジトリに戻る",
+        "refreshBase": "最新のコミットを確認して基準を更新",
+        "refreshHint": "下書きを保持します。最新ブランチとのパス競合はコミット時にサーバーで確認されます。",
+        "invalidPath": "ファイルパスが無効です。名前を確認してください。",
+        "tooLarge": "ファイルは 1 MiB 以下にしてください。",
+        "uploadHint": "一度の Git コミットで現在のリポジトリにファイルを追加します。",
+        "dropTitle": "ここにファイルをドラッグ",
+        "dropHint": "最大20ファイル、各1 MiB、合計4 MiBまで。",
+        "chooseFiles": "ファイルを選択",
+        "selected": "{count} 個のファイルを選択済み",
+        "removeFile": "{name} を削除",
+        "defaultCreate": "{name} を作成",
+        "defaultUpload": "{count} 個のファイルをアップロード",
+        "invalidFiles": "無効、重複、または競合するファイルパスがあります。選択を確認してください。",
+        "latestUnavailable": "最新ブランチを確認できません。下書きは保持されます。",
+        "saved": "ファイルをリポジトリにコミットしました",
+        "conflict": "ブランチまたはファイルパスが変更されています。下書きは保持されています。最新コミットを確認してください。",
+        "failed": "コミットに失敗しました。下書きは保持されます。"
+      },
+      "tree": {
+        "collapse": "折りたたむ",
+        "expand": "展開",
+        "filter": "展開済みのファイルを絞り込む"
+      },
+      "editor": {
+        "invalidMessage": "コミットメッセージに制御文字を含めることはできません。",
+        "editTab": "編集",
+        "cancelChanges": "変更を取り消す",
+        "autoMessage": "空欄の場合は自動生成",
+        "tooLarge": "変更が 512 KiB を超えているため、コミットできません。",
+        "edit": "ファイルを編集",
+        "commit": "変更をコミット",
+        "message": "コミットメッセージ",
+        "content": "ファイルの内容",
+        "mixed": "元のファイルの改行コードが混在しています。変更は LF に統一されます。",
+        "discard": "変更を破棄しますか？",
+        "discardHint": "コミットしていない変更は失われます。",
+        "invalidReceipt": "コミット結果を確認できませんでした。最新のコミットを確認してください。",
+        "resultUncertain": "コミット結果を確認できません。下書きは保持されています。最新の内容を確認し、再送信しないでください。",
+        "resultStillUncertain": "ブランチの更新がまだありません。しばらくして再確認してください。下書きは保持されています。",
+        "saved": "変更をコミットしました",
+        "conflict": "ブランチが更新されました。下書きは保持されています。最新の内容を確認し、下書きをコピーして編集し直してください。",
+        "failed": "コミットに失敗しました。下書きは保持されています。",
+        "viewLatest": "最新の内容を表示",
+        "latestUnavailable": "最新の内容を取得できません。下書きは保持されています。",
+        "copyDraft": "下書きをコピー",
+        "copied": "下書きをコピーしました",
+        "copyFailed": "コピーできませんでした。エディターの下書きを選択してコピーしてください。"
+      },
       "actions": {
         "edit": "オンライン編集",
         "refresh": "更新",
@@ -5115,6 +5414,7 @@
       "commit": {
         "title": "コミット履歴",
         "empty": "このブランチにはまだコミットがありません",
+        "systemAuthor": "システム",
         "noSubject": "(コミットメッセージなし)",
         "headers": {
           "subject": "コミットメッセージ",

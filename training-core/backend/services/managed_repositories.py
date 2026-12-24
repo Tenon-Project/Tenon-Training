@@ -20,7 +20,6 @@ from .managed_repository_access import authorize
 TASK_TYPE = 'training_core.managed_repository'
 RECONCILE_TASK_TYPE = 'training_core.managed_repository_reconcile'
 BACKFILL_TASK_TYPE = 'training_core.managed_repository_backfill'
-_BRIDGE = 'training-workspace'
 
 # 项目创建后多久才允许补建：给正常的事件投递与首轮开通留出时间。
 BACKFILL_GRACE_MINUTES = 5
@@ -32,9 +31,13 @@ _BACKFILL_CURSOR_TTL_SECONDS = 86400
 
 
 def _call(plugin, actor_user_id: int, project_id: str, api: str, payload: dict[str, object], purpose: str):
-    lease = plugin.host_issue_invocation_delegation(caller_plugin_id=plugin.plugin_id, target_plugin_id=_BRIDGE,
-        api_name=api, final_user_id=actor_user_id, project_ids=(project_id,), purpose=purpose, expires_at=int(time.time()) + 300)
-    return plugin.call_plugin_api_delegated(_BRIDGE, api, lease.reference, purpose, payload)
+    from .managed_native_repository import call
+    if api == 'capabilities':
+        return call(plugin, actor_user_id, project_id, api, payload)
+    name = 'training.code_repository.native_operation'
+    lease = plugin.host_issue_invocation_delegation(caller_plugin_id=plugin.plugin_id, target_plugin_id=plugin.plugin_id,
+        api_name=name, final_user_id=actor_user_id, project_ids=(project_id,), purpose=purpose, expires_at=int(time.time()) + 300)
+    return plugin.call_plugin_api_delegated(plugin.plugin_id, name, lease.reference, purpose, {'operation': api, **payload})
 
 
 def _enqueue(plugin, record: ManagedRepositoryOperation, *, delay: int = 0) -> None:
@@ -50,7 +53,7 @@ def capabilities(actor: ActorContext, *, project_id: str) -> dict[str, object]:
     project_id = canonical_id(project_id)
     authorize(plugin, actor, project_id, manage=False)
     try:
-        result = _call(plugin, actor.user_id, project_id, 'workspace.code_repository.capabilities', {'project_id': project_id}, f'managed-repository-options:{project_id}')
+        result = _call(plugin, actor.user_id, project_id, 'capabilities', {'project_id': project_id}, f'managed-repository-options:{project_id}')
     except (PluginError, LookupError, ValueError):
         return {'project_id': project_id, 'available': False}
     if type(result) is not dict or set(result) != {'project_id', 'available'} or result['project_id'] != project_id or type(result['available']) is not bool:
@@ -112,11 +115,11 @@ def worker(plugin, payload: object) -> dict[str, object]:
     request = {'operation_id': record.id, 'generation': record.generation, 'claim_version': record.version}
     try:
         if record.remote is None:
-            result = _call(plugin, record.execution_user_id, record.project_id, 'workspace.code_repository.provision', request, f'managed-repository:{record.id}')
+            result = _call(plugin, record.execution_user_id, record.project_id, 'provision', request, f'managed-repository:{record.id}')
             remote = ManagedRepositoryRemote.parse(result)
             received = repository.record_remote(record, remote)
             return _requeue(plugin, repository, received)
-        result = _call(plugin, record.execution_user_id, record.project_id, 'workspace.code_repository.synchronize', request, f'managed-repository:{record.id}')
+        result = _call(plugin, record.execution_user_id, record.project_id, 'synchronize', request, f'managed-repository:{record.id}')
         fields = {'operation_id', 'project_id', 'repository_id', 'generation', 'membership_version', 'ready'}
         if type(result) is not dict or set(result) != fields or (result['operation_id'], result['project_id'], result['repository_id'], result['generation']) != (record.id, record.project_id, record.repository_id, record.generation) or type(result['generation']) is not int or type(result['ready']) is not bool:
             raise ValidationError(code='training.repository.invalid_remote')

@@ -114,11 +114,15 @@ def project_secret_service_v3(plugin: object) -> ProjectSecretV3Service:
 def submission_service_v3(
     plugin: object, *, publish,
 ) -> SubmissionV3Service:
+    from .code_delivery import default_training_snapshot, selected_training_snapshot
+
     secrets = project_secret_service_v3(plugin)
     return SubmissionV3Service(plugin.ctx.data, SubmissionDependencies(
         reject_sensitive_env_vars=secrets.reject_sensitive_env_vars,
         validate_secret_refs=secrets.validate_refs,
         validate_secret_bindings=secrets.validate_bindings,
+        default_snapshot=default_training_snapshot,
+        selected_snapshot=selected_training_snapshot,
         publish=publish,
     ))
 
@@ -224,6 +228,19 @@ def _push_wheelhouse_terminal_event(plugin: object, record: OutboxPublishRecord)
 
 def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
     def consume(record: OutboxPublishRecord) -> None:
+        from .reliable_logs import LOG_FRAME_EVENT
+        from ..reliable_log_keys import PLATFORM_LOG_PUSH_EVENT
+        if record.event_type == PLATFORM_LOG_PUSH_EVENT:
+            log_ingest_service_v3(plugin).push_platform_log(str(record.payload['intent_id']))
+            return
+        from ..repositories.reliable_output_retention import GUARDED_PURGE_EVENT, consume_guarded_tombstone
+        if record.event_type == GUARDED_PURGE_EVENT:
+            consume_guarded_tombstone(record, lambda key,digest,size: plugin.ctx.object_storage.tombstone_immutable(
+                key,expected_sha256=digest,expected_size=size))
+            return
+        if record.event_type == LOG_FRAME_EVENT:
+            log_ingest_service_v3(plugin).push_reliable_receipt(str(record.payload['receipt_id']))
+            return
         if record.event_type in QUEUE_GUARD_AUDIT_EVENTS:
             plugin.write_audit(
                 record.payload["actor_user_id"], record.event_type, "TrainingScheduler",
@@ -549,6 +566,10 @@ def archive_job_handler_v3(plugin: object, value: object) -> dict[str, object]:
             read=lambda key: bytes(plugin.host_storage_read(key) or b""),
             delete=lambda key: plugin.host_storage_delete(key),
             retention_days=retention_days,
+            immutable_write=lambda key,data,digest: plugin.ctx.object_storage.write_immutable(
+                key,data,expected_sha256=digest,content_type='application/octet-stream'),
+            immutable_read=lambda key,digest,size: plugin.ctx.object_storage.read_immutable(
+                key,expected_sha256=digest,expected_size=size),
         ),
     )
     return service.archive(payload, now=system_now())
@@ -597,6 +618,7 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
         offset: int,
         content: bytes,
         sequence: int,
+        *, preparation: bool = False,
     ) -> None:
         for destination in (stream, 'all'):
             plugin.host_push_realtime_event(
@@ -608,9 +630,15 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
                     "offset": offset,
                     "seq": sequence,
                     "text": content.decode("utf-8", errors="replace"),
+                    "preparation": preparation,
+                    "preparation_kind": ("installer" if 20_000_000 <= offset < 90_000_000 else "stage") if preparation else None,
                 },
                 seq=sequence,
             )
+
+    def push_preparation_log(job_id: str, owner_user_id: int, stream: str,
+                             offset: int, content: bytes, sequence: int) -> None:
+        push_log(job_id, owner_user_id, stream, offset, content, sequence, preparation=True)
 
     def issue_ticket(job_id: str, owner_user_id: int, actor: object, stream: str) -> dict[str, object]:
         value = ensure_stream(job_id, owner_user_id, stream)
@@ -641,6 +669,12 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
             ),
             enqueue_observability=enqueue_observability,
             push_log=push_log,
+            push_preparation_log=push_preparation_log,
+            immutable_write=lambda key,data,digest: plugin.ctx.object_storage.write_immutable(
+                key,data,expected_sha256=digest,content_type='application/octet-stream'),
+            immutable_read=lambda key,digest,size: plugin.ctx.object_storage.read_immutable(
+                key,expected_sha256=digest,expected_size=size),
+            publish_reliable_event=lambda event_id: outbox_publisher_service_v3(plugin).publish_event(event_id),
             issue_ticket=issue_ticket,
         ),
     )

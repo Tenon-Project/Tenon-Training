@@ -14,7 +14,7 @@ from . import _helpers as H
 
 _BRANCH_QUERY = {'page', 'limit'}
 _COMMIT_QUERY = {'ref', 'page', 'limit'}
-_TREE_QUERY = {'commit', 'path'}
+_TREE_QUERY = {'commit', 'path', 'q', 'page'}
 _FILE_QUERY = {'commit', 'path'}
 # 四个端点都以查询参数 project_id 定界（路由不含项目段）。
 _PROJECT_QUERY = {'project_id'}
@@ -81,6 +81,17 @@ def browse_repository_tree(request: HttpRequest, repository_id: object) -> JsonR
         actor = H.require_actor(request)
         _reject_unknown_query(request, _TREE_QUERY | _PROJECT_QUERY)
         project_id = _query_str(request, 'project_id', max_length=36, required=True)
+        if 'q' in request.GET:
+            if 'path' in request.GET:
+                raise ValidationError('搜索不能指定目录')
+            return H.json_response(service.search_tree(
+                actor, project_id=project_id, repository_id=str(repository_id),
+                commit=_query_str(request, 'commit', max_length=64, required=True),
+                query=_query_str(request, 'q', max_length=128, required=True),
+                page=request.GET.get('page'),
+            ))
+        if 'page' in request.GET:
+            raise ValidationError('目录浏览不支持页码')
         return H.json_response(service.browse_tree(
             actor,
             project_id=project_id,
@@ -105,6 +116,28 @@ def read_repository_file(request: HttpRequest, repository_id: object) -> JsonRes
             commit=_query_str(request, 'commit', max_length=64, required=True),
             path=_query_str(request, 'path', max_length=512, required=True),
         ))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def commit_repository_file(request: HttpRequest, repository_id: object) -> JsonResponse:
+    from ..services.code_file_edit import commit_file
+    try:
+        actor = H.require_actor(request)
+        fields = {'project_id', 'branch', 'path', 'base_commit', 'content', 'message'}
+        payload = H.parse_request_body(request, allowed=fields, required=fields - {'message', 'content'})
+        return H.json_response(commit_file(actor, repository_id=str(repository_id), payload=payload))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def commit_repository_files(request: HttpRequest, repository_id: object) -> JsonResponse:
+    from ..services.code_file_edit import commit_files
+    try:
+        actor = H.require_actor(request)
+        required = {'project_id', 'branch', 'base_commit', 'files', 'message'}
+        payload = H.parse_request_body(request, allowed=required | {'description', 'target_branch'}, required=required - {'base_commit'})
+        return H.json_response(commit_files(actor, repository_id=str(repository_id), payload=payload))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

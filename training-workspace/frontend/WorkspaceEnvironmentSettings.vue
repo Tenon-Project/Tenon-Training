@@ -879,6 +879,7 @@ const props = defineProps<{
   embedded?: boolean;
   pluginId?: string;
   apiBase?: string;
+  registerCanLeave?: (guard: (() => Promise<boolean>) | null) => void;
 }>();
 const embedded = computed(() => props.embedded === true);
 const { apiCall, notify, hasPermission } = useWorkspaceApi();
@@ -1029,6 +1030,16 @@ let disposed = false,
 let refreshController: AbortController | null = null,
   logController: AbortController | null = null;
 let discardDraft = false;
+let leaveResolver: ((allowed: boolean) => void) | null = null;
+function canLeaveSection(): Promise<boolean> {
+  if (!dirty.value) return Promise.resolve(true);
+  if (confirmOpen.value || saving.value) return Promise.resolve(false);
+  pending.value = null;
+  prompt.value = tr("confirmLeave", "放弃尚未保存的环境草稿并离开？");
+  confirmOpen.value = true;
+  return new Promise(resolve => { leaveResolver = resolve; });
+}
+defineExpose({ canLeaveSection });
 watch(
   [form, cpu, memory, disk, idle],
   () => {
@@ -1384,6 +1395,9 @@ function askLegacyImport() {
   confirmOpen.value = true;
 }
 function closeConfirm() {
+  const resolver = leaveResolver;
+  leaveResolver = null;
+  resolver?.(false);
   confirmOpen.value = false;
   pending.value = null;
   discardDraft = false;
@@ -1495,6 +1509,13 @@ async function pollRequest(signal?: AbortSignal) {
   }
 }
 async function submit() {
+  if (leaveResolver) {
+    const resolver = leaveResolver;
+    leaveResolver = null;
+    closeConfirm();
+    resolver(true);
+    return;
+  }
   if (discardDraft) {
     closeConfirm();
     void load();
@@ -1854,7 +1875,7 @@ async function openPreview(p: EnvironmentPreview) {
     previewBusy.value = false;
   }
 }
-onMounted(load);
+onMounted(() => { props.registerCanLeave?.(canLeaveSection); void load(); });
 watch(canManage, (allowed) => {
   if (allowed) void load();
   else {
@@ -1875,6 +1896,9 @@ watch(canManage, (allowed) => {
   }
 });
 onUnmounted(() => {
+  props.registerCanLeave?.(null);
+  leaveResolver?.(false);
+  leaveResolver = null;
   disposed = true;
   closeRevisionState();
   viewEpoch++;

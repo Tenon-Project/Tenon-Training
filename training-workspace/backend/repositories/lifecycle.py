@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from hashlib import sha256
+import json
+import re
 from typing import Mapping
 
 from src.plugin_sdk.data import (
@@ -15,6 +18,9 @@ from src.plugin_sdk.data import (
     UpdateRecord,
 )
 
+from src.plugin_sdk.errors import PluginConflictError
+
+from ..exceptions import WorkspaceStopIntentStale
 from ..state import InvalidStateTransition, transition_operation, transition_workspace
 from .runtime_start_facts import pending_failed_runtime_count, pending_runtime_workspace_ids, release_start_facts, revoke_start_grants
 
@@ -71,6 +77,147 @@ def _query_one(repository, *filters: DataFilter) -> RecordDTO | None:
         page=1,
         page_size=1,
     )))
+
+
+# Only the storage report writes these fields while a workspace is stopping.
+_STOP_TELEMETRY_FIELDS = frozenset({
+    'version', 'updated_at', 'storage_logical_bytes', 'storage_physical_bytes',
+    'storage_inodes', 'storage_usage_generation', 'storage_measured_at',
+    'storage_status', 'storage_over_limit_since',
+})
+
+
+def document_proof_fresh(proof: object, *, now: datetime) -> bool:
+    return (isinstance(proof, Mapping) and set(proof) == {'fingerprint','checked_at_ms'}
+            and type(proof.get('fingerprint')) is str and re.fullmatch(r'[0-9a-f]{64}', proof['fingerprint']) is not None
+            and type(proof.get('checked_at_ms')) is int
+            and int(now.timestamp()*1000) - 15_000 <= proof['checked_at_ms'] <= int(now.timestamp()*1000) + 5_000)
+
+
+def _stop_hash(value: object) -> str:
+    return sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), default=str).encode()).hexdigest()
+
+
+def _stop_workspace_identity(workspace_id: str, fields: Mapping[str, object]) -> str:
+    stable = {key: value for key, value in fields.items() if key not in _STOP_TELEMETRY_FIELDS and key != 'id'}
+    return _stop_hash([workspace_id, stable])
+
+
+def _stop_workspace_digest(workspace: RecordDTO) -> str:
+    return _stop_workspace_identity(str(workspace.key.id), workspace.fields)
+
+
+def _stop_binding_identity(binding_id: str, fields: Mapping[str, object]) -> str:
+    return _stop_hash([binding_id, *(fields.get(field) for field in ('workspace_id', 'pool_id', 'placement_id', 'placement_version'))])
+
+
+def _stop_reservation_digest(reservation: RecordDTO) -> str:
+    resources = {key: value for key, value in reservation.fields.items()
+                 if key not in {'version', 'updated_at', 'state', 'released_at'}}
+    return _stop_hash([str(reservation.key.id), resources])
+
+
+def _stop_fence(transaction, workspace: RecordDTO) -> dict[str, object] | None:
+    workspace_id = str(workspace.key.id)
+    binding = _query_one(transaction.repository('WorkspaceRuntimeBinding'), DataFilter('workspace_id', 'eq', workspace_id))
+    reservation = _query_one(transaction.repository('WorkspaceReservation'), DataFilter('workspace_id', 'eq', workspace_id))
+    if binding is None or reservation is None:
+        return None
+    facts = binding.fields
+    resources = reservation.fields
+    if (facts.get('runtime_state') != 'active' or not facts.get('lease_id')
+            or not facts.get('placement_id') or not facts.get('runtime_operation_id')
+            or type(facts.get('placement_version')) is not int or facts['placement_version'] < 1
+            or facts.get('pool_id') != workspace.fields.get('runtime_pool_id')
+            or resources.get('pool_id') != facts.get('pool_id')
+            or resources.get('operation_id') != facts.get('runtime_operation_id')
+            or resources.get('released_at') is not None):
+        return None
+    # Do not expose opaque resource references in the operation DTO.
+    identity = [str(binding.key.id), *(facts.get(field) for field in (
+        'workspace_id', 'pool_id', 'placement_id', 'runtime_operation_id', 'runtime_state'))]
+    return {'schema': 1, 'workspace': _stop_workspace_digest(workspace),
+            'reservation': _stop_reservation_digest(reservation),
+            'reservation_state': _stop_hash(resources.get('state')),
+            'binding': _stop_hash(identity),
+            'binding_identity': _stop_binding_identity(str(binding.key.id), facts),
+            'lease': _stop_hash([facts['lease_id'], facts['placement_version']])}
+
+
+def _stop_ticket(operation: RecordDTO) -> int:
+    initial = operation.fields.get('expected_workspace_version')
+    if type(initial) is not int or initial < 1:
+        raise ValueError('stop operation version is invalid')
+    return initial + 1
+
+
+def _stop_fence_matches(transaction, workspace: RecordDTO, operation: RecordDTO) -> bool:
+    request = operation.fields.get('request_json')
+    expected = request.get('stop_fence') if isinstance(request, Mapping) else None
+    if not isinstance(expected, dict) or expected.get('schema') != 1:
+        return False
+    if expected == _stop_fence(transaction, workspace):
+        return True
+    if operation.fields.get('state') != 'running' or expected.get('workspace') != _stop_workspace_digest(workspace):
+        return False
+    # A prior worker may have stopped this very lease, then lost its completion response.
+    result = operation.fields.get('result_json')
+    checkpoint = result.get('runtime_stop_binding') if isinstance(result, Mapping) else None
+    if not isinstance(checkpoint, Mapping) or expected.get('lease') != _stop_hash([checkpoint.get('lease_id'), checkpoint.get('placement_version')]):
+        return False
+    workspace_id = str(workspace.key.id)
+    binding = _query_one(transaction.repository('WorkspaceRuntimeBinding'), DataFilter('workspace_id', 'eq', workspace_id))
+    reservation = _query_one(transaction.repository('WorkspaceReservation'), DataFilter('workspace_id', 'eq', workspace_id))
+    return (binding is not None and binding.fields.get('runtime_state') == 'released'
+            and binding.fields.get('lease_id') is None and binding.fields.get('runtime_operation_id') is None
+            and expected.get('binding_identity') == _stop_binding_identity(str(binding.key.id), binding.fields)
+            and reservation is not None and expected.get('reservation') == _stop_reservation_digest(reservation))
+
+
+# Activity timestamps may advance while the confirmation is open. Dirty/status counts, identity,
+# configuration, and all actual lifecycle fields remain part of the confirmation.
+_STOP_INTENT_TELEMETRY_FIELDS = _STOP_TELEMETRY_FIELDS | {'last_activity_at', 'idle_deadline', 'runtime_status_at'}
+
+
+def _stop_intent_snapshot(transaction, workspace: RecordDTO) -> dict[str, object] | None:
+    fields = workspace.fields
+    if (fields.get('state') not in {'running', 'idle'} or fields.get('desired_state') != 'running'
+            or fields.get('deleted_at') is not None):
+        return None
+    wid = str(workspace.key.id)
+    fence = _stop_fence(transaction, workspace)
+    if fence is None:
+        return None
+    binding = _query_one(transaction.repository('WorkspaceRuntimeBinding'), DataFilter('workspace_id', 'eq', wid))
+    if (binding is None or fence['binding_identity'] != _stop_binding_identity(str(binding.key.id), binding.fields)
+            or fence['binding'] != _stop_hash([str(binding.key.id), *(binding.fields.get(field) for field in (
+                'workspace_id', 'pool_id', 'placement_id', 'runtime_operation_id', 'runtime_state'))])
+            or fence['lease'] != _stop_hash([binding.fields.get('lease_id'), binding.fields.get('placement_version')])):
+        return None
+    operations = transaction.repository('WorkspaceOperation')
+    start = operations.get(key=RecordKey(str(binding.fields.get('runtime_operation_id'))))
+    if (start is None or start.fields.get('workspace_id') != wid or start.fields.get('kind') != 'start'
+            or start.fields.get('state') != 'succeeded'):
+        return None
+    lifecycle = (DataFilter('workspace_id', 'eq', wid), DataFilter('kind', 'in', ('create', 'start', 'stop', 'delete')))
+    page = operations.list(DataQuery(filters=lifecycle, ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')), page_size=1))
+    if type(page) is not PageDTO or len(page.records) != 1 or page.total < 1:
+        return None
+    latest = page.records[0]
+    if (latest.fields.get('state') not in {'succeeded', 'failed', 'cancelled'}
+            or WorkspaceLifecycleRepository._has_newer_operation(operations, latest, wid)):
+        return None
+    stable = {key: value for key, value in fields.items() if key not in _STOP_INTENT_TELEMETRY_FIELDS and key != 'id'}
+    fence['workspace'] = _stop_hash([wid, stable])
+    digest = _stop_hash([fence, str(latest.key.id), latest.version, latest.fields.get('kind'), latest.fields.get('state'),
+                         latest.fields.get('expected_workspace_version'), str(start.key.id), start.version])
+    return {'fingerprint': digest, 'resources_fingerprint': _stop_hash({key: value for key, value in fence.items() if key != 'workspace'}),
+            'lease_id': binding.fields['lease_id'], 'placement_version': binding.fields['placement_version'],
+            'workspace_version': _version(workspace, 'workspace'), 'owner_user_id': fields.get('owner_user_id')}
+
+
+class _StopBeginCAS(Exception):
+    pass
 
 
 class WorkspaceLifecycleRepository:
@@ -739,6 +886,19 @@ class WorkspaceLifecycleRepository:
                 )
             return self._result(workspace, operation, dispatch_required=True)
 
+    def read_stop_intent(self, *, workspace_id: str, project_id: str, actor_user_id: int,
+                         allow_project_admin: bool, expected_version: int) -> dict[str, object] | None:
+        with self.__data.transaction() as transaction:
+            repository = transaction.repository('Workspace')
+            workspace = repository.get(key=RecordKey(workspace_id))
+            if (workspace is None or workspace.fields.get('project_id') != project_id
+                    or (workspace.fields.get('owner_user_id') != actor_user_id and not allow_project_admin)
+                    or workspace.version != expected_version):
+                return None
+            snapshot = _stop_intent_snapshot(transaction, workspace)
+            current = repository.get(key=RecordKey(workspace_id))
+            return snapshot if current is not None and current.version == expected_version else None
+
     def request_operation(
         self,
         *,
@@ -762,6 +922,7 @@ class WorkspaceLifecycleRepository:
         storage_recovery: bool = False,
         storage_quota_metric: str = "logical_bytes",
         storage_backend_verified_at: int | None = None,
+        stop_intent: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             if system_reason == 'membership_changed':
@@ -788,6 +949,16 @@ class WorkspaceLifecycleRepository:
                 workspace = workspaces.get(key=RecordKey(workspace_id))
                 if workspace is None:
                     raise ValueError("workspace is unavailable")
+                if stop_intent is not None:
+                    request = replay.fields.get('request_json')
+                    if (kind != 'stop' or system_reason or not isinstance(request, Mapping)
+                            or replay.fields.get('actor_user_id') != actor_user_id
+                            or workspace.fields.get('project_id') != project_id
+                            or (workspace.fields.get('owner_user_id') != actor_user_id and not allow_project_admin)
+                            or request.get('stop_intent_hash') != stop_intent.get('token_hash')
+                            or request.get('stop_intent_version') != expected_version
+                            or request.get('stop_intent_channel', 'manager') != stop_intent.get('channel', 'manager')):
+                        raise WorkspaceStopIntentStale()
                 return self._result(
                     workspace,
                     replay,
@@ -805,8 +976,39 @@ class WorkspaceLifecycleRepository:
                 raise ValueError("workspace owner 无效")
             if owner_user_id != actor_user_id and not allow_project_admin and not system_reason:
                 raise ValueError("workspace owner differs")
-            if _version(workspace, "workspace") != expected_version:
-                raise ValueError("workspace version differs")
+            intent_metadata = {}
+            current_version = _version(workspace, 'workspace')
+            if stop_intent is not None:
+                proof = stop_intent.get('proof')
+                token_hash = stop_intent.get('token_hash')
+                if (kind != 'stop' or system_reason or not isinstance(proof, Mapping) or type(token_hash) is not str
+                        or proof.get('workspace_id') != workspace_id or proof.get('project_id') != project_id
+                        or proof.get('actor_user_id') != actor_user_id or proof.get('owner_user_id') != owner_user_id
+                        or proof.get('workspace_version') != expected_version or current_version < expected_version
+                        or proof.get('channel', 'manager') != stop_intent.get('channel', 'manager')
+                        or stop_intent.get('authority_hash') != proof.get('authority_hash') or not proof.get('authority_hash')):
+                    raise WorkspaceStopIntentStale()
+                initial_document_proof = proof.get('document_proof')
+                current_document_proof = stop_intent.get('current_document_proof')
+                if initial_document_proof is not None or current_document_proof is not None:
+                    if (proof.get('channel') != 'runtime' or not isinstance(initial_document_proof, Mapping)
+                            or not document_proof_fresh(current_document_proof, now=now)
+                            or type(initial_document_proof.get('checked_at_ms')) is not int
+                            or initial_document_proof.get('fingerprint') != current_document_proof['fingerprint']
+                            or current_document_proof['checked_at_ms'] < initial_document_proof['checked_at_ms']
+                            or fields.get('dirty_state') != 'unknown' or fields.get('unsaved_file_count') != 0
+                            or fields.get('git_change_count') != 0):
+                        raise WorkspaceStopIntentStale()
+                current_intent = _stop_intent_snapshot(transaction, workspace)
+                if (current_intent is None or current_intent['fingerprint'] != proof.get('fingerprint')
+                        or current_intent['lease_id'] != proof.get('lease_id')
+                        or current_intent['placement_version'] != proof.get('placement_version')):
+                    raise WorkspaceStopIntentStale()
+                intent_metadata = {'stop_intent_hash': token_hash, 'stop_intent_version': expected_version,
+                                   'stop_intent_authority_hash': proof['authority_hash'], 'stop_intent_channel': proof.get('channel', 'manager')}
+                expected_version = current_version
+            elif current_version != expected_version:
+                raise ValueError('workspace version differs')
 
             if kind == 'stop':
                 starts = operations.list(DataQuery(filters=(DataFilter('workspace_id', 'eq', workspace_id), DataFilter('kind', 'eq', 'start'),
@@ -921,6 +1123,10 @@ class WorkspaceLifecycleRepository:
                 UpdateRecord(changes),
                 expected_version=expected_version,
             )
+            stop_fence = _stop_fence(transaction, workspace) if kind == "stop" else None
+            if stop_intent is not None and (stop_fence is None or current_intent['resources_fingerprint'] !=
+                    _stop_hash({key: value for key, value in stop_fence.items() if key != 'workspace'})):
+                raise WorkspaceStopIntentStale()
             operation = operations.create(CreateRecord({
                 "workspace_id": workspace_id,
                 "actor_user_id": actor_user_id,
@@ -929,6 +1135,8 @@ class WorkspaceLifecycleRepository:
                 "expected_workspace_version": expected_version,
                 "request_json": {
                     "workspace_version": expected_version,
+                    **intent_metadata,
+                    **({"stop_fence": stop_fence} if stop_fence is not None else {}),
                     **({"reason": system_reason} if system_reason else {}),
                     **({"environment_revision": environment_revision, "desired_disk_bytes": desired_disk_bytes,
                         "storage_recovery": storage_recovery} if environment_revision else {}),
@@ -968,6 +1176,18 @@ class WorkspaceLifecycleRepository:
         expected_version: int,
         now: datetime,
     ) -> dict[str, object]:
+        for attempt in range(3):
+            try:
+                return self._begin_operation(operation_id=operation_id, workspace_id=workspace_id,
+                                             expected_version=expected_version, now=now)
+            except _StopBeginCAS as error:
+                if attempt == 2:
+                    raise error.__cause__ from None
+        raise AssertionError('stop begin retry exhausted')
+
+    def _begin_operation(
+        self, *, operation_id: str, workspace_id: str, expected_version: int, now: datetime,
+    ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
             operation = operations.get(key=RecordKey(operation_id))
@@ -978,11 +1198,38 @@ class WorkspaceLifecycleRepository:
             if workspace is None:
                 raise ValueError("workspace is unavailable")
             state = operation.fields.get("state")
-            if state == "running":
-                return self._result(workspace, operation)
-            if state != "pending":
+            if state not in {"pending", "running"}:
                 raise ValueError("operation is terminal")
-            if _version(workspace, "workspace") != expected_version:
+            kind = operation.fields.get('kind')
+            current_version = _version(workspace, 'workspace')
+            if kind == 'stop':
+                if (expected_version != _stop_ticket(operation) or current_version < expected_version
+                        or workspace.fields.get('state') != 'stopping'
+                        or workspace.fields.get('desired_state') != 'stopped'
+                        or workspace.fields.get('deleted_at') is not None
+                        or self._has_newer_operation(operations, operation, workspace_id)):
+                    raise ValueError('stop operation lifecycle differs')
+                request = operation.fields.get('request_json')
+                frozen = isinstance(request, Mapping) and 'stop_fence' in request
+                if state == 'running':
+                    # After claiming the operation the normal runtime checkpoint owns the lease fence.
+                    if frozen and not _stop_fence_matches(transaction, workspace, operation):
+                        raise ValueError('stop operation resource binding differs')
+                    return self._result(workspace, operation)
+                if frozen and not _stop_fence_matches(transaction, workspace, operation):
+                    raise ValueError('stop operation resource binding differs')
+                if not frozen and current_version != expected_version:
+                    raise ValueError('workspace version differs')
+                if frozen:
+                    # Serialize the claim with competing workspace lifecycle/telemetry writes.
+                    try:
+                        workspace = workspaces.update(workspace.key, UpdateRecord({'state': 'stopping'}),
+                                                      expected_version=current_version)
+                    except PluginConflictError as error:
+                        raise _StopBeginCAS() from error
+            elif state == 'running':
+                return self._result(workspace, operation)
+            elif current_version != expected_version:
                 raise ValueError("workspace version differs")
             try:
                 next_operation_state = transition_operation(str(state), "running")
@@ -1000,15 +1247,16 @@ class WorkspaceLifecycleRepository:
             attempts = operation.fields.get("attempts")
             if type(attempts) is not int or attempts < 0:
                 raise ValueError("operation attempts 无效")
-            operation = operations.update(
-                operation.key,
-                UpdateRecord({
-                    "state": next_operation_state,
-                    "attempts": attempts + 1,
-                    "started_at": now,
-                }),
-                expected_version=_version(operation, "operation"),
-            )
+            try:
+                operation = operations.update(
+                    operation.key,
+                    UpdateRecord({"state": next_operation_state, "attempts": attempts + 1, "started_at": now}),
+                    expected_version=_version(operation, "operation"),
+                )
+            except PluginConflictError as error:
+                if kind == 'stop':
+                    raise _StopBeginCAS() from error
+                raise
             return self._result(workspace, operation)
 
     def _release_runtime_facts(
@@ -1135,15 +1383,21 @@ class WorkspaceLifecycleRepository:
             )
 
     def complete_operation(
-        self,
-        *,
-        kind: str,
-        target_state: str,
-        operation_id: str,
-        workspace_id: str,
-        expected_version: int,
-        result: Mapping[str, object],
-        now: datetime,
+        self, *, kind: str, target_state: str, operation_id: str, workspace_id: str,
+        expected_version: int, result: Mapping[str, object], now: datetime,
+    ) -> dict[str, object]:
+        for attempt in range(3):
+            try:
+                return self._complete_operation_once(kind=kind, target_state=target_state, operation_id=operation_id,
+                    workspace_id=workspace_id, expected_version=expected_version, result=result, now=now)
+            except PluginConflictError:
+                if kind != 'stop' or attempt == 2:
+                    raise
+        raise AssertionError('stop completion retry exhausted')
+
+    def _complete_operation_once(
+        self, *, kind: str, target_state: str, operation_id: str, workspace_id: str,
+        expected_version: int, result: Mapping[str, object], now: datetime,
     ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
@@ -1167,7 +1421,17 @@ class WorkspaceLifecycleRepository:
                 raise ValueError('workspace operation was superseded')
             if kind == "start" and operation_state != "running":
                 raise ValueError("operation must begin before completion")
-            if _version(workspace, "workspace") != expected_version:
+            current_version = _version(workspace, 'workspace')
+            request = operation.fields.get('request_json')
+            if kind == 'stop' and isinstance(request, Mapping) and 'stop_fence' in request:
+                if (operation_state != 'running' or workspace.fields.get('state') != 'stopping'
+                        or workspace.fields.get('desired_state') != 'stopped'
+                        or workspace.fields.get('deleted_at') is not None
+                        or expected_version < _stop_ticket(operation) or expected_version > current_version
+                        or not _stop_fence_matches(transaction, workspace, operation)):
+                    raise ValueError('stop completion lifecycle differs')
+                expected_version = current_version
+            elif current_version != expected_version:
                 raise ValueError("workspace version differs")
             try:
                 if operation_state == "pending":
@@ -1233,7 +1497,12 @@ class WorkspaceLifecycleRepository:
                     transaction, workspace_id=workspace_id, now=now, reason="workspace_stopped"
                 )
             elif kind == "delete":
+                from ..services.terminal_storage import enqueue_terminal_zero
+                if dict(result) != {"volume_deleted": True}:
+                    raise ValueError("workspace native volume deletion receipt is invalid")
                 workspace_changes["deleted_at"] = now
+                workspace_changes.update(enqueue_terminal_zero(transaction, workspace=workspace,
+                    operation_id=operation_id, now=now))
                 self._enqueue_storage_release(
                     transaction,
                     workspace=workspace,
@@ -1265,6 +1534,51 @@ class WorkspaceLifecycleRepository:
             )
             return self._result(workspace, operation)
 
+    def reject_save_blocked_stop(
+        self, *, operation_id: str, workspace_id: str,
+        checkpoint: Mapping[str, object], now: datetime,
+    ) -> dict[str, object]:
+        with self.__data.transaction() as transaction:
+            operations = transaction.repository("WorkspaceOperation")
+            workspaces = transaction.repository("Workspace")
+            operation = operations.get(key=RecordKey(operation_id))
+            workspace = workspaces.get(key=RecordKey(workspace_id))
+            if (operation is None or workspace is None
+                    or operation.fields.get("workspace_id") != workspace_id
+                    or operation.fields.get("kind") != "stop"):
+                raise ValueError("save-blocked stop operation is unavailable")
+            if operation.fields.get("state") == "failed" and operation.fields.get("error_code") == "runtime_stop_save_blocked":
+                return self._result(workspace, operation)
+            reason = (operation.fields.get("request_json") or {}).get("reason") or "user_requested"
+            stored = (operation.fields.get("result_json") or {}).get("runtime_stop_binding")
+            if (operation.fields.get("state") != "running"
+                    or reason not in {"user_requested", "idle_timeout"}
+                    or stored != dict(checkpoint)):
+                raise ValueError("save-blocked stop operation binding differs")
+            if not self._has_newer_operation(operations, operation, workspace_id):
+                binding = _query_one(transaction.repository("WorkspaceRuntimeBinding"),
+                                     DataFilter("workspace_id", "eq", workspace_id))
+                if (binding is None or binding.fields.get("runtime_state") != "active"
+                        or binding.fields.get("lease_id") != checkpoint["lease_id"]
+                        or binding.fields.get("placement_version") != checkpoint["placement_version"]
+                        or workspace.fields.get("state") != "stopping"
+                        or workspace.fields.get("desired_state") != "stopped"):
+                    raise ValueError("save-blocked stop workspace binding differs")
+                changes = {"state": transition_workspace("stopping", "running"), "desired_state": "running"}
+                if reason == "idle_timeout":
+                    idle_timeout = workspace.fields.get("idle_timeout_seconds")
+                    if type(idle_timeout) is not int or idle_timeout < 1:
+                        raise ValueError("workspace idle timeout is invalid")
+                    changes.update({"idle_deadline": now + timedelta(seconds=idle_timeout), "stop_notice_sent_at": None})
+                workspace = workspaces.update(workspace.key, UpdateRecord(changes), expected_version=_version(workspace, "workspace"))
+            operation = operations.update(operation.key, UpdateRecord({
+                "state": transition_operation("running", "failed"),
+                "error_code": "runtime_stop_save_blocked",
+                "error_message": "Workspace is still running. Save all documents and retry stopping.",
+                "completed_at": now,
+            }), expected_version=_version(operation, "operation"))
+            return self._result(workspace, operation)
+
     def fail_operation(
         self,
         *,
@@ -1274,6 +1588,7 @@ class WorkspaceLifecycleRepository:
         error_message: str,
         now: datetime,
         storage_reservation_id: object = None,
+        error_details: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         with self.__data.transaction() as transaction:
             operations = transaction.repository("WorkspaceOperation")
@@ -1291,6 +1606,13 @@ class WorkspaceLifecycleRepository:
                 return self._result(workspace, operation)
             current_workspace_version = _version(workspace, "workspace")
             operation_kind = operation.fields.get("kind")
+            failure_result = {}
+            if error_details is not None:
+                if operation_kind != 'start':
+                    raise ValueError('only start operations may persist runtime capacity details')
+                previous_result = operation.fields.get('result_json')
+                failure_result = {'result_json': {**(previous_result if isinstance(previous_result, Mapping) else {}),
+                                                   'start_failure_details': dict(error_details)}}
             desired_state = {
                 "create": "deleted",
                 "start": "running",
@@ -1304,7 +1626,7 @@ class WorkspaceLifecycleRepository:
                 if type(attempts) is not int or attempts < 0:
                     raise ValueError('operation attempts is invalid')
                 operation = operations.update(operation.key, UpdateRecord({
-                    'state': 'failed', 'error_code': error_code, 'error_message': error_message,
+                    'state': 'failed', 'error_code': error_code, 'error_message': error_message, **failure_result,
                     'attempts': attempts + 1, 'started_at': operation.fields.get('started_at') or now, 'completed_at': now,
                 }), expected_version=operation.version)
                 if operation_kind == 'start':
@@ -1351,6 +1673,7 @@ class WorkspaceLifecycleRepository:
                     "state": next_operation_state,
                     "error_code": error_code,
                     "error_message": error_message,
+                    **failure_result,
                     "attempts": attempts + 1,
                     "started_at": operation.fields.get("started_at") or now,
                     "completed_at": now,

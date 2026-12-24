@@ -26,6 +26,9 @@ DEFAULT_PAGE_SIZE = 30
 MAX_PAGE_SIZE = 50
 MAX_PAGE = 10_000
 MAX_PATH_LENGTH = 512
+INDEX_MAX_PAGE = 100
+INDEX_BATCH_PAGES = 4
+INDEX_PAGE_SIZE = 300
 
 _COMMIT_SHA = re.compile(r'^[0-9a-f]{40}(?:[0-9a-f]{24})?$')
 _REF = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/\-]{0,254}$')
@@ -166,9 +169,6 @@ def list_branches(
     external_id = _remote_repository_id(row)
     normalized_page, normalized_limit = page_number(page), page_size(limit)
     plugin = _get_plugin()
-    cached = _cached(plugin, repository_id, f'branches:{normalized_page}:{normalized_limit}')
-    if isinstance(cached, dict):
-        return cached
     result = _call_provider('repository.branches', {
         'actor': {'user_id': get_actor_user_id(default=0)},
         'project_id': project_id,
@@ -177,7 +177,6 @@ def list_branches(
         'limit': normalized_limit,
     })
     response = _parse_branches(result, default_branch=str(row.default_branch or 'main'))
-    _store_cache(plugin, repository_id, f'branches:{normalized_page}:{normalized_limit}', response)
     return response
 
 
@@ -201,9 +200,6 @@ def list_commits(
     normalized_page, normalized_limit = page_number(page), page_size(limit)
     plugin = _get_plugin()
     suffix = f'commits:{selected_ref}:{normalized_page}:{normalized_limit}'
-    cached = _cached(plugin, repository_id, suffix)
-    if isinstance(cached, dict):
-        return cached
     result = _call_provider('repository.commits', {
         'actor': {'user_id': get_actor_user_id(default=0)},
         'project_id': project_id,
@@ -212,8 +208,7 @@ def list_commits(
         'page': normalized_page,
         'limit': normalized_limit,
     })
-    response = _parse_commits(result, selected_ref)
-    _store_cache(plugin, repository_id, suffix, response)
+    response = _parse_commits(result, selected_ref, project_id=project_id, plugin=plugin)
     return response
 
 
@@ -249,6 +244,50 @@ def browse_tree(
     response = _parse_tree(result, sha, normalized_path)
     _store_cache(plugin, repository_id, suffix, response)
     return response
+
+
+def search_tree(actor: ActorContext, *, project_id: str, repository_id: str, commit: object, query: object, page: object = None) -> dict[str, object]:
+    """Search bounded recursive tree pages for the authorized immutable commit."""
+    project_id = _canonical_uuid(project_id, 'project_id')
+    repository_id = _canonical_uuid(repository_id, 'repository_id')
+    delivery._project_or_404(project_id)
+    delivery._require_member(actor, project_id)
+    row = _repository_row(project_id, repository_id)
+    external_id = _remote_repository_id(row)
+    sha = commit_sha(commit)
+    text = str(query or '').strip()
+    if not 1 <= len(text) <= 128 or any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValidationError('搜索词格式非法')
+    start = _positive_int(page, 'page', maximum=INDEX_MAX_PAGE, default=1)
+    plugin = _get_plugin()
+    matches = []
+    seen = set()
+    truncated = False
+    current_page = start
+    for current_page in range(start, min(start + INDEX_BATCH_PAGES, INDEX_MAX_PAGE + 1)):
+        suffix = f'index:{sha}:{current_page}'
+        result = _cached(plugin, repository_id, suffix)
+        if not isinstance(result, dict):
+            result = _call_provider('repository.tree', {
+                'actor': {'user_id': get_actor_user_id(default=0)},
+                'project_id': project_id, 'code_repository_id': external_id,
+                'commit': sha, 'path': '', 'index_page': current_page,
+            })
+        if not isinstance(result, dict) or result.get('commit') != sha or result.get('path') != '' or result.get('page') != current_page or type(result.get('truncated')) is not bool or not isinstance(result.get('entries'), list) or len(result['entries']) > INDEX_PAGE_SIZE:
+            raise UpstreamUnavailable('代码平台返回的搜索索引无效')
+        entries = _parse_tree(result, sha, '')['entries']
+        for entry in entries:
+            if archive_path(entry['path']) != entry['path'] or entry['name'] != entry['path'].rsplit('/', 1)[-1]:
+                raise UpstreamUnavailable('代码平台返回的搜索路径无效')
+            if text.casefold() in entry['path'].casefold() and entry['path'] not in seen:
+                matches.append(entry)
+                seen.add(entry['path'])
+        truncated = result['truncated']
+        _store_cache(plugin, repository_id, suffix, {**result, 'entries': entries})
+        if not truncated:
+            break
+    return {'commit': sha, 'path': '', 'entries': matches, 'query': text, 'page': start,
+            'truncated': truncated, 'next_page': current_page + 1 if truncated and current_page < INDEX_MAX_PAGE else None}
 
 
 def read_file(
@@ -311,25 +350,49 @@ def _parse_branches(result: object, *, default_branch: str) -> dict[str, object]
     }
 
 
-def _parse_commits(result: object, ref: str) -> dict[str, object]:
+def _parse_commits(result: object, ref: str, *, project_id: str | None = None, plugin=None) -> dict[str, object]:
     """校验并归一提交列表响应。"""
     if not isinstance(result, dict) or not isinstance(result.get('list'), list):
         raise UpstreamUnavailable('代码平台返回的提交列表无效')
     commits = []
+    identities: dict[int, dict] = {}
+    if project_id is not None and plugin is not None:
+        from ..repositories.project_access import ProjectAccessRepository
+        from .identity import user_summary_map
+        candidate_ids = {
+            item['author_user_id'] for item in result['list']
+            if isinstance(item, dict) and type(item.get('author_user_id')) is int
+            and 0 < item['author_user_id'] <= 2**31 - 1
+            and item.get('author_name') == f"sm-u-{item['author_user_id']}"
+        }
+        if candidate_ids:
+            access = ProjectAccessRepository(plugin.ctx.data)
+            allowed_ids = [uid for uid in candidate_ids if access.is_member(project_id, user_id=uid)]
+            identities = user_summary_map(allowed_ids)
     for item in result['list']:
         if not isinstance(item, dict):
             raise UpstreamUnavailable('代码平台返回的提交条目无效')
         sha = str(item.get('sha') or '').lower()
         if not _COMMIT_SHA.fullmatch(sha):
             raise UpstreamUnavailable('代码平台返回的提交 SHA 无效')
-        commits.append({
+        raw_author = str(item.get('author_name') or '')[:255]
+        entry = {
             'sha': sha,
             'short_sha': sha[:7],
             'subject': str(item.get('subject') or '')[:1000],
             'message': str(item.get('message') or '')[:4000],
-            'author_name': str(item.get('author_name') or '')[:255],
+            'author_name': raw_author,
             'committed_at': str(item.get('committed_at') or '')[:64],
-        })
+        }
+        uid = item.get('author_user_id')
+        identity = identities.get(uid, {}) if type(uid) is int and raw_author == f'sm-u-{uid}' else {}
+        username = str(identity.get('username') or '').strip()
+        if username:
+            entry.update(author_name=username[:255], author_kind='user',
+                         author_avatar=str(identity.get('avatar') or '')[:500])
+        elif item.get('author_kind') == 'system' and raw_author == 'sm-scm-service':
+            entry['author_kind'] = 'system'
+        commits.append(entry)
     return {
         'list': commits,
         'ref': ref,
@@ -377,19 +440,22 @@ def _parse_file(result: object, commit: str, path: str) -> dict[str, object]:
     if encoding != 'base64':
         raise UpstreamUnavailable('代码平台返回的文件编码不受支持')
     content = str(result.get('content') or '')
-    if not content:
-        raise UpstreamUnavailable('代码平台返回的文件内容为空')
     if not re.fullmatch(r'[A-Za-z0-9+/\r\n]*={0,2}', content):
         raise UpstreamUnavailable('代码平台返回的文件内容不是合法 Base64')
     size = result.get('size_bytes', 0)
     if isinstance(size, bool) or not isinstance(size, int) or size < 0:
         raise UpstreamUnavailable('代码平台返回的文件大小无效')
+    if not content and size != 0:
+        raise UpstreamUnavailable('代码平台返回的文件内容不完整')
     return {
         'commit': commit,
         'path': path,
         'size_bytes': size,
         'encoding': 'base64',
         'content': content,
+        'kind': 'file',
+        'mode': result.get('mode') if result.get('mode') in {'100644', '100755'} else '',
+        'editable': result.get('editable') is True and result.get('mode') in {'100644', '100755'} and size <= 512 * 1024,
     }
 
 

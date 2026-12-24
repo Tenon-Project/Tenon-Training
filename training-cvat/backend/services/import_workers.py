@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 
 from src.plugin_sdk.runtime import get_context, get_plugin
+from src.plugin_sdk.errors import PluginConflictError
 
 from ..dtos import CvatExportFormat
 from ..exceptions import CvatProtocolError, CvatValidationError, TrainingCvatError
@@ -19,6 +20,7 @@ from .templates import ImportedTreeEntry, resolve_template, validate_imported_tr
 _CORE_START = "training.dataset.external_tree_import.start"
 _CORE_FINALIZE = "training.dataset.external_tree_import.finalize"
 _CORE_ABORT = "training.dataset.external_tree_import.abort"
+_CORE_INSPECT = "training.dataset.external_tree_import.inspect"
 _CORE_REGISTER = "training.dataset.consumption.register"
 _TERMINAL = frozenset({"completed", "failed", "cancelled"})
 # 超时以「进度停滞时长」判定：进度推进即续命，停滞过久才判死（CVAT 大项目排队/导出
@@ -66,15 +68,18 @@ def _next_delay(poll_count: int) -> int:
     return schedule[min(max(int(poll_count) - 1, 0), len(schedule) - 1)]
 
 
-def _poll_expired(row: CvatImportRunRecord) -> bool:
+def _poll_stale(row: CvatImportRunRecord) -> bool:
     anchor = row.progress_changed_at or row.created_at
-    if anchor is not None and datetime.now(timezone.utc) - anchor > _STALE_WAIT:
-        return True
-    if row.poll_count >= _MAX_POLL_COUNT:
-        return True
-    if row.created_at is None:
-        return False
-    return datetime.now(timezone.utc) - row.created_at > _MAX_WAIT
+    return anchor is not None and datetime.now(timezone.utc) - anchor > _STALE_WAIT
+
+
+def _poll_hard_expired(row: CvatImportRunRecord) -> bool:
+    return row.poll_count >= _MAX_POLL_COUNT or (row.created_at is not None
+        and datetime.now(timezone.utc) - row.created_at > _MAX_WAIT)
+
+
+def _poll_expired(row: CvatImportRunRecord) -> bool:
+    return _poll_stale(row) or _poll_hard_expired(row)
 
 
 def _status_for(row: CvatImportRunRecord) -> dict[str, object]:
@@ -377,9 +382,14 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
                 return _status_for(current)
             if current.cancel_requested:
                 cancelled = repository.update_import_run(current, {"status": "cancelled", "completed_at": _now_for(current)})
+            elif current.status != "waiting_cvat" or current.external_lease_id:
+                # Another delivery already claimed importing or still owns an
+                # earlier lease. Never issue a second download lease.
+                return _status_for(current)
             else:
                 cancelled = None
-                current = repository.update_import_run(current, {"status": "importing", "progress": max(current.progress, 45)})
+                current = repository.update_import_run(current, {"status": "importing",
+                    "progress": max(current.progress, 45), "progress_changed_at":_now_for(current)})
         if cancelled is not None:
             return _status_for(cancelled)
 
@@ -402,7 +412,14 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
         lease_token = str(started.get("lease") or "")
         if not lease_id or not lease_token:
             raise CvatProtocolError("training-core start 缺少 lease")
-        current = _update_run(row.id, {"external_lease_id": lease_id})
+        with data.transaction() as transaction:
+            repository = CvatDataRepository(transaction)
+            current = _row(row.id, repository=repository)
+            if current.status != "importing" or current.cancel_requested or current.external_lease_id:
+                # No download happened. An unbound issued lease is left to
+                # expiry/GC rather than attaching it to a cancelled/other run.
+                return _status_for(current)
+            current = repository.update_import_run(current, {"external_lease_id": lease_id})
 
         call_import_core(plugin_service, current, 'training.project.get', row.project_id)
         connection = config_for_project(row.project_id, row.connection_id)
@@ -432,7 +449,12 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
                 current = repository.update_import_run(current, {"status": "cancelled", "completed_at": _now_for(current)})
                 abort_after_commit = True
             else:
-                current = repository.update_import_run(current, {"status": "validating", "progress": 80})
+                current = repository.update_import_run(current, {
+                    "status": "validating", "progress": 80,
+                    "data_entry_path": validation.data_entry_path,
+                    "validation_summary_json": dict(validation.summary),
+                    "content_hash": str(imported.content_hash),
+                })
         if abort_after_commit:
             _abort_core(plugin_service, current, lease_id, created_hashes, imported)
             return _status_for(current)
@@ -451,6 +473,12 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
                 or str(finalized.get("branch_id") or "") != row.target_branch_id
                 or dataset_version_id == row.source_version_id):
             raise CvatProtocolError("training-core finalize 未返回更新目标分支的新版本")
+        record_audit_snapshot(
+            import_run_id=row.id,
+            resource_revision=row.cvat_request_id,
+            content_hash=str(imported.content_hash),
+            validation_summary=dict(validation.summary),
+        )
         current = _update_run(row.id, {
             "status": "validating",
             "progress": 90,
@@ -463,13 +491,17 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
             "error_summary": "",
             "created_blob_hashes_json": [],
         })
-        record_audit_snapshot(
-            import_run_id=row.id,
-            resource_revision=row.cvat_request_id,
-            content_hash=str(imported.content_hash),
-            validation_summary=dict(validation.summary),
-        )
         return _resume_profile_registration(current, plugin_service)
+    except PluginConflictError:
+        # Competing deliveries may lose the row CAS before they obtain a
+        # download lease. Losing that claim must not fail the winner's task.
+        current = _row(row.id)
+        if not lease_id or current.external_lease_id != lease_id:
+            return _status_for(current)
+        # The owned lease is still recoverable through the status-poll path;
+        # never abort a potentially committed/finalizing lease on a CAS loss.
+        _enqueue(plugin_service, "training_cvat.poll", row.id, current.poll_count + 1, delay_seconds=5)
+        return _status_for(current)
     except Exception as exc:
         _abort_core(plugin_service, _row(row.id), lease_id, created_hashes, imported)
         failed = fail_import_run(row.id, code=_failure_code(exc, "dataset_import_failed"), summary=str(exc))
@@ -477,23 +509,115 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
         return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
 
 
+def _fail_stage(row, plugin_service, code, message):
+    failed = fail_import_run(row.id, code=code, summary=message)
+    _publish(plugin_service, "training.cvat.import.failed", _row(row.id))
+    return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
+
+
+def _recover_committed_lease(row, version, plugin_service):
+    if not isinstance(version, Mapping) or not all(version.get(k) for k in ("id", "dataset_id", "content_hash")):
+        raise CvatProtocolError("已提交导入缺少版本标识")
+    if not row.data_entry_path or not row.validation_summary_json:
+        return _fail_stage(row, plugin_service, "import_finalize_uncertain",
+            "数据版本已提交，但校验记录不完整，请检查数据集版本；不会重复导入")
+    if row.target_dataset_id and (str(version["dataset_id"]) != row.target_dataset_id
+            or str(version.get("branch_id") or "") != row.target_branch_id
+            or str(version["id"]) == row.source_version_id):
+        raise CvatProtocolError("已提交导入的目标分支与原任务不一致")
+    # Audit the original archive tree, not the derived YOLO dataset tree.
+    # Persist the idempotent snapshot before replacing the raw hash in the row.
+    if row.content_hash:
+        record_audit_snapshot(import_run_id=row.id, resource_revision=row.cvat_request_id,
+            content_hash=row.content_hash, validation_summary=dict(row.validation_summary_json))
+    with get_context().data.transaction() as transaction:
+        repository = CvatDataRepository(transaction)
+        current = _row(row.id, repository=repository)
+        if current.status in _TERMINAL or current.cancel_requested:
+            return _status_for(current)
+        current = repository.update_import_run(current, {"status":"validating", "progress":90,
+            "dataset_id":str(version["dataset_id"]), "dataset_version_id":str(version["id"]),
+            "content_hash":str(version["content_hash"]), "created_blob_hashes_json": [],
+            "error_code":"", "error_summary":""})
+    return _resume_profile_registration(current, plugin_service)
+
+
+def _reconcile_previous_lease(row, plugin_service):
+    """Never start a second download while a previous lease is live or finalizing.
+    The waiting_cvat + lease state is written only by an explicit user retry.
+    Importing/validating redelivery is automatic and never refetches a large archive.
+    """
+    detail = call_import_core(plugin_service, row, _CORE_INSPECT, {"lease_id": row.external_lease_id})
+    if not isinstance(detail, Mapping) or str(detail.get("lease_id") or "") != row.external_lease_id:
+        raise CvatProtocolError("导入 lease 查询结果不一致")
+    status = detail.get("status")
+    if status == "completed":
+        return row, _recover_committed_lease(row, detail.get("dataset_version"), plugin_service), False
+    if status in {"issuing", "issued", "finalizing"}:
+        if _poll_hard_expired(row) or int(detail.get("expires_at") or 0) <= int(datetime.now(timezone.utc).timestamp()):
+            return row, _fail_stage(row, plugin_service, "import_finalize_uncertain",
+                "宿主导入尚未确认结束，请核对原数据版本；为避免重复下载和提交，未自动重启"), False
+        current = _update_run(row.id, {"poll_count": row.poll_count + 1})
+        delay = _next_delay(current.poll_count)
+        _enqueue(plugin_service, "training_cvat.poll", row.id, current.poll_count, delay_seconds=delay)
+        return current, {**_status_for(current), "retry_after_seconds":delay}, False
+    if status not in {"expired", "aborted"}:
+        raise CvatProtocolError("未知导入 lease 状态")
+    if row.status == "waiting_cvat":
+        # Explicit retry, and the previous lease cannot commit. Reacquire the
+        # result URL from the CVAT request; never store or log signed URLs.
+        with get_context().data.transaction() as transaction:
+            repository = CvatDataRepository(transaction)
+            current = _row(row.id, repository=repository)
+            if current.status != "waiting_cvat" or current.external_lease_id != row.external_lease_id:
+                return current, _status_for(current), False
+            current = repository.update_import_run(current, {"external_lease_id":"", "created_blob_hashes_json":[],
+                "data_entry_path":"", "validation_summary_json":{}, "content_hash":"",
+                "progress":45, "progress_changed_at":_now_for(current)})
+        return current, None, False
+    return row, None, True
+
+
 def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, client_factory=None) -> dict[str, object]:
     import_run_id = _parse_payload(payload)
     plugin_service = _plugin_service(plugin_service)
     row = _row(import_run_id)
-    if row.status in _TERMINAL or row.status not in {"waiting_cvat", "importing"}:
+    if row.status in _TERMINAL or row.status not in {"waiting_cvat", "importing", "validating"}:
         return _status_for(row)
-    if _poll_expired(row):
-        failed = fail_import_run(import_run_id, code="cvat_export_timeout", summary="CVAT 导出进度停滞或超过宿主等待上限")
-        _publish(plugin_service, "training.cvat.import.failed", _row(import_run_id))
-        return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
     try:
+        if row.cancel_requested:
+            return _status_for(_update_run(row.id, {"status":"cancelled", "completed_at":_now_for(row)}))
+        if row.status == "validating" and row.dataset_version_id:
+            return _resume_profile_registration(row, plugin_service)
+        interrupted = False
+        if row.external_lease_id:
+            row, result, interrupted = _reconcile_previous_lease(row, plugin_service)
+            if result is not None:
+                return result
+        elif row.status in {"importing", "validating"}:
+            # A previous delivery owns the pre-lease interval. A live claim
+            # cannot be re-entered; an abandoned one requires explicit retry.
+            if not _poll_expired(row):
+                current = _update_run(row.id, {"poll_count":row.poll_count+1})
+                delay = _next_delay(current.poll_count)
+                _enqueue(plugin_service, "training_cvat.poll", row.id, current.poll_count, delay_seconds=delay)
+                return {**_status_for(current), "retry_after_seconds":delay}
+            interrupted = True
+        hard_expired = _poll_hard_expired(row)
+        # A delayed poll is not evidence that upstream was stalled. Query it
+        # first; a finished export must never be labelled an export timeout.
         client = _client_for(row, plugin_service, client_factory)
         request = client.get_request(row.cvat_request_id)
+        if row.progress >= 45 and request.status in {"queued", "started"}:
+            return _fail_stage(row, plugin_service, "cvat_export_result_expired",
+                "原 CVAT 导出结果已不可用，请重新创建导入")
         if request.status in {"queued", "started"}:
             # CVAT 原始进度为 0-1 小数，经 cvat_client 归一化为 0-100 后映射到 10-40 等待区间，
             # 避免大导出在 UI 上长时间原地不动。
             cvat_progress = 10 + int(float(request.progress) * 0.3)
+            if hard_expired or (_poll_stale(row) and cvat_progress <= row.progress):
+                return _fail_stage(row, plugin_service, "cvat_export_timeout",
+                    "CVAT 导出仍未完成且进度停滞")
             data = get_context().data
             with data.transaction() as transaction:
                 repository = CvatDataRepository(transaction)
@@ -522,7 +646,15 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
             return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
         if request.status != "finished" or not request.result_url:
             raise CvatProtocolError("CVAT finished 请求缺少 result_url")
+        if hard_expired and not interrupted:
+            return _fail_stage(row, plugin_service, "cvat_export_completed_after_wait",
+                "CVAT 已完成导出，但超过宿主等待上限。点击重试可使用当前结果；未自动启动下载")
+        if interrupted:
+            return _fail_stage(row, plugin_service, "import_stage_interrupted",
+                "CVAT 已完成导出，但宿主下载/归档导入中断。点击重试可重新使用当前 CVAT 结果；未自动重复下载")
         return _import_finished_export(row, request.result_url, plugin_service)
+    except PluginConflictError:
+        return _status(import_run_id)
     except Exception as exc:
         failed = fail_import_run(import_run_id, code=_failure_code(exc, "cvat_poll_failed"), summary=str(exc))
         _publish(plugin_service, "training.cvat.import.failed", _row(import_run_id))

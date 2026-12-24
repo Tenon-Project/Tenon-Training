@@ -494,6 +494,9 @@ class SchedulerPluginApiV3:
             if not isinstance(raw_job, Mapping):
                 continue
             item: dict[str, object] = {}
+            phase = raw_job.get("execution_phase")
+            if type(phase) is str and phase in {"queued", "scheduling", "initializing", "running", "completed", "failed", "cancelled", "preempted"}:
+                item["execution_phase"] = phase
             job_name = raw_job.get("name")
             if type(job_name) is str and job_name.strip():
                 item["job_name"] = job_name.strip()
@@ -701,6 +704,7 @@ class SchedulerPluginApiV3:
                 dispatch_text = _strict_dispatch_id(dispatch_id)
         except ValueError as exc:
             raise PluginValidationError(str(exc)) from exc
+        self._repository.require_dispatch_reset_safe(job_text,dispatch_text)
         self._write_audit(
             int(actor["user_id"]),
             "scheduler.queue.dispatch_reset",
@@ -1746,6 +1750,20 @@ class SchedulerPluginApiV3:
             "unscheduled_reason": _unscheduled_reason(entry),
             "estimated_wait_seconds": estimated_wait if entry.state == "waiting" else None,
         }
+        # Preserve queue protocol state for permissions, requeue, ACK and counts.
+        # A dispatched queue entry alone is never evidence the training process ran.
+        phase = (job_metadata or {}).get("execution_phase")
+        if type(phase) is not str or phase not in {"queued", "scheduling", "initializing", "running", "completed", "failed", "cancelled", "preempted"}:
+            phase = {"waiting": "queued", "allocating": "scheduling", "ready": "initializing", "dispatched": "initializing"}.get(entry.state, "queued")
+        if entry.state == "waiting" and phase in {"scheduling", "initializing", "running"}:
+            phase = "queued"
+        detail["execution_phase"] = phase
+        if phase == "initializing":
+            detail["unscheduled_reason"] = "资源已分配，正在初始化运行环境"
+        elif phase == "running":
+            detail["unscheduled_reason"] = "训练进程已启动"
+        elif phase == "scheduling":
+            detail["unscheduled_reason"] = "正在分配计算资源"
         if job_metadata is not None:
             job_name = job_metadata.get("job_name")
             if type(job_name) is str and job_name:

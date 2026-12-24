@@ -98,6 +98,7 @@ def _default_build_lifecycle_deps(plugin, actor_context: dict):
     return LifecycleDeps(
         actor_context=dict(actor_context or {}),
         dispatch_docker_action=dispatch_docker_action,
+        dispatch_node_action=bind_context(getattr(plugin,"host_dispatch_node_action",None)),
         get_node_operation_result=get_node_operation_result,
         publish_event=publish_event,
         open_realtime_stream=open_realtime_stream,
@@ -167,61 +168,14 @@ def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
         )
         return
 
-    job_spec_payload = data.get("job_spec") or {}
-    alloc_payload = data.get("allocation") or {}
-    actor = data.get("actor_context") or {}
-    if not isinstance(job_spec_payload, Mapping) or not isinstance(alloc_payload, Mapping):
-        Log.warning(
-            f"[{plugin.plugin_id}] dispatched event payload 字段缺失/非 mapping; 忽略"
-        )
-        return
-
-    try:
-        job_spec_payload, secret_redactions = _inject_secret_env_vars(plugin, job_spec_payload)
-        job_spec_payload, tracking_redactions = _inject_tracking_env_vars(
-            plugin,
-            job_spec_payload,
-            runner_kind="docker",
-        )
-        job_spec_payload, code_redactions = _inject_code_snapshot_ref(plugin, job_spec_payload)
-        redaction_values = tuple(secret_redactions) + tuple(tracking_redactions) + tuple(code_redactions)
-        job_spec, allocation = _coerce_dtos(job_spec_payload, alloc_payload)
-    except Exception as exc:
-        Log.error(f"[{plugin.plugin_id}] dispatched event DTO 校验失败 error={type(exc).__name__}")
-        _publish_failure(plugin, job_spec_payload.get("job_id") or "", str(exc))
-        return
-
-    deps = _build_lifecycle_deps(plugin, actor)
-    prepared_log_handles = []
-
-    def persist_log_context(handle):
-        prepared_log_handles.append(handle)
-        _persist_secret_redactions(plugin, handle, redaction_values)
-
-    try:
-        from .services.lifecycle import DockerDispatchUncertainError, do_launch, do_prepare
-
-        prep = do_prepare(job_spec, allocation, deps)
-        exec_handle = do_launch(prep.handle_id, deps,
-            before_launch=persist_log_context)
-    except Exception as exc:
-        if not isinstance(exc, DockerDispatchUncertainError):
-            for handle in prepared_log_handles:
-                try:
-                    _delete_secret_redactions(plugin, handle)
-                except Exception:
-                    _enqueue_cleanup_task(plugin, handle)
-        Log.error(f"[{plugin.plugin_id}] launch failed job_id={job_spec.job_id} error={type(exc).__name__}")
-        _publish_failure(plugin, job_spec.job_id, "任务启动失败")
-        return
-
-    if _on_exec_launched is not None:
-        try:
-            _on_exec_launched(plugin, exec_handle, job_spec.job_id, actor)
-        except Exception as exc:
-            Log.warning(
-                f"[{plugin.plugin_id}] exec-launched callback failed: {exc}"
-            )
+    # Legacy event has no durable V3 execution identity. Do not prepare,
+    # read credentials, or create a container that cannot be reliably followed.
+    job_spec_payload=data.get("job_spec") or {}
+    job_id=job_spec_payload.get("job_id") if isinstance(job_spec_payload,Mapping) else ""
+    if job_id:
+        _publish_failure(plugin,job_id,"Docker 新任务必须通过正式 V3 派发")
+    else:
+        Log.warning(f"[{plugin.plugin_id}] rejected legacy Docker dispatch without formal identity")
 
 
 def handle_scheduler_job_cancel_requested(plugin, event_payload: Any) -> None:
@@ -331,30 +285,40 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         actor = dict(exec_state.get("actor_context") or {})
         started_at_ms = int(exec_state.get("started_at_ms") or 0)
         last_state = str(exec_state.get("last_known_state") or "preparing")
-        missing_memory_context = handle_id not in _SECRET_REDACTIONS
-        if missing_memory_context or exec_state.get("recovered_without_log_context") is True:
-            _LOG_RESUME_PENDING.add(handle_id)
-        recovered_without_log_context = not _restore_secret_redactions(plugin, handle_id)
-        if recovered_without_log_context:
+        gang_compatibility = bool(exec_state.get("gang_id"))
+        formal_follow = str(handle_id).startswith("dispatch-") and not gang_compatibility
+        if not formal_follow and not gang_compatibility:
+            Log.warning(f"[{plugin.plugin_id}] legacy Docker execution requires drain handle={handle_id}")
             stats["errors"] += 1
             continue
-        if not recovered_without_log_context and handle_id in _LOG_RESUME_PENDING:
-            try:
-                offsets = plugin.call_plugin_api("training-core", "training.logs.resume_offsets",
-                    job_id, exec_handle_id=handle_id)
-                if (type(offsets) is not dict or set(offsets) != {"stdout", "stderr"}
-                        or any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in offsets.values())):
-                    raise ValueError("日志恢复位置非法")
-                from .services.log_buffer_registry import drop as discard_bufs
-                discard_bufs(handle_id)
-                for stream, offset in offsets.items():
-                    state_cache.save_log_offset(handle_id, stream, offset)
-                state_cache.update_exec_state(handle_id, recovered_without_log_context=False)
-                _LOG_RESUME_PENDING.discard(handle_id)
-            except Exception as exc:
-                Log.warning(f"[{plugin.plugin_id}] log resume failed handle={handle_id} error={type(exc).__name__}")
+        if gang_compatibility:
+            missing_memory_context = handle_id not in _SECRET_REDACTIONS
+            if missing_memory_context or exec_state.get("recovered_without_log_context") is True:
+                _LOG_RESUME_PENDING.add(handle_id)
+            recovered_without_log_context = not _restore_secret_redactions(plugin, handle_id)
+            if recovered_without_log_context:
                 stats["errors"] += 1
                 continue
+            if not recovered_without_log_context and handle_id in _LOG_RESUME_PENDING:
+                try:
+                    offsets = plugin.call_plugin_api("training-core", "training.logs.resume_offsets",
+                        job_id, exec_handle_id=handle_id)
+                    if (type(offsets) is not dict or set(offsets) != {"stdout", "stderr"}
+                            or any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in offsets.values())):
+                        raise ValueError("日志恢复位置非法")
+                    from .services.log_buffer_registry import drop as discard_bufs
+                    discard_bufs(handle_id)
+                    for stream, offset in offsets.items():
+                        state_cache.save_log_offset(handle_id, stream, offset)
+                    state_cache.update_exec_state(handle_id, recovered_without_log_context=False)
+                    _LOG_RESUME_PENDING.discard(handle_id)
+                except Exception as exc:
+                    Log.warning(f"[{plugin.plugin_id}] log resume failed handle={handle_id} error={type(exc).__name__}")
+                    stats["errors"] += 1
+                    continue
+        elif not _restore_secret_redactions(plugin, handle_id):
+            stats["errors"] += 1
+            continue
         if not (job_id and node_uuid and container_id):
             from .services.log_buffer_registry import drop as discard_bufs
             _drop_secret_redactions(handle_id)
@@ -376,7 +340,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             ) or {}
             return _unwrap_docker_data(result)
 
-        def logs_call(node_uuid_arg, container_id_arg, off_out, off_err,
+        def gang_compatibility_logs_call(node_uuid_arg, container_id_arg, off_out, off_err,
                       _deps=deps_local, _actor=actor):
             redactor = _LOG_REDACTORS[handle_id]
             start_out, start_err = max(0, off_out - redactor.overlap), max(0, off_err - redactor.overlap)
@@ -397,6 +361,27 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                 "has_more": logs["has_more"],
             }
 
+        def logs_call(node_uuid_arg, container_id_arg, off_out, off_err):
+            if gang_compatibility:
+                return gang_compatibility_logs_call(node_uuid_arg,container_id_arg,off_out,off_err)
+            # Status and ACK receipt only. No node log byte reads.
+            from .services.reliable_log_control import command, capture_state, seal_capture
+            result = command(plugin.host_dispatch_node_action,
+                             plugin.host_get_node_operation_result, exec_state, "follow")
+            closed,done,incomplete = capture_state(result)
+            stderr_tail=""
+            if closed:
+                # Every idempotent seal confirms exact captured final sequence,
+                # never extrapolated from partial ACK cursor.
+                sealed=seal_capture(plugin,exec_state,result)
+                incomplete=incomplete or sealed["capture_incomplete"]
+                if isinstance(sealed.get("stderr_tail"),str) and len(sealed["stderr_tail"])<=2048:
+                    stderr_tail=sealed["stderr_tail"]
+                state_cache.update_exec_state(handle_id,reliable_log_capture_closed=True,
+                                             reliable_log_capture_done=done)
+            return {"has_more": not done, "capture_closed":closed,
+                    "logs_incomplete": incomplete if closed else False,"stderr_tail":stderr_tail}
+
         def stats_call(node_uuid_arg, container_id_arg, _deps=deps_local, _actor=actor):
             """取一次容器资源快照；失败只返回空，由心跳退化为原载荷。"""
             result = _dispatch_and_wait(
@@ -405,56 +390,63 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             ) or {}
             return _unwrap_docker_data(result)
 
-        # B6 修复：buffer 跨 tick 复用，让 LogBuffer 内置的 10s 时间阈值生效。
-        # 之前每 tick 新建 buffer，_last_flush_ts 每 5s 重置，时间阈值永不满足，
-        # 低速日志运行期间永不刷盘。现在 buffer 持久化到 registry，第 3 个 tick
-        # (10s 后) 自然命中时间阈值 → 运行时刷盘。
-        stdout_buf = get_buf(
-            handle_id, job_id, "stdout",
-            flush_fn=lambda s, off, data, _job=job_id, _handle=handle_id: _flush_log_to_s3(
-                plugin, _job, s, off, data, exec_handle_id=_handle,
-            ),
-            initial_offset=state_cache.load_log_offset(handle_id, "stdout"),
-        )
-        stderr_buf = get_buf(
-            handle_id, job_id, "stderr",
-            flush_fn=lambda s, off, data, _job=job_id, _handle=handle_id: _flush_log_to_s3(
-                plugin, _job, s, off, data, exec_handle_id=_handle,
-            ),
-            initial_offset=state_cache.load_log_offset(handle_id, "stderr"),
-        )
+        if gang_compatibility:
+            # B6 修复：buffer 跨 tick 复用，让 LogBuffer 内置的 10s 时间阈值生效。
+            # 之前每 tick 新建 buffer，_last_flush_ts 每 5s 重置，时间阈值永不满足，
+            # 低速日志运行期间永不刷盘。现在 buffer 持久化到 registry，第 3 个 tick
+            # (10s 后) 自然命中时间阈值 → 运行时刷盘。
+            stdout_buf = get_buf(
+                handle_id, job_id, "stdout",
+                flush_fn=lambda s, off, data, _job=job_id, _handle=handle_id: _flush_log_to_s3(
+                    plugin, _job, s, off, data, exec_handle_id=_handle,
+                ),
+                initial_offset=state_cache.load_log_offset(handle_id, "stdout"),
+            )
+            stderr_buf = get_buf(
+                handle_id, job_id, "stderr",
+                flush_fn=lambda s, off, data, _job=job_id, _handle=handle_id: _flush_log_to_s3(
+                    plugin, _job, s, off, data, exec_handle_id=_handle,
+                ),
+                initial_offset=state_cache.load_log_offset(handle_id, "stderr"),
+            )
 
-        def flush_buffers(_handle=handle_id):
-            results = []
-            for buf in (stdout_buf, stderr_buf):
-                while buf.should_flush():
-                    try:
-                        result = buf.maybe_flush()
-                    except Exception as exc:
-                        Log.warning(f"[{plugin.plugin_id}] log flush failed error={type(exc).__name__}")
-                        break
-                    if not result:
-                        break
-                    state_cache.save_log_offset(_handle, result["stream"], result["new_offset"])
-                    results.append(result)
-            return results
-
-        def flush_terminal_buffers(_handle=handle_id):
-            results = []
-            for buf in (stdout_buf, stderr_buf):
-                while buf.pending_bytes:
-                    result = buf.force_flush()
-                    if result:
+            def flush_buffers(_handle=handle_id):
+                results = []
+                for buf in (stdout_buf, stderr_buf):
+                    while buf.should_flush():
+                        try:
+                            result = buf.maybe_flush()
+                        except Exception as exc:
+                            Log.warning(f"[{plugin.plugin_id}] log flush failed error={type(exc).__name__}")
+                            break
+                        if not result:
+                            break
                         state_cache.save_log_offset(_handle, result["stream"], result["new_offset"])
                         results.append(result)
-            return results
+                return results
+
+            def flush_terminal_buffers(_handle=handle_id):
+                results = []
+                for buf in (stdout_buf, stderr_buf):
+                    while buf.pending_bytes:
+                        result = buf.force_flush()
+                        if result:
+                            state_cache.save_log_offset(_handle, result["stream"], result["new_offset"])
+                            results.append(result)
+                return results
+
+        else:
+            stdout_buf=stderr_buf=None
+            def flush_buffers():return []
+            def flush_terminal_buffers():return []
 
         ctx = MonitorContext(
             job_id=job_id, handle_id=handle_id, node_uuid=node_uuid,
             container_id=container_id, started_at_ms=started_at_ms,
             last_state=last_state,
-            stdout_offset_local=stdout_buf.offset + stdout_buf.pending_bytes,
-            stderr_offset_local=stderr_buf.offset + stderr_buf.pending_bytes,
+            gang_compatibility=gang_compatibility,
+            stdout_offset_local=(stdout_buf.offset+stdout_buf.pending_bytes) if gang_compatibility else 0,
+            stderr_offset_local=(stderr_buf.offset+stderr_buf.pending_bytes) if gang_compatibility else 0,
             terminal_log_failed_since_ms=_terminal_log_failed_since_ms(exec_state),
             timeout_seconds=_timeout_seconds(exec_state),
             runtime_limit_requested_ms=_positive_int_field(
@@ -486,12 +478,8 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             docker_logs=logs_call,
             docker_stats=stats_call,
             publish_event=publish_monitored_event,
-            flush_stdout=lambda data, _handle=handle_id, _buf=stdout_buf: _buf.append(
-                data
-            ),
-            flush_stderr=lambda data, _handle=handle_id, _buf=stderr_buf: _buf.append(
-                data
-            ),
+            flush_stdout=lambda data: stdout_buf.append(data) if gang_compatibility else None,
+            flush_stderr=lambda data: stderr_buf.append(data) if gang_compatibility else None,
             maybe_flush_buffers=flush_buffers,
             flush_terminal_buffers=flush_terminal_buffers,
             save_state=lambda s, _handle=handle_id: state_cache.update_exec_state(
@@ -521,22 +509,25 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                 stats["runtime_limit_enforced"] += 1
             if outcome.get("terminal_committed") is True:
                 stats["terminated"] += 1
-                # A1 修复：进程进入终态时强制刷出缓冲区里的尾部日志。
-                # B6 修复：buffer 现在跨 tick 持久化，低速日志运行期间已能刷盘，
-                # 终态时仍需 force_flush 残余尾部，并从 registry 移除避免残留。
-                for buf in (stdout_buf, stderr_buf):
-                    try:
-                        r = buf.force_flush()
-                    except Exception as exc:
-                        Log.warning(
-                            f"[training-runner-docker] terminal force_flush failed "
-                            f"handle={handle_id}: {exc}"
-                        )
-                        continue
-                    if r:
-                        state_cache.save_log_offset(handle_id, r["stream"], r["new_offset"])
-                _drop_secret_redactions(handle_id)
-                drop_bufs(handle_id)
+                # Existing gang members retain supported compatibility capture.
+                if gang_compatibility:
+                    # A1 修复：进程进入终态时强制刷出缓冲区里的尾部日志。
+                    # B6 修复：buffer 现在跨 tick 持久化，低速日志运行期间已能刷盘，
+                    # 终态时仍需 force_flush 残余尾部，并从 registry 移除避免残留。
+                    for buf in (stdout_buf, stderr_buf):
+                        try:
+                            r = buf.force_flush()
+                        except Exception as exc:
+                            Log.warning(
+                                f"[training-runner-docker] terminal force_flush failed "
+                                f"handle={handle_id}: {exc}"
+                            )
+                            continue
+                        if r:
+                            state_cache.save_log_offset(handle_id, r["stream"], r["new_offset"])
+                    _drop_secret_redactions(handle_id)
+                    drop_bufs(handle_id)
+                # Singleton encrypted redaction context remains until ACK.
                 if _enqueue_cleanup_task(plugin, handle_id):
                     remove_active_exec(handle_id)
         except Exception as exc:
@@ -706,6 +697,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
     unknown_fields = set(data) - {
         "exec_handle_id", "retain_artifacts", "redactions_only", "collection_attempt",
         "collection_request_id", "collection_transfer_id", "collection_error",
+        "log_delivery_only", "delivery_attempt",
     }
     if unknown_fields:
         names = ", ".join(sorted(str(field) for field in unknown_fields))
@@ -726,70 +718,82 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
     from .services.lifecycle import do_cleanup
     from .services import state_cache
 
+    if data.get("log_delivery_only") is True:
+        return _recover_late_docker_logs(plugin,state_cache,exec_handle_id,data.get("delivery_attempt",0))
     deps = _build_lifecycle_deps(plugin, {})
     execution = state_cache.load_exec_state(exec_handle_id)
     collection_error = ""
     collection_failed = False
-    if execution and execution.get("collect_artifacts") is True and execution.get("last_known_state") == "completed":
+    # A formal execution is not a post-completion output recovery workspace.
+    if execution and str(exec_handle_id).startswith("dispatch-") and not execution.get("gang_id"):
+        retain_artifacts=False
+    if execution and not execution.get("gang_id") and execution.get("collect_artifacts") is True and execution.get("last_known_state") == "completed":
         attempt = data.get("collection_attempt", 0)
         if type(attempt) is not int or not 0 <= attempt <= 60:
             raise ValueError("collection_attempt 无效")
+        state_cache.update_exec_state(exec_handle_id, collection_activity_at=int(time()))
         binding = {"job_id": execution["job_id"], "exec_handle_id": exec_handle_id,
                    "node_uuid": execution["node_uuid"]}
-        request_id = data.get("collection_request_id")
-        transfer_id = data.get("collection_transfer_id")
+        request_id = None
+        transfer_id = None
         collection_error = str(data.get("collection_error") or "")[:500]
         pending = False
         collection_failed = False
+        progress = False
         try:
-            if request_id:
-                receipt = deps.get_node_operation_result(execution["actor_context"], request_id)
-                if receipt["status"] in {"pending", "running"}:
-                    pending = True
-                elif receipt["status"] == "completed":
-                    finish = plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding,
-                        transfer_id=transfer_id, receipts=receipt["result"]["data"]["receipts"])
+            from .services.guarded_artifact_delivery import collect_batch
+            plan = plugin.call_plugin_api("training-core", "training.artifacts.prepare", **binding)
+            pending = plan.get("pending") is True
+            if plan.get("expired") is True:
+                collection_failed = True
+                collection_error = "产物收集超时，请检查任务输出目录或对象存储"
+            elif plan["files"]:
+                transfer_id=plan.get("transfer_id")
+                batch=collect_batch(plugin,execution,plan)
+                pending=batch["pending"] is True
+                progress=batch.get("progress") is True
+                if not pending:
+                    collection_error=""
+                    finish=batch["finish"]
                     if finish.get("failed_required"):
-                        collection_failed = True
-                        retain_artifacts = True
-                        collection_error = ("必需产物收集失败：" + "、".join(finish.get("failed_paths") or finish["failed_required"]))[:500]
-                        Log.warning(f"job={execution['job_id']} {collection_error}")
+                        collection_failed=True
+                        collection_error=("必需产物收集失败："+ "、".join(finish.get("failed_paths") or finish["failed_required"]))[:500]
                 else:
-                    raise RuntimeError(
-                        f"节点产物上传失败: {str(receipt.get('error') or '')[:300]}".strip()
-                    )
-            else:
-                from .services.docker_spec import sanitize_workspace_id
-
-                plan = plugin.call_plugin_api("training-core", "training.artifacts.prepare", **binding)
-                pending = plan.get("pending") is True
-                if plan["files"]:
-                    dispatched = deps.dispatch_docker_action(execution["actor_context"], execution["node_uuid"],
-                        "workspace", "collect", {"workspace_id": sanitize_workspace_id(execution["job_id"]),
-                        "directory": "outputs", "files": plan["files"]})
-                    request_id, transfer_id = dispatched["request_id"], plan["transfer_id"]
-                    pending = True
+                    collection_error=""
+            elif not pending:
+                collection_error=""
+            if plan.get("legacy_unresolved") is True:
+                # An old direct upload cannot be converted into a trusted
+                # immutable claim. No new direct URL or fallback is issued.
+                collection_error="历史直接上传意图待确认"
         except Exception as exc:
-            collection_error = str(exc)[:500]
-            Log.warning(
-                f"[training-runner-docker] 产物收集未完成 handle={exec_handle_id} "
-                f"error={type(exc).__name__} detail={collection_error}"
-            )
-            pending = True
-            request_id, transfer_id = None, None
+            collection_error=f"产物受控收集暂未完成（{type(exc).__name__}）"
+            Log.warning(f"[training-runner-docker] guarded artifact collection deferred handle={exec_handle_id} error={type(exc).__name__}")
+            pending=True
         if pending and attempt < 60:
             plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
                 {**data, "collection_attempt": attempt + 1,
                  "collection_request_id": request_id, "collection_transfer_id": transfer_id,
-                 "collection_error": collection_error}, delay_seconds=10,
+                 "collection_error": collection_error}, delay_seconds=1 if progress else 10,
                 idempotency_key=f"runner-docker-collect:{exec_handle_id}:{attempt + 1}")
             return {"cleaned": False, "exec_handle_id": exec_handle_id}
         if pending:
-            # 收集最终失败时保留工作目录，供用户从详情页重新收集。
+            # Collection failure is final; no later workspace replay or
+            # rescan. Guarded partial claims remain durable for tombstone.
             collection_failed = True
-            retain_artifacts = True
+            retain_artifacts = False
             if not collection_error:
                 collection_error = "产物收集超时，请检查节点工作目录与对象存储"
+        try:
+            final = plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done", **binding,
+                reason=collection_error, finalize_only=True)
+            if not final.get("finalized"):
+                raise RuntimeError("产物终态尚未确认")
+        except Exception as exc:
+            Log.warning(f"[training-runner-docker] 产物终态提交失败 error={type(exc).__name__}")
+            # Do not reclaim before terminal outcome is persisted. Recovery job
+            # rehydrates this durable process-terminal attempt if core is unavailable.
+            return {"cleaned": False, "exec_handle_id": exec_handle_id}
     cleaned = do_cleanup(exec_handle_id, retain_artifacts, deps)
     if cleaned and execution and execution.get("gang_id"):
         from .services.gang_network import remove_network_if_empty
@@ -800,14 +804,69 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
         )
         if type(member) is dict and member.get("gang_id") == execution["gang_id"]:
             remove_network_if_empty(network_deps, member["network_owner_node"], execution["gang_id"])
-    if cleaned and execution and execution.get("collect_artifacts") is True and (
+    if cleaned and execution and not execution.get("gang_id") and execution.get("collect_artifacts") is True and (
         not retain_artifacts or collection_failed
     ):
         plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done",
             job_id=execution["job_id"], exec_handle_id=exec_handle_id, node_uuid=execution["node_uuid"],
             reason=collection_error)
-    _delete_secret_redactions(plugin, exec_handle_id)
+    retained=state_cache.load_exec_state(exec_handle_id)
+    if retained and retained.get("reliable_log_delivery_pending") is True:
+        _enqueue_late_docker_logs(plugin,exec_handle_id,0)
+    else:
+        _delete_secret_redactions(plugin, exec_handle_id)
     return {"cleaned": cleaned, "exec_handle_id": exec_handle_id}
+
+
+def _enqueue_late_docker_logs(plugin,handle,attempt):
+    # Bounded seven-day recovery, 30–300 sec backoff, no deletion on timeout.
+    if type(attempt) is not int or not 0<=attempt<2016:
+        Log.warning(f"[training-runner-docker] encrypted late-log retention requires review handle={handle}")
+        return
+    delay=min(30*(2**min(attempt,4)),300)
+    plugin.host_enqueue_task("default",CLEANUP_TASK_TYPE,
+       {"exec_handle_id":handle,"log_delivery_only":True,"delivery_attempt":attempt},
+       delay_seconds=delay,idempotency_key=f"runner-docker-delivery:{handle}:{attempt}")
+
+
+def _recover_late_docker_logs(plugin,state_cache,handle,attempt):
+    if type(attempt) is not int or not 0<=attempt<2016:
+        raise ValueError("invalid late Docker delivery retry")
+    execution=state_cache.load_exec_state(handle)
+    if not execution or execution.get("reliable_log_delivery_pending") is not True:
+        return {"cleaned":False,"exec_handle_id":handle}
+    from .services.reliable_log_control import command,capture_state,seal_capture
+    try:
+        result=command(plugin.host_dispatch_node_action,plugin.host_get_node_operation_result,
+                       execution,"follow_status")
+        closed,done,_=capture_state(result)
+        if closed:
+            seal_capture(plugin,execution,result)
+        if done:
+            # Once the container is gone, follow_stop can discard its exact
+            # binding. Resolve a pending artifact/input metadata receipt first.
+            if execution.get("artifact_plan_release_pending") is True:
+                if execution.get("docker_container_removed") is not True:
+                    raise RuntimeError("container cleanup proof pending")
+                from .services.guarded_artifact_delivery import release_metadata
+                release_metadata(plugin.host_dispatch_node_action,execution)
+                state_cache.update_exec_state(handle,artifact_plan_release_pending=False,artifact_plan_released=True)
+            released=command(plugin.host_dispatch_node_action,plugin.host_get_node_operation_result,
+                             execution,"follow_stop")
+            if released.get("released") is True:
+                command(plugin.host_dispatch_node_action,plugin.host_get_node_operation_result,
+                        execution,"follow_stop")
+                _delete_secret_redactions(plugin,handle)
+                if execution.get("reliable_log_resources_released") is True:
+                    state_cache.delete_exec_state(handle)
+                else:
+                    state_cache.update_exec_state(handle,reliable_log_delivery_pending=False,
+                                                  reliable_log_capture_released=True)
+                return {"cleaned":True,"exec_handle_id":handle}
+    except Exception as exc:
+        Log.warning(f"[training-runner-docker] reliable late log retry deferred handle={handle} error={type(exc).__name__}")
+    _enqueue_late_docker_logs(plugin,handle,attempt+1)
+    return {"cleaned":False,"exec_handle_id":handle}
 
 
 def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
@@ -819,9 +878,14 @@ def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
     count = 0
     for item in result["items"]:
         handle = item["exec_handle_id"]
-        if state_cache.load_exec_state(handle) is not None:
-            continue
+        cached = state_cache.load_exec_state(handle)
+        if cached is not None:
+            if not item.get("process_terminal") or int(time()) - int(cached.get("collection_activity_at") or 0) < 90:
+                continue
+            if cached.get("last_known_state") != "completed" and not cached.get("terminal_delivery_pending"):
+                continue
         state_cache.save_exec_state(handle, {
+            **(cached or {}), "collection_activity_at": int(time()),
             "handle_id": handle, "job_id": item["job_id"], "project_id": item["project_id"],
             "node_uuid": item["node_uuid"], "container_id": item["resource_id"],
             "last_known_state": item["state"], "actor_context": item["actor_context"], "collect_artifacts": True,

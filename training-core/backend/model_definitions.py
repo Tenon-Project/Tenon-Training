@@ -1896,6 +1896,23 @@ DATABASE_MODELS.append({
 })
 
 DATABASE_MODELS.append({
+    'name': 'ProjectDeletionIntent', 'table': 'project_deletion_intent',
+    'fields': {
+        'id': {'type': 'uuid', 'primary_key': True},
+        'version': {'type': 'int', 'default': 1},
+        'approval_id': {'type': 'uuid', 'unique': True},
+        'idempotency_key': {'type': 'str', 'max_length': 128, 'unique': True},
+        'project_id': {'type': 'uuid', 'index': True},
+        'actor_user_id': {'type': 'int'},
+        'scope_json': {'type': 'json', 'default': '{}'},
+        'progress_json': {'type': 'json', 'default': '{}', 'retain_db_default': True},
+        'state': {'type': 'str', 'max_length': 16, 'default': 'pending', 'index': True},
+        'reason': {'type': 'str', 'max_length': 500, 'default': ''},
+        'created_at': {'type': 'datetime', 'auto_now_add': True},
+        'updated_at': {'type': 'datetime', 'auto_now': True},
+    },
+})
+DATABASE_MODELS.append({
     'name': 'DatasetUploadOperation', 'table': 'dataset_upload_operation',
     'fields': {
         'id': {'type': 'uuid', 'primary_key': True},
@@ -1970,6 +1987,15 @@ DATABASE_MODELS_BY_NAME['ProjectCreationIntent']['access'] = _plugin_access(
     writable_fields=('project_id', 'actor_user_id', 'fingerprint'),
     filters={'idempotency_key': ['eq'], 'project_id': ['eq'], 'actor_user_id': ['eq']},
     ordering=('id',), idempotency_field='idempotency_key',
+)
+
+DATABASE_MODELS_BY_NAME['ProjectDeletionIntent']['access'] = _plugin_access(
+    operations=('get', 'list', 'create', 'update'),
+    readable_fields=('id', 'version', 'approval_id', 'idempotency_key', 'project_id',
+                     'actor_user_id', 'scope_json', 'progress_json', 'state', 'reason', 'created_at', 'updated_at'),
+    writable_fields=('approval_id', 'project_id', 'actor_user_id', 'scope_json', 'progress_json', 'state', 'reason'),
+    filters={'approval_id': ['eq'], 'project_id': ['eq', 'in'], 'state': ['eq', 'in'], 'actor_user_id': ['eq']},
+    ordering=('id', 'updated_at'), version_field='version', idempotency_field='idempotency_key',
 )
 
 DATABASE_MODELS_BY_NAME["Project"]["access"] = _plugin_access(
@@ -2506,7 +2532,7 @@ DATABASE_MODELS_BY_NAME["PipelineCacheEntry"]["access"] = _plugin_access(
         "pipeline_id", "project_id", "step_key", "cache_key", "job_id", "artifact_uri",
         "cache_value_json", "expires_at",
     ),
-    filters={
+    filters={"project_id": ["eq"],
         "id": ["eq"], "pipeline_id": ["eq"], "step_key": ["eq"],
         "cache_key": ["eq"], "expires_at": ["is_null", "gt"],
         "idempotency_key": ["eq"],
@@ -2772,7 +2798,7 @@ DATABASE_MODELS_BY_NAME["DatasetExternalImportLease"]["access"] = _plugin_access
         "candidate_blob_hashes_json", "target_dataset_id", "target_branch_id", "source_version_id", "bootstrap_main",
     ),
     filters={
-        "id": ["eq"], "dataset_version_id": ["eq"], "caller_plugin_id": ["eq"], "status": ["eq", "in"], "expires_at": ["lte"],
+        "id": ["eq"], "project_id": ["eq"], "dataset_version_id": ["eq"], "caller_plugin_id": ["eq"], "status": ["eq", "in"], "expires_at": ["lte"],
     },
     ordering=("updated_at", "id"), max_page_size=200,
     version_field="row_version", idempotency_field="idempotency_key",
@@ -2907,7 +2933,7 @@ DATABASE_MODELS_BY_NAME["TrainingArtifact"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["ModelVersion"]["access"] = _plugin_access(
-    operations=("get", "list", "create"), readable_fields=(
+    operations=("get", "list", "create", "delete"), readable_fields=(
         "id", "project_id", "experiment_id", "job_id", "artifact_id", "version_name",
         "dataset_version_ids_json", "git_commit_sha", "env_preset_version_id",
         "status", "approval_state", "metrics_json", "metadata_json",
@@ -2925,7 +2951,7 @@ DATABASE_MODELS_BY_NAME["ModelVersion"]["access"] = _plugin_access(
     version_field="row_version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["EvaluationResult"]["access"] = _plugin_access(
-    operations=("list", "create"), readable_fields=(
+    operations=("list", "create", "delete"), readable_fields=(
         "id", "model_version_id", "project_id", "experiment_id", "job_id", "evaluator",
         "dataset_version_id", "metrics_json", "status", "summary", "created_at",
         "version", "idempotency_key",
@@ -2934,7 +2960,7 @@ DATABASE_MODELS_BY_NAME["EvaluationResult"]["access"] = _plugin_access(
         "model_version_id", "project_id", "experiment_id", "job_id", "evaluator",
         "dataset_version_id", "metrics_json", "status", "summary",
     ),
-    filters={"model_version_id": ["eq"], "idempotency_key": ["eq"]},
+    filters={"project_id": ["eq"], "model_version_id": ["eq"], "idempotency_key": ["eq"]},
     ordering=("created_at", "id"), max_page_size=500,
     version_field="version", idempotency_field="idempotency_key",
 )
@@ -3105,7 +3131,7 @@ DATABASE_MODELS_BY_NAME["TrainingJobAttempt"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingRun"]["access"] = _plugin_access(
-    operations=("get", "list", "create", "update"),
+    operations=("get", "list", "create", "update", "delete"),
     readable_fields=(
         "id", "project_id", "experiment_id", "job_id", "attempt_id", "name", "status",
         "source", "framework", "created_by_user_id", "tags_json",
@@ -3126,7 +3152,7 @@ DATABASE_MODELS_BY_NAME["TrackingRun"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingMetricSample"]["access"] = _plugin_access(
-    operations=("list", "count", "create"),
+    operations=("list", "count", "create", "delete"),
     readable_fields=(
         "id", "run_id", "idempotency_key", "name", "project_id", "source", "job_id",
         "attempt_id", "experiment_id", "step", "value_decimal", "wall_time", "rank",
@@ -3148,7 +3174,7 @@ DATABASE_MODELS_BY_NAME["TrackingMetricSample"]["access"] = _plugin_access(
     idempotency_field="write_idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingParam"]["access"] = _plugin_access(
-    operations=("list", "create"), readable_fields=(
+    operations=("list", "create", "delete"), readable_fields=(
         "id", "project_id", "experiment_id", "run_id", "key", "value_text",
         "value_type", "source", "created_at", "idempotency_key",
     ),
@@ -3164,7 +3190,7 @@ DATABASE_MODELS_BY_NAME["TrackingParam"]["access"] = _plugin_access(
     idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingTag"]["access"] = _plugin_access(
-    operations=("list", "create", "update"),
+    operations=("list", "create", "update", "delete"),
     readable_fields=(
         "id", "project_id", "experiment_id", "run_id", "key", "value_text",
         "created_at", "version", "idempotency_key",
@@ -3175,7 +3201,7 @@ DATABASE_MODELS_BY_NAME["TrackingTag"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingInputDataset"]["access"] = _plugin_access(
-    operations=("list", "create"), readable_fields=(
+    operations=("list", "create", "delete"), readable_fields=(
         "id", "project_id", "experiment_id", "run_id", "dataset_version_id", "role",
         "schema_hash", "slice_ref", "created_at", "idempotency_key",
     ),
@@ -3190,7 +3216,7 @@ DATABASE_MODELS_BY_NAME["TrackingInputDataset"]["access"] = _plugin_access(
     idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingMetricAgg"]["access"] = _plugin_access(
-    operations=("list", "create", "update"),
+    operations=("list", "create", "update", "delete"),
     readable_fields=(
         "id", "run_id", "project_id", "experiment_id", "job_id", "name", "source",
         "rank", "sample_count", "min_value", "max_value", "avg_value", "last_value",
@@ -3209,7 +3235,7 @@ DATABASE_MODELS_BY_NAME["TrackingMetricAgg"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingArtifactRef"]["access"] = _plugin_access(
-    operations=("list", "create"),
+    operations=("list", "create", "delete"),
     readable_fields=(
         "id", "run_id", "project_id", "experiment_id", "artifact_id", "kind",
         "logical_path", "metadata_json", "created_at", "idempotency_key",
@@ -3225,7 +3251,7 @@ DATABASE_MODELS_BY_NAME["TrackingArtifactRef"]["access"] = _plugin_access(
     idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingTokenGrant"]["access"] = _plugin_access(
-    operations=("list", "create"),
+    operations=("list", "create", "delete"),
     readable_fields=(
         "id", "token_hash", "project_id", "experiment_id", "job_id", "attempt_id",
         "run_id", "scopes_json", "created_by_user_id", "expires_at", "revoked_at",
@@ -3242,13 +3268,13 @@ DATABASE_MODELS_BY_NAME["TrackingTokenGrant"]["access"] = _plugin_access(
     idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrackingIngestBatch"]["access"] = _plugin_access(
-    operations=("list", "create"),
+    operations=("list", "create", "delete"),
     readable_fields=(
         "id", "run_id", "project_id", "batch_id", "payload_hash", "status",
         "created_at", "idempotency_key",
     ),
     writable_fields=("run_id", "project_id", "batch_id", "payload_hash", "status"),
-    filters={
+    filters={"project_id": ["eq"],
         "run_id": ["eq"], "batch_id": ["eq"], "idempotency_key": ["eq"],
     }, ordering=("created_at", "id"), max_page_size=500,
     idempotency_field="idempotency_key",
@@ -3318,15 +3344,25 @@ DATABASE_MODELS_BY_NAME["ExperimentReport"]["access"] = _plugin_access(
     },),
 )
 DATABASE_MODELS_BY_NAME["ProfilerTraceSummary"]["access"] = _plugin_access(
-    operations=("create",), readable_fields=("rank",),
+    operations=("create", "list", "delete"), readable_fields=("rank", "project_id"),
+    filters={"project_id": ["eq"]},
     writable_fields=(
         "run_id", "attempt_id", "job_id", "project_id", "event_file_id", "rank",
         "step_range_json", "summary_json", "trace_artifact_id", "wall_time",
     ),
     idempotency_field="idempotency_key",
+    named_queries=({
+        "name":"profiler_artifact_reference_count","result":"scalar","filters":{"trace_artifact_id":["eq"]},
+        "aggregate":"count","field":"id","restricted_count":{
+            "reference_model":"TrainingArtifact","reference_owner_field":"job_id","reference_scope_field":"project_id",
+            "owner_model":"TrainingJob","owner_scope_field":"project_id","scope_model":"Project","scope_owner_user_field":"owner_user_id",
+            "membership_model":"ProjectMember","membership_scope_field":"project_id","membership_user_field":"user_id",
+            "membership_role_field":"role","membership_roles":["owner","admin"],"required_permission":"plugin.training-core.job.delete",
+        },
+    },),
 )
 DATABASE_MODELS_BY_NAME["TensorBoardEventFile"]["access"] = _plugin_access(
-    operations=("get", "list", "count", "create", "update"),
+    operations=("get", "list", "count", "create", "update", "delete"),
     readable_fields=(
         "job_id", "project_id", "run_id", "attempt_id", "node_uuid", "rank",
         "object_key", "size_bytes", "sha256", "first_wall_time", "last_wall_time",
@@ -3347,7 +3383,7 @@ DATABASE_MODELS_BY_NAME["TensorBoardEventFile"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TensorBoardSession"]["access"] = _plugin_access(
-    operations=("get", "list", "create", "update"),
+    operations=("get", "list", "create", "update", "delete"),
     readable_fields=(
         "project_id", "run_id", "job_id", "proxy_path", "status", "error_message",
         "prepare_claim_token", "prepare_claimed_at", "prepare_attempt",
@@ -3377,7 +3413,7 @@ DATABASE_MODELS_BY_NAME["TensorBoardProxyGrant"]["access"] = _plugin_access(
         "session_id", "project_id", "user_id", "token_hash", "expires_at",
         "last_used_at", "revoked_at",
     ),
-    filters={
+    filters={"project_id": ["eq"],
         "session_id": ["eq"], "token_hash": ["eq"], "revoked_at": ["is_null"],
         "expires_at": ["gt", "lte"],
     },
@@ -3752,7 +3788,7 @@ DATABASE_MODELS_BY_NAME["JobOutboxEvent"]["access"] = _plugin_access(
     version_field="version", idempotency_field="idempotency_key",
 )
 DATABASE_MODELS_BY_NAME["TrainingUnifiedTimelineEvent"]["access"] = _plugin_access(
-    operations=("list", "create"),
+    operations=("list", "create", "delete"),
     readable_fields=(
         "id", "run_id", "job_id", "project_id", "experiment_id", "source",
         "event_type", "label", "status", "step", "node_uuid", "rank", "wall_time",
@@ -3845,3 +3881,86 @@ _gang_execution = {
 }
 DATABASE_MODELS.append(_gang_execution)
 DATABASE_MODELS_BY_NAME["TrainingGangExecution"] = _gang_execution
+
+# Reliable formal process output: internal, job/runner/node-bound cursor and
+# receipt. No public API exposes raw frame fingerprints or pending write intents.
+_reliable_cursor_fields = {
+    "id": {"type": "uuid", "primary_key": True},
+    "version": {"type": "bigint", "default": 0},
+    "idempotency_key": {"type": "str", "max_length": 128, "unique": True},
+    "project_id": {"type": "uuid", "index": True},
+    "job_id": {"type": "uuid", "index": True},
+    "exec_handle_id": {"type": "str", "max_length": 128},
+    "node_uuid": {"type": "str", "max_length": 128},
+    "runner_kind": {"type": "str", "max_length": 20},
+    "next_sequence": {"type": "bigint", "default": 0},
+    "stdout_offset": {"type": "bigint", "default": 0},
+    "stderr_offset": {"type": "bigint", "default": 0},
+    "stdout_tail_digest": {"type": "str", "max_length": 64},
+    "stderr_tail_digest": {"type": "str", "max_length": 64},
+    "stdout_metric_tail": {"type": "text", "default": ""},
+    "stdout_metric_discard": {"type": "bool", "default": False},
+    "stderr_diagnostic_tail": {"type": "text", "default": ""},
+    "terminal_final_sequence": {"type": "bigint", "null": True},
+    "terminal_ack_sequence": {"type": "bigint", "null": True},
+    "capture_incomplete": {"type": "bool", "default": False},
+    "created_at": {"type": "datetime", "auto_now_add": True},
+    "updated_at": {"type": "datetime", "auto_now": True},
+}
+_reliable_cursor = {
+    "name": "TrainingReliableOutputCursor", "table": "training_reliable_output_cursor",
+    "fields": _reliable_cursor_fields,
+    "unique_together": [["job_id", "exec_handle_id", "node_uuid"]],
+    "access": _plugin_access(
+        operations=("get", "list", "create", "update", "delete"),
+        readable_fields=tuple(_reliable_cursor_fields),
+        writable_fields=("project_id", "job_id", "exec_handle_id", "node_uuid", "runner_kind",
+                         "next_sequence", "stdout_offset", "stderr_offset", "stdout_tail_digest", "stderr_tail_digest",
+                         "stdout_metric_tail", "stdout_metric_discard", "stderr_diagnostic_tail", "terminal_final_sequence", "terminal_ack_sequence", "capture_incomplete"),
+        filters={"job_id": ["eq"], "project_id": ["eq"], "exec_handle_id": ["eq"], "node_uuid": ["eq"]},
+        ordering=("id",), max_page_size=100, version_field="version", idempotency_field="idempotency_key",
+    ),
+}
+DATABASE_MODELS.append(_reliable_cursor)
+DATABASE_MODELS_BY_NAME["TrainingReliableOutputCursor"] = _reliable_cursor
+
+_reliable_receipt_fields = {
+    "id": {"type": "uuid", "primary_key": True},
+    "version": {"type": "bigint", "default": 0},
+    "idempotency_key": {"type": "str", "max_length": 128, "unique": True},
+    "cursor_id": {"type": "uuid", "index": True},
+    "project_id": {"type": "uuid", "index": True},
+    "job_id": {"type": "uuid", "index": True},
+    "sequence": {"type": "bigint"},
+    "stream": {"type": "str", "max_length": 10},
+    "stream_offset": {"type": "bigint"},
+    "byte_size": {"type": "int"},
+    "prefix_length": {"type": "int"},
+    "prefix_digest": {"type": "str", "max_length": 64},
+    "tail_digest": {"type": "str", "max_length": 64},
+    "raw_digest": {"type": "str", "max_length": 64},
+    "redacted_digest": {"type": "str", "max_length": 64},
+    "object_key": {"type": "str", "max_length": 500},
+    "state": {"type": "str", "max_length": 20, "default": "pending", "index": True},
+    "log_sequence": {"type": "bigint", "null": True},
+    "history_only": {"type": "bool", "default": False},
+    "created_at": {"type": "datetime", "auto_now_add": True},
+    "updated_at": {"type": "datetime", "auto_now": True},
+}
+_reliable_receipt = {
+    "name": "TrainingReliableOutputReceipt", "table": "training_reliable_output_receipt",
+    "fields": _reliable_receipt_fields,
+    "unique_together": [["cursor_id", "sequence"]],
+    "access": _plugin_access(
+        operations=("get", "list", "create", "update", "delete"),
+        readable_fields=tuple(_reliable_receipt_fields),
+        writable_fields=("cursor_id", "project_id", "job_id", "sequence", "stream", "stream_offset",
+                         "byte_size", "prefix_length", "prefix_digest", "tail_digest", "raw_digest", "redacted_digest",
+                         "object_key", "state", "log_sequence", "history_only"),
+        filters={"cursor_id": ["eq"], "sequence": ["eq"], "job_id": ["eq"],
+                 "project_id": ["eq"], "state": ["eq"], "stream": ["eq"], "history_only": ["eq"]},
+        ordering=("sequence", "id"), max_page_size=500, version_field="version", idempotency_field="idempotency_key",
+    ),
+}
+DATABASE_MODELS.append(_reliable_receipt)
+DATABASE_MODELS_BY_NAME["TrainingReliableOutputReceipt"] = _reliable_receipt

@@ -13,6 +13,7 @@ from uuid import UUID
 
 from .runtime import RuntimeLaunchPlan, RuntimeObservation, RuntimePolicyError
 from .image_pull_progress import PullStreamSummary, aggregate_pull_stream
+from .renderer_process import container_listener_source, namespace_identity, verify_listener
 
 
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$")
@@ -45,7 +46,7 @@ class _EgressProxyObservation:
 
 class CommandRunner(Protocol):
     async def run(
-        self, argv: Sequence[str], *, timeout: float
+        self, argv: Sequence[str], *, timeout: float, input_bytes: bytes | None = None
     ) -> CommandResult: ...
 
 
@@ -70,14 +71,16 @@ class SubprocessCommandRunner:
         return normalized
 
     async def run(
-        self, argv: Sequence[str], *, timeout: float
+        self, argv: Sequence[str], *, timeout: float, input_bytes: bytes | None = None
     ) -> CommandResult:
         normalized = self.validate(argv)
         if timeout <= 0:
             raise RuntimeCommandError("runtime command timeout is invalid")
+        if input_bytes is not None and (type(input_bytes) is not bytes or len(input_bytes) > 64 * 1024):
+            raise RuntimeCommandError("runtime command input exceeded limit")
         process = await asyncio.create_subprocess_exec(
             *normalized,
-            stdin=asyncio.subprocess.DEVNULL,
+            stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -92,21 +95,34 @@ class SubprocessCommandRunner:
                 if len(output) > self._maximum_output_bytes:
                     raise RuntimeCommandError("runtime command output exceeded limit")
 
+        async def write_input() -> None:
+            if input_bytes is None:
+                return
+            assert process.stdin is not None
+            try:
+                process.stdin.write(input_bytes)
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+
         stdout_task = asyncio.create_task(read_bounded(process.stdout))
         stderr_task = asyncio.create_task(read_bounded(process.stderr))
+        stdin_task = asyncio.create_task(write_input())
         try:
             stdout, stderr, returncode = await asyncio.wait_for(
-                self._collect(process, stdout_task, stderr_task),
+                self._collect(process, stdout_task, stderr_task, stdin_task),
                 timeout=timeout,
             )
         except BaseException:
             if process.returncode is None:
                 process.kill()
             await process.wait()
-            for task in (stdout_task, stderr_task):
+            for task in (stdout_task, stderr_task, stdin_task):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+            await asyncio.gather(stdout_task, stderr_task, stdin_task, return_exceptions=True)
             raise
         return CommandResult(
             returncode=returncode,
@@ -115,11 +131,12 @@ class SubprocessCommandRunner:
         )
 
     @staticmethod
-    async def _collect(process, stdout_task, stderr_task):
-        stdout, stderr, returncode = await asyncio.gather(
+    async def _collect(process, stdout_task, stderr_task, stdin_task):
+        stdout, stderr, returncode, _ = await asyncio.gather(
             stdout_task,
             stderr_task,
             process.wait(),
+            stdin_task,
         )
         return stdout, stderr, returncode
 
@@ -564,6 +581,60 @@ class DockerRuntimeAdapter:
             )
         ):
             raise RuntimePolicyError("fenced inference companion still exists")
+
+    async def verify_renderer_server(self, record, peer_pid: int, uid: int, gid: int) -> tuple[int, int] | None:
+        observation = await self.inspect_workspace(record.workspace_id)
+        if (
+            observation is None or not observation.managed or not observation.running
+            or observation.storage_recovery or observation.container_id != record.container_id
+            or observation.runtime_id != record.runtime_id
+            or observation.fencing_epoch != record.highest_fencing_epoch
+            or observation.placement_version != record.placement_version
+            or observation.spec_sha256 != record.spec_sha256
+            or observation.container_port is None
+        ):
+            return None
+        inspected = await self._checked(
+            (self._executable, "inspect", "--format", "{{.State.Pid}}", observation.container_id),
+            action="inspect renderer authority process",
+        )
+        value = inspected.stdout.strip()
+        if not value.isascii() or not value.isdigit() or str(int(value)) != value or int(value) < 1:
+            return None
+        init_pid = int(value)
+        identity = await asyncio.to_thread(
+            verify_listener, container_id=observation.container_id,
+            init_pid=init_pid, peer_pid=peer_pid, port=observation.container_port,
+        )
+        if identity is not None:
+            return identity
+        # Agent deliberately has no CAP_SYS_PTRACE. Read the exact listener
+        # via the immutable runtime interpreter under the same workspace UID.
+        if any(type(item) is not int or item < 0 for item in (uid, gid)):
+            return None
+        namespace = await asyncio.to_thread(
+            namespace_identity, container_id=observation.container_id,
+            init_pid=init_pid, peer_pid=peer_pid,
+        )
+        if namespace is None:
+            return None
+        ns_init, ns_peer, started = namespace
+        checked = await self._checked((
+            self._executable, "exec", "-i", "--user", f"{uid}:{gid}", "--workdir", "/",
+            "--env", "LD_PRELOAD=", "--env", "LD_LIBRARY_PATH=", "--env", "PYTHONPATH=",
+            observation.container_id, "/usr/bin/python3", "-I", "-S", "-",
+            observation.container_id, str(ns_init), str(ns_peer), str(observation.container_port),
+        ), action="verify renderer authority listener", input_bytes=container_listener_source().encode("utf-8"))
+        try:
+            if json.loads(checked.stdout) != [ns_peer, started]:
+                return None
+        except (TypeError, ValueError):
+            return None
+        current = await asyncio.to_thread(
+            namespace_identity, container_id=observation.container_id,
+            init_pid=init_pid, peer_pid=peer_pid,
+        )
+        return (peer_pid, started) if current == namespace else None
 
     async def inspect_workspace(self, workspace_id: str) -> RuntimeObservation | None:
         observations = await self._observations(workspace_id)
@@ -1251,9 +1322,10 @@ class DockerRuntimeAdapter:
             raise RuntimeCommandError("container runtime could not remove network")
 
     async def _checked(
-        self, argv: Sequence[str], *, action: str
+        self, argv: Sequence[str], *, action: str, input_bytes: bytes | None = None
     ) -> CommandResult:
-        result = await self._run(argv)
+        result = (await self._run(argv) if input_bytes is None else
+                  await self._runner.run(argv, timeout=self._command_timeout, input_bytes=input_bytes))
         if result.returncode != 0:
             detail = " ".join(result.stderr.split())[:256]
             suffix = f": {detail}" if detail else ""

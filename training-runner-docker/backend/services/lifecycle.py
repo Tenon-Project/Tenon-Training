@@ -90,6 +90,7 @@ class LifecycleDeps:
     """host_open_realtime_stream(stream_id_local, owner_actor) — 可选"""
 
     close_realtime_stream: Optional[Callable[[str], None]] = None
+    dispatch_node_action: Optional[Callable[[dict, str, str, dict], dict]] = None
 
     # —— 可选的按进程加速器采样控制（节点级，增强能力） ——
     enable_gpu_sampling: Optional[Callable[..., None]] = None
@@ -148,6 +149,7 @@ def do_prepare(
     handle_id: str | None = None,
     dispatch_id: str = "",
     request_digest: str = "",
+    attempt_generation: int = 1,
 ) -> "PrepHandleData":
     """构建 spec + 保存到 Redis；返回 PrepHandle dataclass payload。"""
     from .docker_spec import build_docker_run_spec
@@ -184,6 +186,7 @@ def do_prepare(
     if dispatch_id:
         prep_state["dispatch_id"] = str(dispatch_id)
         prep_state["request_digest"] = str(request_digest)
+        prep_state["attempt_generation"] = attempt_generation
     try:
         state_cache.save_prep_state(handle_id, prep_state)
     except Exception as exc:
@@ -261,11 +264,22 @@ def do_launch(
     actor = dict(prep.get("actor_context") or deps.actor_context or {})
     dispatch_id = str(prep.get("dispatch_id") or "")
     request_digest = str(prep.get("request_digest") or "")
-    is_v3_dispatch = exec_handle_id is not None
-    chosen_exec_handle_id = str(exec_handle_id or uuid.uuid4())
+    generation=prep.get("attempt_generation",1)
+    if type(generation) is not int or not 1<=generation<=2**53-1:
+        raise DockerDispatchError("invalid formal Docker generation")
+    if (type(exec_handle_id) is not str or len(exec_handle_id)!=73
+            or not exec_handle_id.startswith("dispatch-")
+            or any(c not in "0123456789abcdef" for c in exec_handle_id[9:])
+            or exec_handle_id!="dispatch-"+dispatch_id):
+        raise DockerDispatchError("Docker 新任务必须通过正式 V3 派发")
+    is_v3_dispatch = True
+    formal_singleton=not prep.get("gang_id")
+    chosen_exec_handle_id = exec_handle_id
     if exec_handle_id:
         existing = state_cache.load_exec_state(chosen_exec_handle_id)
         if existing is not None:
+            if formal_singleton and existing.get("launch_phase") in {"created","start_uncertain"}:
+                raise DockerDispatchUncertainError("Docker start evidence requires signed recovery")
             _validate_deterministic_exec_state(
                 existing,
                 exec_handle_id=chosen_exec_handle_id,
@@ -289,6 +303,18 @@ def do_launch(
         secret_env_keys,
     ) or dict(prep.get("spec") or {})
 
+    if is_v3_dispatch and not prep.get("gang_id"):
+        spec_payload = dict(spec_payload)
+        labels = dict(spec_payload.get("labels") or {})
+        labels["sm.training.exec_handle_id"] = chosen_exec_handle_id
+        labels["sm.training.attempt_generation"] = str(generation)
+        spec_payload["labels"] = labels
+        if spec_payload.get("guarded_input_refs"):
+            spec_payload["guarded_input_binding"] = {
+                "node_uuid":node_uuid, "job_id":job_id, "project_id":prep["project_id"],
+                "exec_handle_id":chosen_exec_handle_id, "attempt_generation":generation,
+            }
+
     try:
         create_resp = _dispatch_and_wait(
             deps,
@@ -298,7 +324,11 @@ def do_launch(
             spec_payload,
             uncertain_after_dispatch_attempt=is_v3_dispatch or before_launch is not None,
         )
-    except Exception:
+    except Exception as exc:
+        if formal_singleton:
+            # Even a business rejection may follow real workspace preparation;
+            # no post-create cleanup or zero-frame proof has been returned.
+            raise DockerDispatchUncertainError("Docker formal create and cleanup unconfirmed") from exc
         if exec_handle_id is not None:
             try:
                 state_cache.delete_prep_state(prep_handle_id)
@@ -319,15 +349,37 @@ def do_launch(
             f"docker create returned no container_id: {create_resp!r}"
         )
 
-    # start：容器创建成功后启动失败时必须回滚 (docker rm)，否则节点上会泄漏
+    if formal_singleton:
+        # Write exact provisional identity before issuing start. A node label
+        # remains durable even when the shared cache is temporarily unavailable.
+        provisional = {
+            "handle_id":chosen_exec_handle_id,"container_id":container_id,"node_uuid":node_uuid,
+            "job_id":job_id,"project_id":project_id,"started_at_ms":0,
+            "timeout_seconds":_nonnegative_int(spec_payload.get("timeout_seconds")),
+            "actor_context":actor,"last_known_state":"preparing","exit_code":None,
+            "spec":_redact_spec_env(spec_payload,secret_env_keys),"secret_env_keys":list(secret_env_keys),
+            "service_endpoints":[],"collect_artifacts":"outputs" in spec_payload.get("managed_workspace",{}).get("writable_directories",()),
+            "dispatch_id":dispatch_id,"request_digest":request_digest,"launch_phase":"created","attempt_generation":generation,
+        }
+        try:
+            state_cache.save_exec_state(chosen_exec_handle_id,provisional)
+        except Exception as exc:
+            raise DockerDispatchUncertainError("Docker 已创建，启动前身份持久化未确认") from exc
+
+    # start：旧 gang 容器创建成功后启动失败时沿用历史补偿；单节点保留证据。
     # 一个孤儿容器：cleanup 路径只对 state_cache 中已记录的 exec_handle 生效，
     # 但 exec state 在启动成功后才写入。
     try:
         start_resp = _dispatch_and_wait(
             deps, actor, node_uuid, DOCKER_OP_START,
             {"container": container_id, "container_id": container_id},
+            uncertain_after_dispatch_attempt=formal_singleton,
         )
-    except Exception:
+    except Exception as exc:
+        if formal_singleton:
+            try:state_cache.update_exec_state(chosen_exec_handle_id,launch_phase="start_uncertain")
+            except Exception:pass
+            raise DockerDispatchUncertainError("Docker start 结果不确定，保留实际容器和日志") from exc
         try:
             _dispatch_and_wait(
                 deps, actor, node_uuid, DOCKER_OP_REMOVE,
@@ -374,6 +426,7 @@ def do_launch(
         "secret_env_keys": list(secret_env_keys),
         "service_endpoints": list(service_endpoints),
         "collect_artifacts": "outputs" in spec_payload.get("managed_workspace", {}).get("writable_directories", ()),
+        **({"launch_phase":"started","attempt_generation":generation} if formal_singleton else {}),
         **({"gang_id": prep["gang_id"]} if prep.get("gang_id") else {}),
     }
     if dispatch_id:
@@ -382,6 +435,10 @@ def do_launch(
     try:
         state_cache.save_exec_state(exec_handle_id, exec_state)
     except Exception as state_exc:
+        if formal_singleton:
+            # Start already happened or returned an uncertain response. Kernel
+            # logs and workspace may contain user data; never delete them.
+            raise DockerDispatchUncertainError("Docker 已启动，最终执行状态持久化未确认") from state_exc
         if not is_v3_dispatch:
             raise
         try:
@@ -418,17 +475,14 @@ def do_launch(
                 f"handle={prep_handle_id}: {exc}"
             )
 
-    from .monitor import add_active_exec
-    if not is_v3_dispatch:
-        add_active_exec(exec_handle_id)
-    else:
+    # The singleton reliable lane adds active execution and starts capture
+    # only after Core execution registration. Existing gang path remains.
+    if prep.get("gang_id"):
+        from .monitor import add_active_exec
         try:
             add_active_exec(exec_handle_id)
         except Exception as exc:
-            Log.warning(
-                f"[training-runner-docker] add_active_exec failed "
-                f"handle={exec_handle_id}: {exc}"
-            )
+            Log.warning(f"[training-runner-docker] add gang exec failed handle={exec_handle_id}: {type(exc).__name__}")
 
     # realtime streams (optional)
     if deps.open_realtime_stream is not None:
@@ -695,6 +749,8 @@ def do_collect_logs(
     if exec_state is None:
         return {"stream": stream, "offset": since_offset, "data": b""}
 
+    if str(exec_handle_id).startswith("dispatch-") and not exec_state.get("gang_id"):
+        raise DockerDispatchError("Formal Docker logs are available only from durable Core history")
     node_uuid = str(exec_state["node_uuid"])
     container_id = str(exec_state["container_id"])
     actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
@@ -774,6 +830,35 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
     container_id = str(exec_state.get("container_id") or "")
     actor = dict(exec_state.get("actor_context") or deps.actor_context or {})
     cleanup_errors: list[str] = []
+    formal = str(exec_handle_id).startswith("dispatch-") and not exec_state.get("gang_id")
+    if formal:
+        retain_artifacts=False
+
+    retain_late_logs=exec_state.get("reliable_log_delivery_pending") is True
+    if str(exec_handle_id).startswith("dispatch-") and not exec_state.get("gang_id"):
+        if exec_state.get("reliable_log_resources_released") is True:
+            return True
+        if deps.dispatch_node_action is None:
+            raise DockerDispatchError("signed Docker capture control unavailable")
+        from .reliable_log_control import command, capture_state
+        # Never remove Docker history if capture itself has not closed.
+        if (exec_state.get("reliable_log_capture_released") is not True
+                and exec_state.get("reliable_log_capture_closed") is not True):
+            result=command(deps.dispatch_node_action,deps.get_node_operation_result,exec_state,"follow")
+            closed,done,_=capture_state(result)
+            if not closed:
+                raise DockerDispatchError("Docker capture not durably closed")
+            if done:
+                released=command(deps.dispatch_node_action,deps.get_node_operation_result,exec_state,"follow_stop")
+                if released.get("released") is not True:
+                    raise DockerDispatchError("Docker capture release unconfirmed")
+                state_cache.update_exec_state(exec_handle_id,reliable_log_capture_released=True)
+            else:
+                # Drain confirmed; keep encrypted journal and redaction context
+                # independently while normal resource reclamation proceeds.
+                retain_late_logs=True
+                state_cache.update_exec_state(exec_handle_id,reliable_log_capture_closed=True,
+                    reliable_log_delivery_pending=True)
 
     # 清理顺序：移出活跃集合 → 关 realtime 流 → 删容器 → 清理节点工作目录 → 删缓存。
     # 从活跃集合移除，停止后续 monitor tick
@@ -791,12 +876,14 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
             except Exception as exc:
                 Log.warning(f"[training-runner-docker] close realtime stream failed job={job_id} stream={ch}: {exc}")
 
-    if container_id and node_uuid:
+    container_removed=exec_state.get("docker_container_removed") is True
+    if container_id and node_uuid and not container_removed:
         try:
             _dispatch_and_wait(
                 deps, actor, node_uuid, DOCKER_OP_REMOVE,
                 {"container": container_id, "container_id": container_id, "force": True},
             )
+            container_removed=True
         except DockerDispatchError as exc:
             # 容器已不在了也算成功
             Log.error(
@@ -805,9 +892,37 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
             )
             if not _is_missing_container_error(exc):
                 cleanup_errors.append(f"docker_remove_failed: {exc}")
+            else:
+                container_removed=True
+        if formal and container_removed:
+            state_cache.update_exec_state(exec_handle_id,docker_container_removed=True)
+    if formal and not container_removed:
+        cleanup_errors.append("formal_docker_container_removal_unconfirmed")
+
+    if (str(exec_handle_id).startswith("dispatch-") and not exec_state.get("gang_id")
+            and (exec_state.get("collect_artifacts") is True or (exec_state.get("spec") or {}).get("guarded_input_refs"))
+            and exec_state.get("artifact_plan_released") is not True and container_removed):
+        try:
+            from .guarded_artifact_delivery import release_metadata
+            # Only exact authenticated host release, after Docker NotFound.
+            release_metadata(deps.dispatch_node_action,exec_state)
+            state_cache.update_exec_state(exec_handle_id,artifact_plan_released=True,artifact_plan_release_pending=False)
+        except Exception as exc:
+            cleanup_errors.append(f"guarded_artifact_plan_release_failed:{type(exc).__name__}")
+            state_cache.update_exec_state(exec_handle_id,artifact_plan_release_pending=True)
+
+    if str(exec_handle_id).startswith("dispatch-") and not exec_state.get("gang_id") and not cleanup_errors and not retain_late_logs:
+        # The first stop verified ACK and wrote the release receipt. After
+        # exact container removal this second idempotent call reclaims only
+        # the binding metadata, including across a Node restart.
+        try:
+            from .reliable_log_control import command
+            command(deps.dispatch_node_action, deps.get_node_operation_result, exec_state, "follow_stop")
+        except Exception as exc:
+            Log.warning(f"[training-runner-docker] release metadata cleanup deferred: {type(exc).__name__}")
 
     # 节点本地工作目录清理（仅当 retain_artifacts=False）
-    if (not retain_artifacts) and job_id and node_uuid:
+    if (not retain_artifacts) and job_id and node_uuid and (not formal or container_removed):
         try:
             _execute_workspace_cleanup(
                 deps, actor, node_uuid, workspace_id(job_id, exec_state.get("gang_id", ""), node_uuid),
@@ -816,7 +931,12 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
             Log.error(f"[training-runner-docker] local workspace cleanup failed job={job_id}: {exc}")
             cleanup_errors.append(f"workspace_cleanup_failed: {exc}")
 
-    state_cache.delete_exec_state(exec_handle_id)
+    if retain_late_logs:
+        state_cache.update_exec_state(exec_handle_id,reliable_log_delivery_pending=True,reliable_log_resources_released=not cleanup_errors)
+    elif cleanup_errors and formal:
+        state_cache.update_exec_state(exec_handle_id,formal_cleanup_pending=True)
+    else:
+        state_cache.delete_exec_state(exec_handle_id)
     state_cache.delete_log_offsets(exec_handle_id)
 
     # 容器已移除，若节点上再无其它任务则关闭按进程加速器采样。
@@ -870,6 +990,26 @@ def do_replay_cleanup(
 
     if not job_id or not node_uuid:
         raise DockerDispatchError("cleanup replay requires job_id and node_uuid")
+
+    # A manual replay cannot discard the newly retained log delivery identity.
+    # Existing old cleanup events (without new reliable state) retain their
+    # prior approved behavior.
+    retained=state_cache.load_exec_state(exec_handle_id) if exec_handle_id else None
+    if retained and str(exec_handle_id).startswith("dispatch-") and not retained.get("gang_id"):
+        if (retained.get("job_id")!=job_id or retained.get("project_id")!=project_id
+                or retained.get("node_uuid")!=node_uuid or retained.get("container_id")!=container_id):
+            raise DockerDispatchError("formal Docker cleanup replay scope mismatch")
+        # Recover the exact existing signed capture/metadata state. Never use
+        # an administrator-provided payload to bypass formal cleanup fencing.
+        cleaned=do_cleanup(exec_handle_id,False,deps)
+        return {"replayed":cleaned,"event":"runner.cleanup.completed" if cleaned else "runner.cleanup.failed",
+                "errors":[] if cleaned else ["formal cleanup proof pending"]}
+    if retained and retained.get("reliable_log_delivery_pending") is True:
+        raise DockerDispatchError("reliable Docker log delivery pending; use scoped cleanup recovery")
+    if str(exec_handle_id).startswith("dispatch-") and not retained:
+        # An old event alone cannot prove that a V8 formal binding or later
+        # same-job managed workspace is safe to delete. No blind fallback.
+        raise DockerDispatchError("formal Docker cleanup execution proof unavailable")
 
     if exec_handle_id:
         try:

@@ -43,6 +43,27 @@ def list_repositories(request: HttpRequest) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def list_code_snapshots(request: HttpRequest, project_id) -> JsonResponse:
+    """列出本项目可选的不可变代码快照；不暴露对象键或 Worker 原始错误。"""
+    try:
+        actor = H.require_actor(request)
+        if request.GET.keys():
+            raise UnknownFieldError(set(request.GET.keys()))
+        snapshots = service.list_snapshots(
+            actor, project_id=_canonical_route_uuid(str(project_id), 'project_id'),
+        )
+        fields = (
+            'id', 'source_kind', 'commit_sha', 'commit_subject', 'content_hash',
+            'branch', 'archive_format', 'size_bytes', 'status', 'created_at',
+        )
+        return H.json_response({'list': [
+            {field: item[field] for field in fields}
+            for item in snapshots
+        ]})
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def prepare_code_upload(request: HttpRequest, project_id) -> JsonResponse:
     """签发用户代码包直传地址（S3 预签名 PUT）。
 

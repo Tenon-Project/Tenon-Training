@@ -330,13 +330,38 @@ def delete_project(request: HttpRequest, project_id) -> JsonResponse:
         body = {}
         if H.has_request_body(request):
             try:
-                body = H.parse_request_body(request, allowed={'approval_token'})
+                body = H.parse_request_body(request, allowed={'approval_token', 'preview_token'})
             except TrainingCoreError as exc:
                 return H.from_exception(exc)
         token = str(body.get('approval_token') or '') if isinstance(body, dict) else ''
-        result = project_service.delete_project(actor, str(project_id), approval_token=token)
+        preview_token = body.get('preview_token') if isinstance(body, dict) else None
+        if 'preview_token' in body and not isinstance(preview_token, str):
+            raise ValidationError('删除预检标识无效')
+        result = project_service.delete_project(actor, str(project_id), approval_token=token, preview_token=preview_token)
         status_code = 200 if result.get('deleted') else 202
         return H.json_response(result, status=status_code)
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def project_delete_preview(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        enforce_field_shape(dict(request.GET), allowed=set())
+        return H.json_response(project_service.project_delete_preview(actor, str(project_id)))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def project_delete_status(request: HttpRequest, project_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        from ..services.project_deletion_saga import status
+        approval_id = request.GET.get("approval_id", "")
+        try:
+            return H.json_response(status(actor, str(project_id), approval_id))
+        except ValueError:
+            raise ValidationError("审批标识无效") from None
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 

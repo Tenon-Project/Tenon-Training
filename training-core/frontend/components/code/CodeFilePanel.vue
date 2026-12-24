@@ -1,11 +1,11 @@
 <template>
-  <section class="code-file-panel">
+  <section class="code-file-panel" :class="{ 'code-file-panel--repository': persistentTree, 'code-file-panel--directory': compactDirectory }">
     <nav
-      v-if="entries.length || currentPath || file"
+      v-if="(entries.length || currentPath || file) && (!compactDirectory || file || entries.length >= 5)"
       class="code-file-panel__path"
       :aria-label="t('training_core.codeWorkspace.fields.path')"
     >
-      <div class="code-file-panel__crumbs">
+      <div v-if="!persistentTree" class="code-file-panel__crumbs">
         <button type="button" class="code-file-panel__crumb code-file-panel__crumb--root" @click="emit('openDirectory', '')">
           <v-icon icon="mdi-folder-outline" size="15" aria-hidden="true" />
           <span>{{ repositoryName }}</span>
@@ -23,6 +23,7 @@
       <div v-if="file" class="code-file-panel__tools">
         <button
           type="button"
+          v-if="!persistentTree"
           class="code-file-panel__tool-btn"
           @click="emit('closeFile')"
         >
@@ -31,7 +32,7 @@
         </button>
 
         <button
-          v-if="entries.length"
+          v-if="entries.length && !persistentTree"
           type="button"
           class="code-file-panel__tool-btn"
           :class="{ 'code-file-panel__tool-btn--active': siblingRailOpen }"
@@ -42,27 +43,32 @@
           <span class="d-none d-sm-inline">{{ t('training_core.codeWorkspace.files.sidebar', '文件树') }}</span>
         </button>
 
-        <span v-if="languageLabel" class="code-file-panel__lang-chip">{{ languageLabel }}</span>
-
-        <span class="code-file-panel__file-meta">
-          <template v-if="previewKind === 'text'">{{ t('training_core.codeWorkspace.files.lines', '{count} 行', { count: lines.length }) }} · </template>
-          {{ formatSize(file.size_bytes) }}
-        </span>
-
         <div v-if="previewKind === 'text' && isMarkdown" class="code-file-panel__mode" role="group">
           <button
             type="button"
             class="code-file-panel__mode-btn"
             :class="{ 'is-active': markdownMode === 'rendered' }"
+            :aria-pressed="markdownMode === 'rendered'"
             @click="markdownMode = 'rendered'"
           >{{ t('training_core.codeWorkspace.files.previewMode', '预览') }}</button>
           <button
             type="button"
             class="code-file-panel__mode-btn"
             :class="{ 'is-active': markdownMode === 'raw' }"
+            :aria-pressed="markdownMode === 'raw'"
             @click="markdownMode = 'raw'"
           >{{ t('training_core.codeWorkspace.files.rawMode', '源码') }}</button>
         </div>
+
+        <v-btn v-if="canEditFile" size="small" variant="tonal" color="primary" prepend-icon="mdi-pencil-outline" @click="emit('editFile')">
+          {{ t('training_core.codeWorkspace.editor.edit', '编辑文件') }}
+        </v-btn>
+        <span v-if="languageLabel" class="code-file-panel__lang-chip">{{ languageLabel }}</span>
+
+        <span class="code-file-panel__file-meta">
+          <template v-if="previewKind === 'text'">{{ t('training_core.codeWorkspace.files.lines', '{count} 行', { count: lines.length }) }} · </template>
+          {{ formatSize(file.size_bytes) }}
+        </span>
 
         <v-btn
           v-if="previewKind === 'text' && (!isMarkdown || markdownMode === 'raw')"
@@ -134,8 +140,8 @@
     </v-alert>
 
     <template v-else-if="file">
-      <div class="code-file-panel__viewer-layout" :class="{ 'code-file-panel__viewer-layout--with-rail': siblingRailOpen && entries.length }">
-        <aside v-if="siblingRailOpen && entries.length" class="code-file-panel__rail" :aria-label="t('training_core.codeWorkspace.files.sidebar', '文件树')">
+      <div class="code-file-panel__viewer-layout" :class="{ 'code-file-panel__viewer-layout--with-rail': !persistentTree && siblingRailOpen && entries.length }">
+        <aside v-if="!persistentTree && siblingRailOpen && entries.length" class="code-file-panel__rail" :aria-label="t('training_core.codeWorkspace.files.sidebar', '文件树')">
           <div class="code-file-panel__rail-header">
             <span>{{ currentPath ? fileName(currentPath) : t('training_core.codeWorkspace.files.title', '文件') }}</span>
             <span class="code-file-panel__rail-count">{{ sortedEntries.length }}</span>
@@ -278,6 +284,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { detectPluginEditorLanguage, tokenizePluginCodeLines } from '@tenon/plugin-ui'
 import { useTrainingI18n } from '../../composables/useTrainingI18n.ts'
 import { useTrainingApi } from '../../composables/useTrainingApi.ts'
 import { formatSize } from '../../composables/useFormatting.ts'
@@ -290,6 +297,7 @@ import {
   languageBadgeLabel,
   presentCodeEntry,
   tokenizeCodeLines,
+  type CodeToken,
 } from '../../utils/codeSyntaxHighlight.ts'
 import DatasetCardMarkdown from '../DatasetCardMarkdown.vue'
 
@@ -302,6 +310,9 @@ const props = withDefaults(defineProps<{
   fileLoading?: boolean
   errorMessage?: string
   repositoryName?: string
+  canEditFile?: boolean
+  persistentTree?: boolean
+  compactDirectory?: boolean
 }>(), {
   loading: false,
   fileLoading: false,
@@ -314,6 +325,7 @@ const emit = defineEmits<{
   openFile: [path: string]
   closeFile: []
   retry: []
+  editFile: []
 }>()
 
 const { t } = useTrainingI18n()
@@ -378,16 +390,31 @@ const decodedText = computed(() => decodeUtf8Text(decoded.value) ?? '')
 const previewKind = computed<'text' | 'image' | 'binary'>(() => {
   const bytes = decoded.value
   if (!bytes) return 'binary'
+  if (bytes.length === 0 && props.file?.size_bytes === 0) return 'text'
   if (imageMime.value) return 'image'
   return decodeUtf8Text(bytes) !== null ? 'text' : 'binary'
 })
 
 const lines = computed(() => (previewKind.value === 'text' ? decodedText.value.split(/\r?\n/) : []))
 const detectedLanguage = computed(() => (props.file ? detectCodeLanguage(props.file.path) : 'plain'))
-const languageLabel = computed(() => languageBadgeLabel(detectedLanguage.value))
+const monacoLanguage = computed(() => props.file ? detectPluginEditorLanguage(props.file.path) : 'plaintext')
+const additionalLanguageLabels: Record<string, string> = { go: 'Go', java: 'Java', c: 'C', cpp: 'C++', html: 'HTML', xml: 'XML', css: 'CSS', ini: 'INI', bat: 'Batch', powershell: 'PowerShell', requirements: 'Requirements', 'known-hosts': 'Known hosts' }
+const languageLabel = computed(() => languageBadgeLabel(detectedLanguage.value) || additionalLanguageLabels[monacoLanguage.value] || '')
 const isMarkdown = computed(() => Boolean(props.file && isMarkdownFilePath(props.file.path)))
+const monacoTokens = ref<CodeToken[][] | null>(null)
+watch([lines, monacoLanguage, detectedLanguage], async ([source, language, local], _previous, onCleanup) => {
+  monacoTokens.value = null
+  // Keep the quick GitHub-style static preview for languages already covered.
+  if (local !== 'plain' || language === 'plaintext') return
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const result = await tokenizePluginCodeLines(source, language)
+    if (current) monacoTokens.value = result
+  } catch { /* Plain text remains readable when language assets are unavailable. */ }
+}, { immediate: true })
 const highlightedLines = computed(() =>
-  previewKind.value === 'text' ? tokenizeCodeLines(lines.value, detectedLanguage.value) : [],
+  previewKind.value === 'text' ? monacoTokens.value || tokenizeCodeLines(lines.value, detectedLanguage.value) : [],
 )
 
 const truncatedHint = computed(() =>
@@ -609,6 +636,17 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+.code-file-panel--repository { display: flex; flex-direction: column; min-block-size: 0; }
+.code-file-panel--repository .code-file-panel__viewer-layout { flex: 1 1 0; min-block-size: 0; }
+.code-file-panel--repository .code-file-panel__viewer-main { display: flex; flex-direction: column; min-block-size: 0; overflow: auto; overscroll-behavior: contain; }
+.code-file-panel--repository .code-file-panel__markdown,
+.code-file-panel--repository .code-file-panel__code { flex: 1 1 auto; max-block-size: none; overflow: visible; }
+.code-file-panel--repository .code-file-panel__path { flex: none; padding: 8px 12px; justify-content: flex-start; }
+.code-file-panel--repository .code-file-panel__tools { flex-wrap: wrap; width: 100%; justify-content: flex-start; min-width: 0; }
+.code-file-panel--repository .code-file-panel__mode { margin-inline-end: auto; }
+.code-file-panel--directory .code-file-panel__state { min-block-size: 110px; }
+.code-file-panel--directory .code-file-panel__path { justify-content: flex-end; }
+.code-file-panel--directory .code-file-panel__tools { width: auto; justify-content: flex-end; }
 .code-file-panel__mode {
   display: inline-flex;
   align-items: center;
@@ -720,8 +758,8 @@ onBeforeUnmount(() => {
 .code-file-panel__entry-button:hover,
 .code-file-panel__entry-button:focus-visible {
   background: rgba(var(--v-theme-primary), 0.06);
-  outline: none;
 }
+.code-file-panel__entry-button:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
 
 .code-file-panel__entry-button:hover .code-file-panel__entry-name {
   color: rgb(var(--v-theme-primary));
@@ -993,4 +1031,12 @@ onBeforeUnmount(() => {
   .code-file-panel__code { max-height: 380px; }
   .code-file-panel__entry-button { min-height: 42px; }
 }
+@container repo-code (max-width: 600px) {
+  .code-file-panel--directory .code-file-panel__table-head,
+  .code-file-panel--directory .code-file-panel__entry-button { grid-template-columns: minmax(0, 1fr) 86px; padding-inline: 12px; }
+  .code-file-panel--directory .code-file-panel__col-type { display: none; }
+  .code-file-panel--directory .code-file-panel__tools { inline-size: 100%; }
+  .code-file-panel--directory .code-file-panel__search { flex: 1 1 150px; min-inline-size: 0; }
+}
+@media (pointer: coarse) { .code-file-panel--directory .code-file-panel__entry-button { min-block-size: 44px; } }
 </style>

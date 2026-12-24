@@ -239,6 +239,7 @@
     <v-alert v-if="searchError" type="error" variant="tonal" class="mb-3" role="alert">{{ searchError }}</v-alert>
     <v-card variant="outlined">
       <v-data-table
+        class="sm-list-table--page"
         :items="items"
         :headers="headers"
         :loading="loading"

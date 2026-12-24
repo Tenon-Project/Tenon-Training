@@ -5,6 +5,12 @@ import WorkspacePrivateEditorEntry from '../../frontend/WorkspacePrivateEditorEn
 import zhCNMessages from '../../frontend/i18n/zh-CN.json'
 
 const exchangeWorkspaceSession = vi.hoisted(() => vi.fn(async () => undefined))
+let lastPopup: Window | null
+function mockPopup(): Window {
+  const tab = {opener:null,closed:false,location:{href:'about:blank'},document:document.implementation.createHTMLDocument('IDE'),close:vi.fn(()=>{tab.closed=true})}
+  lastPopup=tab as unknown as Window
+  return lastPopup
+}
 
 vi.mock('../../frontend/composables/workspaceSession.ts', () => ({
   exchangeWorkspaceSession,
@@ -53,6 +59,7 @@ function mountEntry(options: {
   repositoryId?: string
   embedded?: boolean
   canWrite?: boolean
+  canManageQuota?: boolean
   get?: ReturnType<typeof vi.fn>
   post?: ReturnType<typeof vi.fn>
 } = {}) {
@@ -62,14 +69,14 @@ function mountEntry(options: {
   ))
   const notify = vi.fn()
   const wrapper = mount(WorkspacePrivateEditorEntry, {
-    props: { projectId, repositoryId: options.repositoryId, embedded: options.embedded },
+    props: { projectId, repositoryId: options.repositoryId, embedded: options.embedded, ...(options.embedded ? { navigationWindow: mockPopup() } : {}) },
     global: {
       provide: {
         httpClient: { get, post },
         pluginSDK: { i18n: (key: string, params?: Record<string, string | number>) => i18n.global.t(key, params ?? {}) },
         pluginFrontendHost: {
           notify,
-          hasPermission: () => options.canWrite !== false,
+          hasPermission: (permission: string) => permission === 'plugin.manage' ? options.canManageQuota === true : options.canWrite !== false,
         },
       },
       plugins: [i18n],
@@ -80,11 +87,14 @@ function mountEntry(options: {
 }
 
 beforeEach(() => {
+  lastPopup = null
+  vi.spyOn(window,'open').mockImplementation(() => mockPopup())
   exchangeWorkspaceSession.mockReset()
   exchangeWorkspaceSession.mockResolvedValue(undefined)
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
@@ -109,6 +119,24 @@ describe('WorkspacePrivateEditorEntry', () => {
     wrapper.unmount()
   })
 
+  it('reports a save-blocked switch without reopening or restarting the old workspace', async () => {
+    const repositoryId = '11111111-1111-4111-8111-111111111111'
+    const get = vi.fn().mockRejectedValueOnce(new Error('training_workspace.repository_mismatch'))
+      .mockResolvedValueOnce({ workspace: runningWorkspace })
+      .mockResolvedValueOnce({ workspace: { ...runningWorkspace, version: 6 } })
+      .mockResolvedValueOnce({ items: [{ workspace_id: runningWorkspace.id, kind: 'stop', state: 'failed', error_code: 'runtime_stop_save_blocked' }] })
+    const { wrapper, post } = mountEntry({ get, repositoryId, embedded: true })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    dialog.vm.$emit('switchWorkspace')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(get.mock.calls.at(-1)?.[0]).toMatch(/operations\?limit=1$/)
+    expect(dialog.attributes('error-message')).toContain('工作区仍在运行')
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('creates an absent workspace without confirmation', async () => {
     const { post } = mountEntry({ get: vi.fn(async () => ({ workspace: null })) })
     await flushPromises()
@@ -122,7 +150,7 @@ describe('WorkspacePrivateEditorEntry', () => {
     await flushPromises()
     expect(post).toHaveBeenCalledTimes(1)
     expect(post.mock.calls[0][0]).toMatch(/ide-ticket$/)
-    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(recovery.id, ticket)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(recovery.id, ticket, lastPopup!.document)
     wrapper.unmount()
   })
 
@@ -145,7 +173,7 @@ describe('WorkspacePrivateEditorEntry', () => {
     await vi.advanceTimersByTimeAsync(1500)
     await flushPromises()
     expect(post).toHaveBeenCalledTimes(3)
-    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(runningWorkspace.id, ticket)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(runningWorkspace.id, ticket, lastPopup!.document)
     wrapper.unmount()
   })
 
@@ -176,6 +204,203 @@ describe('WorkspacePrivateEditorEntry', () => {
     wrapper.unmount()
   })
 
+  it('shows exact scoped quota amounts for a standalone authorized quota manager without retrying', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn(async () => ({ workspace: null }))
+    const post = vi.fn().mockRejectedValue({ response: { status: 409, data: {
+      code: 'training_workspace.storage_quota_exceeded', retryable: false, message: 'private raw detail',
+      details: { requested_bytes: 21474836480, remaining_bytes: 10724108856, scope: 'user', token: 'hidden' },
+    } } })
+    const { wrapper } = mountEntry({ get, post, canManageQuota: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('用户存储额度不足')
+    expect(wrapper.text()).toContain('本次申请：20 GiB')
+    expect(wrapper.text()).toContain('当前剩余：9.99 GiB')
+    expect(wrapper.find('[href="/plugins/training-core/pools/users"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('private raw detail')
+    expect(wrapper.text()).not.toContain('hidden')
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps the known request but never a remaining balance without an authenticated quota scope', async () => {
+    const post = vi.fn().mockRejectedValue({ response: { status: 409, data: {
+      code: 'training_workspace.storage_quota_exceeded', retryable: false,
+      details: { requested_bytes: 21474836480, remaining_bytes: 10724108856 },
+    } } })
+    const { wrapper } = mountEntry({ embedded: true, post })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain('本次申请：20 GiB')
+    expect(dialog.attributes('error-message')).not.toContain('当前剩余')
+    wrapper.unmount()
+  })
+
+  it('shows scoped start quota inline with remaining only and offers no link to an ordinary user', async () => {
+    const post = vi.fn().mockRejectedValue({ response: { status: 409, data: {
+      code: 'training_workspace.storage_quota_unavailable', retryable: false,
+      details: { scope: 'project', remaining_bytes: 0 },
+    } } })
+    const { wrapper } = mountEntry({ embedded: true, post })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain('项目存储额度不足')
+    expect(dialog.attributes('error-message')).toContain('当前剩余：0 GiB')
+    expect(dialog.attributes('error-message')).not.toContain('本次申请')
+    expect(dialog.attributes('error-message')).toContain('请联系管理员')
+    expect(dialog.attributes('quota-settings')).toBe('false')
+    expect(post).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('does not retry a storage quota rejection while exchanging an IDE ticket, or show unverified amounts', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn(async () => ({ workspace: runningWorkspace }))
+    const post = vi.fn().mockRejectedValue({ response: { status: 409, data: {
+      code: 'training_workspace.storage_quota_exceeded', retryable: false,
+      details: { scope: 'invalid', requested_bytes: 21474836480, remaining_bytes: -1 },
+    } } })
+    const { wrapper } = mountEntry({ get, post, embedded: true, canManageQuota: true })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain('存储额度不足')
+    expect(dialog.attributes('error-message')).not.toContain('GiB')
+    expect(dialog.attributes('quota-settings')).toBe('true')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('does not recognize a quota code with a nonquota HTTP status or echo raw diagnostics', async () => {
+    const get = vi.fn().mockRejectedValue({ response: { status: 502, data: {
+      code: 'training_workspace.storage_quota_exceeded', message: 'protected raw secret',
+      details: { scope: 'user', requested_bytes: 123, remaining_bytes: 0 },
+    } } })
+    const { wrapper } = mountEntry({ get, canManageQuota: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('编辑环境未能准备完成')
+    expect(wrapper.text()).not.toContain('存储额度不足')
+    expect(wrapper.text()).not.toContain('protected raw secret')
+    expect(wrapper.find('[href="/plugins/training-core/pools/users"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  const capacityFailure = {
+    code: 'runtime_pool_capacity_unavailable',
+    details: {
+      dimensions: ['memory'], scope: 'pool',
+      requested: { cpu_millicores: 2000, memory_bytes: 4 * 1024 ** 3, disk_bytes: 20 * 1024 ** 3 },
+      available: { cpu_millicores: 2000, memory_bytes: 0, disk_bytes: 30 * 1024 ** 3, running_slots: 1, starting_slots: 1 },
+    },
+  }
+  const capacityFailedWorkspace = { ...stoppedWorkspace, state: 'failed', version: 5 }
+
+  it('stops a pending opening on a typed capacity failure from the next poll, without an automatic recovery POST', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn().mockResolvedValueOnce({ workspace: stoppedWorkspace })
+      .mockResolvedValue({ workspace: capacityFailedWorkspace, start_failure: capacityFailure })
+    const post = vi.fn().mockResolvedValue({ workspace: { ...stoppedWorkspace, state: 'starting' } })
+    const { wrapper } = mountEntry({ get, post, embedded: true })
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1100)
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain('编辑环境资源暂时不足')
+    expect(dialog.attributes('error-message')).toContain('内存（GiB）：本次需要 4，当前可用 0')
+    expect(dialog.attributes('error-message')).not.toContain('存储额度不足')
+    expect(dialog.attributes('error-message')).toContain('手动重试')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('offers one explicit retry for an old terminal capacity failure and does not loop if it fails again', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn().mockResolvedValue({ workspace: capacityFailedWorkspace, start_failure: capacityFailure })
+    const post = vi.fn().mockResolvedValue({ workspace: capacityFailedWorkspace, start_failure: capacityFailure })
+    const { wrapper } = mountEntry({ get, post, embedded: true })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain('编辑环境资源暂时不足')
+    expect(post).not.toHaveBeenCalled()
+    dialog.vm.$emit('retry')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(dialog.attributes('error-message')).toContain('当前可用 0')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('allows explicit retry after capacity returns and opens the original workspace only once', async () => {
+    vi.useFakeTimers()
+    const get = vi.fn().mockResolvedValueOnce({ workspace: capacityFailedWorkspace, start_failure: capacityFailure })
+      .mockResolvedValueOnce({ workspace: capacityFailedWorkspace, start_failure: capacityFailure })
+      .mockResolvedValue({ workspace: runningWorkspace })
+    const post = vi.fn().mockResolvedValueOnce({ workspace: { ...stoppedWorkspace, state: 'starting' }, start_failure: null })
+      .mockResolvedValueOnce(ticket)
+    const { wrapper } = mountEntry({ get, post, embedded: true })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(post).not.toHaveBeenCalled()
+    dialog.vm.$emit('retry')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1100)
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(post.mock.calls[0][0]).toMatch(/\/editor$/)
+    expect(post.mock.calls[1][0]).toMatch(/\/editor\/ide-ticket$/)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(runningWorkspace.id, ticket, lastPopup!.document)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['runtime_pool_missing', '编辑运行环境已不存在'],
+    ['runtime_pool_down', '编辑运行环境不可用'],
+    ['runtime_pool_draining', '正在维护排空'],
+    ['runtime_pool_placement_unavailable', '暂无符合当前编辑环境要求的可用节点'],
+  ])('distinguishes terminal runtime reason %s and never renders raw fields', async (code, label) => {
+    const get = vi.fn().mockResolvedValue({ workspace: capacityFailedWorkspace, start_failure: {
+      code, details: { message: 'secret hostId', available: { memory_bytes: 0 }, dimensions: ['memory'] },
+    } })
+    const { wrapper, post } = mountEntry({ get, embedded: true })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain(label)
+    expect(dialog.attributes('error-message')).not.toContain('secret')
+    expect(dialog.attributes('error-message')).not.toContain('当前可用')
+    expect(post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('recognizes synchronous typed 409 as terminal, rejects bogus aggregate scope, and never echoes diagnostics', async () => {
+    vi.useFakeTimers()
+    const post = vi.fn().mockRejectedValue({ response: { status: 409, data: {
+      code: 'training_workspace.runtime_pool_capacity_unavailable', message: 'secret hostname',
+      retryable: false, details: { dimensions: ['cpu', 'bad', 'disk', 'starting_slots'], scope: 'host_secret',
+        requested: { cpu_millicores: 2000, disk_bytes: -1 }, available: { cpu_millicores: 0, starting_slots: 0 },
+      },
+    } } })
+    const { wrapper } = mountEntry({ post, embedded: true })
+    await flushPromises()
+    const dialog = wrapper.findComponent(passThrough)
+    expect(dialog.attributes('error-message')).toContain('CPU（核）：本次需要 2')
+    expect(dialog.attributes('error-message')).not.toContain('当前可用')
+    expect(dialog.attributes('error-message')).not.toContain('secret')
+    expect(dialog.attributes('error-message')).not.toContain('bad')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(post).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('does not expose new backend diagnostics as user-facing copy', async () => {
     const get = vi.fn().mockRejectedValue({ response: { status: 502, data: { message: 'private upstream https://git.internal/path?credential=value' } } })
     const { wrapper } = mountEntry({ get })
@@ -197,7 +422,7 @@ describe('WorkspacePrivateEditorEntry', () => {
       expect.stringMatching(/\/projects\/.*\/editor$/),
       expect.stringMatching(/\/projects\/.*\/editor\/ide-ticket$/),
     ])
-    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(stoppedWorkspace.id, ticket)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(stoppedWorkspace.id, ticket, lastPopup!.document)
     expect(post.mock.calls.some(([url]) => String(url).includes(`/workspaces/${stoppedWorkspace.id}/start`))).toBe(false)
   })
 
@@ -277,7 +502,7 @@ describe('WorkspacePrivateEditorEntry', () => {
     await vi.advanceTimersByTimeAsync(7_500)
     await flushPromises()
     expect(editorCalls()).toBe(4)
-    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(sessionB.id, ticketB)
+    expect(exchangeWorkspaceSession).toHaveBeenCalledWith(sessionB.id, ticketB, lastPopup!.document)
   })
 
   it('does not reissue start for the same stopped session while one start is in flight', async () => {
@@ -340,6 +565,37 @@ describe('embedded editor preparation', () => {
     expect(post).toHaveBeenCalledTimes(1)
     const config = post.mock.calls[0]?.[2] as {signal: AbortSignal}
     expect(config.signal.aborted).toBe(true)
+    expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+describe('new editor tab', () => {
+  it('does not create or issue a ticket until blocked popup is explicitly retried', async () => {
+    vi.mocked(window.open).mockReturnValueOnce(null)
+    const { wrapper, get, post } = mountEntry()
+    await flushPromises()
+    expect(get).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('编辑器标签页未能打开')
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    expect(exchangeWorkspaceSession).toHaveBeenCalledTimes(1)
+    expect(exchangeWorkspaceSession.mock.calls[0][2]).toBe(lastPopup!.document)
+    expect(lastPopup!.close).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('abandons polling and ticket creation when the reserved tab is closed', async () => {
+    vi.useFakeTimers()
+    let resolveGet!: (value: unknown) => void
+    const get = vi.fn(() => new Promise(resolve => { resolveGet=resolve }))
+    const {wrapper, post}=mountEntry({get, embedded:true})
+    await flushPromises()
+    lastPopup!.close()
+    await vi.advanceTimersByTimeAsync(300)
+    resolveGet({workspace:runningWorkspace})
+    await flushPromises()
+    expect(post).not.toHaveBeenCalled()
     expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
     wrapper.unmount()
   })

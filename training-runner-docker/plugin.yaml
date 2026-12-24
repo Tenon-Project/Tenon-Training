@@ -1,11 +1,23 @@
 id: training-runner-docker
 group: training
 name: Training Runner — Docker
-version: 0.1.0
+version: 0.1.1
 api_version: 2
 sdk_version: "^3.0"
 author: Tenon
 description: Docker 容器训练任务启动器（单节点容器生命周期）。
+node_bundle:
+  path: node
+  permissions:
+    - node.action
+    - node.action.critical
+    - runtime.docker.logs
+    - runtime.docker.artifacts
+    - runtime.artifact.guarded_input
+  runtime_capabilities:
+    - docker.logs.follow
+    - docker.artifacts.collect
+    - artifact.guarded_input.stage
 auto_enable: false
 test_placement: plugin_only
 icon:
@@ -30,6 +42,45 @@ provides_runner_kinds:
   - docker
 
 permissions:
+  - permission: node.action.guarded_input
+    required: true
+    purpose: { zh-CN: 宿主向绑定节点交付受控工件输入, en: Host dispatch of guarded artifact inputs to bound nodes }
+    effect: { zh-CN: 仅已批准签名动作和当次执行的精确输入，宿主加密, en: Only approved signed actions and exact runtime inputs with host encryption }
+  - permission: plugin.api:training-core.training.artifacts.read_chunk
+    required: true
+    purpose: { zh-CN: 读取精确执行绑定的受控工件输入分块, en: Read guarded artifact input chunks for the exact execution }
+    effect: { zh-CN: 只读已授权的训练输入, en: Only explicitly authorized training inputs }
+  - permission: plugin.api.bulk:training-core.training.artifacts.read_chunk
+    required: true
+    purpose: { zh-CN: 宿主加密交付有界受控工件输入分块, en: Host encrypted delivery of bounded guarded artifact inputs }
+    effect: { zh-CN: 仅精确已授权的512KiB分块，宿主加密，不暴露给插件, en: Exact authorized 512KiB host-encrypted chunks without worker exposure }
+  - permission: plugin.api:training-core.training.artifacts.push_chunk
+    purpose: { zh-CN: 写入受控训练产物分块, en: Commit guarded training artifact chunks }
+    effect: { zh-CN: 仅本Runner当前绑定的已声明输出及精确传输范围, en: Only declared outputs and exact transfer scope of this runner }
+  - permission: plugin.api.bulk:training-core.training.artifacts.push_chunk
+    purpose: { zh-CN: 有界同步训练产物分块传输, en: Bounded synchronous training artifact chunk transfer }
+    effect: { zh-CN: 精确授权且最大512KiB的受控传输，不缓存原始内容, en: "Exact authorized guarded transfer of at most 512KiB, no plaintext cache" }
+  - permission: plugin.api:training-core.training.logs.output_scope
+    purpose: { zh-CN: 恢复已认证迟到日志执行绑定, en: Recover authenticated late log execution binding }
+    effect: { zh-CN: 仅当前或已封存历史精确执行及节点, en: Only current or sealed exact historical execution and node }
+  - permission: plugin.api:training-core.training.logs.existing_output_scope
+    purpose: { zh-CN: 核验已存在的执行日志捕获意图, en: Verify existing formal execution log capture intent }
+    effect: { zh-CN: 只读当前原执行绑定，不创建日志游标或重新派发, en: Read-only current original execution binding without cursor creation or replay }
+  - permission: plugin.api:training-core.training.logs.open_reliable_output
+    purpose: { zh-CN: 正式容器创建前登记可靠日志捕获意图, en: Register reliable log capture before formal container creation }
+    effect: { zh-CN: 仅本Runner当前绑定的单节点V3执行, en: Only current singleton V3 execution bound to this runner }
+  - permission: plugin.api:training-core.training.logs.seal_output
+    purpose: { zh-CN: 确认训练日志最终捕获边界, en: Seal final training output capture boundary }
+    effect: { zh-CN: 仅本Runner绑定执行和已认证节点的最终帧序号, en: Only final frame boundary of this runner's bound execution and authenticated node }
+  - permission: plugin.api:training-core.training.logs.commit_frame
+    purpose: { zh-CN: 持久写入已认证训练日志帧, en: Commit authenticated training log frames }
+    effect: { zh-CN: 仅本Runner绑定执行的连续已脱敏日志, en: Only contiguous redacted logs of bound executions }
+  - permission: node.action
+    purpose: { zh-CN: 注册已签名训练日志节点动作, en: Register signed training log actions }
+    effect: { zh-CN: 仅本Runner动作命名空间, en: Only this runner's action namespace }
+  - permission: node.action.critical
+    purpose: { zh-CN: 校验节点训练日志完整性与身份, en: Authenticate training log actions }
+    effect: { zh-CN: 拒绝伪造或未授权日志动作, en: Rejects forged or unauthorized log actions }
   - permission: plugin.api:training-core.training.logs.resume_offsets
     purpose: { zh-CN: 恢复日志字节读取位置, en: Recover persisted log byte offsets }
     effect: { zh-CN: 仅查询本 Runner 绑定执行句柄的已存储日志位置, en: Reads offsets only for execution handles bound to this runner }
@@ -165,6 +216,10 @@ permissions:
     effect:
       zh-CN: 为当前执行声明的输出签发限时上传地址
       en: Issue scoped upload URLs for declared outputs
+  - permission: plugin.api:training-core.training.artifacts.accept_manifest
+    required: true
+    purpose: { zh-CN: 冻结匹配产物的传输索引, en: Freeze matched artifact transfer indexes }
+    effect: { zh-CN: 仅当前执行已声明规则的不可变清单, en: Immutable matching manifest of the current declared execution }
   - permission: plugin.api:training-core.training.artifacts.finish
     purpose:
       zh-CN: 提交当前执行的产物上传回执
@@ -378,3 +433,81 @@ security_matrix:
     surface: persistent runner identity and terminal timestamps
     required_permissions: [event.publish]
     must_cover: [准备运行失败及终态事件保留执行类型, 监控恢复使用实际容器退出时间, 非法或未来退出时间不进入结算, 连续监控与终态资源回收]
+
+node_actions:
+  - name: follow
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30
+  - name: output_ack
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30
+  - name: follow_status
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30
+  - name: follow_stop
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30
+  # Node-to-Panel output_frame is registered by backend/hooks.py.
+  - name: collect_manifest
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 300
+  - name: collect_chunk
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30
+  - name: collect_release
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30
+  - name: stage_input_begin
+    guarded_input: {phase: begin, source_plugin: training-core, descriptor_api: training.artifacts.inputs, chunk_api: training.artifacts.read_chunk}
+    direction: panel_to_node
+    protocol_version: 1
+    needs_signature: true
+    channel: command
+    timeout_seconds: 120
+  - name: stage_input_chunk
+    guarded_input: {phase: chunk, source_plugin: training-core, descriptor_api: training.artifacts.inputs, chunk_api: training.artifacts.read_chunk}
+    direction: panel_to_node
+    protocol_version: 1
+    needs_signature: true
+    channel: command
+    timeout_seconds: 120
+  - name: stage_input_finish
+    guarded_input: {phase: finish, source_plugin: training-core, descriptor_api: training.artifacts.inputs, chunk_api: training.artifacts.read_chunk}
+    direction: panel_to_node
+    protocol_version: 1
+    needs_signature: true
+    channel: command
+    timeout_seconds: 120
+  - name: stage_input_abort
+    direction: panel_to_node
+    protocol_version: 1
+    needs_signature: true
+    channel: command
+    timeout_seconds: 120
+  - name: launch_probe
+    direction: panel_to_node
+    protocol_version: 8
+    needs_signature: true
+    channel: command
+    timeout_seconds: 30

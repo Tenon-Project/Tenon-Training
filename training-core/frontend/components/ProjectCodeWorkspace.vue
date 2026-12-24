@@ -18,35 +18,69 @@
       </v-alert>
 
       <CodeRepositoryHeader
-        v-if="actions.repository.value"
+        v-if="actions.repository.value && !addContext"
         class="project-code-workspace__toolbar"
-        :repository="actions.repository.value"
+        :repository="workspace.repository.value || actions.repository.value"
         :branches="workspace.branches.value"
         :commits="workspace.commits.value"
         :selected-branch="workspace.selectedBranch.value"
         :selected-commit="workspace.selectedCommit.value"
         :selected-commit-row="workspace.selectedCommitRow.value"
         :branches-loading="workspace.branchesLoading.value"
+        :branches-has-more="workspace.branchesHasMore.value"
         :commits-loading="workspace.commitsLoading.value"
         :can-open-editor="actions.canOpenEditor.value && workspace.repository.value?.can_edit === true"
         :opening-editor="actions.openingEditor.value"
         :show-credential-entry="true"
+        :hide-branch="false"
+        :hide-repository="true"
+        :repository-options="showFileLayout ? [] : repositoryOptions"
+        :selected-repository-id="workspace.selectedRepositoryId.value"
+        :can-add-files="canAddFiles"
+        :show-go-to-file="Boolean(workspace.selectedCommit.value)"
+        @add-files="openAddFiles"
+        @go-to-file="focusRepositorySearch"
+        @select-repository="onSelectRepository"
         @select-branch="onSelectBranch"
         @select-commit="onSelectCommit"
-        @edit="actions.openEditor(actions.repository.value?.id)"
+        @edit="openWorkspaceEditor"
         @open-credentials="openCredentials"
       />
 
-      <div
-        v-if="actions.repository.value && !workspace.branchesLoading.value && !workspace.branchesError.value"
-        class="project-code-workspace__shell"
-      >
-        <template v-if="!historyOpen">
-          <div v-if="activeCommit || workspace.commits.value.length" class="project-code-workspace__commit-wrap">
+      <div v-if="actions.repository.value && !workspace.branchesLoading.value && !workspace.branchesError.value" ref="layoutElement" class="project-code-workspace__layout" :class="{ 'project-code-workspace__layout--file': showFileLayout, 'project-code-workspace__layout--upload': addContext?.mode === 'upload' }" :style="showFileLayout ? layoutStyle : undefined">
+        <CodeRepositoryTree
+          v-if="showFileLayout" ref="repositoryTree" :hide-branch="!addContext"
+          :repositories="repositoryOptions"
+          :repository-id="workspace.selectedRepositoryId.value" @select-repository="onSelectRepository"
+          :branches="workspace.branches.value" :branch="workspace.selectedBranch.value" :commit="workspace.selectedCommit.value"
+          :trees="workspace.treeByPath.value" :selected-path="editContext?.file.path || workspace.file.value?.path || workspace.currentPath.value"
+          :loading="workspace.treeLoading.value || workspace.branchesLoading.value"
+          :loading-paths="workspace.sidebarLoading.value" :error-paths="workspace.sidebarErrors.value"
+          :search-scope="`${projectId}:${workspace.selectedRepositoryId.value}:${workspace.selectedBranch.value}:${workspace.selectedCommit.value}`"
+          :search-entries="workspace.searchTree" :open-search-entry="openSearchEntry"
+          @select-branch="onSelectBranch" @load-directory="workspace.loadSidebarDirectory" @open-file="openTreeFile"
+        />
+        <div class="project-code-workspace__main">
+          <nav v-if="!addContext && !historyOpen && (workspace.currentPath.value || workspace.file.value || editContext)" class="project-code-workspace__path" :aria-label="t('training_core.codeWorkspace.fields.path', '文件路径')">
+            <button type="button" class="project-code-workspace__path-link" :aria-label="t('training_core.codeWorkspace.actions.backToRoot', '返回根目录')" :title="t('training_core.codeWorkspace.actions.backToRoot', '返回根目录')" @click="openTreeDirectory('')"><v-icon icon="mdi-folder-home-outline" size="18" aria-hidden="true" /></button>
+            <template v-for="part in workspace.breadcrumbs.value" :key="part.path">
+              <span aria-hidden="true">/</span><button type="button" class="project-code-workspace__path-link" @click="openTreeDirectory(part.path)">{{ part.name }}</button>
+            </template>
+            <template v-if="editContext || workspace.file.value"><span aria-hidden="true">/</span><strong>{{ (editContext?.file.path || workspace.file.value?.path || '').split('/').at(-1) }}</strong></template>
+          </nav>
+          <div class="project-code-workspace__shell" :class="{ 'project-code-workspace__shell--file': Boolean(addContext?.mode === 'create' || editContext || (!addContext && workspace.file.value)) && !historyOpen }">
+        <RepositoryAddFiles v-if="addContext" ref="addEditor"
+          :mode="addContext.mode" :project-id="addContext.projectId" :repository-id="addContext.repositoryId"
+          :repository-name="addContext.repositoryName" :branch="addContext.branch" :base-commit="addContext.baseCommit"
+          :directory="addContext.directory" :allowed="canAddCurrentContext"
+          @cancel="addContext = null" @saved="onFilesAdded" />
+        <template v-else-if="!historyOpen">
+          <div v-if="!editContext && (activeCommit || workspace.commits.value.length)" class="project-code-workspace__commit-wrap">
             <div class="project-code-workspace__commit-banner">
               <div v-if="activeCommit" class="project-code-workspace__commit-left">
-                <span class="project-code-workspace__commit-avatar" aria-hidden="true">{{ authorInitial(activeCommit.author_name) }}</span>
-                <strong v-if="activeCommit.author_name" class="project-code-workspace__commit-author">{{ activeCommit.author_name }}</strong>
+                <PluginUserAvatar v-if="activeCommit.author_kind === 'user'" :size="20" :seed="activeCommit.author_name" :src="activeCommit.author_avatar || ''" :alt="activeCommit.author_name" />
+                <span v-else class="project-code-workspace__commit-avatar" aria-hidden="true">{{ activeCommit.author_kind === 'system' ? 'S' : authorInitial(activeCommit.author_name) }}</span>
+                <strong v-if="activeCommit.author_name" class="project-code-workspace__commit-author">{{ activeCommit.author_kind === 'system' ? t('training_core.codeWorkspace.commit.systemAuthor', '系统') : activeCommit.author_name }}</strong>
                 <span class="project-code-workspace__commit-subject" :title="activeCommit.subject">
                   {{ activeCommit.subject || t('training_core.codeWorkspace.commit.noSubject') }}
                 </span>
@@ -96,7 +130,7 @@
                 <button
                   type="button"
                   class="project-code-workspace__history-btn"
-                  @click="historyOpen = true"
+                  @click="openHistory"
                 >
                   <v-icon icon="mdi-history" size="15" aria-hidden="true" />
                   <span>{{ t('training_core.codeWorkspace.commit.count', '{count} 次提交', { count: workspace.commits.value.length }) }}</span>
@@ -107,7 +141,23 @@
             <pre v-if="commitBodyText && commitMessageExpanded" class="project-code-workspace__commit-body">{{ commitBodyText }}</pre>
           </div>
 
+          <CodeInlineEditor
+            v-if="editContext"
+            ref="inlineEditor"
+            :project-id="editContext.projectId"
+            :repository-id="editContext.repositoryId"
+            :branch="editContext.branch"
+            :file="editContext.file"
+            :allowed="canEditCurrentContext"
+            @cancel="editContext = null"
+            @saved="onFileSaved"
+          />
           <CodeFilePanel
+            v-else
+            :can-edit-file="canEditFile"
+            :persistent-tree="true"
+            :compact-directory="!showFileLayout"
+            @edit-file="openInlineEditor"
             class="project-code-workspace__files"
             :entries="workspace.entries.value"
             :current-path="workspace.currentPath.value"
@@ -117,8 +167,8 @@
             :file-loading="workspace.fileLoading.value"
             :error-message="workspace.treeError.value || workspace.fileError.value"
             :repository-name="actions.repositoryLabel(actions.repository.value)"
-            @open-directory="workspace.openDirectory"
-            @open-file="workspace.openFile"
+            @open-directory="openTreeDirectory"
+            @open-file="openTreeFile"
             @close-file="workspace.closeFile"
             @retry="retryFilePanel"
           />
@@ -157,7 +207,7 @@
             <button
               type="button"
               class="project-code-workspace__readme-open"
-              @click="workspace.openFile(workspace.readmeEntry.value.path)"
+              @click="openTreeFile(workspace.readmeEntry.value.path)"
             >
               <v-icon icon="mdi-file-eye-outline" size="14" aria-hidden="true" />
               <span>{{ t('training_core.codeWorkspace.readme.openFile', '查看源文件') }}</span>
@@ -165,6 +215,25 @@
           </template>
         </DatasetCardMarkdown>
       </section>
+        </div>
+      </div>
+
+      <v-dialog v-model="searchDialog" max-width="560" :aria-label="t('training_core.codeWorkspace.add.goToFile', '转到文件')" @after-enter="repositorySearch?.focusSearch()">
+        <v-card v-if="searchDialog" class="project-code-workspace__search-dialog">
+          <div class="project-code-workspace__search-title">
+            <strong>{{ t('training_core.codeWorkspace.add.goToFile', '转到文件') }}</strong>
+            <v-btn icon="mdi-close" size="small" variant="text" :aria-label="t('training_core.common.actions.close', '关闭')" @click="searchDialog = false" />
+          </div>
+          <CodeRepositoryTree
+            ref="repositorySearch" search-only hide-branch
+            :branches="workspace.branches.value" :branch="workspace.selectedBranch.value" :commit="workspace.selectedCommit.value"
+            :trees="workspace.treeByPath.value" :selected-path="workspace.currentPath.value"
+            :loading="workspace.treeLoading.value" :loading-paths="workspace.sidebarLoading.value" :error-paths="workspace.sidebarErrors.value"
+            :search-scope="`${projectId}:${workspace.selectedRepositoryId.value}:${workspace.selectedBranch.value}:${workspace.selectedCommit.value}`"
+            :search-entries="workspace.searchTree" :open-search-entry="openRepositorySearchEntry"
+          />
+        </v-card>
+      </v-dialog>
     </template>
 
     <CodeEmptyState
@@ -250,6 +319,7 @@
       v-if="actions.editorComponent.value"
       :project-id="projectId"
       :repository-id="actions.editorRepositoryId.value"
+      :navigation-window="actions.editorNavigationWindow.value"
       embedded
       @close="actions.closeEditor"
     />
@@ -264,18 +334,25 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { PluginUserAvatar } from '@tenon/plugin-ui'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { formatTime } from '../composables/useFormatting.ts'
+import type { CodeTreeEntry } from '../composables/codeDeliveryParsers.ts'
 import { useCodeWorkspace } from '../composables/useCodeWorkspace.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { parseManagedRepositoryOperation, parseManagedRepositoryOperations } from '../composables/managedRepositoryParsers.ts'
 import { useCodeRepositoryActions } from '../composables/useCodeRepositoryActions.ts'
+import RepositoryAddFiles from './code/RepositoryAddFiles.vue'
 import CodeRepositoryHeader from './code/CodeRepositoryHeader.vue'
+import CodeRepositoryTree from './code/CodeRepositoryTree.vue'
 import CodeCommitList from './code/CodeCommitList.vue'
 import CodeFilePanel from './code/CodeFilePanel.vue'
+import CodeInlineEditor from './code/CodeInlineEditor.vue'
+import { editableCodeText } from '../utils/codeFileEditing.ts'
+import type { CodeFileContent } from '../composables/codeDeliveryParsers.ts'
 import CodeEmptyState from './code/CodeEmptyState.vue'
 import CodeRepositoryOperationsDialog from './code/CodeRepositoryOperationsDialog.vue'
 import DatasetCardMarkdown from './DatasetCardMarkdown.vue'
@@ -302,6 +379,147 @@ const actions = useCodeRepositoryActions({
   repositories: workspace.repositories,
 })
 
+const inlineEditor = ref<InstanceType<typeof CodeInlineEditor> | null>(null)
+const repositoryTree = ref<InstanceType<typeof CodeRepositoryTree> | null>(null)
+const repositorySearch = ref<InstanceType<typeof CodeRepositoryTree> | null>(null)
+const searchDialog = ref(false)
+const historyOpen = ref(false)
+const repositoryOptions = computed(() => workspace.repositories.value.filter(item => item.status === 'active').map(item => ({ title: actions.repositoryLabel(item), value: item.id })))
+const addEditor = ref<InstanceType<typeof RepositoryAddFiles> | null>(null)
+const addContext=ref<{mode:'create'|'upload';projectId:string;repositoryId:string;repositoryName:string;branch:string;baseCommit:string;directory:string}|null>(null)
+const emptyRepository=computed(()=>!workspace.branchesLoading.value&&!workspace.branchesError.value
+  &&workspace.branches.value.length===0&&!workspace.selectedCommit.value&&Boolean(workspace.repository.value?.default_branch))
+const canAddFiles=computed(()=>Boolean(props.active&&actions.canEditFile.value&&workspace.repository.value?.can_add_files===true
+  &&workspace.repository.value?.managed===true&&!workspace.branchesLoading.value&&!workspace.branchesError.value
+  &&!workspace.commitsLoading.value&&!workspace.commitsError.value&&
+  ((workspace.selectedBranch.value&&workspace.selectedCommit.value&&workspace.isLatestCommit.value)||emptyRepository.value)))
+const canAddCurrentContext=computed(()=>Boolean(addContext.value&&props.active&&actions.canEditFile.value
+  &&workspace.repository.value?.can_add_files===true&&workspace.repository.value?.managed===true
+  &&addContext.value.projectId===props.projectId&&addContext.value.repositoryId===workspace.repository.value?.id))
+async function openAddFiles(mode:'create'|'upload'):Promise<void>{
+  if(!canAddFiles.value||!await allowNavigation())return
+  const repository=workspace.repository.value
+  if(!repository)return
+  historyOpen.value=false
+  addContext.value={mode,projectId:props.projectId,repositoryId:repository.id,repositoryName:actions.repositoryLabel(repository),
+    branch:workspace.selectedBranch.value||repository.default_branch,baseCommit:workspace.selectedCommit.value,directory:workspace.currentPath.value}
+}
+async function onFilesAdded(_commit:string,branch:string,paths:string[]):Promise<void>{
+  const current=addContext.value
+  addContext.value=null
+  if(!current||!props.active||current.projectId!==props.projectId||current.repositoryId!==workspace.repository.value?.id)return
+  await workspace.refreshAddedFiles(branch,paths)
+  emit('changed',props.projectId)
+}
+const editContext = ref<{ projectId: string; repositoryId: string; branch: string; file: CodeFileContent } | null>(null)
+const showFileLayout = computed(() => Boolean(!historyOpen.value && (
+  editContext.value || addContext.value?.mode === 'create'
+  || (!addContext.value && (workspace.file.value || workspace.fileLoading.value))
+)))
+async function focusRepositorySearch(): Promise<void> {
+  if (showFileLayout.value) {
+    await repositoryTree.value?.focusSearch()
+    return
+  }
+  if (!await allowNavigation()) return
+  searchDialog.value = true
+  await nextTick()
+  await repositorySearch.value?.focusSearch()
+}
+const canEditFile = computed(() => Boolean(props.active && actions.canEditFile.value && workspace.repository.value?.can_edit
+  && workspace.selectedBranch.value && workspace.isLatestCommit.value && !workspace.fileLoading.value
+  && workspace.file.value?.commit === workspace.selectedCommit.value && editableCodeText(workspace.file.value) !== null))
+const canEditCurrentContext = computed(() => Boolean(editContext.value && props.active && actions.canEditFile.value
+  && workspace.repository.value?.can_edit && props.projectId === editContext.value.projectId
+  && workspace.repository.value.id === editContext.value.repositoryId && workspace.selectedBranch.value === editContext.value.branch
+  && workspace.selectedCommit.value === editContext.value.file.commit && workspace.isLatestCommit.value))
+function openInlineEditor(): void {
+  const file = workspace.file.value
+  const repository = workspace.repository.value
+  if (!canEditFile.value || !file || !repository) return
+  editContext.value = { projectId: props.projectId, repositoryId: repository.id, branch: workspace.selectedBranch.value, file }
+}
+async function allowNavigation(): Promise<boolean> {
+  if(addContext.value){
+    if(!await addEditor.value?.allowNavigation()) return false
+    addContext.value=null
+  }
+  if (!editContext.value) return true
+  if (!await inlineEditor.value?.allowNavigation()) return false
+  editContext.value = null
+  return true
+}
+async function onFileSaved(_commit: string, path: string): Promise<void> {
+  const current = editContext.value
+  editContext.value = null
+  if (!current || current.projectId !== props.projectId || !props.active) return
+  await workspace.refreshCommittedFile(current.branch, path)
+  emit('changed', props.projectId)
+}
+async function openSearchEntry(entry: CodeTreeEntry): Promise<boolean> {
+  if (!await allowNavigation()) return false
+  historyOpen.value = false
+  return workspace.openSearchEntry(entry)
+}
+async function openRepositorySearchEntry(entry: CodeTreeEntry): Promise<boolean> {
+  const opened = await openSearchEntry(entry)
+  if (opened) searchDialog.value = false
+  return opened
+}
+async function openTreeFile(path: string): Promise<void> {
+  if (!await allowNavigation()) return
+  historyOpen.value = false
+  await workspace.openFile(path)
+}
+async function openTreeDirectory(path: string): Promise<void> {
+  if (!await allowNavigation()) return
+  historyOpen.value = false
+  await workspace.openDirectory(path)
+}
+async function openWorkspaceEditor(): Promise<void> {
+  if (await allowNavigation()) await actions.openEditor(actions.repository.value?.id)
+}
+async function openHistory(): Promise<void> {
+  if (await allowNavigation()) historyOpen.value = true
+}
+const stopNavigationGuard = router?.beforeEach?.((to, from) => to.fullPath === from.fullPath || allowNavigation())
+
+const layoutElement = ref<HTMLElement | null>(null)
+const availableHeight = ref<number | null>(null)
+const layoutStyle = computed(() => availableHeight.value === null ? {} : { '--repo-available-height': `${availableHeight.value}px` })
+let layoutObserver: ResizeObserver | undefined
+let measureFrame = 0
+function measureLayout(): void {
+  if (!layoutElement.value || !props.active || !showFileLayout.value) return
+  cancelAnimationFrame(measureFrame)
+  measureFrame = requestAnimationFrame(() => {
+    if (!layoutElement.value || !props.active || !showFileLayout.value) return
+    const rect = layoutElement.value.getBoundingClientRect()
+    if (!rect.width) return
+    const viewport = window.visualViewport?.height || window.innerHeight
+    // Leave breathing room below the actual host toolbar and project tabs.
+    availableHeight.value = Math.max(300, Math.floor(viewport - Math.max(0, rect.top) - 28))
+  })
+}
+watch(layoutElement, (element, previous) => {
+  layoutObserver?.disconnect()
+  if (previous) { window.removeEventListener('resize', measureLayout); window.visualViewport?.removeEventListener('resize', measureLayout) }
+  if (!element) return
+  if (typeof ResizeObserver !== 'undefined') {
+    layoutObserver = new ResizeObserver(measureLayout)
+    if (element.parentElement) layoutObserver.observe(element.parentElement)
+    if (element.previousElementSibling) layoutObserver.observe(element.previousElementSibling)
+  }
+  window.addEventListener('resize', measureLayout)
+  window.visualViewport?.addEventListener('resize', measureLayout)
+  measureLayout()
+}, { flush: 'post' })
+watch(activeRef, active => { if (active) measureLayout() }, { flush: 'post' })
+watch(showFileLayout, open => {
+  if (open) measureLayout()
+  else availableHeight.value = null
+}, { flush: 'post' })
+
 const operationsDialog = ref(false)
 const retrying = ref(false)
 let retrySerial = 0
@@ -309,9 +527,9 @@ watch([activeRef, projectIdRef], () => {
   ++retrySerial
   retrying.value = false
   operationsDialog.value = false
+  searchDialog.value = false
 }, { flush: 'sync' })
 
-const historyOpen = ref(false)
 const commitMessageExpanded = ref(false)
 const shaCopied = ref(false)
 let shaCopiedTimer: ReturnType<typeof setTimeout> | null = null
@@ -344,8 +562,9 @@ const showReadmeCard = computed(() =>
     actions.repository.value
     && !workspace.branchesLoading.value
     && !workspace.branchesError.value
-    && !historyOpen.value
+    && !historyOpen.value && !addContext.value
     && !workspace.file.value
+    && !workspace.fileLoading.value
     && !workspace.treeLoading.value
     && !workspace.treeError.value
     && workspace.readmeEntry.value
@@ -371,19 +590,28 @@ async function copyCommitSha(sha: string): Promise<void> {
   }
 }
 
+async function onSelectRepository(id: string): Promise<void> {
+  if (!await allowNavigation()) return
+  historyOpen.value = false
+  commitMessageExpanded.value = false
+  await workspace.selectRepository(id)
+}
 async function onSelectBranch(branch: string): Promise<void> {
+  if (!await allowNavigation()) return
   historyOpen.value = false
   commitMessageExpanded.value = false
   await workspace.selectBranch(branch)
 }
 
 async function onSelectCommit(sha: string): Promise<void> {
+  if (!await allowNavigation()) return
   historyOpen.value = false
   commitMessageExpanded.value = false
   await workspace.selectCommit(sha)
 }
 
 async function onResetToLatest(): Promise<void> {
+  if (!await allowNavigation()) return
   historyOpen.value = false
   commitMessageExpanded.value = false
   await workspace.resetToLatestCommit()
@@ -431,12 +659,13 @@ async function onRepositoryChanged(): Promise<void> {
 
 /** 刷新仓库目录；开通中的请求需要重新读取才能反映进展。 */
 async function refreshAll(): Promise<void> {
-  await workspace.load()
+  if (await allowNavigation()) await workspace.load()
 }
 
 
 /** 打开 Git 访问凭据页，并带上当前项目以便新建令牌时预填。 */
-function openCredentials(): void {
+async function openCredentials(): Promise<void> {
+  if (!await allowNavigation()) return
   void router.push({
     path: '/plugins/training-core/git-credentials',
     query: props.projectId ? { project_id: props.projectId } : {},
@@ -449,6 +678,11 @@ async function retryFilePanel(): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  layoutObserver?.disconnect()
+  cancelAnimationFrame(measureFrame)
+  window.removeEventListener('resize', measureLayout)
+  window.visualViewport?.removeEventListener('resize', measureLayout)
+  stopNavigationGuard?.()
   ++retrySerial
   if (shaCopiedTimer) clearTimeout(shaCopiedTimer)
   workspace.dispose()
@@ -456,13 +690,14 @@ onBeforeUnmount(() => {
 
 defineExpose({
   refresh: async () => {
-    await workspace.load()
+    if (!editContext.value && !addContext.value) await workspace.load()
   },
 })
 </script>
 
 <style scoped>
 .project-code-workspace {
+  container: repo-code / inline-size;
   display: grid;
   gap: 14px;
   min-width: 0;
@@ -476,15 +711,55 @@ defineExpose({
   flex-wrap: wrap;
 }
 
+.project-code-workspace__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  min-inline-size: 0;
+}
+.project-code-workspace__layout--file {
+  display: grid;
+  grid-template-columns: minmax(190px, 238px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: stretch;
+  min-inline-size: 0;
+  block-size: var(--repo-available-height, max(360px, calc(100dvh - 250px)));
+  min-block-size: 0;
+}
+.project-code-workspace__main { min-inline-size: 0; min-block-size: 0; display: flex; flex-direction: column; gap: 10px; }
+.project-code-workspace__layout--file .project-code-workspace__main { overflow: auto; overscroll-behavior: contain; }
+.project-code-workspace__path { flex: none; }
+.project-code-workspace__path { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-inline-size: 0; color: rgba(var(--v-theme-on-surface), .66); font-size: 13px; }
+.project-code-workspace__path-link { color: rgb(var(--v-theme-primary)); min-block-size: 28px; overflow-wrap: anywhere; text-align: start; font-weight: 550; }
+.project-code-workspace__path-link:hover { text-decoration: underline; }
+.project-code-workspace__path strong { min-inline-size: 0; overflow-wrap: anywhere; color: rgb(var(--v-theme-on-surface)); }
+.project-code-workspace__edit-branch { display: inline-flex; align-items: center; gap: 5px; margin-inline-start: auto; overflow-wrap: anywhere; }
+@container repo-code (max-width: 680px) {
+  .project-code-workspace__layout--file { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(300px, 1fr); gap: 10px; min-block-size: 360px; }
+  .project-code-workspace__layout--file .project-code-workspace__main { min-block-size: 300px; }
+  .project-code-workspace__layout--file:has(.repo-tree__body--open) { block-size: auto; grid-template-rows: auto auto; }
+  .project-code-workspace__layout--file:has(.repo-tree__body--open) .project-code-workspace__main {
+    block-size: max(300px, calc(var(--repo-available-height, 500px) - 56px));
+  }
+}
+
 .project-code-workspace__shell {
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-inline-size: 0;
+  min-block-size: 0;
   border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
   box-shadow: var(--sm-shadow, none);
 }
 
+.project-code-workspace__shell--file { flex: 1 1 0; overflow: hidden; }
+.project-code-workspace__shell--file .project-code-workspace__files { flex: 1 1 0; min-block-size: 0; }
 .project-code-workspace__commit-wrap {
+  flex: none;
   border-bottom: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.14));
   background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
 }
@@ -594,7 +869,9 @@ defineExpose({
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
   color: rgba(var(--v-theme-on-surface), 0.62);
   font-size: 12px;
 }
@@ -700,5 +977,23 @@ defineExpose({
 .project-code-workspace__readme-open:hover {
   background: rgba(var(--v-theme-on-surface), 0.08);
   color: rgb(var(--v-theme-primary));
+}
+.project-code-workspace__search-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 0;
+  font-size: 14px;
+}
+.project-code-workspace__search-dialog { min-inline-size: 0; }
+/* Upload is a document-style workflow: let the page scroll naturally
+   through selected files and commit fields instead of clipping a nested pane. */
+.project-code-workspace__layout--upload { block-size:auto; align-items:start; }
+.project-code-workspace__layout--upload .project-code-workspace__main { overflow:visible; min-block-size:0; }
+.project-code-workspace__layout--upload .project-code-workspace__shell { overflow:visible; }
+.project-code-workspace__layout--upload :deep(.repo-tree) { align-self:stretch; }
+@container repo-code (max-width: 680px) {
+  .project-code-workspace__layout--upload { grid-template-rows:auto auto; min-block-size:0; }
 }
 </style>

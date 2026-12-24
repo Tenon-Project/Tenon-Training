@@ -250,7 +250,8 @@ def test_zh_hans_nls_builder_fails_closed_for_invalid_metadata():
     assert "globalThis._VSCODE_NLS_MESSAGES" in text
 
 
-def test_language_pack_registry_exposes_the_immutable_workspace_control_bundle(tmp_path):
+@pytest.mark.parametrize("old_profile", [False, True])
+def test_language_pack_registry_exposes_the_immutable_workspace_control_bundle(tmp_path, old_profile):
     spec = importlib.util.spec_from_file_location("workspace_language_pack", LANGUAGE_PACK)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -260,9 +261,10 @@ def test_language_pack_registry_exposes_the_immutable_workspace_control_bundle(t
     user_data = tmp_path / "user-data"
     language_pack = tmp_path / "extensions" / "ms-ceintl.vscode-language-pack-zh-hans-1.0.0"
     control_extension = tmp_path / "control"
-    (language_pack / "translations").mkdir(parents=True)
+    (language_pack / "translations" / "extensions").mkdir(parents=True)
     (control_extension / "l10n").mkdir(parents=True)
-    (language_pack / "translations" / "main.i18n.json").write_text('{"contents":{}}', encoding="utf-8")
+    core_translation = language_pack / "translations" / "main.i18n.json"
+    core_translation.write_text('{"contents":{}}', encoding="utf-8")
     (language_pack / "package.json").write_text(json.dumps({
         "version": "1.0.0",
         "contributes": {"localizations": [{
@@ -271,24 +273,92 @@ def test_language_pack_registry_exposes_the_immutable_workspace_control_bundle(t
             "translations": [{"id": "vscode", "path": "./translations/main.i18n.json"}],
         }]},
     }), encoding="utf-8")
-    (control_extension / "l10n" / "bundle.l10n.zh-cn.json").write_text(
-        json.dumps({"End workspace": "结束工作区"}), encoding="utf-8"
-    )
+    bundle = {"End workspace": "结束工作区"}
+    package = {"command.submitTraining.title": "工作区：提交训练任务"}
+    (control_extension / "l10n" / "bundle.l10n.zh-cn.json").write_text(json.dumps(bundle), encoding="utf-8")
+    (control_extension / "package.nls.zh-cn.json").write_text(json.dumps(package), encoding="utf-8")
+    (control_extension / "package.nls.json").write_text(json.dumps({"command.submitTraining.title": "Workspace: Submit Training"}), encoding="utf-8")
+    user_data.mkdir()
+    settings = user_data / "settings.json"
+    settings.write_bytes(b'{"editor.fontSize": 14}')
+    if old_profile:
+        legacy = language_pack / "translations" / "extensions" / "tenon.tenon-workspace-control.i18n.json"
+        legacy.write_text(json.dumps({"contents": {"bundle": bundle}}), encoding="utf-8")
+        old_mapping = {"vscode": str(core_translation), "tenon.tenon-workspace-control": str(legacy)}
+        (user_data / "languagepacks.json").write_text(json.dumps({"zh-cn": {"translations": old_mapping}, "fr": {"custom": True}}), encoding="utf-8")
+        cache = user_data / "extensions.builtin.zh-cn.cache"
+        cache.write_text(json.dumps({"input": {"translations": old_mapping}, "result": []}), encoding="utf-8")
+        old_cache = cache.read_bytes()
 
-    module.configure(
-        user_data_dir=user_data,
-        language_pack_dir=language_pack,
-        control_extension_dir=control_extension,
-    )
-
+    module.configure(user_data_dir=user_data, language_pack_dir=language_pack, control_extension_dir=control_extension)
     registry = json.loads((user_data / "languagepacks.json").read_text(encoding="utf-8"))
     translations = registry["zh-cn"]["translations"]
     bundle_path = Path(translations["tenon.tenon-workspace-control"])
-    assert translations["vscode"] == str(language_pack / "translations" / "main.i18n.json")
-    assert json.loads(bundle_path.read_text(encoding="utf-8")) == {
-        "contents": {"bundle": {"End workspace": "结束工作区"}},
-    }
+    assert translations["vscode"] == str(core_translation)
+    assert json.loads(bundle_path.read_text(encoding="utf-8")) == {"contents": {"package": package, "bundle": bundle}}
+    assert settings.read_bytes() == b'{"editor.fontSize": 14}'
+    assert core_translation.read_bytes() == b'{"contents":{}}'
+    if old_profile:
+        assert translations != old_mapping  # VS Code scanner's normal input cache invalidation.
+        assert cache.read_bytes() == old_cache
+        assert registry["fr"] == {"custom": True}
+        assert json.loads(legacy.read_text()) == {"contents": {"bundle": bundle}}
+    module.configure(user_data_dir=user_data, language_pack_dir=language_pack, control_extension_dir=control_extension)
+    assert json.loads((user_data / "languagepacks.json").read_text()) == registry
 
+
+
+@pytest.mark.parametrize("old_profile", [False, True])
+def test_language_pack_hash_invalidates_old_translation_map_cache(tmp_path, old_profile):
+    spec = importlib.util.spec_from_file_location("workspace_nls_cache", LANGUAGE_PACK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    data = tmp_path / "user-data"
+    pack = tmp_path / "pack"
+    control = tmp_path / "control"
+    (pack / "translations" / "extensions").mkdir(parents=True)
+    (control / "l10n").mkdir(parents=True)
+    core = pack / "translations" / "main.i18n.json"
+    core.write_text('{"contents":{}}')
+    manifest = {"version": "1.0.0", "contributes": {"localizations": [{"languageId": "zh-cn", "translations": [{"id": "vscode", "path": "./translations/main.i18n.json"}]}]}}
+    (pack / "package.json").write_text(json.dumps(manifest))
+    package_path = control / "package.nls.zh-cn.json"
+    package = {"command.submitTraining.title": "工作区：提交训练任务"}
+    bundle = {"End workspace": "结束工作区"}
+    package_path.write_text(json.dumps(package)); (control / "package.nls.json").write_text(json.dumps({"command.submitTraining.title": "Workspace: Submit Training"}))
+    (control / "l10n" / "bundle.l10n.zh-cn.json").write_text(json.dumps(bundle))
+    old_hash = hashlib.md5(b"ms-ceintl.vscode-language-pack-zh-hans1.0.0", usedforsecurity=False).hexdigest()
+    old_clp = data / "clp" / f"{old_hash}.zh-cn" / "tcf.json"
+    if old_profile:
+        old_clp.parent.mkdir(parents=True)
+        legacy_target = pack / "translations" / "extensions" / "tenon.tenon-workspace-control.i18n.json"
+        legacy_target.write_text(json.dumps({"contents": {"bundle": bundle}}))
+        stale = {"vscode": str(core), "tenon.tenon-workspace-control": str(legacy_target)}
+        old_clp.write_text(json.dumps(stale))
+        saved_cache = old_clp.read_bytes()
+        # v4 registry already has correct content-addressed map, but clp hash
+        # was unchanged and NLS resolve continued using its previous tcf file.
+        payload = {"contents": {"package": package, "bundle": bundle}}
+        current_hash = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        current_target = pack / "translations" / "extensions" / f"tenon.tenon-workspace-control.{current_hash}.i18n.json"
+        current_target.write_text(json.dumps(payload))
+        (data / "languagepacks.json").write_text(json.dumps({"zh-cn": {"hash": old_hash, "translations": {"vscode": str(core), "tenon.tenon-workspace-control": str(current_target)}}, "fr": {"custom": True}}))
+    module.configure(user_data_dir=data, language_pack_dir=pack, control_extension_dir=control)
+    registry = json.loads((data / "languagepacks.json").read_text()); zh = registry["zh-cn"]
+    assert zh["hash"] != old_hash and len(zh["hash"]) == 32
+    assert zh["translations"]["vscode"] == str(core)
+    assert json.loads(Path(zh["translations"]["tenon.tenon-workspace-control"]).read_text())["contents"]["package"] == package
+    assert not (data / "clp" / f"{zh['hash']}.zh-cn" / "tcf.json").exists()
+    if old_profile:
+        assert old_clp.read_bytes() == saved_cache and registry["fr"] == {"custom": True}
+        assert zh["translations"]["tenon.tenon-workspace-control"] == str(current_target)
+    module.configure(user_data_dir=data, language_pack_dir=pack, control_extension_dir=control)
+    assert json.loads((data / "languagepacks.json").read_text()) == registry
+    package_path.write_text(json.dumps({"command.submitTraining.title": "工作区：开始训练"}))
+    module.configure(user_data_dir=data, language_pack_dir=pack, control_extension_dir=control)
+    changed = json.loads((data / "languagepacks.json").read_text())["zh-cn"]
+    assert changed["hash"] != zh["hash"]
+    assert changed["translations"]["tenon.tenon-workspace-control"] != zh["translations"]["tenon.tenon-workspace-control"]
 
 def test_image_uses_an_atomic_custom_endpoint_and_immutable_control_extension():
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")

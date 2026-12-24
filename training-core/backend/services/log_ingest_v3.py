@@ -13,18 +13,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from src.plugin_sdk.data import DataClient
+from src.plugin_sdk import Log
+from src.plugin_sdk.data import DataClient, DataFilter, DataQuery, DataSort
 
 from ..dtos import ActorContext
 from ..exceptions import Conflict, IDORError, TrainingCoreError, ValidationError
 from ..repositories.log_ingest import LogIngestRepository, LogMetricDraft
 from ..repositories.project_access import ProjectAccessRepository
+from .framework_log_metrics import parse_framework_metrics
+from ..reliable_log_keys import is_guarded_key, parse_guarded_log_key, parse_reliable_log_key, reliable_log_prefix, PLATFORM_LOG_INTENT_EVENT
 
 
 MAX_LOG_CHUNK_READ_BYTES = 2 * 1024 * 1024
 DEFAULT_LOG_HISTORY_BYTES = 4 * 1024 * 1024
 MAX_LOG_HISTORY_BYTES = 8 * 1024 * 1024
 MAX_LOG_HISTORY_CHUNKS = 200
+_FRAMEWORK_HISTORY_CHUNKS = 64
+_FRAMEWORK_HISTORY_BYTES = MAX_LOG_CHUNK_READ_BYTES
 _PREFIX = "plugin/training-core/"
 _STREAMS = frozenset({"stdout", "stderr"})
 _RESERVED = frozenset({
@@ -148,6 +153,10 @@ class LogIngestDependencies:
     enqueue_observability: object
     push_log: object
     issue_ticket: object
+    push_preparation_log: object | None = None
+    immutable_write: object | None = None
+    immutable_read: object | None = None
+    publish_reliable_event: object | None = None
 
     def __post_init__(self) -> None:
         if not all(callable(value) for value in (
@@ -155,17 +164,59 @@ class LogIngestDependencies:
             self.push_log, self.issue_ticket,
         )):
             raise TypeError("LogIngestDependencies 必须全部可调用")
+        if self.push_preparation_log is not None and not callable(self.push_preparation_log):
+            raise TypeError("准备日志推送依赖必须可调用")
+        if any(value is not None and not callable(value) for value in (self.immutable_write,self.immutable_read,self.publish_reliable_event)):
+            raise TypeError("可靠日志保护存储依赖必须可调用")
 
 
 class LogIngestV3Service:
-    __slots__ = ("__auth", "__dependencies", "__repository")
+    __slots__ = ("__data", "__auth", "__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: LogIngestDependencies) -> None:
         if type(data) is not DataClient or type(dependencies) is not LogIngestDependencies:
             raise TypeError("LogIngestV3Service 依赖无效")
+        self.__data = data
         self.__repository = LogIngestRepository(data)
         self.__auth = ProjectAccessRepository(data)
         self.__dependencies = dependencies
+
+    def store_reliable_frame(self, frame) -> dict[str, object]:
+        from .reliable_logs import ReliableLogStore
+        return ReliableLogStore(self.__data, self.__repository, self.__dependencies).store(frame)
+
+    def open_reliable_output(self, scope) -> dict:
+        from .reliable_logs import ReliableLogStore
+        return ReliableLogStore(self.__data, self.__repository, self.__dependencies).open(scope)
+
+    def existing_reliable_output_scope(self,scope,*,actor_user_id,project_id,project_ids) -> dict:
+        from .reliable_logs import ReliableLogStore
+        return ReliableLogStore(self.__data,self.__repository,self.__dependencies).existing_open_scope(scope,
+            actor_user_id=actor_user_id,project_id=project_id,project_ids=project_ids)
+
+    def reliable_output_scope(self,scope) -> dict:
+        from .reliable_logs import ReliableLogStore
+        return ReliableLogStore(self.__data,self.__repository,self.__dependencies).output_scope(scope)
+
+    def seal_reliable_output(self, scope, final_sequence, capture_incomplete, ack_sequence=None, *, allow_create=False, no_capture=False, late_ack=False) -> dict:
+        from .reliable_logs import ReliableLogStore
+        return ReliableLogStore(self.__data,self.__repository,self.__dependencies).seal(scope,final_sequence,capture_incomplete,ack_sequence,allow_create=False,no_capture=no_capture,late_ack=late_ack)
+
+    def push_reliable_receipt(self, receipt_id: str) -> None:
+        from .reliable_logs import ReliableLogStore
+        ReliableLogStore(self.__data, self.__repository, self.__dependencies).push_receipt(receipt_id)
+
+    def _reject_legacy_if_reliable(self,job_id):
+        # Once a job has used reliable formal output, it cannot silently
+        # downgrade any retry to unguarded formal writes. Old committed logs
+        # remain readable; known old reliable frames use exact receipt replay.
+        page=self.__data.repository('TrainingReliableOutputCursor').list(DataQuery(filters=(
+            DataFilter('job_id','eq',job_id),),page_size=1,select=('job_id',)))
+        intents=self.__data.repository('JobOutboxEvent').list(DataQuery(filters=(
+            DataFilter('aggregate_id','eq',job_id),DataFilter('event_type','eq',PLATFORM_LOG_INTENT_EVENT)),
+            page_size=1,select=('event_type',)))
+        if page.total or page.records or intents.total or intents.records:
+            raise Conflict('可靠日志采集已启用，禁止旧版非保护正式日志写入')
 
     def ingest_event(self, event_or_payload: object) -> dict[str, object]:
         payload = event_or_payload
@@ -178,6 +229,7 @@ class LogIngestV3Service:
         key = _object_key(payload.get("s3_key") or payload.get("object_key"))
         if not job_id or not level or not key:
             return {"created": False, "metrics_created": 0, "reason": "missing_or_invalid_payload"}
+        self._reject_legacy_if_reliable(job_id)
         try:
             data = bytes(self.__dependencies.storage_read(key, MAX_LOG_CHUNK_READ_BYTES) or b"")
         except Exception:
@@ -200,7 +252,87 @@ class LogIngestV3Service:
             "log_chunk_id": result.chunk_id, "seq": result.seq,
         }
 
-    def store(self, job_id: str, *, stream: str, offset: int, data_base64: str, exec_handle_id: str, runner_kind: str) -> dict[str, object]:
+    def _read_log_chunk(self, row) -> bytes:
+        if is_guarded_key(row.object_key):
+            if self.__dependencies.immutable_read is None:
+                raise Conflict('可靠日志保护存储不可用')
+            _job,_handle,_source,_stream,digest,_offset = parse_guarded_log_key(row.object_key)
+            data = self.__dependencies.immutable_read(row.object_key,digest,row.byte_size)
+            if type(data) is not bytes or len(data)!=row.byte_size or hashlib.sha256(data).hexdigest()!=digest:
+                raise Conflict('可靠日志对象校验失败')
+            return data
+        return bytes(self.__dependencies.storage_read(row.object_key,MAX_LOG_CHUNK_READ_BYTES) or b'')
+
+    def _framework_observations(self, job_id: str, exec_handle_id: str, *, min_anchor: int = 0):
+        """Reassemble bounded immutable chunks; never concatenate across gaps or attempts."""
+        candidates, _ = self.__repository.history(
+            job_id, level="stdout", limit=_FRAMEWORK_HISTORY_CHUNKS, exec_handle_id=exec_handle_id,
+        )
+        chunks = []
+        budget = _FRAMEWORK_HISTORY_BYTES
+        legacy = f"jobs/{job_id}/executions/{exec_handle_id}/logs/stdout/"
+        protected = reliable_log_prefix(job_id,exec_handle_id,'stdout')
+        # A guarded execution is authoritative if present; never splice any
+        # overlapping legacy chunks into the exact reliable source stream.
+        prefix = protected if any(row.object_key.startswith(protected) for row in candidates) else legacy
+        for row in candidates[:_FRAMEWORK_HISTORY_CHUNKS]:
+            if not row.object_key.startswith(prefix):
+                continue
+            match = re.fullmatch(r"[0-9a-f]{64}/([0-9]{20})\.bin",row.object_key[len(prefix):])
+            if not match:
+                continue
+            if row.byte_size > MAX_LOG_CHUNK_READ_BYTES or row.byte_size > budget:
+                break
+            try:
+                payload = self._read_log_chunk(row)
+            except Exception:
+                continue
+            if (len(payload)!=row.byte_size or not payload or hashlib.sha256(payload).hexdigest()
+                    !=row.object_key[len(prefix):].split('/')[0]):
+                continue
+            chunks.append((int(match.group(1)),payload))
+            budget -= len(payload)
+        # Contiguous byte ranges have one original stream offset. If there is
+        # overlap or a missing segment, abandon that boundary instead of
+        # fabricating a complete table or step.
+        groups: list[tuple[int, bytearray]] = []
+        for offset, payload in sorted(chunks):
+            if groups and offset == groups[-1][0] + len(groups[-1][1]):
+                groups[-1][1].extend(payload)
+            elif groups and offset < groups[-1][0] + len(groups[-1][1]):
+                continue
+            else:
+                groups.append((offset, bytearray(payload)))
+        return tuple(
+            observed.draft
+            for offset, data in groups
+            for observed in parse_framework_metrics(bytes(data), start_offset=offset)
+            if observed.anchor > min_anchor
+        )
+
+    def preview_framework_metrics(self, actor: ActorContext, job_id: str, *, exec_handle_id: str):
+        """Read-only bounded preview of previously retained actual runner logs."""
+        project_id, _ = self.__repository.job_identity(job_id)
+        self._authorize(actor, project_id)
+        if type(exec_handle_id) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", exec_handle_id) is None:
+            raise ValidationError("执行句柄非法")
+        if exec_handle_id.startswith(("prep-", "collection-")):
+            return ()
+        return self._framework_observations(job_id, exec_handle_id)
+
+    def backfill_framework_metrics(self, actor: ActorContext, job_id: str, *, exec_handle_id: str,
+                                   runner_kind: str) -> int:
+        """Explicit maintenance only; never invoked by a read or external runner."""
+        if not (actor.is_superuser or actor._is_service):
+            raise IDORError("需要管理员权限回填训练日志指标")
+        self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
+        metrics = self.preview_framework_metrics(actor, job_id, exec_handle_id=exec_handle_id)
+        return self.__repository.record_framework_metrics(job_id, exec_handle_id, metrics)
+
+    def store(self, job_id: str, *, stream: str, offset: int, data_base64: str, exec_handle_id: str, runner_kind: str,
+              preparation: bool = False) -> dict[str, object]:
+        if type(preparation) is not bool:
+            raise ValidationError("preparation 必须为布尔值")
         level = _stream(stream)
         normalized_offset = offset
         if not level or type(offset) is not int or not 0 <= offset <= 2**63 - 1:
@@ -216,8 +348,18 @@ class LogIngestV3Service:
         _project_id, owner_user_id = self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
         if type(exec_handle_id) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', exec_handle_id) is None:
             raise ValidationError("执行句柄非法")
+        storage_handle = exec_handle_id
+        if preparation:
+            if (runner_kind != "venv" or re.fullmatch(r'dispatch-[0-9a-f]{64}', exec_handle_id) is None
+                    or len(data) > 2048 or offset > 100_000_000):
+                raise ValidationError("准备日志执行身份或分块范围无效")
+            from .guarded_platform_logs import GuardedPlatformLogStore
+            return GuardedPlatformLogStore(self.__data,self.__repository,self.__dependencies).store(
+                job_id=job_id,handle=exec_handle_id,runner_kind=runner_kind,source='prep',
+                stream=level,offset=normalized_offset,body=data)
+        self._reject_legacy_if_reliable(job_id)
         digest = hashlib.sha256(data).hexdigest()
-        key = f"jobs/{job_id}/executions/{exec_handle_id}/logs/{level}/{digest}/{normalized_offset:020d}.bin"
+        key = f"jobs/{job_id}/executions/{storage_handle}/logs/{level}/{digest}/{normalized_offset:020d}.bin"
         self.__dependencies.storage_write(key, data, "application/octet-stream")
         try:
             ingest = self._persist(job_id, level, key, data, {
@@ -226,11 +368,46 @@ class LogIngestV3Service:
         except Conflict:
             self.__dependencies.storage_delete(key)
             raise
-        self.__dependencies.push_log(job_id, owner_user_id, level, normalized_offset, data, int(ingest['seq']))
+        if not preparation or ingest["created"]:
+            push = self.__dependencies.push_preparation_log if preparation and self.__dependencies.push_preparation_log else self.__dependencies.push_log
+            push(job_id, owner_user_id, level, normalized_offset, data, int(ingest['seq']))
+        # The structured SDK JSON path above is unchanged. Console frameworks
+        # must use immutable real stdout, never synthetic preparation messages.
+        # A replay safely repairs a crash between committing the chunk and its
+        # derived metrics. No raw log data is copied into metric rows.
+        if not preparation and level == "stdout":
+            try:
+                observed = self._framework_observations(job_id, exec_handle_id, min_anchor=normalized_offset)
+                framework_count = self.__repository.record_framework_metrics(job_id, exec_handle_id, observed)
+                ingest["metrics_created"] += framework_count
+            except Exception as exc:
+                # Derived observations must never interrupt durable raw logs or
+                # the running job. Admin backfill can replay the original bytes.
+                Log.warning(f"[training-core] framework metric projection deferred: {type(exc).__name__}")
         return {
             "object_key": key, "byte_size": len(data),
             "lines_count": _line_count(data), "ingest": ingest,
         }
+
+    def store_collection_result(self, job_id: str, *, exec_handle_id: str, runner_kind: str,
+                                event_id: str, lines: tuple[str, ...], failed: bool) -> dict[str, object]:
+        """Trusted core-only collection outcome; separate offsets from process logs."""
+        _project_id, owner_user_id = self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
+        if not event_id or len(event_id) > 200 or len(lines) > 64:
+            raise ValidationError("产物收集日志事件非法")
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        if not data or len(data) > 64 * 1024:
+            raise ValidationError("产物收集日志超长")
+        level = "stderr" if failed else "stdout"
+        source = "collection-" + hashlib.sha256(f"{exec_handle_id}:{event_id}".encode()).hexdigest()
+        from .guarded_platform_logs import GuardedPlatformLogStore
+        return GuardedPlatformLogStore(self.__data,self.__repository,self.__dependencies).store(
+            job_id=job_id,handle=exec_handle_id,runner_kind=runner_kind,source=source,
+            stream=level,offset=0,body=data)['ingest']
+
+    def push_platform_log(self,intent_id: str) -> None:
+        from .guarded_platform_logs import GuardedPlatformLogStore
+        GuardedPlatformLogStore(self.__data,self.__repository,self.__dependencies).push(intent_id)
 
     def _authorize(self, actor: ActorContext, project_id: str) -> None:
         if actor.is_superuser or actor._is_service:
@@ -238,9 +415,52 @@ class LogIngestV3Service:
         if actor.is_anonymous or not self.__auth.is_member(project_id, user_id=actor.user_id):
             raise IDORError("无权读取任务日志")
 
+    def _receipt_history(self,job_id,project_id,handle,stream,limit,max_bytes):
+        from .reliable_logs import ReliableLogStore, ReliableOutputScope
+        if type(handle) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}',handle) is None:
+            raise ValidationError('执行句柄非法')
+        cursors=self.__data.repository('TrainingReliableOutputCursor').list(DataQuery(filters=(
+            DataFilter('job_id','eq',job_id),DataFilter('project_id','eq',project_id),DataFilter('exec_handle_id','eq',handle)),
+            page_size=2,select=('job_id','project_id','node_uuid','runner_kind')))
+        if cursors.total!=1 or len(cursors.records)!=1:
+            raise IDORError('指定执行的可靠日志不存在或身份不唯一')
+        cursor=cursors.records[0]
+        binding=ReliableLogStore(self.__data,self.__repository,self.__dependencies).output_scope(
+            ReliableOutputScope(job_id,handle,cursor.fields['node_uuid'],cursor.fields['runner_kind']))
+        filters=(DataFilter('cursor_id','eq',str(cursor.key.id)),DataFilter('state','eq','committed'))
+        if stream!='all': filters+=(DataFilter('stream','eq',stream),)
+        page=self.__data.repository('TrainingReliableOutputReceipt').list(DataQuery(filters=filters,
+            ordering=(DataSort('sequence','desc'),DataSort('id','desc')),page_size=limit+1,
+            select=('job_id','project_id','sequence','stream','stream_offset','byte_size','redacted_digest','object_key','history_only','created_at')))
+        selected=[];used=0;byte_truncated=False
+        for row in page.records[:limit]:
+            facts=row.fields
+            if str(facts['job_id'])!=job_id or str(facts['project_id'])!=project_id:
+                raise IDORError('可靠日志历史回执归属不匹配')
+            j,h,l,d,o=parse_reliable_log_key(facts['object_key'])
+            if (j,h,l,d,o)!=(job_id,handle,facts['stream'],facts['redacted_digest'],facts['stream_offset']):
+                raise IDORError('可靠日志历史对象身份不匹配')
+            if self.__dependencies.immutable_read is None:
+                raise Conflict('可靠日志保护存储不可用')
+            data=self.__dependencies.immutable_read(facts['object_key'],d,facts['byte_size'])
+            if type(data) is not bytes or len(data)!=facts['byte_size'] or hashlib.sha256(data).hexdigest()!=d:
+                raise Conflict('可靠日志历史对象校验失败')
+            if selected and used+len(data)>max_bytes:
+                byte_truncated=True;break
+            used+=len(data)
+            stamp=facts['created_at']
+            selected.append({'seq':facts['sequence'],'offset':o,'stream':l,'text':data.decode('utf-8','replace'),
+                'byte_size':len(data),'preparation':False,'preparation_kind':None,'available':True,
+                'created_at':stamp.isoformat() if isinstance(stamp,datetime) else str(stamp),'history_only':facts['history_only']})
+        selected.reverse()
+        return {'job_id':job_id,'stream':stream,'exec_handle_id':handle,'history_only':binding['history_only'],
+                'chunks':selected,'total_chunks':page.total,'returned_chunks':len(selected),'returned_bytes':used,
+                'truncated':byte_truncated or page.total>len(selected)}
+
     def history(
         self, actor: ActorContext, job_id: str, *, stream: str = "stdout",
         limit: int = MAX_LOG_HISTORY_CHUNKS, max_bytes: int = DEFAULT_LOG_HISTORY_BYTES,
+        exec_handle_id: str = "",
     ) -> dict[str, object]:
         level = _history_stream(stream)
         if not level or type(limit) is not int or not 1 <= limit <= MAX_LOG_HISTORY_CHUNKS:
@@ -249,11 +469,13 @@ class LogIngestV3Service:
             raise ValidationError("max_bytes 范围无效")
         project_id, _owner = self.__repository.job_identity(job_id)
         self._authorize(actor, project_id)
+        if exec_handle_id:
+            return self._receipt_history(job_id,project_id,exec_handle_id,level,limit,max_bytes)
         candidates, total = self.__repository.history(job_id, level=level, limit=limit)
         selected, used, byte_truncated = [], 0, False
         for row in candidates[:limit]:
             try:
-                data = bytes(self.__dependencies.storage_read(row.object_key, MAX_LOG_CHUNK_READ_BYTES) or b"")
+                data = self._read_log_chunk(row)
             except Exception as exc:
                 raise TrainingCoreError('历史日志暂不可用，请稍后重试', code='training.log_storage_unavailable', http_status=503) from exc
             if data and selected and used + len(data) > max_bytes:
@@ -262,9 +484,18 @@ class LogIngestV3Service:
             if len(data) > max_bytes:
                 data, byte_truncated = data[-max_bytes:], True
             used += len(data)
+            preparation = bool(re.fullmatch(r"jobs/[^/]+/executions/prep-dispatch-[0-9a-f]{64}/logs/(?:stdout|stderr)/[0-9a-f]{64}/[0-9]{20}\.bin", row.object_key))
+            if is_guarded_key(row.object_key):
+                _j,_h,source,_l,_d,_o=parse_guarded_log_key(row.object_key)
+                preparation=source=='prep'
+            offset = _offset(row.object_key, row.seq)
             selected.append({
-                "seq": row.seq, "offset": _offset(row.object_key, row.seq), "stream": row.level,
+                "seq": row.seq, "offset": offset, "stream": row.level,
                 "text": data.decode("utf-8", errors="replace"), "byte_size": len(data),
+                # Derive trustworthy source from existing prep storage identity;
+                # do not infer from text or expose private object key.
+                "preparation": preparation,
+                "preparation_kind": ("installer" if 20_000_000 <= offset < 90_000_000 else "stage") if preparation else None,
                 "available": bool(data) or row.byte_size == 0,
                 "created_at": row.created_at.isoformat() if isinstance(row.created_at, datetime) else str(row.created_at),
             })
