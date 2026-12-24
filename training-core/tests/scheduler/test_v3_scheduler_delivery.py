@@ -959,8 +959,10 @@ def test_v3_delivery_core_commit_failure_retains_receipt_without_ack(
     assert current is not None and current.state == "allocating"
 
 
-def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch() -> None:
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch(wrapped: bool) -> None:
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
+    from src.apps.plugin.core.sandbox import PluginExecutionError
     from src.plugin_sdk.runner_dispatch import RunnerDispatchInProgressError
 
     _host, repository, _candidate, _outcome, batch = _prepared_batch()
@@ -987,6 +989,11 @@ def test_v3_delivery_core_prepared_and_runner_started_restart_reuses_dispatch() 
         runner_dispatch_ids.append(dispatch_id)
         calls.append("runner")
         if len(runner_dispatch_ids) == 1:
+            if wrapped:
+                raise PluginExecutionError(
+                    "training-runner-venv", "dispatch 正在处理中",
+                    error_type="RunnerDispatchInProgressError",
+                )
             raise RunnerDispatchInProgressError("started")
         return _receipt_payload(payload)
 

@@ -156,6 +156,10 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             dispatch_id=dispatch_id,
             request_digest=request_digest,
         )
+    except VenvDispatchUncertainError as exc:
+        detail = _safe_error_detail(exc, redactions)
+        Log.warning(f"[training-runner-venv] prepare 结果不确定 job={job_payload.get('job_id')} handle={deterministic_handle}: {detail}")
+        raise RunnerDispatchUncertainError("Venv prepare 状态不确定，节点可能仍在准备环境") from None
     except Exception as exc:
         # prepare 失败发生在任何外部执行资源创建之前，按可补偿处理；但必须记录
         # 并保留脱敏后的原因，避免密钥进入日志或异常文本。

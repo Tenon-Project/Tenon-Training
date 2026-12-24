@@ -494,13 +494,14 @@ def test_prepare_uses_venv_safe_temporary_cache_id() -> None:
 
     class Runtime:
         def exists(self, scope, resource_id, relative_path=""):
-            return False
+            return relative_path == "bin/python"
 
         def ensure_directory(self, scope, resource_id, relative_path=""):
             cache_ids.append(resource_id)
 
         def host_executable(self, name):
-            return "/usr/local/bin/python"
+            assert name == "python3.11"
+            return "/usr/local/bin/python3.11"
 
         def resolve_path(self, scope, resource_id, relative_path=""):
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
@@ -537,6 +538,9 @@ def test_prepare_uses_venv_safe_temporary_cache_id() -> None:
     assert process_argv
     assert process_argv[0][1:4] == ("-m", "venv", "--copies")
     assert process_argv[0][-1] == "/owned/cache/" + "a" * 64
+    assert process_argv[0][0] == "/usr/local/bin/python3.11"
+    assert process_argv[1][0].endswith("/bin/python")
+    assert "expected = (3, 11)" in process_argv[1][-1]
 
 
 def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
@@ -554,7 +558,7 @@ def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
             self._temporary_present = temporary_present
 
         def exists(self, scope, resource_id, relative_path=""):
-            return self._temporary_present
+            return self._temporary_present or relative_path == "bin/python"
 
         def ensure_directory(self, scope, resource_id, relative_path=""):
             touched.append(f"ensure:{resource_id}")
@@ -563,7 +567,8 @@ def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
             touched.append(f"remove:{resource_id}")
 
         def host_executable(self, name):
-            return "/usr/local/bin/python"
+            assert name == "python3.11"
+            return "/usr/local/bin/python3.11"
 
         def resolve_path(self, scope, resource_id, relative_path=""):
             return f"/owned/{scope}/{resource_id}/{relative_path}".rstrip("/")
@@ -618,7 +623,66 @@ def test_incompatible_symlink_cache_is_rebuilt() -> None:
     plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
     plugin.set_runtime(Runtime())
 
-    assert plugin._cache_ready("cache-1") is False
+    assert plugin._cache_ready("cache-1", "3.11") is False
+
+
+def test_mismatched_venv_never_publishes_ready_marker() -> None:
+    module = _load_handler_module()
+    operations = []
+
+    class Runtime:
+        def exists(self, scope, resource_id, relative_path=""):
+            return relative_path == "bin/python"
+
+        def move(self, *args):
+            pass
+
+        def host_executable(self, name):
+            assert name == "python3.12"
+            return "/usr/bin/python3.12"
+
+        def resolve_path(self, scope, resource_id, relative_path=""):
+            return f"/owned/{scope}/{resource_id}/{relative_path}"
+
+        async def run_process(self, **kwargs):
+            argv = kwargs["argv"]
+            operations.append(argv)
+            if argv[1:3] == ("-I", "-c"):
+                return {"exit_code": 1, "stderr_tail": "Python version mismatch"}
+            return {"exit_code": 0}
+
+        def write_json(self, *args):
+            pytest.fail("incompatible environment marked ready")
+
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(Runtime())
+    with pytest.raises(RuntimeError, match="Python version mismatch"):
+        asyncio.run(plugin._populate_environment("req", "job", "cache", "temp", {
+            "python_version": "3.12", "cache_key": "key",
+        }))
+    assert len(operations) == 2
+
+
+def test_cache_accepts_only_explicitly_verified_python_version():
+    module = _load_handler_module()
+
+    class Runtime:
+        marker = {"python_version": "3.12"}
+
+        def exists(self, *args):
+            return True
+
+        def read_json(self, *args):
+            return self.marker
+
+    runtime = Runtime()
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(runtime)
+    assert not plugin._cache_ready("cache", "3.12")
+    runtime.marker["verified_python_version"] = "3.10"
+    assert not plugin._cache_ready("cache", "3.12")
+    runtime.marker["verified_python_version"] = "3.12"
+    assert plugin._cache_ready("cache", "3.12")
 
 
 def test_launch_parser_requires_restricted_isolation() -> None:

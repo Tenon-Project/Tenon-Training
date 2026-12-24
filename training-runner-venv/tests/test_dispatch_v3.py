@@ -1025,12 +1025,12 @@ def test_v3_secret_resolution_failure_is_compensated_and_secret_free(
     )
 
 
-def test_v3_prepare_failure_drops_runtime_secret_launch_spec(
+def test_v3_prepare_transport_failure_drops_raw_secrets_and_preserves_identity(
     in_memory_cache,
 ) -> None:
     from _venv_helpers import make_allocation, make_job_spec
     from backend.services import lifecycle, state_cache
-    from backend.services.lifecycle import LifecycleDeps, do_prepare
+    from backend.services.lifecycle import LifecycleDeps, VenvDispatchUncertainError, do_prepare
 
     handle_id = f"dispatch-{DISPATCH_ID}"
     deps = LifecycleDeps(
@@ -1047,7 +1047,7 @@ def test_v3_prepare_failure_drops_runtime_secret_launch_spec(
         secret_refs=("HF_TOKEN",),
     )
 
-    with pytest.raises(RuntimeError, match="prepare failed"):
+    with pytest.raises(VenvDispatchUncertainError):
         do_prepare(
             job,
             make_allocation(),
@@ -1058,8 +1058,41 @@ def test_v3_prepare_failure_drops_runtime_secret_launch_spec(
         )
 
     assert handle_id not in lifecycle._RUNTIME_LAUNCH_SPECS
-    assert state_cache.load_prep_state(handle_id) is None
+    assert state_cache.load_prep_state(handle_id)["dispatch_id"] == DISPATCH_ID
     assert "plaintext-secret" not in repr(in_memory_cache.store)
+
+
+
+def test_v3_prepare_pending_timeout_retains_identity_without_replaying(in_memory_cache, monkeypatch):
+    from _venv_helpers import make_allocation, make_job_spec
+    from backend.services import lifecycle, state_cache
+
+    now = [0.0]
+    request_ids = []
+    monkeypatch.setitem(lifecycle._DISPATCH_TIMEOUT_BY_ACTION, lifecycle.NODE_VENV_PREPARE, 1)
+
+    def dispatch(_actor, _node, _action, payload):
+        request_ids.append(payload["request_id"])
+        return {"request_id": payload["request_id"]}
+
+    deps = lifecycle.LifecycleDeps(
+        actor_context={},
+        execute_command_on_node=lambda **_: pytest.fail("expected node action"),
+        get_node_operation_result=lambda *_: {"status": "running"},
+        publish_event=lambda *_: None,
+        dispatch_node_action=dispatch,
+        clock=lambda: now[0],
+        sleep=lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+    handle = f"dispatch-{DISPATCH_ID}"
+    with pytest.raises(lifecycle.VenvDispatchUncertainError):
+        lifecycle.do_prepare(
+            make_job_spec(), make_allocation(), deps, handle_id=handle,
+            dispatch_id=DISPATCH_ID, request_digest="c" * 64,
+        )
+    assert request_ids == [f"{handle}-prepare"]
+    assert state_cache.load_prep_state(handle)["request_digest"] == "c" * 64
+    assert handle not in lifecycle._RUNTIME_LAUNCH_SPECS
 
 
 def test_v3_prepare_cache_write_failure_drops_raw_runtime_secret_spec(

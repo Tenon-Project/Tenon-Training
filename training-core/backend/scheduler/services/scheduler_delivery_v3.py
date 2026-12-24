@@ -1215,7 +1215,10 @@ def deliver_prepared_single_entries(
             # 包装成 PluginExecutionError，原始类型名只留在 error_type 里。
             # 不按 error_type 还原，RunnerDispatchCompensatedError 的「可安全
             # 重试」语义就丢了，任务会按 uncertain 永久锁死。
-            if _compensated_dispatch_type(exc):
+            if getattr(exc, "error_type", None) == "RunnerDispatchInProgressError":
+                # Claimed dispatch is still preparing; poll the same dispatch identity.
+                status = "in_progress"
+            elif _compensated_dispatch_type(exc):
                 status = (
                     "compensated"
                     if _release_compensated_reservation(repository, prepared.job_id)

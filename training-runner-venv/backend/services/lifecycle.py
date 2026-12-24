@@ -170,7 +170,16 @@ def do_prepare(
             state_cache.delete_prep_state(handle_id)
             raise
     try:
-        _dispatch_and_wait(deps, state["actor_context"], spec.node_uuid, NODE_VENV_PREPARE, _prepare_payload(spec_payload))
+        _dispatch_and_wait(
+            deps, state["actor_context"], spec.node_uuid, NODE_VENV_PREPARE,
+            _prepare_payload(spec_payload), uncertain_after_dispatch_attempt=bool(dispatch_id),
+        )
+    except VenvDispatchUncertainError:
+        # The node may still be installing dependencies after a transport failure.
+        # Drop raw secrets but retain the deterministic, redacted prep identity;
+        # never advertise compensation or replay another preparation automatically.
+        _pop_runtime_launch_spec(handle_id, secret_env_keys)
+        raise
     except Exception:
         # A4 修复：prepare 失败时清理 prep state，避免孤儿状态残留（TTL 1h）。
         if dispatch_id:
@@ -886,6 +895,8 @@ def _dispatch_and_wait(
         rejected = _extract_nested_rejection_message(immediate) if action != NODE_VENV_PROBE else None
         if immediate.get("status") == "failed" or rejected is not None:
             reason = rejected or immediate.get("error") or immediate.get("message") or "节点拒绝执行"
+            if uncertain_after_dispatch_attempt and _is_transport_level_venv_failure(immediate, immediate.get("result")):
+                raise VenvDispatchUncertainError(f"{action} 传输级失败: {reason}")
             raise _VenvDispatchRejectedError(f"{action} failed: {reason}")
         return immediate
     wait_seconds = _DISPATCH_TIMEOUT_BY_ACTION.get(

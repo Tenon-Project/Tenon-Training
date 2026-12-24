@@ -345,7 +345,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             # 并发冷启动使用独立构建目录，不能替换另一个任务正在安装的解释器。
             if cache_id in _BUILDING_CACHES:
                 cache_id = hashlib.sha256(f"{cache_id}:{job_id}".encode("utf-8")).hexdigest()
-            reused = self._cache_ready(cache_id)
+            reused = self._cache_ready(cache_id, str(data["python_version"]))
             if not reused:
                 if cache_id in _BUILDING_CACHES:
                     raise RuntimeError("environment build already in progress")
@@ -762,10 +762,10 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             or data.get("requirements_sha256")
             or hashlib.sha256(b"empty-environment").hexdigest()
         )
-        identity = f"v2:{data['python_version']}:{source_hash}:{data.get('requirements_sha256') or ''}"
+        identity = f"v3:{data['python_version']}:{source_hash}:{data.get('requirements_sha256') or ''}"
         return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
-    def _cache_ready(self, cache_id: str) -> bool:
+    def _cache_ready(self, cache_id: str, python_version: str) -> bool:
         """校验插件环境缓存是否完整。"""
         try:
             return (
@@ -774,6 +774,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     self.runtime.exists("cache", cache_id, "bin/python")
                     or self.runtime.exists("cache", cache_id, "Scripts/python.exe")
                 )
+                and self.runtime.read_json("cache", cache_id, "runtime.json").get(
+                    "verified_python_version"
+                ) == python_version
             )
         except (OSError, PermissionError, RuntimeError, ValueError):
             return False
@@ -847,8 +850,10 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         if self.runtime.exists("cache", cache_id):
             self.runtime.remove("cache", cache_id)
         self.runtime.move("cache", temporary_id, source_relative, "cache", cache_id, "")
+        python_version = str(data["python_version"])
         if not archive_url:
-            interpreter = self.runtime.host_executable("python")
+            interpreter_name = "python" + ".".join(python_version.split(".")[:2])
+            interpreter = self.runtime.host_executable(interpreter_name)
             cache_path = self.runtime.resolve_path("cache", cache_id)
             create_result = await self.runtime.run_process(
                 workload_id=job_id,
@@ -861,9 +866,30 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             )
             if create_result["exit_code"] != 0:
                 raise self._process_failure("environment create", create_result)
+        # 不能仅把请求版本写入标记：验证实际环境（包括归档）后才安装或发布。
+        version_parts = tuple(int(part) for part in python_version.split("."))
+        verification = await self.runtime.run_process(
+            workload_id=job_id,
+            argv=(
+                self._environment_python(cache_id), "-I", "-c",
+                "import sys; expected = " + repr(version_parts) +
+                "; actual = tuple(sys.version_info[:len(expected)]); "
+                "sys.exit(0 if actual == expected else "
+                "f'Python version mismatch: requested {expected}, actual {tuple(sys.version_info[:3])}')",
+            ),
+            cwd="workspace",
+            env={},
+            timeout_seconds=30,
+            output_action="output",
+            output_context={"request_id": request_id, "job_id": job_id, "phase": "prepare"},
+        )
+        if verification["exit_code"] != 0:
+            raise self._process_failure("environment Python version verification", verification)
+        if not archive_url:
             await self._install_requirements(request_id, job_id, cache_id, data)
         self.runtime.write_json("cache", cache_id, "runtime.json", {
-            "python_version": str(data["python_version"]),
+            "python_version": python_version,
+            "verified_python_version": python_version,
             "cache_key": str(data["cache_key"]),
             "created_at": time.time(),
         })
