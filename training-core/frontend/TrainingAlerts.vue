@@ -61,14 +61,15 @@
           </div>
         </div>
       </template>
-      <v-alert v-else-if="summaryLoadError" type="warning" variant="tonal" density="compact" class="training-alerts__summary-error">
-        {{ summaryLoadError }}
-        <template #append>
-          <v-btn variant="text" :loading="summaryLoading" @click="loadAlertSummary">
-            {{ t('training_core.alerts.actions.retry', '重试') }}
-          </v-btn>
-        </template>
-      </v-alert>
+      <div v-else-if="summaryLoadError" class="training-alerts__summary-error-card" role="alert">
+        <span class="training-alerts__summary-error-copy">
+          <v-icon icon="mdi-alert-circle-outline" size="18" color="warning" aria-hidden="true" />
+          <span>{{ summaryLoadError }}</span>
+        </span>
+        <v-btn variant="tonal" color="primary" size="small" rounded="lg" prepend-icon="mdi-refresh" :loading="summaryLoading" @click="loadAlertSummary">
+          {{ t('training_core.alerts.actions.retry', '重试') }}
+        </v-btn>
+      </div>
     </section>
 
     <section class="training-alerts__filters">
@@ -158,14 +159,14 @@
       </div>
     </section>
 
-    <v-alert v-if="projectState === 'error'" type="error" variant="tonal" class="training-alerts__notice">
-      {{ t('training_core.alerts.empty.loadProjects', '无法加载可访问项目。请重试。') }}
-      <template #append>
-        <v-btn variant="text" @click="refresh">
-          {{ t('training_core.alerts.actions.retry', '重试') }}
-        </v-btn>
-      </template>
-    </v-alert>
+    <TrainingLoadState
+      v-if="projectState === 'error'"
+      surface
+      :title="t('training_core.alerts.empty.loadProjects', '无法加载可访问项目。请重试。')"
+      :retry-label="t('training_core.alerts.actions.retry', '重试')"
+      :loading="isRefreshing"
+      @retry="refresh"
+    />
 
     <section
       v-else-if="projectState === 'empty'"
@@ -187,15 +188,6 @@
         class="training-alerts__progress"
       />
 
-      <v-alert v-if="alertLoadError" type="error" variant="tonal" class="training-alerts__notice">
-        {{ alertLoadError }}
-        <template #append>
-          <v-btn variant="text" :loading="loadingAlerts" @click="loadAlerts">
-            {{ t('training_core.alerts.actions.retry', '重试') }}
-          </v-btn>
-        </template>
-      </v-alert>
-
       <div class="training-alerts__split">
         <section class="training-alerts__list-panel" :aria-label="t('training_core.alerts.listAria', '告警列表')">
           <div class="training-alerts__list-header">
@@ -209,7 +201,16 @@
             <v-skeleton-loader type="list-item-two-line@4" />
           </div>
 
-          <div v-else-if="!loadingAlerts && !items.length && !alertLoadError" class="training-alerts__empty-list">
+          <TrainingLoadState
+            v-else-if="!loadingAlerts && alertLoadError"
+            compact
+            :title="alertLoadError"
+            :retry-label="t('training_core.alerts.actions.retry', '重试')"
+            :loading="loadingAlerts"
+            @retry="loadAlerts"
+          />
+
+          <div v-else-if="!loadingAlerts && !items.length" class="training-alerts__empty-list">
             <v-icon icon="mdi-bell-outline" size="38" />
             <p class="text-body-2 text-medium-emphasis mb-0">
               {{ hasActiveFilters
@@ -423,6 +424,7 @@ import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectPages, type ProjectListPage } from './composables/projectListPages.ts'
 import { formatTime as fmtTime } from './composables/useFormatting.ts'
+import TrainingLoadState from './components/TrainingLoadState.vue'
 
 type AlertStatus = 'active' | 'resolved'
 type AlertLevel = 'info' | 'warning' | 'error' | 'success'
@@ -1018,9 +1020,25 @@ onMounted(async () => {
   color: rgb(var(--v-theme-warning));
 }
 
-.training-alerts__summary-error {
+.training-alerts__summary-error-card {
   grid-column: 1 / -1;
-  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: var(--sm-radius, 10px);
+  background: rgb(var(--v-theme-surface));
+}
+
+.training-alerts__summary-error-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: rgba(var(--v-theme-on-surface), 0.78);
+  font-size: 13px;
 }
 
 .training-alerts__filters-content {

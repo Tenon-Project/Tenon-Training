@@ -179,14 +179,7 @@
       </div>
     </div>
 
-    <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-3" closable @click:close="loadError = ''">
-      <div class="d-flex align-center justify-space-between ga-3 flex-wrap">
-        <span>{{ loadError }}</span>
-        <v-btn size="small" variant="outlined" color="error" :loading="loading" @click="load">
-          {{ t('training_core.common.actions.retry') }}
-        </v-btn>
-      </div>
-    </v-alert>
+
 
     <v-alert v-if="indexRefreshFailed" type="warning" variant="tonal" density="compact" class="mb-3">
       {{ t('training_core.datasetList.messages.indexDelayed', '文件索引尚未完成，请刷新重试') }}
@@ -474,7 +467,16 @@
 
     </div>
 
-    <div v-else-if="!loadError && hasActiveFilter" class="training-datasets__empty mt-4">
+    <TrainingLoadState
+      v-else-if="loadError"
+      surface
+      class="mt-4"
+      :title="loadError"
+      :loading="loading"
+      @retry="load"
+    />
+
+    <div v-else-if="hasActiveFilter" class="training-datasets__empty mt-4">
       <v-icon icon="mdi-magnify-close" size="48" color="medium-emphasis" />
       <h3 class="text-h6 mt-2">{{ t('training_core.datasetList.empty.noMatchTitle', '未找到匹配的数据集') }}</h3>
       <p class="text-body-2 text-medium-emphasis">{{ t('training_core.datasetList.empty.noMatchText', '尝试更换关键词重新搜索') }}</p>
@@ -538,6 +540,7 @@ import DatasetImportDialog from './components/DatasetImportDialog.vue'
 import DatasetImportCard from './components/DatasetImportCard.vue'
 import DatasetImportJobsPanel from './components/DatasetImportJobsPanel.vue'
 import DatasetRowActions from './components/DatasetRowActions.vue'
+import TrainingLoadState from './components/TrainingLoadState.vue'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import type { DatasetListItem as DatasetListItemContract } from './utils/datasetList.ts'
 import { formatSize, formatTime } from './composables/useFormatting.ts'

@@ -171,9 +171,6 @@
       </div>
     </section>
 
-    <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-3" closable @click:close="loadError = ''">
-      {{ loadError }}
-    </v-alert>
     <v-alert v-if="selectionUnavailable && !readFailed" type="warning" variant="tonal" density="compact" class="mb-3">{{ t('training_core.envPresetList.errors.linkUnavailable') }}</v-alert>
 
     <div v-if="hasResults || loading" class="training-envpresets__workspace">
@@ -421,10 +418,13 @@
 
     </div>
 
-    <section v-else-if="readFailed" class="training-envpresets__empty" aria-live="polite">
-      <p v-if="!loadError">{{ t('training_core.envPresetList.errors.load', '环境预设加载失败，请稍后重试。') }}</p>
-      <v-btn variant="tonal" color="primary" @click="load()">{{ t('training_core.common.actions.retry', '重试') }}</v-btn>
-    </section>
+    <TrainingLoadState
+      v-else-if="readFailed || loadError"
+      surface
+      :title="loadError || t('training_core.envPresetList.errors.load', '环境预设加载失败，请稍后重试。')"
+      :loading="loading"
+      @retry="load()"
+    />
     <section v-else class="training-envpresets__empty" aria-live="polite">
       <v-icon icon="mdi-package-variant" size="48" />
       <h3 class="text-h6 mt-2">{{ emptyTitle }}</h3>
@@ -550,6 +550,7 @@ import EnvPresetEditDialog from './components/EnvPresetEditDialog.vue'
 import EnvPresetDetailPanel from './components/EnvPresetDetailPanel.vue'
 import EnvPresetStatus from './components/EnvPresetStatus.vue'
 import EnvPresetRowActions from './components/EnvPresetRowActions.vue'
+import TrainingLoadState from './components/TrainingLoadState.vue'
 import { useEnvPresetDelete } from './composables/useEnvPresetDelete.ts'
 import { useEnvPresetCatalog } from './composables/useEnvPresetCatalog.ts'
 import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'

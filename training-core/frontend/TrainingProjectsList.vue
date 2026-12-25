@@ -90,14 +90,14 @@
       </div>
     </section>
 
-    <div v-if="loadError" class="training-projects__error" role="alert">
-      <v-icon icon="mdi-cloud-alert-outline" size="48" />
-      <h3 class="text-h6 mt-2">{{ t('training_core.projects.errors.loadFailedTitle') }}</h3>
-      <p class="text-body-2 text-medium-emphasis">{{ t('training_core.projects.errors.loadFailedText') }}</p>
-      <v-btn color="primary" variant="tonal" prepend-icon="mdi-refresh" class="mt-3" :loading="loading" @click="load">
-        {{ t('training_core.common.actions.retry') }}
-      </v-btn>
-    </div>
+    <TrainingLoadState
+      v-if="loadError"
+      surface
+      :title="t('training_core.projects.errors.loadFailedTitle')"
+      :description="t('training_core.projects.errors.loadFailedText')"
+      :loading="loading"
+      @retry="load"
+    />
 
     <section v-else-if="loading || filteredProjects.length" :aria-busy="loading">
       <div v-if="viewMode === 'cards'" class="d-none d-md-block">
@@ -359,6 +359,7 @@ import TrainingProjectDeleteDialog from './TrainingProjectDeleteDialog.vue'
 import ProjectDeletionProgressView, { type ProjectDeletionProgress } from './components/ProjectDeletionProgress.vue'
 import UserIdentity, { type UserIdentitySnapshot } from './components/UserIdentity.vue'
 import ProjectRowActions from './components/ProjectRowActions.vue'
+import TrainingLoadState from './components/TrainingLoadState.vue'
 
 interface TrainingProjectFormModel {
   name: string

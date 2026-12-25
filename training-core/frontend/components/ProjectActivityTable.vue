@@ -4,6 +4,7 @@ import { useDisplay } from 'vuetify'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import UserIdentity, { type UserIdentitySnapshot } from './UserIdentity.vue'
 import JobStateBadge from './JobStateBadge.vue'
+import TrainingLoadState from './TrainingLoadState.vue'
 
 export interface ProjectActivityItem {
   id: string
@@ -154,14 +155,13 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
   <div v-if="loading" class="pa-3">
     <v-skeleton-loader type="table" :aria-label="t('training_core.common.loading')" />
   </div>
-  <div v-else-if="readState !== 'available' || total === null" class="pa-4">
-    <v-alert :type="readState === 'forbidden' ? 'info' : 'error'" variant="tonal" density="compact">
-      {{ notice }}
-      <template v-if="readState !== 'forbidden'" #append>
-        <v-btn variant="text" size="small" @click="emit('retry')">{{ t('training_core.common.actions.retry') }}</v-btn>
-      </template>
-    </v-alert>
-  </div>
+  <TrainingLoadState
+    v-else-if="readState !== 'available' || total === null"
+    :tone="readState === 'forbidden' ? 'forbidden' : 'error'"
+    :title="notice"
+    :show-retry="readState !== 'forbidden'"
+    @retry="emit('retry')"
+  />
   <div v-else-if="items.length === 0" class="project-activity-table__empty">
     <span class="project-activity-table__empty-icon" aria-hidden="true">
       <v-icon :icon="kind === 'experiments' ? 'mdi-flask-outline' : 'mdi-play-circle-outline'" size="28" />

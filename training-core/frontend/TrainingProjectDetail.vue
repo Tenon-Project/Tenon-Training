@@ -31,11 +31,16 @@
       </template>
     </ProjectDetailHero>
 
-    <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-3">
-      {{ loadError }}
-    </v-alert>
+    <TrainingLoadState
+      v-if="loadError && !project"
+      surface
+      class="mb-3"
+      :title="loadError"
+      :loading="loadingProject"
+      @retry="load"
+    />
 
-    <section class="training-project-detail__surface" :class="{ 'training-project-detail__surface--jobs': activeTab === 'jobs' }" :aria-busy="loadingProject">
+    <section v-else class="training-project-detail__surface" :class="{ 'training-project-detail__surface--jobs': activeTab === 'jobs' }" :aria-busy="loadingProject">
       <v-progress-linear v-if="loadingProject" indeterminate height="2" color="primary" :aria-label="t('training_core.common.loading', '加载中...')" />
       <v-tabs
         hide-slider
@@ -288,6 +293,7 @@ const ProjectSettingsPanel = defineAsyncComponent({ loader: () => import('./comp
 import type { ProjectResourcePoolBinding } from './composables/projectResourcePool.ts'
 import type { UserIdentitySnapshot } from './components/UserIdentity.vue'
 import ProjectActivityTable from './components/ProjectActivityTable.vue'
+import TrainingLoadState from './components/TrainingLoadState.vue'
 const TrainingExperimentFormDialog = defineAsyncComponent(() => import('./TrainingExperimentFormDialog.vue'))
 const TrainingProjectDeleteDialog = defineAsyncComponent(() => import('./TrainingProjectDeleteDialog.vue'))
 const TrainingDatasetList = defineAsyncComponent({ loader: () => import('./TrainingDatasetList.vue'), loadingComponent: ProjectPanelPlaceholder, errorComponent: ProjectPanelPlaceholder, delay: 0 })

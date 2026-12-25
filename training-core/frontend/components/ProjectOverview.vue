@@ -216,10 +216,13 @@
           <v-skeleton-loader type="list-item-three-line" />
         </v-card-text>
         <v-card-text v-else-if="props.codeReadState !== 'available'" class="project-overview__design-card-body">
-          <v-alert :type="props.codeReadState === 'forbidden' ? 'info' : 'error'" variant="tonal" density="compact">
-            {{ t(`training_core.projectDetail.overview.code.${props.codeReadState === 'forbidden' ? 'noPermission' : 'loadFailed'}`) }}
-          </v-alert>
-          <v-btn v-if="props.codeReadState === 'error'" class="mt-3" variant="text" prepend-icon="mdi-refresh" @click="emit('retryCode')">{{ t('training_core.common.actions.retry') }}</v-btn>
+          <TrainingLoadState
+            compact
+            :tone="props.codeReadState === 'forbidden' ? 'forbidden' : 'error'"
+            :title="t(`training_core.projectDetail.overview.code.${props.codeReadState === 'forbidden' ? 'noPermission' : 'loadFailed'}`)"
+            :show-retry="props.codeReadState === 'error'"
+            @retry="emit('retryCode')"
+          />
         </v-card-text>
         <v-card-text v-else-if="!repositoryLabel" class="project-overview__design-card-empty project-overview__design-card-empty--code">
           <v-icon icon="mdi-source-repository" size="28" aria-hidden="true" />
@@ -264,10 +267,15 @@
     </section>
 
     <v-progress-linear v-if="!props.loading && props.memberLoading" indeterminate :aria-label="t('training_core.common.loading')" />
-    <v-alert v-else-if="!props.loading && props.memberReadState !== 'available'" :type="props.memberReadState === 'forbidden' ? 'info' : 'error'" variant="tonal" density="compact">
-      {{ t(`training_core.projectDetail.overview.members.${props.memberReadState === 'forbidden' ? 'noPermission' : 'loadFailed'}`) }}
-      <template v-if="props.memberReadState === 'error'" #append><v-btn variant="text" @click="emit('retryMembers')">{{ t('training_core.common.actions.retry') }}</v-btn></template>
-    </v-alert>
+    <TrainingLoadState
+      v-else-if="!props.loading && props.memberReadState !== 'available'"
+      surface
+      compact
+      :tone="props.memberReadState === 'forbidden' ? 'forbidden' : 'error'"
+      :title="t(`training_core.projectDetail.overview.members.${props.memberReadState === 'forbidden' ? 'noPermission' : 'loadFailed'}`)"
+      :show-retry="props.memberReadState === 'error'"
+      @retry="emit('retryMembers')"
+    />
   </div>
 </template>
 
@@ -275,6 +283,7 @@
 import { computed } from 'vue'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import ProjectOverviewActivityActions from './ProjectOverviewActivityActions.vue'
+import TrainingLoadState from './TrainingLoadState.vue'
 
 interface ProjectOverviewIdentity {
   username?: string

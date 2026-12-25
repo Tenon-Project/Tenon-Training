@@ -10,12 +10,7 @@
       </v-btn>
     </header>
 
-    <v-alert v-if="errorMessage" type="error" variant="tonal" density="compact" class="mb-4">
-      <div class="d-flex align-center justify-space-between ga-3 flex-wrap">
-        <span>{{ errorMessage }}</span>
-        <v-btn size="small" variant="text" @click="load">{{ t('training_core.queue.actions.retry', '重试') }}</v-btn>
-      </div>
-    </v-alert>
+
 
     <section class="training-queue-view__summary">
       <article v-for="state in stateCards" :key="state.key" class="training-queue-view__metric" :class="`training-queue-view__metric--${state.key}`">
@@ -206,7 +201,14 @@
           </tr>
         </template>
         <template #no-data>
-          <div v-if="!loading" class="training-queue-view__empty-state">
+          <TrainingLoadState
+            v-if="!loading && errorMessage"
+            :title="errorMessage"
+            :retry-label="t('training_core.queue.actions.retry', '重试')"
+            :loading="loading"
+            @retry="load"
+          />
+          <div v-else-if="!loading" class="training-queue-view__empty-state">
             <span class="training-queue-view__empty-icon" aria-hidden="true">
               <v-icon :icon="hasActiveFilters ? 'mdi-filter-off-outline' : 'mdi-playlist-check'" size="24" />
             </span>
@@ -317,6 +319,15 @@
           </v-card-text>
         </v-card>
       </div>
+      <TrainingLoadState
+        v-else-if="!loading && errorMessage"
+        surface
+        compact
+        :title="errorMessage"
+        :retry-label="t('training_core.queue.actions.retry', '重试')"
+        :loading="loading"
+        @retry="load"
+      />
       <v-card v-else-if="!loading" variant="outlined" class="training-queue-view__mobile-empty">
         <v-card-text class="text-center text-medium-emphasis">
           {{ hasActiveFilters ? t('training_core.queue.emptyFiltered', '没有符合当前筛选条件的队列条目') : t('training_core.queue.empty', '暂无调度队列条目') }}
@@ -471,6 +482,7 @@ import { useTrainingApi, trainingApiErrorStatus } from './composables/useTrainin
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { formatJobPriority } from './utils/jobPriority.ts'
+import TrainingLoadState from './components/TrainingLoadState.vue'
 
 type QueueStateKey = 'waiting' | 'allocating' | 'ready' | 'dispatched'
 type PriorityFilter = 'all' | 'positive' | 'zero' | 'negative'

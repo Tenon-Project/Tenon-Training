@@ -119,7 +119,7 @@ describe('TrainingAlerts', () => {
 
     await flushPromises()
 
-    expect(wrapper.find('.alert').text()).toContain('无法加载可访问项目。请重试。')
+    expect(wrapper.find('[role="alert"]').text()).toContain('无法加载可访问项目。请重试。')
   })
 
   it('does not turn an empty project response into a no-project state', async () => {
@@ -128,7 +128,7 @@ describe('TrainingAlerts', () => {
 
     await flushPromises()
 
-    expect(wrapper.find('.alert').text()).toContain('无法加载可访问项目。请重试。')
+    expect(wrapper.find('[role="alert"]').text()).toContain('无法加载可访问项目。请重试。')
     expect(wrapper.text()).not.toContain('暂无可访问训练项目')
   })
 
@@ -141,7 +141,7 @@ describe('TrainingAlerts', () => {
     await flushPromises()
     await flushPromises()
 
-    expect(wrapper.find('.alert').text()).toContain('告警加载失败，请稍后重试。')
+    expect(wrapper.find('[role="alert"]').text()).toContain('告警加载失败，请稍后重试。')
     expect(wrapper.text()).not.toContain('暂无告警记录')
   })
 

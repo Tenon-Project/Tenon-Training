@@ -36,12 +36,12 @@
     <div v-if="loading" class="project-members__loading text-body-2 text-medium-emphasis">
       {{ t('training_core.projectMembers.loading', '加载中...') }}
     </div>
-    <div v-else-if="loadError" class="pa-4">
-      <v-alert type="warning" variant="tonal" density="compact" role="alert">
-        {{ t('training_core.projectMembers.loadFailed') }}
-        <template #append><v-btn variant="text" size="small" @click="retryRead">{{ t('training_core.common.actions.retry') }}</v-btn></template>
-      </v-alert>
-    </div>
+    <TrainingLoadState
+      v-else-if="loadError"
+      tone="warning"
+      :title="t('training_core.projectMembers.loadFailed')"
+      @retry="retryRead"
+    />
     <div v-else-if="members.length === 0" class="project-members__empty">
       <v-icon icon="mdi-account-group-outline" size="36" />
       <p class="text-body-2 text-medium-emphasis mt-2 mb-0">{{ t('training_core.projectMembers.empty', '还没有项目成员') }}</p>
@@ -323,6 +323,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { PluginUserAvatar, resolveAvatarSeed } from '@tenon/plugin-ui'
 import UserIdentity, { type UserIdentitySnapshot } from './UserIdentity.vue'
+import TrainingLoadState from './TrainingLoadState.vue'
 import { useTrainingApi } from '../composables/useTrainingApi.ts'
 import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
