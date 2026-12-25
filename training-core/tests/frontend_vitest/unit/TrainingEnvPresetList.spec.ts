@@ -55,6 +55,8 @@ const stubs = {
     emits: ['click'],
     template: '<button type="button" v-bind="$attrs" :disabled="disabled || loading" @click="$emit(\'click\')"><slot /></button>',
   },
+  VBtnToggle: { props: ['modelValue'], emits: ['update:modelValue'], template: '<div><slot /></div>' },
+  VCheckboxBtn: { props: ['modelValue', 'indeterminate', 'disabled'], emits: ['update:modelValue'], template: '<input type="checkbox" :checked="modelValue" :disabled="disabled" @change="$emit(\'update:modelValue\', $event.target.checked)" />' },
   VCard: { template: '<section><slot /></section>' },
   VCardActions: { template: '<footer><slot /></footer>' },
   VCardText: { template: '<div><slot /></div>' },
@@ -146,6 +148,7 @@ function responseFor(url: string, framework = 'PyTorch') {
 }
 
 async function mountPage(permissions: readonly string[], framework = 'PyTorch') {
+  window.localStorage.setItem('tenon:training:view-mode:env-presets', 'table')
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/plugins/training-core/projects/:projectId/env-presets', component: TrainingEnvPresetList }],

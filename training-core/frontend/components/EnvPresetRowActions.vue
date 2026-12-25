@@ -8,15 +8,15 @@ const { t } = useTrainingI18n()
 
 <template>
   <div class="sm-row-actions" @click.stop>
-    <v-btn icon="mdi-information-outline" size="small" variant="text" :disabled="busy"
+    <v-btn icon="mdi-information-outline" size="small" variant="text" color="default" rounded="lg" :disabled="busy"
       :aria-label="expanded ? t('training_core.envPresetList.actions.collapseDetails', '收起详情') : t('training_core.envPresetList.actions.expandDetails', '展开详情')"
       :title="expanded ? t('training_core.envPresetList.actions.collapseDetails', '收起详情') : t('training_core.envPresetList.actions.expandDetails', '展开详情')"
       @click="emit('details')" />
-    <v-btn v-if="canDelete" icon="mdi-delete-outline" color="error" size="small" variant="text" :disabled="busy"
+    <v-btn v-if="canDelete" icon="mdi-delete-outline" size="small" variant="text" rounded="lg" class="training-danger-icon" :disabled="busy"
       :aria-label="t('training_core.envPresetList.actions.delete', '删除')" :title="t('training_core.envPresetList.actions.delete', '删除')" @click="emit('delete')" />
     <v-menu v-if="canWrite" location="bottom end">
       <template #activator="{ props: menuProps }">
-        <v-btn v-bind="menuProps" icon="mdi-dots-vertical" size="small" variant="text" :disabled="busy"
+        <v-btn v-bind="menuProps" icon="mdi-dots-vertical" size="small" variant="text" color="default" rounded="lg" :disabled="busy"
           :aria-label="t('training_core.envPresetList.actions.more', '更多预设操作')" :title="t('training_core.envPresetList.actions.more', '更多预设操作')" />
       </template>
       <v-list density="compact" role="menu">

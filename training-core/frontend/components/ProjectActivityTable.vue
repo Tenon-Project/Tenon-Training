@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useDisplay } from 'vuetify'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import UserIdentity, { type UserIdentitySnapshot } from './UserIdentity.vue'
@@ -22,25 +22,71 @@ export interface ProjectActivityItem {
   finished_at?: string | null
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   kind: 'experiments' | 'jobs'
   items: ProjectActivityItem[]
   readState: 'available' | 'forbidden' | 'error'
   loading: boolean
   time: (value: string | null | undefined) => string
+  viewMode?: 'cards' | 'table'
   experimentReadable?: boolean
   jobReadable?: boolean
   canDeleteExperiment?: boolean
+  canBatchCancelJobs?: boolean
+  canBatchDeleteJobs?: boolean
+  batchBusy?: boolean
   deletingId?: string
   total: number | null
   page: number
   pageSize: number
   sortBy: string
   descending: boolean
+}>(), {
+  viewMode: 'table',
+  batchBusy: false,
+})
+const emit = defineEmits<{
+  details: [id: string]
+  delete: [id: string]
+  locateExperiment: [experimentId: string]
+  batchDeleteExperiments: [ids: string[]]
+  batchCancelJobs: [ids: string[]]
+  batchDeleteJobs: [ids: string[]]
+  retry: []
+  change: [value: { page: number; pageSize: number; sortBy: string; descending: boolean }]
 }>()
-const emit = defineEmits<{ details: [id: string]; delete: [id: string]; locateExperiment: [experimentId: string]; retry: []; change: [value: { page: number; pageSize: number; sortBy: string; descending: boolean }] }>()
 const { t } = useTrainingI18n(), { xs } = useDisplay()
+const selectedIds = ref<string[]>([])
+
+watch(() => props.items, (list) => {
+  const valid = new Set(list.map(item => item.id))
+  selectedIds.value = selectedIds.value.filter(id => valid.has(id))
+})
+watch(() => props.viewMode, () => {
+  selectedIds.value = []
+})
+
 const ready = computed(() => !props.loading && props.readState === 'available' && props.total !== null)
+const showCards = computed(() => props.kind === 'experiments' && props.viewMode === 'cards' && !xs.value)
+const selectable = computed(() => {
+  if (xs.value) return false
+  if (props.kind === 'experiments') return props.canDeleteExperiment === true
+  return props.canBatchCancelJobs === true || props.canBatchDeleteJobs === true
+})
+const activeJobStates = new Set(['queued', 'scheduling', 'initializing', 'running', 'pending'])
+const terminalJobStates = new Set(['completed', 'failed', 'cancelled', 'preempted', 'error'])
+const selectedItems = computed(() => {
+  const set = new Set(selectedIds.value)
+  return props.items.filter(item => set.has(item.id))
+})
+const selectedCancellableJobIds = computed(() =>
+  selectedItems.value.filter(item => activeJobStates.has(String(item.state || '').toLowerCase())).map(item => item.id),
+)
+const selectedDeletableJobIds = computed(() =>
+  selectedItems.value.filter(item => terminalJobStates.has(String(item.state || '').toLowerCase())).map(item => item.id),
+)
+const cardTotalPages = computed(() => Math.max(1, Math.ceil((props.total ?? 0) / Math.max(1, props.pageSize))))
+
 const hasRunningColumn = computed(() => props.kind === 'experiments' && props.jobReadable === true
   && props.items.some(item => typeof item.running_job_count === 'number'))
 const headers = computed(() => [
@@ -55,7 +101,7 @@ const headers = computed(() => [
   ]),
   { title: t(`training_core.projectDetail.${props.kind}.headers.createdAt`), key: props.kind === 'jobs' ? 'submitted_at' : 'created_at' },
   ...(props.kind === 'jobs' ? [{ title: t('training_core.projectDetail.jobs.headers.updatedAt'), key: 'updated_at', sortable: false }] : []),
-  { title: t('training_core.projectDetail.common.actions'), key: 'actions', sortable: false, width: (props.kind === 'jobs' && props.experimentReadable) || (props.kind === 'experiments' && props.canDeleteExperiment) ? 104 : 64 },
+  { title: t('training_core.projectDetail.common.actions'), key: 'actions', sortable: false, align: 'end' as const, width: (props.kind === 'jobs' && props.experimentReadable) || (props.kind === 'experiments' && props.canDeleteExperiment) ? 104 : 64 },
 ])
 const notice = computed(() => t(`training_core.projectDetail.overview.${props.kind === 'experiments' ? 'latestExperiment' : 'latestJob'}.${props.readState === 'forbidden' ? 'noPermission' : 'loadFailed'}`))
 const detailLabel = computed(() => t(`training_core.projectDetail.overview.${props.kind === 'experiments' ? 'latestExperiment' : 'latestJob'}.open`))
@@ -91,6 +137,10 @@ function locateExperiment(item: ProjectActivityItem): void {
   if (canLocateExperiment(item) && item.experiment_id) emit('locateExperiment', item.experiment_id)
 }
 function onRowClick(_event: Event, row: { item: ProjectActivityItem }): void { open(row.item.id) }
+function onCardPageChange(nextPage: number): void {
+  if (!ready.value || nextPage === props.page) return
+  emit('change', { page: nextPage, pageSize: props.pageSize, sortBy: props.sortBy, descending: props.descending })
+}
 function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ key: string; order: 'asc' | 'desc' }> }): void {
   if (!ready.value) return
   const sortBy = value.sortBy[0]?.key || '', descending = value.sortBy[0]?.order === 'desc'
@@ -112,54 +162,205 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
       </template>
     </v-alert>
   </div>
-  <div v-else-if="items.length === 0" class="project-activity-table__empty sm-list-table--page">
-    <v-icon :icon="kind === 'experiments' ? 'mdi-flask-outline' : 'mdi-play-circle-outline'" size="36" />
+  <div v-else-if="items.length === 0" class="project-activity-table__empty">
+    <span class="project-activity-table__empty-icon" aria-hidden="true">
+      <v-icon :icon="kind === 'experiments' ? 'mdi-flask-outline' : 'mdi-play-circle-outline'" size="28" />
+    </span>
     <p>{{ t(`training_core.projectDetail.${kind}.empty`) }}</p>
     <slot name="empty-action" />
   </div>
-  <v-data-table-server v-else class="project-activity-table sm-list-table sm-list-table--pinned-actions sm-list-table--page" fixed-header :items="items" :items-length="total" :page="page" :items-per-page="pageSize" :items-per-page-options="[5,10,25,50,100,200]" :sort-by="sortBy ? [{ key: sortBy, order: descending ? 'desc' : 'asc' }] : []" :headers="headers" density="compact" item-value="id" :mobile="false" @click:row="onRowClick" @update:options="onOptions">
-    <template v-if="xs" #item="{ item }">
-      <tr class="project-activity-table__mobile-row"><td :colspan="headers.length">
-        <article class="project-activity-table__item">
-          <header class="project-activity-table__heading">
-            <button type="button" class="project-activity-table__name" :title="name(item)" @click="open(item.id)">{{ name(item) }}</button>
-            <JobStateBadge v-if="kind === 'jobs'" :state="item.state || ''" />
-            <div class="sm-row-actions">
-              <v-btn v-if="kind === 'jobs' && canLocateExperiment(item)" icon="mdi-crosshairs-gps" color="default" variant="text" size="small" rounded="lg" :title="locateExperimentLabel" :aria-label="locateExperimentLabel" @click.stop="locateExperiment(item)" />
-              <v-btn v-if="kind === 'experiments' && canDeleteExperimentRow(item)" icon="mdi-delete-outline" color="error" variant="text" size="small" rounded="lg" :loading="deletingId === item.id" :disabled="Boolean(deletingId)" :title="deleteExperimentLabel" :aria-label="deleteExperimentLabel" @click.stop="deleteExperiment(item)" />
-              <v-btn icon="mdi-information-outline" color="default" variant="text" size="small" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click.stop="open(item.id)" />
-            </div>
-          </header>
-          <p v-if="kind === 'experiments'" class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</p>
-          <div v-if="kind === 'experiments'" class="project-activity-table__byline">
-            <v-chip v-if="jobReadable && runningJobCount(item) > 0" size="x-small" color="success" variant="tonal">{{ runningLabel(item) }}</v-chip>
+
+  <!-- 实验卡片视图 -->
+  <div v-else-if="showCards" class="project-activity-table__cards-wrap">
+    <div class="project-activity-table__card-grid">
+      <article
+        v-for="item in items"
+        :key="`exp-card-${item.id}`"
+        class="project-activity-table__card"
+        @click="open(item.id)"
+      >
+        <header class="project-activity-table__card-header">
+          <div class="project-activity-table__card-title-row">
+            <span class="project-activity-table__card-icon" aria-hidden="true">
+              <v-icon icon="mdi-flask-outline" size="18" />
+            </span>
+            <button type="button" class="project-activity-table__card-name" :title="name(item)" @click.stop="open(item.id)">
+              {{ name(item) }}
+            </button>
+          </div>
+          <v-chip
+            v-if="jobReadable && runningJobCount(item) > 0"
+            size="small"
+            color="success"
+            variant="tonal"
+            prepend-icon="mdi-play-circle-outline"
+            class="flex-shrink-0"
+          >
+            {{ runningLabel(item) }}
+          </v-chip>
+          <v-chip v-else size="x-small" variant="tonal" color="default" class="flex-shrink-0 text-medium-emphasis">
+            {{ t('training_core.projectDetail.experiments.idle', '空闲') }}
+          </v-chip>
+        </header>
+
+        <p class="project-activity-table__card-desc" :class="{ 'project-activity-table__card-desc--empty': !item.description }">
+          {{ item.description || t('training_core.projectDetail.experiments.noDescription', '暂无实验描述') }}
+        </p>
+
+        <footer class="project-activity-table__card-footer" @click.stop>
+          <div class="project-activity-table__card-meta">
             <UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" :size="20" />
             <time class="project-activity-table__time">{{ createdAt(item) }}</time>
           </div>
-          <dl v-else class="project-activity-table__times">
-            <div v-if="experimentReadable"><dt>{{ t('training_core.projectDetail.jobs.headers.experiment') }}</dt><dd>{{ experimentName(item) }}</dd></div>
-            <div><dt>{{ t('training_core.projectDetail.jobs.headers.createdAt') }}</dt><dd class="project-activity-table__time">{{ createdAt(item) }}</dd></div>
-            <div><dt>{{ t('training_core.projectDetail.jobs.headers.updatedAt') }}</dt><dd class="project-activity-table__time">{{ updatedAt(item) }}</dd></div>
-          </dl>
-        </article>
-      </td></tr>
-    </template>
-    <template #[`item.name`]="{ item }">
-      <button class="project-activity-table__name" :class="{ 'project-activity-table__name--mono': kind === 'jobs' }" type="button" :title="name(item)" @click.stop="open(item.id)">{{ name(item) }}</button>
-    </template>
-    <template #[`item.running_job_count`]="{ item }">
-      <v-chip v-if="runningJobCount(item) > 0" size="small" color="success" variant="tonal" :title="runningLabel(item)" :aria-label="runningLabel(item)">{{ runningLabel(item) }}</v-chip>
-      <span v-else class="project-activity-table__muted">{{ t('training_core.common.empty') }}</span>
-    </template>
-    <template #[`item.description`]="{ item }"><span class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</span></template>
-    <template #[`item.created_by_id`]="{ item }"><UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" /></template>
-    <template #[`item.experiment`]="{ item }"><span class="project-activity-table__experiment" :title="experimentName(item)">{{ experimentName(item) }}</span></template>
-    <template #[`item.state`]="{ item }"><JobStateBadge :state="item.state || ''" /></template>
-    <template #[`item.created_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
-    <template #[`item.submitted_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
-    <template #[`item.updated_at`]="{ item }"><time class="project-activity-table__time">{{ updatedAt(item) }}</time></template>
-    <template #[`item.actions`]="{ item }"><div class="sm-row-actions" @click.stop><v-btn v-if="kind === 'jobs' && canLocateExperiment(item)" icon="mdi-crosshairs-gps" color="default" size="small" variant="text" rounded="lg" :title="locateExperimentLabel" :aria-label="locateExperimentLabel" @click="locateExperiment(item)" /><v-btn v-if="kind === 'experiments' && canDeleteExperimentRow(item)" icon="mdi-delete-outline" color="error" size="small" variant="text" rounded="lg" :loading="deletingId === item.id" :disabled="Boolean(deletingId)" :title="deleteExperimentLabel" :aria-label="deleteExperimentLabel" @click="deleteExperiment(item)" /><v-btn icon="mdi-information-outline" color="default" size="small" variant="text" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click="open(item.id)" /></div></template>
-  </v-data-table-server>
+          <div class="sm-row-actions">
+            <v-btn icon="mdi-information-outline" color="default" size="small" variant="text" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click="open(item.id)" />
+            <v-btn
+              v-if="canDeleteExperimentRow(item)"
+              icon="mdi-delete-outline"
+              color="default"
+              size="small"
+              variant="text"
+              rounded="lg"
+              class="training-danger-icon"
+              :loading="deletingId === item.id"
+              :disabled="Boolean(deletingId)"
+              :title="deleteExperimentLabel"
+              :aria-label="deleteExperimentLabel"
+              @click="deleteExperiment(item)"
+            />
+          </div>
+        </footer>
+      </article>
+    </div>
+    <div v-if="cardTotalPages > 1" class="project-activity-table__card-pagination">
+      <v-pagination
+        :model-value="page"
+        :length="cardTotalPages"
+        density="compact"
+        @update:model-value="onCardPageChange"
+      />
+    </div>
+  </div>
+
+  <!-- 列表视图（支持批量操作） -->
+  <div v-else>
+    <div v-if="selectable && selectedIds.length > 0" class="training-batch-bar">
+      <span class="training-batch-bar__count">
+        {{ t('training_core.common.batch.selected', '已选择 {count} 项', { count: selectedIds.length }) }}
+      </span>
+      <div class="training-batch-bar__actions">
+        <v-btn
+          v-if="kind === 'experiments' && canDeleteExperiment"
+          size="small"
+          color="error"
+          variant="tonal"
+          rounded="lg"
+          prepend-icon="mdi-delete-outline"
+          :loading="batchBusy"
+          :disabled="batchBusy || selectedIds.length === 0"
+          @click="emit('batchDeleteExperiments', [...selectedIds])"
+        >
+          {{ t('training_core.common.batch.delete', '批量删除') }} ({{ selectedIds.length }})
+        </v-btn>
+        <v-btn
+          v-if="kind === 'jobs' && canBatchCancelJobs"
+          size="small"
+          color="warning"
+          variant="tonal"
+          rounded="lg"
+          prepend-icon="mdi-cancel"
+          :loading="batchBusy"
+          :disabled="batchBusy || selectedCancellableJobIds.length === 0"
+          @click="emit('batchCancelJobs', [...selectedCancellableJobIds])"
+        >
+          {{ t('training_core.projectDetail.jobs.actions.batchCancel', '批量取消') }} ({{ selectedCancellableJobIds.length }})
+        </v-btn>
+        <v-btn
+          v-if="kind === 'jobs' && canBatchDeleteJobs"
+          size="small"
+          color="error"
+          variant="tonal"
+          rounded="lg"
+          prepend-icon="mdi-delete-outline"
+          :loading="batchBusy"
+          :disabled="batchBusy || selectedDeletableJobIds.length === 0"
+          @click="emit('batchDeleteJobs', [...selectedDeletableJobIds])"
+        >
+          {{ t('training_core.common.batch.delete', '批量删除') }} ({{ selectedDeletableJobIds.length }})
+        </v-btn>
+        <v-btn size="small" variant="text" rounded="lg" :disabled="batchBusy" @click="selectedIds = []">
+          {{ t('training_core.common.batch.clear', '取消选择') }}
+        </v-btn>
+      </div>
+    </div>
+
+    <v-data-table-server
+      v-model="selectedIds"
+      :show-select="selectable"
+      class="project-activity-table sm-list-table sm-list-table--pinned-actions sm-list-table--page"
+      fixed-header
+      :items="items"
+      :items-length="total"
+      :page="page"
+      :items-per-page="pageSize"
+      :items-per-page-options="[5,10,25,50,100,200]"
+      :sort-by="sortBy ? [{ key: sortBy, order: descending ? 'desc' : 'asc' }] : []"
+      :headers="headers"
+      density="compact"
+      item-value="id"
+      :mobile="false"
+      @click:row="onRowClick"
+      @update:options="onOptions"
+    >
+      <template v-if="xs" #item="{ item }">
+        <tr class="project-activity-table__mobile-row"><td :colspan="headers.length">
+          <article class="project-activity-table__item">
+            <header class="project-activity-table__heading">
+              <button type="button" class="project-activity-table__name" :title="name(item)" @click="open(item.id)">{{ name(item) }}</button>
+              <JobStateBadge v-if="kind === 'jobs'" :state="item.state || ''" />
+              <div class="sm-row-actions">
+                <v-btn v-if="kind === 'jobs' && canLocateExperiment(item)" icon="mdi-crosshairs-gps" color="default" variant="text" size="small" rounded="lg" :title="locateExperimentLabel" :aria-label="locateExperimentLabel" @click.stop="locateExperiment(item)" />
+                <v-btn icon="mdi-information-outline" color="default" variant="text" size="small" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click.stop="open(item.id)" />
+                <v-btn v-if="kind === 'experiments' && canDeleteExperimentRow(item)" icon="mdi-delete-outline" color="default" variant="text" size="small" rounded="lg" class="training-danger-icon" :loading="deletingId === item.id" :disabled="Boolean(deletingId)" :title="deleteExperimentLabel" :aria-label="deleteExperimentLabel" @click.stop="deleteExperiment(item)" />
+              </div>
+            </header>
+            <p v-if="kind === 'experiments'" class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</p>
+            <div v-if="kind === 'experiments'" class="project-activity-table__byline">
+              <v-chip v-if="jobReadable && runningJobCount(item) > 0" size="x-small" color="success" variant="tonal">{{ runningLabel(item) }}</v-chip>
+              <UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" :size="20" />
+              <time class="project-activity-table__time">{{ createdAt(item) }}</time>
+            </div>
+            <dl v-else class="project-activity-table__times">
+              <div v-if="experimentReadable"><dt>{{ t('training_core.projectDetail.jobs.headers.experiment') }}</dt><dd>{{ experimentName(item) }}</dd></div>
+              <div><dt>{{ t('training_core.projectDetail.jobs.headers.createdAt') }}</dt><dd class="project-activity-table__time">{{ createdAt(item) }}</dd></div>
+              <div><dt>{{ t('training_core.projectDetail.jobs.headers.updatedAt') }}</dt><dd class="project-activity-table__time">{{ updatedAt(item) }}</dd></div>
+            </dl>
+          </article>
+        </td></tr>
+      </template>
+      <template #[`item.name`]="{ item }">
+        <button class="project-activity-table__name" :class="{ 'project-activity-table__name--mono': kind === 'jobs' }" type="button" :title="name(item)" @click.stop="open(item.id)">{{ name(item) }}</button>
+      </template>
+      <template #[`item.running_job_count`]="{ item }">
+        <v-chip v-if="runningJobCount(item) > 0" size="small" color="success" variant="tonal" prepend-icon="mdi-play-circle-outline" :title="runningLabel(item)" :aria-label="runningLabel(item)">{{ runningLabel(item) }}</v-chip>
+        <span v-else class="project-activity-table__muted">{{ t('training_core.common.empty') }}</span>
+      </template>
+      <template #[`item.description`]="{ item }"><span class="project-activity-table__description" :title="item.description || undefined">{{ item.description || t('training_core.common.empty') }}</span></template>
+      <template #[`item.created_by_id`]="{ item }"><UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" /></template>
+      <template #[`item.experiment`]="{ item }"><span class="project-activity-table__experiment" :title="experimentName(item)">{{ experimentName(item) }}</span></template>
+      <template #[`item.state`]="{ item }"><JobStateBadge :state="item.state || ''" /></template>
+      <template #[`item.created_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
+      <template #[`item.submitted_at`]="{ item }"><time class="project-activity-table__time">{{ createdAt(item) }}</time></template>
+      <template #[`item.updated_at`]="{ item }"><time class="project-activity-table__time">{{ updatedAt(item) }}</time></template>
+      <template #[`item.actions`]="{ item }">
+        <div class="sm-row-actions" @click.stop>
+          <v-btn v-if="kind === 'jobs' && canLocateExperiment(item)" icon="mdi-crosshairs-gps" color="default" size="small" variant="text" rounded="lg" :title="locateExperimentLabel" :aria-label="locateExperimentLabel" @click="locateExperiment(item)" />
+          <v-btn icon="mdi-information-outline" color="default" size="small" variant="text" rounded="lg" :title="detailLabel" :aria-label="detailLabel" @click="open(item.id)" />
+          <v-btn v-if="kind === 'experiments' && canDeleteExperimentRow(item)" icon="mdi-delete-outline" color="default" size="small" variant="text" rounded="lg" class="training-danger-icon" :loading="deletingId === item.id" :disabled="Boolean(deletingId)" :title="deleteExperimentLabel" :aria-label="deleteExperimentLabel" @click="deleteExperiment(item)" />
+        </div>
+      </template>
+    </v-data-table-server>
+  </div>
 </template>
 
 <style scoped>
@@ -185,12 +386,127 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 44px 16px;
+  gap: 8px;
+  padding: 52px 16px;
   text-align: center;
   color: rgba(var(--v-theme-on-surface), 0.62);
 }
-.project-activity-table__empty p { margin: 4px 0 0; font-size: 13.5px; }
+.project-activity-table__empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: rgba(var(--v-theme-surface-variant), 0.45);
+  color: rgba(var(--v-theme-on-surface), 0.56);
+}
+.project-activity-table__empty p { margin: 2px 0 0; font-size: 13.5px; }
+
+.project-activity-table__cards-wrap {
+  padding: 16px;
+}
+.project-activity-table__card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 14px;
+}
+.project-activity-table__card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: 10px;
+  background: rgb(var(--v-theme-surface));
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+.project-activity-table__card:hover {
+  border-color: rgba(var(--v-theme-primary), 0.42);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+  transform: translateY(-1px);
+}
+.project-activity-table__card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.project-activity-table__card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.project-activity-table__card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  flex: 0 0 auto;
+  background: rgba(var(--v-theme-primary), 0.1);
+  color: rgb(var(--v-theme-primary));
+}
+.project-activity-table__card-name {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 14.5px;
+  font-weight: 650;
+  text-align: start;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-activity-table__card:hover .project-activity-table__card-name {
+  color: rgb(var(--v-theme-primary));
+}
+.project-activity-table__card-desc {
+  margin: 0 0 14px;
+  min-height: 20px;
+  color: rgba(var(--v-theme-on-surface), 0.66);
+  font-size: 13px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.project-activity-table__card-desc--empty {
+  color: rgba(var(--v-theme-on-surface), 0.42);
+}
+.project-activity-table__card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid rgba(var(--v-border-color), 0.12);
+}
+.project-activity-table__card-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.project-activity-table__card-pagination {
+  display: flex;
+  justify-content: center;
+  padding-top: 14px;
+}
+
 .project-activity-table__name {
   display: block;
   min-width: 0;

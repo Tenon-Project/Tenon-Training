@@ -541,6 +541,7 @@ import DatasetRowActions from './components/DatasetRowActions.vue'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import type { DatasetListItem as DatasetListItemContract } from './utils/datasetList.ts'
 import { formatSize, formatTime } from './composables/useFormatting.ts'
+import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
 
 const props = withDefaults(defineProps<{ active?: boolean; embedded?: boolean }>(), { active: true, embedded: false })
 
@@ -575,9 +576,8 @@ const statusFilter = ref<DatasetStatusFilter>('all')
 const governanceFilter = ref<GovernanceFilter>('all')
 const recentFilter = ref<RecentFilter>('all')
 const filtersOpen = ref(false)
-type DatasetHubViewMode = 'cards' | 'table'
 type DatasetSortKey = 'updated_at' | 'version_count' | 'latest_size_bytes' | 'referenced_job_count' | 'name'
-const viewMode = ref<DatasetHubViewMode>('cards')
+const viewMode = useTrainingViewMode('datasets', 'cards')
 const sortBy = ref<DatasetSortKey>('updated_at')
 const activeExtraFilterCount = computed(() =>
   Number(statusFilter.value !== 'all')

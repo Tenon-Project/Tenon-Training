@@ -19,8 +19,10 @@
 
     <section class="training-queue-view__summary">
       <article v-for="state in stateCards" :key="state.key" class="training-queue-view__metric" :class="`training-queue-view__metric--${state.key}`">
-        <v-icon :icon="state.icon" size="28" aria-hidden="true" />
-        <span class="text-caption text-medium-emphasis">{{ state.title }}</span>
+        <span class="training-queue-view__metric-icon" aria-hidden="true">
+          <v-icon :icon="state.icon" size="20" />
+        </span>
+        <span class="training-queue-view__metric-label">{{ state.title }}</span>
         <strong>{{ summaryCounts[state.key] || 0 }}</strong>
       </article>
     </section>
@@ -30,15 +32,17 @@
         v-model.trim="searchQuery"
         class="training-queue-view__search"
         variant="outlined"
-        density="comfortable"
+        density="compact"
         hide-details
         clearable
         prepend-inner-icon="mdi-magnify"
-        :label="t('training_core.queue.filters.search', '搜索任务入口点或项目')"
+        :placeholder="t('training_core.queue.filters.search', '搜索任务入口点或项目')"
+        :aria-label="t('training_core.queue.filters.search', '搜索任务入口点或项目')"
       />
       <v-btn
         class="training-queue-view__mobile-filter-toggle d-sm-none"
         variant="tonal"
+        size="small"
         prepend-icon="mdi-filter-variant"
         :append-icon="mobileFiltersOpen ? 'mdi-chevron-up' : 'mdi-chevron-down'"
         @click="mobileFiltersOpen = !mobileFiltersOpen"
@@ -52,9 +56,9 @@
           item-title="title"
           item-value="value"
           variant="outlined"
-          density="comfortable"
+          density="compact"
           hide-details
-          :label="t('training_core.queue.filters.project', '项目')"
+          :aria-label="t('training_core.queue.filters.project', '项目')"
         />
         <v-select
           v-model="stateFilter"
@@ -62,9 +66,9 @@
           item-title="title"
           item-value="value"
           variant="outlined"
-          density="comfortable"
+          density="compact"
           hide-details
-          :label="t('training_core.queue.filters.state', '状态')"
+          :aria-label="t('training_core.queue.filters.state', '状态')"
         />
         <v-select
           v-model="priorityFilter"
@@ -72,9 +76,9 @@
           item-title="title"
           item-value="value"
           variant="outlined"
-          density="comfortable"
+          density="compact"
           hide-details
-          :label="t('training_core.queue.filters.priority', '优先级')"
+          :aria-label="t('training_core.queue.filters.priority', '优先级')"
         />
         <v-btn v-if="hasActiveFilters" color="default" variant="text" size="small" rounded="lg" prepend-icon="mdi-filter-off-outline" @click="clearFilters">
           {{ t('training_core.queue.actions.clearFilters', '清除筛选') }}
@@ -202,8 +206,15 @@
           </tr>
         </template>
         <template #no-data>
-          <div v-if="!loading" class="text-center text-medium-emphasis pa-4">
-            {{ hasActiveFilters ? t('training_core.queue.emptyFiltered', '没有符合当前筛选条件的队列条目') : t('training_core.queue.empty', '暂无调度队列条目') }}
+          <div v-if="!loading" class="training-queue-view__empty-state">
+            <span class="training-queue-view__empty-icon" aria-hidden="true">
+              <v-icon :icon="hasActiveFilters ? 'mdi-filter-off-outline' : 'mdi-playlist-check'" size="24" />
+            </span>
+            <strong>{{ hasActiveFilters ? t('training_core.queue.emptyFiltered', '没有符合当前筛选条件的队列条目') : t('training_core.queue.empty', '暂无调度队列条目') }}</strong>
+            <p>{{ hasActiveFilters ? t('training_core.queue.emptyFilteredHint', '尝试放宽搜索关键字或重置筛选条件') : t('training_core.queue.emptyHint', '提交训练任务后，等待调度的任务将在此处按优先级实时排队展示') }}</p>
+            <v-btn v-if="hasActiveFilters" size="small" variant="tonal" rounded="lg" class="mt-1" @click="clearFilters">
+              {{ t('training_core.queue.actions.clearFilters', '清除筛选') }}
+            </v-btn>
           </div>
         </template>
       </v-data-table>
@@ -831,13 +842,8 @@ function formatTime(value: number | string | null | undefined): string {
     ? new Date(ts < 1000000000000 ? ts * 1000 : ts)
     : new Date(String(value))
   if (Number.isNaN(date.getTime())) return String(value)
-  return new Intl.DateTimeFormat(undefined, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(date)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function jobKey(item: QueueEntryItem): string {
@@ -1263,17 +1269,31 @@ onBeforeUnmount(() => {
   grid-template-columns: auto 1fr;
   grid-template-rows: auto auto;
   align-items: center;
-  column-gap: 10px;
-  border: 1px solid rgba(var(--v-border-color), 0.16);
-  border-radius: 8px;
+  column-gap: 12px;
+  row-gap: 2px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: var(--sm-radius, 10px);
   background: rgb(var(--v-theme-surface));
   color: rgb(var(--v-theme-on-surface));
-  padding: 12px 14px;
+  padding: 14px 16px;
 }
 
-.training-queue-view__metric .v-icon {
+.training-queue-view__metric-icon {
   grid-row: 1 / -1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--queue-accent, rgb(var(--v-theme-primary))) 12%, transparent);
   color: var(--queue-accent, rgb(var(--v-theme-primary)));
+}
+
+.training-queue-view__metric-label {
+  font-size: 12px;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+  line-height: 1.3;
 }
 
 .training-queue-view__metric--waiting {
@@ -1289,7 +1309,7 @@ onBeforeUnmount(() => {
 }
 
 .training-queue-view__metric--attention {
-  --queue-accent: rgb(var(--v-theme-warning));
+  --queue-accent: rgb(var(--v-theme-error));
 }
 
 .training-queue-view :deep(.v-btn:not(.v-btn--icon):not(.v-tab)) {
@@ -1299,9 +1319,44 @@ onBeforeUnmount(() => {
 .training-queue-view__metric strong {
   display: block;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 1.25rem;
+  font-size: 1.35rem;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 1.4;
+  line-height: 1.25;
+}
+
+.training-queue-view__empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 44px 20px;
+  text-align: center;
+}
+
+.training-queue-view__empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 4px;
+  border-radius: 12px;
+  background: rgba(var(--v-theme-primary), 0.08);
+  color: rgb(var(--v-theme-primary));
+}
+
+.training-queue-view__empty-state strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: rgb(var(--v-theme-on-surface));
+}
+
+.training-queue-view__empty-state p {
+  margin: 0;
+  max-width: 420px;
+  font-size: 12.5px;
+  color: rgba(var(--v-theme-on-surface), 0.6);
 }
 
 .training-queue-view__filters {

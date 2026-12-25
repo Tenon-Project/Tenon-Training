@@ -128,23 +128,29 @@
                   <h2>{{ t('training_core.projectDetail.experiments.title', '实验列表') }}</h2>
                   <span v-if="experimentReadState === 'available'" class="training-project-detail__count-badge">{{ experimentTotal }}</span>
                 </div>
-                <v-btn
-                  v-if="canCreateExperiment"
-                  color="primary"
-                  variant="flat"
-                  rounded="lg"
-                  prepend-icon="mdi-plus"
-                  size="small"
-                  :disabled="loadingProject || !project"
-                  @click="creatingExp = true"
-                >
-                  {{ t('training_core.projectDetail.experiments.actions.create', '新建实验') }}
-                </v-btn>
+                <div class="training-project-detail__tab-actions">
+                  <v-btn-toggle v-model="expViewMode" mandatory density="compact" variant="outlined" class="training-view-toggle">
+                    <v-btn value="cards" size="small" icon="mdi-view-grid-outline" :title="t('training_core.common.viewMode.cards', '卡片视图')" :aria-label="t('training_core.common.viewMode.cards', '卡片视图')" />
+                    <v-btn value="table" size="small" icon="mdi-format-list-bulleted" :title="t('training_core.common.viewMode.table', '列表视图（支持批量操作）')" :aria-label="t('training_core.common.viewMode.table', '列表视图（支持批量操作）')" />
+                  </v-btn-toggle>
+                  <v-btn
+                    v-if="canCreateExperiment"
+                    color="primary"
+                    variant="flat"
+                    rounded="lg"
+                    prepend-icon="mdi-plus"
+                    size="small"
+                    :disabled="loadingProject || !project"
+                    @click="creatingExp = true"
+                  >
+                    {{ t('training_core.projectDetail.experiments.actions.create', '新建实验') }}
+                  </v-btn>
+                </div>
               </header>
-              <ProjectActivityTable kind="experiments" :items="experiments" :read-state="experimentReadState" :loading="loadingProject || experimentPage.loading.value" :time="formatTime"
-                :job-readable="canReadJobs" :can-delete-experiment="canDeleteExperiment" :deleting-id="deletingExperimentId"
+              <ProjectActivityTable kind="experiments" :view-mode="expViewMode" :items="experiments" :read-state="experimentReadState" :loading="loadingProject || experimentPage.loading.value" :time="formatTime"
+                :job-readable="canReadJobs" :can-delete-experiment="canDeleteExperiment" :deleting-id="deletingExperimentId" :batch-busy="batchBusy"
                 :total="experimentTotal" :page="experimentPage.page.value" :page-size="experimentPage.pageSize.value" :sort-by="experimentPage.sortBy.value" :descending="experimentPage.descending.value"
-                @change="changeExperimentPage" @details="openExperiment" @delete="onDeleteExperiment" @retry="load">
+                @change="changeExperimentPage" @details="openExperiment" @delete="onDeleteExperiment" @batch-delete-experiments="onBatchDeleteExperiments" @retry="load">
                 <template #empty-action>
                   <v-btn v-if="canCreateExperiment" class="mt-2" size="small" color="primary" variant="flat" rounded="lg" prepend-icon="mdi-plus" :disabled="loadingProject || !project" @click="creatingExp = true">
                     {{ t('training_core.projectDetail.experiments.actions.createFirst', '创建第一个实验') }}
@@ -165,9 +171,9 @@
                 </div>
               </header>
               <ProjectActivityTable kind="jobs" :items="jobs" :read-state="jobReadState" :loading="loadingProject || jobPage.loading.value" :time="formatTime"
-                :experiment-readable="canReadExperiments"
+                :experiment-readable="canReadExperiments" :can-batch-cancel-jobs="canCancelJobs" :can-batch-delete-jobs="canDeleteJobs" :batch-busy="batchBusy"
                 :total="jobCount" :page="jobPage.page.value" :page-size="jobPage.pageSize.value" :sort-by="jobPage.sortBy.value" :descending="jobPage.descending.value"
-                @change="changeJobPage" @details="openJob" @locate-experiment="openJobExperiment" @retry="load" />
+                @change="changeJobPage" @details="openJob" @locate-experiment="openJobExperiment" @batch-cancel-jobs="onBatchCancelJobs" @batch-delete-jobs="onBatchDeleteJobs" @retry="load" />
             </section>
           </div>
         </v-window-item>
@@ -300,6 +306,7 @@ import { sameUuid } from './utils/uuid.ts'
 import { useProjectSummary } from './composables/useProjectSummary.ts'
 import { parseProjectJobStatusCounts, type ProjectJobStatusCounts } from './composables/projectSummaryParsers.ts'
 import { loadDatasetList } from './composables/loadDatasetList.ts'
+import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
 
 interface TrainingProjectDetailItem {
   id: string
@@ -430,6 +437,10 @@ function mayDeleteExperiment() {
     && hasPermission('plugin.training-core.experiment.write')
 }
 const canDeleteExperiment = computed(mayDeleteExperiment)
+const canCancelJobs = computed(() => hasPermission('plugin.training-core.job.write'))
+const canDeleteJobs = computed(() => Boolean(project.value?.can_manage_project) && hasPermission('plugin.training-core.job.write'))
+const expViewMode = useTrainingViewMode('project-experiments', 'cards')
+const batchBusy = ref(false)
 const canOpenCode = computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value)))
 watch([activeTab, canOpenCode, projectId], ([tab, readable], previous) => {
   if (!readable || (previous && previous[2] !== projectId.value)) codeVisited.value = false
@@ -471,7 +482,8 @@ function formatTime(v: string | null | undefined): string {
   try {
     const d = new Date(v)
     if (isNaN(d.getTime())) return v
-    return d.toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
   } catch { return String(v) }
 }
 
@@ -606,6 +618,109 @@ async function onDeleteExperiment(experimentId: string) {
     if (current()) showError(trainingApiErrorMessage(error, t('training_core.common.errors.unknown', '未知错误')))
   } finally {
     if (scope === writeScope && deletingExperimentId.value === experimentId) deletingExperimentId.value = ''
+  }
+}
+
+async function onBatchDeleteExperiments(ids: string[]) {
+  const pid = projectId.value
+  if (destroyed || !pid || batchBusy.value || !ids.length || !mayDeleteExperiment()) return
+  const scope = writeScope
+  const current = () => !destroyed && scope === writeScope && pid === projectId.value && mayDeleteExperiment()
+  if (!await confirm(
+    t('training_core.common.confirmAction', '确认操作'),
+    t('training_core.projectDetail.experiments.confirm.batchDelete', '确定删除已选中的 {count} 个实验？此操作不可恢复。', { count: ids.length }),
+  )) return
+  if (!current()) return
+  batchBusy.value = true
+  let deleted = 0
+  let pendingApproval = 0
+  let failed = 0
+  try {
+    for (const id of ids) {
+      if (!current()) return
+      try {
+        const resp = await apiCall<DeleteExperimentResult>(
+          c => c.post<DeleteExperimentResult>(trainingEndpoints.experiments.delete(id)),
+          { silent: true },
+        )
+        if (resp?.deleted) deleted++
+        else if (resp?.state === 'pending_approval') pendingApproval++
+        else failed++
+      } catch {
+        failed++
+      }
+    }
+    if (!current()) return
+    if (deleted > 0) showSuccess(t('training_core.projectDetail.experiments.messages.batchDeleted', '已删除 {count} 个实验', { count: deleted }))
+    if (pendingApproval > 0) showInfo(t('training_core.projectDetail.experiments.messages.batchPendingApproval', '{count} 个实验已提交删除审批', { count: pendingApproval }))
+    if (failed > 0) showError(t('training_core.projectDetail.experiments.messages.batchDeleteFailed', '{count} 个实验删除失败', { count: failed }))
+    await load(true)
+  } finally {
+    if (scope === writeScope) batchBusy.value = false
+  }
+}
+
+async function onBatchCancelJobs(ids: string[]) {
+  const pid = projectId.value
+  if (destroyed || !pid || batchBusy.value || !ids.length || !canCancelJobs.value) return
+  const scope = writeScope
+  const current = () => !destroyed && scope === writeScope && pid === projectId.value && canCancelJobs.value
+  if (!await confirm(
+    t('training_core.common.confirmAction', '确认操作'),
+    t('training_core.projectDetail.jobs.confirm.batchCancel', '确定取消已选中的 {count} 个训练任务？', { count: ids.length }),
+  )) return
+  if (!current()) return
+  batchBusy.value = true
+  let cancelled = 0
+  let failed = 0
+  try {
+    for (const id of ids) {
+      if (!current()) return
+      try {
+        await apiCall(c => c.post(trainingEndpoints.jobs.cancel(id)), { silent: true })
+        cancelled++
+      } catch {
+        failed++
+      }
+    }
+    if (!current()) return
+    if (cancelled > 0) showSuccess(t('training_core.projectDetail.jobs.messages.batchCancelled', '已取消 {count} 个训练任务', { count: cancelled }))
+    if (failed > 0) showError(t('training_core.projectDetail.jobs.messages.batchCancelFailed', '{count} 个训练任务取消失败', { count: failed }))
+    await load(true)
+  } finally {
+    if (scope === writeScope) batchBusy.value = false
+  }
+}
+
+async function onBatchDeleteJobs(ids: string[]) {
+  const pid = projectId.value
+  if (destroyed || !pid || batchBusy.value || !ids.length || !canDeleteJobs.value) return
+  const scope = writeScope
+  const current = () => !destroyed && scope === writeScope && pid === projectId.value && canDeleteJobs.value
+  if (!await confirm(
+    t('training_core.common.confirmAction', '确认操作'),
+    t('training_core.projectDetail.jobs.confirm.batchDelete', '确定删除已选中的 {count} 个训练任务记录？此操作不可恢复。', { count: ids.length }),
+  )) return
+  if (!current()) return
+  batchBusy.value = true
+  let deleted = 0
+  let failed = 0
+  try {
+    for (const id of ids) {
+      if (!current()) return
+      try {
+        await apiCall(c => c.post(trainingEndpoints.jobs.delete(id)), { silent: true })
+        deleted++
+      } catch {
+        failed++
+      }
+    }
+    if (!current()) return
+    if (deleted > 0) showSuccess(t('training_core.projectDetail.jobs.messages.batchDeleted', '已删除 {count} 个训练任务', { count: deleted }))
+    if (failed > 0) showError(t('training_core.projectDetail.jobs.messages.batchDeleteFailed', '{count} 个训练任务删除失败', { count: failed }))
+    await load(true)
+  } finally {
+    if (scope === writeScope) batchBusy.value = false
   }
 }
 
@@ -936,10 +1051,20 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
   color: rgb(var(--v-theme-primary));
 }
 
-.training-project-detail__surface :deep(.v-window) { min-height: 320px; }
-.training-project-detail__surface--jobs :deep(.v-window) { min-height: 0; }
+.training-project-detail__surface :deep(.v-window) { min-height: 0; }
 .training-project-detail__surface :deep(.v-tab--selected .v-btn__overlay) { opacity: 0; }
-.training-project-detail__surface :deep(.v-tab:focus-visible) { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
+.training-project-detail__surface :deep(.v-tab:focus:not(:focus-visible)) { outline: none; box-shadow: none; }
+.training-project-detail__surface :deep(.v-tab:focus-visible) {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px rgba(var(--v-theme-primary), 0.45);
+  border-radius: 6px 6px 0 0;
+}
+
+.training-project-detail__tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 
 .training-project-detail__surface > :deep(.v-divider),
 .training-project-detail__overview :deep(.project-overview__design-card > .v-divider) {

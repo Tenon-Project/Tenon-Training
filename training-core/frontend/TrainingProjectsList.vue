@@ -41,7 +41,7 @@
           :items="statusOptions"
           item-title="title"
           item-value="value"
-          :label="t('training_core.projects.fields.status', '状态')"
+          :aria-label="t('training_core.projects.fields.status', '状态')"
           density="compact"
           variant="outlined"
           hide-details
@@ -65,9 +65,28 @@
           </button>
         </div>
         <div class="training-projects__toolbar-spacer" aria-hidden="true" />
+        <span class="training-projects__count-pill">
+          {{ t('training_core.projects.list.countShort', '共 {count} 项', { count: filteredProjects.length }) }}
+        </span>
         <v-btn color="default" variant="text" size="small" rounded="lg" prepend-icon="mdi-filter-remove" class="training-projects__toolbar-reset" data-test="training-projects-reset" @click="onReset">
           {{ t('training_core.projects.actions.reset', '重置') }}
         </v-btn>
+        <v-btn-toggle
+          v-model="viewMode"
+          mandatory
+          density="compact"
+          variant="outlined"
+          color="primary"
+          class="training-view-toggle d-none d-md-inline-flex"
+          data-test="training-projects-view-toggle"
+        >
+          <v-btn value="cards" size="small" icon :title="t('training_core.common.view.cards', '卡片视图')" :aria-label="t('training_core.common.view.cards', '卡片视图')">
+            <v-icon size="18">mdi-view-grid-outline</v-icon>
+          </v-btn>
+          <v-btn value="table" size="small" icon :title="t('training_core.common.view.table', '列表视图（支持批量操作）')" :aria-label="t('training_core.common.view.table', '列表视图（支持批量操作）')">
+            <v-icon size="18">mdi-format-list-bulleted</v-icon>
+          </v-btn>
+        </v-btn-toggle>
       </div>
     </section>
 
@@ -80,15 +99,107 @@
       </v-btn>
     </div>
 
-    <section v-else-if="loading || filteredProjects.length" class="training-projects__table-surface" :aria-busy="loading">
-      <div class="training-projects__list-header">
-        <h2>
-          {{ t('training_core.projects.list.title', '项目列表') }}
-          <span>{{ t('training_core.projects.list.count', '（共 {count} 项）', { count: filteredProjects.length }) }}</span>
-        </h2>
+    <section v-else-if="loading || filteredProjects.length" :aria-busy="loading">
+      <div v-if="viewMode === 'cards'" class="d-none d-md-block">
+        <div v-if="loading && filteredProjects.length === 0" class="training-projects__card-grid">
+          <v-skeleton-loader v-for="n in 6" :key="n" type="article" class="training-projects__card-skeleton" />
+        </div>
+        <div v-else class="training-projects__card-grid">
+          <article
+            v-for="item in filteredProjects"
+            :key="`card-${item.id}`"
+            class="training-projects__card"
+            :data-test="`training-project-desktop-card-${item.id}`"
+            @click="goDetail(item)"
+          >
+            <header class="training-projects__card-top">
+              <div class="training-projects__card-identity">
+                <span class="training-projects__card-icon" :class="statusIconClass(item)" aria-hidden="true">
+                  <v-icon :icon="statusIcon(item)" size="20" />
+                </span>
+                <div class="training-projects__card-titles">
+                  <button type="button" class="training-projects__card-name" :title="item.name || t('training_core.common.unset', '未设置')" @click.stop="goDetail(item)">
+                    {{ item.name || t('training_core.common.unset', '未设置') }}
+                  </button>
+                  <div class="training-projects__card-sub">
+                    <v-chip v-if="item.default_resource_pool?.name" size="x-small" variant="tonal" color="primary" class="training-projects__pool-chip" :title="item.default_resource_pool.name">
+                      <v-icon start size="12">mdi-chip</v-icon>
+                      <span class="training-projects__pool-chip-label">{{ item.default_resource_pool.name }}</span>
+                    </v-chip>
+                    <span v-else class="training-projects__card-pool-empty">{{ t('training_core.projects.noDefaultPool', '未绑定默认资源池') }}</span>
+                  </div>
+                </div>
+              </div>
+              <v-chip size="small" :color="statusColor(item)" variant="tonal" :prepend-icon="statusIcon(item)" class="training-projects__status-chip-pill" :title="item.deletion_reason || undefined">
+                {{ statusLabel(item) }}
+              </v-chip>
+            </header>
+
+            <p class="training-projects__card-desc" :class="{ 'training-projects__card-desc--empty': !item.description }">
+              {{ item.description || t('training_core.projects.noDescription', '暂无项目描述') }}
+            </p>
+
+            <ProjectDeletionProgressView v-if="isDeletionActive(item)" :progress="item.deletion_progress" :state="item.deletion_state" class="mb-3" />
+
+            <div class="training-projects__card-metrics">
+              <div class="training-projects__card-metric">
+                <span class="training-projects__card-metric-label">{{ t('training_core.projects.headers.experimentCount', '实验数') }}</span>
+                <span class="training-projects__card-metric-value">{{ item.experiment_count ?? 0 }}</span>
+              </div>
+              <div class="training-projects__card-metric">
+                <span class="training-projects__card-metric-label">{{ t('training_core.projects.headers.runningJobs', '运行中作业') }}</span>
+                <span class="training-projects__card-metric-value" :class="{ 'training-projects__card-metric-value--active': (item.running_job_count ?? 0) > 0 }">{{ item.running_job_count ?? 0 }}</span>
+              </div>
+              <div class="training-projects__card-metric">
+                <span class="training-projects__card-metric-label">{{ t('training_core.projects.headers.memberCount', '成员数') }}</span>
+                <span class="training-projects__card-metric-value">{{ item.member_count ?? 0 }}</span>
+              </div>
+            </div>
+
+            <footer class="training-projects__card-footer" @click.stop>
+              <div class="training-projects__card-meta">
+                <UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="false" :size="20" />
+                <span class="training-projects__mono">{{ formatDateTime(item.updated_at) }}</span>
+              </div>
+              <ProjectRowActions
+                :project-id="String(item.id)"
+                :can-manage="item.can_manage_project === true"
+                :busy="deleteSubmitting && String(item.id) === activeDeletionId"
+                :deletion-active="isDeletionActive(item)"
+                @open="goDetail(item)"
+                @delete="openDelete(item)"
+                @progress="openDeletionProgress(item)"
+              />
+            </footer>
+          </article>
+        </div>
       </div>
-      <div class="d-none d-lg-block">
+
+      <div v-else class="d-none d-md-block training-projects__table-surface">
+        <div v-if="selectedProjectIds.length > 0" class="training-batch-bar" data-test="training-projects-batch-bar">
+          <span class="training-batch-bar__count">
+            {{ t('training_core.common.batch.selected', '已选择 {count} 项', { count: selectedProjectIds.length }) }}
+          </span>
+          <div class="training-batch-bar__actions">
+            <v-btn
+              size="small"
+              color="error"
+              variant="tonal"
+              rounded="lg"
+              prepend-icon="mdi-delete-outline"
+              :disabled="selectedDeletableProjects.length === 0 || deleteSubmitting"
+              @click="startBatchDelete"
+            >
+              {{ t('training_core.projects.actions.batchDelete', '批量删除') }} ({{ selectedDeletableProjects.length }})
+            </v-btn>
+            <v-btn size="small" variant="text" rounded="lg" @click="selectedProjectIds = []">
+              {{ t('training_core.common.batch.clear', '取消选择') }}
+            </v-btn>
+          </div>
+        </div>
         <v-data-table
+          v-model="selectedProjectIds"
+          show-select
           class="sm-list-table sm-list-table--page"
           :items="filteredProjects"
           :loading="loading && filteredProjects.length === 0"
@@ -119,7 +230,7 @@
             <span v-else class="text-medium-emphasis">—</span>
           </template>
           <template #[`item.status`]="{ item }">
-            <v-chip size="small" :color="statusColor(item)" variant="tonal" :title="item.deletion_reason || undefined">{{ statusLabel(item) }}</v-chip>
+            <v-chip size="small" :color="statusColor(item)" variant="tonal" :prepend-icon="statusIcon(item)" :title="item.deletion_reason || undefined">{{ statusLabel(item) }}</v-chip>
             <ProjectDeletionProgressView v-if="isDeletionActive(item)" :progress="item.deletion_progress" :state="item.deletion_state" />
           </template>
           <template #[`item.updated_at`]="{ item }"><span class="training-projects__mono">{{ formatDateTime(item.updated_at) }}</span></template>
@@ -129,51 +240,6 @@
               @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
           </template>
         </v-data-table>
-      </div>
-
-      <div class="d-none d-md-flex d-lg-none training-projects__compact-table-wrap sm-list-table--page-frame">
-        <v-table density="comfortable" class="training-projects__compact-table sm-list-table sm-page-table__body">
-          <thead>
-            <tr>
-              <th>{{ t('training_core.projects.headers.name', '项目名称/描述') }}</th>
-              <th>{{ t('training_core.projects.headers.owner', '所有者') }}</th>
-              <th>{{ t('training_core.projects.headers.activeTasks', '活跃任务') }}</th>
-              <th>{{ t('training_core.projects.headers.status', '状态') }}</th>
-              <th>{{ t('training_core.projects.headers.updatedAt', '更新时间') }}</th>
-              <th>{{ t('training_core.projects.headers.actions', '操作') }}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in pagedProjects" :key="`compact-${item.id}`" class="training-projects__compact-row" @click="goDetail(item)">
-              <td>
-                <div class="training-projects__project-cell">
-                  <button type="button" class="training-projects__project-name font-weight-medium" @click.stop="goDetail(item)">{{ item.name || t('training_core.common.unset', '未设置') }}</button>
-                  <span v-if="item.description" class="training-projects__project-desc">{{ item.description }}</span>
-                </div>
-              </td>
-              <td><UserIdentity :user="item.created_by" :user-id="item.created_by_id" :show-secondary="true" /></td>
-              <td class="text-no-wrap">{{ item.running_job_count ?? 0 }} / {{ item.total_job_count ?? 0 }}</td>
-              <td><v-chip size="small" :color="statusColor(item)" variant="tonal" :title="item.deletion_reason || undefined">{{ statusLabel(item) }}</v-chip><ProjectDeletionProgressView v-if="isDeletionActive(item)" :progress="item.deletion_progress" :state="item.deletion_state" /></td>
-              <td class="text-no-wrap">{{ formatDateTime(item.updated_at) }}</td>
-              <td>
-                <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
-              :deletion-active="isDeletionActive(item)"
-                  @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
-              </td>
-            </tr>
-          </tbody>
-        </v-table>
-      <div v-if="mobilePages > 1" class="training-projects__compact-pagination d-none d-md-flex d-lg-none">
-        <v-btn size="small" variant="text" :disabled="mobilePage <= 1" data-test="training-projects-compact-prev" @click="mobilePage -= 1">
-          <v-icon start>mdi-chevron-left</v-icon>{{ t('training_core.projects.mobile.prevPage', '上一页') }}
-        </v-btn>
-        <span class="training-projects__mobile-pagination-info">
-          {{ t('training_core.projects.mobile.pageInfo', '{page} / {total}', { page: mobilePage, total: mobilePages }) }}
-        </span>
-        <v-btn size="small" variant="text" :disabled="mobilePage >= mobilePages" data-test="training-projects-compact-next" @click="mobilePage += 1">
-          {{ t('training_core.projects.mobile.nextPage', '下一页') }}<v-icon end>mdi-chevron-right</v-icon>
-        </v-btn>
-      </div>
       </div>
 
       <div class="d-md-none training-projects__mobile-list">
@@ -285,6 +351,7 @@ import { PluginStateView } from '@tenon/plugin-ui'
 import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
 import { activeProjectDeletionStates, approvedProjectDeletion, useProjectDeletion, type ProjectDeletionSubmission } from './composables/useProjectDeletion.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectPages, type ProjectListPage } from './composables/projectListPages.ts'
 import TrainingProjectFormDialog from './TrainingProjectFormDialog.vue'
@@ -382,7 +449,10 @@ const submitting = ref(false)
 const creating = ref(false)
 const searchQuery = ref('')
 const statusFilter = ref<ProjectStatusFilter>('all')
+const viewMode = useTrainingViewMode('projects', 'cards')
 const projects = ref<TrainingProjectListItem[]>([])
+const selectedProjectIds = ref<Array<string | number>>([])
+const batchDeleteQueue = ref<TrainingProjectListItem[]>([])
 const canCreateProject = computed(() => hasPermission('plugin.training-core.project.write'))
 const deleteTarget = ref<TrainingProjectListItem | null>(null)
 const deleteSubmitting = ref(false)
@@ -439,7 +509,7 @@ const headers = computed(() => [
   { title: t('training_core.projects.headers.defaultPool', '默认资源池'), key: 'default_resource_pool', width: 148, minWidth: 128 },
   { title: t('training_core.projects.headers.updatedAt', '更新时间'), key: 'updated_at', width: 132 },
   { title: t('training_core.projects.headers.status', '状态'), key: 'status', width: 96 },
-  { title: t('training_core.projects.headers.actions', '操作'), key: 'actions', width: 100, sortable: false },
+  { title: t('training_core.projects.headers.actions', '操作'), key: 'actions', width: 100, align: 'end' as const, sortable: false },
 ])
 
 const filteredProjects = computed(() => {
@@ -457,8 +527,19 @@ const filteredProjects = computed(() => {
   )
 })
 
-watch(filteredProjects, () => {
+watch(filteredProjects, (list) => {
   mobilePage.value = 1
+  const validIds = new Set(list.map(item => String(item.id)))
+  selectedProjectIds.value = selectedProjectIds.value.filter(id => validIds.has(String(id)))
+})
+
+watch(viewMode, (mode) => {
+  if (mode === 'cards') selectedProjectIds.value = []
+})
+
+const selectedDeletableProjects = computed(() => {
+  const selectedSet = new Set(selectedProjectIds.value.map(id => String(id)))
+  return filteredProjects.value.filter(item => selectedSet.has(String(item.id)) && item.can_manage_project === true && !isDeletionActive(item))
 })
 
 const mobilePages = computed(() =>
@@ -626,12 +707,36 @@ function openDeletionProgress(item: TrainingProjectListItem): void {
 function openDelete(item: TrainingProjectListItem): void {
   const current = projects.value.find(project => project.id === item.id)
   if (current?.can_manage_project !== true || deleteSubmitting.value || isDeletionActive(current)) return
+  batchDeleteQueue.value = []
   deleteTarget.value = current
   deleteResult.value = null
 }
 
+function startBatchDelete(): void {
+  if (deleteSubmitting.value || selectedDeletableProjects.value.length === 0) return
+  const [first, ...rest] = selectedDeletableProjects.value
+  if (!first) return
+  batchDeleteQueue.value = rest
+  deleteTarget.value = first
+  deleteResult.value = null
+}
+
+function advanceBatchDeleteQueue(): void {
+  const next = batchDeleteQueue.value.find(item => projects.value.some(p => p.id === item.id && p.can_manage_project === true && !isDeletionActive(p)))
+  if (next) {
+    batchDeleteQueue.value = batchDeleteQueue.value.filter(item => item.id !== next.id)
+    deleteTarget.value = next
+    deleteResult.value = null
+  } else {
+    batchDeleteQueue.value = []
+    deleteTarget.value = null
+    deleteResult.value = null
+  }
+}
+
 function onDeleteDialogModelUpdate(value: boolean): void {
   if (!value) {
+    batchDeleteQueue.value = []
     deleteTarget.value = null
     deleteResult.value = null
   }
@@ -653,11 +758,13 @@ async function onDeleteConfirm(payload: ProjectDeletionSubmission): Promise<void
     if (!result || !current()) return
     deleteResult.value = result
     if (result.deleted) {
-      deleteTarget.value = null; deleteResult.value = null
       projects.value = projects.value.filter(project => String(project.id) !== id)
+      selectedProjectIds.value = selectedProjectIds.value.filter(selId => String(selId) !== id)
       showSuccess(t('training_core.projects.messages.deleted', '项目已删除'))
+      advanceBatchDeleteQueue()
     } else if (approvedProjectDeletion(result)) {
-      deleteTarget.value = null; deleteResult.value = null
+      selectedProjectIds.value = selectedProjectIds.value.filter(selId => String(selId) !== id)
+      advanceBatchDeleteQueue()
     }
     if (activeProjectDeletionStates.includes(result.state || '')) {
       projects.value = projects.value.map(project => String(project.id) === id ? {...project, deletion_state: result.state} : project)
@@ -824,10 +931,194 @@ onMounted(() => {
 
 .training-projects__filter-surface {
   margin-bottom: 16px;
-  padding: 14px 16px;
-  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity));
-  border-radius: 8px;
+  padding: 12px 14px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: 10px;
   background: rgb(var(--v-theme-surface));
+}
+
+.training-projects__count-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-surface-variant), 0.72);
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.training-projects__card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 16px;
+}
+
+.training-projects__card-skeleton {
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.training-projects__card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 18px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: 12px;
+  background: rgb(var(--v-theme-surface));
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.training-projects__card:hover {
+  border-color: rgba(var(--v-theme-primary), 0.42);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+  transform: translateY(-1px);
+}
+
+.training-projects__card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.training-projects__card-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.training-projects__card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  flex: 0 0 auto;
+}
+
+.training-projects__card-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.training-projects__card-name {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.35;
+  text-align: start;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.training-projects__card:hover .training-projects__card-name {
+  color: rgb(var(--v-theme-primary));
+}
+
+.training-projects__card-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.training-projects__card-pool-empty {
+  font-size: 11.5px;
+  color: rgba(var(--v-theme-on-surface), 0.45);
+}
+
+.training-projects__status-chip-pill {
+  flex: 0 0 auto;
+}
+
+.training-projects__card-desc {
+  margin: 0 0 14px;
+  min-height: 20px;
+  color: rgba(var(--v-theme-on-surface), 0.66);
+  font-size: 13px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.training-projects__card-desc--empty {
+  color: rgba(var(--v-theme-on-surface), 0.4);
+}
+
+.training-projects__card-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 28%, rgb(var(--v-theme-surface)));
+}
+
+.training-projects__card-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.training-projects__card-metric-label {
+  font-size: 11px;
+  color: rgba(var(--v-theme-on-surface), 0.56);
+  white-space: nowrap;
+}
+
+.training-projects__card-metric-value {
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: rgb(var(--v-theme-on-surface));
+  line-height: 1.25;
+}
+
+.training-projects__card-metric-value--active {
+  color: rgb(var(--v-theme-success));
+}
+
+.training-projects__card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid rgba(var(--v-border-color), 0.12);
+}
+
+.training-projects__card-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .training-projects__toolbar {

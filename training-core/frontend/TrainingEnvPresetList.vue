@@ -82,7 +82,7 @@
           density="compact"
           variant="outlined"
           hide-details
-          :label="t('training_core.envPresetList.filters.frameworkLabel', '框架')"
+          :aria-label="t('training_core.envPresetList.filters.frameworkLabel', '框架')"
           :disabled="loading"
           data-test="env-preset-framework"
           @update:model-value="onFrameworkChange"
@@ -96,7 +96,7 @@
           density="compact"
           variant="outlined"
           hide-details
-          :label="t('training_core.envPresetList.filters.statusLabel', '状态')"
+          :aria-label="t('training_core.envPresetList.filters.statusLabel', '状态')"
           :disabled="loading"
           data-test="env-preset-status"
           @update:model-value="onStatusChange"
@@ -125,34 +125,48 @@
         >
           {{ t('training_core.envPresetList.actions.filter', '筛选') }}
         </v-btn>
-        <div v-if="props.embedded" class="training-envpresets__embedded-actions">
-          <v-btn
-            class="training-envpresets__refresh"
-            color="default"
-            variant="text"
-            size="small"
-            rounded="lg"
-            icon="mdi-refresh"
-            :loading="loading"
-            :disabled="loading"
-            :aria-label="t('training_core.envPresetList.actions.refresh', '刷新')"
-            :title="t('training_core.envPresetList.actions.refresh', '刷新')"
-            data-test="env-preset-refresh"
-            @click="load"
-          />
-          <v-btn
-            v-if="canWrite"
-            color="primary"
-            variant="flat"
-            size="small"
-            rounded="lg"
-            prepend-icon="mdi-plus"
-            :disabled="loading"
-            data-test="env-preset-create"
-            @click="openCreate"
+        <div class="training-envpresets__embedded-actions">
+          <v-btn-toggle
+            v-model="viewMode"
+            mandatory
+            density="compact"
+            variant="outlined"
+            divided
+            class="training-view-toggle d-none d-md-inline-flex"
+            :aria-label="t('training_core.common.viewMode', '切换视图')"
           >
-            {{ t('training_core.envPresetList.actions.create', '新建预设') }}
-          </v-btn>
+            <v-btn value="cards" size="small" icon="mdi-view-grid-outline" :title="t('training_core.common.cardView', '卡片视图')" :aria-label="t('training_core.common.cardView', '卡片视图')" />
+            <v-btn value="table" size="small" icon="mdi-format-list-bulleted" :title="t('training_core.common.listView', '列表视图（批量操作）')" :aria-label="t('training_core.common.listView', '列表视图（批量操作）')" />
+          </v-btn-toggle>
+          <template v-if="props.embedded">
+            <v-btn
+              class="training-envpresets__refresh"
+              color="default"
+              variant="text"
+              size="small"
+              rounded="lg"
+              icon="mdi-refresh"
+              :loading="loading"
+              :disabled="loading"
+              :aria-label="t('training_core.envPresetList.actions.refresh', '刷新')"
+              :title="t('training_core.envPresetList.actions.refresh', '刷新')"
+              data-test="env-preset-refresh"
+              @click="load"
+            />
+            <v-btn
+              v-if="canWrite"
+              color="primary"
+              variant="flat"
+              size="small"
+              rounded="lg"
+              prepend-icon="mdi-plus"
+              :disabled="loading"
+              data-test="env-preset-create"
+              @click="openCreate"
+            >
+              {{ t('training_core.envPresetList.actions.create', '新建预设') }}
+            </v-btn>
+          </template>
         </div>
       </div>
     </section>
@@ -163,13 +177,110 @@
     <v-alert v-if="selectionUnavailable && !readFailed" type="warning" variant="tonal" density="compact" class="mb-3">{{ t('training_core.envPresetList.errors.linkUnavailable') }}</v-alert>
 
     <div v-if="hasResults || loading" class="training-envpresets__workspace">
-      <section class="training-envpresets__main-surface">
+      <section v-if="viewMode === 'cards'" class="training-envpresets__cards-section d-none d-md-block">
+        <v-progress-linear v-if="loading" indeterminate height="2" color="primary" class="mb-3" />
+        <div class="training-envpresets__card-grid">
+          <article
+            v-for="item in presets"
+            :key="item.id"
+            class="training-envpresets__card"
+            :class="{ 'training-envpresets__card--selected': detailOpen && selectedPresetId === item.id }"
+            @click="selectPreset(item)"
+          >
+            <div class="training-envpresets__card-head">
+              <div class="training-envpresets__card-identity">
+                <span class="training-envpresets__name-icon" aria-hidden="true">
+                  <v-icon :icon="item.archived ? 'mdi-archive-outline' : item.kind === 'venv' ? 'mdi-language-python' : 'mdi-docker'" size="18" />
+                </span>
+                <div class="training-envpresets__name-cell">
+                  <button type="button" class="training-envpresets__card-title" :title="item.name" @click.stop="selectPreset(item)">{{ item.name }}</button>
+                  <span class="training-envpresets__name-kind">{{ kindLabel(item.kind) }}</span>
+                </div>
+              </div>
+              <EnvPresetStatus :preset="item" size="small" />
+            </div>
+
+            <div class="training-envpresets__card-specs">
+              <span v-if="specText(item.latest_framework) !== emptyText" class="training-envpresets__spec-pill">
+                {{ formatFramework(item.latest_framework, t) }}
+              </span>
+              <span v-if="specText(item.latest_cuda_version) !== emptyText" class="training-envpresets__spec-pill training-envpresets__mono">
+                CUDA {{ specText(item.latest_cuda_version) }}
+              </span>
+              <span v-if="specText(item.latest_python_version) !== emptyText" class="training-envpresets__spec-pill training-envpresets__mono">
+                Python {{ specText(item.latest_python_version) }}
+              </span>
+              <span v-if="item.latest_version" class="training-envpresets__version-tag training-envpresets__mono">
+                {{ latestVersionLabel(item.latest_version) }}
+              </span>
+              <span v-if="imageSourceLabel(item.latest_image_source_type) !== emptyText" class="training-envpresets__spec-pill">
+                {{ imageSourceLabel(item.latest_image_source_type) }}
+              </span>
+            </div>
+
+            <footer class="training-envpresets__card-footer" @click.stop>
+              <div class="training-envpresets__card-meta">
+                <span>{{ t('training_core.envPresetList.references', '{count} 个引用', { count: jobCount(item) }) }}</span>
+                <span aria-hidden="true">·</span>
+                <span class="training-envpresets__time">{{ formatTime(item.latest_version_at || item.created_at) }}</span>
+              </div>
+              <EnvPresetRowActions :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || batchDeleting || loading"
+                :expanded="isDetailSheet && detailOpen && selectedPresetId === item.id"
+                @details="selectPreset(item)" @delete="onDeletePreset(item)" @new-version="openNewVersion(item)" />
+            </footer>
+          </article>
+        </div>
+        <div v-if="maxPage > 1" class="training-envpresets__cards-pagination">
+          <span class="text-caption text-medium-emphasis">
+            {{ t('training_core.envPresetList.pagination.pageSummary', '第 {page} / {maxPage} 页', { page, maxPage }) }}
+          </span>
+          <v-pagination
+            :model-value="page"
+            :length="maxPage"
+            density="compact"
+            :disabled="loading"
+            :aria-label="t('training_core.envPresetList.pagination.aria', '环境预设分页')"
+            @update:model-value="onPageChange"
+          />
+        </div>
+      </section>
+
+      <section class="training-envpresets__main-surface" :class="{ 'd-md-none': viewMode === 'cards' }">
         <v-card variant="outlined" class="training-envpresets__list-card sm-list-table--page-frame">
           <v-progress-linear v-if="loading" indeterminate height="2" color="primary" />
+          <div v-if="canDelete && selectedIds.length > 0" class="training-batch-bar">
+            <span class="training-batch-bar__count">{{ t('training_core.common.selectedCount', '已选 {count} 项', { count: selectedIds.length }) }}</span>
+            <div class="training-batch-bar__actions">
+              <v-btn
+                size="small"
+                color="error"
+                variant="tonal"
+                rounded="lg"
+                prepend-icon="mdi-delete-outline"
+                :loading="batchDeleting"
+                :disabled="loading || Boolean(deletingPresetId)"
+                @click="onBatchDeletePresets"
+              >
+                {{ t('training_core.common.batchDelete', '批量删除') }}
+              </v-btn>
+              <v-btn size="small" variant="text" rounded="lg" :disabled="batchDeleting" @click="selectedIds = []">
+                {{ t('training_core.common.clearSelection', '取消选择') }}
+              </v-btn>
+            </div>
+          </div>
           <div class="training-envpresets__table-list sm-page-table__body">
             <v-table density="compact" class="training-envpresets__table sm-list-table" :style="{ '--preset-actions-width': `${56 + (canDelete ? 48 : 0) + (canWrite ? 48 : 0)}px` }">
               <thead>
                 <tr>
+                  <th v-if="canDelete" class="training-envpresets__select-col">
+                    <v-checkbox-btn
+                      :model-value="allSelected"
+                      :indeterminate="someSelected"
+                      density="compact"
+                      :aria-label="t('training_core.common.selectAll', '全选')"
+                      @update:model-value="toggleSelectAll"
+                    />
+                  </th>
                   <th>
                     <span v-if="!isDetailSheet" class="training-envpresets__table-label--desktop">{{ t('training_core.envPresetList.headers.name', '名称') }}</span>
                     <span v-else class="training-envpresets__table-label--compact">{{ t('training_core.envPresetList.headers.presetName', '预设名称') }}</span>
@@ -188,7 +299,7 @@
                   <th>{{ t('training_core.envPresetList.headers.jobCount', '引用任务') }}</th>
                   <th>{{ t('training_core.envPresetList.headers.status', '状态') }}</th>
                   <th>{{ t('training_core.envPresetList.headers.updatedAt', '更新时间') }}</th>
-                  <th class="text-start">{{ t('training_core.envPresetList.headers.actions', '操作') }}</th>
+                  <th class="text-end">{{ t('training_core.envPresetList.headers.actions', '操作') }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -199,6 +310,14 @@
                     :aria-selected="detailOpen && selectedPresetId === item.id"
                     @click="selectPreset(item)"
                   >
+                    <td v-if="canDelete" class="training-envpresets__select-col" @click.stop>
+                      <v-checkbox-btn
+                        :model-value="selectedIds.includes(item.id)"
+                        density="compact"
+                        :aria-label="item.name"
+                        @update:model-value="toggleSelectOne(item.id)"
+                      />
+                    </td>
                     <td>
                       <button type="button" class="training-envpresets__name-button" @click.stop="selectPreset(item)">
                         <span class="training-envpresets__name-icon" aria-hidden="true">
@@ -220,14 +339,13 @@
                     </td>
                     <td class="training-envpresets__mono text-medium-emphasis">{{ jobCount(item) }}</td>
                     <td>
-                      <EnvPresetStatus :preset="item" size="x-small" />
+                      <EnvPresetStatus :preset="item" size="small" />
                     </td>
                     <td class="text-medium-emphasis">
-                      <span class="training-envpresets__time">{{ timeParts(item.latest_version_at || item.created_at).date }}</span>
-                      <span class="training-envpresets__time">{{ timeParts(item.latest_version_at || item.created_at).time }}</span>
+                      <span class="training-envpresets__time">{{ formatTime(item.latest_version_at || item.created_at) }}</span>
                     </td>
-                    <td class="text-start">
-                      <EnvPresetRowActions class="sm-row-actions--start" :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || loading"
+                    <td class="text-end" @click.stop>
+                      <EnvPresetRowActions :can-write="canWrite" :can-delete="canDelete" :busy="Boolean(deletingPresetId) || batchDeleting || loading"
                         :expanded="isDetailSheet && detailOpen && selectedPresetId === item.id"
                         @details="selectPreset(item)" @delete="onDeletePreset(item)" @new-version="openNewVersion(item)" />
                     </td>
@@ -434,6 +552,7 @@ import EnvPresetStatus from './components/EnvPresetStatus.vue'
 import EnvPresetRowActions from './components/EnvPresetRowActions.vue'
 import { useEnvPresetDelete } from './composables/useEnvPresetDelete.ts'
 import { useEnvPresetCatalog } from './composables/useEnvPresetCatalog.ts'
+import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
 import { queryPage, useEnvPresetNavigation } from './composables/useEnvPresetNavigation.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import type { EnvPresetListItem, EnvPresetRuntimeStatus } from './types/envPresetList.ts'
@@ -483,7 +602,7 @@ const props = withDefaults(defineProps<{ active?: boolean; embedded?: boolean }>
 
 const route = useRoute()
 const router = useRouter()
-const { showSuccess, showInfo, showWarning, hasPermission, apiCall } = useTrainingApi()
+const { showSuccess, showInfo, showWarning, showError, confirm, hasPermission, apiCall } = useTrainingApi()
 const { t } = useTrainingI18n()
 
 const emptyText = '-'
@@ -494,6 +613,9 @@ const selectionUnavailable = ref(false)
 
 const selectedPresetId = ref('')
 const detailOpen = ref(false)
+const viewMode = useTrainingViewMode('env-presets', 'cards')
+const selectedIds = ref<string[]>([])
+const batchDeleting = ref(false)
 
 const versionsRefreshKey = ref(0)
 const detailSheetBreakpoint = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -526,6 +648,53 @@ const presetNavigation = useEnvPresetNavigation({ items: presets, projectId, pag
 const canWrite = computed(() => hasPermission('plugin.training-core.env.write'))
 const canDelete = computed(() => hasPermission('plugin.training-core.project.admin'))
 const { deletingPresetId, onDeletePreset } = useEnvPresetDelete({ projectId, presets, canDelete, loading, readGeneration, reload: loadAfterDelete })
+const allSelected = computed(() => presets.value.length > 0 && presets.value.every(item => selectedIds.value.includes(item.id)))
+const someSelected = computed(() => selectedIds.value.length > 0 && !allSelected.value)
+watch([presets, viewMode], () => { selectedIds.value = [] })
+
+function toggleSelectAll(checked: boolean): void {
+  selectedIds.value = checked ? presets.value.map(item => item.id) : []
+}
+
+function toggleSelectOne(id: string): void {
+  if (selectedIds.value.includes(id)) {
+    selectedIds.value = selectedIds.value.filter(item => item !== id)
+  } else {
+    selectedIds.value = [...selectedIds.value, id]
+  }
+}
+
+async function onBatchDeletePresets(): Promise<void> {
+  if (!canDelete.value || loading.value || batchDeleting.value || !selectedIds.value.length) return
+  const ids = [...selectedIds.value]
+  if (!await confirm(
+    t('training_core.common.confirmAction', '确认操作'),
+    t('training_core.envPresetList.confirm.batchDelete', '确定批量删除选中的 {count} 个环境预设？需要审批时将逐条提交。', { count: ids.length }),
+  )) return
+  batchDeleting.value = true
+  let deletedCount = 0
+  let pendingCount = 0
+  let failedCount = 0
+  try {
+    for (const id of ids) {
+      try {
+        const resp = await apiCall<{ deleted?: boolean; state?: string }>(client => client.post(trainingEndpoints.envPresets.delete(id)), { silent: true })
+        if (resp?.deleted) deletedCount += 1
+        else if (resp?.state === 'pending_approval') pendingCount += 1
+        else failedCount += 1
+      } catch {
+        failedCount += 1
+      }
+    }
+    if (deletedCount > 0) showSuccess(t('training_core.envPresetList.messages.batchDeleted', '已删除 {count} 个环境预设', { count: deletedCount }))
+    if (pendingCount > 0) showInfo(t('training_core.envPresetList.messages.batchPending', '{count} 个环境预设删除申请已提交审批', { count: pendingCount }))
+    if (failedCount > 0) showError(t('training_core.envPresetList.messages.batchDeleteFailed', '{count} 个环境预设删除失败', { count: failedCount }))
+    selectedIds.value = []
+    await load()
+  } finally {
+    batchDeleting.value = false
+  }
+}
 const selectedPreset = computed(() => (
   presets.value.find((item) => item.id === selectedPresetId.value) ?? null
 ))
@@ -721,22 +890,9 @@ async function loadAfterDelete(deletedId: string): Promise<void> {
 function formatTime(value: string | null | undefined): string {
   if (!value) return emptyText
   const date = new Date(value)
-  return Number.isNaN(date.getTime())
-    ? value
-    : date.toLocaleString(undefined, {
-      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
-    })
-}
-
-function timeParts(value: string | null | undefined): { date: string; time: string } {
-  if (!value) return { date: emptyText, time: '' }
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return { date: value, time: '' }
+  if (Number.isNaN(date.getTime())) return value
   const pad = (n: number) => String(n).padStart(2, '0')
-  return {
-    date: `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())}`,
-    time: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
-  }
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function kindLabel(kind: string | null | undefined): string {
@@ -1175,12 +1331,129 @@ watch(projectId, (nextProjectId, previousProjectId) => {
 }
 
 .training-envpresets__time {
-  display: block;
+  display: inline-block;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
   white-space: nowrap;
+}
+
+.training-envpresets__select-col {
+  width: 44px !important;
+  min-width: 44px !important;
+  padding-inline: 8px !important;
+}
+
+.training-envpresets__card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 14px;
+}
+
+.training-envpresets__card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: var(--sm-radius, 10px);
+  background: rgb(var(--v-theme-surface));
+  cursor: pointer;
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.training-envpresets__card:hover {
+  border-color: rgba(var(--v-theme-primary), 0.45);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+}
+
+.training-envpresets__card--selected {
+  border-color: rgb(var(--v-theme-primary));
+  box-shadow: 0 0 0 1px rgba(var(--v-theme-primary), 0.28);
+}
+
+.training-envpresets__card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.training-envpresets__card-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.training-envpresets__card-title {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: rgb(var(--v-theme-on-surface));
+  font-size: 14.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.training-envpresets__card-title:hover {
+  color: rgb(var(--v-theme-primary));
+}
+
+.training-envpresets__card-specs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.training-envpresets__spec-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(var(--v-theme-surface-variant), 0.52);
+  color: rgba(var(--v-theme-on-surface), 0.8);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.training-envpresets__card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid rgba(var(--v-border-color), 0.12);
+}
+
+.training-envpresets__card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.training-envpresets__cards-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding: 0 2px;
 }
 
 .training-envpresets__row {

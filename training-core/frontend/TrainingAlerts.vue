@@ -33,28 +33,28 @@
       />
       <template v-else-if="alertSummary">
         <div class="training-alerts__summary-item training-alerts__summary-item--active">
-          <v-icon icon="mdi-bell-alert-outline" size="26" />
+          <span class="training-alerts__summary-icon" aria-hidden="true"><v-icon icon="mdi-bell-alert-outline" size="20" /></span>
           <div>
             <span>{{ t('training_core.alerts.summary.active', '活跃告警') }}</span>
             <strong>{{ alertSummary.active }}</strong>
           </div>
         </div>
         <div class="training-alerts__summary-item training-alerts__summary-item--resolved">
-          <v-icon icon="mdi-check-circle-outline" size="26" />
+          <span class="training-alerts__summary-icon" aria-hidden="true"><v-icon icon="mdi-check-circle-outline" size="20" /></span>
           <div>
             <span>{{ t('training_core.alerts.summary.resolved', '已解决') }}</span>
             <strong>{{ alertSummary.resolved }}</strong>
           </div>
         </div>
         <div class="training-alerts__summary-item training-alerts__summary-item--error">
-          <v-icon icon="mdi-alert-circle-outline" size="26" />
+          <span class="training-alerts__summary-icon" aria-hidden="true"><v-icon icon="mdi-alert-circle-outline" size="20" /></span>
           <div>
             <span>{{ t('training_core.alerts.summary.error', '错误级别') }}</span>
             <strong>{{ alertSummary.error }}</strong>
           </div>
         </div>
-        <div class="training-alerts__summary-item">
-          <v-icon icon="mdi-format-list-bulleted-square" size="26" />
+        <div class="training-alerts__summary-item training-alerts__summary-item--total">
+          <span class="training-alerts__summary-icon" aria-hidden="true"><v-icon icon="mdi-format-list-bulleted-square" size="20" /></span>
           <div>
             <span>{{ t('training_core.alerts.summary.total', '全部告警') }}</span>
             <strong>{{ alertSummary.total }}</strong>
@@ -75,11 +75,11 @@
       <div class="training-alerts__filters-content">
         <v-text-field
           v-model="searchDraft"
-          :label="t('training_core.alerts.filters.search', '搜索')"
           :placeholder="t('training_core.alerts.filters.searchPlaceholder', '搜索告警标题或摘要')"
+          :aria-label="t('training_core.alerts.filters.search', '搜索')"
           prepend-inner-icon="mdi-magnify"
           :disabled="projectState !== 'ready' || loadingAlerts"
-          density="comfortable"
+          density="compact"
           variant="outlined"
           hide-details
           clearable
@@ -89,10 +89,11 @@
         <v-select
           :model-value="selectedProjectId"
           :items="projectSelectItems"
-          :label="t('training_core.alerts.filters.project', '项目')"
+          :placeholder="t('training_core.alerts.filters.project', '项目')"
+          :aria-label="t('training_core.alerts.filters.project', '项目')"
           :loading="projectState === 'loading'"
           :disabled="projectState !== 'ready'"
-          density="comfortable"
+          density="compact"
           variant="outlined"
           hide-details
           @update:model-value="onProjectChange"
@@ -100,9 +101,10 @@
         <v-select
           :model-value="filters.status"
           :items="statusItems"
-          :label="t('training_core.alerts.filters.status', '状态')"
+          :placeholder="t('training_core.alerts.filters.status', '状态')"
+          :aria-label="t('training_core.alerts.filters.status', '状态')"
           :disabled="projectState !== 'ready' || loadingAlerts"
-          density="comfortable"
+          density="compact"
           variant="outlined"
           clearable
           hide-details
@@ -111,9 +113,10 @@
         <v-select
           :model-value="filters.level"
           :items="levelItems"
-          :label="t('training_core.alerts.filters.level', '级别')"
+          :placeholder="t('training_core.alerts.filters.level', '级别')"
+          :aria-label="t('training_core.alerts.filters.level', '级别')"
           :disabled="projectState !== 'ready' || loadingAlerts"
-          density="comfortable"
+          density="compact"
           variant="outlined"
           clearable
           hide-details
@@ -122,9 +125,10 @@
         <v-select
           :model-value="filters.alert_type"
           :items="alertTypeItems"
-          :label="t('training_core.alerts.filters.type', '类型')"
+          :placeholder="t('training_core.alerts.filters.type', '类型')"
+          :aria-label="t('training_core.alerts.filters.type', '类型')"
           :disabled="projectState !== 'ready' || loadingAlerts"
-          density="comfortable"
+          density="compact"
           variant="outlined"
           clearable
           hide-details
@@ -132,14 +136,19 @@
         />
         <div class="training-alerts__filter-actions">
           <v-btn
-            variant="outlined"
+            variant="tonal"
+            color="primary"
+            size="small"
+            rounded="lg"
             :disabled="projectState !== 'ready' || loadingAlerts"
             @click="onSearch"
           >
             {{ t('training_core.alerts.filters.search', '搜索') }}
           </v-btn>
           <v-btn
-            variant="outlined"
+            variant="text"
+            size="small"
+            rounded="lg"
             :disabled="!hasActiveFilters || loadingAlerts"
             @click="resetFilters"
           >
@@ -927,12 +936,8 @@ onMounted(async () => {
   position: relative;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  overflow: hidden;
-  min-height: 96px;
-  margin-bottom: 16px;
-  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity));
-  border-radius: 8px;
-  background: rgb(var(--v-theme-surface));
+  gap: 10px;
+  margin-bottom: 14px;
 }
 
 .training-alerts__summary-progress {
@@ -947,12 +952,23 @@ onMounted(async () => {
   display: flex;
   align-items: center;
   min-width: 0;
-  padding: 18px 24px;
-  gap: 14px;
+  padding: 14px 16px;
+  gap: 12px;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.16));
+  border-radius: var(--sm-radius, 10px);
+  background: rgb(var(--v-theme-surface));
 }
 
-.training-alerts__summary-item + .training-alerts__summary-item {
-  border-left: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity));
+.training-alerts__summary-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: rgba(var(--v-theme-primary), 0.1);
+  color: rgb(var(--v-theme-primary));
 }
 
 .training-alerts__summary-item > div {
@@ -962,43 +978,56 @@ onMounted(async () => {
 }
 
 .training-alerts__summary-item span {
-  color: rgba(var(--v-theme-on-surface), var(--v-medium-emphasis-opacity));
-  font-size: 13px;
+  color: rgba(var(--v-theme-on-surface), 0.62);
+  font-size: 12px;
 }
 
 .training-alerts__summary-item strong {
   color: rgb(var(--v-theme-on-surface));
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 25px;
+  font-size: 1.35rem;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 1.1;
+  line-height: 1.2;
 }
 
-.training-alerts__summary-item--active :deep(.v-icon),
+.training-alerts__summary-item--active .training-alerts__summary-icon {
+  background: rgba(var(--v-theme-error), 0.12);
+  color: rgb(var(--v-theme-error));
+}
+
 .training-alerts__summary-item--active strong {
   color: rgb(var(--v-theme-error));
 }
 
-.training-alerts__summary-item--resolved :deep(.v-icon),
+.training-alerts__summary-item--resolved .training-alerts__summary-icon {
+  background: rgba(var(--v-theme-success), 0.12);
+  color: rgb(var(--v-theme-success));
+}
+
 .training-alerts__summary-item--resolved strong {
   color: rgb(var(--v-theme-success));
 }
 
-.training-alerts__summary-item--error :deep(.v-icon),
+.training-alerts__summary-item--error .training-alerts__summary-icon {
+  background: rgba(var(--v-theme-warning), 0.14);
+  color: rgb(var(--v-theme-warning));
+}
+
 .training-alerts__summary-item--error strong {
   color: rgb(var(--v-theme-warning));
 }
 
 .training-alerts__summary-error {
   grid-column: 1 / -1;
-  margin: 12px;
+  margin: 0;
 }
 
 .training-alerts__filters-content {
   display: grid;
   grid-template-columns: minmax(200px, 1.2fr) minmax(180px, 0.9fr) repeat(3, minmax(130px, 0.7fr)) auto;
   align-items: center;
-  gap: 20px 12px;
+  gap: 10px;
 }
 
 .training-alerts__filter-actions {

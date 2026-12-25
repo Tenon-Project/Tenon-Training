@@ -72,8 +72,8 @@
               <v-icon :icon="roleIcon(m.role)" size="14" start aria-hidden="true" />
               <span>{{ roleLabel(m.role) }}</span>
             </v-chip>
-            <v-btn v-if="canEdit(m)" icon="mdi-delete-outline" size="small" variant="text" color="error"
-              class="project-members__remove-btn"
+            <v-btn v-if="canEdit(m)" icon="mdi-delete-outline" size="small" variant="text" color="default" rounded="lg"
+              class="project-members__remove-btn training-danger-icon"
               :disabled="updatingUserId === m.user_id"
               :aria-label="t('training_core.projectMembers.actions.removeWithName', { name: memberDisplayName(m) })"
               @click="onRemove(m)" />
@@ -198,9 +198,9 @@
                 icon="mdi-delete-outline"
                 size="small"
                 variant="text"
-                color="error"
+                color="default"
                 rounded="lg"
-                class="project-members__remove-btn"
+                class="project-members__remove-btn training-danger-icon"
                 :disabled="updatingUserId === m.user_id"
                 @click="onRemove(m)"
                 :aria-label="t('training_core.projectMembers.actions.removeWithName', '移除 {name}', { name: memberDisplayName(m) })"
@@ -529,7 +529,8 @@ function formatTime(value: string | null | undefined): string {
   try {
     const date = new Date(value)
     if (isNaN(date.getTime())) return value
-    return date.toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit' })
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
   } catch { return String(value) }
 }
 
