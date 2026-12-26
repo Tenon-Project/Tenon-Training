@@ -11,6 +11,8 @@ NAMESPACE = "execution-log-redactions"
 PART_SIZE = 60_000
 MAX_PARTS = 200
 BATCH_PARTS = 128
+DEFAULT_TTL_DAYS = 8
+RENEW_INTERVAL_SECONDS = 24 * 3600
 
 
 def _manifest(plugin, handle_id: str) -> dict:
@@ -36,7 +38,9 @@ def _part_keys(handle_id: str, count: int) -> tuple[str, ...]:
     return tuple(handle_id + ".part." + str(index) for index in range(count))
 
 
-def store(plugin, handle_id: str, values) -> tuple[str, ...]:
+def store(plugin, handle_id: str, values, *, ttl_days: int = DEFAULT_TTL_DAYS) -> tuple[str, ...]:
+    if type(ttl_days) is not int or ttl_days < 1:
+        raise ValueError("日志脱敏上下文 TTL 非法")
     normalized = tuple(dict.fromkeys(value for value in values if type(value) is str and value))
     payload = json.dumps({"handle_id": handle_id, "values_b64": [
         base64.b64encode(value.encode("utf-8")).decode("ascii") for value in normalized
@@ -47,13 +51,18 @@ def store(plugin, handle_id: str, values) -> tuple[str, ...]:
     manifest = json.dumps({"handle_id": handle_id, "count": len(parts), "offset_mode": "source_bytes_v1",
         "sha256": hashlib.sha256(payload.encode("ascii")).hexdigest()}, separators=(",", ":"))
     items = tuple(zip(_part_keys(handle_id, len(parts)), parts))
-    expires_at = datetime.now(timezone.utc) + timedelta(days=8)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=ttl_days)
     for offset in range(0, len(items), BATCH_PARTS):
         batch = items[offset:offset + BATCH_PARTS]
         if offset + BATCH_PARTS >= len(items):
             batch += ((handle_id, manifest),)
         plugin.host_store_secrets(NAMESPACE, handle_id, batch, expires_at=expires_at)
     return normalized
+
+
+def renew(plugin, handle_id: str, values, *, ttl_days: int = DEFAULT_TTL_DAYS) -> tuple[str, ...]:
+    """为仍在运行的任务续期日志脱敏上下文，防止超长任务在 8 天后硬过期。"""
+    return store(plugin, handle_id, values, ttl_days=ttl_days)
 
 
 def restore(plugin, handle_id: str) -> tuple[str, ...]:

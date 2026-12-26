@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .image_preparation import RuntimeImagePreparationError
+
 import asyncio
 import base64
 import binascii
@@ -21,6 +23,7 @@ from workspace_runtime_gateway.tunnel import (
 )
 
 from workspace_runtime_contracts import (
+    RuntimeImagePrepareRequest,
     parse_runtime_start_command,
     parse_runtime_stop_command,
     parse_runtime_stop_notice_command,
@@ -518,6 +521,7 @@ class AgentControlMessageRouter:
         persist_lease_renewal: Callable[[object], Awaitable[None]] | None = None,
         secret_bundles: AgentRuntimeSecretBundleStore | None = None,
         notify_stop_imminent: Callable[..., Awaitable[bool]] | None = None,
+        prepare_image: Callable[[str, str], Awaitable[object]] | None = None,
     ) -> None:
         self._watchdog = watchdog
         self._host_id = host_id
@@ -536,6 +540,7 @@ class AgentControlMessageRouter:
         self._persist_lease_renewal = persist_lease_renewal
         self._secret_bundles = secret_bundles or AgentRuntimeSecretBundleStore()
         self._notify_stop_imminent = notify_stop_imminent
+        self._prepare_image = prepare_image
 
     async def control_connected(self) -> None:
         await self._watchdog.control_restored()
@@ -551,6 +556,23 @@ class AgentControlMessageRouter:
         if not isinstance(payload, Mapping):
             raise AgentControlMessageError("control message must be an object")
         message_type = payload.get("type")
+        if message_type == "image_prepare":
+            try:
+                request = RuntimeImagePrepareRequest.parse_wire(payload)
+            except ValueError as error:
+                raise AgentControlMessageError("Runtime image preparation request invalid") from error
+            self._require_host_identity(payload)
+            if self._prepare_image is None:
+                result = request.result_wire(state="failed", error_code="image_prepare_unavailable")
+            else:
+                try:
+                    status = await self._prepare_image(request.image_digest, request.architecture)
+                    if status.image_digest != request.image_digest or status.architecture != request.architecture:
+                        raise AgentControlMessageError("Runtime image preparation response identity differs")
+                    result = request.result_wire(state=status.state, error_code=status.error_code)
+                except RuntimeImagePreparationError as error:
+                    result = request.result_wire(state="failed", error_code=error.code)
+            return json.dumps(result, sort_keys=True, separators=(",", ":")).encode("utf-8")
         if message_type == "lease_renew":
             self._require_fields(payload, self._RENEW_FIELDS, "lease renewal")
             self._require_host_identity(payload)

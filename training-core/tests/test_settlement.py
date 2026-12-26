@@ -389,22 +389,56 @@ def test_runner_terminal_event_settles_once_and_acknowledges_replay(
     events = []
     monkeypatch.setattr(plugin, 'publish_event', lambda name, body: events.append((name, body)), raising=False)
     jobs = F.get_model('TrainingJob').objects
-    jobs.filter(id=job_id).update(state='running', runner_kind=kind, runner_exec_handle='terminal-handle')
+    from uuid import uuid4
+    node_uuid = str(uuid4())
+    dispatch_id = 'a' * 64
+    handle = 'dispatch-' + dispatch_id if cancel else 'terminal-handle'
+    jobs.filter(id=job_id).update(
+        state='allocating' if cancel else 'running', runner_kind=kind,
+        runner_exec_handle=handle, assigned_node_uuids_json=[node_uuid] if cancel else [],
+    )
     attempt = _make_running_attempt(project=project, job_id=job_id)
     repository = SchedulerDataRepository(plugin.ctx.data)
     entry = repository.enqueue_queue_entry(job_id=job_id, priority=1)
-    repository.claim_queue_entry(entry.id)
+    claimed = repository.claim_queue_entry(entry.id)
+    if cancel:
+        # Bind the exact allocating queue generation before the dispatched state.
+        repository.record_venv_dispatch_identity(
+            entry_id=entry.id, job_id=job_id, project_id=str(project.id),
+            dispatch_id=dispatch_id, node_uuid=node_uuid, queue_entry_version=claimed.version,
+        )
+        jobs.filter(id=job_id).update(state='running')
+        attempt.runner_exec_handle = handle
+        attempt.runner_kind = kind
+        attempt.assigned_node_uuids_json = [node_uuid]
+        attempt.save(update_fields=['runner_exec_handle', 'runner_kind', 'assigned_node_uuids_json'])
     repository.mark_queue_entry_dispatched(entry.id)
     if cancel:
-        repository.cancel_queue_entry(job_id=job_id)
+        requested = repository.cancel_queue_entry(job_id=job_id)
+        assert requested.request_runner_cancellation_after_commit is True
+        assert requested.settle_budget_after_commit is False
     source = 'training-runner-' + kind
-    event = PluginEvent(name='runner.exec.state_changed', source_plugin=source, data={
-        'job_id': job_id, 'runner_kind': kind, 'handle_id': 'terminal-handle',
+    event_data = {
+        'job_id': job_id, 'runner_kind': kind, 'handle_id': handle,
         'state': 'failed' if cancel else 'completed', 'exit_code': -15 if cancel else 0,
         'started_at': 1700000000, 'finished_at': 1700000060,
-    })
+    }
     with F.sdk_call_context(caller_plugin_id=source, target_plugin_id='training-core',
                             capability='plugin.api', callable_name='runner.exec.state_changed'):
+        if cancel:
+            # A pre-cancel terminal frame and wrong generation must not settle.
+            old = PluginEvent(name='runner.exec.state_changed', source_plugin=source, data=event_data)
+            pending = handle_runner_exec_state_changed_v3(plugin, old)
+            assert pending['cancel_cleanup_pending'] is True
+            assert jobs.get(id=job_id).actual_gpu_hours is None
+            event_data.update(state='cancelled', cancel_cleanup_ack=True, dispatch_id=dispatch_id,
+                              queue_entry_version=claimed.version, node_uuid=node_uuid)
+            stale = PluginEvent(name='runner.exec.state_changed', source_plugin=source,
+                                data={**event_data, 'queue_entry_version': claimed.version + 1})
+            with pytest.raises(ValueError, match='取消清理回执与当前派发不匹配'):
+                handle_runner_exec_state_changed_v3(plugin, stale)
+            assert jobs.get(id=job_id).actual_gpu_hours is None
+        event = PluginEvent(name='runner.exec.state_changed', source_plugin=source, data=event_data)
         first = handle_runner_exec_state_changed_v3(plugin, event)
         replay = handle_runner_exec_state_changed_v3(plugin, event)
     expected = 'cancelled' if cancel else 'completed'

@@ -56,6 +56,18 @@ def retry_job_artifact_collection(request: HttpRequest, job_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def discard_job_artifact_collection(request: HttpRequest, job_id) -> JsonResponse:
+    try:
+        actor = H.require_actor(request)
+        body = H.parse_request_body(request, allowed={'confirm_discard','request_token'}, required={'confirm_discard','request_token'})
+        if body.get('confirm_discard') is not True:
+            from ..exceptions import ValidationError
+            raise ValidationError('必须明确确认放弃未上传产物')
+        return H.json_response(artifact_delivery.request_publication_discard(actor, str(job_id),request_token=body['request_token']))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def list_job_checkpoints(request: HttpRequest, job_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)

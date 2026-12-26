@@ -49,6 +49,9 @@
       "slow": "The server is still verifying. Refresh snapshot status later."
     },
     "artifactDelivery": {
+      "discardUnpublished": "Discard unpublished artifacts",
+      "discardConfirm": "Permanently abandon unpublished artifacts and remove original node files after security approval.",
+      "publicationPaused": "Artifact upload paused. Automatic file cleanup is blocked.",
       "requiredFailed": "Required artifacts could not be collected. Check the output directory.",
       "outputs": "Publish artifacts",
       "inputs": "Receive artifacts",
@@ -62,7 +65,11 @@
       "outputRoot": "Paths are relative to SM_OUTPUT_DIR. A single * may match one unique directory, e.g. run_*/best.pt.",
       "mode": "Collection mode",
       "archiveMembers": "{count} files",
-      "modes": {"file":"Single file","files":"Multiple files","directory":"Directory archive (ZIP)"},
+      "modes": {
+        "file": "Single file",
+        "files": "Multiple files",
+        "directory": "Directory archive (ZIP)"
+      },
       "directoryPath": "Relative directory (. for output root)",
       "filter": "Pattern",
       "filterKind": "Pattern type",
@@ -119,7 +126,18 @@
         "unknown": "Unknown error"
       },
       "confirmAction": "Confirm action",
-      "listSeparator": ", "
+      "listSeparator": ", ",
+      "batch": {
+        "clear": "Clear selection",
+        "delete": "Delete selected",
+        "selected": "{count} selected",
+        "selectAll": "Select all"
+      },
+      "viewMode": {
+        "label": "Change view",
+        "cards": "Card view",
+        "table": "List view (bulk actions)"
+      }
     },
     "userIdentity": {
       "fallback": "Unknown user"
@@ -130,6 +148,7 @@
         "invalid": "Unrecognized preparation message",
         "downloadSize": "{size} bytes",
         "stages": {
+          "preparation_logs_incomplete": "Some preparation logs could not be uploaded",
           "code": "Downloading and verifying code snapshot",
           "code_verified": "Code downloaded and verified",
           "code_extracted": "Code extracted",
@@ -208,6 +227,7 @@
       "emptyFinished": "No log records",
       "clearedWindow": "Current window cleared",
       "loadOlder": "Load earlier logs",
+      "unavailableChunk": "[This log segment is temporarily unavailable]",
       "disconnected": "Disconnected",
       "lineUnit": "lines",
       "export": "Export Logs",
@@ -224,12 +244,23 @@
         "historyFailed": "Unable to load historical logs. Please try again.",
         "ticketFailed": "Unable to connect to live logs. Please try again later.",
         "copyFailed": "Unable to copy logs. Please try again.",
+        "exportFailed": "Full log export failed. Please retry.",
         "maxReconnect": "Log connection failed after the maximum retries"
       },
       "messages": {
         "ticketUnavailable": "Live logs are temporarily unavailable. Please try again later.",
         "connectFailed": "[Logs] Live log connection failed. Try again later or refresh the job details."
-      }
+      },
+      "searchPlaceholder": "Filter logs...",
+      "streamFilter": "Log stream filter",
+      "filterAll": "All",
+      "filterPrep": "Setup",
+      "matchedCount": "{shown} / {total} lines",
+      "enableWrap": "Enable word wrap",
+      "disableWrap": "Disable word wrap",
+      "noMatch": "No logs match the current filter",
+      "resetFilter": "Reset filter",
+      "jumpBottom": "Jump to bottom"
     },
     "nodeDetailJobs": {
       "title": "Running Training Jobs",
@@ -269,6 +300,7 @@
       "scheduled": "Scheduled",
       "dispatching": "Dispatching",
       "running": "Running",
+      "finalizing": "Finalizing",
       "completed": "Completed",
       "failed": "Failed",
       "cancelled": "Cancelled",
@@ -462,7 +494,8 @@
       },
       "list": {
         "title": "Projects",
-        "count": "({count} total)"
+        "count": "({count} total)",
+        "countShort": "{count} total"
       },
       "actions": {
         "refresh": "Refresh",
@@ -471,7 +504,8 @@
         "reset": "Reset",
         "open": "View details",
         "more": "More",
-        "delete": "Delete Project"
+        "delete": "Delete Project",
+        "batchDelete": "Delete selected"
       },
       "headers": {
         "name": "Project / Description",
@@ -510,6 +544,7 @@
         "overCommitted": "Overcommitted",
         "healthy": "Healthy",
         "available": "Available",
+        "idle": "Idle",
         "running": "Running",
         "queued": "Queued",
         "completed": "Completed",
@@ -544,28 +579,47 @@
         "prevPage": "Previous",
         "nextPage": "Next",
         "pageInfo": "{page} / {total}"
-      }
+      },
+      "noDefaultPool": "No default resource pool",
+      "noDescription": "No project description"
     },
     "projectForm": {
       "title": "Create Training Project",
       "subtitle": "Configure project basics, resource quota, and default runtime settings.",
+      "sections": {
+        "basic": "Basic Information",
+        "quota": "Resource Quota",
+        "quotaPresets": "Quick quota presets",
+        "advanced": "Advanced & Optional Settings",
+        "optionalHint": "Slug, auto-approval threshold, default image",
+        "optionalSummary": "{count} configured"
+      },
+      "units": {
+        "gpuHours": "GPU·h"
+      },
+      "actions": {
+        "refreshImages": "Refresh image catalog"
+      },
       "fields": {
         "name": "Project Name",
         "slug": "Project Slug (optional)",
-        "quota": "GPU Quota (GPU hours)",
+        "slugShort": "Project Slug",
+        "quota": "GPU Quota",
         "autoApproveThreshold": "Auto-Approval Threshold (optional)",
+        "autoApproveThresholdShort": "Auto-Approval Threshold",
         "defaultImage": "Default Image (optional)",
+        "defaultImageShort": "Default Image",
         "groupId": "Node Group ID (optional)",
         "description": "Project Description"
       },
       "placeholders": {
-        "name": "Enter project name",
-        "slug": "Lowercase letters, numbers, and hyphens",
-        "quota": "Enter quota, for example 780",
-        "autoApproveThreshold": "Enter threshold, for example 300",
+        "name": "e.g., YOLO11 Pedestrian Detection",
+        "slug": "Auto if blank, e.g., yolo-v11",
+        "quota": "Enter quota, e.g., 100",
+        "autoApproveThreshold": "e.g., 50 (optional)",
         "groupId": "Enter node group ID",
-        "description": "Enter project description (optional)",
-        "defaultImage": "Image reference, for example pytorch/pytorch:2.0-cuda11.8"
+        "description": "Describe training goals, dataset source, or purpose (optional)",
+        "defaultImage": "Select or enter image reference, e.g., pytorch/pytorch:2.0-cuda11.8"
       },
       "hints": {
         "slug": "Leave blank to let the system generate one. Avoid changing it after creation.",
@@ -576,13 +630,16 @@
         "description": "Optional, up to 4096 characters."
       },
       "warnings": {
-        "zeroQuota": "Jobs cannot be submitted while quota is 0. Allocate GPU hours after project creation."
+        "zeroQuota": "Quota is currently 0. Allocate GPU hours after creation before submitting training jobs."
       },
       "validation": {
         "nameRequired": "Project name is required",
+        "nameInvalidChars": "Project name cannot contain control characters or < > symbols",
         "quotaRequired": "GPU quota is required",
         "quotaNonNegative": "Quota cannot be negative",
+        "quotaInvalidFormat": "Enter a non-negative number (up to 12 integer and 6 decimal digits)",
         "thresholdNonNegative": "Auto-approval threshold cannot be negative",
+        "thresholdInvalidFormat": "Threshold must be a non-negative number (up to 12 integer and 6 decimal digits)",
         "groupIdPositiveInteger": "Node group ID must be a positive integer"
       }
     },
@@ -798,15 +855,24 @@
           "createdAt": "Created"
         },
         "messages": {
-          "created": "Experiment created"
-        }
+          "created": "Experiment created",
+          "batchDeleteFailed": "Failed to delete {count} experiments",
+          "batchDeleted": "Deleted {count} experiments",
+          "batchPendingApproval": "Submitted {count} experiment deletion requests; confirmation is pending."
+        },
+        "confirm": {
+          "batchDelete": "Delete the {count} selected experiments? This cannot be undone."
+        },
+        "idle": "Idle",
+        "noDescription": "No experiment description"
       },
       "jobs": {
         "title": "Training Jobs",
         "empty": "No training jobs yet",
         "fallbackName": "Unnamed training job",
         "actions": {
-          "locateExperiment": "Locate experiment"
+          "locateExperiment": "Locate experiment",
+          "batchCancel": "Cancel selected"
         },
         "headers": {
           "name": "Job",
@@ -814,6 +880,17 @@
           "state": "State",
           "createdAt": "Created",
           "updatedAt": "Updated"
+        },
+        "confirm": {
+          "batchCancel": "Cancel the {count} selected training jobs?",
+          "batchDelete": "Delete the {count} selected training job records? This cannot be undone."
+        },
+        "messages": {
+          "batchCancelFailed": "Failed to cancel {count} training jobs",
+          "batchCancelled": "Requested cancellation of {count} training jobs",
+          "batchDeleteFailed": "Failed to delete {count} training jobs",
+          "batchDeleted": "Deleted {count} training jobs",
+          "batchPendingApproval": "Submitted {count} training job deletion requests; confirmation is pending."
         }
       },
       "overview": {
@@ -872,7 +949,7 @@
             "creator": "Creator",
             "createdAt": "Created",
             "description": "Description",
-            "dataset": "Dataset Version"
+            "dataset": "Dataset"
           },
           "noPermission": "No experiment read permission",
           "loadFailed": "Experiments could not be loaded. Refresh or try again later.",
@@ -890,7 +967,7 @@
           "fields": {
             "experiment": "Experiment",
             "startedAt": "Started",
-            "dataset": "Dataset Version",
+            "dataset": "Dataset",
             "updatedAt": "Updated"
           },
           "open": "View Training Details"
@@ -1236,7 +1313,8 @@
           "unknown": "System default"
         },
         "metricsHint": "Looking for training loss / accuracy scalar curves?",
-        "openMetricsTab": "View Training Curves"
+        "openMetricsTab": "View Training Curves",
+        "openNodeControlHint": "Click to open node control panel"
       },
       "configuration": {
         "environment": "Environment preset",
@@ -1268,7 +1346,10 @@
         "unknownGpu": "Unknown model",
         "computePending": "Waiting for automatic allocation",
         "computeUnavailable": "— (task limits not recorded)",
-        "environmentUnavailable": "Environment preset version is unavailable or inaccessible"
+        "environmentUnavailable": "Environment preset version is unavailable or inaccessible",
+        "datasetContentHashHint": "Content hash snapshot ({hash}) · Click to open dataset version",
+        "datasetContentHashPlainHint": "Content hash snapshot ({hash})",
+        "datasetLinkHint": "Click to open dataset version"
       },
       "exit": {
         "success": "0 (completed successfully)",
@@ -1324,6 +1405,9 @@
         "loadFailed": "Unable to load diagnostics and stage history. Please retry.",
         "unifiedHelp": "Runtime events combine SDK, TensorBoard, scheduler, execution environment, node monitoring, and checkpoints in chronological order to help pinpoint issues by step, node, and rank.",
         "stageHistoryTitle": "Stage History",
+        "technicalDetails": "Detailed records",
+        "detailsLoadFailed": "Unable to load detailed records",
+        "loadOlderStages": "Load earlier stages",
         "events": "Events",
         "logChunks": "Log Records",
         "logs": "Log Output",
@@ -1347,7 +1431,8 @@
           "run": "Training Run",
           "settle": "Usage Settlement",
           "stop": "Finished",
-          "terminated": "Terminated with error"
+          "terminated": "Terminated with error",
+          "initializing": "Environment Initialization"
         },
         "actors": {
           "scheduler": "Scheduler",
@@ -1359,7 +1444,11 @@
           "completed": "Completed",
           "running": "Running",
           "pending": "Pending",
+          "recordPending": "Pending",
+          "recorded": "Recorded",
           "error": "Error",
+          "warning": "Warning",
+          "critical": "Critical",
           "cancelled": "Cancelled",
           "preempted": "Preempted",
           "failed": "Failed"
@@ -1371,6 +1460,16 @@
           "settled": "Usage Settled",
           "archiveCompleted": "Archive Cleanup",
           "logChunk": "Logs Collected",
+          "reliableLogCommitted": "Training log stored",
+          "artifactWriteIntent": "Artifact write requested",
+          "platformLogCommitted": "Platform log stored",
+          "platformLogWriteIntent": "Platform log write requested",
+          "archiveWriteIntent": "Archive write requested",
+          "computeReleased": "Compute resources released",
+          "dispatchIdentity": "Dispatch identity confirmed",
+          "dispatchLedger": "Dispatch recorded",
+          "dispatchCommitted": "Dispatch confirmed",
+          "unknownFailure": "Error event",
           "diagnosisResolved": "Diagnostic Handled",
           "cleanupReplayRequested": "Re-run Cleanup Requested",
           "gpuAllocated": "Resources Allocated",
@@ -1379,12 +1478,25 @@
           "runnerCleanupCompleted": "Environment Cleanup Completed",
           "runnerCleanupFailed": "Environment Cleanup Failed",
           "unknown": "Runtime Event",
-          "archivePending": "Pending Archive"
+          "archivePending": "Pending Archive",
+          "cancelRequested": "Cancellation Requested",
+          "cancelCleanupPending": "Waiting for Cancellation Cleanup",
+          "cancelCleanupConfirmed": "Cancellation Cleanup Confirmed",
+          "autoRetryCreated": "Auto Retry Scheduled",
+          "autoRetryExhausted": "Auto Retries Exhausted",
+          "archived": "Removed from Experiment List",
+          "deleted": "Job Deleted",
+          "guardedObjectTombstone": "Object Storage Tombstone",
+          "storageCleanupRequested": "Storage Cleanup Requested",
+          "schedulerJobCompleted": "Scheduler Job Completed",
+          "schedulerJobFailed": "Scheduler Job Failed",
+          "schedulerCancelRequested": "Scheduler Cancellation Requested"
         },
         "headers": {
           "phase": "Stage",
           "status": "Status",
           "startedAt": "Start Time",
+          "time": "Time",
           "endedAt": "End Time",
           "duration": "Duration",
           "actor": "Triggered By",
@@ -1681,10 +1793,14 @@
           "all": "All"
         },
         "intervals": {
+          "1s": "1s",
+          "5s": "5s",
+          "15s": "15s",
           "1m": "1 minute",
           "5m": "5 minutes"
         },
         "precision": {
+          "cgroup": "Workload process group (including children)",
           "allocatedDevice": "Allocated GPU totals",
           "process": "Per-process",
           "container": "Per-container",
@@ -1699,25 +1815,41 @@
           "empty": "No node resource samples"
         },
         "task": {
+          "cpuAllocated": "CPU usage ({cores} vCPU)",
+          "cpuCores": "Equivalent CPU cores used",
+          "cpuCoreUnit": " cores",
+          "cpuCapacityUnknown": "The allocated CPU capacity is unknown; only measured equivalent cores are shown.",
+          "cpuOverCapacity": "A brief sample exceeded the allocation. Percentage is capped at 100%; equivalent cores retain the actual measurement.",
+          "disk": "Cumulative disk I/O",
+          "network": "Cumulative network traffic",
+          "diskRead": "Disk read",
+          "diskWrite": "Disk write",
+          "networkRx": "Network receive",
+          "networkTx": "Network send",
+          "unavailable": "No attributable samples available",
+          "missing": "No reliable samples: {metrics}",
           "memoryAbsolute": "Task memory usage",
           "title": "Task resource usage",
           "cpu": "CPU usage",
           "memory": "Memory usage",
-          "empty": "Container or process samples appear once the job runs"
+          "empty": "Container or process samples appear once the job runs",
+          "cpuAndMemory": "CPU & Memory Utilization"
         },
         "accelerator": {
           "memoryAbsolute": "GPU memory usage",
           "title": "Accelerator usage",
           "utilization": "Utilization",
           "memory": "Memory usage",
-          "empty": "No accelerator samples"
+          "empty": "No accelerator samples",
+          "utilAndMemory": "GPU & VRAM Utilization"
         },
         "degradedHint": "Some charts are temporarily unavailable: {segments}",
         "degraded": {
           "node_series": "node resource usage",
           "accelerator_series": "accelerator usage",
           "task_series": "task resource usage"
-        }
+        },
+        "live": "Live"
       },
       "failure": {
         "title": "Job Failed",
@@ -1890,6 +2022,7 @@
         "capacity": "Free / total",
         "vendorCapacity": "{vendor} {free} / {total}",
         "selectionUnavailable": "Current inventory cannot satisfy the selected GPU constraints",
+        "willQueue": "Matching resources are busy. The job will queue until resources become available.",
         "gpuPerNode": "GPUs per node",
         "freeTotal": "Cluster free",
         "maxPerNode": "Up to {count} free GPUs on one node",
@@ -1994,7 +2127,10 @@
       "messages": {
         "submitted": "Job submitted"
       },
-      "summaryCpu": "CPU · single node · up to {runtime}"
+      "summaryCpu": "CPU · single node · up to {runtime}",
+      "dependenciesBuilding": "Environment dependencies are being built. Refresh after the build finishes.",
+      "dependenciesMissing": "Environment dependencies are unavailable. Check the build logs in the preset.",
+      "refreshDependencies": "Refresh dependency status"
     },
     "experimentDetail": {
       "notStarted": "Not started",
@@ -2781,7 +2917,8 @@
       "tabular": {
         "summary": "{rows} rows · {cols} columns",
         "truncated": "Showing first {rows} rows and {cols} columns"
-      }
+      },
+      "sourceRowsTruncated": "Only the first 8,000 lines are shown. Download to view the full file."
     },
     "datasetVersions": {
       "title": "Version History ({count})",
@@ -2817,8 +2954,10 @@
         "hashCopied": "Hash copied to clipboard"
       },
       "errors": {
+        "linkUnavailable": "The requested version is unavailable.",
         "loadFailed": "Unable to load the version list. Please retry."
-      }
+      },
+      "highlighted": "Selected"
     },
     "datasetCompare": {
       "title": "Version Compare",
@@ -2943,13 +3082,17 @@
         "prefillFailed": "Could not read the latest version configuration. Refresh and try again."
       },
       "confirm": {
-        "delete": "Deleting environment preset \"{name}\" requires approval. Submit the request?"
+        "delete": "Deleting environment preset \"{name}\" requires approval. Submit the request?",
+        "batchDelete": "Delete the {count} selected environment presets? If approval is required, requests will be submitted individually."
       },
       "messages": {
         "saved": "Environment preset saved",
         "deleted": "Environment preset deleted",
         "deleteSubmitted": "Delete request submitted",
-        "deleteFailed": "Failed to submit the delete request. Try again."
+        "deleteFailed": "Failed to submit the delete request. Try again.",
+        "batchDeleteFailed": "Failed to delete {count} environment presets",
+        "batchDeleted": "Deleted {count} environment presets",
+        "batchPending": "Submitted {count} preset deletion requests; confirmation is pending."
       },
       "kind": {
         "docker": "Docker Image",
@@ -3414,7 +3557,9 @@
       },
       "fields": {
         "priority": "Priority"
-      }
+      },
+      "emptyFilteredHint": "Try a broader search or reset the filters",
+      "emptyHint": "Jobs awaiting scheduling appear here in priority order after submission."
     },
     "alerts": {
       "title": "Alert Center",
@@ -3745,6 +3890,7 @@
         "unknown": "Runtime environment"
       },
       "datasetRoles": {
+        "input": "Task input",
         "train": "Training",
         "validation": "Validation",
         "val": "Validation",
@@ -3787,13 +3933,30 @@
     "runMetrics": {
       "metric": "Metric",
       "rank": "Rank",
-      "smooth": "Smooth",
+      "smooth": "Smooth lines",
+      "smoothHint": "Only smooths the line; original data is unchanged.",
+      "limitedSeriesHint": "The server point limit was reached; the chart may contain sampled original records.",
       "allRanks": "All",
       "empty": "No metric data",
       "emptyHint": "Metrics reported by the SDK or parsed from framework logs appear here.",
       "errors": {
         "loadFailed": "Unable to load metric data. Please retry."
-      }
+      },
+      "searchPlaceholder": "Filter metrics...",
+      "columnsLabel": "Columns per row",
+      "cols1": "1 column",
+      "cols2": "2 columns",
+      "cols3": "3 columns",
+      "totalCount": "{count} metrics",
+      "filteredCount": "{shown} / {total}",
+      "groupFilter": "Metric groups",
+      "allGroups": "All",
+      "otherGroup": "Other",
+      "noMatch": "No metrics match the current filter",
+      "resetFilter": "Reset filter",
+      "expandChart": "Expand chart",
+      "collapseChart": "Restore grid size",
+      "range": "Range"
     },
     "runSearch": {
       "failed": "Search failed. Check your filters and try again.",
@@ -5469,6 +5632,8 @@
       },
       "state": {
         "loading": "Loading repository content…",
+        "openingEditor": "Preparing your editor…",
+        "openingEditorHint": "The editor will open automatically when ready.",
         "emptyDirectory": "This directory has no files",
         "binary": "This file is not readable text and is not displayed.",
         "truncated": "This file is large; only part of it is shown."
@@ -5549,7 +5714,11 @@
         "cancel": "Cancel",
         "confirm": "Confirm"
       },
-      "identity": {"title": "Git author identity", "hint": "Apply this configuration in your local repository to associate future commits with your account.", "copyConfig": "Copy Git configuration"},
+      "identity": {
+        "title": "Git author identity",
+        "hint": "Apply this configuration in your local repository to associate future commits with your account.",
+        "copyConfig": "Copy Git configuration"
+      },
       "tokens": {
         "title": "Access tokens (HTTPS)",
         "hint": "Use tenon-git as the username and this token as the password when cloning or pushing. The plaintext is shown only once after creation.",
@@ -5573,7 +5742,13 @@
       },
       "sshKeys": {
         "sync": "Sync",
-        "states": {"pending": "Pending sync", "syncing": "Sync outcome unconfirmed", "conflict": "SSH key conflict", "external": "Existing native key", "revoking": "Revocation unconfirmed"},
+        "states": {
+          "pending": "Pending sync",
+          "syncing": "Sync outcome unconfirmed",
+          "conflict": "SSH key conflict",
+          "external": "Existing native key",
+          "revoking": "Revocation unconfirmed"
+        },
         "title": "SSH public keys",
         "hint": "After adding a key you can clone over SSH. Your private key never leaves your machine.",
         "add": "Add key",
@@ -5794,6 +5969,9 @@
         "selectTargetPool": "Select target GPU pool",
         "noGpuSelected": "None of the selected nodes report GPUs",
         "addedToPool": "Added {count} GPU nodes to pool “{pool}”",
+        "addedToPoolWithSkipped": "Added {count} GPU nodes to pool “{pool}” (skipped {skipped} already assigned)",
+        "alreadyAssigned": "Selected nodes already have GPUs assigned to another pool",
+        "skippedAssigned": "Skipped {count} nodes already assigned to another pool",
         "removedFromPool": "Removed {count} nodes from pool “{pool}”",
         "stateConfirm": "Set {count} selected GPU nodes to “{state}”? This immediately affects scheduling.",
         "stateCompleted": "Updated {succeeded} nodes ({gpus} GPUs affected)",
@@ -5878,7 +6056,8 @@
         "duplicate": "This identifier is already in use",
         "whole": "Whole nodes (all GPUs included)",
         "individual": "Individual GPUs",
-        "addByModel": "{model} · {count} GPUs"
+        "addByModel": "{model} · {count} GPUs",
+        "assignedToPool": "Assigned to {pools}"
       },
       "allocations": {
         "title": "Active allocations: {pool}",

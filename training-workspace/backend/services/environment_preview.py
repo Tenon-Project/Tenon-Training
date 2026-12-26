@@ -10,6 +10,7 @@ import re
 from uuid import UUID, uuid4
 
 from src.plugin_sdk.data import CreateRecord, DataFilter, DataQuery, DataSort, RecordKey, UpdateRecord
+from src.plugin_sdk.errors import PluginConflictError
 
 from ..exceptions import WorkspaceConflictError, WorkspaceForbidden, WorkspaceProtocolError, WorkspaceValidationError
 from ..repositories.runtime_start_cleanup import RuntimeStartCancellation
@@ -139,13 +140,20 @@ class PreviewRepository:
         return self.data.repository(_kind()).update(row.key, UpdateRecord(values), expected_version=row.version)
 
     def pending(self):
-        # Starting/cleanup work must be bounded and cleanup takes priority.
+        # 只扫描数据库；宿主RPC由每个预览的独立任务处理。稳定排序
+        # 并遍历初始页数，避免前20项（不变的running状态）长期占满扫描。
         for state in ("deleting", "running", "starting", "queued"):
-            yield from self.data.repository(_kind()).list(DataQuery(
-                filters=(DataFilter("state", "eq", state),),
-                ordering=(DataSort("updated_at"),), page_size=20,
-            )).records
-
+            repository = self.data.repository(_kind())
+            page_number, total_pages = 1, 1
+            while page_number <= total_pages:
+                page = repository.list(DataQuery(
+                    filters=(DataFilter("state", "eq", state),),
+                    ordering=(DataSort("id"),), page=page_number, page_size=100,
+                ))
+                if page_number == 1:
+                    total_pages = (page.total + 99) // 100
+                yield from page.records
+                page_number += 1
 
 def _pool(host, fields, arch):
     raw = host.list_pools({"user_id": fields["actor_id"], "username": f"user-{fields['actor_id']}",
@@ -286,44 +294,90 @@ def _delete(repo, host, row):
     return repo.update(row, {"state": "deleted"})
 
 
+def _preview_expired(row, now):
+    # 预览必须有有效、可确认的终止时间。损坏的期限不能无限续租。
+    try:
+        return _date(row.fields["expires_at"]) <= now
+    except (ValueError, TypeError, WorkspaceProtocolError):
+        return True
+
+
+def _preview_work_kind(row, now):
+    state = row.fields["state"]
+    if state not in _ACTIVE:
+        return None
+    if state == "running" and not _preview_expired(row, now):
+        return "renewal"
+    return "operation"
+
+
 def reconcile_previews(plugin, payload):
+    """只派发单预览任务；慢镜像启动不再占住其它预览的续租。"""
     if payload != {}:
         raise ValueError("预览任务参数错误")
     repo = PreviewRepository(plugin.ctx.data)
-    host = workspace_runtime_host(plugin)
     now = datetime.now(timezone.utc)
-    processed = 0
+    enqueued = 0
     for row in repo.pending():
-        try:
-            if row.fields["state"] != "deleting" and _date(row.fields["expires_at"]) <= now:
+        kind = _preview_work_kind(row, now)
+        if kind is None:
+            continue
+        preview_id = canonical_id(str(row.key.id))
+        plugin.host_enqueue_task(
+            "workspace-preview-renewals" if kind == "renewal" else "workspace-preview-operations",
+            f"training_workspace.environment_preview_{kind}",
+            {"preview_id": preview_id},
+            coalesce_key=f"preview:{preview_id}",
+        )
+        enqueued += 1
+    return {"enqueued": enqueued}
+
+
+def process_preview(plugin, payload, *, kind):
+    """重读权威状态并处理单个资源。跨队列迟到任务不得接管别的阶段。"""
+    if not isinstance(payload, dict) or set(payload) != {"preview_id"} or kind not in {"renewal", "operation"}:
+        raise ValueError("预览任务参数错误")
+    preview_id = canonical_id(payload["preview_id"])
+    repo = PreviewRepository(plugin.ctx.data)
+    row = plugin.ctx.data.repository(_kind()).get(key=RecordKey(preview_id))
+    now = datetime.now(timezone.utc)
+    if not row or _preview_work_kind(row, now) != kind:
+        return {"processed": 0}
+    host = workspace_runtime_host(plugin)
+    try:
+        if kind == "renewal":
+            _renew(repo, host, row, now)
+        else:
+            if row.fields["state"] != "deleting" and _preview_expired(row, now):
                 row = repo.update(row, {"state": "deleting"})
-            state = row.fields["state"]
-            if state in ("queued", "starting"):
+            if row.fields["state"] in ("queued", "starting"):
                 row = _start(repo, host, row)
-            elif state == "running":
-                row = _renew(repo, host, row, now)
             if row.fields["state"] == "deleting":
                 _delete(repo, host, row)
-            processed += 1
-        except Exception as failure:
-            # Never disclose the Runtime error body (could include internal
-            # endpoints). Reload to avoid overwriting a concurrent DELETE.
-            try:
-                current = repo.owned(row.fields["actor_id"], str(row.key.id))
-                if current.fields["state"] == "deleting":
-                    repo.update(current, {"cleanup_attempts": current.fields["cleanup_attempts"] + 1,
-                                          "last_error": current.fields.get("last_error") or "预览回收待重试"})
-                elif current.fields["state"] in ("queued", "starting"):
-                    message = failure.message if isinstance(failure, (WorkspaceConflictError, WorkspaceProtocolError, WorkspaceValidationError)) else "预览启动失败，正在回收"
-                    repo.update(current, {"state": "deleting", "last_error": message})
-                elif current.fields["state"] == "running":
-                    # If renewal fails transiently, don't issue a new lease.
-                    # The host lease expires, then the next sweep cleans up.
-                    repo.update(current, {"last_error": "预览租约同步待重试"})
-            except Exception:
-                pass
-    return {"processed": processed}
-
+        return {"processed": 1}
+    except Exception as failure:
+        # 不回显宿主响应。重新读取；例如延迟续租碰上管理员停止时，
+        # 只有清理任务可以记录清理失败，绝不能改写删除意图。
+        try:
+            current = repo.owned(row.fields["actor_id"], preview_id)
+            if kind == "operation" and current.fields["state"] == "deleting":
+                repo.update(current, {"cleanup_attempts": current.fields["cleanup_attempts"] + 1,
+                                      "last_error": current.fields.get("last_error") or "预览回收待重试"})
+            elif kind == "operation" and current.fields["state"] in ("queued", "starting"):
+                # A cache-only pull is not a Runtime startup failure. The
+                # coalesced scheduler will poll this exact preview again; the
+                # original expiry/cancel path still owns cleanup.
+                if (isinstance(failure, PluginConflictError) and failure.retryable
+                        and failure.code == "RUNTIME_IMAGE_PREPARATION_PENDING"
+                        and not _preview_expired(current, datetime.now(timezone.utc))):
+                    return {"processed": 0}
+                message = failure.message if isinstance(failure, (WorkspaceConflictError, WorkspaceProtocolError, WorkspaceValidationError)) else "预览启动失败，正在回收"
+                repo.update(current, {"state": "deleting", "last_error": message})
+            elif kind == "renewal" and current.fields["state"] == "running":
+                repo.update(current, {"last_error": "预览租约同步待重试"})
+        except Exception:
+            pass
+        return {"processed": 0}
 
 def preview_runtime_event(plugin, payload):
     """Acknowledge only telemetry for an isolated preview; never route actions."""

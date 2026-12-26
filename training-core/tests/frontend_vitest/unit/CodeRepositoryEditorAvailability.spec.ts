@@ -54,3 +54,25 @@ describe('Code repository editor availability', () => {
     f.wrapper.unmount()
   })
 })
+
+
+it('renders a semantic branded loading document synchronously before the editor component resolves', async () => {
+  const doc = document.implementation.createHTMLDocument('')
+  const popup = { document: doc, opener: window, closed: false, location: { href: 'about:blank' }, close: vi.fn() }
+  const open = vi.spyOn(window, 'open').mockReturnValue(popup as unknown as Window)
+  const f = fixture([entry])
+  await flushPromises()
+  let resolve!: (editor: typeof Editor) => void
+  f.loadComponent.mockImplementationOnce(() => new Promise(r => { resolve = r }))
+  const pending = f.actions.openEditor(repo.id)
+  expect(open).toHaveBeenCalledWith('about:blank', '_blank')
+  expect(popup.opener).toBeNull()
+  expect(doc.querySelector('main h1')?.textContent).toBeTruthy()
+  expect(doc.querySelector('progress')?.hasAttribute('value')).toBe(false)
+  expect(doc.querySelector('main')?.textContent).toContain('Tenon')
+  expect(doc.head.querySelector('style')?.textContent).toContain('prefers-reduced-motion')
+  resolve(Editor)
+  await pending
+  f.wrapper.unmount()
+  open.mockRestore()
+})

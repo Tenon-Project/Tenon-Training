@@ -24,9 +24,12 @@ class _FailingMetricGateway(FakeHostGateway):
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
-        "TrainingReliableOutputCursor",fields={"id":"uuid","job_id":"uuid","exec_handle_id":"str"},
-        operations=("list",),readable_fields=("job_id",),writable_fields=(),
-        filters={"job_id":("eq",),"exec_handle_id":("eq",)},ordering=("id",),version_field="",
+        "TrainingReliableOutputCursor",fields={"id":"uuid","job_id":"uuid","project_id":"uuid",
+            "exec_handle_id":"str","node_uuid":"str","runner_kind":"str"},
+        operations=("list",),readable_fields=("job_id","project_id","exec_handle_id","node_uuid","runner_kind"),
+        writable_fields=(),
+        filters={"job_id":("eq",),"project_id":("eq",),"exec_handle_id":("eq",)},
+        ordering=("id",),version_field="",
     ).declare_model(
         "JobOutboxEvent",fields={"id":"uuid","aggregate_id":"uuid","event_type":"str"},
         operations=("list",),readable_fields=("event_type",),writable_fields=(),
@@ -46,13 +49,14 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
         fields={
             "id": "uuid", "job_id": "uuid", "project_id": "uuid", "seq": "int",
             "object_key": "str", "byte_size": "int", "lines_count": "int", "level": "str",
-            "created_at": "datetime", "idempotency_key": "str",
+            "content_text": "text", "created_at": "datetime", "idempotency_key": "str",
         }, operations=("list", "create"),
         readable_fields=(
             "project_id", "job_id", "seq", "object_key", "byte_size", "lines_count", "level",
-            "created_at", "idempotency_key",
+            "content_text", "created_at", "idempotency_key",
         ), writable_fields=(
             "job_id", "project_id", "seq", "object_key", "byte_size", "lines_count", "level",
+            "content_text",
         ), filters={"idempotency_key": ("eq",), "job_id": ("eq",), "level": ("eq", "in"), "object_key": ("startswith",), "seq": ("lt", "gt")},
         ordering=("seq", "id"), version_field="", idempotency_field="idempotency_key",
         auto_now_add_fields=("created_at",),
@@ -308,6 +312,11 @@ def test_job_history_cursor_paginates_both_directions_without_reading_extra_obje
     latest = service.history(actor, job_id, stream='all', limit=2)
     assert [row['seq'] for row in latest['chunks']] == [4, 5]
     assert latest['has_more'] and latest['next_before_seq'] == 4 and latest['next_after_seq'] is None
+    assert len(objects.reads) == 0
+    for stored in host.gateway.declared_v3_models['TrainingJobLogChunk'].rows:
+        stored['content_text'] = None
+    cold_latest = service.history(actor, job_id, stream='all', limit=2)
+    assert [row['seq'] for row in cold_latest['chunks']] == [4, 5]
     assert len(objects.reads) == 2
     older = service.history(actor, job_id, stream='all', limit=2, before_seq=4)
     assert [row['seq'] for row in older['chunks']] == [2, 3]
@@ -374,3 +383,157 @@ def test_job_history_rejects_mismatched_legacy_object_without_reading():
                 byte_size=1, lines_count=1, level='stdout', metrics=())
     with pytest.raises(IDORError):
         _service(host, NoReads()).history(ActorContext(user_id=7), job_id)
+
+
+def test_v3_log_history_single_chunk_failure_retries_same_cursor_on_503() -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import TrainingCoreError
+    from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
+
+    host = _host()
+    job_id = _facts(host)
+    objects: dict[str, bytes] = {}
+    failing_keys: set[str] = set()
+
+    def read_obj(key: str, _limit: int) -> bytes:
+        if key in failing_keys:
+            raise RuntimeError("private-s3-internal-error")
+        return objects[key]
+
+    service = LogIngestV3Service(host.context().data, LogIngestDependencies(
+        storage_delete=lambda key: objects.pop(key, None),
+        storage_read=read_obj,
+        storage_write=lambda key, data, _ct: objects.__setitem__(key, bytes(data)),
+        enqueue_observability=lambda *_a: None,
+        push_log=lambda *_a: None,
+        issue_ticket=lambda *_a: {},
+    ))
+    stored_keys = []
+    for offset, text in ((0, b"first\n"), (6, b"corrupted\n"), (16, b"third\n")):
+        res = service.store(
+            job_id, stream="stdout", offset=offset,
+            data_base64=base64.b64encode(text).decode(),
+            exec_handle_id="execution-1", runner_kind="docker",
+        )
+        stored_keys.append(res["object_key"])
+    for stored in host.gateway.declared_v3_models['TrainingJobLogChunk'].rows:
+        if stored['object_key'] == stored_keys[1]:
+            stored['content_text'] = None
+    failing_keys.add(stored_keys[1])
+
+    with pytest.raises(TrainingCoreError) as failed:
+        service.history(ActorContext(user_id=7), job_id, stream="all", limit=10, after_seq=-1)
+    assert failed.value.http_status == 503
+    assert "private-s3-internal-error" not in str(failed.value)
+    failing_keys.clear()
+    page = service.history(ActorContext(user_id=7), job_id, stream="all", limit=10, after_seq=-1)
+    assert len(page["chunks"]) == 3
+    assert [c["seq"] for c in page["chunks"]] == [0, 1, 2]
+    assert [c["available"] for c in page["chunks"]] == [True, True, True]
+    assert page["chunks"][0]["text"] == "first\n"
+    assert page["chunks"][1]["text"] == "corrupted\n"
+    assert page["chunks"][1]["offset"] == 6
+    assert page["chunks"][1]["stream"] == "stdout"
+    assert page["chunks"][1]["created_at"]
+    assert page["chunks"][2]["text"] == "third\n"
+
+
+def test_v3_log_export_stream_normal_corrupt_bounded_and_idor() -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import IDORError, TrainingCoreError, UpstreamUnavailable, ValidationError
+    from backend.services.log_ingest_v3 import LogIngestDependencies, LogIngestV3Service
+
+    host = _host()
+    job_id = _facts(host)
+    objects: dict[str, bytes] = {}
+    failing_keys: set[str] = set()
+
+    def read_obj(key: str, _limit: int) -> bytes:
+        if key in failing_keys:
+            raise RuntimeError("disk-io-error")
+        return objects[key]
+
+    service = LogIngestV3Service(host.context().data, LogIngestDependencies(
+        storage_delete=lambda key: objects.pop(key, None),
+        storage_read=read_obj,
+        storage_write=lambda key, data, _ct: objects.__setitem__(key, bytes(data)),
+        enqueue_observability=lambda *_a: None,
+        push_log=lambda *_a: None,
+        issue_ticket=lambda *_a: {},
+    ))
+    k0 = service.store(
+        job_id, stream="stdout", offset=0, data_base64=base64.b64encode(b"line-1\n").decode(),
+        exec_handle_id="execution-1", runner_kind="docker",
+    )["object_key"]
+    k1 = service.store(
+        job_id, stream="stderr", offset=0, data_base64=base64.b64encode(b"err-2\n").decode(),
+        exec_handle_id="execution-1", runner_kind="docker",
+    )["object_key"]
+    k2 = service.store(
+        job_id, stream="stdout", offset=7, data_base64=base64.b64encode(b"line-3\n").decode(),
+        exec_handle_id="execution-1", runner_kind="docker",
+    )["object_key"]
+
+    # Normal chronological full export
+    exported_all = b"".join(service.export_stream(ActorContext(user_id=7), job_id, stream="all"))
+    assert exported_all == b"line-1\nerr-2\nline-3\n"
+    exported_stdout = b"".join(service.export_stream(ActorContext(user_id=7), job_id, stream="stdout"))
+    assert exported_stdout == b"line-1\nline-3\n"
+
+    # A failed object never produces a successful partial attachment.
+    failing_keys.add(k1)
+    with pytest.raises(UpstreamUnavailable) as failed:
+        service.export_stream(ActorContext(user_id=7), job_id, stream="all")
+    assert failed.value.http_status == 503
+    assert "disk-io-error" not in str(failed.value)
+    failing_keys.clear()
+    assert b"".join(service.export_stream(ActorContext(user_id=7), job_id, stream="all")) == exported_all
+
+    # The byte limit rejects before exposing a partial attachment.
+    with pytest.raises(TrainingCoreError) as bounded:
+        service.export_stream(ActorContext(user_id=7), job_id, stream="all", max_bytes=10)
+    assert bounded.value.http_status == 413
+
+    # IDOR / auth / validation checks fail synchronously before streaming
+    with pytest.raises(IDORError):
+        service.export_stream(ActorContext(user_id=999), job_id, stream="all")
+    with pytest.raises(IDORError):
+        service.export_stream(ActorContext(user_id=0), job_id, stream="all")
+    with pytest.raises(ValidationError):
+        service.export_stream(ActorContext(user_id=7), job_id, stream="invalid")
+    assert k0 and k2
+
+
+def test_export_job_logs_http_view_headers_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from backend.exceptions import IDORError
+    from backend.api import jobs as jobs_api
+
+    def _req(query: dict[str, str], *, user_id: int = 7):
+        principal = SimpleNamespace(user_id=user_id, username="u", is_superuser=False, is_anonymous=False)
+        return SimpleNamespace(GET=query, context=SimpleNamespace(principal=principal), jwt_payload=None)
+
+    job_id = "11111111-1111-4111-8111-111111111111"
+    monkeypatch.setattr(
+        jobs_api.log_ingest_service,
+        "export_job_logs_stream",
+        lambda actor, jid, stream="all": iter([b"alpha\n", b"beta\n"]),
+    )
+    resp = jobs_api.export_job_logs(_req({"stream": "all"}), job_id)
+    assert resp.status_code == 200
+    assert resp.content == b"alpha\nbeta\n"
+    assert resp["Content-Disposition"] == f'attachment; filename="job-{job_id}-logs.txt"'
+    assert resp["X-Content-Type-Options"] == "nosniff"
+    assert resp["Cache-Control"] == "no-store"
+
+    # Unknown query parameter rejected
+    bad = jobs_api.export_job_logs(_req({"stream": "all", "extra": "1"}), job_id)
+    assert bad.status_code == 400
+
+    # IDOR propagated as 403 JSON error
+    def _deny(*_a, **_kw):
+        raise IDORError("无权读取任务日志")
+
+    monkeypatch.setattr(jobs_api.log_ingest_service, "export_job_logs_stream", _deny)
+    denied = jobs_api.export_job_logs(_req({"stream": "all"}), job_id)
+    assert denied.status_code == 403

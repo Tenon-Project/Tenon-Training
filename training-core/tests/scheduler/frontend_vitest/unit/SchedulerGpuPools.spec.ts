@@ -56,9 +56,9 @@ const stubs = {
   VProgressLinear: passThrough,
   VProgressCircular: passThrough,
   VSelect: {
-    props: ['disabled', 'items', 'itemTitle', 'itemValue', 'label', 'modelValue'],
+    props: ['disabled', 'items', 'itemProps', 'itemTitle', 'itemValue', 'label', 'modelValue'],
     emits: ['update:modelValue'],
-    template: '<select :aria-label="label || $attrs[\'aria-label\']" :disabled="disabled" :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option value=""></option><option v-for="item in items || []" :key="item.value || item.key" :value="item.value || item.accelerator_id">{{ item.title }}</option></select>',
+    template: '<select :aria-label="label || $attrs[\'aria-label\']" :disabled="disabled" :value="modelValue" @change="$emit(\'update:modelValue\', $event.target.value)"><option value=""></option><option v-for="item in items || []" :key="item.value || item.key" :value="item.value || item.accelerator_id" :disabled="(typeof itemProps === \'function\' ? itemProps(item)?.disabled : item.disabled) || undefined">{{ item.title }}</option></select>',
   },
   VSpacer: { template: '<span />' },
   VSwitch: {
@@ -73,7 +73,17 @@ const stubs = {
 function mountPage(canManage: boolean, options: {
   confirm?: ReturnType<typeof vi.fn>
   post?: ReturnType<typeof vi.fn>
+  notify?: ReturnType<typeof vi.fn>
+  pools?: Array<Record<string, unknown>>
+  failManagement?: boolean
 } = {}) {
+  const notify = options.notify || vi.fn()
+  const defaultPools = [{
+    pool_id: 'pool-nvidia-main', slug: 'nvidia-main', name: 'NVIDIA 主池', description: '', enabled: true,
+    accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ada', generation: 'Ada',
+    sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+    compute_capabilities: [], max_gpus_per_node: 8, node_uuids: ['node-a'], devices: [],
+  }]
   const get = vi.fn(async (url: string) => {
     if (url.includes('/gpu-inventory')) {
       return {
@@ -93,6 +103,9 @@ function mountPage(canManage: boolean, options: {
           last_sync_at: '2026-09-08T00:00:00+00:00',
         },
       }
+    }
+    if (options.failManagement) {
+      throw new Error('management unavailable')
     }
     if (url.includes('/gpu-catalog')) {
       return {
@@ -115,12 +128,7 @@ function mountPage(canManage: boolean, options: {
     return {
       status: 1,
       data: {
-        list: [{
-          pool_id: 'pool-nvidia-main', slug: 'nvidia-main', name: 'NVIDIA 主池', description: '', enabled: true,
-          accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ada', generation: 'Ada',
-          sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
-          compute_capabilities: [], max_gpus_per_node: 8, node_uuids: ['node-a'], devices: [],
-        }],
+        list: options.pools ?? defaultPools,
       },
     }
   })
@@ -130,14 +138,14 @@ function mountPage(canManage: boolean, options: {
         httpClient: { get, post: options.post || vi.fn() },
         pluginFrontendHost: {
           hasPermission: (permission: string) => canManage && permission === 'plugin.training-core.training.scheduler.admin',
-          notify: vi.fn(),
+          notify,
           confirm: options.confirm || vi.fn(async () => true),
         },
       },
       stubs: { ...stubs, VAutocomplete: stubs.VSelect },
     },
   })
-  return { wrapper, get }
+  return { wrapper, get, notify }
 }
 
 describe('SchedulerGpuPools', () => {
@@ -230,7 +238,15 @@ describe('SchedulerGpuPools', () => {
 
   it('suggests a slug, blocks duplicate identifiers and adds only matching GPUs', async () => {
     const post = vi.fn(async () => ({ status: 1, data: {} }))
-    const { wrapper } = mountPage(true, { post })
+    const { wrapper } = mountPage(true, {
+      post,
+      pools: [{
+        pool_id: 'pool-nvidia-main', slug: 'nvidia-main', name: 'NVIDIA 主池', description: '', enabled: true,
+        accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ada', generation: 'Ada',
+        sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+        compute_capabilities: [], max_gpus_per_node: 8, node_uuids: [], devices: [],
+      }],
+    })
     await flushPromises()
     const button = (label: string) => wrapper.findAll('button').find(btn => btn.text().includes(label))!
     await button('新建资源池').trigger('click')
@@ -252,7 +268,7 @@ describe('SchedulerGpuPools', () => {
 
   it('removes individual GPUs when selecting the entire node', async () => {
     const post = vi.fn(async () => ({ status: 1, data: {} }))
-    const { wrapper } = mountPage(true, { post })
+    const { wrapper } = mountPage(true, { post, pools: [] })
     await flushPromises()
     const click = (label: string) => wrapper.findAll('button').find(btn => btn.text().includes(label))!.trigger('click')
     await click('新建资源池')
@@ -265,6 +281,155 @@ describe('SchedulerGpuPools', () => {
     expect(post).toHaveBeenCalledWith('/api/plugins/training-core/gpu-pools/upsert', expect.objectContaining({
       slug: 'node-a', node_uuids: ['node-a'], devices: [],
     }))
+  })
+
+  it('disables nodes and GPUs already assigned to other pools while keeping current pool members editable', async () => {
+    const { wrapper } = mountPage(true, {
+      pools: [
+        {
+          pool_id: 'pool-a100', slug: 'pool-a100', name: 'A100 池', description: '', enabled: true,
+          accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ampere', generation: 'Ampere',
+          sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+          compute_capabilities: [], max_gpus_per_node: 1, node_uuids: [],
+          devices: [{ node_uuid: 'node-a', accelerator_id: 'gpu-0' }],
+        },
+        {
+          pool_id: 'pool-v100', slug: 'pool-v100', name: 'V100 池', description: '', enabled: false,
+          accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Volta', generation: 'Volta',
+          sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+          compute_capabilities: [], max_gpus_per_node: 1, node_uuids: [],
+          devices: [{ node_uuid: 'node-a', accelerator_id: 'gpu-1' }],
+        },
+      ],
+    })
+    await flushPromises()
+
+    const createBtn = wrapper.findAll('button').find(button => button.text().trim() === '新建资源池')!
+    await createBtn.trigger('click')
+    await flushPromises()
+
+    const nodeSelect = wrapper.get('select[aria-label="整机成员"]')
+    const nodeOptionA = nodeSelect.get('option[value="node-a"]')
+    expect(nodeOptionA.attributes('disabled')).toBeDefined()
+    expect(nodeOptionA.text()).toContain('已分配至 A100 池、V100 池')
+
+    const deviceSelect = wrapper.get('select[aria-label="指定 GPU 成员"]')
+    const gpu0Option = deviceSelect.get('option[value="gpu-0"]')
+    const gpu1Option = deviceSelect.get('option[value="gpu-1"]')
+    expect(gpu0Option.attributes('disabled')).toBeDefined()
+    expect(gpu0Option.text()).toContain('已分配至 A100 池')
+    expect(gpu1Option.attributes('disabled')).toBeDefined()
+    expect(gpu1Option.text()).toContain('已分配至 V100 池')
+
+    const selectAllOnlineBtn = wrapper.findAll('button').find(btn => btn.text().includes('全选在线 GPU 节点'))!
+    expect(selectAllOnlineBtn.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.scheduler-gpu-pools__quick-chips').exists()).toBe(false)
+
+    // 关闭新建，打开编辑 A100 池：自身 gpu-0 可编辑，V100 池的 gpu-1 仍禁用，整机 node-a 仍禁用
+    await wrapper.findAll('button').find(btn => btn.text().trim() === '取消')!.trigger('click')
+    await flushPromises()
+    const editButtons = wrapper.findAll('button[aria-label="编辑"]')
+    await editButtons[0].trigger('click')
+    await flushPromises()
+
+    const editNodeOptionA = wrapper.get('select[aria-label="整机成员"]').get('option[value="node-a"]')
+    expect(editNodeOptionA.attributes('disabled')).toBeDefined()
+    expect(editNodeOptionA.text()).toContain('已分配至 V100 池')
+
+    const editDeviceSelect = wrapper.get('select[aria-label="指定 GPU 成员"]')
+    expect(editDeviceSelect.get('option[value="gpu-0"]').attributes('disabled')).toBeUndefined()
+    expect(editDeviceSelect.get('option[value="gpu-1"]').attributes('disabled')).toBeDefined()
+    expect(editDeviceSelect.get('option[value="gpu-1"]').text()).toContain('已分配至 V100 池')
+  })
+
+  it('disables all individual GPUs on a node claimed by a whole-node pool, clears members on clone, and keeps selected unavailable members removable in edit mode', async () => {
+    const { wrapper } = mountPage(true, {
+      pools: [
+        {
+          pool_id: 'pool-whole', slug: 'pool-whole', name: '整机池', description: '', enabled: true,
+          accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ampere', generation: 'Ampere',
+          sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+          compute_capabilities: [], max_gpus_per_node: 2, node_uuids: ['NODE-A', 'node-gone'],
+          devices: [{ node_uuid: 'node-gone', accelerator_id: 'gpu-gone' }],
+        },
+      ],
+    })
+    await flushPromises()
+
+    // 新建时整机池占用的 node-a 及其全部单卡（大小写/连字符归一化）均禁用
+    await wrapper.findAll('button').find(btn => btn.text().trim() === '新建资源池')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('select[aria-label="整机成员"]').get('option[value="node-a"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('select[aria-label="指定 GPU 成员"]').get('option[value="gpu-0"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('select[aria-label="指定 GPU 成员"]').get('option[value="gpu-1"]').attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find(btn => btn.text().trim() === '取消')!.trigger('click')
+    await flushPromises()
+
+    // 克隆时清空成员（保存按钮应禁用，需重新选择未占用成员）
+    await wrapper.get('button[aria-label="克隆"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('button').find(btn => btn.text().trim() === '保存')!.attributes('disabled')).toBeDefined()
+    await wrapper.findAll('button').find(btn => btn.text().trim() === '取消')!.trigger('click')
+    await flushPromises()
+
+    // 编辑态下：NODE-A 归一回目录项 node-a（不产生幽灵“不可用节点”），且已选不可用节点 node-gone 在 item-props 中不禁用，确保可移除
+    await wrapper.get('button[aria-label="编辑"]').trigger('click')
+    await flushPromises()
+    const editNodeSelect = wrapper.get('select[aria-label="整机成员"]')
+    expect(editNodeSelect.find('option[value="NODE-A"]').exists()).toBe(false)
+    expect(editNodeSelect.get('option[value="node-a"]').attributes('disabled')).toBeUndefined()
+    expect(editNodeSelect.get('option[value="node-gone"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('warns on batch add/create when selected nodes are already assigned and blocks pool creation when management data failed to load', async () => {
+    const notify = vi.fn()
+    const post = vi.fn()
+    const { wrapper } = mountPage(true, {
+      notify,
+      post,
+      pools: [
+        {
+          pool_id: 'pool-a', slug: 'pool-a', name: 'Pool A', description: '', enabled: true,
+          accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ampere', generation: 'Ampere',
+          sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+          compute_capabilities: [], max_gpus_per_node: 2, node_uuids: ['node-a'], devices: [],
+        },
+        {
+          pool_id: 'pool-b', slug: 'pool-b', name: 'Pool B', description: '', enabled: true,
+          accelerator_backend: 'cuda', vendor: 'NVIDIA', architecture: 'Ampere', generation: 'Ampere',
+          sdk_family: 'cuda', min_sdk_version: '', min_compute_capability: '', sdk_versions: [],
+          compute_capabilities: [], max_gpus_per_node: 0, node_uuids: [], devices: [],
+        },
+      ],
+    })
+    await flushPromises()
+
+    const mobileCheckboxes = wrapper.findAll('.scheduler-gpu-pools__mobile-card input[type="checkbox"]')
+    await mobileCheckboxes[0].setValue(true)
+    await flushPromises()
+
+    // 批量栏点击「新建资源池」：node-a 已被 Pool A 占用，应提示警告且不打开空编辑器
+    const batchCreateBtn = wrapper.find('.scheduler-gpu-pools__batch-bar').findAll('button').find(btn => btn.text().includes('新建资源池'))!
+    await batchCreateBtn.trigger('click')
+    await flushPromises()
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('分配至其他资源池'), 'warning')
+    expect(wrapper.find('input[aria-label="资源池标识"]').exists()).toBe(false)
+
+    // 批量加入 Pool B：node-a 已被 Pool A 占用，应提示警告且不发起 upsert 请求
+    const batchAddBtn = wrapper.find('.scheduler-gpu-pools__batch-bar').findAll('button').find(btn => btn.text().includes('批量加入资源池'))!
+    await batchAddBtn.trigger('click')
+    await flushPromises()
+    await wrapper.get('select[aria-label="选择目标 GPU 资源池"]').setValue('pool-b')
+    await wrapper.findAll('button').find(btn => btn.text().trim() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(post).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('分配至其他资源池'), 'warning')
+
+    // managementError 时禁用新建资源池按钮
+    const failed = mountPage(true, { failManagement: true })
+    await flushPromises()
+    const headerCreateBtn = failed.wrapper.findAll('button').find(btn => btn.text().trim() === '新建资源池')!
+    expect(headerCreateBtn.attributes('disabled')).toBeDefined()
   })
 
   it('confirms a destructive device-state change and suppresses duplicate clicks while confirmation is pending', async () => {

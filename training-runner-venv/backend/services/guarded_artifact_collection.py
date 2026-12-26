@@ -28,15 +28,115 @@ _EXPANSION_DETAILS = frozenset({"输出目录扫描超过4096项","匹配文件�
     "产物不是稳定的工作负载普通文件","文件超过声明大小上限","未找到声明产物"})
 
 
+
+class GuardedArtifactCollectionError(RuntimeError):
+    """Fixed diagnostic class; source bytes and exception details are never retained."""
+
+
+class GuardedManifestUnavailable(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeChunkUnavailable(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedChunkAuthenticationFailed(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeReceiptInvalid(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedChunkIntegrityFailed(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedCoreChunkRejected(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedCoreReceiptInvalid(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedArtifactFinishRejected(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeWorkloadNotStopped(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeWorkloadClosed(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeOutputRootMismatch(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodePlanChanged(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeRangeRejected(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeSourceChanged(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeSourceUnavailable(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeOwnerBusy(GuardedArtifactCollectionError):
+    pass
+
+
+class GuardedNodeOwnerRetired(GuardedArtifactCollectionError):
+    pass
+
+
+_NODE_FAILURE_TYPES = {
+    "workload_not_stopped": GuardedNodeWorkloadNotStopped,
+    "workload_closed": GuardedNodeWorkloadClosed,
+    "output_root_mismatch": GuardedNodeOutputRootMismatch,
+    "plan_changed": GuardedNodePlanChanged,
+    "range_rejected": GuardedNodeRangeRejected,
+    "source_changed": GuardedNodeSourceChanged,
+    "source_unavailable": GuardedNodeSourceUnavailable,
+    "owner_busy": GuardedNodeOwnerBusy,
+    "owner_retired": GuardedNodeOwnerRetired,
+}
+
+
 def _node_result(deps, execution, action, payload):
+    # Host error strings are untrusted. Recognize only the exact fixed
+    # authentication error emitted by HostOpsPortAdapter; do not propagate them.
+    missing = GuardedManifestUnavailable if action == _MANIFEST else GuardedNodeChunkUnavailable
     reply = deps.dispatch_node_action(execution["actor_context"], execution["node_uuid"], action, payload)
-    if not isinstance(reply, Mapping) or reply.get("status") != "completed" or reply.get("request_id") != payload["request_id"]:
-        raise RuntimeError("受控产物节点动作未完成")
+    if not isinstance(reply, Mapping) or reply.get("request_id") != payload["request_id"]:
+        raise GuardedNodeReceiptInvalid("受控产物节点动作回执无效")
+    if reply.get("status") != "completed":
+        outer = reply.get("result")
+        if (action == _CHUNK and type(outer) is dict
+                and outer.get("error") == "guarded artifact response authentication failed"):
+            raise GuardedChunkAuthenticationFailed("受控产物块认证失败")
+        if (type(outer) is dict and type(outer.get("error")) is str and outer["error"] in
+                {"guarded artifact manifest unavailable", "guarded artifact chunk unavailable"}):
+            code = outer.get("error_code")
+            if type(code) is str and code in _NODE_FAILURE_TYPES:
+                raise _NODE_FAILURE_TYPES[code]("受控产物节点动作未完成")
+        raise missing("受控产物节点动作未完成")
     outer = reply.get("result")
     if (not isinstance(outer, Mapping) or outer.get("ok") is not True
             or outer.get("plugin_id") != _OWNER or outer.get("action") != action
             or outer.get("request_id") != payload["request_id"] or not isinstance(outer.get("result"), dict)):
-        raise RuntimeError("受控产物节点动作回执无效")
+        raise GuardedNodeReceiptInvalid("受控产物节点动作回执无效")
     return outer["result"]
 
 
@@ -51,24 +151,28 @@ def _hex(value):
 def _try_push_one(plugin, deps, execution, identity, binding, index, offset, length):
     """Raw scope never raises or returns raw content, even on malformed receipt."""
     chunk = raw = receipt = None
+    stage = "node_unavailable"
     try:
         request = {**identity, "request_id": uuid.uuid4().hex, "index": index, "offset": offset, "length": length}
         chunk = _node_result(deps, execution, _CHUNK, request)
+        stage = "receipt_invalid"
         if (type(chunk) is not dict or not _matches(chunk, identity) or chunk.get("index") != index or chunk.get("offset") != offset
                 or type(chunk.get("size_bytes")) is not int or chunk["size_bytes"] != length
                 or not _hex(chunk.get("chunk_sha256")) or type(chunk.get("body_b64")) is not str
                 or len(chunk["body_b64"]) > 4*((_MAX_CHUNK+2)//3)):
-            return "failed"
+            return "receipt_invalid"
+        stage = "integrity_failed"
         raw = base64.b64decode(chunk["body_b64"], validate=True)
         if len(raw) != length or hashlib.sha256(raw).hexdigest() != chunk["chunk_sha256"] or base64.b64encode(raw).decode("ascii") != chunk["body_b64"]:
-            return "failed"
+            return "integrity_failed"
+        stage = "core_rejected"
         receipt = plugin.call_plugin_api("training-core", "training.artifacts.push_chunk", **binding,
             transfer_id=identity["transfer_id"], index=index, offset=offset,
             chunk_sha256=chunk["chunk_sha256"], body_b64=chunk["body_b64"])
         if (type(receipt) is not dict or receipt.get("accepted") is not True
                 or type(receipt.get("next_offset")) is not int or receipt["next_offset"] != offset + length
                 or receipt.get("chunk_sha256") != chunk["chunk_sha256"]):
-            return "failed"
+            return "core_receipt_invalid"
         return "accepted"
     except CancelledError:
         return "cancelled"
@@ -76,9 +180,19 @@ def _try_push_one(plugin, deps, execution, identity, binding, index, offset, len
         return "interrupt"
     except SystemExit:
         return "exit"
+    except GuardedChunkAuthenticationFailed:
+        return "authentication_failed"
+    except GuardedNodeReceiptInvalid:
+        return "receipt_invalid"
+    except GuardedArtifactCollectionError as exc:
+        for code, failure_type in _NODE_FAILURE_TYPES.items():
+            if type(exc) is failure_type:
+                return code
+        return stage
     except BaseException:
-        # No traceback or suppressed context from this frame may propagate.
-        return "failed"
+        # The stage is a fixed constant, never the original exception, its
+        # traceback, an arbitrary error message, a path or any source bytes.
+        return stage
     finally:
         if type(chunk) is dict:
             chunk.pop("body_b64", None)
@@ -91,8 +205,17 @@ def _push_one(plugin, deps, execution, identity, binding, index, offset, length)
     if outcome=="cancelled":raise CancelledError()
     if outcome=="interrupt":raise KeyboardInterrupt()
     if outcome=="exit":raise SystemExit()
-    # The raw frame and any original exception are gone before failure creation.
-    raise RuntimeError("受控产物块未确认")
+    failure = {
+        "node_unavailable": GuardedNodeChunkUnavailable,
+        "authentication_failed": GuardedChunkAuthenticationFailed,
+        "receipt_invalid": GuardedNodeReceiptInvalid,
+        "integrity_failed": GuardedChunkIntegrityFailed,
+        "core_rejected": GuardedCoreChunkRejected,
+        "core_receipt_invalid": GuardedCoreReceiptInvalid,
+        **_NODE_FAILURE_TYPES,
+    }.get(outcome,GuardedArtifactCollectionError)
+    # The raw frame and original exception are gone before constructing this error.
+    raise failure("受控产物块未确认")
 
 
 def _try_finish_metadata(plugin,binding,transfer,receipts,files):
@@ -121,7 +244,7 @@ def _try_finish_metadata(plugin,binding,transfer,receipts,files):
 
 def finish_guarded_metadata(plugin,binding,transfer,receipts,files):
     result=_try_finish_metadata(plugin,binding,transfer,receipts,files)
-    if result is None:raise RuntimeError("受控产物最终回执无效")
+    if result is None:raise GuardedArtifactFinishRejected("受控产物最终回执无效")
     return result
 
 
@@ -223,8 +346,20 @@ def collect_guarded_batch(plugin, deps, execution, binding, plan) -> dict:
     identity={"job_id":binding["job_id"], "attempt_id":handle, "attempt_generation":generation,
               "artifact_attempt_id":artifact_attempt, "transfer_id":transfer}
     directory=_safe_working_dir(binding["job_id"],plan["working_dir"])+"/outputs"
-    manifest=_node_result(deps,execution,_MANIFEST,{**identity,"request_id":uuid.uuid4().hex,
-                                               "directory":directory,"files":files})
+    manifest_error = None
+    try:
+        manifest=_node_result(deps,execution,_MANIFEST,{**identity,"request_id":uuid.uuid4().hex,
+                                                   "directory":directory,"files":files})
+    except CancelledError:
+        raise
+    except GuardedArtifactCollectionError as exc:
+        manifest_error = type(exc) if type(exc) in (
+            GuardedNodeReceiptInvalid, GuardedManifestUnavailable, *_NODE_FAILURE_TYPES.values()
+        ) else GuardedManifestUnavailable
+    except Exception:
+        manifest_error = GuardedManifestUnavailable
+    if manifest_error is not None:
+        raise manifest_error("受控产物清单未确认")
     rows=manifest.get("files")
     if not _matches(manifest,identity) or type(rows) is not list:
         raise RuntimeError("受控产物清单回执无效")

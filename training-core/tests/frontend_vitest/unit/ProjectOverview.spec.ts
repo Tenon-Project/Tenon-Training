@@ -1,9 +1,10 @@
-import { mount } from '@vue/test-utils'
+import { mount, RouterLinkStub } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 import ProjectOverview from '@plugin/components/ProjectOverview.vue'
 
 const passThrough = { template: '<div><slot name="prepend" /><slot /><slot name="append" /></div>' }
 const stubs = {
+  RouterLink: RouterLinkStub,
   VAlert: passThrough,
   VBtn: { template: '<button type="button"><slot /></button>' },
   VCard: { template: '<section><slot /></section>' },
@@ -72,7 +73,8 @@ describe('ProjectOverview', () => {
     const wrapper = mountOverview({ codeReadState: 'error' })
     expect(wrapper.text()).not.toContain('尚未创建代码仓库')
     expect(wrapper.text()).toContain('training_core.projectDetail.overview.code.loadFailed')
-    const button = wrapper.findAll('button').find(item => item.text() === 'training_core.common.actions.retry')!
+    const button = wrapper.get('button.training-load-state__retry')
+    expect(button.text()).toContain('重试')
     await button.trigger('click'); expect(wrapper.emitted('retryCode')).toEqual([[]])
     wrapper.unmount()
   })
@@ -146,6 +148,7 @@ describe('ProjectOverview', () => {
         name: '训练任务 1',
         experiment_id: 'exp-1',
         state: 'running',
+        dataset_version_ids: ['11111111-1111-4111-8111-111111111111'],
         dataset_version_labels: ['images:v2'],
         env_preset_version_label: 'pytorch:v4',
         updated_at: '2026-08-16T10:01:00Z',
@@ -200,5 +203,44 @@ describe('ProjectOverview', () => {
 
     expect(wrapper.text()).toContain('暂时无法加载训练任务')
     expect(wrapper.text()).toContain('加载失败')
+  })
+})
+
+describe('overview dataset association', () => {
+  const pid = '11111111-1111-4111-8111-111111111111'
+  const dataset = '22222222-2222-4222-8222-222222222222'
+  const version = '33333333-3333-4333-8333-333333333333'
+  const other = '44444444-4444-4444-8444-444444444444'
+  const experiment = { id: 'exp-1', name: 'CVAT验收' }
+  const job = { id: 'job-1', project_id: pid, name: '训练任务', experiment_id: experiment.id, state: 'completed',
+    dataset_version_ids: [version], dataset_version_labels: ['base_ui · 补新主页 · CVAT验收:v2'],
+    dataset_version_refs: [{ version_id: version, dataset_id: dataset, label: 'base_ui · 补新主页 · CVAT验收:v2', archived: false }] }
+  it('shows only real version refs and links both latest cards to the exact route', () => {
+    const wrapper = mountOverview({projectId:pid,canReadDatasets:true,experiments:[experiment],experimentTotal:1,jobs:[job],jobTotal:1})
+    const rows = wrapper.findAll('[data-test="overview-dataset"]')
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(row.find('dt').text()).toBe('数据集')
+      expect(row.text()).toContain(job.dataset_version_labels[0])
+      expect(row.findComponent(RouterLinkStub).props('to')).toEqual({path:'/plugins/training-core/datasets/'+dataset,query:{projectId:pid,tab:'versions',versionId:version}})
+    }
+    wrapper.unmount()
+  })
+  it('omits actual empty and unresolved rows, keeps safe known labels without linking unauthorized or archived targets',async () => {
+    const wrapper = mountOverview({projectId:pid,canReadDatasets:true,experiments:[experiment],experimentTotal:1,jobs:[{...job,dataset_version_ids:[],dataset_version_labels:[],dataset_version_refs:[]}],jobTotal:1})
+    expect(wrapper.findAll('[data-test="overview-dataset"]')).toHaveLength(0)
+    await wrapper.setProps({jobs:[{...job,dataset_version_labels:[null],dataset_version_refs:[]}]})
+    expect(wrapper.findAll('[data-test="overview-dataset"]')).toHaveLength(0)
+    await wrapper.setProps({jobs:[{...job,dataset_version_refs:[{...job.dataset_version_refs[0],version_id:other}]}]})
+    expect(wrapper.findAll('[data-test="overview-dataset"]')).toHaveLength(2)
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0)
+    await wrapper.setProps({jobs:[job],canReadDatasets:false})
+    expect(wrapper.findAll('[data-test="overview-dataset"]')).toHaveLength(2)
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0)
+    await wrapper.setProps({canReadDatasets:true,jobs:[{...job,dataset_version_refs:[{...job.dataset_version_refs[0],archived:true}]}]})
+    expect(wrapper.findAllComponents(RouterLinkStub)).toHaveLength(0)
+    await wrapper.setProps({jobs:[{...job,project_id:other}]})
+    expect(wrapper.findAll('[data-test="overview-dataset"]')).toHaveLength(0)
+    wrapper.unmount()
   })
 })

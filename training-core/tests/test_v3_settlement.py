@@ -25,6 +25,19 @@ class _FailingOutboxGateway(FakeHostGateway):
 
 def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
     return FakeHost(plugin_id="training-core", gateway=gateway).declare_model(
+        "JobAllocationGuard",
+        fields={
+            "id": "uuid", "job_id": "str", "version": "int", "idempotency_key": "str",
+            "created_at": "datetime", "updated_at": "datetime",
+        },
+        operations=("list", "create", "update"),
+        readable_fields=("job_id", "version", "idempotency_key", "created_at", "updated_at"),
+        writable_fields=("job_id",),
+        filters={"job_id": ("eq",)},
+        ordering=("job_id", "id"),
+        scope="plugin",
+        idempotency_field="idempotency_key",
+    ).declare_model(
         "TrainingJob",
         fields={
             "id": "uuid", "project_id": "uuid", "state": "str",
@@ -95,9 +108,9 @@ def _host(gateway: FakeHostGateway | None = None) -> FakeHost:
             "event_type": "str", "payload_json": "json", "published": "bool",
             "version": "int", "idempotency_key": "str",
         },
-        operations=("list", "create"), readable_fields=("event_type",),
+        operations=("list", "create"), readable_fields=("id", "aggregate_id", "project_id", "event_type", "payload_json", "idempotency_key"),
         writable_fields=("aggregate_id", "project_id", "event_type", "payload_json", "published"),
-        filters={"aggregate_id": ("eq",), "event_type": ("in",)},
+        filters={"aggregate_id": ("eq",), "event_type": ("in",), "idempotency_key": ("eq",)},
         version_field="version", idempotency_field="idempotency_key",
     ).declare_model(
         "TrackingRun",

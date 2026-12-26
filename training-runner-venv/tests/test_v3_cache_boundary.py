@@ -113,8 +113,12 @@ def test_runner_cache_services_cannot_construct_or_access_physical_keys():
         "LOG_OFFSET_KEY_PREFIX",
         "OUTPUT_KEY_PREFIX",
         "ACTIVE_EXECS_KEY",
-        "runner-venv:",
     )
+    import ast
     for source in sources:
         for marker in forbidden:
             assert marker not in source
+        # A capability action (plugin:training-runner-venv:probe) is not a
+        # physical cache key. Continue rejecting actual physical key literals.
+        assert not any(isinstance(node, ast.Constant) and isinstance(node.value, str)
+                       and node.value.startswith("runner-venv:") for node in ast.walk(ast.parse(source)))

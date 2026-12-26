@@ -755,6 +755,7 @@ watch(addDialog, (opened) => {
   searchResults.value = []
   addForm.value = emptyAddForm()
 })
+defineExpose({ refresh: () => load({ preserveRows: true }) })
 </script>
 
 <style scoped>

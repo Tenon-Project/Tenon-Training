@@ -135,7 +135,8 @@ def test_v3_preparation_consumes_planned_candidates_in_order() -> None:
     assert data_names.count("data:_transaction:commit") == 2
 
 
-def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once() -> None:
+@pytest.mark.parametrize("dataset_integrity", [False, True])
+def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once(dataset_integrity) -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.scheduler_delivery_v3 import deliver_prepared_single_entries
     from backend.scheduler.services.scheduler_planning_v3 import SchedulerPlanningConfig, plan_scheduler_cycle
@@ -148,6 +149,9 @@ def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once() -> None:
     calls = []
 
     def invalid_job(job_id):
+        if dataset_integrity:
+            from backend.exceptions import RunnerDatasetIntegrityError
+            raise RunnerDatasetIntegrityError("fixture private key detail")
         raise ValueError("gpu vendor 无效")
 
     for attempt in range(1, 6):
@@ -160,6 +164,7 @@ def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once() -> None:
             planning, repository, resolve_job=invalid_job, resolve_runner=lambda _: pytest.fail("unexpected runner"),
         )
         assert batch.failures[0].entry.attempts == attempt
+        assert batch.failures[0].error_code == ("dataset_dispatch_integrity" if dataset_integrity else "dispatch_prepare_failed")
         deliver_prepared_single_entries(
             batch, repository, build_envelope=lambda _: pytest.fail("unexpected build"),
             deliver_core=lambda name, payload: calls.append((name, payload)),
@@ -169,6 +174,9 @@ def test_invalid_gpu_vendor_has_bounded_retries_and_settles_once() -> None:
             assert not calls
     assert [name for name, _ in calls] == ["training.job.update_state", "training.budget.settle"]
     assert calls[0][1]["new_state"] == "failed"
+    if dataset_integrity:
+        assert "数据集文件索引" in calls[0][1]["failure_reason"]
+        assert "fixture private key detail" not in calls[0][1]["failure_reason"]
     assert repository.get_queue_entry_by_job("invalid-vendor").state == "done"
 
 
@@ -1284,6 +1292,7 @@ def test_v3_preparation_imports_only_approved_local_boundaries() -> None:
         (0, "collections.abc"),
         (0, "datetime"),
         (0, "src.plugin_sdk"),
+        (3, "exceptions"),  # shared domain error, not service/host I/O
         (2, "repositories"),
         (1, "scheduler_planning_v3"),
         (1, "scheduler_tick_v3"),

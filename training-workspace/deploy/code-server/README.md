@@ -19,6 +19,9 @@ Runtime 固定以 `coder` 用户运行，并要求容器 root filesystem 为只�
 - `/workspace/code-server/extensions`
 - `/workspace/runtime`（建议 `tmpfs`）
 - `/tmp`（独立、限额 `tmpfs`）
+- `/var/cache/tenon-build`（普通工作区和环境预览容器的私有构建缓存）
+
+pip、uv、npm、Yarn Classic、Go 编译和 ccache 默认使用独立的构建缓存。同一容器运行期间可复用，停止后释放。缓存使用容器内存，上限取工作区 tmpfs 限额、内存限额的八分之一和 512 MiB 中的最小值。缓存目录禁止直接执行文件。项目产物、虚拟环境、已安装依赖和显式指定到持久卷的文件仍计入用户磁盘配额。此前写入用户目录的缓存不会自动删除。
 
 `/run/secrets/workspace-capability` 必须是只读普通文件。它包含绑定当前 Workspace、lease ID 和 fencing epoch 的能力令牌；Git helper 不保存该令牌或 Gitea OAuth access token。`SM_WORKSPACE_CREDENTIAL_URL` 由 RuntimeSpec 固定注入，必须指向当前 Workspace 的 HTTPS broker 路由。
 

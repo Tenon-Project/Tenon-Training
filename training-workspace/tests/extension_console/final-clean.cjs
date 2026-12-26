@@ -62,6 +62,11 @@ const server=net.createServer(socket=>{
      record.registerMessage=message;
      socket.write(JSON.stringify({...identity,nonce:message.nonce,ok:true})+'\n');
      registration(record);
+   }else if(message.type==='activity'){
+     assert.equal(message.payload.kind,'editor');
+     assert.ok(['clean','dirty'].includes(message.payload.status.dirty_state));
+     assert.ok(Number.isSafeInteger(message.payload.status.unsaved_file_count));
+     socket.write(JSON.stringify({...identity,nonce:message.nonce,ok:true})+'\n');
    }else if(message.type==='session_final_clean'){
      setTimeout(()=>socket.write(JSON.stringify({...identity,nonce:message.nonce,ok:true})+'\n'),75);
    }else throw Error('unexpected message '+message.type);

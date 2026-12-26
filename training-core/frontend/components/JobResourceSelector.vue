@@ -70,7 +70,7 @@
     <v-alert v-if="!loading && isCpuMode && cpuNodes === 0" type="warning" density="compact" variant="tonal" class="job-resource-selector__alert">
       {{ t('training_core.jobSubmit.resources.cpuNodesUnavailable', '没有可调度 CPU 任务的在线节点，请稍后重试或联系管理员。') }}
     </v-alert>
-    <v-alert v-else-if="!loading && !isCpuMode && capacity.free_gpus_total === 0" type="warning" density="compact" variant="tonal" class="job-resource-selector__alert">
+    <v-alert v-else-if="!loading && !isCpuMode && capacity.total_gpus === 0" type="warning" density="compact" variant="tonal" class="job-resource-selector__alert">
       <div class="job-resource-selector__alert-row">
         <span>{{ t('training_core.jobSubmit.resources.noCapacity', '当前没有可调度的 GPU，请稍后重试或联系管理员。') }}</span>
         <v-btn
@@ -84,13 +84,16 @@
       </div>
     </v-alert>
     <v-alert
-      v-else-if="!loading && !isCpuMode && modelValue.vendor && selectedFreeGpuCount === 0"
+      v-else-if="!loading && !isCpuMode && modelValue.vendor && selectedTotalGpuCount === 0"
       type="warning"
       density="compact"
       variant="tonal"
       class="job-resource-selector__alert"
     >
       {{ t('training_core.jobSubmit.resources.selectionUnavailable', '当前库存不足以满足所选 GPU 约束') }}
+    </v-alert>
+    <v-alert v-else-if="!loading && !isCpuMode && selectionAvailable && willQueue" type="info" density="compact" variant="tonal" class="job-resource-selector__alert" role="status">
+      {{ t('training_core.jobSubmit.resources.willQueue', '当前匹配资源正在使用，提交后将排队等待资源释放。') }}
     </v-alert>
     <v-alert v-if="lowGpuMemorySelection" type="info" density="compact" variant="tonal" class="job-resource-selector__alert">
       {{ t('training_core.jobSubmit.resources.lowGpuMemoryHint', '所选 GPU 单卡显存不超过 8 GiB。运行大型模型时可降低 batch 或图像尺寸，减少显存不足。') }}
@@ -242,14 +245,14 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="{ node, free, computeAvailable, gpuModels } in nodeOptions" :key="node.node_uuid">
+            <tr v-for="{ node, free, total, computeAvailable, gpuModels } in nodeOptions" :key="node.node_uuid">
               <th scope="row">
                 <label class="job-resource-selector__node-name">
                   <input
                     :type="isCpuMode ? 'radio' : 'checkbox'"
                     :name="isCpuMode ? cpuNodeGroup : undefined"
                     :checked="selectedNodes.has(node.node_uuid)"
-                    :disabled="loading || ((!computeAvailable || (!isCpuMode && !free)) && !selectedNodes.has(node.node_uuid))"
+                    :disabled="loading || ((!computeAvailable || (!isCpuMode && !total)) && !selectedNodes.has(node.node_uuid))"
                     @change="toggleNode(node.node_uuid, $event)"
                   />
                   {{ node.node_name || node.node_uuid }}
@@ -266,12 +269,12 @@
                   v-if="selectedNodes.has(node.node_uuid)"
                   :aria-label="t('training_core.jobSubmit.resources.nodeGpuCountLabel', '{node} 的 GPU 卡数', { node: node.node_name || node.node_uuid })"
                   :value="selectedNodes.get(node.node_uuid)?.gpuCount"
-                  :disabled="loading || !free"
+                  :disabled="loading || !total"
                   @change="updateNodeCount(node.node_uuid, $event)"
                 >
-                  <option v-for="count in Math.min(free, 500)" :key="count" :value="count">{{ count }}</option>
+                  <option v-for="count in Math.min(total, 500)" :key="count" :value="count">{{ count }}</option>
                 </select>
-                <span v-else>{{ free }}</span>
+                <span v-else>{{ free }} / {{ total }}</span>
               </td>
             </tr>
           </tbody>
@@ -337,7 +340,7 @@
 
 <script setup lang="ts">
 import { computed, useId } from 'vue'
-import { matchesCompute, matchingGpuCapacity, matchingNodeGpuCapacity } from '../composables/matchingGpuCapacity.ts'
+import { matchesCompute, matchesComputeTotal, matchingGpuCapacity, matchingNodeGpuCapacity } from '../composables/matchingGpuCapacity.ts'
 import type { ClusterCapacitySnapshot, JobResourceSelection, SelectedJobNode } from '../types/jobResources.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 
@@ -386,8 +389,8 @@ const nodeOptions = computed(() => props.capacity.by_node.flatMap(node => {
   if (!node.node_uuid) return []
   return [{
     node: { ...node, node_uuid: node.node_uuid },
-    free: matchingNodeGpuCapacity(node, props.modelValue).free,
-    computeAvailable: matchesCompute(node, props.modelValue),
+    ...matchingNodeGpuCapacity(node, props.modelValue),
+    computeAvailable: isCpuMode.value ? matchesCompute(node, props.modelValue) : matchesComputeTotal(node, props.modelValue),
     gpuModels: [...new Set((node.devices || []).map(device => device.model).filter(Boolean))].join(' / '),
   }]
 }))
@@ -397,8 +400,7 @@ const lowGpuMemorySelection = computed(() => {
   const memories = props.capacity.by_node.flatMap(node => {
     if (props.modelValue.manualNodes && (!node.node_uuid || !selectedNodes.value.has(node.node_uuid))) return []
     return (node.devices || [])
-      .filter(device => !device.busy
-        && device.vendor.toLowerCase() === props.modelValue.vendor.toLowerCase()
+      .filter(device => device.vendor.toLowerCase() === props.modelValue.vendor.toLowerCase()
         && (!props.modelValue.gpuModel || device.model === props.modelValue.gpuModel))
       .map(device => Number(device.memory_gb))
   }).filter(memory => Number.isFinite(memory) && memory > 0)
@@ -439,9 +441,16 @@ const selectedTotalGpuCount = computed(() => matchingCapacity.value.total)
 const selectionAvailable = computed(() => (
   isCpuMode.value
     ? cpuNodes.value >= 1
-    : Boolean(props.modelValue.vendor) && selectedFreeGpuCount.value >= 1
+    : Boolean(props.modelValue.vendor) && matchingCapacity.value.maxTotalPerNode >= 1
 ))
-const gpuCountMaximum = computed(() => matchingCapacity.value.maxFreePerNode)
+const willQueue = computed(() => props.modelValue.manualNodes
+  ? (props.modelValue.nodes || []).some(selected => {
+    const node = nodeOptions.value.find(option => option.node.node_uuid === selected.nodeId)
+    return node && node.total >= selected.gpuCount && node.free < selected.gpuCount
+  })
+  : matchingCapacity.value.maxTotalPerNode >= props.modelValue.gpuCount
+    && matchingCapacity.value.maxFreePerNode < props.modelValue.gpuCount)
+const gpuCountMaximum = computed(() => matchingCapacity.value.maxTotalPerNode)
 const gpuCountOptions = computed<SelectOption[]>(() => Array.from(
   { length: Math.max(0, gpuCountMaximum.value) },
   (_, index) => ({
@@ -512,8 +521,8 @@ function updateGpuModel(gpuModel: string): void {
 
 function updateGpuConstraints(constraints: Partial<JobResourceSelection>): void {
   const selection = { ...props.modelValue, ...constraints }
-  const { maxFreePerNode } = matchingGpuCapacity(props.capacity, selection)
-  emitSelection({ ...selection, gpuCount: Math.max(1, Math.min(selection.gpuCount, maxFreePerNode)) })
+  const { maxTotalPerNode } = matchingGpuCapacity(props.capacity, selection)
+  emitSelection({ ...selection, gpuCount: Math.max(1, Math.min(selection.gpuCount, maxTotalPerNode)) })
 }
 
 function updateGpuCount(value: number): void {

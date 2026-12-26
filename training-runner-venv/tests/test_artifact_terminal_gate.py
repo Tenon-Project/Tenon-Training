@@ -8,6 +8,13 @@ from backend.services import lifecycle,state_cache
 @pytest.fixture
 def f(monkeypatch):
  from types import SimpleNamespace as NS
+ import importlib
+ services=importlib.import_module(M.__package__+'.services')
+ # Runtime function imports the actual package attribute, which may have been
+ # reloaded by the plugin test setup.
+ state_cache=importlib.import_module(M.__package__+".services.state_cache")
+ lifecycle=importlib.import_module(M.__package__+".services.lifecycle")
+ monkeypatch.setattr(services,"state_cache",state_cache,raising=False)
  plugin=Mock();deps=Mock();cache={'handle':{'job_id':'job','node_uuid':'node','collect_artifacts':True,'actor_context':{},'last_known_state':'completed'}}
  monkeypatch.setattr(M,'_build_lifecycle_deps',lambda *_:deps);monkeypatch.setattr(M,'_delete_secret_redactions',lambda *_:None)
  monkeypatch.setattr(state_cache,'load_exec_state',lambda handle:cache.get(handle))
@@ -27,7 +34,11 @@ def test_receipts_classify_before_reclaim(f,required_failed):
   return {'finalized':True}
  f.plugin.call_plugin_api.side_effect=call
  result=M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle','collection_request_id':'req','collection_transfer_id':'transfer'})
- assert result['cleaned'] and f.order==[('training.artifacts.prepare',False),('training.artifacts.finish',False),('training.artifacts.cleanup_done',True),('cleanup',False),('training.artifacts.cleanup_done',False)]
+ if required_failed:
+  assert result['publication_paused']; f.cleaned.assert_not_called()
+  assert f.order==[('training.artifacts.prepare',False),('training.artifacts.finish',False),('training.artifacts.cleanup_done',True)]
+ else:
+  assert result['cleaned'] and f.order==[('training.artifacts.prepare',False),('training.artifacts.finish',False),('training.artifacts.cleanup_done',True),('cleanup',False),('training.artifacts.cleanup_done',False)]
 def test_finalization_error_no_reclaim(f):
  def call(_,api,**kw):
   if api=='training.artifacts.prepare':return {'files':[],'expired':True}
@@ -41,8 +52,9 @@ def test_deadline_finalizes_not_recollect(f):
   if api=='training.artifacts.prepare':return {'files':[],'expired':True}
   return {'finalized':True}
  f.plugin.call_plugin_api.side_effect=call
- assert M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle','collection_attempt':60})['cleaned']
- assert f.order==[('training.artifacts.prepare',False),('training.artifacts.cleanup_done',True),('cleanup',False),('training.artifacts.cleanup_done',False)]
+ assert M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle','collection_attempt':60})['publication_paused']
+ assert f.order==[('training.artifacts.prepare',False),('training.artifacts.cleanup_done',True)]
+ f.cleaned.assert_not_called()
 def test_active_collection_retries_without_reclaim(f):
  f.plugin.call_plugin_api.return_value={'files':[],'pending':True}
  assert not M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle'})['cleaned']
@@ -52,3 +64,45 @@ def test_stale_restart_recovery(f):
  f.plugin.call_plugin_api.return_value={'items':[{'exec_handle_id':'handle','job_id':'job','project_id':'project','node_uuid':'node','resource_id':'resource','state':'completed','actor_context':{},'process_terminal':True}]}
  assert M.recover_artifact_cleanup(f.plugin,{})['recovered']==1
  assert M.recover_artifact_cleanup(f.plugin,{})['recovered']==0
+
+
+def test_sixty_real_retry_callbacks_preserve_original_on_exhaustion_and_pause(f,tmp_path):
+ source=tmp_path/"arbitrary-declared-path.bin"
+ source.write_bytes(b"unique original")
+ f.cleaned.side_effect=lambda *_: (source.unlink() or True)
+ def call(_, api, **kw):
+  if api=='training.artifacts.prepare':
+   return {'files':[{'path':'model.bin'}]}
+  if api=='training.artifacts.cleanup_done':
+   assert kw['finalize_only'] is True
+   return {'publication_paused': True, 'finalized': False}
+  raise AssertionError(api)
+ f.plugin.call_plugin_api.side_effect=call
+ payload={'exec_handle_id':'handle'}
+ for index in range(60):
+  assert not M.cleanup_task_handler(f.plugin,payload)['cleaned']
+  payload=f.plugin.host_enqueue_task.call_args.args[2]
+  assert payload['collection_attempt']==index+1
+ assert M.cleanup_task_handler(f.plugin,payload)['publication_paused']
+ assert f.plugin.host_enqueue_task.call_count==60
+ assert source.read_bytes()==b"unique original"
+ f.cleaned.assert_not_called()
+ f.plugin.call_plugin_api.return_value={'files':[],'publication_paused':True}
+ f.plugin.call_plugin_api.side_effect=None
+ assert M.cleanup_task_handler(f.plugin,payload)['publication_paused']
+ f.cleaned.assert_not_called()
+
+def test_old_queued_cleanup_generation_cannot_pause_resumed_publication(f):
+ f.plugin.call_plugin_api.return_value={'files':[],'expired':True,'publication_epoch':1}
+ assert M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle','collection_attempt':60})['stale_collection']
+ f.cleaned.assert_not_called(); f.plugin.host_enqueue_task.assert_not_called()
+
+def test_durable_confirmed_bytes_reset_stall_after_partial_batch_exception(f):
+ f.cache['handle']['collection_progress_bytes']=524288
+ f.plugin.call_plugin_api.return_value={'files':[{'path':'large.bin'}],'publication_progress_bytes':1048576}
+ result=M.cleanup_task_handler(f.plugin,{'exec_handle_id':'handle','collection_attempt':60})
+ assert not result['cleaned']
+ next_payload=f.plugin.host_enqueue_task.call_args.args[2]
+ assert next_payload['collection_attempt']==0
+ assert f.cache['handle']['collection_progress_bytes']==1048576
+ f.cleaned.assert_not_called()

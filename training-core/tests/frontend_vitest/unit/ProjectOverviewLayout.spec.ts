@@ -20,7 +20,7 @@ function style(file: string): string {
 describe('project overview proportions', () => {
   it('给项目表格统一主题表面并为异步内容保留高度', () => {
     expect(style('TrainingProjectsList.vue')).toMatch(/\.training-projects__table-surface[^{]*\{[^}]*background: rgb\(var\(--v-theme-surface\)\)/)
-    expect(style('TrainingProjectDetail.vue')).toContain('min-height: 320px')
+    expect(style('components/ProjectPanelPlaceholder.vue')).toMatch(/\.project-panel-placeholder[^{]*\{[^}]*min-height: 320px/)
     const source = readFileSync(resolve(cwd(), '../src/plugins/training/training-core/frontend/TrainingProjectDetail.vue'), 'utf8')
     expect(source.match(/loadingComponent: ProjectPanelPlaceholder/g)).toHaveLength(5)
     expect(source.match(/errorComponent: ProjectPanelPlaceholder/g)).toHaveLength(5)
@@ -75,8 +75,8 @@ describe('project overview proportions', () => {
   it('avoids nested tab cards and uses a unified code repository shell with compact commit rows', () => {
     const detail = readFileSync(resolve(cwd(), '../src/plugins/training/training-core/frontend/TrainingProjectDetail.vue'), 'utf8')
     expect(detail).not.toContain('training-project-detail__tab-card')
-    expect(detail).toContain('<TrainingDatasetList :key="projectId" :active="activeTab === \'datasets\'" embedded />')
-    expect(detail).toContain('<TrainingEnvPresetList :key="projectId" :active="activeTab === \'env-presets\'" embedded />')
+    expect(detail).toContain('<TrainingDatasetList ref="datasetPanel" :key="projectId" :active="activeTab === \'datasets\'" embedded />')
+    expect(detail).toContain('<TrainingEnvPresetList ref="envPresetPanel" :key="projectId" :active="activeTab === \'env-presets\'" embedded />')
 
     const codeHeader = readFileSync(resolve(cwd(), '../src/plugins/training/training-core/frontend/components/code/CodeRepositoryHeader.vue'), 'utf8')
     const codeWorkspace = readFileSync(resolve(cwd(), '../src/plugins/training/training-core/frontend/components/ProjectCodeWorkspace.vue'), 'utf8')

@@ -29,6 +29,7 @@ const STATE_MAP: Record<string, JobStateBadgeEntry> = {
   scheduled: { labelKey: 'training_core.jobStates.scheduled', fallback: '已调度', color: 'blue', icon: 'mdi-calendar-check' },
   dispatching: { labelKey: 'training_core.jobStates.dispatching', fallback: '派发中', color: 'blue', icon: 'mdi-send-outline' },
   running: { labelKey: 'training_core.jobStates.running', fallback: '运行中', color: 'cyan', icon: 'mdi-play-circle-outline' },
+  finalizing: { labelKey: 'training_core.jobStates.finalizing', fallback: '收尾中', color: 'blue', icon: 'mdi-progress-clock' },
   completed: { labelKey: 'training_core.jobStates.completed', fallback: '已完成', color: 'green', icon: 'mdi-check-circle-outline' },
   failed: { labelKey: 'training_core.jobStates.failed', fallback: '失败', color: 'red', icon: 'mdi-alert-circle-outline' },
   cancelled: { labelKey: 'training_core.jobStates.cancelled', fallback: '已取消', color: 'on-surface-variant', icon: 'mdi-cancel' },

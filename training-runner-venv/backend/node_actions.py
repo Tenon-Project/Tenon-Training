@@ -29,7 +29,10 @@ _STATE_FIELDS = frozenset({
     "retain_artifacts",
     "attempt_id", "attempt_generation", "cleaned",
     "reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete",
+    "workload_quiescent", "quiescence_receipt",
+    "resource_scope",
     "cache_reused",
+    "preparation_logs_incomplete",
     "receipts",
     "started_at",
     "last_heartbeat_ms",
@@ -37,6 +40,10 @@ _STATE_FIELDS = frozenset({
     "cpu_usage_pct",
     "memory_used_bytes",
     "memory_limit_bytes",
+    "disk_read_bytes",
+    "disk_write_bytes",
+    "network_rx_bytes",
+    "network_tx_bytes",
 })
 _OUTPUT_FIELDS = frozenset({
     "request_id",
@@ -63,6 +70,10 @@ _RESOURCE_FIELDS = (
     "cpu_usage_pct",
     "memory_used_bytes",
     "memory_limit_bytes",
+    "disk_read_bytes",
+    "disk_write_bytes",
+    "network_rx_bytes",
+    "network_tx_bytes",
 )
 
 
@@ -103,6 +114,13 @@ def handle_state_changed(plugin, payload: object) -> dict[str, object]:
     """完成对应节点 operation，并保留插件业务结果。"""
     data = _object(payload, "state_changed")
     _reject_unknown(data, _STATE_FIELDS, "state_changed")
+    if "preparation_logs_incomplete" in data and (
+            type(data["preparation_logs_incomplete"]) is not bool or data.get("phase") != "prepare"
+            or data.get("status") not in {"ready", "failed"}):
+        raise ValueError("invalid preparation log completeness receipt")
+    if "workload_quiescent" in data or "quiescence_receipt" in data:
+        from .services.monitor import validate_quiescence
+        validate_quiescence(data, job_id=str(data.get("job_id") or ""), handle_id=None)
     request_id = str(data.get("request_id") or "").strip()
     if not request_id:
         raise ValueError("request_id is required")
@@ -118,6 +136,8 @@ def handle_state_changed(plugin, payload: object) -> dict[str, object]:
         except (TypeError, ValueError):
             pass
     _apply_resource_fields(data, result)
+    if data.get("resource_scope") != "cgroup":
+        result.pop("resource_scope", None)
     operation_status = _operation_status(data)
     return plugin.host_complete_node_operation(
         {},
@@ -135,6 +155,8 @@ def _apply_resource_fields(data: Mapping[str, object], result: dict[str, object]
     ``None``，避免把统计噪声或畸形载荷写入任务结果。
     """
     for field in _RESOURCE_FIELDS:
+        if field not in data and field not in {"cpu_usage_pct", "memory_used_bytes", "memory_limit_bytes"}:
+            continue
         raw = data.get(field)
         if raw is None:
             result[field] = None

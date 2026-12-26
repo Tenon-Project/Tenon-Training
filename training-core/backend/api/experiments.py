@@ -93,6 +93,8 @@ def create_experiment(request: HttpRequest, project_id) -> JsonResponse:
             git_commit_sha=git_commit_sha,
             data=get_context().data,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='experiments', list_kind='experiments')
         return H.json_response(_exp_to_response(dto), status=201)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -119,6 +121,10 @@ def delete_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
         result = experiment_service.delete_experiment(
             actor, str(experiment_id), approval_token=token, data=get_context().data,
         )
+        from ..services.view_realtime_stream import publish_experiment_update, publish_project_update
+        publish_experiment_update(str(experiment_id), kind='experiment')
+        if isinstance(result, dict) and result.get('project_id'):
+            publish_project_update(str(result['project_id']), kind='experiments', list_kind='experiments')
         status_code = 200 if result.get('deleted') else 202
         return H.json_response(result, status=status_code)
     except TrainingCoreError as exc:
@@ -150,4 +156,26 @@ def analyze_experiment(request: HttpRequest, experiment_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
-__all__ = ('list_experiments', 'create_experiment', 'get_experiment', 'delete_experiment', 'analyze_experiment')
+def get_experiment_telemetry_stream_ticket(request: HttpRequest, experiment_id) -> JsonResponse:
+    """为实验详情页签发 SSE 实时流订阅票据。"""
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET.keys()):
+            from ..exceptions import UnknownFieldError
+            raise UnknownFieldError(set(request.GET.keys()))
+        if H.has_request_body(request):
+            H.parse_request_body(request, allowed=set())
+        from ..services.view_realtime_stream import issue_experiment_telemetry_stream_ticket
+        return H.json_response(issue_experiment_telemetry_stream_ticket(actor, str(experiment_id)))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+__all__ = (
+    'list_experiments',
+    'create_experiment',
+    'get_experiment',
+    'delete_experiment',
+    'analyze_experiment',
+    'get_experiment_telemetry_stream_ticket',
+)

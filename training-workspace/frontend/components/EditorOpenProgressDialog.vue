@@ -7,6 +7,8 @@ const props = defineProps<{
   step: 1 | 2 | 3 | 4
   showPrivacyHint: boolean
   storageRecovery?: boolean
+  storageRecoveryVerification?: boolean
+  imagePreparing?: boolean
   errorMessage?: string
   canRetry?: boolean
   quotaSettings?: boolean
@@ -65,7 +67,7 @@ function close(): void {
           </span>
           <span v-if="switching" class="editor-open-progress-dialog__title">{{ t('training_workspace.editor.actions.switchTitle') }}</span>
           <span v-else-if="errorMessage" class="editor-open-progress-dialog__title">{{ t('training_workspace.editor.states.errorTitle', '暂时无法打开编辑环境') }}</span>
-          <span v-else class="editor-open-progress-dialog__title">{{ storageRecovery ? t('training_workspace.environment.recoveryOpening','正在打开文件恢复环境') : t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
+          <span v-else class="editor-open-progress-dialog__title">{{ imagePreparing ? t('training_workspace.editor.progress.imagePreparationTitle', '正在准备运行镜像') : storageRecoveryVerification ? t('training_workspace.environment.recoveryVerifyingTitle', '正在校验存储状态') : storageRecovery ? t('training_workspace.environment.recoveryOpening','正在打开文件恢复环境') : t('training_workspace.editor.progress.title', '正在打开编辑器') }}</span>
         </div>
         <v-btn icon="mdi-close" variant="text" density="comfortable" :aria-label="t('training_workspace.common.actions.close', '关闭')" @click="close" />
       </v-card-title>
@@ -92,9 +94,13 @@ function close(): void {
 
         <p v-if="switching" class="text-body-1">{{ errorMessage }}</p>
         <v-alert v-else-if="errorMessage" class="editor-open-progress-dialog__error" type="error" variant="tonal" role="alert">{{ errorMessage }}</v-alert>
+        <div v-else-if="imagePreparing" class="editor-open-progress-dialog__privacy" role="status">
+          <v-icon icon="mdi-download-outline" size="20" aria-hidden="true" />
+          <div><strong>{{ t('training_workspace.editor.progress.imagePreparationTitle', '正在准备运行镜像') }}</strong><p>{{ t('training_workspace.editor.progress.imagePreparationText', '首次拉取可能需要几分钟，镜像就绪后才会分配运行资源。') }}</p></div>
+        </div>
         <div v-else-if="storageRecovery" class="editor-open-progress-dialog__privacy" role="status">
           <v-icon icon="mdi-folder-information-outline" size="20" />
-          <div><strong>{{ t('training_workspace.environment.recoveryTitle', '磁盘空间已超出新配额') }}</strong><p>{{ t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}</p></div>
+          <div><strong>{{ storageRecoveryVerification ? t('training_workspace.environment.recoveryVerifyingTitle', '正在校验存储状态') : t('training_workspace.environment.recoveryTitle', '磁盘空间已超出新配额') }}</strong><p>{{ storageRecoveryVerification ? t('training_workspace.environment.recoveryVerifyingText', '正在核对原有工作区磁盘计量，校验完成后自动恢复正常编辑。') : t('training_workspace.environment.recoveryText', '文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。') }}</p></div>
         </div>
         <div v-else-if="showPrivacyHint" class="editor-open-progress-dialog__privacy">
           <v-icon icon="mdi-lock-outline" size="20" />

@@ -19,7 +19,7 @@ describe('实时日志不可用反馈', () => {
       props: { jobId: '76805f10-386a-46b1-b94e-eddf28a813b4' },
       global: { plugins: [router], provide: { httpClient: { get, post }, pluginFrontendHost: { hasPermission: () => true }, pluginSDK: { pluginId: 'training-core', i18n: (key: string) => strings[key] || key } },
         stubs: { VCard: passThrough, VCardTitle: passThrough, VChip: passThrough, VIcon: passThrough,
-          VSpacer: passThrough, VDivider: passThrough, VProgressLinear: passThrough, VAlert: passThrough, VBtn: { template: '<button><slot /></button>' } } },
+          VTooltip: passThrough, VTextField: passThrough, VSpacer: passThrough, VDivider: passThrough, VProgressLinear: passThrough, VAlert: passThrough, VBtn: { template: '<button><slot /></button>' } } },
     })
     await flushPromises()
     expect(wrapper.text()).toContain(english.training_core.log.errors.ticketFailed)

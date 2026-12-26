@@ -251,7 +251,7 @@ def audit_runner_venv_log_flushed():
 
 
 @scheduler_job(
-    schedule={"interval_seconds": 5},
+    schedule={"interval_seconds": 1},
     id="runner-venv-monitor-tick",
     task_type="training_runner_venv.monitor_tick",
     payload={},

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 from src.plugin_sdk.errors import PluginError
+from src.plugin_sdk.time import parse_datetime_value
 
 from ..repositories import WorkspaceMaintenanceRepository
 from .lifecycle import WorkspaceConflict, WorkspaceLifecycleService
@@ -73,13 +74,37 @@ class WorkspaceMaintenanceService:
         if type(recovery_keep_versions) is not int or not 1 <= recovery_keep_versions <= 100:
             raise ValueError("recovery_keep_versions is invalid")
 
+        dispatch_error: Exception | None = None
+
+        def dispatch(
+            enqueue: Callable[[dict[str, object]], None],
+            tasks: tuple[dict[str, object], ...],
+        ) -> int:
+            nonlocal dispatch_error
+            for task in tasks:
+                try:
+                    enqueue(dict(task))
+                except Exception as error:
+                    if dispatch_error is None:
+                        dispatch_error = error
+            return len(tasks)
+
         failed_intents_normalized = (
             self._repository.normalize_failed_workspace_intents(limit=limit)
         )
         reconciled = self._reconcile_runtime_bindings(now=now, limit=limit)
         remaining = max(0, limit - reconciled)
-        runtime_retried = self._retry_runtime_operations(now=now, limit=remaining)
-        self._retry_training_submissions(now=now, limit=limit)
+        runtime_retried = 0
+        if self._dispatch_operation is not None and remaining:
+            runtime_retried = dispatch(
+                self._dispatch_operation,
+                self._repository.retry_runtime_tasks(now=now, limit=remaining),
+            )
+        if self._dispatch_training_submission is not None:
+            dispatch(
+                self._dispatch_training_submission,
+                self._repository.retry_training_tasks(now=now, limit=limit),
+            )
         remaining = max(0, remaining - runtime_retried)
         stop_notices_sent = self._request_imminent_stop_notices(
             now=now, limit=remaining
@@ -100,14 +125,24 @@ class WorkspaceMaintenanceService:
             current="stopped", target="dormant", timestamp_field="dormant_at", now=now,
             cutoff=now - timedelta(seconds=dormant_after_seconds), limit=remaining,
         )
-        image_count = self._dispatch_image_migrations(limit=limit)
-        deploy_key_migration_count = self._dispatch_deploy_key_migrations(limit=limit)
+        image_count = deploy_key_migration_count = 0
+        if self._dispatch_image_migration is not None:
+            image_count = dispatch(
+                self._dispatch_image_migration, self._repository.image_migration_tasks(limit=limit)
+            )
+        if self._dispatch_deploy_key_migration is not None:
+            deploy_key_migration_count = dispatch(
+                self._dispatch_deploy_key_migration,
+                self._repository.deploy_key_migration_tasks(limit=limit),
+            )
         deleted, cleanup_failed = self._cleanup_recovery_points(
             now=now,
             cutoff=now - timedelta(seconds=recovery_retention_seconds),
             keep_versions=recovery_keep_versions,
             limit=limit,
         )
+        if dispatch_error is not None:
+            raise dispatch_error
         return {
             "runtime_bindings_reconciled": reconciled,
             "failed_workspace_intents_normalized": failed_intents_normalized,
@@ -194,36 +229,6 @@ class WorkspaceMaintenanceService:
             raise ValueError('Runtime absence response identity is invalid')
         return dict(value)
 
-    def _dispatch_image_migrations(self, *, limit: int) -> int:
-        if self._dispatch_image_migration is None or limit <= 0:
-            return 0
-        tasks = self._repository.image_migration_tasks(limit=limit)
-        for task in tasks:
-            self._dispatch_image_migration(dict(task))
-        return len(tasks)
-
-    def _dispatch_deploy_key_migrations(self, *, limit: int) -> int:
-        if self._dispatch_deploy_key_migration is None or limit <= 0:
-            return 0
-        tasks = self._repository.deploy_key_migration_tasks(limit=limit)
-        for task in tasks:
-            self._dispatch_deploy_key_migration(dict(task))
-        return len(tasks)
-
-    def _retry_runtime_operations(self, *, now: datetime, limit: int) -> int:
-        if self._dispatch_operation is None or limit <= 0:
-            return 0
-        tasks = self._repository.retry_runtime_tasks(now=now, limit=limit)
-        for task in tasks:
-            self._dispatch_operation(dict(task))
-        return len(tasks)
-
-    def _retry_training_submissions(self, *, now: datetime, limit: int) -> None:
-        if self._dispatch_training_submission is None:
-            return
-        for task in self._repository.retry_training_tasks(now=now, limit=limit):
-            self._dispatch_training_submission(dict(task))
-
     def _request_overdue_stops(self, *, now: datetime, limit: int) -> int:
         requested = 0
         for candidate in self._repository.overdue_stop_candidates(now=now, limit=limit):
@@ -259,8 +264,19 @@ class WorkspaceMaintenanceService:
             deadline_field = (
                 "max_run_deadline" if reason == "max_runtime" else "idle_deadline"
             )
-            deadline_value = workspace.get(deadline_field)
-            if not isinstance(deadline_value, datetime):
+            # Host SDK serializes datetime fields as ISO strings. Require an
+            # explicit timezone rather than interpreting a malformed/naive
+            # value as a deadline; do not warn after the deadline elapsed.
+            raw_deadline = workspace.get(deadline_field)
+            if isinstance(raw_deadline, str):
+                try:
+                    raw_deadline = datetime.fromisoformat(raw_deadline)
+                except ValueError:
+                    continue
+            if not isinstance(raw_deadline, datetime) or raw_deadline.utcoffset() is None:
+                continue
+            deadline_value = parse_datetime_value(raw_deadline)
+            if deadline_value is None or not now < deadline_value <= now + timedelta(seconds=120):
                 continue
             # 倒计时取实际剩余秒数，下限 120（契约要求至少提前 120 秒预警）、
             # 上限 600（扩展端与 IPC 校验上限一致）。扫描窗口为 now+120，

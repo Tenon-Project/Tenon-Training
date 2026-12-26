@@ -138,12 +138,20 @@
     // which also terminates code-server's reconnect timers and network loop.
     const timer = window.setTimeout(() => {
       activeTimers.delete(timer);
-      if (!disposed) window.location.replace(terminalPageUrl());
+      if (disposed) return;
+      // The Gateway already proved this exact route lease ended (HTTP 410).
+      // Script-opened tabs can close themselves; manually opened/reloaded tabs
+      // may be blocked by the browser, in which case the static terminal page
+      // still terminates reconnect loops and leaves a clear return action.
+      try { window.close(); } catch { /* browser disallows script-close */ }
+      if (!window.closed) window.location.replace(terminalPageUrl());
     }, 0);
     activeTimers.add(timer);
   }
 
   let disposed = false;
+  let endedHandled = false;
+  let heartbeatInFlight = false;
   const pendingDialogs = new WeakSet();
   const endedDialogs = new WeakSet();
   const retryTimers = new WeakMap();
@@ -281,8 +289,7 @@
       if (!panelUrl) return;
       endedDialogs.add(node);
       keepDialogSuppressed(node);
-      showLifecycleHandoff(panelUrl);
-      leaveWorkbenchForTerminalPage();
+      handleConfirmedEnd(panelUrl);
     }).catch(() => undefined).finally(() => {
       // A 200/rejected request is a recoverable state, not a permanent
       // decision.  Keep this marker only while the request is in flight so a
@@ -291,6 +298,39 @@
       if (disposed) return;
       if (!endedDialogs.has(node) && node.isConnected) scheduleLifecycleRetry(node);
     });
+  }
+
+  function handleConfirmedEnd(panelUrl) {
+    if (disposed || endedHandled) return;
+    endedHandled = true;
+    showLifecycleHandoff(panelUrl);
+    leaveWorkbenchForTerminalPage();
+  }
+
+  // A confirmed stop should not depend on VS Code showing a particular
+  // localized reconnect dialog. The lightweight session-bound Gateway
+  // check also handles an editor that never presents a disconnect modal.
+  function scheduleLifecycleHeartbeat() {
+    if (disposed || endedHandled) return;
+    const timer = window.setTimeout(() => {
+      activeTimers.delete(timer);
+      if (disposed || endedHandled) return;
+      // Reconnect dialogs already own their bounded retry episode.
+      // Do not create a second request stream for the same disconnection.
+      const hasReconnect = Array.from(document.querySelectorAll('.monaco-dialog-modal-block'))
+        .some(node => isReconnectDialog(node) && reconnectDialogIsVisible(node));
+      if (hasReconnect) { scheduleLifecycleHeartbeat(); return; }
+      if (!heartbeatInFlight) {
+        heartbeatInFlight = true;
+        void lifecycleEnded().then((panelUrl) => {
+          if (panelUrl) handleConfirmedEnd(panelUrl);
+        }).catch(() => undefined).finally(() => {
+          heartbeatInFlight = false;
+          scheduleLifecycleHeartbeat();
+        });
+      }
+    }, 15000);
+    activeTimers.add(timer);
   }
 
   function inspectAddedNode(node) {
@@ -328,6 +368,7 @@
   };
   window.addEventListener('storage', onStorage);
   syncPanelTheme();
+  scheduleLifecycleHeartbeat();
   for (const node of document.querySelectorAll('.monaco-dialog-modal-block')) {
     inspectDialog(node);
   }

@@ -29,7 +29,7 @@ from src.plugin_sdk.data import (
     RelationPath,
     UpdateRecord,
 )
-from src.plugin_sdk.errors import PluginConflictError
+from src.plugin_sdk.errors import PluginConflictError, PluginQuotaError
 
 from .guard_execution import QueueGuardExecution, read_queue_guard_result, record_queue_guard_result
 from .lifecycle_facts import persist_queue_lifecycle
@@ -38,6 +38,7 @@ from src.plugin_sdk.time import parse_datetime_value
 from src.plugin_sdk.workload import ALLOWED_RUNNER_KINDS
 
 from .compute_resources import (
+    _lock_node,
     ComputePlacement,
     ComputeResources,
     active_reservations,
@@ -45,6 +46,9 @@ from .compute_resources import (
     release_compute,
     reserve_compute,
 )
+
+
+_UNSPECIFIED_POOL_SCOPE = object()
 
 
 def _record_key(value: object) -> RecordKey:
@@ -3148,6 +3152,8 @@ class ResourcePoolManagementSnapshot:
     sdk_versions: tuple[str, ...] = ()
     compute_capabilities: tuple[str, ...] = ()
     max_gpus_per_node: int = 0
+    total_capacity: int = 0
+    idle_capacity: int = 0
 
 
 @dataclass(frozen=True)
@@ -6360,6 +6366,10 @@ class SchedulerDataRepository:
             entry = self._terminal_queue_entry_by_job(queues, job_text)
             if entry is None:
                 raise LookupError("队列条目不存在")
+            if entry.state == "dispatched":
+                from ..services.reliable_exit import current_exit_for_id
+                if current_exit_for_id(transaction, job_text) is not None:
+                    raise ValueError("训练进程已退出，正在保护日志和产物")
             if entry.state in {"allocating", "dispatched"}:
                 fence = prepare_fence(transaction, entry, job_id=job_text)
                 if fence is not None:
@@ -6528,6 +6538,8 @@ class SchedulerDataRepository:
                     if request.mig_slice_id != existing.mig_slice_id:
                         raise ValueError("GPU whole-device 预留与 MIG slice 冲突")
                     existing_by_pair[(request.gpu_device_id, request.mig_slice_id)] = existing
+            if entry is not None and entry.state == "dispatched" and any(pair not in existing_by_pair for pair in pairs):
+                raise ValueError("已派发队列条目的资源绑定不可新增或恢复")
             reservations: list[GpuAllocationRecord] = []
             for request in requested:
                 pair = (request.gpu_device_id, request.mig_slice_id)
@@ -8639,21 +8651,27 @@ class SchedulerDataRepository:
             )
         return ResourcePoolRecord.from_dto(created)
 
-    @staticmethod
+    @classmethod
     def _validate_pool_members(
+        cls,
         node_members: tuple[tuple[str, str], ...],
         device_members: tuple[tuple[str, str, str], ...],
     ) -> None:
         node_ids = [str(node_uuid).strip() for node_uuid, _note in node_members]
+        canonical_node_ids = [cls._canonical_node_uuid(node_uuid) for node_uuid in node_ids]
         device_ids = [
             (str(node_uuid).strip(), str(accelerator_id).strip())
             for node_uuid, accelerator_id, _note in device_members
         ]
-        if not all(node_ids) or len(node_ids) != len(set(node_ids)):
+        canonical_device_ids = [
+            (cls._canonical_node_uuid(node_uuid), accelerator_id)
+            for node_uuid, accelerator_id in device_ids
+        ]
+        if not all(node_ids) or len(canonical_node_ids) != len(set(canonical_node_ids)):
             raise ValueError("资源池节点成员无效或重复")
         if not all(node_uuid and accelerator_id for node_uuid, accelerator_id in device_ids):
             raise ValueError("资源池设备成员无效")
-        if len(device_ids) != len(set(device_ids)):
+        if len(canonical_device_ids) != len(set(canonical_device_ids)):
             raise ValueError("资源池设备成员重复")
 
     @staticmethod
@@ -8861,26 +8879,58 @@ class SchedulerDataRepository:
         if not key:
             raise ValueError("资源池成员替换缺少幂等键")
         self._validate_pool_members(node_members, device_members)
+        normalized_nodes = tuple(
+            (str(node_uuid).strip(), str(note))
+            for node_uuid, note in node_members
+        )
+        normalized_devices = tuple(
+            (str(node_uuid).strip(), str(accelerator_id).strip(), str(note))
+            for node_uuid, accelerator_id, note in device_members
+        )
         with self.__data.transaction() as transaction:
+            current = self._lock_pool_member_edit(
+                pool.slug,
+                transaction,
+                node_members=normalized_nodes,
+                device_members=normalized_devices,
+            )
+            if current is None or current.id != pool.id:
+                raise PluginConflictError("资源池已变更，请刷新后重试")
+            self._assert_pool_members_exclusive(
+                slug_text=pool.slug,
+                node_members=normalized_nodes,
+                device_members=normalized_devices,
+                transaction=transaction,
+            )
+            # The legacy replace method changes members without updating pool
+            # metadata; claim the freshly read parent version as well.
+            updated = _strict_management_pool_record(
+                self._repository("GpuResourcePool", transaction).update(
+                    _record_key(current.id),
+                    UpdateRecord({"slug": current.slug}),
+                    expected_version=current.version,
+                ),
+                expected_created=False,
+                error_message="资源池成员更新结果无效",
+            )
+            if updated.id != current.id or updated.slug != current.slug or updated.version != current.version + 1:
+                raise ValueError("资源池成员更新结果无效")
             nodes = self._repository("GpuResourcePoolNode", transaction)
             devices = self._repository("GpuResourcePoolDevice", transaction)
             self._delete_pool_members(nodes, pool_id=pool.id, member_kind="node")
             self._delete_pool_members(devices, pool_id=pool.id, member_kind="device")
-            for node_uuid, note in node_members:
-                node_text = str(node_uuid).strip()
+            for node_text, note in normalized_nodes:
                 nodes.create(
-                    CreateRecord({"pool": pool.id, "node_uuid": node_text, "note": str(note)}),
+                    CreateRecord({"pool": pool.id, "node_uuid": node_text, "note": note}),
                     idempotency_key=f"{key}:node:{node_text}",
                 )
-            for node_uuid, accelerator_id, note in device_members:
-                node_text = str(node_uuid).strip()
-                accelerator_text = str(accelerator_id).strip()
+            for node_text, accelerator_text, note in normalized_devices:
                 devices.create(
                     CreateRecord({
                         "pool": pool.id,
                         "node_uuid": node_text,
                         "accelerator_id": accelerator_text,
-                        "note": str(note),
+                        "note": note,
                     }),
                     idempotency_key=f"{key}:device:{node_text}:{accelerator_text}",
                 )
@@ -8960,7 +9010,7 @@ class SchedulerDataRepository:
 
     @staticmethod
     def _canonical_node_uuid(value: str) -> str:
-        return str(value).replace("-", "").lower()
+        return str(value).strip().replace("-", "").lower()
 
     @staticmethod
     def _strict_single_page(
@@ -9003,20 +9053,25 @@ class SchedulerDataRepository:
         return relation
 
     @classmethod
-    def _member_matches_device(
+    def _pool_device_matcher(
         cls,
-        device: GpuDeviceRecord,
         node_members: tuple[tuple[str, str], ...],
         device_members: tuple[tuple[str, str, str], ...],
-    ) -> bool:
-        node_id = cls._canonical_node_uuid(device.node_uuid)
-        return node_id in {
+    ):
+        nodes = {
             cls._canonical_node_uuid(node_uuid)
             for node_uuid, _note in node_members
-        } or (node_id, device.accelerator_id) in {
+        }
+        devices = {
             (cls._canonical_node_uuid(node_uuid), accelerator_id)
             for node_uuid, accelerator_id, _note in device_members
         }
+
+        def matches(device: GpuDeviceRecord) -> bool:
+            node_id = cls._canonical_node_uuid(device.node_uuid)
+            return node_id in nodes or (node_id, device.accelerator_id) in devices
+
+        return matches
 
     @staticmethod
     def _version_sort_key(value: str) -> tuple[int, ...]:
@@ -9071,11 +9126,12 @@ class SchedulerDataRepository:
         devices: tuple[GpuDeviceRecord, ...],
         busy_device_ids: set[str],
     ) -> ResourcePoolManagementSnapshot:
+        matches = self._pool_device_matcher(node_members, device_members)
         members = tuple(
             device
             for device in devices
             if not (device.mig_enabled and device.mig_parent_id is None)
-            and self._member_matches_device(device, node_members, device_members)
+            and matches(device)
         )
         free_by_node: dict[str, int] = {}
         for device in members:
@@ -9097,7 +9153,63 @@ class SchedulerDataRepository:
             sdk_versions=sdk_versions,
             compute_capabilities=compute_capabilities,
             max_gpus_per_node=max(free_by_node.values(), default=0),
+            total_capacity=len(members),
+            idle_capacity=sum(free_by_node.values()),
         )
+
+    def _expanded_pool_members(self, record: RecordDTO, pool: ResourcePoolRecord):
+        try:
+            node_page = self._strict_relation_page(
+                record.relations["node_members"],
+                error_message="资源池节点成员关系无效",
+            )
+            device_page = self._strict_relation_page(
+                record.relations["device_members"],
+                error_message="资源池设备成员关系无效",
+            )
+            decoded_nodes = tuple(
+                self._strict_pool_member_record(
+                    item,
+                    pool_id=pool.id,
+                    member_kind="node",
+                    expected_created=False,
+                    error_message="资源池节点成员关系无效",
+                )
+                for item in node_page.records
+            )
+            decoded_devices = tuple(
+                self._strict_pool_member_record(
+                    item,
+                    pool_id=pool.id,
+                    member_kind="device",
+                    expected_created=False,
+                    error_message="资源池设备成员关系无效",
+                )
+                for item in device_page.records
+            )
+            self._validate_pool_member_batch(
+                decoded_nodes,
+                member_kind="node",
+                error_message="资源池节点成员关系无效",
+            )
+            self._validate_pool_member_batch(
+                decoded_devices,
+                member_kind="device",
+                error_message="资源池设备成员关系无效",
+            )
+            node_members = tuple(
+                (item.node_uuid, item.note)
+                for item in decoded_nodes
+                if type(item) is ResourcePoolNodeMemberRecord
+            )
+            device_members = tuple(
+                (item.node_uuid, item.accelerator_id, item.note)
+                for item in decoded_devices
+                if type(item) is ResourcePoolDeviceMemberRecord
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("资源池成员关系无效") from exc
+        return node_members, device_members
 
     def list_resource_pool_management_snapshots(
         self,
@@ -9130,54 +9242,7 @@ class SchedulerDataRepository:
                     expected_created=False,
                     error_message="资源池管理快照无效",
                 )
-                node_page = self._strict_relation_page(
-                    record.relations["node_members"],
-                    error_message="资源池节点成员关系无效",
-                )
-                device_page = self._strict_relation_page(
-                    record.relations["device_members"],
-                    error_message="资源池设备成员关系无效",
-                )
-                decoded_nodes = tuple(
-                    self._strict_pool_member_record(
-                        item,
-                        pool_id=pool.id,
-                        member_kind="node",
-                        expected_created=False,
-                        error_message="资源池节点成员关系无效",
-                    )
-                    for item in node_page.records
-                )
-                decoded_devices = tuple(
-                    self._strict_pool_member_record(
-                        item,
-                        pool_id=pool.id,
-                        member_kind="device",
-                        expected_created=False,
-                        error_message="资源池设备成员关系无效",
-                    )
-                    for item in device_page.records
-                )
-                self._validate_pool_member_batch(
-                    decoded_nodes,
-                    member_kind="node",
-                    error_message="资源池节点成员关系无效",
-                )
-                self._validate_pool_member_batch(
-                    decoded_devices,
-                    member_kind="device",
-                    error_message="资源池设备成员关系无效",
-                )
-                node_members = tuple(
-                    (item.node_uuid, item.note)
-                    for item in decoded_nodes
-                    if type(item) is ResourcePoolNodeMemberRecord
-                )
-                device_members = tuple(
-                    (item.node_uuid, item.accelerator_id, item.note)
-                    for item in decoded_devices
-                    if type(item) is ResourcePoolDeviceMemberRecord
-                )
+                node_members, device_members = self._expanded_pool_members(record, pool)
                 self._validate_pool_members(node_members, device_members)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError("资源池管理快照无效") from exc
@@ -9190,6 +9255,173 @@ class SchedulerDataRepository:
             ))
         return tuple(snapshots)
 
+    @classmethod
+    def _pool_guard_node_id(cls, value: str) -> str:
+        canonical = cls._canonical_node_uuid(str(value).strip())
+        if not canonical or len(canonical) > 64:
+            raise ValueError("资源池节点身份无效")
+        try:
+            # The host catalog and compute reservations use str(UUID).
+            return str(UUID(canonical))
+        except ValueError:
+            return canonical
+
+    def _pool_edit_state(self, slug_text: str, transaction):
+        pools = self._repository("GpuResourcePool", transaction)
+        page = self._strict_single_page(
+            pools.list(DataQuery(
+                filters=(DataFilter("slug", "eq", slug_text),),
+                ordering=(DataSort("slug"), DataSort("id")),
+                page=1,
+                page_size=1,
+            )),
+            page_size=1,
+            maximum_total=1,
+            error_message="资源池当前记录无效",
+        )
+        if not page.records:
+            return None, (), ()
+        pool = _strict_management_pool_record(
+            page.records[0],
+            expected_created=False,
+            error_message="资源池当前记录无效",
+        )
+        if pool.slug != slug_text:
+            raise ValueError("资源池当前记录身份无效")
+        nodes = self._strict_pool_member_records(
+            self._repository("GpuResourcePoolNode", transaction),
+            pool_id=pool.id,
+            member_kind="node",
+        )
+        devices = self._strict_pool_member_records(
+            self._repository("GpuResourcePoolDevice", transaction),
+            pool_id=pool.id,
+            member_kind="device",
+        )
+        return pool, nodes, devices
+
+    def _lock_pool_member_edit(
+        self, slug_text: str, transaction, *,
+        node_members: tuple[tuple[str, str], ...] = (),
+        device_members: tuple[tuple[str, str, str], ...] = (),
+        expected_pool: object = _UNSPECIFIED_POOL_SCOPE,
+    ) -> ResourcePoolRecord | None:
+        """Serialize overlapping member edits by the same node guard as compute."""
+        initial = self._pool_edit_state(slug_text, transaction)
+        _, old_nodes, old_devices = initial
+        identities = {
+            self._pool_guard_node_id(value)
+            for value in (
+                *(member.node_uuid for member in old_nodes),
+                *(member.node_uuid for member in old_devices),
+                *(node_uuid for node_uuid, _note in node_members),
+                *(node_uuid for node_uuid, _accelerator_id, _note in device_members),
+            )
+        }
+        for identity in sorted(identities):
+            _lock_node(transaction, identity)
+        current = self._pool_edit_state(slug_text, transaction)
+        pool = current[0]
+        identity = (pool.id, pool.version) if pool is not None else None
+        if current != initial or (
+            expected_pool is not _UNSPECIFIED_POOL_SCOPE and identity != expected_pool
+        ):
+            # A stale authorization/scope cannot acquire new out-of-order
+            # locks or overwrite memberships it did not authorize.
+            raise PluginConflictError("资源池成员发生并发变更，请刷新后重试")
+        return pool
+
+    def _assert_pool_members_exclusive(
+        self,
+        *,
+        slug_text: str,
+        node_members: tuple[tuple[str, str], ...],
+        device_members: tuple[tuple[str, str, str], ...],
+        transaction,
+    ) -> None:
+        """确保整机节点与单个 GPU 不会被重复分配到多个资源池。"""
+
+        requested_nodes = {
+            self._canonical_node_uuid(str(node_uuid).strip()): node_uuid
+            for node_uuid, _note in node_members
+        }
+        requested_devices = {
+            (self._canonical_node_uuid(str(node_uuid).strip()), str(accelerator_id).strip()): (node_uuid, accelerator_id)
+            for node_uuid, accelerator_id, _note in device_members
+        }
+        if not requested_nodes and not requested_devices:
+            return
+        pools = self._repository("GpuResourcePool", transaction)
+        page = self._strict_single_page(
+            pools.list(DataQuery(
+                filters=(),
+                ordering=(DataSort("slug"), DataSort("id")),
+                page=1,
+                page_size=500,
+                include=(RelationPath("node_members"), RelationPath("device_members")),
+            )),
+            page_size=500,
+            maximum_total=500,
+            error_message="资源池管理快照无效",
+        )
+        for record in page.records:
+            other_pool = _strict_management_pool_record(
+                record,
+                expected_created=False,
+                error_message="资源池管理快照无效",
+            )
+            if other_pool.slug == slug_text:
+                continue
+            node_page = self._strict_relation_page(
+                record.relations["node_members"],
+                error_message="资源池节点成员关系无效",
+            )
+            device_page = self._strict_relation_page(
+                record.relations["device_members"],
+                error_message="资源池设备成员关系无效",
+            )
+            decoded_nodes = tuple(
+                self._strict_pool_member_record(
+                    item,
+                    pool_id=other_pool.id,
+                    member_kind="node",
+                    expected_created=False,
+                    error_message="资源池节点成员关系无效",
+                )
+                for item in node_page.records
+            )
+            decoded_devices = tuple(
+                self._strict_pool_member_record(
+                    item,
+                    pool_id=other_pool.id,
+                    member_kind="device",
+                    expected_created=False,
+                    error_message="资源池设备成员关系无效",
+                )
+                for item in device_page.records
+            )
+            other_node_ids = {
+                self._canonical_node_uuid(str(item.node_uuid).strip())
+                for item in decoded_nodes
+                if type(item) is ResourcePoolNodeMemberRecord
+            }
+            other_device_pairs = {
+                (self._canonical_node_uuid(str(item.node_uuid).strip()), str(item.accelerator_id).strip())
+                for item in decoded_devices
+                if type(item) is ResourcePoolDeviceMemberRecord
+            }
+            other_device_node_ids = {node_id for node_id, _accelerator_id in other_device_pairs}
+            for canonical_node in requested_nodes:
+                if canonical_node in other_node_ids or canonical_node in other_device_node_ids:
+                    raise ValueError(
+                        "该节点已有 GPU 分配至其他资源池，不能重复分配"
+                    )
+            for canonical_node, accelerator_id in requested_devices:
+                if canonical_node in other_node_ids or (canonical_node, accelerator_id) in other_device_pairs:
+                    raise ValueError(
+                        "该 GPU 已分配至其他资源池，不能重复分配"
+                    )
+
     def upsert_resource_pool_with_members(
         self,
         *,
@@ -9200,6 +9432,7 @@ class SchedulerDataRepository:
         node_members: tuple[tuple[str, str], ...],
         device_members: tuple[tuple[str, str, str], ...],
         created_by_user_id: int | None,
+        expected_pool: object = _UNSPECIFIED_POOL_SCOPE,
     ) -> ResourcePoolManagementSnapshot:
         """在一个数据事务内更新资源池、能力快照和完整成员集合。"""
 
@@ -9208,12 +9441,26 @@ class SchedulerDataRepository:
             raise ValueError("资源池至少需要一个成员")
         slug_text = _strict_resource_pool_slug(slug)
         with self.__data.transaction() as transaction:
+            current = self._lock_pool_member_edit(
+                slug_text,
+                transaction,
+                node_members=node_members,
+                device_members=device_members,
+                expected_pool=expected_pool,
+            )
+            self._assert_pool_members_exclusive(
+                slug_text=slug_text,
+                node_members=node_members,
+                device_members=device_members,
+                transaction=transaction,
+            )
             devices, busy_device_ids = self._management_devices(transaction)
+            matches = self._pool_device_matcher(node_members, device_members)
             members = tuple(
                 device
                 for device in devices
                 if not (device.mig_enabled and device.mig_parent_id is None)
-                and self._member_matches_device(device, node_members, device_members)
+                and matches(device)
             )
             hard_fields = (
                 "accelerator_backend", "vendor", "architecture", "generation", "sdk_family",
@@ -9258,23 +9505,7 @@ class SchedulerDataRepository:
                 created_by_user_id=created_by_user_id,
             )
             pools = self._repository("GpuResourcePool", transaction)
-            current_page = self._strict_single_page(
-                pools.list(DataQuery(
-                    filters=(DataFilter("slug", "eq", slug_text),),
-                    ordering=(DataSort("slug"), DataSort("id")),
-                    page=1,
-                    page_size=1,
-                )),
-                page_size=1,
-                maximum_total=1,
-                error_message="资源池当前记录无效",
-            )
-            if current_page.records:
-                current = _strict_management_pool_record(
-                    current_page.records[0],
-                    expected_created=False,
-                    error_message="资源池当前记录无效",
-                )
+            if current is not None:
                 values["created_by_user_id"] = current.created_by_user_id
                 raw_pool = pools.update(
                     _record_key(current.id),
@@ -9482,9 +9713,10 @@ class SchedulerDataRepository:
         if snapshot is None:
             raise LookupError("资源池不存在")
         page = self.list_active_gpu_allocation_page(node_uuid=None, limit=500, offset=0)
+        matches = self._pool_device_matcher(snapshot.node_members, snapshot.device_members)
         filtered = tuple(
             item for item in page.items
-            if self._member_matches_device(item.device, snapshot.node_members, snapshot.device_members)
+            if matches(item.device)
         )
         return GpuAllocationProjectionPage(
             items=filtered[offset:offset + limit],
@@ -9592,74 +9824,81 @@ class SchedulerDataRepository:
             ),
         )
 
+    def _capacity_pools(self, slug: str | None, include_disabled: bool):
+        if slug is not None:
+            pool = self.get_resource_pool_by_slug(_strict_resource_pool_slug(slug))
+            return ((pool, None),) if pool is not None else ()
+        try:
+            page = self._repository("GpuResourcePool").list(DataQuery(
+                filters=() if include_disabled else (DataFilter("enabled", "eq", True),),
+                ordering=(DataSort("slug"), DataSort("id")),
+                page_size=500,
+                include=(RelationPath("node_members"), RelationPath("device_members")),
+            ))
+        except PluginQuotaError:
+            return tuple((pool, None) for pool in self.list_resource_pools(include_disabled=include_disabled))
+        return tuple((ResourcePoolRecord.from_dto(record), record) for record in page.records)
+
     def list_resource_pool_capacities(
         self,
         *,
         slug: str | None = None,
         include_disabled: bool = False,
+        snapshots: tuple[ResourcePoolManagementSnapshot, ...] | None = None,
     ) -> tuple[ResourcePoolCapacityRecord, ...]:
         """基于已声明成员和反向分配关系生成资源池容量投影。"""
-        if slug is not None:
-            slug_text = _strict_resource_pool_slug(slug)
-            pool = self.get_resource_pool_by_slug(slug_text)
-            pools = (pool,) if pool is not None else ()
-        else:
-            pools = self.list_resource_pools(include_disabled=include_disabled)
-        slots = self.list_online_gpu_capacity_slots()
+        if snapshots is not None:
+            slug_text = _strict_resource_pool_slug(slug) if slug is not None else None
+            return tuple(
+                ResourcePoolCapacityRecord(
+                    id=item.pool.id, slug=item.pool.slug, name=item.pool.name, enabled=item.pool.enabled,
+                    total_capacity=item.total_capacity, idle_capacity=item.idle_capacity,
+                    active_allocations=item.total_capacity - item.idle_capacity,
+                )
+                for item in snapshots
+                if (item.pool.slug == slug_text if slug_text is not None else include_disabled or item.pool.enabled)
+            )
+        pools = self._capacity_pools(slug, include_disabled)
+        by_node: dict[str, list[bool]] = {}
+        by_device: dict[tuple[str, str], list[bool]] = {}
+        for slot in self.list_online_gpu_capacity_slots():
+            node = self._canonical_node_uuid(slot.node_uuid)
+            by_node.setdefault(node, []).append(slot.busy)
+            by_device.setdefault((node, slot.accelerator_id), []).append(slot.busy)
         results: list[ResourcePoolCapacityRecord] = []
-        for pool in pools:
-            node_members = {
-                self._canonical_node_uuid(node_uuid)
-                for node_uuid, _note in self.list_resource_pool_nodes(pool.id)
-            }
+        for pool, record in pools:
+            if record is None:
+                nodes = self.list_resource_pool_nodes(pool.id)
+                devices = self.list_resource_pool_devices(pool.id)
+            else:
+                nodes, devices = self._expanded_pool_members(record, pool)
+            node_members = {self._canonical_node_uuid(node_uuid) for node_uuid, _note in nodes}
             device_members = {
                 (self._canonical_node_uuid(node_uuid), accelerator_id)
-                for node_uuid, accelerator_id, _note in self.list_resource_pool_devices(pool.id)
+                for node_uuid, accelerator_id, _note in devices
             }
-            members = tuple(
-                slot
-                for slot in slots
-                if (
-                    self._canonical_node_uuid(slot.node_uuid) in node_members
-                    or (self._canonical_node_uuid(slot.node_uuid), slot.accelerator_id) in device_members
-                )
-            )
-            active = sum(1 for slot in members if slot.busy)
+            groups = [by_node[node] for node in node_members if node in by_node]
+            groups.extend(by_device[key] for key in device_members if key[0] not in node_members and key in by_device)
+            total = sum(len(group) for group in groups)
+            active = sum(sum(group) for group in groups)
             results.append(ResourcePoolCapacityRecord(
                 id=pool.id,
                 slug=pool.slug,
                 name=pool.name,
                 enabled=pool.enabled,
-                total_capacity=len(members),
-                idle_capacity=len(members) - active,
+                total_capacity=total,
+                idle_capacity=total - active,
                 active_allocations=active,
             ))
         return tuple(results)
 
-    def delete_resource_pool_by_slug(self, slug: str) -> bool:
+    def delete_resource_pool_by_slug(self, slug: str, *, expected_pool: object = _UNSPECIFIED_POOL_SCOPE) -> bool:
         slug_text = _strict_resource_pool_slug(slug)
         with self.__data.transaction() as transaction:
             pools = self._repository("GpuResourcePool", transaction)
-            page = self._strict_single_page(
-                pools.list(DataQuery(
-                    filters=(DataFilter("slug", "eq", slug_text),),
-                    ordering=(DataSort("slug"), DataSort("id")),
-                    page=1,
-                    page_size=1,
-                )),
-                page_size=1,
-                maximum_total=1,
-                error_message="资源池删除查询分页无效",
-            )
-            if not page.records:
+            pool = self._lock_pool_member_edit(slug_text, transaction, expected_pool=expected_pool)
+            if pool is None:
                 return False
-            pool = _strict_management_pool_record(
-                page.records[0],
-                expected_created=False,
-                error_message="资源池删除查询结果无效",
-            )
-            if pool.slug != slug_text:
-                raise ValueError("资源池删除查询身份无效")
             nodes = self._repository("GpuResourcePoolNode", transaction)
             devices = self._repository("GpuResourcePoolDevice", transaction)
             self._delete_pool_members(nodes, pool_id=pool.id, member_kind="node")

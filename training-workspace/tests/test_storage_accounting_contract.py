@@ -639,3 +639,23 @@ def test_nonquota_plugin_conflict_remains_generic_without_summary_lookup():
             logical_bytes=10, inodes=1, idempotency_key="nonquota-conflict", new_allocation=True)
     assert not isinstance(rejected.value, WorkspaceStorageQuotaExceeded)
     assert "sensitive unknown" not in str(rejected.value)
+
+
+def test_unconfigured_quota_has_stable_safe_workspace_error():
+    from backend.exceptions import WorkspaceStorageQuotaUnconfigured
+    from src.plugin_sdk.errors import PluginUnavailableError
+
+    def reserve(_actor, _payload):
+        raise PluginUnavailableError("private detail", code="TRAINING_STORAGE_QUOTA_UNCONFIGURED", retryable=False)
+
+    service = _service(_host(), reserve)
+    with pytest.raises(WorkspaceStorageQuotaUnconfigured) as failure:
+        service.reserve(
+            actor={"user_id": 7}, project_id=str(uuid4()), user_id=7,
+            workspace_id=str(uuid4()), logical_bytes=4096, inodes=32,
+            idempotency_key="storage-unconfigured", new_allocation=True,
+        )
+    assert failure.value.code == "training_workspace.storage_quota_unconfigured"
+    assert failure.value.http_status == 409
+    assert failure.value.details == {"requested_bytes": 4096}
+    assert "private detail" not in str(failure.value)

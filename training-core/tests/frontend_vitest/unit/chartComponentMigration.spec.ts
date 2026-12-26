@@ -16,7 +16,7 @@ const CHART_COMPONENTS = [
   'components/MetricComparisonChart.vue',
   'components/RunComparisonPanel.vue',
   'components/HpoStudyDetailPanel.vue',
-  'RunMetricPanel.vue',
+  'components/MetricChartGrid.vue',
 ]
 
 describe('training-core chart components', () => {
@@ -43,6 +43,14 @@ describe('training-core chart components', () => {
       || source.includes('empty')
       || source.includes('暂无')
     expect(hasEmptyBranch).toBe(true)
+  })
+
+  it('routes Run and Job metrics through the shared host chart grid', () => {
+    for (const file of ['RunMetricPanel.vue', 'components/JobMetricPanel.vue']) {
+      const source = readFrontend(file)
+      expect(source).toContain('MetricChartGrid')
+      expect(source).not.toContain("from 'echarts'")
+    }
   })
 
   it('keeps the resource line chart free of wide any annotations', () => {

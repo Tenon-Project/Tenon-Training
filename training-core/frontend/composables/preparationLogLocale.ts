@@ -30,6 +30,7 @@ const S = {
   node_allocated: ['节点已分配，开始准备运行环境', 'Node assigned; preparing runtime environment'],
   prepare_failed: ['环境准备失败，请查看此前安装阶段', 'Environment preparation failed; review earlier installation logs'],
   prepare_complete: ['环境准备完成', 'Environment preparation complete'],
+  preparation_logs_incomplete: ['部分环境准备日志未能上传', 'Some preparation logs could not be uploaded'],
   launch_start: ['正在启动隔离训练进程', 'Starting isolated training process'],
 } as const
 const FAILURE = {

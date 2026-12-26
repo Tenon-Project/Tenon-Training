@@ -107,7 +107,11 @@
                     { key: 'env', label: t('training_core.experimentDetail.overview.headers.envShort', '环境'), value: formatConfiguredResource(item, 'env') },
                     { key: 'dataset', label: t('training_core.experimentDetail.overview.headers.datasetShort', '数据集'), value: formatConfiguredResource(item, 'dataset') },
                   ]"
-                  :can-archive="false" :busy="loading || archiving" @details="goJob(item.id)" />
+                  :can-archive="false" :busy="loading || archiving" @details="goJob(item.id)">
+                  <template v-if="jobDiagnosis(item).available" #footnote>
+                    <button type="button" class="training-experiment-detail__diagnosis-hint text-primary text-caption" data-test="experiment-diagnosis-mobile" @click="goJobDiagnosis(item.id)">{{ diagnosisHint(item) }}</button>
+                  </template>
+                </ExperimentJobCard>
               </div>
               <v-table density="compact" class="training-experiment-detail__overview-table sm-list-table sm-list-table--pinned-actions">
                 <thead>
@@ -127,7 +131,7 @@
                     <td class="training-experiment-detail__job-name training-experiment-detail__overview-column-task" :title="jobDisplayName(item)">{{ jobDisplayName(item) }}</td>
                     <td>
                       <JobStateBadge :state="item.state" />
-
+                      <button v-if="jobDiagnosis(item).available" type="button" class="training-experiment-detail__diagnosis-hint text-primary text-caption" data-test="experiment-diagnosis-desktop" @click="goJobDiagnosis(item.id)">{{ diagnosisHint(item) }}</button>
                     </td>
                     <td>
                       <span class="training-experiment-detail__overview-resource-value" :title="formatConfiguredResource(item, 'env')">{{ formatConfiguredResource(item, 'env') }}</span>
@@ -513,6 +517,7 @@
 
     <ExperimentReportsPanel
       v-if="canReadReports && exp"
+      ref="reportsPanel"
       v-show="activeTab === 'reports'"
       :project-id="exp.project_id"
       :experiment-id="exp.id"
@@ -560,7 +565,8 @@ import ExperimentJobRowActions from './components/ExperimentJobRowActions.vue'
 import ExperimentJobTable from './components/ExperimentJobTable.vue'
 import ExperimentJobCard from './components/ExperimentJobCard.vue'
 import { useExperimentJobArchive } from './composables/useExperimentJobArchive.ts'
-import { sameUuid } from './utils/uuid.ts'
+import { useTrainingRealtimeStream } from './composables/useTrainingRealtimeStream.ts'
+import { sameUuid, standardUuid } from './utils/uuid.ts'
 import { useExperimentCatalog } from './composables/useExperimentCatalog.ts'
 import { useExperimentJobListQuery } from './composables/useExperimentJobListQuery.ts'
 import { useExperimentAnalysis } from './composables/useExperimentAnalysis.ts'
@@ -568,6 +574,7 @@ import { parseExperimentTab } from './composables/experimentTabs.ts'
 import type { TrainingJobListItem } from './types/experimentDetail.ts'
 import { trainingApiErrorStatus, useTrainingApi } from './composables/useTrainingApi.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
+import { parseJobDiagnosis, type JobDiagnosisSummary } from './composables/jobDiagnosis.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { joinDatasetLabels, parseJobResourceLabels, repositoryDisplayName } from './composables/experimentJobLabels.ts'
 import { latestSubmittedJob, jobActivityTime, gpuSummary } from './composables/experimentJobPresentation.ts'
@@ -1141,6 +1148,19 @@ function goCompareSelectedJobs(): void {
 }
 
 
+function jobDiagnosis(item: TrainingJobListItem): JobDiagnosisSummary { return parseJobDiagnosis(item) }
+function diagnosisHint(item: TrainingJobListItem): string {
+  const diagnosis = jobDiagnosis(item)
+  return diagnosis.count > 1 ? t('training_core.experimentDetail.overview.diagnosisAvailableCount', '诊断可用 · {count} 项', { count: diagnosis.count })
+    : t('training_core.experimentDetail.overview.diagnosisAvailable', '诊断可用')
+}
+function goJobDiagnosis(jobId: string): void {
+  const target = jobs.value.find(item => sameUuid(item.id, jobId))
+  if (!loading.value && canReadJobs.value && target && jobDiagnosis(target).available) {
+    void router.push({ path: `/plugins/training-core/jobs/${target.id}`, query: { tab: 'timeline' } })
+  }
+}
+
 function goJob(jobId: string): void {
   if (!loading.value && canReadJobs.value && jobs.value.some(job => sameUuid(job.id, jobId))) router.push(`/plugins/training-core/jobs/${jobId}`)
 }
@@ -1244,6 +1264,51 @@ function errorMessage(err: unknown): string {
 }
 
 
+const reportsPanel = ref<{ refresh: () => Promise<void> } | null>(null)
+const reportsDirty = ref(false)
+const experimentStreamTarget = computed(() => {
+  const id = expId.value
+  if (!id) return null
+  const standard = standardUuid(id)
+  return {
+    ticketUrl: trainingEndpoints.experiments.telemetryStreamTicket(id),
+    expectedStreamId: `experiments/${standard}/telemetry`,
+    eventType: 'training.experiment.updated',
+    validateData: (data: Record<string, unknown>) =>
+      typeof data.experiment_id === 'string' && sameUuid(data.experiment_id, id),
+  }
+})
+useTrainingRealtimeStream<'jobs' | 'runs' | 'reports' | 'experiment'>({
+  target: experimentStreamTarget,
+  active: computed(() => Boolean(exp.value) && !loadError.value),
+  kinds: ['jobs', 'runs', 'reports', 'experiment'],
+  onUpdate: (kind) => {
+    if (kind === 'runs' && activeTab.value === 'tracking' && selectedJobIds.value.length > 0) {
+      void loadAnalysis()
+      return
+    }
+    if (kind === 'reports') {
+      if (activeTab.value === 'reports') {
+        reportsDirty.value = false
+        void reportsPanel.value?.refresh()
+      } else {
+        reportsDirty.value = true
+      }
+      return
+    }
+    void load(true)
+  },
+  onCatchup: () => {
+    void load(true)
+    if (activeTab.value === 'reports') {
+      reportsDirty.value = false
+      void reportsPanel.value?.refresh()
+    } else {
+      reportsDirty.value = true
+    }
+  },
+})
+
 function restoreTab(): void {
   activeTab.value = parseExperimentTab(route.query.tab, { jobs: canReadJobs.value, tracking: canReadTracking.value, reports: canReadReports.value })
 }
@@ -1252,6 +1317,10 @@ watch(() => route.query.tab, restoreTab)
 watch(activeTab, tab => {
   const expected = tab === 'overview' ? undefined : tab
   if (route.query.tab !== expected) void router.replace({ query: { ...route.query, tab: expected } })
+  if (tab === 'reports' && reportsDirty.value) {
+    reportsDirty.value = false
+    void reportsPanel.value?.refresh()
+  }
 })
 watch([canReadJobs, canReadTracking, canReadReports], restoreTab)
 watch(expId, () => {
@@ -1961,4 +2030,5 @@ code {
 :deep(.v-card--variant-tonal) {
   background: rgb(var(--v-theme-surface));
 }
+ .training-experiment-detail__diagnosis-hint { display: block; text-align: start; text-decoration: underline; text-underline-offset: 2px; margin-top: 4px; }
 </style>

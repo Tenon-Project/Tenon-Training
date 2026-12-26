@@ -624,7 +624,7 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
                     "actor_context": item["actor_context"],
                     **({"collect_artifacts": True} if item.get("collect_artifacts") is True else {}),
                     **({"gang_id": item["gang_id"]} if item.get("gang_id") else {}),
-                    "last_known_state": "preparing" if item.get("gang_id") else "running",
+                    "last_known_state": "preparing",
                     "exit_code": None,
                     "recovered_without_log_context": True,
                 })
@@ -899,7 +899,8 @@ def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
         try:
             plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
                 {"exec_handle_id": handle, "retain_artifacts": False},
-                idempotency_key=f"runner-docker-artifact-recovery:{handle}:{int(time()) // 30}")
+                idempotency_key=f"runner-docker-artifact-recovery:{handle}:{int(time()) // 30}",
+                coalesce_key="artifact-recovery:" + hashlib.sha256(handle.encode("utf-8")).hexdigest())
         except Exception:
             state_cache.delete_exec_state(handle)
             raise

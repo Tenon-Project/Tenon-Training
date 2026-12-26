@@ -49,6 +49,9 @@
       "slow": "サーバーで検証中です。後で状態を更新してください。"
     },
     "artifactDelivery": {
+      "discardUnpublished": "未公開の成果物を破棄",
+      "discardConfirm": "セキュリティ承認後、未公開の成果物を放棄し、ノード上の元ファイルを削除します。",
+      "publicationPaused": "成果物のアップロードを一時停止しました。自動ファイル削除は停止されています。",
       "requiredFailed": "必須アーティファクトの収集に失敗しました。出力ディレクトリを確認してください。",
       "outputs": "出力アーティファクト",
       "inputs": "入力アーティファクト",
@@ -62,7 +65,11 @@
       "outputRoot": "パスは SM_OUTPUT_DIR からの相対パスです。ディレクトリ名には * を 1 つだけ使用して一意に一致させることができます（例: run_*/best.pt）。",
       "mode": "収集方式",
       "archiveMembers": "{count} ファイル",
-      "modes": {"file":"単一ファイル","files":"複数ファイル","directory":"ディレクトリアーカイブ（ZIP）"},
+      "modes": {
+        "file": "単一ファイル",
+        "files": "複数ファイル",
+        "directory": "ディレクトリアーカイブ（ZIP）"
+      },
       "directoryPath": "相対ディレクトリ（. は出力ルート）",
       "filter": "パターン",
       "filterKind": "パターンの種類",
@@ -119,7 +126,18 @@
         "unknown": "不明なエラー"
       },
       "confirmAction": "操作の確認",
-      "listSeparator": ", "
+      "listSeparator": ", ",
+      "batch": {
+        "clear": "選択を解除",
+        "delete": "選択項目を削除",
+        "selected": "{count} 件選択中",
+        "selectAll": "すべて選択"
+      },
+      "viewMode": {
+        "label": "表示を切り替える",
+        "cards": "カード表示",
+        "table": "リスト表示（一括操作）"
+      }
     },
     "userIdentity": {
       "fallback": "不明なユーザー"
@@ -130,6 +148,7 @@
         "invalid": "認識できない準備ログ",
         "downloadSize": "{size} バイト",
         "stages": {
+          "preparation_logs_incomplete": "準備ログの一部をアップロードできませんでした",
           "code": "コードのスナップショットを取得・検証中",
           "code_verified": "コードの取得・検証が完了",
           "code_extracted": "コードの展開が完了",
@@ -208,6 +227,7 @@
       "emptyFinished": "ログ記録はありません",
       "clearedWindow": "現在のウィンドウをクリアしました",
       "loadOlder": "以前のログを読み込む",
+      "unavailableChunk": "[このログ区間は一時的に利用できません]",
       "disconnected": "切断済み",
       "lineUnit": "行",
       "export": "ログをエクスポート",
@@ -224,12 +244,23 @@
         "historyFailed": "履歴ログの読み込みに失敗しました。再試行してください。",
         "ticketFailed": "リアルタイムログに接続できません。しばらくしてから再試行してください。",
         "copyFailed": "コピーに失敗しました。再試行してください。",
+        "exportFailed": "全ログのエクスポートに失敗しました。再試行してください。",
         "maxReconnect": "最大再試行回数に達したため、ログ接続に失敗しました"
       },
       "messages": {
         "ticketUnavailable": "リアルタイムログは一時的に利用できません。しばらくしてから再試行してください。",
         "connectFailed": "[ログ] リアルタイムログへの接続に失敗しました。しばらくしてから再試行するか、ジョブ詳細を更新してください。"
-      }
+      },
+      "searchPlaceholder": "ログを絞り込み...",
+      "streamFilter": "ログストリーム絞り込み",
+      "filterAll": "すべて",
+      "filterPrep": "準備ステージ",
+      "matchedCount": "{shown} / {total} 行",
+      "enableWrap": "折り返しを有効化",
+      "disableWrap": "折り返しを無効化",
+      "noMatch": "条件に一致するログがありません",
+      "resetFilter": "フィルターをリセット",
+      "jumpBottom": "最下部へ移動"
     },
     "nodeDetailJobs": {
       "title": "実行中のトレーニングジョブ",
@@ -269,6 +300,7 @@
       "scheduled": "スケジュール済み",
       "dispatching": "ディスパッチ中",
       "running": "実行中",
+      "finalizing": "終了処理中",
       "completed": "完了",
       "failed": "失敗",
       "cancelled": "キャンセル済み",
@@ -462,7 +494,8 @@
       },
       "list": {
         "title": "プロジェクト一覧",
-        "count": "（全 {count} 件）"
+        "count": "（全 {count} 件）",
+        "countShort": "全 {count} 件"
       },
       "actions": {
         "refresh": "更新",
@@ -471,7 +504,8 @@
         "reset": "リセット",
         "open": "詳細を表示",
         "more": "その他",
-        "delete": "プロジェクトを削除"
+        "delete": "プロジェクトを削除",
+        "batchDelete": "選択項目を削除"
       },
       "headers": {
         "name": "プロジェクト名 / 説明",
@@ -510,6 +544,7 @@
         "overCommitted": "クォータ超過",
         "healthy": "正常",
         "available": "利用可能",
+        "idle": "待機中",
         "running": "実行中",
         "queued": "待機中",
         "completed": "完了",
@@ -544,28 +579,47 @@
         "prevPage": "前へ",
         "nextPage": "次へ",
         "pageInfo": "{page} / {total}"
-      }
+      },
+      "noDefaultPool": "既定のリソースプール未設定",
+      "noDescription": "プロジェクトの説明がありません"
     },
     "projectForm": {
       "title": "新規トレーニングプロジェクト",
       "subtitle": "プロジェクトの基本情報、リソースクォータ、デフォルト実行設定を構成します。",
+      "sections": {
+        "basic": "基本情報",
+        "quota": "リソースクォータ",
+        "quotaPresets": "クイッククォータ選択",
+        "advanced": "詳細・任意設定",
+        "optionalHint": "スラッグ・自動承認しきい値・デフォルトイメージ",
+        "optionalSummary": "{count} 件設定済み"
+      },
+      "units": {
+        "gpuHours": "GPU時間"
+      },
+      "actions": {
+        "refreshImages": "イメージ一覧を更新"
+      },
       "fields": {
         "name": "プロジェクト名",
         "slug": "プロジェクトスラッグ（任意）",
-        "quota": "GPU クォータ（GPU 時間）",
+        "slugShort": "プロジェクトスラッグ",
+        "quota": "GPU クォータ",
         "autoApproveThreshold": "自動承認しきい値（任意）",
+        "autoApproveThresholdShort": "自動承認しきい値",
         "defaultImage": "デフォルトイメージ（任意）",
+        "defaultImageShort": "デフォルトイメージ",
         "groupId": "ノードグループ ID（任意）",
         "description": "プロジェクト説明"
       },
       "placeholders": {
-        "name": "プロジェクト名を入力",
-        "slug": "小文字英字、数字、ハイフン",
-        "quota": "クォータを入力（例: 780）",
-        "autoApproveThreshold": "しきい値を入力（例: 300）",
+        "name": "例: YOLO11 歩行者検出",
+        "slug": "空欄なら自動生成（例: yolo-v11）",
+        "quota": "クォータを入力（例: 100）",
+        "autoApproveThreshold": "例: 50（空欄は要承認）",
         "groupId": "ノードグループ ID を入力",
-        "description": "プロジェクトの説明を入力（任意）",
-        "defaultImage": "イメージ参照（例: pytorch/pytorch:2.0-cuda11.8）"
+        "description": "学習目的、データセット概要、用途などを記入（任意）",
+        "defaultImage": "イメージ参照を選択または入力（例: pytorch/pytorch:2.0-cuda11.8）"
       },
       "hints": {
         "slug": "空欄の場合はシステムが自動生成します。作成後の変更は推奨されません。",
@@ -576,13 +630,16 @@
         "description": "任意、最大 4096 文字。"
       },
       "warnings": {
-        "zeroQuota": "クォータが 0 の間はトレーニングジョブを送信できません。プロジェクト作成後に GPU 時間を割り当ててください。"
+        "zeroQuota": "現在クォータは 0 です。ジョブを送信するには作成後に GPU 時間を割り当ててください。"
       },
       "validation": {
         "nameRequired": "プロジェクト名は必須です",
+        "nameInvalidChars": "プロジェクト名に制御文字や < > は使用できません",
         "quotaRequired": "GPU クォータは必須です",
         "quotaNonNegative": "クォータは 0 以上で入力してください",
+        "quotaInvalidFormat": "0 以上の数値（整数 12 桁・小数 6 桁以内）を入力してください",
         "thresholdNonNegative": "自動承認しきい値は 0 以上で入力してください",
+        "thresholdInvalidFormat": "自動承認しきい値は 0 以上の数値（整数 12 桁・小数 6 桁以内）で入力してください",
         "groupIdPositiveInteger": "ノードグループ ID は正の整数で入力してください"
       }
     },
@@ -798,15 +855,24 @@
           "createdAt": "作成日時"
         },
         "messages": {
-          "created": "実験を作成しました"
-        }
+          "created": "実験を作成しました",
+          "batchDeleteFailed": "実験 {count} 件の削除に失敗しました",
+          "batchDeleted": "実験 {count} 件を削除しました",
+          "batchPendingApproval": "実験 {count} 件の削除を申請しました。結果の確認待ちです。"
+        },
+        "confirm": {
+          "batchDelete": "選択した実験 {count} 件を削除しますか？この操作は元に戻せません。"
+        },
+        "idle": "待機中",
+        "noDescription": "実験の説明がありません"
       },
       "jobs": {
         "title": "学習ジョブ",
         "empty": "トレーニングジョブはまだありません",
         "fallbackName": "名称未設定のトレーニングジョブ",
         "actions": {
-          "locateExperiment": "実験を特定"
+          "locateExperiment": "実験を特定",
+          "batchCancel": "選択したタスクをキャンセル"
         },
         "headers": {
           "name": "ジョブ",
@@ -814,6 +880,17 @@
           "state": "ステータス",
           "createdAt": "作成日時",
           "updatedAt": "更新日時"
+        },
+        "confirm": {
+          "batchCancel": "選択したトレーニングジョブ {count} 件をキャンセルしますか？",
+          "batchDelete": "選択したトレーニングジョブの記録 {count} 件を削除しますか？この操作は元に戻せません。"
+        },
+        "messages": {
+          "batchCancelFailed": "トレーニングジョブ {count} 件のキャンセルに失敗しました",
+          "batchCancelled": "トレーニングジョブ {count} 件のキャンセルをリクエストしました",
+          "batchDeleteFailed": "トレーニングジョブ {count} 件の削除に失敗しました",
+          "batchDeleted": "トレーニングジョブ {count} 件を削除しました",
+          "batchPendingApproval": "トレーニングジョブ {count} 件の削除を申請しました。結果の確認待ちです。"
         }
       },
       "overview": {
@@ -872,7 +949,7 @@
             "creator": "作成者",
             "createdAt": "作成日時",
             "description": "説明",
-            "dataset": "データセットバージョン"
+            "dataset": "データセット"
           },
           "noPermission": "実験の読み取り権限がありません",
           "loadFailed": "実験を読み込めませんでした。更新するか、しばらくしてから再試行してください。",
@@ -890,7 +967,7 @@
           "fields": {
             "experiment": "実験",
             "startedAt": "開始時刻",
-            "dataset": "データセットバージョン",
+            "dataset": "データセット",
             "updatedAt": "最終更新"
           },
           "open": "トレーニング詳細を表示"
@@ -1236,7 +1313,8 @@
           "unknown": "システムデフォルト"
         },
         "metricsHint": "loss や accuracy などの学習スカラー曲線を確認しますか？",
-        "openMetricsTab": "学習曲線を表示"
+        "openMetricsTab": "学習曲線を表示",
+        "openNodeControlHint": "クリックしてノード管理パネルを開く"
       },
       "configuration": {
         "environment": "環境プリセット",
@@ -1268,7 +1346,10 @@
         "unknownGpu": "モデル不明",
         "computePending": "自動割り当て待ち",
         "computeUnavailable": "—（タスクの上限が未記録）",
-        "environmentUnavailable": "環境プリセットのバージョンが存在しないかアクセスできません"
+        "environmentUnavailable": "環境プリセットのバージョンが存在しないかアクセスできません",
+        "datasetContentHashHint": "コンテンツハッシュスナップショット（{hash}）· クリックしてデータセットバージョンを表示",
+        "datasetContentHashPlainHint": "コンテンツハッシュスナップショット（{hash}）",
+        "datasetLinkHint": "クリックしてデータセットバージョンを表示"
       },
       "exit": {
         "success": "0（正常終了）",
@@ -1324,6 +1405,9 @@
         "loadFailed": "診断情報とステージ履歴を読み込めませんでした。再試行してください。",
         "unifiedHelp": "実行イベントでは、SDK、TensorBoard、スケジューラ、実行環境、ノード監視、チェックポイントを時系列で統合表示し、ステップ・ノード・Rank ごとの障害調査に役立てられます。",
         "stageHistoryTitle": "ステージ履歴",
+        "technicalDetails": "詳細記録",
+        "detailsLoadFailed": "詳細記録を読み込めません",
+        "loadOlderStages": "以前の段階を読み込む",
         "events": "イベント",
         "logChunks": "ログ記録",
         "logs": "ログ出力",
@@ -1347,7 +1431,8 @@
           "run": "トレーニング実行",
           "settle": "使用量精算",
           "stop": "完了",
-          "terminated": "異常終了"
+          "terminated": "異常終了",
+          "initializing": "環境初期化"
         },
         "actors": {
           "scheduler": "スケジューラ",
@@ -1359,7 +1444,11 @@
           "completed": "完了",
           "running": "実行中",
           "pending": "保留中",
+          "recordPending": "処理待ち",
+          "recorded": "記録済み",
           "error": "エラー",
+          "warning": "警告",
+          "critical": "重大",
           "cancelled": "キャンセル済み",
           "preempted": "プリエンプト済み",
           "failed": "失敗"
@@ -1371,6 +1460,16 @@
           "settled": "リソース精算完了",
           "archiveCompleted": "アーカイブクリーンアップ",
           "logChunk": "ログ収集",
+          "reliableLogCommitted": "学習ログを保存済み",
+          "artifactWriteIntent": "成果物の書き込み要求",
+          "platformLogCommitted": "プラットフォームログを保存済み",
+          "platformLogWriteIntent": "プラットフォームログの書き込み要求",
+          "archiveWriteIntent": "アーカイブ書き込み要求",
+          "computeReleased": "計算リソース解放済み",
+          "dispatchIdentity": "割り当て識別子を確認済み",
+          "dispatchLedger": "割り当て記録",
+          "dispatchCommitted": "割り当てを確認済み",
+          "unknownFailure": "異常イベント",
           "diagnosisResolved": "診断対処済み",
           "cleanupReplayRequested": "クリーンアップ再実行を要求",
           "gpuAllocated": "計算リソース割り当て",
@@ -1379,12 +1478,25 @@
           "runnerCleanupCompleted": "環境クリーンアップ完了",
           "runnerCleanupFailed": "環境クリーンアップ失敗",
           "unknown": "実行イベント",
-          "archivePending": "アーカイブ待ち"
+          "archivePending": "アーカイブ待ち",
+          "cancelRequested": "キャンセル要求済み",
+          "cancelCleanupPending": "キャンセル後のリソース解放待ち",
+          "cancelCleanupConfirmed": "キャンセル後のリソース解放を確認",
+          "autoRetryCreated": "自動リトライを予約",
+          "autoRetryExhausted": "自動リトライ回数上限に到達",
+          "archived": "実験一覧から除外",
+          "deleted": "ジョブを削除",
+          "guardedObjectTombstone": "オブジェクトストレージ回収マーク",
+          "storageCleanupRequested": "ストレージクリーンアップ要求",
+          "schedulerJobCompleted": "スケジューラジョブ完了",
+          "schedulerJobFailed": "スケジューラジョブ失敗",
+          "schedulerCancelRequested": "スケジューラがキャンセルを受信"
         },
         "headers": {
           "phase": "ステージ",
           "status": "ステータス",
           "startedAt": "開始時刻",
+          "time": "時刻",
           "endedAt": "終了時刻",
           "duration": "所要時間",
           "actor": "トリガー元",
@@ -1681,10 +1793,14 @@
           "all": "すべて"
         },
         "intervals": {
+          "1s": "1 秒",
+          "5s": "5 秒",
+          "15s": "15 秒",
           "1m": "1 分",
           "5m": "5 分"
         },
         "precision": {
+          "cgroup": "タスクプロセスグループ（子プロセスを含む）",
           "allocatedDevice": "割り当て済み GPU の全体値",
           "process": "プロセス単位",
           "container": "コンテナ単位",
@@ -1699,25 +1815,41 @@
           "empty": "ノードリソースのサンプルはありません"
         },
         "task": {
+          "cpuAllocated": "CPU 使用率（{cores} vCPU）",
+          "cpuCores": "CPU 換算コア使用量",
+          "cpuCoreUnit": " コア",
+          "cpuCapacityUnknown": "信頼できる CPU 割り当て容量が不明なため、実測の換算コア数のみ表示します。",
+          "cpuOverCapacity": "短時間のサンプルが割り当てを超えたため、割合は 100% を上限とし、換算コア数には実測値を表示します。",
+          "disk": "ディスク読み書き累計",
+          "network": "ネットワーク送受信累計",
+          "diskRead": "ディスク読み込み",
+          "diskWrite": "ディスク書き込み",
+          "networkRx": "ネットワーク受信",
+          "networkTx": "ネットワーク送信",
+          "unavailable": "帰属可能なサンプルがありません",
+          "missing": "信頼できるサンプルなし：{metrics}",
           "memoryAbsolute": "タスクのメモリ使用量",
           "title": "タスクリソース使用量",
           "cpu": "CPU 使用率",
           "memory": "メモリ使用率",
-          "empty": "ジョブが実行されるとコンテナまたはプロセス単位のサンプルが表示されます"
+          "empty": "ジョブが実行されるとコンテナまたはプロセス単位のサンプルが表示されます",
+          "cpuAndMemory": "CPU・メモリ使用率"
         },
         "accelerator": {
           "memoryAbsolute": "GPU メモリ使用量",
           "title": "アクセラレータ使用量",
           "utilization": "使用率",
           "memory": "VRAM 使用率",
-          "empty": "アクセラレータのサンプルはありません"
+          "empty": "アクセラレータのサンプルはありません",
+          "utilAndMemory": "GPU・VRAM 使用率"
         },
         "degradedHint": "一部のチャートは一時的に利用できません：{segments}",
         "degraded": {
           "node_series": "ノードリソース使用量",
           "accelerator_series": "アクセラレータ使用量",
           "task_series": "タスクリソース使用量"
-        }
+        },
+        "live": "リアルタイム"
       },
       "failure": {
         "title": "ジョブ実行失敗",
@@ -1890,6 +2022,7 @@
         "capacity": "空き / 合計",
         "vendorCapacity": "{vendor} {free} / {total}",
         "selectionUnavailable": "現在のリソースでは選択した GPU 条件を満たせません",
+        "willQueue": "条件に一致するリソースは使用中です。送信後はリソースが解放されるまでキューで待機します。",
         "gpuPerNode": "ノードあたりの GPU 数",
         "freeTotal": "クラスター空き容量",
         "maxPerNode": "1 ノードあたり最大 {count} 基の空き GPU",
@@ -1994,7 +2127,10 @@
       "messages": {
         "submitted": "ジョブを送信しました"
       },
-      "summaryCpu": "CPU · シングルノード · 最大 {runtime}"
+      "summaryCpu": "CPU · シングルノード · 最大 {runtime}",
+      "dependenciesBuilding": "環境の依存関係を構築中です。完了後に状態を更新してください。",
+      "dependenciesMissing": "環境の依存関係が利用できません。環境プリセットでビルドログを確認してください。",
+      "refreshDependencies": "依存関係の状態を更新"
     },
     "experimentDetail": {
       "notStarted": "未開始",
@@ -2781,7 +2917,8 @@
       "tabular": {
         "summary": "{rows} 行 · {cols} 列",
         "truncated": "先頭 {rows} 行・{cols} 列のみ表示しています"
-      }
+      },
+      "sourceRowsTruncated": "先頭8,000行のみ表示しています。全体を見るにはダウンロードしてください。"
     },
     "datasetVersions": {
       "title": "バージョン履歴 ({count})",
@@ -2817,8 +2954,10 @@
         "hashCopied": "ハッシュをクリップボードにコピーしました"
       },
       "errors": {
+        "linkUnavailable": "指定したバージョンは利用できません。",
         "loadFailed": "バージョン一覧を読み込めませんでした。再試行してください。"
-      }
+      },
+      "highlighted": "選択中"
     },
     "datasetCompare": {
       "title": "バージョン比較",
@@ -2943,13 +3082,17 @@
         "prefillFailed": "最新バージョンの設定を読み込めませんでした。更新してから再試行してください。"
       },
       "confirm": {
-        "delete": "環境プリセット \"{name}\" の削除には承認が必要です。リクエストを送信しますか？"
+        "delete": "環境プリセット \"{name}\" の削除には承認が必要です。リクエストを送信しますか？",
+        "batchDelete": "選択した環境プリセット {count} 件を削除しますか？承認が必要な場合は個別に申請されます。"
       },
       "messages": {
         "saved": "環境プリセットを保存しました",
         "deleted": "環境プリセットを削除しました",
         "deleteSubmitted": "削除リクエストを送信しました",
-        "deleteFailed": "削除リクエストの送信に失敗しました。再試行してください。"
+        "deleteFailed": "削除リクエストの送信に失敗しました。再試行してください。",
+        "batchDeleteFailed": "環境プリセット {count} 件の削除に失敗しました",
+        "batchDeleted": "環境プリセット {count} 件を削除しました",
+        "batchPending": "環境プリセット {count} 件の削除を申請しました。結果の確認待ちです。"
       },
       "kind": {
         "docker": "Docker イメージ",
@@ -3414,7 +3557,9 @@
       },
       "fields": {
         "priority": "優先度"
-      }
+      },
+      "emptyFilteredHint": "検索条件を広げるか、フィルターをリセットしてください",
+      "emptyHint": "トレーニングジョブを送信すると、スケジュール待ちのジョブが優先度順に表示されます。"
     },
     "alerts": {
       "title": "アラートセンター",
@@ -3745,6 +3890,7 @@
         "unknown": "実行環境"
       },
       "datasetRoles": {
+        "input": "タスク入力",
         "train": "学習",
         "validation": "検証",
         "val": "検証",
@@ -3787,13 +3933,30 @@
     "runMetrics": {
       "metric": "メトリクス",
       "rank": "Rank",
-      "smooth": "スムージング",
+      "smooth": "滑らかな線",
+      "smoothHint": "線のみを補間し、元のデータは変更しません。",
+      "limitedSeriesHint": "サーバーの点数上限に達したため、抽出された元データのみが表示されている場合があります。",
       "allRanks": "すべて",
       "empty": "メトリクスデータがありません",
       "emptyHint": "SDK からの報告やフレームワークのログ解析で得たメトリクスがここに表示されます",
       "errors": {
         "loadFailed": "メトリクスデータを読み込めませんでした。もう一度お試しください。"
-      }
+      },
+      "searchPlaceholder": "指標名で絞り込み...",
+      "columnsLabel": "1行あたりの列数",
+      "cols1": "1列表示",
+      "cols2": "2列グリッド",
+      "cols3": "3列コンパクト",
+      "totalCount": "全 {count} 件",
+      "filteredCount": "{shown} / {total} 件",
+      "groupFilter": "指標グループ",
+      "allGroups": "すべて",
+      "otherGroup": "その他",
+      "noMatch": "条件に一致する指標がありません",
+      "resetFilter": "フィルターをリセット",
+      "expandChart": "拡大表示",
+      "collapseChart": "グリッドサイズに戻す",
+      "range": "範囲"
     },
     "runSearch": {
       "failed": "検索に失敗しました。条件を確認してもう一度お試しください。",
@@ -5389,7 +5552,10 @@
       "tree": {
         "collapse": "折りたたむ",
         "expand": "展開",
-        "filter": "展開済みのファイルを絞り込む"
+        "filter": "展開済みのファイルを絞り込む",
+        "moreSearch": "検索を続ける",
+        "searchFailed": "検索に失敗しました。再試行してください。",
+        "searchLimit": "検索上限に達しました。結果が不完全な場合があります。"
       },
       "editor": {
         "invalidMessage": "コミットメッセージに制御文字を含めることはできません。",
@@ -5432,7 +5598,8 @@
         "shaCopied": "コミット SHA をコピーしました",
         "toggleWrap": "行の折り返し",
         "downloadFile": "ファイルをダウンロード",
-        "manageCredentials": "アクセス認証情報"
+        "manageCredentials": "アクセス認証情報",
+        "backToRoot": "リポジトリのルートへ戻る"
       },
       "status": {
         "provisioning": "リポジトリを作成中"
@@ -5465,6 +5632,8 @@
       },
       "state": {
         "loading": "リポジトリの内容を読み込み中…",
+        "openingEditor": "エディターを準備しています…",
+        "openingEditorHint": "準備ができると自動的に開きます。",
         "emptyDirectory": "このディレクトリにファイルはありません",
         "binary": "このファイルは読み取り可能なテキストではないため表示されません。",
         "truncated": "ファイルサイズが大きいため、一部のみを表示しています。"
@@ -5579,7 +5748,15 @@
         "remove": "削除",
         "empty": "SSH 公開鍵がありません。",
         "titleLabel": "名前",
-        "keyLabel": "公開鍵"
+        "keyLabel": "公開鍵",
+        "states": {
+          "conflict": "SSH 公開鍵の競合",
+          "external": "既存のネイティブ公開鍵",
+          "pending": "同期待ち",
+          "revoking": "取り消し確認待ち",
+          "syncing": "同期結果の確認待ち"
+        },
+        "sync": "同期"
       },
       "errors": {
         "required": "この項目は必須です",
@@ -5596,6 +5773,11 @@
         "managed": "プラットフォーム管理",
         "test": "接続テスト",
         "testFailed": "接続テストに失敗しました"
+      },
+      "identity": {
+        "copyConfig": "Git 設定をコピー",
+        "hint": "ローカルリポジトリで設定すると、以降のコミットをプラットフォームアカウントに関連付けられます。",
+        "title": "Git コミットの作成者情報"
       }
     }
   },
@@ -5787,6 +5969,9 @@
         "selectTargetPool": "対象 GPU プールを選択",
         "noGpuSelected": "選択したノードに GPU を報告しているものがありません",
         "addedToPool": "{count} 台の GPU ノードをプール「{pool}」に追加しました",
+        "addedToPoolWithSkipped": "{count} 台の GPU ノードをプール「{pool}」に追加しました（割り当て済み {skipped} 台をスキップ）",
+        "alreadyAssigned": "選択したノードには既に別のプールへ割り当て済みの GPU があります",
+        "skippedAssigned": "別プールに割り当て済みの {count} 台のノードをスキップしました",
         "removedFromPool": "プール「{pool}」から {count} 台のノードを削除しました",
         "stateConfirm": "選択した {count} 台の GPU ノードを「{state}」に設定しますか？スケジューリングに即時影響します。",
         "stateCompleted": "{succeeded} 台のノードを更新しました (対象 GPU: {gpus} 枚)",
@@ -5871,7 +6056,8 @@
         "duplicate": "この識別子は使用中です",
         "whole": "ノード単位で選択（すべての GPU を含む）",
         "individual": "GPU を個別に選択",
-        "addByModel": "{model} · {count} 枚"
+        "addByModel": "{model} · {count} 枚",
+        "assignedToPool": "{pools} に割り当て済み"
       },
       "allocations": {
         "title": "アクティブな割り当て: {pool}",

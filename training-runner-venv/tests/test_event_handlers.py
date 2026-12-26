@@ -158,7 +158,7 @@ class _StubPlugin(SecretStore):
         return default
 
 
-def test_required_output_failure_finalizes_before_reclaim(in_memory_cache, monkeypatch):
+def test_required_output_failure_prevents_reclaim(in_memory_cache, monkeypatch):
     from unittest.mock import Mock
     from backend import event_handlers
     from backend.services import lifecycle, state_cache
@@ -180,10 +180,10 @@ def test_required_output_failure_finalizes_before_reclaim(in_memory_cache, monke
     event_handlers.cleanup_task_handler(plugin, {
         "exec_handle_id": "exec1", "collection_request_id": "request", "collection_transfer_id": "transfer",
     })
-    cleaned.assert_called_once_with("exec1", False, deps)
+    cleaned.assert_not_called()
     assert plugin.call_plugin_api.call_args.args[1] == "training.artifacts.cleanup_done"
     assert "best" in plugin.call_plugin_api.call_args.kwargs["reason"]
-    assert plugin.call_plugin_api.call_args_list[-2].kwargs["finalize_only"] is True
+    assert plugin.call_plugin_api.call_args.kwargs["finalize_only"] is True
 
 
 def test_collect_consumes_rpc_receipts_before_cleanup(in_memory_cache, monkeypatch):
@@ -443,7 +443,7 @@ def test_monitor_tick_polls_active_execs(in_memory_cache):
 
 
 def test_monitor_tick_recovers_active_process_after_cache_loss(in_memory_cache):
-    """Redis 全失后重建索引，脱敏材料缺失时不得推进执行终态。"""
+    """Redis 全失后重建索引，脱敏材料缺失时保持安全等待，不探测或清理。"""
     from backend.event_handlers import monitor_tick_handler
     from backend.services import state_cache
     from backend.services.monitor import list_active_execs
@@ -501,11 +501,12 @@ def test_monitor_tick_recovers_active_process_after_cache_loss(in_memory_cache):
         "project_id": "project-recovered",
         "started_at_ms": 1234,
         "actor_context": {"user_id": 7},
-        "last_known_state": "running",
+        "last_known_state": "preparing",
         "exit_code": None,
         "recovered_without_log_context": True,
     }
-    assert not plugin.host_calls and not plugin.published
+    assert plugin.host_calls == [] and plugin.published == []
+    assert plugin.enqueued_tasks == []
 
 
 def test_active_recovery_paginates_beyond_500_and_rebuilds_partial_index(

@@ -17,7 +17,11 @@ export function useWorkspaceSessionPresentation(templates: Ref<RuntimeTemplate[]
   }
   function templateName(id: string) {
     const template = templates.value.find(item => item.id === id)
-    return template ? `${template.name} v${template.version}` : t('training_workspace.manager.legacyTemplate', '历史模板')
+    if (!template) return t('training_workspace.manager.legacyTemplate', '历史模板')
+    if (/^environment-[0-9a-f-]{8,}$/i.test(template.name)) {
+      return `${t('training_workspace.manager.globalEnvironmentTemplate', '全局环境')} v${template.version}`
+    }
+    return `${template.name} v${template.version}`
   }
   function ownerName(workspace: Workspace) {
     if (workspace.owner_name) return workspace.owner_name

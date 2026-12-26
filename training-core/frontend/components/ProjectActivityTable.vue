@@ -68,14 +68,15 @@ watch(() => props.viewMode, () => {
 })
 
 const ready = computed(() => !props.loading && props.readState === 'available' && props.total !== null)
-const showCards = computed(() => props.kind === 'experiments' && props.viewMode === 'cards' && !xs.value)
+const showCards = computed(() => props.kind === 'experiments' && props.viewMode === 'cards')
 const selectable = computed(() => {
   if (xs.value) return false
   if (props.kind === 'experiments') return props.canDeleteExperiment === true
   return props.canBatchCancelJobs === true || props.canBatchDeleteJobs === true
 })
-const activeJobStates = new Set(['queued', 'scheduling', 'initializing', 'running', 'pending'])
-const terminalJobStates = new Set(['completed', 'failed', 'cancelled', 'preempted', 'error'])
+const activeJobStates = new Set(['queued', 'allocating', 'dispatching', 'running', 'pending_approval', 'blocked_no_runner', 'pending_approval_unavailable'])
+const terminalJobStates = new Set(['completed', 'failed', 'cancelled', 'preempted'])
+watch([selectable, ready], ([allowed, loaded]) => { if (!allowed || !loaded) selectedIds.value = [] }, { flush: 'sync' })
 const selectedItems = computed(() => {
   const set = new Set(selectedIds.value)
   return props.items.filter(item => set.has(item.id))
@@ -404,11 +405,11 @@ function onOptions(value: { page: number; itemsPerPage: number; sortBy: Array<{ 
 .project-activity-table__empty p { margin: 2px 0 0; font-size: 13.5px; }
 
 .project-activity-table__cards-wrap {
-  padding: 16px;
+  min-inline-size: 0;
 }
 .project-activity-table__card-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
   gap: 14px;
 }
 .project-activity-table__card {

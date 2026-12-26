@@ -955,11 +955,69 @@ def _r_job_log_stream_ticket(request, *a, **kw):
     from .api.jobs import get_job_log_stream_ticket
     return get_job_log_stream_ticket(request, *a, **kw)
 
+
+@plugin_api(name="training.job.telemetry.authorized")
+def _api_telemetry_subscription_authorized(job_id):
+    from .services.job_telemetry_stream import authorize_live_telemetry_subscription
+    return authorize_live_telemetry_subscription(job_id)
+
+
+@plugin_api(name="training.experiment.telemetry.authorized")
+def _api_experiment_telemetry_authorized(experiment_id):
+    from .services.view_realtime_stream import authorize_experiment_telemetry_subscription
+    return authorize_experiment_telemetry_subscription(experiment_id)
+
+
+@plugin_api(name="training.project.telemetry.authorized")
+def _api_project_telemetry_authorized(project_id):
+    from .services.view_realtime_stream import authorize_project_telemetry_subscription
+    return authorize_project_telemetry_subscription(project_id)
+
+
+@plugin_api(name="training.projects.telemetry.authorized")
+def _api_projects_list_telemetry_authorized(user_id):
+    from .services.view_realtime_stream import authorize_projects_list_telemetry_subscription
+    return authorize_projects_list_telemetry_subscription(user_id)
+
+
+@route(path="jobs/<uuid:job_id>/telemetry-stream-ticket", methods=["POST"], required_permission="plugin.training-core.job.read")
+def _r_job_telemetry_stream_ticket(request, *a, **kw):
+    """签发 training-core 自有 Job 资源与指标实时 SSE 流票据。"""
+    from .api.jobs import get_job_telemetry_stream_ticket
+    return get_job_telemetry_stream_ticket(request, *a, **kw)
+
+
+@route(path="experiments/<uuid:experiment_id>/telemetry-stream-ticket", methods=["POST"], required_permission="plugin.training-core.experiment.read")
+def _r_experiment_telemetry_stream_ticket(request, *a, **kw):
+    """签发实验详情页实时 SSE 流票据。"""
+    from .api.experiments import get_experiment_telemetry_stream_ticket
+    return get_experiment_telemetry_stream_ticket(request, *a, **kw)
+
+
+@route(path="projects/<uuid:project_id>/telemetry-stream-ticket", methods=["POST"], required_permission="plugin.training-core.project.read")
+def _r_project_telemetry_stream_ticket(request, *a, **kw):
+    """签发项目详情页实时 SSE 流票据。"""
+    from .api.projects import get_project_telemetry_stream_ticket
+    return get_project_telemetry_stream_ticket(request, *a, **kw)
+
+
+@route(path="projects/telemetry-stream-ticket", methods=["POST"], required_permission="plugin.training-core.project.read")
+def _r_projects_list_telemetry_stream_ticket(request, *a, **kw):
+    """签发项目列表页用户作用域实时 SSE 流票据。"""
+    from .api.projects import get_projects_list_telemetry_stream_ticket
+    return get_projects_list_telemetry_stream_ticket(request, *a, **kw)
+
 @route(path="jobs/<uuid:job_id>/logs", methods=["GET"], required_permission="plugin.training-core.job.read")
 def _r_job_log_history(request, *a, **kw):
     """读取 training-core 自有对象命名空间中的历史日志。"""
     from .api.jobs import get_job_log_history
     return get_job_log_history(request, *a, **kw)
+
+@route(path="jobs/<uuid:job_id>/logs/export", methods=["GET"], required_permission="plugin.training-core.job.read")
+def _r_job_log_export(request, *a, **kw):
+    """按顺序流式导出任务全量日志（有界字节上限与单块容错）。"""
+    from .api.jobs import export_job_logs
+    return export_job_logs(request, *a, **kw)
 
 @route(path="jobs/<uuid:job_id>/diagnostics/<slug:diagnosis_code>/resolve", methods=["POST"], required_permission="plugin.training-core.project.admin")
 def _r_job_diagnosis_resolve(request, *a, **kw):
@@ -1384,6 +1442,12 @@ def _r_art_register(request, *a, **kw):
 def _r_art_retry(request, *a, **kw):
     from .api.artifacts import retry_job_artifact_collection
     return retry_job_artifact_collection(request, *a, **kw)
+
+@route(path="jobs/<uuid:job_id>/artifacts/discard", methods=["POST"], required_permission="plugin.training-core.job.delete")
+def _r_art_discard(request, *a, **kw):
+    from .api.artifacts import discard_job_artifact_collection
+    return discard_job_artifact_collection(request, *a, **kw)
+
 
 @route(path="artifacts/<uuid:artifact_id>/delete", methods=["POST"], required_permission="plugin.training-core.artifact.delete")
 def _r_art_delete(request, *a, **kw):
@@ -3230,31 +3294,31 @@ def _audit_over_commit_cleared(): pass
 def _audit_job_settled(): pass
 
 
-@frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", frontend_version="project-delete-preview-v3", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(component_type="page", name="TrainingProjectsList", entry="TrainingProjectsList.vue", frontend_version="project-list-v5-activity-status", route="/plugins/training-core/projects", menu_title="训练项目", menu_title_key="navigation.training.projects", menu_icon="mdi-rocket-launch", menu_order=70, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_projects_list(): pass
 
-@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-detail-v5-code-workspace-state", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingProjectDetail", entry="TrainingProjectDetail.vue", frontend_version="project-detail-v8-activity-status", route="/plugins/training-core/projects/:projectId", menu_active_route="/plugins/training-core/projects", title="项目详情", icon="mdi-folder-cog", required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"])
 def _fe_project_detail(): pass
 
-@frontend_component(component_type="page", name="TrainingExperimentDetail", entry="TrainingExperimentDetail.vue", route="/plugins/training-core/experiments/:experimentId", menu_active_route="/plugins/training-core/projects", title="实验详情", icon="mdi-flask", required_permission="plugin.training-core.experiment.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingExperimentDetail", entry="TrainingExperimentDetail.vue", frontend_version="experiment-diagnosis-v1", route="/plugins/training-core/experiments/:experimentId", menu_active_route="/plugins/training-core/projects", title="实验详情", icon="mdi-flask", required_permission="plugin.training-core.experiment.read", frontend_dependencies=["vue-router"])
 def _fe_experiment_detail(): pass
 
 @frontend_component(component_type="page", name="TrainingJobSubmit", entry="TrainingJobSubmit.vue", frontend_version="code-source-version-v3", route="/plugins/training-core/experiments/:experimentId/jobs/submit", menu_active_route="/plugins/training-core/projects", title="提交训练任务", icon="mdi-send", required_permission="plugin.training-core.job.submit", frontend_dependencies=["vue-router"])
 def _fe_job_submit(): pass
 
-@frontend_component(component_type="page", name="TrainingJobDetail", entry="TrainingJobDetail.vue", frontend_version="checkpoint-presentation-v5", route="/plugins/training-core/jobs/:jobId", menu_active_route="/plugins/training-core/projects", title="训练任务详情", icon="mdi-console-line", required_permission="plugin.training-core.job.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingJobDetail", entry="TrainingJobDetail.vue", frontend_version="checkpoint-presentation-v12-artifact-recovery-telemetry-v2", route="/plugins/training-core/jobs/:jobId", menu_active_route="/plugins/training-core/projects", title="训练任务详情", icon="mdi-console-line", required_permission="plugin.training-core.job.read", frontend_dependencies=["vue-router"])
 def _fe_job_detail(): pass
 
 @frontend_component(component_type="page", name="GitCredentials", entry="GitCredentials.vue", frontend_version="git-identity-v1", route="/plugins/training-core/git-credentials", menu_active_route="/plugins/training-core/projects", title="Git 访问凭据", icon="mdi-key-chain", required_permission="plugin.training-core.git.token.read", frontend_dependencies=["vue-router"])
 def _fe_git_credentials(): pass
 
-@frontend_component(component_type="page", name="TrainingEnvPresetList", entry="TrainingEnvPresetList.vue", route="/plugins/training-core/projects/:projectId/env-presets", menu_active_route="/plugins/training-core/projects", title="环境预设", icon="mdi-package-variant", required_permission="plugin.training-core.env.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingEnvPresetList", entry="TrainingEnvPresetList.vue", frontend_version="env-preset-view-v1", route="/plugins/training-core/projects/:projectId/env-presets", menu_active_route="/plugins/training-core/projects", title="环境预设", icon="mdi-package-variant", required_permission="plugin.training-core.env.read", frontend_dependencies=["vue-router"])
 def _fe_env_preset_list(): pass
 
-@frontend_component(component_type="page", name="TrainingDatasetList", entry="TrainingDatasetList.vue", route="/plugins/training-core/projects/:projectId/datasets", menu_active_route="/plugins/training-core/projects", title="数据集", icon="mdi-database", required_permission="plugin.training-core.dataset.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingDatasetList", entry="TrainingDatasetList.vue", frontend_version="dataset-list-state-v2-catalog-surface", route="/plugins/training-core/projects/:projectId/datasets", menu_active_route="/plugins/training-core/projects", title="数据集", icon="mdi-database", required_permission="plugin.training-core.dataset.read", frontend_dependencies=["vue-router"])
 def _fe_dataset_list(): pass
 
-@frontend_component(component_type="page", name="DatasetDetail", entry="DatasetDetail.vue", route="/plugins/training-core/datasets/:datasetId", menu_active_route="/plugins/training-core/projects", title="数据集详情", icon="mdi-database", required_permission="plugin.training-core.dataset.read", frontend_dependencies=["vue-router"], frontend_version="2026-11-26-source-uri")
+@frontend_component(component_type="page", name="DatasetDetail", entry="DatasetDetail.vue", route="/plugins/training-core/datasets/:datasetId", menu_active_route="/plugins/training-core/projects", title="数据集详情", icon="mdi-database", required_permission="plugin.training-core.dataset.read", frontend_dependencies=["vue-router"], frontend_version="dataset-detail-version-scope-v2")
 def _fe_dataset_detail(): pass
 
 @frontend_component(component_type="page", name="DatasetResourceExplorer", entry="DatasetResourceExplorer.vue", route="/plugins/training-core/datasets/:datasetId/resources", menu_active_route="/plugins/training-core/projects", title="数据集资源管理器", icon="mdi-folder-open-outline", required_permission="plugin.training-core.dataset.read", frontend_dependencies=["vue-router"])
@@ -3283,16 +3347,16 @@ def _fe_lineage_graph(): pass
 @frontend_component(component_type="page", name="TrainingUserPools", entry="TrainingUserPools.vue", route="/plugins/training-core/pools/users", menu_title="用户额度", menu_title_key="navigation.training.userQuota", menu_icon="mdi-account-cash", menu_order=97, required_permission="plugin.manage", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core-resources", menu_parent_title="训练资源管理", menu_parent_title_key="navigation.training.resources", menu_parent_icon="mdi-tune-vertical", menu_parent_order=97)
 def _fe_user_pools(): pass
 
-@frontend_component(component_type="page", name="TrainingQueueView", entry="TrainingQueueView.vue", route="/plugins/training-core/queue", menu_title="调度队列", menu_title_key="navigation.training.queue", menu_icon="mdi-format-list-numbered", menu_order=71, required_permission="plugin.training-core.training.scheduler.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(component_type="page", name="TrainingQueueView", entry="TrainingQueueView.vue", frontend_version="queue-presentation-v1", route="/plugins/training-core/queue", menu_title="调度队列", menu_title_key="navigation.training.queue", menu_icon="mdi-format-list-numbered", menu_order=71, required_permission="plugin.training-core.training.scheduler.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_queue_view(): pass
 
-@frontend_component(component_type="page", name="TrainingAlerts", entry="TrainingAlerts.vue", route="/plugins/training-core/alerts", menu_title="告警中心", menu_title_key="navigation.training.alerts", menu_icon="mdi-bell-alert", menu_order=72, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
+@frontend_component(component_type="page", name="TrainingAlerts", entry="TrainingAlerts.vue", frontend_version="alerts-presentation-v2-card-surface", route="/plugins/training-core/alerts", menu_title="告警中心", menu_title_key="navigation.training.alerts", menu_icon="mdi-bell-alert", menu_order=72, required_permission="plugin.training-core.project.read", frontend_dependencies=["vue-router"], menu_section="training", menu_parent="training-core", menu_parent_title="训练管理", menu_parent_title_key="navigation.training.operations", menu_parent_icon="mdi-rocket-launch", menu_parent_order=70)
 def _fe_alerts(): pass
 
 @frontend_component(component_type="page", name="TrainingRunList", entry="TrainingRunList.vue", route="/plugins/training-core/experiments/:experimentId/runs", menu_active_route="/plugins/training-core/projects", title="实验记录", icon="mdi-chart-line-variant", required_permission="plugin.training-core.tracking.read", frontend_dependencies=["vue-router"])
 def _fe_run_list(): pass
 
-@frontend_component(component_type="page", name="TrainingRunDetail", entry="TrainingRunDetail.vue", route="/plugins/training-core/runs/:runId", menu_active_route="/plugins/training-core/projects", title="实验记录详情", icon="mdi-chart-bell-curve", required_permission="plugin.training-core.tracking.read", frontend_dependencies=["vue-router"])
+@frontend_component(component_type="page", name="TrainingRunDetail", entry="TrainingRunDetail.vue", frontend_version="runner-projection-metrics-v2-grid-telemetry-v2", route="/plugins/training-core/runs/:runId", menu_active_route="/plugins/training-core/projects", title="实验记录详情", icon="mdi-chart-bell-curve", required_permission="plugin.training-core.tracking.read", frontend_dependencies=["vue-router"])
 def _fe_run_detail(): pass
 
 @frontend_component(component_type="page", name="TrackingSdkGuide", entry="TrackingSdkGuide.vue", route="/plugins/training-core/projects/:projectId/tracking-guide", menu_active_route="/plugins/training-core/projects", title="实验追踪接入指南", icon="mdi-language-python", required_permission="plugin.training-core.tracking.read", frontend_dependencies=["vue-router"])

@@ -144,6 +144,28 @@ def _r_admin_workspaces(request, *args, **kwargs):
 
 
 @route(
+    path="admin/workspaces/telemetry",
+    methods=["GET"],
+    required_permission="plugin.manage",
+)
+def _r_admin_workspace_telemetry(request, *args, **kwargs):
+    from .api.workspaces import list_admin_workspace_telemetry
+
+    return list_admin_workspace_telemetry(request, *args, **kwargs)
+
+
+@route(
+    path="admin/workspaces/telemetry-stream/ticket",
+    methods=["POST"],
+    required_permission="plugin.manage",
+)
+def _r_admin_workspace_telemetry_ticket(request, *args, **kwargs):
+    from .api.workspaces import get_admin_telemetry_stream_ticket
+
+    return get_admin_telemetry_stream_ticket(request, *args, **kwargs)
+
+
+@route(
     path="admin/environment/changes",
     methods=["POST"],
     required_permission="plugin.training-workspace.workspace.environment.manage",

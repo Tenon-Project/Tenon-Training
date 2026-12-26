@@ -39,6 +39,9 @@ def test_detail_status_counts_include_jobs_beyond_the_first_page() -> None:
         result = get_with_token(client, url, token=token)
         assert result.status_code == 200
         assert result.json()['data']['job_status_counts'] == {'running': 1, 'queued': 0, 'completed': 204, 'error': 0}
+        assert result.json()['data']['project_status'] == 'running'
+        list_data = get_with_token(client, '/api/plugins/training-core/projects', token=token).json()['data']['list']
+        assert next(row for row in list_data if row['id'] == str(project.id))['project_status'] == 'running'
     page = get_with_token(client, f'/api/plugins/training-core/jobs?project_id={project.id}&pageSize=10', token=reader)
     assert page.status_code == 200 and page.json()['data']['total'] == 205
     assert all(row['state'] == 'completed' for row in page.json()['data']['list'])
@@ -58,6 +61,9 @@ def test_project_only_reader_has_no_job_counts_and_unknown_queries_are_rejected(
     result = get_with_token(Client(), url, token=token)
     assert result.status_code == 200
     assert result.json()['data']['job_status_counts'] is None
+    assert result.json()['data']['project_status'] is None
+    rows = get_with_token(Client(), '/api/plugins/training-core/projects', token=token).json()['data']['list']
+    assert next(row for row in rows if row['id'] == str(project.id))['project_status'] is None
     assert get_with_token(Client(), url, token=root).json()['data']['job_status_counts'] == {'running': 0, 'queued': 0, 'completed': 0, 'error': 0}
     invalid = get_with_token(Client(), url + '?include_jobs=true', token=root)
     assert invalid.status_code == 400

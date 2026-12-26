@@ -6,7 +6,7 @@ import hashlib
 import re
 import uuid as uuid_mod
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone as dt_tz
 from typing import Mapping, Optional
 
 from src.plugin_sdk import Log
@@ -17,6 +17,8 @@ from ..exceptions import Conflict, IDORError, NotFound, ValidationError
 from ..repositories.job_observability import JobObservabilityRepository, TimelineLogChunk
 from ..repositories.project_access import ProjectAccessRepository
 from ..repositories.project_authorization import ProjectAuthorizationRepository
+from ..reliable_log_keys import is_guarded_key, parse_guarded_log_key
+from ..timeline_visibility import TECHNICAL_EVENT_LABELS
 
 
 # 诊断读取日志正文时每个分片的字节上限。故障原因在尾部，全量读取会把
@@ -180,10 +182,12 @@ def _iso(value) -> Optional[str]:
 
 
 def _duration_seconds(start, end) -> Optional[int]:
-    if not start or not end:
+    start_dt = _utc_dt(start)
+    end_dt = _utc_dt(end)
+    if start_dt is None or end_dt is None:
         return None
     try:
-        return max(0, int((end - start).total_seconds()))
+        return max(0, int((end_dt - start_dt).total_seconds()))
     except Exception:
         return None
 
@@ -312,6 +316,19 @@ def _event_to_timeline_item(event: object) -> dict[str, object]:
         payload if isinstance(payload, dict) else {},
         is_error_event=is_error_event,
     )
+    if event.event_type in TECHNICAL_EVENT_LABELS:
+        # Technical payloads can contain object keys and internal identities.
+        # Use only bounded, structured delivery facts in the user timeline.
+        failures = int(event.failure_count or 0)
+        dead = event.dead_lettered_at is not None
+        if failures or dead:
+            status = 'error' if dead or not event.published else 'completed'
+            error_code = 'internal_event_delivery_failed'
+            error_summary = f'内部记录投递曾失败 {failures} 次' if failures else '内部记录投递失败'
+        else:
+            state = payload.get('state') or payload.get('status') if isinstance(payload, dict) else None
+            status = 'pending' if state == 'pending' else 'completed' if state == 'committed' or event.event_type.endswith('.committed') else 'recorded'
+            error_code = error_summary = ''
     return {
         'phase': str(event.event_type),
         'label': _label_for_event(event.event_type, payload),
@@ -319,7 +336,7 @@ def _event_to_timeline_item(event: object) -> dict[str, object]:
         'started_at': _iso(event.created_at),
         'ended_at': _iso(event.created_at),
         'duration_seconds': 0,
-        'actor': _event_actor(payload) if isinstance(payload, dict) else '',
+        'actor': _event_actor(payload) if isinstance(payload, dict) and event.event_type not in TECHNICAL_EVENT_LABELS else '',
         'error_code': error_code,
         'error_summary': error_summary,
         'audit_event_id': str(event.id),
@@ -327,28 +344,44 @@ def _event_to_timeline_item(event: object) -> dict[str, object]:
     }
 
 
-def _log_chunk_to_timeline_item(chunk: object) -> dict[str, object]:
-    """将日志分片元数据转换为内部持久化时间线条目，不暴露对象存储路径。"""
-    return {
-        'phase': 'log',
-        'label': '日志采集记录',
-        'status': 'completed',
-        'started_at': _iso(chunk.created_at),
-        'ended_at': _iso(chunk.created_at),
-        'duration_seconds': 0,
-        'actor': '',
-        'error_code': '',
-        'error_summary': '',
-        'audit_event_id': '',
-        'event_type': 'runner.exec.log_chunk',
-        'source_key': f'{str(chunk.job_id)}:log:{int(chunk.seq or 0)}:{chunk.object_key}',
-    }
-
-
 def _label_for_event(event_type: str, payload: object) -> str:
     """将领域事件类型映射为用户可读的阶段或事件名称。"""
     if event_type == 'training.job.submitted':
         return '任务提交'
+    if event_type in TECHNICAL_EVENT_LABELS:
+        return TECHNICAL_EVENT_LABELS[event_type]
+    if event_type == 'training.job.reliable_exit.recorded':
+        return '收尾中'
+    if event_type == 'training.job.reliable_exit.compute_released':
+        return '计算资源已释放'
+    if event_type == 'training.job.dispatch_identity':
+        return '确认派发身份'
+    if event_type == 'training.job.dispatch_ledger.v1':
+        phases = {'issued': '已发起派发', 'committed': '已提交派发', 'done': '派发完成',
+                  'compensating': '正在回收派发资源', 'compensated': '派发资源已回收'}
+        return phases.get(str(payload.get('phase') or '') if isinstance(payload, dict) else '', '派发记录')
+    if event_type == _DISPATCH_EVENT_TYPE:
+        return '任务派发完成'
+    if event_type == 'training.job.auto_retry_created':
+        return '已安排自动重试'
+    if event_type == 'training.job.auto_retry_exhausted':
+        return '自动重试次数已用尽'
+    if event_type == 'training.job.cancel_requested':
+        return '已请求取消任务'
+    if event_type == 'training.job.cancel_cleanup_pending':
+        return '等待确认取消后的资源清理'
+    if event_type == 'training.job.cancel_cleanup_confirmed':
+        return '已确认取消后的资源清理'
+    if event_type == 'training.observed.scheduler.job.completed':
+        return '调度任务结束'
+    if event_type == 'training.observed.scheduler.job.failed':
+        return '调度任务失败'
+    if event_type == 'training.observed.scheduler.job.cancel_requested':
+        return '调度收到取消请求'
+    if event_type == 'training.job.archived':
+        return '已从实验列表移除'
+    if event_type == 'training.job.deleted':
+        return '任务已删除'
     if event_type == 'training.job.state_changed':
         new_state = payload.get('new_state') if isinstance(payload, dict) else ''
         return f'状态更新：{_state_display_label(new_state)}'
@@ -365,10 +398,14 @@ def _label_for_event(event_type: str, payload: object) -> str:
     if event_type.startswith('training.observed.scheduler.job.dispatched'):
         return '派发至节点'
     if event_type.startswith('training.observed.runner.exec.state_changed'):
-        return '运行事件'
-    if event_type == 'training.observed.runner.cleanup.completed':
+        state = (payload.get('new_state') or payload.get('state')) if isinstance(payload, dict) else None
+        names = {'preparing': '正在准备运行环境', 'ready': '运行环境就绪', 'launching': '正在启动进程',
+                 'running': '训练进程运行中', 'completed': '训练进程结束', 'failed': '运行环境或进程失败',
+                 'cancelled': '运行已取消', 'preempted': '运行被抢占', 'stopped': '运行已停止'}
+        return names.get(str(state or ''), '运行环境状态变更')
+    if event_type in ('training.observed.runner.cleanup.completed', 'training.observed.runner.cleanup.completed.verified'):
         return '环境清理完成'
-    if event_type == 'training.observed.runner.cleanup.failed':
+    if event_type in ('training.observed.runner.cleanup.failed', 'training.observed.runner.cleanup.failed.verified'):
         return '清理失败'
     if event_type == 'training.job.diagnosis.resolved':
         return '诊断已处理'
@@ -379,29 +416,138 @@ def _label_for_event(event_type: str, payload: object) -> str:
 
 def _status_for_event(event_type: str, payload: object) -> str:
     """推断时间线事件的展示状态。"""
-    if event_type.endswith('.failed') or event_type == 'training.job.failed':
+    if event_type.endswith('.failed') or event_type in ('training.job.failed', 'training.job.auto_retry_exhausted',
+                                                        'training.observed.runner.cleanup.failed.verified'):
         return 'error'
+    if event_type in ('training.job.cancel_requested', 'training.job.cancel_cleanup_pending',
+                      'training.job.auto_retry_created', 'training.observed.scheduler.job.cancel_requested'):
+        return 'pending'
     if event_type == 'training.job.cancelled':
         return 'cancelled'
     if event_type == 'training.job.settled':
         return 'completed'
-    if isinstance(payload, dict) and payload.get('new_state') in ('failed', 'cancelled', 'preempted'):
-        return str(payload.get('new_state'))
+    if isinstance(payload, dict):
+        state = payload.get('new_state') or payload.get('state')
+        if state in ('failed', 'cancelled', 'preempted'):
+            return str(state)
+        if (event_type == 'training.job.state_changed' or event_type.startswith('training.observed.runner.exec.state_changed')):
+            if state in ('queued', 'pending_approval', 'scheduled'):
+                return 'pending'
+            if state in ('preparing', 'launching', 'allocating', 'dispatching', 'running'):
+                return 'running'
     return 'completed'
 
 
-def _base_phase_items(job: object) -> list[dict[str, object]]:
-    """根据训练任务主记录构造核心生命周期阶段列表。"""
-    phases = [
-        ('submit', '任务提交', job.submitted_at, job.submitted_at),
-        ('queue', '排队等待', job.submitted_at, job.started_at or job.state_changed_at),
-        ('run', '训练运行', job.started_at, job.finished_at),
-        ('settle', '资源核算', job.finished_at, job.finished_at if job.actual_gpu_hours is not None else None),
+_LOG_TAIL_FAULT_CODES = frozenset(code for code, *_ in FAULT_PATTERNS)
+
+
+def _utc_dt(value: object) -> datetime | None:
+    """将 datetime 或 ISO 时间统一归一化为 UTC-aware datetime（naive 统一按 UTC 解释，与 unified_timeline 一致）。"""
+    if value is None or value == '':
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(dt_tz.utc) if value.tzinfo is not None else value.replace(tzinfo=dt_tz.utc)
+    if isinstance(value, str) and value.strip():
+        text = value.strip().replace('Z', '+00:00')
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            parsed = parse_datetime_value(value)
+        if isinstance(parsed, datetime):
+            return parsed.astimezone(dt_tz.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=dt_tz.utc)
+    return None
+
+
+def _milestone_times_from_events(
+    job: object,
+    events: Sequence[object],
+) -> tuple[datetime | None, datetime | None, datetime | None]:
+    """从任务事件流提取当前周期的调度、环境初始化与结算时间。
+
+    - 统一归一化为 UTC-aware datetime，避免 naive/aware 混用触发 TypeError；
+    - 若任务发生过重新排队（requeue），仅采纳最近一次回到 ``queued`` 之后的调度与初始化事件，
+      避免将二次排队等待误算入环境初始化耗时。
+    """
+    submitted = _utc_dt(job.submitted_at)
+    started = _utc_dt(job.started_at)
+    finished = _utc_dt(job.finished_at)
+    upper = started or finished
+
+    parsed_events: list[tuple[datetime, str, dict[str, object]]] = []
+    for event in events:
+        at = _utc_dt(event.created_at)
+        if at is None:
+            continue
+        event_type = str(event.event_type or '')
+        payload = _json_value(event.payload_json, {})
+        if not isinstance(payload, dict):
+            payload = {}
+        parsed_events.append((at, event_type, payload))
+
+    requeue_times = [
+        at for at, event_type, payload in parsed_events
+        if event_type == 'training.job.state_changed'
+        and str(payload.get('new_state') or '') == 'queued'
+        and str(payload.get('old_state') or '') != 'queued'
+        and (submitted is None or at >= submitted)
+        and (upper is None or at <= upper)
     ]
+    cycle_lower = max(requeue_times) if requeue_times else submitted
+
+    scheduling_candidates: list[datetime] = []
+    initializing_candidates: list[datetime] = []
+    settled_candidates: list[datetime] = []
+    for at, event_type, payload in parsed_events:
+        if event_type == 'training.job.settled' and (finished is None or at >= finished):
+            settled_candidates.append(at)
+        if cycle_lower is not None and at < cycle_lower:
+            continue
+        if upper is not None and at > upper:
+            continue
+        new_state = str(payload.get('new_state') or payload.get('state') or '')
+        if (event_type == 'training.job.state_changed' and new_state == 'allocating') or event_type.startswith('training.observed.scheduler.gpu.allocated'):
+            scheduling_candidates.append(at)
+        elif (
+            (event_type == 'training.job.state_changed' and new_state == 'dispatching')
+            or event_type.startswith('training.observed.scheduler.job.dispatched')
+            or (event_type.startswith('training.observed.runner.exec.state_changed') and new_state in ('preparing', 'ready', 'launching'))
+        ):
+            initializing_candidates.append(at)
+    scheduling_at = min(scheduling_candidates) if scheduling_candidates else None
+    initializing_at = min(initializing_candidates) if initializing_candidates else None
+    settled_at = max(settled_candidates) if settled_candidates else None
+    return scheduling_at, initializing_at, settled_at
+
+
+def _base_phase_items(job: object, events: Sequence[object] = ()) -> list[dict[str, object]]:
+    """根据训练任务主记录与里程碑事件构造核心生命周期阶段列表。"""
+    scheduling_at, initializing_at, settled_at = _milestone_times_from_events(job, events)
+    init_start = scheduling_at or initializing_at
+    terminal_states = {'failed', 'cancelled', 'preempted', 'completed'}
+    waiting_states = {'queued', 'pending_approval', 'pending_approval_unavailable', 'blocked_no_runner'}
+    if scheduling_at or initializing_at or job.started_at:
+        queue_end = scheduling_at or initializing_at or job.started_at
+    elif job.state in terminal_states:
+        queue_end = job.finished_at or job.state_changed_at
+    elif job.state in waiting_states:
+        queue_end = None
+    else:
+        queue_end = job.state_changed_at
+    settle_end = settled_at or (job.finished_at if job.actual_gpu_hours is not None else None)
+    phases: list[tuple[str, str, datetime | None, datetime | None]] = [
+        ('submit', '任务提交', job.submitted_at, job.submitted_at),
+        ('queue', '排队等待', job.submitted_at, queue_end),
+    ]
+    if init_start is not None:
+        init_end = job.started_at or ((job.finished_at or job.state_changed_at) if job.state in terminal_states else None)
+        phases.append(('initializing', '环境初始化', init_start, init_end))
+    phases.extend([
+        ('run', '训练运行', job.started_at, job.finished_at),
+        ('settle', '资源核算', job.finished_at, settle_end),
+    ])
     if job.state == 'failed':
         phases.append(('stop', '异常终止', job.finished_at or job.state_changed_at, job.finished_at or job.state_changed_at))
     out: list[dict[str, object]] = []
-    terminal_states = {'failed', 'cancelled', 'preempted', 'completed'}
     for phase, label, start, end in phases:
         if not start:
             continue
@@ -411,19 +557,25 @@ def _base_phase_items(job: object) -> list[dict[str, object]]:
             status = 'pending'
         else:
             status = 'running'
-        if phase == 'run' and job.state == 'failed':
+        if phase == 'initializing' and not job.started_at and job.state == 'failed':
+            status = 'error'
+        elif phase == 'initializing' and not job.started_at and job.state in ('cancelled', 'preempted'):
+            status = job.state
+        elif phase == 'run' and job.state == 'failed':
             status = 'error'
         elif phase == 'run' and job.state in ('cancelled', 'preempted'):
             status = job.state
         elif phase == 'stop' and job.state == 'failed':
             status = 'failed'
+        start_utc = _utc_dt(start)
+        end_utc = _utc_dt(end)
         out.append({
             'phase': phase,
             'label': label,
             'status': status,
-            'started_at': _iso(start),
-            'ended_at': _iso(end),
-            'duration_seconds': _duration_seconds(start, end),
+            'started_at': _iso(start_utc),
+            'ended_at': _iso(end_utc),
+            'duration_seconds': _duration_seconds(start_utc, end_utc),
             'actor': _user_actor_label(job.submitted_by_user_id) if phase == 'submit' else '',
             'error_code': '',
             'error_summary': _nonzero_exit_phase_note(job.exit_code) if phase == 'run' and job.state == 'failed' and job.exit_code is not None else '',
@@ -537,55 +689,64 @@ def clear_dispatch_uncertain_diagnosis(job_id: str) -> None:
         Log.warning(f'[training-core/timeline] clear dispatch_uncertain diagnosis failed job={job_id}: {exc}')
 
 
-def _log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chunks: int = 4) -> str:
-    """读取最近若干日志分片的尾部正文，供故障特征匹配。
+def _read_log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chunks: int = 4) -> tuple[str, bool]:
+    """读取最近若干日志分片的尾部正文，返回 ``(text, read_complete)``。
 
-    Runner 现在会在终态事件里携带 ``stderr_tail``，但历史任务与未上报的分片
-    仍需兜底：否则 ``FAULT_PATTERNS`` 里依赖日志关键词的规则（缺数据集、
-    显存不足、依赖安装失败等）永远无法命中，用户只能看到泛化的 nonzero_exit。
-
-    读取严格有界且失败即降级：只取最近的 ``max_chunks`` 个分片、每片最多
-    ``_LOG_TAIL_READ_BYTES`` 字节；存储不可用时返回空串而不影响诊断主体。
-
-    Args:
-        log_chunks: 该任务的日志分片记录，已按时间排序。
-        max_chunks: 最多读取的分片数。
-
-    Returns:
-        拼接后的日志尾部文本；无可用数据时返回空串。
+    当 ``log_chunks`` 非空但对象存储不可用或任一分片读取失败时，``read_complete``
+    为 ``False``，调用方可据此保留已物化的日志尾部故障诊断，避免瞬时存储故障误关诊断。
     """
     if not log_chunks:
-        return ''
+        return '', True
     try:
         from .archival import _resolve_plugin, _sdk_storage
 
         plugin = _resolve_plugin()
         if plugin is None:
-            return ''
+            return '', False
         storage = _sdk_storage(plugin)
     except Exception as exc:
         Log.debug(f'[training-core/timeline] 日志尾部读取不可用: {type(exc).__name__}: {exc}')
-        return ''
+        return '', False
     parts: list[str] = []
+    read_complete = True
     for chunk in log_chunks[-max_chunks:]:
         key = str(chunk.object_key or '')
         if not key:
             continue
-        # SDK 的 read(max_bytes=N) 在「对象大于 N」时直接拒绝而非返回前 N 字节，
-        # 所以上限必须按分片实际大小给（分片本身按 SDK 关键字参数上限的一半刷盘，有界），
-        # 再在本地截尾拿最后 N 字节。
         chunk_size = int(chunk.byte_size or 0)
         read_limit = max(_LOG_TAIL_READ_BYTES, chunk_size) if chunk_size > 0 else _LOG_TAIL_READ_BYTES
+        guarded = is_guarded_key(key)
         try:
-            raw = storage.read(key, max_bytes=read_limit)
+            if guarded:
+                stored_job, _handle, _source, stored_stream, digest, _offset = parse_guarded_log_key(key)
+                if stored_job != str(chunk.job_id) or stored_stream != chunk.level or chunk_size <= 0:
+                    raise ValueError("guarded log scope mismatch")
+                raw = storage.read_immutable(
+                    key, expected_sha256=digest, expected_size=chunk_size,
+                )
+                if (type(raw) is not bytes or len(raw) != chunk_size
+                        or hashlib.sha256(raw).hexdigest() != digest):
+                    raise ValueError("guarded log content mismatch")
+            else:
+                raw = storage.read(key, max_bytes=read_limit)
         except Exception as exc:
-            Log.debug(f'[training-core/timeline] 日志分片读取失败 key={key}: {type(exc).__name__}')
+            if guarded:
+                Log.debug(f'[training-core/timeline] 受保护日志分片读取失败 seq={chunk.seq}: {type(exc).__name__}')
+            else:
+                Log.debug(f'[training-core/timeline] 日志分片读取失败 key={key}: {type(exc).__name__}')
+            read_complete = False
             continue
         if isinstance(raw, bytes):
             parts.append(raw[-_LOG_TAIL_READ_BYTES:].decode('utf-8', errors='replace'))
         elif raw:
             parts.append(str(raw)[-_LOG_TAIL_READ_BYTES:])
-    return '\n'.join(parts)
+    return '\n'.join(parts), read_complete
+
+
+def _log_chunk_tail_text(log_chunks: Sequence[TimelineLogChunk], *, max_chunks: int = 4) -> str:
+    """读取最近若干日志分片的尾部正文，供故障特征匹配。"""
+    text, _ = _read_log_chunk_tail_text(log_chunks, max_chunks=max_chunks)
+    return text
 
 
 def _has_incomplete_logs(events: list[object]) -> bool:
@@ -633,7 +794,7 @@ def _diagnose(job: object, events: list[object], *, log_chunk_count: int,
                 'requires_approval': False,
             })
     for event in events:
-        if event.event_type != 'training.observed.runner.cleanup.failed':
+        if event.event_type not in ('training.observed.runner.cleanup.failed', 'training.observed.runner.cleanup.failed.verified'):
             continue
         payload = _json_value(event.payload_json, {})
         if not isinstance(payload, dict):
@@ -759,8 +920,13 @@ def _persist_timeline_items(job: object, items: list[dict[str, object]]) -> dict
     return _repository().persist_timeline(job, tuple(values))
 
 
-def _persist_diagnostics(job: object, diagnostics: list[dict[str, object]]) -> dict[str, object]:
-    """幂等物化故障诊断，并将本次未命中的旧诊断标记为已解决。"""
+def _persist_diagnostics(
+    job: object,
+    diagnostics: list[dict[str, object]],
+    *,
+    preserve_codes: frozenset[str] = frozenset(),
+) -> dict[str, object]:
+    """幂等物化故障诊断，并将本次未命中的旧诊断标记为已解决（preserve_codes 除外）。"""
     values = []
     for item in diagnostics:
         code = str(item.get('code') or '').strip()[:80]
@@ -776,7 +942,9 @@ def _persist_diagnostics(job: object, diagnostics: list[dict[str, object]]) -> d
             'requires_approval': bool(item.get('requires_approval') or False),
             'source': 'timeline',
         })
-    return _repository().persist_diagnostics(job, tuple(values), now=system_now())
+    return _repository().persist_diagnostics(
+        job, tuple(values), now=system_now(), preserve_codes=preserve_codes,
+    )
 
 
 def _diagnosis_to_response(row: object) -> dict[str, object]:
@@ -1100,11 +1268,25 @@ def _create_observability_outbox(job: object, event_type: str, payload: dict[str
     _repository().create_outbox(job, event_type, payload)
 
 
-def _timeline_items_for_job(job: object, events: list[object], log_chunks: list[object]) -> list[dict[str, object]]:
-    """组装任务基础阶段、outbox 观察事件和日志分片时间线。"""
-    items = _base_phase_items(job) + [_event_to_timeline_item(event) for event in events]
-    items.extend(_log_chunk_to_timeline_item(chunk) for chunk in log_chunks[:100])
-    items.sort(key=lambda item: item.get('started_at') or '')
+def _timeline_sort_key(item: Mapping[str, object]) -> tuple[int, float]:
+    """按归一化 UTC 时间排序，避免不同时区偏移字符串字典序错排。"""
+    parsed = _utc_dt(item.get('started_at'))
+    if parsed is None:
+        return (1, 0.0)
+    return (0, parsed.timestamp())
+
+
+def _timeline_items_for_job(
+    job: object,
+    events: list[object],
+    *,
+    milestone_events: Sequence[object] | None = None,
+    include_base_phases: bool = True,
+) -> list[dict[str, object]]:
+    """Show lifecycle and diagnostic events; raw log chunks remain in logs."""
+    base = _base_phase_items(job, events if milestone_events is None else milestone_events) if include_base_phases else []
+    items = base + [_event_to_timeline_item(event) for event in events]
+    items.sort(key=_timeline_sort_key)
     return items
 
 
@@ -1118,15 +1300,25 @@ def materialize_job_observability(job_id: str, *, reason: str = 'manual', emit_e
     job = repository.job(job_id)
     if job is None:
         return {'materialized': False, 'reason': 'job_not_found'}
-    events = list(repository.events(job.id))
-    log_chunks = list(repository.logs(job.id))
-    items = _timeline_items_for_job(job, events, log_chunks)
+    events, event_count = repository.event_page(job.id, job.project_id, technical=False, limit=500)
+    events = list(events)
+    log_count = repository.log_count(job.id)
+    items = _timeline_items_for_job(job, events)
+    log_tail_text, log_tail_complete = (
+        _read_log_chunk_tail_text(repository.logs(job.id))
+        if job.state == 'failed'
+        else ('', True)
+    )
     diagnostics = _diagnose(
-        job, events, log_chunk_count=len(log_chunks),
-        log_tail_text=_log_chunk_tail_text(log_chunks) if job.state == 'failed' else '',
+        job, events, log_chunk_count=log_count,
+        log_tail_text=log_tail_text,
     )
     timeline_stats = _persist_timeline_items(job, items)
-    diagnosis_stats = _persist_diagnostics(job, diagnostics)
+    diagnosis_stats = _persist_diagnostics(
+        job,
+        diagnostics,
+        preserve_codes=frozenset() if log_tail_complete else _LOG_TAIL_FAULT_CODES,
+    )
 
     # 同步投影统一时间线（幂等，失败不影响 job 级物化）
     try:
@@ -1147,8 +1339,8 @@ def materialize_job_observability(job_id: str, *, reason: str = 'manual', emit_e
             'reason': str(reason or 'unknown')[:80],
             'created_count': int(timeline_stats['created']),
             'updated_count': int(timeline_stats['updated']),
-            'log_chunk_count': len(log_chunks),
-            'outbox_event_count': len(events),
+            'log_chunk_count': log_count,
+            'outbox_event_count': event_count,
         }
         _create_observability_outbox(job, 'training.job.timeline.recorded', payload)
         emitted_events.append('training.job.timeline.recorded')
@@ -1250,22 +1442,40 @@ def _suggestion_for_code(code: str) -> str:
     return suggestions.get(code, '请打开「日志」查看详细报错信息，确认环境与命令配置后再重试。')
 
 
-def job_timeline(actor: ActorContext, job_id: str) -> dict:
+def job_timeline(actor: ActorContext, job_id: str, *, view: str = 'timeline', limit: int = 100, page: int = 1) -> dict:
     job = _visible_job(actor, job_id)
     repository = _repository()
-    events = list(repository.events(job.id))
-    log_chunks = list(repository.logs(job.id))
-    items = _timeline_items_for_job(job, events, log_chunks)
+    if view not in ('timeline', 'events') or type(limit) is not int or not 1 <= limit <= 100 or type(page) is not int or not 1 <= page <= 10000:
+        raise ValidationError('时间线分页参数无效')
+    if view == 'events':
+        technical_events, total = repository.event_page(job.id, job.project_id, technical=True, limit=limit, page=page)
+        return {'job_id': str(job.id), 'events': [_event_to_timeline_item(event) for event in technical_events],
+                'page': page, 'limit': limit, 'total': total, 'has_more': page * limit < total}
+    events, core_total = repository.event_page(job.id, job.project_id, technical=False, limit=limit, page=page)
+    _, technical_total = repository.event_page(job.id, job.project_id, technical=True, limit=1)
+    events = list(events)
+    diagnostic_events = events if page == 1 and core_total <= limit else list(repository.event_page(
+        job.id, job.project_id, technical=False, limit=500)[0])
+    log_count = repository.log_count(job.id)
+    items = _timeline_items_for_job(
+        job,
+        events,
+        milestone_events=diagnostic_events,
+        include_base_phases=(page == 1),
+    )
     # 读接口不读对象存储：日志尾部由 runner 的终态事件携带，这里只复用已有
     # 语料，避免 GET 路径产生外部 IO（AGENTS 的 HTTP 路径约束）。
-    diagnostics = _diagnose(job, events, log_chunk_count=len(log_chunks))
+    diagnostics = _diagnose(job, diagnostic_events, log_chunk_count=log_count)
     # 页面读取必须保持可用。物化通常由 runner log/event 的 worker 完成，
     # 但旧数据回放、SQLite 并发写入或数据库短暂不可用时，不能让一次 GET
     # 因为幂等投影失败而丢失当前任务的日志和诊断。保留最佳努力物化，
     # 响应仍以本次只读计算结果为准。
     try:
-        _persist_timeline_items(job, items)
-        _persist_diagnostics(job, diagnostics)
+        if page == 1:
+            _persist_timeline_items(job, items)
+            # GET 读路径不读取对象存储日志尾部，仅保留依赖日志尾部的 FAULT_PATTERNS 诊断，
+            # 其余基于主库事实可判定的旧诊断（如 no_logs）照常自动关闭。
+            _persist_diagnostics(job, diagnostics, preserve_codes=_LOG_TAIL_FAULT_CODES)
     except Exception as exc:  # pragma: no cover - 取决于运行时数据库并发
         Log.warning(f'[training-core/timeline] read projection skipped job={job.id}: {exc}')
     try:
@@ -1317,19 +1527,27 @@ def job_timeline(actor: ActorContext, job_id: str) -> dict:
                     item['status'] = 'running'
                     item['ended_at'] = None
                     item['duration_seconds'] = None
+    dispatch_id = _latest_dispatch_id(diagnostic_events, job=job)
+    if not dispatch_id and job.state in ('allocating', 'dispatching'):
+        # repository.events(event_type=...) 返回倒序，需反转为正序再取最新 dispatch_id。
+        dispatch_events = list(reversed(repository.events(job.id, event_type=_DISPATCH_EVENT_TYPE, limit=5)))
+        dispatch_id = _latest_dispatch_id(dispatch_events, job=job)
     return {
         'job_id': str(job.id),
         'project_id': str(job.project_id),
         'state': job.state,
         'timeline': items,
+        'timeline_page': page, 'timeline_limit': limit, 'timeline_total': core_total,
+        'timeline_has_more': page * limit < core_total,
         'diagnostics': active_diagnostics,
         'observability': {
-            'outbox_event_count': len(events),
-            'log_chunk_count': len(log_chunks),
+            'outbox_event_count': core_total + technical_total,
+            'technical_event_count': technical_total,
+            'log_chunk_count': log_count,
             'has_runner_exec_handle': bool(job.runner_exec_handle),
             'assigned_node_uuids': list(job.assigned_node_uuids_json),
             # 最近一次派发的标识；管理员重置 uncertain 派发缓存时需要它。
-            'dispatch_id': _latest_dispatch_id(events, job=job),
+            'dispatch_id': dispatch_id,
         },
     }
 

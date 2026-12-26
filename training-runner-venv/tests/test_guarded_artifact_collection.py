@@ -133,7 +133,7 @@ def test_same_directory_two_failed_rules_are_validated_as_a_multiset():
 _CANARY_RAW=b"PRIVATE-OPAQUE-ARTIFACT-CANARY-72A39"
 _CANARY_B64=base64.b64encode(_CANARY_RAW).decode()
 
-@pytest.mark.parametrize('failure',['malformed','oversize','denied','timeout','finish','finish_echo'])
+@pytest.mark.parametrize('failure',['malformed','oversize','denied','timeout','finish','finish_echo','authentication','integrity','core_receipt'])
 def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_path,monkeypatch):
     import json
     from pathlib import Path
@@ -154,11 +154,14 @@ def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_
             if failure=='malformed':result['index']=99
             if failure=='oversize':result['body_b64']+= 'AAAA'*200000
             if failure=='timeout':raise TimeoutError(_CANARY_RAW.decode()+_CANARY_B64)
+            if failure=='integrity':result['chunk_sha256']='0'*64
+            if failure=='authentication':return {'request_id':payload['request_id'],'status':'failed','result':{'ok':False,'error':'guarded artifact response authentication failed'}}
         return {'request_id':payload['request_id'],'status':'completed','result':{'ok':True,'plugin_id':'training-runner-venv','action':action,'request_id':payload['request_id'],'result':result}}
     def call(target,api,**kwargs):
         if api=='training.artifacts.push_chunk':
             assert kwargs['body_b64']==_CANARY_B64
             if failure=='denied':raise PermissionError(_CANARY_RAW.decode()+_CANARY_B64)
+            if failure=='core_receipt':return {'accepted':False,'detail':_CANARY_B64}
             return {'accepted':True,'next_offset':len(_CANARY_RAW),'chunk_sha256':kwargs['chunk_sha256']}
         if failure=='finish':raise RuntimeError(_CANARY_RAW.decode()+_CANARY_B64)
         if failure=='finish_echo':return {'finished':True,'failed_required':[_CANARY_B64],'failed_paths':[_CANARY_RAW.decode()]}
@@ -167,6 +170,18 @@ def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_
     with pytest.raises(RuntimeError) as caught:
         adapter.collect_guarded_batch(SimpleNamespace(call_plugin_api=call),SimpleNamespace(dispatch_node_action=dispatch),execution,binding,plan)
     error=caught.value
+    expected={
+        'malformed':adapter.GuardedNodeReceiptInvalid,
+        'oversize':adapter.GuardedNodeReceiptInvalid,
+        'denied':adapter.GuardedCoreChunkRejected,
+        'timeout':adapter.GuardedNodeChunkUnavailable,
+        'finish':adapter.GuardedArtifactFinishRejected,
+        'finish_echo':adapter.GuardedArtifactFinishRejected,
+        'authentication':adapter.GuardedChunkAuthenticationFailed,
+        'integrity':adapter.GuardedChunkIntegrityFailed,
+        'core_receipt':adapter.GuardedCoreReceiptInvalid,
+    }[failure]
+    assert type(error) is expected
     assert error.__cause__ is None and error.__context__ is None
     serialized=json.dumps({'frames':crash_dump._extract_frames(error,'training-runner-venv',plugin_dir),'trace':crash_dump._safe_format_exception(error),'causes':crash_dump._extract_cause_chain(error)},ensure_ascii=False)
     assert _CANARY_RAW.decode() not in serialized and _CANARY_B64 not in serialized
@@ -174,3 +189,32 @@ def test_raw_collection_exception_cannot_enter_real_host_crash_dump(failure,tmp_
     assert dump_id
     actual=json.dumps(crash_dump.get_plugin_dump('training-runner-venv',dump_id,logs_dir=tmp_path),ensure_ascii=False)
     assert _CANARY_RAW.decode() not in actual and _CANARY_B64 not in actual
+
+
+@pytest.mark.parametrize("stage",["manifest","chunk"])
+@pytest.mark.parametrize("code,expected",[
+    ("source_unavailable",adapter.GuardedNodeSourceUnavailable),
+    ("workload_not_stopped",adapter.GuardedNodeWorkloadNotStopped),
+    ("source_changed",adapter.GuardedNodeSourceChanged),
+    ("owner_busy",adapter.GuardedNodeOwnerBusy),
+    ("plan_changed",adapter.GuardedNodePlanChanged),
+    ("unknown/PRIVATE-OPAQUE-ARTIFACT-CANARY-72A39",None),
+])
+def test_fixed_node_codes_never_echo_unknown_source_text(stage,code,expected):
+    raw=b"isolated"
+    execution={"actor_context":{"user_id":42},"node_uuid":NODE,"attempt_generation":7}
+    binding={"job_id":JOB,"exec_handle_id":HANDLE,"node_uuid":NODE}
+    plan={"protocol":"guarded_chunk_v1","transfer_id":TRANSFER,"attempt_id":TRACK,"attempt_generation":7,
+          "max_chunk_bytes":524288,"working_dir":"workspace","files":[{"index":0,"path":"best.pt","max_size_bytes":1024,"next_offset":0}]}
+    def dispatch(actor,node,action,payload):
+        identity={k:payload[k] for k in ("job_id","attempt_id","attempt_generation","artifact_attempt_id","transfer_id")}
+        if action.endswith(":collect_manifest") and stage=="chunk":
+            result={**identity,"protocol":"guarded_chunk_v1","files":[{"index":0,"status":"ready","size_bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}]}
+            return {"request_id":payload["request_id"],"status":"completed","result":{"ok":True,"plugin_id":"training-runner-venv","action":action,"request_id":payload["request_id"],"result":result}}
+        return {"request_id":payload["request_id"],"status":"failed","result":{"ok":False,"error":f"guarded artifact {stage} unavailable","error_code":code}}
+    if expected is None:
+        expected=adapter.GuardedManifestUnavailable if stage=="manifest" else adapter.GuardedNodeChunkUnavailable
+    with pytest.raises(expected) as caught:
+        adapter.collect_guarded_batch(None,SimpleNamespace(dispatch_node_action=dispatch),execution,binding,plan)
+    assert type(caught.value) is expected and caught.value.__context__ is None and caught.value.__cause__ is None
+    assert "PRIVATE-OPAQUE-ARTIFACT-CANARY-72A39" not in str(caught.value)

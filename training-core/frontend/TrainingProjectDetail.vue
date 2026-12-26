@@ -94,6 +94,8 @@
         <v-window-item value="overview" eager :transition="false" :reverse-transition="false">
           <div class="training-project-detail__overview">
             <ProjectOverview
+              :project-id="projectId"
+              :can-read-datasets="canReadDatasets"
               :experiments="overviewExperiments"
               :experiment-total="experimentTotal"
               :experiment-read-state="experimentReadState"
@@ -127,8 +129,8 @@
         <!-- 实验 -->
         <v-window-item v-if="canReadExperiments" value="experiments" eager :transition="false" :reverse-transition="false">
           <div class="training-project-detail__panel">
-            <section class="training-project-detail__surface-panel">
-              <header class="training-project-detail__tab-header">
+            <section class="training-project-detail__catalog">
+              <header class="training-project-detail__tab-header training-project-detail__catalog-header">
                 <div class="training-project-detail__tab-title">
                   <h2>{{ t('training_core.projectDetail.experiments.title', '实验列表') }}</h2>
                   <span v-if="experimentReadState === 'available'" class="training-project-detail__count-badge">{{ experimentTotal }}</span>
@@ -152,6 +154,7 @@
                   </v-btn>
                 </div>
               </header>
+              <div class="training-project-detail__catalog-data" :class="{ 'training-project-detail__surface-panel': expViewMode === 'table' }">
               <ProjectActivityTable kind="experiments" :view-mode="expViewMode" :items="experiments" :read-state="experimentReadState" :loading="loadingProject || experimentPage.loading.value" :time="formatTime"
                 :job-readable="canReadJobs" :can-delete-experiment="canDeleteExperiment" :deleting-id="deletingExperimentId" :batch-busy="batchBusy"
                 :total="experimentTotal" :page="experimentPage.page.value" :page-size="experimentPage.pageSize.value" :sort-by="experimentPage.sortBy.value" :descending="experimentPage.descending.value"
@@ -162,6 +165,7 @@
                   </v-btn>
                 </template>
               </ProjectActivityTable>
+              </div>
             </section>
           </div>
         </v-window-item>
@@ -186,14 +190,14 @@
         <!-- 数据集（嵌入页面） -->
         <v-window-item v-if="canReadDatasets" value="datasets" eager :transition="false" :reverse-transition="false">
           <div v-if="visitedPanels.has('datasets') && project" class="training-project-detail__panel">
-            <TrainingDatasetList :key="projectId" :active="activeTab === 'datasets'" embedded />
+            <TrainingDatasetList ref="datasetPanel" :key="projectId" :active="activeTab === 'datasets'" embedded />
           </div>
         </v-window-item>
 
         <!-- 环境预设（嵌入页面） -->
         <v-window-item v-if="canReadEnvPresets" value="env-presets" eager :transition="false" :reverse-transition="false">
           <div v-if="visitedPanels.has('env-presets') && project" class="training-project-detail__panel">
-            <TrainingEnvPresetList :key="projectId" :active="activeTab === 'env-presets'" embedded />
+            <TrainingEnvPresetList ref="envPresetPanel" :key="projectId" :active="activeTab === 'env-presets'" embedded />
           </div>
         </v-window-item>
 
@@ -207,7 +211,7 @@
         <v-window-item value="members" eager :transition="false" :reverse-transition="false">
           <div v-if="visitedPanels.has('members') && project" class="training-project-detail__panel">
             <section class="training-project-detail__surface-panel">
-              <ProjectMembers :active="activeTab === 'members'" :project-id="projectId" :project="project" :can-manage="canManageProject" />
+              <ProjectMembers ref="membersPanel" :active="activeTab === 'members'" :project-id="projectId" :project="project" :can-manage="canManageProject" />
             </section>
           </div>
         </v-window-item>
@@ -310,9 +314,12 @@ import { parseProjectActivityQuery, projectActivityQuery, type ProjectActivityOp
 import type { TrainingExperimentDetailItem as TrainingExperimentItem } from './types/experimentDetail.ts'
 import { sameUuid } from './utils/uuid.ts'
 import { useProjectSummary } from './composables/useProjectSummary.ts'
-import { parseProjectJobStatusCounts, type ProjectJobStatusCounts } from './composables/projectSummaryParsers.ts'
+import { useTrainingRealtimeStream } from './composables/useTrainingRealtimeStream.ts'
+import { standardUuid } from './utils/uuid.ts'
+import { parseProjectActivityStatus, projectActivityStatusLabel, type ProjectActivityStatus, type ProjectJobStatusCounts } from './composables/projectSummaryParsers.ts'
 import { loadDatasetList } from './composables/loadDatasetList.ts'
 import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
+import { useDeleteApproval } from './composables/useDeleteApproval.ts'
 
 interface TrainingProjectDetailItem {
   id: string
@@ -330,6 +337,7 @@ interface TrainingProjectDetailItem {
   group_id?: number | null
   archived?: boolean
   job_status_counts: ProjectJobStatusCounts | null
+  project_status?: ProjectActivityStatus | null
   default_image?: string
   agent_auto_approve_threshold_gpu_hours?: string | null
   default_resource_pool?: {
@@ -393,9 +401,21 @@ const datasetVersionCount = ref<number | null>(null)
 const datasetReadState = ref<'available' | 'forbidden' | 'error'>('forbidden')
 const activeTab = ref(normalizeProjectTab(route.query.tab))
 const visitedPanels = ref(new Set([activeTab.value]))
-watch(activeTab, tab => { visitedPanels.value.add(tab) })
 const codePanel = ref<{ refresh: () => Promise<void> } | null>(null)
+const datasetPanel = ref<{ refresh: () => Promise<void> } | null>(null)
+const envPresetPanel = ref<{ refresh: () => Promise<void> } | null>(null)
+const membersPanel = ref<{ refresh: () => Promise<void> } | null>(null)
 const codeVisited = ref(false)
+const dirtyPanels = new Set<string>()
+watch(activeTab, tab => {
+  visitedPanels.value.add(tab)
+  if (!dirtyPanels.has(tab)) return
+  dirtyPanels.delete(tab)
+  if (tab === 'datasets') void datasetPanel.value?.refresh()
+  else if (tab === 'env-presets') void envPresetPanel.value?.refresh()
+  else if (tab === 'members') void membersPanel.value?.refresh()
+  else if (tab === 'code') void codePanel.value?.refresh()
+})
 const activeSectionLabel = computed(() => t(`training_core.projectDetail.tabs.${activeTab.value === 'env-presets' ? 'envPresets' : activeTab.value}`))
 
 function refreshProject(): void {
@@ -443,38 +463,31 @@ function mayDeleteExperiment() {
     && hasPermission('plugin.training-core.experiment.write')
 }
 const canDeleteExperiment = computed(mayDeleteExperiment)
-const canCancelJobs = computed(() => hasPermission('plugin.training-core.job.write'))
-const canDeleteJobs = computed(() => Boolean(project.value?.can_manage_project) && hasPermission('plugin.training-core.job.write'))
+const canCancelJobs = computed(() => canReadJobs.value && hasPermission('plugin.training-core.job.cancel'))
+const canDeleteJobs = computed(() => canReadJobs.value && Boolean(project.value?.can_manage_project) && hasPermission('plugin.training-core.job.delete'))
 const expViewMode = useTrainingViewMode('project-experiments', 'cards')
 const batchBusy = ref(false)
+let batchGeneration = 0
+watch([activeTab, projectId, canCancelJobs, canDeleteJobs, canDeleteExperiment], () => { batchGeneration++; batchBusy.value = false }, { flush: 'sync' })
+const batchApproval = useDeleteApproval()
 const canOpenCode = computed(() => Boolean(hasPermission('plugin.training-core.project.read') && project.value && sameUuid(project.value.id, projectId.value)))
 watch([activeTab, canOpenCode, projectId], ([tab, readable], previous) => {
   if (!readable || (previous && previous[2] !== projectId.value)) codeVisited.value = false
   if (readable && tab === 'code') codeVisited.value = true
 }, { immediate: true, flush: 'sync' })
 const memberTotal = computed(() => memberReadState.value === 'available' ? memberPreviews.value.length : null)
-const projectStatusCounts = computed(() => canReadJobs.value ? parseProjectJobStatusCounts(project.value?.job_status_counts) : null)
+const projectActivityStatus = computed(() => canReadJobs.value ? parseProjectActivityStatus(project.value?.project_status) : null)
 const projectStatusLabel = computed(() => {
   if (project.value?.archived) return t('training_core.projectDetail.states.archived', '已归档')
-  if (canReadJobs.value && !projectStatusCounts.value) return t('training_core.jobStates.unknown', '未知状态')
-  if (projectStatusCounts.value?.running) return t('training_core.projectDetail.states.running', '运行中')
-  if (projectStatusCounts.value?.queued) {
-    return t('training_core.projectDetail.states.queued', '排队中')
-  }
-  // 与列表页同口径：只有「有失败且从未成功」才算异常。缺这一分支会让列表
-  // 显示红色「异常」而详情显示绿色「可用」，同一项目两处结论相反。
-  if (projectStatusCounts.value?.error && !projectStatusCounts.value?.completed) {
-    return t('training_core.projectDetail.states.error', '异常')
-  }
-  return t('training_core.projectDetail.states.available', '可用')
+  if (project.value?.over_committed) return t('training_core.projects.status.overCommitted', '资源额度超额')
+  return projectActivityStatusLabel(projectActivityStatus.value, t)
 })
 const projectStatusColor = computed<'success' | 'info' | 'warning' | 'error' | 'muted'>(() => {
   if (project.value?.archived) return 'muted'
-  if (canReadJobs.value && !projectStatusCounts.value) return 'muted'
-  if (projectStatusCounts.value?.running) return 'success'
-  if (projectStatusCounts.value?.queued) return 'info'
-  if (projectStatusCounts.value?.error && !projectStatusCounts.value?.completed) return 'error'
-  return 'success'
+  if (project.value?.over_committed) return 'warning'
+  if (projectActivityStatus.value === 'running') return 'success'
+  if (projectActivityStatus.value === 'error') return 'error'
+  return 'muted'
 })
 const canReadSecrets = computed(() => hasPermission('plugin.training-core.secret.read'))
 const canWriteSecrets = computed(() => hasPermission('plugin.training-core.secret.write') && Boolean(project.value?.can_manage_project))
@@ -627,107 +640,150 @@ async function onDeleteExperiment(experimentId: string) {
   }
 }
 
+const batchCancellableStates = new Set(['queued', 'allocating', 'dispatching', 'running', 'pending_approval', 'blocked_no_runner', 'pending_approval_unavailable'])
+const batchTerminalStates = new Set(['completed', 'failed', 'cancelled', 'preempted'])
+function exactBatchTargets<T extends { id: string; project_id: string }>(ids: string[], rows: T[], pid: string, allowed: (row: T) => boolean): T[] | null {
+  const unique = [...new Set(ids)]
+  if (unique.length !== ids.length) return null
+  const selected = unique.map(id => rows.find(row => sameUuid(row.id, id) && sameUuid(row.project_id, pid) && allowed(row)))
+  return selected.every((row): row is T => Boolean(row)) ? selected : null
+}
+
 async function onBatchDeleteExperiments(ids: string[]) {
   const pid = projectId.value
   if (destroyed || !pid || batchBusy.value || !ids.length || !mayDeleteExperiment()) return
+  const targets = exactBatchTargets(ids, experiments.value, pid, () => true)
   const scope = writeScope
-  const current = () => !destroyed && scope === writeScope && pid === projectId.value && mayDeleteExperiment()
-  if (!await confirm(
-    t('training_core.common.confirmAction', '确认操作'),
-    t('training_core.projectDetail.experiments.confirm.batchDelete', '确定删除已选中的 {count} 个实验？此操作不可恢复。', { count: ids.length }),
-  )) return
-  if (!current()) return
+  const generation = ++batchGeneration
+  const current = () => !destroyed && generation === batchGeneration && scope === writeScope && pid === projectId.value && activeTab.value === 'experiments'
+    && mayDeleteExperiment() && !loadingProject.value && !experimentPage.loading.value && experimentReadState.value === 'available'
+  if (!targets || !current()) return
   batchBusy.value = true
-  let deleted = 0
-  let pendingApproval = 0
-  let failed = 0
+  let deleted = 0, pendingApproval = 0, failed = 0
   try {
-    for (const id of ids) {
-      if (!current()) return
+    if (!await confirm(t('training_core.common.confirmAction', '确认操作'),
+      t('training_core.projectDetail.experiments.confirm.batchDelete', '确定删除已选中的 {count} 个实验？此操作不可恢复。', { count: targets.length }))
+      || !current() || !targets.every(target => experiments.value.includes(target))) return
+    for (const target of targets) {
+      if (!current() || !experiments.value.includes(target)) break
+      const id = target.id
       try {
-        const resp = await apiCall<DeleteExperimentResult>(
-          c => c.post<DeleteExperimentResult>(trainingEndpoints.experiments.delete(id)),
-          { silent: true },
-        )
-        if (resp?.deleted) deleted++
-        else if (resp?.state === 'pending_approval') pendingApproval++
-        else failed++
-      } catch {
-        failed++
-      }
+        const token = experimentDeleteTokens[id]
+        const resp = await apiCall<DeleteExperimentResult & { experiment_id?: string }>(
+          c => c.post(trainingEndpoints.experiments.delete(id), token ? { approval_token: token } : undefined), { silent: true })
+        if (!current()) break
+        if (resp?.deleted === true && resp.state === 'deleted' && sameUuid(String(resp.experiment_id || ''), id)) {
+          delete experimentDeleteTokens[id]
+          deleted++
+          continue
+        }
+        if (resp?.state === 'pending_approval' && resp.approval_id) {
+          pendingApproval++
+          await batchApproval.completed(id, resp, current)
+          break
+        }
+        if (resp?.state === 'expired' && resp.approval_id) experimentDeleteTokens[id] = `retry-delete-experiment:${resp.approval_id}`
+        failed++; break
+      } catch { if (current()) failed++; break }
     }
     if (!current()) return
-    if (deleted > 0) showSuccess(t('training_core.projectDetail.experiments.messages.batchDeleted', '已删除 {count} 个实验', { count: deleted }))
-    if (pendingApproval > 0) showInfo(t('training_core.projectDetail.experiments.messages.batchPendingApproval', '{count} 个实验已提交删除审批', { count: pendingApproval }))
-    if (failed > 0) showError(t('training_core.projectDetail.experiments.messages.batchDeleteFailed', '{count} 个实验删除失败', { count: failed }))
-    await load(true)
-  } finally {
-    if (scope === writeScope) batchBusy.value = false
-  }
+    if (deleted) showSuccess(t('training_core.projectDetail.experiments.messages.batchDeleted', '已删除 {count} 个实验', { count: deleted }))
+    if (pendingApproval) showInfo(t('training_core.projectDetail.experiments.messages.batchPendingApproval', '{count} 个实验删除申请已提交，等待结果确认。', { count: pendingApproval }))
+    if (failed) showError(t('training_core.projectDetail.experiments.messages.batchDeleteFailed', '{count} 个实验删除失败', { count: failed }))
+    if (deleted || pendingApproval || failed) await load(true)
+  } finally { if (generation === batchGeneration && scope === writeScope) batchBusy.value = false }
 }
 
 async function onBatchCancelJobs(ids: string[]) {
   const pid = projectId.value
   if (destroyed || !pid || batchBusy.value || !ids.length || !canCancelJobs.value) return
+  const targets = exactBatchTargets(ids, jobs.value, pid, item => batchCancellableStates.has(item.state))
   const scope = writeScope
-  const current = () => !destroyed && scope === writeScope && pid === projectId.value && canCancelJobs.value
-  if (!await confirm(
-    t('training_core.common.confirmAction', '确认操作'),
-    t('training_core.projectDetail.jobs.confirm.batchCancel', '确定取消已选中的 {count} 个训练任务？', { count: ids.length }),
-  )) return
-  if (!current()) return
+  const generation = ++batchGeneration
+  const current = () => !destroyed && generation === batchGeneration && scope === writeScope && pid === projectId.value && activeTab.value === 'jobs'
+    && canCancelJobs.value && !loadingProject.value && !jobPage.loading.value && jobReadState.value === 'available'
+  if (!targets || !current()) return
   batchBusy.value = true
-  let cancelled = 0
-  let failed = 0
+  let requested = 0, failed = 0
   try {
-    for (const id of ids) {
-      if (!current()) return
+    if (!await confirm(t('training_core.common.confirmAction', '确认操作'),
+      t('training_core.projectDetail.jobs.confirm.batchCancel', '确定取消已选中的 {count} 个训练任务？', { count: targets.length }))
+      || !current() || !targets.every(target => jobs.value.includes(target))) return
+    for (const target of targets) {
+      if (!current() || !jobs.value.includes(target)) break
       try {
-        await apiCall(c => c.post(trainingEndpoints.jobs.cancel(id)), { silent: true })
-        cancelled++
-      } catch {
-        failed++
-      }
+        const matching = (item: { id?: string; project_id?: string; experiment_id?: string; state?: string } | null) => Boolean(item
+          && sameUuid(item.id || '', target.id) && sameUuid(item.project_id || '', pid)
+          && sameUuid(item.experiment_id || '', target.experiment_id))
+        const detail = await apiCall<{ id: string; project_id: string; experiment_id: string; state: string }>(
+          c => c.get(trainingEndpoints.jobs.detail(target.id)), { silent: true })
+        if (!current() || !jobs.value.includes(target)) break
+        if (!matching(detail) || !batchCancellableStates.has(detail?.state || '')) { failed++; break }
+        const resp = await apiCall<{ id: string; project_id: string; experiment_id: string; state: string }>(
+          c => c.post(trainingEndpoints.jobs.cancel(target.id), {}), { silent: true })
+        if (!current()) break
+        if (!matching(resp) || ![...batchCancellableStates, ...batchTerminalStates].includes(resp?.state || '')) { failed++; break }
+        requested++
+      } catch { if (current()) failed++; break }
     }
     if (!current()) return
-    if (cancelled > 0) showSuccess(t('training_core.projectDetail.jobs.messages.batchCancelled', '已取消 {count} 个训练任务', { count: cancelled }))
-    if (failed > 0) showError(t('training_core.projectDetail.jobs.messages.batchCancelFailed', '{count} 个训练任务取消失败', { count: failed }))
-    await load(true)
-  } finally {
-    if (scope === writeScope) batchBusy.value = false
-  }
+    if (requested) showSuccess(t('training_core.projectDetail.jobs.messages.batchCancelled', '已请求取消 {count} 个训练任务', { count: requested }))
+    if (failed) showError(t('training_core.projectDetail.jobs.messages.batchCancelFailed', '{count} 个训练任务取消失败', { count: failed }))
+    if (requested || failed) await load(true)
+  } finally { if (generation === batchGeneration && scope === writeScope) batchBusy.value = false }
 }
 
 async function onBatchDeleteJobs(ids: string[]) {
   const pid = projectId.value
   if (destroyed || !pid || batchBusy.value || !ids.length || !canDeleteJobs.value) return
+  const targets = exactBatchTargets(ids, jobs.value, pid, item => batchTerminalStates.has(item.state))
   const scope = writeScope
-  const current = () => !destroyed && scope === writeScope && pid === projectId.value && canDeleteJobs.value
-  if (!await confirm(
-    t('training_core.common.confirmAction', '确认操作'),
-    t('training_core.projectDetail.jobs.confirm.batchDelete', '确定删除已选中的 {count} 个训练任务记录？此操作不可恢复。', { count: ids.length }),
-  )) return
-  if (!current()) return
+  const generation = ++batchGeneration
+  const current = () => !destroyed && generation === batchGeneration && scope === writeScope && pid === projectId.value && activeTab.value === 'jobs'
+    && canDeleteJobs.value && !loadingProject.value && !jobPage.loading.value && jobReadState.value === 'available'
+  if (!targets || !current()) return
   batchBusy.value = true
-  let deleted = 0
-  let failed = 0
+  let deleted = 0, pendingApproval = 0, cleanup = 0, failed = 0
   try {
-    for (const id of ids) {
-      if (!current()) return
+    if (!await confirm(t('training_core.common.confirmAction', '确认操作'),
+      t('training_core.projectDetail.jobs.confirm.batchDelete', '确定删除已选中的 {count} 个训练任务记录？此操作不可恢复。', { count: targets.length }))
+      || !current() || !targets.every(target => jobs.value.includes(target))) return
+    for (const target of targets) {
+      if (!current() || !jobs.value.includes(target)) break
       try {
-        await apiCall(c => c.post(trainingEndpoints.jobs.delete(id)), { silent: true })
+        const detail = await apiCall<{ id: string; project_id: string; experiment_id: string; state: string; can_delete?: boolean }>(
+          c => c.get(trainingEndpoints.jobs.detail(target.id)), { silent: true })
+        if (!current() || !jobs.value.includes(target)) break
+        if (!detail || !sameUuid(detail.id, target.id) || !sameUuid(detail.project_id, pid)
+          || !sameUuid(detail.experiment_id, target.experiment_id) || !batchTerminalStates.has(detail.state) || detail.can_delete !== true) { failed++; break }
+        type Receipt = { job_id?: string; deleted?: boolean; state?: string; approval_id?: string; storage_cleanup_pending?: boolean }
+        const submit = () => apiCall<Receipt>(c => c.post(trainingEndpoints.jobs.delete(target.id), {
+          confirm: true, ...batchApproval.payload(target.id),
+        }), { silent: true })
+        const bound = (receipt: Receipt | null) => Boolean(receipt && sameUuid(receipt.job_id || '', target.id))
+        let result = await submit()
+        if (!current()) break
+        if (!bound(result)) { failed++; break }
+        if (result?.deleted !== true && result?.state === 'pending_approval' && result.approval_id) {
+          const approved = await batchApproval.completed(target.id, result, current)
+          if (!current() || !jobs.value.includes(target)) break
+          if (!approved) { pendingApproval++; break }
+          result = await submit()
+          if (!current()) break
+        }
+        if (!bound(result) || result?.deleted !== true || !['deleted','already_deleted'].includes(result.state || '')
+          || typeof result.storage_cleanup_pending !== 'boolean') { failed++; break }
         deleted++
-      } catch {
-        failed++
-      }
+        if (result.storage_cleanup_pending) cleanup++
+      } catch { if (current()) failed++; break }
     }
     if (!current()) return
-    if (deleted > 0) showSuccess(t('training_core.projectDetail.jobs.messages.batchDeleted', '已删除 {count} 个训练任务', { count: deleted }))
-    if (failed > 0) showError(t('training_core.projectDetail.jobs.messages.batchDeleteFailed', '{count} 个训练任务删除失败', { count: failed }))
-    await load(true)
-  } finally {
-    if (scope === writeScope) batchBusy.value = false
-  }
+    if (deleted) showSuccess(t('training_core.projectDetail.jobs.messages.batchDeleted', '已删除 {count} 个训练任务', { count: deleted }))
+    if (cleanup) showInfo(t('training_core.jobDelete.cleanupPending', '任务已删除，专属数据正在后台清理'))
+    if (pendingApproval) showInfo(t('training_core.projectDetail.jobs.messages.batchPendingApproval', '{count} 个训练任务删除申请已提交，等待结果确认。', { count: pendingApproval }))
+    if (failed) showError(t('training_core.projectDetail.jobs.messages.batchDeleteFailed', '{count} 个训练任务删除失败', { count: failed }))
+    if (deleted || pendingApproval || failed) await load(true)
+  } finally { if (generation === batchGeneration && scope === writeScope) batchBusy.value = false }
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -756,10 +812,10 @@ function changeJobPage(value: ProjectActivityOptions): void {
   if (!loadingProject.value && project.value && canReadJobs.value) void router.push({ query: { tab: 'jobs', ...projectActivityQuery(value, 'jobs') } })
 }
 
-async function load(retainProject = false) {
+async function load(retainProject = false, background = false) {
   const pid = projectId.value
   if (destroyed || !pid) {
-    overviewLoading.value = false
+    if (!background) overviewLoading.value = false
     return
   }
   projectReadController?.abort()
@@ -768,9 +824,11 @@ async function load(retainProject = false) {
   const permissions = [canReadExperiments.value, canReadJobs.value, canReadDatasets.value]
   const current = () => !destroyed && generation === projectReadGeneration && pid === projectId.value
     && permissions.every((value, index) => value === [canReadExperiments.value, canReadJobs.value, canReadDatasets.value][index])
-  loadingProject.value = true
-  overviewLoading.value = true
-  loadError.value = ''
+  if (!background) {
+    loadingProject.value = true
+    overviewLoading.value = true
+    loadError.value = ''
+  }
   if (retainProject !== true || !project.value || !sameUuid(project.value.id, pid)) {
     project.value = null
     experimentPage.reset(); jobPage.reset()
@@ -786,24 +844,24 @@ async function load(retainProject = false) {
     if (!proj || !sameUuid(proj.id, pid)) throw new Error('Invalid project scope')
     project.value = proj
     const expOptions = activeTab.value === 'experiments' ? parseProjectActivityQuery(route.query, 'experiments') : { page: 1, pageSize: experimentPage.pageSize.value, sortBy: '', descending: false }
-    void loadOverviewResources(pid, current, expOptions)
+    void loadOverviewResources(pid, current, expOptions, background)
   } catch (err: unknown) {
-    if (!current()) return
+    if (!current() || background) return
     project.value = null
     overviewLoading.value = false
     loadError.value = errorMessage(err, t('training_core.projectDetail.messages.loadFailed', '项目加载失败'))
   } finally {
-    if (current()) loadingProject.value = false
+    if (current() && !background) loadingProject.value = false
   }
 }
 
-async function loadOverviewResources(pid: string, current: () => boolean, expOptions: ProjectActivityOptions) {
+async function loadOverviewResources(pid: string, current: () => boolean, expOptions: ProjectActivityOptions, background = false) {
   try {
     const codeRequest = summary.loadCode()
     const memberRequest = summary.loadMembers()
-    const experimentRequest = experimentPage.load(expOptions.page, expOptions.pageSize, expOptions.sortBy, expOptions.descending)
+    const experimentRequest = experimentPage.load(expOptions.page, expOptions.pageSize, expOptions.sortBy, expOptions.descending, background)
     const jobOptions = activeTab.value === 'jobs' ? parseProjectActivityQuery(route.query, 'jobs') : { page: 1, pageSize: jobPage.pageSize.value, sortBy: '', descending: false }
-    const jobRequest = jobPage.load(jobOptions.page, jobOptions.pageSize, jobOptions.sortBy, jobOptions.descending)
+    const jobRequest = jobPage.load(jobOptions.page, jobOptions.pageSize, jobOptions.sortBy, jobOptions.descending, background)
     const datasetRequest = canReadDatasets.value
       ? loadDatasetList(apiCall, pid, current).then(datasets => datasets.reduce((total, dataset) => total + dataset.version_count, 0))
         .then((count) => ({ count, error: null as unknown }))
@@ -946,6 +1004,59 @@ async function onDelete(payload: ProjectDeletionSubmission) {
     }
   } finally { if (current()) deleting.value = false }
 }
+
+const projectStreamTarget = computed(() => {
+  const id = projectId.value
+  if (!id) return null
+  const standard = standardUuid(id)
+  return {
+    ticketUrl: trainingEndpoints.projects.telemetryStreamTicket(id),
+    expectedStreamId: `projects/${standard}/telemetry`,
+    eventType: 'training.project.updated',
+    validateData: (data: Record<string, unknown>) =>
+      typeof data.project_id === 'string' && sameUuid(data.project_id, id),
+  }
+})
+function refreshOrMarkPanel(tab: 'datasets' | 'env-presets' | 'members' | 'code') {
+  if (activeTab.value === tab) {
+    dirtyPanels.delete(tab)
+    if (tab === 'datasets') void datasetPanel.value?.refresh()
+    else if (tab === 'env-presets') void envPresetPanel.value?.refresh()
+    else if (tab === 'members') void membersPanel.value?.refresh()
+    else if (tab === 'code') void codePanel.value?.refresh()
+  } else if (visitedPanels.value.has(tab) || (tab === 'code' && codeVisited.value)) {
+    dirtyPanels.add(tab)
+  }
+}
+useTrainingRealtimeStream<
+  'overview' | 'experiments' | 'jobs' | 'datasets' | 'env_presets' | 'code' | 'members' | 'settings' | 'deletion'
+>({
+  target: projectStreamTarget,
+  active: computed(() => Boolean(project.value) && !loadError.value && hasPermission('plugin.training-core.project.read')),
+  kinds: ['overview', 'experiments', 'jobs', 'datasets', 'env_presets', 'code', 'members', 'settings', 'deletion'],
+  onUpdate: (kind) => {
+    if (kind === 'code') {
+      void summary.loadCode()
+      refreshOrMarkPanel('code')
+      return
+    }
+    if (kind === 'members') {
+      void summary.loadMembers()
+      refreshOrMarkPanel('members')
+      return
+    }
+    if (kind === 'datasets') refreshOrMarkPanel('datasets')
+    if (kind === 'env_presets') refreshOrMarkPanel('env-presets')
+    void load(true, true)
+  },
+  onCatchup: () => {
+    void load(true, true)
+    refreshOrMarkPanel('code')
+    refreshOrMarkPanel('datasets')
+    refreshOrMarkPanel('env-presets')
+    refreshOrMarkPanel('members')
+  },
+})
 
 onMounted(() => {
   void load()
@@ -1121,6 +1232,15 @@ watch([project, canReadExperiments, canReadJobs, canReadDatasets, canReadEnvPres
   border-bottom: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.14));
   background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 20%, rgb(var(--v-theme-surface)));
 }
+
+.training-project-detail__catalog,
+.training-project-detail__catalog-data { min-inline-size: 0; }
+.training-project-detail__catalog-header {
+  padding: 0 0 12px;
+  border-bottom: 0;
+  background: transparent;
+}
+.training-project-detail__tab-actions { flex-wrap: wrap; }
 
 .training-project-detail__tab-title {
   display: flex;

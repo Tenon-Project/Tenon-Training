@@ -7,6 +7,7 @@ import { useWorkspaceApi, workspaceErrorMessage, workspaceErrorStatus, workspace
 import { useWorkspaceI18n } from './composables/useWorkspaceI18n.ts'
 import { workspaceEndpoints } from './composables/workspaceEndpoints.ts'
 import { useWorkspacePolling } from './composables/useWorkspacePolling.ts'
+import { renderEditorOpeningPage } from './composables/editorOpeningPage.ts'
 
 interface Workspace {
   id: string
@@ -20,7 +21,7 @@ interface Workspace {
   storage_status?: string | null
 }
 
-interface PrivateEditorResult { workspace: Workspace | null; start_failure?: unknown }
+interface PrivateEditorResult { workspace: Workspace | null; start_failure?: unknown; recovery_restart_required?: boolean; image_preparation?: { started_at: string; deadline_at: string } }
 
 const props = defineProps<{ projectId: string; repositoryId?: string; embedded?: boolean; navigationWindow?: Window | null }>()
 const emit = defineEmits<{ close: [] }>()
@@ -44,6 +45,7 @@ const quotaError = shallowRef<WorkspaceStorageQuotaError | null>(null)
 const quotaSettings = computed(() => phase.value === 'error' && !!quotaError.value && hasPermission('plugin.manage'))
 const openingStep = shallowRef<1 | 2 | 3 | 4>(1)
 const showPrivacyHint = shallowRef(false)
+const imagePreparing = shallowRef(false)
 let openingRun = 0
 let ticketIssuedForRun: number | null = null
 let navigationWindow: Window | null = null
@@ -65,8 +67,7 @@ function reserveNavigationWindow(): Window | null {
     tab = window.open('about:blank', '_blank')
     if (tab) {
       tab.opener = null
-      tab.document.title = t('training_workspace.editor.states.loading', '正在检查你的编辑环境…')
-      tab.document.body.textContent = t('training_workspace.editor.states.loading', '正在检查你的编辑环境…')
+      renderEditorOpeningPage(tab, t('training_workspace.editor.states.loading', '正在检查你的编辑环境…'), t('training_workspace.editor.progress.status', '正在恢复或初始化编辑环境…'), document.documentElement.lang)
     }
     return tab
   } catch {
@@ -93,7 +94,9 @@ function watchPlaceholder(): void {
 // 启动锁按 (run, workspace) 作用域：同一 run 内会话可能经历
 // failed→删除→重建，新会话必须能独立提交一次启动；仅当同一 run 针对
 // 同一会话重复进入 stopped 分支时去重，避免轮询期间重复提交
-let startRequestedFor: { run: number; workspaceId: string } | null = null
+let startRequestedFor: { run: number; workspaceId: string; version: number } | null = null
+let recoveryRestarted = false
+let recoveryVerificationStartedAt: number | null = null
 let failedRecoveries = 0
 let explicitlyRetryCapacity = false
 let ticketRetries = 0
@@ -102,12 +105,21 @@ let refreshRequestId = 0
 let operationController = new AbortController()
 let openingDeadline: ReturnType<typeof setTimeout> | undefined
 const OPEN_TIMEOUT_MS = 180_000
+const IMAGE_PREPARATION_TIMEOUT_MS = 720_000
+let openingStartedAt = 0
+let openingDeadlineAt = 0
 const activeWorkspace = computed(() => workspaces.value.find(item => item.state !== 'deleted') || null)
 const storageRecovery = computed(() => {
   const w = activeWorkspace.value
   return w?.storage_recovery_mode === true || (!!w && ['stopped', 'dormant', 'starting'].includes(w.state)
     && w.storage_status === 'over_limit' && typeof w.storage_logical_bytes === 'number'
     && typeof w.desired_disk_bytes === 'number' && w.storage_logical_bytes >= w.desired_disk_bytes)
+})
+const storageRecoveryVerification = computed(() => {
+  const w = activeWorkspace.value
+  return w?.storage_recovery_mode === true && w.storage_status !== 'over_limit'
+    && typeof w.storage_logical_bytes === 'number' && typeof w.desired_disk_bytes === 'number'
+    && w.storage_logical_bytes < w.desired_disk_bytes
 })
 const canWrite = computed(() => hasPermission('plugin.training-workspace.workspace.write'))
 let destroyed = false
@@ -171,6 +183,7 @@ async function refresh(): Promise<void> {
     }
     workspaces.value = result.workspace ? [result.workspace] : []
     const workspace = activeWorkspace.value
+    updateImagePreparation(result)
     const capacityFailure = workspace?.state === 'failed' ? workspaceRuntimeStartFailure(result.start_failure) : null
     if (capacityFailure && !explicitlyRetryCapacity) {
       stopForRuntimeFailure(capacityFailure)
@@ -187,6 +200,19 @@ async function refresh(): Promise<void> {
       errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
       clearDeadline()
       return
+    }
+    if (workspace?.state === 'stopped' && result.recovery_restart_required === true
+        && startRequestedFor?.run === openingRun && startRequestedFor.workspaceId === workspace.id
+        && workspace.version > startRequestedFor.version) {
+      if (recoveryRestarted) {
+        phase.value = 'error'; closePlaceholder(); clearDeadline()
+        errorMessage.value = t('training_workspace.editor.messages.recoveryRetryExhausted', '存储校验已完成，但编辑环境未能恢复，请重试。')
+        return
+      }
+      recoveryRestarted = true
+      startRequestedFor = null
+      recoveryVerificationStartedAt = null
+      lifecyclePolling.reset()
     }
     await continueOpening(openingRun, workspace)
   } catch (error: unknown) {
@@ -238,23 +264,45 @@ function resetOpening(explicitRetry = false, initial = false): void {
   refreshRequestController?.abort(); operationController.abort(); operationController = new AbortController()
   clearPoll(); clearDeadline()
   ticketIssuedForRun = null; startRequestedFor = null; failedRecoveries = 0; ticketRetries = 0; workspaces.value = []
+  recoveryRestarted = false; recoveryVerificationStartedAt = null
+  imagePreparing.value = false; openingStartedAt = Date.now(); openingDeadlineAt = 0
   explicitlyRetryCapacity = explicitRetry
   phase.value = 'loading'; errorMessage.value = ''; quotaError.value = null; openingStep.value = 1
   showPrivacyHint.value = false
   if (!canWrite.value) { phase.value = 'no-permission'; closePlaceholder(); return }
   if (!placeholderUsable()) { failNavigation(); return }
+  if (navigationWindow) renderEditorOpeningPage(navigationWindow, t('training_workspace.editor.states.loading', '正在检查你的编辑环境…'), t('training_workspace.editor.progress.status', '正在恢复或初始化编辑环境…'), document.documentElement.lang)
   watchPlaceholder()
   armDeadline()
   void refresh()
 }
 
-function armDeadline(): void {
+function armDeadline(until = openingStartedAt + OPEN_TIMEOUT_MS): void {
   clearDeadline()
+  openingDeadlineAt = until
   openingDeadline = setTimeout(() => {
     openingRun++; refreshRequestId++; refreshRequestController?.abort(); operationController.abort(); clearPoll()
     closePlaceholder()
-    phase.value = 'error'; errorMessage.value = t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
-  }, OPEN_TIMEOUT_MS)
+    phase.value = 'error'; errorMessage.value = imagePreparing.value
+      ? t('training_workspace.editor.messages.imagePreparationWaitExpired', '镜像准备仍未完成。请稍后重新打开编辑器或联系管理员。')
+      : t('training_workspace.editor.messages.unavailable', '编辑环境未能准备完成，请重试或联系管理员。')
+  }, Math.max(0, until - Date.now()))
+}
+
+function updateImagePreparation(result: PrivateEditorResult): void {
+  const marker = result.image_preparation
+  const started = typeof marker?.started_at === 'string' ? Date.parse(marker.started_at) : NaN
+  const deadline = typeof marker?.deadline_at === 'string' ? Date.parse(marker.deadline_at) : NaN
+  const now = Date.now()
+  const pending = result.workspace?.state === 'starting' && Number.isFinite(started) && Number.isFinite(deadline)
+    && deadline - started === IMAGE_PREPARATION_TIMEOUT_MS && started <= now + 30_000 && deadline > now
+  if (!pending) { imagePreparing.value = false; return }
+  if (!imagePreparing.value && navigationWindow && placeholderUsable()) {
+    renderEditorOpeningPage(navigationWindow, t('training_workspace.editor.progress.imagePreparationTitle', '正在准备运行镜像'), t('training_workspace.editor.progress.imagePreparationText', '首次拉取可能需要几分钟，镜像就绪后才会分配运行资源。'), document.documentElement.lang)
+  }
+  imagePreparing.value = true
+  const bounded = Math.min(deadline, openingStartedAt + IMAGE_PREPARATION_TIMEOUT_MS)
+  if (bounded > openingDeadlineAt) armDeadline(bounded)
 }
 
 function clearPoll(): void {
@@ -316,7 +364,9 @@ function formatGiB(bytes: number): string {
 }
 
 function storageQuotaMessage(quota: WorkspaceStorageQuotaError): string {
-  const heading = quota.scope === 'user'
+  const heading = quota.code === 'training_workspace.storage_quota_unconfigured'
+    ? t('training_workspace.editor.messages.storageQuotaUnconfigured', '存储额度尚未配置。')
+    : quota.scope === 'user'
     ? t('training_workspace.editor.messages.userStorageQuotaExceeded', '用户存储额度不足。')
     : quota.scope === 'project'
       ? t('training_workspace.editor.messages.projectStorageQuotaExceeded', '项目存储额度不足。')
@@ -437,6 +487,18 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     return
   }
   if (['running', 'idle'].includes(workspace.state)) {
+    // With usage below the new cap, give the server one bounded interval to
+    // complete its recovery measurement and system stop. Actual over-limit
+    // sessions must still open promptly for the user's file recovery.
+    if (workspace.storage_recovery_mode === true && storageRecoveryVerification.value) {
+      recoveryVerificationStartedAt ??= Date.now()
+      startRequestedFor ??= { run, workspaceId: workspace.id, version: workspace.version }
+      if (Date.now() - recoveryVerificationStartedAt < 45_000) {
+        phase.value = 'starting'; openingStep.value = 2; showPrivacyHint.value = false
+        schedulePoll()
+        return
+      }
+    }
     await issueIdeTicket(run, workspace)
     return
   }
@@ -449,7 +511,7 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     phase.value = 'starting'
     openingStep.value = 2
     showPrivacyHint.value = false
-    startRequestedFor = { run, workspaceId: workspace.id }
+    startRequestedFor = { run, workspaceId: workspace.id, version: workspace.version }
     try {
       const result = await apiCall<PrivateEditorResult>(
         client => client.post(workspaceEndpoints.privateEditor(props.projectId), editorRequest(), { signal: operationController.signal }),
@@ -494,7 +556,7 @@ async function continueOpening(run: number, workspace: Workspace | null): Promis
     return
   }
   phase.value = 'starting'
-  openingStep.value = 2
+  openingStep.value = imagePreparing.value ? 1 : 2
   showPrivacyHint.value = false
   schedulePoll()
 }
@@ -616,6 +678,8 @@ onUnmounted(() => {
       :step="openingStep"
       :show-privacy-hint="showPrivacyHint"
       :storage-recovery="storageRecovery"
+      :storage-recovery-verification="storageRecoveryVerification"
+      :image-preparing="imagePreparing"
       @update:model-value="value => { if (!value) cancelOpening() }"
       @cancel="cancelOpening"
     />

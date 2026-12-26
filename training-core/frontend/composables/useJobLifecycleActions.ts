@@ -10,6 +10,7 @@ export interface JobLifecycleSource {
   project_id: string
   experiment_id: string
   state?: string
+  execution_phase?: string
   archived_at?: string | null
   entrypoint?: string | null
   priority?: number | string | null
@@ -86,7 +87,7 @@ export function useJobLifecycleActions(options: {
   const cloneForm = ref<JobCloneForm>(emptyClone())
   const cloneErrors = ref<Partial<Record<keyof JobCloneForm | 'source', string>>>({})
   const busy = computed(() => cancelling.value || archiving.value || retrying.value || cloning.value)
-  const canStop = computed(() => options.canRead.value && options.canCancel.value && cancellable.has(options.job.value?.state || ''))
+  const canStop = computed(() => options.canRead.value && options.canCancel.value && options.job.value?.execution_phase !== 'finalizing' && cancellable.has(options.job.value?.state || ''))
   const canArchive = computed(() => options.canRead.value && options.canSubmit.value && terminal.has(options.job.value?.state || '') && !options.job.value?.archived_at)
   const canRetry = computed(() => options.canRead.value && options.canSubmit.value && retryable.has(options.job.value?.state || ''))
   let generation = 0, destroyed = false, retryKey = '', cloneCompleted = false

@@ -1239,6 +1239,7 @@ class SchedulerPluginApiV3:
             node_members=node_members,
             device_members=device_members,
             created_by_user_id=user_id,
+            expected_pool=(existing.pool.id, existing.pool.version) if existing is not None else None,
         )
         return self._pool_dto(snapshot)
 
@@ -1458,13 +1459,14 @@ class SchedulerPluginApiV3:
         _admin_actor(actor_context)
         slug_text = _strict_text(slug, field_name="slug", maximum=64)
         visible_nodes, visible_devices = self._visible_gpu_catalog()
-        self._assert_resource_pool_visible(
+        existing = self._assert_resource_pool_visible(
             slug_text,
             visible_node_ids={node.node_id for node in visible_nodes},
             visible_devices=visible_devices,
         )
         return self._repository.delete_resource_pool_by_slug(
             slug_text,
+            expected_pool=(existing.pool.id, existing.pool.version) if existing is not None else None,
         )
 
     def resource_pool_capacity(
@@ -1480,14 +1482,15 @@ class SchedulerPluginApiV3:
         visible_nodes, visible_devices = self._visible_gpu_catalog()
         visible_node_ids = {node.node_id for node in visible_nodes}
         if slug_text is not None:
-            self._assert_resource_pool_visible(
+            snapshot = self._assert_resource_pool_visible(
                 slug_text,
                 visible_node_ids=visible_node_ids,
                 visible_devices=visible_devices,
             )
+            visible = (snapshot,) if snapshot is not None else ()
         else:
-            visible_slugs = {
-                snapshot.pool.slug
+            visible = tuple(
+                snapshot
                 for snapshot in self._repository.list_resource_pool_management_snapshots(
                     include_disabled=False,
                 )
@@ -1496,10 +1499,11 @@ class SchedulerPluginApiV3:
                     visible_node_ids=visible_node_ids,
                     visible_devices=visible_devices,
                 )
-            }
+            )
         records = self._repository.list_resource_pool_capacities(
             slug=slug_text,
             include_disabled=False,
+            snapshots=visible,
         )
         items = [
             {
@@ -1511,7 +1515,6 @@ class SchedulerPluginApiV3:
                 "active_allocations": item.active_allocations,
             }
             for item in records
-            if slug_text is not None or item.slug in visible_slugs
         ]
         if slug_text is not None:
             return items[0] if items else None

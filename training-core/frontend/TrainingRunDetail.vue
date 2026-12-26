@@ -230,10 +230,18 @@
                       <div class="training-run-detail__resource-copy">
                         <div class="training-run-detail__resource-name">
                           <v-chip size="x-small" variant="tonal" class="mr-1">{{ datasetRoleLabel(d.role) }}</v-chip>
-                          {{ t('training_core.runDetail.datasetVersion', '数据集版本') }}
+                          <router-link
+                            v-if="d.dataset_id && canReadDataset"
+                            :to="{ path: `/plugins/training-core/datasets/${d.dataset_id}/resources`, query: { projectId: run.project_id, versionId: d.dataset_version_id } }"
+                            class="text-primary text-decoration-none"
+                            :title="d.dataset_name || d.dataset_version_id"
+                          >
+                            {{ d.dataset_name || t('training_core.runDetail.datasetVersion', '数据集版本') }}
+                          </router-link>
+                          <span v-else>{{ d.dataset_name || t('training_core.runDetail.datasetVersion', '数据集版本') }}</span>
                         </div>
                         <div class="training-run-detail__resource-meta">
-                          {{ d.slice_ref || t('training_core.runDetail.datasetVersionUnavailable', '未提供切片信息') }}
+                          {{ d.version || d.dataset_version_id }}<span v-if="d.slice_ref"> · {{ d.slice_ref }}</span>
                         </div>
                       </div>
                     </div>
@@ -296,9 +304,10 @@ interface RunArtifactRef {
   kind: string
   logical_path: string
   metadata?: Record<string, unknown>
-  artifact?: { name: string; object_key: string; size_bytes: number; sha256: string; content_type: string; artifact_type: string; created_at?: string | null }
+  source?: string
+  artifact?: { name: string; object_key?: string; size_bytes: number; sha256: string; content_type: string; artifact_type: string; created_at?: string | null }
 }
-interface RunInputDataset { dataset_version_id: string; role: string; schema_hash: string; slice_ref: string }
+interface RunInputDataset { dataset_version_id: string; role: string; schema_hash: string; slice_ref: string; dataset_id?: string; dataset_name?: string; version?: string; source?: string }
 interface RunAttempt { id: string; attempt_no: number; runner_kind: string; state: string; runner_exec_handle: string; started_at?: string | null; finished_at?: string | null; exit_code: number | null }
 interface RunDetail extends RunDisplayIdentity {
   id: string
@@ -339,6 +348,7 @@ const detailTitle = computed(() => (
 ))
 const linkedJobName = computed(() => run.value.job_name || run.value.job?.name || t('training_core.runDetail.openLinkedJob', '打开关联训练任务'))
 const canReadJob = computed(() => hasPermission('plugin.training-core.job.read'))
+const canReadDataset = computed(() => hasPermission('plugin.training-core.dataset.read'))
 const canReadTensorBoard = computed(() => hasPermission('plugin.training-core.tensorboard.read'))
 const canManageTensorBoard = computed(() => hasPermission('plugin.training-core.tensorboard.admin'))
 
@@ -458,6 +468,7 @@ function runnerKindLabel(kind: string | null | undefined): string {
 
 function datasetRoleLabel(role: string | null | undefined): string {
   const labels: Record<string, string> = {
+    input: '任务输入',
     train: '训练',
     validation: '验证',
     val: '验证',

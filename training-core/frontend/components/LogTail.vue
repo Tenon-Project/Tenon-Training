@@ -5,9 +5,82 @@
         <v-icon class="me-2 training-log-tail__toolbar-icon" size="18">mdi-console-line</v-icon>
         <span class="training-log-tail__title">{{ t('training_core.log.previewTitle', '日志（最新 {count} 行）', { count: 100 }) }}</span>
       </template>
+      <div v-else class="training-log-tail__filters">
+        <v-text-field
+          v-model="searchQuery"
+          class="training-log-tail__search"
+          data-test="log-search"
+          density="compact"
+          variant="outlined"
+          hide-details
+          clearable
+          prepend-inner-icon="mdi-magnify"
+          :placeholder="t('training_core.log.searchPlaceholder', '筛选日志...')"
+          :aria-label="t('training_core.log.searchPlaceholder', '筛选日志...')"
+        />
+        <div
+          v-if="visibleRecords.length > 0"
+          class="training-log-tail__stream-pills"
+          role="group"
+          :aria-label="t('training_core.log.streamFilter', '日志流筛选')"
+        >
+          <button
+            type="button"
+            class="training-log-tail__pill"
+            :class="{ 'training-log-tail__pill--active': streamFilter === 'all' }"
+            :aria-pressed="streamFilter === 'all'"
+            data-test="log-filter-all"
+            @click="streamFilter = 'all'"
+          >
+            {{ t('training_core.log.filterAll', '全部') }}
+            <span class="training-log-tail__pill-count">{{ visibleRecords.length }}</span>
+          </button>
+          <button
+            v-if="stderrCount > 0 || streamFilter === 'stderr'"
+            type="button"
+            class="training-log-tail__pill training-log-tail__pill--error"
+            :class="{ 'training-log-tail__pill--active': streamFilter === 'stderr' }"
+            :aria-pressed="streamFilter === 'stderr'"
+            data-test="log-filter-stderr"
+            @click="streamFilter = 'stderr'"
+          >
+            stderr
+            <span class="training-log-tail__pill-count">{{ stderrCount }}</span>
+          </button>
+          <button
+            v-if="prepCount > 0 || streamFilter === 'prep'"
+            type="button"
+            class="training-log-tail__pill"
+            :class="{ 'training-log-tail__pill--active': streamFilter === 'prep' }"
+            :aria-pressed="streamFilter === 'prep'"
+            data-test="log-filter-prep"
+            @click="streamFilter = 'prep'"
+          >
+            {{ t('training_core.log.filterPrep', '准备阶段') }}
+            <span class="training-log-tail__pill-count">{{ prepCount }}</span>
+          </button>
+        </div>
+        <span
+          v-if="hasActiveFilter && visibleRecords.length > 0"
+          class="training-log-tail__match-count"
+          role="status"
+          aria-live="polite"
+          data-test="log-match-count"
+        >
+          {{ t('training_core.log.matchedCount', '{shown} / {total} 行', { shown: displayedRecords.length, total: visibleRecords.length }) }}
+        </span>
+      </div>
       <v-spacer />
       <div class="training-log-tail__actions">
         <v-chip v-if="finished" size="small" variant="tonal" color="grey">{{ t('training_core.log.ended', '已结束') }}</v-chip>
+        <span
+          v-else-if="status === 'open' && !accessError"
+          class="training-log-tail__live-badge"
+          data-test="log-sse-live"
+        >
+          <span class="training-log-tail__live-dot" aria-hidden="true" />
+          {{ t('training_core.jobDetail.resourceCharts.live', '实时') }}
+        </span>
         <v-chip v-else-if="streamFailed && !accessError" size="small" variant="tonal" :color="status === 'reconnecting' ? 'warning' : 'error'">
           {{ status === 'reconnecting' ? t('training_core.log.reconnecting') : t('training_core.log.disconnected') }}
         </v-chip>
@@ -20,7 +93,32 @@
           </v-btn>
         </template>
         <template v-else>
-          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :disabled="exportLines.length === 0" @click="exportLogs">
+          <v-btn
+            class="training-log-tail__btn"
+            :color="wrapLines ? 'primary' : 'default'"
+            rounded="lg"
+            :icon="wrapLines ? 'mdi-wrap' : 'mdi-wrap-disabled'"
+            size="small"
+            variant="text"
+            :title="wrapLines ? t('training_core.log.disableWrap', '关闭自动换行') : t('training_core.log.enableWrap', '开启自动换行')"
+            :aria-label="wrapLines ? t('training_core.log.disableWrap', '关闭自动换行') : t('training_core.log.enableWrap', '开启自动换行')"
+            data-test="log-wrap-toggle"
+            @click="wrapLines = !wrapLines"
+          />
+          <v-btn
+            class="training-log-tail__btn"
+            color="default"
+            rounded="lg"
+            :icon="copyState === 'copied' ? 'mdi-check' : 'mdi-content-copy'"
+            size="small"
+            variant="text"
+            :disabled="displayedLines.length === 0"
+            :title="copyState === 'copied' ? t('training_core.log.copied', '已复制') : t('training_core.log.copy', '复制')"
+            :aria-label="copyState === 'copied' ? t('training_core.log.copied', '已复制') : t('training_core.log.copy', '复制')"
+            data-test="log-copy-btn"
+            @click="copyLogs"
+          />
+          <v-btn class="training-log-tail__btn" color="default" rounded="lg" size="small" variant="text" prepend-icon="mdi-download" :loading="exporting" :disabled="exporting || Boolean(accessError) || (exportLines.length === 0 && !hasOlder)" @click="exportLogs">
             {{ t('training_core.log.export', '导出日志') }}
           </v-btn>
           <v-btn
@@ -31,7 +129,7 @@
             size="small"
             variant="text"
             :title="paused ? t('training_core.log.resume', '继续') : t('training_core.log.pause', '暂停')"
-            :aria-label="paused ? t('training_core.log.resume') : t('training_core.log.pause')"
+            :aria-label="paused ? t('training_core.log.resume', '继续') : t('training_core.log.pause', '暂停')"
             @click="togglePause"
           />
           <v-btn class="training-log-tail__btn" color="error" rounded="lg" icon="mdi-delete-sweep-outline" size="small" variant="text" :disabled="visibleLines.length === 0" :title="t('training_core.log.clear')" :aria-label="t('training_core.log.clear')" @click="clearLogs" />
@@ -44,10 +142,56 @@
       <template v-if="!accessError" #append><v-btn color="default" rounded="lg" size="small" variant="text" :loading="retrying" :disabled="retrying" @click="retry">{{ t('training_core.common.actions.retry') }}</v-btn></template>
     </v-alert>
     <v-alert v-if="copyState === 'failed'" type="warning" variant="tonal" density="compact" class="ma-2">{{ t('training_core.log.errors.copyFailed') }}</v-alert>
-    <div v-if="hasOlder && !compact && !paused && !scrollable" class="d-flex justify-center">
-      <v-btn variant="text" size="small" :loading="olderLoading" :disabled="olderLoading" @click="requestOlder">{{ t('training_core.log.loadOlder', '加载更早日志') }}</v-btn>
+    <v-alert v-if="exportWarning" type="warning" variant="tonal" density="compact" class="ma-2">{{ exportWarning }}</v-alert>
+    <div v-if="visibleLines.length" class="training-log-tail__viewport">
+      <div v-if="hasOlder && !compact" class="training-log-tail__older-bar">
+        <v-btn
+          variant="text"
+          size="x-small"
+          prepend-icon="mdi-chevron-up"
+          class="training-log-tail__older-btn"
+          :loading="olderLoading"
+          :disabled="olderLoading || paused"
+          @click="requestOlder"
+        >
+          {{ t('training_core.log.loadOlder', '加载更早日志') }}
+        </v-btn>
+      </div>
+      <div v-if="displayedRecords.length === 0" class="training-log-tail__filter-empty" data-test="log-filter-empty">
+        <span>{{ t('training_core.log.noMatch', '没有匹配当前筛选条件的日志') }}</span>
+        <v-btn variant="text" size="small" color="primary" @click="resetFilters">
+          {{ t('training_core.log.resetFilter', '重置筛选') }}
+        </v-btn>
+      </div>
+      <pre
+        v-else
+        ref="logBox"
+        class="training-log-tail__content"
+        :class="{
+          'training-log-tail__content--paused': paused,
+          'training-log-tail__content--nowrap': !wrapLines && !compact,
+        }"
+        tabindex="0"
+        @scroll.passive="onLogScroll"
+        @wheel.passive="onLogWheel"
+        @touchstart.passive="onLogTouchStart"
+        @touchmove.passive="onLogTouchMove"
+        @keydown="onLogKeydown"
+      ><template v-for="(record, index) in displayedRecords" :key="record.key ?? index"><template v-if="index > 0">{{ '\n' }}</template><span class="training-log-tail__line" :class="{ 'training-log-tail__line--stderr': record.stream === 'stderr', 'training-log-tail__line--prep': record.preparation }" :data-log-line-key="record.key"><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></span></template></pre>
+      <v-btn
+        v-if="!compact && !following && !paused && scrollable && displayedRecords.length > 0"
+        class="training-log-tail__jump-bottom"
+        size="small"
+        variant="elevated"
+        color="primary"
+        rounded="pill"
+        prepend-icon="mdi-arrow-down"
+        data-test="log-jump-bottom"
+        @click="jumpToLatest"
+      >
+        {{ t('training_core.log.jumpBottom', '回到底部') }}
+      </v-btn>
     </div>
-    <pre v-if="visibleLines.length" ref="logBox" class="training-log-tail__content" :class="{ 'training-log-tail__content--paused': paused }" tabindex="0" @scroll.passive="onLogScroll" @wheel.passive="onLogWheel" @touchstart.passive="onLogTouchStart" @touchmove.passive="onLogTouchMove" @keydown="onLogKeydown"><template v-for="(record, index) in visibleRecords" :key="record.key ?? index"><template v-if="index > 0">{{ '\n' }}</template><span :data-log-line-key="record.key"><template v-if="record.spans"><template v-for="(span, spanIndex) in record.spans" :key="spanIndex"><span v-if="span.style" :style="span.style">{{ span.text }}</span><template v-else>{{ span.text }}</template></template></template><template v-else>{{ record.text }}</template></span></template></pre>
     <div v-if="visibleLines.length === 0 && !accessError && !historyFailed && !streamFailed && (cleared || (!loading && status !== 'connecting')) && (!finished || currentRecords.length === 0)" class="training-log-tail__empty" role="status">
       <v-icon icon="mdi-console-line" size="28" />
       <span>
@@ -58,26 +202,43 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, toRef, nextTick, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, toRef, nextTick, onBeforeUnmount, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import { useJobLogs } from '../composables/useJobLogs.ts'
 import { type JobLogLine } from '../composables/jobLogBuffer.ts'
 import { formatPreparationLog } from '../composables/preparationLogLocale.ts'
+import { trainingEndpoints } from '../composables/trainingEndpoints.ts'
+import { type TrainingHttpClient } from '../composables/useTrainingApi.ts'
 
 const props = withDefaults(defineProps<{ jobId: string; compact?: boolean; finished?: boolean }>(), { compact: false, finished: false })
 const { t } = useTrainingI18n()
+const httpClient = inject<TrainingHttpClient | null>('httpClient', null)
 const route = useRoute(), router = useRouter()
-const { records, loading, historyFailed, status, accessError, hasOlder, olderLoading, olderFailed, cleared, retry, clear, loadOlder } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
+const { records, loading, historyFailed, status, accessError, hasOlder, olderLoading, olderFailed, cleared, retry, clear, loadOlder, rejectAccess } = useJobLogs(toRef(props, 'jobId'), toRef(props, 'finished'))
 const following = ref(true)
 const scrollable = ref(false)
 let scrollEpoch = 0
+let lastScrollTop = 0
 let touchStartY: number | null = null
 const paused = ref(false), frozenLines = ref<JobLogLine[]>([])
 const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
+const exporting = ref(false)
+const exportWarning = ref('')
+const searchQuery = ref('')
+const streamFilter = ref<'all' | 'stderr' | 'prep'>('all')
+const wrapLines = ref(true)
 const logBox = ref<HTMLPreElement | null>(null)
 let copyGeneration = 0
+let exportGeneration = 0
+let exportController: AbortController | null = null
 let logResizeObserver: ResizeObserver | null = null
+function cancelActiveExport(): void {
+  exportGeneration++
+  exportController?.abort()
+  exportController = null
+  exporting.value = false
+}
 const currentRecords = computed(() => accessError.value ? [] : paused.value ? frozenLines.value : records.value)
 const visibleRecords = computed<JobLogLine[]>(() => {
   const visible = currentRecords.value.flatMap(record => {
@@ -87,17 +248,37 @@ const visibleRecords = computed<JobLogLine[]>(() => {
   })
   return props.compact ? visible.slice(-100) : visible
 })
+const stderrCount = computed(() => visibleRecords.value.filter(r => r.stream === 'stderr').length)
+const prepCount = computed(() => visibleRecords.value.filter(r => r.preparation).length)
+const hasActiveFilter = computed(() => !props.compact && (Boolean((searchQuery.value || '').trim()) || streamFilter.value !== 'all'))
+const displayedRecords = computed<JobLogLine[]>(() => {
+  if (props.compact) return visibleRecords.value
+  const keyword = (searchQuery.value || '').trim().toLowerCase()
+  const filter = streamFilter.value
+  if (!keyword && filter === 'all') return visibleRecords.value
+  return visibleRecords.value.filter(record => {
+    if (filter === 'stderr' && record.stream !== 'stderr') return false
+    if (filter === 'prep' && !record.preparation) return false
+    if (keyword && !record.text.toLowerCase().includes(keyword)) return false
+    return true
+  })
+})
 const exportLines = computed(() => currentRecords.value.map(record =>
   record.preparation ? formatPreparationLog(record.text, t) : record.text))
 const visibleLines = computed(() => visibleRecords.value.map(record => record.text))
+const displayedLines = computed(() => displayedRecords.value.map(record => record.text))
 const retrying = computed(() => loading.value || status.value === 'connecting')
 const streamFailed = computed(() => status.value === 'failed' || status.value === 'reconnecting')
 const errorText = computed(() => accessError.value
   ? t(accessError.value === 'denied' ? 'training_core.jobDetail.accessDenied' : 'training_core.jobDetail.notFound')
   : historyFailed.value ? t('training_core.log.errors.historyFailed') : t('training_core.log.errors.ticketFailed'))
+function resetFilters(): void {
+  searchQuery.value = ''
+  streamFilter.value = 'all'
+}
 watch(paused, value => { if (value) frozenLines.value = [...records.value] })
-watch(() => props.jobId, () => { paused.value = false; following.value = true; frozenLines.value = []; copyState.value = 'idle' }, { flush: 'sync' })
-watch(accessError, value => { if (value) { paused.value = false; following.value = true; frozenLines.value = []; copyState.value = 'idle' } }, { flush: 'sync' })
+watch(() => props.jobId, () => { cancelActiveExport(); paused.value = false; following.value = true; lastScrollTop = 0; touchStartY = null; frozenLines.value = []; copyState.value = 'idle'; exportWarning.value = ''; resetFilters() }, { flush: 'sync' })
+watch(accessError, value => { if (value) { cancelActiveExport(); paused.value = false; following.value = true; lastScrollTop = 0; touchStartY = null; frozenLines.value = []; copyState.value = 'idle'; exportWarning.value = ''; resetFilters() } }, { flush: 'sync' })
 function updateScrollable(): void {
   const box = logBox.value
   scrollable.value = Boolean(box && box.scrollHeight > box.clientHeight + 2)
@@ -112,11 +293,13 @@ function onLogScroll(): void {
   if (!box || paused.value) return
   scrollEpoch++
   updateScrollable()
+  const scrollingUp = box.scrollTop < lastScrollTop
+  lastScrollTop = box.scrollTop
   following.value = box.scrollHeight - box.scrollTop - box.clientHeight <= 24
-  if (scrollable.value && box.scrollTop <= 32 && !following.value && !olderFailed.value) requestOlder()
+  if (scrollingUp && box.scrollTop <= 120 && !olderFailed.value) requestOlder()
 }
 function requestAtTop(): void {
-  if (logBox.value && logBox.value.scrollTop <= 32 && !olderFailed.value) requestOlder()
+  if (logBox.value && logBox.value.scrollTop <= 120 && !olderFailed.value) requestOlder()
 }
 function onLogWheel(event: WheelEvent): void { if (event.deltaY < 0) requestAtTop() }
 function onLogTouchStart(event: TouchEvent): void { touchStartY = event.touches.length === 1 ? event.touches[0]!.clientY : null }
@@ -133,64 +316,171 @@ function togglePause(): void {
   paused.value = !paused.value
   if (!paused.value) { following.value = true; void nextTick(scrollToLatest) }
 }
-function scrollToLatest(): void { if (!paused.value && following.value && logBox.value) logBox.value.scrollTop = logBox.value.scrollHeight }
-watch(visibleRecords, () => {
+function jumpToLatest(): void {
+  following.value = true
+  scrollToLatest()
+}
+function scrollToLatest(): void {
+  if (!paused.value && following.value && logBox.value) {
+    logBox.value.scrollTop = logBox.value.scrollHeight
+    lastScrollTop = logBox.value.scrollTop
+  }
+}
+function findLineElement(box: HTMLElement, key: string): HTMLElement | null {
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(key)
+    : key.replace(/["\\]/g, '\\$&')
+  return box.querySelector<HTMLElement>(`[data-log-line-key="${escaped}"]`)
+}
+watch(displayedRecords, (nextRecords, prevRecords) => {
   const box = logBox.value
   const epoch = scrollEpoch
+  const prevScrollHeight = box?.scrollHeight ?? 0
+  const prevFirstKey = prevRecords?.[0]?.key
+  const nextFirstKey = nextRecords[0]?.key
+  const prepended = prevFirstKey !== undefined && nextFirstKey !== undefined && nextFirstKey !== prevFirstKey && nextRecords.some(r => r.key === prevFirstKey)
   const top = box?.getBoundingClientRect().top ?? 0
-  const anchor = box && !following.value && !paused.value
-    ? [...box.querySelectorAll<HTMLElement>('[data-log-line-key]')].find(line => line.getBoundingClientRect().bottom > top)
-    : undefined
-  const key = anchor?.dataset.logLineKey
-  const offset = anchor ? anchor.getBoundingClientRect().top - top : 0
+  let key: string | undefined
+  let offset = 0
+  if (box && !following.value && !paused.value) {
+    const nodes = box.querySelectorAll<HTMLElement>('[data-log-line-key]')
+    let low = 0
+    let high = nodes.length - 1
+    let found: HTMLElement | undefined
+    while (low <= high) {
+      const mid = (low + high) >>> 1
+      const el = nodes[mid]!
+      if (el.getBoundingClientRect().bottom > top) {
+        found = el
+        high = mid - 1
+      } else {
+        low = mid + 1
+      }
+    }
+    if (found) {
+      key = found.dataset.logLineKey
+      offset = found.getBoundingClientRect().top - top
+    }
+  }
   void nextTick(() => {
     updateScrollable()
     if (paused.value) return
     if (following.value) { scrollToLatest(); return }
-    if (!box || box !== logBox.value || epoch !== scrollEpoch || !key) return
-    const match = [...box.querySelectorAll<HTMLElement>('[data-log-line-key]')].find(line => line.dataset.logLineKey === key)
-    if (match) box.scrollTop += match.getBoundingClientRect().top - box.getBoundingClientRect().top - offset
+    if (!box || box !== logBox.value) return
+    if (epoch === scrollEpoch && key) {
+      const match = findLineElement(box, key)
+      if (match) {
+        box.scrollTop += match.getBoundingClientRect().top - box.getBoundingClientRect().top - offset
+        lastScrollTop = box.scrollTop
+        return
+      }
+    }
+    if (prepended) {
+      const delta = box.scrollHeight - prevScrollHeight
+      if (delta > 0) {
+        box.scrollTop += delta
+        lastScrollTop = box.scrollTop
+      }
+    }
   })
 })
 watch(logBox, box => {
   logResizeObserver?.disconnect()
   logResizeObserver = null
+  lastScrollTop = box?.scrollTop ?? 0
   updateScrollable()
   if (!box || typeof ResizeObserver === 'undefined') return
   logResizeObserver = new ResizeObserver(() => { if (logBox.value === box) { updateScrollable(); scrollToLatest() } })
   logResizeObserver.observe(box)
 }, { flush: 'post' })
-onBeforeUnmount(() => { copyGeneration++; logResizeObserver?.disconnect() })
-function clearLogs(): void { following.value = true; clear(); frozenLines.value = []; copyState.value = 'idle' }
+onBeforeUnmount(() => { copyGeneration++; cancelActiveExport(); logResizeObserver?.disconnect() })
+function clearLogs(): void { following.value = true; lastScrollTop = 0; touchStartY = null; clear(); frozenLines.value = []; copyState.value = 'idle'; resetFilters() }
 async function copyLogs(): Promise<void> {
-  if (!visibleLines.value.length) return
+  const source = props.compact ? visibleLines.value : displayedLines.value
+  if (!source.length) return
   const serial = copyGeneration
   try {
-    await navigator.clipboard.writeText(visibleLines.value.join('\n'))
+    await navigator.clipboard.writeText(source.join('\n'))
     if (serial === copyGeneration) copyState.value = 'copied'
   } catch { if (serial === copyGeneration) copyState.value = 'failed' }
 }
-watch(visibleLines, () => { copyGeneration++; copyState.value = 'idle' }, { flush: 'sync' })
+watch(displayedLines, () => { copyGeneration++; copyState.value = 'idle' }, { flush: 'sync' })
 function openFullLogs(): void { void router.push({ path: route.path, query: { ...route.query, tab: 'logs' }, hash: route.hash }) }
-function exportLogs(): void {
-  if (!exportLines.value.length) return
-  const blob = new Blob([`${exportLines.value.join('\n')}\n`], { type: 'text/plain;charset=utf-8' })
+function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob), link = document.createElement('a')
   link.href = url
-  link.download = `training-job-${props.jobId.replace(/[^A-Za-z0-9._-]+/g, '-') || 'logs'}.log`
+  link.download = filename
   document.body.appendChild(link)
   link.click()
   link.remove()
   URL.revokeObjectURL(url)
 }
+async function exportLogs(): Promise<void> {
+  if (exporting.value || accessError.value || (exportLines.value.length === 0 && !hasOlder.value)) return
+  const targetJobId = props.jobId
+  const filename = `job-${targetJobId.replace(/[^A-Za-z0-9._-]+/g, '-') || 'logs'}-logs.txt`
+  exportWarning.value = ''
+  if (!httpClient || !targetJobId) {
+    exportWarning.value = t('training_core.log.errors.exportFailed', '全量日志导出失败，请重试。')
+    return
+  }
+  const gen = ++exportGeneration
+  const controller = new AbortController()
+  exportController = controller
+  exporting.value = true
+  const current = () => gen === exportGeneration && props.jobId === targetJobId && !controller.signal.aborted && !accessError.value
+  try {
+    const response = await httpClient.get<unknown>(
+      trainingEndpoints.jobs.exportLogs(targetJobId, 'all'),
+      { responseType: 'blob', timeout: 120000, suppressErrorToast: true, signal: controller.signal },
+    )
+    if (!current()) return
+    if (!(response instanceof Blob) || !response.type.toLowerCase().startsWith('text/plain')) {
+      throw new Error('Invalid log export response')
+    }
+    triggerBlobDownload(response, filename)
+  } catch (error: unknown) {
+    if (!current()) return
+    if (!rejectAccess(error)) {
+      exportWarning.value = t('training_core.log.errors.exportFailed', '全量日志导出失败，请重试。')
+    }
+  } finally {
+    if (gen === exportGeneration) {
+      if (exportController === controller) exportController = null
+      exporting.value = false
+    }
+  }
+}
 </script>
 
 <style scoped>
+.training-log-tail {
+  display: grid;
+  gap: 0;
+  min-width: 0;
+  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
+  border-radius: var(--sm-radius, 8px);
+  overflow: hidden;
+  background: rgb(var(--v-theme-surface));
+  --training-log-background: #0f172a;
+  --training-log-header-bg: #162235;
+  --training-log-foreground: #e7edf5;
+  --training-log-gutter: rgba(148, 163, 184, 0.45);
+}
+
+.v-theme--dark .training-log-tail {
+  --training-log-background: #0d131f;
+  --training-log-header-bg: #151e2f;
+  --training-log-foreground: rgb(var(--v-theme-on-surface));
+}
+
 .training-log-tail__toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  min-height: 52px;
-  padding: 6px 12px 6px 16px;
+  gap: 8px 12px;
+  min-height: 50px;
+  padding: 8px 12px 8px 14px;
   background: color-mix(in srgb, rgb(var(--v-theme-surface-variant)) 26%, rgb(var(--v-theme-surface)));
   border-bottom: 1px solid rgba(var(--v-border-color), 0.12);
 }
@@ -205,10 +495,98 @@ function exportLogs(): void {
   color: rgb(var(--v-theme-on-surface));
 }
 
+.training-log-tail__filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  flex: 1 1 260px;
+}
+
+.training-log-tail__search {
+  flex: 0 1 220px;
+  min-inline-size: 150px;
+  max-inline-size: 240px;
+}
+
+.training-log-tail__stream-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.training-log-tail__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid rgba(var(--v-border-color), 0.18);
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(var(--v-theme-on-surface), 0.76);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.training-log-tail__pill:hover {
+  background: rgba(var(--v-theme-on-surface), 0.05);
+}
+
+.training-log-tail__pill:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+
+.training-log-tail__pill--active {
+  border-color: rgba(var(--v-theme-primary), 0.48);
+  background: rgba(var(--v-theme-primary), 0.1);
+  color: rgb(var(--v-theme-primary));
+  font-weight: 600;
+}
+
+.training-log-tail__pill--error.training-log-tail__pill--active {
+  border-color: rgba(var(--v-theme-error), 0.48);
+  background: rgba(var(--v-theme-error), 0.12);
+  color: rgb(var(--v-theme-error));
+}
+
+.training-log-tail__pill-count {
+  font-size: 0.6875rem;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.training-log-tail__match-count {
+  font-size: 0.75rem;
+  color: rgba(var(--v-theme-on-surface), 0.6);
+  font-variant-numeric: tabular-nums;
+}
+
 .training-log-tail__actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+}
+
+.training-log-tail__live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-success), 0.12);
+  color: rgb(var(--v-theme-success));
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.training-log-tail__live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .training-log-tail__btn {
@@ -217,7 +595,7 @@ function exportLogs(): void {
   font-weight: 500;
 }
 
-.training-log-tail__btn:not(.text-error) {
+.training-log-tail__btn:not(.text-error):not(.text-primary) {
   color: rgba(var(--v-theme-on-surface), 0.78) !important;
 }
 
@@ -226,58 +604,122 @@ function exportLogs(): void {
   background: rgba(var(--v-theme-on-surface), 0.08);
 }
 
-.training-log-tail:not(.training-log-tail--compact) .training-log-tail__toolbar {
-  min-height: 40px;
-  padding: 4px 12px;
-  font-size: 14px;
-  line-height: 24px;
+.training-log-tail__viewport {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  background: var(--training-log-background);
 }
 
-.training-log-tail {
-  display: grid;
-  gap: 0;
-  min-width: 0;
-  border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
-  border-radius: var(--sm-radius, 8px);
-  overflow: hidden;
-  background: rgb(var(--v-theme-surface));
-  --training-log-background: #111b2a;
-  --training-log-foreground: #e7edf5;
+.training-log-tail__older-bar {
+  display: flex;
+  justify-content: center;
+  padding: 5px 12px;
+  background: var(--training-log-header-bg);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.training-log-tail__older-btn {
+  color: #93c5fd !important;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
 }
 
 .training-log-tail__content {
   background: var(--training-log-background);
   color: var(--training-log-foreground);
   font-family: 'JetBrains Mono', 'Menlo', 'Consolas', monospace;
-  font-size: 12px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.55;
-  padding: 12px 14px;
+  line-height: 1.6;
+  padding: 10px 0;
   margin: 0;
-  max-height: min(55dvh, 26rem);
+  min-height: 360px;
+  max-height: min(68dvh, 46rem);
   overflow: auto;
   overflow-anchor: none;
+  scroll-padding-top: 12px;
   scrollbar-width: thin;
   white-space: pre-wrap;
-  word-break: break-all;
+  word-break: break-word;
+  counter-reset: log-line;
 }
 
-.v-theme--dark .training-log-tail {
-  --training-log-background: rgb(var(--v-theme-surface));
-  --training-log-foreground: rgb(var(--v-theme-on-surface));
+.training-log-tail__content--nowrap {
+  white-space: pre;
+  word-break: normal;
 }
 
 .training-log-tail__content--paused {
-  color: color-mix(in srgb, var(--training-log-foreground) 60%, transparent);
+  color: color-mix(in srgb, var(--training-log-foreground) 64%, transparent);
+}
+
+.training-log-tail__line {
+  display: inline;
+  counter-increment: log-line;
+}
+
+.training-log-tail:not(.training-log-tail--compact) .training-log-tail__content {
+  padding: 10px 14px 10px 5.4em;
+}
+
+.training-log-tail:not(.training-log-tail--compact) .training-log-tail__line::before {
+  content: counter(log-line);
+  display: inline-block;
+  box-sizing: border-box;
+  inline-size: 4.5em;
+  margin-inline-start: -5.4em;
+  margin-inline-end: 0.9em;
+  padding-inline: 6px 8px;
+  text-align: right;
+  color: var(--training-log-gutter);
+  border-inline-end: 1px solid rgba(148, 163, 184, 0.12);
+  user-select: none;
+}
+
+.training-log-tail--compact .training-log-tail__content {
+  min-height: 0;
+  max-height: min(40dvh, 15rem);
+  padding: 10px 14px;
+}
+
+.training-log-tail__line--stderr {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.training-log-tail__line--prep {
+  color: #93c5fd;
+}
+
+.training-log-tail__jump-bottom {
+  position: absolute;
+  inset-block-end: 14px;
+  inset-inline-end: 18px;
+  z-index: 2;
+  text-transform: none;
+  letter-spacing: 0;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.training-log-tail__filter-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 220px;
+  padding: 24px;
+  background: var(--training-log-background);
+  color: rgba(231, 237, 245, 0.72);
+  font-size: 13px;
 }
 
 .training-log-tail--compact .training-log-tail__toolbar {
   min-height: 48px;
   padding: 4px 12px 4px 16px;
-}
-
-.training-log-tail--compact .training-log-tail__content {
-  max-height: min(40dvh, 15rem);
 }
 
 .training-log-tail--compact .training-log-tail__empty {

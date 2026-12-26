@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import uuid
 from decimal import Decimal
+from datetime import timedelta
 
 import pytest
 from django.test import Client
@@ -137,7 +138,7 @@ def test_project_list_summaries_superuser_role():
     row = summaries[str(project.id)]
     assert row['current_user_role'] == 'superuser'
     assert row['can_manage_project'] is True
-    assert row['project_status'] == 'available'
+    assert row['project_status'] == 'idle'
 
 
 @pytest.mark.django_db(transaction=True)
@@ -161,10 +162,10 @@ def test_project_list_summaries_uses_constant_batch_queries():
         summaries = po.project_list_summaries(F.actor(531), rows)
 
     assert set(summaries) == {str(project.id) for project in projects}
-    # 成员/实验/活动/排队/完成/异常/全部任务各一条；SDK 的一页成员角色
+    # 成员/实验/活动/排队/完成/异常/全部任务及两条最新终态时间；SDK 的一页成员角色
     # 读取会执行 count + select 两条；后台删除状态和原发起人最近失败状态
     # 均按页批量读取，共多两组 count + select，不随项目数增长。
-    assert len(captured) == 13
+    assert len(captured) == 15
     with CaptureQueriesContext(connection) as one_project:
         po.project_list_summaries(F.actor(531), rows[:1])
     assert len(one_project) == len(captured)
@@ -228,7 +229,7 @@ def test_project_status_not_error_when_some_jobs_succeeded():
 
     assert row['job_status_counts']['error'] == 1
     assert row['job_status_counts']['completed'] == 1
-    assert row['project_status'] == 'completed', (
+    assert row['project_status'] == 'idle', (
         '有成功任务的项目不应因历史失败任务被判为异常'
     )
 
@@ -270,3 +271,52 @@ def test_preempted_jobs_do_not_mark_project_as_error():
         '被抢占的任务不应计入 error 桶'
     )
     assert row['project_status'] != 'error'
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(('states', 'expected'), [
+    ((), 'idle'),
+    (('completed',), 'idle'),
+    (('failed', 'completed'), 'idle'),
+    (('completed', 'failed'), 'error'),
+    (('failed', 'cancelled'), 'idle'),
+    (('failed', 'preempted'), 'idle'),
+    (('failed', 'queued'), 'running'),
+    (('failed', 'allocating'), 'running'),
+    (('failed', 'dispatching'), 'running'),
+    (('failed', 'pending_approval'), 'running'),
+    (('failed', 'pending_approval_unavailable'), 'running'),
+    (('failed', 'blocked_no_runner'), 'running'),
+    (('running', 'failed'), 'running'),
+])
+def test_activity_status_uses_latest_job_and_active_priority(states, expected):
+    F.make_user_pool(user_id=523, total=None)
+    project = F.make_project(owner_user_id=523, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=523)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=523)
+    timestamp = dj_timezone.now() - timedelta(days=1)
+    for index, state in enumerate(states):
+        job = _make_job(project=project, exp=exp, env=env, user_id=523, state=state)
+        F.get_model('TrainingJob').objects.filter(id=job.id).update(submitted_at=timestamp + timedelta(seconds=index))
+    po = _po()
+    rows, _ = po.list_projects_page(F.actor(523), page=1, page_size=50)
+    summary = po.project_list_summaries(F.actor(523), rows)[str(project.id)]
+    assert summary['project_status'] == expected
+    assert summary['total_job_count'] == len(states)
+    no_activity = po.project_list_summaries(F.actor(523), rows, include_activity_status=False)[str(project.id)]
+    assert no_activity['project_status'] is None
+    assert no_activity['job_status_counts'] == summary['job_status_counts']
+
+
+@pytest.mark.django_db(transaction=True)
+def test_activity_status_same_submission_time_does_not_invent_failure_order():
+    F.make_user_pool(user_id=524, total=None)
+    project = F.make_project(owner_user_id=524, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=524)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=524)
+    for state in ('completed', 'failed'):
+        _make_job(project=project, exp=exp, env=env, user_id=524, state=state)
+    F.get_model('TrainingJob').objects.filter(project_id=project.id).update(submitted_at=dj_timezone.now())
+    po = _po()
+    rows, _ = po.list_projects_page(F.actor(524), page=1, page_size=50)
+    assert po.project_list_summaries(F.actor(524), rows)[str(project.id)]['project_status'] == 'idle'

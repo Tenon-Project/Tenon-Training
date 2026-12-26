@@ -18,7 +18,7 @@ from backend.exceptions import Conflict, IDORError
 
 class Ports:
     def __init__(self):
-        self.objects={};self.writes=[];self.pushes=[];self.fail=False;self.tombstones={};self.fail_after=None
+        self.objects={};self.writes=[];self.reads=[];self.pushes=[];self.fail=False;self.tombstones={};self.fail_after=None
     def write(self,key,data,content_type):
         if self.fail:
             raise RuntimeError('object store unavailable')
@@ -35,6 +35,7 @@ class Ports:
         self.objects[key]=bytes(data);self.writes.append(key)
         return {'status':'committed','size_bytes':len(data),'sha256':digest}
     def immutable_read(self,key,digest,size):
+        self.reads.append(key)
         if key in self.tombstones or key not in self.objects: raise RuntimeError('immutable object absent')
         data=self.objects[key]
         if len(data)!=size or sha256(data).hexdigest()!=digest: raise RuntimeError('immutable mismatch')
@@ -148,6 +149,50 @@ def test_auth_api_requires_origin_and_correct_runner_action(monkeypatch):
               raw_digest=sha256(b'x').hexdigest(),data_base64='eA==')
     with InvocationContextManager(invocation):
         monkeypatch.setattr(mod,'get_node_action_origin',lambda:None)
-        with pytest.raises(IDORError):mod.api_commit_reliable_frame('job',**args)
+        with pytest.raises(mod.IDORError):mod.api_commit_reliable_frame('job',**args)
         monkeypatch.setattr(mod,'get_node_action_origin',lambda:('node','plugin:training-runner-docker:output_frame'))
-        with pytest.raises(IDORError):mod.api_commit_reliable_frame('job',**args)
+        with pytest.raises(mod.IDORError):mod.api_commit_reliable_frame('job',**args)
+
+
+def test_store_and_inline_push_avoid_redundant_immutable_reads():
+    host, data, job = declared_host()
+    ports = Ports()
+    inline_pushed = []
+
+    def publish_event(event_id, inline_payloads=None):
+        rows = host.gateway.declared_v3_models['JobOutboxEvent'].rows
+        row = next(r for r in rows if str(r['id']) == str(event_id))
+        receipt_id = str(row['payload_json']['receipt_id'])
+        raw = inline_payloads.get(receipt_id) if inline_payloads else None
+        store.push_receipt(receipt_id, raw_bytes=raw)
+        inline_pushed.append(receipt_id)
+
+    deps = LogIngestDependencies(
+        storage_read=lambda key, limit: ports.objects.get(key, b''),
+        storage_write=ports.write,
+        storage_delete=lambda key: ports.objects.pop(key, None),
+        enqueue_observability=lambda *a: None,
+        push_log=lambda *a: ports.pushes.append(a),
+        issue_ticket=lambda *a: {},
+        immutable_write=ports.immutable_write,
+        immutable_read=ports.immutable_read,
+        publish_reliable_event_inline=publish_event,
+    )
+    store = ReliableLogStore(data, LogIngestRepository(data), deps)
+    store.open(ReliableOutputScope(job, 'execution-1', 'node-1', 'venv'))
+    payload = b'epoch 1 loss=0.42\n'
+    ack = store.store(frame(job, 0, 'stdout', 0, payload))
+    assert len(ports.writes) == 1
+    assert len(ports.reads) == 1  # Mandatory immutable write-after-read verification.
+    assert inline_pushed == [ack['receipt_id']]
+    assert len(ports.pushes) == 1 and ports.pushes[0][4] == payload
+
+    # Independent retry without inline payload must fall back to immutable_read.
+    store.push_receipt(ack['receipt_id'])
+    assert len(ports.reads) == 2
+    assert len(ports.pushes) == 2 and ports.pushes[-1][4] == payload
+
+    # Tampered inline payload must be rejected and verified via immutable_read.
+    store.push_receipt(ack['receipt_id'], raw_bytes=b'tampered-payload!!')
+    assert len(ports.reads) == 3
+    assert ports.pushes[-1][4] == payload

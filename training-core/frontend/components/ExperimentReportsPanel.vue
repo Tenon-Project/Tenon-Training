@@ -603,6 +603,7 @@ onBeforeUnmount(() => {
   destroyed = true
   resetState()
 })
+defineExpose({ refresh: () => load() })
 </script>
 
 <style scoped>

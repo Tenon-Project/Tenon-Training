@@ -288,6 +288,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         TERMINAL_STATES,
         poll_once,
         remove_active_exec,
+        validate_resource_probe_envelope,
     )
 
     recovered, handles = _recover_active_execs(plugin, state_cache, runner_kind="venv")
@@ -308,6 +309,14 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         process_id = str(exec_state.get("process_id") or "")
         actor = dict(exec_state.get("actor_context") or {})
         reliable_output = exec_state.get("reliable_output") is True
+        if job_id and exec_state.get("preparation_logs_incomplete") is True and exec_state.get("preparation_log_warning_committed") is not True:
+            from .services.lifecycle import _prep_record
+            try:
+                _store_preparation_log(plugin, job_id, handle_id, "stderr", 90_500_000,
+                    _prep_record(stage="preparation_logs_incomplete"))
+                state_cache.update_exec_state(handle_id, preparation_log_warning_committed=True)
+            except Exception as exc:
+                Log.warning(f"[{plugin.plugin_id}] preparation warning deferred handle={handle_id} error={type(exc).__name__}")
         missing_memory_context = handle_id not in _SECRET_REDACTIONS
         if not reliable_output and (missing_memory_context or exec_state.get("recovered_without_log_context") is True):
             _LOG_RESUME_PENDING.add(handle_id)
@@ -360,14 +369,12 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                     "pid": _pid_value(process_id_arg),
                 },
             ) or {}
-            if reliable_output:
-                proof=result.get("result") if isinstance(result,Mapping) else None
-                if (not isinstance(result,Mapping) or result.get("ok") is not True
-                        or result.get("plugin_id")!=plugin.plugin_id or result.get("action")!=NODE_VENV_PROBE
-                        or result.get("request_id")!=probe_request_id or not isinstance(proof,Mapping)
-                        or proof.get("pid")!=_pid_value(process_id_arg) or proof.get("ok") is not True):
-                    raise RuntimeError("reliable output probe proof invalid")
-            return result
+            return validate_resource_probe_envelope(
+                result, plugin_id=plugin.plugin_id, action=NODE_VENV_PROBE,
+                request_id=probe_request_id, pid=_pid_value(process_id_arg),
+                require_proof=reliable_output,
+            )
+
 
         def logs_call(node_uuid_arg, process_id_arg, off_out, off_err):
             del node_uuid_arg, process_id_arg
@@ -446,6 +453,13 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             terminal_empty_log_since_ms=_positive_int_field(exec_state, "terminal_empty_log_since_ms"),
             timeout_seconds=_timeout_seconds(exec_state),
             reliable_output=reliable_output,
+            reliable_terminal_final_seq=(exec_state.get("reliable_terminal_final_seq")
+                if type(exec_state.get("reliable_terminal_final_seq")) is int else None),
+            reliable_terminal_ack_seq=(exec_state.get("reliable_terminal_ack_seq")
+                if type(exec_state.get("reliable_terminal_ack_seq")) is int else -1),
+            reliable_terminal_stalled=exec_state.get("reliable_terminal_stalled") is True,
+            reliable_terminal_receipt=(exec_state.get("reliable_terminal_receipt")
+                if isinstance(exec_state.get("reliable_terminal_receipt"), dict) else None),
             runtime_limit_requested_ms=_positive_int_field(
                 exec_state, "runtime_limit_requested_ms"),
             runtime_kill_requested_ms=_positive_int_field(
@@ -463,9 +477,10 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             from .services.lifecycle import do_signal
             do_signal(_handle, signal, _deps)
 
-        def seal_reliable_output(final_seq,partial,ack):
+        def seal_reliable_output(final_seq,partial,ack,*,terminal_process=None):
             result=plugin.call_plugin_api("training-core","training.logs.seal_output",job_id,
-                exec_handle_id=handle_id,node_uuid=node_uuid,final_sequence=final_seq,capture_incomplete=partial,ack_sequence=ack)
+                exec_handle_id=handle_id,node_uuid=node_uuid,final_sequence=final_seq,capture_incomplete=partial,ack_sequence=ack,
+                **({"terminal_process":terminal_process} if terminal_process is not None else {}))
             if not isinstance(result,Mapping) or result.get("sealed") is not True or result.get("final_sequence")!=final_seq:
                 raise RuntimeError("durable output seal unconfirmed")
             return dict(result)
@@ -499,6 +514,18 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             if ctx.terminal_log_failed_since_ms != _terminal_log_failed_since_ms(exec_state):
                 state_cache.update_exec_state(
                     handle_id, terminal_log_failed_since_ms=ctx.terminal_log_failed_since_ms)
+            if reliable_output:
+                # Track progress across scheduler ticks and process-worker restart.
+                # Do not flip the historical ACK-pending cleanup marker before a
+                # terminal event is committed.
+                fields = {
+                    "reliable_terminal_final_seq": ctx.reliable_terminal_final_seq,
+                    "reliable_terminal_ack_seq": ctx.reliable_terminal_ack_seq,
+                    "reliable_terminal_stalled": ctx.reliable_terminal_stalled,
+                    "reliable_terminal_receipt": ctx.reliable_terminal_receipt,
+                }
+                if any(exec_state.get(key) != value for key, value in fields.items()):
+                    state_cache.update_exec_state(handle_id, **fields)
             if ctx.terminal_empty_log_since_ms != _positive_int_field(exec_state, "terminal_empty_log_since_ms"):
                 state_cache.update_exec_state(
                     handle_id, terminal_empty_log_since_ms=ctx.terminal_empty_log_since_ms)
@@ -563,7 +590,7 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
         try:
             response = plugin.call_plugin_api(
                 "training-core", "training.runner.execution.list_active",
-                page=page, page_size=page_size,
+                page=page, page_size=page_size, include_terminal_receipt=True,
             )
         except Exception as exc:
             Log.warning(
@@ -594,7 +621,7 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
         if total != expected_total or next_page != expected_next_page:
             Log.warning(f"[{plugin.plugin_id}] active execution recovery pagination invalid")
             return 0, state_cache.list_active_execs()
-        if any(type(item) is not dict or set(item) - {"collect_artifacts"} != required for item in page_items):
+        if any(type(item) is not dict or set(item) - {"collect_artifacts", "reliable_terminal_receipt"} != required for item in page_items):
             Log.warning(f"[{plugin.plugin_id}] active execution recovery item invalid")
             return 0, state_cache.list_active_execs()
         items.extend(page_items)
@@ -625,11 +652,13 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
                     "started_at_ms": item["started_at_ms"],
                     "actor_context": item["actor_context"],
                     **({"collect_artifacts": True} if item.get("collect_artifacts") is True else {}),
-                    "last_known_state": "running",
+                    "last_known_state": "preparing",
                     "exit_code": None,
                     "recovered_without_log_context": True,
-                    **({"reliable_output": True} if re.fullmatch(r"dispatch-[0-9a-f]{64}",handle_id)
-                       and _reliable_output_enabled(plugin,item["job_id"],handle_id,item["node_uuid"]) else {}),
+                    **({"reliable_terminal_receipt": item["reliable_terminal_receipt"], "reliable_output": True}
+                       if isinstance(item.get("reliable_terminal_receipt"), dict) else
+                       ({"reliable_output": True} if re.fullmatch(r"dispatch-[0-9a-f]{64}",handle_id)
+                        and _reliable_output_enabled(plugin,item["job_id"],handle_id,item["node_uuid"]) else {})),
                 })
             recovered += 1
         for pending_handle in state_cache.list_active_execs():
@@ -659,7 +688,7 @@ def _coerce_payload(event_payload) -> dict:
 def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, object]:
     data = dict(payload or {})
     if set(data) - {"exec_handle_id", "retain_artifacts", "redactions_only", "collection_attempt",
-                    "collection_request_id", "collection_transfer_id", "collection_error", "collection_round"}:
+                    "collection_request_id", "collection_transfer_id", "collection_error", "collection_round", "publication_epoch"}:
         raise ValueError("cleanup payload 包含未知字段")
     handle = data.get("exec_handle_id")
     retain = data.get("retain_artifacts", False)
@@ -679,6 +708,9 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
     execution = state_cache.load_exec_state(handle)
     collection_error = ""
     collection_failed = False
+    epoch = data.get("publication_epoch", 0)
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError("publication_epoch 无效")
     if execution and execution.get("collect_artifacts") is True and execution.get("last_known_state") == "completed":
         attempt = data.get("collection_attempt", 0)
         collection_round = data.get("collection_round", 0)
@@ -691,6 +723,18 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
         progressed = False
         try:
             plan = plugin.call_plugin_api("training-core", "training.artifacts.prepare", **binding)
+            if plan.get("delivery_pending") is True:
+                return {"cleaned": False, "exec_handle_id": handle, "delivery_pending": True}
+            if plan.get("publication_paused") is True:
+                return {"cleaned": False, "exec_handle_id": handle, "publication_paused": True}
+            if plan.get("publication_epoch", 0) != epoch:
+                return {"cleaned": False, "exec_handle_id": handle, "stale_collection": True}
+            confirmed_bytes = plan.get("publication_progress_bytes")
+            last_confirmed = execution.get("collection_progress_bytes")
+            if type(confirmed_bytes) is int and confirmed_bytes >= 0:
+                if type(last_confirmed) is int and confirmed_bytes > last_confirmed:
+                    progressed = True
+                state_cache.update_exec_state(handle, collection_progress_bytes=confirmed_bytes)
             frozen_receipts = plan.get("finalizing_receipts")
             if frozen_receipts is not None:
                 if type(frozen_receipts) is not list or type(plan.get("transfer_id")) is not str:
@@ -708,7 +752,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
             elif plan["files"]:
                 result = collect_guarded_batch(plugin,deps,execution,binding,plan)
                 pending = result["pending"]
-                progressed = result["progressed"]
+                progressed = progressed or result["progressed"]
                 collection_error = ""
                 if not pending:
                     finish = result["finish"]
@@ -733,8 +777,8 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                 {"exec_handle_id":handle, "retain_artifacts":retain,
                  "collection_attempt": 0 if progressed else attempt + 1,
                  "collection_round": collection_round + 1,
-                 "collection_error": collection_error}, delay_seconds=1 if progressed else 10,
-                idempotency_key=f"runner-venv-collect:{handle}:{collection_round + 1}")
+                 **({"publication_epoch":epoch} if epoch else {}), "collection_error": collection_error}, delay_seconds=1 if progressed else 10,
+                idempotency_key=f"runner-venv-collect:{handle}:{epoch}:{collection_round + 1}" if epoch else f"runner-venv-collect:{handle}:{collection_round + 1}")
             return {"cleaned": False, "exec_handle_id": handle}
         if pending:
             collection_failed = True
@@ -743,7 +787,11 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                 collection_error = "产物收集超时，请检查节点工作目录与对象存储"
         try:
             final = plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done", **binding,
-                reason=collection_error, finalize_only=True)
+                reason=collection_error, finalize_only=True, **({"publication_epoch":epoch} if epoch else {}))
+            if final.get("delivery_pending") is True:
+                return {"cleaned": False, "exec_handle_id": handle, "delivery_pending": True}
+            if final.get("publication_paused") is True or collection_failed:
+                return {"cleaned": False, "exec_handle_id": handle, "publication_paused": True}
             if not final.get("finalized"):
                 raise RuntimeError("产物终态尚未确认")
         except Exception as exc:
@@ -757,7 +805,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
     ):
         plugin.call_plugin_api("training-core", "training.artifacts.cleanup_done",
             job_id=execution["job_id"], exec_handle_id=handle, node_uuid=execution["node_uuid"],
-            reason=collection_error)
+            reason=collection_error, **({"publication_epoch":epoch} if epoch else {}))
     latest = state_cache.load_exec_state(handle)
     if not (latest and latest.get("reliable_output_ack_pending") is True):
         _delete_secret_redactions(plugin, handle)
@@ -788,8 +836,9 @@ def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
         })
         try:
             plugin.host_enqueue_task("default", CLEANUP_TASK_TYPE,
-                {"exec_handle_id": handle, "retain_artifacts": False},
-                idempotency_key=f"runner-venv-artifact-recovery:{handle}:{int(time()) // 30}")
+                {"exec_handle_id": handle, "retain_artifacts": False, **({"publication_epoch":item["publication_epoch"]} if item.get("publication_epoch") else {})},
+                idempotency_key=f"runner-venv-artifact-recovery:{handle}:{int(time()) // 30}",
+                coalesce_key="artifact-recovery:" + hashlib.sha256(handle.encode("utf-8")).hexdigest())
         except Exception:
             state_cache.delete_exec_state(handle)
             raise

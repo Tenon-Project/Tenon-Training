@@ -677,11 +677,12 @@ def test_job_resource_series_loads_for_terminal_jobs():
     """
     src = (FRONTEND_DIR / 'composables' / 'useJobResourceSeries.ts').read_text(encoding='utf-8')
     # 轮询回调里不得在加载前因非活跃态提前返回。
-    callback = src.split('useTrainingPolling(', 1)[1].split('{ baseDelayMs', 1)[0]
-    assert 'await load(' in callback
+    callback = src.split('useTrainingPolling(', 1)[1].split('baseDelayMs:', 1)[0]
+    assert 'await fetchOnce()' in callback
     assert 'if (!isActive.value)' not in callback
     # 活跃态判断必须发生在加载之后，用于决定是否继续轮询。
-    assert 'if (isActive.value) polling.schedule(true)' in callback
+    assert "if (isActive.value && telemetryStream.status.value !== 'open')" in callback
+    assert 'polling.schedule(true)' in callback
 
 
 def test_job_resource_series_terminal_window_uses_job_end():

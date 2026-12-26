@@ -78,7 +78,7 @@ class SchedulerHostAdapterV3:
     """Translate stable Host ports into strict scheduler-cycle callbacks."""
 
     __slots__ = (
-        "_plugin", "_repository", "_call_training_core", "_jobs", "_gpu_indices_by_node",
+        "_plugin", "_repository", "_call_training_core", "_jobs", "_identity_jobs", "_gpu_indices_by_node",
     )
 
     def __init__(
@@ -96,13 +96,19 @@ class SchedulerHostAdapterV3:
         self._repository = repository
         self._call_training_core = call_training_core
         self._jobs: dict[str, dict[str, object]] = {}
+        self._identity_jobs: dict[str, dict[str, object]] = {}
         self._gpu_indices_by_node: dict[str, dict[str, int]] = {}
 
-    def _job_payload(self, job_id: str) -> dict[str, object] | None:
+    def _job_payload(self, job_id: str, *, include_dataset_refs: bool = True) -> dict[str, object] | None:
         job_text = _text(job_id, field_name="job_id", maximum=64)
         if job_text in self._jobs:
             return dict(self._jobs[job_text])
-        value = self._call_training_core("training.job.get", job_id=job_text)
+        if not include_dataset_refs and job_text in self._identity_jobs:
+            return dict(self._identity_jobs[job_text])
+        kwargs = {"job_id": job_text}
+        if not include_dataset_refs:
+            kwargs["include_dataset_refs"] = False
+        value = self._call_training_core("training.job.get", **kwargs)
         if value is None:
             return None
         if type(value) is not dict:
@@ -114,7 +120,8 @@ class SchedulerHostAdapterV3:
             # 代码镜像仍在物化：本轮无法派发，也不能当作任务消失或失败。
             # 镜像就绪后 training-core 会重投队列，届时可正常解析。
             return None
-        self._jobs[job_text] = payload
+        cache = self._jobs if include_dataset_refs else self._identity_jobs
+        cache[job_text] = payload
         return dict(payload)
 
     def _online_nodes(self) -> tuple[str, ...]:
@@ -482,7 +489,9 @@ class SchedulerHostAdapterV3:
         )
 
     def resolve_fair_share_identity(self, job_id: str) -> JobFairShareIdentity | None:
-        payload = self._job_payload(job_id)
+        # Planning needs only identity. Dataset storage and manifest errors
+        # belong to per-job preparation, never the global fair-share pass.
+        payload = self._job_payload(job_id, include_dataset_refs=False)
         if payload is None:
             return None
         return JobFairShareIdentity(

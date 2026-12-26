@@ -45,7 +45,7 @@
           <section class="training-project-delete-dialog__preview">
             <h3>{{ t('training_core.projectDelete.preview.scope', '本次删除范围') }}</h3>
             <details v-for="group in preview.groups.filter(item => item.unknown || item.count > 0)" :key="group.key" :open="group.key === 'preserved_repositories'" class="training-project-delete-dialog__scope">
-              <summary>{{ t('training_core.projectDelete.preview.groups.' + group.key, group.key) }} ({{ group.unknown ? t('training_core.projectDelete.preview.unknown', '暂无法确认') : group.count }})</summary>
+              <summary>{{ t(`training_core.projectDelete.preview.groups.${group.key}`, group.key) }} ({{ group.unknown ? t('training_core.projectDelete.preview.unknown', '暂无法确认') : group.count }})</summary>
               <ul v-if="!group.unknown"><li v-for="item in group.items" :key="item.id">{{ item.name }}</li></ul>
               <p v-if="!group.unknown && group.remaining">{{ t('training_core.projectDelete.preview.remaining', '另有 {count} 项', { count: group.remaining }) }}</p>
             </details>

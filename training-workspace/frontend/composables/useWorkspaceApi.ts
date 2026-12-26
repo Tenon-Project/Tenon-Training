@@ -55,7 +55,7 @@ export function workspaceErrorStatus(error: unknown): number | null {
 }
 
 export interface WorkspaceStorageQuotaError {
-  code: 'training_workspace.storage_quota_exceeded' | 'training_workspace.storage_quota_unavailable'
+  code: 'training_workspace.storage_quota_exceeded' | 'training_workspace.storage_quota_unavailable' | 'training_workspace.storage_quota_unconfigured'
   scope?: 'user' | 'project'
   requestedBytes?: number
   remainingBytes?: number
@@ -65,7 +65,7 @@ export function workspaceStorageQuotaError(error: unknown): WorkspaceStorageQuot
   if (workspaceErrorStatus(error) !== 409 || !isRecord(error) || !isRecord(error.response) || !isRecord(error.response.data)) return null
   const data = error.response.data
   const code = data.code
-  if (code !== 'training_workspace.storage_quota_exceeded' && code !== 'training_workspace.storage_quota_unavailable') return null
+  if (code !== 'training_workspace.storage_quota_exceeded' && code !== 'training_workspace.storage_quota_unavailable' && code !== 'training_workspace.storage_quota_unconfigured') return null
   const quota: WorkspaceStorageQuotaError = { code }
   if (isRecord(data.details)) {
     const scope = data.details.scope

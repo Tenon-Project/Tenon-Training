@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from collections.abc import Mapping
 from urllib.parse import urlsplit
@@ -468,6 +469,7 @@ class RuntimeStartCommand:
     lease: RuntimeLease
     spec: RuntimeSpec
     spec_sha256: str
+    require_cached_image: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -476,6 +478,7 @@ class RuntimeStartCommand:
             "lease": self.lease.to_dict(),
             "spec": self.spec.to_dict(),
             "spec_sha256": self.spec_sha256,
+            **({"require_cached_image": True} if self.require_cached_image else {}),
         }
 
 
@@ -513,6 +516,7 @@ def parse_runtime_start_command(value: object) -> RuntimeStartCommand:
         lease=RuntimeLease.from_host(command.lease),
         spec=parsed_spec,
         spec_sha256=command.spec_sha256,
+        require_cached_image=command.require_cached_image,
     )
 
 
@@ -761,10 +765,69 @@ def parse_runtime_volume_command(value: object, *, operation: str):
     return command_type(command)
 
 
+# Cache-only Runtime image control protocol, shared by standalone Agent and Gateway.
+_IMAGE_PREPARE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_IMAGE_PREPARE_ARCH = frozenset({"x86_64", "arm64", "loongarch64"})
+_IMAGE_PREPARE_FIELDS = frozenset({"host_id", "host_instance_id", "request_id", "image_digest", "architecture"})
+_IMAGE_PREPARE_STATES = frozenset({"ready", "pulling", "busy", "failed"})
+_IMAGE_PREPARE_ERROR = re.compile(r"image_prepare_[a-z0-9_]{1,48}")
+
+@dataclass(frozen=True)
+class RuntimeImagePrepareRequest:
+    host_id: str
+    host_instance_id: str
+    request_id: str
+    image_digest: str
+    architecture: str
+
+    @classmethod
+    def parse(cls, value: object) -> "RuntimeImagePrepareRequest":
+        if type(value) is not dict or set(value) != _IMAGE_PREPARE_FIELDS:
+            raise ValueError("image preparation request fields invalid")
+        for key in ("host_id", "host_instance_id", "request_id"):
+            if type(value[key]) is not str or str(uuid.UUID(value[key])) != value[key]:
+                raise ValueError("image preparation request identity invalid")
+        if type(value["image_digest"]) is not str or not _IMAGE_PREPARE_DIGEST.fullmatch(value["image_digest"]) or type(value["architecture"]) is not str or value["architecture"] not in _IMAGE_PREPARE_ARCH:
+            raise ValueError("image preparation digest or architecture invalid")
+        return cls(**value)
+
+    def to_dict(self) -> dict[str, str]:
+        return {key: getattr(self, key) for key in _IMAGE_PREPARE_FIELDS}
+
+    def command_wire(self) -> dict[str, object]:
+        return {"schema_version": 1, "type": "image_prepare", **self.to_dict()}
+
+    @classmethod
+    def parse_wire(cls, value: object) -> "RuntimeImagePrepareRequest":
+        if type(value) is not dict or value.get("schema_version") != 1 or value.get("type") != "image_prepare":
+            raise ValueError("image preparation wire identity invalid")
+        return cls.parse({k: v for k, v in value.items() if k not in {"schema_version", "type"}})
+
+    def result_wire(self, *, state: str, error_code: str | None) -> dict[str, object]:
+        value = {"schema_version": 1, "type": "image_prepare_result", **self.to_dict(), "state": state, "error_code": error_code}
+        self.parse_result(value)
+        return value
+
+    def parse_result(self, value: object) -> dict[str, object]:
+        if (type(value) is not dict or set(value) != _IMAGE_PREPARE_FIELDS | {"schema_version", "type", "state", "error_code"}
+                or value["schema_version"] != 1 or value["type"] != "image_prepare_result"
+                or any(value[key] != getattr(self, key) for key in _IMAGE_PREPARE_FIELDS)
+                or type(value["state"]) is not str or value["state"] not in _IMAGE_PREPARE_STATES):
+            raise ValueError("image preparation response identity invalid")
+        error = value["error_code"]
+        if value["state"] == "failed":
+            if type(error) is not str or not _IMAGE_PREPARE_ERROR.fullmatch(error):
+                raise ValueError("image preparation response error invalid")
+        elif error is not None:
+            raise ValueError("image preparation response error invalid")
+        return {**self.to_dict(), "state": value["state"], "error_code": error}
+
+
 __all__ = [
     "ContractValidationError",
     "RuntimeEnsureAbsentCommand",
     "RuntimeHostCapability",
+    "RuntimeImagePrepareRequest",
     "RuntimeLease",
     "RuntimeRecoveryCreateCommand",
     "RuntimeRecoveryDeleteCommand",

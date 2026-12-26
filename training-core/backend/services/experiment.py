@@ -419,6 +419,7 @@ def delete_experiment(
     return {
         "deleted": True, "state": "deleted", "approval_id": decision.approval_id,
         "experiment_id": str(experiment_id),
+        "project_id": str(exp.project_id),
     }
 
 

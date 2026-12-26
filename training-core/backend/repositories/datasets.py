@@ -192,22 +192,52 @@ class DatasetRepository:
             int(result.total or 0),
         )
 
+    def top(self, model: str, filters=(), *, ordering=(), limit: int = 10):
+        """Return the bounded first page without requiring the entire catalog."""
+        page_size = max(1, min(int(limit), 500))
+        ordering = tuple(ordering)
+        key_field = 'blob_hash' if model == 'DatasetBlobReference' else 'id'
+        if not any(sort.field == key_field for sort in ordering):
+            ordering += (DataSort(key_field),)
+        page = self.data.repository(model).list(DataQuery(
+            filters=tuple(filters), ordering=tuple(ordering), page=1,
+            page_size=page_size, select=FIELDS[model],
+        ))
+        if page.total < 0 or len(page.records) != min(page_size, page.total):
+            raise ValueError(f"{model} 首页面结果不完整")
+        return tuple(DatasetRecord.from_dto(model, value) for value in page.records)
+
     def all(self, model: str, filters=(), *, ordering=(), maximum=10_000):
         records = []
+        seen = set()
         page_number = 1
+        page_size = min(500, maximum)
+        expected_total = None
+        ordering = tuple(ordering)
+        key_field = 'blob_hash' if model == 'DatasetBlobReference' else 'id'
+        if not any(sort.field == key_field for sort in ordering):
+            ordering += (DataSort(key_field),)
+        if page_size <= 0:
+            raise ValueError(f"{model} 声明查询上限必须为正数")
         while True:
-            page_size = min(500, maximum - len(records))
-            if page_size <= 0:
-                raise ValueError(f"{model} 声明查询超过 {maximum} 条上限")
             page = self.data.repository(model).list(DataQuery(
                 filters=tuple(filters), ordering=tuple(ordering), page=page_number,
                 page_size=page_size, select=FIELDS[model],
             ))
-            records.extend(DatasetRecord.from_dto(model, value) for value in page.records)
-            if len(records) >= page.total:
-                return tuple(records)
-            if len(records) >= maximum:
+            if page.total < 0 or page.total > maximum:
                 raise ValueError(f"{model} 声明查询超过 {maximum} 条上限")
+            if expected_total is None:
+                expected_total = page.total
+            if page.total != expected_total or len(page.records) != min(page_size, expected_total - len(records)):
+                raise ValueError(f"{model} 分页查询结果不完整")
+            for value in page.records:
+                record = DatasetRecord.from_dto(model, value)
+                if record.id in seen:
+                    raise ValueError(f"{model} 分页查询存在重复记录")
+                seen.add(record.id)
+                records.append(record)
+            if len(records) == expected_total:
+                return tuple(records)
             page_number += 1
 
     def create(self, model: str, values: Mapping[str, object], *, write_key: str):

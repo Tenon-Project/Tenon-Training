@@ -472,6 +472,10 @@ class WorkspaceRuntimeEventRepository:
                 "idle_deadline": occurred_at + timedelta(seconds=idle_timeout),
             }
             if state == "idle":
+                # Real activity begins a new idle episode. Do not resend an
+                # imminent maximum-runtime notice every time the user types.
+                if maximum_raw is None or maximum > occurred_at + timedelta(seconds=120):
+                    changes["stop_notice_sent_at"] = None
                 try:
                     changes["state"] = transition_workspace("idle", "running")
                 except InvalidStateTransition as exc:

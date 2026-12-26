@@ -71,7 +71,7 @@ def build(extension_root: Path, output: Path) -> None:
             *(
                 (f"extension/{entry}", (root / entry).read_bytes())
                 for entry in (
-                    "dist/trainingConsole.js", "media/training-console.js",
+                    "dist/trainingConsole.js", "dist/trainingSubmissionAttempt.js", "media/training-console.js",
                     "media/training-console.css", "media/workspace-control.svg",
                     "package.nls.json", "package.nls.zh-cn.json", "package.nls.zh-hans.json",
                     "l10n/bundle.l10n.json", "l10n/bundle.l10n.zh-cn.json", "l10n/bundle.l10n.zh-hans.json",

@@ -194,7 +194,7 @@
         :submitted-run-id="submittedRuns[source.provider]"
         embedded
         cards-only
-        @import-cards="(cards, pid) => setImportCards(source.provider, cards, pid)"
+        @import-cards="(cards: DatasetImportCardItem[], pid: string) => setImportCards(source.provider, cards, pid)"
         @activity="setActivity(source.provider, $event)"
         @completed="load"
       />
@@ -1010,6 +1010,7 @@ watch(() => route.path, (n, o) => {
     void load()
   }
 })
+defineExpose({ refresh: () => load() })
 </script>
 
 <style scoped>
@@ -1631,6 +1632,18 @@ watch(() => route.path, (n, o) => {
 
   .training-datasets__hub-grid {
     display: none;
+  }
+
+  .datasets-table-card {
+    background: transparent !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    overflow: visible;
+  }
+
+  .training-datasets__mobile-list {
+    padding: 0;
+    background: transparent;
   }
 
   .training-datasets__toolbar {

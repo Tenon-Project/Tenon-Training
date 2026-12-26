@@ -140,7 +140,11 @@ def test_extension_registers_persistent_channel_for_agent_initiated_stop():
     assert "createStatusBarItem" in source
     assert "stopNotice.enabled" in source
     assert "sendIpc('prepare_stop_result'" not in source
-    assert "new RegisteredIpcConnection()" in source
+    assert "new RegisteredIpcConnection(() =>" in source
+    assert "if (repositoryBootstrapped && bridgeRegistered) startupActivity.start()" in source
+    assert "sample.value.dirty_state === 'unknown'" in source
+    assert "registeredIpc.isCurrentRegistration()" in source
+    assert "startupActivity," in source
 
 
 def test_extension_bootstraps_only_a_secure_or_loopback_repository_without_shell_or_cleanup():
@@ -277,7 +281,7 @@ def test_dirty_training_submission_streams_a_deterministic_archive_to_object_sto
 def test_training_job_navigation_and_snapshot_status_are_current():
     for filename in ("src/extension.ts", "dist/extension.js"):
         source = (EXTENSION / filename).read_text(encoding="utf-8")
-        submit = source.split("async function submitTraining(", 1)[1].split("async function openTrainingJob(", 1)[0]
+        submit = source.split("async function prepareTrainingSubmission(", 1)[1].split("async function openTrainingJob(", 1)[0]
         assert submit.index("files.saveAll") < submit.index("repositories[0].status()") < submit.index("getDirtySummary()")
         assert "plugins/training-core/jobs/${jobId}" in source
         assert "UUID_PATTERN.test(jobId)" in source

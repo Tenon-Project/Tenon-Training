@@ -1,0 +1,268 @@
+"""Bounded, all-or-error export of authorized job and late execution logs."""
+from __future__ import annotations
+
+import hashlib
+import re
+from time import monotonic
+
+from src.plugin_sdk import Log
+from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
+
+from ..exceptions import IDORError, TrainingCoreError, UpstreamUnavailable, ValidationError
+from ..reliable_log_keys import is_guarded_key, parse_guarded_log_key, parse_reliable_log_key
+
+
+MAX_LOG_EXPORT_BYTES = 16 * 1024 * 1024
+MAX_LOG_EXPORT_CHUNKS = 6000
+MAX_LOG_EXPORT_SECONDS = 90
+_EXPORT_READ_BATCH_SECONDS = 15
+_EXPORT_PAGE_CHUNKS = 100
+_EXPORT_READ_BATCH = 64
+_MAX_CURSOR_COUNT = 100
+_MAX_CHUNK_SIZE = 2 * 1024 * 1024
+_TOO_LARGE = "日志超过单次导出上限，请缩小日志范围"
+_UNAVAILABLE = "日志暂不可完整导出，请稍后重试"
+
+
+def _too_large():
+    return TrainingCoreError(_TOO_LARGE, code="training.log.export_too_large", http_status=413)
+
+
+def _unavailable():
+    return UpstreamUnavailable(_UNAVAILABLE, code="training.log.export_unavailable")
+
+
+def _legacy_digest(key: str, job_id: str, stream: str) -> str | None:
+    # Older offset-only log keys never recorded a content digest. Their
+    # exact canonical job/stream path and persisted byte size are still required.
+    base = re.escape(f"jobs/{job_id}/")
+    original = re.fullmatch(base + r"logs/" + re.escape(stream) + r"/[0-9]{1,20}\.bin", key)
+    if original:
+        return None
+    authenticated = re.fullmatch(
+        base + r"executions/[A-Za-z0-9_-]{1,128}/logs/" + re.escape(stream)
+        + r"/([0-9a-f]{64})/[0-9]{20}\.bin", key,
+    )
+    if authenticated:
+        return authenticated.group(1)
+    raise IDORError("日志导出对象任务或日志流不匹配")
+
+
+def _validate_global(row, job_id: str, stream: str) -> str | None:
+    if row.level not in ("stdout", "stderr") or (stream != "all" and row.level != stream):
+        raise IDORError("日志导出日志流不匹配")
+    if type(row.byte_size) is not int or row.byte_size < 0:
+        raise _unavailable()
+    if row.byte_size > _MAX_CHUNK_SIZE:
+        raise _too_large()
+    if not is_guarded_key(row.object_key):
+        return _legacy_digest(row.object_key, job_id, row.level)
+    try:
+        stored_job, _handle, _source, stored_stream, digest, _offset = parse_guarded_log_key(row.object_key)
+    except ValueError as exc:
+        raise _unavailable() from exc
+    if stored_job != job_id or stored_stream != row.level:
+        raise IDORError("可靠日志导出对象身份不匹配")
+    return digest
+
+
+def export_complete_logs(data, repository, dependencies, authorize, read_chunk, actor, job_id: str,
+                         *, stream: str, max_bytes: int = MAX_LOG_EXPORT_BYTES) -> bytes:
+    if stream not in ("all", "stdout", "stderr"):
+        raise ValidationError("日志流参数无效")
+    if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_LOG_EXPORT_BYTES:
+        raise ValidationError("max_bytes 范围无效")
+    deadline = monotonic() + MAX_LOG_EXPORT_SECONDS
+    project_id, _owner = repository.job_identity(job_id)
+    authorize(actor, project_id)
+
+    def check_budget():
+        if monotonic() >= deadline:
+            raise _unavailable()
+
+    def reauthorize():
+        check_budget()
+        current_project, _ = repository.job_identity(job_id)
+        if current_project != project_id:
+            raise IDORError("日志导出任务归属已变化")
+        authorize(actor, project_id)
+
+    total_size = 0
+    object_count = 0
+    plan = []
+
+    def reserve(size: int, *, object_required: bool = False):
+        nonlocal total_size, object_count
+        if type(size) is not int or size < 0:
+            raise _unavailable()
+        if object_required:
+            object_count += 1
+        total_size += size
+        if total_size > max_bytes or object_count > MAX_LOG_EXPORT_CHUNKS:
+            raise _too_large()
+
+    # Take the committed job-global sequence high-water mark. Concurrent
+    # append is outside this request's snapshot; old sequences stay ordered.
+    tail, _ = repository.history(job_id, level=stream, limit=1, project_id=project_id)
+    check_budget()
+    if tail:
+        high = tail[0].seq
+        if type(high) is not int or high < 0:
+            raise _unavailable()
+        after = -1
+        while after < high:
+            reauthorize()
+            candidates, count = repository.history(
+                job_id, level=stream, limit=_EXPORT_PAGE_CHUNKS, project_id=project_id,
+                after_seq=after, before_seq=high + 1,
+            )
+            if count > MAX_LOG_EXPORT_CHUNKS - object_count:
+                raise _too_large()
+            rows = candidates[:_EXPORT_PAGE_CHUNKS]
+            if not rows:
+                raise _unavailable()
+            for row in rows:
+                if type(row.seq) is not int or not after < row.seq <= high:
+                    raise _unavailable()
+                digest = _validate_global(row, job_id, stream)
+                reserve(row.byte_size, object_required=True)
+                plan.append(("global", row, digest))
+                after = row.seq
+            check_budget()
+
+    # Late frames from a completed prior attempt intentionally have no
+    # job-global sequence; supplement them exactly once, in execution groups.
+    from .reliable_logs import ReliableLogStore, ReliableOutputScope
+
+    reauthorize()
+    cursors = data.repository("TrainingReliableOutputCursor").list(DataQuery(
+        filters=(DataFilter("job_id", "eq", job_id), DataFilter("project_id", "eq", project_id)),
+        ordering=(DataSort("id"),), page_size=_MAX_CURSOR_COUNT,
+        select=("job_id", "project_id", "exec_handle_id", "node_uuid", "runner_kind"),
+    ))
+    if cursors.total > _MAX_CURSOR_COUNT:
+        raise _too_large()
+    if cursors.total != len(cursors.records):
+        raise _unavailable()
+    group_no = 0
+    receipt_fields = ("cursor_id", "job_id", "project_id", "sequence", "stream", "stream_offset",
+                      "byte_size", "redacted_digest", "object_key", "state", "log_sequence", "history_only")
+    for cursor in cursors.records:
+        reauthorize()
+        facts = cursor.fields
+        if str(facts["job_id"]) != job_id or str(facts["project_id"]) != project_id:
+            raise IDORError("日志导出可靠执行归属不匹配")
+        cursor_id = str(cursor.key.id)
+        filters = (DataFilter("cursor_id", "eq", cursor_id), DataFilter("job_id", "eq", job_id),
+                   DataFilter("project_id", "eq", project_id), DataFilter("state", "eq", "committed"),
+                   DataFilter("history_only", "eq", True))
+        if stream != "all":
+            filters += (DataFilter("stream", "eq", stream),)
+        receipt_repo = data.repository("TrainingReliableOutputReceipt")
+        page_no, expected_total, seen, previous = 1, None, 0, -1
+        while expected_total is None or seen < expected_total:
+            check_budget()
+            page = receipt_repo.list(DataQuery(
+                filters=filters, ordering=(DataSort("sequence"), DataSort("id")),
+                page=page_no, page_size=_EXPORT_PAGE_CHUNKS, select=receipt_fields,
+            ))
+            if expected_total is None:
+                expected_total = page.total
+                if expected_total > MAX_LOG_EXPORT_CHUNKS - object_count:
+                    raise _too_large()
+                if expected_total == 0:
+                    break
+                binding = ReliableLogStore(data, repository, dependencies).output_scope(
+                    ReliableOutputScope(job_id, facts["exec_handle_id"], facts["node_uuid"], facts["runner_kind"]),
+                )
+                if binding.get("history_only") is not True:
+                    raise IDORError("日志导出历史执行证明不匹配")
+                group_no += 1
+                heading = f"\n[此前执行补录日志（分组 {group_no}）]\n".encode("utf-8")
+                reserve(len(heading))
+                plan.append(("heading", heading, None))
+            if page.total < expected_total:
+                raise _unavailable()
+            rows = page.records[:expected_total - seen]
+            if not rows:
+                raise _unavailable()
+            for receipt in rows:
+                frame = receipt.fields
+                if (str(frame["cursor_id"]) != cursor_id or str(frame["job_id"]) != job_id
+                        or str(frame["project_id"]) != project_id or frame["state"] != "committed"
+                        or frame["history_only"] is not True or frame["log_sequence"] != -1):
+                    raise IDORError("日志导出历史回执归属不匹配")
+                seq, level, size = frame["sequence"], frame["stream"], frame["byte_size"]
+                if type(seq) is not int or seq <= previous:
+                    raise _unavailable()
+                if level not in ("stdout", "stderr") or (stream != "all" and level != stream):
+                    raise IDORError("日志导出历史回执日志流不匹配")
+                if type(size) is not int or size < 0:
+                    raise _unavailable()
+                if size > _MAX_CHUNK_SIZE:
+                    raise _too_large()
+                try:
+                    key_facts = parse_reliable_log_key(frame["object_key"])
+                except ValueError as exc:
+                    raise _unavailable() from exc
+                expected = (job_id, facts["exec_handle_id"], level,
+                            frame["redacted_digest"], frame["stream_offset"])
+                if key_facts != expected:
+                    raise IDORError("日志导出历史对象身份不匹配")
+                reserve(size, object_required=True)
+                plan.append(("receipt", frame, frame["redacted_digest"]))
+                previous, seen = seq, seen + 1
+            page_no += 1
+
+    # All metadata, scope and cap checks completed before reading storage.
+    # Never return a successful partial attachment on error or revocation.
+    output = bytearray()
+    for batch_start in range(0, len(plan), _EXPORT_READ_BATCH):
+        reauthorize()
+        batch = plan[batch_start:batch_start + _EXPORT_READ_BATCH]
+        protected = []
+        if dependencies.immutable_read_many is not None:
+            for kind, row, digest in batch:
+                if kind == "global" and is_guarded_key(row.object_key):
+                    protected.append((row.object_key, digest, row.byte_size))
+                elif kind == "receipt":
+                    protected.append((row["object_key"], digest, row["byte_size"]))
+        payloads = ()
+        try:
+            if protected:
+                check_budget()
+                payloads = dependencies.immutable_read_many(tuple(protected), min(_EXPORT_READ_BATCH_SECONDS, deadline - monotonic()))
+                if type(payloads) not in (list, tuple) or len(payloads) != len(protected):
+                    raise _unavailable()
+                reauthorize()
+            protected_index = 0
+            for kind, row, digest in batch:
+                check_budget()
+                if kind == "heading":
+                    output.extend(row)
+                    continue
+                guarded = kind == "receipt" or is_guarded_key(row.object_key)
+                size = row.byte_size if kind == "global" else row["byte_size"]
+                if protected and guarded:
+                    payload = payloads[protected_index]
+                    protected_index += 1
+                elif kind == "global":
+                    payload = read_chunk(row)
+                else:
+                    if dependencies.immutable_read is None:
+                        raise _unavailable()
+                    payload = dependencies.immutable_read(row["object_key"], digest, size)
+                if (type(payload) is not bytes or len(payload) != size
+                        or (digest is not None and hashlib.sha256(payload).hexdigest() != digest)):
+                    raise _unavailable()
+                check_budget()
+                output.extend(payload)
+        except IDORError:
+            raise
+        except Exception as exc:
+            Log.warning(f"[training-core] log export read unavailable job={job_id} error={type(exc).__name__}")
+            raise _unavailable() from exc
+    reauthorize()
+    if len(output) != total_size:
+        raise _unavailable()
+    return bytes(output)

@@ -304,6 +304,25 @@ def _execute_project_budget_transfer(ctx: guard.ExecuteContext) -> guard.Execute
     return _result(True, {"state": "transferred", "project": result})
 
 
+@guard.summary("artifact_discard_unpublished")
+def _summary_artifact_discard(payload: Mapping[str, object]) -> str:
+    return f"永久放弃未上传训练产物并清理节点原文件：{_resource_name(payload)}"
+
+
+@guard.executor("artifact_discard_unpublished")
+def _execute_artifact_discard(ctx: guard.ExecuteContext) -> guard.ExecuteResult:
+    try:
+        from .services.artifact_delivery import DISCARD_OPERATION, execute_publication_discard
+        if (ctx.kind_id not in ("artifact_discard_unpublished","plugin:training-core/artifact_discard_unpublished") or ctx.payload.get("operation") != DISCARD_OPERATION
+                or not ctx.approved_by or not all(type(v) is int and v > 0 for v in ctx.approved_by)):
+            return _failed("artifact_discard_human_approval_required")
+        result = execute_publication_discard(_actor(ctx),scope=_context(ctx).get("scope"),
+            resource=str(ctx.payload.get("resource_id") or ""),approval_id=ctx.guard_id)
+    except Exception as exc:
+        return _failed("artifact_discard_failed",exc)
+    return _result(result.get("accepted") is True,result)
+
+
 @guard.summary("runner_cleanup_replay")
 def _summary_runner_cleanup_replay(payload: Mapping[str, object]) -> str:
     """摘要。"""

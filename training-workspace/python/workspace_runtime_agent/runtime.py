@@ -13,9 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
+from weakref import WeakValueDictionary
 
 from workspace_runtime_contracts import (
     RuntimeStartCommand,
@@ -38,6 +39,28 @@ _STATE_EXECUTOR = ThreadPoolExecutor(
     max_workers=4,
     thread_name_prefix="workspace-agent-state",
 )
+
+
+_T = TypeVar("_T")
+
+
+async def _finish_before_cancel(operation: Awaitable[_T]) -> _T:
+    pending = asyncio.ensure_future(operation)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError as cancelled:
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not pending.cancelled():
+            error = pending.exception()
+            if error is not None:
+                cancelled.add_note(f"Runtime operation failed: {type(error).__name__}")
+        raise
 
 
 class RuntimeStopSaveBlocked(RuntimeIpcError):
@@ -425,6 +448,7 @@ class RuntimeLifecycleManager:
         report_volume_usage: Callable[[str, int, dict[str, int]], Awaitable[None]] | None = None,
         monotonic_clock: Callable[[], float] = time.monotonic,
         git_mirror_cache: "GitMirrorCache | None" = None,
+        image_preparer=None,
     ) -> None:
         if not callable(monotonic_clock):
             raise TypeError("monotonic_clock must be callable")
@@ -439,7 +463,8 @@ class RuntimeLifecycleManager:
         self._report_volume_usage = report_volume_usage
         self._monotonic = monotonic_clock
         self._git_mirror_cache = git_mirror_cache
-        self._operation_locks = tuple(asyncio.Lock() for _ in range(64))
+        self._image_preparer = image_preparer
+        self._operation_locks: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
         self._startup_failures: dict[str, RuntimeStartupFailureObservation] = {}
 
     async def start(
@@ -456,6 +481,17 @@ class RuntimeLifecycleManager:
             if command.lease.expires_at <= now:
                 raise AgentStateConflict("lease expired before runtime start")
             async with self._operation_lock(command.spec.workspace_id):
+                if command.require_cached_image:
+                    # Cache may be evicted after Panel's pre-lease check. Never
+                    # initialize/mount or mutate a user volume for this miss.
+                    if self._image_preparer is None:
+                        raise RuntimePolicyError("Runtime image preparation is unavailable")
+                    try:
+                        cached = await self._image_preparer.cached(command.spec.image_digest, self._image_preparer.architecture)
+                    except Exception as error:
+                        raise RuntimePolicyError("Runtime image cache verification failed") from error
+                    if not cached:
+                        raise RuntimePolicyError("Runtime prepared image cache is no longer present; retry startup")
                 return await self._start(command)
         except BaseException as error:
             if command.request_id not in self._startup_failures:
@@ -489,19 +525,23 @@ class RuntimeLifecycleManager:
         startup_started = float(self._monotonic())
         recovery = "SM_WORKSPACE_RECOVERY_LIMIT_BYTES" in dict(command.spec.environment)
         now = int(self._clock())
+        if command.lease.expires_at <= now:
+            raise AgentStateConflict("lease expired before runtime start")
         decision = await self._state_call(self._state.begin_start, command, now=now)
         if decision.reused:
             observations: list[RuntimeStartupObservation] = []
-            observation: RuntimeObservation | None = None
             active_phase: str | None = "container"
             active_phase_started = float(self._monotonic())
-            try:
-                observation = await self._runtime.inspect_workspace(
-                    command.spec.workspace_id
-                )
-                if observation is None:
-                    raise RuntimePolicyError("reused Runtime is unavailable")
+            observation = await self._runtime.inspect_workspace(command.spec.workspace_id)
+            if observation is not None:
                 self._assert_observation(command, observation)
+                if observation.container_id != decision.record.container_id:
+                    raise RuntimePolicyError("reused Runtime container identity changed")
+                if observation.running and not observation.healthy:
+                    raise RuntimePolicyError("reused Runtime is not healthy")
+            try:
+                if observation is None or not observation.running:
+                    raise RuntimePolicyError("reused Runtime is unavailable")
                 observations.append(
                     self._startup_observation("container", active_phase_started)
                 )
@@ -538,6 +578,8 @@ class RuntimeLifecycleManager:
                     startup_observations=tuple(observations),
                     cache_observations=(RuntimeCacheObservation("volume", "hit"),),
                 )
+            except asyncio.CancelledError:
+                raise
             except BaseException as start_error:
                 rollback_succeeded, cleanup_error = (
                     await self._rollback_failed_start(
@@ -590,6 +632,7 @@ class RuntimeLifecycleManager:
                 )
                 raise
 
+        mount_attempted = False
         mount: WorkspaceVolumeMount | None = None
         ipc_mount: RuntimeIpcMount | None = None
         broker_ipc_mount: BrokerIpcMount | None = None
@@ -626,8 +669,9 @@ class RuntimeLifecycleManager:
                 )
             active_phase = "volume_mount"
             active_phase_started = float(self._monotonic())
-            mount = await self._volumes.fence_and_mount(
-                command.spec, command.lease.fencing_epoch
+            mount_attempted = True
+            mount = await _finish_before_cancel(
+                self._volumes.fence_and_mount(command.spec, command.lease.fencing_epoch)
             )
             observations.append(
                 self._startup_observation("volume_mount", active_phase_started)
@@ -704,6 +748,8 @@ class RuntimeLifecycleManager:
                 )
             active_phase = "container"
             active_phase_started = float(self._monotonic())
+            if command.lease.expires_at <= int(self._clock()):
+                raise AgentStateConflict("lease expired during runtime start")
             observation = await self._runtime.start(plan)
             self._assert_observation(command, observation)
             await self._runtime.wait_healthy(observation)
@@ -741,7 +787,8 @@ class RuntimeLifecycleManager:
             rollback_succeeded, cleanup_error = await self._rollback_failed_start(
                 command,
                 start_error=start_error,
-                release_writer=mount is not None,
+                release_writer=mount_attempted,
+                partial_mount=mount_attempted and mount is None,
             )
             self._remember_start_failure(
                 command.request_id,
@@ -848,25 +895,11 @@ class RuntimeLifecycleManager:
                 command.workspace_id,
                 command.maximum_fencing_epoch,
             )
-            if self._secrets is not None:
-                await self._secrets.cleanup_through(
-                    command.workspace_id,
-                    command.maximum_fencing_epoch,
-                )
-            if self._ipcs is not None:
-                await self._ipcs.cleanup_through(
-                    command.workspace_id,
-                    command.maximum_fencing_epoch,
-                )
-            if self._broker_ipcs is not None:
-                await self._broker_ipcs.cleanup_workspace_through(
-                    command.workspace_id,
-                    command.maximum_fencing_epoch,
-                )
-            await self._volumes.release_writer_through(
-                command.workspace_id,
-                command.maximum_fencing_epoch,
+            _, error = await self._cleanup_absent_resources(
+                command.workspace_id, command.maximum_fencing_epoch, through=True
             )
+            if error is not None:
+                raise error
             await self._state_call(
                 self._state.mark_absent,
                 command.workspace_id,
@@ -886,7 +919,10 @@ class RuntimeLifecycleManager:
         self._log_stop_phase(command, "begin", stop_started_at)
         current = await self._state_call(self._state.get, command.workspace_id)
         forced_with_unsaved_risk = False
-        if current is None or current.state != "stopped":
+        if current is None:
+            raise AgentStateConflict("Workspace runtime state is unavailable")
+        self._state.validate_stop(command, current)
+        if current.state != "stopped":
             observation = await self._runtime.inspect_workspace(command.workspace_id)
             if observation is not None and observation.running and not observation.storage_recovery:
                 forced_with_unsaved_risk = await self._prepare_stop(
@@ -904,6 +940,7 @@ class RuntimeLifecycleManager:
                 reused=True,
                 forced_with_unsaved_risk=decision.forced_with_unsaved_risk,
             )
+        runtime_absent = writer_released = False
         try:
             await self._runtime.stop_workspace(
                 command.workspace_id,
@@ -915,6 +952,7 @@ class RuntimeLifecycleManager:
                 command.workspace_id,
                 command.fencing_epoch,
             )
+            runtime_absent = True
             self._log_stop_phase(command, "runtime_absent", stop_started_at)
             if self._report_volume_usage is not None:
                 try:
@@ -936,29 +974,12 @@ class RuntimeLifecycleManager:
                     # never strand an already-stopped Runtime or its writer lease.
                     pass
             self._log_stop_phase(command, "usage_reported_or_deferred", stop_started_at)
-            if self._secrets is not None:
-                await self._secrets.cleanup(
-                    command.workspace_id,
-                    command.fencing_epoch,
-                )
-            self._log_stop_phase(command, "secrets_cleaned", stop_started_at)
-            if self._ipcs is not None:
-                await self._ipcs.cleanup(
-                    command.workspace_id,
-                    command.fencing_epoch,
-                )
-            if self._broker_ipcs is not None:
-                await self._broker_ipcs.cleanup(
-                    workspace_id=command.workspace_id,
-                    lease_id=command.lease_id,
-                    fencing_epoch=command.fencing_epoch,
-                )
-            self._log_stop_phase(command, "ipc_cleaned", stop_started_at)
-            await self._volumes.release_writer(
-                command.workspace_id,
-                command.fencing_epoch,
+            writer_released, error = await self._cleanup_absent_resources(
+                command.workspace_id, command.fencing_epoch,
+                stop=command, started_at=stop_started_at,
             )
-            self._log_stop_phase(command, "writer_released", stop_started_at)
+            if error is not None:
+                raise error
             record = await self._state_call(
                 self._state.mark_stopped,
                 command,
@@ -975,6 +996,8 @@ class RuntimeLifecycleManager:
             await self._state_call(
                 self._state.mark_stop_failed,
                 command,
+                runtime_absent=runtime_absent,
+                writer_released=writer_released,
                 now=int(self._clock()),
             )
             raise
@@ -1130,12 +1153,67 @@ class RuntimeLifecycleManager:
             self._startup_failures.pop(next(iter(self._startup_failures)))
         self._startup_failures[request_id] = observation
 
+    async def _cleanup_absent_resources(
+        self,
+        workspace_id: str,
+        epoch: int,
+        *,
+        through: bool = False,
+        release_writer: bool = True,
+        partial_mount: bool = False,
+        stop: RuntimeStopCommand | None = None,
+        started_at: float = 0.0,
+    ) -> tuple[bool, BaseException | None]:
+        first_error: BaseException | None = None
+
+        async def attempt(action, *args, **kwargs) -> bool:
+            nonlocal first_error
+            try:
+                await action(*args, **kwargs)
+                return True
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+                else:
+                    first_error.add_note(f"Additional cleanup failure: {type(error).__name__}")
+                return False
+
+        if self._secrets is not None:
+            cleanup = self._secrets.cleanup_through if through else self._secrets.cleanup
+            await attempt(cleanup, workspace_id, epoch)
+        if stop is not None and first_error is None:
+            self._log_stop_phase(stop, "secrets_cleaned", started_at)
+        if self._ipcs is not None:
+            cleanup = self._ipcs.cleanup_through if through else self._ipcs.cleanup
+            await attempt(cleanup, workspace_id, epoch)
+        if self._broker_ipcs is not None:
+            if stop is None:
+                await attempt(self._broker_ipcs.cleanup_workspace_through, workspace_id, epoch)
+            else:
+                await attempt(
+                    self._broker_ipcs.cleanup, workspace_id=workspace_id,
+                    lease_id=stop.lease_id, fencing_epoch=epoch,
+                )
+        if stop is not None and first_error is None:
+            self._log_stop_phase(stop, "ipc_cleaned", started_at)
+        released = not release_writer
+        if release_writer:
+            release = (
+                self._volumes.release_writer_through
+                if through or partial_mount else self._volumes.release_writer
+            )
+            released = await attempt(release, workspace_id, epoch)
+        if stop is not None and released:
+            self._log_stop_phase(stop, "writer_released", started_at)
+        return released, first_error
+
     async def _rollback_failed_start(
         self,
         command: RuntimeStartCommand,
         *,
         start_error: BaseException,
         release_writer: bool,
+        partial_mount: bool = False,
     ) -> tuple[bool, BaseException | None]:
         runtime_absent = False
         writer_released = not release_writer
@@ -1151,27 +1229,12 @@ class RuntimeLifecycleManager:
                 command.lease.fencing_epoch,
             )
             runtime_absent = True
-            if self._secrets is not None:
-                await self._secrets.cleanup(
-                    command.spec.workspace_id,
-                    command.lease.fencing_epoch,
-                )
-            if self._ipcs is not None:
-                await self._ipcs.cleanup(
-                    command.spec.workspace_id,
-                    command.lease.fencing_epoch,
-                )
-            if self._broker_ipcs is not None:
-                await self._broker_ipcs.cleanup_workspace_through(
-                    command.spec.workspace_id,
-                    command.lease.fencing_epoch,
-                )
-            if release_writer:
-                await self._volumes.release_writer(
-                    command.spec.workspace_id,
-                    command.lease.fencing_epoch,
-                )
-                writer_released = True
+            writer_released, error = await self._cleanup_absent_resources(
+                command.spec.workspace_id, command.lease.fencing_epoch,
+                release_writer=release_writer, partial_mount=partial_mount,
+            )
+            if error is not None:
+                raise error
         except BaseException as caught_cleanup_error:
             cleanup_error = caught_cleanup_error
             start_error.add_note(
@@ -1295,16 +1358,18 @@ class RuntimeLifecycleManager:
         raise RuntimeStopSaveBlocked(current.runtime_id)
 
     def _operation_lock(self, workspace_id: str) -> asyncio.Lock:
-        return self._operation_locks[
-            UUID(workspace_id).int % len(self._operation_locks)
-        ]
+        key = UUID(workspace_id)
+        lock = self._operation_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._operation_locks[key] = lock
+        return lock
 
     @staticmethod
     async def _state_call(method, *args, **kwargs):
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            _STATE_EXECUTOR,
-            functools.partial(method, *args, **kwargs),
+        return await _finish_before_cancel(
+            loop.run_in_executor(_STATE_EXECUTOR, functools.partial(method, *args, **kwargs))
         )
 
     @staticmethod
@@ -1478,7 +1543,7 @@ class AgentSecretMaterializer:
             if total > self._MAXIMUM_TOTAL_BYTES:
                 raise RuntimePolicyError("runtime secret values exceed total size limit")
             values.append(value)
-        return await asyncio.to_thread(self._write, command, tuple(values))
+        return await _finish_before_cancel(asyncio.to_thread(self._write, command, tuple(values)))
 
     async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None:
         try:
@@ -1954,6 +2019,9 @@ class DockerRuntimePlanCompiler:
             max(16 * 1024**2, spec.resources.memory_max_bytes // 8),
         )
         runtime_memory = spec.resources.memory_max_bytes - proxy_memory
+        build_cache_bytes = min(
+            spec.volume.tmpfs_bytes, spec.resources.memory_max_bytes // 8, 512 * 1024**2
+        )
         if runtime_memory < 48 * 1024**2:
             raise RuntimePolicyError("Runtime memory cannot cover the egress proxy")
         proxy_cpu = min(100, max(25, spec.resources.cpu_millicores // 10))
@@ -1988,9 +2056,11 @@ class DockerRuntimePlanCompiler:
         egress_proxy_name = (
             f"sm-egress-{spec.workspace_id}-{command.lease.fencing_epoch}"
         )
+        cache_pull_args = ("--pull=never",) if command.require_cached_image else ()
         argv = [
             self._policy.runtime_executable,
             "create",
+            *cache_pull_args,
             "--name",
             container_name,
             "--label",
@@ -2089,6 +2159,22 @@ class DockerRuntimePlanCompiler:
                 "--device-read-iops", f"{mount.io_device_path}:{spec.io.read_iops}",
                 "--device-write-iops", f"{mount.io_device_path}:{spec.io.write_iops}",
             ))
+        if not recovery:
+            cache_root = "/var/cache/tenon-build"
+            argv.extend((
+                "--tmpfs",
+                f"{cache_root}:rw,noexec,nosuid,nodev,size={build_cache_bytes},"
+                f"uid={spec.volume.uid},gid={spec.volume.gid},mode=0700",
+            ))
+            for name, directory in (
+                ("PIP_CACHE_DIR", "pip"),
+                ("UV_CACHE_DIR", "uv"),
+                ("NPM_CONFIG_CACHE", "npm"),
+                ("YARN_CACHE_FOLDER", "yarn"),
+                ("GOCACHE", "go-build"),
+                ("CCACHE_DIR", "ccache"),
+            ):
+                argv.extend(("--env", f"{name}={cache_root}/{directory}"))
         for name, value in spec.environment:
             argv.extend(("--env", f"{name}={value}"))
         if not recovery and not preview and not self._policy.workspace_trust_enabled:
@@ -2185,6 +2271,7 @@ class DockerRuntimePlanCompiler:
         proxy_argv = (
             self._policy.runtime_executable,
             "create",
+            *cache_pull_args,
             "--name",
             egress_proxy_name,
             "--label",
@@ -2363,7 +2450,7 @@ class DockerRuntimePlanCompiler:
             if relative_broker_directory.parent != Path(".") or not relative_broker_directory.name.startswith("b-"):
                 raise RuntimePolicyError("broker IPC volume subpath is invalid")
             broker_argv = (
-                self._policy.runtime_executable, "create", "--name", broker_name,
+                self._policy.runtime_executable, "create", *cache_pull_args, "--name", broker_name,
                 "--label", "sm.workspace.inference_broker=true",
                 "--label", f"sm.workspace.id={spec.workspace_id}",
                 "--label", f"sm.runtime.epoch={command.lease.fencing_epoch}",
@@ -2386,7 +2473,7 @@ class DockerRuntimePlanCompiler:
                 "python3", "-m", "workspace_inference_broker.main",
             )
             broker_egress_proxy_argv = (
-                self._policy.runtime_executable, "create", "--name", broker_egress_proxy_name,
+                self._policy.runtime_executable, "create", *cache_pull_args, "--name", broker_egress_proxy_name,
                 "--label", "sm.workspace.inference_egress_proxy=true",
                 "--label", f"sm.workspace.id={spec.workspace_id}", "--label", f"sm.runtime.epoch={command.lease.fencing_epoch}",
                 "--label", f"sm.runtime.spec_sha256={command.spec_sha256}", "--read-only", "--init", "--user", "65532:65532",

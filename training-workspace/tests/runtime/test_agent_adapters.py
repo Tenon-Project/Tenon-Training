@@ -527,7 +527,8 @@ def test_cgroup_v2_memory_high_controller_rejects_symlink_target(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_docker_adapter_starts_only_compiled_plan_and_verifies_labels(tmp_path):
+@pytest.mark.parametrize("prepared", [True, False])
+async def test_docker_adapter_starts_only_compiled_plan_and_verifies_labels(tmp_path, prepared):
     from workspace_runtime_agent.adapters import DockerRuntimeAdapter
     from workspace_runtime_agent.runtime import RuntimeLaunchPlan, WorkspaceVolumeMount
 
@@ -556,6 +557,7 @@ async def test_docker_adapter_starts_only_compiled_plan_and_verifies_labels(tmp_
         network_prefix="sm-workspace-runtime",
         runner=runner,
         health_timeout_seconds=2,
+        observe_image_cache=prepared,
         require_egress_proxy=False,
     )
     plan = RuntimeLaunchPlan(
@@ -570,6 +572,7 @@ async def test_docker_adapter_starts_only_compiled_plan_and_verifies_labels(tmp_
         argv=(
             "/usr/bin/docker",
             "create",
+            *(("--pull=never",) if prepared else ()),
             "--label",
             "sm.workspace.managed=true",
             "--label",
@@ -600,6 +603,7 @@ async def test_docker_adapter_starts_only_compiled_plan_and_verifies_labels(tmp_
 
     observation = await adapter.start(plan)
 
+    assert observation.image_cache_hit is (True if prepared else None)
     assert observation.healthy is True
     assert observation.container_port == 8080
     assert observation.local_port == 49152
@@ -966,3 +970,37 @@ async def test_subprocess_runner_bounded_stdin_and_output():
         await runner.run(command, timeout=3, input_bytes=b"x" * (64 * 1024 + 1))
     with pytest.raises(asyncio.TimeoutError):
         await runner.run((sys.executable,"-c","import time; time.sleep(10)"), timeout=0.1, input_bytes=payload)
+
+
+@pytest.mark.asyncio
+async def test_runner_reaps_child_with_paused_output(monkeypatch):
+    import asyncio
+    from workspace_runtime_agent.adapters import RuntimeCommandError, SubprocessCommandRunner
+
+    class Child:
+        returncode = None
+        stdout = asyncio.StreamReader(limit=1024)
+        stderr = asyncio.StreamReader(limit=1024)
+
+        def kill(self):
+            self.returncode = -9
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            while self.returncode is None or not self.stdout.at_eof():
+                await asyncio.sleep(0.001)
+            return self.returncode
+
+    child = Child()
+    child.stdout.feed_data(b"x" * 131072)
+
+    async def launch(*args, **kwargs):
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    runner = SubprocessCommandRunner(maximum_output_bytes=1024)
+    with pytest.raises(RuntimeCommandError, match="output exceeded"):
+        await asyncio.wait_for(runner.run(("/bin/example",), timeout=1), timeout=2)
+    assert child.returncode == -9
+    assert child.stdout.at_eof()

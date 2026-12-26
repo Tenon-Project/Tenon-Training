@@ -80,8 +80,10 @@ describe('日志区域反馈与正文操作', () => {
       '[TENON_PREP_V1] {"stage":"prepare_failed"}',
     ])
   })
-  it('主日志精简可信内部统计、保留实际输出顺序与重试，并导出完整窗口', async () => {
-    const wrapper = await render()
+  it('主日志精简可信内部统计、保留实际输出顺序与重试，原始全量导出不按窗口重组', async () => {
+    const raw = '[TENON_PREP_V1] {"stage":"code_extracted"}\n[TENON_PREP_V1] {"stage":"venv_create","state":"finished","exit":0}\nERROR: actual installer error\nepoch 1\n'
+    const get = vi.fn((url: string) => Promise.resolve(url.includes('/logs/export') ? new Blob([raw], { type: 'text/plain;charset=utf-8' }) : history()))
+    const wrapper = await render(get)
     await flushPromises()
     const source = Source.instances[0]!
     source.dispatchEvent(new Event('open'))
@@ -126,13 +128,10 @@ describe('日志区域反馈与正文操作', () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     try {
       await wrapper.findAll('button').find(button => button.text() === '导出日志')!.trigger('click')
+      await flushPromises()
       const blob = create.mock.calls[0]![0] as Blob
-      const exported = await blob.text()
-      expect(exported).toContain('代码解包完成')
-      expect(exported).toContain('创建 Python 虚拟环境：执行结束（退出码 0）')
-      expect(exported).toContain('ERROR: actual installer error')
-      expect(exported).toContain('epoch 1')
-      expect(exported).toContain('[TENON_PREP_V1] {"stage":"venv_create"}')
+      expect(await blob.text()).toBe(raw)
+      expect(get.mock.calls.some(([url]) => url.includes('/logs/export'))).toBe(true)
       expect(revoke).toHaveBeenCalledWith('blob:fixture')
     } finally {
       create.mockRestore(); revoke.mockRestore(); click.mockRestore()
@@ -331,7 +330,7 @@ describe('日志真实游标分页', () => {
     const wrapper = await render(get)
     await flushPromises()
     expect(Source.instances).toHaveLength(1)
-    expect(query(get.mock.calls[0]![0]).get('limit')).toBe('16')
+    expect(query(get.mock.calls[0]![0]).get('limit')).toBe('1000')
     const source = Source.instances[0]!
     source.dispatchEvent(new Event('open'))
     source.message('line-43\n', 0, 43)
@@ -396,5 +395,206 @@ describe('日志真实游标分页', () => {
     resolve(paged([20, 21], 'before', false))
     await flushPromises()
     expect(wrapper.get('pre').text()).toBe('line-5')
+  })
+
+  it('首屏按1000分块窗口立即显示，不预加载历史；显式向上读取后保留完整顺序', async () => {
+    const get = vi.fn((url:string) => {
+      const before=query(url).get('before_seq')
+      if (before==='16') return Promise.resolve(paged(Array.from({length:16},(_,i)=>i),'before',false))
+      return Promise.resolve(paged(Array.from({length:16},(_,i)=>i+16),'latest',true))
+    })
+    const wrapper=await render(get,undefined,undefined,true)
+    await flushPromises()
+    expect(wrapper.get('pre').text().split('\n')).toHaveLength(16)
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(query(get.mock.calls[0]![0]).get('limit')).toBe('1000')
+    expect(get.mock.calls.some(([url])=>query(url).has('before_seq'))).toBe(false)
+    await wrapper.findAll('button').find(button=>button.text()==='加载更早日志')!.trigger('click')
+    await flushPromises()
+    expect(query(get.mock.calls[1]![0]).get('limit')).toBe('1000')
+    const lines=wrapper.get('pre').text().split('\n')
+    expect(lines).toHaveLength(32)
+    expect(lines[0]).toBe('line-0')
+    expect(lines.at(-1)).toBe('line-31')
+  })
+
+  it('顶部向上滚轮即可触发加载更早日志（即使当前内容未超出容器高度）', async () => {
+    const get = vi.fn((url: string) => {
+      const before = query(url).get('before_seq')
+      if (before === '40') return Promise.resolve(paged([38, 39], 'before', false))
+      return Promise.resolve(paged([40, 41], 'latest', true))
+    })
+    const wrapper = await render(get, undefined, undefined, true)
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(1)
+    await wrapper.get('pre').trigger('wheel', { deltaY: -40 })
+    await flushPromises()
+    expect(get.mock.calls.some(([url]) => query(url).get('before_seq') === '40')).toBe(true)
+    expect(wrapper.get('pre').text()).toBe('line-38\nline-39\nline-40\nline-41')
+  })
+
+  it('容忍后端 available=false 占位分块，展示提示而不整页失败', async () => {
+    const get = vi.fn().mockResolvedValue({
+      status: 1,
+      data: {
+        job_id: id,
+        stream: 'all',
+        chunks: [
+          { seq: 0, offset: 0, text: 'before\n', available: true, stream: 'stdout' },
+          { seq: 1, offset: 7, text: '', available: false, stream: 'stdout' },
+          { seq: 2, offset: 15, text: 'after\n', available: true, stream: 'stdout' },
+        ],
+        has_more: false,
+        next_before_seq: null,
+        next_after_seq: null,
+        truncated: false,
+      },
+    })
+    const wrapper = await render(get, undefined, undefined, true)
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toBe('before\n[该段日志暂不可用]\nafter')
+    expect(wrapper.text()).not.toContain('历史日志加载失败')
+  })
+
+  it('SSE 连续序号空洞时 catchup 走 800ms 去抖且使用大页，避免请求风暴', async () => {
+    const get = vi.fn((url: string) => {
+      if (query(url).has('after_seq')) return Promise.resolve(paged([11, 12, 13, 14, 15], 'after', false))
+      return Promise.resolve(paged([10], 'latest', false))
+    })
+    await render(get)
+    await flushPromises()
+    const source = Source.instances[0]!
+    source.dispatchEvent(new Event('open'))
+    await flushPromises()
+    const afterBefore = get.mock.calls.filter(([url]) => query(url).has('after_seq')).length
+    // Burst of 5 gapped events within the debounce window
+    source.message('line-12\n', 12, 12)
+    source.message('line-13\n', 13, 13)
+    source.message('line-14\n', 14, 14)
+    source.message('line-15\n', 15, 15)
+    await flushPromises()
+    // Should not fire 4 immediate HTTP requests
+    const afterBurst = get.mock.calls.filter(([url]) => query(url).has('after_seq')).length
+    expect(afterBurst - afterBefore).toBeLessThanOrEqual(1)
+    await vi.advanceTimersByTimeAsync(900)
+    await flushPromises()
+    const afterCalls = get.mock.calls.filter(([url]) => query(url).has('after_seq'))
+    expect(afterCalls.some(([url]) => query(url).get('limit') === '200')).toBe(true)
+  })
+
+  it('终态切换延迟关闭 SSE 并执行补偿 catchup，不丢失最后几行日志', async () => {
+    const get = vi.fn((url: string) => {
+      if (query(url).has('after_seq')) return Promise.resolve(paged([2, 3], 'after', false))
+      return Promise.resolve(paged([0, 1], 'latest', false))
+    })
+    const closeSpy = vi.spyOn(Source.prototype, 'close')
+    const wrapper = await render(get)
+    await flushPromises()
+    const source = Source.instances[0]!
+    source.dispatchEvent(new Event('open'))
+    await flushPromises()
+    closeSpy.mockClear()
+
+    await wrapper.setProps({ finished: true })
+    await flushPromises()
+    // SSE must stay open during the terminal drain window
+    expect(closeSpy).not.toHaveBeenCalled()
+    source.message('final traceback line\n', 4, 4, 4, 'stderr')
+    await vi.advanceTimersByTimeAsync(100)
+    await flushPromises()
+    expect(wrapper.get('pre').text()).toContain('final traceback line')
+
+    // After drain window (~2.5s), SSE closes and final catchup runs
+    await vi.advanceTimersByTimeAsync(2600)
+    await flushPromises()
+    expect(closeSpy).toHaveBeenCalled()
+    closeSpy.mockRestore()
+  })
+
+  it('加载更早日志按钮在内容可滚动时仍常驻顶部，导出优先调用后端全量导出 API', async () => {
+    const exportBlob = new Blob(['full-export-line-1\nfull-export-line-2\n'], { type: 'text/plain;charset=utf-8' })
+    const get = vi.fn((url: string) => {
+      if (url.includes('/logs/export')) return Promise.resolve(exportBlob)
+      return Promise.resolve(paged([40, 41], 'latest', true))
+    })
+    const wrapper = await render(get, undefined, undefined, true)
+    await flushPromises()
+    // Simulate scrollable container
+    const pre = wrapper.get('pre').element
+    Object.defineProperty(pre, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(pre, 'clientHeight', { value: 400, configurable: true })
+    await wrapper.get('pre').trigger('scroll')
+    await flushPromises()
+    // Button must remain visible even when scrollable is true
+    expect(wrapper.findAll('button').some(button => button.text() === '加载更早日志')).toBe(true)
+
+    const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:full-export')
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      await wrapper.findAll('button').find(button => button.text() === '导出日志')!.trigger('click')
+      await flushPromises()
+      expect(get.mock.calls.some(([url]) => url.includes('/logs/export'))).toBe(true)
+      const blob = create.mock.calls[0]![0] as Blob
+      expect(await blob.text()).toBe('full-export-line-1\nfull-export-line-2\n')
+    } finally {
+      create.mockRestore(); revoke.mockRestore(); click.mockRestore()
+    }
+  })
+
+  it('后端全量导出失败时提示重试，不将已加载窗口伪装为全量', async () => {
+    const get=vi.fn((url:string)=>url.includes('/logs/export')?Promise.reject(new Error('network error')):Promise.resolve(paged([40,41],'latest',true)))
+    const wrapper=await render(get,undefined,undefined,true)
+    await flushPromises()
+    const create=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:must-not-exist')
+    try {
+      await wrapper.findAll('button').find(button=>button.text()==='导出日志')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('全量日志导出失败，请重试。')
+      expect(create).not.toHaveBeenCalled()
+      expect(wrapper.get('pre').text()).toContain('line-40')
+    } finally {create.mockRestore()}
+  })
+
+  it.each([401,403,404])('导出访问拒绝%s立即清理窗口和流，不回退已加载日志', async code=>{
+    const get=vi.fn((url:string)=>url.includes('/logs/export')?Promise.reject({response:{status:code}}):Promise.resolve(paged([40,41],'latest',true)))
+    const wrapper=await render(get)
+    await flushPromises()
+    const create=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:must-not-exist')
+    const close=vi.spyOn(Source.prototype,'close')
+    try{
+      await wrapper.findAll('button').find(button=>button.text()==='导出日志')!.trigger('click')
+      await flushPromises()
+      expect(create).not.toHaveBeenCalled()
+      expect(wrapper.find('pre').exists()).toBe(false)
+      expect(close).toHaveBeenCalled()
+      expect(wrapper.findAll('button').find(button=>button.text()==='导出日志')!.attributes('disabled')).toBeDefined()
+    }finally{create.mockRestore();close.mockRestore()}
+  })
+
+  it.each(['permission','switch'])('导出期间%s变化会取消请求并拒绝迟到文件',async change=>{
+    let finish!: (value: Blob)=>void
+    const pending=new Promise<Blob>(resolve=>{finish=resolve})
+    let signal:AbortSignal|undefined
+    const allowed=ref(true)
+    const get=vi.fn((url:string,config?:{signal?:AbortSignal})=>{
+      if(url.includes('/logs/export')){signal=config?.signal;return pending}
+      return Promise.resolve(paged([40,41],'latest',true))
+    })
+    const wrapper=await render(get,undefined,allowed,true)
+    await flushPromises()
+    const create=vi.spyOn(URL,'createObjectURL').mockReturnValue('blob:must-not-exist')
+    try{
+      await wrapper.findAll('button').find(button=>button.text()==='导出日志')!.trigger('click')
+      await flushPromises()
+      expect(signal).toBeDefined()
+      if(change==='permission')allowed.value=false
+      else await wrapper.setProps({jobId:'f0050000-0000-4000-8000-000000000002'})
+      expect(signal?.aborted).toBe(true)
+      finish(new Blob(['private-late-content'],{type:'text/plain'}))
+      await flushPromises()
+      expect(create).not.toHaveBeenCalled()
+      expect(wrapper.text()).not.toContain('private-late-content')
+    }finally{create.mockRestore()}
   })
 })

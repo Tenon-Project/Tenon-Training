@@ -33,6 +33,7 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.StartupActivityProbe = void 0;
 exports.endWorkspace = endWorkspace;
 exports.activate = activate;
 exports.deactivate = deactivate;
@@ -45,6 +46,7 @@ const stream_1 = require("stream");
 const promises_1 = require("stream/promises");
 const vscode = __importStar(require("vscode"));
 const trainingConsole_1 = require("./trainingConsole");
+const trainingSubmissionAttempt_1 = require("./trainingSubmissionAttempt");
 const ACTIVITY_INTERVAL_MS = 60_000;
 const STOP_NOTICE_MIN_SECONDS = 120;
 const STOP_NOTICE_MAX_SECONDS = 600;
@@ -928,6 +930,7 @@ function rendererGeneration() {
     return { renderer_id, management_id, generation, extension_id, session_id };
 }
 class RegisteredIpcConnection {
+    onRegistered;
     socket;
     reconnectTimer;
     reconnectDelayMs = 1_000;
@@ -942,8 +945,15 @@ class RegisteredIpcConnection {
     stopNoticeNonce = '';
     stopNoticeTimer;
     stopNoticeStatusBar;
+    constructor(onRegistered = () => undefined) {
+        this.onRegistered = onRegistered;
+    }
     start() {
         this.connect();
+    }
+    isCurrentRegistration() {
+        return !this.disposed && this.registered && !!this.socket && !!this.registeredIdentity
+            && sameRuntimeIdentity(this.registeredIdentity);
     }
     dispose() {
         this.disposed = true;
@@ -1105,6 +1115,7 @@ class RegisteredIpcConnection {
             this.registered = true;
             this.reconnectDelayMs = 1_000;
             socket.setTimeout(0);
+            this.onRegistered();
             return;
         }
         if (this.finalCleanPending && message.nonce === this.finalCleanPending.nonce) {
@@ -1453,7 +1464,7 @@ async function readTraining(kind, page = 1, id) {
         throw new Error('训练服务响应无效');
     return value;
 }
-async function submitTraining(options) {
+async function prepareTrainingSubmission(options) {
     const defaults = vscode.workspace.getConfiguration('tenonWorkspace').get('trainingDefaults', {});
     if (!isRecord(options) || typeof options.experiment_id !== 'string')
         throw new Error('Training options are required');
@@ -1484,11 +1495,17 @@ async function submitTraining(options) {
     const snapshotId = isCleanAndPushed(repository)
         ? ''
         : await createDirtySnapshot(dirty, normalizedOptions.submission_id);
-    const operation = submittedOperation(await sendIpc('action', {
-        name: 'submit_training',
-        input: { options: normalizedOptions, dirty, snapshot_id: snapshotId },
-    }, 30_000));
-    return operation;
+    return { options: normalizedOptions, dirty, snapshot_id: snapshotId };
+}
+function trainingSubmissionAttempt(context) {
+    // WorkspaceState is this workspace's local IDE persistence, not webview state.
+    // Keep only the original submission payload (never a ticket/cookie/credential).
+    // A new lease on the same workspace may replay the idempotency key; another
+    // workspace must not see or replay this intent.
+    const storageKey = () => `tenon.pendingTrainingSubmission.v1.${runtimeIdentity().workspace_id}`;
+    return new trainingSubmissionAttempt_1.TrainingSubmissionAttempt(() => context.workspaceState.get(storageKey()), payload => context.workspaceState.update(storageKey(), payload), async (payload) => submittedOperation(await sendIpc('action', {
+        name: 'submit_training', input: payload,
+    }, 30_000)));
 }
 async function openTrainingJob(jobId) {
     if (typeof jobId !== 'string' || !UUID_PATTERN.test(jobId))
@@ -1514,17 +1531,13 @@ function activityStatus(summary) {
         debug_active: vscode.debug.activeDebugSession !== undefined,
     };
 }
-async function reportActivity(kind = 'editor') {
-    const now = Date.now();
-    if (now - lastActivityAt < ACTIVITY_INTERVAL_MS)
-        return;
-    lastActivityAt = now;
-    let status;
+let lastPublishedActivityState;
+async function readActivityStatus() {
     try {
-        status = activityStatus(await getDirtySummary());
+        return activityStatus(await getDirtySummary());
     }
     catch {
-        status = {
+        return {
             dirty_state: 'unknown',
             unsaved_file_count: 0,
             git_change_count: 0,
@@ -1533,8 +1546,64 @@ async function reportActivity(kind = 'editor') {
             debug_active: vscode.debug.activeDebugSession !== undefined,
         };
     }
-    await sendIpc('activity', { kind, occurred_at: new Date(now).toISOString(), status });
 }
+async function publishActivityStatus(kind, status) {
+    await sendIpc('activity', { kind, occurred_at: new Date().toISOString(), status });
+    lastPublishedActivityState = status.dirty_state;
+}
+async function reportActivity(kind = 'editor') {
+    const now = Date.now();
+    if (now - lastActivityAt < ACTIVITY_INTERVAL_MS)
+        return;
+    lastActivityAt = now;
+    await publishActivityStatus(kind, await readActivityStatus());
+}
+// After the bound repository and the authenticated save bridge initialize,
+// issue at most one authoritative readiness sample. An early focus event
+// may have reported unknown; don't wait another 60 seconds for user input.
+// Never periodically mark an idle workspace active. Unknown remains unknown.
+class StartupActivityProbe {
+    report;
+    retryDelays;
+    started = false;
+    disposed = false;
+    timer;
+    constructor(report, retryDelays = [1_000, 2_000, 4_000, 8_000, 16_000]) {
+        this.report = report;
+        this.retryDelays = retryDelays;
+    }
+    start() {
+        if (this.started || this.disposed)
+            return;
+        this.started = true;
+        void this.run(0);
+    }
+    dispose() {
+        this.disposed = true;
+        if (this.timer)
+            clearTimeout(this.timer);
+        this.timer = undefined;
+    }
+    async run(attempt) {
+        if (this.disposed)
+            return;
+        let complete = false;
+        try {
+            complete = await this.report(() => !this.disposed);
+        }
+        catch {
+            // Transient initialization/IPC failure may be retried, within the
+            // bounded startup window only.
+        }
+        if (complete || this.disposed || attempt >= this.retryDelays.length)
+            return;
+        this.timer = setTimeout(() => {
+            this.timer = undefined;
+            void this.run(attempt + 1);
+        }, this.retryDelays[attempt]);
+    }
+}
+exports.StartupActivityProbe = StartupActivityProbe;
 async function notifyDeferredGitLfs() {
     if (process.env.SM_WORKSPACE_GIT_SSH_BROKER !== '1')
         return;
@@ -1553,21 +1622,63 @@ async function notifyDeferredGitLfs() {
 }
 let activeRegisteredIpc;
 function activate(context) {
+    lastActivityAt = 0;
+    lastPublishedActivityState = undefined;
     console.log('[Tenon Workspace Control] EXTENSION_ACTIVATED');
-    void initializeWorkspaceRepository().then(notifyDeferredGitLfs).catch(() => {
+    let repositoryBootstrapped = false;
+    let bridgeRegistered = false;
+    const startupActivity = new StartupActivityProbe(async (isActive) => {
+        if (!isActive() || !registeredIpc.isCurrentRegistration())
+            return false;
+        if (lastPublishedActivityState && lastPublishedActivityState !== 'unknown')
+            return true;
+        const sample = await beforePrepareStopDeadline(readActivityStatus, Date.now() + 3_000);
+        if (!sample.ok || sample.value.dirty_state === 'unknown'
+            || !isActive() || !registeredIpc.isCurrentRegistration())
+            return false;
+        if (lastPublishedActivityState && lastPublishedActivityState !== 'unknown')
+            return true;
+        await publishActivityStatus('editor', sample.value);
+        lastActivityAt = Date.now();
+        return true;
+    });
+    const startReadinessProbe = () => {
+        if (repositoryBootstrapped && bridgeRegistered)
+            startupActivity.start();
+    };
+    void initializeWorkspaceRepository().then(() => {
+        repositoryBootstrapped = true;
+        startReadinessProbe();
+        return notifyDeferredGitLfs();
+    }).catch(() => {
         console.error('[Tenon Workspace Control] GIT_BOOTSTRAP_FAILED');
         void vscode.window.showErrorMessage(localize('Workspace repository initialization failed'));
     });
+    const submission = trainingSubmissionAttempt(context);
+    const submitTraining = (options) => submission.begin(() => prepareTrainingSubmission(options));
     const trainingConsole = new trainingConsole_1.TrainingConsole(context.extensionUri, {
         read: readTraining, submit: submitTraining,
-        status: operationId => sendIpc('action', { name: 'training_status', input: { operation_id: operationId } }, 20000),
+        hasPendingSubmission: () => submission.hasPending(),
+        acceptedOperation: () => submission.acceptedOperation()?.operation_id,
+        resumeSubmission: () => submission.resume(),
+        status: async (operationId) => {
+            const result = await sendIpc('action', { name: 'training_status', input: { operation_id: operationId } }, 20000);
+            if (isRecord(result) && ((result.state === 'succeeded' && typeof result.job_id === 'string' && UUID_PATTERN.test(result.job_id))
+                || (['failed', 'cancelled'].includes(String(result.state)) && result.job_id === ''))) {
+                await submission.finish(operationId);
+            }
+            return result;
+        },
         openJob: openTrainingJob, openProject: openTrainingProject,
     });
-    const registeredIpc = new RegisteredIpcConnection();
+    const registeredIpc = new RegisteredIpcConnection(() => {
+        bridgeRegistered = true;
+        startReadinessProbe();
+    });
     activeRegisteredIpc = registeredIpc;
     registeredIpc.start();
     registerWorkspaceStopStatusItem(context);
-    context.subscriptions.push(registeredIpc, vscode.commands.registerCommand('workspace.prepareStop', prepareStop), vscode.commands.registerCommand('workspace.endWorkspace', endWorkspace), vscode.commands.registerCommand('workspace.openWorkspaceDashboard', openWorkspaceDashboard), vscode.commands.registerCommand('workspace.openTrainingProject', openTrainingProject), vscode.commands.registerCommand('workspace.submitTraining', (options) => {
+    context.subscriptions.push(registeredIpc, startupActivity, vscode.commands.registerCommand('workspace.prepareStop', prepareStop), vscode.commands.registerCommand('workspace.endWorkspace', endWorkspace), vscode.commands.registerCommand('workspace.openWorkspaceDashboard', openWorkspaceDashboard), vscode.commands.registerCommand('workspace.openTrainingProject', openTrainingProject), vscode.commands.registerCommand('workspace.submitTraining', (options) => {
         if (isRecord(options) && typeof options.experiment_id === 'string')
             return submitTraining(options);
         trainingConsole.show('submit');

@@ -38,7 +38,7 @@ const { t } = useTrainingI18n()
         :aria-label="t('training_core.experimentDetail.jobs.selectForComparison', '选择 {name} 进行对比', { name })" @click.stop="!busy && !selectionDisabled && emit('select')" />
       <span v-else-if="!showAuthor" class="experiment-job-card__time" :title="`${timeLabel}: ${createdAt}`"><v-icon icon="mdi-clock-outline" size="14" aria-hidden="true" />{{ createdAt }}</span>
     </div>
-    <p v-if="footnote" class="experiment-job-card__note">{{ footnote }}</p>
+    <slot name="footnote"><p v-if="footnote" class="experiment-job-card__note">{{ footnote }}</p></slot>
   </article>
 </template>
 

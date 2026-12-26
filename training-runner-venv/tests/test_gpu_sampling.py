@@ -120,6 +120,6 @@ def test_release_failure_is_swallowed(sampling):
 
 def test_sampling_parameters_match_docker_runner(sampling, monkeypatch):
     """两个 Runner 必须使用相同的采样参数，避免同节点行为不一致。"""
-    assert sampling.DEFAULT_SAMPLE_INTERVAL_SECONDS == 5
-    assert sampling.DEFAULT_BATCH_SECONDS == 30
+    assert sampling.DEFAULT_SAMPLE_INTERVAL_SECONDS == 1
+    assert sampling.DEFAULT_BATCH_SECONDS == 1
     assert sampling.DEFAULT_MAX_SAMPLES_PER_BATCH == 60

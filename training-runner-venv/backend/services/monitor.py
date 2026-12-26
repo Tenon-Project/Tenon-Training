@@ -17,8 +17,8 @@ STATE_COMPLETED = "completed"
 STATE_FAILED = "failed"
 STATE_KILLED = "killed"
 TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_KILLED})
-DEFAULT_POLL_INTERVAL_SECONDS = 5
-DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
+DEFAULT_POLL_INTERVAL_SECONDS = 1
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 1
 
 # 终态事件里携带的日志尾部长度。Core 的故障归因（FAULT_PATTERNS）只读事件
 # 载荷，不带尾部时所有基于 stderr 关键词的规则都无法命中，用户只能看到
@@ -228,6 +228,35 @@ class MonitorContext:
     runtime_limit_requested_ms: int = 0
     runtime_kill_requested_ms: int = 0
     reliable_output: bool = False
+    reliable_terminal_final_seq: int | None = None
+    reliable_terminal_ack_seq: int = -1
+    reliable_terminal_stalled: bool = False
+    reliable_terminal_receipt: dict | None = None
+
+
+def validate_quiescence(receipt, *, job_id, handle_id):
+    """Validate the exact authenticated workload proof shape, never infer absence."""
+    if "workload_quiescent" not in receipt and "quiescence_receipt" not in receipt:
+        return None
+    if receipt.get("workload_quiescent") is not True:
+        raise ValueError("invalid workload quiescence declaration")
+    proof = receipt.get("quiescence_receipt")
+    keys = {"version", "workload_id", "exec_handle_id", "attempt_id", "generation",
+            "pid", "finished_at", "status", "exit_code", "output_final_seq", "output_capture_incomplete"}
+    if (not isinstance(proof, Mapping) or set(proof) != keys or type(proof["version"]) is not int
+            or proof["version"] != 1 or proof["workload_id"] != job_id
+            or proof["exec_handle_id"] != proof["attempt_id"]
+            or (handle_id is not None and proof["exec_handle_id"] != handle_id)
+            or type(proof["generation"]) is not int or proof["generation"] < 1
+            or any(type(proof[k]) is not int or type(receipt.get(k)) is not int or proof[k] != receipt.get(k)
+                   for k in ("pid", "exit_code", "output_final_seq"))
+            or type(proof["finished_at"]) is not int or proof["finished_at"] != int(receipt.get("finished_at") or 0)
+            or proof["status"] != receipt.get("status")
+            or type(proof["output_capture_incomplete"]) is not bool
+            or type(receipt.get("output_capture_incomplete")) is not bool
+            or proof["output_capture_incomplete"] != receipt.get("output_capture_incomplete")):
+        raise ValueError("invalid workload quiescence receipt")
+    return dict(proof)
 
 
 def poll_once(
@@ -242,7 +271,14 @@ def poll_once(
         probe = deps.venv_probe(ctx.node_uuid, ctx.process_id) or {}
     except Exception as exc:
         Log.warning(f"[training-runner-venv] probe failed for process={ctx.process_id}: {exc}")
-        return outcome
+        if not (ctx.reliable_output and ctx.reliable_terminal_receipt):
+            return outcome
+        probe = dict(ctx.reliable_terminal_receipt)
+    # Only a previously authenticated terminal receipt for this handle
+    # can survive loss of the Node's volatile PID registry.
+    if (ctx.reliable_output and ctx.reliable_terminal_receipt
+            and _probe_reports_process_lost(probe)):
+        probe = dict(ctx.reliable_terminal_receipt)
     new_state, exit_code = _parse_probe_state(probe)
     lost = _probe_reports_process_lost(probe)
     new_state, timed_out = _apply_runtime_limit(ctx, deps, probe, new_state)
@@ -250,7 +286,7 @@ def poll_once(
     outcome["exit_code"] = exit_code
     ctx.last_resource = _extract_probe_resource(probe) if new_state == STATE_RUNNING else None
     if new_state in TERMINAL_STATES:
-        observed = probe.get("finished_at")
+        observed = (probe["result"] if isinstance(probe.get("result"), Mapping) else probe).get("finished_at")
         now = time.time()
         if (type(observed) in (int, float) and math.isfinite(observed)
                 and 0 < observed <= now and observed >= ctx.started_at_ms / 1000 - 5):
@@ -261,25 +297,92 @@ def poll_once(
         nested = probe.get("result")
         receipt = nested if isinstance(nested, dict) else probe
         final_seq, ack_seq = receipt.get("output_final_seq"), receipt.get("output_ack_seq")
-        outcome["reliable_output_final_seq"] = final_seq if type(final_seq) is int and final_seq >= -1 else None
-        outcome["reliable_output_ack_pending"] = type(final_seq) is int and type(ack_seq) is int and ack_seq < final_seq
-        if (receipt.get("reliable_output") is True and type(final_seq) is int and final_seq>=-1
-                and type(receipt.get("output_capture_incomplete")) is bool and type(ack_seq) is int and -1<=ack_seq<=final_seq
-                and deps.seal_reliable_output is not None):
+        valid_receipt = (
+            receipt.get("reliable_output") is True
+            and type(final_seq) is int and -1 <= final_seq <= 2**53 - 1
+            and type(ack_seq) is int and -1 <= ack_seq <= final_seq
+            and type(receipt.get("output_capture_incomplete")) is bool
+            and (ctx.reliable_terminal_final_seq is None or ctx.reliable_terminal_final_seq == final_seq)
+        )
+        outcome["reliable_output_final_seq"] = final_seq if valid_receipt else ctx.reliable_terminal_final_seq
+        # A failed or incomplete response cannot authorize destructive cleanup.
+        outcome["reliable_output_ack_pending"] = True
+        sealed = None
+        if valid_receipt and deps.seal_reliable_output is not None:
+            ctx.reliable_terminal_final_seq = final_seq
             try:
-                sealed=deps.seal_reliable_output(final_seq,receipt["output_capture_incomplete"],ack_seq)
-                reliable_tails={field:sealed[field] for field in ("stdout_tail","stderr_tail")
-                                if isinstance(sealed,dict) and type(sealed.get(field)) is str and len(sealed[field].encode("utf-8"))<=8192}
+                quiescence = validate_quiescence(receipt, job_id=ctx.job_id, handle_id=ctx.handle_id)
+                terminal_process = None
+                raw_status = receipt.get("status") or receipt.get("state")
+                pid = receipt.get("pid")
+                if (type(pid) is int and pid > 0 and type(exit_code) is int
+                        and ctx.terminal_finished_at > 0 and raw_status in ("completed", "failed", "killed", "timeout")):
+                    terminal_process = {"status": raw_status, "exit_code": exit_code,
+                        "finished_at": ctx.terminal_finished_at, "pid":pid,
+                        "quiescence_receipt": quiescence}
+                candidate = (deps.seal_reliable_output(final_seq, receipt["output_capture_incomplete"], ack_seq,
+                                                       terminal_process=terminal_process)
+                             if terminal_process is not None else
+                             deps.seal_reliable_output(final_seq, receipt["output_capture_incomplete"], ack_seq))
+                if not (
+                    isinstance(candidate, Mapping)
+                    and candidate.get("sealed") is True
+                    and candidate.get("final_sequence") == final_seq
+                    and type(candidate.get("capture_incomplete")) is bool
+                    and type(candidate.get("ack_global_seq")) is int
+                    and type(candidate.get("terminal_ack_sequence")) is int
+                    and -1 <= candidate["terminal_ack_sequence"] <= candidate["ack_global_seq"] <= final_seq
+                    and candidate["terminal_ack_sequence"] >= ack_seq
+                ):
+                    raise ValueError("durable output seal proof invalid")
+                sealed = candidate
             except Exception:
                 Log.warning("[training-runner-venv] durable output seal deferred")
-                if _wait_for_terminal_logs(ctx):
-                    return outcome
-                outcome["logs_incomplete"]=True
-        outcome["logs_incomplete"] = bool(outcome.get("logs_incomplete")) or (
-            receipt.get("reliable_output") is not True or type(final_seq) is not int
-            or type(ack_seq) is not int or final_seq < -1 or ack_seq != final_seq
-            or receipt.get("logs_incomplete") is not False
-        )
+        if sealed is not None:
+            # A terminal ack in Core is itself backed by the exact authenticated
+            # node RPC (including late replay). It may be newer than the probe;
+            # it is never larger than the committed contiguous cursor.
+            progress = sealed["terminal_ack_sequence"]
+            ctx.reliable_terminal_receipt = {
+                "status": raw_status or ("timeout" if timed_out else new_state), "exit_code": exit_code,
+                "finished_at": ctx.terminal_finished_at or int(time.time()),
+                **({"pid":pid} if type(pid) is int else {}),
+                **({"workload_quiescent":True,"quiescence_receipt":quiescence} if quiescence else {}),
+                "reliable_output": True, "output_final_seq": final_seq,
+                "output_ack_seq": progress,
+                "output_capture_incomplete": bool(receipt["output_capture_incomplete"] or sealed["capture_incomplete"]),
+                "logs_incomplete": bool(receipt["output_capture_incomplete"] or sealed["capture_incomplete"] or progress < final_seq),
+            }
+            if progress > ctx.reliable_terminal_ack_seq:
+                ctx.reliable_terminal_ack_seq = progress
+                ctx.terminal_log_failed_since_ms = 0
+                ctx.reliable_terminal_stalled = False
+            if progress == final_seq:
+                reliable_tails = {field: sealed[field] for field in ("stdout_tail", "stderr_tail")
+                                  if type(sealed.get(field)) is str and len(sealed[field].encode("utf-8")) <= 8192}
+                outcome["reliable_output_ack_pending"] = False
+                outcome["logs_incomplete"] = bool(
+                    receipt["output_capture_incomplete"] or sealed["capture_incomplete"]
+                )
+        if outcome["reliable_output_ack_pending"]:
+            now_ms = int(time.time() * 1000)
+            if ctx.terminal_log_failed_since_ms <= 0:
+                ctx.terminal_log_failed_since_ms = now_ms
+            if (now_ms - ctx.terminal_log_failed_since_ms >= TERMINAL_LOG_GRACE_SECONDS * 1000
+                    and not ctx.reliable_terminal_stalled):
+                Log.warning(f"[training-runner-venv] reliable terminal output stalled job={ctx.job_id}; "
+                            "retaining execution and artifacts pending verified recovery")
+                ctx.reliable_terminal_stalled = True
+            outcome["reliable_output_stalled"] = ctx.reliable_terminal_stalled
+            # The process exited, but its durable output is not settled. Keep
+            # the guarded execution lease alive without reporting new resource
+            # readings or reissuing training commands.
+            now = deps.clock()
+            if now - ctx.last_heartbeat_ts >= heartbeat_interval_seconds:
+                _emit_heartbeat(ctx, deps)
+                ctx.last_heartbeat_ts = now
+                outcome["heartbeat_emitted"] = True
+            return outcome
     try:
         logs = reliable_tails if ctx.reliable_output else deps.venv_logs(ctx.node_uuid, ctx.process_id, ctx.stdout_offset_local, ctx.stderr_offset_local) or {}
     except Exception as exc:
@@ -326,13 +429,26 @@ def poll_once(
             outcome["logs_incomplete"] = True
         flush_results = []
     else:
-        if new_state in TERMINAL_STATES:
+        if (new_state in TERMINAL_STATES and not outcome.get("logs_incomplete")
+                and not outcome.get("reliable_output_ack_pending")):
             ctx.terminal_log_failed_since_ms = 0
     outcome["log_flush_results"] = list(flush_results)
     for item in flush_results:
         if item:
             _emit_artifact_ready(ctx, deps, item)
 
+    protected_capture_failed = ctx.reliable_output and new_state in TERMINAL_STATES and bool(outcome.get("logs_incomplete"))
+    # Only an authenticated successful process can stage artifacts with a
+    # capture failure; a contradictory exit result must fail immediately.
+    if protected_capture_failed and new_state == STATE_COMPLETED and exit_code != 0:
+        new_state = STATE_FAILED
+        outcome["state"] = new_state
+    elif protected_capture_failed and new_state == STATE_FAILED and exit_code == 0 and not timed_out and not lost:
+        # The Node can classify a capture exception as failed after an actual
+        # exit(0). Preserve any legitimate declared outputs; Core still records
+        # a capture failure instead of a successful training result.
+        new_state = STATE_COMPLETED
+        outcome["state"] = new_state
     if new_state != ctx.last_state or new_state in TERMINAL_STATES:
         outcome["transitions"].append((ctx.last_state, new_state))
         if _emit_state_changed(ctx, deps, new_state, exit_code,
@@ -341,11 +457,11 @@ def poll_once(
                 logs_incomplete=bool(outcome.get("logs_incomplete")),
                 failure_type=(
                     RUNTIME_LIMIT_FAILURE_TYPE if timed_out
-                    else PROCESS_LOST_FAILURE_TYPE if lost else ''
+                    else PROCESS_LOST_FAILURE_TYPE if lost else 'logs_incomplete' if protected_capture_failed else ''
                 ),
                 failure_reason=(
                     _runtime_limit_reason(ctx) if timed_out
-                    else PROCESS_LOST_FAILURE_REASON if lost else ''
+                    else PROCESS_LOST_FAILURE_REASON if lost else '训练日志捕获不完整' if protected_capture_failed else ''
                 )):
             ctx.last_state = new_state
             outcome["terminal_committed"] = new_state in TERMINAL_STATES
@@ -486,6 +602,34 @@ def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
         Log.debug(f"[training-runner-venv] heartbeat publish failed: {exc}")
 
 
+_RESOURCE_PROBE_FIELDS = frozenset({
+    "resource_scope", "cpu_usage_pct", "memory_used_bytes", "memory_limit_bytes",
+    "disk_read_bytes", "disk_write_bytes", "network_rx_bytes", "network_tx_bytes",
+})
+
+
+def validate_resource_probe_envelope(result, *, plugin_id, action, request_id, pid, require_proof):
+    """Only the exact synchronous node operation may carry workload resource accounting."""
+    proof = result.get("result") if isinstance(result, Mapping) else None
+    verified = (
+        isinstance(result, Mapping) and result.get("ok") is True
+        and result.get("plugin_id") == plugin_id and result.get("action") == action
+        and result.get("request_id") == request_id and isinstance(proof, Mapping)
+        and proof.get("pid") == pid and proof.get("ok") is True
+    )
+    if verified:
+        return result
+    if require_proof:
+        raise RuntimeError("reliable output probe proof invalid")
+    if not isinstance(result, Mapping):
+        return result
+    # Preserve legacy state compatibility, not unverified resource fields.
+    sanitized = {key: value for key, value in result.items() if key not in _RESOURCE_PROBE_FIELDS}
+    if isinstance(proof, Mapping):
+        sanitized["result"] = {key: value for key, value in proof.items() if key not in _RESOURCE_PROBE_FIELDS}
+    return sanitized
+
+
 def _extract_probe_resource(probe: dict) -> dict | None:
     """从 probe 结果提取进程资源用量。
 
@@ -494,17 +638,24 @@ def _extract_probe_resource(probe: dict) -> dict | None:
     """
     if not isinstance(probe, dict):
         return None
-    cpu = _finite_or_none(probe.get("cpu_usage_pct"))
-    memory_used = _finite_or_none(probe.get("memory_used_bytes"))
-    memory_limit = _finite_or_none(probe.get("memory_limit_bytes"))
-    if cpu is None and memory_used is None:
+    if "result" in probe:
+        # The dispatch caller validates the exact request/pid before returning this envelope.
+        nested = probe.get("result")
+        if (not isinstance(nested, Mapping) or probe.get("ok") is not True
+                or probe.get("plugin_id") != "training-runner-venv"
+                or probe.get("action") != "plugin:training-runner-venv:probe"
+                or not probe.get("request_id") or nested.get("ok") is not True):
+            return None
+        probe = nested
+    fields = ("cpu_usage_pct", "memory_used_bytes", "memory_limit_bytes")
+    extras = ("disk_read_bytes", "disk_write_bytes", "network_rx_bytes", "network_tx_bytes")
+    cgroup = probe.get("resource_scope") == "cgroup"
+    resource = {field: _finite_or_none(probe.get(field)) for field in fields}
+    if cgroup:
+        resource.update({field: _finite_or_none(probe.get(field)) for field in extras if field in probe})
+    if not any(value is not None and value >= 0 for field, value in resource.items() if field != "memory_limit_bytes"):
         return None
-    return {
-        "cpu_usage_pct": cpu,
-        "memory_used_bytes": memory_used,
-        "memory_limit_bytes": memory_limit,
-        "source": "venv",
-    }
+    return {**resource, "source": "venv_cgroup" if cgroup else "venv"}
 
 
 def _finite_or_none(value) -> float | None:

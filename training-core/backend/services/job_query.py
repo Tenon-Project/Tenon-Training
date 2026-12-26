@@ -11,13 +11,14 @@ invocation context (scheduler or runner-*).
 """
 from __future__ import annotations
 
+import re
 import uuid as uuid_mod
 import dataclasses
 from dataclasses import asdict
 from datetime import datetime, timezone as datetime_timezone
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional, Sequence, Tuple
 
-from src.plugin_sdk.data import DataFilter, DataPredicate, DataQuery, DataTransaction
+from src.plugin_sdk.data import DataFilter, DataPredicate, DataQuery, DataSort, DataTransaction
 from src.plugin_sdk.telemetry import TelemetryFilter, TelemetryTimeRange
 
 from ..dtos import (
@@ -521,7 +522,9 @@ def api_experiment_list(actor, project_id):
 
 
 @actor_required()
-def api_job_get(actor, job_id):
+def api_job_get(actor, job_id, *, include_dataset_refs=True):
+    if type(include_dataset_refs) is not bool:
+        raise ValidationError('include_dataset_refs 必须是布尔值')
     try:
         dto = get_job(actor, job_id)
     except NotFound:
@@ -545,7 +548,9 @@ def api_job_get(actor, job_id):
         if dto.experiment_id:
             experiment = get_experiment(actor, dto.experiment_id)
             payload['experiment_name'] = experiment.name
-        payload.update(_job_reference_labels(dto))
+        reference_labels = _job_reference_labels(dto, include_dataset_metadata=False)
+        reference_labels.pop('dataset_version_refs', None)
+        payload.update(reference_labels)
         from .execution_phase import execution_phase_projection
         phase = execution_phase_projection(dto, data=_data())
         payload.update(phase)
@@ -567,7 +572,7 @@ def api_job_get(actor, job_id):
             'cpu_model': pool.cpu_model,
         }
         from .dataset_command import bind_dataset_command, has_dataset_reference
-        if has_dataset_reference(dto.entrypoint, dto.args):
+        if include_dataset_refs and has_dataset_reference(dto.entrypoint, dto.args):
             from ..repositories.dataset_version_reads import DatasetVersionReadRepository
             selected = (
                 DatasetVersionReadRepository(_data()).require_for_project(
@@ -578,10 +583,10 @@ def api_job_get(actor, job_id):
             # literal command; only the dispatch adapter picks bound fields.
             payload['runner_entrypoint'], bound_args = bind_dataset_command(dto.entrypoint, dto.args, selected)
             payload['runner_args'] = list(bound_args)
-        payload['dataset_version_refs'] = build_runner_dataset_refs(
-            actor,
-            dto.dataset_version_ids,
-        )
+        if include_dataset_refs:
+            payload['dataset_version_refs'] = build_runner_dataset_refs(
+                actor, dto.dataset_version_ids, project_id=dto.project_id,
+            )
         payload['code_repo_ref'] = {}
         payload['code_snapshot_pending'] = False
         if dto.code_snapshot_id:
@@ -649,7 +654,35 @@ def job_diagnosis_summaries(jobs: Iterable[TrainingJobDTO], *, data=None) -> dic
     return summaries
 
 
-def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
+_SHORT_HASH_RE = re.compile(r'^[0-9a-f]{12}$')
+
+
+def _format_dataset_version_label(
+    dataset_name: str,
+    version_name: str,
+    *,
+    tags: Sequence[str] = (),
+    branch_name: str = '',
+) -> tuple[str, bool]:
+    """生成面向用户的可读数据集版本标签，区分语义版本号与 12 位内容哈希快照。"""
+    normalized_version = str(version_name or '').strip()
+    is_content_hash = bool(_SHORT_HASH_RE.fullmatch(normalized_version))
+    if tags:
+        return f'{dataset_name}:{tags[0]}', is_content_hash
+    if is_content_hash:
+        if branch_name:
+            return f'{dataset_name} ({branch_name} · #{normalized_version[:8]})', True
+        return f'{dataset_name} · #{normalized_version}', True
+    if normalized_version:
+        return f'{dataset_name}:{normalized_version}', False
+    return dataset_name, False
+
+
+def _job_reference_labels(
+    dto: TrainingJobDTO,
+    *,
+    include_dataset_metadata: bool = True,
+) -> dict[str, object]:
     """为任务详情投影项目内的只读引用标签，不把内部 ID 当作用户文案。
 
     任务提交时保存的是不可变版本/Secret 引用。详情页仍需要展示可辨识的
@@ -658,38 +691,83 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
     且解析失败时返回空标签，由前端给出本地化的中性占位。
     """
     client = _data()
-    project_id = str(dto.project_id)
+    project_id = _canonical_uuid_text(dto.project_id)
     result: dict[str, object] = {
         'env_preset_version_label': None,
         'env_preset_id': None,
         'dataset_version_labels': [],
+        'dataset_version_refs': [],
         'secret_ref_labels': [],
     }
 
     try:
         env_version = EnvPresetRepository(client).get_version(dto.env_preset_version_id)
-        if env_version is not None and env_version.project_id == project_id:
+        if env_version is not None and _canonical_uuid_text(env_version.project_id) == project_id:
             preset = EnvPresetRepository(client).get_preset(env_version.preset_id)
-            if preset is not None and preset.project_id == project_id:
+            if preset is not None and _canonical_uuid_text(preset.project_id) == project_id:
                 result['env_preset_version_label'] = f'{preset.name} v{env_version.version}'
                 result['env_preset_id'] = str(preset.id)
     except (TypeError, ValueError, KeyError, NotFound):
         pass
 
     dataset_labels: list[str | None] = []
+    dataset_refs: list[dict[str, object]] = []
     dataset_repository = DatasetRepository(client)
     for version_id in dto.dataset_version_ids:
         label: str | None = None
+        ref: dict[str, object] = {
+            'version_id': str(version_id),
+            'dataset_id': None,
+            'dataset_name': None,
+            'version': None,
+            'label': None,
+            'tags': [],
+            'branch_name': None,
+            'is_content_hash': False,
+            'archived': False,
+        }
         try:
             version = dataset_repository.get('DatasetVersion', version_id)
-            if version is not None and version.project_id == project_id:
+            if version is not None and _canonical_uuid_text(version.project_id) == project_id:
                 dataset = dataset_repository.get('Dataset', version.dataset_id)
-                if dataset is not None and dataset.project_id == project_id:
-                    label = f'{dataset.name}:{version.version_name}'
+                if dataset is not None and _canonical_uuid_text(dataset.project_id) == project_id:
+                    tag_names: list[str] = []
+                    branch_name = ''
+                    if include_dataset_metadata:
+                        tag_rows = dataset_repository.top(
+                            'DatasetTag',
+                            (DataFilter('dataset_id', 'eq', dataset.id), DataFilter('version_id', 'eq', version.id)),
+                            ordering=(DataSort('created_at', 'desc'), DataSort('name')),
+                            limit=10,
+                        )
+                        tag_names = [str(item.name).strip() for item in tag_rows if str(item.name or '').strip()]
+                        if version.branch_id:
+                            branch = dataset_repository.get('DatasetBranch', version.branch_id)
+                            if branch is not None and _canonical_uuid_text(branch.dataset_id) == _canonical_uuid_text(dataset.id):
+                                branch_name = str(branch.name or '').strip()
+                    label, is_content_hash = _format_dataset_version_label(
+                        dataset.name,
+                        version.version_name,
+                        tags=tag_names,
+                        branch_name=branch_name,
+                    )
+                    ref = {
+                        'version_id': str(version.id),
+                        'dataset_id': str(dataset.id),
+                        'dataset_name': dataset.name,
+                        'version': version.version_name,
+                        'label': label,
+                        'tags': tag_names,
+                        'branch_name': branch_name or None,
+                        'is_content_hash': is_content_hash,
+                        'archived': bool(dataset.archived),
+                    }
         except (TypeError, ValueError, KeyError, NotFound):
             label = None
         dataset_labels.append(label)
+        dataset_refs.append(ref)
     result['dataset_version_labels'] = dataset_labels
+    result['dataset_version_refs'] = dataset_refs
 
     secret_labels: list[str | None] = []
     secret_repository = ProjectSecretRepository(client)
@@ -703,7 +781,7 @@ def _job_reference_labels(dto: TrainingJobDTO) -> dict[str, object]:
             )
             if secret is None and _is_uuid_reference(secret_ref):
                 secret = secret_repository.get_by_name(project_id, secret_ref)
-            if secret is not None and secret.project_id == project_id and not secret.revoked_at:
+            if secret is not None and _canonical_uuid_text(secret.project_id) == project_id and not secret.revoked_at:
                 label = secret.name
         except (TypeError, ValueError, KeyError, NotFound):
             label = None

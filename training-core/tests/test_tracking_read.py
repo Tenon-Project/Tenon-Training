@@ -332,6 +332,14 @@ def test_training_tracking_reads_real_tdengine_before_and_after_fallback(setting
         payload = _tracking_service().get_run_metrics(F.actor(801), str(run['id']), name='live_only')
         return [point['step'] for series in payload['series'] for point in series['points']]
 
+    # Record the connections opened by the real runtime's async executors.
+    # The recovery is synchronous at this boundary, so the test owns their
+    # lifetime after it returns.
+    from django.db.backends.signals import connection_created
+    opened = []
+    def remember_connection(sender, connection, **kwargs):
+        opened.append(connection)
+    connection_created.connect(remember_connection, weak=False)
     degradation._cache_clear_degraded()
     try:
         connect(endpoint)
@@ -355,6 +363,23 @@ def test_training_tracking_reads_real_tdengine_before_and_after_fallback(setting
             asyncio.run(tdengine_client._raw_aexecute(f'DROP DATABASE IF EXISTS {database}'))
         settings.TDENGINE = original
         tdengine_client.reconfigure()
+        # Recovery uses asgiref's thread-sensitive ORM executor; close that
+        # connection in its owning thread before pytest destroys the test DB.
+        from asgiref.sync import sync_to_async
+        from django.db import connections
+        asyncio.run(sync_to_async(connections.close_all, thread_sensitive=True)())
+        connections.close_all()
+        connection_created.disconnect(remember_connection)
+        # Django normally prohibits cross-thread connection access. These
+        # completed executor tasks no longer use their test-only wrappers.
+        # Explicitly permit closing those wrappers, not sharing live requests.
+        for connection in opened:
+            if connection.connection is not None:
+                connection.inc_thread_sharing()
+                try:
+                    connection.close()
+                finally:
+                    connection.dec_thread_sharing()
 
 
 @pytest.mark.django_db(transaction=True)
@@ -426,3 +451,83 @@ def test_get_run_detail_unknown_run_returns_not_found():
     tracking = _tracking_service()
     with pytest.raises(_exceptions().NotFound):
         tracking.get_run_detail(F.actor(801), '00000000-0000-0000-0000-000000000000')
+
+
+@pytest.mark.django_db(transaction=True)
+def test_runner_run_projects_real_single_attempt_job_facts_without_mutating_tracking():
+    """Historical runner facts remain visible and exact without synthesizing SDK rows."""
+    project, exp, job = _submitted_job(811)
+    dataset = F.make_dataset_version(project_id=project.id, created_by_id=811, version='v7')
+    job.dataset_version_ids_json = [str(dataset.id)]
+    # Arguments and environment variables can contain secrets; they are not tracking parameters.
+    job.args_json = ['--token=synthetic-secret']
+    job.env_vars_json = {'SECRET': 'synthetic-secret'}
+    job.save(update_fields=['dataset_version_ids_json', 'args_json', 'env_vars_json'])
+    Attempt = F.get_model('TrainingJobAttempt')
+    attempt = Attempt.objects.create(project_id=project.id, experiment_id=exp.id, job_id=job.id,
+                                     attempt_no=1, runner_kind='venv', idempotency_key='runner-facts-attempt')
+    actor = F.actor(811)
+    tracking = _tracking_service()
+    run = tracking.start_run(actor, str(project.id), str(exp.id), job_id=str(job.id),
+                             attempt_id=str(attempt.id), source='runner', issue_token=False)
+    metric = F.get_model('TrainingJobMetric')
+    metric.objects.create(job_id=job.id, project_id=project.id, name='fitness', step=0, value=0)
+    metric.objects.create(job_id=job.id, project_id=project.id, name='acc', step=3, value='0.5')
+    terminal = F.make_artifact(job=job, artifact_type='model', created_by_user_id=811)
+    removed = F.make_artifact(job=job, artifact_type='log', object_key=f'logs/{job.id}/removed.log')
+    removed.deleted = True
+    removed.save(update_fields=['deleted'])
+    tracking.flush_run(actor, run['id'], batch_id='existing-sdk',
+                       metrics=[{'name': 'acc', 'step': 3, 'value': '0.6', 'rank': 0}])
+    sample_count = F.get_model('TrackingMetricSample').objects.filter(run_id=run['id']).count()
+    detail = tracking.get_run_detail(actor, run['id'])
+    assert detail['params'] == [] and detail['tags'] == []
+    assert 'synthetic-secret' not in str(detail)
+    summary = {item['name']: item for item in detail['metrics_summary']}
+    assert summary['fitness']['last_value'] == '0' and summary['fitness']['source'] == 'runner'
+    assert summary['acc']['sample_count'] == 1 and summary['acc']['last_value'] == '0.6'
+    assert [item['artifact_id'] for item in detail['artifact_refs']] == [str(terminal.id)]
+    assert detail['artifact_refs'][0]['source'] == 'job'
+    inputs = detail['input_datasets']
+    assert len(inputs) == 1 and inputs[0]['dataset_version_id'] == str(dataset.id)
+    assert inputs[0]['dataset_id'] == str(dataset.dataset_id) and inputs[0]['version'] == 'v7'
+    assert inputs[0]['role'] == 'input' and inputs[0]['source'] == 'job' and inputs[0]['dataset_name']
+    points = tracking.get_run_metrics(actor, run['id'], name='fitness', source='runner')['series']
+    assert len(points) == 1 and points[0]['points'][0]['step'] == 0
+    assert points[0]['points'][0]['value'] == '0' and points[0]['points'][0]['wall_time']
+    assert tracking.get_run_metrics(actor, run['id'], name='acc', source='runner')['series'] == []
+    assert ('fitness', 0, 'runner') in {(r['name'], r['rank'], r['source'])
+                                         for r in tracking.list_run_metric_names(actor, run['id'])['names']}
+    assert tracking.get_run_detail(actor, run['id']) == detail
+    assert F.get_model('TrackingMetricSample').objects.filter(run_id=run['id']).count() == sample_count
+    assert not F.get_model('TrackingArtifactRef').objects.filter(run_id=run['id']).exists()
+    assert not F.get_model('TrackingInputDataset').objects.filter(run_id=run['id']).exists()
+    with pytest.raises(_exceptions().IDORError):
+        tracking.get_run_detail(F.actor(812), run['id'])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_runner_run_never_attributes_ambiguous_multi_attempt_job_facts():
+    project, exp, job = _submitted_job(813)
+    dataset = F.make_dataset_version(project_id=project.id, created_by_id=813)
+    job.dataset_version_ids_json = [str(dataset.id)]
+    job.save(update_fields=['dataset_version_ids_json'])
+    Attempt = F.get_model('TrainingJobAttempt')
+    original = Attempt.objects.create(project_id=project.id, experiment_id=exp.id, job_id=job.id,
+                                      attempt_no=1, runner_kind='venv', idempotency_key='ambiguous-first')
+    Attempt.objects.create(project_id=project.id, experiment_id=exp.id, job_id=job.id,
+                           attempt_no=2, runner_kind='venv', idempotency_key='ambiguous-second')
+    actor = F.actor(813)
+    tracking = _tracking_service()
+    run = tracking.start_run(actor, str(project.id), str(exp.id), job_id=str(job.id),
+                             attempt_id=str(original.id), source='runner', issue_token=False)
+    F.get_model('TrainingJobMetric').objects.create(job_id=job.id, project_id=project.id,
+                                                     name='unattributed', step=0, value=1)
+    F.make_artifact(job=job, artifact_type='model', created_by_user_id=813)
+    tracking.flush_run(actor, run['id'], batch_id='exact-attempt',
+                       metrics=[{'name': 'recorded', 'step': 0, 'value': '0', 'rank': 0}])
+    detail = tracking.get_run_detail(actor, run['id'])
+    assert [m['name'] for m in detail['metrics_summary']] == ['recorded']
+    assert detail['artifact_refs'] == [] and detail['input_datasets'] == []
+    assert tracking.get_run_metrics(actor, run['id'], name='unattributed')['series'] == []
+    assert 'unattributed' not in {m['name'] for m in tracking.list_run_metric_names(actor, run['id'])['names']}

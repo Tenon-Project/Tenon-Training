@@ -15,7 +15,8 @@ from src.plugin_sdk.errors import (
 from src.plugin_sdk.time import ensure_aware_datetime
 
 from ..exceptions import (WorkspaceConflictError, WorkspaceProtocolError,
-                          WorkspaceStorageQuotaExceeded, WorkspaceStorageQuotaUnavailable)
+                          WorkspaceStorageQuotaExceeded, WorkspaceStorageQuotaUnavailable,
+                          WorkspaceStorageQuotaUnconfigured)
 from ..repositories.storage_accounting import (
     WorkspaceStorageAccountingRepository,
     WorkspaceStorageOutboxClaim,
@@ -218,7 +219,9 @@ class WorkspaceStorageAccountingService:
     def _invoke(self, callback, actor, payload, *, operation: str, requested_bytes: int | None = None):
         try:
             return callback(actor, payload)
-        except PluginUnavailableError:
+        except PluginUnavailableError as error:
+            if error.code == 'TRAINING_STORAGE_QUOTA_UNCONFIGURED' and operation in {'reserve', 'commit', 'summary'}:
+                raise WorkspaceStorageQuotaUnconfigured(requested_bytes=requested_bytes) from error
             raise
         except PluginQuotaError as error:
             if operation in {"reserve", "commit"}:

@@ -118,3 +118,30 @@ export interface AdminWorkspaceCatalog {
   runtime_pools: RuntimePool[]
   items: SessionRow[]
 }
+
+export interface WorkspaceTelemetryItem {
+  workspace_id: string
+  state: string
+  cpu_percent: number | null
+  cpu_limit_millicores: number | null
+  memory_used_bytes: number | null
+  memory_limit_bytes: number | null
+  memory_percent: number | null
+  storage_used_bytes: number
+  storage_quota_bytes: number
+  storage_percent: number | null
+  storage_status: string
+  network_ingress_bytes: number | null
+  network_egress_bytes: number | null
+  network_peak_connections: number | null
+  gpu_percent: number | null
+  gpu_memory_used_bytes: number | null
+  gpu_memory_total_bytes: number | null
+  gpu_count: number | null
+  sampled_at: string | null
+}
+
+export interface AdminWorkspaceTelemetrySnapshot {
+  sampled_at: string | null
+  items: WorkspaceTelemetryItem[]
+}

@@ -19,6 +19,11 @@
         />
       </header>
 
+      <div v-if="!loading && !loadError && props.highlightVersionId && !versions.some(v => isHighlightedVersion(v.id))" class="dataset-versions__body">
+        <v-alert type="warning" variant="tonal" density="compact">
+          {{ t('training_core.datasetVersions.errors.linkUnavailable', '指定版本不存在或无权访问。') }}
+        </v-alert>
+      </div>
       <div v-if="loading" class="dataset-versions__body">
         <div class="dataset-versions__empty">
           <v-progress-circular indeterminate size="22" width="2" color="primary" />
@@ -53,12 +58,23 @@
           </tr>
         </thead>
         <tbody>
-          <tr v-for="v in versions" :key="v.id">
+          <tr
+            v-for="v in versions"
+            :key="v.id"
+            :class="{ 'versions-table__row--highlighted': isHighlightedVersion(v.id) }"
+            :data-highlighted="isHighlightedVersion(v.id) ? 'true' : undefined"
+          >
             <td>
               <div class="d-flex align-center ga-1">
-                <v-chip size="small" color="primary" variant="outlined" class="font-weight-semibold version-chip">
+                <v-chip size="small" color="primary" :variant="isHighlightedVersion(v.id) ? 'flat' : 'outlined'" class="font-weight-semibold version-chip">
                   {{ v.version }}
                 </v-chip>
+                <v-chip
+                  v-if="isHighlightedVersion(v.id)"
+                  size="x-small"
+                  color="primary"
+                  variant="tonal"
+                >{{ t('training_core.datasetVersions.highlighted', '当前定位') }}</v-chip>
                 <v-chip
                   v-for="t in getVersionTags(v.id)"
                   :key="t.id"
@@ -143,6 +159,7 @@ import { loadDatasetVersions } from '../composables/loadDatasetVersions.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import DatasetImportSourcePanel from './DatasetImportSourcePanel.vue'
 import { formatSize, formatTime } from '../composables/useFormatting.ts'
+import { sameUuid } from '../utils/uuid.ts'
 
 interface DatasetVersionsDataset {
   id: string
@@ -189,7 +206,12 @@ function externalImportReference(value?: string) {
 const props = defineProps<{
   dataset: DatasetVersionsDataset
   projectId: string
+  highlightVersionId?: string
 }>()
+
+function isHighlightedVersion(versionId: string): boolean {
+  return sameUuid(String(props.highlightVersionId || '').trim(), String(versionId || '').trim())
+}
 const emit = defineEmits<{ (event: 'loaded', versions: DatasetVersionItem[]): void }>()
 
 const { apiCall, showSuccess } = useTrainingApi()
@@ -232,17 +254,17 @@ async function load(): Promise<void> {
 }
 
 function getBranchName(branchId?: string): string {
-  const branch = branches.value.find((item) => item.id === branchId)
+  const branch = branches.value.find((item) => sameUuid(item.id, branchId || ''))
   return branch?.name || emptyText
 }
 
 function isBranchLocked(branchId?: string): boolean {
-  const branch = branches.value.find((item) => item.id === branchId)
+  const branch = branches.value.find((item) => sameUuid(item.id, branchId || ''))
   return !!branch?.is_locked
 }
 
 function getVersionTags(versionId: string): DatasetTagItem[] {
-  return tags.value.filter((item) => item.version_id === versionId)
+  return tags.value.filter((item) => sameUuid(item.version_id, versionId))
 }
 
 function browseVersion(version: DatasetVersionItem): void {
@@ -434,6 +456,10 @@ onBeforeUnmount(() => { ++loadSerial })
   height: 22px !important;
   border-radius: 6px !important;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.versions-table__row--highlighted {
+  background: rgba(var(--v-theme-primary), 0.08) !important;
 }
 
 .hash-container {

@@ -4570,6 +4570,13 @@ database_models:
       version_field: version
       idempotency_field: idempotency_key
 permissions:
+- permission: plugin.realtime.publish
+  purpose:
+    zh-CN: 向工作区管理页推送实时状态与资源遥测 SSE 事件
+    en: Push realtime workspace status and resource telemetry SSE events to workspace management
+  effect:
+    zh-CN: 仅允许在 plugin/training-workspace/* 流上推送事件
+    en: Can publish events only on plugin/training-workspace/* streams
 - permission: network.access
   purpose: {zh-CN: 访问隔离构建服务, en: Reach the isolated builder}
   effect: {zh-CN: 仅允许向已声明的构建服务发出请求, en: Restrict traffic to the declared builder}
@@ -5334,6 +5341,22 @@ docs:
   required_permissions:
   - plugin.training-workspace.workspace.read
 security_matrix:
+- id: training_workspace.agent_lifecycle
+  area: training_workspace
+  surface: 工作区运行时租约与卷写入权回收
+  required_permissions:
+  - runtime.connect
+  must_cover:
+  - 旧租约的重复启停请求不能操作新实例或触发编辑器保存
+  - 排队和健康检查期间租约过期不得进入运行态
+  - 挂载取消或失败后确认容器退出再释放卷，不得释放新租约的写入权
+  - 密钥清理失败仍须回收通信通道与卷，保留失败状态并允许重试
+  - 取消启动时等待密钥写入结束再回收，避免后台线程重新创建文件
+  - 子进程输出超限时终止进程并排空管道，保留原始错误
+  - 维护扫描后版本发生变化的操作不得重复派发，单项入队失败不得中断其他任务
+  - 依赖和构建缓存按容器独立限额，不写入用户卷，不向代理或恢复容器提供
+  - 同镜像并发预检合并，最终准入重新检查本机镜像，关闭时取消未完成检查
+  - 复用前校验容器身份及健康状态，取消重复启动不得停止正在使用的容器
 - id: training_workspace.environment_draft
   area: training_workspace
   surface: 全局工作区环境草稿

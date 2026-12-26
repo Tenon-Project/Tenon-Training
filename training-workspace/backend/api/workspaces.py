@@ -67,6 +67,39 @@ def list_admin_workspaces(request: HttpRequest) -> JsonResponse:
         return H.failure(error)
 
 
+def list_admin_workspace_telemetry(request: HttpRequest) -> JsonResponse:
+    """返回管理员卡片视图所需的各工作区真实资源遥测快照。"""
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET):
+            raise WorkspaceValidationError("admin workspace telemetry query fields are invalid")
+        projects = tuple(H.list_visible_projects(actor))
+        return H.success(
+            H.access_service().list_admin_workspace_telemetry(
+                actor,
+                projects=projects,
+            )
+        )
+    except TrainingWorkspaceError as error:
+        return H.failure(error)
+
+
+def get_admin_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
+    """为管理员工作区卡片视图签发 SSE 实时遥测流订阅票据。"""
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET):
+            raise WorkspaceValidationError("admin telemetry ticket query fields are invalid")
+        H.parse_body(request, allowed=set(), required=set())
+        projects = tuple(H.list_visible_projects(actor))
+        H.access_service().require_admin_access(actor, projects=projects)
+        from ..services.telemetry_stream import issue_admin_telemetry_stream_ticket
+
+        return H.success(issue_admin_telemetry_stream_ticket(actor))
+    except TrainingWorkspaceError as error:
+        return H.failure(error)
+
+
 def list_pools(request: HttpRequest, project_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
@@ -290,18 +323,19 @@ def _operation(request, project_id, workspace_id, kind: str) -> JsonResponse:
             "stop": H.access_service().request_stop,
             "delete": H.access_service().request_delete,
         }[kind]
-        return H.success(
-            method(
-                actor,
-                project_id=str(project_id),
-                workspace_id=str(workspace_id),
-                expected_version=body["expected_version"],
-                operation_id=body["operation_id"],
-                idempotency_key=body["idempotency_key"],
-                **({'stop_intent': body['stop_intent']} if 'stop_intent' in body else {}),
-            ),
-            status=202,
+        result = method(
+            actor,
+            project_id=str(project_id),
+            workspace_id=str(workspace_id),
+            expected_version=body["expected_version"],
+            operation_id=body["operation_id"],
+            idempotency_key=body["idempotency_key"],
+            **({'stop_intent': body['stop_intent']} if 'stop_intent' in body else {}),
         )
+        from ..services.telemetry_stream import publish_admin_workspace_telemetry
+
+        publish_admin_workspace_telemetry(str(workspace_id), kind="lifecycle")
+        return H.success(result, status=202)
     except TrainingWorkspaceError as error:
         return H.failure(error)
     except PluginUnavailableError:
@@ -516,6 +550,8 @@ __all__ = [
     "get_project_scm_entry",
     "list_pools",
     "list_admin_workspaces",
+    "list_admin_workspace_telemetry",
+    "get_admin_telemetry_stream_ticket",
     "list_workspace_operations",
     "list_runtime_templates",
     "list_workspaces",

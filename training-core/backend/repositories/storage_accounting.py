@@ -23,7 +23,7 @@ from src.plugin_sdk.time import parse_datetime_value
 
 from ..exceptions import (
     Conflict, IDORError, InsufficientProjectQuota, InsufficientUserQuota, NotFound,
-    UpstreamUnavailable, ValidationError,
+    StorageQuotaUnconfigured, UpstreamUnavailable, ValidationError,
 )
 
 
@@ -151,13 +151,13 @@ def _non_negative(value: object, *, field: str, positive: bool = False) -> int:
 
 def _quota_bytes(value: object) -> int:
     if value is None:
-        raise UpstreamUnavailable("用户存储额度未配置")
+        raise StorageQuotaUnconfigured("用户存储额度未配置")
     try:
         gib = Decimal(str(value))
     except (InvalidOperation, ValueError) as exc:
         raise UpstreamUnavailable("用户存储额度配置无效") from exc
     if not gib.is_finite() or gib <= 0:
-        raise UpstreamUnavailable("用户存储额度必须是非零有限值")
+        raise StorageQuotaUnconfigured("用户存储额度必须是非零有限值")
     result = int(gib * GIB)
     if result <= 0:
         raise UpstreamUnavailable("用户存储额度配置无效")

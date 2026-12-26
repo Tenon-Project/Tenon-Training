@@ -117,6 +117,20 @@
                 <pre>{{ failureDetailsText }}</pre>
               </details>
             </v-alert>
+            <v-alert v-if="job?.artifact_collection_paused && canReadArtifacts" type="warning" variant="tonal" density="compact" rounded="lg" class="mb-3" data-test="job-artifact-publication-paused">
+              {{ t('training_core.artifactDelivery.publicationPaused') }}
+              <template #append>
+                <v-btn v-if="job?.artifact_collection_recoverable && canWriteArtifacts" size="small" variant="text" :loading="artifactRecoveryBusy" :disabled="artifactDiscardBusy" @click="resumeArtifactPublication">{{ t('training_core.jobDetail.artifacts.retryCollection', '重新收集') }}</v-btn>
+                <v-btn v-if="hasPermission('plugin.training-core.job.delete')" size="small" color="error" variant="text" :loading="artifactDiscardBusy" :disabled="artifactRecoveryBusy" @click="discardArtifactPublication">{{ t('training_core.artifactDelivery.discardUnpublished') }}</v-btn>
+              </template>
+            </v-alert>
+            <v-alert v-else-if="failedRequiredOutputs.length" type="error" variant="tonal" density="compact" rounded="lg" class="mb-3" data-test="job-required-artifact-failure">
+              <template #title>{{ t('training_core.artifactDelivery.requiredFailed', '必需产物收集失败，请核对输出目录') }}</template>
+              <ul class="ps-4">
+                <li v-for="output in failedRequiredOutputs" :key="output.name"><code class="training-job-detail__path-code">{{ output.path }}</code> · {{ t(`training_core.artifactDelivery.status.${output.status}`) }}<div v-if="output.detail" class="text-caption">{{ output.detail }}</div></li>
+              </ul>
+              <template #append><v-btn variant="text" size="small" @click="activeTab = 'logs'">{{ t('training_core.jobDetail.actions.viewLogs', '查看日志') }}</v-btn></template>
+            </v-alert>
             <v-card variant="outlined" class="training-job-detail__surface-card">
               <v-card-title class="training-job-detail__card-heading">
                 <span class="training-job-detail__card-heading-title">
@@ -138,10 +152,20 @@
                       <span v-else>{{ configuredRef(job.env_preset_version_id, job.env_preset_version_label, 'environment') }}</span>
                     </dd>
                   </div>
-                  <div v-if="job.dataset_version_ids?.length" class="training-job-detail__config-row" data-test="job-datasets">
+                  <div v-if="datasetItems.length" class="training-job-detail__config-row" data-test="job-datasets">
                     <dt><v-icon icon="mdi-database-outline" size="18" />{{ t('training_core.jobDetail.configuration.datasets', '数据集') }}</dt>
                     <dd class="training-job-detail__dataset-list">
-                      <span v-for="(label, index) in datasetLabels" :key="job.dataset_version_ids[index]">{{ label }}</span>
+                      <template v-for="(item, index) in datasetItems" :key="`${item.versionId}-${index}`">
+                        <button
+                          v-if="item.clickable"
+                          type="button"
+                          class="training-job-detail__reference-link"
+                          :title="item.tooltip"
+                          data-test="job-dataset-link"
+                          @click="openDatasetVersion(item)"
+                        >{{ item.label }}</button>
+                        <span v-else :title="item.tooltip">{{ item.label }}</span>
+                      </template>
                     </dd>
                   </div>
                   <div class="training-job-detail__config-row training-job-detail__config-row--command">
@@ -235,8 +259,25 @@
                 <dl class="training-job-detail__side-list">
                   <div><dt>{{ t('training_core.jobDetail.resources.launchMode', '提交方式') }}</dt><dd>{{ submittedViaLabel(job.submitted_via) }}</dd></div>
                   <div v-if="job.submitted_by || job.submitted_by_user_id"><dt>{{ t('training_core.jobDetail.resources.submittedBy', '提交人') }}</dt><dd class="d-flex justify-end"><UserIdentity :user="job?.submitted_by" :user-id="job?.submitted_by_user_id" :size="22" :show-secondary="false" /></dd></div>
-                  <div><dt>{{ t('training_core.jobDetail.resources.nodes', '运行节点') }}</dt><dd :class="{ 'training-job-detail__muted': assignedNodeSummary === emptyText }">{{ assignedNodeSummary }}</dd></div>
-                  <div><dt>{{ t('training_core.jobDetail.resources.startTime', '开始时间') }}</dt><dd :class="['training-job-detail__mono', { 'training-job-detail__muted': !job.started_at }]">{{ formatTime(job.started_at) }}</dd></div>
+                  <div>
+                    <dt>{{ t('training_core.jobDetail.resources.nodes', '运行节点') }}</dt>
+                    <dd :class="{ 'training-job-detail__muted': assignedNodeSummary === emptyText }">
+                      <template v-if="canOpenNodeControl && assignedNodeLinks.length">
+                        <template v-for="(node, index) in assignedNodeLinks" :key="node.uuid">
+                          <span v-if="index > 0">, </span>
+                          <button
+                            type="button"
+                            class="training-job-detail__reference-link"
+                            :title="t('training_core.jobDetail.resources.openNodeControlHint', '点击打开节点管理面板')"
+                            data-test="job-overview-node-link"
+                            @click="openNodeControl(node.uuid)"
+                          >{{ node.name }}</button>
+                        </template>
+                      </template>
+                      <span v-else>{{ assignedNodeSummary }}</span>
+                    </dd>
+                  </div>
+                  <div><dt>{{ t('training_core.jobDetail.resources.startTime', '开始时间') }}</dt><dd :class="['training-job-detail__mono', { 'training-job-detail__muted': !authoritativeStartedAt }]">{{ formatTime(authoritativeStartedAt) }}</dd></div>
                 </dl>
                 <section v-if="job.estimated_gpu_hours || job.actual_gpu_hours || terminalStates.has(job.state)" class="training-job-detail__usage-card">
                   <h3 class="training-job-detail__usage-title">{{ t('training_core.jobDetail.cards.resources', '资源使用') }}</h3>
@@ -307,7 +348,21 @@
             </div>
             <div class="training-job-detail__obs-item">
               <span class="training-job-detail__obs-label">{{ t('training_core.jobDetail.timeline.nodes', '运行节点') }}</span>
-              <span class="training-job-detail__obs-value">{{ observabilityNodeSummary }}</span>
+              <span class="training-job-detail__obs-value" data-test="job-diagnostics-nodes">
+                <template v-if="canOpenNodeControl && assignedNodeLinks.length">
+                  <template v-for="(node, index) in assignedNodeLinks" :key="node.uuid">
+                    <span v-if="index > 0">, </span>
+                    <button
+                      type="button"
+                      class="training-job-detail__reference-link"
+                      :title="t('training_core.jobDetail.resources.openNodeControlHint', '点击打开节点管理面板')"
+                      data-test="job-diagnostics-node-link"
+                      @click="openNodeControl(node.uuid)"
+                    >{{ node.name }}</button>
+                  </template>
+                </template>
+                <template v-else>{{ observabilityNodeSummary }}</template>
+              </span>
             </div>
           </div>
 
@@ -405,40 +460,82 @@
               </details>
           </v-alert>
 
-          <div v-if="visibleTimelineItems.length" class="training-job-detail__table-frame">
+          <div v-if="visibleTimelineItems.length || technicalEventCount" class="training-job-detail__table-frame">
             <div class="training-job-detail__card-heading training-job-detail__card-heading--compact training-job-detail__table-heading">
               <span class="training-job-detail__card-heading-title">
                 <v-icon icon="mdi-timeline-text-outline" size="18" class="training-job-detail__card-heading-icon" />
                 <span>{{ t('training_core.jobDetail.timeline.stageHistoryTitle', '阶段记录') }}</span>
               </span>
+              <v-spacer />
+              <v-btn
+                v-if="technicalEventCount"
+                size="small"
+                variant="text"
+                :aria-expanded="technicalExpanded"
+                :append-icon="technicalExpanded ? 'mdi-chevron-up' : 'mdi-chevron-down'"
+                data-test="job-technical-events-toggle"
+                @click="toggleTechnicalEvents"
+              >{{ t('training_core.jobDetail.timeline.technicalDetails', '详细记录') }}<span v-if="serverTechnicalCount !== null" class="ms-1">({{ serverTechnicalCount }})</span></v-btn>
             </div>
-            <v-table density="compact" class="training-job-detail__results-table training-job-detail__results-table--timeline">
+            <v-table v-if="visibleTimelineItems.length" density="compact" class="training-job-detail__results-table training-job-detail__results-table--timeline" data-test="job-stage-history">
               <thead>
                 <tr>
                   <th>{{ t('training_core.jobDetail.timeline.headers.phase', '阶段') }}</th>
                   <th>{{ t('training_core.jobDetail.timeline.headers.status', '状态') }}</th>
-                  <th>{{ t('training_core.jobDetail.timeline.headers.startedAt', '开始时间') }}</th>
-                  <th>{{ t('training_core.jobDetail.timeline.headers.endedAt', '结束时间') }}</th>
-                  <th>{{ t('training_core.jobDetail.timeline.headers.duration', '耗时') }}</th>
-                  <th>{{ t('training_core.jobDetail.timeline.headers.actor', '触发来源') }}</th>
+                  <th>{{ t('training_core.jobDetail.timeline.headers.time', '时间') }}</th>
                   <th>{{ t('training_core.jobDetail.timeline.headers.error', '说明') }}</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="item in visibleTimelineItems" :key="`${item.phase}-${item.started_at}-${item.audit_event_id}`">
+                <tr v-for="item in pagedTimelineItems" :key="`${item.phase}-${item.started_at}-${item.audit_event_id}`">
                   <td>
                     <div class="font-weight-medium">{{ timelineLabel(item) }}</div>
-                    <div v-if="timelineSubtitle(item)" class="text-caption text-medium-emphasis">{{ timelineSubtitle(item) }}</div>
                   </td>
-                  <td class="training-job-detail__nowrap"><v-chip size="small" :color="timelineStatusColor(item.status)" variant="tonal">{{ timelineStatusLabel(item.status) }}</v-chip></td>
-                  <td class="training-job-detail__mono training-job-detail__nowrap">{{ formatTime(item.started_at) }}</td>
-                  <td class="training-job-detail__mono training-job-detail__nowrap">{{ formatTimelineEndTime(item) }}</td>
-                  <td class="training-job-detail__mono training-job-detail__nowrap">{{ formatTimelineDuration(item) }}</td>
-                  <td class="training-job-detail__nowrap">{{ timelineActorLabel(item) }}</td>
-                  <td class="text-caption text-medium-emphasis">{{ timelineErrorText(item) }}</td>
+                  <td class="training-job-detail__nowrap"><v-chip v-if="item.status" size="small" :color="timelineStatusColor(item.status)" variant="tonal">{{ timelineStatusLabel(item.status) }}</v-chip></td>
+                  <td class="training-job-detail__mono training-job-detail__nowrap">
+                    <div>{{ formatTimelineTime(item.started_at) }}</div>
+                    <div v-if="formatTimelineEndTime(item) !== emptyText" class="text-caption text-medium-emphasis">{{ formatTimelineEndTime(item) }}</div>
+                    <div v-if="formatTimelineDuration(item) !== emptyText" class="text-caption text-medium-emphasis">{{ formatTimelineDuration(item) }}</div>
+                  </td>
+                  <td class="text-caption text-medium-emphasis">
+                    <div v-if="timelineActorLabel(item) !== emptyText">{{ timelineActorLabel(item) }}</div>
+                    <div v-if="timelineErrorText(item) !== emptyText">{{ timelineErrorText(item) }}</div>
+                  </td>
                 </tr>
               </tbody>
             </v-table>
+            <v-pagination v-if="timelinePageCount > 1" v-model="timelinePage" :length="timelinePageCount" :total-visible="5" density="compact" class="py-2" data-test="job-stage-pagination" />
+            <div v-if="hasOlderTimeline" class="d-flex justify-center py-2">
+              <v-btn size="small" variant="text" :loading="olderTimelineLoading" :disabled="olderTimelineLoading" @click="loadOlderTimeline">{{ t('training_core.jobDetail.timeline.loadOlderStages', '加载更早阶段') }}</v-btn>
+            </div>
+            <v-alert v-if="olderTimelineError" type="warning" variant="tonal" density="compact" class="ma-2">
+              {{ t('training_core.jobDetail.timeline.loadFailed') }}
+              <template #append><v-btn variant="text" size="small" :disabled="olderTimelineLoading" @click="loadOlderTimeline">{{ t('training_core.common.actions.retry', '重试') }}</v-btn></template>
+            </v-alert>
+
+            <template v-if="technicalExpanded">
+              <v-progress-linear v-if="technicalLoading" indeterminate color="primary" height="2" />
+              <v-alert v-if="technicalError" type="warning" variant="tonal" density="compact" class="ma-2">
+                {{ t('training_core.jobDetail.timeline.detailsLoadFailed', '无法加载详细记录') }}
+                <template #append><v-btn variant="text" size="small" :disabled="technicalLoading" @click="loadTechnicalPage(technicalRequestedPage)">{{ t('training_core.common.actions.retry', '重试') }}</v-btn></template>
+              </v-alert>
+              <v-table v-if="technicalRows.length" density="compact" class="training-job-detail__results-table training-job-detail__results-table--timeline" data-test="job-technical-events">
+                <thead><tr>
+                  <th>{{ t('training_core.jobDetail.timeline.events', '事件') }}</th>
+                  <th>{{ t('training_core.jobDetail.timeline.headers.time', '时间') }}</th>
+                  <th>{{ t('training_core.jobDetail.timeline.headers.error', '说明') }}</th>
+                </tr></thead>
+                <tbody><tr v-for="item in technicalRows" :key="`${item.phase}-${item.started_at}-${item.audit_event_id}`">
+                  <td>{{ timelineEventLabel(item.event_type) }}<v-chip v-if="item.status" size="x-small" :color="timelineStatusColor(item.status)" variant="tonal" class="ms-2">{{ timelineStatusLabel(item.status, true) }}</v-chip></td>
+                  <td class="training-job-detail__mono training-job-detail__nowrap">{{ formatTimelineTime(item.started_at) }}</td>
+                  <td class="text-caption text-medium-emphasis">
+                    <div v-if="timelineActorLabel(item) !== emptyText">{{ timelineActorLabel(item) }}</div>
+                    <div v-if="timelineErrorText(item) !== emptyText">{{ timelineErrorText(item) }}</div>
+                  </td>
+                </tr></tbody>
+              </v-table>
+              <v-pagination v-if="technicalPageCount > 1" :model-value="technicalPage" :length="technicalPageCount" :total-visible="5" density="compact" :disabled="technicalLoading" class="py-2" @update:model-value="loadTechnicalPage" data-test="job-technical-pagination" />
+            </template>
           </div>
           <div v-else-if="timeline && !timelineLoadError && !timelineLoading" class="training-job-detail__results-empty">
             <div class="training-job-detail__empty-icon"><v-icon icon="mdi-timeline-clock-outline" size="22" /></div>
@@ -520,8 +617,9 @@
           </v-btn>
         </div>
         <JobResourceCharts
+          v-if="activeTab === 'resources'"
           :job-id="jobId"
-          :job-state="job.state"
+          :job-state="job.compute_released === true && publicExecutionPhase === 'finalizing' ? 'finalizing' : job.state"
           :cpu-only="job.gpu_request?.kind === 'cpu' || job.gpu_request?.vendor === 'cpu'"
         />
       </v-window-item>
@@ -532,11 +630,21 @@
           <template #append><v-btn color="warning" rounded="lg" size="small" variant="text" :loading="linkedRunLoading" @click="loadLinkedRun">{{ t('training_core.common.actions.retry', '重试') }}</v-btn></template>
         </v-alert>
         <div class="training-job-detail__metrics-card" data-test="job-metrics-surface">
-          <JobMetricPanel v-if="activeTab === 'metrics'" :job-id="jobId" :finished="terminalStates.has(job.state)"
-            :hide-when-empty="Boolean(linkedRunId) || linkedRunLoading" />
-          <template v-if="linkedRunId">
-            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-2">
-              <span class="text-subtitle-2">{{ t('training_core.jobDetail.metrics.sdkCurves', 'SDK 上报曲线') }}</span>
+          <div v-if="activeTab === 'metrics'" v-show="!jobMetricsCoveredByRun" data-test="job-metric-section">
+            <JobMetricPanel
+              :job-id="jobId"
+              :finished="terminalStates.has(job.state)"
+              :hide-when-empty="Boolean(linkedRunId) || linkedRunLoading"
+              @metrics-loaded="onJobMetricsLoaded"
+            />
+          </div>
+          <div
+            v-if="linkedRunId"
+            class="training-job-detail__metrics-section"
+            :class="{ 'training-job-detail__metrics-section--divided': showJobMetricSectionDivider }"
+          >
+            <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
+              <span class="text-subtitle-2">{{ runMetricsSectionTitle }}</span>
               <v-btn
                 size="small"
                 variant="text"
@@ -547,8 +655,13 @@
                 {{ t('training_core.jobDetail.metrics.openRun', '查看 Run 详情') }}
               </v-btn>
             </div>
-            <RunMetricPanel :run-id="linkedRunId" />
-          </template>
+            <RunMetricPanel
+              :run-id="linkedRunId"
+              :job-id="jobId"
+              :poll="activeTab === 'metrics' && !terminalStates.has(job.state)"
+              @metrics-loaded="onRunMetricsLoaded"
+            />
+          </div>
         </div>
       </v-window-item>
     </v-window>
@@ -641,6 +754,7 @@ import LogTail from './components/LogTail.vue'
 import JobResourceCharts from './components/JobResourceCharts.vue'
 import RunMetricPanel from './RunMetricPanel.vue'
 import JobMetricPanel from './components/JobMetricPanel.vue'
+import type { MetricCoverage, MetricCoverageSeries } from './components/MetricChartGrid.vue'
 import UserIdentity, { type UserIdentitySnapshot } from './components/UserIdentity.vue'
 import {
   DIAGNOSTIC_LOG_CODES,
@@ -652,6 +766,7 @@ import { trainingApiErrorStatus, useTrainingApi } from './composables/useTrainin
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { useTrainingPolling } from './composables/useTrainingPolling.ts'
+import { useJobTelemetryStream, type JobTelemetryKind } from './composables/useJobTelemetryStream.ts'
 import type { ArtifactOutputResult } from './types/artifactDelivery.ts'
 import { useJobResultList } from './composables/useJobResultList.ts'
 import { useJobTimeline } from './composables/useJobTimeline.ts'
@@ -660,7 +775,7 @@ import { useJobLifecycleActions } from './composables/useJobLifecycleActions.ts'
 import { useJobDelete } from './composables/useJobDelete.ts'
 import { trainingRouteParam } from './utils/routeParams.ts'
 import { resolveEnvironmentPresetPages } from './utils/environmentPresetLocation.ts'
-import { sameUuid } from './utils/uuid.ts'
+import { canonicalUuid, sameUuid } from './utils/uuid.ts'
 import { formatJobPriority } from './utils/jobPriority.ts'
 import { useTrainingPageBack } from './composables/useTrainingPageBack.ts'
 
@@ -688,6 +803,8 @@ interface TrainingJobDetailItem {
   can_delete?: boolean
   delete_block_reason?: string
   artifact_outputs?: ArtifactOutputResult[]
+  artifact_collection_paused?: boolean
+  artifact_collection_recoverable?: boolean
   id: string
   experiment_id: string
   project_id: string
@@ -712,6 +829,8 @@ interface TrainingJobDetailItem {
   execution_phase?: string
   execution_stage?: string
   actual_started_at?: string | null
+  actual_finished_at?: string | null
+  compute_released?: boolean
   lifecycle_timestamps?: Partial<Record<'queued' | 'scheduling' | 'initializing' | 'running' | 'completed', string | null>>
   waiting_reason?: string | null
   priority?: number | string | null
@@ -727,6 +846,17 @@ interface TrainingJobDetailItem {
   env_preset_id?: string | null
   dataset_version_ids?: string[]
   dataset_version_labels?: Array<string | null>
+  dataset_version_refs?: Array<{
+    version_id: string
+    dataset_id?: string | null
+    dataset_name?: string | null
+    version?: string | null
+    label?: string | null
+    tags?: string[]
+    branch_name?: string | null
+    is_content_hash?: boolean
+    archived?: boolean
+  }>
   name?: string | null
   entrypoint?: string | null
   args?: string[]
@@ -786,6 +916,7 @@ interface ModelVersionItem {
 
 interface TimelineObservability {
   outbox_event_count?: number
+  technical_event_count?: number
   log_chunk_count?: number
   has_runner_exec_handle?: boolean
   assigned_node_uuids?: string[]
@@ -824,7 +955,20 @@ interface JobTimelineResponse {
   state?: string
   timeline: TimelineItem[]
   diagnostics: DiagnosticItem[]
+  timeline_page?: number
+  timeline_limit?: number
+  timeline_total?: number
+  timeline_has_more?: boolean
   observability?: TimelineObservability
+}
+
+interface TechnicalTimelineResponse {
+  job_id: string
+  events: TimelineItem[]
+  page: number
+  limit: number
+  total: number
+  has_more: boolean
 }
 
 interface CleanupReplayResponse {
@@ -882,12 +1026,37 @@ const timelineRead = useJobTimeline<JobTimelineResponse>()
 const timeline = timelineRead.data
 const timelineLoading = timelineRead.loading
 const timelineLoadError = timelineRead.loadError
+const TIMELINE_PAGE_SIZE = 30
+const TECHNICAL_PAGE_SIZE = 50
+const timelinePage = ref(1)
+const olderTimelineItems = ref<TimelineItem[]>([])
+const olderTimelinePage = ref<number | null>(null)
+const olderTimelineHasMore = ref(false)
+const olderTimelineLoading = ref(false)
+const olderTimelineError = ref(false)
+let olderTimelineController: AbortController | null = null
+let olderTimelineGeneration = 0
+const technicalExpanded = ref(false)
+const technicalLoading = ref(false)
+const technicalError = ref(false)
+const technicalPage = ref(1)
+const technicalRequestedPage = ref(1)
+const technicalEvents = ref<TimelineItem[]>([])
+const technicalTotal = ref(0)
+let technicalController: AbortController | null = null
+let technicalGeneration = 0
 const terminalStates = new Set<string>(['completed', 'failed', 'cancelled', 'preempted'])
 const copiedOverviewKey = ref('')
 let overviewCopyTimer: number | null = null
 
 onBeforeUnmount(() => {
+  abortSseRefreshes()
   timelineRead.reset()
+  resetTechnicalEvents()
+  resetOlderTimeline()
+  linkedRunController?.abort()
+  linkedRunController = null
+  linkedRunSerial += 1
   if (overviewCopyTimer !== null) window.clearTimeout(overviewCopyTimer)
 })
 
@@ -919,12 +1088,96 @@ const { goBack } = useTrainingPageBack({
 const canSubmitJob = computed(() => hasPermission('plugin.training-core.job.submit'))
 const canCancelJob = computed(() => hasPermission('plugin.training-core.job.cancel'))
 const canReadArtifacts = computed(() => hasPermission('plugin.training-core.artifact.read'))
+const failedRequiredOutputs = computed(() => {
+  const outputs = job.value?.artifact_outputs
+  if (!canReadArtifacts.value || !Array.isArray(outputs)) return []
+  return outputs.filter(output => output && output.required === true && typeof output.name === 'string' && typeof output.path === 'string'
+    && (output.status === 'missing' || output.status === 'failed'))
+})
 const canWriteArtifacts = computed(() => hasPermission('plugin.training-core.artifact.write'))
+const artifactRecoveryBusy = ref(false)
+const artifactDiscardBusy = ref(false)
+const { confirmPendingApproval: confirmArtifactDiscard } = useTrainingApi()
+async function discardArtifactPublication(): Promise<void> {
+  const target = jobId.value
+  if (!target || !job.value?.artifact_collection_paused || !hasPermission('plugin.training-core.job.delete') || artifactDiscardBusy.value || artifactRecoveryBusy.value) return
+  artifactDiscardBusy.value = true
+  try {
+    if (!await confirm(t('training_core.artifactDelivery.discardUnpublished'), t('training_core.artifactDelivery.discardConfirm'), 'error')) return
+    if (jobId.value !== target || !job.value?.artifact_collection_paused || !hasPermission('plugin.training-core.job.delete')) return
+    const response = await apiCall<{ state: string; approval_id: string }>(c => c.post<{ state: string; approval_id: string }>(trainingEndpoints.jobs.discardArtifactCollection(target), {confirm_discard:true, request_token:crypto.randomUUID()}))
+    if (jobId.value !== target || !response) return
+    if (response.state === 'pending' && response.approval_id && confirmArtifactDiscard) await confirmArtifactDiscard(response.approval_id)
+    if (jobId.value === target) await load()
+  } catch {
+    // Retain the paused display on a failed request or denied approval.
+  } finally {
+    artifactDiscardBusy.value = false
+  }
+}
+
+async function resumeArtifactPublication(): Promise<void> {
+  if (!jobId.value || !job.value?.artifact_collection_recoverable || !canWriteArtifacts.value || artifactRecoveryBusy.value) return
+  const target = jobId.value
+  artifactRecoveryBusy.value = true
+  try {
+    const response = await apiCall<{ accepted: boolean }>(c => c.post<{ accepted: boolean }>(trainingEndpoints.jobs.retryArtifactCollection(target)))
+    if (response?.accepted === true && jobId.value === target) await load()
+  } catch {
+    // The API reports the failure; keep the paused state and retry action.
+  } finally {
+    artifactRecoveryBusy.value = false
+  }
+}
+
 const canReadModels = computed(() => hasPermission('plugin.training-core.model.read'))
 const canReadTracking = computed(() => hasPermission('plugin.training-core.tracking.read'))
 const linkedRunId = ref('')
 const linkedRunLoading = ref(false)
 const linkedRunError = ref(false)
+const jobMetricCoverage = ref<MetricCoverage>({complete: false, entries: []})
+const runMetricCoverage = ref<MetricCoverage>({complete: false, entries: []})
+function coversMetricSamples(candidate: MetricCoverageSeries, expected: MetricCoverageSeries): boolean {
+  if (candidate.name !== expected.name || candidate.source !== 'runner' || !expected.points.length) return false
+  const counts = new Map<string, number>()
+  for (const [step, value] of candidate.points) {
+    const key = JSON.stringify([step, value])
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  for (const [step, value] of expected.points) {
+    const key = JSON.stringify([step, value])
+    const remaining = counts.get(key) ?? 0
+    if (!remaining) return false
+    counts.set(key, remaining - 1)
+  }
+  return true
+}
+const jobMetricsCoveredByRun = computed(() => {
+  const jobMetrics = jobMetricCoverage.value
+  const runMetrics = runMetricCoverage.value
+  if (!linkedRunId.value || !jobMetrics.complete || !runMetrics.complete || !jobMetrics.entries.length) return false
+  return jobMetrics.entries.every(item => runMetrics.entries.some(series => coversMetricSamples(series, item)))
+})
+const showJobMetricSectionDivider = computed(() => jobMetricCoverage.value.entries.length > 0 && !jobMetricsCoveredByRun.value)
+const runMetricsSectionTitle = computed(() => {
+  const entries = runMetricCoverage.value.entries
+  if (entries.length && entries.every(entry => entry.source === 'sdk')) return t('training_core.jobDetail.metrics.sdkCurves', 'SDK 上报曲线')
+  return t('training_core.jobDetail.tabs.metrics', '训练曲线')
+})
+function verifiedMetricCoverage(value: MetricCoverage): MetricCoverage {
+  if (!value || typeof value.complete !== 'boolean' || !Array.isArray(value.entries) || !value.entries.every(entry =>
+    entry && typeof entry.name === 'string' && typeof entry.source === 'string' && Array.isArray(entry.points)
+    && entry.points.every(point => Array.isArray(point) && Number.isSafeInteger(point[0]) && Number.isFinite(point[1])))) {
+    return {complete: false, entries: []}
+  }
+  return value
+}
+function onJobMetricsLoaded(coverage: MetricCoverage): void {
+  jobMetricCoverage.value = verifiedMetricCoverage(coverage)
+}
+function onRunMetricsLoaded(coverage: MetricCoverage): void {
+  runMetricCoverage.value = verifiedMetricCoverage(coverage)
+}
 let linkedRunSerial = 0
 let linkedRunController: AbortController | null = null
 const { downloadingArtifactId, markingCheckpointId, busy: artifactActionBusy,
@@ -967,11 +1220,17 @@ const jobDisplayName = computed(() => {
   if (config && command) return `${config} · ${command}`
   return command || entrypoint
 })
+const authoritativeStartedAt = computed(() => (
+  job.value?.actual_started_at !== undefined
+    ? job.value.actual_started_at
+    : job.value?.started_at ?? null
+))
 const runDurationText = computed(() => {
-  const startedAt = job.value?.started_at
+  const startedAt = authoritativeStartedAt.value
   if (!startedAt) return emptyText
   const startMs = new Date(startedAt).getTime()
-  const endMs = job.value?.finished_at ? new Date(job.value.finished_at).getTime() : Date.now()
+  const finishedAt = job.value?.finished_at || job.value?.actual_finished_at
+  const endMs = finishedAt ? new Date(finishedAt).getTime() : Date.now()
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return emptyText
   return formatDuration(Math.round((endMs - startMs) / 1000))
 })
@@ -1051,11 +1310,28 @@ const publicExecutionPhase = computed(() => {
   const phase = job.value?.execution_phase
   return phase || String(job.value?.state || 'queued')
 })
+const canOpenNodeControl = computed(() => hasPermission('node.view') || hasPermission('node.edit'))
+const assignedNodeLinks = computed(() => {
+  const nodes = job.value?.assigned_nodes || []
+  const seen = new Set<string>()
+  const result: Array<{ uuid: string; name: string }> = []
+  for (const node of nodes) {
+    const uuid = String(node.uuid || '').trim()
+    const name = String(node.name || '').trim()
+    if (!uuid || !name || looksLikeInternalReference(name) || seen.has(uuid)) continue
+    seen.add(uuid)
+    result.push({ uuid, name })
+  }
+  return result
+})
+function openNodeControl(nodeUuid: string): void {
+  if (!canOpenNodeControl.value) return
+  const uuid = String(nodeUuid || '').trim()
+  if (!uuid) return
+  void router.push({ path: '/node_manager/node', query: { uuid } })
+}
 const assignedNodeSummary = computed(() => {
-  const names = job.value?.assigned_nodes
-    ?.map(node => String(node.name || '').trim())
-    .filter(name => name && !looksLikeInternalReference(name)) || []
-  if (names.length) return names.join(', ')
+  if (assignedNodeLinks.value.length) return assignedNodeLinks.value.map(node => node.name).join(', ')
   const count = timeline.value?.observability?.assigned_node_uuids?.length
     || job.value?.assigned_node_uuids?.length
     || 0
@@ -1199,7 +1475,9 @@ const timelineSteps = computed<TimelineStep[]>(() => {
     },
     {
       state: 'completed',
-      label: t('training_core.jobDetail.steps.completed', '完成'),
+      label: currentState === 'finalizing'
+        ? t('training_core.jobStates.finalizing', '收尾中')
+        : t('training_core.jobDetail.steps.completed', '完成'),
       icon: 'mdi-flag-outline',
       detail: completedDetail,
       reached: currentState === 'completed',
@@ -1223,10 +1501,62 @@ function configuredRef(
   )
 }
 
-const datasetLabels = computed(() => (job.value?.dataset_version_ids || []).map((_, index) => {
-  const resolved = String(job.value?.dataset_version_labels?.[index] || '').trim()
-  return resolved || t('training_core.jobDetail.configuration.datasetVersionFallback', '数据集版本')
-}))
+interface DatasetReferenceItem {
+  versionId: string
+  datasetId: string
+  label: string
+  tooltip: string
+  clickable: boolean
+}
+
+const canReadDataset = computed(() => hasPermission('plugin.training-core.dataset.read'))
+
+const datasetItems = computed<DatasetReferenceItem[]>(() => {
+  const ids = job.value?.dataset_version_ids || []
+  const refs = job.value?.dataset_version_refs || []
+  const labels = job.value?.dataset_version_labels || []
+  const fallback = t('training_core.jobDetail.configuration.datasetVersionFallback', '数据集版本')
+  const refsByVersion = new Map<string, (typeof refs)[number]>()
+  for (const item of refs) {
+    const key = canonicalUuid(String(item?.version_id || '').trim())
+    if (key && !refsByVersion.has(key)) refsByVersion.set(key, item)
+  }
+  return ids.map((versionId, index) => {
+    const matched = refsByVersion.get(canonicalUuid(String(versionId || '').trim()))
+    const refItem = matched
+    const datasetId = String(refItem?.dataset_id || '').trim()
+    const resolved = String(refItem?.label || labels[index] || '').trim()
+    const rawVersion = String(refItem?.version || '').trim()
+    const isContentHash = Boolean(refItem?.is_content_hash)
+    const clickable = Boolean(canReadDataset.value && job.value?.project_id && datasetId && versionId && !refItem?.archived)
+    const tooltip = isContentHash
+      ? clickable
+        ? t('training_core.jobDetail.configuration.datasetContentHashHint', '内容哈希快照（{hash}）· 点击查看对应数据集版本', { hash: rawVersion })
+        : t('training_core.jobDetail.configuration.datasetContentHashPlainHint', '内容哈希快照（{hash}）', { hash: rawVersion })
+      : clickable
+        ? t('training_core.jobDetail.configuration.datasetLinkHint', '点击查看对应数据集版本')
+        : ''
+    return {
+      versionId,
+      datasetId,
+      label: resolved || fallback,
+      tooltip,
+      clickable,
+    }
+  })
+})
+
+function openDatasetVersion(item: DatasetReferenceItem): void {
+  if (!item.clickable || !job.value?.project_id) return
+  void router.push({
+    path: `/plugins/training-core/datasets/${encodeURIComponent(item.datasetId)}`,
+    query: {
+      projectId: String(job.value.project_id),
+      tab: 'versions',
+      versionId: item.versionId,
+    },
+  })
+}
 const environmentNavigationLoading = ref(false)
 let environmentNavigation: AbortController | null = null
 const canOpenEnvironmentPreset = computed(() => Boolean(
@@ -1509,15 +1839,166 @@ const presentedDiagnostics = computed<PresentedDiagnostic[]>(() =>
   (timeline.value?.diagnostics || []).map(item => presentDiagnostic(item)),
 )
 
+const TECHNICAL_EVENT_TYPES = new Set([
+  'training.job.reliable_log.committed',
+  'training.job.guarded_artifact.write_intent',
+  'training.job.guarded_platform_log.committed',
+  'training.job.guarded_platform_log.write_intent',
+  'training.job.guarded_archive.write_intent',
+  'training.job.guarded_object.tombstone',
+  'training.job.storage_cleanup_requested',
+  'runner.exec.log_chunk',
+])
+const BASE_PHASE_ORDER: Record<string, number> = {
+  submit: 0,
+  queue: 1,
+  initializing: 2,
+  run: 3,
+  settle: 4,
+  stop: 5,
+}
+function hasTimelineFailure(item: TimelineItem): boolean {
+  return ['error', 'failed', 'warning', 'critical', 'cancelled', 'preempted'].includes(item.status)
+    || timelineErrorText(item) !== emptyText
+}
+function isRoutineTechnicalEvent(item: TimelineItem): boolean {
+  return TECHNICAL_EVENT_TYPES.has(String(item.event_type || '')) && !hasTimelineFailure(item)
+}
+const legacyTechnicalItems = computed(() => (timeline.value?.timeline || []).filter(item => isRoutineTechnicalEvent(item) && !(item.phase === 'log' && !item.audit_event_id)))
+const serverTechnicalCount = computed<number | null>(() => {
+  const value = timeline.value?.observability?.technical_event_count
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+})
+const technicalEventCount = computed(() => serverTechnicalCount.value ?? legacyTechnicalItems.value.length)
+const combinedTimelineItems = computed(() => {
+  const items = new Map<string, { row: TimelineItem; order: number }>()
+  let sequence = 0
+  for (const row of [...olderTimelineItems.value, ...(timeline.value?.timeline || [])]) {
+    const key = row.audit_event_id ? `event:${row.audit_event_id}` : `base:${row.phase}:${row.started_at}`
+    if (!items.has(key)) items.set(key, { row, order: sequence++ })
+    else items.set(key, { row, order: items.get(key)!.order })
+  }
+  return [...items.values()].sort((a, b) => {
+    const left = Date.parse(a.row.started_at || ''), right = Date.parse(b.row.started_at || '')
+    if (Number.isFinite(left) !== Number.isFinite(right)) return Number.isFinite(left) ? -1 : 1
+    if (Number.isFinite(left) && Number.isFinite(right) && left !== right) return left - right
+    const aBase = !a.row.event_type ? BASE_PHASE_ORDER[String(a.row.phase || '')] : undefined
+    const bBase = !b.row.event_type ? BASE_PHASE_ORDER[String(b.row.phase || '')] : undefined
+    if (aBase !== undefined && bBase !== undefined && aBase !== bBase) return aBase - bBase
+    if (aBase !== undefined && bBase === undefined) return -1
+    if (aBase === undefined && bBase !== undefined) return 1
+    return a.order - b.order
+  }).map(entry => entry.row)
+})
 const visibleTimelineItems = computed<TimelineItem[]>(() => {
-  const rawItems = timeline.value?.timeline || []
+  const rawItems = combinedTimelineItems.value
   const hasBaseSubmit = rawItems.some(item => item.phase === 'submit' && !item.event_type)
+  const hasBaseSettle = rawItems.some(item => item.phase === 'settle' && !item.event_type)
   return rawItems.filter(item => {
-    if (item.phase === 'log' || item.event_type === 'runner.exec.log_chunk') return false
-    if (hasBaseSubmit && item.event_type === 'training.job.submitted') return false
+    if (item.phase === 'log' || item.event_type === 'runner.exec.log_chunk') return hasTimelineFailure(item)
+    if (hasBaseSubmit && item.event_type === 'training.job.submitted' && !hasTimelineFailure(item)) return false
+    if (hasBaseSettle && item.event_type === 'training.job.settled' && !hasTimelineFailure(item)) return false
+    if (isRoutineTechnicalEvent(item)) return false
     return true
   })
 })
+const timelinePageCount = computed(() => Math.max(1, Math.ceil(visibleTimelineItems.value.length / TIMELINE_PAGE_SIZE)))
+const pagedTimelineItems = computed(() => visibleTimelineItems.value.slice((timelinePage.value - 1) * TIMELINE_PAGE_SIZE, timelinePage.value * TIMELINE_PAGE_SIZE))
+watch(timelinePageCount, count => { timelinePage.value = Math.min(timelinePage.value, count) })
+const hasOlderTimeline = computed(() => olderTimelinePage.value === null ? timeline.value?.timeline_has_more === true : olderTimelineHasMore.value)
+function resetOlderTimeline(): void {
+  olderTimelineGeneration++
+  olderTimelineController?.abort()
+  olderTimelineController = null
+  olderTimelineItems.value = []
+  olderTimelinePage.value = null
+  olderTimelineHasMore.value = false
+  olderTimelineLoading.value = false
+  olderTimelineError.value = false
+  timelinePage.value = 1
+}
+async function loadOlderTimeline(): Promise<void> {
+  if (!hasOlderTimeline.value || olderTimelineLoading.value || !jobId.value) return
+  const id = jobId.value, page = (olderTimelinePage.value ?? timeline.value?.timeline_page ?? 1) + 1
+  const limit = timeline.value?.timeline_limit ?? 100
+  const generation = ++olderTimelineGeneration
+  const controller = new AbortController()
+  olderTimelineController = controller
+  olderTimelineLoading.value = true
+  olderTimelineError.value = false
+  try {
+    const response = await apiCall<JobTimelineResponse>(client => client.get<JobTimelineResponse>(
+      trainingEndpoints.jobs.timeline(id, { view: 'timeline', page, limit }), { signal: controller.signal }
+    ), { silent: true })
+    if (controller.signal.aborted || generation !== olderTimelineGeneration || jobId.value !== id) return
+    if (!response || response.job_id !== id || response.timeline_page !== page || response.timeline_limit !== limit
+      || !Array.isArray(response.timeline) || typeof response.timeline_has_more !== 'boolean') throw new Error('Invalid timeline page')
+    olderTimelineItems.value = [...olderTimelineItems.value, ...response.timeline]
+    olderTimelinePage.value = page
+    olderTimelineHasMore.value = response.timeline_has_more
+    timelinePage.value = 1
+  } catch (error: unknown) {
+    if (controller.signal.aborted || generation !== olderTimelineGeneration || jobId.value !== id) return
+    if ([401, 403, 404].includes(trainingApiErrorStatus(error) || 0)) { olderTimelineItems.value = [] }
+    olderTimelineError.value = true
+  } finally {
+    if (generation === olderTimelineGeneration) { olderTimelineLoading.value = false; olderTimelineController = null }
+  }
+}
+const technicalPageCount = computed(() => Math.max(1, Math.ceil((serverTechnicalCount.value === null ? legacyTechnicalItems.value.length : technicalTotal.value) / TECHNICAL_PAGE_SIZE)))
+const technicalRows = computed(() => serverTechnicalCount.value === null
+  ? legacyTechnicalItems.value.slice((technicalPage.value - 1) * TECHNICAL_PAGE_SIZE, technicalPage.value * TECHNICAL_PAGE_SIZE)
+  : technicalEvents.value)
+
+function resetTechnicalEvents(): void {
+  technicalGeneration++
+  technicalController?.abort()
+  technicalController = null
+  technicalExpanded.value = false
+  technicalEvents.value = []
+  technicalTotal.value = 0
+  technicalPage.value = 1
+  technicalRequestedPage.value = 1
+  technicalLoading.value = false
+  technicalError.value = false
+}
+
+function toggleTechnicalEvents(): void {
+  if (technicalExpanded.value) { resetTechnicalEvents(); return }
+  technicalExpanded.value = true
+  void loadTechnicalPage(1)
+}
+async function loadTechnicalPage(page: number): Promise<void> {
+  if (!technicalExpanded.value || !jobId.value || !Number.isSafeInteger(page) || page < 1) return
+  if (serverTechnicalCount.value === null) { technicalPage.value = page; return }
+  const id = jobId.value, generation = ++technicalGeneration
+  technicalController?.abort()
+  const controller = new AbortController()
+  technicalController = controller
+  technicalRequestedPage.value = page
+  technicalLoading.value = true
+  technicalError.value = false
+  try {
+    const data = await apiCall<TechnicalTimelineResponse>(client => client.get<TechnicalTimelineResponse>(
+      trainingEndpoints.jobs.timeline(id, { view: 'events', page, limit: TECHNICAL_PAGE_SIZE }), { signal: controller.signal }
+    ), { silent: true })
+    if (controller.signal.aborted || generation !== technicalGeneration || jobId.value !== id || !technicalExpanded.value) return
+    if (!data || data.job_id !== id || data.page !== page || data.limit !== TECHNICAL_PAGE_SIZE || !Array.isArray(data.events)
+      || data.events.length > TECHNICAL_PAGE_SIZE || !Number.isSafeInteger(data.total) || data.total < 0 || typeof data.has_more !== 'boolean') throw new Error('Invalid technical timeline')
+    technicalEvents.value = data.events
+    technicalPage.value = page
+    technicalTotal.value = data.total
+  } catch (error: unknown) {
+    if (controller.signal.aborted || generation !== technicalGeneration || jobId.value !== id) return
+    if ([401, 403, 404].includes(trainingApiErrorStatus(error) || 0)) {
+      technicalEvents.value = []
+      technicalTotal.value = 0
+    }
+    technicalError.value = true
+  } finally {
+    if (generation === technicalGeneration) { technicalLoading.value = false; technicalController = null }
+  }
+}
 
 /** 判断诊断是否支持从 UI 触发受审批保护的 cleanup 重放。 */
 function canReplayCleanup(item: DiagnosticItem): boolean {
@@ -1525,15 +2006,17 @@ function canReplayCleanup(item: DiagnosticItem): boolean {
 }
 
 /** 将后端 ISO 时间转为浏览器当前语言环境下的短日期时间。 */
-function formatTime(val: string | null | undefined): string {
+function formatTime(val: string | null | undefined, precise = false): string {
   if (!val) return emptyText
   try {
     const d = new Date(val)
     if (isNaN(d.getTime())) return val
-    return d.toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+    return d.toLocaleString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', ...(precise ? { second: '2-digit' } : {}) })
   } catch { return val }
 }
 
+
+function formatTimelineTime(val: string | null | undefined): string { return formatTime(val, true) }
 
 /** 将秒数转成人类可读持续时间，并通过 i18n 提供单位文案。 */
 function formatDuration(value: number | string | null | undefined): string {
@@ -1600,7 +2083,7 @@ function isInstantTimelineItem(item: TimelineItem): boolean {
 /** 格式化时间线条目的结束时间。 */
 function formatTimelineEndTime(item: TimelineItem): string {
   if (isInstantTimelineItem(item)) return emptyText
-  return formatTime(item.ended_at)
+  return formatTimelineTime(item.ended_at)
 }
 
 /** 格式化时间线条目的阶段耗时，消除瞬时事件“0 秒”与极短阶段读感异常。 */
@@ -1621,6 +2104,7 @@ function timelineLabel(item: TimelineItem): string {
   if (!item.event_type) {
     if (phase === 'submit') return t('training_core.jobDetail.timeline.phases.submit', '任务提交')
     if (phase === 'queue') return t('training_core.jobDetail.timeline.phases.queue', '排队等待')
+    if (phase === 'initializing') return t('training_core.jobDetail.timeline.phases.initializing', '环境初始化')
     if (phase === 'run') return t('training_core.jobDetail.timeline.phases.run', '训练运行')
     if (phase === 'settle') return t('training_core.jobDetail.timeline.phases.settle', '资源核算')
     if (phase === 'stop') {
@@ -1650,20 +2134,17 @@ function timelineLabel(item: TimelineItem): string {
       state: localizeRawStateTokens(stateChangeMatch[1].trim()),
     })
   }
-  if (!rawLabel || isRawEventIdentifier(rawLabel)) {
-    return item.event_type ? timelineEventLabel(item.event_type) : localizeRawStateTokens(phase || emptyText)
+  if (!rawLabel || rawLabel === '运行事件' || isRawEventIdentifier(rawLabel)) {
+    if (item.event_type) {
+      const label = timelineEventLabel(item.event_type)
+      if (label === t('training_core.jobDetail.timeline.eventsMap.unknown', '运行事件') && hasTimelineFailure(item)) {
+        return t('training_core.jobDetail.timeline.eventsMap.unknownFailure', '异常事件')
+      }
+      return label
+    }
+    return localizeRawStateTokens(phase || emptyText)
   }
   return localizeRawStateTokens(rawLabel)
-}
-
-/** 仅当事件类型补充了与主标题不同的上下文时才展示副标题，避免双行重复。 */
-function timelineSubtitle(item: TimelineItem): string {
-  if (!item.event_type) return ''
-  const main = timelineLabel(item)
-  const sub = timelineEventLabel(item.event_type)
-  if (!sub || sub === emptyText || sub === main) return ''
-  if (item.event_type === 'training.job.state_changed') return ''
-  return sub
 }
 
 /** 本地化时间线条目中的触发来源，隐藏内部服务组件标识。 */
@@ -1691,10 +2172,32 @@ function timelineEventLabel(eventType: string | null | undefined): string {
     'training.job.submitted': t('training_core.jobDetail.timeline.eventsMap.submitted', '任务提交'),
     'training.job.state_changed': t('training_core.jobDetail.timeline.eventsMap.stateChanged', '任务状态变更'),
     'training.job.cancelled': t('training_core.jobDetail.timeline.eventsMap.cancelled', '任务取消'),
+    'training.job.cancel_requested': t('training_core.jobDetail.timeline.eventsMap.cancelRequested', '已请求取消任务'),
+    'training.job.cancel_cleanup_pending': t('training_core.jobDetail.timeline.eventsMap.cancelCleanupPending', '等待确认取消后的资源清理'),
+    'training.job.cancel_cleanup_confirmed': t('training_core.jobDetail.timeline.eventsMap.cancelCleanupConfirmed', '已确认取消后的资源清理'),
+    'training.job.auto_retry_created': t('training_core.jobDetail.timeline.eventsMap.autoRetryCreated', '已安排自动重试'),
+    'training.job.auto_retry_exhausted': t('training_core.jobDetail.timeline.eventsMap.autoRetryExhausted', '自动重试次数已用尽'),
+    'training.job.archived': t('training_core.jobDetail.timeline.eventsMap.archived', '已从实验列表移除'),
+    'training.job.deleted': t('training_core.jobDetail.timeline.eventsMap.deleted', '任务已删除'),
     'training.job.settled': t('training_core.jobDetail.timeline.eventsMap.settled', '资源核算完成'),
     'training.archive.completed': t('training_core.jobDetail.timeline.eventsMap.archiveCompleted', '归档清理'),
     'training.archive.pending': t('training_core.jobDetail.timeline.eventsMap.archivePending', '等待归档'),
     'runner.exec.log_chunk': t('training_core.jobDetail.timeline.eventsMap.logChunk', '日志采集'),
+    'training.job.reliable_log.committed': t('training_core.jobDetail.timeline.eventsMap.reliableLogCommitted', '训练日志已保存'),
+    'training.job.guarded_artifact.write_intent': t('training_core.jobDetail.timeline.eventsMap.artifactWriteIntent', '产出物写入请求'),
+    'training.job.guarded_platform_log.committed': t('training_core.jobDetail.timeline.eventsMap.platformLogCommitted', '平台日志已保存'),
+    'training.job.guarded_platform_log.write_intent': t('training_core.jobDetail.timeline.eventsMap.platformLogWriteIntent', '平台日志写入请求'),
+    'training.job.guarded_archive.write_intent': t('training_core.jobDetail.timeline.eventsMap.archiveWriteIntent', '归档写入请求'),
+    'training.job.guarded_object.tombstone': t('training_core.jobDetail.timeline.eventsMap.guardedObjectTombstone', '对象存储回收标记'),
+    'training.job.storage_cleanup_requested': t('training_core.jobDetail.timeline.eventsMap.storageCleanupRequested', '存储清理请求'),
+    'training.job.reliable_exit.recorded': t('training_core.jobStates.finalizing', '收尾中'),
+    'training.job.reliable_exit.compute_released': t('training_core.jobDetail.timeline.eventsMap.computeReleased', '计算资源已释放'),
+    'training.job.dispatch_identity': t('training_core.jobDetail.timeline.eventsMap.dispatchIdentity', '确认派发身份'),
+    'training.job.dispatch_ledger.v1': t('training_core.jobDetail.timeline.eventsMap.dispatchLedger', '派发记录'),
+    'training.job.dispatch_committed.v3': t('training_core.jobDetail.timeline.eventsMap.dispatchCommitted', '派发已确认'),
+    'training.observed.scheduler.job.completed': t('training_core.jobDetail.timeline.eventsMap.schedulerJobCompleted', '调度任务结束'),
+    'training.observed.scheduler.job.failed': t('training_core.jobDetail.timeline.eventsMap.schedulerJobFailed', '调度任务失败'),
+    'training.observed.scheduler.job.cancel_requested': t('training_core.jobDetail.timeline.eventsMap.schedulerCancelRequested', '调度收到取消请求'),
     'training.job.diagnosis.resolved': t('training_core.jobDetail.timeline.eventsMap.diagnosisResolved', '诊断已处理'),
     'training.job.cleanup.replay.requested': t('training_core.jobDetail.timeline.eventsMap.cleanupReplayRequested', '重新清理请求'),
   }
@@ -1727,13 +2230,16 @@ function formatGpuHours(value: string | number | null | undefined): string {
 }
 
 /** 本地化时间线状态枚举。 */
-function timelineStatusLabel(status: string | null | undefined): string {
+function timelineStatusLabel(status: string | null | undefined, technical = false): string {
   const key = String(status || '')
   const labels: Record<string, string> = {
     completed: t('training_core.jobDetail.timeline.statuses.completed', '已完成'),
     running: t('training_core.jobDetail.timeline.statuses.running', '运行中'),
-    pending: t('training_core.jobDetail.timeline.statuses.pending', '待核算'),
+    pending: technical ? t('training_core.jobDetail.timeline.statuses.recordPending', '待处理') : t('training_core.jobDetail.timeline.statuses.pending', '待核算'),
+    recorded: t('training_core.jobDetail.timeline.statuses.recorded', '已记录'),
     error: t('training_core.jobDetail.timeline.statuses.error', '异常'),
+    warning: t('training_core.jobDetail.timeline.statuses.warning', '警告'),
+    critical: t('training_core.jobDetail.timeline.statuses.critical', '严重'),
     cancelled: t('training_core.jobDetail.timeline.statuses.cancelled', '已取消'),
     preempted: t('training_core.jobDetail.timeline.statuses.preempted', '被抢占'),
     failed: t('training_core.jobDetail.timeline.statuses.failed', '失败'),
@@ -1746,8 +2252,8 @@ function timelineStatusColor(status: string | null | undefined): string {
   const key = String(status || '')
   if (key === 'completed') return 'success'
   if (key === 'running') return 'primary'
-  if (key === 'error' || key === 'failed') return 'error'
-  if (key === 'cancelled' || key === 'preempted') return 'warning'
+  if (key === 'error' || key === 'failed' || key === 'critical') return 'error'
+  if (key === 'cancelled' || key === 'preempted' || key === 'warning') return 'warning'
   return 'grey'
 }
 
@@ -1815,26 +2321,128 @@ let activeLoadController: AbortController | null = null
 let activeRelatedController: AbortController | null = null
 
 /** 中止页面不可见、卸载或路由切换时尚未完成的详情读取。 */
+let sseTimelineController: AbortController | null = null
+let sseArtifactController: AbortController | null = null
+
+function abortSseRefreshes(): void {
+  sseTimelineController?.abort()
+  sseTimelineController = null
+  sseArtifactController?.abort()
+  sseArtifactController = null
+}
+
 function abortActiveLoad(): void {
   activeLoadController?.abort()
   activeLoadController = null
   activeRelatedController?.abort()
   activeRelatedController = null
+  abortSseRefreshes()
 }
 
+const jobStreamActive = computed(() =>
+  Boolean(jobId.value && job.value && !terminalStates.has(job.value.state)),
+)
+
+function onJobTelemetryUpdate(kind: JobTelemetryKind): void {
+  if (!jobId.value) return
+  if (kind === 'state') {
+    void load({ reschedule: true })
+  } else if (activeLoadController !== null) {
+    // The in-flight detail refresh will update its visible related surface.
+    return
+  } else if (kind === 'timeline') {
+    if (activeTab.value !== 'overview' && activeTab.value !== 'timeline') return
+    sseTimelineController?.abort()
+    const controller = new AbortController()
+    sseTimelineController = controller
+    void loadTimeline(controller.signal).finally(() => {
+      if (sseTimelineController === controller) sseTimelineController = null
+    })
+  } else if (kind === 'artifact') {
+    if (activeTab.value === 'artifacts' && canReadArtifacts.value) {
+      sseArtifactController?.abort()
+      const controller = new AbortController()
+      sseArtifactController = controller
+      void loadArtifactResults(controller.signal).finally(() => {
+        if (sseArtifactController === controller) sseArtifactController = null
+      })
+    } else if (activeTab.value === 'checkpoints' && canReadArtifacts.value) {
+      sseArtifactController?.abort()
+      const controller = new AbortController()
+      sseArtifactController = controller
+      void loadCheckpointResults(controller.signal).finally(() => {
+        if (sseArtifactController === controller) sseArtifactController = null
+      })
+    } else if (activeTab.value === 'models' && canReadModels.value) {
+      sseArtifactController?.abort()
+      const controller = new AbortController()
+      sseArtifactController = controller
+      void loadModelResults(controller.signal).finally(() => {
+        if (sseArtifactController === controller) sseArtifactController = null
+      })
+    }
+  }
+}
+
+const jobTelemetryStream = useJobTelemetryStream(
+  jobId,
+  jobStreamActive,
+  ['state', 'timeline', 'artifact'],
+  onJobTelemetryUpdate,
+)
+
+let fallbackPollScheduled = false
+
 const {
-  cancel: clearScheduledReload,
+  cancel: cancelPolling,
   refreshNow: refreshJobNow,
-  restart: restartJobPolling,
-  schedule: scheduleReload,
+  restart: restartPolling,
+  schedule: schedulePolling,
 } = useTrainingPolling(
-  () => load({ reschedule: true }),
+  () => {
+    fallbackPollScheduled = false
+    return load({ reschedule: true })
+  },
   {
     baseDelayMs: 10_000,
     maxDelayMs: 10_000,
-    onInactive: abortActiveLoad,
+    onInactive: () => {
+      fallbackPollScheduled = false
+      abortActiveLoad()
+    },
   },
 )
+
+function clearScheduledReload(): void {
+  fallbackPollScheduled = false
+  cancelPolling()
+}
+
+function restartJobPolling(): void {
+  fallbackPollScheduled = false
+  restartPolling()
+}
+
+function scheduleReload(shouldPoll = false): void {
+  const connected = jobTelemetryStream.status.value === 'open'
+  fallbackPollScheduled = shouldPoll && !connected
+  // State changes that do not emit an outbox event (including artifact
+  // pause/resume) remain discoverable, without the old 10-second polling.
+  schedulePolling(shouldPoll, connected ? 30_000 : undefined)
+}
+
+watch([jobTelemetryStream.status, pageLoading], ([nextStatus, isLoading]) => {
+  if (nextStatus === 'open' && jobStreamActive.value) {
+    scheduleReload(true)
+  } else if (
+    jobStreamActive.value &&
+    !fallbackPollScheduled &&
+    !isLoading &&
+    (nextStatus === 'failed' || nextStatus === 'reconnecting')
+  ) {
+    scheduleReload(true)
+  }
+})
 
 /** 加载任务详情，并在任务未终态时安排下一次轻量刷新。 */
 async function load(options: LoadOptions = {}): Promise<void> {
@@ -1918,6 +2526,7 @@ function refreshRelated(jobItem: TrainingJobDetailItem, full = false): void {
 }
 
 function clearJobData(): void {
+  abortSseRefreshes()
   activeRelatedController?.abort()
   activeRelatedController = null
   job.value = null
@@ -1927,44 +2536,61 @@ function clearJobData(): void {
   checkpointResults.reset()
   modelResults.reset()
   timelineRead.reset()
+  resetOlderTimeline()
+  resetTechnicalEvents()
   linkedRunController?.abort()
   linkedRunController = null
   linkedRunSerial += 1
   linkedRunId.value = ''
   linkedRunLoading.value = false
   linkedRunError.value = false
+  jobMetricCoverage.value = {complete: false, entries: []}
+  runMetricCoverage.value = {complete: false, entries: []}
 }
 
 async function loadLinkedRun(): Promise<void> {
   if (!canReadTracking.value || !job.value?.project_id || !job.value?.id) return
+  const jobIdentifier = job.value.id
+  const projectIdentifier = job.value.project_id
+  const experimentIdentifier = job.value.experiment_id
   linkedRunController?.abort()
   const controller = new AbortController()
   linkedRunController = controller
   const serial = ++linkedRunSerial
+  const current = () => serial === linkedRunSerial && !controller.signal.aborted && canReadTracking.value
+    && sameUuid(job.value?.id || '', jobIdentifier) && sameUuid(job.value?.project_id || '', projectIdentifier)
+    && sameUuid(job.value?.experiment_id || '', experimentIdentifier)
   linkedRunLoading.value = true
   linkedRunError.value = false
   try {
     const resp = await apiCall<unknown>(
       c => c.get<unknown>(
-        trainingEndpoints.tracking.runs(job.value!.project_id, { job_id: job.value!.id, limit: 1 }),
+        trainingEndpoints.tracking.runs(projectIdentifier, { job_id: jobIdentifier, limit: 1 }),
         { signal: controller.signal },
       ),
       { silent: true },
     )
-    if (serial !== linkedRunSerial || controller.signal.aborted) return
-    const list = Array.isArray(resp)
-      ? resp
-      : (resp && typeof resp === 'object' && Array.isArray((resp as { list?: unknown }).list)
-          ? (resp as { list: unknown[] }).list
-          : (resp && typeof resp === 'object' && Array.isArray((resp as { items?: unknown }).items)
-              ? (resp as { items: unknown[] }).items
-              : []))
-    const first = list[0]
-    linkedRunId.value = first && typeof first === 'object' && typeof (first as { id?: unknown }).id === 'string'
-      ? (first as { id: string }).id
-      : ''
+    if (!current()) return
+    if (!resp || typeof resp !== 'object' || !Array.isArray((resp as {list?: unknown}).list)) throw new Error('Invalid linked run response')
+    const list = (resp as {list: unknown[]}).list
+    const row = list[0]
+    let nextRunId = ''
+    if (list.length > 0) {
+      if (list.length !== 1 || !row || typeof row !== 'object') throw new Error('Invalid linked run page')
+      const linked = row as Record<string, unknown>
+      if (typeof linked.id !== 'string' || !linked.id || typeof linked.job_id !== 'string' || !sameUuid(linked.job_id, jobIdentifier)
+        || typeof linked.project_id !== 'string' || !sameUuid(linked.project_id, projectIdentifier)
+        || typeof linked.experiment_id !== 'string' || !sameUuid(linked.experiment_id, experimentIdentifier)) throw new Error('Linked run scope mismatch')
+      nextRunId = linked.id
+    }
+    if (nextRunId !== linkedRunId.value) {
+      runMetricCoverage.value = {complete: false, entries: []}
+    }
+    linkedRunId.value = nextRunId
   } catch {
-    if (serial !== linkedRunSerial || controller.signal.aborted) return
+    if (!current()) return
+    linkedRunId.value = ''
+    runMetricCoverage.value = {complete: false, entries: []}
     linkedRunError.value = true
   } finally {
     if (serial === linkedRunSerial) {
@@ -2163,6 +2789,8 @@ watch(() => route.query.tab, () => {
   activeTab.value = routeTab()
 })
 watch(activeTab, value => {
+  abortSseRefreshes()
+  if (value !== 'timeline') { resetTechnicalEvents(); resetOlderTimeline() }
   if (job.value) refreshRelated(job.value)
   if (value === 'metrics' && job.value?.project_id && !linkedRunId.value && !linkedRunLoading.value) {
     void loadLinkedRun()
@@ -2173,6 +2801,19 @@ watch(activeTab, value => {
   else query.tab = value
   void router.push({ query, hash: route.hash })
 })
+watch(canReadTracking, allowed => {
+  if (!allowed) {
+    linkedRunController?.abort()
+    linkedRunController = null
+    linkedRunSerial++
+    linkedRunId.value = ''
+    linkedRunLoading.value = false
+    linkedRunError.value = false
+    jobMetricCoverage.value = {complete: false, entries: []}
+    runMetricCoverage.value = {complete: false, entries: []}
+    if (activeTab.value === 'metrics') activeTab.value = 'overview'
+  } else if (activeTab.value === 'metrics' && job.value?.project_id) void loadLinkedRun()
+}, {flush: 'sync'})
 watch(() => job.value?.id, id => {
   if (id && activeTab.value === 'metrics' && !linkedRunId.value && !linkedRunLoading.value) {
     void loadLinkedRun()
@@ -2329,7 +2970,7 @@ watch(() => job.value?.id, id => {
 }
 
 .training-job-detail__results-table--timeline :deep(table) {
-  min-width: 760px;
+  min-width: 560px;
 }
 
 .training-job-detail__results-empty {
@@ -2374,11 +3015,19 @@ watch(() => job.value?.id, id => {
 }
 
 .training-job-detail__metrics-card {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
   min-height: 240px;
   padding: 20px;
   border: 1px solid rgba(var(--v-border-color), var(--sm-card-border-opacity, 0.18));
   border-radius: var(--sm-radius, 8px);
   background: rgb(var(--v-theme-surface));
+}
+
+.training-job-detail__metrics-section--divided {
+  padding-block-start: 20px;
+  border-top: 1px solid rgba(var(--v-border-color), 0.12);
 }
 
 .training-job-detail__metrics-card :deep(.run-metric-panel__empty) {

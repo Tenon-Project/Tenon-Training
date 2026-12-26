@@ -583,20 +583,17 @@ class GatewayProxy:
         if project_id is not None and session.route_namespace != project_id:
             return _lifecycle_error(403, "session_project_mismatch", "Workspace session is not allowed")
         history = await self._run_control(self._routes.route_history, workspace_id)
-        latest = history[-1] if history else None
-        # A lifecycle handoff is valid only for the exact route binding that
-        # issued this browser session.  A later route can be a successful
-        # recovery with the same workspace but a new lease/fencing epoch.
-        if (
-            latest is None
-            or latest.state == "active"
-            or latest.lease_id != session.lease_id
-            or latest.fencing_epoch != session.fencing_epoch
-            or latest.placement_version != session.placement_version
-            or latest.route_version != session.route_version
-        ):
+        # Evaluate only the exact route that issued this authenticated browser
+        # session. A new lease cannot erase a confirmed stop of the previous
+        # route; it also cannot turn an old transient failure into a stop.
+        matching = next((route for route in reversed(history)
+                         if route.lease_id == session.lease_id
+                         and route.fencing_epoch == session.fencing_epoch
+                         and route.placement_version == session.placement_version
+                         and route.route_version == session.route_version), None)
+        if matching is None or matching.state != "revoked":
             return web.json_response({"state": "recovering"}, headers=_LIFECYCLE_CACHE_HEADERS)
-        if latest.revoke_reason not in {"lease_revoked", "admin_forced", "security_update"}:
+        if matching.revoke_reason not in {"lease_revoked", "admin_forced", "security_update"}:
             return web.json_response({"state": "recovering"}, headers=_LIFECYCLE_CACHE_HEADERS)
         namespace = session.route_namespace
         if not isinstance(namespace, str):

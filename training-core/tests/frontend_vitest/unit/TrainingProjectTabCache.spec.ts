@@ -9,8 +9,10 @@ const first = 'a0050000-0000-4000-8000-000000000001'
 const second = 'a0050000-0000-4000-8000-000000000002'
 
 async function render(manage = false) {
-  const post = vi.fn(async (_url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }) =>
+  const post = vi.fn(async (_url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }, _options?: unknown) =>
     ({ status: 1, data: { id: first, agent_auto_approve_threshold_gpu_hours: data.agent_auto_approve_threshold_gpu_hours } }))
+  const httpPost = (url: string, data: { agent_auto_approve_threshold_gpu_hours: string | null }, options?: unknown) =>
+    url.endsWith('/telemetry-stream-ticket') ? Promise.resolve({ status: 1, data: {} }) : post(url, data, options)
   const counts = { dataset: 0, environment: 0, removed: 0 }
   const allowed = ref(true)
   const Dataset = defineComponent({ name: 'TrainingDatasetList', setup() {
@@ -36,7 +38,7 @@ async function render(manage = false) {
   })
   const wrapper = mount(TrainingProjectDetail, { global: {
     plugins: [router, createVuetify()],
-    provide: { httpClient: { get, post }, pluginFrontendHost: { hasPermission: (permission: string) =>
+    provide: { httpClient: { get, post: httpPost }, pluginFrontendHost: { hasPermission: (permission: string) =>
       (manage && ['plugin.training-core.project.admin', 'plugin.training-core.project.write'].includes(permission)) ||
       permission === 'plugin.training-core.project.read' || permission === 'plugin.training-core.env.read' || (allowed.value && permission === 'plugin.training-core.dataset.read') } },
     stubs: { ProjectDetailHero: true, ProjectOverview: true, ProjectToolsMenu: true, ProjectActivityTable: true,

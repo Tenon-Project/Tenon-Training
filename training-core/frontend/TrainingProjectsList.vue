@@ -80,10 +80,10 @@
           class="training-view-toggle d-none d-md-inline-flex"
           data-test="training-projects-view-toggle"
         >
-          <v-btn value="cards" size="small" icon :title="t('training_core.common.view.cards', '卡片视图')" :aria-label="t('training_core.common.view.cards', '卡片视图')">
+          <v-btn value="cards" size="small" icon :title="t('training_core.common.viewMode.cards', '卡片视图')" :aria-label="t('training_core.common.viewMode.cards', '卡片视图')">
             <v-icon size="18">mdi-view-grid-outline</v-icon>
           </v-btn>
-          <v-btn value="table" size="small" icon :title="t('training_core.common.view.table', '列表视图（支持批量操作）')" :aria-label="t('training_core.common.view.table', '列表视图（支持批量操作）')">
+          <v-btn value="table" size="small" icon :title="t('training_core.common.viewMode.table', '列表视图（支持批量操作）')" :aria-label="t('training_core.common.viewMode.table', '列表视图（支持批量操作）')">
             <v-icon size="18">mdi-format-list-bulleted</v-icon>
           </v-btn>
         </v-btn-toggle>
@@ -163,7 +163,7 @@
               </div>
               <ProjectRowActions
                 :project-id="String(item.id)"
-                :can-manage="item.can_manage_project === true"
+                :can-manage="canAdminProjects && item.can_manage_project === true"
                 :busy="deleteSubmitting && String(item.id) === activeDeletionId"
                 :deletion-active="isDeletionActive(item)"
                 @open="goDetail(item)"
@@ -199,7 +199,8 @@
         </div>
         <v-data-table
           v-model="selectedProjectIds"
-          show-select
+          :show-select="canAdminProjects"
+          :item-selectable="projectSelectable"
           class="sm-list-table sm-list-table--page"
           :items="filteredProjects"
           :loading="loading && filteredProjects.length === 0"
@@ -235,7 +236,7 @@
           </template>
           <template #[`item.updated_at`]="{ item }"><span class="training-projects__mono">{{ formatDateTime(item.updated_at) }}</span></template>
           <template #[`item.actions`]="{ item }">
-            <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
+            <ProjectRowActions :project-id="String(item.id)" :can-manage="canAdminProjects && item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
               :deletion-active="isDeletionActive(item)"
               @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
           </template>
@@ -258,7 +259,7 @@
             <div class="training-projects__mobile-card-body">
               <div class="training-projects__mobile-card-title">
                 <span class="training-projects__mobile-card-name" :title="item.name || t('training_core.common.unset', '未设置')">{{ item.name || t('training_core.common.unset', '未设置') }}</span>
-                <ProjectRowActions :project-id="String(item.id)" :can-manage="item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
+                <ProjectRowActions :project-id="String(item.id)" :can-manage="canAdminProjects && item.can_manage_project === true" :busy="deleteSubmitting && String(item.id) === activeDeletionId"
               :deletion-active="isDeletionActive(item)"
                   @open="goDetail(item)" @delete="openDelete(item)" @progress="openDeletionProgress(item)" />
               </div>
@@ -352,6 +353,8 @@ import { trainingApiErrorMessage, trainingApiErrorStatus, useTrainingApi } from 
 import { activeProjectDeletionStates, approvedProjectDeletion, useProjectDeletion, type ProjectDeletionSubmission } from './composables/useProjectDeletion.ts'
 import { useTrainingI18n } from './composables/useTrainingI18n.ts'
 import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
+import { useTrainingRealtimeStream } from './composables/useTrainingRealtimeStream.ts'
+import { parseProjectActivityStatus, projectActivityStatusLabel, type ProjectActivityStatus } from './composables/projectSummaryParsers.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import { loadProjectPages, type ProjectListPage } from './composables/projectListPages.ts'
 import TrainingProjectFormDialog from './TrainingProjectFormDialog.vue'
@@ -385,8 +388,7 @@ interface TrainingProjectListItem {
   deletion_approval_id?: string | null
   deletion_reason?: string | null
   deletion_progress?: ProjectDeletionProgress | null
-  project_status?: ProjectStatus
-  runtime_status?: 'running' | 'stopped' | 'archived'
+  project_status?: ProjectActivityStatus | null
   job_status_counts?: ProjectJobStatusCounts
   current_user_role?: string
   can_manage_project?: boolean
@@ -401,8 +403,8 @@ interface TrainingProjectListItem {
   updated_at?: string | null
 }
 
-type ProjectStatus = 'available' | 'running' | 'queued' | 'completed' | 'error'
-type ProjectStatusFilter = 'all' | ProjectStatus
+type ProjectStatus = ProjectActivityStatus | 'unknown'
+type ProjectStatusFilter = 'all' | ProjectActivityStatus
 
 interface ProjectJobStatusCounts {
   running: number
@@ -455,6 +457,8 @@ const projects = ref<TrainingProjectListItem[]>([])
 const selectedProjectIds = ref<Array<string | number>>([])
 const batchDeleteQueue = ref<TrainingProjectListItem[]>([])
 const canCreateProject = computed(() => hasPermission('plugin.training-core.project.write'))
+const canAdminProjects = computed(() => hasPermission('plugin.training-core.project.admin'))
+const canReadProjectJobs = computed(() => hasPermission('plugin.training-core.job.read'))
 const deleteTarget = ref<TrainingProjectListItem | null>(null)
 const deleteSubmitting = ref(false)
 const activeDeletionId = ref('')
@@ -463,7 +467,7 @@ const progressTargetId = ref('')
 const progressTarget = computed(() => projects.value.find(item => String(item.id) === progressTargetId.value) || null)
 const progressDetails = ref<ProjectDeletionProgress | null>(null)
 let progressRead: AbortController | null = null
-let progressReadTimer: ReturnType<typeof setInterval> | undefined
+let progressFallbackTimer: ReturnType<typeof setInterval> | undefined
 async function refreshDeletionProgress() {
   const target = progressTarget.value
   if (!target?.deletion_approval_id || progressRead) return
@@ -476,12 +480,7 @@ async function refreshDeletionProgress() {
   } catch { /* A list projection remains available when detailed status cannot be read. */ }
   finally { if (progressRead === controller) progressRead = null }
 }
-watch(progressTargetId, id => {
-  progressRead?.abort(); progressRead = null
-  clearInterval(progressReadTimer); progressDetails.value = null
-  if (id) { void refreshDeletionProgress(); progressReadTimer = setInterval(() => { void refreshDeletionProgress() }, 3000) }
-})
-let deletionRefresh: ReturnType<typeof setInterval> | undefined
+let deletionFallbackTimer: ReturnType<typeof setInterval> | undefined
 const deleteResult = ref<ProjectDeleteResult | null>(null)
 const mobilePage = ref(1)
 const mobilePageSize = 10
@@ -501,6 +500,13 @@ const defaultForm = (): TrainingProjectFormModel => ({
 })
 const form = ref<TrainingProjectFormModel>(defaultForm())
 
+watch(creating, (open, prev) => {
+  if (prev && !open) {
+    form.value = defaultForm()
+    creationIntent = null
+  }
+})
+
 const headers = computed(() => [
   { title: t('training_core.projects.headers.name', '项目名称/描述'), key: 'name', minWidth: 180 },
   { title: t('training_core.projects.headers.owner', '所有者'), key: 'created_by', width: 160 },
@@ -516,7 +522,6 @@ const headers = computed(() => [
 const filteredProjects = computed(() => {
   const statusFiltered = projects.value.filter((project) => {
     if (statusFilter.value === 'all') return true
-    if (project.archived || project.over_committed) return false
     return matchesStatus(project, statusFilter.value)
   })
   if (!searchQuery.value?.trim()) return statusFiltered
@@ -538,9 +543,13 @@ watch(viewMode, (mode) => {
   if (mode === 'cards') selectedProjectIds.value = []
 })
 
+function projectSelectable(item: TrainingProjectListItem): boolean {
+  return canAdminProjects.value && item.can_manage_project === true && !isDeletionActive(item)
+}
+watch(canAdminProjects, allowed => { if (!allowed) { selectedProjectIds.value=[]; batchDeleteQueue.value=[]; deleteTarget.value=null } }, { flush: 'sync' })
 const selectedDeletableProjects = computed(() => {
   const selectedSet = new Set(selectedProjectIds.value.map(id => String(id)))
-  return filteredProjects.value.filter(item => selectedSet.has(String(item.id)) && item.can_manage_project === true && !isDeletionActive(item))
+  return filteredProjects.value.filter(item => selectedSet.has(String(item.id)) && projectSelectable(item))
 })
 
 const mobilePages = computed(() =>
@@ -553,10 +562,8 @@ const pagedProjects = computed(() => {
 
 const statusOptions = computed<Array<{ title: string; value: ProjectStatusFilter }>>(() => [
   { title: t('training_core.projects.filters.all', '全部状态'), value: 'all' },
-  { title: t('training_core.projects.status.available'), value: 'available' },
-  { title: t('training_core.projects.status.running'), value: 'running' },
-  { title: t('training_core.projects.status.queued'), value: 'queued' },
-  { title: t('training_core.projects.status.completed'), value: 'completed' },
+  { title: t('training_core.projects.status.idle', '空闲中'), value: 'idle' },
+  { title: t('training_core.projects.status.running', '运行中'), value: 'running' },
   { title: t('training_core.projects.status.error'), value: 'error' },
 ])
 
@@ -569,14 +576,12 @@ const statusOptionsWithCounts = computed<ProjectStatusOption[]>(() => statusOpti
 
 function matchesStatus(item: TrainingProjectListItem, value: ProjectStatusFilter): boolean {
   if (value === 'all') return true
+  if (item.archived || item.over_committed || isDeletionActive(item) || item.deletion_state === 'failed') return false
   return projectStatus(item) === value
 }
 
 function projectStatus(item: TrainingProjectListItem): ProjectStatus {
-  if (item.project_status) return item.project_status
-  if (item.runtime_status === 'running' || (item.running_job_count ?? 0) > 0) return 'running'
-  if ((item.total_job_count ?? 0) > 0) return 'completed'
-  return 'available'
+  return canReadProjectJobs.value ? parseProjectActivityStatus(item.project_status) ?? 'unknown' : 'unknown'
 }
 
 function isDeletionActive(item: TrainingProjectListItem): boolean {
@@ -589,7 +594,8 @@ function statusLabel(item: TrainingProjectListItem): string {
   if (item.deletion_state === 'failed') return t('training_core.projectDelete.states.failed', '无法删除')
   if (item.archived) return t('training_core.projects.status.archived', '已归档')
   if (item.over_committed) return t('training_core.projects.status.overCommitted', '资源额度超额')
-  return t(`training_core.projects.status.${projectStatus(item)}`)
+  const status = projectStatus(item)
+  return projectActivityStatusLabel(status === 'unknown' ? null : status, t)
 }
 
 function statusColor(item: TrainingProjectListItem): string {
@@ -598,7 +604,7 @@ function statusColor(item: TrainingProjectListItem): string {
   if (item.archived) return 'default'
   if (item.over_committed) return 'warning'
   const colors: Record<ProjectStatus, string> = {
-    available: 'success', running: 'success', queued: 'warning', completed: 'secondary', error: 'error',
+    idle: 'default', running: 'success', error: 'error', unknown: 'default',
   }
   return colors[projectStatus(item)]
 }
@@ -609,8 +615,8 @@ function statusIcon(item: TrainingProjectListItem): string {
   if (item.archived) return 'mdi-pause-circle-outline'
   if (item.over_committed) return 'mdi-alert-circle-outline'
   const icons: Record<ProjectStatus, string> = {
-    available: 'mdi-check-circle-outline', running: 'mdi-play-circle-outline', queued: 'mdi-clock-outline',
-    completed: 'mdi-check-circle-outline', error: 'mdi-alert-circle-outline',
+    idle: 'mdi-clock-outline', running: 'mdi-play-circle-outline',
+    error: 'mdi-alert-circle-outline', unknown: 'mdi-help-circle-outline',
   }
   return icons[projectStatus(item)]
 }
@@ -690,11 +696,50 @@ async function loadProjects(background = false): Promise<void> {
   finally { if (request === listRequest) loading.value = false }
 }
 
-watch(() => projects.value.some(isDeletionActive), (active) => {
-  clearInterval(deletionRefresh)
-  if (active) deletionRefresh = setInterval(() => { void loadProjects(true) }, 3000)
+const projectsListStreamTarget = computed(() => ({
+  ticketUrl: trainingEndpoints.projects.listTelemetryStreamTicket(),
+  eventType: 'training.projects.updated',
+}))
+const projectsStream = useTrainingRealtimeStream<'project' | 'experiments' | 'jobs' | 'members' | 'deletion' | 'overview'>({
+  target: projectsListStreamTarget,
+  active: computed(() => !loadError.value && hasPermission('plugin.training-core.project.read')),
+  kinds: ['project', 'experiments', 'jobs', 'members', 'deletion', 'overview'],
+  onUpdate: (kind) => {
+    void loadProjects(true)
+    if (kind === 'deletion' && progressTargetId.value) {
+      void refreshDeletionProgress()
+    }
+  },
+  onCatchup: () => {
+    void loadProjects(true)
+    if (progressTargetId.value) void refreshDeletionProgress()
+  },
+})
+
+// 仅在 SSE 未连通时，对进行中的项目删除启用低频兜底刷新；SSE 正常连接后零轮询。
+watch([progressTargetId, () => projectsStream.status.value === 'open'], ([id, sseOpen]) => {
+  progressRead?.abort(); progressRead = null
+  clearInterval(progressFallbackTimer)
+  if (!id) {
+    progressDetails.value = null
+    return
+  }
+  void refreshDeletionProgress()
+  if (!sseOpen) progressFallbackTimer = setInterval(() => { void refreshDeletionProgress() }, 3000)
+})
+watch([() => projects.value.some(isDeletionActive), () => projectsStream.status.value === 'open'], ([active, sseOpen]) => {
+  clearInterval(deletionFallbackTimer)
+  if (active && !sseOpen) deletionFallbackTimer = setInterval(() => { void loadProjects(true) }, 3000)
 }, { immediate: true })
-onUnmounted(() => { destroyed = true; listRequest++; listController?.abort(); clearInterval(deletionRefresh); clearInterval(progressReadTimer); progressRead?.abort() })
+
+onUnmounted(() => {
+  destroyed = true
+  listRequest++
+  listController?.abort()
+  clearInterval(deletionFallbackTimer)
+  clearInterval(progressFallbackTimer)
+  progressRead?.abort()
+})
 
 function onReset(): void {
   searchQuery.value = ''
@@ -707,14 +752,14 @@ function openDeletionProgress(item: TrainingProjectListItem): void {
 
 function openDelete(item: TrainingProjectListItem): void {
   const current = projects.value.find(project => project.id === item.id)
-  if (current?.can_manage_project !== true || deleteSubmitting.value || isDeletionActive(current)) return
+  if (!current || !projectSelectable(current) || deleteSubmitting.value) return
   batchDeleteQueue.value = []
   deleteTarget.value = current
   deleteResult.value = null
 }
 
 function startBatchDelete(): void {
-  if (deleteSubmitting.value || selectedDeletableProjects.value.length === 0) return
+  if (!canAdminProjects.value || deleteSubmitting.value || selectedDeletableProjects.value.length === 0) return
   const [first, ...rest] = selectedDeletableProjects.value
   if (!first) return
   batchDeleteQueue.value = rest
@@ -723,7 +768,7 @@ function startBatchDelete(): void {
 }
 
 function advanceBatchDeleteQueue(): void {
-  const next = batchDeleteQueue.value.find(item => projects.value.some(p => p.id === item.id && p.can_manage_project === true && !isDeletionActive(p)))
+  const next = canAdminProjects.value ? batchDeleteQueue.value.find(item => projects.value.some(p => p.id === item.id && projectSelectable(p))) : undefined
   if (next) {
     batchDeleteQueue.value = batchDeleteQueue.value.filter(item => item.id !== next.id)
     deleteTarget.value = next
@@ -789,15 +834,19 @@ async function onCreate(): Promise<void> {
   if (destroyed || submitting.value || !hasPermission('plugin.training-core.project.write') || !form.value.name?.trim()) return
   submitting.value = true
   try {
+    const trimmedQuota = (form.value.pool_total_gpu_hours || '').trim()
+    const trimmedSlug = (form.value.slug || '').trim()
+    const trimmedDefaultImage = (form.value.default_image || '').trim()
+    const trimmedThreshold = (form.value.agent_auto_approve_threshold_gpu_hours || '').trim()
     const payload: TrainingProjectCreatePayload = {
       name: form.value.name.trim(),
-      pool_total_gpu_hours: form.value.pool_total_gpu_hours,
+      pool_total_gpu_hours: trimmedQuota,
       description: form.value.description,
     }
-    if (form.value.slug) payload.slug = form.value.slug
-    if (form.value.default_image) payload.default_image = form.value.default_image
-    if (form.value.agent_auto_approve_threshold_gpu_hours !== '') {
-      payload.agent_auto_approve_threshold_gpu_hours = form.value.agent_auto_approve_threshold_gpu_hours
+    if (trimmedSlug) payload.slug = trimmedSlug
+    if (trimmedDefaultImage) payload.default_image = trimmedDefaultImage
+    if (trimmedThreshold !== '') {
+      payload.agent_auto_approve_threshold_gpu_hours = trimmedThreshold
     }
     if (form.value.group_id !== '') {
       payload.group_id = Number(form.value.group_id)
@@ -1421,7 +1470,6 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   background: rgba(var(--v-theme-success), 0.12);
 }
 
-.training-projects__status--available,
 .training-projects__status--running {
   color: rgb(var(--v-theme-success));
   background: rgba(var(--v-theme-success), 0.12);
@@ -1432,9 +1480,10 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   background: rgba(var(--v-theme-warning), 0.14);
 }
 
-.training-projects__status--completed {
-  color: rgb(var(--v-theme-secondary));
-  background: rgba(var(--v-theme-secondary), 0.12);
+.training-projects__status--idle,
+.training-projects__status--unknown {
+  color: rgba(var(--v-theme-on-surface), 0.72);
+  background: rgba(var(--v-theme-on-surface), 0.08);
 }
 
 .training-projects__status--error {
@@ -1521,7 +1570,6 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   background: #10b981;
 }
 
-.training-projects__meta-dot.training-projects__status--available,
 .training-projects__meta-dot.training-projects__status--running {
   background: #10b981;
 }
@@ -1530,8 +1578,9 @@ button.training-projects__project-name:focus-visible { outline: 2px solid rgb(va
   background: #f59e0b;
 }
 
-.training-projects__meta-dot.training-projects__status--completed {
-  background: #3b82f6;
+.training-projects__meta-dot.training-projects__status--idle,
+.training-projects__meta-dot.training-projects__status--unknown {
+  background: rgba(var(--v-theme-on-surface), 0.45);
 }
 
 .training-projects__meta-dot.training-projects__status--error {

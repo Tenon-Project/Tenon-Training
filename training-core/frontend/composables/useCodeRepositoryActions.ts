@@ -3,6 +3,7 @@ import { useTrainingApi } from './useTrainingApi.ts'
 import { useTrainingI18n } from './useTrainingI18n.ts'
 import { useTrainingPermissions } from './useTrainingPermissions.ts'
 import { repositoryName } from './repositoryPresentation.ts'
+import { renderEditorOpeningPage } from './editorOpeningPage.ts'
 import type { CodeRepository } from './codeDeliveryParsers.ts'
 
 export function useCodeRepositoryActions(options: {
@@ -70,8 +71,7 @@ export function useCodeRepositoryActions(options: {
       tab = window.open('about:blank', '_blank')
       if (tab) {
         tab.opener = null
-        tab.document.title = t('training_core.codeWorkspace.actions.edit')
-        tab.document.body.textContent = t('training_core.codeWorkspace.state.loading')
+        renderEditorOpeningPage(tab, t('training_core.codeWorkspace.state.openingEditor'), t('training_core.codeWorkspace.state.openingEditorHint'), document.documentElement.lang)
       }
       editorNavigationWindow.value = tab
     } catch { tab?.close(); editorNavigationWindow.value = null }

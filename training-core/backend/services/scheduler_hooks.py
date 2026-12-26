@@ -179,11 +179,12 @@ def on_runner_cleanup_failed(*args: object, **kwargs: object) -> dict[str, bool]
 
 
 def on_runner_heartbeat(*args, **kwargs):
-    """消费 Runner 心跳；携带资源样本时入队异步落库。
+    """消费 Runner 心跳；携带资源样本时入队异步落库，并水平收敛运行态。
 
     心跳本身不写时序库：这类处理器位于事件投递路径，不能做外部 IO。这里只
-    做字段白名单与数值校验，然后把样本交给 worker。缺少 ``resource`` 的心跳
-    不产生任何副作用。
+    做字段白名单与数值校验，然后把样本交给 worker。对于可信 Runner 插件发
+    出的活跃心跳，若目标任务仍卡在 ``dispatching``（例如历史边沿事件丢失或
+    进程重启），则幂等推进到 ``running``。
 
     Args:
         *args: 事件总线传入的 ``PluginEvent``，或直接传入的载荷映射。
@@ -192,9 +193,179 @@ def on_runner_heartbeat(*args, **kwargs):
     Returns:
         含 ``observed`` 与 ``resource_enqueued`` 的结果摘要。
     """
+    raw_event = args[0] if args and not kwargs else None
     payload = _heartbeat_payload(args, kwargs)
+    _reconcile_running_from_heartbeat(raw_event, payload)
+    if isinstance(raw_event, PluginEvent):
+        resource = payload.get('resource') if isinstance(payload, Mapping) else None
+        source = resource.get('source') if isinstance(resource, Mapping) else None
+        if source == 'venv_cgroup':
+            source = 'venv'
+        if _TRUSTED_HEARTBEAT_RUNNERS.get(raw_event.source_plugin) != source or source is None:
+            return {'observed': True, 'resource_enqueued': False}
     enqueued = _enqueue_resource_sample(payload)
     return {'observed': True, 'resource_enqueued': enqueued}
+
+
+_TRUSTED_HEARTBEAT_RUNNERS = {
+    'training-runner-docker': 'docker',
+    'training-runner-venv': 'venv',
+}
+_HEARTBEAT_ALLOWED_FIELDS = frozenset({
+    'handle_id',
+    'job_id',
+    'runner_kind',
+    'started_at',
+    'ts',
+    'resource',
+})
+_MIN_VALID_UNIX_TS = 946_684_800
+_RECONCILED_RUNNING_TTL_SECONDS = 300.0
+_RECONCILED_RUNNING_MAX_ENTRIES = 2048
+_RECONCILED_RUNNING_HANDLES: dict[tuple[str, str], float] = {}
+
+
+def _is_reconciled_running_cached(job_id: str, handle_id: str, now: float) -> bool:
+    expires_at = _RECONCILED_RUNNING_HANDLES.get((job_id, handle_id))
+    if expires_at is None:
+        return False
+    if expires_at <= now:
+        _RECONCILED_RUNNING_HANDLES.pop((job_id, handle_id), None)
+        return False
+    return True
+
+
+def _mark_reconciled_running(job_id: str, handle_id: str, now: float) -> None:
+    if len(_RECONCILED_RUNNING_HANDLES) >= _RECONCILED_RUNNING_MAX_ENTRIES:
+        expired = [key for key, exp in _RECONCILED_RUNNING_HANDLES.items() if exp <= now]
+        for key in expired:
+            _RECONCILED_RUNNING_HANDLES.pop(key, None)
+        if len(_RECONCILED_RUNNING_HANDLES) >= _RECONCILED_RUNNING_MAX_ENTRIES:
+            _RECONCILED_RUNNING_HANDLES.clear()
+    _RECONCILED_RUNNING_HANDLES[(job_id, handle_id)] = now + _RECONCILED_RUNNING_TTL_SECONDS
+
+
+def _normalized_heartbeat_started_at(value: object, *, data, job_id: str, handle_id: str) -> int | None:
+    """校验心跳携带的 started_at；越界或缺失时优先回查 TrainingJobAttempt.started_at。"""
+    import time
+    from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
+    from src.plugin_sdk.time import parse_datetime_value
+
+    max_ts = int(time.time()) + 86_400
+    if type(value) is int and _MIN_VALID_UNIX_TS <= value <= max_ts:
+        return value
+    try:
+        page = data.repository('TrainingJobAttempt').list(DataQuery(
+            filters=(
+                DataFilter('job_id', 'eq', str(job_id)),
+                DataFilter('runner_exec_handle', 'eq', str(handle_id)),
+            ),
+            ordering=(DataSort('attempt_no', 'desc'),),
+            page_size=1,
+            select=('job_id', 'runner_exec_handle', 'started_at'),
+        ))
+        if page.records:
+            fields = page.records[0].fields
+            if str(fields.get('job_id')) == str(job_id) and fields.get('runner_exec_handle') == str(handle_id):
+                parsed = parse_datetime_value(fields.get('started_at'))
+                if parsed is not None:
+                    ts = int(parsed.timestamp())
+                    if _MIN_VALID_UNIX_TS <= ts <= max_ts:
+                        return ts
+    except Exception:
+        pass
+    return None
+
+
+def _reconcile_running_from_heartbeat(raw_event: object, payload: object) -> bool:
+    """水平触发收敛：可信 Runner 活跃心跳可把滞留在 dispatching 的任务推到 running。"""
+    if (
+        type(raw_event) is not PluginEvent
+        or raw_event.name != 'runner.exec.heartbeat'
+        or type(raw_event.data) is not dict
+    ):
+        return False
+    expected_kind = _TRUSTED_HEARTBEAT_RUNNERS.get(raw_event.source_plugin)
+    if expected_kind is None or not isinstance(payload, Mapping):
+        return False
+    if set(payload) - _HEARTBEAT_ALLOWED_FIELDS:
+        return False
+    job_id = str(payload.get('job_id') or '').strip()
+    handle_id = str(payload.get('handle_id') or '').strip()
+    if not job_id or not handle_id:
+        return False
+    raw_kind = payload.get('runner_kind')
+    if raw_kind is not None and raw_kind != expected_kind:
+        return False
+    import time
+    now = time.monotonic()
+    if _is_reconciled_running_cached(job_id, handle_id, now):
+        return False
+
+    from .. import _get_plugin
+    plugin = _get_plugin()
+    if plugin is None:
+        return False
+    data = plugin.ctx.data
+
+    try:
+        from ..repositories.cancellation_fence import pending_fence
+        from ..repositories.job_queries import JobQueryRepository
+        from .job_query import update_state
+
+        job = JobQueryRepository(data).get(job_id)
+        if job is not None and job.state == JobState.RUNNING and job.runner_kind == expected_kind:
+            _mark_reconciled_running(job_id, handle_id, now)
+            return False
+        if (
+            job is None
+            or job.state != JobState.DISPATCHING
+            or job.runner_kind != expected_kind
+            or pending_fence(data, job_id) is not None
+        ):
+            return False
+
+        target_handle = job.runner_exec_handle or ''
+        if target_handle != handle_id:
+            # Gang 任务的 job.runner_exec_handle 为 gang-{gang_id}，member 心跳携带
+            # dispatch-{plan.dispatch_id}；仅在 Gang 已全部 ready 且句柄属于该 Gang 计划时收敛。
+            if not target_handle.startswith('gang-'):
+                return False
+            from ..scheduler.repositories import SchedulerDataRepository
+            gang_id = target_handle[len('gang-'):]
+            scheduler_repo = SchedulerDataRepository(data)
+            gang = scheduler_repo.get_gang_set(gang_id)
+            if gang is None or gang.root_job_id != job_id or gang.state != 'ready':
+                return False
+            plans = scheduler_repo.list_gang_member_dispatch_plans(gang_id)
+            if not any(
+                handle_id == 'dispatch-' + plan.dispatch_id and plan.runner_kind == expected_kind
+                for plan in plans
+            ):
+                return False
+
+        started_at = _normalized_heartbeat_started_at(
+            payload.get('started_at'),
+            data=data,
+            job_id=job_id,
+            handle_id=target_handle,
+        )
+        update_state(
+            caller_plugin_id=raw_event.source_plugin,
+            job_id=job_id,
+            new_state=JobState.RUNNING,
+            runner_exec_handle=target_handle,
+            runner_kind=expected_kind,
+            started_at_ts=started_at,
+        )
+        _mark_reconciled_running(job_id, handle_id, now)
+        return True
+    except Exception as exc:
+        Log.warning(
+            f'[training-core] 心跳收敛 running 状态失败 job={job_id} '
+            f'handle={handle_id} error={type(exc).__name__}: {exc}'
+        )
+        return False
 
 
 def _heartbeat_payload(args: tuple, kwargs: Mapping[str, object]) -> object:
@@ -216,10 +387,11 @@ def on_approval_decision(*args, **kwargs):
 
 
 # 资源样本允许的字段与来源，与 runner 心跳载荷约定一致。
-_RESOURCE_FIELDS = ('cpu_usage_pct', 'memory_used_bytes', 'memory_limit_bytes')
-_RESOURCE_SOURCES = frozenset({'docker', 'venv'})
-# 幂等分桶：同一 handle 在 30s 窗口内重复投递只落一条。
-_RESOURCE_BUCKET_MS = 30_000
+_RESOURCE_FIELDS = ('cpu_usage_pct', 'memory_used_bytes', 'memory_limit_bytes',
+    'disk_read_bytes', 'disk_write_bytes', 'network_rx_bytes', 'network_tx_bytes')
+_RESOURCE_SOURCES = frozenset({'docker', 'venv', 'venv_cgroup'})
+# 幂等分桶：同一 handle 在 1s 窗口内重复投递只落一条。
+_RESOURCE_BUCKET_MS = 1_000
 
 
 def _enqueue_resource_sample(payload: object) -> bool:

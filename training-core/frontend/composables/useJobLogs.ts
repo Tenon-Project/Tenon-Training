@@ -4,9 +4,15 @@ import { trainingApiErrorStatus, unwrapTrainingApiPayload, useTrainingApi, type 
 import { trainingEndpoints } from './trainingEndpoints.ts'
 import { JobLogBuffer, type JobLogLine } from './jobLogBuffer.ts'
 import { hasUnsafeUrlCharacters } from './urlCharacters.ts'
+import { useTrainingI18n } from './useTrainingI18n.ts'
 
-const PAGE_SIZE = 16
-const PAGE_BYTES = 2 * 1024 * 1024
+const PAGE_SIZE = 1000
+const OLDER_PAGE_SIZE = 1000
+const CATCHUP_PAGE_SIZE = 200
+const PAGE_BYTES = 4 * 1024 * 1024
+const CATCHUP_MIN_INTERVAL_MS = 800
+const TERMINAL_DRAIN_MS = 2500
+
 type LogChunk = { text: string; offset: number; stream: 'stdout' | 'stderr'; preparation: boolean }
 type HistoryDirection = 'latest' | 'before' | 'after'
 type HistoryPage = { chunks: LogChunk[]; cursor: number | null; hasMore: boolean; paginated: boolean; truncated: boolean }
@@ -17,12 +23,13 @@ function record(value: unknown): value is Record<string, unknown> {
 function sequence(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
-function parseHistory(value: unknown, id: string, direction: HistoryDirection, cursor?: number): HistoryPage {
+function parseHistory(value: unknown, id: string, direction: HistoryDirection, cursor: number | undefined, maxPageSize: number, unavailableText: string): HistoryPage {
   if (!record(value) || value.job_id !== id || value.stream !== 'all' || !Array.isArray(value.chunks)) throw new Error('Invalid log history')
   const chunks = value.chunks.map((chunk: unknown): LogChunk => {
-    if (!record(chunk) || typeof chunk.text !== 'string' || chunk.available !== true ||
+    if (!record(chunk) || typeof chunk.text !== 'string' || typeof chunk.available !== 'boolean' ||
       (chunk.stream !== 'stdout' && chunk.stream !== 'stderr') || !sequence(chunk.offset) || !sequence(chunk.seq)) throw new Error('Invalid log chunk')
-    return { text: chunk.text, offset: chunk.seq, stream: chunk.stream, preparation: chunk.preparation === true && chunk.preparation_kind === 'stage' }
+    const text = chunk.available ? chunk.text : unavailableText
+    return { text, offset: chunk.seq, stream: chunk.stream, preparation: chunk.available && chunk.preparation === true && chunk.preparation_kind === 'stage' }
   })
   for (let i = 1; i < chunks.length; i++) {
     if (chunks[i]!.offset <= chunks[i - 1]!.offset) throw new Error('Invalid log sequence order')
@@ -32,7 +39,7 @@ function parseHistory(value: unknown, id: string, direction: HistoryDirection, c
     if (direction !== 'latest') throw new Error('Missing log history cursor')
     return { chunks, cursor: null, hasMore: false, paginated: false, truncated: value.truncated === true }
   }
-  if (chunks.length > PAGE_SIZE) throw new Error('Invalid log page size')
+  if (chunks.length > maxPageSize) throw new Error('Invalid log page size')
   if (direction === 'before' && chunks.some(chunk => cursor === undefined || chunk.offset >= cursor) ||
       direction === 'after' && chunks.some(chunk => cursor === undefined || chunk.offset <= cursor)) throw new Error('Invalid log page bounds')
   const next = direction === 'after' ? value.next_after_seq : value.next_before_seq
@@ -45,6 +52,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
   const http = inject<TrainingHttpClient | null>('httpClient', null)
   const sdk = inject<{ pluginId?: string | null } | null>('pluginSDK', null)
   const { hasPermission } = useTrainingApi()
+  const { t } = useTrainingI18n()
   const allowed = computed(() => hasPermission('plugin.training-core.job.read'))
   const lines = ref<string[]>([]), records = shallowRef<JobLogLine[]>([])
   const initialLoading = ref(false), olderLoading = ref(false), catchupLoading = ref(false)
@@ -59,12 +67,20 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
   let olderCursor: number | null = null, earliestLoaded: number | null = null, confirmed = -1
   let initialReady = false, paginationSupported = false, clearedWindow = false, clearVersion = 0
   let olderAction: (() => Promise<void>) | null = null
+  let catchupAction: ((immediate?: boolean) => void) | null = null
+  let catchupTimer: ReturnType<typeof setTimeout> | undefined
+  let terminalCloseTimer: ReturnType<typeof setTimeout> | undefined
+  let lastCatchupAt = 0
 
   let frame: number | undefined, fallback: ReturnType<typeof setTimeout> | undefined
   function cancelPublish(): void {
     if (frame !== undefined) cancelAnimationFrame(frame)
     if (fallback !== undefined) clearTimeout(fallback)
     frame = undefined; fallback = undefined
+  }
+  function cancelTimers(): void {
+    if (catchupTimer !== undefined) { clearTimeout(catchupTimer); catchupTimer = undefined }
+    if (terminalCloseTimer !== undefined) { clearTimeout(terminalCloseTimer); terminalCloseTimer = undefined }
   }
   function publish(): void {
     cancelPublish()
@@ -95,10 +111,12 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
   function rejectAccess(error: unknown): boolean {
     const code = trainingApiErrorStatus(error)
     if (code !== 401 && code !== 403 && code !== 404) return false
-    cancelPublish()
+    cancelPublish(); cancelTimers()
     accessError.value = code === 404 ? 'missing' : 'denied'
     controller?.abort()
     client?.close()
+    client = null
+    status.value = 'closed'
     lines.value = []; records.value = []
     buffer.reset()
     hasOlder.value = false; olderCursor = null; earliestLoaded = null; initialReady = false
@@ -109,18 +127,21 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
 
   async function load(reset: boolean): Promise<void> {
     const serial = ++generation, id = jobId.value
+    cancelTimers()
     controller?.abort()
     client?.close()
+    client = null
     const abort = new AbortController()
     controller = abort
     const current = () => serial === generation && id === jobId.value && !abort.signal.aborted && allowed.value
     olderAction = null
+    catchupAction = null
     initialLoading.value = false; olderLoading.value = false; catchupLoading.value = false
     if (reset) {
       cancelPublish(); lines.value = []; records.value = []; buffer.reset()
       truncated.value = false; cleared.value = false; clearedWindow = false
       hasOlder.value = false; olderCursor = null; earliestLoaded = null; confirmed = -1
-      initialReady = false; paginationSupported = false; clearVersion++
+      initialReady = false; paginationSupported = false; clearVersion++; lastCatchupAt = 0
       olderFailed.value = false
     }
     accessError.value = null
@@ -137,20 +158,45 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
       while (liveSequences.delete(confirmed + 1)) confirmed++
     }
 
-    async function requestPage(direction: HistoryDirection, cursor?: number): Promise<HistoryPage> {
-      const params = { limit: PAGE_SIZE, max_bytes: PAGE_BYTES,
+    async function requestPage(direction: HistoryDirection, cursor?: number, limit = PAGE_SIZE): Promise<HistoryPage> {
+      const params = { limit, max_bytes: PAGE_BYTES,
         before_seq: direction === 'before' ? cursor : undefined,
         after_seq: direction === 'after' ? cursor : undefined }
       const result = unwrapTrainingApiPayload(await historyHttp.get<unknown>(
-        trainingEndpoints.jobs.logs(id, 'all', params), { signal: abort.signal, timeout: 15000 }))
-      return parseHistory(result, id, direction, cursor)
+        trainingEndpoints.jobs.logs(id, 'all', params), { signal: abort.signal, timeout: 30000 }))
+      return parseHistory(result, id, direction, cursor, limit, t('training_core.log.unavailableChunk', '[该段日志暂不可用]') + '\n')
     }
 
-    async function catchup(): Promise<void> {
+    function scheduleCatchup(immediate = false): void {
+      if (!current() || !initialReady || accessError.value) {
+        catchupRequested = true
+        return
+      }
+      if (catchupLoading.value) {
+        catchupRequested = true
+        return
+      }
+      const elapsed = Date.now() - lastCatchupAt
+      const delay = immediate || lastCatchupAt === 0 ? 0 : Math.max(0, CATCHUP_MIN_INTERVAL_MS - elapsed)
+      if (delay <= 0) {
+        if (catchupTimer !== undefined) { clearTimeout(catchupTimer); catchupTimer = undefined }
+        void runCatchup()
+        return
+      }
+      catchupRequested = true
+      if (catchupTimer !== undefined) return
+      catchupTimer = setTimeout(() => {
+        catchupTimer = undefined
+        if (current() && catchupRequested) void runCatchup()
+      }, delay)
+    }
+
+    async function runCatchup(): Promise<void> {
       if (!current() || !initialReady || catchupLoading.value || accessError.value) return
       catchupLoading.value = true
       catchupFailed.value = false
       catchupRequested = false
+      lastCatchupAt = Date.now()
       try {
         if (!paginationSupported) {
           // Older Panels do not expose cursor metadata. Keep their bounded latest-page refresh.
@@ -160,7 +206,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
         }
         let cursor = confirmed
         for (;;) {
-          const page = await requestPage('after', cursor)
+          const page = await requestPage('after', cursor, CATCHUP_PAGE_SIZE)
           if (!current()) return
           appendPage(page, false)
           confirmed = Math.max(confirmed, page.chunks.at(-1)?.offset ?? cursor)
@@ -173,10 +219,12 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
       } finally {
         if (current()) {
           catchupLoading.value = false
-          if (catchupRequested && !catchupFailed.value) void catchup()
+          if (catchupRequested && !catchupFailed.value) scheduleCatchup(false)
         }
       }
     }
+
+    catchupAction = scheduleCatchup
 
     async function initial(): Promise<void> {
       initialLoading.value = true
@@ -192,10 +240,11 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
           hasOlder.value = page.hasMore
         }
         confirmed = Math.max(confirmed, page.chunks.at(-1)?.offset ?? -1)
-        appendPage(page, true)
+        appendPage(page, false)
+
         initialReady = true
         confirmLive()
-        if (catchupRequested) void catchup()
+        if (catchupRequested) scheduleCatchup(true)
       } catch (error: unknown) {
         if (current() && !rejectAccess(error)) initialFailed.value = true
       } finally {
@@ -208,7 +257,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
       const cursor = olderCursor, version = clearVersion
       olderLoading.value = true; olderFailed.value = false
       try {
-        const page = await requestPage('before', cursor)
+        const page = await requestPage('before', cursor, OLDER_PAGE_SIZE)
         if (!current() || version !== clearVersion) return
         olderCursor = page.cursor; hasOlder.value = page.hasMore
         earliestLoaded = page.chunks[0]?.offset ?? earliestLoaded
@@ -223,7 +272,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     // The tail page and authenticated SSE are independent, so actual live events can
     // render immediately; the first connection then fills the persisted sequence gap.
     if (!initialReady) void initial()
-    else void catchup()
+    else scheduleCatchup(true)
     if (finished.value) {
       status.value = 'closed'
       return
@@ -249,7 +298,7 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
       onStatus: value => {
         if (!current()) return
         status.value = value
-        if (value === 'open') { catchupRequested = true; void catchup() }
+        if (value === 'open') { catchupRequested = true; scheduleCatchup(true) }
       },
     })
     client = stream
@@ -262,10 +311,24 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
       if (initialReady && paginationSupported) {
         if (seq > confirmed) liveSequences.add(seq)
         confirmLive()
-        if (liveSequences.size && status.value === 'open') { catchupRequested = true; void catchup() }
+        if (liveSequences.size && status.value === 'open') { catchupRequested = true; scheduleCatchup(false) }
       }
     })
     await stream.connect()
+  }
+
+  function scheduleTerminalDrain(): void {
+    if (terminalCloseTimer !== undefined) return
+    catchupAction?.(true)
+    const activeSerial = generation
+    terminalCloseTimer = setTimeout(() => {
+      terminalCloseTimer = undefined
+      if (activeSerial !== generation) return
+      client?.close()
+      client = null
+      status.value = 'closed'
+      catchupAction?.(true)
+    }, TERMINAL_DRAIN_MS)
   }
 
   function loadOlder(): Promise<void> { return olderAction?.() ?? Promise.resolve() }
@@ -279,9 +342,16 @@ export function useJobLogs(jobId: Ref<string>, finished: Readonly<Ref<boolean>> 
     cleared.value = true; clearedWindow = true; clearVersion++
     olderCursor = null; earliestLoaded = null; hasOlder.value = false; olderFailed.value = false
   }
-  watch([jobId, allowed, finished], ([id, access], previous) => {
-    void load(!previous || id !== previous[0] || access !== previous[1])
+  watch([jobId, allowed, finished], ([id, access, isFinished], previous) => {
+    const reset = !previous || id !== previous[0] || access !== previous[1]
+    if (!reset && previous && isFinished && !previous[2] && client) {
+      // Delay closing SSE on terminal transition so trailing error lines and final
+      // metrics arrive before disconnecting, with a compensatory catchup.
+      scheduleTerminalDrain()
+      return
+    }
+    void load(reset)
   }, { immediate: true, flush: 'sync' })
-  onBeforeUnmount(() => { cancelPublish(); generation++; controller?.abort(); client?.close(); buffer.reset(); lines.value = []; records.value = [] })
-  return { lines, records, loading, olderLoading, olderFailed, hasOlder, historyFailed, status, accessError, truncated, cleared, retry, clear, loadOlder }
+  onBeforeUnmount(() => { cancelPublish(); cancelTimers(); generation++; controller?.abort(); client?.close(); client = null; buffer.reset(); lines.value = []; records.value = [] })
+  return { lines, records, loading, olderLoading, olderFailed, hasOlder, historyFailed, status, accessError, truncated, cleared, retry, clear, loadOlder, rejectAccess }
 }

@@ -28,6 +28,9 @@ export const workspaceEndpoints = {
     path('runtime-template-releases', templateId, 'transition'),
   projects: (): string => path('projects'),
   adminWorkspaces: (): string => path('admin', 'workspaces'),
+  adminWorkspaceTelemetry: (): string => path('admin', 'workspaces', 'telemetry'),
+  adminWorkspaceTelemetryStreamTicket: (): string =>
+    path('admin', 'workspaces', 'telemetry-stream', 'ticket'),
   runtimePools: (projectId: string): string =>
     path('projects', projectId, 'runtime-pools'),
   runtimeTemplates: (projectId: string): string =>

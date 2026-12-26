@@ -1,7 +1,7 @@
 """Read-only public execution phase: separate scheduler protocol state from user-visible progress."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
 
@@ -98,6 +98,14 @@ def execution_phase_projection(job, *, data=None, lookup=True):
             stage = 'queued'
         return {'execution_phase': state, 'execution_stage': stage,
                 'actual_started_at': actual_start.isoformat() if actual_start else None}
+    if state in {'running', 'dispatching'} and lookup and data is not None:
+        from .reliable_exit import current_exit
+        proof = current_exit(data, job)
+        if proof is not None:
+            return {'execution_phase': 'finalizing', 'execution_stage': 'running',
+                    'actual_started_at': datetime.fromtimestamp(proof['started_at'], tz=timezone.utc).isoformat(),
+                    'actual_finished_at': datetime.fromtimestamp(proof['process']['finished_at'], tz=timezone.utc).isoformat(),
+                    'compute_released': proof['released'] is True}
     phase = state
     if state == 'running':
         phase = 'running' if actual_start else 'initializing'

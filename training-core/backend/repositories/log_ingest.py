@@ -23,7 +23,9 @@ _CHUNK_FIELDS = frozenset({
     "project_id", "seq", "object_key", "byte_size", "lines_count", "level",
     "created_at", "idempotency_key",
 })
-_HISTORY_FIELDS = frozenset({"job_id", "project_id", "seq", "object_key", "byte_size", "level", "created_at"})
+_HISTORY_FIELDS = frozenset({
+    "job_id", "project_id", "seq", "object_key", "byte_size", "level", "content_text", "created_at",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +53,7 @@ class LogHistoryChunk:
     byte_size: int
     level: str
     created_at: object
+    content_text: str | None = None
 
 
 class LogIngestRepository:
@@ -122,7 +125,8 @@ class LogIngestRepository:
 
     def ingest(
         self, *, job_id: str, object_key: str, byte_size: int, lines_count: int,
-        level: str, metrics: tuple[LogMetricDraft, ...], retries: int = 3,
+        level: str, metrics: tuple[LogMetricDraft, ...], content_text: str | None = None,
+        retries: int = 3,
     ) -> LogIngestResult:
         key = self._chunk_key(job_id, object_key)
         last_conflict: Exception | None = None
@@ -130,7 +134,8 @@ class LogIngestRepository:
             try:
                 result = self._ingest_once(
                     job_id=job_id, object_key=object_key, byte_size=byte_size,
-                    lines_count=lines_count, level=level, metrics=metrics, key=key,
+                    lines_count=lines_count, level=level, metrics=metrics,
+                    content_text=content_text, key=key,
                 )
                 return LogIngestResult(
                     job_id=job_id, project_id=result.project_id,
@@ -157,15 +162,17 @@ class LogIngestRepository:
     def _ingest_once(
         self, *, job_id: str, object_key: str, byte_size: int, lines_count: int,
         level: str, metrics: tuple[LogMetricDraft, ...], key: str,
+        content_text: str | None = None,
     ) -> LogIngestResult:
         with self.__data.transaction() as transaction:
             return self.ingest_in_transaction(transaction, job_id=job_id, object_key=object_key,
-                byte_size=byte_size, lines_count=lines_count, level=level, metrics=metrics, key=key)
+                byte_size=byte_size, lines_count=lines_count, level=level, metrics=metrics,
+                content_text=content_text, key=key)
 
     def ingest_in_transaction(
         self, transaction, *, job_id: str, object_key: str, byte_size: int,
         lines_count: int, level: str, metrics: tuple[LogMetricDraft, ...],
-        key: str | None = None,
+        content_text: str | None = None, key: str | None = None,
     ) -> LogIngestResult:
         key = key or self._chunk_key(job_id, object_key)
         jobs = transaction.repository("TrainingJob")
@@ -195,7 +202,7 @@ class LogIngestRepository:
         chunk = chunks.create(CreateRecord({
             "job_id": job_id, "project_id": str(job.fields["project_id"]),
             "seq": seq, "object_key": object_key, "byte_size": byte_size,
-            "lines_count": lines_count, "level": level,
+            "lines_count": lines_count, "level": level, "content_text": content_text,
         }), idempotency_key=key, select=tuple(sorted(_CHUNK_FIELDS)))
         metrics_repository = transaction.repository("TrainingJobMetric")
         created_metrics = 0
@@ -280,26 +287,43 @@ class LogIngestRepository:
                 DataFilter("object_key", "startswith", reliable_log_prefix(job_id,exec_handle_id,level)),
             )
         direction = "asc" if after_seq is not None else "desc"
-        page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
-            filters=filters, predicate=predicate,
-            ordering=(DataSort("seq", direction), DataSort("id", direction)),
-            page_size=limit + 1, select=tuple(sorted(_HISTORY_FIELDS)),
-        ))
-        if type(page) is not PageDTO or len(page.records) > limit + 1:
-            raise ValueError("TrainingJobLogChunk history 响应无效")
-        rows = []
-        for record in page.records:
-            if set(record.fields) != _HISTORY_FIELDS:
-                raise ValueError("TrainingJobLogChunk history 字段无效")
-            if (str(record.fields["job_id"]) != job_id
-                    or (project_id is not None and str(record.fields["project_id"]) != project_id)):
-                raise IDORError("日志历史任务归属不匹配")
-            rows.append(LogHistoryChunk(
-                seq=int(record.fields["seq"]), object_key=str(record.fields["object_key"]),
-                byte_size=int(record.fields["byte_size"]), level=str(record.fields["level"]),
-                created_at=record.fields["created_at"],
+        target_count = limit + 1
+        max_db_page = 500
+        rows: list[LogHistoryChunk] = []
+        total = 0
+        cursor_seq: int | None = None
+        while len(rows) < target_count:
+            request_size = min(max_db_page, target_count - len(rows))
+            page_filters = filters
+            if cursor_seq is not None:
+                op = "gt" if direction == "asc" else "lt"
+                page_filters = filters + (DataFilter("seq", op, cursor_seq),)
+            page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
+                filters=page_filters, predicate=predicate,
+                ordering=(DataSort("seq", direction), DataSort("id", direction)),
+                page=1, page_size=request_size, select=tuple(sorted(_HISTORY_FIELDS)),
             ))
-        return tuple(rows), int(page.total)
+            if type(page) is not PageDTO or len(page.records) > request_size:
+                raise ValueError("TrainingJobLogChunk history 响应无效")
+            if cursor_seq is None:
+                total = int(page.total)
+            for record in page.records:
+                if set(record.fields) != _HISTORY_FIELDS:
+                    raise ValueError("TrainingJobLogChunk history 字段无效")
+                if (str(record.fields["job_id"]) != job_id
+                        or (project_id is not None and str(record.fields["project_id"]) != project_id)):
+                    raise IDORError("日志历史任务归属不匹配")
+                raw_content = record.fields["content_text"]
+                rows.append(LogHistoryChunk(
+                    seq=int(record.fields["seq"]), object_key=str(record.fields["object_key"]),
+                    byte_size=int(record.fields["byte_size"]), level=str(record.fields["level"]),
+                    created_at=record.fields["created_at"],
+                    content_text=raw_content if type(raw_content) is str else None,
+                ))
+            if len(page.records) < request_size or not rows:
+                break
+            cursor_seq = rows[-1].seq
+        return tuple(rows), total
 
 
 __all__ = ("LogHistoryChunk", "LogIngestRepository", "LogIngestResult", "LogMetricDraft")

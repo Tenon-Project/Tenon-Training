@@ -394,6 +394,16 @@ def dispatch_waiting_gangs_v3(
                     repository.mark_queue_entry_dispatched(preparation.entry.id)
                 raise ValueError("分布式成员启动失败")
             repository.mark_queue_entry_dispatched(preparation.entry.id)
+            fresh_gang = repository.get_gang_set(preparation.gang.id)
+            if fresh_gang is not None and fresh_gang.state == "ready":
+                from .scheduler_live_v3 import promote_dispatched_job_running
+                promote_dispatched_job_running(
+                    plugin,
+                    adapter.deliver_core,
+                    job_id=candidate.job_id,
+                    exec_handle_id=gang_root_handle(preparation.gang.id),
+                    runner_kind=runner_kind,
+                )
             stats["dispatched"] = int(stats["dispatched"]) + 1
         except Exception as exc:
             Log.error(

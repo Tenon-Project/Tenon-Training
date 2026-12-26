@@ -16,16 +16,21 @@
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 from datetime import datetime, timezone as dt_tz
 from typing import Mapping
 from uuid import UUID
 
 from src.plugin_sdk import Log
+from src.plugin_sdk.data import DataFilter, DataPredicate
 
 from ..dtos import ActorContext
-from ..exceptions import IDORError, ValidationError
+from ..exceptions import Conflict, IDORError, ValidationError
 from ..repositories.project_access import ProjectAccessRepository
 from ..repositories.unified_timeline import UnifiedTimelineRecord, UnifiedTimelineRepository
+from ..timeline_visibility import TECHNICAL_EVENT_LABELS
 from ._auth import _assert_actor_authorized
 
 
@@ -97,6 +102,41 @@ def _normalize_wall_time(value: object) -> datetime | None:
             return None
         return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt_tz.utc)
     return None
+
+
+def _cursor_predicate(value: str | None):
+    if not value:
+        return None
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValidationError('时间线游标非法')
+    if not value.startswith('v1.'):
+        # Older clients may still hold a wall-time-only cursor.
+        wall = _normalize_wall_time(value)
+        if wall is None:
+            raise ValidationError('时间线游标非法')
+        return DataFilter('wall_time', 'gt', wall)
+    try:
+        encoded = value[3:]
+        decoded = json.loads(base64.b64decode(encoded + '=' * (-len(encoded) % 4), altchars=b'-_', validate=True))
+        if not isinstance(decoded, list) or len(decoded) != 3:
+            raise ValueError('cursor shape')
+        wall, created, identity = _normalize_wall_time(decoded[0]), _normalize_wall_time(decoded[1]), _uuid(decoded[2])
+        if wall is None or created is None or not identity or not all(isinstance(item, str) for item in decoded):
+            raise ValueError('cursor values')
+    except (ValueError, TypeError, binascii.Error, UnicodeError) as exc:
+        raise ValidationError('时间线游标非法') from exc
+    return DataPredicate.any_of(
+        DataFilter('wall_time', 'gt', wall),
+        DataPredicate.all_of(DataFilter('wall_time', 'eq', wall), DataFilter('created_at', 'gt', created)),
+        DataPredicate.all_of(DataFilter('wall_time', 'eq', wall), DataFilter('created_at', 'eq', created), DataFilter('id', 'gt', identity)),
+    )
+
+
+def _next_cursor(row: UnifiedTimelineRecord) -> str | None:
+    if row.wall_time is None or row.created_at is None:
+        return None
+    payload = json.dumps([row.wall_time.isoformat(), row.created_at.isoformat(), row.id], separators=(',', ':')).encode()
+    return 'v1.' + base64.urlsafe_b64encode(payload).decode().rstrip('=')
 
 
 def record_unified_event(
@@ -189,20 +229,21 @@ def _authorize_project(actor: ActorContext, project_id: object) -> None:
 def _event_to_response(row: UnifiedTimelineRecord) -> dict[str, object]:
     """序列化统一事件行为响应字典。"""
     wall_time = row.wall_time
+    technical = row.event_type in TECHNICAL_EVENT_LABELS
     return {
         'id': row.id, 'run_id': row.run_id, 'job_id': row.job_id,
         'project_id': row.project_id, 'experiment_id': row.experiment_id,
         'source': str(row.source or ''),
         'event_type': str(row.event_type or ''),
-        'label': str(row.label or ''),
+        'label': TECHNICAL_EVENT_LABELS[row.event_type] if technical else str(row.label or ''),
         'status': str(row.status or ''),
         'step': row.step,
         'node_uuid': str(row.node_uuid or ''),
         'rank': row.rank,
         'wall_time': wall_time.isoformat() if wall_time else None,
         'actor': str(row.actor or ''),
-        'summary': str(row.summary or ''),
-        'payload': dict(row.payload),
+        'summary': ('内部记录投递异常' if row.status in ('warning', 'error', 'critical') else '') if technical else str(row.summary or ''),
+        'payload': {} if technical else dict(row.payload),
         'created_at': row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -244,19 +285,38 @@ def list_unified_timeline(
     page_size = max(1, min(int(limit or DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE))
 
     repository = _repository()
+    run_uuid, job_uuid, exp_uuid = _uuid(run_id), _uuid(job_id), _uuid(experiment_id)
+    if (run_id and not run_uuid or job_id and not job_uuid or experiment_id and not exp_uuid):
+        raise ValidationError('运行记录、任务或实验标识非法')
+    scope = repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None,
+                                 experiment_id=exp_uuid or None) if run_uuid else None
     filters = repository.filters(
-        project_uuid, run_id=_uuid(run_id) if run_id else None,
-        job_id=_uuid(job_id) if job_id else None,
-        experiment_id=_uuid(experiment_id) if experiment_id else None,
+        project_uuid, job_id=(job_uuid or None) if scope is None else None,
+        experiment_id=(exp_uuid or None) if scope is None else None,
         source=source, event_type=event_type, status=status,
         node_uuid=str(node_uuid) if node_uuid else None, rank=rank,
-        cursor_wall_time=_normalize_wall_time(cursor_wall_time) if cursor_wall_time else None,
     )
-    page = repository.list(filters, limit=page_size)
+    cursor = _cursor_predicate(cursor_wall_time)
+    # A legacy wall-time cursor is a single filter; the new cursor preserves all
+    # rows at identical timestamps with exact creation time + UUID tie-breaks.
+    if isinstance(cursor, DataFilter):
+        filters += (cursor,)
+        cursor = None
+    page = repository.list(filters, limit=page_size, scope=scope, after=cursor)
+    if scope is not None and scope.operator == 'or':
+        # A new attempt may have been admitted after the first scope lookup.
+        # Never return job-level rows under a now ambiguous Run association.
+        confirmed_scope = repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None,
+                                                experiment_id=exp_uuid or None)
+        if confirmed_scope != scope:
+            page = repository.list(filters, limit=page_size, scope=confirmed_scope, after=cursor)
+            if repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None,
+                                    experiment_id=exp_uuid or None) != confirmed_scope:
+                raise Conflict('运行记录关联正在变化，请稍后重试')
     rows = page.records
     next_cursor = None
     if page.total > len(rows) and rows:
-        next_cursor = rows[-1].wall_time.isoformat() if rows[-1].wall_time else None
+        next_cursor = _next_cursor(rows[-1])
 
     return {
         'events': [_event_to_response(row) for row in rows],
@@ -281,11 +341,21 @@ def get_unified_timeline_summary(
     _authorize_project(actor, project_uuid)
 
     repository = _repository()
-    summary = repository.summary(repository.filters(
-        project_uuid, run_id=_uuid(run_id) if run_id else None,
-        job_id=_uuid(job_id) if job_id else None,
+    run_uuid, job_uuid = _uuid(run_id), _uuid(job_id)
+    if (run_id and not run_uuid or job_id and not job_uuid):
+        raise ValidationError('运行记录或任务标识非法')
+    scope = repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None) if run_uuid else None
+    filters = repository.filters(
+        project_uuid, job_id=(job_uuid or None) if scope is None else None,
         node_uuid=str(node_uuid) if node_uuid else None, rank=rank,
-    ))
+    )
+    summary = repository.summary(filters, scope=scope)
+    if scope is not None and scope.operator == 'or':
+        confirmed_scope = repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None)
+        if confirmed_scope != scope:
+            summary = repository.summary(filters, scope=confirmed_scope)
+            if repository.run_scope(project_uuid, run_uuid, job_id=job_uuid or None) != confirmed_scope:
+                raise Conflict('运行记录关联正在变化，请稍后重试')
 
     return {
         'total': summary.total, 'by_source': dict(summary.by_source),
@@ -312,11 +382,15 @@ _OUTBOX_STATE_LABELS: dict[str, str] = {
     'allocating': '分配资源中',
     'scheduled': '已调度',
     'dispatching': '派发中',
+    'preparing': '正在准备运行环境',
+    'ready': '运行环境就绪',
+    'launching': '正在启动进程',
     'running': '运行中',
     'completed': '已完成',
     'failed': '失败',
     'cancelled': '已取消',
     'preempted': '被抢占',
+    'stopped': '已停止',
     'deleted': '已删除',
 }
 
@@ -328,8 +402,28 @@ def _default_outbox_label(event_type: str, payload: Mapping[str, object]) -> str
         return explicit[:200]
     if event_type == 'training.job.submitted':
         return '任务已提交'
+    if event_type == 'training.job.reliable_exit.recorded':
+        return '收尾中'
+    if event_type == 'training.job.reliable_exit.compute_released':
+        return '计算资源已释放'
+    if event_type == 'training.job.dispatch_identity':
+        return '确认派发身份'
+    if event_type == 'training.job.dispatch_ledger.v1':
+        phases = {'issued': '已发起派发', 'committed': '已提交派发', 'done': '派发完成',
+                  'compensating': '正在回收派发资源', 'compensated': '派发资源已回收'}
+        return phases.get(str(payload.get('phase') or ''), '派发记录')
     if event_type == 'training.job.dispatch_committed.v3':
         return '已提交派发'
+    if event_type == 'training.job.auto_retry_created':
+        return '已安排自动重试'
+    if event_type == 'training.job.auto_retry_exhausted':
+        return '自动重试次数已用尽'
+    if event_type == 'training.job.cancel_requested':
+        return '已请求取消任务'
+    if event_type == 'training.job.cancel_cleanup_pending':
+        return '等待确认取消后的资源清理'
+    if event_type == 'training.job.cancel_cleanup_confirmed':
+        return '已确认取消后的资源清理'
     if event_type == 'training.job.state_changed':
         new_state = str(payload.get('new_state') or '').strip()
         if new_state:
@@ -337,12 +431,22 @@ def _default_outbox_label(event_type: str, payload: Mapping[str, object]) -> str
         return '任务状态已变更'
     if event_type == 'training.job.cancelled':
         return '任务已取消'
+    if event_type == 'training.job.archived':
+        return '已从实验列表移除'
+    if event_type == 'training.job.deleted':
+        return '任务已删除'
     if event_type == 'training.job.settled':
         return '资源用量核算完成'
     if event_type == 'training.archive.completed':
         return '归档清理完成'
     if event_type == 'training.archive.pending':
         return '等待归档清理'
+    if event_type == 'training.observed.scheduler.job.completed':
+        return '调度任务结束'
+    if event_type == 'training.observed.scheduler.job.failed':
+        return '调度任务失败'
+    if event_type == 'training.observed.scheduler.job.cancel_requested':
+        return '调度收到取消请求'
     if event_type.startswith('training.observed.scheduler.gpu.allocated'):
         return '已分配计算资源'
     if event_type.startswith('training.observed.scheduler.job.dispatched'):
@@ -352,9 +456,9 @@ def _default_outbox_label(event_type: str, payload: Mapping[str, object]) -> str
         if runner_state:
             return f'运行环境状态更新：{_OUTBOX_STATE_LABELS.get(runner_state, runner_state)}'
         return '运行环境状态变更'
-    if event_type == 'training.observed.runner.cleanup.completed':
+    if event_type in ('training.observed.runner.cleanup.completed', 'training.observed.runner.cleanup.completed.verified'):
         return '运行环境清理完成'
-    if event_type == 'training.observed.runner.cleanup.failed':
+    if event_type in ('training.observed.runner.cleanup.failed', 'training.observed.runner.cleanup.failed.verified'):
         return '运行环境清理失败'
     if event_type == 'training.job.cleanup.replay.requested':
         return '已请求重新清理运行环境'
@@ -363,14 +467,22 @@ def _default_outbox_label(event_type: str, payload: Mapping[str, object]) -> str
 
 def _default_outbox_status(event_type: str, payload: Mapping[str, object]) -> str:
     """根据事件类型与载荷推断统一时间线状态级别。"""
-    if event_type.endswith('.failed') or event_type == 'training.job.failed':
+    if event_type.endswith('.failed') or event_type in (
+        'training.job.failed',
+        'training.job.auto_retry_exhausted',
+        'training.observed.runner.cleanup.failed.verified',
+    ):
         return 'error'
     next_state = str(payload.get('new_state') or payload.get('state') or '').strip()
     if next_state == 'failed':
         return 'error'
     if event_type == 'training.job.cancelled' or next_state in ('cancelled', 'preempted'):
         return 'warning'
-    if event_type in ('training.job.settled', 'training.observed.runner.cleanup.completed') or next_state == 'completed':
+    if event_type in (
+        'training.job.settled',
+        'training.observed.runner.cleanup.completed',
+        'training.observed.runner.cleanup.completed.verified',
+    ) or next_state == 'completed':
         return 'success'
     return 'info'
 
@@ -408,8 +520,15 @@ def materialize_unified_timeline_from_outbox(
 
         event_type = event.event_type
         source = _resolve_source(event_type)
+        technical = event_type in TECHNICAL_EVENT_LABELS
+        delivery_failure = technical and (event.failure_count > 0 or event.dead_lettered_at is not None)
+        if technical:
+            # Exact internal schemas can contain object keys and lease/receipt
+            # identifiers; projected failure metadata must not expose them.
+            payload = {}
+            source = 'runner'
         wall_time = event.created_at
-        source_key = f'outbox:{job_uuid}:{event_type}:{event.id}'
+        source_key = f'outbox:{job_uuid}:{event_type}:{event.id}' + (':delivery' if delivery_failure else '')
 
         raw_rank = payload.get('rank')
         rank = int(raw_rank) if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) else None
@@ -418,18 +537,18 @@ def materialize_unified_timeline_from_outbox(
             job_id=job_uuid,
             source=source,
             event_type=event_type or 'unknown',
-            label=_default_outbox_label(event_type or 'unknown', payload),
-            status=_default_outbox_status(event_type or 'unknown', payload),
+            label=TECHNICAL_EVENT_LABELS[event_type] if technical else _default_outbox_label(event_type or 'unknown', payload),
+            status=('error' if event.dead_lettered_at is not None or not event.published else 'warning') if delivery_failure else _default_outbox_status(event_type or 'unknown', payload),
             node_uuid=str(payload.get('node_uuid') or ''),
             rank=rank,
             wall_time=wall_time,
-            summary=str(
+            summary=((f'事件投递失败或重试 {event.failure_count} 次' if event.failure_count else '事件投递失败') if delivery_failure else str(
                 payload.get('summary')
                 or payload.get('error_summary')
                 or payload.get('error_message')
                 or (payload.get('failure_reason') if payload.get('new_state') == 'failed' else '')
                 or ''
-            )[:1000],
+            )[:1000]),
             payload=payload,
             source_key=source_key,
         )

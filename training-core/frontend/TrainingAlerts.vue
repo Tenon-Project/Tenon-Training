@@ -1363,6 +1363,15 @@ onMounted(async () => {
 
   .training-alerts__split {
     min-height: 0;
+    border: 0;
+    background: transparent;
+    overflow: visible;
+  }
+
+  .training-alerts__list-header {
+    padding-inline: 0;
+    border-bottom: 0;
+    background: transparent;
   }
 
   .training-alerts__desktop-list,
@@ -1377,7 +1386,7 @@ onMounted(async () => {
   .training-alerts__mobile-list {
     display: grid;
     gap: 10px;
-    padding: 12px;
+    padding: 0;
   }
 
   .training-alerts__mobile-card {

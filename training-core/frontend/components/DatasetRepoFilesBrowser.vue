@@ -48,7 +48,7 @@
           </button>
           <template v-for="row in treeRows" :key="row.key">
             <button v-if="row.more" type="button" class="repo-files__tree-more" :style="{ paddingInlineStart: (row.depth * 14 + 24) + 'px' }" @click="showMoreTree(row.parent)">
-              {{ t('training_core.datasetDetail.files.showMoreCount', '显示更多（剩余 {count} 项）', { count: row.remaining }) }}
+              {{ t('training_core.datasetDetail.files.showMoreCount', '显示更多（剩余 {count} 项）', { count: row.remaining ?? 0 }) }}
             </button>
             <div v-else class="repo-files__tree-row" :data-tree-path="row.entry.path" :class="{ 'is-selected': selectedFile?.path === row.entry.path || (!selectedFile && currentPrefix === row.entry.path) }"
               :style="{ paddingInlineStart: (row.depth * 14 + 3) + 'px' }">

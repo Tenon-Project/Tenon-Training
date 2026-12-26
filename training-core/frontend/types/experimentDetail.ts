@@ -15,6 +15,12 @@ export interface TrainingExperimentDetailItem {
   running_job_count?: number | null
 }
 export interface TrainingProjectSummary { id: string; name: string }
+export interface JobDatasetVersionReference {
+  version_id: string
+  dataset_id: string
+  label: string
+  archived: boolean
+}
 export interface TrainingJobListItem {
   id: string
   project_id: string
@@ -38,6 +44,7 @@ export interface TrainingJobListItem {
   env_preset_version_label: string | null
   dataset_version_ids: string[]
   dataset_version_labels: Array<string | null>
+  dataset_version_refs?: JobDatasetVersionReference[]
   gpu_request: unknown
   assigned_gpus?: unknown
   diagnosis_available: boolean

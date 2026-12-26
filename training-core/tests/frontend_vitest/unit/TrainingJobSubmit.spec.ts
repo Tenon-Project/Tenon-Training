@@ -15,7 +15,7 @@ const Field = defineComponent({
 })
 const slot = { template: '<div><slot /><slot name="title" /><slot name="text" /></div>' }
 
-async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unknown>) {
+async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unknown>, capacity?: unknown) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/plugins/training-core/projects', component: { template: '<div />' } },
     { path: '/plugins/training-core/projects/:projectId', component: { template: '<div />' } },
@@ -35,7 +35,7 @@ async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unk
     else if (url.endsWith('/env-presets')) data = { list: [{ id: 'preset-1', name: 'PyTorch' }, { id: 'preset-2', name: 'CPU' }] }
     else if (url.endsWith('/env-presets/preset-1/versions')) data = firstVersions ? await firstVersions : { list: [{ id: 'version-1', version: 1 }] }
     else if (url.endsWith('/env-presets/preset-2/versions')) data = { list: [{ id: 'version-2', version: 2 }] }
-    else if (url.includes('cluster-capacity')) data = {
+    else if (url.includes('cluster-capacity')) data = capacity ?? {
       total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 1 }, total_gpus: 1, free_gpus_total: 1, by_node: [],
     }
     return { status: 1, data }
@@ -67,6 +67,31 @@ async function setup(post: ReturnType<typeof vi.fn>, firstVersions?: Promise<unk
 afterEach(() => { vi.useRealTimers() })
 
 describe('TrainingJobSubmit submission intent', () => {
+  it('submits an eligible P4 job even when every matching card is busy', async () => {
+    const post = vi.fn().mockResolvedValue({ status: 1, data: { job_id: 'queued-job', state: 'queued' } })
+    const wrapper = await setup(post, undefined, {
+      total_gpus_by_vendor: { NVIDIA: 1 }, free_gpus_by_vendor: { NVIDIA: 0 }, total_gpus: 1, free_gpus_total: 0,
+      by_node: [{ node_uuid: 'p4-node', devices: [{ vendor: 'NVIDIA', model: 'Tesla P4', memory_gb: 7.5, busy: true }] }],
+    })
+    expect(wrapper.get('button.training-job-submit__actions-submit').attributes('disabled')).toBeUndefined()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][1].gpu_request).toMatchObject({ count: 1, vendor: 'NVIDIA', kind: 'gpu' })
+    wrapper.unmount()
+  })
+
+  it('still rejects submission when the project has no matching GPU inventory', async () => {
+    const post = vi.fn()
+    const wrapper = await setup(post, undefined, {
+      total_gpus_by_vendor: {}, free_gpus_by_vendor: {}, total_gpus: 0, free_gpus_total: 0, by_node: [],
+    })
+    expect(wrapper.get('button.training-job-submit__actions-submit').attributes('disabled')).toBeDefined()
+    await wrapper.get('form').trigger('submit')
+    expect(post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('blocks a building venv even on form submission', async () => {
     const post = vi.fn()
     const wrapper = await setup(post, Promise.resolve({ list: [

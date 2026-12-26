@@ -1497,6 +1497,7 @@ def test_v3_api_resource_pool_slug_is_strict_ascii(slug: str) -> None:
 def test_v3_api_resource_pool_capacity_and_allocation_membership_use_union() -> None:
     from backend.scheduler.repositories import SchedulerDataRepository
     from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+    from src.plugin_sdk import PluginPermissionError
 
     host = _host()
     repository = SchedulerDataRepository(host.context().data)
@@ -1518,7 +1519,19 @@ def test_v3_api_resource_pool_capacity_and_allocation_membership_use_union() -> 
         devices=({"node_uuid": "node-b", "accelerator_id": "gpu-1", "note": "shared"},),
     )
 
+    host.gateway.calls.clear()
     capacity = api.resource_pool_capacity(_reader(), slug="mixed")
+    calls = [name for name, *_ in host.gateway.calls if name.startswith("data:GpuResourcePool")]
+    assert calls == ["data:GpuResourcePool:list"]
+    assert api.resource_pool_capacity(_reader()) == {"items": [capacity], "total": 1}
+    restricted = SchedulerPluginApiV3(
+        repository,
+        call_training_core=lambda _name, **_kwargs: None,
+        list_visible_nodes=lambda: _visible_nodes("node-a"),
+    )
+    assert restricted.resource_pool_capacity(_reader()) == {"items": [], "total": 0}
+    with pytest.raises(PluginPermissionError):
+        restricted.resource_pool_capacity(_reader(), slug="mixed")
     allocations = api.list_resource_pool_allocations(
         _reader(),
         slug="mixed",
@@ -1629,3 +1642,61 @@ def test_v3_api_settles_cancel_only_after_declared_transaction_commits() -> None
             "done",
         )
     ]
+
+
+def test_v3_api_upsert_resource_pool_rejects_cross_pool_overlap_without_leaking_hidden_pool_name() -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from backend.scheduler.services.plugin_apis_v3 import SchedulerPluginApiV3
+
+    repository = SchedulerDataRepository(_host().context().data)
+    repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id="gpu-0"))
+    repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id="gpu-1"))
+    repository.save_gpu_device(_device(node_uuid="node-secret", accelerator_id="gpu-secret"))
+
+    # A pool spanning node-a (gpu-0) and node-secret (invisible to the restricted admin below).
+    repository.upsert_resource_pool_with_members(
+        slug="secret-pool",
+        name="Top Secret Pool",
+        node_members=(),
+        device_members=(
+            ("node-a", "gpu-0", ""),
+            ("node-secret", "gpu-secret", ""),
+        ),
+        created_by_user_id=1,
+    )
+
+    api = SchedulerPluginApiV3(
+        repository,
+        call_training_core=lambda _name, **_kwargs: None,
+        list_visible_nodes=lambda: _visible_nodes("node-a"),
+    )
+
+    # Restricted admin can claim the unassigned gpu-1 on node-a.
+    created = api.upsert_resource_pool(
+        _admin(),
+        slug="public-pool",
+        name="Public Pool",
+        devices=({"node_uuid": "node-a", "accelerator_id": "gpu-1"},),
+    )
+    assert created.slug == "public-pool"
+
+    # Attempting to claim gpu-0 or whole node-a fails without leaking "Top Secret Pool" or "secret-pool".
+    with pytest.raises(ValueError, match="已分配至其他资源池") as gpu_exc:
+        api.upsert_resource_pool(
+            _admin(),
+            slug="conflict-gpu",
+            name="Conflict GPU",
+            devices=({"node_uuid": "node-a", "accelerator_id": "gpu-0"},),
+        )
+    assert "Top Secret Pool" not in str(gpu_exc.value)
+    assert "secret-pool" not in str(gpu_exc.value)
+
+    with pytest.raises(ValueError, match="已有 GPU 分配至其他资源池") as node_exc:
+        api.upsert_resource_pool(
+            _admin(),
+            slug="conflict-node",
+            name="Conflict Node",
+            node_uuids=("node-a",),
+        )
+    assert "Top Secret Pool" not in str(node_exc.value)
+    assert "secret-pool" not in str(node_exc.value)

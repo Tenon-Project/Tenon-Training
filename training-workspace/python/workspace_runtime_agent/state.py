@@ -433,7 +433,16 @@ class AgentStateStore:
             if repeated is not None:
                 self._assert_start_operation(command, repeated)
                 record = self._required_record(connection, command.spec.workspace_id)
+                if (
+                    record.highest_fencing_epoch != command.lease.fencing_epoch
+                    or record.lease_id != command.lease.lease_id
+                    or record.placement_version != command.lease.placement_version
+                    or record.spec_sha256 != command.spec_sha256
+                ):
+                    raise StaleAgentCommand("start replay is stale")
                 if repeated["status"] == "succeeded":
+                    if record.state != "running":
+                        raise AgentStateConflict("start operation is no longer running")
                     connection.commit()
                     return AgentOperationDecision(
                         record=record,
@@ -442,6 +451,8 @@ class AgentStateStore:
                     )
                 if repeated["status"] == "failed":
                     raise AgentOperationFailed("start operation previously failed")
+                if record.state not in {"fencing", "starting"}:
+                    raise AgentStateConflict("start operation is no longer pending")
                 connection.commit()
                 return AgentOperationDecision(
                     record=record,
@@ -688,6 +699,8 @@ class AgentStateStore:
                 or record.spec_sha256 != command.spec_sha256
             ):
                 raise StaleAgentCommand("start completion is stale")
+            if state == "running" and record.lease_expires_at <= now:
+                raise AgentStateConflict("lease expired during runtime start")
             connection.execute(
                 """
                 UPDATE agent_runtime_state
@@ -713,6 +726,17 @@ class AgentStateStore:
         finally:
             connection.close()
 
+    @staticmethod
+    def validate_stop(command: RuntimeStopCommand, record: AgentRuntimeRecord) -> None:
+        if command.fencing_epoch < record.highest_fencing_epoch:
+            raise StaleAgentCommand("stop fencing epoch is stale")
+        if (
+            command.fencing_epoch != record.highest_fencing_epoch
+            or command.lease_id != record.lease_id
+            or command.placement_version != record.placement_version
+        ):
+            raise AgentStateConflict("stop command does not match current runtime")
+
     def begin_stop(
         self,
         command: RuntimeStopCommand,
@@ -729,7 +753,8 @@ class AgentStateStore:
             if repeated is not None:
                 self._assert_stop_operation(command, repeated)
                 record = self._required_record(connection, command.workspace_id)
-                if repeated["status"] == "succeeded":
+                self.validate_stop(command, record)
+                if repeated["status"] == "succeeded" or record.state == "stopped":
                     connection.commit()
                     return AgentOperationDecision(
                         record=record,
@@ -762,14 +787,7 @@ class AgentStateStore:
                 )
 
             record = self._required_record(connection, command.workspace_id)
-            if command.fencing_epoch < record.highest_fencing_epoch:
-                raise StaleAgentCommand("stop fencing epoch is stale")
-            if (
-                command.fencing_epoch != record.highest_fencing_epoch
-                or command.lease_id != record.lease_id
-                or command.placement_version != record.placement_version
-            ):
-                raise AgentStateConflict("stop command does not match current runtime")
+            self.validate_stop(command, record)
             connection.execute(
                 """
                 INSERT INTO agent_operations(
@@ -827,11 +845,14 @@ class AgentStateStore:
         )
 
     def mark_stop_failed(
-        self, command: RuntimeStopCommand, *, now: int
+        self, command: RuntimeStopCommand, *, now: int,
+        runtime_absent: bool = False, writer_released: bool = False,
     ) -> AgentRuntimeRecord:
         return self._finish_stop(
             command,
             succeeded=False,
+            runtime_absent=runtime_absent,
+            writer_released=writer_released,
             forced_with_unsaved_risk=False,
             now=now,
         )
@@ -841,6 +862,8 @@ class AgentStateStore:
         command: RuntimeStopCommand,
         *,
         succeeded: bool,
+        runtime_absent: bool = False,
+        writer_released: bool = False,
         forced_with_unsaved_risk: bool,
         now: int,
     ) -> AgentRuntimeRecord:
@@ -853,6 +876,16 @@ class AgentStateStore:
                 or command.lease_id != record.lease_id
             ):
                 raise StaleAgentCommand("stop completion is stale")
+            if not succeeded and runtime_absent:
+                connection.execute(
+                    """
+                    UPDATE agent_runtime_state SET container_id = NULL,
+                        writer_epoch = CASE WHEN ? THEN NULL ELSE writer_epoch END,
+                        updated_at = ?
+                    WHERE workspace_id = ?
+                    """,
+                    (writer_released, now, command.workspace_id),
+                )
             if succeeded:
                 connection.execute(
                     """

@@ -25,7 +25,7 @@ function translate(key: string, params?: Record<string, string | number>): strin
 const slot = { template: '<div><slot /><slot name="title" /><slot name="append" /></div>' }
 
 describe('Audit fixes UI coverage (U-24, U-28, U-32, E31, E126, E145)', () => {
-  it('E126: JobArtifactsTable renders verified/missing chips and disables download for missing objects', () => {
+  it('E126: JobArtifactsTable marks only missing objects and disables their download', () => {
     const wrapper = mount(JobArtifactsTable, {
       props: {
         items: [
@@ -46,7 +46,8 @@ describe('Audit fixes UI coverage (U-24, U-28, U-32, E31, E126, E145)', () => {
         },
       },
     })
-    expect(wrapper.find('[data-test="artifact-object-verified"]').text()).toContain('对象已验证')
+    expect(wrapper.find('[data-test="artifact-object-verified"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('best.pt')
     expect(wrapper.find('[data-test="artifact-object-missing"]').text()).toContain('对象缺失')
     const downloadBtns = wrapper.findAll('button[aria-label="下载"]')
     expect(downloadBtns[0].attributes('disabled')).toBeUndefined()

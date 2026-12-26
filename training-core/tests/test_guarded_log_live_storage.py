@@ -113,7 +113,7 @@ def test_disabled_cannot_downgrade_then_exact_prep_and_formal_retry_commits(runn
             (prep.decode(), True), (formal.decode(), False)]
         before_reads = len(read_keys)
         latest = service.history(ActorContext(1, is_superuser=True), job_id, stream="all", limit=1)
-        assert len(read_keys) - before_reads == 1
+        assert len(read_keys) - before_reads == 0
         assert [row['text'] for row in latest['chunks']] == [formal.decode()]
         assert latest['has_more'] and latest['next_before_seq'] == latest['chunks'][0]['seq']
         earlier = service.history(ActorContext(1, is_superuser=True), job_id, stream="all", limit=1, before_seq=latest['next_before_seq'])

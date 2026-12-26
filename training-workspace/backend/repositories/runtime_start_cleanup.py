@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import UUID
 
 from src.plugin_sdk.data import DataClient, DataFilter, DataQuery, DataSort, PageDTO, RecordDTO, RecordKey, UpdateRecord
@@ -103,6 +103,33 @@ class WorkspaceRuntimeStartCleanupRepository:
                 return
             result = {**result, 'runtime_start_request': RuntimeStartCleanup(workspace_id, operation_id, row.version).request}
             operations.update(row.key, UpdateRecord({'result_json': result, 'runtime_start_cleanup_state': 'pending'}), expected_version=row.version)
+
+    def set_image_preparation_pending(self, *, operation_id: str, workspace_id: str,
+                                      pending: bool, now: datetime) -> None:
+        """Keep one bounded progress marker in the original operation checkpoint."""
+        canonical_id(operation_id)
+        canonical_id(workspace_id)
+        if type(pending) is not bool or not isinstance(now, datetime) or now.tzinfo is None:
+            raise ValueError('runtime image preparation progress is invalid')
+        with self._data.transaction() as transaction:
+            operations = transaction.repository('WorkspaceOperation')
+            row = operations.get(key=RecordKey(operation_id))
+            workspace = transaction.repository('Workspace').get(key=RecordKey(workspace_id), select=('state', 'desired_state'))
+            if (row is None or row.fields['workspace_id'] != workspace_id or row.fields['kind'] != 'start'
+                    or row.fields['state'] != 'running' or workspace is None
+                    or workspace.fields != {'state': 'starting', 'desired_state': 'running'}):
+                return  # Concurrent cancel/stop wins; never resurrect progress.
+            result = row.fields['result_json']
+            if type(result) is not dict or 'runtime_start_request' not in result:
+                raise ValueError('runtime image preparation checkpoint is invalid')
+            _checkpoint(row)
+            if pending and 'image_preparation_started_at' not in result:
+                result = {**result, 'image_preparation_started_at': now.astimezone(timezone.utc).isoformat()}
+            elif not pending and 'image_preparation_started_at' in result:
+                result = {key: value for key, value in result.items() if key != 'image_preparation_started_at'}
+            else:
+                return
+            operations.update(row.key, UpdateRecord({'result_json': result}), expected_version=row.version)
 
     def pending(self, *, after_id: str | None = None) -> RuntimeStartCleanupBatch:
         filters = [DataFilter('kind', 'eq', 'start'), DataFilter('state', 'in', ('failed', 'cancelled')),

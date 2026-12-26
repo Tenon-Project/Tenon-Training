@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from .proxy import ResolvedUpstream
 from .control import GatewayTunnelControlSender
+from .image_preparation import RuntimeImagePrepareRequest
 from .metrics import GatewayMetrics
 from .panel_events import PanelRuntimeEventRejected
 from .routes import GatewayRoute
@@ -349,6 +350,7 @@ class GatewayHostTunnelConnection:
         keepalive_interval_seconds: float = 30,
         keepalive_timeout_seconds: float = 10,
         monotonic_clock=None,
+        image_preparation_supported: bool = False,
     ) -> None:
         if (
             isinstance(keepalive_interval_seconds, bool)
@@ -364,6 +366,7 @@ class GatewayHostTunnelConnection:
             raise ValueError("tunnel keepalive timeout is invalid")
         self.host_id = host_id
         self.host_instance_id = host_instance_id
+        self._image_preparation_supported = image_preparation_supported
         self._bindings = GatewayTunnelBindingRegistry(
             host_id=host_id,
             host_instance_id=host_instance_id,
@@ -402,6 +405,8 @@ class GatewayHostTunnelConnection:
             host_instance_id=host_instance_id,
         )
         self._pending_controls: dict[str, _PendingRuntimeControl] = {}
+        self._pending_image_preparations: dict[str, tuple[RuntimeImagePrepareRequest, asyncio.Future]] = {}
+        self._expired_image_preparations: dict[str, RuntimeImagePrepareRequest] = {}
         self._abandoned_start_requests: set[str] = set()
         self._runtime_ids: dict[str, str] = {}
         self._runtime_event_handler = runtime_event_handler
@@ -427,6 +432,45 @@ class GatewayHostTunnelConnection:
 
     def bindings_snapshot(self) -> tuple[RuntimeRouteBinding, ...]:
         return self._bindings.snapshot()
+
+    async def prepare_image(self, request: RuntimeImagePrepareRequest) -> dict[str, object]:
+        if (not self._image_preparation_supported or self._closed or request.host_id != self.host_id or request.host_instance_id != self.host_instance_id
+                or request.request_id in self._pending_image_preparations or request.request_id in self._expired_image_preparations
+                or len(self._pending_image_preparations) >= 16):
+            raise TunnelUpstreamUnavailable("Host image preparation is unavailable")
+        future = asyncio.get_running_loop().create_future()
+        self._pending_image_preparations[request.request_id] = (request, future)
+        try:
+            # Agents return immediate cache status; the bounded pull itself runs
+            # outside the control tunnel's sequential command handler.
+            await asyncio.wait_for(self._control_sender.send_image_prepare(request), timeout=5)
+            return await asyncio.wait_for(asyncio.shield(future), timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            self._expired_image_preparations[request.request_id] = request
+            while len(self._expired_image_preparations) > 128:
+                self._expired_image_preparations.pop(next(iter(self._expired_image_preparations)))
+            future.cancel()
+            raise
+        finally:
+            self._pending_image_preparations.pop(request.request_id, None)
+
+    def _handle_image_prepare_result(self, payload: dict[str, object]) -> None:
+        request_id = payload.get("request_id")
+        if type(request_id) is not str:
+            raise TunnelProtocolError("Host image preparation response ID invalid")
+        pending = self._pending_image_preparations.get(request_id)
+        expired = self._expired_image_preparations.get(request_id)
+        if pending is None and expired is None:
+            raise TunnelProtocolError("Host image preparation response has no matching request")
+        command = pending[0] if pending is not None else expired
+        try:
+            result = command.parse_result(payload)
+        except ValueError as error:
+            raise TunnelProtocolError("Host image preparation response differs") from error
+        if expired is not None:
+            self._expired_image_preparations.pop(request_id, None)
+        if pending is not None and not pending[1].done():
+            pending[1].set_result(result)
 
     async def start_runtime(
         self,
@@ -687,6 +731,9 @@ class GatewayHostTunnelConnection:
             raise TunnelProtocolError(
                 "Runtime control result is invalid JSON"
             ) from error
+        if isinstance(payload, dict) and payload.get("type") == "image_prepare_result":
+            self._handle_image_prepare_result(payload)
+            return
         if isinstance(payload, dict) and payload.get("type") == "runtime_event":
             await self._handle_runtime_event(payload)
             return
@@ -1600,6 +1647,12 @@ class GatewayHostTunnelConnection:
                 keepalive.cancel()
             await asyncio.gather(keepalive, return_exceptions=True)
         self._keepalive_task = None
+        image_pending = tuple(self._pending_image_preparations.values())
+        self._pending_image_preparations.clear()
+        self._expired_image_preparations.clear()
+        for _, future in image_pending:
+            if not future.done():
+                future.set_exception(TunnelUpstreamUnavailable("Host tunnel closed during image preparation"))
         pending = tuple(self._pending_controls.items())
         self._pending_controls.clear()
         abandoned = frozenset(self._abandoned_start_requests)
@@ -1723,6 +1776,13 @@ class GatewayTunnelUpstreamResolver:
         if connection is None or connection.host_instance_id != route.host_instance_id:
             raise TunnelUpstreamUnavailable("Host tunnel is unavailable")
         return await connection.resolve(route)
+
+    async def prepare_image(self, request: RuntimeImagePrepareRequest) -> dict[str, object]:
+        async with self._lock:
+            connection = self._connections.get(request.host_id)
+        if connection is None or connection.host_instance_id != request.host_instance_id:
+            raise TunnelUpstreamUnavailable("Host image preparation tunnel unavailable")
+        return await connection.prepare_image(request)
 
     async def start_runtime(
         self,

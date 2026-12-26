@@ -29,6 +29,23 @@ ZH_HANS_NLS_BUILDER = ROOT / "src/plugins/training/training-workspace/deploy/cod
 EGRESS_PROXY = RUNTIME_PYTHON_ROOT / "workspace_runtime_agent" / "egress_proxy.py"
 
 
+def test_startup_script_receives_build_cache_without_inheriting_secret_env(tmp_path, monkeypatch):
+    import runpy
+
+    startup = runpy.run_path(str(ENTRYPOINT.with_name("run_startup.py")))
+    monkeypatch.setattr(startup["os"], "geteuid", lambda: 1000)
+    monkeypatch.setenv("PIP_CACHE_DIR", "/var/cache/tenon-build/pip")
+    monkeypatch.setenv("NPM_CONFIG_CACHE", "/var/cache/tenon-build/npm")
+    monkeypatch.setenv("TEST_PRIVATE_TOKEN", "private")
+    script = tmp_path / "startup.sh"
+    script.write_text(
+        'test "$PIP_CACHE_DIR" = /var/cache/tenon-build/pip && '
+        'test "$NPM_CONFIG_CACHE" = /var/cache/tenon-build/npm && '
+        'test -z "$TEST_PRIVATE_TOKEN"\n'
+    )
+    assert startup["run"](script, 5) == 0
+
+
 def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     text = DOCKERFILE.read_text(encoding="utf-8")
 
@@ -72,6 +89,11 @@ def test_code_server_image_is_pinned_non_root_and_contains_git_toolchain():
     assert "media/workspace-control.svg" in text
     assert "cd /opt/tenon/extension" in text
     assert "tenon-workspace-control.builtin.sha256" in text
+    assert "sha256sum package.json dist/extension.js dist/trainingConsole.js dist/trainingSubmissionAttempt.js" in text
+    path = "/usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSubmissionAttempt.js"
+    assert "install -m 0444 /opt/tenon/extension/dist/trainingSubmissionAttempt.js" in text and path in text
+    assert "--check /opt/tenon/extension/dist/trainingSubmissionAttempt.js" in text
+    assert f"cmp /opt/tenon/extension/dist/trainingSubmissionAttempt.js {path}" in text
     assert "HEALTHCHECK" in text
     assert "http://127.0.0.1:8080/healthz" in text
     assert "src/plugins/training/training-workspace/python/workspace_runtime_agent/egress_proxy.py" in text

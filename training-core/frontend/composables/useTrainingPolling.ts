@@ -47,11 +47,11 @@ export function useTrainingPolling(
     clearTimer()
   }
 
-  function schedule(shouldPoll: boolean): void {
+  function schedule(shouldPoll: boolean, delayOverrideMs?: number): void {
     clearTimer()
     active = shouldPoll
     if (!shouldPoll || destroyed || !isVisible()) return
-    const delay = Math.min(baseDelayMs * (2 ** attempt), maxDelayMs)
+    const delay = delayOverrideMs !== undefined ? delayOverrideMs : Math.min(baseDelayMs * (2 ** attempt), maxDelayMs)
     attempt = Math.min(attempt + 1, 30)
     timer = setTimeout(() => {
       timer = null

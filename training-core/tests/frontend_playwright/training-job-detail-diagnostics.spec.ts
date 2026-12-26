@@ -46,7 +46,7 @@ function contentTypeFor(filePath: string): string {
   return 'text/plain; charset=utf-8'
 }
 
-async function mountTrainingJobDetailRoutes(page: Page, permissions: string[]): Promise<void> {
+async function mountTrainingJobDetailRoutes(page: Page, permissions: string[], jobOverride?: () => Record<string, unknown>): Promise<void> {
   await page.route('**/api/plugins**', route => {
     const url = new URL(route.request().url())
     if (url.pathname === '/api/plugins' || url.pathname === '/api/plugins/') {
@@ -235,6 +235,7 @@ async function mountTrainingJobDetailRoutes(page: Page, permissions: string[]): 
           started_at: '2026-11-24T01:54:04Z',
           finished_at: '2026-11-24T01:54:05Z',
           exit_code: 1,
+          ...(jobOverride?.() || {}),
         },
       }))
     }
@@ -379,4 +380,80 @@ test.describe('TrainingJobDetail 诊断与详情体验验收', () => {
     // 只读成员依然可以使用「查看日志」排查问题
     await expect(page.locator('.training-job-detail__diagnostic-card').getByRole('button', { name: '查看日志' })).toBeVisible()
   })
+})
+
+test('可信退出进入收尾且自然刷新到终态，关闭重复停止并冻结真实时长', async ({ page }) => {
+  let phase = 'running'
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await loginThroughUi(page, { user: ADMIN_USER, redirectTo: '/' })
+  await mountTrainingJobDetailRoutes(page, ADMIN_USER.permissions, () => ({
+    state: phase === 'completed' ? 'completed' : 'running',
+    execution_phase: phase, execution_stage: phase === 'completed' ? 'completed' : 'running',
+    actual_started_at: '2026-11-24T01:54:04Z',
+    actual_finished_at: phase === 'running' ? null : '2026-11-24T01:55:44Z',
+    compute_released: phase !== 'running', finished_at: phase === 'completed' ? '2026-11-24T01:55:44Z' : null,
+    actual_gpu_hours: phase === 'completed' ? '0.027778' : null, exit_code: phase === 'completed' ? 0 : null,
+  }))
+  await page.goto(`/plugins/training-core/jobs/${JOB_ID}?tab=overview`)
+  const header = page.locator('.job-detail-header')
+  await expect(header.locator('.v-chip')).toContainText('运行中')
+  await expect(header.getByRole('button', { name: '停止任务', exact: true })).toBeVisible()
+  phase = 'finalizing'
+  await expect(header.locator('.v-chip')).toContainText('收尾中', { timeout: 18_000 })
+  await expect(header.getByRole('button', { name: '停止任务', exact: true })).toHaveCount(0)
+  const duration = header.locator('.job-detail-header__meta-value').last()
+  await expect(duration).toContainText('1 分 40 秒')
+  await expect(page.locator('.training-job-lifecycle__segment').nth(4)).toContainText('收尾中')
+  await expect(page.locator('.training-job-lifecycle__segment').nth(4).locator('.training-job-lifecycle__marker--completed')).toHaveCount(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect.poll(async () => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await expect(duration).toContainText('1 分 40 秒')
+  const screenshotDir = process.env.TRAINING_SCREENSHOT_DIR
+  if (screenshotDir) await page.screenshot({ path: join(screenshotDir, 'job-finalizing-real-browser-fixture.png') })
+  phase = 'completed'
+  await expect(header.locator('.v-chip')).toContainText('已完成', { timeout: 18_000 })
+  await expect(duration).toContainText('1 分 40 秒')
+  await expect(page.locator('.training-job-lifecycle__segment').nth(4).locator('.training-job-lifecycle__marker--completed')).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test('真实浏览器显示暂停产物、失败可重试及人工放弃确认取消不提交', async ({ page }) => {
+  const errors: string[]=[]
+  page.on('pageerror', error=>errors.push(error.message))
+  await page.setViewportSize({width:1440,height:1000})
+  const actor = {...ADMIN_USER, permissions:[...ADMIN_USER.permissions,'plugin.training-core.job.delete']}
+  await loginThroughUi(page,{user:actor,redirectTo:'/'})
+  await mountTrainingJobDetailRoutes(page,actor.permissions,()=>({
+    state:'running',execution_phase:'finalizing',compute_released:true,
+    artifact_collection_paused:true,artifact_collection_recoverable:true,
+  }))
+  let retries=0,discarded=0
+  await page.route(`**/api/plugins/training-core/jobs/${JOB_ID}/artifacts/retry`,route=>{
+    retries++;return route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({status:0,message:'fixture upload still unavailable'})})
+  })
+  await page.route(`**/api/plugins/training-core/jobs/${JOB_ID}/artifacts/discard`,route=>{
+    discarded++;return route.fulfill(apiData({state:'pending',approval_id:'fixture-only'}))
+  })
+  await page.goto(`/plugins/training-core/jobs/${JOB_ID}?tab=overview`)
+  const card=page.locator('[data-test="job-artifact-publication-paused"]')
+  await expect(card).toBeVisible()
+  const retry=card.getByRole('button',{name:'重新收集'})
+  const discard=card.getByRole('button',{name:'放弃未上传产物'})
+  await expect(retry).toBeVisible()
+  await expect(discard).toBeVisible()
+  await retry.click()
+  await expect.poll(()=>retries).toBe(1)
+  await expect(retry).toBeVisible()
+  await discard.click()
+  await expect(page.getByText('通过安全审批后，永久放弃未完成上传的产物并删除节点原文件，不可撤销。')).toBeVisible()
+  await page.getByRole('button',{name:'取消',exact:true}).last().click()
+  expect(discarded).toBe(0)
+  await page.setViewportSize({width:390,height:844})
+  await expect.poll(async()=>page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+  await expect(card).toBeVisible()
+  expect(errors).toEqual([])
+  const screenshotDir=process.env.TRAINING_SCREENSHOT_DIR
+  if(screenshotDir) await page.screenshot({path:join(screenshotDir,'artifact-paused-real-browser-fixture.png')})
 })

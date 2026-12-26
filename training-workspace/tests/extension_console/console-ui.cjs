@@ -8,7 +8,7 @@ const {chromium}=require('playwright');
 const extension=path.resolve(__dirname,'../../extension');
 const output=path.resolve(process.argv[2]||os.tmpdir());fs.mkdirSync(output,{recursive:true});
 const ids=Object.fromEntries(['job','job2','exp','env','version','dataset','revision','operation','newjob'].map((x,i)=>[x,`${(i+1).toString(16).padStart(8,'0')}-1111-4111-8111-111111111111`]));
-const calls=[];let panel,sidebar,browser,server,base;let submitted=false,logReads=0,failRead=false,emptyRead=false,rateRead=false;
+const calls=[];let panel,sidebar,browser,server,base;let submitted=false,pendingSubmission=false,logReads=0,failRead=false,emptyRead=false,rateRead=false;
 function webview(name){
   return {name,html:'',options:{},cspSource:base,asWebviewUri:v=>base+'/media/'+path.basename(v.path),listeners:new Set(),page:null,
     onDidReceiveMessage(fn){this.listeners.add(fn);return {dispose:()=>this.listeners.delete(fn)};},
@@ -17,7 +17,7 @@ function webview(name){
 const vs={env:{language:'zh-cn'},Uri:{joinPath:(v,...segments)=>({path:path.join(v.path,...segments)})},ViewColumn:{One:1},window:{
   createWebviewPanel(){const w=webview('panel');panel={webview:w,reveal(){},onDidDispose(){return {dispose(){}};},dispose(){}};return panel;}}};
 const loader=Module._load;Module._load=function(request,...args){return request==='vscode'?vs:loader.call(this,request,...args);};
-const {TrainingConsole,validateQuery,validateSubmission}=require(path.join(extension,'dist/trainingConsole.js'));Module._load=loader;
+const {TrainingConsole,validateQuery,validateSubmission}=require(path.join(process.env.TENON_EXTENSION_TEST_DIST||path.join(extension,'dist'),'trainingConsole.js'));Module._load=loader;
 const item=(key,label,state='')=>({id:ids[key],label,state});
 const jobRows=()=>[item('job','图像分类 <img src=x onerror=alert(1)>','running'),item('job2','已完成基线','completed'),...(submitted?[item('newjob','浏览器提交夹具','queued')]:[])];
 const host={
@@ -27,7 +27,9 @@ const host={
   if(kind==='stdout'||kind==='stderr')return {text:kind+' 真实夹具日志 '+(++logReads)+'\n<script>alert(1)</script>',state:'running'};
   return {items:{experiments:[item('exp','图像分类实验')],environments:[item('env','Python 训练环境')],versions:[{...item('version','3.11 稳定版'),environment_kind:'docker'},{...item('env','虚拟环境'),environment_kind:'venv'}],datasets:[item('dataset','训练图片')],revisions:[item('revision','v1')]}[kind],more:false};
  },
- async submit(options){calls.push({action:'submit',options});assert.equal(options.experiment_id,ids.exp);assert.equal(options.config.env_preset_version_id,ids.version);assert.deepEqual(options.config.dataset_version_ids,[ids.revision]);assert.equal(options.config.entrypoint,'python train.py --epochs 10');assert.deepEqual(options.config.args,[]);assert.equal(options.config.max_runtime_seconds,259200);assert.deepEqual(options.config.node_constraint,{node_uuids:[ids.job,ids.job2],gpu_counts:{[ids.job]:2,[ids.job2]:1},compute:{cpu_model:'EPYC',cpu_cores:2,memory_gib:4}});assert.deepEqual(options.config.gpu_request,{kind:'gpu',vendor:'nvidia',model:'A100',count:2,min_memory_gb:8});submitted=true;return{operation_id:ids.operation};},
+ async submit(options){calls.push({action:'submit',options});assert.equal(options.experiment_id,ids.exp);assert.equal(options.config.env_preset_version_id,ids.version);assert.deepEqual(options.config.dataset_version_ids,[ids.revision]);assert.equal(options.config.entrypoint,'python train.py --epochs 10');assert.deepEqual(options.config.args,[]);assert.equal(options.config.max_runtime_seconds,259200);assert.deepEqual(options.config.node_constraint,{node_uuids:[ids.job,ids.job2],gpu_counts:{[ids.job]:2,[ids.job2]:1},compute:{cpu_model:'EPYC',cpu_cores:2,memory_gib:4}});assert.deepEqual(options.config.gpu_request,{kind:'gpu',vendor:'nvidia',model:'A100',count:2,min_memory_gb:8});submitted=true;pendingSubmission=true;throw new Error('fixture lost accepted reply');},
+ hasPendingSubmission(){return pendingSubmission;}, acceptedOperation(){return undefined;},
+ async resumeSubmission(){calls.push({action:'resumeSubmission'});assert.equal(pendingSubmission,true);pendingSubmission=false;return{operation_id:ids.operation};},
  async status(id){calls.push({action:'status',id});assert.equal(id,ids.operation);return {state:'succeeded',job_id:ids.newjob};},
  async openJob(id){calls.push({action:'openJob',id});return true;},async openProject(){return true;}
 };
@@ -93,8 +95,8 @@ async function waitText(p,text){await p.getByText(text,{exact:true}).first().wai
  await p.getByLabel('环境版本',{exact:true}).selectOption(ids.version);
  await p.getByLabel('节点0 的 GPU 卡数').selectOption('2');await p.getByRole('button',{name:'3 天'}).click();
  await p.locator('.resources').screenshot({path:path.join(output,'manual.png')});await p.screenshot({path:path.join(output,'training-submit.png'),fullPage:true});await p.getByRole('button',{name:'检查并提交 →'}).click();await p.getByRole('dialog').waitFor();await p.screenshot({path:path.join(output,'training-review.png')});
- await p.getByRole('button',{name:'返回修改'}).click();assert.equal(calls.filter(c=>c.action==='submit').length,0);await p.getByRole('button',{name:'检查并提交 →'}).click();await p.getByRole('button',{name:'确认提交'}).click();await waitText(p,'训练已提交成功。');
- assert.equal(calls.filter(c=>c.action==='submit').length,1);assert.equal(calls.filter(c=>c.action==='status').length,1);assert.deepEqual(errors,[]);assert.deepEqual(s.errors,[]);
+ await p.getByRole('button',{name:'返回修改'}).click();assert.equal(calls.filter(c=>c.action==='submit').length,0);await p.getByRole('button',{name:'检查并提交 →'}).click();await p.getByRole('button',{name:'确认提交'}).click();await p.getByRole('button',{name:'恢复原提交'}).waitFor();assert.ok(await p.getByRole('button',{name:'检查并提交 →'}).isDisabled());await p.getByRole('button',{name:'恢复原提交'}).click();await waitText(p,'训练已提交成功。');
+ assert.equal(calls.filter(c=>c.action==='submit').length,1);assert.equal(calls.filter(c=>c.action==='resumeSubmission').length,1);assert.equal(calls.filter(c=>c.action==='status').length,1);assert.deepEqual(errors,[]);assert.deepEqual(s.errors,[]);
  await p.setViewportSize({width:430,height:850});await p.screenshot({path:path.join(output,'training-narrow.png')});assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
  await p.emulateMedia({colorScheme:'light'});await p.getByRole('button',{name:'训练任务',exact:true}).click();await waitText(p,'已完成基线');await p.screenshot({path:path.join(output,'training-light-narrow.png')});assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));controller.dispose();await browser.close();server.close();console.log('PASS: native webview host typed requests, sidebar, project search, safe text logs, detail projection, form dependency choices, review cancel and one exact submission with status.'); 
 })().catch(async e=>{console.error(e);await browser?.close();server?.close();process.exit(1);});

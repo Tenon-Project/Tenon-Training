@@ -52,6 +52,9 @@ describe('任务日志读取与资源隔离', () => {
     expect(post).toHaveBeenCalledTimes(1)
     finished.value = true
     await flushPromises()
+    expect(source.closed).toBe(false)
+    await vi.advanceTimersByTimeAsync(2500)
+    await flushPromises()
     expect(source.closed).toBe(true)
     expect(logs.lines.value).toEqual(['initial', 'final'])
     expect(logs.status.value).toBe('closed')
@@ -69,6 +72,7 @@ describe('任务日志读取与资源隔离', () => {
     source.message(A, 'failure\n', 0, 2, 'stderr')
     source.message(A, 'failure\n', 0, 2, 'stderr')
     source.message(A, 'invalid\n', 0, 3, 'all')
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toEqual(['started', 'failure'])
   })
   it('历史与实时交错的终端控制序列只作用于原日志流', async () => {
@@ -80,6 +84,7 @@ describe('任务日志读取与资源隔离', () => {
     await flushPromises()
     expect(logs.lines.value).toEqual(['CRITICAL ERROR'])
     Source.instances[0]!.message(A, '\u0007ready\n', 10, 2, 'stdout')
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toEqual(['CRITICAL ERROR', 'ready'])
   })
   it('新的执行从零偏移开始时按持久序号接收，重连不丢失或重复', async () => {
@@ -88,6 +93,7 @@ describe('任务日志读取与资源隔离', () => {
     const source = Source.instances[0]!
     source.message(A, 'new execution\n', 0, 100)
     source.message(A, 'new execution\n', 0, 100)
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toEqual(['old execution', 'new execution'])
   })
   it('首次订阅打开后补读历史，覆盖历史读取与订阅之间的间隙', async () => {
@@ -181,6 +187,7 @@ describe('任务日志读取与资源隔离', () => {
     ]) source.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ ...event, stream_id: `plugin/training-core/jobs/${A}/all` }) }))
     expect(logs.lines.value).toEqual([])
     source.message(A, 'actual\n', 0)
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toEqual(['actual'])
   })
 
@@ -236,8 +243,10 @@ describe('任务日志读取与资源隔离', () => {
     source.message(A, 'first\npar', 0)
     source.message(B, 'foreign\n', 1)
     source.message(A, 'tial\nnext\n', 9)
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toEqual(['first', 'partial', 'next'])
     source.message(A, Array.from({ length: 6000 }, (_, i) => `line-${i}`).join('\n') + '\n', 20)
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toHaveLength(5000)
     expect(logs.lines.value[0]).toBe('line-1000')
     expect(logs.truncated.value).toBe(true)
@@ -252,8 +261,9 @@ describe('任务日志读取与资源隔离', () => {
     await flushPromises()
     expect(get.mock.calls[0]![1].signal.aborted).toBe(true)
     expect(logs.lines.value).toEqual(['new'])
-    expect(post).toHaveBeenCalledTimes(1)
-    expect(post.mock.calls[0]![0]).toContain(B)
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(post.mock.calls[0]![2].signal.aborted).toBe(true)
+    expect(post.mock.calls[1]![0]).toContain(B)
   })
   it('切换任务后迟到的旧票据不能打开订阅', async () => {
     const old = deferred<ReturnType<typeof ticket>>()
@@ -285,11 +295,14 @@ describe('任务日志读取与资源隔离', () => {
     expect(logs.historyFailed.value).toBe(true)
     expect(logs.lines.value).toEqual([])
   })
-  it('历史无权限时不申请票据', async () => {
+  it('历史无权限时取消并行票据并拒绝后续读取', async () => {
     const { logs, post } = setup(vi.fn().mockRejectedValue({ response: { status: 403 } }))
     await flushPromises()
     expect(logs.accessError.value).toBe('denied')
-    expect(post).not.toHaveBeenCalled()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0]![2].signal.aborted).toBe(true)
+    expect(logs.lines.value).toEqual([])
+    expect(Source.instances.every(source => source.closed)).toBe(true)
   })
   it('已登记但对象不可用的日志不能当成真实空态', async () => {
     const { logs } = setup(vi.fn().mockResolvedValue({ status: 1, data: { job_id: A, stream: 'all', chunks: [{ offset: 0, text: '', available: false }] } }))
@@ -316,6 +329,7 @@ describe('任务日志读取与资源隔离', () => {
     expect(post).toHaveBeenCalledTimes(2)
     old.message(A, 'old\n', 0)
     Source.instances[1]!.message(A, 'current\n', 1)
+    await vi.advanceTimersByTimeAsync(100)
     expect(logs.lines.value).toEqual(['current'])
   })
   it('手动重试保留有效正文且重复点击不并行读取', async () => {

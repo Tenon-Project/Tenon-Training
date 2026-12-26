@@ -60,6 +60,36 @@ def active(data,handle):
     return (row,p) if p['phase'] in ('issued','committed') else None
 
 
+def assigned_cpu_capacity(data, job) -> int | None:
+    """Return the immutable CPU reservation for the current singleton dispatch only."""
+    handle = getattr(job, 'runner_exec_handle', None)
+    nodes = tuple(getattr(job, 'assigned_node_uuids', ()) or ())
+    if not handle or len(nodes) != 1:
+        return None
+    row = _lookup(data, handle)
+    if row is None:
+        return None
+    p = _payload(row)
+    request = p['request']
+    if (p['phase'] not in ('committed', 'done')
+            or (request['job_id'], request['project_id'], p['experiment_id']) != (
+                str(job.id), str(job.project_id), str(job.experiment_id))
+            or request['exec_handle_id'] != handle
+            or request['runner_kind'] != job.runner_kind
+            or p['actor_user_id'] != job.submitted_by_user_id
+            or request['node_uuid'] != str(nodes[0])
+            or request['allocation_ids'] != list(job.assigned_gpu_alloc_ids)):
+        return None
+    compute = p['compute']
+    if not isinstance(compute, list) or len(compute) != 1:
+        return None
+    allocation = compute[0]
+    if (not isinstance(allocation, Mapping) or allocation.get('node_uuid') != str(nodes[0])
+            or type(allocation.get('cpu_count')) is not int or allocation['cpu_count'] <= 0):
+        return None
+    return allocation['cpu_count']
+
+
 def block_ordinary_replay(data,handle):
     row=_lookup(data,handle)
     return row is not None and _payload(row)['phase']!='done'
@@ -98,6 +128,9 @@ def require_issue_resolved(data,job_id,*,allow_venv_cleanup=False):
 
 
 def require_requeue_safe(data,job_id):
+    from ..services.reliable_exit import current_exit_for_id
+    if current_exit_for_id(data,job_id) is not None:
+        raise PluginConflictError("训练进程已退出，正在保护日志和产物；禁止重新派发")
     _handle,p=_current_ledger(data,job_id)
     if p is not None and p['phase'] in ('issued','committed','compensating'):
         raise PluginConflictError('当前派发尚待原执行确认或补偿结算，禁止重新派发')

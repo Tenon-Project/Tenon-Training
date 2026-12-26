@@ -26,6 +26,9 @@ from .runtime_start_facts import pending_failed_runtime_count, pending_runtime_w
 
 
 _RUNNING_SLOT_STATES = ("queued", "starting", "running", "idle", "stopping", "deleting")
+# An idle stop save rejection remains in the same idle episode, never grants
+# another full inactivity timeout or changes the independently enforced max runtime.
+_IDLE_STOP_SAVE_RETRY_SECONDS = 300
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
@@ -1555,6 +1558,7 @@ class WorkspaceLifecycleRepository:
                     or reason not in {"user_requested", "idle_timeout"}
                     or stored != dict(checkpoint)):
                 raise ValueError("save-blocked stop operation binding differs")
+            retry_result = {}
             if not self._has_newer_operation(operations, operation, workspace_id):
                 binding = _query_one(transaction.repository("WorkspaceRuntimeBinding"),
                                      DataFilter("workspace_id", "eq", workspace_id))
@@ -1564,18 +1568,32 @@ class WorkspaceLifecycleRepository:
                         or workspace.fields.get("state") != "stopping"
                         or workspace.fields.get("desired_state") != "stopped"):
                     raise ValueError("save-blocked stop workspace binding differs")
-                changes = {"state": transition_workspace("stopping", "running"), "desired_state": "running"}
+                target = "idle" if reason == "idle_timeout" else "running"
+                changes = {"state": transition_workspace("stopping", target), "desired_state": "running"}
                 if reason == "idle_timeout":
                     idle_timeout = workspace.fields.get("idle_timeout_seconds")
                     if type(idle_timeout) is not int or idle_timeout < 1:
                         raise ValueError("workspace idle timeout is invalid")
-                    changes.update({"idle_deadline": now + timedelta(seconds=idle_timeout), "stop_notice_sent_at": None})
+                    retry_at = now + timedelta(seconds=_IDLE_STOP_SAVE_RETRY_SECONDS)
+                    # Keep last_activity/max_run_deadline and the existing stop
+                    # notice timestamp: this is a retry in the same idle episode.
+                    changes["idle_deadline"] = retry_at
+                    existing_result = operation.fields.get("result_json")
+                    retry_result = {"result_json": {
+                        **(existing_result if isinstance(existing_result, Mapping) else {}),
+                        "automatic_stop_retry": {
+                            "reason": "idle_timeout",
+                            "retry_at": retry_at.isoformat(),
+                            "retry_seconds": _IDLE_STOP_SAVE_RETRY_SECONDS,
+                        },
+                    }}
                 workspace = workspaces.update(workspace.key, UpdateRecord(changes), expected_version=_version(workspace, "workspace"))
             operation = operations.update(operation.key, UpdateRecord({
                 "state": transition_operation("running", "failed"),
                 "error_code": "runtime_stop_save_blocked",
                 "error_message": "Workspace is still running. Save all documents and retry stopping.",
                 "completed_at": now,
+                **retry_result,
             }), expected_version=_version(operation, "operation"))
             return self._result(workspace, operation)
 

@@ -92,7 +92,7 @@ def test_cpu_usage_percent_returns_none_for_invalid(mutate):
 def test_sample_container_resource_normalizes_memory_cache():
     stats = _stats(2_000_000_000, 1_000_000_000, 20_000_000_000, 10_000_000_000,
                    usage=1_000, limit=2_000, cache=200)
-    resource = _sample_container_resource(_ctx(), _deps(lambda n, c: stats, []))
+    resource = _sample_container_resource(_ctx(), _deps(lambda n, c: stats, []), {"HostConfig": {"Memory": 2000}})
 
     assert resource["source"] == "docker"
     assert resource["cpu_usage_pct"] == pytest.approx(40.0)
@@ -160,7 +160,7 @@ def test_heartbeat_includes_resource_payload():
 
 
 def test_stats_called_once_per_heartbeat_not_every_tick():
-    """stats 只在心跳点调用，避免每 5s tick 都打一次节点。"""
+    """stats 只在心跳点调用，避免每次 tick 都打一次节点。"""
     calls: list = []
 
     def stats_fn(node, cid):
@@ -189,7 +189,9 @@ def test_stats_failure_does_not_block_heartbeat():
     assert outcome["heartbeat_emitted"] is True
     heartbeat = next(data for name, data in events if name == "runner.exec.heartbeat")
     assert "resource" not in heartbeat
-    assert set(heartbeat) == {"handle_id", "job_id", "ts"}
+    assert set(heartbeat) == {"handle_id", "job_id", "runner_kind", "started_at", "ts"}
+    assert heartbeat["runner_kind"] == "docker"
+    assert heartbeat["started_at"] == 1_700_000_000
 
 
 def test_stats_not_sampled_for_non_running_state():
@@ -218,3 +220,31 @@ def test_stats_not_sampled_for_non_running_state():
     poll_once(ctx, deps, heartbeat_interval_seconds=0)
 
     assert calls == []
+
+def test_container_io_and_network_only_for_owned_network_namespace():
+    stats = _stats(2_000_000_000, 1_000_000_000, 20_000_000_000, 10_000_000_000, usage=1000, limit=2000)
+    stats["blkio_stats"] = {"io_service_bytes_recursive": [
+        {"op": "Read", "value": 4096}, {"op": "Write", "value": 8192}, {"op": "Total", "value": 12288}]}
+    stats["networks"] = {"eth0": {"rx_bytes": 120, "tx_bytes": 99}}
+    deps = _deps(lambda n, c: stats, [])
+    for mode in ("host", "container:other", ""):
+        result = _sample_container_resource(_ctx(), deps, {"HostConfig": {"NetworkMode": mode}})
+        assert "network_rx_bytes" not in result
+        assert result["disk_read_bytes"] == 4096 and result["disk_write_bytes"] == 8192
+    result = _sample_container_resource(_ctx(), deps, {"HostConfig": {"NetworkMode": "bridge"}})
+    assert result["network_rx_bytes"] == 120 and result["network_tx_bytes"] == 99
+
+
+def test_memory_total_only_when_container_has_an_explicit_limit():
+    stats = _stats(2_000_000_000, 1_000_000_000, 20_000_000_000, 10_000_000_000, usage=1000, limit=8000)
+    deps = _deps(lambda n, c: stats, [])
+    for inspect in ({}, {"HostConfig": {"Memory": 0}}, {"HostConfig": {"Memory": None}}):
+        result = _sample_container_resource(_ctx(), deps, inspect)
+        assert result["memory_used_bytes"] == 800
+        assert result["memory_limit_bytes"] is None
+    result = _sample_container_resource(_ctx(), deps, {"HostConfig": {"Memory": 4000}})
+    assert result["memory_used_bytes"] == 800 and result["memory_limit_bytes"] == 4000
+    # An effective cgroup cap can be smaller than the configured limit.
+    stats["memory_stats"]["limit"] = 3000
+    result = _sample_container_resource(_ctx(), deps, {"HostConfig": {"Memory": 4000}})
+    assert result["memory_limit_bytes"] == 3000

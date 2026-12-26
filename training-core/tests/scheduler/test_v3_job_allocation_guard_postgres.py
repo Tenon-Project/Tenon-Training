@@ -24,8 +24,14 @@ pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
 def _plugin_model_grants():
     from backend.scheduler.model_definitions import SCHEDULER_DATABASE_MODELS
 
+    from training_core_manifest_utils import effective_manifest
+    # The current scheduler release/complete path checks durable Core dispatch
+    # and cancellation facts. Use precisely its real declared repository.
+    core = normalize_api_v2_data_contract(effective_manifest()).plugin_models
+    ledger = tuple(grant for grant in core if grant.name in {"JobOutboxEvent", "TrainingJob"})
+    assert len(ledger) == 2
     raw = {"api_version": 2, "database_models": SCHEDULER_DATABASE_MODELS}
-    return normalize_api_v2_data_contract(raw).plugin_models
+    return (*normalize_api_v2_data_contract(raw).plugin_models, *ledger)
 
 
 class _ThreadGateway:

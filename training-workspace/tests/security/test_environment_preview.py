@@ -159,6 +159,15 @@ class Host:
         return self.summary(request["workspace_id"])
 
 
+def _run_sweep(module, plugin):
+    tasks = []
+    plugin.host_enqueue_task = lambda queue, task_type, payload, **kwargs: tasks.append((task_type, payload))
+    result = module.reconcile_previews(plugin, {})
+    assert result == {"enqueued": len(tasks)}
+    for task_type, payload in tasks:
+        module.process_preview(plugin, payload, kind=task_type.rsplit("_", 1)[-1])
+
+
 def test_preview_worker_start_renew_expire_and_cleanup(setup, monkeypatch):
     from backend.services import environment_preview as module
     repo, attempt, _ = setup
@@ -166,7 +175,7 @@ def test_preview_worker_start_renew_expire_and_cleanup(setup, monkeypatch):
     plugin = SimpleNamespace(ctx=SimpleNamespace(data=repo.data))
     host = Host()
     monkeypatch.setattr(module, "workspace_runtime_host", lambda _: host)
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     row = repo.owned(1, created["id"])
     assert row.fields["state"] == "running"
     rid = row.fields["runtime_resource_id"]
@@ -177,10 +186,10 @@ def test_preview_worker_start_renew_expire_and_cleanup(setup, monkeypatch):
                                                 "event_type": "volume_usage"})["accepted"]
     with pytest.raises(module.WorkspaceForbidden):
         module.preview_runtime_event(plugin, {"workspace_id": rid, "lease_id": uid(), "event_type": "volume_usage"})
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert [kind for kind, _ in host.calls] == ["prepare", "start", "renew"]
     repo.update(row, {"expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)})
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(1, created["id"])["state"] == "deleted"
     assert [kind for kind, _ in host.calls][-2:] == ["cancel", "delete"]
     assert host.calls[-1][1]["volume_ref"] == f"workspace-volume://{rid}"
@@ -197,9 +206,9 @@ def test_preview_uncertain_start_reclaims_before_delete(setup, monkeypatch):
         host.calls.append(("start", request))
         raise RuntimeError("uncertain external side effect")
     host.start_runtime = failed
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(1, created["id"])["state"] == "deleting"
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(1, created["id"])["state"] == "deleted"
     assert [kind for kind, _ in host.calls] == ["prepare", "start", "cancel", "delete"]
 
@@ -211,10 +220,10 @@ def test_preview_wrong_placement_never_dispatches(setup, monkeypatch):
     host = Host()
     host.resolve_runtime_placement = lambda rid: {"workspace_id": rid, "pool_id": host.pool, "architecture": "x86_64"}
     monkeypatch.setattr(module, "workspace_runtime_host", lambda _: host)
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(1, created["id"])["state"] == "deleting"
     assert [kind for kind, _ in host.calls] == ["prepare"]
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert [kind for kind, _ in host.calls] == ["prepare", "cancel", "delete"]
 
 
@@ -283,12 +292,12 @@ def test_preview_real_plugin_data_transactions_and_worker(setup_real_preview, mo
     assert json.loads(api.previews(request).content)["data"]["id"] == result["id"]
     assert models["WorkspaceEnvPreview"].objects.count() == 1
     assert models["Workspace"].objects.count() == 0
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(7, result["id"])["state"] == "running"
     request.method = "DELETE"
     request.data = {}
     assert api.preview(request, result["id"]).status_code == 202
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(7, result["id"])["state"] == "deleted"
     assert models["WorkspaceEnvPreview"].objects.count() == 1
     assert models["Workspace"].objects.count() == 0
@@ -339,9 +348,102 @@ def test_preview_refuses_unenforceable_disk_quota(setup, monkeypatch):
         "workspace_id": rid, "pool_id": host.pool, "architecture": "arm64", "disk_hard_quota": False,
     }
     monkeypatch.setattr(module, "workspace_runtime_host", lambda _: host)
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert [kind for kind, _ in host.calls] == ["prepare"]
     assert "容量" in repo.view(1, created["id"])["error"]
-    module.reconcile_previews(plugin, {})
+    _run_sweep(module, plugin)
     assert repo.view(1, created["id"])["state"] == "deleted"
     assert [kind for kind, _ in host.calls] == ["prepare", "cancel", "delete"]
+
+
+def test_preview_dispatch_is_rpc_free_and_splits_renewals_and_operations(setup, monkeypatch):
+    from backend.services import environment_preview as module
+    repo, attempt, _ = setup
+    now = datetime.now(timezone.utc)
+    first = repo.create(1, attempt, uid(), now=now)
+    second = repo.create(2, attempt, uid(), now=now)
+    third = repo.create(3, attempt, uid(), now=now)
+    repo.update(repo.owned(2, second["id"]), {"state": "running"})
+    repo.update(repo.owned(3, third["id"]), {"state": "running", "expires_at": now - timedelta(seconds=1)})
+    calls = []
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=repo.data),
+        host_enqueue_task=lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(module, "workspace_runtime_host", lambda _: pytest.fail("dispatcher or stale worker called host"))
+    assert module.reconcile_previews(plugin, {}) == {"enqueued": 3}
+    result = {args[2]["preview_id"]: (args[0], args[1], kwargs["coalesce_key"]) for args, kwargs in calls}
+    assert result[first["id"]] == ("workspace-preview-operations", "training_workspace.environment_preview_operation", "preview:" + first["id"])
+    assert result[second["id"]] == ("workspace-preview-renewals", "training_workspace.environment_preview_renewal", "preview:" + second["id"])
+    assert result[third["id"]][0] == "workspace-preview-operations"
+    assert module.process_preview(plugin, {"preview_id": first["id"]}, kind="renewal") == {"processed": 0}
+    assert module.process_preview(plugin, {"preview_id": second["id"]}, kind="operation") == {"processed": 0}
+    assert module.process_preview(plugin, {"preview_id": third["id"]}, kind="renewal") == {"processed": 0}
+    assert module.process_preview(plugin, {"preview_id": uid()}, kind="operation") == {"processed": 0}
+    with pytest.raises(ValueError):
+        module.process_preview(plugin, {"preview_id": first["id"], "force": True}, kind="operation")
+
+
+def test_preview_dispatch_pages_all_active_rows(setup, monkeypatch):
+    from backend.services import environment_preview as module
+    repo, attempt, _ = setup
+    now = datetime.now(timezone.utc)
+    ids = {repo.create(owner, attempt, uid(), now=now)["id"] for owner in range(1, 106)}
+    calls = []
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=repo.data),
+        host_enqueue_task=lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(module, "workspace_runtime_host", lambda _: pytest.fail("dispatcher called host"))
+    assert module.reconcile_previews(plugin, {}) == {"enqueued": len(ids)}
+    assert {args[2]["preview_id"] for args, _ in calls} == ids
+
+
+def test_preview_renewal_runs_while_independent_start_is_blocked(setup, monkeypatch):
+    import threading
+    from backend.services import environment_preview as module
+    repo, attempt, _ = setup
+    now = datetime.now(timezone.utc)
+    first = repo.create(1, attempt, uid(), now=now)
+    second = repo.create(2, attempt, uid(), now=now)
+    repo.update(repo.owned(2, second["id"]), {"state": "running"})
+    dispatched = []
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=repo.data),
+        host_enqueue_task=lambda *args, **kwargs: dispatched.append(args))
+    start_entered, unblock_start, renewed = threading.Event(), threading.Event(), threading.Event()
+    monkeypatch.setattr(module, "workspace_runtime_host", lambda _: object())
+
+    def slow_start(repo, host, row):
+        start_entered.set()
+        assert unblock_start.wait(3)
+        return row
+
+    def renew(repo, host, row, now):
+        assert not unblock_start.is_set()
+        renewed.set()
+        return row
+
+    monkeypatch.setattr(module, "_start", slow_start)
+    monkeypatch.setattr(module, "_renew", renew)
+    module.reconcile_previews(plugin, {})
+    tasks = {args[0]: args[2] for args in dispatched}
+    result = []
+    t = threading.Thread(target=lambda: result.append(module.process_preview(
+        plugin, tasks["workspace-preview-operations"], kind="operation")), daemon=True)
+    t.start()
+    try:
+        assert start_entered.wait(1)
+        assert module.process_preview(plugin, tasks["workspace-preview-renewals"], kind="renewal") == {"processed": 1}
+        assert renewed.is_set() and t.is_alive()
+    finally:
+        unblock_start.set()
+        t.join(3)
+    assert not t.is_alive() and result == [{"processed": 1}]
+
+
+def test_preview_corrupt_expiry_is_never_renewed(setup, monkeypatch):
+    from backend.services import environment_preview as module
+    repo, attempt, models = setup
+    created = repo.create(1, attempt, uid(), now=datetime.now(timezone.utc))
+    row = repo.owned(1, created["id"])
+    # 模拟持久化旧记录异常，不接受损坏的有效期作为续租依据。
+    repo.update(row, {"state": "running"})
+    raw = models["WorkspaceEnvPreview"].rows[0]
+    raw["expires_at"] = "invalid-date"
+    assert module._preview_work_kind(repo.owned(1, created["id"]), datetime.now(timezone.utc)) == "operation"

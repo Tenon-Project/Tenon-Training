@@ -495,6 +495,8 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace(indices) -> N
         "env": [
             {"key": "HOME", "value": "/home/untrusted"},
             {"key": "TMPDIR", "value": "/tmp/shared"},
+            {"key": "TMP", "value": "/tmp/shared-secondary"},
+            {"key": "TEMP", "value": "/tmp/shared-tertiary"},
             {"key": "SM_ASSIGNED_GPU_INDICES", "value": "9"},
             {"key": "CUDA_DEVICE_ORDER", "value": "FASTEST_FIRST"},
         ],
@@ -523,7 +525,8 @@ def test_launch_forces_private_home_and_tmp_inside_owned_workspace(indices) -> N
     else:
         assert "SM_ASSIGNED_GPU_INDICES" not in launches[0]["env"]
     assert launches[0]["env"]["HOME"] == "/owned/workload/job-1/workspace"
-    assert launches[0]["env"]["TMPDIR"] == "/owned/workload/job-1/workspace"
+    assert {key: launches[0]["env"][key] for key in ("TMPDIR", "TMP", "TEMP")} == {"TMPDIR": "/tmp", "TMP": "/tmp", "TEMP": "/tmp"}
+    assert {"TMPDIR", "TMP", "TEMP"} <= allowed
     # 与 docker runner 同一契约：入口脚本用 SM_WORKSPACE_ROOT 定位可写工作区。
     # 缺失时按契约编写的训练脚本会退回容器内不存在的绝对路径而失败。
     assert launches[0]["env"]["SM_WORKSPACE_ROOT"] == "/owned/workload/job-1/workspace"
@@ -657,6 +660,9 @@ def test_environment_rebuild_reuses_existing_temporary_directory() -> None:
             self._temporary_present = temporary_present
 
         def exists(self, scope, resource_id, relative_path=""):
+            # The temporary environment is a cache, never a workload receipt.
+            if scope != "cache":
+                return False
             return (self._temporary_present and relative_path != "runtime.json") or relative_path == "bin/python"
 
         def lease_cache(self, job_id, cache_id, **kwargs):
@@ -1397,6 +1403,24 @@ def test_probe_returns_terminal_state_synchronously() -> None:
     }
 
 
+def test_probe_returns_attributed_resource_fields_synchronously():
+    module = _load_handler_module()
+    resource = {"resource_scope": "cgroup", "cpu_usage_pct": 80.0, "memory_used_bytes": 123456,
+                "memory_limit_bytes": 67108864, "disk_read_bytes": 4096, "disk_write_bytes": 8192,
+                "network_rx_bytes": None, "network_tx_bytes": 123}
+    class Runtime(_ManagedCacheRuntimeStub):
+        async def probe_process(self, workload_id, pid):
+            return {"status": "running", "exit_code": None, **resource}
+    plugin = object.__new__(module.TrainingRunnerVenvNodePlugin)
+    plugin.set_runtime(Runtime())
+    async def ignore_state(*args, **kwargs):
+        # Simulate asynchronous event delivery unavailable.
+        pass
+    plugin._send_state = ignore_state
+    result = asyncio.run(plugin.handle_probe({"request_id": "request-1", "job_id": "job-1", "pid": 179}))
+    assert {key: result[key] for key in resource} == resource
+
+
 def test_e146_handle_launch_parse_failure_returns_concrete_validation_message() -> None:
     """E146: entrypoint 含反斜杠被 _relative_path 拒绝时，返回体必须带具体错误原因。"""
     module = _load_handler_module()
@@ -1515,3 +1539,102 @@ def test_unbuffered_python_default_survives_restricted_env(explicit):
             finally:
                 child.terminate()
                 child.wait(timeout=5)
+
+
+def tar_bytes(files, malicious=None):
+    out=io.BytesIO()
+    with tarfile.open(fileobj=out,mode="w",format=tarfile.PAX_FORMAT) as archive:
+        for name,data in files.items():
+            item=tarfile.TarInfo(name); item.size=len(data); item.mode=0o640
+            archive.addfile(item,io.BytesIO(data))
+        if malicious:
+            item=tarfile.TarInfo("../escaped" if malicious=="traversal" else "link")
+            if malicious=="traversal":
+                item.size=1;archive.addfile(item,io.BytesIO(b"x"))
+            else:
+                item.type=tarfile.SYMTYPE if malicious=="symlink" else tarfile.LNKTYPE
+                item.linkname="data.yaml";archive.addfile(item)
+    return out.getvalue()
+
+@pytest.mark.parametrize("mode",["good","sha","short","oversize","traversal","symlink","hardlink","untrusted","existing"])
+def test_actual_dataset_tar(tmp_path,mode):
+    from aiohttp import web
+    from node_agent.plugins.runtime_port import NodePluginRuntimePort
+    module = _load_handler_module()
+    async def scenario():
+        files={f"images/train/{i:04}.jpg": f"file-{i}".encode() for i in range(760)}
+        files["data.yaml"]=b"train: images/train\n"
+        pairs=list(files.items())
+        bodies=[tar_bytes(dict(pairs[:400])),tar_bytes(dict(pairs[400:]),mode if mode in ("traversal","symlink","hardlink") else None)]
+        requests=[]
+        async def serve(request):
+            i=int(request.match_info["index"]);requests.append(i)
+            return web.Response(body=bodies[i])
+        app=web.Application();app.router.add_get("/{index}",serve)
+        runner=web.AppRunner(app);await runner.setup();site=web.TCPSite(runner,"127.0.0.1",0);await site.start()
+        rt=NodePluginRuntimePort(plugin_id="training-runner-venv",websocket=object(),
+            config_getter=lambda:{"safe":{"trusted_download_hosts":"127.0.0.1","allow_insecure_trusted_download_http":True},
+                "plugin_runtime":{"cache_profiles":{"training-runner-venv":{"path":str(tmp_path.resolve()/"cache")}}}},
+            permissions=("runtime.workspace","runtime.artifact.download"),
+            capabilities=("workspace","artifact.download","archive.extract","cache.managed"),root=tmp_path/"runtime")
+        plugin=object.__new__(module.TrainingRunnerVenvNodePlugin);plugin.set_runtime(rt)
+        job="job-tar";v="version-1";base=f"workspace/datasets/{v}"
+        same=f"workspace/datasets/other-version"
+        rt.ensure_directory("workload",job,same);rt.write_text("workload",job,same+"/keep","keep")
+        if mode=="existing":
+            rt.ensure_directory("workload",job,base);rt.write_text("workload",job,base+"/existing","existing")
+        volumes=[{"volume_index":i,"object_key_hint":f"volume-{i:05d}.tar","size_bytes":len(body),
+            "sha256":hashlib.sha256(body).hexdigest(),"presigned_url":f"http://127.0.0.1:{runner.addresses[0][1]}/{i}"} for i,body in enumerate(bodies)]
+        if mode=="sha":volumes[1]["sha256"]="0"*64
+        if mode=="short":volumes[1]["size_bytes"]+=1
+        if mode=="oversize":volumes[1]["size_bytes"]-=1
+        if mode=="untrusted":volumes[1]["presigned_url"]="http://untrusted.invalid/1"
+        ref={"version_id":v,"content_hash":"a"*64,"archive_format":"tar","files":[],"volumes":volumes}
+        try:
+            parsed=module._parse_dataset_refs([ref])
+            if mode=="good":
+                await plugin._prepare_datasets(job,parsed)
+                actual=Path(rt.resolve_path("workload",job,base))
+                assert {str(f.relative_to(actual)):f.read_bytes() for f in actual.rglob("*") if f.is_file()}==files
+                assert requests==[0,1]
+                assert not rt.exists("workload",job,f"dataset-archives/{v}/staging")
+                await plugin._prepare_datasets(job,parsed)
+                assert requests==[0,1]
+                bad={**ref,"content_hash":"b"*64}
+                with pytest.raises(ValueError,match="already exists"):
+                    await plugin._prepare_datasets(job,module._parse_dataset_refs([bad]))
+            else:
+                with pytest.raises(Exception):
+                    await plugin._prepare_datasets(job,parsed)
+                assert not rt.exists("workload",job,f"dataset-archives/{v}/staging")
+                if mode=="existing":
+                    assert rt.read_text("workload",job,base+"/existing")=="existing"
+                else:
+                    assert not rt.exists("workload",job,base)
+                    assert not rt.exists("workload",job,f"dataset-archives/{v}")
+                assert not rt.exists("workload",job,"escaped")
+            assert rt.read_text("workload",job,same+"/keep")=="keep"
+        finally:
+            await rt.close();await runner.cleanup()
+    asyncio.run(scenario())
+
+@pytest.mark.parametrize("mutate",[
+    lambda r:r["volumes"][1].update(volume_index=0),
+    lambda r:r["volumes"][1].update(volume_index=True),
+    lambda r:r["volumes"][1].update(object_key_hint="../volume-00001.tar"),
+    lambda r:r["volumes"][1].update(sha256="bad"),
+    lambda r:r["volumes"][1].update(size_bytes=0),
+    lambda r:r["volumes"][1].update(size_bytes=2**32+1),
+    lambda r:r["volumes"][1].update(presigned_url="file:///tmp/test"),
+    lambda r:r["volumes"][1].update(unknown=True),
+    lambda r:r.update(archive_format="zip"),
+    lambda r:r.update(files=[{}]),
+    lambda r:r.update(volumes=[]),
+    lambda r:r.update(content_hash="bad"),
+])
+def test_invalid_descriptor(mutate):
+    module = _load_handler_module()
+    r={"version_id":"v","content_hash":"a"*64,"archive_format":"tar","files":[],"volumes":[
+       {"volume_index":i,"object_key_hint":f"volume-{i:05d}.tar","size_bytes":10240,"sha256":"b"*64,"presigned_url":"http://127.0.0.1/object"} for i in range(2)]}
+    mutate(r)
+    with pytest.raises(ValueError):module._parse_dataset_refs([r])

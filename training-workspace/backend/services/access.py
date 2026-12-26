@@ -86,6 +86,26 @@ def _operation_record(value: Mapping[str, object]) -> dict[str, object]:
                 result[key] = item
         elif isinstance(item, (str, uuid.UUID)) and 0 < len(str(item)) <= 64:
             result[key] = str(item)
+    retry = result_source.get("automatic_stop_retry")
+    if (
+        value.get("kind") == "stop" and value.get("state") == "failed"
+        and value.get("error_code") == "runtime_stop_save_blocked"
+        and isinstance(retry, Mapping)
+        and set(retry) == {"reason", "retry_at", "retry_seconds"}
+        and retry.get("reason") == "idle_timeout"
+        and type(retry.get("retry_seconds")) is int and retry["retry_seconds"] == 300
+        and type(retry.get("retry_at")) is str and 0 < len(retry["retry_at"]) <= 64
+    ):
+        try:
+            retry_at = datetime.fromisoformat(retry["retry_at"])
+            if retry_at.utcoffset() is not None:
+                result["automatic_stop_retry"] = {
+                    "reason": "idle_timeout",
+                    "retry_at": retry_at.astimezone(timezone.utc).isoformat(),
+                    "retry_seconds": 300,
+                }
+        except (OverflowError, TypeError, ValueError):
+            pass
     return {
         "id": str(value.get("id")),
         "workspace_id": str(value.get("workspace_id")),
@@ -395,6 +415,87 @@ class WorkspaceAccessService:
             "templates": templates,
             "runtime_pools": runtime_pools,
             "items": items,
+        }
+
+    def require_admin_access(
+        self,
+        actor: ActorContext,
+        *,
+        projects: tuple[Mapping[str, object], ...],
+    ) -> None:
+        if actor.is_anonymous:
+            raise WorkspaceForbidden("workspace administration required")
+        if actor.is_superuser:
+            return
+        if not projects:
+            raise WorkspaceForbidden("workspace administration required")
+        first = projects[0]
+        if not isinstance(first, Mapping):
+            raise WorkspaceProtocolError("admin workspace project is invalid")
+        project_id = _uuid(first.get("id"), "project.id")
+        _, role = self._role(actor, project_id)
+        if role not in _ADMIN_ROLES:
+            raise WorkspaceForbidden("workspace administration required")
+
+    def list_admin_workspace_telemetry(
+        self,
+        actor: ActorContext,
+        *,
+        projects: tuple[Mapping[str, object], ...],
+    ) -> dict[str, object]:
+        """返回管理员卡片视图所需的各工作区真实资源遥测快照（存储 + 流量 + 预留配额）。"""
+        catalog = self.list_admin_workspaces(actor, projects=projects)
+        sampled_at = self._now().astimezone(timezone.utc).isoformat()
+        workspace_ids = tuple(str(workspace["id"]) for workspace in catalog["items"])
+        try:
+            reservation_limits = self._repo().reservation_limits_by_workspace(workspace_ids)
+        except (PluginError, TypeError, ValueError):
+            reservation_limits = {}
+        telemetry_items: list[dict[str, object]] = []
+        for workspace in catalog["items"]:
+            workspace_id = str(workspace["id"])
+            project_id = str(workspace["project_id"])
+            try:
+                traffic = self._repo().traffic_summary(
+                    workspace_id=workspace_id,
+                    project_id=project_id,
+                )
+            except (PluginError, TypeError, ValueError):
+                traffic = {}
+            storage_used = int(workspace.get("storage_logical_bytes") or 0)
+            storage_quota = int(workspace.get("disk_quota_bytes") or 0)
+            storage_percent = (
+                round(min(100.0, (storage_used / storage_quota) * 100.0), 1)
+                if storage_quota > 0
+                else None
+            )
+            cpu_limit, memory_limit = reservation_limits.get(workspace_id, (None, None))
+            telemetry_items.append(
+                {
+                    "workspace_id": workspace_id,
+                    "state": str(workspace.get("state") or "unknown"),
+                    "cpu_percent": None,
+                    "cpu_limit_millicores": cpu_limit,
+                    "memory_used_bytes": None,
+                    "memory_limit_bytes": memory_limit,
+                    "memory_percent": None,
+                    "storage_used_bytes": storage_used,
+                    "storage_quota_bytes": storage_quota,
+                    "storage_percent": storage_percent,
+                    "storage_status": str(workspace.get("storage_status") or "unknown"),
+                    "network_ingress_bytes": int(traffic["ingress_bytes"]) if traffic.get("ingress_bytes") is not None else None,
+                    "network_egress_bytes": int(traffic["egress_bytes"]) if traffic.get("egress_bytes") is not None else None,
+                    "network_peak_connections": int(traffic["peak_connections"]) if traffic.get("peak_connections") is not None else None,
+                    "gpu_percent": None,
+                    "gpu_memory_used_bytes": None,
+                    "gpu_memory_total_bytes": None,
+                    "gpu_count": None,
+                    "sampled_at": sampled_at,
+                }
+            )
+        return {
+            "sampled_at": sampled_at,
+            "items": telemetry_items,
         }
 
     def project_web_entry(
@@ -858,8 +959,27 @@ class WorkspaceAccessService:
                 return {"workspace": None}
             self._check_private_repository(workspace, _project_id, repository_id)
             failure = self._private_editor_current_failure(workspace, _project_id, actor.user_id)
+            recovery_restart = {}
+            image_progress = {}
+            if workspace.get("state") == "starting":
+                try:
+                    progress = self._repo().current_image_preparation(workspace_id=str(workspace['id']),
+                        project_id=_project_id, owner_user_id=actor.user_id, expected_version=workspace['version'])
+                    if progress is not None:
+                        image_progress = {"image_preparation": progress}
+                except (PluginError, TypeError, ValueError) as error:
+                    raise WorkspaceProtocolError("workspace image preparation progress invalid") from error
+            if workspace.get("state") == "stopped":
+                try:
+                    if self._repo().current_recovery_restart_required(
+                        workspace_id=str(workspace["id"]), project_id=_project_id,
+                        owner_user_id=actor.user_id, expected_version=workspace["version"],
+                    ):
+                        recovery_restart = {"recovery_restart_required": True}
+                except (PluginError, TypeError, ValueError) as error:
+                    raise WorkspaceProtocolError("workspace recovery completion is invalid") from error
             if workspace.get('state') != 'failed' or failure or attempt == 2:
-                return {"workspace": self._private_editor_view(self._storage_view(workspace, now=self._now())), **failure}
+                return {"workspace": self._private_editor_view(self._storage_view(workspace, now=self._now())), **failure, **recovery_restart, **image_progress}
             # A late telemetry update or a concurrent explicit retry can change the original snapshot.
             _, refreshed = self._private_editor_workspace(actor, project_id=_project_id, repository_id=repository_id)
             if refreshed is None or (refreshed.get('id'), refreshed.get('version')) != (workspace.get('id'), workspace.get('version')):

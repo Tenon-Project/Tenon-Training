@@ -17,6 +17,7 @@ from ._auth import caller_required
 from .log_ingest_v3 import (
     DEFAULT_LOG_HISTORY_BYTES,
     MAX_LOG_CHUNK_READ_BYTES,
+    MAX_LOG_EXPORT_BYTES,
     MAX_LOG_HISTORY_BYTES,
     MAX_LOG_HISTORY_CHUNKS,
 )
@@ -108,6 +109,21 @@ def read_job_log_history(
     )
 
 
+def export_job_logs_stream(
+    actor: ActorContext,
+    job_id: str,
+    *,
+    stream: str = "all",
+    max_bytes: int = MAX_LOG_EXPORT_BYTES,
+):
+    return log_ingest_service_v3(_plugin()).export_stream(
+        actor,
+        str(job_id),
+        stream=stream,
+        max_bytes=max_bytes,
+    )
+
+
 def on_runner_log_chunk(event_or_payload: object) -> dict[str, object]:
     try:
         return ingest_runner_log_chunk(event_or_payload)
@@ -119,9 +135,11 @@ def on_runner_log_chunk(event_or_payload: object) -> dict[str, object]:
 __all__ = (
     "DEFAULT_LOG_HISTORY_BYTES",
     "MAX_LOG_CHUNK_READ_BYTES",
+    "MAX_LOG_EXPORT_BYTES",
     "MAX_LOG_HISTORY_BYTES",
     "MAX_LOG_HISTORY_CHUNKS",
     "api_store_runner_log_chunk",
+    "export_job_logs_stream",
     "ingest_runner_log_chunk",
     "issue_job_log_stream_ticket",
     "on_runner_log_chunk",

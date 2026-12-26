@@ -133,10 +133,10 @@
             variant="outlined"
             divided
             class="training-view-toggle d-none d-md-inline-flex"
-            :aria-label="t('training_core.common.viewMode', '切换视图')"
+            :aria-label="t('training_core.common.viewMode.label', '切换视图')"
           >
-            <v-btn value="cards" size="small" icon="mdi-view-grid-outline" :title="t('training_core.common.cardView', '卡片视图')" :aria-label="t('training_core.common.cardView', '卡片视图')" />
-            <v-btn value="table" size="small" icon="mdi-format-list-bulleted" :title="t('training_core.common.listView', '列表视图（批量操作）')" :aria-label="t('training_core.common.listView', '列表视图（批量操作）')" />
+            <v-btn value="cards" size="small" icon="mdi-view-grid-outline" :title="t('training_core.common.viewMode.cards', '卡片视图')" :aria-label="t('training_core.common.viewMode.cards', '卡片视图')" />
+            <v-btn value="table" size="small" icon="mdi-format-list-bulleted" :title="t('training_core.common.viewMode.table', '列表视图（批量操作）')" :aria-label="t('training_core.common.viewMode.table', '列表视图（批量操作）')" />
           </v-btn-toggle>
           <template v-if="props.embedded">
             <v-btn
@@ -246,7 +246,7 @@
         <v-card variant="outlined" class="training-envpresets__list-card sm-list-table--page-frame">
           <v-progress-linear v-if="loading" indeterminate height="2" color="primary" />
           <div v-if="canDelete && selectedIds.length > 0" class="training-batch-bar">
-            <span class="training-batch-bar__count">{{ t('training_core.common.selectedCount', '已选 {count} 项', { count: selectedIds.length }) }}</span>
+            <span class="training-batch-bar__count">{{ t('training_core.common.batch.selected', '已选 {count} 项', { count: selectedIds.length }) }}</span>
             <div class="training-batch-bar__actions">
               <v-btn
                 size="small"
@@ -258,10 +258,10 @@
                 :disabled="loading || Boolean(deletingPresetId)"
                 @click="onBatchDeletePresets"
               >
-                {{ t('training_core.common.batchDelete', '批量删除') }}
+                {{ t('training_core.common.batch.delete', '批量删除') }}
               </v-btn>
               <v-btn size="small" variant="text" rounded="lg" :disabled="batchDeleting" @click="selectedIds = []">
-                {{ t('training_core.common.clearSelection', '取消选择') }}
+                {{ t('training_core.common.batch.clear', '取消选择') }}
               </v-btn>
             </div>
           </div>
@@ -274,7 +274,7 @@
                       :model-value="allSelected"
                       :indeterminate="someSelected"
                       density="compact"
-                      :aria-label="t('training_core.common.selectAll', '全选')"
+                      :aria-label="t('training_core.common.batch.selectAll', '全选')"
                       @update:model-value="toggleSelectAll"
                     />
                   </th>
@@ -554,6 +554,8 @@ import TrainingLoadState from './components/TrainingLoadState.vue'
 import { useEnvPresetDelete } from './composables/useEnvPresetDelete.ts'
 import { useEnvPresetCatalog } from './composables/useEnvPresetCatalog.ts'
 import { useTrainingViewMode } from './composables/useTrainingViewMode.ts'
+import { useDeleteApproval } from './composables/useDeleteApproval.ts'
+import { sameUuid } from './utils/uuid.ts'
 import { queryPage, useEnvPresetNavigation } from './composables/useEnvPresetNavigation.ts'
 import { trainingEndpoints } from './composables/trainingEndpoints.ts'
 import type { EnvPresetListItem, EnvPresetRuntimeStatus } from './types/envPresetList.ts'
@@ -617,6 +619,9 @@ const detailOpen = ref(false)
 const viewMode = useTrainingViewMode('env-presets', 'cards')
 const selectedIds = ref<string[]>([])
 const batchDeleting = ref(false)
+const batchApproval = useDeleteApproval()
+let batchDestroyed = false
+let batchGeneration = 0
 
 const versionsRefreshKey = ref(0)
 const detailSheetBreakpoint = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -651,7 +656,7 @@ const canDelete = computed(() => hasPermission('plugin.training-core.project.adm
 const { deletingPresetId, onDeletePreset } = useEnvPresetDelete({ projectId, presets, canDelete, loading, readGeneration, reload: loadAfterDelete })
 const allSelected = computed(() => presets.value.length > 0 && presets.value.every(item => selectedIds.value.includes(item.id)))
 const someSelected = computed(() => selectedIds.value.length > 0 && !allSelected.value)
-watch([presets, viewMode], () => { selectedIds.value = [] })
+watch([presets, viewMode, canDelete, () => props.active], () => { batchGeneration++; selectedIds.value = [] }, { flush: 'sync' })
 
 function toggleSelectAll(checked: boolean): void {
   selectedIds.value = checked ? presets.value.map(item => item.id) : []
@@ -666,32 +671,55 @@ function toggleSelectOne(id: string): void {
 }
 
 async function onBatchDeletePresets(): Promise<void> {
-  if (!canDelete.value || loading.value || batchDeleting.value || !selectedIds.value.length) return
-  const ids = [...selectedIds.value]
-  if (!await confirm(
-    t('training_core.common.confirmAction', '确认操作'),
-    t('training_core.envPresetList.confirm.batchDelete', '确定批量删除选中的 {count} 个环境预设？需要审批时将逐条提交。', { count: ids.length }),
-  )) return
+  const pid = projectId.value
+  if (batchDestroyed || !props.active || !pid || !canDelete.value || loading.value || batchDeleting.value || deletingPresetId.value || !selectedIds.value.length) return
+  const ids = [...new Set(selectedIds.value)]
+  const targets = ids.map(id => presets.value.find(item => item.id === id && sameUuid(item.project_id, pid)))
+  if (targets.some(item => !item)) return
+  const generation = readGeneration()
+  const intent = ++batchGeneration
+  const current = () => intent === batchGeneration && !batchDestroyed && props.active && canDelete.value && !loading.value
+    && sameUuid(projectId.value, pid) && generation === readGeneration()
+  const selected = (id: string) => selectedIds.value.includes(id)
+    && presets.value.some(item => item.id === id && sameUuid(item.project_id, pid))
   batchDeleting.value = true
   let deletedCount = 0
   let pendingCount = 0
   let failedCount = 0
   try {
+    if (!await confirm(
+      t('training_core.common.confirmAction', '确认操作'),
+      t('training_core.envPresetList.confirm.batchDelete', '确定批量删除选中的 {count} 个环境预设？需要审批时将逐条提交。', { count: ids.length }),
+    ) || !current() || !ids.every(selected)) return
     for (const id of ids) {
+      if (!current() || !selected(id)) break
       try {
-        const resp = await apiCall<{ deleted?: boolean; state?: string }>(client => client.post(trainingEndpoints.envPresets.delete(id)), { silent: true })
-        if (resp?.deleted) deletedCount += 1
-        else if (resp?.state === 'pending_approval') pendingCount += 1
-        else failedCount += 1
+        const resp = await apiCall<{ deleted?: boolean; state?: string; approval_id?: string; preset_id?: string }>(
+          client => client.post(trainingEndpoints.envPresets.delete(id), batchApproval.payload(id)), { silent: true })
+        if (!current()) break
+        if (resp?.deleted === true && resp.state === 'deleted' && sameUuid(String(resp.preset_id || ''), id)) {
+          deletedCount++
+          continue
+        }
+        if (resp?.state === 'pending_approval' && resp.approval_id) {
+          pendingCount++
+          await batchApproval.completed(id, resp, current)
+          // A pending approval is not a deletion receipt. Leave remaining targets untouched.
+          break
+        }
+        failedCount++
+        break
       } catch {
-        failedCount += 1
+        if (current()) failedCount++
+        break
       }
     }
-    if (deletedCount > 0) showSuccess(t('training_core.envPresetList.messages.batchDeleted', '已删除 {count} 个环境预设', { count: deletedCount }))
-    if (pendingCount > 0) showInfo(t('training_core.envPresetList.messages.batchPending', '{count} 个环境预设删除申请已提交审批', { count: pendingCount }))
-    if (failedCount > 0) showError(t('training_core.envPresetList.messages.batchDeleteFailed', '{count} 个环境预设删除失败', { count: failedCount }))
+    if (!current()) return
+    if (deletedCount) showSuccess(t('training_core.envPresetList.messages.batchDeleted', '已删除 {count} 个环境预设', { count: deletedCount }))
+    if (pendingCount) showInfo(t('training_core.envPresetList.messages.batchPending', '{count} 个环境预设删除申请已提交，等待结果确认。', { count: pendingCount }))
+    if (failedCount) showError(t('training_core.envPresetList.messages.batchDeleteFailed', '{count} 个环境预设删除失败', { count: failedCount }))
     selectedIds.value = []
-    await load()
+    if (deletedCount || pendingCount || failedCount) await load()
   } finally {
     batchDeleting.value = false
   }
@@ -958,6 +986,7 @@ onMounted(() => {
 
 })
 onBeforeUnmount(() => {
+  batchDestroyed = true
   detailSheetBreakpoint?.removeEventListener('change', onDetailSheetBreakpointChange)
   mobileBreakpoint?.removeEventListener('change', onMobileBreakpointChange)
 })
@@ -974,6 +1003,7 @@ watch(projectId, (nextProjectId, previousProjectId) => {
   statusFilter.value = 'all'
   void load()
 })
+defineExpose({ refresh: () => load() })
 </script>
 
 <style scoped>

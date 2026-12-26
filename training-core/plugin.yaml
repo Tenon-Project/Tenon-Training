@@ -138,6 +138,12 @@ guard:
     base_risk: high
     scope_kind: system
     grant_match_fields: [operation, resource_id]
+  - id: artifact_discard_unpublished
+    label: { zh-CN: 放弃未上传训练产物, en: Discard unpublished training artifacts }
+    payload_schema: contracts/guard/business_approval.schema.json
+    base_risk: critical
+    scope_kind: system
+    grant_match_fields: [operation, resource_id]
   - id: runner_cleanup_replay
     label: { zh-CN: 重放 Runner 清理, en: Replay runner cleanup }
     payload_schema: contracts/guard/business_approval.schema.json
@@ -1539,6 +1545,21 @@ permission_presets:
   - -plugin.training-core.artifact.delete
   - -plugin.training-core.job.delete
 cache_namespaces:
+- name: projects_list_sse_subscribers
+  operations:
+  - get
+  - set
+  - delete
+  key_fields:
+  - name: scope
+    type: str
+    max_length: 32
+  default_ttl_seconds: 600
+  max_ttl_seconds: 1800
+  max_value_bytes: 65536
+  loss_tolerance: acceptable
+  recovery: repopulate_on_sse_subscribe
+  sensitive: false
 - name: gang_secret
   operations:
   - get
@@ -2142,6 +2163,9 @@ security_matrix:
   - 查询失败降级不泄漏其他节点
   - 非成员访问拒绝
   - 内存总量缺失时不伪造百分比
+  - 不读取共享宿主CPU内存网络磁盘计数
+  - 仅已绑定设备及任务资源样本可见
+  - 缺失指标为无值而非零
 - id: training_job.resource_sample_ingest
   area: training_job
   surface: runner heartbeat resource samples to telemetry stream
@@ -2156,6 +2180,9 @@ security_matrix:
   - 重复心跳幂等分桶
   - 入队失败不阻断心跳
   - 写入只在Worker执行
+  - 工作负载cgroup归属和旧执行句柄拒绝
+  - 来源插件与runner类型绑定
+  - 容器共享网络命名空间不计量
 - id: plugin_runtime.gpu_process_port_boundary
   area: plugin_runtime
   surface: per-process GPU sampling control on nodes

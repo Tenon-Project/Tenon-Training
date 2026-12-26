@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import json
+import logging
 import os
 import signal
 import time
@@ -23,7 +24,7 @@ from .control import (
     create_gateway_server_ssl_context,
 )
 from .limits import GatewayLimitPolicy, PlaneLimitPolicy
-from .panel_events import PanelRuntimeEventClient
+from .panel_events import PanelRuntimeEventClient, PanelRuntimeEventRejected
 from .public_endpoint import WorkspacePublicEndpoint
 from .routes import GatewayRouteRegistry
 from .security import GatewayTicketVerifier
@@ -259,6 +260,37 @@ def default_limit_policy() -> GatewayLimitPolicy:
     )
 
 
+logger = logging.getLogger(__name__)
+
+
+async def _deliver_host_heartbeats(control, panel_events, *, clock=lambda: int(time.time())) -> None:
+    for session in control.authenticated_sessions:
+        try:
+            await panel_events.heartbeat({
+                "schema_version": 1,
+                "host_id": session.host_id,
+                "host_instance_id": session.host_instance_id,
+                "agent_version": session.agent_version,
+                "agent_digest": session.agent_digest,
+                "certificate_fingerprint_sha256": session.certificate_fingerprint_sha256,
+                "certificate_serial": session.certificate_serial,
+                "observed_at": int(clock()),
+                **({"capability": session.capability} if session.capability is not None else {}),
+            })
+        except PanelRuntimeEventRejected as error:
+            logger.warning("Runtime Host heartbeat rejected: host=%s code=%s", session.host_id, error.error_code)
+            if error.error_code == "capability_report_stale":
+                # The current challenge-bound proof was never accepted while
+                # fresh. A transient exact-session reconnect obtains a new
+                # proof; never rewrite timestamps or bypass Panel attestation.
+                try:
+                    await asyncio.wait_for(control.request_reauthentication(session), timeout=10)
+                except Exception as reconnect_error:
+                    logger.warning("Runtime Host proof refresh failed: host=%s type=%s", session.host_id, type(reconnect_error).__name__)
+        except Exception as error:
+            logger.warning("Runtime Host heartbeat failed: host=%s type=%s", session.host_id, type(error).__name__)
+
+
 async def run(config: GatewayConfig) -> None:
     config.database.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     static_trusted_hosts = load_trusted_hosts(config.trusted_hosts_file)
@@ -365,24 +397,7 @@ async def run(config: GatewayConfig) -> None:
     await site.start()
     async def host_heartbeat_loop() -> None:
         while True:
-            observed_at = int(time.time())
-            for session in control.authenticated_sessions:
-                try:
-                    await panel_events.heartbeat(
-                        {
-                            "schema_version": 1,
-                            "host_id": session.host_id,
-                            "host_instance_id": session.host_instance_id,
-                            "agent_version": session.agent_version,
-                            "agent_digest": session.agent_digest,
-                            "certificate_fingerprint_sha256": session.certificate_fingerprint_sha256,
-                            "certificate_serial": session.certificate_serial,
-                            "observed_at": observed_at,
-                            **({"capability": session.capability} if session.capability is not None else {}),
-                        }
-                    )
-                except Exception:
-                    continue
+            await _deliver_host_heartbeats(control, panel_events)
             await asyncio.sleep(30)
 
     heartbeat_task = asyncio.create_task(host_heartbeat_loop())

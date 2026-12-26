@@ -309,6 +309,11 @@ def commit_file(actor, *, repository_id: str, payload: dict) -> dict:
             Log.warning(
                 f"[training-core/code-editor] commit succeeded; audit delivery failed repository_id={repository_id} commit={sha}"
             )
+        try:
+            from .view_realtime_stream import publish_project_update
+            publish_project_update(str(project_id), kind="code")
+        except Exception:
+            pass
         return {"commit": sha, "branch": branch, "path": path}
     except PluginConflictError as exc:
         raise Conflict(
@@ -518,6 +523,11 @@ def commit_files(actor, *, repository_id: str, payload: dict) -> dict:
             Log.warning(
                 f"[training-core/code-editor] commit succeeded; audit delivery failed repository_id={repository_id} commit={sha}"
             )
+        try:
+            from .view_realtime_stream import publish_project_update
+            publish_project_update(str(project_id), kind="code")
+        except Exception:
+            pass
         return {"commit": sha, "branch": target_branch, "paths": [item["path"] for item in files]}
     except PluginConflictError as exc:
         raise Conflict(

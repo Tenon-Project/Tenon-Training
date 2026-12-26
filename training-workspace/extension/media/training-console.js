@@ -11,7 +11,7 @@
   const state={view:stored.view||document.body.dataset.view||'jobs',job:stored.job||null, operation:stored.operation||null};
   if(document.body.dataset.job) state.job={id:document.body.dataset.job,label:'',state:''};
   function persist(){vscode.setState({view:state.view,job:state.job,operation:state.operation});}
-  function rpc(action,payload={}){return new Promise((resolve,reject)=>{const id=++serial; const timeout=setTimeout(()=>{pending.delete(id);reject(new Error('timeout'));}, action==='submit'?3600000:30000);
+  function rpc(action,payload={}){return new Promise((resolve,reject)=>{const id=++serial; const timeout=setTimeout(()=>{pending.delete(id);reject(new Error('timeout'));}, action==='submit'?3600000:action==='resumeSubmission'?45000:30000);
     pending.set(id,{resolve,reject,timeout});vscode.postMessage({id,action,payload});});}
   window.addEventListener('message',({data})=>{
     if(!data||typeof data!=='object')return;
@@ -352,12 +352,17 @@
       dialog.append(dl);const controls=el('div','actions');controls.append(button(t('返回修改','Back to editing'),()=>dialog.close(),'secondary'),button(t('确认提交','Confirm submission'),()=>{dialog.close();void send(value);}));dialog.append(controls);form.append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});dialog.showModal();}
     async function send(value){submit.disabled=true;for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;notice(feedback,t('正在保存文件并提交训练。生成代码快照可能需要一些时间，请勿重复提交。','Saving files and submitting training. Snapshot creation may take time; do not submit twice.'));
       try{const result=await rpc('submit',value);state.operation=result.operation_id;persist();if(epoch===life)void track();}
-      catch(e){if(epoch!==life)return;notice(feedback,errText(e)+t(' 若请求已发出，请先检查任务列表或面板操作记录，再决定是否重试。',' If the request was sent, check the jobs list or Panel operation history before attempting another submission.'),null,true);submit.disabled=true;feedback.append(button(t('返回任务列表','Back to jobs'),()=>navigate('jobs'),'secondary'));}
+      catch(e){if(epoch!==life)return;await checkSubmission(true);}
     }
+    function showPending(){submissionCheck=true;updateReady();notice(feedback,t('尚未收到原提交的确认。可以恢复同一请求，不会重复提交训练或重新创建快照。','The original submission is not yet confirmed. Resume that exact request without duplicating the job or its snapshot.'),null,true);
+      feedback.append(button(t('恢复原提交','Resume original submission'),()=>void resumeSubmission(),'secondary'));}
+    async function resumeSubmission(){submissionCheck=true;updateReady();notice(feedback,t('正在确认原提交，请勿重复操作。','Confirming the original submission. Please wait.'));
+      try{const result=await rpc('resumeSubmission');if(epoch!==life)return;state.operation=result.operation_id;persist();void track();}
+      catch(e){if(epoch===life)await checkSubmission(true);}}
     async function track(){const id=state.operation;if(!id)return;notice(feedback,t('训练提交已受理，正在确认调度…','Training accepted. Awaiting scheduling…')+' '+id);
       try{const d=await rpc('status',{id});if(epoch!==life)return;if(d.state==='succeeded'&&d.job_id){state.operation=null;persist();notice(feedback,t('训练已提交成功。','Training submitted successfully.'));feedback.append(button(t('查看新任务与日志 →','View the new job and logs →'),()=>openDetail({id:d.job_id,label:name.value,state:'queued'}),'secondary'));return;}if(['failed','cancelled'].includes(d.state)){state.operation=null;persist();notice(feedback,t('训练提交未成功，请查看面板操作记录，再重新提交。','Submission did not succeed. Review Panel operation history and submit again.'),null,true);feedback.append(button(t('重新填写','Start a new submission'),()=>navigate('submit'),'secondary'));return;}statusTimer=setTimeout(()=>void track(),4000);}
       catch(e){if(epoch===life){notice(feedback,t('提交已受理，暂时无法取得状态。请勿重复提交。','Submission was accepted, but its status is temporarily unavailable. Do not submit again.'),()=>void track(),true);feedback.append(button(t('查看任务列表','View jobs'),()=>navigate('jobs'),'secondary'));}}}
-    function checkSubmission(){return rpc('currentSubmission').then(result=>{if(epoch!==life)return;submissionCheck=!!result.posting;if(result.operation_id){state.operation=result.operation_id;persist();}else if(!result.posting){state.operation=null;persist();}if(state.operation)void track();else if(result.posting){notice(feedback,t('已有训练提交在进行中，请勿重复提交。','A submission is in progress. Do not submit again.'),null);statusTimer=setTimeout(()=>{if(epoch===life)void checkSubmission();},4000);}updateReady();}).catch(()=>{if(epoch===life){submissionCheck=false;updateReady();}});
+    function checkSubmission(afterFailure=false){return rpc('currentSubmission').then(result=>{if(epoch!==life)return;submissionCheck=!!result.posting||!!result.pending;if(result.operation_id){state.operation=result.operation_id;persist();}else if(!result.posting){state.operation=null;persist();}if(state.operation)void track();else if(result.posting){notice(feedback,t('已有训练提交在进行中，请勿重复提交。','A submission is in progress. Do not submit again.'),null);statusTimer=setTimeout(()=>{if(epoch===life)void checkSubmission(afterFailure);},4000);}else if(result.pending)showPending();else if(afterFailure){notice(feedback,t('本次提交尚未发送或已确认结束，请重新填写表单。','This submission was not sent or has already been resolved. Reopen the form.'),null,true);feedback.append(button(t('重新填写','Start a new submission'),()=>navigate('submit'),'secondary'));}updateReady();}).catch(()=>{if(epoch===life){submissionCheck=true;updateReady();notice(feedback,t('无法确认是否已有训练提交，请先重试状态查询。','Could not confirm whether a submission exists. Retry the status check first.'),()=>void checkSubmission(afterFailure),true);}});
     }
     void loadCapacity();void checkSubmission();
   }

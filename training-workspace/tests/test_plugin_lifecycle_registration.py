@@ -47,10 +47,16 @@ def test_plugin_registers_bounded_maintenance_workers_and_runtime_event_handler(
     handlers = []
     terminal_failure_handlers = []
     runtime_event_handlers = []
+    timeouts = {}
+
+    def register(task_type, handler, timeout_seconds=None):
+        handlers.append((task_type, handler))
+        timeouts[task_type] = timeout_seconds
+
     monkeypatch.setattr(
         plugin,
         "host_register_worker_handler",
-        lambda task_type, handler: handlers.append((task_type, handler)),
+        register,
     )
     monkeypatch.setattr(
         plugin,
@@ -108,6 +114,7 @@ def test_plugin_registers_bounded_maintenance_workers_and_runtime_event_handler(
     extra_handlers = {
         'training_workspace.environment', 'training_workspace.environment_legacy',
         'training_workspace.environment_preview',
+        'training_workspace.environment_preview_operation', 'training_workspace.environment_preview_renewal',
         'training_workspace.scm_membership', 'training_workspace.scm_project_membership',
         'training_workspace.scm_membership_reconcile', 'training_workspace.capability_cleanup',
         'training_workspace.capability_orphan_cleanup', 'training_workspace.runtime_start_cleanup',
@@ -117,6 +124,10 @@ def test_plugin_registers_bounded_maintenance_workers_and_runtime_event_handler(
     for task, handler in expected_handlers:
         assert registered[task] is handler
     assert all(callable(registered[task]) for task in extra_handlers)
+    assert timeouts["training_workspace.environment_preview"] is None
+    assert timeouts["training_workspace.environment_preview_operation"] == 300
+    assert timeouts["training_workspace.environment_preview_renewal"] == 60
+    assert timeouts["training_workspace.operation"] == 300
     assert terminal_failure_handlers == [
         (
             "training_workspace.operation",
@@ -260,6 +271,8 @@ def test_stop_notice_worker_dispatches_active_lease_and_audits_delivery(
     class Plugin:
         """记录 stop_notice 端口调用的测试插件。"""
 
+        ctx = SimpleNamespace(data=None)
+
         def host_get_system_audit_user_id(self):
             """返回系统审计用户。"""
             return 9001
@@ -267,6 +280,9 @@ def test_stop_notice_worker_dispatches_active_lease_and_audits_delivery(
         def write_audit(self, user, action, module, content):
             """记录结构化审计。"""
             calls.append(("audit", user, action, module, json.loads(content)))
+
+    import backend.repositories.stop_notice as notice_repository
+    monkeypatch.setattr(notice_repository, "current_automatic_stop_notice", lambda *args, **kwargs: True)
 
     runtime_host = SimpleNamespace(
         resolve_runtime_lease=lambda candidate_workspace_id: {
@@ -808,13 +824,13 @@ def test_deploy_key_migration_worker_keeps_original_create_operation_terminal_st
     monkeypatch.setattr(
         backend,
         "operation_worker_handler",
-        lambda value: calls.append(value) or {"deploy_key_migrated": True},
+        lambda value, *, deploy_key_migration: calls.append((value, deploy_key_migration)) or {"deploy_key_migrated": True},
     )
 
     assert backend.deploy_key_migration_worker_handler(payload) == {
         "deploy_key_migrated": True
     }
-    assert calls == [payload]
+    assert calls == [(payload, True)]
     with pytest.raises(ValueError, match="migration payload"):
         backend.deploy_key_migration_worker_handler({**payload, "kind": "start"})
 
@@ -983,3 +999,18 @@ def test_image_migration_worker_routes_strict_payload_to_runtime_volume_ports(
         "training.workspace.template.migrated",
         "TrainingWorkspace",
     )
+
+def test_deploy_key_maintenance_coalesces_workspace_across_binding_versions():
+    import backend
+    calls = []
+    plugin = SimpleNamespace(host_enqueue_task=lambda *args, **kwargs: calls.append((args, kwargs)))
+    payload = {
+        "operation_id": "123e4567-e89b-12d3-a456-426614174020",
+        "workspace_id": "123e4567-e89b-12d3-a456-426614174021",
+        "kind": "create", "workspace_version": 9, "binding_version": 3,
+    }
+    backend._enqueue_deploy_key_migration(plugin, payload)
+    backend._enqueue_deploy_key_migration(plugin, {**payload, "binding_version": 4})
+    assert calls[0][1]["coalesce_key"] == calls[1][1]["coalesce_key"]
+    assert calls[0][1]["idempotency_key"] != calls[1][1]["idempotency_key"]
+    assert set(calls[0][0][2]) == {"operation_id", "workspace_id", "kind", "workspace_version"}

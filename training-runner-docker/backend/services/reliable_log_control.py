@@ -8,12 +8,17 @@ def follow_request(execution,action):
         payload.update(project_id=execution["project_id"],container_id=execution["container_id"])
     return payload
 
-def command(dispatch,get_result,execution,action,*,clock=time.monotonic,sleep=time.sleep):
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 15.0
+RUNNING_FOLLOW_TIMEOUT_SECONDS = 2.5
+
+def command(dispatch,get_result,execution,action,*,clock=time.monotonic,sleep=time.sleep,timeout_seconds: float = DEFAULT_COMMAND_TIMEOUT_SECONDS):
     if action not in ("follow","follow_status","follow_stop"):
         raise ValueError("unsupported Docker follow control")
+    if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
+        raise ValueError("invalid Docker follow control timeout")
     actor=dict(execution.get("actor_context") or {})
     result=dispatch(actor,execution["node_uuid"],f"plugin:training-runner-docker:{action}",follow_request(execution,action))
-    deadline=clock()+15
+    deadline=clock()+timeout_seconds
     while isinstance(result,dict) and result.get("status") in ("pending","running"):
         request=result.get("request_id")
         if not isinstance(request,str) or not request or clock()>=deadline:

@@ -2,6 +2,19 @@ import type { UserIdentitySnapshot } from '../components/UserIdentity.vue'
 import { parseCodeRepositoryList } from './codeDeliveryParsers.ts'
 import { canonicalUuid, sameUuid } from '../utils/uuid.ts'
 
+export type ProjectActivityStatus = 'idle' | 'running' | 'error'
+
+export function parseProjectActivityStatus(value: unknown): ProjectActivityStatus | null {
+  return value === 'idle' || value === 'running' || value === 'error' ? value : null
+}
+
+export function projectActivityStatusLabel(status: ProjectActivityStatus | null, t: (key: string, fallback: string) => string): string {
+  if (status === 'idle') return t('training_core.projects.status.idle', '空闲中')
+  if (status === 'running') return t('training_core.projects.status.running', '运行中')
+  if (status === 'error') return t('training_core.projects.status.error', '错误')
+  return t('training_core.jobStates.unknown', '未知状态')
+}
+
 export interface ProjectJobStatusCounts { running: number; queued: number; completed: number; error: number }
 
 export function parseProjectJobStatusCounts(value: unknown): ProjectJobStatusCounts | null {

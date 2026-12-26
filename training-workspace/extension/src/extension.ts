@@ -7,6 +7,7 @@ import {Readable, Transform} from 'stream';
 import {pipeline} from 'stream/promises';
 import * as vscode from 'vscode';
 import { TrainingConsole } from './trainingConsole';
+import { TrainingSubmissionAttempt, SubmissionRecord } from './trainingSubmissionAttempt';
 
 const ACTIVITY_INTERVAL_MS = 60_000;
 const STOP_NOTICE_MIN_SECONDS = 120;
@@ -1060,8 +1061,15 @@ class RegisteredIpcConnection implements vscode.Disposable {
   private stopNoticeTimer: NodeJS.Timeout | undefined;
   private stopNoticeStatusBar: vscode.StatusBarItem | undefined;
 
+  constructor(private readonly onRegistered: () => void = () => undefined) {}
+
   start(): void {
     this.connect();
+  }
+
+  isCurrentRegistration(): boolean {
+    return !this.disposed && this.registered && !!this.socket && !!this.registeredIdentity
+      && sameRuntimeIdentity(this.registeredIdentity);
   }
 
   dispose(): void {
@@ -1223,6 +1231,7 @@ class RegisteredIpcConnection implements vscode.Disposable {
       this.registered = true;
       this.reconnectDelayMs = 1_000;
       socket.setTimeout(0);
+      this.onRegistered();
       return;
     }
     if (this.finalCleanPending && message.nonce === this.finalCleanPending.nonce) {
@@ -1590,7 +1599,7 @@ async function readTraining(kind: string, page = 1, id?: string): Promise<Record
   return value;
 }
 
-async function submitTraining(options: unknown): Promise<{operation_id: string}> {
+async function prepareTrainingSubmission(options: unknown): Promise<Record<string, unknown>> {
   const defaults = vscode.workspace.getConfiguration('tenonWorkspace').get<Record<string, unknown>>('trainingDefaults', {});
   if (!isRecord(options) || typeof options.experiment_id !== 'string') throw new Error('Training options are required');
   const provided = options;
@@ -1617,15 +1626,22 @@ async function submitTraining(options: unknown): Promise<{operation_id: string}>
   const snapshotId = isCleanAndPushed(repository)
     ? ''
     : await createDirtySnapshot(dirty, normalizedOptions.submission_id);
-  const operation = submittedOperation(await sendIpc(
-    'action',
-    {
-      name: 'submit_training',
-      input: {options: normalizedOptions, dirty, snapshot_id: snapshotId},
-    },
-    30_000,
-  ));
-  return operation;
+  return {options: normalizedOptions, dirty, snapshot_id: snapshotId};
+}
+
+function trainingSubmissionAttempt(context: vscode.ExtensionContext) {
+  // WorkspaceState is this workspace's local IDE persistence, not webview state.
+  // Keep only the original submission payload (never a ticket/cookie/credential).
+  // A new lease on the same workspace may replay the idempotency key; another
+  // workspace must not see or replay this intent.
+  const storageKey = () => `tenon.pendingTrainingSubmission.v1.${runtimeIdentity().workspace_id}`;
+  return new TrainingSubmissionAttempt<Record<string, unknown>, {operation_id: string}>(
+    () => context.workspaceState.get<SubmissionRecord<Record<string, unknown>, {operation_id: string}>>(storageKey()),
+    payload => context.workspaceState.update(storageKey(), payload),
+    async payload => submittedOperation(await sendIpc('action', {
+      name: 'submit_training', input: payload,
+    }, 30_000)),
+  );
 }
 
 async function openTrainingJob(jobId: unknown): Promise<boolean> {
@@ -1653,15 +1669,13 @@ function activityStatus(summary: DirtySummary): ActivityStatus {
   };
 }
 
-async function reportActivity(kind = 'editor'): Promise<void> {
-  const now = Date.now();
-  if (now - lastActivityAt < ACTIVITY_INTERVAL_MS) return;
-  lastActivityAt = now;
-  let status: ActivityStatus;
+let lastPublishedActivityState: ActivityStatus['dirty_state'] | undefined;
+
+async function readActivityStatus(): Promise<ActivityStatus> {
   try {
-    status = activityStatus(await getDirtySummary());
+    return activityStatus(await getDirtySummary());
   } catch {
-    status = {
+    return {
       dirty_state: 'unknown',
       unsaved_file_count: 0,
       git_change_count: 0,
@@ -1670,7 +1684,61 @@ async function reportActivity(kind = 'editor'): Promise<void> {
       debug_active: vscode.debug.activeDebugSession !== undefined,
     };
   }
-  await sendIpc('activity', {kind, occurred_at: new Date(now).toISOString(), status});
+}
+
+async function publishActivityStatus(kind: string, status: ActivityStatus): Promise<void> {
+  await sendIpc('activity', {kind, occurred_at: new Date().toISOString(), status});
+  lastPublishedActivityState = status.dirty_state;
+}
+
+async function reportActivity(kind = 'editor'): Promise<void> {
+  const now = Date.now();
+  if (now - lastActivityAt < ACTIVITY_INTERVAL_MS) return;
+  lastActivityAt = now;
+  await publishActivityStatus(kind, await readActivityStatus());
+}
+
+// After the bound repository and the authenticated save bridge initialize,
+// issue at most one authoritative readiness sample. An early focus event
+// may have reported unknown; don't wait another 60 seconds for user input.
+// Never periodically mark an idle workspace active. Unknown remains unknown.
+export class StartupActivityProbe implements vscode.Disposable {
+  private started = false;
+  private disposed = false;
+  private timer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly report: (isActive: () => boolean) => Promise<boolean>,
+    private readonly retryDelays = [1_000, 2_000, 4_000, 8_000, 16_000],
+  ) {}
+
+  start(): void {
+    if (this.started || this.disposed) return;
+    this.started = true;
+    void this.run(0);
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  private async run(attempt: number): Promise<void> {
+    if (this.disposed) return;
+    let complete = false;
+    try {
+      complete = await this.report(() => !this.disposed);
+    } catch {
+      // Transient initialization/IPC failure may be retried, within the
+      // bounded startup window only.
+    }
+    if (complete || this.disposed || attempt >= this.retryDelays.length) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.run(attempt + 1);
+    }, this.retryDelays[attempt]);
+  }
 }
 
 async function notifyDeferredGitLfs(): Promise<void> {
@@ -1690,22 +1758,60 @@ async function notifyDeferredGitLfs(): Promise<void> {
 let activeRegisteredIpc: RegisteredIpcConnection | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
+  lastActivityAt = 0;
+  lastPublishedActivityState = undefined;
   console.log('[Tenon Workspace Control] EXTENSION_ACTIVATED');
-  void initializeWorkspaceRepository().then(notifyDeferredGitLfs).catch(() => {
+  let repositoryBootstrapped = false;
+  let bridgeRegistered = false;
+  const startupActivity = new StartupActivityProbe(async isActive => {
+    if (!isActive() || !registeredIpc.isCurrentRegistration()) return false;
+    if (lastPublishedActivityState && lastPublishedActivityState !== 'unknown') return true;
+    const sample = await beforePrepareStopDeadline(readActivityStatus, Date.now() + 3_000);
+    if (!sample.ok || sample.value.dirty_state === 'unknown'
+        || !isActive() || !registeredIpc.isCurrentRegistration()) return false;
+    if (lastPublishedActivityState && lastPublishedActivityState !== 'unknown') return true;
+    await publishActivityStatus('editor', sample.value);
+    lastActivityAt = Date.now();
+    return true;
+  });
+  const startReadinessProbe = () => {
+    if (repositoryBootstrapped && bridgeRegistered) startupActivity.start();
+  };
+  void initializeWorkspaceRepository().then(() => {
+    repositoryBootstrapped = true;
+    startReadinessProbe();
+    return notifyDeferredGitLfs();
+  }).catch(() => {
     console.error('[Tenon Workspace Control] GIT_BOOTSTRAP_FAILED');
     void vscode.window.showErrorMessage(localize('Workspace repository initialization failed'));
   });
+  const submission = trainingSubmissionAttempt(context);
+  const submitTraining = (options: unknown) => submission.begin(() => prepareTrainingSubmission(options));
   const trainingConsole = new TrainingConsole(context.extensionUri, {
     read: readTraining, submit: submitTraining,
-    status: operationId => sendIpc('action', {name:'training_status',input:{operation_id:operationId}},20000),
+    hasPendingSubmission: () => submission.hasPending(),
+    acceptedOperation: () => submission.acceptedOperation()?.operation_id,
+    resumeSubmission: () => submission.resume(),
+    status: async operationId => {
+      const result = await sendIpc('action', {name:'training_status',input:{operation_id:operationId}},20000);
+      if (isRecord(result) && ((result.state === 'succeeded' && typeof result.job_id === 'string' && UUID_PATTERN.test(result.job_id))
+          || (['failed', 'cancelled'].includes(String(result.state)) && result.job_id === ''))) {
+        await submission.finish(operationId);
+      }
+      return result;
+    },
     openJob: openTrainingJob, openProject: openTrainingProject,
   });
-  const registeredIpc = new RegisteredIpcConnection();
+  const registeredIpc = new RegisteredIpcConnection(() => {
+    bridgeRegistered = true;
+    startReadinessProbe();
+  });
   activeRegisteredIpc = registeredIpc;
   registeredIpc.start();
   registerWorkspaceStopStatusItem(context);
   context.subscriptions.push(
     registeredIpc,
+    startupActivity,
     vscode.commands.registerCommand('workspace.prepareStop', prepareStop),
     vscode.commands.registerCommand('workspace.endWorkspace', endWorkspace),
     vscode.commands.registerCommand('workspace.openWorkspaceDashboard', openWorkspaceDashboard),

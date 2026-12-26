@@ -78,6 +78,7 @@ async function mountTrainingRunRoutes(
     run?: Record<string, unknown>
     metricNames?: Array<{ name: string; rank: number; source: string }>
     failFirstMetricNames?: boolean
+    metricSeriesOverride?: Array<Record<string, unknown>>
   },
 ): Promise<{ metricRequests: string[] }> {
   const metricRequests: string[] = []
@@ -158,20 +159,23 @@ async function mountTrainingRunRoutes(
   await page.route(/\/tracking\/runs\/[^/]+\/metrics(\?|$)/, route => {
     const url = new URL(route.request().url())
     metricRequests.push(url.toString())
-    const name = url.searchParams.get('name') || 'loss'
+    const name = url.searchParams.get('name')
     const rankParam = url.searchParams.get('rank')
     const series: Array<Record<string, unknown>> = []
-    if (name === 'loss') {
+    if (!name || name === 'loss') {
       if (rankParam === null || rankParam === '0') {
         series.push(metricSeries('loss', 0, 'sdk', 16, step => 2.2 * Math.exp(-step / 8) + 0.18))
       }
       if (rankParam === null || rankParam === '1') {
         series.push(metricSeries('loss', 1, 'sdk', 16, step => 2.0 * Math.exp(-step / 9) + 0.22))
       }
-    } else if (name === 'val_acc') {
-      series.push(metricSeries('val_acc', 0, 'runner', 12, step => 0.35 + 0.55 * (1 - Math.exp(-step / 7))))
     }
-    return route.fulfill(apiData({ run_id: RUN_ID, series }))
+    if (!name || name === 'val_acc') {
+      if (rankParam === null || rankParam === '0') {
+        series.push(metricSeries('val_acc', 0, 'runner', 12, step => 0.35 + 0.55 * (1 - Math.exp(-step / 7))))
+      }
+    }
+    return route.fulfill(apiData({ run_id: RUN_ID, series: options.metricSeriesOverride || series }))
   })
 
   await page.route('**/api/plugins/training-core/projects/**/unified-timeline**', route =>
@@ -233,7 +237,7 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     expect(await root.innerText()).toContain('暂无标签')
     expect(await root.innerText()).toContain('未关联产物')
     expect(await root.innerText()).toContain('未关联输入数据集')
-    await expect(root.locator('.run-metric-panel__toolbar')).toHaveCount(0)
+    await expect(root.locator('.metric-chart-grid__toolbar')).toHaveCount(0)
     await expect(root.locator('.v-select, .v-switch')).toHaveCount(0)
 
     const emptyMetricsLayout = await page.evaluate(() => {
@@ -310,7 +314,7 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     }
   })
 
-  test('指标工具栏、Rank 过滤、切换指标与图表渲染', async ({ page }) => {
+  test('指标工具栏、多图网格、Rank 过滤与搜索筛选', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 1000 })
     await loginThroughUi(page, { user: ADMIN_USER, redirectTo: '/' })
     await mountTrainingRunRoutes(page, {
@@ -320,26 +324,19 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     await page.goto(`/plugins/training-core/runs/${RUN_ID}`)
 
     const panel = page.locator('.run-metric-panel')
-    await expect(panel.locator('.run-metric-panel__toolbar')).toBeVisible()
-    await expect(panel.locator('[data-test="run-metric-select"]')).toContainText('loss')
+    await expect(panel.locator('.metric-chart-grid__toolbar')).toBeVisible()
+    await expect(panel.locator('[data-test="metric-card-loss"]')).toBeVisible()
+    await expect(panel.locator('[data-test="metric-card-val_acc"]')).toBeVisible()
     await expect(panel.locator('[data-test="run-metric-rank"]')).toBeVisible()
-    await expect(panel.locator('.run-metric-panel__legend')).toContainText('loss@1')
-    await expect(panel.locator('canvas')).not.toHaveCount(0)
+    await expect(panel.locator('.metric-chart-grid__legend').first()).toContainText('loss@1')
+    await expect(panel.locator('canvas')).toHaveCount(2)
 
     await panel.locator('[data-test="run-metric-rank"]').click()
     const rankRequest = page.waitForRequest(request => request.url().includes('/metrics') && request.url().includes('rank=1'))
     await page.getByRole('option', { name: '1', exact: true }).click()
     await rankRequest
-    await expect(panel.locator('.run-metric-panel__legend-item')).toHaveCount(1)
-    await expect(panel.locator('.run-metric-panel__legend')).toContainText('loss@1')
-
-    await panel.locator('[data-test="run-metric-select"]').click()
-    const metricRequest = page.waitForRequest(request => request.url().includes('/metrics') && request.url().includes('name=val_acc'))
-    await page.getByRole('option', { name: /val_acc/ }).click()
-    const metricUrl = (await metricRequest).url()
-    expect(metricUrl).not.toContain('rank=')
-    await expect(panel.locator('[data-test="run-metric-rank"]')).toHaveCount(0)
-    await expect(panel.locator('.run-metric-panel__legend')).toContainText('Runner')
+    await expect(panel.locator('.metric-chart-grid__legend-item')).toHaveCount(1)
+    await expect(panel.locator('.metric-chart-grid__legend')).toContainText('loss@1')
   })
 
   test('指标加载失败后可重试恢复', async ({ page }) => {
@@ -356,8 +353,8 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     await expect(panel.locator('.v-alert')).toContainText('无法加载指标数据，请重试')
     await panel.getByRole('button', { name: '重试', exact: true }).click()
     await expect(panel.locator('.v-alert')).toHaveCount(0)
-    await expect(panel.locator('.run-metric-panel__toolbar')).toBeVisible()
-    await expect(panel.locator('.run-metric-panel__legend')).toContainText('loss')
+    await expect(panel.locator('.metric-chart-grid__toolbar')).toBeVisible()
+    await expect(panel.locator('[data-test="metric-card-loss"]')).toBeVisible()
     await expect(panel.locator('canvas')).not.toHaveCount(0)
   })
 
@@ -389,4 +386,49 @@ test.describe('TrainingRunDetail 页面效果与指标交互验收', () => {
     expect(embeddedLayout.columns).toBe(1)
     expect(embeddedLayout.overflow).toBeLessThanOrEqual(0)
   })
+})
+
+
+test('runner job facts show actual version and nonempty zero metric without inventing SDK params', async ({ page }) => {
+  const screenshotDir = process.env.TRAINING_SCREENSHOT_DIR || ''
+  if (screenshotDir) mkdirSync(screenshotDir, { recursive: true })
+  const permissions = [...ADMIN_USER.permissions, 'plugin.training-core.dataset.read']
+  const datasetId = '55555555-5555-4555-8555-555555555555'
+  const versionId = '66666666-6666-4666-8666-666666666666'
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await loginThroughUi(page, { user: { ...ADMIN_USER, permissions }, redirectTo: '/' })
+  await mountTrainingRunRoutes(page, {
+    permissions,
+    run: runDetailPayload({
+      source: 'runner',
+      status: 'finished',
+      metrics_summary: [{ name: 'fitness', rank: 0, sample_count: 1, min_step: 0, max_step: 0,
+        last_step: 0, last_value: '0', source: 'runner' }],
+      artifact_refs: [{ artifact_id: '77777777-7777-4777-8777-777777777777',
+        kind: 'model', logical_path: '', source: 'job', artifact: { name: 'best.pt', size_bytes: 5425299 } }],
+      input_datasets: [{ dataset_version_id: versionId, dataset_id: datasetId, dataset_name: '合成行人数据',
+        version: 'v7', role: 'input', schema_hash: '', slice_ref: '', source: 'job' }],
+    }),
+    metricNames: [{ name: 'fitness', rank: 0, source: 'runner' }],
+    metricSeriesOverride: [{ name: 'fitness', rank: 0, source: 'runner',
+      points: [{ step: 0, value: '0', wall_time: '2026-12-24T04:04:17Z' }] }],
+  })
+  await page.goto(`/plugins/training-core/runs/${RUN_ID}`)
+  const root = page.locator('.training-run-detail')
+  await expect(root.locator('.training-run-detail__layout')).toBeVisible()
+  await expect(root.getByText('best.pt', { exact: true })).toBeVisible()
+  await expect(root.getByText('任务输入', { exact: true })).toBeVisible()
+  const input = root.getByRole('link', { name: '合成行人数据' })
+  await expect(input).toHaveAttribute('href', `/plugins/training-core/datasets/${datasetId}/resources?projectId=${PROJECT_ID}&versionId=${versionId}`)
+  await expect(root.getByText('v7', { exact: true })).toBeVisible()
+  await expect(root.locator('.run-metric-panel__empty')).toHaveCount(0)
+  await expect(root.locator('.metric-chart-grid__legend')).toContainText('fitness')
+  await expect(root.locator('.run-metric-panel canvas')).not.toHaveCount(0)
+  await expect(root.getByText('暂无参数', { exact: true })).toBeVisible()
+  await expect(root.getByText('暂无标签', { exact: true })).toBeVisible()
+  if (screenshotDir) await page.screenshot({ path: join(screenshotDir, 'runner-projection-1440.png'), fullPage: true })
+  await page.setViewportSize({ width: 390, height: 844 })
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  expect(overflow).toBeLessThanOrEqual(0)
+  if (screenshotDir) await page.screenshot({ path: join(screenshotDir, 'runner-projection-390.png'), fullPage: true })
 })

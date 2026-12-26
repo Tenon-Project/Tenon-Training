@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import PurePosixPath
 from typing import Iterable, Mapping, Sequence
 
-from src.plugin_sdk.data import DataFilter, DataSort
+from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
 from src.plugin_sdk.time import ensure_aware_datetime, system_now
 
 from .. import _get_plugin
@@ -24,6 +24,7 @@ from ..dtos import ActorContext
 from ..exceptions import Conflict, Forbidden, IDORError, NotFound, ValidationError
 from ..repositories.artifacts import ArtifactRepository
 from ..repositories.dataset_version_reads import DatasetVersionReadRepository
+from ..repositories.datasets import DatasetRepository
 from ..repositories.experiments import ExperimentRepository
 from ..repositories.job_queries import JobQueryRepository
 from ..repositories.project_management import ProjectManagementRepository
@@ -1431,6 +1432,26 @@ def flush_run(
         )
     if stream_rows:
         _enqueue_raw_metric_stream(run, batch_id=batch_id, rows=stream_rows)
+    if int(result.get('metrics_created') or 0) > 0 and run.job_id:
+        try:
+            from .job_telemetry_stream import publish_job_telemetry_update
+            publish_job_telemetry_update(
+                str(run.job_id),
+                owner_user_id=int(run.created_by_user_id or 0),
+                kind='run_metric',
+            )
+        except Exception:
+            pass
+    if int(result.get('metrics_created') or 0) > 0 and run.experiment_id:
+        try:
+            from .view_realtime_stream import publish_experiment_update
+            publish_experiment_update(
+                str(run.experiment_id),
+                project_id=str(run.project_id or ''),
+                kind='runs',
+            )
+        except Exception:
+            pass
     return result
 
 
@@ -1461,6 +1482,26 @@ def ingest_batch_with_token(
         )
     if stream_rows:
         _enqueue_raw_metric_stream(run, batch_id=batch_id, rows=stream_rows)
+    if int(result.get('metrics_created') or 0) > 0 and run.job_id:
+        try:
+            from .job_telemetry_stream import publish_job_telemetry_update
+            publish_job_telemetry_update(
+                str(run.job_id),
+                owner_user_id=int(run.created_by_user_id or 0),
+                kind='run_metric',
+            )
+        except Exception:
+            pass
+    if int(result.get('metrics_created') or 0) > 0 and run.experiment_id:
+        try:
+            from .view_realtime_stream import publish_experiment_update
+            publish_experiment_update(
+                str(run.experiment_id),
+                project_id=str(run.project_id or ''),
+                kind='runs',
+            )
+        except Exception:
+            pass
     return result
 
 
@@ -1911,6 +1952,7 @@ def _runner_execution_payload(row, job, *, caller: str, runner_kind: str):
 @caller_required('training-runner-docker', 'training-runner-venv')
 def api_list_active_runner_executions(
     *, page: int = 1, page_size: int = 500, gang: bool = False,
+    include_terminal_receipt: bool = False,
 ) -> dict[str, object]:
     """仅向调用 runner 返回自身 kind 的持久化活动执行索引。"""
 
@@ -1920,8 +1962,10 @@ def api_list_active_runner_executions(
         raise ValidationError('page_size 必须在 1 到 500 之间')
     caller = _current_caller_plugin_id()
     runner_kind = _RUNNER_KIND_BY_PLUGIN[caller]
-    if type(gang) is not bool:
-        raise ValidationError('gang 必须为布尔值')
+    if type(gang) is not bool or type(include_terminal_receipt) is not bool:
+        raise ValidationError('活动执行索引参数无效')
+    if include_terminal_receipt and (runner_kind != "venv" or gang):
+        raise Forbidden("终态证明仅适用于单节点Venv执行")
     if gang:
         if runner_kind != 'docker':
             raise Forbidden('当前 Runner 不支持分布式任务')
@@ -1945,11 +1989,144 @@ def api_list_active_runner_executions(
             row, job, caller=caller, runner_kind=runner_kind,
         )
         if payload is not None:
+            if include_terminal_receipt:
+                from .reliable_exit import recover_terminal_receipt
+                proof = recover_terminal_receipt(_data(), job)
+                if proof is not None:
+                    payload["reliable_terminal_receipt"] = proof
             results.append(payload)
     return {
         'items': results,
         'total': total,
         'next_page': page + 1 if page * page_size < total else None,
+    }
+
+
+def _runner_job_projection(run: object):
+    """Resolve legacy job-level facts only for one proven runner execution."""
+    if run.source != 'runner' or not run.job_id:
+        return None
+    data = _data()
+    job = JobQueryRepository(data).get(run.job_id)
+    if (job is None or str(job.project_id) != str(run.project_id)
+            or str(job.experiment_id) != str(run.experiment_id)):
+        return None
+    repo = _repo()
+    attempts, count = repo.page(
+        'TrainingJobAttempt', (DataFilter('job_id', 'eq', run.job_id),), page_size=2,
+    )
+    if run.attempt_id:
+        if count != 1 or len(attempts) != 1:
+            return None
+        attempt = attempts[0]
+        if (str(attempt.id) != str(run.attempt_id)
+                or str(attempt.project_id) != str(run.project_id)
+                or str(attempt.experiment_id) != str(run.experiment_id)):
+            return None
+    elif count != 0 or attempts:
+        return None
+    runs = [candidate for candidate in repo.all(
+        'TrackingRun', (DataFilter('job_id', 'eq', run.job_id),),
+    ) if candidate.source == 'runner']
+    if len(runs) != 1 or str(runs[0].id) != str(run.id):
+        return None
+    return job
+
+
+def _legacy_runner_metric_points(run: object, job: object, *, name: str | None = None):
+    filters = [DataFilter('job_id', 'eq', job.id)]
+    if name:
+        filters.append(DataFilter('name', 'eq', name))
+    repository = _data().repository('TrainingJobMetric')
+    page_number = 1
+    count = 0
+    while True:
+        page = repository.list(DataQuery(
+            filters=tuple(filters),
+            ordering=(DataSort('recorded_at'), DataSort('id')),
+            page=page_number, page_size=500,
+            select=('name', 'step', 'value', 'recorded_at'),
+        ))
+        if page.total > 10_000:
+            raise ValueError('TrainingJobMetric 声明查询超过 10000 条上限')
+        for row in page.records:
+            fields = row.fields
+            try:
+                value = Decimal(str(fields['value']))
+                step = int(fields['step'])
+            except (KeyError, ValueError, TypeError, InvalidOperation):
+                continue
+            if not value.is_finite() or step < 0 or not fields.get('name'):
+                continue
+            yield {'name': str(fields['name']), 'rank': 0, 'source': 'runner',
+                   'step': step, 'value': value, 'wall_time': fields.get('recorded_at')}
+        count += len(page.records)
+        if count >= page.total:
+            return
+        if not page.records:
+            raise ValueError('TrainingJobMetric 查询结果不完整')
+        page_number += 1
+
+
+def _run_metric_points(run: object, actor: ActorContext, *, name=None, rank=None, source=None,
+                       projected_job=None) -> list[dict[str, object]]:
+    """Read native samples, then fill only missing unambiguous runner points."""
+    filters = [DataFilter('run_id', 'eq', run.id),
+               DataFilter('project_id', 'eq', run.project_id)]
+    if name:
+        filters.append(DataFilter('name', 'eq', str(name)))
+    if rank is not None:
+        filters.append(DataFilter('rank', 'eq', int(rank)))
+    if source and projected_job is None:
+        filters.append(DataFilter('source', 'eq', str(source)))
+    points = {}
+    for row in _repo().all('TrackingMetricSample', tuple(filters),
+                           ordering=(DataSort('name'), DataSort('rank'), DataSort('source'),
+                                     DataSort('step'), DataSort('id'))):
+        if str(row.experiment_id) != str(run.experiment_id):
+            continue
+        key = (str(row.name), int(row.rank or 0), str(row.source or 'sdk'), int(row.step or 0))
+        points[key] = {'name': key[0], 'rank': key[1], 'source': key[2], 'step': key[3],
+                       'value': row.value_decimal, 'wall_time': row.wall_time}
+    for point in _query_tdengine_metric_points(
+        run, actor, name=name, rank=rank, source=source if projected_job is None else None,
+    ):
+        key = (str(point['name']), int(point['rank']), str(point['source']), int(point['step']))
+        points[key] = point
+    if projected_job is not None and rank in (None, 0) and source in (None, 'runner'):
+        existing = {(n, r, step) for n, r, _, step in points}
+        legacy_points = list(_legacy_runner_metric_points(run, projected_job, name=name))
+        for point in legacy_points if _runner_job_projection(run) is not None else ():
+            key = (point['name'], point['rank'], point['source'], point['step'])
+            if (key[0], key[1], key[3]) not in existing:
+                points[key] = point
+    return [point for point in points.values()
+            if (not name or point['name'] == name)
+            and (rank is None or point['rank'] == rank)
+            and (not source or point['source'] == source)]
+
+
+def _dataset_version_payload(run: object, dataset_version_id: str) -> dict[str, object]:
+    if not dataset_version_id:
+        return {}
+    version = DatasetVersionReadRepository(_data()).get_for_project(run.project_id, dataset_version_id)
+    if version is None:
+        return {}
+    dataset = DatasetRepository(_data()).get('Dataset', version.dataset_id)
+    if dataset is None or str(dataset.project_id) != str(run.project_id):
+        return {}
+    return {'dataset_id': version.dataset_id, 'dataset_name': dataset.name,
+            'version': version.version}
+
+
+def _job_artifact_response(artifact: object) -> dict[str, object]:
+    return {
+        'artifact_id': _C.to_uuid_str(artifact.id), 'kind': str(artifact.artifact_type or 'other'),
+        'logical_path': '', 'metadata': {}, 'source': 'job',
+        'artifact': {'name': str(artifact.name or ''), 'size_bytes': int(artifact.size_bytes or 0),
+                     'sha256': str(artifact.sha256 or ''), 'content_type': str(artifact.content_type or ''),
+                     'artifact_type': str(artifact.artifact_type or 'other'),
+                     'created_at': artifact.created_at.isoformat() if artifact.created_at else None},
     }
 
 
@@ -1959,7 +2136,9 @@ def get_run_detail(actor: ActorContext, run_id: str) -> dict[str, object]:
     _authorize_project(actor, run.project_id)
     run_payload = _reconcile_run_payloads([run])[0]
     repository = _repo()
-    run_filter = (DataFilter('run_id', 'eq', run.id),)
+    run_filter = (DataFilter('run_id', 'eq', run.id),
+                  DataFilter('project_id', 'eq', run.project_id))
+    projected_job = _runner_job_projection(run)
     params = repository.all(
         'TrackingParam', run_filter, ordering=(DataSort('key'), DataSort('id')),
     )
@@ -1974,41 +2153,65 @@ def get_run_detail(actor: ActorContext, run_id: str) -> dict[str, object]:
         'TrackingArtifactRef', run_filter,
         ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
     )
+    params = [row for row in params if str(row.experiment_id) == str(run.experiment_id)]
+    tags = [row for row in tags if str(row.experiment_id) == str(run.experiment_id)]
+    input_datasets = [row for row in input_datasets if str(row.experiment_id) == str(run.experiment_id)]
+    artifact_refs = [row for row in artifact_refs if str(row.experiment_id) == str(run.experiment_id)]
     artifact_lookup: dict[object, object] = {}
     if artifact_refs:
         artifact_ids = tuple(ref.artifact_id for ref in artifact_refs if ref.artifact_id)
         for art in ArtifactRepository(_data()).artifacts_by_ids(artifact_ids):
-            artifact_lookup[art.id] = art
+            if str(art.project_id) == str(run.project_id) and str(art.experiment_id) == str(run.experiment_id):
+                artifact_lookup[art.id] = art
+    artifacts = [_artifact_ref_to_response(item, artifact_lookup) for item in artifact_refs
+                 if item.artifact_id in artifact_lookup]
+    inputs = []
+    for item in input_datasets:
+        metadata = _dataset_version_payload(run, item.dataset_version_id)
+        if metadata:
+            inputs.append({**_input_dataset_to_response(item), **metadata})
+    if projected_job is not None:
+        native_artifacts, native_inputs = list(artifacts), list(inputs)
+        known_artifacts = {item['artifact_id'] for item in artifacts}
+        for artifact in ArtifactRepository(_data()).artifacts_for_job(projected_job.id):
+            if (str(artifact.project_id) == str(run.project_id)
+                    and str(artifact.experiment_id) == str(run.experiment_id)
+                    and str(artifact.job_id) == str(projected_job.id)
+                    and artifact.source == 'runner' and not artifact.deleted
+                    and _C.to_uuid_str(artifact.id) not in known_artifacts):
+                artifacts.append(_job_artifact_response(artifact))
+        known_datasets = {item['dataset_version_id'] for item in inputs}
+        for version_id in projected_job.dataset_version_ids:
+            version_id = _C.to_uuid_str(version_id)
+            if version_id in known_datasets:
+                continue
+            metadata = _dataset_version_payload(run, version_id)
+            if metadata:
+                inputs.append({'dataset_version_id': version_id, 'role': 'input',
+                               'schema_hash': '', 'slice_ref': '', 'source': 'job', **metadata})
+                known_datasets.add(version_id)
+        if _runner_job_projection(run) is None:
+            artifacts, inputs = native_artifacts, native_inputs
+            projected_job = None
     # 指标摘要：每个 (name, rank) 取最新值、样本数、step 范围
     metric_summary: list[dict[str, object]] = []
-    metric_rows = repository.all(
-        'TrackingMetricSample', run_filter,
-        ordering=(DataSort('name'), DataSort('rank'), DataSort('step'), DataSort('id')),
-    )
+    metric_rows = _run_metric_points(run, actor, projected_job=projected_job)
     summary_index: dict[tuple[str, int], dict[str, object]] = {}
-    for sample in metric_rows:
-        key = (str(sample.name), int(sample.rank or 0))
-        bucket = summary_index.setdefault(
-            key,
-            {
-                'name': str(sample.name),
-                'rank': int(sample.rank or 0),
-                'sample_count': 0,
-                'min_step': int(sample.step or 0),
-                'max_step': int(sample.step or 0),
-                'last_step': int(sample.step or 0),
-                'last_value': sample.value_decimal,
-                'source': str(sample.source or 'sdk'),
-            },
-        )
+    for sample in sorted(metric_rows, key=lambda p: (str(p['name']), int(p['rank']), int(p['step']), str(p['source']))):
+        key = (str(sample['name']), int(sample['rank']))
+        step_value = int(sample['step'])
+        bucket = summary_index.setdefault(key, {
+            'name': key[0], 'rank': key[1], 'sample_count': 0,
+            'min_step': step_value, 'max_step': step_value,
+            'last_step': step_value, 'last_value': sample['value'],
+            'source': str(sample['source']),
+        })
         bucket['sample_count'] += 1
-        step_value = int(sample.step or 0)
-        if step_value < bucket['min_step']:
-            bucket['min_step'] = step_value
-        if step_value > bucket['max_step']:
-            bucket['max_step'] = step_value
+        bucket['min_step'] = min(bucket['min_step'], step_value)
+        bucket['max_step'] = max(bucket['max_step'], step_value)
         bucket['last_step'] = step_value
-        bucket['last_value'] = sample.value_decimal
+        bucket['last_value'] = sample['value']
+        bucket['source'] = str(sample['source'])
     for bucket in summary_index.values():
         bucket['last_value'] = _decimal_to_str(bucket['last_value'])
         metric_summary.append(bucket)
@@ -2043,8 +2246,8 @@ def get_run_detail(actor: ActorContext, run_id: str) -> dict[str, object]:
         'params': [_param_to_response(item) for item in params],
         'tags': [_tag_to_response(item) for item in tags],
         'metrics_summary': metric_summary,
-        'artifact_refs': [_artifact_ref_to_response(item, artifact_lookup) for item in artifact_refs],
-        'input_datasets': [_input_dataset_to_response(item) for item in input_datasets],
+        'artifact_refs': artifacts,
+        'input_datasets': inputs,
         'attempt': attempt_payload,
         'job': job_payload,
     }
@@ -2140,43 +2343,13 @@ def get_run_metrics(
     """读取 TrackingRun 的指标序列，支持按 name/rank/source 过滤并降采样。"""
     run = _get_run_row(str(run_id))
     _authorize_project(actor, run.project_id)
-    filters = [DataFilter('run_id', 'eq', run.id)]
-    if name:
-        filters.append(DataFilter('name', 'eq', str(name)))
-    if rank is not None:
-        filters.append(DataFilter('rank', 'eq', int(rank)))
-    if source:
-        filters.append(DataFilter('source', 'eq', str(source)))
     points_limit = max(1, min(int(max_points or MAX_METRIC_SERIES_POINTS), MAX_METRIC_SERIES_POINTS))
-    points_by_identity: dict[tuple[str, int, str, int], dict[str, object]] = {}
-    for sample in _repo().all(
-        'TrackingMetricSample', tuple(filters),
-        ordering=(DataSort('name'), DataSort('rank'), DataSort('source'), DataSort('step'), DataSort('id')),
-    ):
-        sample_name = str(sample.name)
-        sample_rank = int(sample.rank or 0)
-        sample_source = str(sample.source or 'sdk')
-        sample_step = int(sample.step or 0)
-        points_by_identity[(sample_name, sample_rank, sample_source, sample_step)] = {
-            'name': sample_name,
-            'rank': sample_rank,
-            'source': sample_source,
-            'step': sample_step,
-            'value': sample.value_decimal,
-            'wall_time': sample.wall_time,
-        }
-    for point in _query_tdengine_metric_points(run, actor, name=name, rank=rank, source=source):
-        key = (
-            str(point['name']),
-            int(point['rank']),
-            str(point['source']),
-            int(point['step']),
-        )
-        points_by_identity[key] = point
+    points = _run_metric_points(run, actor, name=name, rank=rank, source=source,
+                               projected_job=_runner_job_projection(run))
 
     # 按 (name, rank, source) 分组聚合，每组按等步长降采样到 points_limit 个点。
     grouped: dict[tuple[str, int, str], list[dict[str, object]]] = {}
-    for point in points_by_identity.values():
+    for point in points:
         group_key = (str(point['name']), int(point['rank']), str(point['source']))
         grouped.setdefault(group_key, []).append(point)
     series: list[dict[str, object]] = []
@@ -2217,17 +2390,7 @@ def list_run_metric_names(actor: ActorContext, run_id: str) -> dict[str, object]
     _authorize_project(actor, run.project_id)
     names: list[dict[str, object]] = []
     seen: set[tuple[str, int, str]] = set()
-    rows = _repo().all(
-        'TrackingMetricSample', (DataFilter('run_id', 'eq', run.id),),
-        ordering=(DataSort('name'), DataSort('rank'), DataSort('source'), DataSort('id')),
-    )
-    for row in rows:
-        key = (str(row.name), int(row.rank or 0), str(row.source or ''))
-        if key in seen:
-            continue
-        seen.add(key)
-        names.append({'name': key[0], 'rank': key[1], 'source': key[2]})
-    for point in _query_tdengine_metric_points(run, actor):
+    for point in _run_metric_points(run, actor, projected_job=_runner_job_projection(run)):
         key = (str(point['name']), int(point['rank']), str(point['source']))
         if key in seen:
             continue

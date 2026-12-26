@@ -76,14 +76,18 @@ _PROBE_FIELDS = frozenset({
 })
 _CLEANUP_FIELDS = frozenset({"request_id", "handle_id", "job_id", "retain_artifacts", "attempt_id", "attempt_generation"})
 _CODE_REF_FIELDS = frozenset({"snapshot_id", "presigned_url", "content_hash", "archive_format", "object_key"})
-_DATASET_REF_FIELDS = frozenset({"version_id", "content_hash", "files"})
+_DATASET_REF_FIELDS = frozenset({"version_id", "content_hash", "files", "archive_format", "volumes"})
+_DATASET_VOLUME_FIELDS = frozenset({"volume_index", "object_key_hint", "size_bytes", "sha256", "presigned_url"})
 _DATASET_FILE_FIELDS = frozenset({"path", "sha256", "size_bytes", "presigned_url"})
 _ALLOWED_SIGNALS = frozenset({"TERM", "KILL", "PAUSE", "RESUME"})
 _MAX_DATASET_VERSIONS = 16
 _MAX_DATASET_FILES = 2048
+_MAX_DATASET_VOLUMES = 100
+_MAX_DATASET_VOLUME_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_DATASET_BYTES = 100 * 1024 * 1024 * 1024
 _WORKSPACE_ROOT_PLACEHOLDER = "${SM_WORKSPACE_ROOT}"
 _USER_REFERENCE_FILE = "user-reference.json"
+_PREPARATION_LOG_RECEIPT = "preparation-log-receipt.json"
 
 
 def _object(payload: object, label: str) -> dict[str, object]:
@@ -181,6 +185,38 @@ def _parse_dataset_refs(value: object) -> tuple[dict[str, object], ...]:
         raw_files = ref.get("files")
         if not isinstance(raw_files, list):
             raise ValueError("dataset files must be an array")
+        if "archive_format" in ref or "volumes" in ref:
+            if ref.get("archive_format") != "tar" or raw_files:
+                raise ValueError("dataset archive must be tar with no individual files")
+            raw_volumes = ref.get("volumes")
+            if not isinstance(raw_volumes, list) or not 1 <= len(raw_volumes) <= _MAX_DATASET_VOLUMES:
+                raise ValueError("dataset archive volume count is invalid")
+            volumes = []
+            for index, raw_volume in enumerate(raw_volumes):
+                volume = _object(raw_volume, "dataset archive volume")
+                _reject_unknown(volume, _DATASET_VOLUME_FIELDS, "dataset archive volume")
+                number = volume.get("volume_index")
+                if isinstance(number, bool) or not isinstance(number, int) or number != index:
+                    raise ValueError("dataset archive volume indexes must be contiguous in order")
+                hint = f"volume-{index:05d}.tar"
+                if volume.get("object_key_hint") != hint:
+                    raise ValueError("dataset archive volume name is invalid")
+                size = volume.get("size_bytes")
+                if isinstance(size, bool) or not isinstance(size, int) or not 1 <= size <= _MAX_DATASET_VOLUME_BYTES:
+                    raise ValueError("dataset archive volume size_bytes is invalid")
+                total_bytes += size
+                if total_bytes > _MAX_DATASET_BYTES:
+                    raise ValueError("dataset total size exceeds limit")
+                url = _optional_url(volume, "presigned_url")
+                if not url:
+                    raise ValueError("dataset archive presigned_url is required")
+                volumes.append({
+                    "volume_index": index, "object_key_hint": hint, "size_bytes": size,
+                    "sha256": _optional_hash(volume, "sha256", required=True), "presigned_url": url,
+                })
+            refs.append({"version_id": version_id, "content_hash": content_hash,
+                         "archive_format": "tar", "volumes": tuple(volumes), "files": ()})
+            continue
         files = []
         seen_paths = set()
         for raw_file in raw_files:
@@ -449,6 +485,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         leased = False
         completed = False
         failure = None
+        preparation_logs_incomplete = False
         try:
             self.runtime.assert_workload_open(job_id)
             await self._send_state(request_id, job_id, "preparing", "prepare")
@@ -490,17 +527,22 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     raise RuntimeError("environment build already in progress")
                 _BUILDING_CACHES.add(cache_id)
                 try:
-                    await self._build_environment(request_id, job_id, cache_id, data)
+                    preparation_logs_incomplete = await self._build_environment(request_id, job_id, cache_id, data)
                 finally:
                     _BUILDING_CACHES.discard(cache_id)
             self.runtime.assert_workload_open(job_id)
+            preparation_logs_incomplete = self._record_preparation_log_receipt(
+                job_id, request_id, cache_id, preparation_logs_incomplete,
+            )
             self._write_workload_metadata(
                 job_id, cache_id, str(data["cache_key"]),
                 dataset_version_ids=tuple(str(ref["version_id"]) for ref in data["dataset_version_refs"]),
             )
-            await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=reused)
+            await self._send_state(request_id, job_id, "ready", "prepare", cache_reused=reused,
+                                   preparation_logs_incomplete=preparation_logs_incomplete)
             completed = True
-            return {"ok": True, "cache_reused": reused}
+            return {"ok": True, "cache_reused": reused,
+                    "preparation_logs_incomplete": preparation_logs_incomplete}
         except Exception as exc:
             failure = exc
             raise
@@ -513,7 +555,10 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     pass
             if failure is not None:
                 try:
-                    await self._send_state(request_id, job_id, "failed", "prepare", error=str(failure))
+                    if cache_id:
+                        preparation_logs_incomplete = self._read_preparation_log_receipt(job_id, request_id, cache_id)
+                    await self._send_state(request_id, job_id, "failed", "prepare", error=str(failure),
+                                           preparation_logs_incomplete=preparation_logs_incomplete)
                 except Exception:
                     # The original action failure remains authoritative even
                     # if the advisory asynchronous state update is unavailable.
@@ -583,11 +628,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 # isolation 在下方 dict(data["isolation"]) 初始化后再写入。
                 platform_group = str(platform_user["group_name"])
             else:
-                # 降权工作负载没有可写的系统 HOME，且不能共享宿主 /tmp。把通用
-                # 用户配置与临时文件根固定在当前 Job 的 Runtime Port 工作区；
-                # 即使调用方提交同名变量也不得越过 owner 隔离目录。
+                # 降权工作负载的 HOME 固定在当前任务工作区。
                 environment["HOME"] = workspace_root
-            environment["TMPDIR"] = workspace_root
             # 与 docker runner 保持同一契约：训练脚本用 SM_WORKSPACE_ROOT 定位
             # 可写工作区（数据集、产出、checkpoint）。venv 侧此前只注入
             # HOME/TMPDIR，缺少该变量会让按契约编写的入口退回容器内并不存在的
@@ -598,6 +640,10 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             environment["SM_WORKLOAD_ID"] = job_id
             isolation = dict(data["isolation"])
             artifact_env = {
+                # Signed managed-cache launch requires a private systemd mount
+                # namespace (PrivateTmp=yes); native/shared fallback is denied.
+                # Keep AF_UNIX paths short for multiprocessing.resource_sharer.
+                "TMPDIR": "/tmp", "TMP": "/tmp", "TEMP": "/tmp",
                 "SM_WORKSPACE_ROOT": workspace_root,
                 "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
                 "CUDA_VISIBLE_DEVICES": environment["CUDA_VISIBLE_DEVICES"],
@@ -715,10 +761,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 exit_code=result.get("exit_code"),
                 finished_at=result.get("finished_at"),
                 # 资源用量为可选增强信息，宿主端口不可用时为空值。
-                cpu_usage_pct=result.get("cpu_usage_pct"),
-                memory_used_bytes=result.get("memory_used_bytes"),
-                memory_limit_bytes=result.get("memory_limit_bytes"),
-                **{k: result[k] for k in ("reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete") if k in result},
+                **{k: result[k] for k in ("cpu_usage_pct", "memory_used_bytes", "memory_limit_bytes", "disk_read_bytes", "disk_write_bytes", "network_rx_bytes", "network_tx_bytes", "resource_scope") if k in result},
+                **{k: result[k] for k in ("reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete", "workload_quiescent", "quiescence_receipt") if k in result},
             )
             # Monitor 以动作结果判定进程终态；异步 state_changed 在 gRPC
             # 节点链路上不保证送达，必须同步回传探测结果。
@@ -728,7 +772,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 "status": str(result["status"]),
                 "exit_code": result.get("exit_code"),
                 "finished_at": result.get("finished_at"),
-                **{k: result[k] for k in ("reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete") if k in result},
+                **{k: result[k] for k in ("cpu_usage_pct", "memory_used_bytes", "memory_limit_bytes", "disk_read_bytes", "disk_write_bytes", "network_rx_bytes", "network_tx_bytes", "resource_scope") if k in result},
+                **{k: result[k] for k in ("reliable_output", "output_final_seq", "output_ack_seq", "logs_incomplete", "output_capture_incomplete", "workload_quiescent", "quiescence_receipt") if k in result},
             }
         except Exception as exc:
             await self._send_state(request_id, job_id, "failed", "probe", pid=pid, error=str(exc))
@@ -874,6 +919,9 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         for ref in refs or ():
             version_id = str(ref["version_id"])
             root = f"workspace/datasets/{version_id}"
+            if ref.get("archive_format") == "tar":
+                await self._prepare_dataset_archive(job_id, ref, root)
+                continue
             self.runtime.ensure_directory("workload", job_id, root)
             for item in ref["files"]:
                 await self.runtime.download(
@@ -883,6 +931,60 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                     url=str(item["presigned_url"]),
                     sha256=str(item["sha256"]),
                 )
+
+    async def _prepare_dataset_archive(self, job_id: str, ref, root: str) -> None:
+        """Verify trusted raw tar volumes in private staging before exposing a dataset."""
+        version_id = str(ref["version_id"])
+        base = f"dataset-archives/{version_id}"
+        staging = f"{base}/staging"
+        receipt = f"{base}/receipt.json"
+        identity = {"content_hash": ref["content_hash"], "volumes": [
+            {"volume_index": volume["volume_index"], "size_bytes": volume["size_bytes"],
+             "sha256": volume["sha256"]} for volume in ref["volumes"]
+        ]}
+        self.runtime.assert_workload_open(job_id)
+        job_root = self.runtime.resolve_path("workload", job_id, "").rstrip("/")
+        for relative in (root, base):
+            if self.runtime.resolve_path("workload", job_id, relative) != f"{job_root}/{relative}":
+                raise ValueError("dataset archive path escaped its workload directory")
+        if self.runtime.exists("workload", job_id, root):
+            if (self.runtime.exists("workload", job_id, receipt)
+                    and not self.runtime.exists("workload", job_id, staging)
+                    and self.runtime.read_json("workload", job_id, receipt) == identity):
+                return
+            raise ValueError("dataset archive destination already exists")
+        self.runtime.remove("workload", job_id, base)
+        published = False
+        try:
+            self.runtime.ensure_directory("workload", job_id, staging)
+            for volume in ref["volumes"]:
+                self.runtime.assert_workload_open(job_id)
+                archive = f"{base}/{volume['object_key_hint']}"
+                result = await self.runtime.download(
+                    scope="workload", resource_id=job_id, relative_path=archive,
+                    url=str(volume["presigned_url"]), sha256=str(volume["sha256"]),
+                    max_bytes=volume["size_bytes"],
+                )
+                if (not isinstance(result, Mapping) or result.get("sha256") != volume["sha256"]
+                        or result.get("size_bytes") != volume["size_bytes"]):
+                    raise ValueError("dataset archive volume size or SHA256 does not match")
+                self.runtime.assert_workload_open(job_id)
+                self.runtime.extract_tar(
+                    source_scope="workload", source_id=job_id, source_relative=archive,
+                    target_scope="workload", target_id=job_id, target_relative=staging,
+                    allow_links=False,
+                )
+                self.runtime.remove("workload", job_id, archive)
+            self.runtime.assert_workload_open(job_id)
+            if self.runtime.exists("workload", job_id, root):
+                raise ValueError("dataset archive destination already exists")
+            # Receipt first, then atomic move; staged data is never a completed dataset.
+            self.runtime.write_json("workload", job_id, receipt, identity)
+            self.runtime.move("workload", job_id, staging, "workload", job_id, root)
+            published = True
+        finally:
+            if not published and not self.runtime.exists("workload", job_id, root):
+                self.runtime.remove("workload", job_id, base)
 
     def _resolve_dataset_args(self, job_id: str, args, dataset_version_ids) -> tuple[str, ...]:
         def resolve_path(version_id: str, suffix: str) -> str:
@@ -1028,13 +1130,31 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         except (OSError, PermissionError, RuntimeError, ValueError):
             return False
 
+    def _read_preparation_log_receipt(self, job_id: str, request_id: str, cache_id: str) -> bool:
+        if not self.runtime.exists("workload", job_id, _PREPARATION_LOG_RECEIPT):
+            return False
+        value = self.runtime.read_json("workload", job_id, _PREPARATION_LOG_RECEIPT)
+        return (isinstance(value, Mapping) and value.get("job_id") == job_id
+                and value.get("request_id") == request_id and value.get("cache_id") == cache_id
+                and value.get("preparation_logs_incomplete") is True)
+
+    def _record_preparation_log_receipt(self, job_id: str, request_id: str, cache_id: str,
+                                        incomplete: bool) -> bool:
+        # A retry of the same prepare must not clear an earlier proven loss.
+        incomplete = incomplete is True or self._read_preparation_log_receipt(job_id, request_id, cache_id)
+        self.runtime.write_json("workload", job_id, _PREPARATION_LOG_RECEIPT, {
+            "job_id": job_id, "request_id": request_id, "cache_id": cache_id,
+            "preparation_logs_incomplete": incomplete,
+        })
+        return incomplete
+
     async def _build_environment(
         self,
         request_id: str,
         job_id: str,
         cache_id: str,
         data: Mapping[str, object],
-    ) -> None:
+    ) -> bool:
         """构建或解包插件环境缓存。"""
         data = {**data, "job_id": job_id, "request_id": request_id}
         # 临时缓存目录名必须落在 Runtime Port 的资源 ID 长度上限内（128）。
@@ -1049,7 +1169,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             self.runtime.release_cache(job_id, temporary_id)
             raise RuntimeError("temporary environment is leased by another job")
         try:
-            await self._populate_environment(
+            return await self._populate_environment(
                 request_id, job_id, cache_id, temporary_id, data
             )
         finally:
@@ -1062,7 +1182,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         cache_id: str,
         temporary_id: str,
         data: Mapping[str, object],
-    ) -> None:
+    ) -> bool:
         """归档解压后移动；新建的 venv 必须直接使用最终路径，最后发布就绪标记。"""
         data = {**data, "job_id": job_id, "request_id": request_id}
         archive_url = str(data.get("venv_archive_url") or "")
@@ -1116,6 +1236,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
                 timeout_seconds=600,
                 **self._process_output_kwargs(request_id, job_id, data, "venv_create"),
             )
+            if create_result.get("output_truncated") is True:
+                self._record_preparation_log_receipt(job_id, request_id, cache_id, True)
             if create_result["exit_code"] != 0:
                 raise self._process_failure("environment create", create_result)
         # 不能仅把请求版本写入标记：验证实际环境（包括归档）后才安装或发布。
@@ -1135,10 +1257,13 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             timeout_seconds=30,
             **self._process_output_kwargs(request_id, job_id, data, "venv_verify"),
         )
+        if verification.get("output_truncated") is True:
+            self._record_preparation_log_receipt(job_id, request_id, cache_id, True)
         if verification["exit_code"] != 0:
             raise self._process_failure("environment Python version verification", verification)
         if not archive_url:
             await self._install_requirements(request_id, job_id, cache_id, data)
+        preparation_logs_incomplete = self._read_preparation_log_receipt(job_id, request_id, cache_id)
         self.runtime.assert_workload_open(job_id)
         self.runtime.publish_cache_ready(job_id, cache_id, {
             "python_version": python_version,
@@ -1146,6 +1271,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             "cache_key": str(data["cache_key"]),
             "created_at": time.time(),
         })
+        return preparation_logs_incomplete
 
     async def _install_requirements(
         self,
@@ -1153,12 +1279,12 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         job_id: str,
         temporary_id: str,
         data: Mapping[str, object],
-    ) -> None:
+    ) -> bool:
         """仅从签名 wheelhouse 安装 requirements。"""
         data = {**data, "job_id": job_id, "request_id": request_id}
         requirements_url = str(data.get("requirements_url") or "")
         if not requirements_url:
-            return
+            return False
         await self._preparation_stage(data, "requirements")
         await self.runtime.download(
             scope="workload",
@@ -1218,10 +1344,14 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         finally:
             if uv_cache_id:
                 self.runtime.release_cache(job_id, uv_cache_id)
+        preparation_logs_incomplete = self._record_preparation_log_receipt(
+            job_id, request_id, temporary_id, result.get("output_truncated") is True,
+        )
         if result["exit_code"] != 0:
             # Never fall back after dependency / integrity failure.
             raise self._process_failure("package install", result)
         await self._preparation_stage(data, "pip_complete")
+        return preparation_logs_incomplete
 
     def _process_failure(self, label: str, result: Mapping[str, object]) -> RuntimeError:
         """构造进程执行失败异常，携带 stderr 尾部使失败原因可定位。
@@ -1230,6 +1360,8 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
         让 Panel 侧失败原因能定位到具体报错行（如 pip 缺包行）而非只有退出码。
         """
         message = f"{label} failed: {result['exit_code']}"
+        if result.get("output_truncated") is True:
+            message += "; preparation logs incomplete"
         tail = str(result.get("stderr_tail") or "").strip()
         if tail:
             message = f"{message}; stderr_tail: {tail[-2048:]}"

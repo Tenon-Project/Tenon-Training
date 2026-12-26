@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime
 
-from src.plugin_sdk.time import system_now
+from src.plugin_sdk import Log
+from src.plugin_sdk.data import DataFilter, DataQuery, DataSort
+from src.plugin_sdk.time import parse_datetime_value, system_now
 
 from ..repositories import SchedulerDataRepository
 from .fair_share_v3 import FairShareConfig
@@ -150,6 +152,80 @@ def _planning_config(payload: object) -> SchedulerPlanningConfig:
     )
 
 
+def promote_dispatched_job_running(
+    plugin: object,
+    deliver_core,
+    *,
+    job_id: str,
+    exec_handle_id: str,
+    runner_kind: str,
+) -> bool:
+    """单机 V3 派发确认后立即推进到 running。
+
+    Runner 的 ``prepare``（拉镜像 / 建 venv / pip install 等初始化）与
+    ``launch``（启动用户训练代码）均已在 ``deliver_runner`` 内完成，且
+    ``training.runner.execution.register`` 已把真实 ``started_at`` 写入
+    ``TrainingJobAttempt``。在 ``core_commit`` 与队列 ACK 完成后直接同步推
+    进到 ``running``，避免任务依赖一次性异步边沿事件而滞留在「初始化中」。
+    """
+    try:
+        from ...repositories.job_queries import JobQueryRepository
+        current_job = JobQueryRepository(plugin.ctx.data).get(str(job_id))
+        if current_job is not None:
+            if current_job.state == "running":
+                return True
+            if current_job.state != "dispatching":
+                return False
+    except Exception:
+        pass
+
+    started_at_ts = 0
+    try:
+        page = plugin.ctx.data.repository("TrainingJobAttempt").list(DataQuery(
+            filters=(
+                DataFilter("job_id", "eq", str(job_id)),
+                DataFilter("runner_exec_handle", "eq", str(exec_handle_id)),
+            ),
+            ordering=(DataSort("attempt_no", "desc"),),
+            page_size=1,
+            select=("job_id", "runner_exec_handle", "started_at"),
+        ))
+        if page.records:
+            fields = page.records[0].fields
+            if (
+                str(fields.get("job_id")) == str(job_id)
+                and fields.get("runner_exec_handle") == str(exec_handle_id)
+            ):
+                parsed = parse_datetime_value(fields.get("started_at"))
+                if parsed is not None:
+                    started_at_ts = max(0, int(parsed.timestamp()))
+    except Exception:
+        started_at_ts = 0
+
+    try:
+        deliver_core(
+            "training.job.update_state",
+            {
+                "actor_context": {
+                    "user_id": 0,
+                    "service_caller_plugin_id": "training-scheduler",
+                },
+                "job_id": str(job_id),
+                "new_state": "running",
+                "runner_exec_handle": str(exec_handle_id),
+                "runner_kind": str(runner_kind),
+                "started_at_ts": started_at_ts,
+            },
+        )
+        return True
+    except Exception as exc:
+        Log.warning(
+            "[training-scheduler] 派发确认后推进 running 失败，等待心跳/监控收敛 "
+            f"job_id={job_id} handle={exec_handle_id} error={type(exc).__name__}: {exc}"
+        )
+        return False
+
+
 def run_scheduler_tick_v3(
     plugin: object,
     payload: object = None,
@@ -190,6 +266,15 @@ def run_scheduler_tick_v3(
         deliver_core=adapter.deliver_core,
         deliver_runner=adapter.deliver_runner, durable_dispatch=True,
     )
+    for item in result.delivery.items:
+        if item.status in {"acknowledged", "ack_replayed"} and item.receipt is not None:
+            promote_dispatched_job_running(
+                plugin,
+                adapter.deliver_core,
+                job_id=item.receipt.job_id,
+                exec_handle_id=item.receipt.exec_handle_id,
+                runner_kind=item.receipt.runner_kind,
+            )
     preparation = result.preparation.counts
     delivery = result.delivery.counts
     return {
@@ -224,4 +309,4 @@ def run_scheduler_tick_v3(
     }
 
 
-__all__ = ("run_scheduler_tick_v3",)
+__all__ = ("promote_dispatched_job_running", "run_scheduler_tick_v3")

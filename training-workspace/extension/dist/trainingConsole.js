@@ -57,6 +57,7 @@ function safeFailure(error) {
         case 'invalid_request':
         case 'Workspace IPC rejected request: invalid_request': return 'invalid_request';
         case 'busy': return 'busy';
+        case 'submission_uncertain': return 'submission_uncertain';
         case 'Workspace IPC rejected request: action_rate_limited':
         case 'Workspace IPC rejected request: training_read_rate_limited': return 'rate_limited';
         case 'Workspace IPC rejected request: workspace_session_stale': return 'session_stale';
@@ -147,6 +148,7 @@ function validateQuery(input) {
                 invalid();
             break;
         case 'currentSubmission':
+        case 'resumeSubmission':
         case 'openProject':
             if (!shape(p, []))
                 invalid();
@@ -291,7 +293,7 @@ class TrainingConsole {
         let active = 0, closed = false;
         const statusOps = new Set();
         const allowedJobIds = new Set();
-        const allowed = new Set(sidebar ? ['read', 'openConsole', 'openProject'] : ['read', 'submit', 'status', 'currentSubmission', 'openConsole', 'openJob', 'openProject']);
+        const allowed = new Set(sidebar ? ['read', 'openConsole', 'openProject'] : ['read', 'submit', 'resumeSubmission', 'status', 'currentSubmission', 'openConsole', 'openJob', 'openProject']);
         const listener = webview.onDidReceiveMessage(async (raw) => {
             let q;
             try {
@@ -328,18 +330,24 @@ class TrainingConsole {
                 return;
             }
             // Bound submissions across all views. The browser cannot submit arbitrary broker actions.
-            if (q.action === 'submit' && (this.posting || this.activeOperation)) {
+            const submitting = q.action === 'submit' || q.action === 'resumeSubmission';
+            if (submitting && this.posting) {
                 send({ ok: false, error: 'busy' });
                 return;
             }
             active++;
-            if (q.action === 'submit')
+            if (submitting)
                 this.posting = true;
             try {
                 let result;
                 switch (q.action) {
-                    case 'submit': {
-                        const operation = await this.host.submit(validateSubmission(p));
+                    case 'submit':
+                    case 'resumeSubmission': {
+                        if (q.action === 'submit' && (this.activeOperation || this.host.acceptedOperation()))
+                            throw new Error('busy');
+                        if (q.action === 'submit' && this.host.hasPendingSubmission())
+                            throw new Error('submission_uncertain');
+                        const operation = q.action === 'submit' ? await this.host.submit(validateSubmission(p)) : await this.host.resumeSubmission();
                         if (!uuid(operation.operation_id))
                             invalid();
                         if (statusOps.size >= 128)
@@ -350,7 +358,7 @@ class TrainingConsole {
                         break;
                     }
                     case 'status': {
-                        if (!statusOps.has(String(p.id)) && this.activeOperation !== p.id)
+                        if (!statusOps.has(String(p.id)) && this.activeOperation !== p.id && this.host.acceptedOperation() !== p.id)
                             invalid();
                         const status = await this.host.status(String(p.id));
                         if (!object(status) || !text(status.state, 64))
@@ -361,7 +369,7 @@ class TrainingConsole {
                         break;
                     }
                     case 'currentSubmission':
-                        result = { operation_id: this.activeOperation || null, posting: this.posting };
+                        result = { operation_id: this.activeOperation || this.host.acceptedOperation() || null, posting: this.posting, pending: this.host.hasPendingSubmission() };
                         break;
                     case 'openConsole':
                         this.show(p.view, p.jobId);
@@ -387,7 +395,7 @@ class TrainingConsole {
             }
             finally {
                 active--;
-                if (q.action === 'submit')
+                if (submitting)
                     this.posting = false;
             }
         });

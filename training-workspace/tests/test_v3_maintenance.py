@@ -442,7 +442,10 @@ def test_v3_maintenance_retries_stop_notice_after_enqueue_failure() -> None:
     assert row["stop_notice_sent_at"] == now + timedelta(seconds=1)
 
 
-def test_v3_maintenance_retries_bounded_operations_and_only_stopped_image_migration() -> None:
+@pytest.mark.parametrize("scenario", ["normal", "changed", "unavailable"])
+def test_v3_maintenance_retries_bounded_operations_and_only_stopped_image_migration(
+    monkeypatch, scenario,
+) -> None:
     host = _host()
     now = datetime(2026, 7, 17, 16, tzinfo=timezone.utc)
     project_id = str(uuid4())
@@ -498,12 +501,43 @@ def test_v3_maintenance_retries_bounded_operations_and_only_stopped_image_migrat
     training_tasks: list[dict[str, object]] = []
     image_tasks: list[dict[str, object]] = []
 
-    result = _service(
+    if scenario == "changed":
+        from backend.repositories import maintenance
+
+        original = maintenance._bounded_list
+
+        def concurrent_update(*args, **kwargs):
+            page = original(*args, **kwargs)
+            for item in page:
+                for row in rows["WorkspaceOperation"].rows:
+                    if str(item.key.id) == row["id"]:
+                        row["version"] += 1
+                        row["updated_at"] = now
+            return page
+
+        monkeypatch.setattr(maintenance, "_bounded_list", concurrent_update)
+
+    def enqueue(task):
+        if scenario == "unavailable":
+            raise RuntimeError("queue unavailable")
+        runtime_tasks.append(task)
+
+    service = _service(
         host,
-        dispatch_operation=runtime_tasks.append,
+        dispatch_operation=enqueue,
         dispatch_training_submission=training_tasks.append,
         dispatch_image_migration=image_tasks.append,
-    ).run(now=now)
+    )
+    if scenario == "unavailable":
+        with pytest.raises(RuntimeError, match="queue unavailable"):
+            service.run(now=now)
+        assert len(training_tasks) == len(image_tasks) == 1
+        return
+    result = service.run(now=now)
+    if scenario == "changed":
+        assert not runtime_tasks and not training_tasks
+        assert rows["WorkspaceOperation"].rows[0]["attempts"] == 0
+        return
 
     assert result["runtime_operations_retried"] == 1
     assert result["image_migrations_enqueued"] == 1

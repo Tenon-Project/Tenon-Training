@@ -247,3 +247,48 @@ def test_job_experiment_names_drops_missing_or_foreign_project_experiment() -> N
     batch = [replace(rows[0], id=str(uuid.uuid4()), experiment_id=str(uuid.uuid4())) for _ in range(200)]
     batch.append(replace(rows[0], id=str(uuid.uuid4()), experiment_id=str(experiment.id)))
     assert job_experiment_names(batch)[batch[-1].id] == 'Own Experiment'
+
+
+def test_project_job_list_dataset_refs_are_exact_and_permission_gated() -> None:
+    owner, root = bootstrap_super_admin('overview-dataset-owner')
+    member, token = bootstrap_plain_user('overview-dataset-member')
+    limited, limited_token = bootstrap_plain_user('overview-dataset-limited')
+    outsider, outsider_token = bootstrap_plain_user('overview-dataset-outsider')
+    for user in (member, outsider):
+        grant_permissions(user, ('plugin.training-core.job.read', 'plugin.training-core.dataset.read'))
+    grant_permissions(limited, ('plugin.training-core.job.read',))
+    project = F.make_project(owner_user_id=owner.id, pool_total='100')
+    foreign = F.make_project(owner_user_id=owner.id, pool_total='100')
+    for user in (member, limited):
+        F.get_model('ProjectMember').objects.create(project_id=project.id, user_id=user.id, role='viewer')
+    experiment = F.make_experiment(project_id=project.id, created_by_id=owner.id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=owner.id)
+    version = F.make_dataset_version(project_id=project.id, created_by_id=owner.id, version='v2')
+    foreign_version = F.make_dataset_version(project_id=foreign.id, created_by_id=owner.id, version='v9')
+    # Explicitly seed a stale/cross-project historical ref to ensure it cannot become a link.
+    job = F.get_model('TrainingJob').objects.create(
+        id=uuid.uuid4(), experiment_id=experiment.id, project_id=project.id,
+        submitted_by_user_id=owner.id, env_preset_version_id=env.id, entrypoint='train.py',
+        state='completed', idempotency_key=str(uuid.uuid4()),
+        dataset_version_ids_json=[str(version.id), str(foreign_version.id)],
+    )
+    client = Client()
+    url = f'/api/plugins/training-core/jobs?project_id={project.id}'
+    for credential in (root, token):
+        response = get_with_token(client, url, token=credential)
+        assert response.status_code == 200, response.content
+        row = response.json()['data']['list'][0]
+        assert row['id'] == str(job.id)
+        refs = row['dataset_version_refs']
+        assert refs[0]['version_id'] == str(version.id)
+        assert refs[0]['dataset_id'] == str(version.dataset_id)
+        assert refs[0]['label'].endswith(':v2')
+        assert refs[1]['dataset_id'] is None and refs[1]['label'] is None
+        assert str(foreign_version.dataset_id) not in str(refs)
+    limited_row = get_with_token(client, url, token=limited_token).json()['data']['list'][0]
+    assert 'dataset_version_refs' not in limited_row
+    assert limited_row['dataset_version_labels'][0].endswith(':v2')
+    assert limited_row['dataset_version_labels'][1] is None
+    assert get_with_token(client, url, token=outsider_token).json()['data']['list'] == []
+    unscoped = get_with_token(client, '/api/plugins/training-core/jobs', token=root).json()['data']['list']
+    assert all('dataset_version_refs' not in row for row in unscoped)

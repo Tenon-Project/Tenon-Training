@@ -87,6 +87,7 @@ class GatewayControlEndpoint:
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[GatewayHostTunnelConnection] = set()
         self._sessions = {}
+        self._session_connections: dict[str, GatewayHostTunnelConnection] = {}
         self._authenticated_connections = 0
         self._state_executor = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="workspace-control-state"
@@ -105,6 +106,28 @@ class GatewayControlEndpoint:
     @property
     def authenticated_sessions(self):
         return tuple(self._sessions.values())
+
+    async def request_reauthentication(self, session) -> bool:
+        """Close only the exact stale-proof tunnel, never a replacement session.
+
+        This is a transient transport disconnect, not route/lease revocation.
+        Existing reconnect reconciliation and lease fencing remain authoritative.
+        """
+        key = (session.host_id, session.host_instance_id)
+        if self._sessions.get(key) is not session:
+            return False
+        connection = self._session_connections.get(session.session_id)
+        if connection is None:
+            return False
+        # The current Agent supports node-local runtime recovery. A shared or
+        # unspecified storage capability can fence workloads on disconnect;
+        # defer automatic re-auth until its active bindings are drained.
+        capability = session.capability or {}
+        if connection.bindings_snapshot() and capability.get("storage_modes") != ["node_local"]:
+            logger.warning("Runtime Host proof refresh deferred for bound non-node-local host=%s", session.host_id)
+            return False
+        await connection.close()
+        return True
 
     async def start(self, host: str, port: int) -> None:
         if self._server is not None:
@@ -189,6 +212,7 @@ class GatewayControlEndpoint:
                 host_id=identity.host_id,
                 host_instance_id=identity.host_instance_id,
                 runtime_event_handler=self._runtime_event_handler,
+                image_preparation_supported=session.image_preparation_v1,
                 metrics=self._metrics,
                 **self._limits,
             )
@@ -206,6 +230,7 @@ class GatewayControlEndpoint:
             await self._resolver.attach(connection)
             self._connections.add(connection)
             self._sessions[(identity.host_id, identity.host_instance_id)] = session
+            self._session_connections[session.session_id] = connection
             self._authenticated_connections += 1
             self._metrics.connection_started(
                 host_id=identity.host_id,
@@ -258,7 +283,10 @@ class GatewayControlEndpoint:
                 session_key = (connection.host_id, connection.host_instance_id)
                 if self._sessions.get(session_key) is session:
                     self._sessions.pop(session_key, None)
-                self._authenticated_connections -= 1
+                if self._session_connections.get(session.session_id) is connection:
+                    self._session_connections.pop(session.session_id, None)
+                if metric_active:
+                    self._authenticated_connections -= 1
                 try:
                     await self._on_host_disconnected(
                         connection.host_id,

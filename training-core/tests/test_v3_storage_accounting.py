@@ -1143,3 +1143,16 @@ def test_workspace_destroyed_api_requires_background_caller_and_exact_retained_r
         with pytest.raises(IDORError): service.api_storage_publish({**payload,'logical_bytes':1})
         assert service.api_storage_publish(payload)['accepted'] is True
         assert service.api_storage_publish(payload)['replayed'] is True
+
+
+@pytest.mark.parametrize("value", [None, "0", "-1"])
+def test_storage_unconfigured_fails_closed_with_stable_safe_code(value):
+    from backend.repositories.storage_accounting import _quota_bytes
+    from backend.services.plugin_api_errors import call_storage_plugin_api
+    from src.plugin_sdk.errors import PluginUnavailableError
+
+    with pytest.raises(PluginUnavailableError) as captured:
+        call_storage_plugin_api("reserve", lambda: _quota_bytes(value))
+    assert captured.value.code == "TRAINING_STORAGE_QUOTA_UNCONFIGURED"
+    assert captured.value.retryable is False
+    assert captured.value.details == {}

@@ -253,19 +253,46 @@ def _handle_gang_runner_state(
     if state == "running":
         result = repository.mark_gang_member_ready(gang_id, member_id)
         if result.gang.state == "ready":
-            _core_call(
-                plugin,
-                "training.job.update_state",
-                actor_context=_actor(data),
-                job_id=result.gang.root_job_id,
-                new_state="running",
-                runner_exec_handle=root_handle,
-                runner_kind=_runner_kind(data),
-                started_at_ts=_exact_nonnegative_int(
-                    data.get("started_at", 0),
-                    field_name="started_at",
-                ),
+            started_at_val = _exact_nonnegative_int(
+                data.get("started_at", 0),
+                field_name="started_at",
             )
+            try:
+                _core_call(
+                    plugin,
+                    "training.job.update_state",
+                    actor_context=_actor(data),
+                    job_id=result.gang.root_job_id,
+                    new_state="running",
+                    runner_exec_handle=root_handle,
+                    runner_kind=_runner_kind(data),
+                    started_at_ts=started_at_val,
+                )
+            except Exception as exc:
+                # 与单机路径一致：Gang 成员在 dispatch commit 落库前全部就绪时，
+                # allocating -> running 会被状态机拒绝，延迟重放一次以完成迁移。
+                if "非法状态迁移" not in str(exc) or "running" not in str(exc):
+                    raise
+                try:
+                    plugin.host_enqueue_task(
+                        "default",
+                        "training_core.scheduler_apply_runner_running",
+                        {
+                            "job_id": result.gang.root_job_id,
+                            "handle_id": root_handle,
+                            "runner_kind": _runner_kind(data),
+                            "started_at": started_at_val,
+                            "actor_context": _actor(data),
+                        },
+                        idempotency_key=f"runner-running:{result.gang.root_job_id}:{root_handle}",
+                        delay_seconds=2,
+                    )
+                except Exception as enqueue_exc:
+                    Log.warning(
+                        "[training-scheduler] Gang running 迁移延迟重放入队失败 "
+                        f"job_id={result.gang.root_job_id} error={type(enqueue_exc).__name__}: {enqueue_exc}"
+                    )
+                    raise exc from enqueue_exc
         return {
             "job_id": job_id,
             "gang_id": gang_id,
@@ -389,6 +416,18 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
     if state not in _TERMINAL_MAP:
         return {"job_id": job_id, "state": state, "terminal": False}
 
+    from ...services.reliable_exit import current_exit, delivery_complete
+    exit_job = JobQueryRepository(plugin.ctx.data).get(job_id)
+    exit_facts = current_exit(plugin.ctx.data, exit_job)
+    if exit_facts is not None:
+        handle = data.get("handle_id") or data.get("exec_handle") or data.get("runner_exec_handle")
+        if handle != exit_facts["handle"] or data.get("node_uuid") != exit_facts["node_uuid"] or kind != "venv":
+            raise ValueError("终态与可靠退出绑定不匹配")
+        if not delivery_complete(plugin.ctx.data, exit_job, exit_facts):
+            return {"job_id": job_id, "state": "collecting", "terminal": False, "deferred": True}
+        if not verified_cleanup and (data.get("finished_at") != exit_facts["process"]["finished_at"]):
+            raise ValueError("可靠退出结束时间不可改写")
+
     if state == "completed":
         from ...services.artifact_delivery import stage_process_terminal
         job = JobQueryRepository(plugin.ctx.data).get(job_id)
@@ -444,6 +483,14 @@ def handle_runner_exec_state_changed_v3(plugin: object, value: object, *, gang_r
         billing_started_at = int(reserved.timestamp()) if reserved is not None else 0
     duration = max(0, finished_at - (billing_started_at or finished_at))
     actual_gpu_hours = Decimal(len(allocations)) * Decimal(duration) / Decimal(3600)
+    if exit_facts is not None and exit_facts["released"]:
+        if allocations:
+            raise ValueError("已静止执行不允许重新出现GPU分配")
+        assigned_nodes = (exit_facts["node_uuid"],)
+        assigned_allocations = tuple(exit_facts["allocation_ids"])
+        actual_gpu_hours = Decimal(exit_facts["actual_gpu_hours"])
+        finished_at = exit_facts["process"]["finished_at"]
+        started_at = exit_facts["started_at"]
     target = _TERMINAL_MAP[state]
     normalized = dict(data)
     if entry and entry.state == "done" and not allocations:

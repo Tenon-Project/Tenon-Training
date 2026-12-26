@@ -46,8 +46,9 @@ const origLoad=Module._load;Module._load=function(request,...args){return reques
 const {activate}=require('../../extension/dist/extension.js');Module._load=origLoad;
 let client, registeredResolve;const sessions=[], pending=new Map();
 const registered=new Promise(resolve=>registeredResolve=resolve);
-const server=net.createServer(sock=>{client=sock;let buffer='';sock.on('data',data=>{buffer+=data.toString();while(buffer.includes('\n')){const [line,...rest]=buffer.split('\n');buffer=rest.join('\n');const message=JSON.parse(line);for(const [k,v] of Object.entries(identity))assert.equal(message[k],v);
- if(message.type==='register'){assert.match(message.payload.session_id,/^[0-9a-f-]{36}$/);sessions.push({sock,session:message.payload.session_id,nonce:message.nonce});sock.write(JSON.stringify({...identity,nonce:message.nonce,ok:true})+'\n');registeredResolve();}
+const server=net.createServer(sock=>{let buffer='';sock.on('data',data=>{buffer+=data.toString();while(buffer.includes('\n')){const [line,...rest]=buffer.split('\n');buffer=rest.join('\n');const message=JSON.parse(line);for(const [k,v] of Object.entries(identity))assert.equal(message[k],v);
+ if(message.type==='register'){client=sock;assert.match(message.payload.session_id,/^[0-9a-f-]{36}$/);sessions.push({sock,session:message.payload.session_id,nonce:message.nonce});sock.write(JSON.stringify({...identity,nonce:message.nonce,ok:true})+'\n');registeredResolve();}
+ else if(message.type==='activity'){assert.equal(message.payload.kind,'editor');assert.ok(['clean','dirty'].includes(message.payload.status.dirty_state));sock.write(JSON.stringify({...identity,nonce:message.nonce,ok:true})+'\n');}
  else{assert.equal(message.type,'prepare_stop_result');const req=pending.get(message.nonce);assert.ok(req);assert.equal(sock,req.sock);assert.equal(message.deadline,req.deadline);req.resolve(message.payload);pending.delete(message.nonce);}
 }});});
 async function prepare(ttl=8000,sock=client){const nonce=randomUUID();const deadline=Date.now()+ttl;const result=new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('prepare_stop_result missing')),ttl);pending.set(nonce,{deadline,sock,resolve:r=>{clearTimeout(timer);resolve(r);}});});sock.write(JSON.stringify({...identity,nonce,deadline,type:'prepare_stop',payload:{reason:'user_requested'}})+'\n');return result;}

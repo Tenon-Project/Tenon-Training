@@ -27,7 +27,7 @@ def _enqueue_operation(plugin_service, payload: dict[str, object]) -> None:
 
 def _enqueue_runtime_renewal(plugin_service, payload: dict[str, object]) -> None:
     plugin_service.host_enqueue_task(
-        "default",
+        "workspace-renewals",
         "training_workspace.runtime_renewal",
         payload,
         idempotency_key=(
@@ -82,6 +82,7 @@ def _enqueue_deploy_key_migration(
         "default",
         "training_workspace.deploy_key_migration",
         worker_payload,
+        coalesce_key=f"deploy-key-migration:{payload['workspace_id']}",
         idempotency_key=(
             f"workspace-deploy-key-migration:{payload['workspace_id']}:"
             f"{binding_version}"
@@ -374,6 +375,27 @@ def stop_notice_worker_handler(payload):
             ),
         )
         return {"notified": False, "workspace_id": workspace_id}
+    if reason in {"idle_timeout", "max_runtime"}:
+        # A delayed automatic warning must not be retargeted to a newer
+        # workspace lifecycle or lease after activity/restart. The original
+        # payload is intentionally unchanged (old queued notices remain valid).
+        from .repositories.stop_notice import current_automatic_stop_notice
+
+        try:
+            current = current_automatic_stop_notice(
+                plugin_service.ctx.data, workspace_id=workspace_id, project_id=project_id,
+                expected_version=expected_version, reason=reason, lease=lease,
+                now=datetime.now(timezone.utc),
+            )
+        except Exception:
+            current = False
+        if not current:
+            plugin_service.write_audit(
+                audit_user_id, "training.workspace.stop_notice_skipped", "TrainingWorkspace",
+                json.dumps({"workspace_id": workspace_id, "reason": reason, "outcome": "stale_notice"},
+                           ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+            )
+            return {"notified": False, "workspace_id": workspace_id}
     request_payload = {
         "request_id": request_id,
         "idempotency_key": idempotency_key,
@@ -872,7 +894,7 @@ def training_submission_worker_handler(payload):
     ).process(payload)
 
 
-def operation_worker_handler(payload):
+def operation_worker_handler(payload, *, deploy_key_migration=False):
     if not isinstance(payload, dict):
         raise ValueError("operation payload must be an object")
     plugin_service = get_plugin("training-workspace")
@@ -970,7 +992,7 @@ def operation_worker_handler(payload):
 
     data = plugin_service.ctx.data
     lifecycle = WorkspaceLifecycleService(WorkspaceLifecycleRepository(data))
-    return WorkspaceProvisioningService(
+    service = WorkspaceProvisioningService(
         WorkspaceProvisioningRepository(data),
         create_remote_repository=lambda value: plugin_service.host_call_scm_provider(
             "repository.create",
@@ -1003,7 +1025,8 @@ def operation_worker_handler(payload):
             plugin_service, project_id=project, actor_user_id=actor, key=f'scm-project-initial:{repository}:{workspace}', priority_user_id=actor,
         ),
         allow_portable_e2e_git_http=lambda: is_portable_e2e_git_http_enabled(plugin_service),
-    ).process(payload)
+    )
+    return service.process(payload, deploy_key_migration=True) if deploy_key_migration else service.process(payload)
 
 
 def _restart_storage_recovery(plugin_service, result) -> None:
@@ -1066,7 +1089,7 @@ def deploy_key_migration_worker_handler(payload):
         or payload.get("kind") != "create"
     ):
         raise ValueError("deploy key migration payload is invalid")
-    return operation_worker_handler(payload)
+    return operation_worker_handler(payload, deploy_key_migration=True)
 
 
 def deploy_key_migration_terminal_failure_handler(payload, failure):
@@ -1222,8 +1245,18 @@ class TrainingWorkspace(PluginService):
         from .services.environment_legacy import reconcile_legacy
         self.host_register_worker_handler("training_workspace.environment_legacy", lambda payload: reconcile_legacy(self, payload))
         from .services.environment_worker import reconcile
-        from .services.environment_preview import reconcile_previews
-        self.host_register_worker_handler("training_workspace.environment_preview", lambda payload: reconcile_previews(self, payload))
+        from .services.environment_preview import reconcile_previews, process_preview
+        # Runtime Gateway start has its own 110s deadline and the host RPC
+        # allows up to 180s. A 30s outer sandbox timeout falsely finalizes
+        # in-flight starts before the fenced host operation can return.
+        self.host_register_worker_handler("training_workspace.environment_preview",
+                                          lambda payload: reconcile_previews(self, payload))
+        self.host_register_worker_handler("training_workspace.environment_preview_operation",
+                                          lambda payload: process_preview(self, payload, kind="operation"),
+                                          timeout_seconds=300)
+        self.host_register_worker_handler("training_workspace.environment_preview_renewal",
+                                          lambda payload: process_preview(self, payload, kind="renewal"),
+                                          timeout_seconds=60)
         self.host_register_worker_handler("training_workspace.environment", lambda payload: reconcile(self, payload))
         from .services.runtime_start_cleanup import runtime_start_cleanup_worker
         from .services.capability import capability_cleanup_worker, capability_orphan_cleanup_worker
@@ -1246,6 +1279,7 @@ class TrainingWorkspace(PluginService):
         self.host_register_worker_handler(
             "training_workspace.operation",
             operation_worker_handler,
+            timeout_seconds=300,
         )
         self.host_register_worker_handler(
             "training_workspace.deploy_key_migration",

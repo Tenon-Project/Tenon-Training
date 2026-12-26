@@ -25,7 +25,8 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
     expect(component).toContain('const overviewMetrics = computed<OverviewMetric[]>')
     expect(component).toContain('const recentJobs = computed(() => [...jobs.value]')
     expect(component).toContain('function jobTimestamp')
-    expect(component).toContain('function formatGpuRequest')
+    expect(component).toContain('function formatGpuSummary')
+    expect(component).toContain('return gpuSummary(item.assigned_gpus, item.gpu_request,')
     expect(component).not.toContain('jobs.value.slice(0, 4)')
     expect(component).not.toContain('mockJobs')
     expect(component).not.toContain('fixtureJobs')
@@ -69,7 +70,9 @@ describe('TrainingExperimentDetail visual and contract wiring', () => {
     expect(component).toContain('v-if="jobDiagnosis(item).available"')
     expect(component).toContain('training-experiment-detail__diagnosis-hint')
     expect(component).toContain('ExperimentJobCard')
-    expect(component).toContain(':footnote="jobDiagnosis(item).available ? diagnosisHint(item) : \'\'"')
+    expect(component).toContain('data-test="experiment-diagnosis-mobile"')
+    expect(component).toContain('data-test="experiment-diagnosis-desktop"')
+    expect(component).toContain("query: { tab: 'timeline' }")
   })
 
   it('keeps real navigation and destructive-action contracts intact', () => {

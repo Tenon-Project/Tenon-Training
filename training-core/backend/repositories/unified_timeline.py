@@ -15,9 +15,13 @@ from src.plugin_sdk.data import (
     NamedQueryRequest,
     PageDTO,
     RecordDTO,
+    RecordKey,
+    RecordKey,
     ScalarResultDTO,
 )
 from src.plugin_sdk.errors import PluginConflictError
+from ..timeline_visibility import ordinary_technical_outbox, ordinary_technical_unified
+from ..exceptions import IDORError
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,9 @@ class OutboxTimelineRecord:
     event_type: str
     payload: Mapping[str, object]
     created_at: datetime | None
+    failure_count: int = 0
+    dead_lettered_at: datetime | None = None
+    published: bool = False
 
 
 def _optional_id(value: object) -> str | None:
@@ -147,6 +154,53 @@ class UnifiedTimelineRepository:
         ))
         return UnifiedTimelineRecord.from_dto(page.records[0]) if page.records else None
 
+    def run_scope(self, project_id: str, run_id: str, *, job_id: str | None = None,
+                  experiment_id: str | None = None) -> DataPredicate:
+        run = self.__data.repository('TrackingRun').get(key=RecordKey(run_id),
+            select=('project_id', 'experiment_id', 'job_id', 'attempt_id'))
+        if run is None or str(run.fields['project_id']) != project_id:
+            raise IDORError('运行记录不属于当前项目')
+        run_exp = str(run.fields['experiment_id'])
+        run_job = _optional_id(run.fields['job_id'])
+        run_attempt = _optional_id(run.fields['attempt_id'])
+        if (job_id is not None and job_id != run_job or experiment_id is not None and experiment_id != run_exp):
+            raise IDORError('运行记录与任务或实验不匹配')
+        exp_scope = DataPredicate.any_of(DataFilter('experiment_id', 'eq', run_exp), DataFilter('experiment_id', 'is_null', True))
+        job_scope = DataFilter('job_id', 'is_null', True)
+        if run_job:
+            job_scope = DataPredicate.any_of(DataFilter('job_id', 'eq', run_job), job_scope)
+        exact = DataPredicate.all_of(DataFilter('run_id', 'eq', run_id), exp_scope, job_scope)
+        if not run_job:
+            if run_attempt:
+                raise IDORError('运行记录的尝试缺少关联任务')
+            return exact
+        job = self.__data.repository('TrainingJob').get(key=RecordKey(run_job), select=('project_id', 'experiment_id'))
+        if job is None or str(job.fields['project_id']) != project_id or str(job.fields['experiment_id']) != run_exp:
+            raise IDORError('运行记录关联任务身份不匹配')
+        attempt_repo = self.__data.repository('TrainingJobAttempt')
+        if run_attempt:
+            attempt = attempt_repo.get(key=RecordKey(run_attempt), select=('job_id', 'project_id', 'experiment_id'))
+            if (attempt is None or str(attempt.fields['job_id']) != run_job
+                    or str(attempt.fields['project_id']) != project_id or str(attempt.fields['experiment_id']) != run_exp):
+                raise IDORError('运行记录关联尝试身份不匹配')
+        attempts = attempt_repo.list(DataQuery(filters=(DataFilter('job_id', 'eq', run_job),),
+            page_size=2, select=('job_id', 'project_id', 'experiment_id')))
+        # A job-level event without run/attempt identity is attributable only
+        # when the job has one genuine attempt (or is a legacy no-attempt job).
+        if attempts.total > 1:
+            return exact
+        if attempts.total == 1:
+            attempt = attempts.records[0]
+            if (str(attempt.fields['job_id']) != run_job or str(attempt.fields['project_id']) != project_id
+                    or str(attempt.fields['experiment_id']) != run_exp
+                    or run_attempt is not None and str(attempt.key.id) != run_attempt):
+                raise IDORError('运行记录关联尝试身份不匹配')
+        elif run_attempt:
+            raise IDORError('运行记录关联尝试不存在')
+        return DataPredicate.any_of(exact, DataPredicate.all_of(
+            DataFilter('run_id', 'is_null', True), DataFilter('job_id', 'eq', run_job), exp_scope,
+        ))
+
     @staticmethod
     def filters(
         project_id: str, *, run_id: str | None = None, job_id: str | None = None,
@@ -167,17 +221,22 @@ class UnifiedTimelineRepository:
             result.append(DataFilter("wall_time", "gt", cursor_wall_time))
         return tuple(result)
 
-    def list(self, filters: tuple[DataFilter, ...], *, limit: int) -> TimelinePage:
+    def list(self, filters: tuple[DataFilter, ...], *, limit: int,
+             scope: DataPredicate | None = None, after: DataPredicate | None = None) -> TimelinePage:
+        visible = DataPredicate.negate(ordinary_technical_unified())
+        predicate = DataPredicate.all_of(*(item for item in (visible, scope, after) if item is not None))
         page = self.__data.repository("TrainingUnifiedTimelineEvent").list(DataQuery(
             filters=filters,
+            predicate=predicate,
             ordering=(DataSort("wall_time", "asc"), DataSort("created_at", "asc"), DataSort("id", "asc")),
             page=1, page_size=limit,
         ))
         return TimelinePage(tuple(UnifiedTimelineRecord.from_dto(item) for item in page.records), page.total)
 
-    def summary(self, filters: tuple[DataFilter, ...]) -> TimelineSummary:
+    def summary(self, filters: tuple[DataFilter, ...], *, scope: DataPredicate | None = None) -> TimelineSummary:
         repository = self.__data.repository("TrainingUnifiedTimelineEvent")
-        predicate = DataPredicate.all_of(*filters)
+        predicate = DataPredicate.all_of(*filters, DataPredicate.negate(ordinary_technical_unified()),
+                                         *((scope,) if scope is not None else ()))
 
         def query(name: str):
             return repository.query_named(NamedQueryRequest(name=name, filters=predicate))
@@ -216,7 +275,10 @@ class UnifiedTimelineRepository:
             filters.append(DataFilter("id", "eq", event_id))
         page = self.__data.repository("JobOutboxEvent").list(DataQuery(
             filters=tuple(filters),
-            predicate=DataPredicate.negate(DataFilter("event_type", "in", excluded_event_types)),
+            predicate=DataPredicate.all_of(
+                DataPredicate.negate(DataFilter("event_type", "in", excluded_event_types)),
+                DataPredicate.negate(ordinary_technical_outbox()),
+            ),
             ordering=(DataSort("created_at", "asc"), DataSort("id", "asc")),
             page=1, page_size=limit,
         ))
@@ -228,6 +290,9 @@ class UnifiedTimelineRepository:
             result.append(OutboxTimelineRecord(
                 id=str(record.key.id), event_type=str(record.fields["event_type"]),
                 payload=dict(payload), created_at=_datetime(record.fields.get("created_at")),
+                failure_count=int(record.fields.get("failure_count") or 0),
+                dead_lettered_at=_datetime(record.fields.get("dead_lettered_at")),
+                published=bool(record.fields.get("published")),
             ))
         return tuple(result)
 

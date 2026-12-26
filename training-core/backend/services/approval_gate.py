@@ -41,6 +41,7 @@ _KIND_BY_OPERATION = {
     'training.delete.job': 'job_delete',
     'training.transfer_budget_source': 'project_budget_transfer',
     'training.runner.cleanup.replay': 'runner_cleanup_replay',
+    'training.artifacts.discard_unpublished': 'artifact_discard_unpublished',
     'training.hpo.study.start': 'hpo_study_start',
 }
 

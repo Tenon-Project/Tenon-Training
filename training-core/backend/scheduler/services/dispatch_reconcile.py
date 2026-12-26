@@ -163,7 +163,16 @@ def run_due_dispatch_reconciles(plugin,adapter,repository,*,now=None,limit=5):
                 if fresh is None or fresh[1]['phase']!='committed':raise PluginConflictError('commit proof absent')
                 p=fresh[1]
             terminal_reclaimed=_ack_proven(data,p)
-            if not terminal_reclaimed:acknowledge_single_entry_dispatch(repository,intent=intent)
+            if not terminal_reclaimed:
+                acknowledge_single_entry_dispatch(repository,intent=intent)
+                from .scheduler_live_v3 import promote_dispatched_job_running
+                promote_dispatched_job_running(
+                    plugin,
+                    adapter.deliver_core,
+                    job_id=intent.job_id,
+                    exec_handle_id=request['exec_handle_id'],
+                    runner_kind=intent.runner_kind,
+                )
             repository.finish_dispatch_ledger(request['exec_handle_id'],'done')
             recovered+=1
         except Exception as exc:

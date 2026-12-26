@@ -29,7 +29,7 @@ vi.mock('@plugin/composables/useTrainingApi.ts', () => ({
       try { return await request({ get: state.get, post: state.post }) }
       catch (error) { if (!options?.silent) state.showError((error as Error).message); throw error }
     },
-    hasPermission: (name: string) => name === 'plugin.training-core.job.read' ? state.jobRead : ['plugin.training-core.project.read', 'plugin.training-core.experiment.read', 'plugin.training-workspace.workspace.write'].includes(name) || (state.manage && ['plugin.training-core.project.admin', 'plugin.training-core.experiment.write', 'plugin.manage'].includes(name)) || (state.datasetRead && name === 'plugin.training-core.dataset.read'),
+    hasPermission: (name: string) => name === 'plugin.training-core.job.read' ? state.jobRead : ['plugin.training-core.project.read', 'plugin.training-core.experiment.read', 'plugin.training-workspace.workspace.write'].includes(name) || (state.manage && ['plugin.training-core.project.admin', 'plugin.training-core.experiment.write', 'plugin.training-core.job.cancel', 'plugin.training-core.job.delete', 'plugin.manage'].includes(name)) || (state.datasetRead && name === 'plugin.training-core.dataset.read'),
     confirm: state.confirm,
     confirmPendingApproval: state.confirmPendingApproval,
     showWarning: state.showInfo,
@@ -68,6 +68,56 @@ function render() {
   } } })
 }
 describe('项目活动父页真实读取状态接线', () => {
+  it.each(['delete', 'cancel'])('批量%s在确认后切换页面不发旧写请求', async action => {
+    state.manage = true
+    state.route!.query.tab = 'jobs'; state.route!.query.pageSize = '10'
+    jobs = page([{ ...job, state: action === 'cancel' ? 'running' : 'failed' }])
+    let accept!: (result: boolean) => void
+    state.confirm.mockImplementationOnce(() => new Promise(resolve => { accept = resolve }))
+    const originalGet = state.get.getMockImplementation()!
+    state.get.mockImplementation((url, config) => url.startsWith(trainingEndpoints.jobs.list({project_id:projectId})) ? Promise.resolve({...jobs as object,pageSize:Number(new URL(url,'http://localhost').searchParams.get('pageSize'))}) : originalGet(url,config))
+    const wrapper = render(); await flushPromises()
+    const vm = wrapper.vm as unknown as { onBatchDeleteJobs(ids: string[]): Promise<void>; onBatchCancelJobs(ids: string[]): Promise<void> }
+    const pending = action === 'delete' ? vm.onBatchDeleteJobs([job.id]) : vm.onBatchCancelJobs([job.id])
+    expect(wrapper.findAllComponents(ProjectActivityTable).map(x=>({kind:x.props('kind'),items:x.props('items'),loading:x.props('loading'),read:x.props('readState'),canCancel:x.props('canBatchCancelJobs'),canDelete:x.props('canBatchDeleteJobs')}))).toEqual(expect.arrayContaining([expect.objectContaining({kind:'jobs',items:expect.arrayContaining([expect.objectContaining({id:job.id})]),loading:false,read:'available'})]))
+    expect(state.confirm).toHaveBeenCalledTimes(1)
+    state.route!.query.tab = 'experiments'; await flushPromises()
+    state.route!.query.tab = 'jobs'; state.route!.query.pageSize = '10'; await flushPromises()
+    accept(true); await pending
+    expect(state.post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it.each(['delete', 'cancel'])('批量%s不接受其他scope的ID', async action => {
+    state.manage = true; state.route!.query.tab = 'jobs'; state.route!.query.pageSize = '10'
+    jobs = page([{ ...job, state: action === 'cancel' ? 'running' : 'failed' }])
+    const originalGet = state.get.getMockImplementation()!
+    state.get.mockImplementation((url, config) => url.startsWith(trainingEndpoints.jobs.list({project_id:projectId})) ? Promise.resolve({...jobs as object,pageSize:Number(new URL(url,'http://localhost').searchParams.get('pageSize'))}) : originalGet(url,config))
+    const wrapper = render(); await flushPromises()
+    const vm = wrapper.vm as unknown as { onBatchDeleteJobs(ids: string[]): Promise<void>; onBatchCancelJobs(ids: string[]): Promise<void> }
+    await (action === 'delete' ? vm.onBatchDeleteJobs([job.id, secondProject]) : vm.onBatchCancelJobs([job.id, secondProject]))
+    expect(state.confirm).not.toHaveBeenCalled(); expect(state.post).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('批量删除逐项核对真实当前权限、身份和提交确认，首个错误停止后续', async () => {
+    state.manage = true; state.route!.query.tab = 'jobs'; state.route!.query.pageSize = '10'
+    const second = {...job, id: 'f0050000-0000-4000-8000-000000000005'}
+    jobs = page([job, second])
+    const base = state.get.getMockImplementation()!
+    state.get.mockImplementation((url, config) => url === trainingEndpoints.jobs.detail(job.id)
+      ? Promise.resolve({...job, can_delete: true}) : base(url, config))
+    state.post.mockResolvedValue({job_id:second.id,deleted:true,state:'deleted',storage_cleanup_pending:false})
+    const originalGet = state.get.getMockImplementation()!
+    state.get.mockImplementation((url, config) => url.startsWith(trainingEndpoints.jobs.list({project_id:projectId})) ? Promise.resolve({...jobs as object,pageSize:Number(new URL(url,'http://localhost').searchParams.get('pageSize'))}) : originalGet(url,config))
+    const wrapper = render(); await flushPromises()
+    const vm = wrapper.vm as unknown as { onBatchDeleteJobs(ids: string[]): Promise<void> }
+    await vm.onBatchDeleteJobs([job.id, second.id]); await flushPromises()
+    expect(state.post).toHaveBeenCalledTimes(1)
+    expect(state.post.mock.calls[0][0]).toBe(trainingEndpoints.jobs.delete(job.id))
+    expect(state.post.mock.calls[0][1]).toEqual({confirm:true})
+    expect(state.showSuccess).not.toHaveBeenCalled(); expect(state.showError).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('删除项目时直接打开本人确认，执行成功后返回列表', async () => {
     state.manage = true
     const wrapper = render()
@@ -334,20 +384,22 @@ describe('项目活动父页真实读取状态接线', () => {
     state.jobRead = false
     const previousGet = state.get.getMockImplementation()!
     state.get.mockImplementation((url, config) => url === trainingEndpoints.projects.detail(projectId)
-      ? Promise.resolve({ id: projectId, name: 'Actual project', job_status_counts: { running: 1, queued: 0, completed: 0, error: 0 } }) : previousGet(url, config))
+      ? Promise.resolve({ id: projectId, name: 'Actual project', job_status_counts: { running: 1, queued: 0, completed: 0, error: 0 }, project_status: 'running' }) : previousGet(url, config))
     const wrapper = render(); await flushPromises()
     expect(state.get.mock.calls.some(([url]) => url.startsWith(trainingEndpoints.jobs.list()))).toBe(false)
-    expect(wrapper.findComponent(ProjectDetailHero).props('statusLabel')).toBe('可用')
+    expect(wrapper.findComponent(ProjectDetailHero).props('statusLabel')).toBe('未知状态')
     wrapper.unmount()
   })
   it.each([
-    [{ running: 1, queued: 0, completed: 204, error: 0 }, '运行中'],
-    [{ running: 0, queued: 1, completed: 204, error: 0 }, '排队中'],
-    [null, '未知状态'],
-  ])('头部使用服务端全项目状态 %j，而非当前任务页', async (counts, label) => {
+    [{ running: 1, queued: 0, completed: 204, error: 0 }, 'running', '运行中'],
+    [{ running: 0, queued: 1, completed: 204, error: 0 }, 'running', '运行中'],
+    [{ running: 0, queued: 0, completed: 204, error: 3 }, 'idle', '空闲中'],
+    [{ running: 0, queued: 0, completed: 204, error: 3 }, 'error', '错误'],
+    [null, null, '未知状态'],
+  ])('头部使用服务端全项目状态 %j，而非当前任务页', async (counts, status, label) => {
     const previousGet = state.get.getMockImplementation()!
     state.get.mockImplementation((url, config) => url === trainingEndpoints.projects.detail(projectId)
-      ? Promise.resolve({ id: projectId, name: 'Actual project', job_status_counts: counts }) : previousGet(url, config))
+      ? Promise.resolve({ id: projectId, name: 'Actual project', job_status_counts: counts, project_status: status }) : previousGet(url, config))
     const wrapper = render(); await flushPromises()
     expect(wrapper.findComponent(ProjectDetailHero).props('statusLabel')).toBe(label)
     expect(wrapper.findAllComponents(ProjectActivityTable)[1]!.props('items')).toMatchObject([job])

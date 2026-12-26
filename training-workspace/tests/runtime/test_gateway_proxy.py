@@ -548,8 +548,13 @@ async def test_lifecycle_endpoint_returns_configured_panel_handoff_for_stopped_w
     }
 
 
+@pytest.mark.parametrize(("old_revoke_reason", "old_status"), [
+    ("lease_expired", 200), ("agent_disconnected", 200), ("lease_revoked", 410),
+])
 @pytest.mark.asyncio
-async def test_lifecycle_endpoint_keeps_lease_expiry_and_replacement_recoverable(tmp_path):
+async def test_lifecycle_endpoint_preserves_exact_session_result_after_replacement(
+    tmp_path, old_revoke_reason, old_status,
+):
     from workspace_runtime_gateway.public_endpoint import WorkspacePublicEndpoint
     from workspace_runtime_gateway.routes import GatewayRouteRegistry
 
@@ -584,13 +589,14 @@ async def test_lifecycle_endpoint_keeps_lease_expiry_and_replacement_recoverable
             workspace_base_path="/ide/workspaces",
             claims=claims,
         )
-        revoke_route(database, reason="lease_expired")
-        expired = await client.get(
+        revoke_route(database, reason=old_revoke_reason)
+        expected_state = "ended" if old_status == 410 else "recovering"
+        old_response = await client.get(
             f"{gateway_url}{lifecycle_path}",
             headers={"Host": "workspace.example.com", "Cookie": cookie},
         )
-        assert expired.status == 200
-        assert await expired.json() == {"state": "recovering"}
+        assert old_response.status == old_status
+        assert (await old_response.json())["state"] == expected_state
 
         replacement = {
             "schema_version": 1,
@@ -609,6 +615,25 @@ async def test_lifecycle_endpoint_keeps_lease_expiry_and_replacement_recoverable
             "idempotency_key": "proxy-route-replacement-0001",
         }
         GatewayRouteRegistry(database).publish(replacement, now=NOW + 2)
+        new_claims = {**ticket_claims(), "route_namespace": PROJECT_ID,
+                      **{key: replacement[key] for key in (
+                          "lease_id", "fencing_epoch", "placement_version", "route_version",
+                      )}}
+        new_cookie = await exchange_cookie(
+            client, gateway_url, signing_key, workspace_origin=workspace_origin,
+            workspace_url_style="base_path", workspace_base_path="/ide/workspaces",
+            claims=new_claims,
+        )
+        assert new_cookie != cookie
+        # A new active route does not change the result for the old token.
+        for current_cookie, status, state in ((cookie, old_status, expected_state),
+                                              (new_cookie, 200, "recovering")):
+            response = await client.get(
+                f"{gateway_url}{lifecycle_path}",
+                headers={"Host": "workspace.example.com", "Cookie": current_cookie},
+            )
+            assert response.status == status
+            assert (await response.json())["state"] == state
         GatewayRouteRegistry(database).revoke(
             {
                 "schema_version": 1,
@@ -626,8 +651,14 @@ async def test_lifecycle_endpoint_keeps_lease_expiry_and_replacement_recoverable
             f"{gateway_url}{lifecycle_path}",
             headers={"Host": "workspace.example.com", "Cookie": cookie},
         )
-        assert replaced.status == 200
-        assert await replaced.json() == {"state": "recovering"}
+        assert replaced.status == old_status
+        assert (await replaced.json())["state"] == expected_state
+        ended = await client.get(
+            f"{gateway_url}{lifecycle_path}",
+            headers={"Host": "workspace.example.com", "Cookie": new_cookie},
+        )
+        assert ended.status == 410
+        assert (await ended.json())["state"] == "ended"
 
 
 @pytest.mark.asyncio

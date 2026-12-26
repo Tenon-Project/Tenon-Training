@@ -20,6 +20,8 @@ from ..repositories import SchedulerDataRepository
 from .scheduler_preparation_v3 import (
     SchedulerPreparationBatch,
     SchedulerPreparationFailure,
+    _DATASET_LIMIT_FAILURE_CODE,
+    _DATASET_INTEGRITY_FAILURE_CODE,
 )
 from .scheduler_runner_envelope_v3 import RunnerDispatchEnvelope
 from .scheduler_tick_v3 import (
@@ -1042,11 +1044,18 @@ def deliver_prepared_single_entries(
     results: list[SchedulerDeliveryItem] = []
     for prepared in prepared_items:
         if type(prepared) is SchedulerPreparationFailure:
-            if prepared.entry.attempts >= _COMPENSATED_RETRY_LIMIT:
+            if prepared.error_code == _DATASET_LIMIT_FAILURE_CODE:
                 _fail_invalid_dispatch(
                     repository, deliver_core, prepared.candidate.job_id,
-                    "派发准备已达到重试上限，请检查 GPU 厂商、型号和任务配置。",
+                    "数据集文件数、大小或归档卷数超过单次训练下发上限，请拆分数据集版本。",
                 )
+            elif prepared.entry.attempts >= _COMPENSATED_RETRY_LIMIT:
+                reason = (
+                    "数据集文件索引、完整性校验或下载准备在重试后仍未成功，请检查数据集版本并重新提交。"
+                    if prepared.error_code == _DATASET_INTEGRITY_FAILURE_CODE
+                    else "派发准备已达到重试上限，请检查 GPU 厂商、型号和任务配置。"
+                )
+                _fail_invalid_dispatch(repository, deliver_core, prepared.candidate.job_id, reason)
             results.append(SchedulerDeliveryItem(
                 prepared.candidate.id,
                 prepared.candidate.job_id,

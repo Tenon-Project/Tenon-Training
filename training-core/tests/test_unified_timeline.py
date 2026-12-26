@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import pytest
+from uuid import uuid4
 
 import training_core_test_factories as F
 
@@ -232,6 +233,74 @@ def test_list_unified_timeline_orders_by_wall_time_ascending():
     payload = svc.list_unified_timeline(actor, project_id=str(project.id))
     events = payload['events']
     assert [e['event_type'] for e in events] == ['e1', 'e2', 'e3']
+
+
+@pytest.mark.django_db(transaction=True)
+def test_run_timeline_includes_only_verified_single_attempt_unbound_job_events_and_pages_ties(monkeypatch):
+    project, exp, job, started = _make_job_with_run(1250)
+    actor = F.actor(1250)
+    svc = _timeline_service()
+    Attempt = F.get_model('TrainingJobAttempt')
+    Run = F.get_model('TrackingRun')
+    attempt = Attempt.objects.create(job_id=job.id, project_id=project.id, experiment_id=exp.id,
+                                     attempt_no=1, runner_exec_handle='attempt-one', state='completed',
+                                     idempotency_key=f'fixture-attempt-one:{job.id}')
+    Run.objects.filter(id=started['id']).update(attempt_id=attempt.id)
+    same_time = '2024-01-01T00:00:00Z'
+    exact = svc.record_unified_event(project_id=str(project.id), run_id=started['id'], source='sdk',
+        event_type='run.exact', wall_time=same_time, source_key='run-fallback-exact')
+    legacy = svc.record_unified_event(project_id=str(project.id), job_id=str(job.id), source='scheduler',
+        event_type='job.legacy', wall_time=same_time, source_key='run-fallback-legacy')
+    explicit = svc.record_unified_event(project_id=str(project.id), job_id=str(job.id), experiment_id=str(exp.id),
+        source='runner', event_type='job.explicit', wall_time=same_time, source_key='run-fallback-explicit')
+    svc.record_unified_event(project_id=str(project.id), job_id=str(job.id), experiment_id=str(uuid4()),
+        source='runner', event_type='job.wrong-experiment', wall_time=same_time, source_key='run-fallback-wrong-experiment')
+    svc.record_unified_event(project_id=str(project.id), job_id=str(uuid4()), source='runner',
+        event_type='job.other', wall_time=same_time, source_key='run-fallback-other-job')
+    cursor, read = None, []
+    for _ in range(4):
+        page = svc.list_unified_timeline(actor, project_id=str(project.id), run_id=started['id'], limit=1,
+                                         cursor_wall_time=cursor)
+        read.extend(page['events'])
+        cursor = page['next_cursor']
+        if not cursor:
+            break
+    assert cursor is None
+    assert {event['id'] for event in read} == {exact['event_id'], legacy['event_id'], explicit['event_id']}
+    assert len(read) == 3
+    assert next(event for event in read if event['id'] == legacy['event_id'])['run_id'] is None
+    assert svc.get_unified_timeline_summary(actor, project_id=str(project.id), run_id=started['id'])['total'] == 3
+    with pytest.raises(_exc().IDORError):
+        svc.list_unified_timeline(F.actor(1251), project_id=str(project.id), run_id=started['id'])
+    with pytest.raises(_exc().IDORError):
+        svc.list_unified_timeline(actor, project_id=str(project.id), run_id=started['id'], job_id=str(uuid4()))
+    with pytest.raises(_exc().ValidationError):
+        svc.list_unified_timeline(actor, project_id=str(project.id), run_id=started['id'], cursor_wall_time='v1.bad')
+
+    # A new attempt admitted between scope resolution and page reading must
+    # never let the old Run absorb unbound records from that new attempt.
+    from backend.repositories.unified_timeline import UnifiedTimelineRepository
+    actual_list = UnifiedTimelineRepository.list
+    inserted = False
+
+    def admit_second_attempt(repository, *args, **kwargs):
+        nonlocal inserted
+        if not inserted:
+            inserted = True
+            other_attempt = Attempt.objects.create(job_id=job.id, project_id=project.id, experiment_id=exp.id,
+                attempt_no=2, runner_exec_handle='attempt-two', state='completed',
+                idempotency_key=f'fixture-attempt-two:{job.id}')
+            other_run = Run.objects.create(job_id=job.id, project_id=project.id, experiment_id=exp.id,
+                attempt_id=other_attempt.id, status='finished', name='second-attempt',
+                offline_resume_key=f'fixture-run-two:{job.id}', idempotency_key=f'fixture-run-two:{job.id}')
+            svc.record_unified_event(project_id=str(project.id), run_id=str(other_run.id), job_id=str(job.id),
+                source='runner', event_type='other.attempt', wall_time=same_time, source_key='other-attempt-row')
+        return actual_list(repository, *args, **kwargs)
+
+    monkeypatch.setattr(UnifiedTimelineRepository, 'list', admit_second_attempt)
+    ambiguous = svc.list_unified_timeline(actor, project_id=str(project.id), run_id=started['id'])
+    assert [row['id'] for row in ambiguous['events']] == [exact['event_id']]
+    assert svc.get_unified_timeline_summary(actor, project_id=str(project.id), run_id=started['id'])['total'] == 1
 
 
 @pytest.mark.django_db(transaction=True)

@@ -9,6 +9,9 @@ type Value = Record<string, unknown>;
 type TrainingHost = {
   read(kind: string, page: number, id?: string): Promise<Value>;
   submit(options: Value): Promise<{operation_id: string}>;
+  hasPendingSubmission(): boolean;
+  acceptedOperation(): string | undefined;
+  resumeSubmission(): Promise<{operation_id: string}>;
   status(id: string): Promise<unknown>;
   openJob(id: string): Promise<boolean>;
   openProject(): Promise<boolean>;
@@ -31,6 +34,7 @@ function safeFailure(error: unknown): string {
     case 'invalid_request':
     case 'Workspace IPC rejected request: invalid_request': return 'invalid_request';
     case 'busy': return 'busy';
+    case 'submission_uncertain': return 'submission_uncertain';
     case 'Workspace IPC rejected request: action_rate_limited':
     case 'Workspace IPC rejected request: training_read_rate_limited': return 'rate_limited';
     case 'Workspace IPC rejected request: workspace_session_stale': return 'session_stale';
@@ -103,7 +107,7 @@ export function validateQuery(input: unknown): Query {
     case 'openConsole':
       if (!(shape(p,['view']) || shape(p,['view','jobId'])) || (p.view !== 'jobs' && p.view !== 'submit') || ('jobId' in p && (p.view !== 'jobs' || !uuid(p.jobId)))) invalid();
       break;
-    case 'currentSubmission': case 'openProject':
+    case 'currentSubmission': case 'resumeSubmission': case 'openProject':
       if (!shape(p,[])) invalid();
       break;
     default: invalid();
@@ -229,7 +233,7 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
     let active=0,closed=false;
     const statusOps=new Set<string>();
     const allowedJobIds=new Set<string>();
-    const allowed=new Set(sidebar?['read','openConsole','openProject']:['read','submit','status','currentSubmission','openConsole','openJob','openProject']);
+    const allowed=new Set(sidebar?['read','openConsole','openProject']:['read','submit','resumeSubmission','status','currentSubmission','openConsole','openJob','openProject']);
     const listener=webview.onDidReceiveMessage(async raw=>{
       let q:Query;
       try { q=validateQuery(raw); if(!allowed.has(q.action)) invalid(); }
@@ -250,27 +254,30 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
       }
       if(active>=4) {send({ok:false,error:'busy'});return;}
       // Bound submissions across all views. The browser cannot submit arbitrary broker actions.
-      if(q.action==='submit' && (this.posting||this.activeOperation)){send({ok:false,error:'busy'});return;}
+      const submitting=q.action==='submit'||q.action==='resumeSubmission';
+      if(submitting && this.posting){send({ok:false,error:'busy'});return;}
       active++;
-      if(q.action==='submit')this.posting=true;
+      if(submitting)this.posting=true;
       try{
         let result:unknown;
         switch(q.action){
-          case 'submit':{
-            const operation=await this.host.submit(validateSubmission(p));
+          case 'submit': case 'resumeSubmission':{
+            if(q.action==='submit' && (this.activeOperation||this.host.acceptedOperation()))throw new Error('busy');
+            if(q.action==='submit' && this.host.hasPendingSubmission())throw new Error('submission_uncertain');
+            const operation=q.action==='submit'?await this.host.submit(validateSubmission(p)):await this.host.resumeSubmission();
             if(!uuid(operation.operation_id))invalid();
             if(statusOps.size>=128)statusOps.delete(statusOps.values().next().value as string);
             statusOps.add(operation.operation_id);this.activeOperation=operation.operation_id;result={operation_id:operation.operation_id};break;
           }
           case 'status':{
-            if(!statusOps.has(String(p.id)) && this.activeOperation!==p.id)invalid();
+            if(!statusOps.has(String(p.id)) && this.activeOperation!==p.id && this.host.acceptedOperation()!==p.id)invalid();
             const status=await this.host.status(String(p.id));
             if(!object(status)||!text(status.state,64))invalid();
             if(terminal.has(status.state)&&this.activeOperation===p.id)this.activeOperation=undefined;
             result={state:status.state,...(uuid(status.job_id)?{job_id:status.job_id}:{})};
             break;
           }
-          case 'currentSubmission':result={operation_id:this.activeOperation||null,posting:this.posting};break;
+          case 'currentSubmission':result={operation_id:this.activeOperation||this.host.acceptedOperation()||null,posting:this.posting,pending:this.host.hasPendingSubmission()};break;
           case 'openConsole':this.show(p.view as View,p.jobId as string|undefined);result=true;break;
           case 'openJob':{
             if(!allowedJobIds.has(String(p.id))) {
@@ -285,7 +292,7 @@ export class TrainingConsole implements vscode.Disposable, vscode.WebviewViewPro
       }catch(error){
         // Never return remote error strings (may contain secrets or infrastructure internals).
         send({ok:false,error:safeFailure(error)});
-      }finally{active--;if(q.action==='submit')this.posting=false;}
+      }finally{active--;if(submitting)this.posting=false;}
     });
     return {dispose:()=>{closed=true;listener.dispose();}};
   }

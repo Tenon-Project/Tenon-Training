@@ -10,6 +10,10 @@ ARG CODE_SERVER_NODE_ARM64_SHA256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51
 ARG CODE_SERVER_NODE_ARCHIVE_URL
 ARG CODE_SERVER_NODE_ARCHIVE_SHA256
 ARG CODE_SERVER_NODE_ARCHIVE_MEMBER
+ARG TENON_OFFLINE_DEPENDENCIES=0
+ARG TENON_OFFLINE_APKINDEX_SHA256
+
+FROM scratch AS tenon-offline-input
 
 FROM ${CODE_SERVER_BASE_IMAGE} AS code-server-upstream
 
@@ -50,8 +54,10 @@ RUN set -eu; for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.sourc
     && test -z "$(find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -print -quit)" \
     && rm -rf /var/lib/apt/lists/*
 
+ARG TENON_OFFLINE_DEPENDENCIES
+
 # Replace the bundled Node 24.22.3 with the PGP-checksum-pinned security release.
-RUN set -eu; \
+RUN --mount=type=bind,from=tenon-offline-input,target=/opt/tenon-offline,readonly set -eu; \
     case "$(uname -m)" in \
         x86_64) node_arch=x64; node_sha="$CODE_SERVER_NODE_X64_SHA256" ;; \
         aarch64) node_arch=arm64; node_sha="$CODE_SERVER_NODE_ARM64_SHA256" ;; \
@@ -66,7 +72,12 @@ RUN set -eu; \
     fi; \
     printf '%s\n' "$node_url" | grep -Eq '^https://'; \
     printf '%s\n' "$node_sha" | grep -Eq '^[a-f0-9]{64}$'; \
-    curl -fsSL "$node_url" -o /tmp/tenon-node.tar.xz; \
+    case "$TENON_OFFLINE_DEPENDENCIES" in \
+        0) curl -fsSL "$node_url" -o /tmp/tenon-node.tar.xz ;; \
+        1) test -n "$node_arch"; \
+           cp "/opt/tenon-offline/node/node-v${CODE_SERVER_NODE_VERSION}-linux-${node_arch}.tar.xz" /tmp/tenon-node.tar.xz ;; \
+        *) exit 78 ;; \
+    esac; \
     echo "$node_sha  /tmp/tenon-node.tar.xz" | sha256sum -c -; \
     tar -xJOf /tmp/tenon-node.tar.xz "$node_member" > /tmp/tenon-node; \
     chmod 0555 /tmp/tenon-node; \
@@ -94,11 +105,18 @@ RUN cli=/usr/lib/code-server/out/node/cli.js \
     && grep -Fqx '    "disable-extension": { type: "string[]", description: "Disable a built-in extension." },' "$cli" \
     && grep -Fqx '    "force-disable-user-env": { type: "boolean", description: "Skip user shell environment resolution." },' "$cli"
 
-RUN mkdir -p /patches \
-    && curl -fsSL https://registry.npmjs.org/tar/-/tar-8.0.2.tgz -o /patches/tar-8.0.2.tgz \
-    && curl -fsSL https://registry.npmjs.org/undici/-/undici-7.30.1.tgz -o /patches/undici-7.30.1.tgz \
-    && curl -fsSL https://registry.npmjs.org/ws/-/ws-8.23.0.tgz -o /patches/ws-8.23.0.tgz \
-    && curl -fsSL https://registry.npmjs.org/zod/-/zod-4.6.6.tgz -o /patches/zod-4.6.6.tgz \
+RUN --mount=type=bind,from=tenon-offline-input,target=/opt/tenon-offline,readonly mkdir -p /patches \
+    && case "$TENON_OFFLINE_DEPENDENCIES" in \
+        0) curl -fsSL https://registry.npmjs.org/tar/-/tar-8.0.2.tgz -o /patches/tar-8.0.2.tgz \
+        && curl -fsSL https://registry.npmjs.org/undici/-/undici-7.30.1.tgz -o /patches/undici-7.30.1.tgz \
+        && curl -fsSL https://registry.npmjs.org/ws/-/ws-8.23.0.tgz -o /patches/ws-8.23.0.tgz \
+        && curl -fsSL https://registry.npmjs.org/zod/-/zod-4.6.6.tgz -o /patches/zod-4.6.6.tgz ;; \
+        1) cp /opt/tenon-offline/npm/tar-8.0.2.tgz \
+              /opt/tenon-offline/npm/undici-7.30.1.tgz \
+              /opt/tenon-offline/npm/ws-8.23.0.tgz \
+              /opt/tenon-offline/npm/zod-4.6.6.tgz /patches/ ;; \
+        *) exit 78 ;; \
+    esac \
     && /usr/lib/code-server/lib/node -e 'const fs=require("node:fs"),crypto=require("node:crypto"); const expected={"tar-8.0.2.tgz":"1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==","undici-7.30.1.tgz":"03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==","ws-8.23.0.tgz":"wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==","zod-4.6.6.tgz":"4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA=="}; for(const [name,sha] of Object.entries(expected)){if(crypto.createHash("sha512").update(fs.readFileSync("/patches/"+name)).digest("base64")!==sha)throw new Error("npm integrity mismatch: "+name)}' \
     && mv /patches /tmp/node-patches
 
@@ -126,10 +144,14 @@ RUN set -eu; \
 # Install the Microsoft language pack with declared VS Code 1.150-compatible
 # engine range (latest official 1.148 pack at this release).  Keep the artifact and digest in the image build contract so a
 # registry or network response cannot silently replace the UI language code.
-RUN language_pack=/tmp/vscode-language-pack-zh-hans.vsix \
-    && curl --compressed -fsSL \
-        "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/MS-CEINTL/vsextensions/vscode-language-pack-zh-hans/${CODE_SERVER_ZH_HANS_VERSION}/vspackage" \
-        -o "$language_pack" \
+RUN --mount=type=bind,from=tenon-offline-input,target=/opt/tenon-offline,readonly language_pack=/tmp/vscode-language-pack-zh-hans.vsix \
+    && case "$TENON_OFFLINE_DEPENDENCIES" in \
+        0) curl --compressed -fsSL \
+            "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/MS-CEINTL/vsextensions/vscode-language-pack-zh-hans/${CODE_SERVER_ZH_HANS_VERSION}/vspackage" \
+            -o "$language_pack" ;; \
+        1) cp "/opt/tenon-offline/vsix/vscode-language-pack-zh-hans-${CODE_SERVER_ZH_HANS_VERSION}.vsix" "$language_pack" ;; \
+        *) exit 78 ;; \
+    esac \
     && echo "${CODE_SERVER_ZH_HANS_SHA256}  $language_pack" | sha256sum -c - \
     && code-server --install-extension "$language_pack" --force \
         --extensions-dir /usr/lib/code-server/lib/vscode/extensions \
@@ -162,7 +184,7 @@ RUN python3 /opt/tenon/extension/build_vsix.py \
     && sha256sum /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix \
         > /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix.sha256 \
     && cd /opt/tenon/extension \
-        && sha256sum package.json dist/extension.js dist/trainingConsole.js \
+        && sha256sum package.json dist/extension.js dist/trainingConsole.js dist/trainingSubmissionAttempt.js \
             package.nls.json package.nls.zh-cn.json package.nls.zh-hans.json \
             l10n/bundle.l10n.json l10n/bundle.l10n.zh-cn.json l10n/bundle.l10n.zh-hans.json \
             media/workspace-control.svg media/training-console.js media/training-console.css \
@@ -183,6 +205,8 @@ RUN install -d -m 0555 /usr/lib/code-server/lib/vscode/extensions/tenon-workspac
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/extension.js \
     && install -m 0444 /opt/tenon/extension/dist/trainingConsole.js \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingConsole.js \
+    && install -m 0444 /opt/tenon/extension/dist/trainingSubmissionAttempt.js \
+        /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSubmissionAttempt.js \
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.json \
         /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/l10n/bundle.l10n.json \
     && install -m 0444 /opt/tenon/extension/l10n/bundle.l10n.zh-cn.json \
@@ -207,10 +231,23 @@ RUN chmod 0555 /opt/tenon/bin/workspace-egress-proxy
 FROM ${CODE_SERVER_RUNTIME_BASE_IMAGE}
 
 USER root
+ARG TENON_OFFLINE_DEPENDENCIES
+ARG TENON_OFFLINE_APKINDEX_SHA256
 
 # Lock the tested Wolfi ABI/dependency set. The glibc 2.44 base is required
 # for the current Python build, and its vendor advisory backport is in r39.
-RUN apk add --no-cache \
+RUN --mount=type=bind,from=tenon-offline-input,target=/opt/tenon-offline,readonly set -eu; \
+    set --; \
+    case "$TENON_OFFLINE_DEPENDENCIES" in \
+        0) ;; \
+        1) test "$(uname -m)" = x86_64; \
+           printf '%s\n' "$TENON_OFFLINE_APKINDEX_SHA256" | grep -Eq '^[a-f0-9]{64}$'; \
+           echo "$TENON_OFFLINE_APKINDEX_SHA256  /opt/tenon-offline/wolfi/x86_64/APKINDEX.tar.gz" | sha256sum -c -; \
+           printf '%s\n' /opt/tenon-offline/wolfi > /tmp/tenon-offline-apk-repositories; \
+           set -- --no-network --repositories-file /tmp/tenon-offline-apk-repositories ;; \
+        *) exit 78 ;; \
+    esac; \
+    apk add --no-cache "$@" \
         bash=5.3-r15 \
         ca-certificates=20261118-r0 \
         curl=8.24.0-r0 \
@@ -224,6 +261,7 @@ RUN apk add --no-cache \
         libacl1=2.4.0-r6 \
         libselinux=3.12.1-r0 \
         libpcre2-8-0=10.50-r0 \
+    && rm -f /tmp/tenon-offline-apk-repositories \
     && python3 -c "import math, asyncio, socket, tempfile, random, urllib.request, ssl; print('python runtime OK', ssl.OPENSSL_VERSION)" \
     && addgroup -g 1000 coder \
     && adduser -D -u 1000 -G coder -h /home/coder coder \
@@ -306,9 +344,11 @@ RUN /usr/lib/code-server/lib/node /tmp/security-runtime-preflight.mjs \
     && /usr/lib/code-server/lib/node --check /usr/lib/code-server/lib/vscode/out/nls.messages.zh-cn.js \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/extension.js \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/trainingConsole.js \
+    && /usr/lib/code-server/lib/node --check /opt/tenon/extension/dist/trainingSubmissionAttempt.js \
     && /usr/lib/code-server/lib/node --check /opt/tenon/extension/media/training-console.js \
     && cmp /opt/tenon/extension/dist/extension.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/extension.js \
     && cmp /opt/tenon/extension/dist/trainingConsole.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingConsole.js \
+    && cmp /opt/tenon/extension/dist/trainingSubmissionAttempt.js /usr/lib/code-server/lib/vscode/extensions/tenon-workspace-control/dist/trainingSubmissionAttempt.js \
     && HOME=/tmp XDG_CONFIG_HOME=/tmp /usr/bin/code-server --version \
     && rm -rf /tmp/security-runtime-preflight.mjs /tmp/code-server
 

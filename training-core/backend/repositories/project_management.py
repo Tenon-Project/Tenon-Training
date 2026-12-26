@@ -75,6 +75,7 @@ _PROJECT_LIST_JOB_COUNT_QUERY = "project_list_job_count_by_project"
 _PROJECT_LIST_QUEUED_JOB_COUNT_QUERY = "project_list_queued_job_count_by_project"
 _PROJECT_LIST_COMPLETED_JOB_COUNT_QUERY = "project_list_completed_job_count_by_project"
 _PROJECT_LIST_ERROR_JOB_COUNT_QUERY = "project_list_error_job_count_by_project"
+_PROJECT_LIST_LATEST_TERMINAL_SUBMISSION_QUERY = "project_list_latest_terminal_submission_by_project"
 _PROJECT_LIST_BATCH_SIZE = 500
 
 
@@ -413,7 +414,7 @@ class ProjectManagementRepository:
         ))
         return tuple(ProjectRecord.from_dto(value) for value in result.records), result.total
 
-    def project_list_stats(self, project_ids: tuple[str, ...]) -> dict[str, dict[str, object]]:
+    def project_list_stats(self, project_ids: tuple[str, ...], *, include_activity_status: bool = True) -> dict[str, dict[str, object]]:
         """批量聚合一页项目的成员、实验和任务状态计数。
 
         分组命名查询由模型 access 契约冻结，避免每个项目分别读取任务。
@@ -432,6 +433,8 @@ class ProjectManagementRepository:
                 "queued_job_count": 0,
                 "completed_job_count": 0,
                 "error_job_count": 0,
+                "latest_failed_submission": None,
+                "latest_nonfailed_submission": None,
                 "job_status_counts": {
                     "running": 0, "queued": 0, "completed": 0, "error": 0,
                 },
@@ -455,8 +458,28 @@ class ProjectManagementRepository:
                     raise ValueError(f"{query_name} Host 返回分组计数无效")
                 result[project_id][field] = count
 
+        def fill_latest_submission(project_filter, states, field: str) -> None:
+            response = self.__data.repository("TrainingJob").query_named(NamedQueryRequest(
+                name=_PROJECT_LIST_LATEST_TERMINAL_SUBMISSION_QUERY,
+                filters=DataPredicate.all_of(project_filter, DataFilter("state", "in", states)),
+            ))
+            if not isinstance(response, PageDTO):
+                raise ValueError("项目最新任务时间聚合无效")
+            for value in response.records:
+                project_id = str(value.fields.get("project_id") or "")
+                raw = value.fields.get("value")
+                if project_id not in result or not isinstance(raw, str):
+                    raise ValueError("项目最新任务时间聚合无效")
+                latest = datetime.fromisoformat(raw)
+                if latest.tzinfo is None:
+                    raise ValueError("项目最新任务时间缺少时区")
+                result[project_id][field] = latest
+
         for batch in _batches(ids):
             project_filter = DataFilter("project_id", "in", batch)
+            if include_activity_status:
+                fill_latest_submission(project_filter, (JobState.FAILED,), "latest_failed_submission")
+                fill_latest_submission(project_filter, (JobState.COMPLETED, JobState.CANCELLED, JobState.PREEMPTED), "latest_nonfailed_submission")
             fill_grouped_counts(
                 self.__data.repository("ProjectMember"),
                 _PROJECT_LIST_MEMBER_COUNT_QUERY,

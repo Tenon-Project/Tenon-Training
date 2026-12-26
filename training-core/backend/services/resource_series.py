@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import uuid as uuid_mod
 from typing import Iterable, Optional
@@ -40,6 +41,17 @@ from .job_query import (
 
 # 允许的聚合间隔：数字 + 时间单位，与既有 GPU 序列查询保持一致。
 _INTERVAL_PATTERN = re.compile(r'^\d+[smhd]$')
+# 单次响应最大分桶数（3600 = 1 小时 @ 1s 粒度）；超长区间自动粗化防止内存与载荷爆炸。
+_MAX_SERIES_BUCKETS = 3600
+_AUTO_COARSEN_INTERVALS = (
+    ('5s', 5_000),
+    ('15s', 15_000),
+    ('30s', 30_000),
+    ('1m', 60_000),
+    ('5m', 300_000),
+    ('15m', 900_000),
+    ('1h', 3_600_000),
+)
 
 # 资源写入流名，与 manifest ``telemetry_write`` 声明一致。
 RESOURCE_STREAM = 'resource'
@@ -52,6 +64,7 @@ TASK_MEMORY_TOTAL_METRIC = 'memory_total_bytes'
 # 归因粒度取值。
 PRECISION_PROCESS = 'process'
 PRECISION_CONTAINER = 'container'
+PRECISION_CGROUP = 'cgroup'
 PRECISION_ALLOCATED_DEVICE = 'allocated_device'
 PRECISION_NONE = 'none'
 
@@ -66,7 +79,7 @@ def resource_series(
     job_id: str,
     start_ts: Optional[object] = None,
     end_ts: Optional[object] = None,
-    interval: str = '1m',
+    interval: str = '1s',
     data=None,
 ) -> dict:
     """查询训练任务运行期的 CPU / 内存 / 加速器曲线。
@@ -76,7 +89,7 @@ def resource_series(
         job_id: 训练任务 ID。
         start_ts: 起始时间，接受毫秒/秒级时间戳或 ISO 8601；默认任务开始时间。
         end_ts: 结束时间，同 ``start_ts``；默认当前时间或任务结束时间。
-        interval: 分桶聚合间隔，形如 ``1m`` / ``5m`` / ``1h`` / ``1d``。
+        interval: 分桶聚合间隔，形如 ``1s`` / ``5s`` / ``15s`` / ``1m`` / ``5m`` / ``1h`` / ``1d``。
         data: 可注入的数据客户端，仅供测试使用。
 
     Returns:
@@ -104,6 +117,10 @@ def resource_series(
     window_start, window_end = _resolve_time_window(job, start_ts, end_ts, data=client)
     safe_interval = _validate_interval(interval)
     interval_ms = _interval_to_ms(safe_interval)
+    if window_start < window_end:
+        safe_interval, interval_ms = _clamp_interval_for_window(
+            safe_interval, interval_ms, window_end - window_start,
+        )
 
     assigned_nodes = _normalized_node_uuids(job.assigned_node_uuids)
     job_id_text = str(job.id)
@@ -140,6 +157,10 @@ def resource_series(
                 if accelerator_series:
                     accelerator_precision = PRECISION_ALLOCATED_DEVICE
 
+    cpu_capacity = _task_cpu_capacity(job, client, task_precision)
+    for point in task_series:
+        _project_task_cpu(point, cpu_capacity)
+
     return {
         'job_id': job_id_text,
         'start_ts': window_start,
@@ -148,6 +169,8 @@ def resource_series(
         'node_series': node_series,
         'accelerator_series': accelerator_series,
         'task_series': task_series,
+        'task_cpu_capacity_cores': cpu_capacity,
+        'task_cpu_capacity_source': 'dispatch_allocation' if cpu_capacity is not None else None,
         'precision': {
             'node': PRECISION_NONE,
             'accelerator': accelerator_precision,
@@ -155,6 +178,29 @@ def resource_series(
         },
         'degraded': degraded,
     }
+
+
+def _task_cpu_capacity(job, data, precision: str) -> int | None:
+    if ((precision, getattr(job, 'runner_kind', None))
+            not in ((PRECISION_CONTAINER, 'docker'), (PRECISION_CGROUP, 'venv'))):
+        return None
+    from ..repositories.dispatch_ledger import assigned_cpu_capacity
+    try:
+        return assigned_cpu_capacity(data, job)
+    except Exception:
+        # A missing or inconsistent historical allocation cannot justify a percentage.
+        return None
+
+
+def _project_task_cpu(point: dict, capacity: int | None) -> None:
+    raw = point.get('cpu_usage')
+    used = raw / 100.0 if isinstance(raw, (float, int)) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0 else None
+    ratio = used * 100.0 / capacity if used is not None and capacity is not None and capacity > 0 else None
+    # Preserve the established per-core raw percentage and equivalent cores.
+    # A bounded capacity chart must not hide actual measurements above the quota.
+    point['cpu_used_cores'] = used
+    point['cpu_usage_percent'] = min(ratio, 100.0) if ratio is not None else None
+    point['cpu_over_capacity'] = ratio > 100.0 if ratio is not None else None
 
 
 def _resolve_time_window(
@@ -180,11 +226,26 @@ def _resolve_time_window(
     return min(window_start, window_end), window_end
 
 
+def _clamp_interval_for_window(
+    interval_label: str,
+    interval_ms: int,
+    span_ms: int,
+) -> tuple[str, int]:
+    """当时间窗跨度除以间隔超过 ``_MAX_SERIES_BUCKETS`` 时自动粗化采样粒度。"""
+    if span_ms <= 0 or (span_ms // interval_ms) <= _MAX_SERIES_BUCKETS:
+        return interval_label, interval_ms
+    for candidate_label, candidate_ms in _AUTO_COARSEN_INTERVALS:
+        if candidate_ms > interval_ms and (span_ms // candidate_ms) <= _MAX_SERIES_BUCKETS:
+            return candidate_label, candidate_ms
+    min_seconds = max(1, math.ceil(span_ms / (_MAX_SERIES_BUCKETS * 1000)))
+    return f'{min_seconds}s', min_seconds * 1000
+
+
 def _validate_interval(interval: object) -> str:
     """校验聚合间隔，拒绝任何未匹配白名单或落零的输入。"""
     text = str(interval or '').strip()
     if not _INTERVAL_PATTERN.match(text):
-        raise ValidationError(f'interval 格式非法: {text}，示例: 1m, 5m, 1h')
+        raise ValidationError(f'interval 格式非法: {text}，示例: 1s, 5s, 1m, 5m')
     try:
         amount = int(text[:-1])
     except ValueError as exc:
@@ -475,7 +536,7 @@ def _guarded_task_segment(
         return [], PRECISION_NONE
     if not points:
         return [], PRECISION_NONE
-    precision = PRECISION_CONTAINER if 'docker' in sources else PRECISION_PROCESS
+    precision = PRECISION_CONTAINER if sources == {'docker'} else PRECISION_CGROUP if sources == {'venv_cgroup'} else PRECISION_PROCESS
     return points, precision
 
 
@@ -511,6 +572,7 @@ def _task_series(
         metric_name = str(row.get('metric_name') or '').strip()
         if metric_name not in {
             TASK_CPU_METRIC, TASK_MEMORY_USED_METRIC, TASK_MEMORY_TOTAL_METRIC,
+            'disk_read_bytes', 'disk_write_bytes', 'network_rx_bytes', 'network_tx_bytes',
         }:
             continue
         try:
@@ -521,7 +583,7 @@ def _task_series(
         if ts < start_ts or ts > end_ts:
             continue
         source = str(row.get('source') or '').strip()
-        if source not in {'docker', 'venv'} or row.get('entity_id') != job_id or row.get('stream') != RESOURCE_STREAM or row.get('project_id') != project_id:
+        if source not in {'docker', 'venv', 'venv_cgroup'} or row.get('entity_id') != job_id or row.get('stream') != RESOURCE_STREAM or row.get('project_id') != project_id:
             continue
         sources.add(source)
         bucket = start_ts + ((ts - start_ts) // interval_ms) * interval_ms
@@ -539,6 +601,10 @@ def _task_series(
             'memory_used': memory_used,
             'memory_total': memory_total,
             'memory_usage': _ratio_percent(memory_used, memory_total),
+            'disk_read_bytes': max(metrics['disk_read_bytes']) if metrics.get('disk_read_bytes') else None,
+            'disk_write_bytes': max(metrics['disk_write_bytes']) if metrics.get('disk_write_bytes') else None,
+            'network_rx_bytes': max(metrics['network_rx_bytes']) if metrics.get('network_rx_bytes') else None,
+            'network_tx_bytes': max(metrics['network_tx_bytes']) if metrics.get('network_tx_bytes') else None,
         })
     return points, sources
 

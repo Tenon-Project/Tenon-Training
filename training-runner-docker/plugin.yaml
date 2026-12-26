@@ -141,8 +141,8 @@ permissions:
       en: Can enqueue training_runner_docker.* tasks
   - permission: plugin.scheduler.register
     purpose:
-      zh-CN: 注册周期 monitor tick（5s 间隔）
-      en: Register periodic monitor tick (5s interval)
+      zh-CN: 注册周期 monitor tick（1s 间隔）
+      en: Register periodic monitor tick (1s interval)
     effect:
       zh-CN: 可声明 manifest scheduler_jobs 周期任务
       en: Can declare manifest scheduler_jobs periodic tasks
@@ -335,7 +335,7 @@ permissions:
 
 # 发布的事件（仅文档；事件总线不要求声明发布者）
 # runner.exec.state_changed   — 容器状态转换 (preparing → running → completed/failed/killed)
-# runner.exec.heartbeat       — 运行中每 30s 一次活性心跳
+# runner.exec.heartbeat       — 运行中每 1s 一次活性与资源样本心跳
 # runner.cleanup.completed    — 容器和本地工作目录清理完成
 # runner.cleanup.failed       — 容器或本地工作目录清理失败（需对账/重放）
 # runner.exec.artifact_ready  — 日志/checkpoint 刷盘到 S3存储 时

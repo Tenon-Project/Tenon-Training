@@ -78,6 +78,15 @@ def _models_at_0051() -> list[dict[str, object]]:
     by_name['HpoTrial']['fields'].pop('failure_code', None)
     # 0071 才为 TensorBoardSession 引入 prepare_attempt（重放幂等作用域计数）。
     by_name['TensorBoardSession']['fields'].pop('prepare_attempt', None)
+    # 0081 才为日志分块与可靠回执引入数据库热正文 content_text。
+    for log_model in ('TrainingJobLogChunk', 'TrainingReliableOutputReceipt'):
+        if log_model in by_name:
+            by_name[log_model]['fields'].pop('content_text', None)
+            access = by_name[log_model].get('access')
+            if isinstance(access, dict):
+                for key in ('readable_fields', 'writable_fields'):
+                    if key in access:
+                        access[key] = [f for f in access[key] if f != 'content_text']
     # 0051 时期 provider 容量两表仍在（0059 才删），按历史快照补回。
     by_name.update(_removed_provider_capacity_models())
     by_name['PipelineRun']['fields'].pop('definition_snapshot')
@@ -2093,6 +2102,15 @@ def test_managed_repository_and_snapshot_migrations_are_exact(tmp_path, filename
         expected['HpoTrial']['fields'].pop('failure_code', None)
     if number < 71:
         expected['TensorBoardSession']['fields'].pop('prepare_attempt', None)
+    if number < 81:
+        for log_model in ('TrainingJobLogChunk', 'TrainingReliableOutputReceipt'):
+            if log_model in expected:
+                expected[log_model]['fields'].pop('content_text', None)
+                access = expected[log_model].get('access')
+                if isinstance(access, dict):
+                    for key in ('readable_fields', 'writable_fields'):
+                        if key in access:
+                            access[key] = [f for f in access[key] if f != 'content_text']
     # 0059 删除了仅服务于已下线的外部存储核算 provider 协议的两张容量表。
     # 0059 之前的历史快照仍带有它们，按「历史版本重建」语义补回原定义；
     # 0059 及之后的快照已不含这两表，不能再补。

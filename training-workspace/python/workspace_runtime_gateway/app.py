@@ -106,6 +106,7 @@ def create_gateway_app(
             trusted_host_store=trusted_host_store,
             metrics=metrics,
         )
+        app.router.add_post("/_internal/runtime/images/prepare", management.prepare_image)
         app.router.add_post("/_internal/runtime/start", management.start)
         app.router.add_post("/_internal/runtime/renew", management.renew)
         app.router.add_post("/_internal/runtime/stop", management.stop)

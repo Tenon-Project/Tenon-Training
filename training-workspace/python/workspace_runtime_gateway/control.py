@@ -322,6 +322,7 @@ class ControlHello:
     nonce: str
     sent_at: int
     capability: dict[str, object] | None = None
+    image_preparation_v1: bool = False
 
 
 @dataclass(frozen=True)
@@ -337,6 +338,7 @@ class RuntimeControlSession:
     authenticated_at: int
     reconnected: bool
     capability: dict[str, object] | None = None
+    image_preparation_v1: bool = False
 
 
 @dataclass(frozen=True)
@@ -500,6 +502,7 @@ class GatewayTunnelControlSender:
                     "lease": command.lease.to_dict(),
                     "spec": command.spec.to_dict(),
                     "spec_sha256": command.spec_sha256,
+                    **({"require_cached_image": True} if command.require_cached_image else {}),
                 },
             }
         )
@@ -570,6 +573,11 @@ class GatewayTunnelControlSender:
                 },
             }
         )
+
+    async def send_image_prepare(self, request) -> None:
+        if request.host_id != self._host_id or request.host_instance_id != self._host_instance_id:
+            raise ValueError("image preparation differs from Host control binding")
+        await self._send(request.command_wire())
 
     async def send_runtime_ensure_absent(self, command) -> None:
         await self._send(
@@ -649,7 +657,7 @@ def parse_control_hello(value: object) -> ControlHello:
     if not isinstance(value, Mapping):
         raise ControlHandshakeError("control_hello must be an object")
     payload = dict(value)
-    unknown = sorted(set(payload) - (_CONTROL_HELLO_FIELDS | {"capability"}))
+    unknown = sorted(set(payload) - (_CONTROL_HELLO_FIELDS | {"capability", "image_preparation_v1"}))
     if unknown:
         raise ControlHandshakeError(f"control_hello unknown field: {unknown[0]}")
     missing = sorted(_CONTROL_HELLO_FIELDS - set(payload))
@@ -673,6 +681,9 @@ def parse_control_hello(value: object) -> ControlHello:
     sent_at = payload["sent_at"]
     if isinstance(sent_at, bool) or not isinstance(sent_at, int) or sent_at < 1:
         raise ControlHandshakeError("sent_at is invalid")
+    image_preparation_v1 = payload.get("image_preparation_v1", False)
+    if not isinstance(image_preparation_v1, bool):
+        raise ControlHandshakeError("image_preparation_v1 must be bool")
     capability = None
     if "capability" in payload:
         try:
@@ -697,6 +708,7 @@ def parse_control_hello(value: object) -> ControlHello:
         nonce=payload["nonce"],
         sent_at=sent_at,
         capability=capability,
+        image_preparation_v1=image_preparation_v1,
     )
 
 
@@ -884,6 +896,7 @@ class ControlHandshakeStore:
             authenticated_at=now,
             reconnected=reconnected,
             capability=hello.capability,
+            image_preparation_v1=hello.image_preparation_v1,
         )
 
     @staticmethod

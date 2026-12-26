@@ -15,6 +15,7 @@ from src.plugin_sdk.data import (
     UpdateRecord,
 )
 from src.plugin_sdk.time import parse_datetime_value
+from src.plugin_sdk.errors import PluginConflictError
 
 from ..state import InvalidStateTransition, transition_workspace
 from .lifecycle import WorkspaceLifecycleRepository, _stop_fence_matches
@@ -503,6 +504,8 @@ class WorkspaceMaintenanceRepository:
                 operation = operations.get(key=candidate.key)
                 if operation is None or operation.fields.get("state") not in {"pending", "running"}:
                     continue
+                if _version(operation, "operation") != _version(candidate, "operation"):
+                    continue
                 workspace = transaction.repository("Workspace").get(
                     key=RecordKey(str(operation.fields.get("workspace_id")))
                 )
@@ -543,6 +546,8 @@ class WorkspaceMaintenanceRepository:
                 operations_repository = transaction.repository("WorkspaceOperation")
                 current = operations_repository.get(key=operation.key)
                 if current is None or current.fields.get("state") not in {"pending", "running"}:
+                    continue
+                if _version(current, "operation") != _version(operation, "operation"):
                     continue
                 workspace_id = str(current.fields.get("workspace_id"))
                 workspace = transaction.repository("Workspace").get(
@@ -708,25 +713,34 @@ class WorkspaceMaintenanceRepository:
         )
         changed = 0
         for candidate in rows:
-            with self.__data.transaction() as transaction:
-                repository = transaction.repository("Workspace")
-                row = repository.get(key=candidate.key)
-                if row is None or row.fields.get("state") != "running":
-                    continue
-                max_run_deadline = row.fields.get("max_run_deadline")
-                if max_run_deadline is not None:
-                    if _datetime(max_run_deadline, "max_run_deadline") <= now:
+            try:
+                with self.__data.transaction() as transaction:
+                    repository = transaction.repository("Workspace")
+                    row = repository.get(key=candidate.key)
+                    if row is None or row.fields.get("state") != "running":
                         continue
-                try:
-                    state = transition_workspace("running", "idle")
-                except InvalidStateTransition:
-                    continue
-                repository.update(
-                    row.key,
-                    UpdateRecord({"state": state, "idle_deadline": now + timedelta(seconds=grace_seconds)}),
-                    expected_version=_version(row, "workspace"),
-                )
-                changed += 1
+                    # The activity write may have won between the bounded scan
+                    # and this transaction's authoritative re-read.
+                    idle_deadline = row.fields.get("idle_deadline")
+                    if idle_deadline is None or _datetime(idle_deadline, "idle_deadline") > now:
+                        continue
+                    max_run_deadline = row.fields.get("max_run_deadline")
+                    if max_run_deadline is not None:
+                        if _datetime(max_run_deadline, "max_run_deadline") <= now:
+                            continue
+                    try:
+                        state = transition_workspace("running", "idle")
+                    except InvalidStateTransition:
+                        continue
+                    repository.update(
+                        row.key,
+                        UpdateRecord({"state": state, "idle_deadline": now + timedelta(seconds=grace_seconds)}),
+                        expected_version=_version(row, "workspace"),
+                    )
+            except PluginConflictError:
+                # Activity won the CAS after the authoritative re-read.
+                continue
+            changed += 1
         return changed
 
     def mark_state(

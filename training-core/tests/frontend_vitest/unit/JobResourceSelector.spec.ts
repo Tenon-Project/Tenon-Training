@@ -29,6 +29,22 @@ const stubs = {
 }
 
 describe('JobResourceSelector', () => {
+  it('allows an occupied matching GPU to be selected for queued execution', () => {
+    const wrapper = mount(JobResourceSelector, {
+      props: {
+        modelValue: { kind: 'gpu', gpuCount: 1, vendor: 'nvidia', gpuModel: 'Tesla P4', minMemoryGb: 0, cpuCores: 4, memoryGib: 8 },
+        capacity: {
+          total_gpus_by_vendor: { nvidia: 1 }, free_gpus_by_vendor: { nvidia: 0 }, total_gpus: 1, free_gpus_total: 0,
+          by_node: [{ node_uuid: 'p4', cpu_count: 8, memory_bytes: 16 * 1024 ** 3, free_cpu_count: 0, free_memory_bytes: 0, devices: [{ vendor: 'nvidia', model: 'Tesla P4', memory_gb: 7.5, busy: true }] }],
+        },
+      },
+      global: { stubs: { ...stubs, VSwitch: true } },
+    })
+    expect(wrapper.get('[data-test="gpu-count-select"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('提交后将排队等待')
+    expect(wrapper.text()).not.toContain('当前没有可调度的 GPU')
+  })
+
   it('disables GPU selection when the scheduler has no available inventory', () => {
     const wrapper = mount(JobResourceSelector, {
       props: {

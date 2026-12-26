@@ -103,6 +103,10 @@ class WorkspaceStorageQuotaUnavailable(WorkspaceStorageQuotaExceeded):
     code = "training_workspace.storage_quota_unavailable"
 
 
+class WorkspaceStorageQuotaUnconfigured(WorkspaceStorageQuotaExceeded):
+    code = 'training_workspace.storage_quota_unconfigured'
+
+
 class WorkspaceCodeAccessPending(WorkspaceConflictError):
     """代码访问策略尚未由成员同步任务应用，属瞬态等待而非终态冲突。"""
 

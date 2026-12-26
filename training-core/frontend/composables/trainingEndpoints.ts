@@ -40,8 +40,11 @@ function path(...parts: Array<string | number>): string {
 export const trainingEndpoints = {
   projects: {
     list: (): string => path('projects'),
+    listTelemetryStreamTicket: (): string => path('projects', 'telemetry-stream-ticket'),
     create: (): string => path('projects', 'create'),
     detail: (projectId: string): string => path('projects', projectId),
+    telemetryStreamTicket: (projectId: string): string =>
+      path('projects', projectId, 'telemetry-stream-ticket'),
     update: (projectId: string): string => path('projects', projectId, 'update'),
     delete: (projectId: string): string => path('projects', projectId, 'delete'),
     deletePreview: (projectId: string): string => path('projects', projectId, 'delete-preview'),
@@ -81,6 +84,8 @@ export const trainingEndpoints = {
   },
   experiments: {
     detail: (experimentId: string): string => path('experiments', experimentId),
+    telemetryStreamTicket: (experimentId: string): string =>
+      path('experiments', experimentId, 'telemetry-stream-ticket'),
     analysis: (experimentId: string): string => path('experiments', experimentId, 'analysis'),
     delete: (experimentId: string): string => path('experiments', experimentId, 'delete'),
     submitJob: (experimentId: string): string => path('experiments', experimentId, 'jobs', 'submit'),
@@ -118,17 +123,21 @@ export const trainingEndpoints = {
   jobs: {
     list: (params?: Record<string, QueryValue>): string => `${path('jobs')}${queryString(params)}`,
     detail: (jobId: string): string => path('jobs', jobId),
-    timeline: (jobId: string): string => path('jobs', jobId, 'timeline'),
+    timeline: (jobId: string, params?: { view?: 'events' | 'timeline'; limit?: number; page?: number }): string => path('jobs', jobId, 'timeline') + queryString(params),
     metrics: (jobId: string): string => path('jobs', jobId, 'metrics'),
     resourceSeries: (jobId: string, params?: Record<string, QueryValue>): string =>
       path('jobs', jobId, 'resource-series') + queryString(params),
     logs: (jobId: string, stream?: 'stdout' | 'stderr' | 'all', params?: { limit?: number; max_bytes?: number; before_seq?: number; after_seq?: number }): string =>
       path('jobs', jobId, 'logs') + queryString({ stream, ...params }),
+    exportLogs: (jobId: string, stream: 'stdout' | 'stderr' | 'all' = 'all'): string =>
+      path('jobs', jobId, 'logs', 'export') + queryString({ stream }),
     logStreamTicket: (jobId: string): string => path('jobs', jobId, 'log-stream-ticket'),
+    telemetryStreamTicket: (jobId: string): string => path('jobs', jobId, 'telemetry-stream-ticket'),
     resolveDiagnosis: (jobId: string, code: string): string => path('jobs', jobId, 'diagnostics', code, 'resolve'),
     replayCleanupDiagnosis: (jobId: string, code: string): string => path('jobs', jobId, 'diagnostics', code, 'cleanup-replay'),
     artifacts: (jobId: string): string => path('jobs', jobId, 'artifacts'),
     retryArtifactCollection: (jobId: string): string => path('jobs', jobId, 'artifacts', 'retry'),
+    discardArtifactCollection: (jobId: string): string => path('jobs', jobId, 'artifacts', 'discard'),
     checkpoints: (jobId: string): string => path('jobs', jobId, 'checkpoints'),
     modelVersions: (jobId: string): string => path('jobs', jobId, 'model-versions'),
     cancel: (jobId: string): string => path('jobs', jobId, 'cancel'),

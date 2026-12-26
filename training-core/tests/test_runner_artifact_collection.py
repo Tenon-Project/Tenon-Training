@@ -344,3 +344,37 @@ def test_retry_artifact_collection_rejects_fully_collected_job(monkeypatch) -> N
 
     with pytest.raises(Conflict, match='均已收集完成'):
         delivery.api_retry_artifact_collection(F.actor(7401), str(job.id))
+
+
+def test_successful_process_capture_failure_collects_before_failed_settlement(monkeypatch):
+    from backend.repositories.job_queries import JobQueryRepository
+    job, handle, node = _runner_job(outputs=[("results.csv", "results.csv", "other", True)], state="running")
+    delivery = _wire(monkeypatch, _Storage())
+    dto = JobQueryRepository(delivery._data()).get(str(job.id))
+    event = {"job_id": str(job.id), "handle_id": handle, "runner_kind": "venv", "node_uuid": node,
+             "state": "completed", "exit_code": 0, "finished_at": 123, "started_at": 100,
+             "logs_incomplete": True, "failure_type": "logs_incomplete"}
+    assert delivery.stage_process_terminal(dto, event, data=delivery._data()) is None
+    attempt = F.get_model("TrainingJobAttempt").objects.get(job_id=job.id)
+    assert attempt.artifact_cleanup_pending
+    assert attempt.artifact_delivery_json["process_terminal"]["event"]["failure_type"] == "logs_incomplete"
+    # A replay must never settle until all declared output outcomes exist.
+    assert delivery.stage_process_terminal(dto, event, data=delivery._data()) is None
+    attempt.artifact_delivery_json = {**attempt.artifact_delivery_json, "results": {
+        "results.csv": {"status": "ready"}}}
+    attempt.save(update_fields=["artifact_delivery_json"])
+    decision = delivery.stage_process_terminal(dto, event, data=delivery._data())
+    assert decision["state"] == "failed" and decision["failure_type"] == "logs_incomplete"
+    assert decision["finished_at"] == 123
+
+
+def test_successful_process_capture_failure_without_outputs_settles_failed(monkeypatch):
+    from backend.repositories.job_queries import JobQueryRepository
+    job, handle, node = _runner_job(outputs=[], state="running")
+    delivery = _wire(monkeypatch, _Storage())
+    dto = JobQueryRepository(delivery._data()).get(str(job.id))
+    event = {"job_id": str(job.id), "handle_id": handle, "runner_kind": "venv", "node_uuid": node,
+             "state": "completed", "exit_code": 0, "finished_at": 123, "started_at": 100,
+             "logs_incomplete": True, "failure_type": "logs_incomplete"}
+    decision = delivery.stage_process_terminal(dto, event, data=delivery._data())
+    assert decision["state"] == "failed" and decision["failure_type"] == "logs_incomplete"

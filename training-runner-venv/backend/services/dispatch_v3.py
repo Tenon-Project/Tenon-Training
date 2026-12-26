@@ -404,6 +404,13 @@ def dispatch_runner_envelope_v3(
         recover_receipt=_recover_receipt_from_exec_state,
     )
     try:
+        cached = state_cache.load_exec_state(receipt.exec_handle_id)
+        started = (cached or {}).get("started_at_ms")
+        started_kwargs = (
+            {"started_at_ts": started // 1000}
+            if type(started) is int and started >= 1000
+            else {}
+        )
         registered = plugin.call_plugin_api(
             "training-core",
             "training.runner.execution.register",
@@ -412,6 +419,7 @@ def dispatch_runner_envelope_v3(
             resource_id=receipt.resource_id,
             node_uuid=receipt.node_uuid,
             runner_kind=RUNNER_KIND,
+            **started_kwargs,
         )
     except Exception:
         confirmed = _confirm_registered_execution(plugin, receipt)

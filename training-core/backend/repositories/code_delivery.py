@@ -513,13 +513,24 @@ class CodeDeliveryRepository:
         Returns:
             镜像记录与是否新建的二元组。
         """
+        from ..exceptions import Conflict
         from ..services.job_deletion import touch_project_scope
-        with self.__data.transaction() as tx:
-            touch_project_scope(tx, project_id=repository.project_id)
-            return CodeDeliveryRepository(tx)._create_git_snapshot(
-                repository, ref=ref, created_by_id=created_by_id, deduplicate=deduplicate,
-                commit_sha=commit_sha, branch_name=branch_name, commit_id=commit_id,
-            )
+
+        # 冷快照的并发提交可能读到相同的项目版本。Host 会回滚冲突事务；
+        # 重新进入完整事务，重新校验删除意图并按 commit 复用获胜请求的快照。
+        # 不重试业务 Conflict（例如项目正在删除），也不在旧事务中重试 CAS。
+        for attempt in range(5):
+            try:
+                with self.__data.transaction() as tx:
+                    touch_project_scope(tx, project_id=repository.project_id)
+                    return CodeDeliveryRepository(tx)._create_git_snapshot(
+                        repository, ref=ref, created_by_id=created_by_id, deduplicate=deduplicate,
+                        commit_sha=commit_sha, branch_name=branch_name, commit_id=commit_id,
+                    )
+            except PluginConflictError as exc:
+                if attempt == 4:
+                    raise Conflict("代码快照准备遇到并发更新，请重试") from exc
+        raise AssertionError("unreachable snapshot retry")
 
     def _create_git_snapshot(
         self, repository: CodeRepositoryRecord, *, ref: str, created_by_id: int,

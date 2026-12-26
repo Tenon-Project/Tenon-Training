@@ -8,7 +8,12 @@ from pathlib import Path
 def run(script: Path, seconds: int) -> int:
     if os.geteuid() == 0 or not 1 <= seconds <= 3600:
         return 126
-    env = {k: os.environ[k] for k in ("HOME", "LANG", "PATH", "USER", "TZ") if k in os.environ}
+    allowed = (
+        "HOME", "LANG", "PATH", "USER", "TZ",
+        "PIP_CACHE_DIR", "UV_CACHE_DIR",
+        "NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER", "GOCACHE", "CCACHE_DIR",
+    )
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
     with subprocess.Popen(
         ["/bin/sh", str(script)], start_new_session=True, env=env,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

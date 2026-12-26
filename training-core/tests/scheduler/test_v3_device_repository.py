@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from src.plugin_sdk.data import RecordDTO, RecordKey
-from src.plugin_sdk.errors import PluginConflictError
+from src.plugin_sdk.errors import PluginConflictError, PluginQuotaError
 from src.plugin_sdk.testing import FakeHost
 from compute_test_helpers import compute_test_host
 
@@ -293,6 +293,7 @@ def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
     host = (host or compute_test_host()).declare_model(
         "GpuResourcePool",
         fields={
+            "id": "uuid",
             "slug": "str", "name": "str", "description": "str", "enabled": "bool",
             "accelerator_backend": "str", "vendor": "str", "architecture": "str", "generation": "str",
             "sdk_family": "str", "min_sdk_version": "str", "min_compute_capability": "str",
@@ -321,13 +322,22 @@ def _resource_pool_host(host: FakeHost | None = None) -> FakeHost:
         writable_fields=("pool", "node_uuid", "note"),
         filters={"pool": ("eq",)}, ordering=("node_uuid", "id"), scope="plugin", idempotency_field="idempotency_key",
     )
-    return host.declare_model(
+    host.declare_model(
         "GpuResourcePoolDevice",
         fields={"pool": "str", "node_uuid": "str", "accelerator_id": "str", "note": "str", "version": "int", "idempotency_key": "str"},
         operations=("list", "create", "delete"),
         readable_fields=("pool", "node_uuid", "accelerator_id", "note", "version", "idempotency_key"),
         writable_fields=("pool", "node_uuid", "accelerator_id", "note"),
         filters={"pool": ("eq",)}, ordering=("node_uuid", "accelerator_id", "id"), scope="plugin", idempotency_field="idempotency_key",
+    )
+    return host.declare_relation(
+        "GpuResourcePool", name="node_members", target="GpuResourcePoolNode",
+        direction="reverse", local_field="id", remote_field="pool",
+        cardinality="many", max_page_size=500,
+    ).declare_relation(
+        "GpuResourcePool", name="device_members", target="GpuResourcePoolDevice",
+        direction="reverse", local_field="id", remote_field="pool",
+        cardinality="many", max_page_size=500,
     )
 
 
@@ -616,8 +626,8 @@ def test_v3_queue_failure_requeues_and_releases_gpu_in_one_data_transaction():
 
     repository = SchedulerDataRepository(_allocation_host(_queue_host()).context().data)
     entry = repository.enqueue_queue_entry(job_id="job-a", priority=10)
-    dispatched = repository.mark_queue_entry_dispatched(repository.claim_queue_entry(entry.id).id)
     repository.reserve_gpu_allocation(job_id="job-a", gpu_device_id="gpu-a", mig_slice_id="")
+    dispatched = repository.mark_queue_entry_dispatched(repository.claim_queue_entry(entry.id).id)
     failed = repository.record_queue_entry_failure(
         dispatched.id,
         error_message="runner acknowledgement timed out",
@@ -902,6 +912,38 @@ def test_v3_resource_pool_capacity_batches_active_allocations_without_counting_r
     assert capacity[0].total_capacity == 3
     assert capacity[0].active_allocations == 1
     assert capacity[0].idle_capacity == 2
+
+
+def test_capacity_batches_members_and_preserves_disabled_and_empty_pools(monkeypatch):
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    host = _capacity_host()
+    repository = SchedulerDataRepository(host.context().data)
+    repository.save_gpu_device(_device())
+    for i in range(10):
+        pool = repository.save_resource_pool(slug=f"pool-{i}", name=f"Pool {i}", enabled=i != 9)
+        if i == 2:
+            repository.replace_resource_pool_members(
+                pool, node_members=(("node-a", ""),), device_members=(),
+                idempotency_key="pool-members:pool-2:v1",
+            )
+    host.gateway.calls.clear()
+    rows = repository.list_resource_pool_capacities()
+    assert [item.slug for item in rows] == [f"pool-{i}" for i in range(9)]
+    assert [item.total_capacity for item in rows] == [int(i == 2) for i in range(9)]
+    calls = [name for name, *_ in host.gateway.calls if name.startswith("data:GpuResourcePool")]
+    assert len(calls) == 1
+    assert len(repository.list_resource_pool_capacities(include_disabled=True)) == 10
+    assert repository.list_resource_pool_capacities(slug="pool-9")[0].enabled is False
+    original = host.gateway.call_data
+
+    def quota(model, operation, request):
+        if model == "GpuResourcePool" and operation == "list" and request.include:
+            raise PluginQuotaError("关联展开超额")
+        return original(model, operation, request)
+
+    monkeypatch.setattr(host.gateway, "call_data", quota)
+    assert repository.list_resource_pool_capacities() == rows
 
 
 def test_v3_gpu_allocation_detail_uses_declared_reverse_relation():

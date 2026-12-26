@@ -9,19 +9,21 @@ import type { Workspace, SessionRow, Project, RuntimePool, RuntimeTemplate } fro
 import WorkspaceResizeDialog from './components/WorkspaceResizeDialog.vue'
 import WorkspaceSessionDetailDrawer from './components/WorkspaceSessionDetailDrawer.vue'
 import WorkspaceSessionTable, { type WorkspaceSessionAction } from './components/WorkspaceSessionTable.vue'
+import WorkspaceSessionCardGrid from './components/WorkspaceSessionCardGrid.vue'
 import WorkspaceStopConfirmDialog from './components/WorkspaceStopConfirmDialog.vue'
 import { useWorkspaceApi, workspaceErrorMessage, workspaceErrorStatus } from './composables/useWorkspaceApi.ts'
 import { useWorkspaceI18n } from './composables/useWorkspaceI18n.ts'
 import { useWorkspaceClock } from './composables/useWorkspaceClock.ts'
 import { workspaceEndpoints } from './composables/workspaceEndpoints.ts'
 import { useWorkspacePolling } from './composables/useWorkspacePolling.ts'
+import { useWorkspaceTelemetryStream } from './composables/useWorkspaceTelemetryStream.ts'
 import { workspacePolicyFailureKey } from './composables/workspacePolicyFeedback.ts'
 import { useWorkspaceSessionDetails } from './composables/useWorkspaceSessionDetails.ts'
 import { useWorkspaceManagerNavigation, WORKSPACE_SESSION_STATES as STATE_VALUES } from './composables/useWorkspaceManagerNavigation.ts'
 import { sameWorkspaceUuid } from './composables/workspaceUuid.ts'
 import { useWorkspaceOperationPresentation } from './composables/useWorkspaceOperationPresentation.ts'
 import { useWorkspaceSessionPresentation } from './composables/useWorkspaceSessionPresentation.ts'
-import { isStoppable, canEditPolicy, canResizeWorkspace } from './composables/workspaceSessionCapabilities.ts'
+import { isStartable, storageAllowsStart, isStoppable, isDeletable, canEditPolicy, canResizeWorkspace } from './composables/workspaceSessionCapabilities.ts'
 import { parseWorkspaceCatalog } from './composables/workspaceSessionDetailParsers.ts'
 
 
@@ -121,6 +123,131 @@ const compactMobile = computed(() => width.value > 0 ? width.value < 768 : mobil
 const tablet = computed(() => width.value >= 768 && width.value < 1280)
 const busy = computed(() => loading.value > 0)
 const canWrite = computed(() => hasPermission('plugin.manage'))
+const helpExpanded = ref(false)
+const viewMode = ref<'table' | 'card'>('card')
+const selectedIds = ref<string[]>([])
+const batchOperating = ref(false)
+const batchConfirmKind = ref<'stop' | 'delete' | null>(null)
+const batchConfirmDialog = computed({
+  get: () => batchConfirmKind.value !== null,
+  set: (open: boolean) => { if (!open) batchConfirmKind.value = null },
+})
+
+const cardTelemetryActive = computed(() => viewMode.value === 'card' && initialLoaded.value && !loadError.value)
+const {
+  telemetryMap,
+  refreshTelemetry,
+} = useWorkspaceTelemetryStream(cardTelemetryActive, () => {
+  void refresh(true)
+})
+
+const selectedRows = computed(() => {
+  const idSet = new Set(selectedIds.value)
+  return filteredRows.value.filter(row => idSet.has(row.id))
+})
+const batchStartTargets = computed(() => selectedRows.value.filter(row => isStartable(row) && storageAllowsStart(row)))
+const batchStopTargets = computed(() => selectedRows.value.filter(row => isStoppable(row)))
+const batchDeleteTargets = computed(() => selectedRows.value.filter(row => isDeletable(row)))
+
+const statusSummary = computed(() => {
+  let running = 0
+  let idle = 0
+  let stopped = 0
+  let failed = 0
+  for (const row of rows.value) {
+    if (row.state === 'running') running += 1
+    else if (row.state === 'idle') idle += 1
+    else if (row.state === 'stopped') stopped += 1
+    else if (row.state === 'failed') failed += 1
+  }
+  return {
+    total: rows.value.length,
+    running,
+    idle,
+    stopped,
+    failed,
+  }
+})
+
+const activeFilterCount = computed(() => {
+  let count = 0
+  if (projectFilter.value !== 'all') count += 1
+  if (ownerFilter.value !== 'all') count += 1
+  if (stateFilter.value !== 'all') count += 1
+  if (activityFilter.value !== 'all') count += 1
+  if (search.value.trim()) count += 1
+  return count
+})
+
+const hasActiveFilters = computed(() => activeFilterCount.value > 0)
+
+function toggleStateQuickFilter(targetState: string) {
+  stateFilter.value = stateFilter.value === targetState ? 'all' : targetState
+}
+
+function clearSelection() {
+  selectedIds.value = []
+}
+
+async function executeBatchOperation(kind: WorkspaceOperationKind, targets: SessionRow[]) {
+  if (destroyed || !canWrite.value || batchOperating.value || !targets.length) return
+  batchOperating.value = true
+  operationFailure.value = null
+  let succeeded = 0
+  let failed = 0
+  try {
+    for (const workspace of targets) {
+      if (destroyed) break
+      const endpoint = kind === 'start'
+        ? workspaceEndpoints.start(workspace.project_id, workspace.id)
+        : kind === 'stop'
+          ? workspaceEndpoints.stop(workspace.project_id, workspace.id)
+          : workspaceEndpoints.deleteWorkspace(workspace.project_id, workspace.id)
+      try {
+        let stopIntent: string | undefined
+        let targetWorkspace: Workspace = workspace
+        if (kind === 'stop') {
+          const current = await apiCall<StopWorkspaceDetail>(
+            client => client.get(workspaceEndpoints.workspace(workspace.project_id, workspace.id)),
+            true,
+          )
+          const parsed = parseStopIntent(current.stop_intent, current.version)
+          if (current.stop_intent != null && !parsed) throw new Error('stop intent invalid')
+          stopIntent = parsed?.token
+          targetWorkspace = { ...workspace, version: current.version }
+        }
+        await apiCall<OperationResult>(
+          client => client.post(endpoint, operationPayload(targetWorkspace, kind, stopIntent)),
+          true,
+        )
+        succeeded += 1
+      } catch {
+        failed += 1
+      }
+    }
+    const opLabel = operationKindLabel(kind)
+    if (failed === 0 && succeeded > 0) {
+      notify(t('training_workspace.manager.batch.resultSuccess', '已提交 {succeeded} 个{operation}请求', { succeeded, operation: opLabel }), 'success')
+    } else if (succeeded > 0 || failed > 0) {
+      notify(t('training_workspace.manager.batch.resultPartial', '已提交 {succeeded} 个{operation}请求，{failed} 个失败', { succeeded, failed, operation: opLabel }), failed > 0 ? 'warning' : 'success')
+    }
+    selectedIds.value = []
+    await refresh(true, true)
+    if (viewMode.value === 'card') void refreshTelemetry()
+  } finally {
+    batchOperating.value = false
+  }
+}
+
+async function confirmBatchAction() {
+  const kind = batchConfirmKind.value
+  batchConfirmKind.value = null
+  if (kind === 'stop') {
+    await executeBatchOperation('stop', batchStopTargets.value)
+  } else if (kind === 'delete') {
+    await executeBatchOperation('delete', batchDeleteTargets.value)
+  }
+}
 
 let destroyed = false
 let refreshInFlight = false
@@ -169,7 +296,13 @@ const filteredRows = computed(() => rows.value.filter((row) => {
   const query = search.value.trim().toLocaleLowerCase()
   if (!query) return true
   return [
-    ownerName(row), ownerEmail(row), row.project_name, row.name, row.id,
+    ownerName(row),
+    ownerEmail(row),
+    row.project_name,
+    row.name,
+    row.id,
+    row.runtime_pool_name || '',
+    templateName(row.runtime_template_version_id),
   ].some(value => value.toLocaleLowerCase().includes(query))
 }))
 
@@ -181,6 +314,18 @@ function updatePageSize(value: number) {
   navigation.state.pageSize = value
   listPage.value = 1
 }
+
+watch(viewMode, (nextMode) => {
+  if (nextMode !== 'table' && selectedIds.value.length > 0) {
+    selectedIds.value = []
+  }
+})
+
+watch(rows, (nextRows) => {
+  const valid = new Set(nextRows.map(row => row.id))
+  const retained = selectedIds.value.filter(id => valid.has(id))
+  if (retained.length !== selectedIds.value.length) selectedIds.value = retained
+})
 
 watch([projectFilter, ownerFilter, stateFilter, activityFilter, search], () => {
   if (initialLoaded.value) listPage.value = 1
@@ -523,19 +668,134 @@ onUnmounted(() => {
 
 <template>
   <v-container fluid class="pa-0 workspace-manager">
-    <div class="d-flex flex-wrap align-center ga-2 mb-4">
-      <div>
-        <div class="d-flex flex-wrap align-center ga-2">
-          <h2 class="text-h5">{{ t('training_workspace.manager.title', '工作区管理') }}</h2>
-          <v-chip size="small" variant="outlined" color="error">
-            {{ t('training_workspace.manager.adminOnly', '仅管理员') }}
-          </v-chip>
+    <div class="workspace-manager__header mb-4">
+      <div class="d-flex flex-wrap align-center ga-2">
+        <h2 class="text-h5 font-weight-semibold">{{ t('training_workspace.manager.title', '工作区管理') }}</h2>
+        <v-chip size="small" variant="tonal" color="error">
+          {{ t('training_workspace.manager.adminOnly', '仅管理员') }}
+        </v-chip>
+        <span v-if="initialLoaded && rows.length && hasActiveFilters" class="text-body-2 text-medium-emphasis ms-1">
+          {{ t('training_workspace.manager.summary.filteredCount', '显示 {filtered} / {total} 个会话', { filtered: filteredRows.length, total: rows.length }) }}
+        </span>
+      </div>
+      <div class="workspace-manager__header-actions">
+        <div
+          class="workspace-manager__view-switch"
+          role="group"
+          :aria-label="t('training_workspace.manager.viewMode.aria', '切换视图模式')"
+        >
+          <button
+            type="button"
+            class="workspace-manager__view-btn"
+            :class="{ 'workspace-manager__view-btn--active': viewMode === 'card' }"
+            :aria-pressed="viewMode === 'card'"
+            @click="viewMode = 'card'"
+          >
+            <v-icon icon="mdi-view-grid-outline" size="16" />
+            <span>{{ t('training_workspace.manager.viewMode.card', '卡片视图') }}</span>
+          </button>
+          <button
+            type="button"
+            class="workspace-manager__view-btn"
+            :class="{ 'workspace-manager__view-btn--active': viewMode === 'table' }"
+            :aria-pressed="viewMode === 'table'"
+            @click="viewMode = 'table'"
+          >
+            <v-icon icon="mdi-format-list-bulleted" size="16" />
+            <span>{{ t('training_workspace.manager.viewMode.table', '列表视图') }}</span>
+          </button>
         </div>
+        <v-btn
+          variant="outlined"
+          size="small"
+          prepend-icon="mdi-refresh"
+          class="workspace-manager__refresh-btn"
+          :loading="busy"
+          @click="refresh(); if (viewMode === 'card') refreshTelemetry()"
+        >
+          {{ t('training_workspace.manager.actions.refresh', '刷新') }}
+        </v-btn>
       </div>
     </div>
 
-    <section class="workspace-manager__filter-card mb-4">
+    <div
+      v-if="initialLoaded && rows.length"
+      class="workspace-manager__summary-strip mb-4"
+      role="group"
+      :aria-label="t('training_workspace.manager.summary.aria', '会话状态概览')"
+    >
+      <button
+        type="button"
+        class="workspace-manager__stat-pill"
+        :class="{ 'workspace-manager__stat-pill--active': stateFilter === 'all' }"
+        @click="stateFilter = 'all'"
+      >
+        <span class="workspace-manager__stat-label">{{ t('training_workspace.manager.summary.all', '全部会话') }}</span>
+        <strong class="workspace-manager__stat-value">{{ statusSummary.total }}</strong>
+      </button>
+      <button
+        type="button"
+        class="workspace-manager__stat-pill workspace-manager__stat-pill--success"
+        :class="{ 'workspace-manager__stat-pill--active': stateFilter === 'running' }"
+        :aria-pressed="stateFilter === 'running'"
+        @click="toggleStateQuickFilter('running')"
+      >
+        <span class="workspace-manager__legend-dot workspace-manager__legend-dot--success" />
+        <span class="workspace-manager__stat-label">{{ t('training_workspace.manager.summary.running', '运行中') }}</span>
+        <strong class="workspace-manager__stat-value">{{ statusSummary.running }}</strong>
+      </button>
+      <button
+        type="button"
+        class="workspace-manager__stat-pill workspace-manager__stat-pill--warning"
+        :class="{ 'workspace-manager__stat-pill--active': stateFilter === 'idle' }"
+        :aria-pressed="stateFilter === 'idle'"
+        @click="toggleStateQuickFilter('idle')"
+      >
+        <span class="workspace-manager__legend-dot workspace-manager__legend-dot--warning" />
+        <span class="workspace-manager__stat-label">{{ t('training_workspace.manager.summary.idle', '空闲') }}</span>
+        <strong class="workspace-manager__stat-value">{{ statusSummary.idle }}</strong>
+      </button>
+      <button
+        type="button"
+        class="workspace-manager__stat-pill"
+        :class="{ 'workspace-manager__stat-pill--active': stateFilter === 'stopped' }"
+        :aria-pressed="stateFilter === 'stopped'"
+        @click="toggleStateQuickFilter('stopped')"
+      >
+        <span class="workspace-manager__legend-dot workspace-manager__legend-dot--default" />
+        <span class="workspace-manager__stat-label">{{ t('training_workspace.manager.summary.stopped', '已停止') }}</span>
+        <strong class="workspace-manager__stat-value">{{ statusSummary.stopped }}</strong>
+      </button>
+      <button
+        type="button"
+        class="workspace-manager__stat-pill workspace-manager__stat-pill--error"
+        :class="{
+          'workspace-manager__stat-pill--active': stateFilter === 'failed',
+          'workspace-manager__stat-pill--attention': statusSummary.failed > 0,
+        }"
+        :aria-pressed="stateFilter === 'failed'"
+        @click="toggleStateQuickFilter('failed')"
+      >
+        <span class="workspace-manager__legend-dot workspace-manager__legend-dot--error" />
+        <span class="workspace-manager__stat-label">{{ t('training_workspace.manager.summary.failed', '操作失败') }}</span>
+        <strong class="workspace-manager__stat-value">{{ statusSummary.failed }}</strong>
+      </button>
+    </div>
+
+    <v-card variant="outlined" class="workspace-manager__filter-card mb-4">
       <div class="workspace-manager__filter-grid">
+        <v-text-field
+          v-model="search"
+          class="workspace-manager__search-field"
+          density="compact"
+          variant="outlined"
+          hide-details
+          clearable
+          prepend-inner-icon="mdi-magnify"
+          :label="t('training_workspace.manager.search.label', '搜索会话')"
+          :placeholder="t('training_workspace.manager.searchHint', '搜索用户、项目、节点或会话名称')"
+          :aria-label="t('training_workspace.manager.search.aria', '搜索编辑会话')"
+        />
         <v-select
           v-model="projectFilter"
           :items="projectFilterItems"
@@ -570,7 +830,7 @@ onUnmounted(() => {
           :aria-label="t('training_workspace.manager.filter.aria', '按状态筛选编辑会话')"
         />
         <v-select
-          v-if="!tablet && !compactMobile"
+          v-if="!compactMobile"
           v-model="activityFilter"
           :items="activityFilterItems"
           item-title="title"
@@ -581,20 +841,14 @@ onUnmounted(() => {
           :label="t('training_workspace.manager.filter.activityLabel', '最近活动')"
           :aria-label="t('training_workspace.manager.filter.activityAria', '按最近活动筛选')"
         />
-        <v-text-field
-          v-else-if="tablet"
-          v-model="search"
-          density="compact"
-          variant="outlined"
-          hide-details
-          clearable
-          prepend-inner-icon="mdi-magnify"
-          :label="t('training_workspace.manager.search.label', '搜索会话')"
-          :placeholder="t('training_workspace.manager.search.placeholder', '用户 / 节点 / 会话 ID')"
-          :aria-label="t('training_workspace.manager.search.aria', '搜索编辑会话')"
-        />
         <div class="workspace-manager__filter-actions">
-          <v-btn variant="text" prepend-icon="mdi-filter-remove" @click="resetFilters">
+          <v-btn
+            variant="text"
+            :color="hasActiveFilters ? 'primary' : undefined"
+            :disabled="!hasActiveFilters"
+            prepend-icon="mdi-filter-remove"
+            @click="resetFilters"
+          >
             {{ t('training_workspace.manager.actions.reset', '重置') }}
           </v-btn>
           <v-btn
@@ -605,12 +859,9 @@ onUnmounted(() => {
           >
             {{ t('training_workspace.manager.actions.filter', '筛选') }}
           </v-btn>
-          <v-btn v-else variant="outlined" prepend-icon="mdi-refresh" :loading="busy" @click="refresh">
-            {{ t('training_workspace.manager.actions.refresh', '刷新') }}
-          </v-btn>
         </div>
       </div>
-    </section>
+    </v-card>
 
     <v-alert v-if="operationFailure" type="error" variant="tonal" class="mb-4" role="alert">
       <div class="d-flex flex-wrap align-center ga-2">
@@ -628,6 +879,61 @@ onUnmounted(() => {
       <v-btn variant="text" @click="navigation.close()">{{ t('training_workspace.manager.actions.close', '关闭') }}</v-btn>
     </v-alert>
 
+    <v-card
+      v-if="viewMode === 'table' && canWrite && selectedRows.length > 0"
+      variant="tonal"
+      color="primary"
+      class="workspace-manager__batch-bar mb-3"
+    >
+      <div class="workspace-manager__batch-left">
+        <v-icon icon="mdi-checkbox-marked-circle-outline" size="18" />
+        <strong class="text-body-2">
+          {{ t('training_workspace.manager.batch.selectedCount', '已选 {count} 项', { count: selectedRows.length }) }}
+        </strong>
+        <v-btn size="x-small" variant="text" class="workspace-manager__batch-btn" @click="clearSelection">
+          {{ t('training_workspace.manager.batch.clear', '取消选择') }}
+        </v-btn>
+      </div>
+      <div class="workspace-manager__batch-actions">
+        <v-btn
+          size="small"
+          variant="flat"
+          color="primary"
+          prepend-icon="mdi-play-outline"
+          class="workspace-manager__batch-btn"
+          :loading="batchOperating"
+          :disabled="batchOperating || !batchStartTargets.length"
+          @click="executeBatchOperation('start', batchStartTargets)"
+        >
+          {{ t('training_workspace.manager.batch.start', '批量启动') }} ({{ batchStartTargets.length }})
+        </v-btn>
+        <v-btn
+          size="small"
+          variant="tonal"
+          color="error"
+          prepend-icon="mdi-stop-circle-outline"
+          class="workspace-manager__batch-btn"
+          :loading="batchOperating"
+          :disabled="batchOperating || !batchStopTargets.length"
+          @click="batchConfirmKind = 'stop'"
+        >
+          {{ t('training_workspace.manager.batch.stop', '批量停止') }} ({{ batchStopTargets.length }})
+        </v-btn>
+        <v-btn
+          size="small"
+          variant="outlined"
+          color="error"
+          prepend-icon="mdi-delete-outline"
+          class="workspace-manager__batch-btn"
+          :loading="batchOperating"
+          :disabled="batchOperating || !batchDeleteTargets.length"
+          @click="batchConfirmKind = 'delete'"
+        >
+          {{ t('training_workspace.manager.batch.reclaim', '批量回收') }} ({{ batchDeleteTargets.length }})
+        </v-btn>
+      </div>
+    </v-card>
+
     <PluginStateView
       :state="!initialLoaded && busy ? 'loading' : loadError ? 'error' : !rows.length && !busy ? 'empty' : 'ready'"
       skeleton-variant="table-rows"
@@ -642,7 +948,9 @@ onUnmounted(() => {
         <span class="text-body-2 text-medium-emphasis">{{ loadError }}</span>
       </template>
       <WorkspaceSessionTable
+        v-if="viewMode === 'table'"
         v-model:page="listPage"
+        v-model:selected-ids="selectedIds"
         :items="filteredRows"
         :loading="busy && rows.length === 0"
         :can-write="canWrite"
@@ -650,31 +958,59 @@ onUnmounted(() => {
         :tablet="tablet"
         :items-per-page="itemsPerPage"
         :presentation="presentation"
+        :operating-ids="operatingIds"
+        :has-active-filters="hasActiveFilters"
         @update:page-size="updatePageSize"
         @refresh="refresh()"
+        @reset-filters="resetFilters"
+        @action="handleSessionAction"
+      />
+      <WorkspaceSessionCardGrid
+        v-else
+        :items="filteredRows"
+        :loading="busy && rows.length === 0"
+        :can-write="canWrite"
+        :presentation="presentation"
+        :telemetry-map="telemetryMap"
+        :operating-ids="operatingIds"
+        :has-active-filters="hasActiveFilters"
+        @reset-filters="resetFilters"
         @action="handleSessionAction"
       />
     </PluginStateView>
 
-    <v-card v-if="rows.length" variant="tonal" color="info" class="workspace-manager__help-card mt-4">
-      <div class="d-flex align-start ga-3">
-        <v-icon icon="mdi-information-outline" class="mt-1" />
-        <div class="workspace-manager__help-content">
-          <strong>{{ t('training_workspace.manager.help.title', '操作说明') }}</strong>
-          <div class="workspace-manager__help-grid mt-2">
-            <ul>
-              <li>{{ t('training_workspace.manager.help.diagnostics', '查看诊断：查看会话的资源使用、日志与当前运行详情。') }}</li>
-              <li>{{ t('training_workspace.manager.help.stop', '终止会话：立即停止会话运行，用户数据与配置会保留。') }}</li>
-              <li>{{ t('training_workspace.manager.help.reclaim', '回收会话：清理已停止会话的资源与临时数据，不能撤销。') }}</li>
-            </ul>
-            <div class="workspace-manager__legend">
-              <div><span class="workspace-manager__legend-dot workspace-manager__legend-dot--success" />{{ t('training_workspace.manager.help.running', '运行中：会话正在运行') }}</div>
-              <div><span class="workspace-manager__legend-dot workspace-manager__legend-dot--warning" />{{ t('training_workspace.manager.help.idle', '空闲：会话处于空闲状态') }}</div>
-              <div><span class="workspace-manager__legend-dot workspace-manager__legend-dot--default" />{{ t('training_workspace.manager.help.stopped', '已停止：会话已停止') }}</div>
-              <div><span class="workspace-manager__legend-dot workspace-manager__legend-dot--error" />{{ t('training_workspace.manager.help.error', '异常：会话运行异常') }}</div>
-            </div>
+    <v-card v-if="rows.length" variant="outlined" class="workspace-manager__help-card mt-4">
+      <div class="workspace-manager__help-bar">
+        <div class="d-flex flex-wrap align-center ga-3">
+          <div class="d-flex align-center ga-2">
+            <v-icon icon="mdi-information-outline" size="18" color="primary" />
+            <strong class="text-body-2">{{ t('training_workspace.manager.help.title', '操作说明') }}</strong>
+          </div>
+          <div class="workspace-manager__legend-inline text-caption text-medium-emphasis">
+            <span><span class="workspace-manager__legend-dot workspace-manager__legend-dot--success" />{{ t('training_workspace.manager.help.running', '运行中：会话正在运行') }}</span>
+            <span><span class="workspace-manager__legend-dot workspace-manager__legend-dot--warning" />{{ t('training_workspace.manager.help.idle', '空闲：会话处于空闲状态') }}</span>
+            <span><span class="workspace-manager__legend-dot workspace-manager__legend-dot--default" />{{ t('training_workspace.manager.help.stopped', '已停止：会话已停止') }}</span>
+            <span><span class="workspace-manager__legend-dot workspace-manager__legend-dot--error" />{{ t('training_workspace.manager.help.error', '异常：会话运行异常') }}</span>
           </div>
         </div>
+        <v-btn
+          size="x-small"
+          variant="text"
+          color="primary"
+          :append-icon="helpExpanded ? 'mdi-chevron-up' : 'mdi-chevron-down'"
+          @click="helpExpanded = !helpExpanded"
+        >
+          {{ helpExpanded
+            ? t('training_workspace.manager.help.collapse', '收起说明')
+            : t('training_workspace.manager.help.expand', '展开说明') }}
+        </v-btn>
+      </div>
+      <div v-if="helpExpanded" class="workspace-manager__help-details mt-3 pt-3">
+        <ul class="text-body-2 text-medium-emphasis">
+          <li>{{ t('training_workspace.manager.help.diagnostics', '查看诊断：查看会话的资源使用、日志与当前运行详情。') }}</li>
+          <li>{{ t('training_workspace.manager.help.stop', '终止会话：立即停止会话运行，用户数据与配置会保留。') }}</li>
+          <li>{{ t('training_workspace.manager.help.reclaim', '回收会话：清理已停止会话的资源与临时数据，不能撤销。') }}</li>
+        </ul>
       </div>
     </v-card>
 
@@ -693,26 +1029,86 @@ onUnmounted(() => {
       @confirm="confirmStopWorkspace"
     />
 
-    <v-dialog v-model="deleteConfirmDialog" max-width="560">
+    <v-dialog v-model="deleteConfirmDialog" max-width="520">
       <v-card>
-        <v-card-title>{{ t('training_workspace.manager.reclaim.title', '回收编辑会话') }}</v-card-title>
+        <v-card-title class="d-flex align-center ga-2 pt-4">
+          <v-icon icon="mdi-alert-circle-outline" color="error" />
+          <span>{{ t('training_workspace.manager.reclaim.title', '回收编辑会话') }}</span>
+        </v-card-title>
         <v-card-text>
-          <p>{{ t('training_workspace.manager.reclaim.confirm', '确定回收编辑会话“{name}”吗？', { name: deleteConfirmWorkspace?.name || '' }) }}</p>
+          <p class="mb-3">{{ t('training_workspace.manager.reclaim.confirm', '确定回收编辑会话“{name}”吗？', { name: deleteConfirmWorkspace?.name || '' }) }}</p>
+          <div v-if="deleteConfirmWorkspace" class="workspace-manager__reclaim-context mb-3">
+            <div>
+              <span class="text-caption text-medium-emphasis">{{ t('training_workspace.manager.table.user', '用户') }}</span>
+              <strong class="text-body-2">{{ ownerName(deleteConfirmWorkspace) }}</strong>
+            </div>
+            <div>
+              <span class="text-caption text-medium-emphasis">{{ t('training_workspace.manager.table.project', '项目') }}</span>
+              <strong class="text-body-2">{{ deleteConfirmWorkspace.project_name }}</strong>
+            </div>
+          </div>
           <v-alert type="warning" variant="tonal" density="compact">
             {{ t('training_workspace.manager.reclaim.warning', '停止运行时并按策略异步清理持久卷，此操作不可撤销。') }}
           </v-alert>
         </v-card-text>
-        <v-card-actions>
+        <v-card-actions class="px-4 pb-4">
           <v-spacer />
-          <v-btn :disabled="operatingIds.has(deleteConfirmWorkspace?.id || '')" @click="deleteConfirmDialog = false">
+          <v-btn variant="text" :disabled="operatingIds.has(deleteConfirmWorkspace?.id || '')" @click="deleteConfirmDialog = false">
             {{ t('training_workspace.manager.actions.cancel', '取消') }}
           </v-btn>
           <v-btn
             color="error"
+            variant="flat"
             :loading="operatingIds.has(deleteConfirmWorkspace?.id || '')"
             @click="confirmDeleteWorkspace"
           >
             {{ t('training_workspace.manager.actions.reclaim', '回收编辑会话') }}
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <v-dialog v-model="batchConfirmDialog" max-width="520">
+      <v-card>
+        <v-card-title class="d-flex align-center ga-2 pt-4">
+          <v-icon icon="mdi-alert-circle-outline" color="error" />
+          <span>
+            {{ batchConfirmKind === 'stop'
+              ? t('training_workspace.manager.batch.stopConfirmTitle', '批量停止工作区')
+              : t('training_workspace.manager.batch.reclaimConfirmTitle', '批量回收工作区') }}
+          </span>
+        </v-card-title>
+        <v-card-text>
+          <p class="mb-3">
+            {{ batchConfirmKind === 'stop'
+              ? t('training_workspace.manager.batch.stopConfirmText', '确定停止所选的 {count} 个运行中工作区吗？未保存内容与终端进程将被终止且无法恢复。', { count: batchStopTargets.length })
+              : t('training_workspace.manager.batch.reclaimConfirmText', '确定回收所选的 {count} 个工作区吗？持久卷将按策略异步清理，此操作不可撤销。', { count: batchDeleteTargets.length }) }}
+          </p>
+          <div class="workspace-manager__batch-list">
+            <div
+              v-for="target in (batchConfirmKind === 'stop' ? batchStopTargets : batchDeleteTargets)"
+              :key="target.id"
+              class="workspace-manager__batch-list-item text-caption"
+            >
+              <strong>{{ target.project_name }}</strong>
+              <span class="text-medium-emphasis">{{ ownerName(target) }} · {{ target.name }}</span>
+            </div>
+          </div>
+        </v-card-text>
+        <v-card-actions class="px-4 pb-4">
+          <v-spacer />
+          <v-btn variant="text" :disabled="batchOperating" @click="batchConfirmDialog = false">
+            {{ t('training_workspace.manager.actions.cancel', '取消') }}
+          </v-btn>
+          <v-btn
+            color="error"
+            variant="flat"
+            :loading="batchOperating"
+            @click="confirmBatchAction"
+          >
+            {{ batchConfirmKind === 'stop'
+              ? t('training_workspace.manager.batch.stop', '批量停止')
+              : t('training_workspace.manager.batch.reclaim', '批量回收') }}
           </v-btn>
         </v-card-actions>
       </v-card>
@@ -759,30 +1155,211 @@ onUnmounted(() => {
 
 <style scoped>
 .workspace-manager { max-width: var(--sm-page-max-width, 1600px); }
-.workspace-manager__summary { color: rgba(var(--v-theme-on-surface), .66); font-size: .9rem; margin: 3px 0 0; }
-.workspace-manager__filter-card { padding: 0; }
-.workspace-manager__filter-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 16px; align-items: end; }
-.workspace-manager__filter-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; white-space: nowrap; }
-.workspace-manager__help-card { padding: 16px; }
-.workspace-manager__help-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 24px; }
-.workspace-manager__help-grid ul { margin: 0; padding-inline-start: 20px; }
-.workspace-manager__legend { display: grid; gap: 7px; }
-.workspace-manager__legend-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-inline-end: 8px; }
+.workspace-manager__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.workspace-manager__header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.workspace-manager__view-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--v-theme-on-surface), .14);
+  background: rgb(var(--v-theme-surface));
+}
+.workspace-manager__view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(var(--v-theme-on-surface), .72);
+  font-size: .8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.workspace-manager__view-btn:hover {
+  color: rgb(var(--v-theme-on-surface));
+}
+.workspace-manager__view-btn--active {
+  background: rgba(var(--v-theme-primary), .12);
+  color: rgb(var(--v-theme-primary));
+}
+.workspace-manager__refresh-btn {
+  height: 32px !important;
+  border-radius: 8px !important;
+}
+.workspace-manager__batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+}
+.workspace-manager__batch-left,
+.workspace-manager__batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.workspace-manager__batch-btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  letter-spacing: 0 !important;
+}
+.workspace-manager__batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(var(--v-theme-on-surface), .04);
+}
+.workspace-manager__batch-list-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.workspace-manager__summary-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.workspace-manager__stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(var(--v-theme-on-surface), .12);
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface));
+  font-size: .85rem;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.workspace-manager__stat-pill:hover {
+  border-color: rgba(var(--v-theme-primary), .45);
+  background: rgba(var(--v-theme-primary), .04);
+}
+.workspace-manager__stat-pill:focus-visible {
+  outline: 2px solid rgb(var(--v-theme-primary));
+  outline-offset: 2px;
+}
+.workspace-manager__stat-pill--active {
+  border-color: rgb(var(--v-theme-primary));
+  background: rgba(var(--v-theme-primary), .08);
+  box-shadow: 0 0 0 1px rgba(var(--v-theme-primary), .2);
+}
+.workspace-manager__stat-pill--attention {
+  border-color: rgba(var(--v-theme-error), .35);
+}
+.workspace-manager__stat-label {
+  color: rgba(var(--v-theme-on-surface), .74);
+}
+.workspace-manager__stat-value {
+  font-size: .95rem;
+  font-variant-numeric: tabular-nums;
+}
+.workspace-manager__filter-card {
+  padding: 14px 16px;
+}
+.workspace-manager__filter-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.45fr) repeat(4, minmax(130px, 1fr)) auto;
+  gap: 12px;
+  align-items: center;
+}
+.workspace-manager__filter-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  white-space: nowrap;
+}
+.workspace-manager__help-card {
+  padding: 12px 16px;
+}
+.workspace-manager__help-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.workspace-manager__legend-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+}
+.workspace-manager__help-details {
+  border-top: 1px solid rgba(var(--v-theme-on-surface), .08);
+}
+.workspace-manager__help-details ul {
+  margin: 0;
+  padding-inline-start: 20px;
+  display: grid;
+  gap: 6px;
+}
+.workspace-manager__legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-inline-end: 6px;
+  flex: 0 0 auto;
+}
 .workspace-manager__legend-dot--success { background: rgb(var(--v-theme-success)); }
 .workspace-manager__legend-dot--warning { background: rgb(var(--v-theme-warning)); }
 .workspace-manager__legend-dot--default { background: rgb(var(--v-theme-on-surface-variant)); }
 .workspace-manager__legend-dot--error { background: rgb(var(--v-theme-error)); }
+.workspace-manager__reclaim-context {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(var(--v-theme-on-surface), .04);
+}
+.workspace-manager__reclaim-context > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
 @media (max-width: 1279px) {
   .workspace-manager__filter-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .workspace-manager__search-field { grid-column: 1 / -1; }
   .workspace-manager__filter-actions { grid-column: 1 / -1; justify-content: flex-end; }
 }
 @media (max-width: 600px) {
-  .workspace-manager__filter-card { padding: 0; }
-  .workspace-manager__filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .workspace-manager__filter-grid > :nth-child(3) { grid-column: 1 / 2; }
-  .workspace-manager__filter-actions { grid-column: 2 / 3; justify-content: flex-end; flex-wrap: wrap; }
-  .workspace-manager__help-grid { grid-template-columns: 1fr; gap: 16px; }
+  .workspace-manager__filter-card { padding: 12px; }
+  .workspace-manager__filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .workspace-manager__search-field { grid-column: 1 / -1; }
+  .workspace-manager__filter-actions { grid-column: 1 / -1; justify-content: flex-end; flex-wrap: wrap; }
   .workspace-manager__help-card { padding: 12px; }
+  .workspace-manager__reclaim-context { grid-template-columns: 1fr; }
 }
 
 /* 卡片底色：Vuetify outlined/tonal 卡片默认 background: transparent，宿主只在暗色补底

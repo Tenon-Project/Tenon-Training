@@ -443,7 +443,16 @@ class WorkspaceRuntimeOperationService:
             "spec": spec,
         }
         self._start_cleanup.reserve(operation_id=operation['id'], workspace_id=workspace['id'])
-        prepared_raw = self._prepare_runtime({**request, "diagnose": True})
+        try:
+            prepared_raw = self._prepare_runtime({**request, "diagnose": True})
+        except PluginConflictError as error:
+            if error.retryable and error.code == "RUNTIME_IMAGE_PREPARATION_PENDING":
+                self._start_cleanup.set_image_preparation_pending(operation_id=operation['id'],
+                    workspace_id=workspace['id'], pending=True, now=self._clock())
+            raise
+        if isinstance(operation.get('result_json'), Mapping) and operation['result_json'].get('image_preparation_started_at'):
+            self._start_cleanup.set_image_preparation_pending(operation_id=operation['id'],
+                workspace_id=workspace['id'], pending=False, now=self._clock())
         if isinstance(prepared_raw, Mapping) and set(prepared_raw) == {'failure'}:
             raise WorkspaceRuntimeStartUnavailable(prepared_raw['failure'])
         prepared = _binding_summary(prepared_raw, workspace_id=workspace["id"], states={"acquiring", "active"})

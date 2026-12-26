@@ -44,7 +44,9 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
         ),
     )
 
-    def call_training_core(api_name: str, payload=None, **_kwargs):
+    update_calls: list[dict[str, object]] = []
+
+    def call_training_core(api_name: str, payload=None, **kwargs):
         if api_name == "training.job.get":
             return _job_payload()
         if api_name == "training.env.resolve":
@@ -55,6 +57,10 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
         if api_name == "training.job.dispatch.commit.v3":
             core_calls.append(api_name)
             return _core_result(payload, phase="committed")
+        if api_name == "training.job.update_state":
+            core_calls.append(api_name)
+            update_calls.append(dict(kwargs))
+            return {"id": kwargs["job_id"], "state": kwargs["new_state"]}
         raise AssertionError(api_name)
 
     stats = run_scheduler_tick_v3(
@@ -73,14 +79,20 @@ def test_v3_live_tick_runs_real_host_and_data_adapter_cycle() -> None:
 
     assert stats["scanned"] == stats["prepared"] == stats["dispatched"] == 1
     assert stats["no_capacity"] == stats["no_runner"] == 0
-    # ensure / commit 走进程内直调（call_training_core），Runner 派发仍经宿主网关。
+    # ensure / commit / running 推进走进程内直调（call_training_core），Runner 派发仍经宿主网关。
     assert plugin_calls == [
         ("training-runner-docker", "training.runner.dispatch.v3"),
     ]
     assert core_calls == [
         "training.job.dispatch.ensure.v3",
         "training.job.dispatch.commit.v3",
+        "training.job.update_state",
     ]
+    assert len(update_calls) == 1
+    assert update_calls[0]["job_id"] == "job-a"
+    assert update_calls[0]["new_state"] == "running"
+    assert update_calls[0]["runner_kind"] == "docker"
+    assert str(update_calls[0]["runner_exec_handle"]).startswith("dispatch-")
     entry = repository.get_queue_entry_by_job("job-a")
     assert entry is not None and entry.state == "dispatched"
 
@@ -106,3 +118,95 @@ def test_v3_live_tick_rejects_coercive_configuration(strategy: dict[str, object]
 
     with pytest.raises((TypeError, ValueError)):
         run_scheduler_tick_v3(object(), {"scheduling_strategy": strategy})
+
+
+def test_promote_dispatched_job_running_uses_attempt_started_at() -> None:
+    from backend.scheduler.services.scheduler_live_v3 import promote_dispatched_job_running
+
+    attempt_started = datetime(2030, 1, 1, 0, 5, 0, tzinfo=timezone.utc)
+    record = SimpleNamespace(
+        fields={
+            "job_id": "job-a",
+            "runner_exec_handle": "dispatch-" + "a" * 64,
+            "started_at": attempt_started,
+        },
+    )
+    repo = SimpleNamespace(list=lambda _query: SimpleNamespace(records=[record]))
+    plugin = SimpleNamespace(
+        ctx=SimpleNamespace(data=SimpleNamespace(repository=lambda _name: repo)),
+    )
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    ok = promote_dispatched_job_running(
+        plugin,
+        lambda api_name, payload: calls.append((api_name, dict(payload))),
+        job_id="job-a",
+        exec_handle_id="dispatch-" + "a" * 64,
+        runner_kind="venv",
+    )
+
+    assert ok is True
+    assert calls == [
+        (
+            "training.job.update_state",
+            {
+                "actor_context": {
+                    "user_id": 0,
+                    "service_caller_plugin_id": "training-scheduler",
+                },
+                "job_id": "job-a",
+                "new_state": "running",
+                "runner_exec_handle": "dispatch-" + "a" * 64,
+                "runner_kind": "venv",
+                "started_at_ts": int(attempt_started.timestamp()),
+            },
+        )
+    ]
+
+
+def test_promote_dispatched_job_running_swallows_update_error() -> None:
+    from backend.scheduler.services.scheduler_live_v3 import promote_dispatched_job_running
+
+    repo = SimpleNamespace(list=lambda _query: SimpleNamespace(records=[]))
+    plugin = SimpleNamespace(
+        ctx=SimpleNamespace(data=SimpleNamespace(repository=lambda _name: repo)),
+    )
+
+    def _boom(_api_name, _payload):
+        raise RuntimeError("already terminal")
+
+    ok = promote_dispatched_job_running(
+        plugin,
+        _boom,
+        job_id="job-a",
+        exec_handle_id="dispatch-" + "a" * 64,
+        runner_kind="docker",
+    )
+
+    assert ok is False
+
+
+def test_promote_dispatched_job_running_skips_already_running_job(monkeypatch) -> None:
+    from backend.repositories import job_queries
+    from backend.scheduler.services.scheduler_live_v3 import promote_dispatched_job_running
+
+    monkeypatch.setattr(
+        job_queries.JobQueryRepository,
+        "get",
+        lambda self, job_id: SimpleNamespace(id=job_id, state="running"),
+    )
+    plugin = SimpleNamespace(ctx=SimpleNamespace(data=SimpleNamespace(repository=lambda _n: None)))
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    ok = promote_dispatched_job_running(
+        plugin,
+        lambda api_name, payload: calls.append((api_name, dict(payload))),
+        job_id="job-a",
+        exec_handle_id="dispatch-" + "a" * 64,
+        runner_kind="docker",
+    )
+
+    assert ok is True
+    assert calls == []
+
+

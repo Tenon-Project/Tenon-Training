@@ -72,7 +72,7 @@ class GuardedPlatformLogStore:
         return {'object_key':payload['key'],'byte_size':payload['size'],'lines_count':lines,
             'ingest':{'created':created,'metrics_created':0,'log_chunk_id':payload['chunk_id'],'seq':payload['log_sequence']}}
 
-    def _finalize(self,row_id,payload,lines):
+    def _finalize(self,row_id,payload,lines,*,body:bytes|None=None):
         with self.data.transaction() as tx:
             job=self._job(tx,payload['job_id'],payload['handle'],payload['runner_kind'])
             repo=tx.repository('JobOutboxEvent'); row=repo.get(key=RecordKey(row_id),select=_FIELDS)
@@ -81,8 +81,10 @@ class GuardedPlatformLogStore:
             if any(f[k]!=payload[k] for k in f if k not in ('state','log_sequence','chunk_id')):
                 raise Conflict('平台日志写入意图已改变')
             if f['state']=='committed':return self._result(f,False,lines),None
+            from .log_ingest_v3 import encode_hot_log_text
+            hot_text = encode_hot_log_text(body) if body is not None else None
             result=self.logs.ingest_in_transaction(tx,job_id=f['job_id'],object_key=f['key'],byte_size=f['size'],
-                lines_count=lines,level=f['stream'],metrics=())
+                lines_count=lines,level=f['stream'],metrics=(),content_text=hot_text)
             f={**f,'state':'committed','log_sequence':result.seq,'chunk_id':result.chunk_id}
             repo.update(row.key,UpdateRecord({'payload_json':f}),expected_version=row.version,select=('event_type',))
             event=repo.create(CreateRecord({'aggregate_id':f['job_id'],'project_id':f['project_id'],
@@ -113,7 +115,7 @@ class GuardedPlatformLogStore:
         if type(confirmed) is not bytes or len(confirmed)!=p['size'] or _sha(confirmed)!=p['digest']:
             raise Conflict('平台日志写入后校验失败')
         for _ in range(3):
-            try: result,event_id=self._finalize(str(row.key.id),p,lines);break
+            try: result,event_id=self._finalize(str(row.key.id),p,lines,body=body);break
             except PluginConflictError:continue
         else:raise Conflict('平台日志持久化并发冲突')
         if event_id is not None and self.deps.publish_reliable_event is not None:

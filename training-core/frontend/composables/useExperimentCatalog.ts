@@ -17,14 +17,19 @@ export function useExperimentCatalog(options: {
   function reset(): void {
     serial++; controller?.abort(); exp.value = null; project.value = null; jobs.value = []; loading.value = false; loadError.value = ''; options.onReset()
   }
-  async function load(): Promise<void> {
+  async function load(background = false): Promise<void> {
     const id = options.experimentId.value
     if (!id || destroyed) return
-    reset()
+    if (background) {
+      serial++
+      controller?.abort()
+    } else {
+      reset()
+      loading.value = true
+    }
     const request = serial, abort = new AbortController(); controller = abort
     const readable = options.canReadJobs.value
     const current = () => !destroyed && request === serial && id === options.experimentId.value && readable === options.canReadJobs.value
-    loading.value = true
     try {
       const detail = parseExperimentDetail(await apiCall<unknown>(c => c.get(trainingEndpoints.experiments.detail(id), { signal: abort.signal }), { silent: true }), id)
       if (!current()) return
@@ -35,18 +40,18 @@ export function useExperimentCatalog(options: {
       project.value = metadata ? parseExperimentProject(metadata, detail.project_id) : null
       exp.value = detail; jobs.value = collection
       const known = new Set(collection.map(item => item.id))
-      options.selectedJobIds.value = options.selectedJobIds.value.filter(id => known.has(id))
-      loading.value = false
+      options.selectedJobIds.value = options.selectedJobIds.value.filter(itemId => known.has(itemId))
+      if (!background) loading.value = false
       void options.onLoaded()
     } catch (error) {
-      if (!current()) return
+      if (!current() || background) return
       exp.value = null; project.value = null; jobs.value = []
       const status = trainingApiErrorStatus(error)
       loadError.value = status === 403 ? t('training_core.experimentDetail.errors.forbidden', '当前账号无权访问此实验')
         : status === 404 ? t('training_core.experimentDetail.errors.notFound', '实验不存在或已被删除')
           : status !== null && status >= 500 ? t('training_core.experimentDetail.errors.serviceUnavailable', '训练服务暂时不可用，请稍后重试')
             : t('training_core.experimentDetail.errors.loadFailed', '实验加载失败，请重试')
-    } finally { if (current()) loading.value = false }
+    } finally { if (current() && !background) loading.value = false }
   }
   async function readJobs(id: string, projectId: string, signal: AbortSignal, current: () => boolean): Promise<TrainingJobListItem[]> {
     const result: TrainingJobListItem[] = [], ids = new Set<string>()

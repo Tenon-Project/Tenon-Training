@@ -36,6 +36,7 @@ class AgentReverseTunnelClient:
         endpoint: AgentTunnelEndpoint,
         clock,
         capability_checks: dict[str, object] | None = None,
+        image_preparation_supported: bool = False,
     ) -> None:
         self._gateway_host = gateway_host
         self._gateway_port = gateway_port
@@ -50,6 +51,7 @@ class AgentReverseTunnelClient:
         self._bindings = bindings
         self._endpoint = endpoint
         self._clock = clock
+        self._image_preparation_supported = image_preparation_supported
         self._capability_checks = dict(capability_checks) if capability_checks is not None else None
         self._writer: asyncio.StreamWriter | None = None
 
@@ -99,6 +101,7 @@ class AgentReverseTunnelClient:
                     "nonce": secrets.token_urlsafe(32),
                     "sent_at": sent_at,
                     **({"capability": capability} if capability is not None else {}),
+                    **({"image_preparation_v1": True} if self._image_preparation_supported else {}),
                 },
             )
             await write_control_wire_message(

@@ -26,6 +26,7 @@ def test_vsix_builder_is_deterministic_and_contains_only_runtime_files(tmp_path)
             "extension.vsixmanifest",
             "extension/package.json",
             "extension/dist/extension.js", "extension/dist/trainingConsole.js",
+            "extension/dist/trainingSubmissionAttempt.js",
             "extension/media/training-console.js", "extension/media/training-console.css",
             "extension/media/workspace-control.svg",
             "extension/package.nls.json", "extension/package.nls.zh-cn.json", "extension/package.nls.zh-hans.json",

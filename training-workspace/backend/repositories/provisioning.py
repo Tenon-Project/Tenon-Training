@@ -266,6 +266,20 @@ class WorkspaceProvisioningRepository:
             transaction.repository('WorkspaceGitBinding').update(RecordKey(facts.binding_id),
                 UpdateRecord({'deploy_key_state': 'pending'}), expected_version=facts.binding_version)
 
+    def assert_key_cleanup_identity(self, facts: ProvisioningFacts) -> None:
+        """Verify the exact persisted project and repository before revoking native keys."""
+        page = self.__data.repository('WorkspaceGitBinding').list(DataQuery(
+            filters=(DataFilter('workspace_id', 'eq', facts.workspace_id),),
+            ordering=(DataSort('id'),), page_size=1))
+        if type(page) is not PageDTO or page.total != 1 or len(page.records) != 1:
+            raise ValueError('workspace key cleanup binding is unavailable')
+        binding = page.records[0]
+        if (str(binding.key.id) != facts.binding_id or binding.version != facts.binding_version
+                or binding.fields.get('project_id') != facts.project_id
+                or binding.fields.get('code_repository_id') != facts.repository_id
+                or binding.fields.get('deploy_key_state') != facts.deploy_key_state):
+            raise ValueError('workspace key cleanup identity changed')
+
     def request_key_cleanup(self, facts: ProvisioningFacts) -> None:
         """在补偿调用前持久化原绑定的回收意图与版本围栏。"""
         if type(facts) is not ProvisioningFacts or facts.deploy_key_state not in {'pending', 'active', 'verified'}:
@@ -275,7 +289,7 @@ class WorkspaceProvisioningRepository:
             transaction.repository('WorkspaceGitBinding').update(RecordKey(facts.binding_id),
                 UpdateRecord({'deploy_key_state': 'revoking'}), expected_version=facts.binding_version)
 
-    def complete_key_cleanup(self, facts: ProvisioningFacts) -> None:
+    def complete_key_cleanup(self, facts: ProvisioningFacts, *, revoked: bool = False) -> None:
         """仅在旧绑定所有材料已回收后清空旧检查点，允许后续重新授权准备。"""
         if type(facts) is not ProvisioningFacts or facts.deploy_key_state != 'revoking':
             raise ValueError('workspace key cleanup completion is invalid')
@@ -296,7 +310,7 @@ class WorkspaceProvisioningRepository:
                     or binding.fields['code_repository_id'] != facts.repository_id or binding.fields['deploy_key_state'] != 'revoking'):
                 raise ValueError('workspace key cleanup identity changed')
             bindings.update(binding.key, UpdateRecord({
-                'deploy_key_state': 'pending',
+                'deploy_key_state': 'revoked' if revoked else 'pending',
                 'interactive_private_key_secret_ref': '', 'interactive_public_key': '',
                 'interactive_key_fingerprint': '', 'interactive_grant_id': None,
                 'snapshot_private_key_secret_ref': '', 'snapshot_public_key': '',

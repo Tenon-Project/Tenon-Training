@@ -25,7 +25,7 @@ from src.plugin_sdk.errors import (
 )
 
 from ..dtos import ActorContext, DatasetListSummaryDTO, DatasetUploadFileSpec, DatasetVersionDTO, DatasetVersionPageDTO
-from ..exceptions import ApprovalRejected, Conflict, Forbidden, IDORError, NotFound, UpstreamUnavailable, ValidationError
+from ..exceptions import ApprovalRejected, Conflict, Forbidden, IDORError, NotFound, RunnerDatasetIntegrityError, RunnerDatasetLimitError, UpstreamUnavailable, ValidationError
 from ..repositories.datasets import DatasetRecord, DatasetRepository, stable_key
 from ..models import JobState, ProjectRole
 from ..repositories.project_management import ProjectManagementRepository
@@ -49,6 +49,12 @@ RESERVED_DATASET_RECLAIM_TASK_TYPE = 'training_core.reclaim_reserved_datasets'
 #: 逐文件签发 URL 与打包 tar 的切换阈值。少量文件直接发签名 URL 最省事；
 #: 超过该数量则打包，避免节点建立数万条连接。
 _RUNNER_TAR_FILE_THRESHOLD = 512
+# Bound one scheduling/materialization pass (100 complete SDK pages).
+# Directory uploads still use the user/project byte quota, not this dispatch cap.
+_RUNNER_DATASET_MAX_FILES = 50_000
+_RUNNER_DATASET_MAX_BYTES = 100 * 1024 * 1024 * 1024
+_RUNNER_DATASET_MANIFEST_BYTES = 20 * 1024 * 1024
+_RUNNER_TAR_MAX_VOLUMES = 100
 #: tar 分卷大小上限。单卷过大不便断点续传与重试。
 _RUNNER_TAR_VOLUME_BYTES = 4 * 1024 * 1024 * 1024
 #: 分卷内部的上传分段大小。打包按此粒度落对象再由服务端拼接，
@@ -2087,21 +2093,96 @@ def resolve_version(actor: ActorContext, version_id: str) -> DatasetVersionDTO:
     return _C.dataset_version_to_dto(version)
 
 
+def _runner_dataset_rows(version, rows):
+    paths = set()
+    entries = []
+    total = 0
+    for row in rows:
+        path = row.path
+        digest = str(row.blob_hash or '')
+        size = row.size_bytes
+        try:
+            normalized = _normalize_dataset_upload_path(path)
+        except ValidationError as exc:
+            raise RunnerDatasetIntegrityError('Dataset 文件索引路径非法') from exc
+        if (row.is_symlink or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                or type(size) is not int or size < 0 or normalized != path
+                or path in paths):
+            raise RunnerDatasetIntegrityError('Dataset 文件索引非法或不可物化')
+        if size > _DIRECTORY_UPLOAD_MAX_FILE_SIZE:
+            raise RunnerDatasetLimitError('Dataset 单文件超过训练下发限额')
+        paths.add(path)
+        total += size
+        if total > _RUNNER_DATASET_MAX_BYTES:
+            raise RunnerDatasetLimitError('Dataset 文件总大小超过训练下发限额')
+        entries.append((path, digest, size))
+    for path in paths:
+        parts = path.split('/')
+        if any('/'.join(parts[:i]) in paths for i in range(1, len(parts))):
+            raise RunnerDatasetIntegrityError('Dataset 文件与目录路径冲突')
+    digest = hashlib.sha256()
+    for path, blob_hash, size in sorted(entries):
+        digest.update(path.encode('utf-8') + b'\0' + str(size).encode('ascii') +
+                      b'\0' + blob_hash.encode('ascii') + b'\n')
+    return {path: (blob_hash, size) for path, blob_hash, size in entries}, total, digest.hexdigest()
+
+
+def _verify_native_runner_manifest(storage, version, facts, total):
+    key = _storage_relative_key(version.manifest_object_key)
+    if not isinstance(key, str) or not key.startswith('upload-manifests/'):
+        # Earlier ZIP/TAR/import versions have an indexed immutable archive,
+        # not the native directory's content-addressed JSON manifest.
+        return
+    stem = f'upload-manifests/{version.project_id}/{version.dataset_id}/'
+    match = re.fullmatch(re.escape(stem) + r'([0-9a-f]{64})/dataset-manifest\.json', key)
+    if match is None:
+        raise IDORError('Dataset 文件清单归属不匹配')
+    try:
+        body = storage.read(key, max_bytes=_RUNNER_DATASET_MANIFEST_BYTES)
+        if type(body) is not bytes or len(body) > _RUNNER_DATASET_MANIFEST_BYTES or hashlib.sha256(body).hexdigest() != match.group(1):
+            raise ValueError('manifest digest mismatch')
+        manifest = json.loads(body.decode('utf-8'))
+    except Exception as exc:
+        raise RunnerDatasetIntegrityError('Dataset 文件清单无法完整核验') from exc
+    if (type(manifest) is not dict or manifest.get('format') != _DATASET_MANIFEST_FORMAT
+            or not _same_uuid_text(manifest.get('project_id'), version.project_id)
+            or not _same_uuid_text(manifest.get('dataset_id'), version.dataset_id)
+            or manifest.get('version') != version.version_name
+            or manifest.get('content_hash') != version.content_hash
+            or type(manifest.get('total_size_bytes')) is not int
+            or manifest['total_size_bytes'] != total or version.total_size_bytes != total
+            or type(manifest.get('files')) is not list
+            or len(manifest['files']) != len(facts)):
+        raise RunnerDatasetIntegrityError('Dataset 文件清单与完整版本索引不一致')
+    digest = hashlib.sha256()
+    seen = set()
+    for item in manifest['files']:
+        if type(item) is not dict:
+            raise RunnerDatasetIntegrityError('Dataset 文件清单记录非法')
+        path, size, blob_hash = item.get('path'), item.get('size_bytes'), item.get('blob_hash')
+        if (type(path) is not str or path in seen or type(size) is not int
+                or facts.get(path) != (blob_hash, size)):
+            raise RunnerDatasetIntegrityError('Dataset 文件清单与索引路径、大小或摘要不一致')
+        seen.add(path)
+        digest.update(path.encode('utf-8') + b'\0' + str(size).encode('ascii') +
+                      b'\0' + blob_hash.encode('ascii') + b'\n')
+    if digest.hexdigest() != version.content_hash or seen != set(facts):
+        raise RunnerDatasetIntegrityError('Dataset 文件清单内容摘要不一致')
+
+
 def build_runner_dataset_refs(
     actor: ActorContext,
     version_ids,
     *,
+    project_id: str | None = None,
     expires_seconds: int = 600,
 ) -> list[dict[str, object]]:
-    """为受信 scheduler 构造不暴露对象 key 的短期数据集下载清单。
-
-    文件数较少时逐文件签发 URL；超过阈值时把整个版本打包成按 4GiB 切分的
-    tar 分卷，只签发分卷 URL。散图数据集有数万个小文件，逐文件下发会让节点
-    建立数万条连接、Panel 签发数万个 URL，是典型的 I/O 爆炸。
-    """
+    """Build a bounded complete dispatch plan; sign only the authorized version."""
     from ._auth import _assert_actor_authorized
 
     is_service_actor = _assert_actor_authorized(actor, allow_observer=False)
+    if is_service_actor and not project_id:
+        raise IDORError('调度数据集必须绑定任务项目')
     if expires_seconds < 60 or expires_seconds > 3600:
         raise ValidationError('数据集下载 URL 有效期非法')
     from .. import _get_plugin
@@ -2109,55 +2190,86 @@ def build_runner_dataset_refs(
     if plugin is None:
         raise ValidationError('training-core 存储能力不可用')
     storage = _sdk_storage(plugin)
+    repository = _repository()
     refs: list[dict[str, object]] = []
+    selected = []
+    seen_versions = set()
+    total_files = 0
+    total_bytes = 0
     for raw_version_id in version_ids or ():
-        version = _repository().get('DatasetVersion', str(raw_version_id))
+        version = repository.get('DatasetVersion', str(raw_version_id))
         if version is None:
             raise NotFound('Dataset 版本不存在')
-        if not (
+        if (project_id is not None and version.project_id != str(project_id)) or not (
             is_service_actor
             or actor.is_superuser
             or ProjectManagementRepository(_data()).member(
                 version.project_id, actor.user_id,
             ) is not None
         ):
-            raise IDORError('不是项目成员')
+            raise IDORError('Dataset 版本不属于任务项目或无权读取')
+        if version.id in seen_versions:
+            raise RunnerDatasetIntegrityError('Dataset 版本不能重复')
+        seen_versions.add(version.id)
+        filters = (DataFilter('version_id', 'eq', version.id),)
+        count = repository.count('DatasetFile', filters)
+        if count > _RUNNER_DATASET_MAX_FILES - total_files:
+            raise RunnerDatasetLimitError(
+                f'Dataset 文件数超过单次训练下发上限（{_RUNNER_DATASET_MAX_FILES}）')
         try:
-            rows = _repository().all(
-                'DatasetFile', (DataFilter('version_id', 'eq', version.id),),
+            rows = repository.all('DatasetFile', filters,
                 ordering=(DataSort('path'), DataSort('id')),
-                maximum=_RUNNER_TAR_FILE_THRESHOLD + 1,
-            )
+                maximum=_RUNNER_DATASET_MAX_FILES)
         except ValueError as exc:
-            raise ValidationError('Dataset 版本文件数过多，无法枚举') from exc
+            raise RunnerDatasetIntegrityError('Dataset 版本文件索引分页不完整') from exc
+        if len(rows) != count or not rows or any(row.version_id != version.id for row in rows):
+            raise RunnerDatasetIntegrityError('Dataset 版本文件索引不完整或归属不匹配')
+        if not re.fullmatch(r'[0-9a-f]{64}', version.content_hash):
+            raise RunnerDatasetIntegrityError('Dataset 版本内容摘要无效')
+        facts,total,manifest_digest = _runner_dataset_rows(version, rows)
+        total_files += count
+        total_bytes += total
+        if total_bytes > _RUNNER_DATASET_MAX_BYTES:
+            raise RunnerDatasetLimitError('Dataset 文件总大小超过单次训练下发限额')
+        _verify_native_runner_manifest(storage, version, facts, total)
+        selected.append((version, rows, manifest_digest))
+    # All selected versions are scoped and complete prior to signing any URL.
+    delivered_bytes = 0
+    for version, rows, manifest_digest in selected:
         if len(rows) > _RUNNER_TAR_FILE_THRESHOLD:
-            refs.append(_tar_dataset_ref(storage, version, rows, expires_seconds=expires_seconds))
-            continue
-        files: list[dict[str, object]] = []
-        for item in rows:
-            if item.is_symlink or not re.fullmatch(r'[0-9a-f]{64}', str(item.blob_hash or '')):
-                raise ValidationError(f'Dataset 文件不可物化: {item.path}')
-            blob_hash = str(item.blob_hash)
-            url = storage.presigned_get(
-                key=_cas_object_key(blob_hash),
-                expires_seconds=expires_seconds,
-                absolute=True,
-            )
-            files.append({
-                'path': str(item.path),
-                'sha256': blob_hash,
-                'size_bytes': int(item.size_bytes or 0),
-                'presigned_url': str(url),
-            })
-        refs.append({
-            'version_id': str(version.id),
-            'content_hash': str(version.content_hash),
-            'files': files,
-        })
+            try:
+                ref = _tar_dataset_ref(storage, version, rows, expires_seconds=expires_seconds,
+                    manifest_digest=manifest_digest)
+            except (RunnerDatasetIntegrityError, RunnerDatasetLimitError):
+                raise
+            except Exception as exc:
+                raise RunnerDatasetIntegrityError('Dataset 归档物化暂不可用') from exc
+            delivered_bytes += sum(item['size_bytes'] for item in ref['volumes'])
+            refs.append(ref)
+        else:
+            files: list[dict[str, object]] = []
+            for item in rows:
+                blob_hash = str(item.blob_hash)
+                try:
+                    url = storage.presigned_get(
+                        key=_cas_object_key(blob_hash), expires_seconds=expires_seconds, absolute=True)
+                except Exception as exc:
+                    raise RunnerDatasetIntegrityError('Dataset 文件签名暂不可用') from exc
+                files.append({
+                    'path': str(item.path), 'sha256': blob_hash,
+                    'size_bytes': int(item.size_bytes), 'presigned_url': str(url),
+                })
+            delivered_bytes += sum(item['size_bytes'] for item in files)
+            refs.append({'version_id': str(version.id), 'content_hash': str(version.content_hash), 'files': files})
+        if delivered_bytes > _RUNNER_DATASET_MAX_BYTES:
+            raise RunnerDatasetLimitError('Dataset 归档总大小超过单次训练下发限额')
+        latest = repository.get('DatasetVersion', version.id)
+        if latest is None or latest.project_id != version.project_id or latest.concurrency_version != version.concurrency_version or latest.content_hash != version.content_hash:
+            raise RunnerDatasetIntegrityError('Dataset 版本在下发期间变化')
     return refs
 
 
-def _tar_dataset_ref(storage, version, rows, *, expires_seconds: int) -> dict[str, object]:
+def _tar_dataset_ref(storage, version, rows, *, expires_seconds: int, manifest_digest: str | None = None) -> dict[str, object]:
     """把版本打包成按体积切分的 tar 分卷并签发下载地址。
 
     散图数据集有数万个小文件。逐文件签发 URL 会让节点建立数万条连接、Panel
@@ -2173,10 +2285,13 @@ def _tar_dataset_ref(storage, version, rows, *, expires_seconds: int) -> dict[st
     Returns:
         含 volumes 列表的数据集引用；每个分卷含 URL、字节数与摘要。
     """
+    _, _, checked_digest = _runner_dataset_rows(version, rows)
+    if manifest_digest is not None and manifest_digest != checked_digest:
+        raise RunnerDatasetIntegrityError('Dataset 归档索引摘要变化')
     archive_key = _tar_archive_key(version)
-    volumes = _read_tar_volume_index(storage, archive_key)
+    volumes = _read_tar_volume_index(storage, archive_key, expected=(version, len(rows), checked_digest))
     if volumes is None:
-        volumes = _build_tar_volumes(storage, version, rows, archive_key)
+        volumes = _build_tar_volumes(storage, version, rows, archive_key, checked_digest)
     signed = []
     for item in volumes:
         signed.append({
@@ -2259,7 +2374,7 @@ def discard_tar_archive(storage, version) -> int:
     return removed
 
 
-def _read_tar_volume_index(storage, archive_key: str) -> list[dict] | None:
+def _read_tar_volume_index(storage, archive_key: str, *, expected=None) -> list[dict] | None:
     """读取已存在的分卷索引，命中则直接复用。
 
     Args:
@@ -2270,7 +2385,7 @@ def _read_tar_volume_index(storage, archive_key: str) -> list[dict] | None:
         分卷列表；不存在或格式不符时返回 None。
     """
     try:
-        payload = storage.read(archive_key)
+        payload = storage.read(archive_key, max_bytes=_RUNNER_DATASET_MANIFEST_BYTES)
     except Exception:
         return None
     try:
@@ -2278,148 +2393,170 @@ def _read_tar_volume_index(storage, archive_key: str) -> list[dict] | None:
     except Exception:
         return None
     volumes = data.get('volumes') if isinstance(data, dict) else None
-    return volumes if isinstance(volumes, list) and volumes else None
-
-
-def _build_tar_volumes(storage, version, rows, archive_key: str) -> list[dict]:
-    """把版本内所有文件流式写入 tar 分卷。
-
-    单个成员文件可能远大于一个分卷（几十 GB 的单个样本包），因此不能按
-    「文件」切分而是要按「字节」切分：任一时刻只把一个分卷的内存缓冲写到
-    存储，成员内容通过区间读取流式搬运。
-
-    Args:
-        storage: 存储适配器。
-        version: 数据集版本行。
-        rows: 文件行。
-        archive_key: 索引对象键。
-
-    Returns:
-        分卷列表。
-    """
-    base = archive_key.rsplit('/index.json', 1)[0]
-    volumes: list[dict] = []
-    # 分卷按 64MiB 分段写入存储，再用服务端 compose 拼成整卷。这样内存占用
-    # 恒等于单段大小，不会因为分卷上限是 4GiB 就把 4GiB 塞进堆内存。
-    segments: list[str] = []
-    state = {'handle': None, 'path': None}
-    members_in_volume = 0
-
-    def _open_volume() -> None:
-        """开启新的分卷临时文件。"""
-        handle, path = tempfile.mkstemp(prefix='runner-tar-', suffix='.tar')
-        state['handle'] = os.fdopen(handle, 'w+b')
-        state['path'] = path
-
-    def _current_bytes() -> int:
-        """返回当前分卷已写入的字节数。
-
-        ``tarfile`` 的流式写入在 handle 上留有内部缓冲，``tell()`` 不可信，
-        因此直接看临时文件的实际大小。
-
-        Returns:
-            当前分卷字节数。
-        """
-        try:
-            return int(os.path.getsize(state['path']))
-        except OSError:
-            return 0
-
-    def _flush_segment() -> None:
-        """把当前已写内容整体上传为一个分段对象并清空临时文件。
-
-        分段上传后由服务端 compose 拼成整卷，因此内存占用恒等于单段大小。
-        """
-        handle = state['handle']
-        size = _current_bytes()
-        if size <= 0:
-            return
-        handle.flush()
-        handle.seek(0)
-        index = len(segments)
-        part_key = f'{base}/_seg-{len(volumes):05d}-{index:05d}'
-        storage.write(part_key, handle.read(size), content_type='application/x-tar')
-        segments.append(part_key)
-        handle.seek(0)
-        handle.truncate(0)
-
-    def _close_volume() -> dict:
-        """结束当前分卷：把剩余内容作为最后一段上传后拼接。"""
-        _flush_segment()
-        index = len(volumes)
-        key = f'{base}/volume-{index:05d}.tar'
-        parts = list(segments)
-        if not parts:
-            raise ValidationError('数据集归档为空，无法生成分卷')
-        storage.compose(key, [{'key': part} for part in parts], content_type='application/x-tar')
-        for part in parts:
+    if not isinstance(volumes, list) or not volumes:
+        return None
+    if expected is not None:
+        version, count, manifest_digest = expected
+        if (data.get('format') != 'tenon.training.dataset.tar.v3'
+                or data.get('dataset_id') != str(version.dataset_id)
+                or data.get('content_hash') != str(version.content_hash)
+                or data.get('file_count') != count
+                or data.get('manifest_sha256') != manifest_digest
+                or len(volumes) > _RUNNER_TAR_MAX_VOLUMES):
+            return None
+        total = 0
+        covered = 0
+        base = archive_key.rsplit('/index.json', 1)[0]
+        for index, item in enumerate(volumes):
+            entry_count = item.get('file_count') if isinstance(item, dict) else None
+            hint = f'volume-{index:05d}.tar'
+            if (not isinstance(item, dict) or type(item.get('volume_index')) is not int
+                    or item['volume_index'] != index or item.get('object_key_hint') != hint
+                    or item.get('object_key') != f'{base}/{hint}'
+                    or type(item.get('size_bytes')) is not int or item['size_bytes'] <= 0
+                    or type(item.get('sha256')) is not str or not re.fullmatch(r'[0-9a-f]{64}', item['sha256'])
+                    or type(entry_count) is not int or entry_count <= 0):
+                return None
+            total += item['size_bytes']
+            covered += entry_count
             try:
-                storage.delete(part)
-            except Exception:  # noqa: BLE001 - 清理失败不影响分卷可用
-                pass
-        segments.clear()
-        handle = state['handle']
-        handle.close()
-        try:
-            os.unlink(state['path'])
-        except OSError:
-            pass
-        head = storage.head(key)
-        size = int(getattr(head, 'size_bytes', 0) or 0)
-        return {
-            'volume_index': index,
-            'object_key': key,
-            'object_key_hint': f'volume-{index:05d}.tar',
-            'size_bytes': size,
-            'sha256': str(storage.sha256(key)),
-        }
-
-    _open_volume()
-    tar = tarfile.open(fileobj=state['handle'], mode='w|', format=tarfile.PAX_FORMAT)
-
-    def _rotate_volume() -> None:
-        """切卷：关闭当前 tar 流并开启新分卷。"""
-        nonlocal tar, members_in_volume
-        tar.close()
-        volumes.append(_close_volume())
-        _open_volume()
-        tar = tarfile.open(fileobj=state['handle'], mode='w|', format=tarfile.PAX_FORMAT)
-        members_in_volume = 0
-
-    for row in rows:
-        blob_hash = str(row.blob_hash or '')
-        if row.is_symlink or not re.fullmatch(r'[0-9a-f]{64}', blob_hash):
-            raise ValidationError(f'Dataset 文件不可物化: {row.path}')
-        info = tarfile.TarInfo(name=str(row.path))
-        info.size = int(row.size_bytes or 0)
-        info.mtime = 0
-        info.mode = 0o440
-        # 单成员可能远大于一个分卷，因此只在「本卷已有成员」时才切卷，
-        # 保证任何单文件都不会被拆到两个 tar 里（tar 格式不支持跨卷续写）。
-        if members_in_volume and _current_bytes() + info.size > _RUNNER_TAR_VOLUME_BYTES:
-            _rotate_volume()
-        tar.addfile(info, _BlobStreamReader(storage, _cas_object_key(blob_hash), info.size))
-        members_in_volume += 1
-        if _current_bytes() >= _RUNNER_TAR_SEGMENT_BYTES:
-            _flush_segment()
-    if members_in_volume:
-        tar.close()
-        volumes.append(_close_volume())
-    else:
-        state['handle'].close()
-        try:
-            os.unlink(state['path'])
-        except OSError:
-            pass
-
-    storage.write(archive_key, json.dumps({
-        'format': 'tenon.training.dataset.tar.v1',
-        'dataset_id': str(version.dataset_id),
-        'content_hash': str(version.content_hash),
-        'volume_bytes_limit': _RUNNER_TAR_VOLUME_BYTES,
-        'volumes': volumes,
-    }, ensure_ascii=False, sort_keys=True).encode('utf-8'), content_type='application/json')
+                head = storage.head(item['object_key'])
+            except Exception:
+                return None
+            if head is None or _metadata_size_value(head) != item['size_bytes']:
+                return None
+        if covered != count or total > _RUNNER_DATASET_MAX_BYTES:
+            return None
     return volumes
+
+
+class _TarSegmentWriter:
+    """A bounded tar stream sink with exact temporary compose inputs."""
+
+    def __init__(self, storage, base: str, build_id: str, volume_index: int):
+        self.storage = storage
+        self.base = base
+        self.build_id = build_id
+        self.volume_index = volume_index
+        self.buffer = bytearray()
+        self.parts = []
+        self.size = 0
+        self.digest = hashlib.sha256()
+
+    def write(self, value):
+        self.size += len(value)
+        self.digest.update(value)
+        offset = 0
+        while offset < len(value):
+            take = min(_RUNNER_TAR_SEGMENT_BYTES - len(self.buffer), len(value) - offset)
+            self.buffer.extend(value[offset:offset + take])
+            offset += take
+            if len(self.buffer) == _RUNNER_TAR_SEGMENT_BYTES:
+                self.flush()
+        return len(value)
+
+    def flush(self):
+        if not self.buffer:
+            return
+        key = f'{self.base}/_build-{self.build_id}-seg-{self.volume_index:05d}-{len(self.parts):05d}'
+        size = len(self.buffer)
+        # Record before write so an unknown outcome is cleaned as well.
+        self.parts.append({'key': key, 'size_bytes': size})
+        self.storage.write(key, bytes(self.buffer), content_type='application/octet-stream')
+        self.buffer.clear()
+
+    def cleanup(self):
+        for part in self.parts:
+            try:
+                self.storage.delete(part['key'])
+            except Exception:
+                pass
+        self.parts.clear()
+
+    def finish(self, file_count: int):
+        self.flush()
+        index = self.volume_index
+        key = f'{self.base}/volume-{index:05d}.tar'
+        if not self.parts:
+            raise RunnerDatasetIntegrityError('数据集归档为空，无法生成分卷')
+        try:
+            self.storage.compose(key, self.parts, content_type='application/octet-stream')
+            head = self.storage.head(key)
+            digest = self.digest.hexdigest()
+            if head is None or _metadata_size_value(head) != self.size or self.storage.sha256(key) != digest:
+                raise RunnerDatasetIntegrityError('数据集归档分卷完整性校验失败')
+            return {'volume_index': index, 'object_key': key, 'object_key_hint': f'volume-{index:05d}.tar',
+                    'size_bytes': self.size, 'sha256': digest, 'file_count': file_count}
+        finally:
+            self.cleanup()
+
+
+def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest: str) -> list[dict]:
+    base = archive_key.rsplit('/index.json', 1)[0]
+    volumes = []
+    build_id = uuid.uuid4().hex
+    writer = _TarSegmentWriter(storage, base, build_id, 0)
+    tar = tarfile.open(fileobj=writer, mode='w|', format=tarfile.PAX_FORMAT)
+    members = 0
+    logical_size = 0
+    delivered = 0
+
+    def close_volume():
+        nonlocal delivered
+        tar.close()
+        volume = writer.finish(members)
+        delivered += volume['size_bytes']
+        if delivered > _RUNNER_DATASET_MAX_BYTES or len(volumes) >= _RUNNER_TAR_MAX_VOLUMES:
+            raise RunnerDatasetLimitError('Dataset 归档卷数或总大小超过训练下发限额')
+        volumes.append(volume)
+
+    try:
+        for row in rows:
+            info = tarfile.TarInfo(name=str(row.path))
+            info.size = int(row.size_bytes)
+            info.mtime = 0
+            info.mode = 0o644
+            member_size = len(info.tobuf(format=tarfile.PAX_FORMAT)) + ((info.size + 511) // 512) * 512
+            if members and logical_size + member_size + 10240 > _RUNNER_TAR_VOLUME_BYTES:
+                close_volume()
+                writer = _TarSegmentWriter(storage, base, build_id, len(volumes))
+                tar = tarfile.open(fileobj=writer, mode='w|', format=tarfile.PAX_FORMAT)
+                members = 0
+                logical_size = 0
+            blob_hash = str(row.blob_hash)
+            key = _cas_object_key(blob_hash)
+            head = storage.head(key)
+            if head is None or _metadata_size_value(head) != info.size:
+                raise RunnerDatasetIntegrityError('Dataset 原始文件缺失或大小不匹配')
+            reader = _BlobStreamReader(storage, key, info.size)
+            tar.addfile(info, reader)
+            reader.verify(blob_hash)
+            members += 1
+            logical_size += member_size
+        if not members:
+            raise RunnerDatasetIntegrityError('Dataset 版本没有完整文件索引')
+        close_volume()
+        if sum(item['file_count'] for item in volumes) != len(rows):
+            raise RunnerDatasetIntegrityError('Dataset 归档文件数不完整')
+        storage.write(archive_key, json.dumps({
+            'format': 'tenon.training.dataset.tar.v3',
+            'dataset_id': str(version.dataset_id),
+            'content_hash': str(version.content_hash),
+            'manifest_sha256': manifest_digest,
+            'file_count': len(rows),
+            'volume_bytes_limit': _RUNNER_TAR_VOLUME_BYTES,
+            'volumes': volumes,
+        }, ensure_ascii=False, sort_keys=True).encode('utf-8'), content_type='application/json')
+        return volumes
+    finally:
+        # Do not publish an index if any member/volume failed. Temporary
+        # segment keys are build-private, never delete another build's parts.
+        try:
+            if not tar.closed:
+                tar.close()
+        except Exception:
+            pass
+        writer.cleanup()
 
 
 class _BlobStreamReader(io.RawIOBase):
@@ -2445,6 +2582,11 @@ class _BlobStreamReader(io.RawIOBase):
         self._size = max(0, int(size))
         self._offset = 0
         self._buffer = b''
+        self._digest = hashlib.sha256()
+
+    def verify(self, expected_sha256):
+        if self._offset != self._size or self._buffer or self._digest.hexdigest() != expected_sha256:
+            raise RunnerDatasetIntegrityError('Dataset 原始文件内容摘要不匹配')
 
     def readable(self) -> bool:
         """声明可读。
@@ -2471,8 +2613,9 @@ class _BlobStreamReader(io.RawIOBase):
                 return 0
             length = min(self._CHUNK, self._size - self._offset)
             self._buffer = self._storage.read_range(self._key, offset=self._offset, length=length)
-            if not self._buffer:
-                return 0
+            if type(self._buffer) is not bytes or len(self._buffer) != length:
+                raise RunnerDatasetIntegrityError('Dataset 文件范围读取不完整')
+            self._digest.update(self._buffer)
             self._offset += len(self._buffer)
         take = min(len(target), len(self._buffer))
         target[:take] = self._buffer[:take]

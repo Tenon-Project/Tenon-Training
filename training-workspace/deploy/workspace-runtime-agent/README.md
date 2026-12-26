@@ -377,3 +377,46 @@ S3存储 scanner quota 或周期项目核算描述为实时对象硬配额。
 本地重新探针）；严格区分 stale-proof 与其他 409/网络错误并限速重试。
 Panel 的 `runtime_control/heartbeat.py` 保留新报告时效、身份和 challenge
 校验，不放宽可信证据或从静态配置生成 hard=true。
+
+
+### Optional safe cold-image preparation (protocol v1)
+
+The feature is disabled by default. Deploy the Gateway and Panel with the new
+code first. Upgrade eligible Runtime Agents, then set
+`WORKSPACE_RUNTIME_IMAGE_PREPARATION_V1=1` on those Agents and reconnect them.
+Verify that the Gateway reports successful preparation for the exact admitted
+digest. Only then set `RUNTIME_SAFE_IMAGE_PREPARATION_ENABLED=1` for the
+Panel/worker. The Runtime pool must also set `pre_pull_images=true`.
+For rollback set the Panel flag to 0 first, drain starts and pending warmups,
+set the Agent flag to 0, and only then roll back the Gateway/Agent as necessary.
+
+Both flags default to 0. A new Agent with its flag off sends the legacy hello
+without an additional field, and old Agents can connect to a new Gateway.
+The new Gateway refuses an image-preparation request for a session that did
+not advertise the feature; it sends no unsupported command and keeps the
+tunnel alive. Do not enable the Panel feature in a pool with unupgraded or
+opted-out Agents; unavailable preparation waits without allocating an actual
+RuntimeLease. An Agent with its capability enabled requires a new Gateway.
+
+The Panel verifies placement and release admission and asks the exact
+authenticated Host to inspect its trusted digest/architecture. Each Host has
+at most one active cache-only pull (600 seconds), deduplicated by digest;
+unknown and incorrectly bound images are denied. Workspace starts retain the
+original operation and fence and retry preparation before allocating an
+actual lease; environment previews retry the same pending record on the next
+scan. No user volume is accessed during cache preparation. Agent startup
+rechecks the exact cached digest before initialization, and container creates
+use `--pull=never` for prewarmed starts. If the cache was evicted before the
+final precheck the start is rejected before volume initialization; a new
+start can warm it again. A privileged Docker administrator forcing image
+deletion after that check and before container creation remains a race:
+there is no implicit pull, and failed startup is cleaned up without deleting
+existing user data. The image may disappear after the check; the cache is
+not pinned and this is not a guarantee against external privileged pruning.
+
+Workspaces display the real preparation phase, not fake percentages. The
+normal UI deadline is not increased globally; current owned start operations
+receiving a verified pending marker have a bounded 720-second UI window.
+The Agent performs a bounded pull, without allocating GPU or changing any
+user/project files. A timed-out or canceled operation cannot turn into a
+late start even if an already-authorized shared cache pull finishes.

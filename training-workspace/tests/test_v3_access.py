@@ -944,6 +944,8 @@ def test_v3_access_open_private_editor_recreates_failed_session(quota_failure: b
         expected_version=int(models["Workspace"].rows[0]["version"]),
         now=now,
     )
+    # FakeHost transactions replace model snapshots at commit; inspect the current store.
+    models = host.gateway.declared_v3_models
     assert models["Workspace"].rows[0]["state"] == "deleted"
     assert models["Workspace"].rows[0]["deleted_at"] is not None
 
@@ -1127,6 +1129,8 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
         expected_version=int(deleting["workspace"]["version"]),
         now=now,
     )
+    # FakeHost transactions replace model snapshots at commit; inspect the current store.
+    models = host.gateway.declared_v3_models
     assert models["Workspace"].rows[0]["state"] == "deleted"
     assert models["Workspace"].rows[0]["deleted_at"] is not None
     assert models["WorkspaceReservation"].rows[0]["state"] == "released"
@@ -1140,6 +1144,15 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
     assert len(reservation_ids) == 1
     assert models["Workspace"].rows[0]["id"] == ws1_id
     outbox = WorkspaceStorageAccountingRepository(host.context().data)
+    # Native destruction produces a terminal zero-usage receipt before the
+    # reservation can be released. The new editor must not bypass either.
+    terminal_claim = outbox.claim(now=now)
+    assert terminal_claim is not None and terminal_claim.event_kind == "usage_publish"
+    assert terminal_claim.payload["logical_bytes"] == 0
+    assert terminal_claim.payload["deletion_receipt"]["volume_ref"] == f"workspace-volume://{ws1_id}"
+    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
+        service.open_private_editor(_actor(7), project_id=project_id)
+    outbox.complete(terminal_claim, now=now)
     release_claim = outbox.claim(now=now)
     assert release_claim is not None and release_claim.event_kind == "reservation_release"
     with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
@@ -1204,6 +1217,7 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
         expected_version=int(deleting2["workspace"]["version"]),
         now=now,
     )
+    models = host.gateway.declared_v3_models
     assert models["Workspace"].rows[0]["state"] == "deleted"
     assert models["WorkspaceReservation"].rows[0]["state"] == "released"
 
@@ -1212,6 +1226,12 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
         service.open_private_editor(_actor(7), project_id=project_id)
     models = host.gateway.declared_v3_models
     assert len(reservation_ids) == 2
+    terminal_claim = outbox.claim(now=now)
+    assert terminal_claim is not None and terminal_claim.event_kind == "usage_publish"
+    assert terminal_claim.payload["deletion_receipt"]["volume_ref"] == f"workspace-volume://{ws2_id}"
+    with pytest.raises(WorkspaceConflictError, match="storage release is pending"):
+        service.open_private_editor(_actor(7), project_id=project_id)
+    outbox.complete(terminal_claim, now=now)
     release_claim = outbox.claim(now=now)
     assert release_claim is not None and release_claim.event_kind == "reservation_release"
     outbox.complete(release_claim, now=now)
@@ -1219,6 +1239,7 @@ def test_v3_access_open_private_editor_recreates_after_successful_delete() -> No
     # 8. 再次打开：重放命中上一代 succeeded create 操作 + 墓碑，必须丢弃
     #    残留并以同一幂等键重建，而不是返回已删除会话
     reopened2 = service.open_private_editor(_actor(7), project_id=project_id)
+    models = host.gateway.declared_v3_models
     assert reopened2["created"] is True
     ws3 = reopened2["workspace"]
     assert ws3["id"] not in {ws1_id, ws2_id}
@@ -1588,3 +1609,30 @@ def test_v3_access_workspace_repository_resolves_and_rejects_scope_mismatch() ->
     # 反向：无绑定的 workspace 视为不可用
     with pytest.raises(ValueError, match="unavailable"):
         repository.workspace_repository(other_workspace_id, project_id)
+
+
+def test_recovery_restart_requires_exact_latest_successful_system_stop():
+    from backend.repositories import WorkspaceAccessRepository, WorkspaceLifecycleRepository
+    from backend.services.lifecycle import WorkspaceLifecycleService
+    from test_v3_lifecycle import _create_payload
+
+    host = _host()
+    now = datetime.now(timezone.utc)
+    created = WorkspaceLifecycleService(WorkspaceLifecycleRepository(host.context().data), clock=lambda: now).create(_create_payload(now))
+    wid, pid = created["workspace"]["id"], created["workspace"]["project_id"]
+    models = host.gateway.declared_v3_models
+    w = models["Workspace"].rows[0]
+    w.update(state="stopped", desired_state="stopped", storage_recovery_mode=False, deleted_at=None)
+    op = models["WorkspaceOperation"].rows[0]
+    op.update(kind="stop", state="succeeded", actor_user_id=0, expected_workspace_version=1, request_json={"reason": "storage_recovery_ready"})
+    repo = WorkspaceAccessRepository(host.context().data)
+    args = dict(workspace_id=wid, project_id=pid, owner_user_id=7, expected_version=w["version"])
+    assert repo.current_recovery_restart_required(**args) is True
+    op["request_json"] = {"reason": "idle_timeout"}
+    assert repo.current_recovery_restart_required(**args) is False
+    op["request_json"] = {"reason": "storage_recovery_ready"}
+    op["actor_user_id"] = 7
+    assert repo.current_recovery_restart_required(**args) is False
+    op["actor_user_id"] = 0
+    assert repo.current_recovery_restart_required(**{**args,"owner_user_id":8}) is False
+    assert repo.current_recovery_restart_required(**{**args,"expected_version":w["version"]+1}) is False

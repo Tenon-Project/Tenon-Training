@@ -117,12 +117,27 @@ class SubprocessCommandRunner:
             )
         except BaseException:
             if process.returncode is None:
-                process.kill()
-            await process.wait()
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
             for task in (stdout_task, stderr_task, stdin_task):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(stdout_task, stderr_task, stdin_task, return_exceptions=True)
+
+            async def discard(stream: asyncio.StreamReader) -> None:
+                while await stream.read(16 * 1024):
+                    pass
+
+            try:
+                async with asyncio.timeout(2):
+                    await asyncio.gather(
+                        discard(process.stdout), discard(process.stderr), process.wait(),
+                        return_exceptions=True,
+                    )
+            except TimeoutError:
+                pass
             raise
         return CommandResult(
             returncode=returncode,
@@ -292,11 +307,12 @@ class DockerRuntimeAdapter:
 
     async def start(self, plan: RuntimeLaunchPlan) -> RuntimeObservation:
         self._validate_plan(plan)
-        image_cache_hit = (
-            await self._image_cache_hit(plan.image_reference)
-            if self._observe_image_cache
-            else None
-        )
+        image_cache_hit = None
+        if self._observe_image_cache:
+            image_cache_hit = (
+                plan.argv[2:3] == ("--pull=never",)
+                or await self._image_cache_hit(plan.image_reference)
+            )
         image_downloaded_bytes: int | None = None
         image_total_bytes: int | None = None
         await self._ensure_network(

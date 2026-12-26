@@ -246,8 +246,10 @@ class ReliableLogStore:
                 UpdateRecord({'next_sequence':cursor.fields['next_sequence']}),
                 expected_version=cursor.version,select=('next_sequence',))
             if receipt is None:
+                from .log_ingest_v3 import encode_hot_log_text
                 tx.repository('TrainingReliableOutputReceipt').create(
-                    CreateRecord({**frame.receipt_fields(cursor),'state':'pending','log_sequence':None,'history_only':False}),
+                    CreateRecord({**frame.receipt_fields(cursor),'state':'pending','log_sequence':None,
+                                  'history_only':False,'content_text':encode_hot_log_text(frame.redacted)}),
                     idempotency_key=_stable_key('reliable-receipt',str(cursor.key.id),frame.sequence),
                     select=('state',))
             return None
@@ -318,9 +320,12 @@ class ReliableLogStore:
                         expected_version=job.version,select=('runner_exec_handle',))
                     from ..repositories.dispatch_ledger import record_advance
                     record_advance(tx,job_id=frame.job_id,handle=frame.exec_handle_id,previous=job.version,updated=updated_job.version,source='reliable-metrics')
+                from .log_ingest_v3 import encode_hot_log_text
                 result=self.logs.ingest_in_transaction(tx,job_id=frame.job_id,object_key=frame.object_key,
-                    byte_size=len(frame.redacted),lines_count=_line_count(frame.redacted),level=frame.stream,metrics=metrics)
-                self.logs.record_framework_metrics_in_transaction(tx,frame.job_id,frame.exec_handle_id,framework)
+                    byte_size=len(frame.redacted),lines_count=_line_count(frame.redacted),level=frame.stream,
+                    metrics=metrics,content_text=encode_hot_log_text(frame.redacted))
+                framework_count=self.logs.record_framework_metrics_in_transaction(tx,frame.job_id,frame.exec_handle_id,framework)
+                telemetry_metrics_created=int(result.metrics_created or 0)+int(framework_count or 0)
                 log_sequence=result.seq
             receipt=tx.repository('TrainingReliableOutputReceipt').update(receipt.key,
                 UpdateRecord({'state':'committed','log_sequence':log_sequence,'history_only':historical}),
@@ -337,7 +342,12 @@ class ReliableLogStore:
                 'event_type':LOG_FRAME_EVENT,'payload_json':{'receipt_id':str(receipt.key.id)},
                 'published':False,
             }),idempotency_key=_stable_key('reliable-log-push',str(receipt.key.id)),select=('event_type',))
-            return {**self._ack(receipt,cursor,job),'push_event_id':str(event.key.id)}
+            return {
+                **self._ack(receipt,cursor,job),
+                'push_event_id':str(event.key.id),
+                'telemetry_metrics_created':telemetry_metrics_created,
+                'telemetry_owner_user_id':int(job.fields.get('submitted_by_user_id') or 0),
+            }
 
     def store(self,frame):
         acknowledgement=None
@@ -376,12 +386,29 @@ class ReliableLogStore:
         # claim accelerates realtime delivery; the worker retries independently.
         # No bare push is permitted after commit, including concurrent replay.
         event_id = acknowledgement.pop('push_event_id',None)
-        if event_id is not None and self.deps.publish_reliable_event is not None:
+        telemetry_metrics_created = int(acknowledgement.pop('telemetry_metrics_created', 0) or 0)
+        telemetry_owner_user_id = int(acknowledgement.pop('telemetry_owner_user_id', 0) or 0)
+        if event_id is not None and (self.deps.publish_reliable_event_inline is not None or self.deps.publish_reliable_event is not None):
+            receipt_id = str(acknowledgement.get('receipt_id') or '')
+            inline_payloads = {receipt_id: confirmed} if receipt_id else None
             try:
-                self.deps.publish_reliable_event(event_id)
+                if self.deps.publish_reliable_event_inline is not None:
+                    self.deps.publish_reliable_event_inline(event_id, inline_payloads)
+                else:
+                    self.deps.publish_reliable_event(event_id)
             except Exception:
                 from src.plugin_sdk import Log
                 Log.warning('[training-core] reliable log outbox push deferred')
+        if telemetry_metrics_created > 0:
+            try:
+                from .job_telemetry_stream import publish_job_telemetry_update
+                publish_job_telemetry_update(
+                    frame.job_id,
+                    owner_user_id=telemetry_owner_user_id,
+                    kind='job_metric',
+                )
+            except Exception:
+                pass
         return acknowledgement
 
     def output_scope(self,scope):
@@ -470,7 +497,7 @@ class ReliableLogStore:
                 continue
         raise Conflict("终态日志确认并发冲突")
 
-    def push_receipt(self,receipt_id):
+    def push_receipt(self,receipt_id,*,raw_bytes: bytes | None = None):
         receipt=self.data.repository('TrainingReliableOutputReceipt').get(
             key=RecordKey(str(receipt_id)),select=_RECEIPT_FIELDS)
         if receipt is None or receipt.fields['state']!='committed':
@@ -492,11 +519,17 @@ class ReliableLogStore:
         if (str(job.fields['runner_exec_handle'] or '')!=cursor.fields['exec_handle_id']
                 or tuple(str(x) for x in job.fields['assigned_node_uuids_json'] or ())!=(cursor.fields['node_uuid'],)):
             return  # historical receipt, never push into a newer live attempt
-        if self.deps.immutable_read is None:
-            raise Conflict('可靠日志保护存储不可用')
-        raw=self.deps.immutable_read(expected,facts['redacted_digest'],int(facts['byte_size']))
-        if type(raw) is not bytes or len(raw)!=facts['byte_size'] or _hash(raw)!=facts['redacted_digest']:
-            raise Conflict('日志推送对象尚未完成校验')
+        expected_size=int(facts['byte_size'])
+        expected_digest=facts['redacted_digest']
+        if (type(raw_bytes) is bytes and len(raw_bytes)==expected_size
+                and _hash(raw_bytes)==expected_digest):
+            raw=raw_bytes
+        else:
+            if self.deps.immutable_read is None:
+                raise Conflict('可靠日志保护存储不可用')
+            raw=self.deps.immutable_read(expected,expected_digest,expected_size)
+            if type(raw) is not bytes or len(raw)!=expected_size or _hash(raw)!=expected_digest:
+                raise Conflict('日志推送对象尚未完成校验')
         self.deps.push_log(str(facts['job_id']),int(job.fields['submitted_by_user_id']),facts['stream'],
                            int(facts['stream_offset']),raw,int(facts['log_sequence']))
         self.deps.enqueue_observability(str(facts['job_id']),'runner.log_chunk')
@@ -573,7 +606,8 @@ def api_reliable_output_scope(job_id: str, *, exec_handle_id: str, node_uuid: st
 
 @caller_required("training-runner-venv","training-runner-docker")
 def api_seal_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str,
-                             final_sequence: int, capture_incomplete: bool, ack_sequence=None, no_capture=False) -> dict:
+                             final_sequence: int, capture_incomplete: bool, ack_sequence=None, no_capture=False,
+                             terminal_process=None) -> dict:
     caller=_current_caller_plugin_id()
     origin=get_node_action_origin()
     late=origin==(node_uuid,f"plugin:{caller}:output_frame")
@@ -594,5 +628,13 @@ def api_seal_reliable_output(job_id: str, *, exec_handle_id: str, node_uuid: str
     scope=ReliableOutputScope(job_id,exec_handle_id,node_uuid,kind)
     from .. import _get_plugin
     from .workers_live_v3 import log_ingest_service_v3
-    return log_ingest_service_v3(_get_plugin()).seal_reliable_output(scope,final_sequence,capture_incomplete,ack_sequence,
+    if terminal_process is not None and (caller != "training-runner-venv" or origin is not None or no_capture):
+        raise IDORError("可靠退出必须来自可信Venv控制探测")
+    plugin = _get_plugin()
+    result = log_ingest_service_v3(plugin).seal_reliable_output(scope,final_sequence,capture_incomplete,ack_sequence,
         allow_create=False,no_capture=no_capture,late_ack=late)
+    if terminal_process is not None:
+        from .reliable_exit import record_exit
+        result["reliable_exit"] = record_exit(plugin.ctx.data, scope,
+            final_sequence=final_sequence, process=terminal_process)
+    return result

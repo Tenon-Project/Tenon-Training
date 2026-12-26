@@ -98,6 +98,7 @@ def test_project_sync_includes_removed_users_known_only_to_scm():
     assert scm_project_membership_worker(plugin, {'project_id': PROJECT, 'actor_user_id': 7}) == {'status': 'queued', 'count': 3}
     assert [row[0][2]['user_id'] for row in queued] == [41, 42, 43]
     assert all(row[0][1] == TASK_TYPE for row in queued)
+    assert all(row[1]['coalesce_key'] == f'scm-project-member:{PROJECT}:{row[0][2]["user_id"]}:9' for row in queued)
 
 
 def test_provider_internal_key_error_is_not_misreported_as_an_unbound_project():
@@ -172,3 +173,16 @@ class TestUnboundErrorRecognition:
             host_enqueue_task=lambda *_a, **_k: pytest.fail('must not enqueue'),
         )
         assert self._worker(plugin, {'project_id': PROJECT, 'user_id': 42, 'actor_user_id': 7}) == {'status': 'unbound'}
+
+def test_project_reconcile_coalesces_across_time_buckets_but_versions_stay_distinct():
+    from backend.services.scm_membership import enqueue_project_membership
+    queued = []
+    plugin = SimpleNamespace(host_enqueue_task=lambda *args, **kwargs: queued.append((args, kwargs)))
+    for bucket in (10, 11):
+        enqueue_project_membership(plugin, project_id=PROJECT, actor_user_id=7,
+            key=f'scm-reconcile:{PROJECT}:{bucket}', coalesce_key=f'scm-reconcile:{PROJECT}')
+    assert queued[0][1]['coalesce_key'] == queued[1][1]['coalesce_key']
+    assert queued[0][1]['idempotency_key'] != queued[1][1]['idempotency_key']
+    enqueue_project_membership(plugin, project_id=PROJECT, actor_user_id=7,
+        key='member-event')
+    assert 'coalesce_key' not in queued[-1][1]

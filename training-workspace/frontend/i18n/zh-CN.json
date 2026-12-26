@@ -27,6 +27,8 @@
       "requestUncertain": "暂时无法核实操作结果，可使用同一请求标识重试，避免重复执行。",
       "catalogUnavailable": "版本目录暂不可用，仍可手动输入版本，构建时将验证可信来源。",
       "catalogMissing": "暂无可信版本",
+      "recoveryVerifyingTitle": "正在校验存储状态",
+      "recoveryVerifyingText": "正在核对原有工作区磁盘计量，校验完成后自动恢复正常编辑。",
       "recoveryOpening": "正在打开文件恢复环境",
       "recoveryTitle": "磁盘空间已超出新配额",
       "recoveryText": "文件不会自动删除。你可以导出或确认删除指定文件，释放空间后恢复正常编辑。",
@@ -438,6 +440,8 @@
         "resuming": "正在恢复你的专属编辑环境",
         "cancelled": "已取消打开编辑器",
         "popupUnavailable": "编辑器标签页未能打开或已关闭，请点击重试并允许打开新标签页。",
+        "recoveryRetryExhausted": "存储校验已完成，但编辑环境未能恢复，请重试。",
+        "storageQuotaUnconfigured": "存储额度尚未配置，需要设置有限的存储额度后才能打开编辑环境。",
         "storageQuotaExceeded": "存储额度不足。",
         "userStorageQuotaExceeded": "用户存储额度不足。",
         "projectStorageQuotaExceeded": "项目存储额度不足。",
@@ -467,7 +471,8 @@
         "repositoryMismatch": "当前工作区打开的是另一个仓库。切换会结束终端进程，已保存的文件和未提交的修改会保留。请先保存编辑器中的修改。",
         "selectRepository": "请从项目代码页选择要编辑的仓库。",
         "repositoryUnavailable": "项目暂无可编辑的仓库",
-        "unavailable": "编辑环境未能准备完成，请重试或联系管理员。"
+        "unavailable": "编辑环境未能准备完成，请重试或联系管理员。",
+        "imagePreparationWaitExpired": "镜像准备仍未完成。请稍后重新打开编辑器或联系管理员。"
       },
       "progress": {
         "title": "正在打开编辑器",
@@ -485,7 +490,9 @@
         },
         "privateTitle": "私有 · 仅本人可见",
         "privateText": "会话数据仅本人可见，不会向其他成员共享。",
-        "status": "正在恢复或初始化编辑环境…"
+        "status": "正在恢复或初始化编辑环境…",
+        "imagePreparationTitle": "正在准备运行镜像",
+        "imagePreparationText": "首次拉取可能需要几分钟，镜像就绪后才会分配运行资源。"
       }
     },
     "manager": {
@@ -499,6 +506,7 @@
       "workspaceFallback": "编辑会话",
       "unknownPool": "不可用",
       "legacyTemplate": "历史模板",
+      "globalEnvironmentTemplate": "全局环境",
       "noValue": "暂无",
       "noActivity": "暂无活动",
       "invalidTime": "时间无效",
@@ -687,6 +695,8 @@
       },
       "help": {
         "title": "操作说明",
+        "expand": "展开说明",
+        "collapse": "收起说明",
         "diagnostics": "查看诊断：查看会话的资源使用、日志与当前运行详情。",
         "stop": "终止会话：立即停止会话运行，用户数据与配置会保留。",
         "reclaim": "回收会话：清理已停止会话的资源与临时数据，不能撤销。",
@@ -694,6 +704,50 @@
         "idle": "空闲：会话处于空闲状态",
         "stopped": "已停止：会话已停止",
         "error": "异常：会话运行异常"
+      },
+      "summary": {
+        "aria": "会话状态概览",
+        "all": "全部会话",
+        "running": "运行中",
+        "idle": "空闲",
+        "stopped": "已停止",
+        "failed": "操作失败",
+        "filteredCount": "显示 {filtered} / {total} 个会话"
+      },
+      "searchHint": "搜索用户、项目、节点或会话名称",
+      "tableRegionAria": "工作区会话列表",
+      "inspectFailedHint": "点击查看失败诊断",
+      "storageOverLimitStartHint": "存储已超限，暂不可启动",
+      "resetFiltersAction": "清除筛选条件",
+      "viewMode": {
+        "aria": "切换视图模式",
+        "table": "列表视图",
+        "card": "卡片视图"
+      },
+      "batch": {
+        "selectedCount": "已选 {count} 项",
+        "clear": "取消选择",
+        "start": "批量启动",
+        "stop": "批量停止",
+        "reclaim": "批量回收",
+        "stopConfirmTitle": "批量停止工作区",
+        "stopConfirmText": "确定停止所选的 {count} 个运行中工作区吗？未保存内容与终端进程将被终止且无法恢复。",
+        "reclaimConfirmTitle": "批量回收工作区",
+        "reclaimConfirmText": "确定回收所选的 {count} 个工作区吗？持久卷将按策略异步清理，此操作不可撤销。",
+        "resultSuccess": "已提交 {succeeded} 个{operation}请求",
+        "resultPartial": "已提交 {succeeded} 个{operation}请求，{failed} 个失败"
+      },
+      "telemetry": {
+        "cpu": "CPU",
+        "memory": "内存",
+        "storage": "存储",
+        "network": "网络",
+        "gpu": "GPU",
+        "notCollected": "未采集",
+        "stopped": "已停止",
+        "notRunning": "未运行",
+        "cores": "{value} 核",
+        "connections": "{count} 连接"
       }
     },
     "diagnostics": {

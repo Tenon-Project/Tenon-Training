@@ -222,6 +222,10 @@ def _cancel_check(deps: LifecycleDeps, *, actor: dict, job_id: str, node_uuid: s
 class _VenvDispatchRejectedError(VenvDispatchError):
     """节点明确拒绝请求，且确认未创建目标资源。"""
 
+    def __init__(self, message: str, *, preparation_logs_incomplete: bool = False):
+        super().__init__(message)
+        self.preparation_logs_incomplete = preparation_logs_incomplete
+
 
 @dataclass(frozen=True)
 class PrepHandleData:
@@ -312,12 +316,29 @@ def _prepare_failure_label(exc: Exception) -> str:
     return "generic"
 
 
-def _preparation_log(deps, job_id, handle_id, stream, offset, text) -> None:
+def _preparation_log(deps, job_id, handle_id, stream, offset, text) -> bool:
     if deps.publish_preparation_log is not None:
         try:
             deps.publish_preparation_log(job_id, handle_id, stream, offset, text)
+            return True
         except Exception as exc:
             Log.warning(f"preparation log unavailable: {type(exc).__name__}")
+    return False
+
+
+def _preparation_log_warning(deps, job_id, handle_id) -> bool:
+    return _preparation_log(deps, job_id, handle_id, "stderr", 90_500_000,
+                            _prep_record(stage="preparation_logs_incomplete"))
+
+
+def _preparation_logs_incomplete(result: object) -> bool:
+    """Only an explicit signed Node boolean is a preparation-log warning."""
+    if not isinstance(result, Mapping) or "preparation_logs_incomplete" not in result:
+        return False
+    value = result["preparation_logs_incomplete"]
+    if type(value) is not bool:
+        raise VenvDispatchUncertainError("prepare log completeness receipt is invalid")
+    return value
 
 
 def do_prepare(
@@ -398,10 +419,14 @@ def do_prepare(
                          _prep_record(stage="node_allocated"))
     try:
         check_cancel(force=True)
-        _dispatch_and_wait(
+        prepare_result = _dispatch_and_wait(
             deps, state["actor_context"], spec.node_uuid, NODE_VENV_PREPARE,
             prepare_payload, uncertain_after_dispatch_attempt=bool(dispatch_id), before_poll=check_cancel,
         )
+        if dispatch_id and _preparation_logs_incomplete(prepare_result):
+            state["preparation_logs_incomplete"] = True
+            state["preparation_log_warning_committed"] = _preparation_log_warning(deps, str(job.job_id), handle_id)
+            state_cache.save_prep_state(handle_id, state)
         check_cancel(force=True)
     except VenvDispatchUncertainError:
         # The node may still be installing dependencies after a transport failure.
@@ -418,6 +443,8 @@ def do_prepare(
             _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
             raise
         if dispatch_id:
+            if isinstance(prepare_exc, _VenvDispatchRejectedError) and prepare_exc.preparation_logs_incomplete:
+                _preparation_log_warning(deps, str(job.job_id), handle_id)
             _preparation_log(deps, str(job.job_id), handle_id, "stderr", 90000000,
                              _prep_record(stage="prepare_failed", reason=_prepare_failure_label(prepare_exc)))
             _drop_progress_binding(handle_id, "prepare")
@@ -463,6 +490,9 @@ def do_launch(
     dispatch_id = str(prep.get("dispatch_id") or "")
     request_digest = str(prep.get("request_digest") or "")
     is_v3_dispatch = exec_handle_id is not None
+    if is_v3_dispatch and prep.get("preparation_logs_incomplete") is True and prep.get("preparation_log_warning_committed") is not True:
+        prep["preparation_log_warning_committed"] = _preparation_log_warning(deps, job_id, prep_handle_id)
+        state_cache.save_prep_state(prep_handle_id, prep)
     chosen_exec_handle_id = str(exec_handle_id or uuid.uuid4())
     generation = prep.get("attempt_generation")
     attempt = _attempt_fields(chosen_exec_handle_id, generation)
@@ -571,8 +601,14 @@ def do_launch(
         # 运行时长上限由 monitor 看门狗执行并跨重启保留，节点侧的时限只是第一道。
         "timeout_seconds": _nonnegative_int(spec_payload.get("timeout_seconds")),
         "actor_context": actor,
-        "last_known_state": "running",
+        # V3 dispatch returns to the scheduler before Core commits allocating ->
+        # dispatching. Keep the monitor projection at preparing so it never
+        # races ahead of Core commit or suppresses a follow-up running signal.
+        "last_known_state": "preparing" if is_v3_dispatch else "running",
         "collect_artifacts": spec_payload.get("collect_artifacts") is True,
+        **({"preparation_logs_incomplete": True,
+            "preparation_log_warning_committed": prep.get("preparation_log_warning_committed") is True}
+           if prep.get("preparation_logs_incomplete") is True else {}),
         "reliable_output": reliable_output,
         "exit_code": None,
         "spec": _redact_spec_env(spec_payload, secret_env_keys),
@@ -654,14 +690,6 @@ def do_launch(
     }
     if not is_v3_dispatch:
         deps.publish_event("runner.exec.state_changed", event_payload)
-    else:
-        try:
-            deps.publish_event("runner.exec.state_changed", event_payload)
-        except Exception as exc:
-            Log.warning(
-                f"[training-runner-venv] running event publish failed "
-                f"handle={exec_handle_id}: {exc}"
-            )
     return ExecHandleData(exec_handle_id, process_id, node_uuid, job_id, started_at_ms)
 
 
@@ -1220,7 +1248,8 @@ def _dispatch_and_wait(
             reason = rejected or immediate.get("error") or immediate.get("message") or "节点拒绝执行"
             if uncertain_after_dispatch_attempt and _is_transport_level_venv_failure(immediate, immediate.get("result")):
                 raise VenvDispatchUncertainError(f"{action} 传输级失败: {reason}")
-            raise _VenvDispatchRejectedError(f"{action} failed: {reason}")
+            raise _VenvDispatchRejectedError(f"{action} failed: {reason}",
+                preparation_logs_incomplete=(action == NODE_VENV_PREPARE and _preparation_logs_incomplete(immediate)))
         return _exact_cleanup_payload(action, str(payload.get("request_id") or ""), immediate)
     wait_seconds = _DISPATCH_TIMEOUT_BY_ACTION.get(
         action, deps.dispatch_timeout_seconds
@@ -1246,7 +1275,8 @@ def _dispatch_and_wait(
                                 f"{action} 传输级失败: {rejected}"
                             )
                         raise _VenvDispatchRejectedError(
-                            f"{action} failed: {rejected}"
+                            f"{action} failed: {rejected}",
+                            preparation_logs_incomplete=(action == NODE_VENV_PREPARE and _preparation_logs_incomplete(payload_result)),
                         )
                 return _exact_cleanup_payload(action, request_id, payload_result) if isinstance(payload_result, dict) else {}
             if status == "failed":
@@ -1257,7 +1287,8 @@ def _dispatch_and_wait(
                         f"{action} 传输级失败: {reason}"
                     )
                 raise _VenvDispatchRejectedError(
-                    f"{action} failed: {reason}"
+                    f"{action} failed: {reason}",
+                    preparation_logs_incomplete=(action == NODE_VENV_PREPARE and _preparation_logs_incomplete(payload_result)),
                 )
             if status not in ("pending", "running", ""):
                 raise VenvDispatchError(

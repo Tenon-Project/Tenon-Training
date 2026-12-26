@@ -113,7 +113,7 @@ def test_job_timeline_detects_faults_timeout_and_no_logs():
     assert result['observability']['has_runner_exec_handle'] is True
     assert result['observability']['assigned_node_uuids'] == ['node-a']
     assert {'cuda_oom', 'nonzero_exit', 'no_logs', 'timeout'} <= codes
-    assert any(item['label'] == '运行事件' for item in result['timeline'])
+    assert any(item['label'] == '运行环境或进程失败' for item in result['timeline'])
     assert all(item['requires_approval'] is False for item in result['diagnostics'])
 
     by_code = {item['code']: item for item in result['diagnostics']}
@@ -544,6 +544,83 @@ def test_job_timeline_uses_log_chunks_to_clear_no_logs_warning():
 
 
 @pytest.mark.django_db(transaction=True)
+def test_timeline_excludes_normal_receipts_before_limit_and_preserves_failures_and_evidence():
+    import json
+    from types import SimpleNamespace
+    from django.test import RequestFactory
+    from backend.api.jobs import get_job_timeline
+    from backend.services import timeline, unified_timeline
+    from backend.exceptions import IDORError
+
+    user_id = 843
+    F.make_user_pool(user_id=user_id, total=None)
+    project = F.make_project(owner_user_id=user_id, pool_total='100')
+    exp = F.make_experiment(project_id=project.id, created_by_id=user_id)
+    env = F.make_env_preset_version(project_id=project.id, created_by_id=user_id)
+    job = _make_job(project=project, exp=exp, env=env, user_id=user_id, state='completed', exit_code=0)
+    Outbox = F.get_model('JobOutboxEvent')
+    Logs = F.get_model('TrainingJobLogChunk')
+    normal_type = 'training.job.reliable_log.committed'
+    rows = [Outbox(id=uuid.uuid4(), aggregate_id=job.id, project_id=project.id,
+                   event_type=normal_type, payload_json={'receipt_id': str(uuid.uuid4())}, published=True)
+            for _ in range(510)]
+    Outbox.objects.bulk_create(rows)
+    Logs.objects.bulk_create([Logs(job_id=job.id, project_id=project.id, seq=i,
+        object_key=f'jobs/{job.id}/logs/stdout/{i}.bin', byte_size=2, lines_count=1, level='stdout') for i in range(510)])
+    retry = _add_event(job, event_type='training.job.auto_retry_created', payload={'new_state': 'queued'})
+    failed_delivery = _add_event(job, event_type=normal_type, payload={'receipt_id': str(uuid.uuid4())})
+    failed_delivery.failure_count = 2
+    failed_delivery.dead_lettered_at = dj_timezone.now()
+    failed_delivery.save(update_fields=['failure_count', 'dead_lettered_at'])
+    final = _add_event(job, event_type='training.job.settled', payload={'new_state': 'completed'})
+    actor = F.actor(user_id)
+    result = timeline.job_timeline(actor, str(job.id))
+    assert result['observability']['technical_event_count'] == 510
+    assert result['observability']['log_chunk_count'] == 510
+    assert result['observability']['outbox_event_count'] == 513
+    assert not result['timeline_has_more']
+    core_ids = [item['audit_event_id'] for item in result['timeline'] if item['audit_event_id']]
+    assert core_ids == [str(retry.id), str(failed_delivery.id), str(final.id)]
+    failure = next(item for item in result['timeline'] if item['audit_event_id'] == str(failed_delivery.id))
+    assert failure['status'] == 'error' and failure['error_code'] == 'internal_event_delivery_failed'
+    first = timeline.job_timeline(actor, str(job.id), view='events', limit=50, page=1)
+    last = timeline.job_timeline(actor, str(job.id), view='events', limit=50, page=11)
+    assert len(first['events']) == 50 and first['has_more'] and first['total'] == 510
+    assert len(last['events']) == 10 and not last['has_more']
+    assert not set(item['audit_event_id'] for item in first['events']) & set(item['audit_event_id'] for item in last['events'])
+    assert all(item['error_summary'] == '' and 'receipt_id' not in item for item in first['events'])
+    request = RequestFactory().get('/?view=events&limit=50&page=11')
+    request.context = SimpleNamespace(principal=SimpleNamespace(user_id=user_id, username='fixture-owner',
+        is_superuser=False, is_anonymous=False))
+    response = get_job_timeline(request, str(job.id))
+    assert response.status_code == 200 and json.loads(response.content)['data'] == last
+    invalid = RequestFactory().get('/?view=events&limit=0&page=1')
+    invalid.context = request.context
+    assert get_job_timeline(invalid, str(job.id)).status_code == 400
+    assert Outbox.objects.filter(aggregate_id=job.id, event_type=normal_type).count() == 511
+    assert Logs.objects.filter(job_id=job.id).count() == 510
+    with pytest.raises(IDORError):
+        timeline.job_timeline(F.actor(user_id + 1), str(job.id), view='events', limit=50)
+
+    # Pre-existing noisy projected rows must not occupy the unified list or
+    # summary; the normal receipt row and the source outbox remain intact.
+    unified_timeline.record_unified_event(project_id=str(project.id), job_id=str(job.id),
+        source='sdk', event_type=normal_type, status='info', source_key='historical-noise')
+    unified_timeline.record_unified_event(project_id=str(project.id), job_id=str(job.id),
+        source='sdk', event_type=normal_type, status='error', source_key='historical-technical-failure',
+        payload={'object_key': 'internal/fixture-private-storage'}, summary='internal/fixture-private-storage')
+    unified_timeline.materialize_unified_timeline_from_outbox(job_id=str(job.id), project_id=str(project.id))
+    unified = unified_timeline.list_unified_timeline(actor, project_id=str(project.id), job_id=str(job.id))
+    assert all(row['status'] == 'error' for row in unified['events'] if row['event_type'] == normal_type)
+    assert all(row['payload'] == {} and 'fixture-private-storage' not in row['summary']
+               for row in unified['events'] if row['event_type'] == normal_type)
+    assert any(row['event_type'] == 'training.job.settled' for row in unified['events'])
+    summary = unified_timeline.get_unified_timeline_summary(actor, project_id=str(project.id), job_id=str(job.id))
+    assert summary['total'] == unified['total']
+    assert F.get_model('TrainingUnifiedTimelineEvent').objects.filter(source_key='historical-noise').exists()
+
+
+@pytest.mark.django_db(transaction=True)
 def test_materialize_job_observability_emits_outbox_events_idempotently():
     user_id = 822
     F.make_user_pool(user_id=user_id, total=None)
@@ -693,3 +770,97 @@ def test_latest_dispatch_id_is_empty_without_dispatch_events():
     from backend.services.timeline import _latest_dispatch_id
 
     assert _latest_dispatch_id([]) == ''
+
+
+def test_base_phase_items_separates_queue_wait_from_environment_initialization():
+    """排队等待不应把环境初始化耗时算入自身，需按里程碑拆出环境初始化阶段。"""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from backend.services.timeline import _base_phase_items, _label_for_event, _status_for_event
+    from backend.timeline_visibility import TECHNICAL_EVENT_LABELS
+
+    t0 = datetime(2026, 12, 25, 4, 13, 0, tzinfo=timezone.utc)
+    t_sched = datetime(2026, 12, 25, 4, 13, 5, tzinfo=timezone.utc)
+    t_init = datetime(2026, 12, 25, 4, 13, 8, tzinfo=timezone.utc)
+    t_start = datetime(2026, 12, 25, 4, 19, 17, tzinfo=timezone.utc)
+    t_end = datetime(2026, 12, 25, 4, 24, 39, tzinfo=timezone.utc)
+
+    job = SimpleNamespace(
+        submitted_at=t0,
+        started_at=t_start,
+        state_changed_at=t_end,
+        finished_at=t_end,
+        actual_gpu_hours='0.09',
+        state='failed',
+        exit_code=1,
+        submitted_by_user_id=1,
+    )
+    events = [
+        SimpleNamespace(
+            event_type='training.observed.scheduler.gpu.allocated',
+            payload_json={},
+            created_at=t_sched,
+        ),
+        SimpleNamespace(
+            event_type='training.observed.scheduler.job.dispatched',
+            payload_json={},
+            created_at=t_init,
+        ),
+    ]
+    phases = {item['phase']: item for item in _base_phase_items(job, events)}
+    assert phases['queue']['duration_seconds'] == 5
+    assert phases['initializing']['label'] == '环境初始化'
+    assert phases['initializing']['duration_seconds'] == int((t_start - t_sched).total_seconds())
+    assert _label_for_event('training.observed.scheduler.job.failed', {}) == '调度任务失败'
+    assert _status_for_event('training.observed.scheduler.job.failed', {}) == 'error'
+    assert 'training.job.storage_cleanup_requested' in TECHNICAL_EVENT_LABELS
+    assert 'training.job.guarded_object.tombstone' in TECHNICAL_EVENT_LABELS
+
+
+def test_base_phase_items_respects_requeue_cycle_and_naive_datetimes():
+    """发生 requeue 后只采纳最新周期的调度/初始化里程碑，且兼容 naive/aware 时间与排队中状态。"""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from backend.services.timeline import _base_phase_items
+
+    t0 = datetime(2026, 12, 25, 4, 0, 0)  # naive
+    t_old_alloc = datetime(2026, 12, 25, 4, 1, 0, tzinfo=timezone.utc)
+    t_requeue = datetime(2026, 12, 25, 4, 2, 0, tzinfo=timezone.utc)
+    t_new_alloc = datetime(2026, 12, 25, 4, 12, 0, tzinfo=timezone.utc)
+    t_start = datetime(2026, 12, 25, 4, 15, 0, tzinfo=timezone.utc)
+    t_end = datetime(2026, 12, 25, 4, 20, 0, tzinfo=timezone.utc)
+
+    job = SimpleNamespace(
+        submitted_at=t0,
+        started_at=t_start,
+        state_changed_at=t_end,
+        finished_at=t_end,
+        actual_gpu_hours='0.10',
+        state='completed',
+        exit_code=0,
+        submitted_by_user_id=1,
+    )
+    events = [
+        SimpleNamespace(event_type='training.observed.scheduler.gpu.allocated', payload_json={}, created_at=t_old_alloc),
+        SimpleNamespace(event_type='training.job.state_changed', payload_json={'old_state': 'allocating', 'new_state': 'queued'}, created_at=t_requeue),
+        SimpleNamespace(event_type='training.observed.scheduler.gpu.allocated', payload_json={}, created_at=t_new_alloc),
+    ]
+    phases = {item['phase']: item for item in _base_phase_items(job, events)}
+    assert phases['queue']['duration_seconds'] == int((t_new_alloc - t0.replace(tzinfo=timezone.utc)).total_seconds())
+    assert phases['initializing']['duration_seconds'] == int((t_start - t_new_alloc).total_seconds())
+
+    queued_job = SimpleNamespace(
+        submitted_at=t0,
+        started_at=None,
+        state_changed_at=t_requeue,
+        finished_at=None,
+        actual_gpu_hours=None,
+        state='queued',
+        exit_code=None,
+        submitted_by_user_id=1,
+    )
+    queued_phases = {item['phase']: item for item in _base_phase_items(queued_job, [])}
+    assert queued_phases['queue']['status'] == 'running'
+    assert queued_phases['queue']['ended_at'] is None

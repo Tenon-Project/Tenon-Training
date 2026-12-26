@@ -11,6 +11,7 @@ from ..repositories.provisioning import ProvisioningFacts, key_material_epoch
 from .provisioning_key_material import WorkspaceProvisioningKeyStore
 from .external_url import is_https_or_loopback_http
 from .editor_repository import EditorRepository
+from .code_access import ProjectCodeAccessDenied
 
 
 _TASK_FIELDS = frozenset({
@@ -147,7 +148,7 @@ class WorkspaceProvisioningService:
             raise TypeError('portable E2E git http resolver is invalid')
         self._allow_portable_e2e_git_http = allow_portable_e2e_git_http
 
-    def process(self, payload: object) -> dict[str, object]:
+    def process(self, payload: object, *, deploy_key_migration: bool = False) -> dict[str, object]:
         if not isinstance(payload, Mapping) or set(payload) != _TASK_FIELDS:
             raise WorkspaceProtocolError("provisioning task fields are invalid")
         data = dict(payload)
@@ -176,6 +177,20 @@ class WorkspaceProvisioningService:
                         'operation': {'id': facts.operation_id, 'state': facts.operation_state},
                         'superseded_by_delete': True}
             raise WorkspaceConflictError("workspace provisioning superseded by delete")
+        if deploy_key_migration and facts.deploy_key_state == 'revoked':
+            return {'workspace': {'id': facts.workspace_id, 'version': facts.workspace_version},
+                    'operation': {'id': facts.operation_id, 'state': facts.operation_state}, 'deploy_key_cleanup': True}
+        if deploy_key_migration and (facts.operation_state == 'succeeded' or facts.deploy_key_state == 'revoking'):
+            try:
+                self._require_code_access(facts.project_id, facts.owner_user_id)
+            except ProjectCodeAccessDenied as denied:
+                self._repository.assert_key_cleanup_identity(facts)
+                if facts.deploy_key_state == 'revoking':
+                    self._cleanup_deploy_key_material(facts, denied_version=denied.membership_version)
+                else:
+                    self._request_deploy_key_cleanup(facts, denied_version=denied.membership_version)
+                return {'workspace': {'id': facts.workspace_id, 'version': facts.workspace_version},
+                        'operation': {'id': facts.operation_id, 'state': facts.operation_state}, 'deploy_key_cleanup': True}
         if facts.deploy_key_state == 'revoking':
             self._cleanup_deploy_key_material(facts)
             return {'workspace': {'id': facts.workspace_id, 'version': facts.workspace_version},
@@ -437,20 +452,20 @@ class WorkspaceProvisioningService:
             snapshot_grant_id=str(ensured['training_snapshot']['grant_id']),
             ssh_known_hosts_secret_ref=material.known_hosts.secret_ref)
 
-    def _request_deploy_key_cleanup(self, facts: ProvisioningFacts) -> None:
+    def _request_deploy_key_cleanup(self, facts: ProvisioningFacts, *, denied_version: int | None = None) -> None:
         """先登记回收事实，再尝试原生撤销，失败交给现有迁移任务接续。"""
         self._repository.request_key_cleanup(facts)
         current = self._repository.get_facts(operation_id=facts.operation_id, workspace_id=facts.workspace_id)
         if current is None or current.binding_version != facts.binding_version + 1 or current.deploy_key_state != 'revoking':
             raise WorkspaceConflictError('workspace key cleanup intent changed')
-        self._cleanup_deploy_key_material(current)
+        self._cleanup_deploy_key_material(current, denied_version=denied_version)
 
-    def _cleanup_deploy_key_material(self, facts: ProvisioningFacts) -> None:
+    def _cleanup_deploy_key_material(self, facts: ProvisioningFacts, *, denied_version: int | None = None) -> None:
         """按已持久化的旧绑定回收密钥，不要求已撤权用户重新获得编辑权。"""
-        self._retire_deploy_key_material(facts, require_access=False)
-        self._repository.complete_key_cleanup(facts)
+        self._retire_deploy_key_material(facts, require_access=False, denied_version=denied_version)
+        self._repository.complete_key_cleanup(facts, revoked=denied_version is not None)
 
-    def _retire_deploy_key_material(self, facts: ProvisioningFacts, *, require_access: bool = True) -> None:
+    def _retire_deploy_key_material(self, facts: ProvisioningFacts, *, require_access: bool = True, denied_version: int | None = None) -> None:
         """确认旧原生密钥撤销后回收原材料，原位置保留到全部完成。"""
         retirement = sha256(':'.join((facts.interactive_private_key_secret_ref, facts.interactive_public_key,
             facts.snapshot_private_key_secret_ref, facts.snapshot_public_key, facts.ssh_known_hosts_secret_ref)).encode()).hexdigest()[:24]
@@ -464,7 +479,8 @@ class WorkspaceProvisioningService:
                     'project_id': facts.project_id, 'code_repository_id': facts.repository_id,
                     'consumer_resource_id': facts.workspace_id, 'purpose': purpose, 'access': access,
                     'public_key': public_key, 'reason': 'workspace key material replaced',
-                    'idempotency_key': f'workspace-material-retire:{facts.binding_id}:{retirement}:{purpose}'})
+                    'idempotency_key': f'workspace-material-retire:{facts.binding_id}:{retirement}:{purpose}' + (f':{denied_version}' if denied_version is not None else ''),
+                    **({'membership_user_id': facts.owner_user_id, 'membership_version': denied_version, 'membership_action': 'revoke'} if denied_version is not None else {})})
                 if type(response) is not dict or set(response) != _DEPLOY_KEY_FIELDS or (
                     response['code_repository_id'], response['consumer_resource_id'], response['purpose'], response['access'],
                 ) != (facts.repository_id, facts.workspace_id, purpose, access):

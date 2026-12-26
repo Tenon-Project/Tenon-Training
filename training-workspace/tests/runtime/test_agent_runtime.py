@@ -1591,6 +1591,15 @@ def test_docker_plan_uses_immutable_image_and_hardened_explicit_argv(tmp_path):
         shutil.rmtree(ipc_root, ignore_errors=True)
 
     argv = plan.argv
+    cache = next(arg for arg in argv if arg.startswith("/var/cache/tenon-build:"))
+    assert cache == (
+        "/var/cache/tenon-build:rw,noexec,nosuid,nodev,size=536870912,"
+        "uid=1000,gid=1000,mode=0700"
+    )
+    for key in ("PIP_CACHE_DIR", "UV_CACHE_DIR", "NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER",
+                "GOCACHE", "CCACHE_DIR"):
+        assert any(arg.startswith(key + "=/var/cache/tenon-build/") for arg in argv)
+    assert not any("tenon-build" in arg for arg in plan.egress_proxy_argv)
     assert argv.count("VSCODE_OPTIONS=--disable-workspace-trust") == 1
     assert not any(item.startswith("VSCODE_OPTIONS=") for item in trust_enabled_plan.argv)
     flag_index = argv.index("VSCODE_OPTIONS=--disable-workspace-trust")
@@ -2848,3 +2857,235 @@ async def test_normal_stop_cannot_skip_save_protection(tmp_path, missing_ipcs, g
     })
     assert result.state == "stopped"
     assert result.forced_with_unsaved_risk
+
+
+@pytest.mark.asyncio
+async def test_replay_after_stop_and_replacement(tmp_path):
+    from workspace_runtime_agent.state import AgentStateConflict, StaleAgentCommand
+
+    client, _, volumes, events = manager(tmp_path)
+    start, stop = start_payload(), stop_payload()
+    await client.start(start)
+    await client.stop(stop)
+    before = list(events)
+    with pytest.raises(AgentStateConflict):
+        await client.start(start)
+    assert events == before
+    assert client._lifecycle._state.get(WORKSPACE_ID).state == "stopped"
+    await client.start(start_payload(
+        epoch=8, lease_id=str(uuid.uuid4()), placement_version=4,
+        idempotency_key="agent-start-replacement-0008",
+    ))
+    before = list(events)
+    for operation, payload in ((client.stop, stop), (client.start, start)):
+        with pytest.raises(StaleAgentCommand):
+            await operation(payload)
+    assert events == before
+    assert volumes.writer_epoch == 8
+
+
+@pytest.mark.asyncio
+async def test_queued_start_rechecks_expiry(tmp_path):
+    from workspace_runtime_agent.state import AgentStateConflict
+
+    client, _, _, events = manager(tmp_path)
+    payload = start_payload()
+    async with client._lifecycle._operation_lock(WORKSPACE_ID):
+        task = asyncio.create_task(client.start(payload))
+        await asyncio.sleep(0)
+        client._lifecycle._clock = lambda: payload["lease"]["expires_at"]
+    with pytest.raises(AgentStateConflict, match="expired"):
+        await task
+    assert not events
+    assert client._lifecycle._state.get(WORKSPACE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_mount_releases_writer_after_attach(tmp_path):
+    client, _, volumes, events = manager(tmp_path)
+    attached, resume = asyncio.Event(), asyncio.Event()
+    mount = volumes.fence_and_mount
+
+    async def delayed_mount(*args):
+        result = await mount(*args)
+        attached.set()
+        await resume.wait()
+        return result
+
+    volumes.fence_and_mount = delayed_mount
+    task = asyncio.create_task(client.start(start_payload()))
+    await asyncio.wait_for(attached.wait(), 2)
+    task.cancel()
+    await asyncio.sleep(0)
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert volumes.writer_epoch is None
+    assert "runtime.start:7" not in events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("starting", [True, False])
+async def test_cleanup_continues_after_secret_failure(tmp_path, starting):
+    events = []
+    secrets = FakeSecretController(events)
+    client, runtime, volumes, _ = manager(
+        tmp_path, events=events, secrets=secrets, ipcs=FakeIpcController(events)
+    )
+
+    async def fail_cleanup(*args):
+        raise RuntimeError("secret cleanup failed")
+
+    cleanup = secrets.cleanup
+    secrets.cleanup = fail_cleanup
+    stop = stop_payload()
+    if starting:
+        runtime.fail_start = True
+        with pytest.raises(RuntimeError, match="start failed"):
+            await client.start(start_payload())
+    else:
+        await client.start(start_payload())
+        with pytest.raises(RuntimeError, match="secret cleanup failed"):
+            await client.stop(stop)
+    assert "ipc.cleanup:7" in events
+    assert volumes.writer_epoch is None
+    record = client._lifecycle._state.get(WORKSPACE_ID)
+    assert record.writer_epoch is None
+    assert record.container_id is None
+    assert record.state == ("failed" if starting else "stopping")
+    if not starting:
+        secrets.cleanup = cleanup
+        assert (await client.stop(stop)).state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_independent_workspaces_do_not_share_operation_locks(tmp_path):
+    client, _, _, _ = manager(tmp_path)
+    lifecycle = client._lifecycle
+    other = str(uuid.UUID(int=uuid.UUID(WORKSPACE_ID).int ^ 64))
+    async with lifecycle._operation_lock(WORKSPACE_ID):
+        assert lifecycle._operation_lock(WORKSPACE_ID).locked()
+        assert not lifecycle._operation_lock(other).locked()
+    assert not lifecycle._operation_locks
+
+
+@pytest.mark.asyncio
+async def test_expiry_during_health_check_rolls_back(tmp_path):
+    from workspace_runtime_agent.state import AgentStateConflict
+
+    client, runtime, volumes, events = manager(tmp_path)
+    payload = start_payload()
+
+    async def delayed_health(observation):
+        client._lifecycle._clock = lambda: payload["lease"]["expires_at"]
+
+    runtime.wait_healthy = delayed_health
+    with pytest.raises(AgentStateConflict, match="expired"):
+        await client.start(payload)
+    assert volumes.writer_epoch is None
+    assert events[-3:] == ["runtime.stop:7", "runtime.absent:7", "volume.release:7"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", [7, 8])
+async def test_partial_mount_failure_respects_writer_epoch(tmp_path, writer):
+    client, _, volumes, _ = manager(tmp_path)
+
+    async def partial_mount(*args):
+        volumes.writer_epoch = writer
+        raise RuntimeError("mount interrupted")
+
+    volumes.fence_and_mount = partial_mount
+    with pytest.raises(RuntimeError, match="mount interrupted"):
+        await client.start(start_payload())
+    assert volumes.writer_epoch == (None if writer == 7 else 8)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_secret_write_cannot_recreate_cleaned_files(tmp_path):
+    import threading
+    from workspace_runtime_agent.runtime import AgentSecretMaterializer
+
+    ref = "plugin-secret://consumer-plugin/runtime-capability/grant-0001"
+    spec = runtime_spec_payload(secret_files=[{
+        "secret_ref": ref,
+        "mount_path": "/run/secrets/workspace-capability",
+        "mode": 0o400,
+    }])
+
+    async def resolve(request, refs):
+        return {ref: b"test-value"}
+
+    root = tmp_path / "runtime-secrets"
+    secrets = AgentSecretMaterializer(
+        root=root, resolve=resolve, apply_owner=lambda fd, uid, gid: None,
+    )
+    started, resume, finished = threading.Event(), threading.Event(), threading.Event()
+    write = secrets._write
+
+    def delayed_write(*args):
+        started.set()
+        try:
+            assert resume.wait(3)
+            return write(*args)
+        finally:
+            finished.set()
+
+    secrets._write = delayed_write
+    client, _, volumes, _ = manager(tmp_path, secrets=secrets)
+    task = asyncio.create_task(client.start(start_payload(spec=spec)))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        await asyncio.wait({task}, timeout=0.1)
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.to_thread(finished.wait, 2)
+    assert not list(root.rglob("secret-*"))
+    assert volumes.writer_epoch is None
+
+
+def test_agent_lifecycle_security_matrix():
+    from scripts.generate_security_matrix import security_matrix
+
+    entry = next(
+        row for row in security_matrix()
+        if row["id"] == "training_workspace.agent_lifecycle"
+    )
+    assert entry["required_permissions"] == ["runtime.connect"]
+    coverage = " ".join(entry["must_cover"])
+    for boundary in ("旧租约", "卷", "密钥写入", "子进程", "重复派发"):
+        assert boundary in coverage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["replaced", "interrupted", "unhealthy", "scan_cancelled"])
+async def test_replay_verifies_live_container_before_reuse(tmp_path, fault):
+    from dataclasses import replace
+    from workspace_runtime_agent.runtime import RuntimePolicyError
+
+    client, runtime, volumes, events = manager(tmp_path)
+    payload = start_payload()
+    await client.start(payload)
+    if fault == "replaced":
+        runtime.observation = replace(runtime.observation, container_id="replacement")
+    elif fault == "unhealthy":
+        runtime.observation = replace(runtime.observation, healthy=False)
+    elif fault == "scan_cancelled":
+        async def cancelled_usage(workspace_id):
+            raise asyncio.CancelledError
+
+        volumes.usage = cancelled_usage
+    else:
+        async def interrupted(workspace_id):
+            raise asyncio.CancelledError
+
+        runtime.inspect_workspace = interrupted
+    error = asyncio.CancelledError if fault in {"interrupted", "scan_cancelled"} else RuntimePolicyError
+    with pytest.raises(error):
+        await client.start(payload)
+    assert "runtime.stop:7" not in events
+    assert events.count("runtime.start:7") == 1
+    assert volumes.writer_epoch == 7

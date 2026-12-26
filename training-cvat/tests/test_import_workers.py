@@ -277,8 +277,8 @@ def test_cancelled_run_cannot_finalize_after_worker_redelivery():
     assert plugin.archive_imports == []
 
 
-def test_stalled_progress_fails_run_even_with_low_poll_count():
-    """超时以进度停滞时长判定：进度 30 分钟不动即判死，与轮询次数无关。"""
+def test_confirmed_stalled_progress_fails_run_even_with_low_poll_count():
+    """回查上游确认进度停滞 30 分钟，与轮询次数无关。"""
     from datetime import datetime, timedelta, timezone
 
     from backend.repositories import CvatDataRepository
@@ -297,18 +297,20 @@ def test_stalled_progress_fails_run_even_with_low_poll_count():
     stalled_at = datetime.now(timezone.utc) - timedelta(minutes=31)
     repository.update_import_run(row, {'progress': row.progress, 'progress_changed_at': stalled_at})
 
-    result = poll_worker_handler(
-        {'import_run_id': run.id},
-        plugin_service=plugin,
-        client_factory=lambda _config: (_ for _ in ()).throw(AssertionError('must not call CVAT')),
-    )
+    from unittest.mock import patch
+    with patch.object(client, 'get_request', wraps=client.get_request) as upstream:
+        result = poll_worker_handler(
+            {'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _: client,
+        )
+        upstream.assert_called_once_with('rq-1')
+    assert plugin.archive_imports == []
 
     failed = get_import_run(F.actor(89), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
     assert result['error_code'] == 'cvat_export_timeout'
     assert failed.status == 'failed'
 
 
-def test_poll_timeout_fails_without_calling_cvat_again():
+def test_hard_poll_timeout_confirms_upstream_is_unfinished_before_failing():
     from backend.repositories import CvatDataRepository
     from backend.services.import_runs import create_import_run, get_import_run
     from backend.services.import_workers import export_worker_handler, poll_worker_handler
@@ -324,15 +326,72 @@ def test_poll_timeout_fails_without_calling_cvat_again():
     assert row is not None
     repository.update_import_run(row, {'poll_count': 360})
 
-    result = poll_worker_handler(
-        {'import_run_id': run.id},
-        plugin_service=plugin,
-        client_factory=lambda _config: (_ for _ in ()).throw(AssertionError('must not call CVAT')),
-    )
+    from unittest.mock import patch
+    with patch.object(client, 'get_request', wraps=client.get_request) as upstream:
+        result = poll_worker_handler(
+            {'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _: client,
+        )
+        upstream.assert_called_once_with('rq-1')
+    assert plugin.archive_imports == []
 
     failed = get_import_run(F.actor(84), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
     assert result['error_code'] == 'cvat_export_timeout'
     assert failed.status == 'failed'
+
+
+@pytest.mark.parametrize(
+    ('hard_expired', 'upstream_finished', 'expected_status', 'expected_code', 'archive_count'),
+    [
+        (False, False, 'waiting_cvat', None, 0),
+        (False, True, 'completed', None, 1),
+        (True, True, 'failed', 'cvat_export_completed_after_wait', 0),
+    ],
+)
+def test_delayed_poll_checks_real_upstream_state_before_timeout(
+    hard_expired, upstream_finished, expected_status, expected_code, archive_count,
+):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    from backend.dtos import CvatAsyncRequest
+    from backend.repositories import CvatDataRepository
+    from backend.services.import_runs import create_import_run, get_import_run
+    from backend.services.import_workers import export_worker_handler, poll_worker_handler
+
+    plugin = FakeImportPlugin(member_user_ids=(90,))
+    client = FakeCvatClient()
+    project_id = '00000000-0000-0000-0000-000000000090'
+    connection = _connection(plugin, 90, project_id)
+    run = create_import_run(F.actor(90), _command(project_id, connection.id), plugin_service=plugin)
+    export_worker_handler({'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _: client)
+    repository = CvatDataRepository()
+    row = repository.get_import_run(run.id)
+    changes = {'progress_changed_at': datetime.now(timezone.utc) - timedelta(minutes=31)}
+    if hard_expired:
+        changes['poll_count'] = 360
+    repository.update_import_run(row, changes)
+    if upstream_finished:
+        client.finish()
+    else:
+        client.request = CvatAsyncRequest(
+            id='rq-1', status='started', progress=60, message='', result_url='', operation='export:dataset',
+        )
+
+    with patch.object(client, 'get_request', wraps=client.get_request) as upstream:
+        result = poll_worker_handler(
+            {'import_run_id': run.id}, plugin_service=plugin, client_factory=lambda _: client,
+        )
+        upstream.assert_called_once_with('rq-1')
+    assert result['status'] == expected_status
+    assert result.get('error_code') == expected_code
+    assert len(plugin.archive_imports) == archive_count
+    stored = get_import_run(F.actor(90), project_id=project_id, import_run_id=run.id, plugin_service=plugin)
+    assert stored.status == expected_status
+    if expected_status == 'waiting_cvat':
+        assert stored.progress == 28 and stored.progress > row.progress
+        assert result['retry_after_seconds'] == 5
+    if expected_code:
+        assert stored.error_code == expected_code
 
 
 def test_profile_registration_timeout_fails_run_instead_of_rescheduling_forever():

@@ -5,7 +5,7 @@ import re
 
 from ..artifact_delivery import parse_artifact_outputs
 
-from src.plugin_sdk.http import HttpRequest, JsonResponse
+from src.plugin_sdk.http import HttpRequest, HttpResponse, JsonResponse
 
 from ..exceptions import TrainingCoreError, ValidationError
 from ..models import SubmittedVia
@@ -40,10 +40,16 @@ def _dto_to_response(
     *,
     submitted_by: dict[str, object] | None = None,
     include_node_summaries: bool = False,
+    include_dataset_refs: bool = False,
+    include_dataset_metadata: bool | None = None,
     diagnosis_summary: dict[str, object] | None = None,
 ):
     node_summaries = node_summary_map(dto.assigned_node_uuids) if include_node_summaries else {}
-    reference_labels = job_query_service._job_reference_labels(dto)
+    reference_labels = job_query_service._job_reference_labels(
+        dto, include_dataset_metadata=(
+            include_dataset_refs if include_dataset_metadata is None else include_dataset_metadata
+        ),
+    )
     if diagnosis_summary is None:
         diagnosis_summary = job_query_service.job_diagnosis_summaries((dto,))[str(dto.id)]
     return {
@@ -82,6 +88,7 @@ def _dto_to_response(
         'env_preset_id': reference_labels['env_preset_id'],
         'dataset_version_ids': list(dto.dataset_version_ids),
         'dataset_version_labels': reference_labels['dataset_version_labels'],
+        **({'dataset_version_refs': reference_labels['dataset_version_refs']} if include_dataset_refs else {}),
         'waiting_reason': diagnosis_summary.get('waiting_reason'),
         'diagnosis_available': diagnosis_summary['diagnosis_available'],
         'diagnosis_count': diagnosis_summary['diagnosis_count'],
@@ -212,7 +219,11 @@ def cancel_job(request: HttpRequest, job_id) -> JsonResponse:
         actor = H.require_actor(request)
         H.parse_request_body(request, allowed=set())
         dto = submission_service.cancel_job(actor, str(job_id))
-        return H.json_response(_dto_to_response(dto, include_node_summaries=True))
+        return H.json_response(_dto_to_response(
+            dto,
+            include_node_summaries=True,
+            include_dataset_refs=H.has_permission(request, 'plugin.training-core.dataset.read'),
+        ))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -355,18 +366,24 @@ def get_job(request: HttpRequest, job_id) -> JsonResponse:
         actor = H.require_actor(request)
         enforce_field_shape(dict(request.GET), allowed=set())
         dto = job_query_service.get_job(actor, str(job_id))
-        from ..services.artifact_delivery import output_results
+        from ..services.artifact_delivery import output_results, publication_pause_status
 
         experiment_names = (
             job_query_service.job_experiment_names((dto,))
             if H.has_permission(request, 'plugin.training-core.experiment.read') else {}
         )
         response = {
-            **_dto_to_response(dto, include_node_summaries=True),
+            **_dto_to_response(
+                dto,
+                include_node_summaries=True,
+                include_dataset_refs=H.has_permission(request, 'plugin.training-core.dataset.read'),
+            ),
             'experiment_name': experiment_names.get(str(dto.id)),
             'artifact_outputs': output_results(dto),
             **_detail_allocations(dto),
         }
+        if H.has_permission(request, 'plugin.training-core.artifact.read'):
+            response.update(publication_pause_status(dto))
         response['can_delete'] = False
         if H.has_permission(request, 'plugin.training-core.job.delete'):
             from ..services.job_deletion import job_delete_eligibility
@@ -395,7 +412,11 @@ def get_job(request: HttpRequest, job_id) -> JsonResponse:
 def get_job_timeline(request: HttpRequest, job_id) -> JsonResponse:
     try:
         actor = H.require_actor(request)
-        return H.json_response(timeline_service.job_timeline(actor, str(job_id)))
+        enforce_field_shape(request.GET, allowed={'view', 'limit', 'page'})
+        view = parse_optional_str(request.GET, 'view', max_length=20) or 'timeline'
+        limit = parse_int(request.GET.get('limit', 50 if view == 'events' else 100), 'limit', minimum=1, maximum=100)
+        page = parse_int(request.GET.get('page', 1), 'page', minimum=1, maximum=10000)
+        return H.json_response(timeline_service.job_timeline(actor, str(job_id), view=view, limit=limit, page=page))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -411,7 +432,7 @@ def get_job_resource_series(request: HttpRequest, job_id) -> JsonResponse:
         enforce_field_shape(request.GET, allowed={'start_ts', 'end_ts', 'interval'})
         start_ts = parse_optional_str(request.GET, 'start_ts', max_length=32)
         end_ts = parse_optional_str(request.GET, 'end_ts', max_length=32)
-        interval = parse_optional_str(request.GET, 'interval', max_length=8) or '1m'
+        interval = parse_optional_str(request.GET, 'interval', max_length=8) or '1s'
         return H.json_response(resource_series_service.resource_series(
             actor,
             str(job_id),
@@ -458,6 +479,18 @@ def get_job_log_stream_ticket(request: HttpRequest, job_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def get_job_telemetry_stream_ticket(request: HttpRequest, job_id) -> JsonResponse:
+    """签发当前用户可访问的 Job 资源与指标实时 SSE 票据。"""
+    try:
+        actor = H.require_actor(request)
+        H.parse_request_body(request, allowed=())
+        enforce_field_shape(dict(request.GET), allowed=set())
+        from ..services.job_telemetry_stream import issue_job_telemetry_stream_ticket
+        return H.json_response(issue_job_telemetry_stream_ticket(actor, str(job_id)))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
     """返回当前用户可见任务的有界历史日志尾部窗口。"""
     try:
@@ -492,6 +525,23 @@ def get_job_log_history(request: HttpRequest, job_id) -> JsonResponse:
             before_seq=before_seq,
             after_seq=after_seq,
         ))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def export_job_logs(request: HttpRequest, job_id) -> HttpResponse | JsonResponse:
+    """完整导出当前用户可见任务的日志；超限或读取失败不返回部分文件。"""
+    try:
+        actor = H.require_actor(request)
+        enforce_field_shape(request.GET, allowed={'stream'})
+        stream = parse_optional_str(request.GET, 'stream', max_length=20) or 'all'
+        chunks = log_ingest_service.export_job_logs_stream(actor, str(job_id), stream=stream)
+        safe_job_id = re.sub(r'[^A-Za-z0-9._-]+', '-', str(job_id)).strip('-') or 'logs'
+        response = HttpResponse(chunks, content_type='text/plain; charset=utf-8')
+        response['Content-Disposition'] = f'attachment; filename="job-{safe_job_id}-logs.txt"'
+        response['X-Content-Type-Options'] = 'nosniff'
+        response['Cache-Control'] = 'no-store'
+        return response
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -599,12 +649,17 @@ def list_jobs(request: HttpRequest) -> JsonResponse:
             job_query_service.job_experiment_names(items)
             if H.has_permission(request, 'plugin.training-core.experiment.read') else {}
         )
+        include_dataset_refs = bool(
+            query.project_id and H.has_permission(request, 'plugin.training-core.dataset.read')
+        )
         payload = H.paginated_payload(
             [
                 dict(_dto_to_response(
                     item,
                     submitted_by=summaries.get(item.submitted_by_user_id),
                     diagnosis_summary=diagnosis_summaries[str(item.id)],
+                    include_dataset_refs=include_dataset_refs,
+                    include_dataset_metadata=False,
                 ), experiment_name=experiment_names.get(str(item.id)), can_archive=archive_permissions.get(item.id, False), assigned_gpus=gpu_summaries[str(item.id)])
                 for item in items
             ],
@@ -636,7 +691,11 @@ def archive_job(request: HttpRequest, job_id) -> JsonResponse:
         actor = H.require_actor(request)
         H.parse_request_body(request, allowed=set())
         dto = job_query_service.archive_job(actor, str(job_id))
-        return H.json_response(_dto_to_response(dto, include_node_summaries=True))
+        return H.json_response(_dto_to_response(
+            dto,
+            include_node_summaries=True,
+            include_dataset_refs=H.has_permission(request, 'plugin.training-core.dataset.read'),
+        ))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
 
@@ -681,6 +740,12 @@ __all__ = (
     'clone_job',
     'get_job',
     'get_job_timeline',
+    'get_job_metrics',
+    'get_job_resource_series',
+    'get_job_log_stream_ticket',
+    'get_job_telemetry_stream_ticket',
+    'get_job_log_history',
+    'export_job_logs',
     'replay_runner_cleanup_diagnosis',
     'resolve_job_diagnosis',
     'list_jobs',

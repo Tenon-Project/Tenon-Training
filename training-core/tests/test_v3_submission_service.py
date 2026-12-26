@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from decimal import Decimal
 
 import pytest
 
@@ -488,3 +489,69 @@ def test_reserved_env_prefix_is_rejected_on_first_submission_only() -> None:
         for row in host.gateway.declared_v3_models["TrainingJob"].rows
     ]
     assert legacy_values == ["1", "1"]
+
+
+def test_distinct_submission_retries_atomic_reservation_after_version_conflict(monkeypatch) -> None:
+    """The second concurrent intent must reserve once, not fail or leak quota."""
+    from backend.dtos import ActorContext
+    from src.plugin_sdk.errors import PluginConflictError
+
+    host = _host()
+    facts = _facts(host)
+    published = []
+    service = _service(host, published)
+    actor = ActorContext(user_id=7)
+    first = service.submit(actor, _spec(*facts))
+    original_call = host.gateway.call_data
+    conflicts = 0
+
+    def contend(repository, operation, request):
+        nonlocal conflicts
+        # A concurrent user-pool update can fail after the project reservation
+        # was written. The Host rolls back that entire transaction.
+        if repository == "UserResourcePool" and operation == "update" and conflicts == 0:
+            conflicts += 1
+            raise PluginConflictError("记录版本已变化")
+        return original_call(repository, operation, request)
+
+    monkeypatch.setattr(host.gateway, "call_data", contend)
+    second = service.submit(actor, replace(_spec(*facts), idempotency_key="concurrent-intent-2"))
+
+    assert conflicts == 1
+    assert first.job_id != second.job_id
+    assert first.state == second.state == "queued"
+    assert not second.idempotency_replay
+    assert host.gateway.declared_v3_models["Project"].rows[0]["pool_reserved_gpu_hours"] == 4
+    assert host.gateway.declared_v3_models["UserResourcePool"].rows[0]["reserved_this_cycle"] == 4
+    assert len(host.gateway.declared_v3_models["TrainingJob"].rows) == 2
+    assert len(host.gateway.declared_v3_models["JobOutboxEvent"].rows) == len(published) == 2
+
+
+def test_persistent_submission_conflict_is_bounded_and_does_not_leak_quota(monkeypatch) -> None:
+    from backend.dtos import ActorContext
+    from backend.exceptions import Conflict
+    from src.plugin_sdk.errors import PluginConflictError
+
+    host = _host()
+    facts = _facts(host)
+    published = []
+    service = _service(host, published)
+    original_call = host.gateway.call_data
+    attempts = 0
+
+    def contend(repository, operation, request):
+        nonlocal attempts
+        if repository == 'UserResourcePool' and operation == 'update':
+            attempts += 1
+            raise PluginConflictError('记录版本已变化')
+        return original_call(repository, operation, request)
+
+    monkeypatch.setattr(host.gateway, 'call_data', contend)
+    with pytest.raises(Conflict, match='并发更新'):
+        service.submit(ActorContext(user_id=7), _spec(*facts))
+    assert attempts == 5
+    assert Decimal(str(host.gateway.declared_v3_models['Project'].rows[0]['pool_reserved_gpu_hours'])) == 0
+    assert Decimal(str(host.gateway.declared_v3_models['UserResourcePool'].rows[0]['reserved_this_cycle'])) == 0
+    assert not host.gateway.declared_v3_models['TrainingJob'].rows
+    assert not host.gateway.declared_v3_models['JobOutboxEvent'].rows
+    assert not published

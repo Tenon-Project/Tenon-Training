@@ -447,3 +447,97 @@ async def test_real_mtls_control_endpoint_registers_agent_and_serves_runtime(
         await asyncio.gather(agent_task, return_exceptions=True)
         runtime_server.close()
         await runtime_server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_real_mtls_current_stale_session_reauth_preserves_node_local_lease(tmp_path):
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from .test_control_tunnel import HOST_ID, HOST_INSTANCE_ID, LEASE_ID, WORKSPACE_ID, certificate_chain, fingerprint,pem,private_key_pem,write_tls_file
+    from workspace_runtime_agent.client import AgentReverseTunnelClient
+    from workspace_runtime_agent.control import LeaseLostPolicy,RuntimeLeaseWatchdog
+    from workspace_runtime_agent.tunnel import AgentRuntimeBindingRegistry,AgentRuntimeBinding,AgentTunnelEndpoint,AgentControlMessageRouter
+    from workspace_runtime_gateway.control import ControlHandshakeStore,RuntimePeerCertificateVerifier,TrustedRuntimeHost,create_agent_client_ssl_context,create_gateway_server_ssl_context
+    from workspace_runtime_gateway.panel_events import PanelRuntimeEventRejected
+    from workspace_runtime_gateway.upstreams import GatewayTunnelUpstreamResolver
+    from workspace_runtime_gateway import server, main
+    ca_key,ca,gateway_key,gateway_cert=certificate_chain(eku=ExtendedKeyUsageOID.SERVER_AUTH,dns_name='workspace-gateway.internal',return_keys=True)
+    _,_,agent_key,agent_cert=certificate_chain(authority=(ca_key,ca),return_keys=True)
+    ca_file=write_tls_file(tmp_path/'ca.pem',pem(ca))
+    gateway_cert_file=write_tls_file(tmp_path/'gateway.pem',pem(gateway_cert));gateway_key_file=write_tls_file(tmp_path/'gateway.key',private_key_pem(gateway_key))
+    agent_cert_file=write_tls_file(tmp_path/'agent.pem',pem(agent_cert));agent_key_file=write_tls_file(tmp_path/'agent.key',private_key_pem(agent_key))
+    gateway_ssl=create_gateway_server_ssl_context(ca_file=ca_file,certificate_file=gateway_cert_file,private_key_file=gateway_key_file)
+    agent_ssl=create_agent_client_ssl_context(ca_file=ca_file,certificate_file=agent_cert_file,private_key_file=agent_key_file)
+    now=[1752355200];revoked=[];fenced=[]
+    async def revoke(binding):revoked.append(binding)
+    async def fence(binding):fenced.append(binding)
+    async def unexpected(*_):raise AssertionError('reauth must not start/stop a Runtime')
+    watchdog=RuntimeLeaseWatchdog(policy=LeaseLostPolicy(30,180,180),clock=lambda:now[0],revoke_route=revoke,fence_runtime=fence)
+    watchdog.register(workspace_id=WORKSPACE_ID,lease_id=LEASE_ID,fencing_epoch=7,placement_version=3,storage_mode='node_local',expires_at=now[0]+180)
+    bindings=AgentRuntimeBindingRegistry()
+    bindings.register(AgentRuntimeBinding(WORKSPACE_ID,HOST_ID,HOST_INSTANCE_ID,LEASE_ID,7,3,3000,'running',49152))
+    endpoint=AgentTunnelEndpoint(bindings=bindings,control_router=AgentControlMessageRouter(host_id=HOST_ID,host_instance_id=HOST_INSTANCE_ID,watchdog=watchdog,bindings=bindings,start_runtime=unexpected,stop_runtime=unexpected),maximum_streams_per_host=8,maximum_streams_per_workspace=4,maximum_frame_bytes=16*1024,maximum_window_bytes=64*1024,maximum_pending_bytes_per_stream=32*1024)
+    resolver=GatewayTunnelUpstreamResolver();reconnect_bindings=[];disconnect_bindings=[]
+    async def connected(host,instance,b):
+        accepted=await resolver.reconcile_reconnect_bindings(host_id=host,host_instance_id=instance,bindings=b);reconnect_bindings.append(accepted);return accepted
+    async def disconnected(host,instance,b):disconnect_bindings.append(b)
+    verifier=RuntimePeerCertificateVerifier(ca_certificates_pem=(pem(ca),),clock=lambda:dt.datetime(2026,7,13,tzinfo=dt.UTC))
+    trusted=TrustedRuntimeHost(host_id=HOST_ID,host_instance_id=HOST_INSTANCE_ID,certificate_fingerprint_sha256=fingerprint(agent_cert),certificate_serial=str(agent_cert.serial_number),status='ready')
+    control=server.GatewayControlEndpoint(ssl_context=gateway_ssl,certificate_verifier=verifier,handshake_store=ControlHandshakeStore(tmp_path/'control.sqlite3',clock=lambda:now[0]),trusted_host_resolver=lambda *_:trusted,upstream_resolver=resolver,on_host_connected=connected,on_host_disconnected=disconnected,runtime_event_handler=unexpected,clock=lambda:now[0],maximum_streams_per_host=8,maximum_streams_per_workspace=4,maximum_frame_bytes=16*1024,maximum_window_bytes=64*1024,maximum_pending_bytes_per_stream=32*1024)
+    await control.start('127.0.0.1',0)
+    agent=AgentReverseTunnelClient(gateway_host='127.0.0.1',gateway_port=control.port,server_hostname='workspace-gateway.internal',ssl_context=agent_ssl,certificate_verifier=verifier,expected_gateway_fingerprint_sha256=fingerprint(gateway_cert),host_id=HOST_ID,host_instance_id=HOST_INSTANCE_ID,agent_version='1.0.0',agent_digest='sha256:'+'a'*64,bindings=bindings,endpoint=endpoint,clock=lambda:now[0],capability_checks={'container':True,'non_root':True,'cgroup_v2':True,'disk_hard_quota':True,'inode_quota':False,'io_limit':True,'network_namespace':True,'reverse_proxy':True,'reverse_tunnel':True,'storage_backend':'zfs_dataset','disk_quota_metric':'referenced_bytes'})
+    class Panel:
+        accepted=None;forced_error=None
+        async def heartbeat(self,value):
+            if self.forced_error:raise PanelRuntimeEventRejected(self.forced_error)
+            report=value['capability']
+            if report!=self.accepted and now[0]-report['reported_at']>90:raise PanelRuntimeEventRejected('capability_report_stale')
+            self.accepted=report;return {'accepted':True}
+    panel=Panel()
+    async def wait_session(prior=None):
+        for _ in range(200):
+            current=control.authenticated_sessions
+            if len(current)==1 and current[0] is not prior:return current[0]
+            await asyncio.sleep(.01)
+        raise AssertionError('no authenticated session')
+    task=asyncio.create_task(agent.run_once());task2=None
+    try:
+        old=await wait_session();assert old.capability is not None
+        now[0]+=100
+        await main._deliver_host_heartbeats(control,panel,clock=lambda:now[0])
+        await asyncio.wait_for(task,3)
+        assert panel.accepted is None and len(revoked)==1 and not fenced
+        assert watchdog.get(WORKSPACE_ID).lost_deadline==1752355380
+        for _ in range(200):
+            if not control.authenticated_sessions:break
+            await asyncio.sleep(.01)
+        task2=asyncio.create_task(agent.run_once());fresh=await wait_session(old)
+        assert fresh.session_id!=old.session_id and fresh.capability['challenge']!=old.capability['challenge'] and fresh.capability['reported_at']==now[0]
+        await main._deliver_host_heartbeats(control,panel,clock=lambda:now[0]);assert panel.accepted==fresh.capability
+        assert len(reconnect_bindings)==2 and reconnect_bindings[0]==reconnect_bindings[1] and len(reconnect_bindings[0])==1
+        assert watchdog.get(WORKSPACE_ID).lost_deadline is None and watchdog.get(WORKSPACE_ID).expires_at==1752355380 and len(revoked)==1 and not fenced
+        assert not await control.request_reauthentication(old)
+        panel.forced_error='binding_stale';await main._deliver_host_heartbeats(control,panel,clock=lambda:now[0]);assert control.authenticated_sessions==(fresh,) and not task2.done()
+        panel.forced_error=None;await main._deliver_host_heartbeats(control,panel,clock=lambda:now[0]);assert control.authenticated_sessions==(fresh,) and not task2.done()
+    finally:
+        await agent.close();await control.close();await resolver.close()
+        for t in (task,task2):
+            if t and not t.done():t.cancel()
+        await asyncio.gather(*(t for t in (task,task2) if t),return_exceptions=True)
+
+@pytest.mark.asyncio
+async def test_refresh_defers_bound_shared_or_unknown_storage_and_targets_only_current_session():
+    from types import SimpleNamespace
+    from workspace_runtime_gateway import server
+    control=object.__new__(server.GatewayControlEndpoint)
+    key=('host','instance')
+    session=SimpleNamespace(host_id=key[0],host_instance_id=key[1],session_id='current',capability={'storage_modes':['node_local','shared']})
+    closed=[]
+    active=[object()]
+    async def close():closed.append(True)
+    connection=SimpleNamespace(bindings_snapshot=lambda:tuple(active),close=close)
+    control._sessions={key:session};control._session_connections={'current':connection}
+    assert not await control.request_reauthentication(session) and not closed
+    stale=SimpleNamespace(host_id=key[0],host_instance_id=key[1],session_id='old',capability={'storage_modes':['node_local']})
+    assert not await control.request_reauthentication(stale) and not closed
+    active.clear()
+    assert await control.request_reauthentication(session) and closed==[True]

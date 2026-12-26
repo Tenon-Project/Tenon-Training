@@ -29,6 +29,7 @@ from .model_definitions import SCHEDULER_DATABASE_MODELS_BY_NAME
     component_type='page',
     name='SchedulerGpuPools',
     entry='SchedulerGpuPools.vue',
+    frontend_version='resource-pool-exclusive-membership-v1',
     route='/plugins/training-core/gpu-pools',
     menu_title='GPU 资源池',
     menu_title_key='training_scheduler.gpuPools.title',

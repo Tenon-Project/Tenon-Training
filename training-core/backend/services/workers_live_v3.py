@@ -226,7 +226,11 @@ def _push_wheelhouse_terminal_event(plugin: object, record: OutboxPublishRecord)
         )
 
 
-def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
+def outbox_publisher_service_v3(
+    plugin: object,
+    *,
+    inline_receipt_payloads: Mapping[str, bytes] | None = None,
+) -> OutboxPublisherV3Service:
     def consume(record: OutboxPublishRecord) -> None:
         from .reliable_logs import LOG_FRAME_EVENT
         from ..reliable_log_keys import PLATFORM_LOG_PUSH_EVENT
@@ -239,7 +243,9 @@ def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
                 key,expected_sha256=digest,expected_size=size))
             return
         if record.event_type == LOG_FRAME_EVENT:
-            log_ingest_service_v3(plugin).push_reliable_receipt(str(record.payload['receipt_id']))
+            receipt_id = str(record.payload['receipt_id'])
+            raw_bytes = inline_receipt_payloads.get(receipt_id) if inline_receipt_payloads else None
+            log_ingest_service_v3(plugin).push_reliable_receipt(receipt_id, raw_bytes=raw_bytes)
             return
         if record.event_type in QUEUE_GUARD_AUDIT_EVENTS:
             plugin.write_audit(
@@ -272,12 +278,37 @@ def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
             from .code_snapshot_bootstrap import enqueue_first_snapshot
 
             enqueue_first_snapshot(plugin, record)
+            try:
+                from .view_realtime_stream import publish_outbox_view_updates
+                publish_outbox_view_updates(
+                    record.event_type,
+                    record.payload,
+                    project_id=str(record.project_id or ""),
+                    aggregate_id=str(record.aggregate_id or ""),
+                )
+            except Exception as exc:
+                Log.debug(f"[training-core/outbox] 代码就绪 SSE 推送跳过 error={type(exc).__name__}")
             return
         if record.event_type in {
             'training.code_snapshot.source_changed',
-            "training.webhook.created", "training.webhook.updated", "training.webhook.deleted",
             'training.code_repository.requested', 'training.code_repository.provisioned',
             'training.code_repository.failed', 'training.code_repository.retry_requested',
+        }:
+            try:
+                from .view_realtime_stream import publish_outbox_view_updates
+                publish_outbox_view_updates(
+                    record.event_type,
+                    record.payload,
+                    project_id=str(record.project_id or ""),
+                    aggregate_id=str(record.aggregate_id or ""),
+                    failure_count=record.failure_count,
+                    dead_lettered=record.dead_lettered_at is not None,
+                )
+            except Exception as exc:
+                Log.debug(f"[training-core/outbox] 代码视图 SSE 推送跳过 error={type(exc).__name__}")
+            return
+        if record.event_type in {
+            "training.webhook.created", "training.webhook.updated", "training.webhook.deleted",
         }:
             return
         job_id = str(record.payload.get("job_id") or record.aggregate_id or "").strip()
@@ -288,6 +319,33 @@ def outbox_publisher_service_v3(plugin: object) -> OutboxPublisherV3Service:
                 "training_core.materialize_unified_timeline",
                 {"job_id": job_id, "project_id": project_id, "limit": 1},
                 idempotency_key=f"outbox-timeline:{record.id}",
+            )
+        try:
+            from .job_telemetry_stream import publish_outbox_job_telemetry
+            publish_outbox_job_telemetry(
+                record.event_type,
+                record.payload,
+                aggregate_id=str(record.aggregate_id or ""),
+                failure_count=record.failure_count,
+                dead_lettered=record.dead_lettered_at is not None,
+            )
+        except Exception as exc:
+            Log.debug(
+                f"[training-core/outbox] 遥测 SSE 推送跳过 event_type={record.event_type} error={type(exc).__name__}"
+            )
+        try:
+            from .view_realtime_stream import publish_outbox_view_updates
+            publish_outbox_view_updates(
+                record.event_type,
+                record.payload,
+                project_id=str(record.project_id or ""),
+                aggregate_id=str(record.aggregate_id or ""),
+                failure_count=record.failure_count,
+                dead_lettered=record.dead_lettered_at is not None,
+            )
+        except Exception as exc:
+            Log.debug(
+                f"[training-core/outbox] 视图 SSE 推送跳过 event_type={record.event_type} error={type(exc).__name__}"
             )
 
     def audit_replay(actor: ActorContext, record: OutboxPublishRecord) -> None:
@@ -575,6 +633,42 @@ def archive_job_handler_v3(plugin: object, value: object) -> dict[str, object]:
     return service.archive(payload, now=system_now())
 
 
+def _enqueue_log_observability(plugin: object, job_id: str, reason: str) -> object:
+    """Coalesce routine log-triggered projections without losing failed-job tails."""
+    from src.plugin_sdk.data import RecordKey
+    from ..models import JobState
+
+    reason = reason[:80]
+    payload = {"job_id": job_id, "reason": reason}
+    task_type = "training_core.materialize_job_observability"
+    if reason != "runner.log_chunk":
+        return plugin.host_enqueue_task(
+            "default", task_type, payload,
+            idempotency_key=f"job-observability:{job_id}:{reason}",
+        )
+
+    # The caller has already durably committed the log. A materializer for an
+    # active/completed job only needs to know whether logs exist; real lifecycle
+    # events are independently scheduled. Failed jobs also diagnose the latest
+    # stderr tail, so a late receipt must get a new delivery, even if another
+    # log projection is currently executing.
+    try:
+        job = plugin.ctx.data.repository("TrainingJob").get(
+            key=RecordKey(str(job_id)), select=("state",),
+        )
+        state = job.fields.get("state") if job is not None else None
+    except Exception:
+        state = None
+    if isinstance(state, str) and (state in JobState.ACTIVE or state == JobState.COMPLETED):
+        return plugin.host_enqueue_task(
+            "default", task_type, payload,
+            coalesce_key=f"job-observability:{job_id}:log-chunk",
+        )
+    # Omit idempotency_key: the Host assigns a fresh delivery ID. Reusing the
+    # previous key would suppress legitimate late failed-job diagnostics for 24h.
+    return plugin.host_enqueue_task("default", task_type, payload)
+
+
 def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
     def stream_id(job_id: str, stream: str) -> str:
         return f"jobs/{job_id}/{stream}"
@@ -604,12 +698,7 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
         return value
 
     def enqueue_observability(job_id: str, reason: str) -> object:
-        return plugin.host_enqueue_task(
-            "default",
-            "training_core.materialize_job_observability",
-            {"job_id": job_id, "reason": reason[:80]},
-            idempotency_key=f"job-observability:{job_id}:{reason[:80]}",
-        )
+        return _enqueue_log_observability(plugin, job_id, reason)
 
     def push_log(
         job_id: str,
@@ -674,7 +763,12 @@ def log_ingest_service_v3(plugin: object) -> LogIngestV3Service:
                 key,data,expected_sha256=digest,content_type='application/octet-stream'),
             immutable_read=lambda key,digest,size: plugin.ctx.object_storage.read_immutable(
                 key,expected_sha256=digest,expected_size=size),
+            immutable_read_many=lambda specs, timeout: plugin.ctx.object_storage.read_immutable_many(
+                specs, timeout_seconds=timeout),
             publish_reliable_event=lambda event_id: outbox_publisher_service_v3(plugin).publish_event(event_id),
+            publish_reliable_event_inline=lambda event_id, inline_payloads: outbox_publisher_service_v3(
+                plugin, inline_receipt_payloads=inline_payloads,
+            ).publish_event(event_id),
             issue_ticket=issue_ticket,
         ),
     )

@@ -575,7 +575,7 @@ def list_projects_page(
     return tuple(value.to_dto() for value in values), total
 
 
-def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, object]]:
+def project_list_summaries(actor: ActorContext, dtos, *, include_activity_status: bool = True) -> dict[str, dict[str, object]]:
     """项目列表页逐行只读指标：成员/实验/运行中作业计数与当前用户管理权限。
 
     权限语义与 project_access_summary 完全一致：superuser / owner / admin 可管理。
@@ -586,7 +586,7 @@ def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, obj
         return {}
     repository = repo()
     project_ids = tuple(str(dto.id) for dto in dtos)
-    stats = repository.project_list_stats(project_ids)
+    stats = repository.project_list_stats(project_ids, include_activity_status=include_activity_status)
     from .project_deletion_saga import project_projections
     from .. import _get_plugin
     deletion = project_projections(_get_plugin().ctx.data, actor, project_ids)
@@ -617,23 +617,16 @@ def project_list_summaries(actor: ActorContext, dtos) -> dict[str, dict[str, obj
         status_counts = counts.get('job_status_counts')
         if not isinstance(status_counts, dict):
             raise ValidationError('项目列表任务状态聚合无效')
-        if int(status_counts.get('running', 0)) > 0:
-            project_status = 'running'
-        elif int(status_counts.get('queued', 0)) > 0:
-            project_status = 'queued'
-        elif (
-            int(status_counts.get('error', 0)) > 0
-            and int(status_counts.get('completed', 0)) == 0
-        ):
-            # 项目是容器不是任务：只要历史上出现过一次失败任务就永久标记
-            # 「异常」，会让一个完全可用、之后还成功跑过任务的项目一直显示红
-            # 色，与详情页的「可用」自相矛盾。只有「有失败且从未成功」才代表
-            # 该项目当前确实跑不通。
-            project_status = 'error'
-        elif int(status_counts.get('completed', 0)) > 0:
-            project_status = 'completed'
-        else:
-            project_status = 'available'
+        project_status = None
+        if include_activity_status:
+            latest_failure = counts.get('latest_failed_submission')
+            latest_normal = counts.get('latest_nonfailed_submission')
+            if int(status_counts.get('running', 0)) > 0 or int(status_counts.get('queued', 0)) > 0:
+                project_status = 'running'
+            elif latest_failure is not None and (latest_normal is None or latest_failure > latest_normal):
+                project_status = 'error'
+            else:
+                project_status = 'idle'
         result[project_id] = {
             'member_count': int(counts.get('member_count', 0)),
             'experiment_count': int(counts.get('experiment_count', 0)),

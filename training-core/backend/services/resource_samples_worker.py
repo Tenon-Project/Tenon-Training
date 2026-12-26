@@ -33,19 +33,28 @@ _ALLOWED_PAYLOAD_FIELDS = frozenset({
 })
 _ALLOWED_SAMPLE_FIELDS = frozenset({
     'cpu_usage_pct', 'memory_used_bytes', 'memory_limit_bytes',
+    'disk_read_bytes', 'disk_write_bytes', 'network_rx_bytes', 'network_tx_bytes',
 })
 # 固定写入顺序：偏移量随位置递增，保证同一心跳的多指标时间戳互不相同。
 _SAMPLE_FIELD_ORDER = (
     'cpu_usage_pct',
     'memory_used_bytes',
     'memory_limit_bytes',
+    'disk_read_bytes',
+    'disk_write_bytes',
+    'network_rx_bytes',
+    'network_tx_bytes',
 )
-_ALLOWED_SOURCES = frozenset({'docker', 'venv'})
+_ALLOWED_SOURCES = frozenset({'docker', 'venv', 'venv_cgroup'})
 
 _METRIC_BY_FIELD = {
     'cpu_usage_pct': TASK_CPU_METRIC,
     'memory_used_bytes': TASK_MEMORY_USED_METRIC,
     'memory_limit_bytes': TASK_MEMORY_TOTAL_METRIC,
+    'disk_read_bytes': 'disk_read_bytes',
+    'disk_write_bytes': 'disk_write_bytes',
+    'network_rx_bytes': 'network_rx_bytes',
+    'network_tx_bytes': 'network_tx_bytes',
 }
 
 
@@ -108,7 +117,7 @@ def write_resource_samples(payload: Mapping[str, object]) -> dict[str, object]:
         return {'written': 0, 'skipped_reason': 'not_started'}
     if job.finished_at and ts_ms > int(job.finished_at.timestamp() * 1000):
         return {'written': 0, 'skipped_reason': 'after_finish'}
-    if source != job.runner_kind:
+    if ('venv' if source == 'venv_cgroup' else source) != job.runner_kind:
         return {'written': 0, 'skipped_reason': 'wrong_runner'}
     if exec_handle_id != job.runner_exec_handle:
         # Distributed Docker jobs bind several verified members beneath the root
@@ -122,6 +131,9 @@ def write_resource_samples(payload: Mapping[str, object]) -> dict[str, object]:
     metric_samples: list[TelemetryMetricSample] = []
     for offset, field in enumerate(_SAMPLE_FIELD_ORDER):
         if field not in samples:
+            continue
+        # Multi-node Docker accounting needs a member-specific series; do not mix cumulative counters.
+        if field in {'disk_read_bytes', 'disk_write_bytes', 'network_rx_bytes', 'network_tx_bytes'} and (source == 'venv' or (source == 'docker' and len(job.node_constraint_json.get('node_uuids', ())) > 1)):
             continue
         value = _finite_non_negative(samples.get(field))
         if value is None:
@@ -145,6 +157,17 @@ def write_resource_samples(payload: Mapping[str, object]) -> dict[str, object]:
         RESOURCE_STREAM,
         tuple(metric_samples),
     )
+    if int(written) > 0:
+        try:
+            from .job_telemetry_stream import publish_job_telemetry_update
+            publish_job_telemetry_update(
+                str(job.id),
+                owner_user_id=int(job.submitted_by_user_id or 0),
+                kind='resource',
+                ts_ms=ts_ms,
+            )
+        except Exception as exc:
+            Log.debug(f'[training-core/resource-samples] 遥测 SSE 推送跳过: {type(exc).__name__}')
     return {
         'written': int(written),
         'total': len(metric_samples),

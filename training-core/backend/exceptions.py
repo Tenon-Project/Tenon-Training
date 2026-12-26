@@ -61,6 +61,18 @@ class UpstreamUnavailable(TrainingCoreError):
     http_status = 503
 
 
+class StorageQuotaUnconfigured(UpstreamUnavailable):
+    code = 'training.storage_quota_unconfigured'
+
+
+class RunnerDatasetIntegrityError(ValidationError):
+    """Dataset dispatch cannot verify its complete version or materialized content."""
+
+
+class RunnerDatasetLimitError(ValidationError):
+    """A complete dataset exceeds the bounded training dispatch policy."""
+
+
 class ImportCancelled(TrainingCoreError):
     """导入被用户取消；不是失败，作业终态记为 cancelled。"""
 

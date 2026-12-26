@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
@@ -22,6 +23,7 @@ from workspace_runtime_gateway.control import (
 )
 
 from .adapters import DockerRuntimeAdapter, SubprocessCommandRunner
+from .image_preparation import RuntimeImagePreparer
 from .client import AgentReverseTunnelClient
 from .control import LeaseLostPolicy, RuntimeLeaseWatchdog
 from .enrollment import probe_system, require_security_capabilities
@@ -669,6 +671,9 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         network_prefix=policy.network_name,
         observe_image_cache=True,
     )
+    image_preparer = RuntimeImagePreparer(runtime_executable=policy.runtime_executable,
+        architecture=platform.machine().lower(), reference_for_digest=policy.image_reference,
+        runner=SubprocessCommandRunner())
     async def verify_renderer_authority(binding, writer):
         pid = peer_process(writer, binding.uid)
         if pid is None:
@@ -732,6 +737,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         # 目录以只读 bind mount 注入 code-server；因此不会把 Agent 宿主
         # 目录或未校验的 Git 路径暴露给 Workspace。
         git_mirror_cache=LocalBareRepoMirrorCache(data_root=layout.data_root),
+        image_preparer=image_preparer,
     )
     async def revoke_route(binding) -> None:
         return None
@@ -868,6 +874,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         persist_lease_renewal=persist_lease_renewal,
         secret_bundles=secret_bundles,
         notify_stop_imminent=lifecycle.notify_stop_imminent,
+        prepare_image=image_preparer.prepare,
     )
 
     async def refresh_runtime_port(binding: AgentRuntimeBinding) -> int:
@@ -930,6 +937,9 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         endpoint=endpoint,
         clock=lambda: int(time.time()),
         capability_checks=checks if config.volume_backend in {'loop_ext4', 'zfs_dataset'} else None,
+        image_preparation_supported=bool(_integer_env(
+            'WORKSPACE_RUNTIME_IMAGE_PREPARATION_V1', 0, minimum=0, maximum=1
+        )),
     )
     stopped = asyncio.Event()
 
@@ -1020,6 +1030,7 @@ async def run(config: AgentConfig, *, ipc_root: Path | None = None) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await image_preparer.close()
         await runtime_ipcs.close()
         await broker_ipcs.close()
         config.ready_file.unlink(missing_ok=True)

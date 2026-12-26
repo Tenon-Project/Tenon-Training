@@ -311,13 +311,18 @@ class SubmissionUnitOfWork:
         return existing_result
 
     def submit(self, write: SubmissionWrite) -> SubmittedJobRecord:
-        try:
-            return self._submit_once(write)
-        except PluginConflictError:
-            replay = self._replay(write, self.__data.repository("TrainingJob"))
-            if replay is not None:
-                return replay
-            raise
+        # 不同训练提交可能同时读到同一项目/用户资源池的版本。Host 将冲突
+        # 事务完整回滚；在新事务里重新读取额度和引用，不能只重试单个更新。
+        for attempt in range(5):
+            try:
+                return self._submit_once(write)
+            except PluginConflictError as exc:
+                replay = self._replay(write, self.__data.repository("TrainingJob"))
+                if replay is not None:
+                    return replay
+                if attempt == 4:
+                    raise Conflict("训练任务提交遇到并发更新，请重试") from exc
+        raise AssertionError("unreachable submission retry")
 
     def _submit_once(self, write: SubmissionWrite) -> SubmittedJobRecord:
         with self.__data.transaction() as transaction:

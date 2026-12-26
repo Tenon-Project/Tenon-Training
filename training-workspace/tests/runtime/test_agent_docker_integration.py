@@ -258,6 +258,63 @@ def docker(*args, check=True):
     )
 
 
+@pytest.mark.parametrize("tool,image", [("pip", "python:3.11-slim"), ("npm", "node:24-alpine")])
+def test_offline_package_caches_outside_user_home(tool, image):
+    from .test_agent_prepared_image_guard import command, compiler
+    from workspace_runtime_agent.runtime import WorkspaceVolumeMount
+
+    executable = shutil.which("docker")
+    if not executable or docker(executable, "image", "inspect", image, check=False).returncode:
+        pytest.skip("offline package tool image unavailable")
+    start = command()
+    workspace_id = start.spec.workspace_id
+    plan = compiler().compile(start, WorkspaceVolumeMount(
+        workspace_id=workspace_id, volume_ref=start.spec.volume.volume_ref,
+        host_path=f"/srv/workspaces/{workspace_id}", io_device_path="/dev/sda",
+        writer_epoch=start.lease.fencing_epoch,
+    ))
+    options = []
+    for index, arg in enumerate(plan.argv):
+        if arg in {"--env", "--tmpfs"}:
+            value = plan.argv[index + 1]
+            if value.startswith(("HOME=", "/tmp:", "/var/cache/tenon-build:")) or "=/var/cache/tenon-build/" in value:
+                options.extend((arg, value))
+    setup = """
+set -eu
+cd /tmp
+"""
+    if tool == "pip":
+        setup += """
+export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INDEX=1
+test "$(pip cache dir)" = /var/cache/tenon-build/pip
+printf 'from setuptools import setup\nsetup(name="offline_probe",version="1.0",py_modules=["probe"])\n' > setup.py
+echo 'value=42' > probe.py
+python setup.py -q sdist
+pip install -q --no-build-isolation --no-deps --target /tmp/out dist/offline*tar.gz
+test -f /tmp/out/probe.py
+pip cache list | grep -q offline_probe
+"""
+    else:
+        setup += """
+test "$(npm config get cache)" = /var/cache/tenon-build/npm
+echo '{"name":"offline-probe","version":"1.0.0"}' > package.json
+npm pack --offline --ignore-scripts --silent
+npm cache add --offline --ignore-scripts ./offline-probe-1.0.0.tgz
+npm cache ls | grep -q offline-probe
+"""
+    setup += """
+test ! -e "$HOME/.npm"
+test ! -e "$HOME/.cache/pip"
+"""
+    result = docker(
+        executable, "run", "--rm", "--pull=never", "--network=none", "--read-only",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=1000:1000",
+        "--tmpfs", "/workspace/home:rw,uid=1000,gid=1000,mode=0700,size=1048576",
+        *options, image, "/bin/sh", "-ec", setup, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.asyncio
 async def test_real_docker_production_plan_compiler_starts_code_server(tmp_path):
     """生产编译器的受限 argv 在真实 Docker 中启动已缓存的 code-server。"""
@@ -421,6 +478,27 @@ async def test_real_docker_production_plan_compiler_starts_code_server(tmp_path)
         assert "--read-only" in plan.argv
         assert "no-new-privileges" in plan.argv
         assert "--privileged" not in plan.argv
+        probe = """
+import os
+from pathlib import Path
+home = Path(os.environ["HOME"])
+root = Path("/var/cache/tenon-build")
+assert root.is_mount() and root.stat().st_dev != home.stat().st_dev
+assert root.stat().st_mode & 0o777 == 0o700
+for name in ("PIP_CACHE_DIR", "UV_CACHE_DIR", "NPM_CONFIG_CACHE", "GOCACHE"):
+    path = Path(os.environ[name])
+    assert path.parent == root
+    path.mkdir(exist_ok=True)
+    artifact = path / "test-cache"
+    if artifact.exists():
+        assert artifact.read_bytes() == b"x" * 1048576
+    else:
+        assert os.environ["PROBE"] == "write"
+        artifact.write_bytes(b"x" * 1048576)
+"""
+        for mode in ("write", "reuse"):
+            docker(executable, "exec", "-e", f"PROBE={mode}", container_id, "python3", "-c", probe)
+        assert not list(workspace_path.rglob("test-cache"))
         # 生产架构中 code-server 容器不发布端口(由 egress proxy 通过
         # 127.0.0.1::{container_port} 发布)。容器 bridge IP 在 Docker
         # Desktop for Mac 上不能从宿主直接访问,因此在容器内验证

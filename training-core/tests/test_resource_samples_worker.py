@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 import uuid
 from types import SimpleNamespace
 
@@ -62,6 +63,14 @@ def _heartbeat(**overrides):
     return payload
 
 
+@pytest.fixture(autouse=True)
+def _clear_reconciled_running_cache():
+    from backend.services import scheduler_hooks
+    scheduler_hooks._RECONCILED_RUNNING_HANDLES.clear()
+    yield
+    scheduler_hooks._RECONCILED_RUNNING_HANDLES.clear()
+
+
 def test_heartbeat_without_resource_does_not_enqueue(monkeypatch) -> None:
     """无资源样本的心跳保持原有语义，不产生任何入队。"""
     import backend
@@ -96,20 +105,20 @@ def test_heartbeat_enqueues_resource_task(monkeypatch) -> None:
     }
 
 
-def test_heartbeat_idempotency_key_buckets_by_30s(monkeypatch) -> None:
-    """同一 handle 在 30s 窗口内重复投递必须得到相同幂等键。"""
+def test_heartbeat_idempotency_key_buckets_by_1s(monkeypatch) -> None:
+    """同一 handle 在 1s 窗口内重复投递必须得到相同幂等键。"""
     import backend
     plugin = _EnqueuePlugin()
     monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
 
     _enqueue_resource_sample(_heartbeat(ts=TS_MS))
+    _enqueue_resource_sample(_heartbeat(ts=TS_MS + 400))
     _enqueue_resource_sample(_heartbeat(ts=TS_MS + 1_000))
-    _enqueue_resource_sample(_heartbeat(ts=TS_MS + 30_000))
 
     keys = [entry["idempotency_key"] for entry in plugin.enqueues]
     assert keys[0] == keys[1]
     assert keys[0] != keys[2]
-    assert keys[0] == f"job-resource:{JOB_ID}:{HANDLE}:{TS_MS // 30_000}"
+    assert keys[0] == f"job-resource:{JOB_ID}:{HANDLE}:{TS_MS // 1_000}"
 
 
 @pytest.mark.parametrize(
@@ -170,14 +179,16 @@ def test_enqueue_without_plugin_returns_false(monkeypatch) -> None:
     assert _enqueue_resource_sample(_heartbeat()) is False
 
 
-def _install_worker(monkeypatch, plugin, *, job=None):
+def _install_worker(monkeypatch, plugin, *, job=None, runner_kind="docker"):
     """把 worker 的插件查找与任务仓库替换为可控替身。"""
     import backend
     from backend.repositories import job_queries
 
     monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
     resolved = job if job is not None else SimpleNamespace(
-        id=JOB_ID, project_id=PROJECT_ID,
+        id=JOB_ID, project_id=PROJECT_ID, state="running",
+        started_at=datetime.fromtimestamp((TS_MS-1000)/1000, tz=timezone.utc), finished_at=None,
+        runner_kind=runner_kind, runner_exec_handle=HANDLE, node_constraint_json={},
     )
     monkeypatch.setattr(
         job_queries.JobQueryRepository,
@@ -294,7 +305,7 @@ def test_worker_accepts_partial_samples(monkeypatch) -> None:
 
 def test_worker_accepts_venv_source(monkeypatch) -> None:
     plugin = _EnqueuePlugin()
-    _install_worker(monkeypatch, plugin)
+    _install_worker(monkeypatch, plugin, runner_kind="venv")
 
     write_resource_samples(_payload(source="venv"))
 
@@ -330,3 +341,186 @@ def test_worker_requires_plugin(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError):
         write_resource_samples(_payload())
+
+
+def test_trusted_heartbeat_promotes_stuck_dispatching_job_to_running(monkeypatch) -> None:
+    """可信 Runner 活跃心跳应把滞留在 dispatching 的任务水平收敛到 running。"""
+    import backend
+    from src.plugin_sdk.events import PluginEvent
+    from backend.repositories import cancellation_fence, job_queries
+    from backend.services import job_query
+
+    fake_data = SimpleNamespace(repository=lambda name: None)
+    plugin = _EnqueuePlugin()
+    plugin.ctx = SimpleNamespace(data=fake_data)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    fake_job = SimpleNamespace(
+        id=JOB_ID,
+        state="dispatching",
+        runner_exec_handle=HANDLE,
+        runner_kind="docker",
+    )
+    monkeypatch.setattr(
+        job_queries.JobQueryRepository,
+        "get",
+        lambda self, job_id: fake_job if job_id == JOB_ID else None,
+    )
+    monkeypatch.setattr(cancellation_fence, "pending_fence", lambda data, job_id: None)
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        job_query,
+        "update_state",
+        lambda **kwargs: calls.append(kwargs) or fake_job,
+    )
+
+    event = PluginEvent(
+        name="runner.exec.heartbeat",
+        source_plugin="training-runner-docker",
+        data={
+            **_heartbeat(resource=None),
+            "runner_kind": "docker",
+            "started_at": 1_700_000_000,
+        },
+    )
+    result = on_runner_heartbeat(event)
+
+    assert result == {"observed": True, "resource_enqueued": False}
+    assert calls == [
+        {
+            "caller_plugin_id": "training-runner-docker",
+            "job_id": JOB_ID,
+            "new_state": "running",
+            "runner_exec_handle": HANDLE,
+            "runner_kind": "docker",
+            "started_at_ts": 1_700_000_000,
+        }
+    ]
+
+
+def test_untrusted_or_mismatched_heartbeat_does_not_promote_job(monkeypatch) -> None:
+    """非可信来源或句柄不匹配的心跳不得修改任务状态。"""
+    import backend
+    from src.plugin_sdk.events import PluginEvent
+    from backend.repositories import cancellation_fence, job_queries
+    from backend.services import job_query
+
+    fake_data = SimpleNamespace(repository=lambda name: None)
+    plugin = _EnqueuePlugin()
+    plugin.ctx = SimpleNamespace(data=fake_data)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    fake_job = SimpleNamespace(
+        id=JOB_ID,
+        state="dispatching",
+        runner_exec_handle=HANDLE,
+        runner_kind="docker",
+    )
+    monkeypatch.setattr(job_queries.JobQueryRepository, "get", lambda self, job_id: fake_job)
+    monkeypatch.setattr(cancellation_fence, "pending_fence", lambda data, job_id: None)
+    calls: list[dict] = []
+    monkeypatch.setattr(job_query, "update_state", lambda **kwargs: calls.append(kwargs))
+
+    untrusted = PluginEvent(
+        name="runner.exec.heartbeat",
+        source_plugin="evil-plugin",
+        data={**_heartbeat(resource=None), "runner_kind": "docker"},
+    )
+    mismatched_handle = PluginEvent(
+        name="runner.exec.heartbeat",
+        source_plugin="training-runner-docker",
+        data={**_heartbeat(resource=None, handle_id="other-handle"), "runner_kind": "docker"},
+    )
+    mismatched_kind = PluginEvent(
+        name="runner.exec.heartbeat",
+        source_plugin="training-runner-venv",
+        data={**_heartbeat(resource=None), "runner_kind": "docker"},
+    )
+    wrong_event_name = PluginEvent(
+        name="runner.exec.other",
+        source_plugin="training-runner-docker",
+        data={**_heartbeat(resource=None), "runner_kind": "docker"},
+    )
+    unknown_field = PluginEvent(
+        name="runner.exec.heartbeat",
+        source_plugin="training-runner-docker",
+        data={**_heartbeat(resource=None), "runner_kind": "docker", "extra": 1},
+    )
+
+    on_runner_heartbeat(untrusted)
+    on_runner_heartbeat(mismatched_handle)
+    on_runner_heartbeat(mismatched_kind)
+    on_runner_heartbeat(wrong_event_name)
+    on_runner_heartbeat(unknown_field)
+
+    assert calls == []
+
+
+def test_heartbeat_out_of_range_started_at_falls_back_to_attempt(monkeypatch) -> None:
+    """心跳携带越界 started_at（如 1234）时不得阻断收敛，应回退到 Attempt 真实启动时间。"""
+    import backend
+    from datetime import datetime, timezone
+    from src.plugin_sdk.events import PluginEvent
+    from backend.repositories import cancellation_fence, job_queries
+    from backend.services import job_query
+
+    attempt_started = datetime(2026, 1, 1, 0, 10, 0, tzinfo=timezone.utc)
+    attempt_record = SimpleNamespace(
+        fields={
+            "job_id": JOB_ID,
+            "runner_exec_handle": HANDLE,
+            "started_at": attempt_started,
+        },
+    )
+    fake_repo = SimpleNamespace(list=lambda _q: SimpleNamespace(records=[attempt_record]))
+    fake_data = SimpleNamespace(repository=lambda _name: fake_repo)
+    plugin = _EnqueuePlugin()
+    plugin.ctx = SimpleNamespace(data=fake_data)
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+
+    fake_job = SimpleNamespace(
+        id=JOB_ID,
+        state="dispatching",
+        runner_exec_handle=HANDLE,
+        runner_kind="venv",
+    )
+    monkeypatch.setattr(job_queries.JobQueryRepository, "get", lambda self, job_id: fake_job)
+    monkeypatch.setattr(cancellation_fence, "pending_fence", lambda data, job_id: None)
+    calls: list[dict] = []
+    monkeypatch.setattr(job_query, "update_state", lambda **kwargs: calls.append(kwargs) or fake_job)
+
+    event = PluginEvent(
+        name="runner.exec.heartbeat",
+        source_plugin="training-runner-venv",
+        data={**_heartbeat(resource=None), "runner_kind": "venv", "started_at": 1234},
+    )
+    on_runner_heartbeat(event)
+
+    assert len(calls) == 1
+    assert calls[0]["started_at_ts"] == int(attempt_started.timestamp())
+
+
+def test_worker_writes_cgroup_metrics_and_never_invents_missing_network(monkeypatch):
+    plugin = _EnqueuePlugin()
+    _install_worker(monkeypatch, plugin, runner_kind="venv")
+    sample = _payload(source="venv_cgroup", samples={"cpu_usage_pct": 240, "memory_used_bytes": 4096,
+                        "disk_read_bytes": 0, "disk_write_bytes": 8192, "network_rx_bytes": None, "network_tx_bytes": 900})
+    assert write_resource_samples(sample)["written"] == 5
+    metrics = {m.metric_name: m for m in plugin.writes[0][2]}
+    assert metrics["disk_read_bytes"].numeric_value == 0
+    assert metrics["disk_write_bytes"].numeric_value == 8192
+    assert metrics["network_tx_bytes"].numeric_value == 900
+    assert "network_rx_bytes" not in metrics
+    assert write_resource_samples({**sample, "exec_handle_id": "other-attempt"})["skipped_reason"] == "stale_handle"
+    assert len(plugin.writes) == 1
+
+
+def test_cgroup_resource_rejects_different_plugin_provenance(monkeypatch):
+    from src.plugin_sdk.events import PluginEvent
+    import backend
+    plugin = _EnqueuePlugin()
+    monkeypatch.setattr(backend, "_get_plugin", lambda: plugin)
+    event = PluginEvent(name="runner.exec.heartbeat", source_plugin="training-runner-docker",
+                        data=_heartbeat(resource={"source": "venv_cgroup", "disk_write_bytes": 1000}))
+    assert on_runner_heartbeat(event)["resource_enqueued"] is False
+    assert plugin.enqueues == []

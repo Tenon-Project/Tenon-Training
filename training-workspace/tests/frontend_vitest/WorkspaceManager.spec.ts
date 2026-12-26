@@ -337,7 +337,7 @@ function mountManager(options: {
     global: {
       provide: {
         httpClient: { get, post },
-        pluginSDK: { i18n: (key: string) => i18n.global.t(key) },
+        pluginSDK: { i18n: (key: string, params?: Record<string, string | number>) => i18n.global.t(key, params || {}) },
         pluginFrontendHost: {
           notify,
           hasPermission: () => options.permission !== false,
@@ -350,6 +350,18 @@ function mountManager(options: {
   return { get, notify, post, wrapper }
 }
 
+async function switchToTableView(
+  wrapper: ReturnType<typeof mountManager>['wrapper'],
+  post?: ReturnType<typeof vi.fn>,
+) {
+  const tableBtn = wrapper.findAll('.workspace-manager__view-btn').find(btn => btn.text().includes('列表视图'))
+  if (tableBtn) {
+    await tableBtn.trigger('click')
+    await flushPromises()
+  }
+  post?.mockClear()
+}
+
 function rowFor(wrapper: ReturnType<typeof mountManager>['wrapper'], workspaceId: string) {
   return wrapper.find(`tr[data-row-id="${workspaceId}"]`)
 }
@@ -358,6 +370,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
   it('跨项目聚合会话行并展示 8 列表头', async () => {
     const { wrapper } = mountManager()
     await flushPromises()
+    await switchToTableView(wrapper)
 
     const headers = wrapper.findAll('[data-header]').map(node => node.text())
     expect(headers).toEqual(['用户', '项目', '编辑器', '状态', '最近活动', '运行时', '节点 / 运行池', '操作'])
@@ -377,6 +390,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
   it('按状态筛选只保留匹配行', async () => {
     const { wrapper } = mountManager()
     await flushPromises()
+    await switchToTableView(wrapper)
 
     const select = wrapper.find('select[aria-label="按状态筛选编辑会话"]')
     await select.setValue('running')
@@ -417,6 +431,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     const post = vi.fn(async () => ({ workspace: makeWorkspace() }))
     const { wrapper } = mountManager({ permission: false, post })
     await flushPromises()
+    await switchToTableView(wrapper, post)
     const table = wrapper.findComponent(WorkspaceSessionTable)
     for (const action of ['start', 'stop', 'delete', 'policy', 'resize']) table.vm.$emit('action', action, makeWorkspace())
     await flushPromises()
@@ -432,6 +447,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     const post = vi.fn(async () => ({workspace: makeWorkspace()}))
     const { wrapper } = mountManager({ get, post })
     await flushPromises()
+    await switchToTableView(wrapper, post)
     const row = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
     expect(row.text()).toContain('由全局环境设置管理')
     const menu = row.find('[data-testid="menu-content"]').text()
@@ -449,6 +465,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
   it('管理员菜单项按状态机条件显示', async () => {
     const { wrapper } = mountManager()
     await flushPromises()
+    await switchToTableView(wrapper)
 
     // stopped：可启动、可回收；不可终止
     const stoppedMenu = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
@@ -471,6 +488,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
   it('启动后刷新不会被先前在途的列表请求吞掉', async () => {
     const { wrapper, get } = mountManager()
     await flushPromises()
+    await switchToTableView(wrapper)
     let resolve!: (value: unknown) => void
     get.mockReturnValueOnce(new Promise(done => { resolve = done }))
     const table = wrapper.findComponent(WorkspaceSessionTable)
@@ -492,6 +510,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     const post = vi.fn(async () => ({ workspace: makeWorkspace() }))
     const { wrapper } = mountManager({ post })
     await flushPromises()
+    await switchToTableView(wrapper, post)
 
     const start = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '启动')
@@ -517,6 +536,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
       : baseGet(url))
     const { wrapper } = mountManager({ get, post })
     await flushPromises()
+    await switchToTableView(wrapper, post)
 
     const stop = rowFor(wrapper, workspace.id).findAll('button').find(button => button.text().trim() === '终止会话')
     await stop!.trigger('click')
@@ -543,10 +563,16 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
       const version = 16 + detailReads
       return { ...workspace, version, stop_intent: { workspace_version: version, token: (detailReads === 1 ? 'a' : 'b').repeat(43) } }
     })
-    const post = vi.fn().mockRejectedValueOnce({response:{status:409,data:{code:'training_workspace.stop_intent_stale',message:'workspace version differs'}}})
-      .mockResolvedValueOnce({workspace:makeWorkspace()})
+    let stopPosts = 0
+    const post = vi.fn(async (url: string) => {
+      if (url.endsWith('/telemetry-stream/ticket')) return {}
+      stopPosts += 1
+      if (stopPosts === 1) throw { response: { status: 409, data: { code: 'training_workspace.stop_intent_stale', message: 'workspace version differs' } } }
+      return { workspace: makeWorkspace() }
+    })
     const { wrapper } = mountManager({ get, post })
     await flushPromises()
+    await switchToTableView(wrapper, post)
     await rowFor(wrapper, workspace.id).findAll('button').find(button => button.text().trim() === '终止会话')!.trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="confirm-stop"]').trigger('click')
@@ -577,6 +603,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
       : baseGet(url))
     const { wrapper, post } = mountManager({ get })
     await flushPromises()
+    await switchToTableView(wrapper, post)
     await rowFor(wrapper, workspace.id).findAll('button').find(button => button.text().trim() === '终止会话')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('无法确认当前工作区状态')
@@ -614,6 +641,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     })
     const { wrapper } = mountManager({ get })
     await flushPromises()
+    await switchToTableView(wrapper)
 
     const menu = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .find('[data-testid="menu-content"]').text()
@@ -626,6 +654,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     const notify = vi.fn()
     const { wrapper } = mountManager({ post, notify })
     await flushPromises()
+    await switchToTableView(wrapper, post)
 
     const policyItem = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '调整策略')
@@ -668,6 +697,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     }))
     const { wrapper } = mountManager({ post })
     await flushPromises()
+    await switchToTableView(wrapper, post)
     const item = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '调整策略')
     await item!.trigger('click')
@@ -693,6 +723,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     })
     const { wrapper, notify } = mountManager({ post })
     await flushPromises()
+    await switchToTableView(wrapper)
     const item = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '调整策略')
     await item!.trigger('click')
@@ -764,7 +795,8 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
 
   it('运行操作服务失败时保留页面内错误并可从当前会话版本重试', async () => {
     let attempts = 0
-    const post = vi.fn(async () => {
+    const post = vi.fn(async (url: string) => {
+      if (url.endsWith('/telemetry-stream/ticket')) return {}
       attempts += 1
       if (attempts === 1) throw { response: { data: { message: 'Runtime 服务暂不可用' } } }
       return { workspace: makeWorkspace({ state: 'starting', desired_state: 'running', version: 5 }) }
@@ -782,6 +814,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     })
     const { wrapper } = mountManager({ post, get })
     await flushPromises()
+    await switchToTableView(wrapper, post)
 
     const start = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '启动')
@@ -803,6 +836,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
   it('运行状态弹窗展示真实运行时事实', async () => {
     const { wrapper } = mountManager()
     await flushPromises()
+    await switchToTableView(wrapper)
 
     // stopped 会话才展示“恢复后保留”说明
     const runtimeItem = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
@@ -817,6 +851,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
   it('查看诊断调用真实 diagnostics API 并展示已采集事实', async () => {
     const { wrapper, get } = mountManager()
     await flushPromises()
+    await switchToTableView(wrapper)
 
     const diagnosticsButton = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button')
@@ -856,6 +891,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     })
     const { wrapper } = mountManager({ get })
     await flushPromises()
+    await switchToTableView(wrapper)
 
     const opsItem = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '记录')
@@ -890,6 +926,7 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     })
     const { wrapper } = mountManager({ get })
     await flushPromises()
+    await switchToTableView(wrapper)
 
     const opsItem = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
       .findAll('button').find(button => button.text().trim() === '记录')
@@ -899,5 +936,165 @@ describe('WorkspaceManager（系统级跨项目表格）', () => {
     expect(wrapper.text()).toContain('运行时暂时不可用，操作未完成。请检查运行池后重试。')
     expect(wrapper.text()).not.toContain('workspace_worker_retry_exhausted')
     expect(wrapper.text()).not.toContain('Workspace Runtime lease is inactive')
+  })
+
+  it('状态概览快筛栏可一键切换状态筛选并还原', async () => {
+    const { wrapper } = mountManager()
+    await flushPromises()
+    await switchToTableView(wrapper)
+
+    const runningPill = wrapper.findAll('.workspace-manager__stat-pill').find(node => node.text().includes('运行中'))
+    expect(runningPill).toBeDefined()
+    await runningPill!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('tr[data-row-id]').length).toBe(1)
+    expect(wrapper.findAll('tr[data-row-id]')[0].attributes('data-row-id')).toBe('0d9c8b7a-6f5e-4d3c-8b7a-6f5e4d3c2b1a')
+
+    // 再次点击同一状态胶囊，清除筛选
+    await runningPill!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('tr[data-row-id]').length).toBe(3)
+  })
+
+  it('将内部 UUID 格式的全局环境模板名映射为可读中文名称', async () => {
+    const baseCatalog = makeAdminCatalog()
+    const uuidTemplate = {
+      ...templateVersion,
+      id: '33333333-4444-4555-8666-777777777777',
+      name: 'environment-de298e64-6609-4536-9e3f-1234567890ab',
+      version: 2,
+    }
+    const catalog = {
+      ...baseCatalog,
+      templates: [templateVersion, uuidTemplate],
+      items: [
+        {
+          ...baseCatalog.items[0],
+          runtime_template_version_id: uuidTemplate.id,
+          environment_managed: true,
+        },
+      ],
+    }
+    const get = vi.fn(async () => catalog)
+    const { wrapper } = mountManager({ get })
+    await flushPromises()
+    await switchToTableView(wrapper)
+
+    const row = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4')
+    expect(row.text()).toContain('全局环境 v2')
+    expect(row.text()).not.toContain('environment-de298e64')
+  })
+
+  it('点击操作失败状态标签直接打开诊断弹窗', async () => {
+    const baseGet = defaultGet()
+    const get = vi.fn(async (url: string) => {
+      if (url.endsWith('/admin/workspaces')) {
+        return {
+          ...makeAdminCatalog(),
+          items: [{
+            ...makeWorkspace({ state: 'failed', desired_state: 'running' }),
+            project_id: projectA.id,
+            project_name: projectA.name,
+          }],
+        }
+      }
+      return baseGet(url)
+    })
+    const { wrapper } = mountManager({ get })
+    await flushPromises()
+    await switchToTableView(wrapper)
+
+    const chip = rowFor(wrapper, '76805f10-386a-46b1-b94e-eddf28a813b4').find('.workspace-manager__state-chip')
+    await chip.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('编辑会话访问诊断')
+  })
+
+  it('列表视图勾选行后展示批量操作栏并支持批量启动', async () => {
+    const post = vi.fn(async () => ({ workspace: makeWorkspace() }))
+    const { wrapper } = mountManager({ post })
+    await flushPromises()
+    await switchToTableView(wrapper, post)
+
+    const table = wrapper.findComponent(WorkspaceSessionTable)
+    table.vm.$emit('update:selectedIds', ['76805f10-386a-46b1-b94e-eddf28a813b4'])
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('已选 1 项')
+    const batchStartBtn = wrapper.findAll('button').find(button => button.text().includes('批量启动'))
+    expect(batchStartBtn).toBeDefined()
+    await batchStartBtn!.trigger('click')
+    await flushPromises()
+
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][0]).toContain('/76805f10-386a-46b1-b94e-eddf28a813b4/start')
+  })
+
+  it('默认进入卡片视图，不含多选框，通过 SSE 遥测接口展示资源使用率且 GPU 按需显示', async () => {
+    const baseGet = defaultGet()
+    const get = vi.fn(async (url: string) => {
+      if (url.endsWith('/admin/workspaces/telemetry')) {
+        return {
+          sampled_at: '2026-08-20T09:30:00Z',
+          items: [
+            {
+              workspace_id: '0d9c8b7a-6f5e-4d3c-8b7a-6f5e4d3c2b1a',
+              state: 'running',
+              cpu_percent: 42.5,
+              cpu_limit_millicores: 4000,
+              memory_used_bytes: 2 * 1024 ** 3,
+              memory_limit_bytes: 8 * 1024 ** 3,
+              memory_percent: 25,
+              storage_used_bytes: 4 * 1024 ** 3,
+              storage_quota_bytes: 20 * 1024 ** 3,
+              storage_percent: 20,
+              storage_status: 'within_limit',
+              network_ingress_bytes: 2048,
+              network_egress_bytes: 4096,
+              network_peak_connections: 3,
+              gpu_percent: 68,
+              gpu_memory_used_bytes: 6 * 1024 ** 3,
+              gpu_memory_total_bytes: 16 * 1024 ** 3,
+              gpu_count: 1,
+              sampled_at: '2026-08-20T09:30:00Z',
+            },
+          ],
+        }
+      }
+      return baseGet(url)
+    })
+    const post = vi.fn(async (url: string) => {
+      if (url.endsWith('/admin/workspaces/telemetry-stream/ticket')) {
+        return {
+          url: '/api/plugins/training-workspace/streams/sse?ticket=mock',
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+          stream_id: 'admin/workspaces/telemetry',
+        }
+      }
+      return { workspace: makeWorkspace() }
+    })
+    const { wrapper } = mountManager({ get, post })
+    await flushPromises()
+
+    // 默认直接展示卡片视图，且卡片视图无多选框、无批量操作栏
+    expect(wrapper.find('.workspace-cards__grid').exists()).toBe(true)
+    expect(wrapper.find('.workspace-card__checkbox').exists()).toBe(false)
+    expect(wrapper.find('.workspace-manager__batch-bar').exists()).toBe(false)
+    expect(get).toHaveBeenCalledWith(expect.stringContaining('/admin/workspaces/telemetry'), expect.anything())
+    expect(post).toHaveBeenCalledWith(expect.stringContaining('/admin/workspaces/telemetry-stream/ticket'), {}, expect.anything())
+    const cards = wrapper.findAll('.workspace-card')
+    expect(cards.length).toBe(3)
+    // 有 GPU 指标的卡片显示 GPU，其余卡片不显示 GPU
+    expect(cards[1].text()).toContain('42.5%')
+    expect(cards[1].text()).toContain('GPU')
+    expect(cards[1].text()).toContain('68%')
+    expect(cards[0].text()).not.toContain('GPU')
+
+    // 切换到列表视图后不展示卡片网格
+    await switchToTableView(wrapper)
+    expect(wrapper.find('.workspace-cards__grid').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

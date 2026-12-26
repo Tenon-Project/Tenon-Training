@@ -852,6 +852,7 @@ import {
   exchangeWorkspaceSession,
   type WorkspaceIdeTicket,
 } from "./composables/workspaceSession.ts";
+import { renderEditorOpeningPage } from "./composables/editorOpeningPage.ts";
 import {
   ENV_ARCHITECTURES,
   GiB,
@@ -1855,8 +1856,11 @@ async function openPreview(p: EnvironmentPreview) {
   // send the short-lived ticket only in its top-level POST body. Popup-blocked
   // browsers fall back to same-tab navigation and server-authoritative expiry.
   const popup = window.open("about:blank", "_blank");
-  if (popup) popup.opener = null;
   try {
+    if (popup) {
+      popup.opener = null;
+      renderEditorOpeningPage(popup, t("training_workspace.editor.states.loading", "正在检查你的编辑环境…"), t("training_workspace.editor.progress.status", "正在恢复或初始化编辑环境…"), document.documentElement.lang);
+    }
     const ticket = await apiCall<WorkspaceIdeTicket>(
       (client) =>
         client.post(workspaceEndpoints.environmentPreviewTicket(p.id), {}),

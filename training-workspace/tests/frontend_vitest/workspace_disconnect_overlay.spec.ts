@@ -27,11 +27,13 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 
 describe('workspace disconnect overlay', () => {
   beforeEach(() => {
+    ;(window as unknown as { __tenonWorkspaceDisconnectOverlayCleanup?: () => void }).__tenonWorkspaceDisconnectOverlayCleanup?.()
     document.body.innerHTML = ''
     window.localStorage.clear()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     vi.spyOn(window.location, 'replace').mockImplementation(() => {})
+    vi.spyOn(window, 'close').mockImplementation(() => {})
   })
 
   it('replaces a reconnect dialog only after Gateway confirms the workspace ended', async () => {
@@ -63,6 +65,7 @@ describe('workspace disconnect overlay', () => {
     expect(document.head.textContent).toContain('background: #ffffff')
     expect(document.head.textContent).toContain('color: #111827')
     expect(document.head.textContent).toContain('display: none !important')
+    await vi.waitFor(() => expect(window.close).toHaveBeenCalledTimes(1))
     await vi.waitFor(() => expect(window.location.replace).toHaveBeenCalledWith(
       'http://localhost:3000/panel/plugins/training/project-1/workspaces/workspace-1/code-server/_tenon/ended?theme=light',
     ))
@@ -107,6 +110,8 @@ describe('workspace disconnect overlay', () => {
     expect(document.getElementById('tenon-workspace-disconnected')).toBeNull()
     expect(dialog.hidden).toBe(false)
     expect(dialog.inert).toBe(false)
+    expect(window.close).not.toHaveBeenCalled()
+    expect(window.location.replace).not.toHaveBeenCalled()
   })
 
   it('rechecks the same dialog when recovery later becomes an intentional stop', async () => {
@@ -169,7 +174,7 @@ describe('workspace disconnect overlay', () => {
       dialog.textContent = 'Disconnected. Attempting to reconnect... Reload Window'
       document.body.append(dialog)
       await new Promise<void>(resolve => queueMicrotask(resolve))
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
 
       // One immediate read plus five finite backoff reads; a persistent 200
       // must never keep a stopped IDE polling forever.
@@ -202,7 +207,7 @@ describe('workspace disconnect overlay', () => {
       dialog.textContent = 'Disconnected. Attempting to reconnect... Reload Window'
       document.body.append(dialog)
       await new Promise<void>(resolve => queueMicrotask(resolve))
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
       expect(fetch).toHaveBeenCalledTimes(6)
 
       // A recovered dialog can retain the same DOM element.  A later visible
@@ -211,7 +216,7 @@ describe('workspace disconnect overlay', () => {
       await new Promise<void>(resolve => queueMicrotask(resolve))
       dialog.hidden = false
       await new Promise<void>(resolve => queueMicrotask(resolve))
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
 
       expect(fetch).toHaveBeenCalledTimes(7)
       expect(dialog.hidden).toBe(true)
@@ -237,7 +242,7 @@ describe('workspace disconnect overlay', () => {
       expect(fetch).toHaveBeenCalledTimes(1)
 
       window.eval(overlaySource)
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
 
       // The second script continues the first episode's remaining budget;
       // its cleanup canceled the old timer and listener before it could add
@@ -284,7 +289,7 @@ describe('workspace disconnect overlay', () => {
       // The current generation owns the remaining episode and creates the
       // single legitimate handoff when it receives its own 410.
       await vi.advanceTimersByTimeAsync(1000)
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
       expect(fetch).toHaveBeenCalledTimes(2)
       expect(document.querySelectorAll('#tenon-workspace-disconnected')).toHaveLength(1)
       expect(window.location.replace).toHaveBeenCalledTimes(1)
@@ -316,13 +321,13 @@ describe('workspace disconnect overlay', () => {
       dialog.textContent = 'Disconnected. Attempting to reconnect... Reload Window'
       document.body.append(dialog)
       await new Promise<void>(resolve => queueMicrotask(resolve))
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
       expect(fetch).toHaveBeenCalledTimes(6)
 
       dialog.remove()
       document.body.append(dialog)
       await new Promise<void>(resolve => queueMicrotask(resolve))
-      await vi.runAllTimersAsync()
+      await vi.advanceTimersByTimeAsync(16000)
 
       // The reinserted node starts a new episode: one recoverable response
       // consumes its first retry slot, then the next read owns the terminal
@@ -356,4 +361,32 @@ describe('workspace disconnect overlay', () => {
     button?.click()
     expect(assign).toHaveBeenCalledWith('https://panel.example.test/plugins/training-workspace/projects/project-1/workspaces')
   })
+})
+
+
+it('closes a script-opened editor on confirmed terminal lifecycle even without a reconnect dialog', async () => {
+  const prior = (window as unknown as { __tenonWorkspaceDisconnectOverlayCleanup?: () => void }).__tenonWorkspaceDisconnectOverlayCleanup
+  prior?.()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  document.body.innerHTML = ''
+  vi.useFakeTimers()
+  const close = vi.spyOn(window, 'close').mockImplementation(() => {})
+  vi.spyOn(window.location, 'replace').mockImplementation(() => {})
+  const fetch = vi.fn().mockResolvedValueOnce(lifecycleResponse(200, { state: 'active' }))
+    .mockResolvedValueOnce(lifecycleResponse(410, { state: 'ended', panel_url: 'https://panel.example.test/projects/project-1' }))
+  vi.stubGlobal('fetch', fetch)
+  try {
+    window.eval(overlaySource)
+    await vi.advanceTimersByTimeAsync(15001)
+    expect(close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(15010)
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(document.getElementById('tenon-workspace-disconnected')).not.toBeNull()
+  } finally {
+    ;(window as unknown as { __tenonWorkspaceDisconnectOverlayCleanup?: () => void }).__tenonWorkspaceDisconnectOverlayCleanup?.()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
 })

@@ -6,7 +6,7 @@ Architecture
 沙箱禁止 ``threading``，所以无法用后台守护线程；改用 worker tick 模式：
 
 - 每个 launched ExecHandle 注册到已声明的活动执行命名空间
-- 周期 worker handler ``training_runner_docker.monitor_tick``（5s）从集合
+- 周期 worker handler ``training_runner_docker.monitor_tick``（1s）从集合
   里读出所有 handle_id，对每个调用 ``poll_once_for_handle``
 - 单次 poll 同步 inspect + logs + flush + 事件；命中终态时从集合移除
 - cleanup 时也从集合移除（重复 remove 是 idempotent）
@@ -35,8 +35,8 @@ STATE_KILLED = "killed"
 
 TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_KILLED})
 
-DEFAULT_POLL_INTERVAL_SECONDS = 5
-DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 30
+DEFAULT_POLL_INTERVAL_SECONDS = 1
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 1
 
 # 终态事件里携带的日志尾部长度。Core 的故障归因（FAULT_PATTERNS）只读事件
 # 载荷，不带尾部时所有基于 stderr 关键词的规则都无法命中，用户只能看到
@@ -283,6 +283,7 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         # Capture fully drained to encrypted Node journal; ACK wait is bounded.
         outcome["logs_incomplete"] = True
     if new_state not in TERMINAL_STATES and logs.get("logs_incomplete") is True:
+        outcome["logs_incomplete"] = True
         # The authenticated capture has closed with an integrity/rotation
         # failure. The exact managed container must not continue producing
         # output indefinitely. Existing scoped runner signal path is used.
@@ -294,9 +295,9 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
         return outcome
     if new_state in TERMINAL_STATES and logs.get("logs_incomplete") is True:
         outcome["logs_incomplete"] = True
-        if new_state == STATE_COMPLETED:
-            new_state = STATE_FAILED
-            outcome["state"] = new_state
+    if new_state == STATE_COMPLETED and outcome.get("logs_incomplete") is True:
+        new_state = STATE_FAILED
+        outcome["state"] = new_state
 
     if new_state != ctx.last_state or new_state in TERMINAL_STATES:
         outcome["transitions"].append((ctx.last_state, new_state))
@@ -315,8 +316,8 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
     now = deps.clock()
     if (new_state == STATE_RUNNING
             and now - ctx.last_heartbeat_ts >= heartbeat_interval_seconds):
-        # 每次只取一次 stats 快照（与心跳同频，约 30s），失败不影响心跳本身。
-        ctx.last_resource = _sample_container_resource(ctx, deps) if deps.docker_stats else None
+        # 每次只取一次 stats 快照（与心跳同频，约 1s），失败不影响心跳本身。
+        ctx.last_resource = _sample_container_resource(ctx, deps, inspect) if deps.docker_stats else None
         _emit_heartbeat(ctx, deps)
         ctx.last_heartbeat_ts = now
         outcome["heartbeat_emitted"] = True
@@ -426,6 +427,8 @@ def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
+        "runner_kind": "docker",
+        "started_at": ctx.started_at_ms // 1000 if ctx.started_at_ms else 0,
         "ts": int(time.time() * 1000),
     }
     if ctx.last_resource:
@@ -436,7 +439,7 @@ def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
         Log.debug(f"[training-runner-docker] heartbeat publish failed: {exc}")
 
 
-def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps) -> dict | None:
+def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps, inspect: dict | None = None) -> dict | None:
     """获取一次容器资源快照并归一为上报字段。
 
     ``docker stats`` 单次快照自带 ``precpu_stats``，可直接用同一响应的前后
@@ -454,6 +457,8 @@ def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps) -> dict |
         return None
 
     cpu_usage_pct = _cpu_usage_percent(stats)
+    host_config = (inspect or {}).get("HostConfig")
+    configured_limit = _finite_number(host_config.get("Memory")) if isinstance(host_config, dict) else None
     memory = stats.get("memory_stats")
     memory_used_bytes = None
     memory_limit_bytes = None
@@ -466,16 +471,28 @@ def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps) -> dict |
                 memory.get("stats"), dict,
             ) else None
             memory_used_bytes = max(0.0, usage - (cache or 0.0))
-        if limit is not None and limit > 0:
-            memory_limit_bytes = limit
-    if cpu_usage_pct is None and memory_used_bytes is None:
-        return None
-    return {
-        "cpu_usage_pct": cpu_usage_pct,
-        "memory_used_bytes": memory_used_bytes,
-        "memory_limit_bytes": memory_limit_bytes,
-        "source": "docker",
-    }
+        # Docker reports host memory as stats.limit for an unlimited container.
+        if configured_limit is not None and configured_limit > 0 and limit is not None and limit > 0:
+            memory_limit_bytes = min(configured_limit, limit)
+    resource = {"cpu_usage_pct": cpu_usage_pct, "memory_used_bytes": memory_used_bytes,
+                "memory_limit_bytes": memory_limit_bytes, "source": "docker"}
+    blkio = stats.get("blkio_stats")
+    io_rows = blkio.get("io_service_bytes_recursive") if isinstance(blkio, dict) else None
+    if isinstance(io_rows, list):
+        for operation, field in (("read", "disk_read_bytes"), ("write", "disk_write_bytes")):
+            values = [_finite_number(row.get("value")) for row in io_rows
+                      if isinstance(row, dict) and str(row.get("op", "")).lower() == operation]
+            if values and all(value is not None and value >= 0 for value in values):
+                resource[field] = sum(values)
+    # Docker network counters belong to the namespace, which is shared in host/container modes.
+    mode = str(host_config.get("NetworkMode") or "") if isinstance(host_config, dict) else ""
+    networks = stats.get("networks")
+    if mode and mode not in {"host", "none"} and not mode.startswith("container:") and isinstance(networks, dict) and networks:
+        for counter, field in (("rx_bytes", "network_rx_bytes"), ("tx_bytes", "network_tx_bytes")):
+            values = [_finite_number(net.get(counter)) if isinstance(net, dict) else None for net in networks.values()]
+            if values and all(value is not None and value >= 0 for value in values):
+                resource[field] = sum(values)
+    return resource if any(value is not None for key, value in resource.items() if key not in {"source", "memory_limit_bytes"}) else None
 
 
 def _cpu_usage_percent(stats: dict) -> float | None:

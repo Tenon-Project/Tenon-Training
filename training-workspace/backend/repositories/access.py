@@ -196,6 +196,32 @@ class WorkspaceAccessRepository:
             result.append(record)
         return tuple(result)
 
+    def reservation_limits_by_workspace(
+        self, workspace_ids: tuple[str, ...]
+    ) -> dict[str, tuple[int | None, int | None]]:
+        if not workspace_ids:
+            return {}
+        reservations = _records(
+            self.__data.repository("WorkspaceReservation").list(DataQuery(
+                filters=(DataFilter("workspace_id", "in", workspace_ids),),
+                ordering=(DataSort("id"),),
+                page=1,
+                page_size=500,
+            )),
+            maximum=500,
+        )
+        limits: dict[str, tuple[int | None, int | None]] = {}
+        for item in reservations:
+            wid = str(item.fields.get("workspace_id") or "")
+            if not wid:
+                continue
+            raw_cpu = item.fields.get("cpu_millicores")
+            raw_mem = item.fields.get("memory_bytes")
+            cpu = raw_cpu if type(raw_cpu) is int and raw_cpu > 0 else None
+            mem = raw_mem if type(raw_mem) is int and raw_mem > 0 else None
+            limits[wid] = (cpu, mem)
+        return limits
+
     def get_workspace(
         self,
         *,
@@ -349,6 +375,40 @@ class WorkspaceAccessRepository:
         )), maximum=500)
         return tuple(_record(row) for row in rows)
 
+    def current_image_preparation(self, *, workspace_id: str, project_id: str, owner_user_id: int,
+                                  expected_version: int) -> dict[str, object] | None:
+        """Expose the current owner's live pre-lease progress, never stale operations."""
+        with self.__data.transaction() as transaction:
+            workspaces = transaction.repository('Workspace')
+            workspace = workspaces.get(key=RecordKey(workspace_id))
+            if (workspace is None or workspace.version != expected_version
+                    or workspace.fields.get('project_id') != project_id or workspace.fields.get('owner_user_id') != owner_user_id
+                    or workspace.fields.get('state') != 'starting' or workspace.fields.get('desired_state') != 'running'
+                    or workspace.fields.get('deleted_at') is not None):
+                return None
+            operations = transaction.repository('WorkspaceOperation')
+            page = operations.list(DataQuery(filters=(DataFilter('workspace_id', 'eq', workspace_id),
+                DataFilter('kind', 'in', ('create', 'start', 'stop', 'delete'))),
+                ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')), page_size=1))
+            if type(page) is not PageDTO or len(page.records) != min(page.total, 1):
+                raise ValueError('workspace image preparation query invalid')
+            if not page.records:
+                return None
+            fields = page.records[0].fields
+            if fields.get('kind') != 'start' or fields.get('state') != 'running':
+                return None
+            result = fields.get('result_json')
+            started = result.get('image_preparation_started_at') if isinstance(result, Mapping) else None
+            if type(started) is not str:
+                return None
+            parsed = parse_datetime_value(started)
+            if parsed is None or parsed.tzinfo is None:
+                raise ValueError('workspace image preparation timestamp invalid')
+            current = workspaces.get(key=RecordKey(workspace_id))
+            if current is None or current.version != expected_version:
+                return None
+            return {'started_at': parsed.isoformat(), 'deadline_at': (parsed + timedelta(seconds=720)).isoformat()}
+
     def current_start_failure(self, *, workspace_id: str, project_id: str, owner_user_id: int,
                               expected_version: int) -> dict[str, object] | None:
         from ..exceptions import RUNTIME_START_FAILURE_CODES, runtime_start_failure
@@ -387,6 +447,45 @@ class WorkspaceAccessRepository:
             # Do not return a stale failure after a concurrent accepted start.
             current = workspaces.get(key=RecordKey(workspace_id))
             return failure if current is not None and current.version == workspace.version else None
+
+    def current_recovery_restart_required(self, *, workspace_id: str, project_id: str,
+                                          owner_user_id: int, expected_version: int) -> bool:
+        """Only the latest confirmed system recovery stop permits one automatic reopen."""
+        with self.__data.transaction() as transaction:
+            workspaces = transaction.repository("Workspace")
+            row = workspaces.get(key=RecordKey(workspace_id))
+            if (row is None or row.version != expected_version
+                    or row.fields.get("project_id") != project_id
+                    or row.fields.get("owner_user_id") != owner_user_id
+                    or row.fields.get("state") != "stopped"
+                    or row.fields.get("desired_state") != "stopped"
+                    or row.fields.get("deleted_at") is not None
+                    or row.fields.get("storage_recovery_mode") is True):
+                return False
+            operations = transaction.repository("WorkspaceOperation")
+            lifecycle = (DataFilter("workspace_id", "eq", workspace_id),
+                         DataFilter("kind", "in", ("create", "start", "stop", "delete")))
+            page = operations.list(DataQuery(filters=lifecycle, ordering=(DataSort("created_at", "desc"),
+                                   DataSort("id", "desc")), page_size=1))
+            if type(page) is not PageDTO or len(page.records) != min(page.total, 1):
+                raise ValueError("workspace recovery lifecycle query is invalid")
+            if not page.records:
+                return False
+            fields = page.records[0].fields
+            request = fields.get("request_json")
+            if (fields.get("kind") != "stop" or fields.get("state") != "succeeded"
+                    or fields.get("actor_user_id") != 0
+                    or not isinstance(request, Mapping) or request.get("reason") != "storage_recovery_ready"):
+                return False
+            lineage = fields.get("expected_workspace_version")
+            if type(lineage) is not int or lineage < 1:
+                return False
+            newer = operations.list(DataQuery(filters=(*lifecycle, DataFilter("expected_workspace_version", "gt", lineage)),
+                                               page_size=1, select=("kind",)))
+            if type(newer) is not PageDTO or len(newer.records) != min(newer.total, 1) or newer.records:
+                return False
+            current = workspaces.get(key=RecordKey(workspace_id))
+            return current is not None and current.version == row.version
 
     def create_operation_state(self, workspace_id: str) -> str | None:
         """Return the terminal creation fact without leaking operation details."""
@@ -916,6 +1015,10 @@ class WorkspaceAccessRepository:
                 "idle_deadline": now + timedelta(seconds=idle_timeout),
             }
             if state == "idle":
+                # Real activity begins a new idle episode. Do not resend an
+                # imminent maximum-runtime notice every time the user types.
+                if maximum_raw is None or maximum > now + timedelta(seconds=120):
+                    changes["stop_notice_sent_at"] = None
                 try:
                     changes["state"] = transition_workspace("idle", "running")
                 except InvalidStateTransition as exc:

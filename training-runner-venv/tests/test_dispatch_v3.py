@@ -1656,3 +1656,36 @@ def test_e146_venv_prepare_value_error_maps_to_launch_argument_error(
             dispatch_runner_v3(payload)
     assert plugin.dispatch_calls == []
     assert in_memory_cache.store == {}
+
+
+def test_v3_venv_dispatch_registers_started_at_and_keeps_monitor_preparing(
+    in_memory_cache,
+) -> None:
+    """V3 dispatch 启动用户训练代码后登记 started_at_ts，且不抢在 Core commit 前发 running。"""
+    from backend.hooks import dispatch_runner_v3
+    from backend.services import state_cache
+    from src.plugin_sdk.runtime import bind_plugin
+
+    register_calls: list[dict[str, object]] = []
+
+    class _RecordingPlugin(_DefaultExecutorPlugin):
+        def call_plugin_api(self, _plugin_id, callable_name, *_args, **_kwargs):
+            if callable_name == "training.runner.execution.register":
+                register_calls.append(dict(_kwargs))
+            return super().call_plugin_api(_plugin_id, callable_name, *_args, **_kwargs)
+
+    plugin = _RecordingPlugin()
+    with bind_plugin(plugin):
+        receipt = dispatch_runner_v3(_default_executor_payload())
+
+    exec_state = state_cache.load_exec_state(receipt["exec_handle_id"])
+    assert exec_state is not None
+    assert exec_state["last_known_state"] == "preparing"
+    assert not any(
+        name == "runner.exec.state_changed" and data.get("state") == "running"
+        for name, data in plugin.published
+    )
+    assert len(register_calls) == 1
+    assert isinstance(register_calls[0].get("started_at_ts"), int)
+    assert register_calls[0]["started_at_ts"] >= 1
+

@@ -232,6 +232,8 @@ def test_heartbeat_omits_resource_when_probe_lacks_fields() -> None:
     heartbeat = next(data for name, data in events if name == "runner.exec.heartbeat")
     assert "resource" not in heartbeat
     assert set(heartbeat) == {"handle_id", "job_id", "ts"}
+    assert heartbeat["handle_id"] == "handle-1" and heartbeat["job_id"] == "job-1"
+    assert type(heartbeat["ts"]) is int and heartbeat["ts"] > 0
 
 
 def test_terminal_state_clears_resource() -> None:
@@ -332,3 +334,45 @@ def test_probe_state_lost_process_reports_infrastructure_failure() -> None:
     assert "丢失" in terminal_event["failure_reason"]
     assert terminal_event["exit_code"] is None
     assert saved[0][0] == STATE_FAILED
+
+
+def test_cgroup_resource_heartbeat_keeps_io_and_missing_network_distinct():
+    from backend.services.monitor import _extract_probe_resource
+    sample = {"resource_scope": "cgroup", "cpu_usage_pct": 250.0, "memory_used_bytes": 4096,
+              "disk_read_bytes": 0, "disk_write_bytes": 16384, "network_rx_bytes": None, "network_tx_bytes": 2048}
+    result = _extract_probe_resource(sample)
+    assert result["source"] == "venv_cgroup"
+    assert result["disk_read_bytes"] == 0 and result["disk_write_bytes"] == 16384
+    assert result["network_rx_bytes"] is None and result["network_tx_bytes"] == 2048
+
+def test_actual_grpc_envelope_resources_in_heartbeat_and_stale_probe_rejected():
+    from backend.services.monitor import validate_resource_probe_envelope
+    events = []
+    envelope = {"ok": True, "plugin_id": "training-runner-venv",
+                "action": "plugin:training-runner-venv:probe", "request_id": "fresh",
+                "cpu_usage_pct": 99999, "network_rx_bytes": 99999,
+                "result": {"ok": True, "status": "running", "pid": 123, "resource_scope": "cgroup",
+                           "cpu_usage_pct": 82, "memory_used_bytes": 69529600, "disk_write_bytes": 16777216,
+                           "network_rx_bytes": 3151776, "network_tx_bytes": None}}
+    def validate(value, strict=True):
+        return validate_resource_probe_envelope(value, plugin_id="training-runner-venv",
+            action="plugin:training-runner-venv:probe", request_id="fresh", pid=123, require_proof=strict)
+    ctx = MonitorContext(job_id="job-1",handle_id="handle-1",node_uuid="node-1",
+                         process_id="pid:123",started_at_ms=1000000,last_state=STATE_RUNNING)
+    deps = _deps(events)
+    deps.venv_probe = lambda *_: validate(envelope)
+    outcome = poll_once(ctx, deps, heartbeat_interval_seconds=0)
+    assert outcome["heartbeat_emitted"]
+    heartbeat = next(data for name,data in events if name=="runner.exec.heartbeat")
+    assert heartbeat["resource"]["source"] == "venv_cgroup"
+    assert heartbeat["resource"]["cpu_usage_pct"] == 82
+    assert heartbeat["resource"]["disk_write_bytes"] == 16777216
+    assert heartbeat["resource"]["network_rx_bytes"] == 3151776
+    assert heartbeat["resource"]["network_tx_bytes"] is None
+    for stale in ({**envelope,"request_id":"old"},{**envelope,"plugin_id":"training-runner-docker"},
+                  {**envelope,"result":{**envelope["result"],"pid":124}}):
+        with pytest.raises(RuntimeError,match="probe proof invalid"):
+            validate(stale)
+        sanitized = validate(stale, strict=False)
+        assert _extract_probe_resource(sanitized) is None
+    assert _extract_probe_resource(validate({"status":"running","cpu_usage_pct":900},strict=False)) is None

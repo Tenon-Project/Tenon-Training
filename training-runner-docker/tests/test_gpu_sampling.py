@@ -66,8 +66,8 @@ def test_enable_when_not_yet_sampling(docker_sampling):
     _, node_uuid, kwargs = rec.enables[0]
     assert node_uuid == NODE
     assert kwargs == {
-        "sample_interval_seconds": 5,
-        "batch_seconds": 30,
+        "sample_interval_seconds": 1,
+        "batch_seconds": 1,
         "max_samples_per_batch": 60,
     }
 

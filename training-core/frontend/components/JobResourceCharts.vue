@@ -36,6 +36,14 @@
         @update:model-value="onIntervalChange"
       />
       <v-spacer />
+      <span
+        v-if="activeRef && streamStatus === 'open'"
+        class="job-resource-charts__live-badge"
+        data-test="resource-sse-live"
+      >
+        <span class="job-resource-charts__live-dot" aria-hidden="true" />
+        {{ t('training_core.jobDetail.resourceCharts.live', '实时') }}
+      </span>
       <v-btn
         class="job-resource-charts__refresh"
         color="default"
@@ -91,7 +99,7 @@
 
     <template v-else>
       <v-card
-        v-if="taskPoints.length"
+        v-if="taskPoints.length || acceleratorPoints.length"
         variant="outlined"
         class="job-resource-charts__card"
       >
@@ -100,16 +108,63 @@
             <v-icon icon="mdi-application-brackets-outline" size="18" class="job-resource-charts__title-icon" />
             <span>{{ t('training_core.jobDetail.resourceCharts.task.title', '任务资源占用') }}</span>
           </span>
-          <v-chip size="x-small" variant="tonal" color="grey">{{ precisionLabel(precision.task) }}</v-chip>
         </v-card-title>
         <v-divider />
         <v-card-text class="job-resource-charts__body">
-          <ResourceLineChart
-            :series="taskCharts"
-            :y-suffix="'%'"
-            :empty-text="t('training_core.jobDetail.resourceCharts.task.empty', '任务运行后出现容器/进程级采样')"
-          />
-          <ResourceLineChart v-if="taskMemoryChart[0]?.points.length" :series="taskMemoryChart" />
+          <div class="job-resource-charts__grid" data-test="task-resource-grid">
+            <ResourceLineChart
+              v-if="taskCharts.some(chart => chart.points.length) || !showCpuCores"
+              :title="cpuCapacity !== null
+                ? t('training_core.jobDetail.resourceCharts.task.cpuAndMemory', 'CPU 与内存使用率')
+                : t('training_core.jobDetail.resourceCharts.task.memory', '内存使用率')"
+              :start-ts="series.start_ts" :end-ts="series.end_ts"
+              :series="taskCharts"
+              :y-max="taskCharts.every(chart => chart.points.every(point => point.value <= 100)) ? 100 : null"
+              :y-suffix="'%'"
+              :empty-text="t('training_core.jobDetail.resourceCharts.task.empty', '任务运行后出现容器/进程级采样')"
+            />
+            <ResourceLineChart
+              v-if="showCpuCores"
+              :title="t('training_core.jobDetail.resourceCharts.task.cpuCores', 'CPU 等效核心用量')"
+              :start-ts="series.start_ts"
+              :end-ts="series.end_ts"
+              :series="taskCpuCoreChart"
+            >
+              <template #footer>
+                <p class="text-caption text-medium-emphasis mb-0">
+                  {{ cpuOverCapacity
+                    ? t('training_core.jobDetail.resourceCharts.task.cpuOverCapacity', '短时采样超过分配额度，百分比按 100% 显示；等效核数保留实际测量。')
+                    : t('training_core.jobDetail.resourceCharts.task.cpuCapacityUnknown', '未记录可信 CPU 分配额度，仅显示实际等效核数。') }}
+                </p>
+              </template>
+            </ResourceLineChart>
+            <ResourceLineChart
+              v-if="taskMemoryChart[0]?.points.length"
+              :title="t('training_core.jobDetail.resourceCharts.task.memoryAbsolute', '任务内存占用')"
+              :start-ts="series.start_ts"
+              :end-ts="series.end_ts"
+              :series="taskMemoryChart"
+            />
+            <ResourceLineChart
+              :title="t('training_core.jobDetail.resourceCharts.task.disk', '磁盘累计读写量')"
+              :start-ts="series.start_ts"
+              :end-ts="series.end_ts"
+              :series="diskCharts"
+              y-suffix=" MiB"
+              :empty-text="t('training_core.jobDetail.resourceCharts.task.unavailable', '暂无可归属的采样数据')"
+            />
+            <ResourceLineChart
+              :title="t('training_core.jobDetail.resourceCharts.task.network', '网络累计收发量')"
+              :start-ts="series.start_ts"
+              :end-ts="series.end_ts"
+              :series="networkCharts"
+              y-suffix=" MiB"
+              :empty-text="t('training_core.jobDetail.resourceCharts.task.unavailable', '暂无可归属的采样数据')"
+            />
+          </div>
+          <p v-if="missingMetricLabels.length" class="text-caption text-medium-emphasis mt-3 mb-0">
+            {{ t('training_core.jobDetail.resourceCharts.task.missing', '暂无可信采样：{metrics}', { metrics: missingMetricLabels.join('、') }) }}
+          </p>
         </v-card-text>
       </v-card>
 
@@ -123,7 +178,6 @@
             <v-icon icon="mdi-expansion-card" size="18" class="job-resource-charts__title-icon" />
             <span>{{ t('training_core.jobDetail.resourceCharts.accelerator.title', '加速器占用') }}</span>
           </span>
-          <v-chip size="x-small" variant="tonal" color="grey">{{ precisionLabel(precision.accelerator) }}</v-chip>
         </v-card-title>
         <v-divider />
         <v-card-text class="job-resource-charts__body">
@@ -133,13 +187,24 @@
             class="job-resource-charts__accelerator"
           >
             <div class="job-resource-charts__accelerator-label">{{ group.label }}</div>
-            <ResourceLineChart
-              :series="group.charts"
-              :y-max="100"
-              :y-suffix="'%'"
-              :empty-text="t('training_core.jobDetail.resourceCharts.accelerator.empty', '暂无加速器采样')"
-            />
-            <ResourceLineChart v-if="group.memoryChart[0]?.points.length" :series="group.memoryChart" />
+            <div class="job-resource-charts__grid" data-test="accelerator-resource-grid">
+              <ResourceLineChart
+                :title="t('training_core.jobDetail.resourceCharts.accelerator.utilAndMemory', '利用率与显存使用率')"
+                :start-ts="series.start_ts"
+                :end-ts="series.end_ts"
+                :series="group.charts"
+                :y-max="100"
+                :y-suffix="'%'"
+                :empty-text="t('training_core.jobDetail.resourceCharts.accelerator.empty', '暂无加速器采样')"
+              />
+              <ResourceLineChart
+                v-if="group.memoryChart[0]?.points.length"
+                :title="t('training_core.jobDetail.resourceCharts.accelerator.memoryAbsolute', '显存占用')"
+                :start-ts="series.start_ts"
+                :end-ts="series.end_ts"
+                :series="group.memoryChart"
+              />
+            </div>
           </div>
         </v-card-text>
       </v-card>
@@ -155,7 +220,7 @@ import {
   useJobResourceSeries,
   type JobAcceleratorPoint,
   type JobResourcePoint,
-  type JobResourcePrecision,
+  type ResourceIntervalKey,
   type ResourceRangeKey,
 } from '../composables/useJobResourceSeries.ts'
 import ResourceLineChart, { type ResourceChartSeries } from './ResourceLineChart.vue'
@@ -184,7 +249,7 @@ const PRE_START_STATES = ['queued', 'allocating', 'dispatching', 'pending_approv
 const jobIdRef = toRef(props, 'jobId')
 const activeRef = computed(() => props.active || ACTIVE_STATES.includes(props.jobState))
 
-const { series, loading, loadError, range, interval, isDegraded, reload } =
+const { series, loading, loadError, range, interval, isDegraded, streamStatus, start, reload } =
   useJobResourceSeries(jobIdRef, activeRef)
 
 const rangeOptions = computed<Array<{ value: ResourceRangeKey; label: string }>>(() => [
@@ -194,12 +259,13 @@ const rangeOptions = computed<Array<{ value: ResourceRangeKey; label: string }>>
   { value: 'all', label: t('training_core.jobDetail.resourceCharts.ranges.all', '全部') },
 ])
 
-const intervalOptions = computed<Array<{ value: '1m' | '5m'; label: string }>>(() => [
+const intervalOptions = computed<Array<{ value: ResourceIntervalKey; label: string }>>(() => [
+  { value: '1s', label: t('training_core.jobDetail.resourceCharts.intervals.1s', '1 秒') },
+  { value: '5s', label: t('training_core.jobDetail.resourceCharts.intervals.5s', '5 秒') },
+  { value: '15s', label: t('training_core.jobDetail.resourceCharts.intervals.15s', '15 秒') },
   { value: '1m', label: t('training_core.jobDetail.resourceCharts.intervals.1m', '1 分钟') },
   { value: '5m', label: t('training_core.jobDetail.resourceCharts.intervals.5m', '5 分钟') },
 ])
-
-const precision = computed<JobResourcePrecision>(() => series.value.precision)
 
 const waitingForStart = computed(() => PRE_START_STATES.includes(props.jobState))
 const taskPoints = computed(() => waitingForStart.value ? [] : series.value.task_series)
@@ -239,13 +305,32 @@ const degradedMessage = computed(() => {
   )
 })
 
+const cpuCapacity = computed(() => {
+  const capacity = series.value.task_cpu_capacity_cores
+  return series.value.task_cpu_capacity_source === 'dispatch_allocation' &&
+    typeof capacity === 'number' && Number.isFinite(capacity) && capacity > 0 ? capacity : null
+})
+const cpuOverCapacity = computed(() => cpuCapacity.value !== null && taskPoints.value.some(point => point.cpu_over_capacity === true))
+const taskCpuCoreChart = computed<ResourceChartSeries[]>(() => [{
+  label: t('training_core.jobDetail.resourceCharts.task.cpuCores', 'CPU 等效核心用量'),
+  unit: t('training_core.jobDetail.resourceCharts.task.cpuCoreUnit', ' 核'),
+  points: taskPoints.value.flatMap(point => {
+    const measured = readNumericField(point, 'cpu_used_cores')
+    const legacy = readNumericField(point, 'cpu_usage')
+    const value = measured ?? (legacy !== null && legacy >= 0 ? legacy / 100 : null)
+    return value !== null && value >= 0 ? [{ ts: point.ts, value }] : []
+  }),
+}])
+const showCpuCores = computed(() => !!taskCpuCoreChart.value[0]?.points.length &&
+  (cpuCapacity.value === null || cpuOverCapacity.value))
+
 const taskCharts = computed<ResourceChartSeries[]>(() => buildPercentCharts(
   taskPoints.value,
   [
-    {
-      key: 'cpu_usage',
-      label: t('training_core.jobDetail.resourceCharts.task.cpu', 'CPU 使用率'),
-    },
+    ...(cpuCapacity.value === null ? [] : [{
+      key: 'cpu_usage_percent',
+      label: t('training_core.jobDetail.resourceCharts.task.cpuAllocated', 'CPU 使用率（{cores} vCPU）', { cores: cpuCapacity.value }),
+    }]),
     {
       key: 'memory_usage',
       label: t('training_core.jobDetail.resourceCharts.task.memory', '内存使用率'),
@@ -259,6 +344,27 @@ function memoryChart(points: Array<JobResourcePoint | JobAcceleratorPoint>, labe
     .filter((point): point is { ts: number; value: number } => point.value !== null) }]
 }
 const taskMemoryChart = computed(() => memoryChart(taskPoints.value, t('training_core.jobDetail.resourceCharts.task.memoryAbsolute', '任务内存占用')))
+
+const diskDefinitions = computed(() => [
+  { key: 'disk_read_bytes', label: t('training_core.jobDetail.resourceCharts.task.diskRead', '磁盘读取') },
+  { key: 'disk_write_bytes', label: t('training_core.jobDetail.resourceCharts.task.diskWrite', '磁盘写入') },
+])
+const networkDefinitions = computed(() => [
+  { key: 'network_rx_bytes', label: t('training_core.jobDetail.resourceCharts.task.networkRx', '网络接收') },
+  { key: 'network_tx_bytes', label: t('training_core.jobDetail.resourceCharts.task.networkTx', '网络发送') },
+])
+function byteCharts(definitions: Array<{ key: string; label: string }>): ResourceChartSeries[] {
+  return buildPercentCharts(taskPoints.value, definitions)
+    .map(item => ({ ...item, unit: ' MiB', points: item.points.map(p => ({ ...p, value: p.value / 1024 ** 2 })) }))
+}
+const diskCharts = computed(() => byteCharts(diskDefinitions.value))
+const networkCharts = computed(() => byteCharts(networkDefinitions.value))
+const missingMetricLabels = computed(() => [
+  ...(!taskCpuCoreChart.value[0]?.points.length ? [{ key: 'cpu_usage_percent', label: t('training_core.jobDetail.resourceCharts.task.cpu', 'CPU 使用率') }] : []),
+  { key: 'memory_used', label: t('training_core.jobDetail.resourceCharts.task.memoryAbsolute', '任务内存占用') },
+  ...diskDefinitions.value,
+  ...networkDefinitions.value,
+].filter(item => !taskPoints.value.some(point => readNumericField(point, item.key) !== null)).map(item => item.label))
 
 const acceleratorGroups = computed(() => {
   const grouped = new Map<string, JobAcceleratorPoint[]>()
@@ -308,14 +414,6 @@ function readNumericField(source: object, key: string): number | null {
   return Number.isFinite(value) ? value : null
 }
 
-/** 归因粒度文案。 */
-function precisionLabel(value: string): string {
-  if (value === 'process') return t('training_core.jobDetail.resourceCharts.precision.process', '进程级归因')
-  if (value === 'container') return t('training_core.jobDetail.resourceCharts.precision.container', '容器级归因')
-  if (value === 'allocated_device') return t('training_core.jobDetail.resourceCharts.precision.allocatedDevice', '已分配 GPU 总量')
-  return t('training_core.jobDetail.resourceCharts.precision.none', '暂无数据')
-}
-
 /** 降级段名的兜底可读文案。 */
 function segmentName(segment: string): string {
   if (segment === 'node_series') return t('training_core.jobDetail.resourceCharts.node.title', '节点资源占用')
@@ -331,16 +429,21 @@ function onRangeChange(value: unknown): void {
 }
 
 function onIntervalChange(value: unknown): void {
-  if (value === '1m' || value === '5m') {
+  if (value === '1s' || value === '5s' || value === '15s' || value === '1m' || value === '5m') {
     interval.value = value
     reload()
   }
 }
 
-onMounted(reload)
+onMounted(start)
 
 watch(
-  () => [props.jobId, props.jobState],
+  () => props.jobId,
+  () => start(),
+)
+
+watch(
+  () => props.jobState,
   () => reload(),
 )
 </script>
@@ -365,6 +468,8 @@ watch(
 
 .job-resource-charts__range {
   height: 34px;
+  max-width: 100%;
+  overflow-x: auto;
   border-color: rgba(var(--v-border-color), 0.24) !important;
 }
 
@@ -387,6 +492,25 @@ watch(
   font-weight: 500;
   text-transform: none;
   letter-spacing: 0;
+}
+
+.job-resource-charts__live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--v-theme-success), 0.12);
+  color: rgb(var(--v-theme-success));
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.job-resource-charts__live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .job-resource-charts__card,
@@ -457,11 +581,19 @@ watch(
 
 .job-resource-charts__body {
   padding: 14px 16px;
+  container: resource-grid / inline-size;
 }
 
-.job-resource-charts__chart-stack {
+.job-resource-charts__grid {
   display: grid;
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@container resource-grid (inline-size < 720px) {
+  .job-resource-charts__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .job-resource-charts__accelerator + .job-resource-charts__accelerator {

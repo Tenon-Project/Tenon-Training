@@ -448,7 +448,14 @@
 
         <v-window-item value="versions" :transition="false" :reverse-transition="false">
           <section v-if="detailTab === 'versions'" class="dataset-detail__section dataset-detail__versions-page">
-            <DatasetVersions v-if="dataset && projectId" :key="`versions-tab:${versionsRefreshKey}`" :dataset="dataset" :project-id="projectId" @loaded="onVersionsLoaded" />
+            <DatasetVersions
+              v-if="dataset && projectId"
+              :key="`versions-tab:${datasetId}:${versionsRefreshKey}`"
+              :dataset="dataset"
+              :project-id="projectId"
+              :highlight-version-id="requestedVersionId"
+              @loaded="onVersionsLoaded"
+            />
           </section>
         </v-window-item>
 
@@ -735,6 +742,9 @@ const detailTab = ref<DetailTab>(normalizeDetailTab(route.query.governanceTab ||
 const versionsRefreshKey = ref(0)
 const versions = ref<DatasetVersionItem[]>([])
 let versionLoadSerial = 0
+let detailLoadSerial = 0
+let overviewFilesSerial = 0
+let consumptionProfilesSerial = 0
 const overviewFiles = ref<OverviewFileItem[]>([])
 const overviewFilesLoading = ref(false)
 const thumbnails = ref<ThumbnailItem[]>([])
@@ -754,6 +764,7 @@ const removeDraftRouteGuard = typeof router.beforeEach === 'function' ? router.b
   return true
 }) : undefined
 const customBrowserVersionId = ref('')
+const customBrowserLoadedVersionId = ref('')
 const customBrowserFiles = ref<RepoFileEntry[]>([])
 const customBrowserFilesLoading = ref(false)
 const customBrowserFilesError = ref('')
@@ -761,6 +772,11 @@ let customBrowserToken = 0
 
 const datasetId = computed(() => trainingRouteParam(route, 'datasetId'))
 const projectId = computed(() => String(dataset.value?.project_id || route.query.projectId || ''))
+const requestedVersionId = computed(() => {
+  const raw = route.query.versionId
+  return String((Array.isArray(raw) ? raw[0] : raw) || '').trim()
+})
+const appliedRequestedVersionId = ref('')
 const { goBack } = useTrainingPageBack({
   fallback: () => projectId.value
     ? `/plugins/training-core/projects/${projectId.value}/datasets`
@@ -912,16 +928,23 @@ const datasetUsageSnippet = computed(() => {
   ].join('\n')
 })
 
+const unresolvedBrowserLink = computed(() => Boolean(
+  requestedVersionId.value && requestedVersionId.value !== appliedRequestedVersionId.value
+  && !findVersion(requestedVersionId.value),
+))
 const activeBrowserVersionId = computed(() => {
+  if (unresolvedBrowserLink.value) return ''
   const custom = customBrowserVersionId.value
   if (custom && findVersion(custom)) return custom
   return latestVersion.value?.id || ''
 })
 const activeBrowserVersion = computed(() => findVersion(activeBrowserVersionId.value) || null)
 const usingCustomBrowserVersion = computed(() => Boolean(activeBrowserVersionId.value && activeBrowserVersionId.value !== latestVersion.value?.id))
-const activeBrowserFiles = computed<RepoFileEntry[]>(() => usingCustomBrowserVersion.value ? customBrowserFiles.value : overviewFiles.value)
-const activeBrowserFilesLoading = computed(() => usingCustomBrowserVersion.value ? customBrowserFilesLoading.value : overviewFilesLoading.value)
-const activeBrowserFilesError = computed(() => usingCustomBrowserVersion.value ? customBrowserFilesError.value : overviewFilesError.value)
+const activeBrowserFiles = computed<RepoFileEntry[]>(() => unresolvedBrowserLink.value ? [] : usingCustomBrowserVersion.value ? customBrowserFiles.value : overviewFiles.value)
+const activeBrowserFilesLoading = computed(() => unresolvedBrowserLink.value ? loading.value : usingCustomBrowserVersion.value ? customBrowserFilesLoading.value : overviewFilesLoading.value)
+const activeBrowserFilesError = computed(() => unresolvedBrowserLink.value
+  ? (versionsLoadError.value || t('training_core.datasetVersions.errors.linkUnavailable', '指定版本不存在或无权访问。'))
+  : usingCustomBrowserVersion.value ? customBrowserFilesError.value : overviewFilesError.value)
 
 function overviewEntryPresentation(entry: { path: string; type: 'dir' | 'file'; mime_type: string }) {
   return presentDatasetFile(entry.path, entry.mime_type, entry.type === 'dir')
@@ -929,6 +952,8 @@ function overviewEntryPresentation(entry: { path: string; type: 'dir' | 'file'; 
 
 async function load(): Promise<void> {
   const targetDatasetId = datasetId.value
+  const serial = ++detailLoadSerial
+  const current = () => serial === detailLoadSerial && datasetId.value === targetDatasetId
   if (!targetDatasetId) return
   loading.value = true
   loadError.value = ''
@@ -937,7 +962,7 @@ async function load(): Promise<void> {
       c => c.get<DatasetDetailItem>(trainingEndpoints.datasets.detail(targetDatasetId)),
       { silent: true },
     )
-    if (datasetId.value !== targetDatasetId) return
+    if (!current()) return
     dataset.value = detail ?? null
     tags.value = detail?.tags ?? []
     branches.value = []
@@ -957,7 +982,7 @@ async function load(): Promise<void> {
       { silent: true },
     ).catch(() => null)
     const [projectResp, , branchesResp] = await Promise.all([projectRequest, loadVersions(detail), branchesRequest])
-    if (datasetId.value !== targetDatasetId) return
+    if (!current()) return
     projectName.value = typeof projectResp?.name === 'string' ? projectResp.name : ''
     projectRole.value = typeof projectResp?.current_user_role === 'string' ? projectResp.current_user_role : ''
     branchesVerified.value = Array.isArray(branchesResp?.list)
@@ -966,8 +991,10 @@ async function load(): Promise<void> {
       selectedBranchId.value = String(detail?.default_branch?.id || branches.value[0]?.id || '')
     }
     await loadOverviewFiles()
+    if (!current()) return
     await Promise.all([loadThumbnails(), loadOverviewReadme(), loadConsumptionProfiles()])
   } catch (err: unknown) {
+    if (!current()) return
     dataset.value = null
     projectName.value = ''
     projectRole.value = ''
@@ -983,7 +1010,7 @@ async function load(): Promise<void> {
       ? t('training_core.datasetDetail.errors.forbidden', '无权访问该数据集。')
       : t('training_core.datasetDetail.errors.loadFailed', '数据集详情加载失败，请稍后重试')
   } finally {
-    loading.value = false
+    if (current()) loading.value = false
   }
 }
 
@@ -995,9 +1022,16 @@ function onBranchesLoaded(nextBranches: DatasetBranchSummary[]): void {
 }
 
 async function loadOverviewFiles(): Promise<void> {
+  const serial = ++overviewFilesSerial
   const versionId = latestVersion.value?.id
-  if (!projectId.value || !datasetId.value || !versionId) {
+  const targetDatasetId = datasetId.value
+  const targetProjectId = projectId.value
+  const current = () => serial === overviewFilesSerial
+    && datasetId.value === targetDatasetId && projectId.value === targetProjectId
+    && latestVersion.value?.id === versionId
+  if (!targetProjectId || !targetDatasetId || !versionId) {
     overviewFiles.value = []
+    overviewFilesLoading.value = false
     return
   }
   overviewFilesLoading.value = true
@@ -1005,17 +1039,19 @@ async function loadOverviewFiles(): Promise<void> {
   try {
     const response = await apiCall<ListResponse<OverviewFileItem>>(
       c => c.get<ListResponse<OverviewFileItem>>(
-        trainingEndpoints.datasets.versionTree(projectId.value, datasetId.value, versionId),
+        trainingEndpoints.datasets.versionTree(targetProjectId, targetDatasetId, versionId),
         { params: { prefix: '', recursive: true } },
       ),
       { silent: true },
     )
+    if (!current()) return
     overviewFiles.value = (response?.list || []).filter((item) => item.type === 'file')
   } catch {
+    if (!current()) return
     overviewFiles.value = []
     overviewFilesError.value = t('training_core.datasetDetail.errors.filesLoadFailed', '文件索引加载失败，请重试')
   } finally {
-    overviewFilesLoading.value = false
+    if (current()) overviewFilesLoading.value = false
   }
 }
 
@@ -1033,7 +1069,8 @@ async function loadOverviewReadme(): Promise<void> {
     const result = await fetchDatasetFileBlob(httpClient, projectId.value, datasetId.value, versionId, entry.path)
     if (token !== overviewReadmeToken) return
     if (result) {
-      overviewReadmeText.value = new TextDecoder().decode(await result.blob.slice(0, 128 * 1024).arrayBuffer())
+      const text = new TextDecoder().decode(await result.blob.slice(0, 128 * 1024).arrayBuffer())
+      if (token === overviewReadmeToken) overviewReadmeText.value = text
     } else {
       overviewReadmeText.value = null
     }
@@ -1045,43 +1082,57 @@ async function loadOverviewReadme(): Promise<void> {
 }
 
 async function loadConsumptionProfiles(): Promise<void> {
+  const serial = ++consumptionProfilesSerial
   const versionId = latestVersion.value?.id
-  if (!datasetId.value || !versionId || !httpClient) {
+  const targetDatasetId = datasetId.value
+  const targetProjectId = projectId.value
+  const current = () => serial === consumptionProfilesSerial
+    && datasetId.value === targetDatasetId && projectId.value === targetProjectId
+    && latestVersion.value?.id === versionId
+  if (!targetDatasetId || !versionId || !httpClient) {
     consumptionProfiles.value = []
     return
   }
   try {
     const response = await apiCall<ListResponse<ConsumptionProfileItem>>(
-      c => c.get<ListResponse<ConsumptionProfileItem>>(trainingEndpoints.datasets.consumptionProfiles(datasetId.value, versionId)),
+      c => c.get<ListResponse<ConsumptionProfileItem>>(trainingEndpoints.datasets.consumptionProfiles(targetDatasetId, versionId)),
       { silent: true },
     )
-    consumptionProfiles.value = response?.list || []
+    if (current()) consumptionProfiles.value = response?.list || []
   } catch {
-    consumptionProfiles.value = []
+    if (current()) consumptionProfiles.value = []
   }
 }
 
 async function loadCustomBrowserFiles(versionId: string): Promise<void> {
   const token = ++customBrowserToken
-  if (!projectId.value || !datasetId.value || !versionId) {
+  const targetDatasetId = datasetId.value
+  const targetProjectId = projectId.value
+  if (!targetProjectId || !targetDatasetId || !versionId) {
     customBrowserFiles.value = []
+    customBrowserLoadedVersionId.value = ''
     return
+  }
+  if (customBrowserLoadedVersionId.value !== versionId) {
+    customBrowserFiles.value = []
   }
   customBrowserFilesLoading.value = true
   customBrowserFilesError.value = ''
   try {
     const response = await apiCall<ListResponse<RepoFileEntry>>(
       c => c.get<ListResponse<RepoFileEntry>>(
-        trainingEndpoints.datasets.versionTree(projectId.value, datasetId.value, versionId),
+        trainingEndpoints.datasets.versionTree(targetProjectId, targetDatasetId, versionId),
         { params: { prefix: '', recursive: true } },
       ),
       { silent: true },
     )
-    if (token !== customBrowserToken) return
+    if (token !== customBrowserToken || datasetId.value !== targetDatasetId) return
     customBrowserFiles.value = response?.list || []
+    customBrowserLoadedVersionId.value = versionId
   } catch {
-    if (token === customBrowserToken) {
+    if (token === customBrowserToken && datasetId.value === targetDatasetId) {
       customBrowserFiles.value = []
+      customBrowserLoadedVersionId.value = ''
       customBrowserFilesError.value = t('training_core.datasetDetail.errors.filesLoadFailed', '文件索引加载失败，请重试')
     }
   } finally {
@@ -1090,9 +1141,14 @@ async function loadCustomBrowserFiles(versionId: string): Promise<void> {
 }
 
 function onBrowserVersionChange(nextVersionId: string): void {
+  if (nextVersionId && findVersion(nextVersionId)) appliedRequestedVersionId.value = requestedVersionId.value
   customBrowserVersionId.value = nextVersionId
+  customBrowserFilesError.value = ''
   if (nextVersionId && nextVersionId !== latestVersion.value?.id) {
     void loadCustomBrowserFiles(nextVersionId)
+  } else {
+    ++customBrowserToken
+    customBrowserFilesLoading.value = false
   }
 }
 
@@ -1149,8 +1205,21 @@ function applyVersions(nextVersions: DatasetVersionItem[]): void {
   versions.value = nextVersions
   versionsLoadError.value = ''
   const defaultHeadId = String(dataset.value?.default_branch?.head_version_id || '')
-  selectedVersionId.value = findVersion(selectedVersionId.value)?.id
+  const shouldApplyRequested = Boolean(
+    requestedVersionId.value && requestedVersionId.value !== appliedRequestedVersionId.value,
+  )
+  const matchedRequested = shouldApplyRequested ? findVersion(requestedVersionId.value) : undefined
+  selectedVersionId.value = matchedRequested?.id
+    || findVersion(selectedVersionId.value)?.id
     || findVersion(defaultHeadId)?.id || versions.value[0]?.id || ''
+  if (matchedRequested) {
+    appliedRequestedVersionId.value = requestedVersionId.value
+    customBrowserVersionId.value = matchedRequested.id
+    customBrowserFilesError.value = ''
+    if (detailTab.value === 'files' && matchedRequested.id !== latestVersion.value?.id) {
+      void loadCustomBrowserFiles(matchedRequested.id)
+    }
+  }
 }
 
 async function onVersionsLoaded(nextVersions: DatasetVersionItem[]): Promise<void> {
@@ -1319,6 +1388,9 @@ function revokeThumbnailUrls(): void {
 onMounted(load)
 onBeforeUnmount(() => {
   removeDraftRouteGuard?.()
+  ++detailLoadSerial
+  ++overviewFilesSerial
+  ++consumptionProfilesSerial
   ++versionLoadSerial
   ++thumbnailLoadToken.value
   ++overviewReadmeToken
@@ -1326,21 +1398,105 @@ onBeforeUnmount(() => {
   revokeThumbnailUrls()
 })
 
-watch(datasetId, () => { sourceUpdateDialog.value = false; sourceUpdateSeed.value = null })
-watch(selectedBranchId, (branchId, previousBranchId) => {
+watch(datasetId, (nextId, prevId) => {
+  if (nextId === prevId) return
+  ++detailLoadSerial
+  ++overviewFilesSerial
+  ++consumptionProfilesSerial
+  ++versionLoadSerial
+  ++thumbnailLoadToken.value
+  ++overviewReadmeToken
+  ++customBrowserToken
+  loading.value = true
+  dataset.value = null
+  projectName.value = ''
+  projectRole.value = ''
+  tags.value = []
+  branches.value = []
+  branchesVerified.value = false
+  overviewFilesError.value = ''
+  overviewFilesLoading.value = false
+  revokeThumbnailUrls()
+  thumbnails.value = []
+  overviewReadmeText.value = null
+  overviewReadmeLoading.value = false
+  consumptionProfiles.value = []
+  sourceUpdateDialog.value = false
+  sourceUpdateSeed.value = null
+  appliedRequestedVersionId.value = ''
+  selectedBranchId.value = ''
+  selectedVersionId.value = ''
+  versions.value = []
+  overviewFiles.value = []
+  customBrowserVersionId.value = ''
+  customBrowserLoadedVersionId.value = ''
+  customBrowserFiles.value = []
+  customBrowserFilesLoading.value = false
+  customBrowserFilesError.value = ''
+  void load()
+})
+watch(selectedBranchId, async (branchId, previousBranchId) => {
   sourceUpdateDialog.value = false; sourceUpdateSeed.value = null
   if (!branchId || !previousBranchId || branchId === previousBranchId) return
+  ++customBrowserToken
   customBrowserVersionId.value = ''
+  customBrowserLoadedVersionId.value = ''
+  customBrowserFilesLoading.value = false
+  customBrowserFilesError.value = ''
   selectedVersionId.value = latestVersion.value?.id || ''
-  void loadOverviewFiles()
-  void loadThumbnails()
-  void loadOverviewReadme()
-  void loadConsumptionProfiles()
+  const targetDatasetId = datasetId.value
+  ++overviewReadmeToken
+  ++thumbnailLoadToken.value
+  ++consumptionProfilesSerial
+  overviewFiles.value = []
+  overviewReadmeText.value = null
+  overviewReadmeLoading.value = false
+  revokeThumbnailUrls()
+  thumbnails.value = []
+  consumptionProfiles.value = []
+  await loadOverviewFiles()
+  if (datasetId.value !== targetDatasetId || selectedBranchId.value !== branchId) return
+  await Promise.all([loadThumbnails(), loadOverviewReadme(), loadConsumptionProfiles()])
 })
 
 watch(() => [route.query.tab, route.query.governanceTab], ([tab, governance]) => {
   const nextTab = accessibleDatasetTab(governance || tab, canReadGovernance.value)
   if (detailTab.value !== nextTab) detailTab.value = nextTab
+})
+watch(requestedVersionId, nextVersionId => {
+  if (!nextVersionId) {
+    appliedRequestedVersionId.value = ''
+    return
+  }
+  const matched = findVersion(nextVersionId)
+  if (!matched) {
+    appliedRequestedVersionId.value = ''
+    ++customBrowserToken
+    customBrowserVersionId.value = ''
+    customBrowserLoadedVersionId.value = ''
+    customBrowserFiles.value = []
+    customBrowserFilesLoading.value = false
+    customBrowserFilesError.value = ''
+    return
+  }
+  appliedRequestedVersionId.value = nextVersionId
+  selectedVersionId.value = matched.id
+  customBrowserVersionId.value = matched.id
+  customBrowserFilesError.value = ''
+  if (detailTab.value === 'files' && matched.id !== latestVersion.value?.id) {
+    void loadCustomBrowserFiles(matched.id)
+  }
+})
+watch(detailTab, nextTab => {
+  if (
+    nextTab === 'files'
+    && usingCustomBrowserVersion.value
+    && !customBrowserFilesLoading.value
+    && customBrowserLoadedVersionId.value !== activeBrowserVersionId.value
+    && !customBrowserFilesError.value
+  ) {
+    void loadCustomBrowserFiles(activeBrowserVersionId.value)
+  }
 })
 watch(canReadGovernance, allowed => {
   const nextTab = accessibleDatasetTab(detailTab.value, allowed)

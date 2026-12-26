@@ -112,3 +112,46 @@ describe('显式请求的历史页缓冲', () => {
     expect(buffer.snapshot().lines).toEqual([])
   })
 })
+
+describe('跨流隔离、进度条清尾与增量解析一致性', () => {
+  it('stdout JSON 指标与 stderr tqdm CR 进度条各自独立缓冲，互不覆盖混排', () => {
+    const buffer = new JobLogBuffer()
+    buffer.append('\r 40%|####      | 40/100 [00:04<00:06]', 0, 'stderr')
+    buffer.append('{"step": 1, "loss": 0.5}\n', 1, 'stdout')
+    buffer.append('\r 80%|########  | 80/100 [00:08<00:02]', 2, 'stderr')
+    buffer.append('{"step": 2, "loss": 0.3}\n', 3, 'stdout')
+    expect(buffer.snapshot().lines).toEqual([
+      '{"step": 1, "loss": 0.5}',
+      '{"step": 2, "loss": 0.3}',
+      ' 80%|########  | 80/100 [00:08<00:02]',
+    ])
+  })
+
+  it('CR 重写更短内容时彻底清尾不留残影，CRLF 保持原行完整', () => {
+    const buffer = new JobLogBuffer()
+    buffer.append('100%|##########| 100/100 [00:10<00:00, 10.0it/s]\r10%|#|\r\nnext\n', 0, 'stderr')
+    expect(buffer.snapshot().lines).toEqual(['10%|#|', 'next'])
+  })
+
+  it('增量尾部追加与乱序全量重建产生完全一致的行与 key', () => {
+    const chunks: Array<{ text: string; offset: number; stream: 'stdout' | 'stderr' }> = [
+      { text: 'boot\n', offset: 0, stream: 'stdout' },
+      { text: '\rprogress 10%', offset: 1, stream: 'stderr' },
+      { text: 'epoch 1 ', offset: 2, stream: 'stdout' },
+      { text: '\rprogress 50%', offset: 3, stream: 'stderr' },
+      { text: 'loss=0.4\n', offset: 4, stream: 'stdout' },
+      { text: '\rprogress 100%\n', offset: 5, stream: 'stderr' },
+      { text: 'done\n', offset: 6, stream: 'stdout' },
+    ]
+    const incremental = new JobLogBuffer()
+    for (const chunk of chunks) {
+      incremental.append(chunk.text, chunk.offset, chunk.stream)
+      incremental.snapshotWithSource()
+    }
+    const rebuilt = new JobLogBuffer()
+    for (const chunk of [...chunks].reverse()) {
+      rebuilt.append(chunk.text, chunk.offset, chunk.stream)
+    }
+    expect(incremental.snapshotWithSource()).toEqual(rebuilt.snapshotWithSource())
+  })
+})

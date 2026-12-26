@@ -40,6 +40,7 @@ const stateAlias: Record<string, string> = {
   scheduled: 'queued',
   scheduling: 'allocating',
   initializing: 'dispatching',
+  finalizing: 'completed',
 }
 
 function resolveStoppedStepIndex(): number {

@@ -99,7 +99,7 @@ onBeforeUnmount(() => { ++serial })
 <template>
   <component v-for="provider in providers" :key="scope + ':' + provider.provider" :is="provider.component"
     :project-id="projectId" :dataset-id="datasetId" :version-id="versionId"
-    @source="(value, responseScope) => setSource(provider.provider, value, responseScope)" />
+    @source="(value: DatasetImportSource | null, responseScope: string) => setSource(provider.provider, value, responseScope)" />
   <section v-if="source" class="dataset-origin">
     <div class="dataset-origin__title">
       <v-icon size="17" color="primary">mdi-cloud-download-outline</v-icon>

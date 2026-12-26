@@ -17,6 +17,8 @@ from pathlib import Path
 
 from aiohttp import web
 
+from .image_preparation import RuntimeImagePrepareRequest
+
 from workspace_runtime_contracts import (
     RuntimeStopCommand,
     parse_runtime_start_command,
@@ -160,6 +162,21 @@ class GatewayManagementApi:
             secret=secret,
             clock=clock,
         )
+
+    async def prepare_image(self, request: web.Request) -> web.Response:
+        body = await self._authenticated_body(request)
+        try:
+            command = RuntimeImagePrepareRequest.parse(json.loads(body))
+            if await asyncio.to_thread(self._routes.is_host_instance_quarantined,
+                                      host_id=command.host_id, host_instance_id=command.host_instance_id):
+                raise ValueError("Host is quarantined")
+        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+            return web.json_response({"code": "invalid_control_request"}, status=400)
+        try:
+            result = await self._resolver.prepare_image(command)
+        except (RuntimeError, ValueError, asyncio.TimeoutError, OSError):
+            return web.json_response({"code": "image_prepare_unavailable"}, status=503)
+        return web.json_response({"status": "image_preparation", **result})
 
     async def start(self, request: web.Request) -> web.Response:
         body = await self._authenticated_body(request)

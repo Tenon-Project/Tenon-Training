@@ -21,9 +21,9 @@ from src.plugin_sdk import Log
 
 PLUGIN_ID = 'training-runner-venv'
 
-# 采样参数：与节点侧默认值一致，且不超过宿主端口上限。
-DEFAULT_SAMPLE_INTERVAL_SECONDS = 5
-DEFAULT_BATCH_SECONDS = 30
+# 采样参数：1 秒粒度实时采集并逐秒上报，不超过宿主端口上限。
+DEFAULT_SAMPLE_INTERVAL_SECONDS = 1
+DEFAULT_BATCH_SECONDS = 1
 DEFAULT_MAX_SAMPLES_PER_BATCH = 60
 
 

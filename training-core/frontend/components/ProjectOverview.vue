@@ -131,9 +131,16 @@
                 {{ experimentDescription(latestExperimentRow.experiment) }}
               </dd>
             </div>
-            <div>
-              <dt>{{ t('training_core.projectDetail.overview.latestExperiment.fields.dataset', '数据集版本') }}</dt>
-              <dd class="project-overview__design-mono">{{ datasetLabel(latestExperimentRow.job) }}</dd>
+            <div v-if="experimentDatasetItems.length" data-test="overview-dataset">
+              <dt>{{ t('training_core.projectDetail.overview.latestExperiment.fields.dataset', '数据集') }}</dt>
+              <dd class="project-overview__dataset-list">
+                <template v-for="item in experimentDatasetItems" :key="item.versionId">
+                  <RouterLink v-if="item.to" :to="item.to" class="project-overview__dataset-link" :title="item.label">
+                    {{ item.label }}
+                  </RouterLink>
+                  <span v-else :title="item.label">{{ item.label }}</span>
+                </template>
+              </dd>
             </div>
           </dl>
         </v-card-text>
@@ -186,9 +193,16 @@
               <dt>{{ t('training_core.projectDetail.overview.latestJob.fields.startedAt', '开始时间') }}</dt>
               <dd class="project-overview__design-mono">{{ formatTime(latestJob.started_at || latestJob.submitted_at || latestJob.created_at) }}</dd>
             </div>
-            <div>
-              <dt>{{ t('training_core.projectDetail.overview.latestJob.fields.dataset', '数据集版本') }}</dt>
-              <dd class="project-overview__design-mono">{{ datasetLabel(latestJob) }}</dd>
+            <div v-if="jobDatasetItems.length" data-test="overview-dataset">
+              <dt>{{ t('training_core.projectDetail.overview.latestJob.fields.dataset', '数据集') }}</dt>
+              <dd class="project-overview__dataset-list">
+                <template v-for="item in jobDatasetItems" :key="item.versionId">
+                  <RouterLink v-if="item.to" :to="item.to" class="project-overview__dataset-link" :title="item.label">
+                    {{ item.label }}
+                  </RouterLink>
+                  <span v-else :title="item.label">{{ item.label }}</span>
+                </template>
+              </dd>
             </div>
             <div>
               <dt>{{ t('training_core.projectDetail.overview.latestJob.fields.updatedAt', '最近更新') }}</dt>
@@ -281,6 +295,9 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { RouterLink } from 'vue-router'
+import type { JobDatasetVersionReference } from '../types/experimentDetail.ts'
+import { canonicalUuid, sameUuid } from '../utils/uuid.ts'
 import { useTrainingI18n } from '../composables/useTrainingI18n.ts'
 import ProjectOverviewActivityActions from './ProjectOverviewActivityActions.vue'
 import TrainingLoadState from './TrainingLoadState.vue'
@@ -306,12 +323,15 @@ interface ProjectOverviewExperiment {
 
 interface ProjectOverviewJob {
   id: string
+  project_id?: string | null
   name?: string | null
   entrypoint?: string | null
   experiment_id?: string | null
   experiment_name?: string | null
   state?: string | null
+  dataset_version_ids?: string[]
   dataset_version_labels?: Array<string | null>
+  dataset_version_refs?: JobDatasetVersionReference[]
   env_preset_version_label?: string | null
   created_at?: string | null
   updated_at?: string | null
@@ -350,6 +370,8 @@ interface ExperimentRow {
 
 
 const props = withDefaults(defineProps<{
+  projectId?: string
+  canReadDatasets?: boolean
   experiments: ProjectOverviewExperiment[]
   experimentTotal: number
   experimentReadState?: OverviewReadState
@@ -370,6 +392,8 @@ const props = withDefaults(defineProps<{
   canCreateExperiment?: boolean
   loading?: boolean
 }>(), {
+  projectId: '',
+  canReadDatasets: false,
   experimentReadState: 'available',
   jobTotal: null,
   jobReadState: 'forbidden',
@@ -622,10 +646,31 @@ function displayStat(value: number | null | undefined): string {
   return value === null || value === undefined ? t('training_core.common.empty', '—') : String(value)
 }
 
-function datasetLabel(job: ProjectOverviewJob | null): string {
-  const labels = job?.dataset_version_labels?.filter((value): value is string => Boolean(value?.trim())) || []
-  return labels.length ? labels.join(', ') : t('training_core.common.empty', '—')
+const isUuid = (value: string): boolean => /^(?:[a-f\d]{32}|[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12})$/i.test(value)
+function datasetItems(job: ProjectOverviewJob | null | undefined) {
+  if (!job || (job.project_id && props.projectId && !sameUuid(job.project_id, props.projectId))) return []
+  const refs = new Map((job.dataset_version_refs || []).map(ref => [canonicalUuid(ref.version_id), ref]))
+  const seen = new Set<string>()
+  return (job.dataset_version_ids || []).flatMap((versionId, index) => {
+    if (!isUuid(versionId)) return []
+    const key = canonicalUuid(versionId)
+    if (seen.has(key)) return []
+    seen.add(key)
+    const ref = refs.get(key)
+    const label = ref?.label?.trim() || job.dataset_version_labels?.[index]?.trim()
+    if (!label) return []
+    const to = props.canReadDatasets && props.projectId && job.project_id && sameUuid(job.project_id, props.projectId)
+      && ref && !ref.archived && isUuid(ref.dataset_id)
+      ? {
+          path: `/plugins/training-core/datasets/${encodeURIComponent(ref.dataset_id)}`,
+          query: { projectId: props.projectId, tab: 'versions', versionId },
+        }
+      : undefined
+    return [{ versionId, label, to }]
+  })
 }
+const experimentDatasetItems = computed(() => datasetItems(latestExperimentRow.value?.job))
+const jobDatasetItems = computed(() => datasetItems(latestJob.value))
 
 
 function repositoryName(url: string | null | undefined): string {
@@ -989,6 +1034,23 @@ function relativeTime(value: string | null | undefined): string {
   line-height: 1.5;
   overflow-wrap: anywhere;
   text-overflow: ellipsis;
+}
+
+.project-overview__dataset-list {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.project-overview__dataset-link {
+  color: rgb(var(--v-theme-primary));
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.project-overview__dataset-link:hover,
+.project-overview__dataset-link:focus-visible {
+  text-decoration: underline;
 }
 
 .project-overview__design-mono {

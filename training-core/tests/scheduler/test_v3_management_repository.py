@@ -224,6 +224,8 @@ def test_v3_management_pool_snapshot_rejects_tampered_member_relation(monkeypatc
 
     with pytest.raises(ValueError, match="资源池"):
         repository.list_resource_pool_management_snapshots(include_disabled=True)
+    with pytest.raises(ValueError, match="资源池"):
+        repository.list_resource_pool_capacities(include_disabled=True)
 
 
 @pytest.mark.parametrize("member_kind", ("node", "device"))
@@ -853,3 +855,170 @@ def test_v3_management_requeue_rejects_tampered_write_and_rolls_back(
         "reserved",
         "reserved",
     )
+
+
+def test_v3_management_pool_upsert_enforces_cross_pool_member_exclusivity() -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    host = _host()
+    repository = SchedulerDataRepository(host.context().data)
+    repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id="gpu-0"))
+    repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id="gpu-1"))
+    repository.save_gpu_device(_device(node_uuid="node-b", accelerator_id="gpu-0"))
+
+    # Pool 1 owns single GPU gpu-0 on node-a (even if disabled, it reserves the GPU).
+    repository.upsert_resource_pool_with_members(
+        slug="pool-p4",
+        name="Tesla P4",
+        enabled=False,
+        node_members=(),
+        device_members=(("node-a", "gpu-0", ""),),
+        created_by_user_id=7,
+    )
+
+    # Disjoint GPU gpu-1 on the same node-a is allowed in Pool 2.
+    repository.upsert_resource_pool_with_members(
+        slug="pool-v100",
+        name="Tesla V100",
+        enabled=True,
+        node_members=(),
+        device_members=(("node-a", "gpu-1", ""),),
+        created_by_user_id=7,
+    )
+
+    # Duplicate single GPU across pools is rejected without leaking other pool names.
+    with pytest.raises(ValueError, match="已分配至其他资源池") as dup_gpu_exc:
+        repository.upsert_resource_pool_with_members(
+            slug="pool-dup-gpu",
+            name="Dup GPU",
+            node_members=(),
+            device_members=(("node-a", "gpu-0", ""),),
+            created_by_user_id=7,
+        )
+    assert "Tesla P4" not in str(dup_gpu_exc.value)
+    assert "pool-p4" not in str(dup_gpu_exc.value)
+
+    # Whole-node claim on a node whose GPU is already in another pool is rejected.
+    with pytest.raises(ValueError, match="已有 GPU 分配至其他资源池") as whole_exc:
+        repository.upsert_resource_pool_with_members(
+            slug="pool-whole-conflict",
+            name="Whole Conflict",
+            node_members=(("node-a", ""),),
+            device_members=(),
+            created_by_user_id=7,
+        )
+    assert "Tesla P4" not in str(whole_exc.value)
+    assert "node-a" not in str(whole_exc.value)
+
+    # Pool 3 claims whole-node node-b.
+    repository.upsert_resource_pool_with_members(
+        slug="pool-node-b",
+        name="Node B Pool",
+        node_members=(("node-b", ""),),
+        device_members=(),
+        created_by_user_id=7,
+    )
+
+    # Another pool claiming whole-node node-b or any GPU on node-b (including case/hyphen variants) is rejected.
+    with pytest.raises(ValueError, match="已有 GPU 分配至其他资源池"):
+        repository.upsert_resource_pool_with_members(
+            slug="pool-node-b-dup",
+            name="Node B Dup",
+            node_members=(("NODEB", ""),),
+            device_members=(),
+            created_by_user_id=7,
+        )
+    with pytest.raises(ValueError, match="已分配至其他资源池"):
+        repository.upsert_resource_pool_with_members(
+            slug="pool-node-b-gpu",
+            name="Node B GPU",
+            node_members=(),
+            device_members=(("NODE-B", "gpu-0", ""),),
+            created_by_user_id=7,
+        )
+
+    # replace_resource_pool_members also enforces cross-pool exclusivity (including whitespace variants).
+    pool_c = repository.save_resource_pool(
+        slug="pool-c",
+        name="Pool C",
+        description="",
+        enabled=True,
+        accelerator_backend="cuda",
+        vendor="nvidia",
+        architecture="ampere",
+        generation="ampere",
+        sdk_family="cuda",
+        min_sdk_version="12.2",
+        min_compute_capability="8.0",
+        created_by_user_id=7,
+    )
+    with pytest.raises(ValueError, match="已有 GPU 分配至其他资源池"):
+        repository.replace_resource_pool_members(
+            pool_c,
+            node_members=((" node-b ", ""),),
+            device_members=(),
+            idempotency_key="replace-conflict-node",
+        )
+    with pytest.raises(ValueError, match="已分配至其他资源池"):
+        repository.replace_resource_pool_members(
+            pool_c,
+            node_members=(),
+            device_members=((" node-a ", " gpu-0 ", ""),),
+            idempotency_key="replace-conflict-gpu",
+        )
+
+    # Updating an existing pool with its own members succeeds without self-conflict.
+    updated = repository.upsert_resource_pool_with_members(
+        slug="pool-p4",
+        name="Tesla P4 Updated",
+        enabled=True,
+        node_members=(),
+        device_members=(("node-a", "gpu-0", ""),),
+        created_by_user_id=7,
+    )
+    assert updated.pool.name == "Tesla P4 Updated"
+    assert updated.device_members == (("node-a", "gpu-0", ""),)
+
+    # Intra-pool duplicates across case/hyphen variants are also rejected.
+    with pytest.raises(ValueError, match="节点成员无效或重复"):
+        repository.upsert_resource_pool_with_members(
+            slug="pool-intra-node-dup",
+            name="Intra Node Dup",
+            node_members=(("node-c", ""), ("NODE-C", "")),
+            device_members=(),
+            created_by_user_id=7,
+        )
+    with pytest.raises(ValueError, match="设备成员重复"):
+        repository.upsert_resource_pool_with_members(
+            slug="pool-intra-dev-dup",
+            name="Intra Dev Dup",
+            node_members=(),
+            device_members=(("node-c", "gpu-0", ""), ("NODEC", "gpu-0", "")),
+            created_by_user_id=7,
+        )
+
+
+def test_v3_management_pool_upsert_serializes_concurrent_node_guard_conflicts(monkeypatch) -> None:
+    from backend.scheduler.repositories import SchedulerDataRepository
+    from src.plugin_sdk.errors import PluginConflictError
+
+    host = _host()
+    repository = SchedulerDataRepository(host.context().data)
+    repository.save_gpu_device(_device(node_uuid="node-a", accelerator_id="gpu-0"))
+    original_call_data = host.gateway.call_data
+
+    def conflict_on_guard_update(repository_name: str, operation: str, request: object):
+        if repository_name == "NodeComputeGuard" and operation == "update":
+            raise PluginConflictError("concurrent guard version mismatch")
+        return original_call_data(repository_name, operation, request)
+
+    monkeypatch.setattr(host.gateway, "call_data", conflict_on_guard_update)
+
+    with pytest.raises(ValueError, match="并发冲突"):
+        repository.upsert_resource_pool_with_members(
+            slug="pool-race",
+            name="Race Pool",
+            node_members=(("node-a", ""),),
+            device_members=(),
+            created_by_user_id=7,
+        )

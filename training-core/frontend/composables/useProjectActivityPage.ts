@@ -20,22 +20,38 @@ export function useProjectActivityPage<T extends { id: string }>(options: {
     serial++; controller?.abort(); items.value = []; preview.value = []; total.value = null
     page.value = 1; requestedPage.value = 1; flight = null; sortBy.value = ''; descending.value = false; loading.value = false; readState.value = 'forbidden'
   }
-  function load(targetPage = page.value, size = pageSize.value, sort = sortBy.value, desc = descending.value): Promise<void> {
+  function load(
+    targetPage = page.value,
+    size = pageSize.value,
+    sort = sortBy.value,
+    desc = descending.value,
+    background = false,
+  ): Promise<void> {
     if (!Number.isSafeInteger(targetPage) || targetPage < 1 || ![5, 10, 25, 50, 100, 200].includes(size)) return Promise.resolve()
-    const key = `${options.projectId.value}:${options.permitted.value}:${targetPage}:${size}:${sort}:${desc}`
-    if (loading.value && flight?.key === key) return flight.task
+    const key = `${options.projectId.value}:${options.permitted.value}:${targetPage}:${size}:${sort}:${desc}:${background ? 'bg' : 'fg'}`
+    if ((loading.value || background) && flight?.key === key) return flight.task
     requestedPage.value = targetPage
-    const task = read(targetPage, size, sort, desc)
+    const task = read(targetPage, size, sort, desc, background)
     flight = { key, task }
     void task.then(() => { if (flight?.task === task) flight = null })
     return task
   }
-  async function read(requestedPage: number, requestedSize: number, requestedSort: string, requestedDescending: boolean): Promise<void> {
+  async function read(
+    requestedPage: number,
+    requestedSize: number,
+    requestedSort: string,
+    requestedDescending: boolean,
+    background = false,
+  ): Promise<void> {
     controller?.abort(); const generation = ++serial, id = options.projectId.value, permitted = options.permitted.value
     const abort = new AbortController(); controller = abort
     const current = () => !destroyed && generation === serial && id === options.projectId.value && permitted === options.permitted.value
     if (!id || !permitted || destroyed) { reset(); return }
-    loading.value = true; items.value = []; page.value = requestedPage; pageSize.value = requestedSize
+    if (!background) {
+      loading.value = true
+      items.value = []
+    }
+    page.value = requestedPage; pageSize.value = requestedSize
     sortBy.value = requestedSort; descending.value = requestedDescending
     try {
       const fetchPage = (targetPage: number, size: number, sort: string, desc: boolean) => apiCall<unknown>(c => c.get(options.endpoint(id, targetPage, size, sort, desc), { signal: abort.signal }), { silent: true })
@@ -44,13 +60,13 @@ export function useProjectActivityPage<T extends { id: string }>(options: {
       if (!current()) return
       const parsed = parseProjectActivityPage(value, requestedPage, requestedSize, item => options.parseItem(item, id))
       if (needsPreview) preview.value = parseProjectActivityPage(previewPayload, 1, 10, item => options.parseItem(item, id)).list
-      if (parsed.page !== requestedPage && parsed.total > 0) { await read(parsed.page, requestedSize, requestedSort, requestedDescending); return }
+      if (parsed.page !== requestedPage && parsed.total > 0) { await read(parsed.page, requestedSize, requestedSort, requestedDescending, background); return }
       items.value = parsed.list; total.value = parsed.total; page.value = parsed.page; readState.value = 'available'
       if (requestedPage === 1 && !requestedSort && requestedSize >= 10) preview.value = parsed.list
     } catch (error: unknown) {
-      if (!current()) return
+      if (!current() || background) return
       items.value = []; preview.value = []; total.value = null; readState.value = trainingApiErrorStatus(error) === 403 ? 'forbidden' : 'error'
-    } finally { if (current()) loading.value = false }
+    } finally { if (current() && !background) loading.value = false }
   }
   watch([options.projectId, options.permitted], reset, { flush: 'sync' })
   onUnmounted(() => { destroyed = true; reset() })

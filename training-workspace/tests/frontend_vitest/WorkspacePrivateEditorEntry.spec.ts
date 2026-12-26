@@ -600,3 +600,62 @@ describe('new editor tab', () => {
     wrapper.unmount()
   })
 })
+
+
+it('distinguishes missing storage configuration and provides the admin quota link', async () => {
+  const post = vi.fn().mockRejectedValue({ response: { status: 409, data: {
+    code: 'training_workspace.storage_quota_unconfigured', retryable: false,
+    details: { requested_bytes: 21474836480 },
+  } } })
+  const { wrapper } = mountEntry({ embedded: true, post, canManageQuota: true })
+  await flushPromises()
+  const dialog = wrapper.findComponent(passThrough)
+  expect(dialog.attributes('error-message')).toContain('存储额度尚未配置')
+  expect(dialog.attributes('quota-settings')).toBe('true')
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+
+it('reopens exactly once after an explicitly confirmed storage recovery stop', async () => {
+  vi.useFakeTimers()
+  const recovery = { ...runningWorkspace, state: 'running', version: 5, storage_recovery_mode: true,
+    storage_logical_bytes: 5 * 1024 ** 2, desired_disk_bytes: 20 * 1024 ** 3, storage_status: 'within_limit' }
+  const recovered = { ...stoppedWorkspace, version: 6, storage_recovery_mode: false, storage_status: 'within_limit' }
+  const normal = { ...runningWorkspace, version: 7, storage_recovery_mode: false }
+  const get = vi.fn().mockResolvedValueOnce({ workspace: stoppedWorkspace })
+    .mockResolvedValueOnce({ workspace: recovery })
+    .mockResolvedValueOnce({ workspace: recovered, recovery_restart_required: true })
+    .mockResolvedValue({ workspace: normal })
+  const post = vi.fn().mockResolvedValueOnce({ workspace: { ...recovery, state: 'queued' } })
+    .mockResolvedValueOnce({ workspace: normal }).mockResolvedValue(ticket)
+  const { wrapper } = mountEntry({ get, post, embedded: true })
+  await flushPromises()
+  await vi.advanceTimersByTimeAsync(12000)
+  await flushPromises()
+  expect(post.mock.calls.filter(([url]) => !String(url).endsWith('/ide-ticket'))).toHaveLength(2)
+  expect(exchangeWorkspaceSession).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+  vi.useRealTimers()
+})
+
+it('extends only a valid image-preparation phase and keeps a bounded opening deadline', async () => {
+  vi.useFakeTimers()
+  const started = Date.now()
+  const marker = { started_at: new Date(started).toISOString(), deadline_at: new Date(started + 720_000).toISOString() }
+  const get = vi.fn(async () => ({ workspace: { ...stoppedWorkspace, state: 'starting', version: 4 }, image_preparation: marker }))
+  const { wrapper, post } = mountEntry({ embedded: true, get })
+  await flushPromises()
+  expect(wrapper.findComponent(passThrough).attributes('image-preparing')).toBe('true')
+  await vi.advanceTimersByTimeAsync(180001)
+  await flushPromises()
+  expect(lastPopup?.closed).toBe(false)
+  expect(exchangeWorkspaceSession).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(540000)
+  await flushPromises()
+  expect(lastPopup?.closed).toBe(true)
+  expect(wrapper.findComponent(passThrough).attributes('error-message')).toContain('镜像准备仍未完成')
+  wrapper.unmount()
+})

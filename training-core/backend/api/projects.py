@@ -70,7 +70,9 @@ def list_projects(request: HttpRequest) -> JsonResponse:
         rows, total = project_service.list_projects_page(
             actor, page=page, page_size=page_size,
         )
-        summaries = project_service.project_list_summaries(actor, rows)
+        summaries = project_service.project_list_summaries(
+            actor, rows, include_activity_status=H.has_permission(request, 'plugin.training-core.job.read'),
+        )
         identities = user_summary_map(user_id for row in rows for user_id in (row.created_by_id, row.budget_source_user_id))
         items = []
         for row in rows:
@@ -112,6 +114,8 @@ def create_project(request: HttpRequest) -> JsonResponse:
             group_id=group_id,
             idempotency_key=str(request.headers.get('Idempotency-Key') or '').strip(),
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(dto.id), kind='overview', list_kind='project', extra_user_ids=(int(actor.user_id),))
         return H.json_response(_project_dto_to_response(dto), status=201)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -124,8 +128,11 @@ def get_project(request: HttpRequest, project_id) -> JsonResponse:
         dto = project_service.get_project_for_user(actor, str(project_id))
         response = _project_dto_to_response(dto, actor=actor)
         response['job_status_counts'] = None
+        response['project_status'] = None
         if request.context.principal.has_permission('plugin.training-core.job.read'):
-            response['job_status_counts'] = project_service.project_list_summaries(actor, (dto,))[str(dto.id)]['job_status_counts']
+            summary = project_service.project_list_summaries(actor, (dto,))[str(dto.id)]
+            response['job_status_counts'] = summary['job_status_counts']
+            response['project_status'] = summary['project_status']
         return H.json_response(response)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -158,6 +165,8 @@ def update_project(request: HttpRequest, project_id) -> JsonResponse:
             default_image=default_image,
             **threshold_fields,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='settings', list_kind='project')
         return H.json_response(_project_dto_to_response(dto, actor=actor))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -173,6 +182,8 @@ def update_pool(request: HttpRequest, project_id) -> JsonResponse:
         )
         new_total = parse_decimal(body['pool_total_gpu_hours'], 'pool_total_gpu_hours', minimum=Decimal('0'))
         dto = project_service.update_project_pool(actor, str(project_id), new_pool_total_gpu_hours=new_total)
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='settings', list_kind='project')
         return H.json_response(_project_dto_to_response(dto))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -204,6 +215,8 @@ def update_resource_pool(request: HttpRequest, project_id) -> JsonResponse:
             str(project_id),
             resource_pool_slug=slug,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='settings', list_kind='project')
         return H.json_response(_project_dto_to_response(dto, actor=actor))
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -242,6 +255,8 @@ def transfer_budget_source(request: HttpRequest, project_id) -> JsonResponse:
         dto = project_service.transfer_budget_source(
             actor, str(project_id), new_user_id=new_user_id, approval_token=approval_token,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='settings', list_kind='project')
         return H.json_response(_project_dto_to_response(dto))
     except ApprovalPending as exc:
         return H.json_response({'state': 'pending_approval', 'approval_id': exc.approval_id}, status=202)
@@ -294,6 +309,8 @@ def update_member_role(request: HttpRequest, project_id, member_user_id) -> Json
         result = project_service.update_member_role(
             actor, str(project_id), user_id=int(member_user_id), new_role=role,
         )
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='members', list_kind='members', extra_user_ids=(int(member_user_id),))
         return H.json_response(result)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -310,6 +327,8 @@ def add_member(request: HttpRequest, project_id) -> JsonResponse:
         user_id = parse_int(body['user_id'], 'user_id', minimum=1)
         role = parse_optional_str(body, 'role', max_length=20) or 'developer'
         result = project_service.add_member(actor, str(project_id), user_id=user_id, role=role)
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='members', list_kind='members', extra_user_ids=(user_id,))
         return H.json_response(result, status=201)
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -319,6 +338,8 @@ def remove_member(request: HttpRequest, project_id, member_user_id) -> JsonRespo
     try:
         actor = H.require_actor(request)
         deleted = project_service.remove_member(actor, str(project_id), user_id=int(member_user_id))
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='members', list_kind='members', extra_user_ids=(int(member_user_id),))
         return H.json_response({'removed': deleted})
     except TrainingCoreError as exc:
         return H.from_exception(exc)
@@ -338,6 +359,8 @@ def delete_project(request: HttpRequest, project_id) -> JsonResponse:
         if 'preview_token' in body and not isinstance(preview_token, str):
             raise ValidationError('删除预检标识无效')
         result = project_service.delete_project(actor, str(project_id), approval_token=token, preview_token=preview_token)
+        from ..services.view_realtime_stream import publish_project_update
+        publish_project_update(str(project_id), kind='deletion', list_kind='deletion', extra_user_ids=(int(actor.user_id),))
         status_code = 200 if result.get('deleted') else 202
         return H.json_response(result, status=status_code)
     except TrainingCoreError as exc:
@@ -366,6 +389,36 @@ def project_delete_status(request: HttpRequest, project_id) -> JsonResponse:
         return H.from_exception(exc)
 
 
+def get_project_telemetry_stream_ticket(request: HttpRequest, project_id) -> JsonResponse:
+    """为项目详情页签发 SSE 实时流订阅票据。"""
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET.keys()):
+            from ..exceptions import UnknownFieldError
+            raise UnknownFieldError(set(request.GET.keys()))
+        if H.has_request_body(request):
+            H.parse_request_body(request, allowed=set())
+        from ..services.view_realtime_stream import issue_project_telemetry_stream_ticket
+        return H.json_response(issue_project_telemetry_stream_ticket(actor, str(project_id)))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
+def get_projects_list_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
+    """为训练项目列表页签发用户作用域 SSE 实时流订阅票据。"""
+    try:
+        actor = H.require_actor(request)
+        if set(request.GET.keys()):
+            from ..exceptions import UnknownFieldError
+            raise UnknownFieldError(set(request.GET.keys()))
+        if H.has_request_body(request):
+            H.parse_request_body(request, allowed=set())
+        from ..services.view_realtime_stream import issue_projects_list_telemetry_stream_ticket
+        return H.json_response(issue_projects_list_telemetry_stream_ticket(actor))
+    except TrainingCoreError as exc:
+        return H.from_exception(exc)
+
+
 __all__ = (
     'list_projects',
     'create_project',
@@ -381,4 +434,6 @@ __all__ = (
     'remove_member',
     'update_member_role',
     'delete_project',
+    'get_project_telemetry_stream_ticket',
+    'get_projects_list_telemetry_stream_ticket',
 )

@@ -31,6 +31,11 @@ def make_guarded(storage,job,handle,node,raw):
     return a
 
 def test_real_db_guarded_artifact_model_and_consuming_job(monkeypatch):
+    from importlib import import_module
+    model_registry = import_module('backend.services.model_registry')
+    artifacts = import_module('backend.services.artifacts')
+    errors = import_module('backend.exceptions')
+    IDORError, Forbidden, ValidationError, NotFound = errors.IDORError, errors.Forbidden, errors.ValidationError, errors.NotFound
     source,h,n=_runner_job(outputs=[],runner_kind='venv')
     consumer,handle,node=_runner_job(outputs=[],state='allocating',runner_kind='venv')
     storage=Storage();D=_wire(monkeypatch,storage);monkeypatch.setattr(artifacts,'_artifact_storage',lambda:storage)
@@ -77,6 +82,8 @@ def test_empty_and_corrupt_guarded_bytes_fail_closed(monkeypatch):
 
 
 def test_actual_authenticated_http_guarded_download_ticket_and_sandbox(monkeypatch):
+    from importlib import import_module
+    model_registry = import_module('backend.services.model_registry')
     from django.test import Client
     from training_core_test_security import bootstrap_super_admin,bootstrap_plain_user,grant_permissions,post_json,get_with_token
     from src.apps.plugin.core import guarded_object_factory

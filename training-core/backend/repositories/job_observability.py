@@ -13,6 +13,7 @@ from src.plugin_sdk.data import (
 )
 
 from ..exceptions import NotFound
+from ..timeline_visibility import PROJECTION_EVENT_TYPES, ordinary_technical_outbox
 
 
 _JOB_FIELDS = (
@@ -20,7 +21,7 @@ _JOB_FIELDS = (
     "started_at", "state_changed_at", "finished_at", "actual_gpu_hours", "exit_code",
     "max_runtime_seconds", "runner_kind", "runner_exec_handle", "assigned_node_uuids_json",
 )
-_EVENT_FIELDS = ("event_type", "payload_json", "created_at")
+_EVENT_FIELDS = ("event_type", "payload_json", "created_at", "published", "failure_count", "dead_lettered_at")
 _LOG_FIELDS = ("job_id", "seq", "level", "object_key", "byte_size", "lines_count", "created_at")
 _TIMELINE_FIELDS = (
     "job_id", "project_id", "experiment_id", "phase", "label", "status", "started_at",
@@ -93,6 +94,9 @@ class TimelineOutboxEvent:
     event_type: str
     payload_json: Mapping[str, object]
     created_at: datetime
+    published: bool = False
+    failure_count: int = 0
+    dead_lettered_at: datetime | None = None
 
     @classmethod
     def from_dto(cls, value):
@@ -100,6 +104,8 @@ class TimelineOutboxEvent:
             id=str(value.key.id), event_type=str(value.fields["event_type"]),
             payload_json=dict(value.fields["payload_json"]),
             created_at=_time(value.fields["created_at"]),
+            published=bool(value.fields["published"]), failure_count=int(value.fields["failure_count"]),
+            dead_lettered_at=_time(value.fields["dead_lettered_at"]),
         )
 
 
@@ -172,11 +178,10 @@ class JobObservabilityRepository:
         if event_type:
             filters.append(DataFilter("event_type", "eq", event_type))
         else:
-            predicate = DataPredicate.negate(DataFilter(
-                "event_type", "in", (
-                    "training.job.timeline.recorded", "training.job.diagnosis.updated",
-                ),
-            ))
+            predicate = DataPredicate.all_of(
+                DataPredicate.negate(DataFilter("event_type", "in", PROJECTION_EVENT_TYPES)),
+                DataPredicate.negate(ordinary_technical_outbox()),
+            )
         ordering = (
             (DataSort("created_at", "desc"), DataSort("id", "desc"))
             if event_type
@@ -189,13 +194,32 @@ class JobObservabilityRepository:
         ))
         return tuple(TimelineOutboxEvent.from_dto(item) for item in page.records)
 
-    def logs(self, job_id: str):
+    def event_page(self, job_id: str, project_id: str, *, technical: bool, limit: int, page: int = 1):
+        normal = ordinary_technical_outbox()
+        predicate = normal if technical else DataPredicate.all_of(
+            DataPredicate.negate(DataFilter("event_type", "in", PROJECTION_EVENT_TYPES)),
+            DataPredicate.negate(normal),
+        )
+        result = self.__data.repository("JobOutboxEvent").list(DataQuery(
+            filters=(DataFilter("aggregate_id", "eq", job_id), DataFilter("project_id", "eq", project_id)),
+            predicate=predicate, ordering=(DataSort("created_at", "desc"), DataSort("id", "desc")),
+            page=page, page_size=limit, select=_EVENT_FIELDS,
+        ))
+        return tuple(TimelineOutboxEvent.from_dto(item) for item in reversed(result.records)), result.total
+
+    def log_count(self, job_id: str) -> int:
+        page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
+            filters=(DataFilter("job_id", "eq", job_id),), page_size=1, select=("seq",),
+        ))
+        return page.total
+
+    def logs(self, job_id: str, *, limit: int = 4):
         page = self.__data.repository("TrainingJobLogChunk").list(DataQuery(
             filters=(DataFilter("job_id", "eq", job_id),),
-            ordering=(DataSort("created_at"), DataSort("seq")), page_size=500,
+            ordering=(DataSort("created_at", "desc"), DataSort("seq", "desc")), page_size=limit,
             select=_LOG_FIELDS,
         ))
-        return tuple(TimelineLogChunk.from_dto(item) for item in page.records)
+        return tuple(TimelineLogChunk.from_dto(item) for item in reversed(page.records))
 
     @staticmethod
     def _one(repository, filters, fields):
@@ -226,7 +250,14 @@ class JobObservabilityRepository:
                 updated += 1
         return {"created": created, "updated": updated}
 
-    def persist_diagnostics(self, job: TimelineJob, items: tuple[dict[str, object], ...], *, now: datetime):
+    def persist_diagnostics(
+        self,
+        job: TimelineJob,
+        items: tuple[dict[str, object], ...],
+        *,
+        now: datetime,
+        preserve_codes: frozenset[str] = frozenset(),
+    ):
         created = updated = resolved = 0
         codes = []
         with self.__data.transaction() as transaction:
@@ -260,7 +291,7 @@ class JobObservabilityRepository:
             ))
             for value in active.records:
                 code = str(value.fields["code"])
-                if code in codes:
+                if code in codes or code in preserve_codes:
                     continue
                 if code == "dispatch_uncertain" and str(job.state or "") in {"allocating", "dispatching"}:
                     continue

@@ -27,6 +27,8 @@
       "requestUncertain": "The operation result could not be confirmed. Retry using the same request ID to prevent duplicate execution.",
       "catalogUnavailable": "The version catalog is unavailable. You can still enter a version; trusted sources are validated during build.",
       "catalogMissing": "No trusted version configured",
+      "recoveryVerifyingTitle": "Verifying storage",
+      "recoveryVerifyingText": "Checking the existing workspace disk usage. Normal editing will resume automatically after verification.",
       "recoveryOpening": "Opening file recovery",
       "recoveryTitle": "Disk usage exceeds the new quota",
       "recoveryText": "Files are not automatically deleted. Export files or explicitly delete selected files to free space and restore normal editing.",
@@ -438,6 +440,8 @@
         "resuming": "Restoring your private editing environment",
         "cancelled": "Opening the editor was cancelled",
         "popupUnavailable": "The editor tab could not be opened or has been closed. Retry and allow new tabs.",
+        "recoveryRetryExhausted": "Storage verification finished, but the editor could not resume. Please retry.",
+        "storageQuotaUnconfigured": "Storage quota is not configured. A finite quota is required before the editor can open.",
         "storageQuotaExceeded": "Insufficient storage quota.",
         "userStorageQuotaExceeded": "Insufficient user storage quota.",
         "projectStorageQuotaExceeded": "Insufficient project storage quota.",
@@ -467,7 +471,8 @@
         "repositoryMismatch": "Another repository is open. Switching ends terminal processes and keeps saved files, including uncommitted changes. Save your edits first.",
         "selectRepository": "Select a repository from the project code page.",
         "repositoryUnavailable": "No project repository is available to edit",
-        "unavailable": "The editing environment could not be prepared. Try again or contact an administrator."
+        "unavailable": "The editing environment could not be prepared. Try again or contact an administrator.",
+        "imagePreparationWaitExpired": "Image preparation has not finished. Reopen the editor later or contact an administrator."
       },
       "progress": {
         "title": "Opening Editor",
@@ -485,7 +490,9 @@
         },
         "privateTitle": "Private · Visible Only to You",
         "privateText": "Session data is private and not shared with other members.",
-        "status": "Restoring or initializing your editing environment…"
+        "status": "Restoring or initializing your editing environment…",
+        "imagePreparationTitle": "Preparing the runtime image",
+        "imagePreparationText": "The first pull may take several minutes. Runtime resources are allocated only after the image is ready."
       }
     },
     "manager": {
@@ -499,6 +506,7 @@
       "workspaceFallback": "Editing session",
       "unknownPool": "Unavailable",
       "legacyTemplate": "Historical template",
+      "globalEnvironmentTemplate": "Global environment",
       "noValue": "—",
       "noActivity": "No activity",
       "invalidTime": "Invalid time",
@@ -687,6 +695,8 @@
       },
       "help": {
         "title": "Operation guide",
+        "expand": "Show guide",
+        "collapse": "Hide guide",
         "diagnostics": "View diagnostics: inspect resource usage, logs, and current runtime details.",
         "stop": "Terminate session: stop the session immediately while keeping user data and configuration.",
         "reclaim": "Reclaim session: clean resources and temporary data from a stopped session. This cannot be undone.",
@@ -694,6 +704,50 @@
         "idle": "Idle: the session is idle",
         "stopped": "Stopped: the session is stopped",
         "error": "Error: the session has a runtime error"
+      },
+      "summary": {
+        "aria": "Session status summary",
+        "all": "All sessions",
+        "running": "Running",
+        "idle": "Idle",
+        "stopped": "Stopped",
+        "failed": "Operation failed",
+        "filteredCount": "Showing {filtered} of {total} sessions"
+      },
+      "searchHint": "Search user, project, node, or session name",
+      "tableRegionAria": "Workspace sessions table",
+      "inspectFailedHint": "Click to inspect failure diagnostics",
+      "storageOverLimitStartHint": "Storage quota exceeded; cannot start",
+      "resetFiltersAction": "Clear filters",
+      "viewMode": {
+        "aria": "Switch view mode",
+        "table": "List view",
+        "card": "Card view"
+      },
+      "batch": {
+        "selectedCount": "{count} selected",
+        "clear": "Clear selection",
+        "start": "Batch start",
+        "stop": "Batch stop",
+        "reclaim": "Batch reclaim",
+        "stopConfirmTitle": "Batch stop workspaces",
+        "stopConfirmText": "Stop the {count} selected active workspace(s)? Unsaved changes and terminal processes will be terminated and cannot be recovered.",
+        "reclaimConfirmTitle": "Batch reclaim workspaces",
+        "reclaimConfirmText": "Reclaim the {count} selected workspace(s)? Persistent volumes will be cleaned up asynchronously and this cannot be undone.",
+        "resultSuccess": "Submitted {succeeded} {operation} request(s)",
+        "resultPartial": "Submitted {succeeded} {operation} request(s), {failed} failed"
+      },
+      "telemetry": {
+        "cpu": "CPU",
+        "memory": "Memory",
+        "storage": "Storage",
+        "network": "Network",
+        "gpu": "GPU",
+        "notCollected": "Not collected",
+        "stopped": "Stopped",
+        "notRunning": "Not running",
+        "cores": "{value} cores",
+        "connections": "{count} conn"
       }
     },
     "diagnostics": {

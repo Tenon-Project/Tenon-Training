@@ -217,7 +217,7 @@ describe('useTrainingPageBack', () => {
         stubs: {
           ...stubs,
           VForm: { template: '<form><slot /></form>' },
-          VAlert: { props: ['text'], template: '<aside>{{ text }}<slot /><slot name="append" /></aside>' },
+          VAlert: { props: ['text'], template: '<aside>{{ text }}<slot name="title" /><slot /><slot name="append" /></aside>' },
           VBtn: { props: ['loading'], template: '<button :disabled="loading"><slot /></button>' },
           VTabs: { name: 'VTabs', props: ['modelValue'], emits: ['update:modelValue'], template: '<nav><slot /></nav>' },
           JobDetailHeader: {

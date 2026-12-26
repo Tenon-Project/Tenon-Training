@@ -26,9 +26,10 @@ def compose(name: str):
 def test_docker_entrypoint_syncs_explicitly_enabled_panel_local_runtime() -> None:
     source = ENTRYPOINT.read_text(encoding="utf-8")
 
-    assert 'RUNTIME_PANEL_LOCAL_BOOTSTRAP:-false' in source
-    assert 'RUNTIME_PANEL_LOCAL_BOOTSTRAP:-false}" = "true"' in source
-    assert "python manage.py sync_panel_local_runtime" in source
+    assert "python manage.py prepare_panel" in source
+    command = (ROOT / "src/apps/command_tool/management/commands/prepare_panel.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("RUNTIME_PANEL_LOCAL_BOOTSTRAP") == "true"' in command
+    assert 'call_command("sync_panel_local_runtime"' in command
 
 
 @pytest.mark.parametrize(

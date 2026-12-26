@@ -5,25 +5,35 @@ const MAX_JOB_LOG_CHUNKS = 5000
 const MAX_LINE_STYLES = 256
 const MAX_WINDOW_STYLES = 10000
 type LogStream = 'stdout' | 'stderr'
-export interface JobLogLine { key?: string; text: string; preparation: boolean; spans?: LogSpan[] }
+export interface JobLogLine { key?: string; text: string; preparation: boolean; stream?: LogStream; spans?: LogSpan[] }
 type Range = { start: number; end: number; style: LogStyle; key: string }
+type ActiveLineSlot = { line: Line; key: string; order: number; stream: LogStream }
 
 class Line {
   text = ''
   private ranges: Range[] = []
   private cursor = 0
+  private pendingCr = false
   private preparation = true
   private sourceSeen = false
   private styleBudget = true
 
+  get hasContent(): boolean { return this.text.length > 0 }
+
   consume(token: TerminalToken, preparation: boolean): boolean {
     if (token.kind === 'lf') {
+      this.pendingCr = false
       this.preparation &&= preparation
       return true
     }
-    if (token.kind === 'cr') { this.cursor = 0; return false }
+    if (token.kind === 'cr') {
+      this.cursor = 0
+      this.pendingCr = true
+      return false
+    }
     this.preparation &&= preparation
     if (token.kind === 'erase') {
+      this.pendingCr = false
       if (token.mode === 0) {
         this.text = this.text.slice(0, this.cursor)
         this.erase(this.cursor, Infinity)
@@ -39,6 +49,15 @@ class Line {
       return false
     }
     if (token.kind !== 'text') return false
+    // A CR followed by text (not LF) overwrites the active progress line cleanly
+    // without leaving trailing remnants from a previously longer progress bar.
+    if (this.pendingCr) {
+      this.text = ''
+      this.ranges = []
+      this.cursor = 0
+      this.styleBudget = true
+      this.pendingCr = false
+    }
     this.sourceSeen = true
     const start = this.cursor, written = token.text
     const end = start + written.length
@@ -63,7 +82,6 @@ class Line {
     return false
   }
 
-  // Preserve untouched styled suffixes on a CR overwrite; do not erase a completed line.
   private erase(start: number, end: number): void {
     this.ranges = this.ranges.flatMap(r => {
       if (r.start >= end || r.end <= start) return [r]
@@ -103,8 +121,83 @@ export class JobLogBuffer {
   private limited = false
   private terminalStates: Record<LogStream, TerminalState> = { stdout: initialTerminalState(), stderr: initialTerminalState() }
 
+  // Incremental parsing state: tail appends parse only the newly arrived chunk
+  // in O(chunk.length); head eviction, out-of-order insertion, or limit expansion
+  // marks parsedDirty and rebuilds once on the next snapshot.
+  private parsedStates: Record<LogStream, TerminalState> = { stdout: initialTerminalState(), stderr: initialTerminalState() }
+  private activeLines: Record<LogStream, ActiveLineSlot> = {
+    stdout: { line: new Line(), key: '', order: 0, stream: 'stdout' },
+    stderr: { line: new Line(), key: '', order: 0, stream: 'stderr' },
+  }
+  private committedRecords: JobLogLine[] = []
+  private committedCount = 0
+  private committedStyles = 0
+  private committedStyleHead = 0
+  private activeOrder = 0
+  private parsedDirty = false
+
   get firstSequence(): number | null { return this.offsets[0] ?? null }
   get lastSequence(): number | null { return this.offsets.at(-1) ?? null }
+
+  private resetParsedState(): void {
+    this.parsedStates = {
+      stdout: cloneTerminalState(this.terminalStates.stdout),
+      stderr: cloneTerminalState(this.terminalStates.stderr),
+    }
+    this.activeLines = {
+      stdout: { line: new Line(), key: '', order: 0, stream: 'stdout' },
+      stderr: { line: new Line(), key: '', order: 0, stream: 'stderr' },
+    }
+    this.committedRecords = []
+    this.committedCount = 0
+    this.committedStyles = 0
+    this.committedStyleHead = 0
+    this.activeOrder = 0
+    this.parsedDirty = false
+  }
+
+  private commitLine(line: Line, key: string, stream: LogStream): void {
+    const record = { ...line.record(true), key, stream }
+    const slot = this.committedCount % this.maxLines
+    this.committedStyles -= this.committedRecords[slot]?.spans?.length ?? 0
+    this.committedRecords[slot] = record
+    this.committedStyles += record.spans?.length ?? 0
+    this.committedCount++
+    this.committedStyleHead = Math.max(this.committedStyleHead, this.committedCount - this.maxLines)
+    while (this.committedStyles > MAX_WINDOW_STYLES && this.committedStyleHead < this.committedCount) {
+      const old = this.committedRecords[this.committedStyleHead++ % this.maxLines]!
+      this.committedStyles -= old.spans?.length ?? 0
+      delete old.spans
+    }
+  }
+
+  private consumeChunkIntoState(offset: number, chunk: { text: string; stream: LogStream; preparation: boolean }): void {
+    const active = this.activeLines[chunk.stream]
+    let lineIndex = 0
+    parseTerminal(chunk.text, chunk.preparation ? initialTerminalState() : this.parsedStates[chunk.stream], token => {
+      // Trusted preparation stages are literal display text and never emit
+      // terminal styling or overwrite a previous process log with CR / EL.
+      if (chunk.preparation && (token.kind === 'erase' || token.kind === 'cr')) return
+      if (!active.key) {
+        active.key = `${offset}:${lineIndex}`
+        active.order = ++this.activeOrder
+      }
+      if (active.line.consume(token, chunk.preparation)) {
+        this.commitLine(active.line, active.key, chunk.stream)
+        active.line = new Line()
+        active.key = ''
+        active.order = 0
+        lineIndex++
+      }
+    })
+  }
+
+  private rebuildParsedState(): void {
+    this.resetParsedState()
+    for (const offset of this.offsets) {
+      this.consumeChunkIntoState(offset, this.chunks.get(offset)!)
+    }
+  }
 
   /** Expand only for explicitly requested history; normal live log bursts remain a bounded tail. */
   retainHistoryPage(chunks: readonly { text: string; offset: number }[]): void {
@@ -113,47 +206,63 @@ export class JobLogBuffer {
     if (missing.some(chunk => chunk.offset <= this.discardedThrough)) {
       this.discardedThrough = this.clearedThrough
       this.terminalStates = { stdout: initialTerminalState(), stderr: initialTerminalState() }
+      this.parsedDirty = true
     }
     this.maxCharacters += missing.reduce((count, chunk) => count + chunk.text.length, 0)
     this.maxChunks += missing.length
+    const previousMaxLines = this.maxLines
     for (const { text } of missing) {
       this.maxLines++
       for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) this.maxLines++
     }
+    if (this.maxLines !== previousMaxLines && this.committedCount > 0) this.parsedDirty = true
   }
 
   append(text: string, offset: number, stream: LogStream = 'stdout', preparation = false): boolean {
     if (!text || offset <= this.discardedThrough || this.chunks.has(offset)) return false
-    this.chunks.set(offset, { text, stream, preparation })
+    const isTail = this.offsets.length === 0 || offset > this.offsets[this.offsets.length - 1]!
+    const chunk = { text, stream, preparation }
+    this.chunks.set(offset, chunk)
     this.characters += text.length
     this.latestOffset = Math.max(this.latestOffset, offset)
-    let low = 0, high = this.offsets.length
-    while (low < high) {
-      const middle = (low + high) >>> 1
-      if (this.offsets[middle]! < offset) low = middle + 1
-      else high = middle
+    if (isTail) {
+      this.offsets.push(offset)
+    } else {
+      let low = 0, high = this.offsets.length
+      while (low < high) {
+        const middle = (low + high) >>> 1
+        if (this.offsets[middle]! < offset) low = middle + 1
+        else high = middle
+      }
+      this.offsets.splice(low, 0, offset)
     }
-    this.offsets.splice(low, 0, offset)
+    let evicted = false
     while (this.characters > this.maxCharacters || this.offsets.length > this.maxChunks) {
+      evicted = true
       const oldest = this.offsets[0]!
-      const chunk = this.chunks.get(oldest)!
+      const evictedChunk = this.chunks.get(oldest)!
       if (this.offsets.length === 1) {
-        let cut = chunk.text.length - this.maxCharacters
-        const first = chunk.text.charCodeAt(cut)
+        let cut = evictedChunk.text.length - this.maxCharacters
+        const first = evictedChunk.text.charCodeAt(cut)
         if (first >= 0xdc00 && first <= 0xdfff) cut++
-        if (!chunk.preparation) parseTerminal(chunk.text.slice(0, cut), this.terminalStates[chunk.stream])
-        this.chunks.set(oldest, { text: chunk.text.slice(cut), stream: chunk.stream, preparation: chunk.preparation })
+        if (!evictedChunk.preparation) parseTerminal(evictedChunk.text.slice(0, cut), this.terminalStates[evictedChunk.stream])
+        this.chunks.set(oldest, { text: evictedChunk.text.slice(cut), stream: evictedChunk.stream, preparation: evictedChunk.preparation })
         this.characters -= cut
         this.discardedThrough = Math.max(this.discardedThrough, oldest - 1)
         this.limited = true
         break
       }
       this.offsets.shift()
-      if (!chunk.preparation) parseTerminal(chunk.text, this.terminalStates[chunk.stream])
-      this.characters -= chunk.text.length
+      if (!evictedChunk.preparation) parseTerminal(evictedChunk.text, this.terminalStates[evictedChunk.stream])
+      this.characters -= evictedChunk.text.length
       this.chunks.delete(oldest)
       this.discardedThrough = Math.max(this.discardedThrough, oldest)
       this.limited = true
+    }
+    if (!this.parsedDirty && isTail && !evicted) {
+      this.consumeChunkIntoState(offset, chunk)
+    } else {
+      this.parsedDirty = true
     }
     return true
   }
@@ -164,40 +273,20 @@ export class JobLogBuffer {
   }
 
   snapshotWithSource(): { lines: string[]; records: JobLogLine[]; truncated: boolean } {
-    const states = { stdout: cloneTerminalState(this.terminalStates.stdout), stderr: cloneTerminalState(this.terminalStates.stderr) }
-    const records: JobLogLine[] = []
-    let line = new Line(), lineKey = '', styles = 0, count = 0, styleHead = 0
-    const finish = () => {
-      const record = { ...line.record(true), key: lineKey }
-      const slot = count % this.maxLines
-      styles -= records[slot]?.spans?.length ?? 0
-      records[slot] = record
-      styles += record.spans?.length ?? 0
-      count++
-      styleHead = Math.max(styleHead, count - this.maxLines)
-      while (styles > MAX_WINDOW_STYLES && styleHead < count) {
-        const old = records[styleHead++ % this.maxLines]!
-        styles -= old.spans?.length ?? 0
-        delete old.spans
-      }
-      line = new Line()
-      lineKey = ''
-    }
-    for (const offset of this.offsets) {
-      const chunk = this.chunks.get(offset)!
-      let lineIndex = 0
-      parseTerminal(chunk.text, chunk.preparation ? initialTerminalState() : states[chunk.stream], token => {
-        // Trusted preparation stages are literal display text and never emit
-        // terminal styling or overwrite a previous process log with CR / EL.
-        if (chunk.preparation && (token.kind === 'erase' || token.kind === 'cr')) return
-        if (!lineKey) lineKey = `${offset}:${lineIndex}`
-        if (line.consume(token, chunk.preparation)) { finish(); lineIndex++ }
-      })
-    }
-    if (line.text.length) finish()
-    const start = count > this.maxLines ? count % this.maxLines : 0
-    const visible = start ? records.slice(start).concat(records.slice(0, start)) : records
-    return { lines: visible.map(record => record.text), records: visible, truncated: this.limited || count > this.maxLines }
+    if (this.parsedDirty) this.rebuildParsedState()
+    const start = this.committedCount > this.maxLines ? this.committedCount % this.maxLines : 0
+    const committedVisible = start
+      ? this.committedRecords.slice(start).concat(this.committedRecords.slice(0, start))
+      : this.committedRecords.slice()
+    const activeEntries: ActiveLineSlot[] = []
+    if (this.activeLines.stdout.line.hasContent) activeEntries.push(this.activeLines.stdout)
+    if (this.activeLines.stderr.line.hasContent) activeEntries.push(this.activeLines.stderr)
+    activeEntries.sort((a, b) => a.order - b.order)
+    const activeRecords = activeEntries.map(entry => ({ ...entry.line.record(true), key: entry.key, stream: entry.stream }))
+    const totalCount = this.committedCount + activeRecords.length
+    const combined = activeRecords.length ? committedVisible.concat(activeRecords) : committedVisible
+    const visible = combined.length > this.maxLines ? combined.slice(-this.maxLines) : combined
+    return { lines: visible.map(record => record.text), records: visible, truncated: this.limited || totalCount > this.maxLines }
   }
 
   clear(): void {
@@ -214,6 +303,7 @@ export class JobLogBuffer {
     this.maxChunks = MAX_JOB_LOG_CHUNKS
     this.maxLines = MAX_JOB_LOG_LINES
     this.limited = false
+    this.resetParsedState()
   }
 
   reset(): void {
@@ -222,5 +312,6 @@ export class JobLogBuffer {
     this.latestOffset = -1
     this.discardedThrough = -1
     this.clearedThrough = -1
+    this.resetParsedState()
   }
 }

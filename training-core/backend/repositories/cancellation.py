@@ -128,6 +128,9 @@ class CancellationUnitOfWork:
                     job_id=job_id, project_id=project_id, state=state, version=job.version,
                     event_type="", event_id=None, replayed=True,
                 )
+            from ..services.reliable_exit import current_exit_for_id
+            if state in _ACTIVE and fields["runner_kind"] == "venv" and current_exit_for_id(transaction, job_id) is not None:
+                raise PluginConflictError("训练进程已退出，正在保护日志和产物")
             payload = {
                 "job_id": job_id,
                 "project_id": project_id,

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from src.plugin_sdk import Log
 
+from ...exceptions import RunnerDatasetIntegrityError, RunnerDatasetLimitError
 from ..repositories import (
     QueueEntryRecord,
     QueueFailureResult,
@@ -26,6 +27,9 @@ from .scheduler_tick_v3 import (
 
 
 _PREPARATION_FAILURE_CODE = "dispatch_prepare_failed"
+_DATASET_LIMIT_FAILURE_CODE = "dataset_dispatch_limit"
+_DATASET_INTEGRITY_FAILURE_CODE = "dataset_dispatch_integrity"
+_PREPARATION_FAILURE_CODES = frozenset({_PREPARATION_FAILURE_CODE, _DATASET_LIMIT_FAILURE_CODE, _DATASET_INTEGRITY_FAILURE_CODE})
 
 
 class JobNotDispatchableError(ValueError):
@@ -210,7 +214,7 @@ class SchedulerPreparationFailure(tuple):
         if cls is not SchedulerPreparationFailure:
             raise TypeError("SchedulerPreparationFailure 不允许子类")
         rebuilt_candidate = _rebuild_candidate(candidate)
-        if type(error_code) is not str or error_code != _PREPARATION_FAILURE_CODE:
+        if type(error_code) is not str or error_code not in _PREPARATION_FAILURE_CODES:
             raise ValueError("preparation failure error_code 无效")
         rebuilt_entry = _rebuild_waiting_entry(entry)
         if (
@@ -224,7 +228,7 @@ class SchedulerPreparationFailure(tuple):
             or rebuilt_entry.priority != rebuilt_candidate.priority
             or rebuilt_entry.submitted_at != rebuilt_candidate.submitted_at
             or rebuilt_entry.state != "waiting"
-            or rebuilt_entry.last_error != _PREPARATION_FAILURE_CODE
+            or rebuilt_entry.last_error != error_code
         )
         waiting_before_claim_failure = (
             rebuilt_candidate.state == "waiting"
@@ -260,7 +264,7 @@ class SchedulerPreparationFailure(tuple):
             cls,
             (
                 rebuilt_candidate,
-                _PREPARATION_FAILURE_CODE,
+                error_code,
                 rebuilt_entry,
                 released_allocations,
             ),
@@ -578,15 +582,19 @@ def prepare_planned_single_entries(
                 "[training-scheduler] dispatch preparation failed "
                 f"job_id={candidate.job_id} error={type(exc).__name__}{suffix}"
             )
+            failure_code = (
+                _DATASET_LIMIT_FAILURE_CODE if isinstance(exc, RunnerDatasetLimitError)
+                else _DATASET_INTEGRITY_FAILURE_CODE if isinstance(exc, RunnerDatasetIntegrityError)
+                else _PREPARATION_FAILURE_CODE
+            )
             raw_failure = repository.record_queue_entry_failure(
-                candidate.id,
-                error_message=_PREPARATION_FAILURE_CODE,
+                candidate.id, error_message=failure_code,
             )
             if type(raw_failure) is not QueueFailureResult:
                 raise TypeError("队列失败写入必须返回精确 QueueFailureResult")
             items.append(SchedulerPreparationFailure(
                 candidate=candidate,
-                error_code=_PREPARATION_FAILURE_CODE,
+                error_code=failure_code,
                 entry=raw_failure.entry,
                 released_allocations=raw_failure.released_allocations,
             ))

@@ -265,6 +265,12 @@ def generate_experiment_report(
         actor,
         f"report_id={record.id} project_id={project_id} title={title_text[:80]}",
     )
+    if record.experiment_id:
+        try:
+            from .view_realtime_stream import publish_experiment_update
+            publish_experiment_update(str(record.experiment_id), project_id=str(project_id), kind="reports")
+        except Exception:
+            pass
     return _response(record)
 
 
@@ -329,6 +335,18 @@ def get_experiment_report(
 def delete_experiment_report(
     data, actor: ActorContext, project_id: str, report_id: str,
 ) -> None:
+    existing_experiment_id = ""
+    try:
+        existing = ExperimentReportV3Service(data).get(
+            actor_user_id=actor.user_id,
+            actor_is_superuser=actor.is_superuser,
+            project_id=project_id,
+            report_id=report_id,
+        )
+        if existing is not None:
+            existing_experiment_id = str(existing.experiment_id or "")
+    except Exception:
+        existing_experiment_id = ""
     try:
         deleted = ExperimentReportV3Service(data).delete(
             actor_user_id=actor.user_id,
@@ -344,6 +362,12 @@ def delete_experiment_report(
         "training.report.deleted", actor,
         f"report_id={report_id} project_id={project_id}",
     )
+    if existing_experiment_id:
+        try:
+            from .view_realtime_stream import publish_experiment_update
+            publish_experiment_update(existing_experiment_id, project_id=str(project_id), kind="reports")
+        except Exception:
+            pass
 
 
 __all__ = (

@@ -25,6 +25,49 @@ def _dispatched_event_payload(*, runner_kind="docker", **overrides):
 
 from src.tests.runner_secret_store import SecretStore
 
+FORMAL_DISPATCH_ID = "a" * 64
+FORMAL_CONTAINER_ID = "b" * 64
+
+
+def _formal_dispatch(plugin, payload=None):
+    """Exercise the current authenticated singleton dispatch, not the rejected legacy event."""
+    from backend.services.dispatch_v3 import dispatch_runner_envelope_v3
+    from test_dispatch_v3 import _payload
+    request = _payload()
+    original = payload or _dispatched_event_payload()
+    request["job_id"] = original["job_id"]
+    request["job_spec"].update({
+        "job_id": original["job_id"], "project_id": original["job_spec"]["project_id"],
+        "env_preset_version_spec": original["job_spec"]["env_preset_version_spec"],
+        "entrypoint": original["job_spec"]["entrypoint"], "args": list(original["job_spec"]["args"]),
+        "env_vars": [list(x) for x in original["job_spec"]["env_vars"]],
+        "secret_refs": list(original["job_spec"].get("secret_refs") or ()),
+        "secret_bindings": list(original["job_spec"].get("secret_bindings") or ()),
+        "code_repo_ref": {}, "service_endpoints": [],
+        "repro_bundle": original["job_spec"]["repro_bundle"],
+    })
+    request["allocation"] = {"job_id": original["job_id"], "assignments": [{
+        "node_uuid": "node-uuid-1", "gpu_indices": [0], "rendezvous": None,
+    }]}
+    request["actor_context"] = {"user_id": 99, "is_superuser": False, "service_caller_plugin_id": "training-core"}
+    return dispatch_runner_envelope_v3(plugin, request,
+        trusted_caller_plugin_id="training-core", invocation_actor_user_id=99)
+
+
+def _project_gang_member(plugin, handle_id, state):
+    """Only already-enrolled gang members use legacy Docker byte-buffer capture."""
+    state.update(handle_id=handle_id, project_id="project-1", gang_id="gang-1")
+    plugin.gang_members = [{
+        "job_id": state["job_id"], "project_id": state["project_id"],
+        "exec_handle_id": handle_id, "resource_id": state["container_id"],
+        "node_uuid": state["node_uuid"], "gang_id": state["gang_id"],
+        "runner_kind": "docker", "runner_plugin_id": plugin.plugin_id,
+        "started_at_ms": state["started_at_ms"], "actor_context": state["actor_context"],
+    }]
+    from backend.services import state_cache
+    state_cache.save_exec_state(handle_id, state)
+
+
 
 class _StubPlugin(SecretStore):
     plugin_id = "training-runner-docker"
@@ -36,6 +79,9 @@ class _StubPlugin(SecretStore):
         self.enqueued_tasks = []
         self.storage_writes = []
         self.plugin_api_calls = []
+        self.gang_members = []
+        self.node_actions = []
+        self.output_receipts = []
         self.secret_items = [{"name": "HF_TOKEN", "value": "hf_runtime_token"}]
 
     def publish_event(self, name, data):
@@ -61,8 +107,15 @@ class _StubPlugin(SecretStore):
 
     def host_get_node_operation_result(self, actor, request_id):
         if request_id == "req-c":
-            return {"status": "completed", "result": {"container_id": "c-1"}}
+            return {"status": "completed", "result": {"container_id": FORMAL_CONTAINER_ID}}
         return {"status": "completed", "result": {}}
+
+    def host_dispatch_node_action(self, actor, node_uuid, action, payload):
+        assert action == "plugin:training-runner-docker:follow"
+        assert node_uuid == "node-uuid-1" and payload["container_id"] == FORMAL_CONTAINER_ID
+        assert self.output_receipts
+        self.node_actions.append((action, dict(payload)))
+        return {"accepted": True}
 
     def host_enqueue_task(self, queue, task_type, payload, idempotency_key=None):
         """记录 Runner 自己派发的后台任务。"""
@@ -85,7 +138,18 @@ class _StubPlugin(SecretStore):
         if (target_plugin_id, api_name) == (
             "training-core", "training.runner.execution.list_active",
         ):
-            return []
+            rows = self.gang_members if kwargs.get("gang") else []
+            return {"items": list(rows), "total": len(rows), "next_page": None}
+        if (target_plugin_id, api_name) == ("training-core", "training.runner.gang.member.terminal"):
+            assert any(row["job_id"] == kwargs["job_id"] and row["exec_handle_id"] == kwargs["handle"]
+                       and row["resource_id"] == kwargs["resource_id"] for row in self.gang_members)
+            return {"accepted": True}
+        if (target_plugin_id, api_name) == ("training-core", "training.logs.open_reliable_output"):
+            job_id, = args
+            self.output_receipts.append(dict(kwargs))
+            return {"opened": True, "job_id": job_id, **kwargs, "cursor_id": "cursor-1", "next_sequence": 0}
+        if (target_plugin_id, api_name) == ("training-core", "training.runner.execution.register"):
+            return {"runner_resource_id": kwargs["resource_id"]}
         if (target_plugin_id, api_name) == ("training-core", "training.secrets.resolve_for_job"):
             return {"items": list(self.secret_items)}
         if (target_plugin_id, api_name) == ("training-core", "training.tracking.start_run_for_job"):
@@ -183,45 +247,30 @@ def test_handler_rejects_other_runner_plugin_id(in_memory_cache):
 
 
 def test_handler_full_launch_flow(in_memory_cache):
-    from backend.event_handlers import (
-        configure_start_monitor,
-        handle_scheduler_job_dispatched,
-    )
+    from backend.event_handlers import handle_scheduler_job_dispatched
     from backend.services import state_cache
 
     plugin = _StubPlugin()
-    monitor_calls = []
-
-    def fake_start_monitor(plugin, exec_handle, job_id, actor):
-        monitor_calls.append({
-            "handle_id": exec_handle.handle_id,
-            "container_id": exec_handle.container_id,
-            "job_id": job_id,
-        })
-        return object()
-
-    configure_start_monitor(fake_start_monitor)
     handle_scheduler_job_dispatched(plugin, _dispatched_event_payload())
+    assert plugin.host_calls == [] and plugin.plugin_api_calls == []
+    assert any(name == "runner.exec.state_changed" and event["state"] == "failed"
+               for name, event in plugin.published)
 
-    # prepare + launch happened: create + start dispatched
+    receipt = _formal_dispatch(plugin)
     ops = [(c[1], c[2]) for c in plugin.host_calls]
-    assert ("container", "create") in ops
-    assert ("container", "start") in ops
-
-    assert len(monitor_calls) == 1
-    assert monitor_calls[0]["job_id"] == "job-abc-001"
-
-    exec_id = monitor_calls[0]["handle_id"]
-    state = state_cache.load_exec_state(exec_id)
-    assert state is not None
-    assert state["container_id"] == "c-1"
+    assert ops.count(("container", "create")) == ops.count(("container", "start")) == 1
+    assert receipt.job_id == "job-abc-001" and receipt.resource_id == FORMAL_CONTAINER_ID
+    assert state_cache.list_active_execs() == [receipt.exec_handle_id]
+    assert len(plugin.node_actions) == 1
+    state = state_cache.load_exec_state(receipt.exec_handle_id)
+    assert state["container_id"] == receipt.resource_id and state["job_id"] == receipt.job_id
 
 
 def test_handler_injects_tracking_env_into_container(in_memory_cache):
     from backend.event_handlers import handle_scheduler_job_dispatched
 
     plugin = _StubPlugin()
-    handle_scheduler_job_dispatched(plugin, _dispatched_event_payload())
+    _formal_dispatch(plugin)
 
     assert (
         "training-core",
@@ -264,7 +313,7 @@ def test_handler_injects_job_secret_refs_into_container_env(in_memory_cache):
     payload = _dispatched_event_payload()
     payload["job_spec"]["secret_refs"] = ["HF_TOKEN"]
 
-    handle_scheduler_job_dispatched(plugin, payload)
+    _formal_dispatch(plugin, payload)
 
     assert (
         "training-core",
@@ -307,7 +356,7 @@ def test_handler_injects_bound_secret_into_requested_env_name(in_memory_cache):
         "secret_ref": "workspace-secret-1",
     }]
 
-    handle_scheduler_job_dispatched(plugin, payload)
+    _formal_dispatch(plugin, payload)
 
     create_payloads = [
         call[3] for call in plugin.host_calls
@@ -374,7 +423,7 @@ def test_cancel_handler_signals_term(in_memory_cache):
     plugin = _StubPlugin()
     # do_launch automatically adds to active set, so cancel can find it by job_id
     configure_start_monitor(lambda *a, **k: None)
-    handle_scheduler_job_dispatched(plugin, _dispatched_event_payload())
+    _formal_dispatch(plugin)
     plugin.host_calls.clear()
 
     handle_scheduler_job_cancel_requested(plugin, {
@@ -405,20 +454,23 @@ def test_cancel_handler_ignores_missing_job_id(in_memory_cache):
 
 
 def test_handler_handles_event_object_with_data_attr(in_memory_cache):
-    from backend.event_handlers import (
-        configure_start_monitor,
-        handle_scheduler_job_dispatched,
-    )
+    from backend.event_handlers import handle_scheduler_job_dispatched
 
     class _EventObj:
         def __init__(self, data):
             self.data = data
 
     plugin = _StubPlugin()
-    configure_start_monitor(lambda *a, **k: None)
-    handle_scheduler_job_dispatched(plugin, _EventObj(_dispatched_event_payload()))
+    event = _EventObj(_dispatched_event_payload())
+    handle_scheduler_job_dispatched(plugin, event)
+    # A legacy event, object or mapping, must not fetch credentials or create.
+    assert plugin.host_calls == [] and plugin.plugin_api_calls == []
+    assert any(name == "runner.exec.state_changed" and item["state"] == "failed"
+               for name, item in plugin.published)
+    receipt = _formal_dispatch(plugin, event.data)
     ops = [(c[1], c[2]) for c in plugin.host_calls]
     assert ("container", "create") in ops
+    assert receipt.job_id == event.data["job_id"]
 
 
 def test_flush_log_uses_training_core_storage_api_before_event():
@@ -488,7 +540,8 @@ def test_monitor_tick_unwraps_node_docker_result_shapes(in_memory_cache):
             return {"status": "pending"}
 
     handle_id = "exec-node-result"
-    state_cache.save_exec_state(handle_id, {
+    plugin = _MonitorPlugin()
+    _project_gang_member(plugin, handle_id, {
         "job_id": "job-1",
         "node_uuid": "node-1",
         "container_id": "container-1",
@@ -498,7 +551,6 @@ def test_monitor_tick_unwraps_node_docker_result_shapes(in_memory_cache):
     })
     add_active_exec(handle_id)
 
-    plugin = _MonitorPlugin()
     from backend.event_handlers import _persist_secret_redactions
     _persist_secret_redactions(plugin, handle_id, ())
     stats = monitor_tick_handler(plugin, {})
@@ -551,7 +603,8 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
             return super().call_plugin_api(target_plugin_id, api_name, *args, **kwargs)
 
     handle_id = "exec-log-outage"
-    state_cache.save_exec_state(handle_id, {
+    plugin = _LogOutagePlugin()
+    _project_gang_member(plugin, handle_id, {
         "job_id": "job-1",
         "node_uuid": "node-1",
         "container_id": "container-1",
@@ -560,7 +613,6 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
         "last_known_state": "running",
     })
     add_active_exec(handle_id)
-    plugin = _LogOutagePlugin()
     _persist_secret_redactions(plugin, handle_id, ())
 
     assert monitor_tick_handler(plugin, {})["terminated"] == 0
@@ -570,8 +622,8 @@ def test_monitor_tick_carries_terminal_log_wait_start_across_ticks(in_memory_cac
     state_cache.update_exec_state(
         handle_id, terminal_log_failed_since_ms=since - TERMINAL_LOG_GRACE_SECONDS * 1000 - 1)
     assert monitor_tick_handler(plugin, {})["terminated"] == 1
-    assert plugin.published[0][0] == "runner.exec.state_changed"
-    assert plugin.published[0][1]["logs_incomplete"] is True
+    terminal = [event for name, event in plugin.published if name == "runner.exec.state_changed"]
+    assert len(terminal) == 1 and terminal[0]["logs_incomplete"] is True
     assert handle_id not in list_active_execs()
 
 
@@ -633,7 +685,7 @@ def test_monitor_tick_recovers_active_container_after_cache_loss(in_memory_cache
         "project_id": "project-recovered",
         "started_at_ms": 1234,
         "actor_context": {"user_id": 7},
-        "last_known_state": "running",
+        "last_known_state": "preparing",
         "exit_code": None,
         "recovered_without_log_context": True,
     }
@@ -878,7 +930,8 @@ def test_monitor_tick_keeps_terminal_handle_when_cleanup_enqueue_fails(in_memory
             raise RuntimeError("queue unavailable")
 
     handle_id = "exec-cleanup-retry"
-    state_cache.save_exec_state(handle_id, {
+    plugin = _EnqueueFailurePlugin()
+    _project_gang_member(plugin, handle_id, {
         "job_id": "job-cleanup-retry",
         "node_uuid": "node-1",
         "container_id": "container-1",
@@ -888,7 +941,10 @@ def test_monitor_tick_keeps_terminal_handle_when_cleanup_enqueue_fails(in_memory
     })
     add_active_exec(handle_id)
 
-    monitor_tick_handler(_EnqueueFailurePlugin(), {})
+    from backend.event_handlers import _persist_secret_redactions
+    _persist_secret_redactions(plugin, handle_id, ())
+    stats = monitor_tick_handler(plugin, {})
+    assert stats["terminated"] == 1
 
     assert handle_id in list_active_execs()
 
@@ -896,27 +952,45 @@ def test_monitor_tick_keeps_terminal_handle_when_cleanup_enqueue_fails(in_memory
 def test_required_output_failure_retains_workspace(in_memory_cache, monkeypatch):
     from unittest.mock import Mock
     from backend import event_handlers
-    from backend.services import lifecycle, state_cache
+    from backend.services import lifecycle, state_cache, guarded_artifact_delivery
 
     plugin, deps = Mock(), Mock()
     monkeypatch.setattr(event_handlers, "_build_lifecycle_deps", lambda *_: deps)
     monkeypatch.setattr(event_handlers, "_delete_secret_redactions", lambda *_: None)
-    cleaned = Mock(return_value=True)
-    monkeypatch.setattr(lifecycle, "do_cleanup", cleaned)
-    state_cache.save_exec_state("exec1", {
+    order = []
+    def cleaned(*args):
+        assert order[-1] == ("finalize", True)
+        order.append(("cleanup", args[1]))
+        return True
+    cleanup = Mock(side_effect=cleaned)
+    monkeypatch.setattr(lifecycle, "do_cleanup", cleanup)
+    handle = "dispatch-" + "e" * 64
+    state_cache.save_exec_state(handle, {
         "job_id": "job-1", "node_uuid": "node1", "collect_artifacts": True,
         "actor_context": {}, "last_known_state": "completed",
     })
-    plugin.call_plugin_api.return_value = {"finished": True, "failed_required": ["best"]}
-    deps.get_node_operation_result.return_value = {
-        "status": "completed", "result": {"data": {"receipts": [{"index": 0, "status": "missing"}]}},
-    }
-    event_handlers.cleanup_task_handler(plugin, {
-        "exec_handle_id": "exec1", "collection_request_id": "request", "collection_transfer_id": "transfer",
-    })
-    cleaned.assert_called_once_with("exec1", True, deps)
-    assert plugin.call_plugin_api.call_args.args[1] == "training.artifacts.cleanup_done"
-    assert "best" in plugin.call_plugin_api.call_args.kwargs["reason"]
+    def core_api(target, api, **kwargs):
+        assert target == "training-core" and kwargs["job_id"] == "job-1"
+        assert kwargs["exec_handle_id"] == handle and kwargs["node_uuid"] == "node1"
+        if api == "training.artifacts.prepare":
+            return {"files": [{"index": 0}], "transfer_id": "transfer", "pending": False}
+        assert api == "training.artifacts.cleanup_done" and "best" in kwargs["reason"]
+        if kwargs.get("finalize_only"):
+            order.append(("finalize", True))
+            return {"finalized": len(order) > 1}
+        order.append(("receipt", True))
+        return {"cleaned": True}
+    plugin.call_plugin_api.side_effect = core_api
+    collector = Mock(return_value={"pending": False, "progress": True,
+                                  "finish": {"failed_required": ["best"]}})
+    monkeypatch.setattr(guarded_artifact_delivery, "collect_batch", collector)
+    payload = {"exec_handle_id": handle, "retain_artifacts": True}
+    assert event_handlers.cleanup_task_handler(plugin, payload)["cleaned"] is False
+    cleanup.assert_not_called()  # retained until Core persists required failure
+    assert state_cache.load_exec_state(handle) is not None
+    assert event_handlers.cleanup_task_handler(plugin, payload)["cleaned"] is True
+    cleanup.assert_called_once_with(handle, False, deps)  # no formal replay workspace after finalization
+    assert order == [("finalize", True), ("finalize", True), ("cleanup", False), ("receipt", True)]
 
 
 def test_cleanup_task_handler_removes_container_workspace_and_state(in_memory_cache) -> None:
@@ -1005,7 +1079,8 @@ def test_monitor_tick_advances_read_offset_for_unflushed_buffer(in_memory_cache)
             return {"status": "pending"}
 
     handle_id = "exec-pending-log"
-    state_cache.save_exec_state(handle_id, {
+    plugin = _PendingLogPlugin()
+    _project_gang_member(plugin, handle_id, {
         "job_id": "job-pending-log",
         "node_uuid": "node-1",
         "container_id": "container-1",
@@ -1014,7 +1089,6 @@ def test_monitor_tick_advances_read_offset_for_unflushed_buffer(in_memory_cache)
         "last_known_state": "running",
     })
     add_active_exec(handle_id)
-    plugin = _PendingLogPlugin()
     from backend.event_handlers import _persist_secret_redactions
     _persist_secret_redactions(plugin, handle_id, ())
 
@@ -1023,3 +1097,71 @@ def test_monitor_tick_advances_read_offset_for_unflushed_buffer(in_memory_cache)
 
     assert [read["stdout_offset"] for read in plugin.log_reads] == [0, len(b"first\n")]
     assert [read["stderr_offset"] for read in plugin.log_reads] == [0, 0]
+
+def test_formal_monitor_waits_for_exact_sealed_ack_without_legacy_log_reads(in_memory_cache):
+    """A singleton exits only after actual closed-and-ACKed reliable output."""
+    from backend.event_handlers import monitor_tick_handler, _persist_secret_redactions
+    from backend.services import state_cache
+    from backend.services.monitor import add_active_exec
+
+    handle = "dispatch-" + "c" * 64
+    state = {"job_id": "job-formal-output", "project_id": "project-1", "handle_id": handle,
+             "node_uuid": "node-1", "container_id": FORMAL_CONTAINER_ID,
+             "actor_context": {"user_id": 99}, "started_at_ms": 1000, "last_known_state": "running"}
+
+    class FormalPlugin(_StubPlugin):
+        def __init__(self):
+            super().__init__()
+            self.ack = 0
+            self.seals = []
+
+        def call_plugin_api(self, target, api, *args, **kwargs):
+            if api == "training.runner.execution.list_active" and not kwargs.get("gang"):
+                item = {"job_id": state["job_id"], "project_id": state["project_id"],
+                        "exec_handle_id": handle, "resource_id": state["container_id"],
+                        "node_uuid": state["node_uuid"], "runner_kind": "docker",
+                        "runner_plugin_id": self.plugin_id, "started_at_ms": 1000,
+                        "actor_context": state["actor_context"]}
+                return {"items": [item], "total": 1, "next_page": None}
+            if api == "training.logs.seal_output":
+                assert target == "training-core" and args == (state["job_id"],)
+                assert kwargs == {"exec_handle_id": handle, "node_uuid": "node-1",
+                                  "final_sequence": 1, "capture_incomplete": False,
+                                  "ack_sequence": self.ack}
+                self.seals.append(dict(kwargs))
+                return {"sealed": True, "final_sequence": 1, "capture_incomplete": False,
+                        "ack_global_seq": self.ack, "terminal_ack_sequence": self.ack}
+            return super().call_plugin_api(target, api, *args, **kwargs)
+
+        def host_dispatch_docker_action(self, actor, node_uuid, resource, operation, payload):
+            assert (resource, operation) == ("container", "inspect")
+            assert node_uuid == "node-1" and payload["container_id"] == FORMAL_CONTAINER_ID
+            return {"request_id": "inspect"}
+
+        def host_get_node_operation_result(self, actor, request_id):
+            assert request_id == "inspect"
+            return {"status": "completed", "result": {"ok": True,
+                    "data": {"State": {"Status": "exited", "ExitCode": 0, "OOMKilled": False}}}}
+
+        def host_dispatch_node_action(self, actor, node_uuid, action, payload):
+            assert action == "plugin:training-runner-docker:follow" and node_uuid == "node-1"
+            assert payload == {"request_id": handle, "job_id": state["job_id"],
+                               "project_id": state["project_id"], "container_id": FORMAL_CONTAINER_ID}
+            return {"capture_status": "closed", "receipt": {"capture_closed": True,
+                    "ack_seq": self.ack, "final_seq": 1, "logs_incomplete": False,
+                    "capture_incomplete": False}}
+
+    plugin = FormalPlugin()
+    state_cache.save_exec_state(handle, state)
+    add_active_exec(handle)
+    _persist_secret_redactions(plugin, handle, ())
+    assert monitor_tick_handler(plugin, {})["terminated"] == 0
+    assert handle in state_cache.list_active_execs() and not plugin.enqueued_tasks
+    assert len(plugin.seals) == 1
+    plugin.ack = 1
+    assert monitor_tick_handler(plugin, {})["terminated"] == 1
+    assert len(plugin.seals) == 2 and handle not in state_cache.list_active_execs()
+    terminal = [data for name, data in plugin.published if name == "runner.exec.state_changed"]
+    assert len(terminal) == 1 and terminal[0]["state"] == "completed" and terminal[0]["exit_code"] == 0
+    assert not any(api == "training.logs.store_chunk" for _, api, _, _ in plugin.plugin_api_calls)
+    assert plugin.enqueued_tasks[0]["payload"] == {"exec_handle_id": handle, "retain_artifacts": False}

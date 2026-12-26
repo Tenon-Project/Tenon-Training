@@ -49,3 +49,13 @@ describe('EditorOpenProgressDialog', () => {
     expect(wrapper.emitted('cancel')).toHaveLength(1)
   })
 })
+
+it('shows the truthful indeterminate image preparation status ahead of storage recovery copy', async () => {
+  const wrapper = mount(EditorOpenProgressDialog, {
+    props: { modelValue: true, step: 1, showPrivacyHint: false, storageRecovery: true, imagePreparing: true },
+    global: { stubs },
+  })
+  expect(wrapper.get('[role="status"]').text()).toContain('镜像就绪后才会分配运行资源')
+  expect(wrapper.text()).not.toContain('磁盘空间已超出新配额')
+  wrapper.unmount()
+})

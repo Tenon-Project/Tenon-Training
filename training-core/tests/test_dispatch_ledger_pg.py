@@ -26,16 +26,16 @@ from src.plugin_sdk.errors import PluginConflictError
 pytestmark=pytest.mark.django_db(transaction=True)
 
 
-def _prepare(kind='docker',gpu=False):
+def _prepare(kind='docker',gpu=False,*,node='node-1'):
     project,exp,job=_facts('queued');job.runner_kind=kind;job.runner_exec_handle='';job.assigned_node_uuids_json=[]
     job.save(update_fields=['runner_kind','runner_exec_handle','assigned_node_uuids_json'])
     if gpu:
-        F.get_model('GpuDevice').objects.create(node_uuid='node-1',accelerator_id='gpu-0',vendor='nvidia',model='P4',total_memory_bytes=8*1024**3)
+        F.get_model('GpuDevice').objects.create(node_uuid=node,accelerator_id='gpu-0',vendor='nvidia',model='P4',total_memory_bytes=8*1024**3)
     data=_client();repo=SchedulerDataRepository(data);q=repo.enqueue_queue_entry(job_id=str(job.id),priority=0)
     candidate=SingleEntryDispatchCandidate(q.id,q.job_id,q.priority,q.submitted_at,q.state,q.attempts,q.last_error,q.state_changed_at,q.version)
     from backend.scheduler.compute_resources import ComputePlacement,ComputeResources
-    compute=ComputePlacement(ComputeResources(2,1024**3),(('node-1',ComputeResources(8,8*1024**3)),))
-    def resolve(_):return AuthoritativeSingleNodeJob(str(job.id),str(project.id),job.version,'queued',kind,1,'nvidia' if gpu else 'cpu',0,('node-1',),gpu_request_kind='gpu' if gpu else 'cpu',compute=compute)
+    compute=ComputePlacement(ComputeResources(2,1024**3),((node,ComputeResources(8,8*1024**3)),))
+    def resolve(_):return AuthoritativeSingleNodeJob(str(job.id),str(project.id),job.version,'queued',kind,1,'nvidia' if gpu else 'cpu',0,(node,),gpu_request_kind='gpu' if gpu else 'cpu',compute=compute)
     outcome=prepare_single_entry_dispatch(repo,candidate=candidate,resolve_job=resolve,
         resolve_runner=lambda j:RunnerSelection(j.job_id,kind,'training-runner-'+kind))
     batch=SchedulerPreparationBatch((candidate,),(outcome,),SchedulerPreparationCounts(1,1,0,0,0,0,0))
@@ -47,6 +47,16 @@ def _prepare(kind='docker',gpu=False):
         bindings=tuple(RunnerGpuIndexBinding(a.allocation_id,a.gpu_device_id,a.mig_slice_id,intent.node_uuid,index) for index,a in enumerate(intent.allocations))
         return build_single_entry_runner_envelope(intent,spec,bindings,7)
     def core(api,payload):
+        if api=='training.job.update_state':
+            from backend.services.job_query import update_state
+            return update_state(
+                caller_plugin_id='training-scheduler',
+                job_id=payload['job_id'],
+                new_state=payload['new_state'],
+                runner_exec_handle=payload.get('runner_exec_handle'),
+                runner_kind=payload.get('runner_kind'),
+                started_at_ts=payload.get('started_at_ts'),
+            )
         service=SchedulerJobStateV3Service(data,caller_plugin_id='training-scheduler')
         binding=_request(payload)
         if api=='training.job.dispatch.ensure.v3':return _response(service.ensure_dispatch(binding),delegation_reference='initial-delegation')
@@ -54,19 +64,19 @@ def _prepare(kind='docker',gpu=False):
     return data,repo,job,batch,build,core
 
 
-def _runner(job,kind,payload,*,lose=False):
-    data=_client();handle='dispatch-'+payload['dispatch_id'];scope=ReliableOutputScope(str(job.id),handle,'node-1',kind)
+def _runner(job,kind,payload,*,lose=False,node='node-1'):
+    data=_client();handle='dispatch-'+payload['dispatch_id'];scope=ReliableOutputScope(str(job.id),handle,node,kind)
     from backend.services.tracking import _repo,_ensure_attempt_row
     with data.transaction() as tx:
         touch_job(tx,str(job.id),str(job.project_id),dispatch_source='tracking-run')
-        _ensure_attempt_row(_repo(tx),job,runner_exec_handle=handle,runner_kind=kind,assigned_node_uuids=('node-1',))
+        _ensure_attempt_row(_repo(tx),job,runner_exec_handle=handle,runner_kind=kind,assigned_node_uuids=(node,))
     store=_store(job,Ports());assert store.open(scope)['opened'];assert store.open(scope)['opened']
     if lose:raise RunnerDispatchUncertainError('synthetic lost response after actual durable V8 open')
-    return _receipt(payload,kind)
+    return _receipt(payload,kind,node=node)
 
 
-def _receipt(payload,kind):return {'dispatch_id':payload['dispatch_id'],'job_id':payload['job_id'],'runner_kind':kind,
-    'runner_plugin_id':'training-runner-'+kind,'exec_handle_id':'dispatch-'+payload['dispatch_id'],'node_uuid':'node-1','resource_id':'verified-runner-resource'}
+def _receipt(payload,kind,*,node='node-1'):return {'dispatch_id':payload['dispatch_id'],'job_id':payload['job_id'],'runner_kind':kind,
+    'runner_plugin_id':'training-runner-'+kind,'exec_handle_id':'dispatch-'+payload['dispatch_id'],'node_uuid':node,'resource_id':'verified-runner-resource'}
 
 
 @pytest.mark.parametrize('kind,gpu',[('docker',False),('venv',False),('docker',True),('venv',True)])
@@ -122,7 +132,7 @@ def test_real_pg_lost_response_restart_docker_readonly_reconcile():
     due();assert run_due_dispatch_reconciles(Plugin(),Adapter(False),repo)==0
     job.refresh_from_db();assert job.state=='allocating' and repo.get_queue_entry_by_job(str(job.id)).state=='allocating'
     due();assert run_due_dispatch_reconciles(Plugin(),Adapter(True),repo)==1
-    job.refresh_from_db();assert job.state=='dispatching' and repo.get_queue_entry_by_job(str(job.id)).state=='dispatched'
+    job.refresh_from_db();assert job.state=='running' and repo.get_queue_entry_by_job(str(job.id)).state=='dispatched'
     assert all(g['api_name']==API and g['final_user_id']==7 for g in grants)
     assert probes==[(API,'fresh-exact-reconcile',handle[9:])]*2
     assert ledger._payload(ledger._lookup(data,handle))['phase']=='done'

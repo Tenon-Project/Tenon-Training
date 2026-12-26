@@ -37,9 +37,10 @@ export function hasPathCollision(paths: string[]): boolean {
 export function parseAddFilesReceipt(value: unknown, expectedBranch: string, paths: string[], base: string): AddFilesReceipt | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const item = value as Record<string, unknown>
+  const receiptPaths = item.paths
   if (typeof item.commit !== 'string' || !/^[0-9a-f]{40}$/.test(item.commit) || item.commit === base
-    || item.branch !== expectedBranch || !Array.isArray(item.paths) || item.paths.some(path => typeof path !== 'string')
-    || item.paths.length !== paths.length || new Set(item.paths).size !== paths.length
-    || paths.some(path => !item.paths.includes(path))) return null
-  return {commit:item.commit,branch:expectedBranch,paths: item.paths as string[]}
+    || item.branch !== expectedBranch || !Array.isArray(receiptPaths) || receiptPaths.some(path => typeof path !== 'string')
+    || receiptPaths.length !== paths.length || new Set(receiptPaths).size !== paths.length
+    || paths.some(path => !receiptPaths.includes(path))) return null
+  return {commit:item.commit,branch:expectedBranch,paths: receiptPaths as string[]}
 }

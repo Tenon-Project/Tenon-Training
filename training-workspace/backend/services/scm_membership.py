@@ -177,13 +177,14 @@ def enforce_member_workspace_access(plugin: TrainingWorkspace, task: ScmMembersh
     ).apply(project_id=task.project_id, user_id=task.user_id, actor_user_id=task.actor_user_id, role=role, version=version)
 
 
-def enqueue_project_membership(plugin: TrainingWorkspace, *, project_id: str, actor_user_id: int, key: str, priority_user_id: int | None = None) -> None:
+def enqueue_project_membership(plugin: TrainingWorkspace, *, project_id: str, actor_user_id: int, key: str, priority_user_id: int | None = None, coalesce_key: str | None = None) -> None:
     """按稳定幂等键派发项目同步及可选的优先成员同步。"""
     identity = ScmMembershipTask.parse({'project_id': project_id, 'user_id': actor_user_id, 'actor_user_id': actor_user_id})
     if priority_user_id is not None:
         priority = ScmMembershipTask.parse({'project_id': project_id, 'user_id': priority_user_id, 'actor_user_id': actor_user_id})
         plugin.host_enqueue_task('default', TASK_TYPE, priority.payload(), idempotency_key=f'{key}:owner')
-    plugin.host_enqueue_task('default', PROJECT_TASK_TYPE, {'project_id': identity.project_id, 'actor_user_id': identity.actor_user_id}, idempotency_key=key)
+    plugin.host_enqueue_task('default', PROJECT_TASK_TYPE, {'project_id': identity.project_id, 'actor_user_id': identity.actor_user_id}, idempotency_key=key,
+        **({'coalesce_key': coalesce_key} if coalesce_key is not None else {}))
 
 
 def scm_project_membership_worker(plugin: TrainingWorkspace, payload: object) -> dict[str, object]:
@@ -216,6 +217,7 @@ def scm_project_membership_worker(plugin: TrainingWorkspace, payload: object) ->
         plugin.host_enqueue_task(
             'default', TASK_TYPE, ScmMembershipTask(task.project_id, user_id, task.actor_user_id).payload(),
             idempotency_key=f'scm-project-member:{task.project_id}:{user_id}:{version}',
+            coalesce_key=f'scm-project-member:{task.project_id}:{user_id}:{version}',
         )
         queued += 1
     if directory_failure is not None:
@@ -282,16 +284,16 @@ def scm_membership_reconcile_worker(plugin: TrainingWorkspace, payload: object) 
         project_id = row.fields['project_id']
         if project_id in projects:
             continue
-        enqueue_project_membership(plugin, project_id=project_id, actor_user_id=actor, key=f'scm-reconcile:{project_id}:{bucket}')
+        enqueue_project_membership(plugin, project_id=project_id, actor_user_id=actor, key=f'scm-reconcile:{project_id}:{bucket}', coalesce_key=f'scm-reconcile:{project_id}')
         projects.add(project_id)
     if number * 50 < result.total:
         if not result.records:
             raise ValueError('SCM membership binding directory is incomplete')
-        plugin.host_enqueue_task('default', RECONCILE_TASK_TYPE, {'page': number + 1}, idempotency_key=f'scm-reconcile-page:{bucket}:{number + 1}')
+        plugin.host_enqueue_task('default', RECONCILE_TASK_TYPE, {'page': number + 1}, idempotency_key=f'scm-reconcile-page:{bucket}:{number + 1}', coalesce_key=f'scm-reconcile-page:{number + 1}')
     for project_id in validated:
         if project_id not in projects:
-            enqueue_project_membership(plugin, project_id=project_id, actor_user_id=actor, key=f'scm-reconcile:{project_id}:{bucket}')
+            enqueue_project_membership(plugin, project_id=project_id, actor_user_id=actor, key=f'scm-reconcile:{project_id}:{bucket}', coalesce_key=f'scm-reconcile:{project_id}')
             projects.add(project_id)
     if number * 50 < total:
-        plugin.host_enqueue_task('default', RECONCILE_TASK_TYPE, {'page': number + 1}, idempotency_key=f'scm-reconcile-page:{bucket}:{number + 1}')
+        plugin.host_enqueue_task('default', RECONCILE_TASK_TYPE, {'page': number + 1}, idempotency_key=f'scm-reconcile-page:{bucket}:{number + 1}', coalesce_key=f'scm-reconcile-page:{number + 1}')
     return {'projects': len(projects)}

@@ -844,7 +844,7 @@ const manualNodesReady = computed(() => {
   if (isCpuMode.value) return nodes.length === 1 && cpuNodes.value === 1
   return totalGpuCount.value <= 500 && nodes.every(({ nodeId, gpuCount }) => {
     const node = nodesById.value.get(nodeId)
-    return node && gpuCount >= 1 && matchingNodeGpuCapacity(node, resourceSelection.value).free >= gpuCount
+    return node && gpuCount >= 1 && matchingNodeGpuCapacity(node, resourceSelection.value).total >= gpuCount
   })
 })
 const gpuCapacity = computed(() => matchingGpuCapacity(clusterCapacity.value, resourceSelection.value))
@@ -943,7 +943,7 @@ const submitBlockers = computed<string[]>(() => {
   const resourceReady = resourceSelection.value.manualNodes ? manualNodesReady.value : isCpuMode.value
     ? cpuNodes.value >= 1
     : Boolean(resourceSelection.value.vendor)
-      && gpuCapacity.value.maxFreePerNode >= resourceSelection.value.gpuCount
+      && gpuCapacity.value.maxTotalPerNode >= resourceSelection.value.gpuCount
   if (!resourceReady) {
     blockers.push(
       isCpuMode.value
@@ -962,17 +962,10 @@ const submitSummary = computed(() => {
       })
       : t('training_core.jobSubmit.resources.cpuUnavailableSummary', '暂无可调度 CPU 任务的在线节点')
   }
-  return t(
-    clusterCapacity.value.free_gpus_total > 0
-      ? 'training_core.jobSubmit.summary'
-      : 'training_core.jobSubmit.resources.unavailableSummary',
-    clusterCapacity.value.free_gpus_total > 0
-      ? '{gpus} 张 GPU · 最长 {runtime}'
-      : '暂无可用 GPU',
-    clusterCapacity.value.free_gpus_total > 0
-      ? { gpus: totalGpuCount.value, runtime: formatRuntime(maxRuntimeSeconds.value) }
-      : undefined,
-  )
+  const eligible = resourceSelection.value.manualNodes ? manualNodesReady.value : gpuCapacity.value.maxTotalPerNode >= resourceSelection.value.gpuCount
+  return eligible
+    ? t('training_core.jobSubmit.summary', '{gpus} 张 GPU · 最长 {runtime}', { gpus: totalGpuCount.value, runtime: formatRuntime(maxRuntimeSeconds.value) })
+    : t('training_core.jobSubmit.resources.unavailableSummary', '暂无可用 GPU')
 })
 const selectedEnvironmentLabel = computed(() => {
   const preset = envPresets.value.find(item => item.id === form.value.envPresetId)
@@ -1265,7 +1258,7 @@ async function loadClusterCapacity(): Promise<void> {
       }
       : clusterCapacity.value
     if (resourceSelection.value.kind === 'cpu') return
-    const selectableVendors = Object.entries(clusterCapacity.value.free_gpus_by_vendor || {})
+    const selectableVendors = Object.entries(clusterCapacity.value.total_gpus_by_vendor || {})
       .filter(([, count]) => Number(count) > 0)
       .map(([vendor]) => vendor)
       .sort()
@@ -1273,7 +1266,7 @@ async function loadClusterCapacity(): Promise<void> {
       ? resourceSelection.value.vendor
       : (selectableVendors[0] || '')
     const gpuModel = vendor === resourceSelection.value.vendor ? resourceSelection.value.gpuModel : ''
-    const { maxFreePerNode } = matchingGpuCapacity(clusterCapacity.value, {
+    const { maxTotalPerNode } = matchingGpuCapacity(clusterCapacity.value, {
       ...resourceSelection.value,
       vendor,
       gpuModel,
@@ -1282,7 +1275,7 @@ async function loadClusterCapacity(): Promise<void> {
       ...resourceSelection.value,
       vendor,
       gpuModel,
-      gpuCount: Math.max(1, Math.min(resourceSelection.value.gpuCount, maxFreePerNode)),
+      gpuCount: Math.max(1, Math.min(resourceSelection.value.gpuCount, maxTotalPerNode)),
     }
   } catch (error) {
     clusterCapacity.value = {
@@ -1419,7 +1412,7 @@ async function submit(): Promise<void> {
     submitError.value = t('training_core.jobSubmit.resources.nodeSelectionUnavailable', '请选择满足规格的节点。')
     return
   }
-  if (!resourceSelection.value.manualNodes && !isCpuMode.value && gpuCapacity.value.maxFreePerNode < resourceSelection.value.gpuCount) {
+  if (!resourceSelection.value.manualNodes && !isCpuMode.value && gpuCapacity.value.maxTotalPerNode < resourceSelection.value.gpuCount) {
     submitError.value = t('training_core.jobSubmit.resources.selectionUnavailable', '当前库存不足以满足所选 GPU 约束')
     return
   }
@@ -1502,7 +1495,7 @@ async function submit(): Promise<void> {
       }
     }
     const jobId = resp?.job_id
-    if (!jobId || typeof jobId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(jobId)) {
+    if (!resp || !jobId || typeof jobId !== 'string' || !/^[a-zA-Z0-9-]+$/.test(jobId)) {
       submitError.value = t('training_core.jobSubmit.errors.submitFailed', '提交失败')
       return
     }
