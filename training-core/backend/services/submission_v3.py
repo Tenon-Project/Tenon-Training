@@ -1,4 +1,4 @@
-"""Declared-data orchestration for training job submission."""
+"""声明式数据的训练任务提交编排。"""
 
 from __future__ import annotations
 
@@ -43,6 +43,8 @@ _VENV_UNCONDITIONAL_ENV_NAMES = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class SubmissionDependencies:
+    """提交服务的外部依赖注入集合（校验、发布与代码快照解析回调）。"""
+
     reject_sensitive_env_vars: Callable[[Mapping[str, object]], None]
     validate_secret_refs: Callable[[ActorContext, str, Sequence[str]], tuple[str, ...]]
     validate_secret_bindings: Callable[
@@ -55,6 +57,8 @@ class SubmissionDependencies:
 
 @dataclass(frozen=True, slots=True)
 class PreparedSubmission:
+    """已准备好的提交：待落库的 SubmissionWrite 与 outbox 载荷。"""
+
     write: SubmissionWrite
     outbox_payload: Mapping[str, object]
 
@@ -62,6 +66,7 @@ class PreparedSubmission:
 def _normalize_service_endpoints(
     raw_endpoints: Sequence[Mapping[str, object]],
 ) -> tuple[dict[str, object], ...]:
+    """归一化服务端口声明为 Runner 可用的端点字典元组。"""
     from src.plugin_sdk.workload import ServiceEndpointForRunner
 
     normalized: list[dict[str, object]] = []
@@ -87,6 +92,13 @@ def _normalize_service_endpoints(
 
 
 def _validate_spec(actor: ActorContext, spec: JobSpec) -> None:
+    """全面校验提交规格：身份、血缘、重试、GPU、节点约束与幂等键。
+
+    Raises:
+        IDORError: 提交者未授权。
+        ValidationError: 任一字段校验失败。
+        TypeError: spec 不是精确 JobSpec。
+    """
     if type(actor) is not ActorContext or actor.is_anonymous:
         raise IDORError("未授权的提交者")
     if type(spec) is not JobSpec:
@@ -197,6 +209,7 @@ def _resolve_job_name(spec: JobSpec) -> tuple[str, str]:
 
 
 def _snapshot_descriptor(record) -> dict[str, str]:
+    """校验代码快照完整性并提取描述符字典。"""
     if (
         len(record.content_hash) != _HASH_LENGTH
         or any(char not in "0123456789abcdef" for char in record.content_hash)
@@ -213,9 +226,12 @@ def _snapshot_descriptor(record) -> dict[str, str]:
 
 
 class SubmissionV3Service:
+    """训练任务提交服务：prepare 校验组装，submit 落库并发布。"""
+
     __slots__ = ("__data", "__dependencies")
 
     def __init__(self, data: DataClient, dependencies: SubmissionDependencies) -> None:
+        """保存数据客户端与依赖集合；均须为精确类型。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         if type(dependencies) is not SubmissionDependencies:
@@ -224,11 +240,24 @@ class SubmissionV3Service:
         self.__dependencies = dependencies
 
     def submit(self, actor: ActorContext, spec: JobSpec) -> SubmissionResult:
+        """一步式提交：准备、落库并完成结算。"""
         prepared = self.prepare(actor, spec)
         submitted = SubmissionUnitOfWork(self.__data).submit(prepared.write)
         return self.complete(prepared, submitted)
 
     def prepare(self, actor: ActorContext, spec: JobSpec) -> PreparedSubmission:
+        """校验并组装一次提交。
+
+        Args:
+            actor: 提交者上下文。
+            spec: 提交规格。
+
+        Returns:
+            待落库的 PreparedSubmission（含 outbox 载荷）。
+
+        Raises:
+            IDORError/NotFound/ValidationError: 权限、资源或参数校验失败。
+        """
         _validate_spec(actor, spec)
         dependencies = self.__dependencies
         dependencies.reject_sensitive_env_vars(spec.env_vars)
@@ -526,6 +555,7 @@ class SubmissionV3Service:
     def complete(
         self, prepared: PreparedSubmission, submitted: SubmittedJobRecord,
     ) -> SubmissionResult:
+        """提交完成：发布 outbox 载荷并返回提交结果。"""
         if type(prepared) is not PreparedSubmission or type(submitted) is not SubmittedJobRecord:
             raise TypeError("提交完成参数无效")
         committed_payload = {**prepared.outbox_payload, "job_id": submitted.id}

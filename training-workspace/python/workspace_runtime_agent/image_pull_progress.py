@@ -74,6 +74,7 @@ class PullLayerProgress:
     detail: dict[str, object]
 
     def __post_init__(self) -> None:
+        """校验层 ID、状态与字节数字段的合法性。"""
         if not isinstance(self.layer_id, str) or not self.layer_id:
             raise PullStreamError("pull layer id is invalid")
         if self.status not in _PULL_LAYER_STATUSES:

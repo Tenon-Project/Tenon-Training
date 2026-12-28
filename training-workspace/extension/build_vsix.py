@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""构建 code-server 扩展的 .vsix 打包文件（确定性 zip）。"""
+
 from __future__ import annotations
 
 import json
@@ -9,6 +11,7 @@ from xml.sax.saxutils import escape
 
 
 def _entry(name: str, content: bytes) -> tuple[zipfile.ZipInfo, bytes]:
+    """构造可复现的 zip 条目（固定时间戳与权限位）。"""
     info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     info.compress_type = zipfile.ZIP_DEFLATED
     info.external_attr = 0o100644 << 16
@@ -17,6 +20,7 @@ def _entry(name: str, content: bytes) -> tuple[zipfile.ZipInfo, bytes]:
 
 
 def build(extension_root: Path, output: Path) -> None:
+    """校验扩展身份并打包 package.json、运行时与资源为 .vsix。"""
     root = extension_root.resolve(strict=True)
     package_path = root / "package.json"
     runtime_path = root / "dist/extension.js"
@@ -87,6 +91,7 @@ def build(extension_root: Path, output: Path) -> None:
 
 
 def main(argv: list[str]) -> int:
+    """CLI 入口：校验参数并执行打包。"""
     if len(argv) != 3:
         raise SystemExit("usage: build_vsix.py EXTENSION_ROOT OUTPUT.vsix")
     build(Path(argv[1]), Path(argv[2]))

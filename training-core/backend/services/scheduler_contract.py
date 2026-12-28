@@ -1,4 +1,4 @@
-"""Typed bridge for the Core project-to-Scheduler resource-pool contract."""
+"""Core 项目到 Scheduler 资源池契约的类型化桥接。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ _OPTION_FIELDS = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class ResourcePoolAssignmentOption:
+    """项目可绑定的 Scheduler 资源池最小摘要。"""
+
     slug: str
     name: str
     enabled: bool
@@ -25,6 +27,7 @@ class ResourcePoolAssignmentOption:
 
 
 def _actor_payload(actor: ActorContext) -> dict[str, object]:
+    """构造注入项目分配权限的 Scheduler 调用载荷。"""
     return {
         'user_id': int(actor.user_id),
         'username': str(actor.username or ''),
@@ -36,6 +39,7 @@ def _actor_payload(actor: ActorContext) -> dict[str, object]:
 
 
 def _option_mapping(value: object) -> Mapping[str, object]:
+    """把候选项归一为字段集合精确匹配的映射。"""
     if is_dataclass(value) and not isinstance(value, type):
         data = asdict(value)
     elif isinstance(value, Mapping):
@@ -48,6 +52,7 @@ def _option_mapping(value: object) -> Mapping[str, object]:
 
 
 def _parse_options(value: object) -> tuple[ResourcePoolAssignmentOption, ...]:
+    """校验候选列表并返回按名称排序的类型化选项元组。"""
     if not isinstance(value, (tuple, list)):
         raise ValidationError('Scheduler 资源池候选列表无效')
     options: list[ResourcePoolAssignmentOption] = []

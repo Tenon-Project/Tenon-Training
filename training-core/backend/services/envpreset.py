@@ -252,6 +252,7 @@ def available_runner_kinds() -> list[str]:
 
 
 def _require_available_runner(kind: str) -> None:
+    """要求指定运行器类型已启用并注册，否则抛 ValidationError。"""
     if kind not in available_runner_kinds():
         raise ValidationError('当前运行环境类型未启用或尚未注册，请先启用相应的运行器插件')
 

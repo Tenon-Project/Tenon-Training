@@ -1,4 +1,4 @@
-"""Declared-data project and membership operations for the project facade."""
+"""项目门面（project facade）的声明式数据项目与成员操作实现。"""
 
 from __future__ import annotations
 
@@ -27,12 +27,14 @@ _UNSET = object()
 
 
 def repo() -> ProjectManagementRepository:
+    """构造项目管理声明式仓储（每次调用从插件上下文新建）。"""
     from .. import _get_plugin
 
     return ProjectManagementRepository(_get_plugin().ctx.data)
 
 
 def _project(project_id: str):
+    """读取项目记录；不存在时抛出 NotFound。"""
     value = repo().project(project_id)
     if value is None:
         raise NotFound('项目不存在')
@@ -40,6 +42,7 @@ def _project(project_id: str):
 
 
 def _member_role(repository, project, actor: ActorContext) -> str:
+    """解析 actor 在项目中的角色：超管 > 所有者 > 成员记录；无角色返回空串。"""
     if actor.is_superuser:
         return 'superuser'
     if project.owner_user_id == actor.user_id:
@@ -49,6 +52,7 @@ def _member_role(repository, project, actor: ActorContext) -> str:
 
 
 def _require_member(repository, project, actor: ActorContext) -> str:
+    """要求 actor 是项目成员并返回角色；同时校验项目调用作用域。"""
     from ..invocation_scope import require_project_scope
     require_project_scope(project.id)
     role = _member_role(repository, project, actor)
@@ -58,6 +62,7 @@ def _require_member(repository, project, actor: ActorContext) -> str:
 
 
 def _require_admin(repository, project, actor: ActorContext) -> str:
+    """要求 actor 具备项目管理权限（超管/所有者/管理员）并返回角色。"""
     from ..invocation_scope import require_project_scope
     require_project_scope(project.id)
     role = _member_role(repository, project, actor)
@@ -67,12 +72,13 @@ def _require_admin(repository, project, actor: ActorContext) -> str:
 
 
 def _require_system_quota_admin(actor: ActorContext) -> None:
-    """Project administrators are not system administrators."""
+    """项目管理员不等于系统管理员：非超管不得配置项目额度。"""
     if not actor.is_superuser:
         raise Forbidden('仅系统管理员可以配置项目额度')
 
 
 def _require_assignable_member_role(project, user_id: int, current, role: str) -> None:
+    """校验成员角色赋值合法性：所有者角色不可直接改动，也不能凭成员角色成为所有者。"""
     if (project.owner_user_id == user_id or current is not None and current.role == ProjectRole.OWNER) and role != ProjectRole.OWNER:
         raise Conflict('项目所有者角色不可直接修改')
     if role == ProjectRole.OWNER and project.owner_user_id != user_id:
@@ -80,6 +86,7 @@ def _require_assignable_member_role(project, user_id: int, current, role: str) -
 
 
 def _agent_threshold(value) -> Decimal | None:
+    """校验并转换自动审批阈值；None 原样返回，非法值抛 ValidationError。"""
     if value is None:
         return None
     threshold = facade._C.to_decimal(value)
@@ -106,6 +113,7 @@ def create_project(
     agent_auto_approve_threshold_gpu_hours: Decimal | None = None,
     default_image: str = '', group_id: int | None = None, idempotency_key: str = '',
 ):
+    """创建项目：actor 成为所有者，可选配额需系统管理员；幂等键缺省随机生成。"""
     facade._require_actor(actor)
     clean_name = _validated_project_name(name)
     pool_total = facade._C.to_decimal(pool_total_gpu_hours)
@@ -145,6 +153,7 @@ def update_project_meta(
     description: str | None = None, default_image: str | None = None,
     agent_auto_approve_threshold_gpu_hours=_UNSET, expected_agent_threshold=_UNSET,
 ):
+    """更新项目元信息（名称/描述/默认镜像/自动审批阈值）；阈值修改需原值比对。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -202,7 +211,7 @@ def project_resource_pool_options(actor: ActorContext, project_id: str):
 def update_project_resource_pool(
     actor: ActorContext, project_id: str, *, resource_pool_slug: str | None,
 ):
-    """Legacy singleton entry; never silently replace a multi-pool binding."""
+    """旧版单池入口；绝不静默替换多池绑定。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -220,6 +229,7 @@ def update_project_resource_pool(
 def update_project_pool(
     actor: ActorContext, project_id: str, *, new_pool_total_gpu_hours: Decimal,
 ):
+    """调整项目 GPU 小时池总额：仅系统管理员可操作，不得低于已使用与已预留之和。"""
     facade._require_actor(actor)
     _require_system_quota_admin(actor)
     new_total = facade._C.to_decimal(new_pool_total_gpu_hours)
@@ -261,7 +271,7 @@ def update_project_resource_settings(
     agent_auto_approve_threshold_gpu_hours=_UNSET, expected_agent_threshold=_UNSET,
     new_pool_total_gpu_hours=_UNSET, expected_pool_total_gpu_hours=_UNSET,
 ):
-    """Validate every requested change before a single optimistic transaction."""
+    """先校验每项变更，再进入单个乐观事务提交。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -335,6 +345,7 @@ def update_project_resource_settings(
 
     if new_pool_total_gpu_hours is not _UNSET:
         def quota(value):
+            """校验配额为非负有限 Decimal：整数最多 12 位，小数最多 6 位。"""
             amount = facade._C.to_decimal(value)
             if not amount.is_finite() or amount < 0 or amount >= Decimal('1e12') or amount.as_tuple().exponent < -6:
                 raise ValidationError('配额应为非负数，整数最多 12 位，小数最多 6 位')
@@ -376,6 +387,7 @@ def update_project_resource_settings(
 def preview_project_pool_update(
     actor: ActorContext, project_id: str, *, new_pool_total_gpu_hours: Decimal,
 ) -> dict:
+    """预演项目额度调整：返回前后对比、超卖判定与预算源用户池余量，不落库。"""
     facade._require_actor(actor)
     _require_system_quota_admin(actor)
     new_total = facade._C.to_decimal(new_pool_total_gpu_hours)
@@ -421,6 +433,7 @@ def preview_project_pool_update(
 def transfer_budget_source(
     actor: ActorContext, project_id: str, *, new_user_id: int, approval_token: str = '',
 ):
+    """转移项目预算源用户：经审批门控与用户池余量校验后落库。"""
     facade._require_actor(actor)
     if not new_user_id:
         raise ValidationError('new_user_id 必填')
@@ -491,6 +504,7 @@ def add_member(
     actor: ActorContext, project_id: str, *, user_id: int,
     role: str = ProjectRole.DEVELOPER,
 ) -> dict:
+    """添加（或幂等更新）项目成员角色；需项目管理权限并校验角色可赋值性。"""
     facade._require_actor(actor)
     if role not in ProjectRole.ALL:
         raise ValidationError(f'role 只能是 {sorted(ProjectRole.ALL)}')
@@ -516,6 +530,7 @@ def add_member(
 
 
 def list_members(actor: ActorContext, project_id: str) -> list[dict]:
+    """列出项目成员（含用户名摘要、角色与加入时间）；需成员权限。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -538,6 +553,7 @@ def list_members(actor: ActorContext, project_id: str) -> list[dict]:
 
 
 def project_access_summary(actor: ActorContext, project_id: str) -> dict[str, object]:
+    """汇总当前用户对项目的角色、管理权限与（限可见者）预算源配额状态。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -570,6 +586,7 @@ def project_access_summary(actor: ActorContext, project_id: str) -> dict[str, ob
 def list_member_candidates(
     actor: ActorContext, project_id: str, *, search: str = '', limit: int = 20,
 ) -> list[dict[str, object]]:
+    """搜索可添加为项目成员的活跃用户（排除已有成员，支持用户名/姓名/邮箱模糊匹配）。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -600,6 +617,7 @@ def list_member_candidates(
 def update_member_role(
     actor: ActorContext, project_id: str, *, user_id: int, new_role: str,
 ) -> dict:
+    """更新成员角色；角色未变化时直接返回 changed=False，不产生写入。"""
     facade._require_actor(actor)
     if new_role not in ProjectRole.ALL:
         raise ValidationError(f'role 只能是 {sorted(ProjectRole.ALL)}')
@@ -631,6 +649,7 @@ def update_member_role(
 
 
 def remove_member(actor: ActorContext, project_id: str, *, user_id: int) -> bool:
+    """移除项目成员；所有者不可移除，成员不存在时返回 False。"""
     facade._require_actor(actor)
     if not user_id:
         raise ValidationError('user_id 必填')
@@ -656,6 +675,7 @@ def remove_member(actor: ActorContext, project_id: str, *, user_id: int) -> bool
 def list_projects_page(
     actor: ActorContext, *, page: int, page_size: int,
 ) -> tuple[tuple[object, ...], int]:
+    """分页读取当前用户可见的项目列表（超管见全部）。"""
     facade._require_actor(actor)
     values, total = repo().project_page(
         user_id=actor.user_id, is_superuser=actor.is_superuser,
@@ -737,11 +757,13 @@ def project_list_summaries(actor: ActorContext, dtos, *, include_activity_status
 
 
 def list_projects_for_user(actor: ActorContext):
+    """读取当前用户可见的全部项目（上限 500，供下拉选择器使用）。"""
     values, _total = list_projects_page(actor, page=1, page_size=500)
     return values
 
 
 def get_project_for_user(actor: ActorContext, project_id: str):
+    """读取单个项目详情；需成员权限，不存在或无权时抛出。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -752,6 +774,7 @@ def get_project_for_user(actor: ActorContext, project_id: str):
 
 
 def project_delete_preview(actor: ActorContext, project_id: str) -> dict:
+    """生成项目删除预演：影响范围计数与资源清单，供二次确认展示。"""
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -765,6 +788,10 @@ def project_delete_preview(actor: ActorContext, project_id: str) -> dict:
 def delete_project(
     actor: ActorContext, project_id: str, *, approval_token: str = '', preview_token: str | None = None,
 ) -> dict:
+    """删除项目：经审批门控派发回收 saga，无工作区/仓库/资产范围时直接删除树。
+
+    已有删除意图时按状态返回续办或失败信息；审批通过后由派发器推进回收。
+    """
     facade._require_actor(actor)
     repository = repo()
     project = repository.project(project_id)
@@ -892,6 +919,7 @@ def delete_project(
 
 
 def _pool_result(pool) -> dict[str, object]:
+    """把用户资源池记录序列化为对外字典（含各项限额快照）。"""
     result = {
         'user_id': pool.user_id,
         'total_gpu_hours_per_month': (
@@ -922,6 +950,7 @@ def update_user_pool(
     runtime_instance_quotas: object = _UNSET,
     storage_quotas: object = _UNSET,
 ) -> dict:
+    """更新指定用户的资源池限额（仅系统管理员）；GPU 小时不得低于已用量。"""
     facade._require_actor(actor)
     if not actor.is_superuser:
         raise IDORError('需要超级管理员权限')
@@ -1013,6 +1042,7 @@ def update_user_pool(
 def list_user_pools(
     actor: ActorContext, *, page: int = 1, page_size: int = 50, search: str = '',
 ) -> dict:
+    """分页列出用户资源池（仅系统管理员）；支持用户名/用户 ID 过滤与用量状态。"""
     facade._require_actor(actor)
     if not actor.is_superuser:
         raise IDORError('需要超级管理员权限')
@@ -1046,6 +1076,7 @@ def list_user_pools(
 
 
 def get_user_pool_status(actor: ActorContext, target_user_id: int) -> dict:
+    """查看用户资源池状态：超管可看任意用户，普通用户仅限本人；未配置返回零值视图。"""
     facade._require_actor(actor)
     if not actor.is_superuser and int(target_user_id) != actor.user_id:
         raise IDORError('无权查看其他用户的资源池')
@@ -1077,6 +1108,7 @@ def get_user_pool_status(actor: ActorContext, target_user_id: int) -> dict:
 
 
 def reset_user_pool_cycle(actor: ActorContext, *, target_user_id: int) -> dict:
+    """手动重置用户月度用量（仅系统管理员）：用量清零、预留保留并落审计。"""
     facade._require_actor(actor)
     if not actor.is_superuser:
         raise IDORError('需要超级管理员权限')
@@ -1105,6 +1137,7 @@ def reset_user_pool_cycle(actor: ActorContext, *, target_user_id: int) -> dict:
 
 
 def auto_reset_expired_user_pools(payload: Mapping[str, object] | None = None) -> dict:
+    """Worker 任务：批量重置跨月过期用户池的月度用量，返回重置计数。"""
     if payload is not None:
         if not isinstance(payload, Mapping):
             raise ValidationError('worker payload 必须是对象')
@@ -1129,6 +1162,7 @@ def list_user_pool_reset_records(
     actor: ActorContext, *, target_user_id: int | None = None,
     page: int = 1, page_size: int = 50,
 ) -> dict:
+    """分页列出用户池重置记录：超管可查任意用户，普通用户仅本人。"""
     facade._require_actor(actor)
     if not actor.is_superuser:
         target_user_id = actor.user_id

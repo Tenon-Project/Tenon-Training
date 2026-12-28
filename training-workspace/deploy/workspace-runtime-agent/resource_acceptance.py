@@ -1,3 +1,5 @@
+"""R40-R45 资源验收预检 CLI：校验真实 Runtime 目标并输出 fail-closed 执行计划。"""
+
 from __future__ import annotations
 
 import argparse
@@ -57,12 +59,16 @@ _REQUIREMENTS = (
 
 @dataclass(frozen=True)
 class DeniedEgressProbe:
+    """被拒出站探测目标：拒绝类别与探测 URL。"""
+
     category: str
     url: str
 
 
 @dataclass(frozen=True)
 class AcceptanceBudget:
+    """验收预算：维护窗口、双工作区标识与各项资源/出站限额。"""
+
     maintenance_window_id: str
     workspace_ids: tuple[str, str]
     duration_seconds: int
@@ -80,6 +86,7 @@ class AcceptanceBudget:
 
 
 def _canonical_uuid(value: object, field: str) -> str:
+    """校验值为规范小写 UUID 字符串，否则抛 ValueError。"""
     if not isinstance(value, str):
         raise ValueError(f"{field} is invalid")
     try:
@@ -98,6 +105,7 @@ def _bounded_int(
     minimum: int,
     maximum: int,
 ) -> int:
+    """校验值为闭区间 [minimum, maximum] 内的整数（布尔值视为非法）。"""
     if (
         isinstance(value, bool)
         or not isinstance(value, int)
@@ -108,6 +116,7 @@ def _bounded_int(
 
 
 def _https_url(value: object, field: str) -> str:
+    """校验值为纯 HTTPS URL：无凭据、查询串与片段，端口可选。"""
     if (
         not isinstance(value, str)
         or not value
@@ -134,6 +143,17 @@ def _https_url(value: object, field: str) -> str:
 
 
 def load_budget(path: Path) -> AcceptanceBudget:
+    """从 JSON 文件加载验收预算并做全量结构校验。
+
+    Args:
+        path: 预算文件的绝对路径。
+
+    Returns:
+        校验通过的验收预算对象。
+
+    Raises:
+        ValueError: 文件不可读、结构非法或任一字段越界。
+    """
     if (
         not path.is_absolute()
         or path.is_symlink()
@@ -281,12 +301,14 @@ def load_budget(path: Path) -> AcceptanceBudget:
 
 
 def _mapping(value: object, field: str) -> Mapping[str, object]:
+    """校验字段值必须是映射结构，否则抛 ValueError。"""
     if not isinstance(value, dict):
         raise ValueError(f"{field} is invalid")
     return value
 
 
 def _positive(value: object, field: str, maximum: int = 2**63 - 1) -> int:
+    """校验正整数，上限缺省为 2**63-1。"""
     return _bounded_int(value, field, minimum=1, maximum=maximum)
 
 
@@ -296,6 +318,19 @@ def _labels(
     workspace_id: str,
     kind: str,
 ) -> Mapping[str, object]:
+    """校验容器身份标签与工作区绑定一致。
+
+    Args:
+        inspection: docker inspect 输出。
+        workspace_id: 期望绑定的工作区标识。
+        kind: 容器类别（Runtime 或 egress proxy）。
+
+    Returns:
+        校验通过的标签映射。
+
+    Raises:
+        ValueError: 标签缺失或身份标签非法。
+    """
     config = _mapping(inspection.get("Config"), f"{kind} Config")
     labels = _mapping(config.get("Labels"), f"{kind} labels")
     expected = (
@@ -323,6 +358,19 @@ def _security_limits(
     workspace_id: str,
     kind: str,
 ) -> tuple[Mapping[str, object], Mapping[str, object], Mapping[str, object]]:
+    """校验容器安全基线并返回（标签, HostConfig, State）三元组。
+
+    Args:
+        inspection: docker inspect 输出。
+        workspace_id: 期望绑定的工作区标识。
+        kind: 容器类别。
+
+    Returns:
+        标签、HostConfig 与 State 的三元组。
+
+    Raises:
+        ValueError: 运行状态、特权、只读根、能力、安全选项或网络隔离不满足。
+    """
     labels = _labels(inspection, workspace_id=workspace_id, kind=kind)
     host = _mapping(inspection.get("HostConfig"), f"{kind} HostConfig")
     state = _mapping(inspection.get("State"), f"{kind} State")
@@ -348,6 +396,7 @@ def _security_limits(
 
 
 def _io_limit(host: Mapping[str, object], field: str) -> dict[str, object]:
+    """解析单个块设备 IO 限速项，要求单元素且速率合法。"""
     value = host.get(field)
     if not isinstance(value, list) or len(value) != 1:
         raise ValueError("Runtime IO limits must be finite and unambiguous")
@@ -365,6 +414,7 @@ def _io_limit(host: Mapping[str, object], field: str) -> dict[str, object]:
 
 
 def _ulimits(host: Mapping[str, object]) -> dict[str, int]:
+    """解析 ulimit 列表：nofile 必需，nproc 可选，软限不得高于硬限。"""
     value = host.get("Ulimits")
     if not isinstance(value, list):
         raise ValueError("Runtime ulimits are invalid")
@@ -390,6 +440,18 @@ def _runtime_target(
     workspace_id: str,
     inspection: Mapping[str, object],
 ) -> dict[str, object]:
+    """提取并校验 Runtime 容器目标及其资源限额。
+
+    Args:
+        workspace_id: 工作区标识。
+        inspection: Runtime 容器的 docker inspect 输出。
+
+    Returns:
+        含容器 ID、PID、epoch、规格摘要、卷名与资源限额的目标字典。
+
+    Raises:
+        ValueError: 安全基线、内存/交换、CPU、ulimit、IO 限速或挂载校验失败。
+    """
     labels, host, state = _security_limits(
         inspection,
         workspace_id=workspace_id,
@@ -477,6 +539,18 @@ def _proxy_target(
     workspace_id: str,
     inspection: Mapping[str, object],
 ) -> dict[str, object]:
+    """提取并校验出站代理容器目标及其 SM_EGRESS_* 限额。
+
+    Args:
+        workspace_id: 工作区标识。
+        inspection: 出站代理容器的 docker inspect 输出。
+
+    Returns:
+        含代理容器 ID、PID、epoch、规格摘要与出站限额的目标字典。
+
+    Raises:
+        ValueError: 安全基线、环境变量或限额校验失败。
+    """
     labels, host, state = _security_limits(
         inspection,
         workspace_id=workspace_id,
@@ -559,6 +633,7 @@ def _proxy_target(
 
 
 def _validate_network(workspace_id: str, inspection: Mapping[str, object]) -> None:
+    """校验工作区网络是按工作区隔离的内部网络且标签正确。"""
     if (
         inspection.get("Name") != f"sm-workspace-{workspace_id}"
         or inspection.get("Internal") is not True
@@ -576,6 +651,18 @@ def build_execution_plan(
     budget: AcceptanceBudget,
     inspections: Mapping[str, Mapping[str, object]],
 ) -> dict[str, object]:
+    """基于验收预算与容器 inspect 输出构建 fail-closed 执行计划。
+
+    Args:
+        budget: 已通过校验的验收预算。
+        inspections: 以工作区标识为键的 {runtime, proxy, network} inspect 映射。
+
+    Returns:
+        schema_version 为 1、状态为 ready_for_execution 的执行计划。
+
+    Raises:
+        ValueError: inspect 与预算不匹配、身份绑定不一致或限额不可行。
+    """
     if set(inspections) != set(budget.workspace_ids):
         raise ValueError("Runtime inspections must match the two budget Workspaces")
     allowed_target = urlsplit(budget.allowed_egress_probe_url)
@@ -667,6 +754,7 @@ def build_execution_plan(
 
 
 def _docker(*args: str, timeout: int = 20) -> str:
+    """执行 docker CLI 子命令并返回标准输出（带超时与输出大小上限）。"""
     executable = shutil.which("docker")
     if executable is None or not Path(executable).is_absolute():
         raise ValueError("Docker CLI is unavailable")
@@ -694,6 +782,17 @@ def _docker(*args: str, timeout: int = 20) -> str:
 def _discover_inspections(
     workspace_ids: tuple[str, str],
 ) -> dict[str, dict[str, object]]:
+    """按标签发现每个工作区的 Runtime、代理与网络 inspect 数据。
+
+    Args:
+        workspace_ids: 两个工作区标识。
+
+    Returns:
+        以工作区标识为键、值为 {runtime, proxy, network} 的映射。
+
+    Raises:
+        ValueError: Docker 不可用、容器数量不符或响应非法。
+    """
     result: dict[str, dict[str, object]] = {}
     for workspace_id in workspace_ids:
         runtime_ids = tuple(
@@ -754,6 +853,14 @@ def _discover_inspections(
 
 
 def main(argv: list[str] | None = None) -> int:
+    """命令行入口：预检部署环境、加载预算并输出执行计划 JSON。
+
+    Args:
+        argv: 命令行参数列表；缺省时读取 sys.argv。
+
+    Returns:
+        成功时返回 0；失败时经 parser.exit 以退出码 2 终止。
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Validate two real Runtime targets and emit a fail-closed R40-R45 "

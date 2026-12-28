@@ -377,7 +377,9 @@ class CommandResult:
 class CommandRunner(Protocol):
     """验收命令执行器的协议接口，便于在测试中替换为假实现。"""
 
-    def run(self, argv: Sequence[str], *, timeout: float) -> CommandResult: ...
+    def run(self, argv: Sequence[str], *, timeout: float) -> CommandResult:
+        """执行一次外部命令并返回结果快照。"""
+        ...
 
 
 class SubprocessRunner:

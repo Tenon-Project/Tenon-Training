@@ -24,6 +24,7 @@ def proxy_cookie_name(session_id: object) -> str:
 def service(plugin: object) -> TensorBoardSessionV3Service:
     """组装 TensorBoard 会话 V3 服务：注入宿主任务队列、本地服务与审计依赖。"""
     def enqueue_prepare(session_id: str, attempt: int) -> object:
+        """把会话准备任务投递到默认队列（按尝试次数幂等）。"""
         # 把会话准备任务投递到默认队列，按尝试次数生成幂等键。
         return plugin.host_enqueue_task(
             "default",
@@ -33,6 +34,7 @@ def service(plugin: object) -> TensorBoardSessionV3Service:
         )
 
     def running(session_id: str) -> bool:
+        """查询 TensorBoard 本地服务是否处于运行态。"""
         # 查询 TensorBoard 本地服务是否处于运行态；查询异常视为未运行。
         try:
             status = plugin.host_get_local_service_status(f"tensorboard-{session_id}")
@@ -41,6 +43,7 @@ def service(plugin: object) -> TensorBoardSessionV3Service:
         return bool(status.running)
 
     def audit(action: str, actor: object, session_id: str) -> None:
+        """写入 TensorBoard 会话相关审计记录。"""
         # 写入 TensorBoard 会话相关审计记录。
         plugin.write_audit(
             int(actor.user_id),

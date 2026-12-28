@@ -1,4 +1,4 @@
-"""Training Workspace's adapter from generic Runtime DTOs to Workspace state."""
+"""Training Workspace 插件的中性 Runtime 契约适配层：把通用 Runtime DTO 翻译为 Workspace 领域状态。"""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ from src.apps.core.runtime_control.volume_contracts import (
 
 
 def _to_host_identity(value: object) -> object:
-    """Translate the plugin-owned Workspace identity at the host boundary."""
+    """在宿主边界把插件自有的 Workspace 标识翻译为中性宿主标识。"""
     if not isinstance(value, Mapping):
         return value
     result = dict(value)
@@ -77,12 +77,14 @@ def _to_host_identity(value: object) -> object:
 
 
 def to_host_runtime_identity(value: object) -> object:
-    """Expose the Workspace-to-Host identity translation to plugin tests."""
+    """向插件测试暴露 Workspace→宿主标识翻译能力。"""
     return _to_host_identity(value)
 
 
 @dataclass(frozen=True)
 class RuntimeSpec:
+    """Workspace 运行时规格：宿主 RuntimeSpec 的插件侧冻结视图。"""
+
     schema_version: int
     workspace_id: str
     owner_user_id: int
@@ -101,6 +103,11 @@ class RuntimeSpec:
 
     @classmethod
     def from_host(cls, value: HostRuntimeSpec) -> "RuntimeSpec":
+        """从宿主 RuntimeSpec 构造插件视图，并校验受管/预览/恢复模式的网络约束。
+
+        Raises:
+            ContractValidationError: 公网出口未启用 allowlist、受限恢复或隔离预览规格非法。
+        """
         plugin_environment = _parse_plugin_environment(
             dict(value.plugin_environment),
             network=value.network,
@@ -143,10 +150,11 @@ class RuntimeSpec:
 
     @property
     def resource_id(self) -> str:
-        """Expose the neutral host identity to shared Runtime helpers."""
+        """向共享 Runtime 辅助函数暴露中性宿主标识。"""
         return self.workspace_id
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为宿主侧字典；Workspace 自有环境变量不进入宿主 environment。"""
         host_environment = {
             name: value
             for name, value in self.environment
@@ -205,6 +213,14 @@ def _split_environment(
     allowed_hosts: tuple[object, ...],
     allowed_ports: tuple[object, ...],
 ) -> tuple[dict[str, str], dict[str, str]]:
+    """把 environment 映射拆分为宿主字段与 Workspace 字段，并逐项校验取值。
+
+    Returns:
+        (宿主字段字典, Workspace 字段字典)。
+
+    Raises:
+        ContractValidationError: 出现未允许字段、取值非法或总量超限。
+    """
     if not isinstance(value, Mapping):
         raise ContractValidationError("runtime_spec.environment must be an object")
     host_values: dict[str, str] = {}
@@ -303,6 +319,7 @@ def _split_environment(
             hostname = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
             def _valid_host(value: str) -> bool:
+                """判断单个出口主机是否合法：小写主机名或合法 IP。"""
                 if value == value.lower() and hostname.fullmatch(value) is not None:
                     return True
                 try:
@@ -364,6 +381,11 @@ def _parse_plugin_environment(
     *,
     network: object,
 ) -> tuple[tuple[str, str], ...]:
+    """解析 plugin_environment：只允许 Workspace 自有字段，含宿主字段时拒绝。
+
+    Raises:
+        ContractValidationError: 含宿主所属字段或取值非法。
+    """
     host_values, workspace_values = _split_environment(
         value,
         allowed_hosts=tuple(network.allowed_hosts),
@@ -377,7 +399,7 @@ def _parse_plugin_environment(
 
 
 def parse_runtime_spec(value: object) -> RuntimeSpec:
-    """Parse the host DTO, then expose the Workspace plugin facade."""
+    """解析宿主 RuntimeSpec DTO，并返回 Workspace 插件侧门面视图。"""
     if not isinstance(value, Mapping):
         raise ContractValidationError("runtime_spec must be an object")
     original = dict(_to_host_identity(value))
@@ -416,6 +438,8 @@ def parse_runtime_spec(value: object) -> RuntimeSpec:
 
 @dataclass(frozen=True)
 class RuntimeLease:
+    """Workspace 运行时租约：宿主 RuntimeLease 的插件侧冻结视图。"""
+
     lease_id: str
     workspace_id: str
     placement_id: str
@@ -432,6 +456,7 @@ class RuntimeLease:
 
     @classmethod
     def from_host(cls, value: HostRuntimeLease) -> "RuntimeLease":
+        """从宿主租约构造插件视图（resource_id 映射为 workspace_id）。"""
         return cls(
             lease_id=value.lease_id,
             workspace_id=value.resource_id,
@@ -449,6 +474,7 @@ class RuntimeLease:
         )
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为宿主侧字典（workspace_id 映射回 resource_id）。"""
         return {
             "lease_id": self.lease_id,
             "resource_id": self.workspace_id,
@@ -468,6 +494,8 @@ class RuntimeLease:
 
 @dataclass(frozen=True)
 class RuntimeStartCommand:
+    """运行时启动命令：租约、规格与规格摘要的冻结组合。"""
+
     request_id: str
     idempotency_key: str
     lease: RuntimeLease
@@ -476,6 +504,7 @@ class RuntimeStartCommand:
     require_cached_image: bool = False
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为宿主侧启动命令字典；require_cached_image 仅在为真时输出。"""
         return {
             "request_id": self.request_id,
             "idempotency_key": self.idempotency_key,
@@ -487,6 +516,11 @@ class RuntimeStartCommand:
 
 
 def parse_runtime_start_command(value: object) -> RuntimeStartCommand:
+    """解析启动命令：校验 spec_sha256 与规格一致后翻译为宿主标识并重算摘要。
+
+    Raises:
+        ContractValidationError: 非对象输入或 spec_sha256 与 spec 不匹配。
+    """
     if not isinstance(value, Mapping):
         raise ContractValidationError("start_command must be an object")
     raw_original = dict(value)
@@ -526,6 +560,8 @@ def parse_runtime_start_command(value: object) -> RuntimeStartCommand:
 
 @dataclass(frozen=True)
 class RuntimeStopCommand:
+    """运行时停止命令：带租约、围栏纪元与宽限期的冻结参数。"""
+
     request_id: str
     idempotency_key: str
     lease_id: str
@@ -536,6 +572,7 @@ class RuntimeStopCommand:
     reason: str
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为宿主侧停止命令字典（workspace_id 映射回 resource_id）。"""
         return {
             "request_id": self.request_id,
             "idempotency_key": self.idempotency_key,
@@ -549,6 +586,7 @@ class RuntimeStopCommand:
 
 
 def parse_runtime_stop_command(value: object) -> RuntimeStopCommand:
+    """解析停止命令：翻译宿主标识后构造插件侧冻结命令。"""
     command = parse_host_runtime_stop_command(_to_host_identity(value))
     return RuntimeStopCommand(
         request_id=command.request_id,
@@ -564,6 +602,8 @@ def parse_runtime_stop_command(value: object) -> RuntimeStopCommand:
 
 @dataclass(frozen=True)
 class RuntimeStopNoticeCommand:
+    """停止预告命令：倒计时、原因与可取消标记的冻结参数。"""
+
     request_id: str
     idempotency_key: str
     lease_id: str
@@ -575,6 +615,7 @@ class RuntimeStopNoticeCommand:
     cancellable: bool
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为宿主侧停止预告命令字典（workspace_id 映射回 resource_id）。"""
         return {
             "request_id": self.request_id,
             "idempotency_key": self.idempotency_key,
@@ -589,6 +630,7 @@ class RuntimeStopNoticeCommand:
 
 
 def parse_runtime_stop_notice_command(value: object) -> RuntimeStopNoticeCommand:
+    """解析停止预告命令：翻译宿主标识后构造插件侧冻结命令。"""
     command = parse_host_runtime_stop_notice_command(_to_host_identity(value))
     return RuntimeStopNoticeCommand(
         request_id=command.request_id,
@@ -605,6 +647,8 @@ def parse_runtime_stop_notice_command(value: object) -> RuntimeStopNoticeCommand
 
 @dataclass(frozen=True)
 class RuntimeEnsureAbsentCommand:
+    """确保工作区不存在命令：带最大围栏纪元约束的调和解散指令。"""
+
     schema_version: int
     request_id: str
     workspace_id: str
@@ -614,6 +658,7 @@ class RuntimeEnsureAbsentCommand:
     reason: str
 
     def to_dict(self) -> dict[str, object]:
+        """序列化为宿主侧调和解散命令字典（workspace_id 映射回 resource_id）。"""
         return {
             "schema_version": self.schema_version,
             "request_id": self.request_id,
@@ -626,6 +671,7 @@ class RuntimeEnsureAbsentCommand:
 
 
 def parse_runtime_ensure_absent_command(value: object) -> RuntimeEnsureAbsentCommand:
+    """解析确保不存在命令：翻译宿主标识后构造插件侧冻结命令。"""
     command = parse_host_runtime_ensure_absent_command(_to_host_identity(value))
     return RuntimeEnsureAbsentCommand(
         schema_version=command.schema_version,
@@ -639,122 +685,161 @@ def parse_runtime_ensure_absent_command(value: object) -> RuntimeEnsureAbsentCom
 
 
 class _RuntimeVolumeCommand:
+    """卷类命令基类：包装宿主卷命令并把 resource_id 暴露为 workspace_id。"""
+
     def __init__(self, value: object) -> None:
+        """保存被包装的宿主卷命令对象。"""
         self._value = value
 
     @property
     def schema_version(self):
+        """契约结构版本号。"""
         return self._value.schema_version
 
     @property
     def request_id(self):
+        """请求标识。"""
         return self._value.request_id
 
     @property
     def owner_plugin_id(self):
+        """所属插件标识。"""
         return self._value.owner_plugin_id
 
     @property
     def placement_id(self):
+        """放置标识。"""
         return self._value.placement_id
 
     @property
     def placement_version(self):
+        """放置版本号。"""
         return self._value.placement_version
 
     @property
     def workspace_id(self):
+        """工作区标识（宿主的 resource_id）。"""
         return self._value.resource_id
 
     @property
     def volume_ref(self):
+        """卷引用。"""
         return self._value.volume_ref
 
     @property
     def source_template_id(self):
+        """源模板标识。"""
         return self._value.source_template_id
 
     @property
     def target_template_id(self):
+        """目标模板标识。"""
         return self._value.target_template_id
 
     @property
     def idempotency_key(self):
+        """幂等键。"""
         return self._value.idempotency_key
 
     def to_dict(self) -> dict[str, object]:
+        """透传宿主卷命令的序列化结果。"""
         return self._value.to_dict()
 
 
 class RuntimeRecoveryCreateCommand(_RuntimeVolumeCommand):
+    """恢复卷创建命令：携带源/目标镜像摘要与配置、卷结构版本。"""
+
     @property
     def source_image_digest(self):
+        """源镜像摘要。"""
         return self._value.source_image_digest
 
     @property
     def source_extension_digest(self):
+        """源扩展摘要。"""
         return self._value.source_extension_digest
 
     @property
     def source_config_schema_version(self):
+        """源配置结构版本号。"""
         return self._value.source_config_schema_version
 
     @property
     def source_volume_schema_version(self):
+        """源卷结构版本号。"""
         return self._value.source_volume_schema_version
 
     @property
     def target_config_schema_version(self):
+        """目标配置结构版本号。"""
         return self._value.target_config_schema_version
 
     @property
     def target_volume_schema_version(self):
+        """目标卷结构版本号。"""
         return self._value.target_volume_schema_version
 
 
 class RuntimeVolumeMigrateCommand(_RuntimeVolumeCommand):
+    """卷迁移命令：携带恢复引用与源/目标结构版本。"""
+
     @property
     def recovery_ref(self):
+        """恢复引用。"""
         return self._value.recovery_ref
 
     @property
     def source_config_schema_version(self):
+        """源配置结构版本号。"""
         return self._value.source_config_schema_version
 
     @property
     def source_volume_schema_version(self):
+        """源卷结构版本号。"""
         return self._value.source_volume_schema_version
 
     @property
     def target_config_schema_version(self):
+        """目标配置结构版本号。"""
         return self._value.target_config_schema_version
 
     @property
     def target_volume_schema_version(self):
+        """目标卷结构版本号。"""
         return self._value.target_volume_schema_version
 
 
 class RuntimeRecoveryRestoreCommand(_RuntimeVolumeCommand):
+    """恢复卷还原命令：携带恢复引用与还原原因。"""
+
     @property
     def recovery_ref(self):
+        """恢复引用。"""
         return self._value.recovery_ref
 
     @property
     def reason(self):
+        """还原原因。"""
         return self._value.reason
 
 
 class RuntimeRecoveryDeleteCommand(_RuntimeVolumeCommand):
+    """恢复卷删除命令。"""
+
     @property
     def recovery_ref(self):
+        """恢复引用。"""
         return self._value.recovery_ref
 
 
 class RuntimeVolumeDeleteCommand(_RuntimeVolumeCommand):
+    """卷删除命令：仅继承基类字段，无附加属性。"""
+
     pass
 
 
 def parse_runtime_volume_command(value: object, *, operation: str):
+    """按操作类型解析宿主卷命令并包装为对应的插件侧命令类型。"""
     command = parse_host_runtime_volume_command(
         _to_host_identity(value),
         operation=operation,
@@ -778,6 +863,8 @@ _IMAGE_PREPARE_ERROR = re.compile(r"image_prepare_[a-z0-9_]{1,48}")
 
 @dataclass(frozen=True)
 class RuntimeImagePrepareRequest:
+    """镜像预热控制协议请求：仅缓存场景，由独立 Agent 与 Gateway 共享。"""
+
     host_id: str
     host_instance_id: str
     request_id: str
@@ -786,6 +873,11 @@ class RuntimeImagePrepareRequest:
 
     @classmethod
     def parse(cls, value: object) -> "RuntimeImagePrepareRequest":
+        """严格解析请求字段：字段集合、UUID 身份、摘要格式与架构白名单。
+
+        Raises:
+            ValueError: 字段、身份、摘要或架构非法。
+        """
         if type(value) is not dict or set(value) != _IMAGE_PREPARE_FIELDS:
             raise ValueError("image preparation request fields invalid")
         for key in ("host_id", "host_instance_id", "request_id"):
@@ -796,23 +888,36 @@ class RuntimeImagePrepareRequest:
         return cls(**value)
 
     def to_dict(self) -> dict[str, str]:
+        """按协议字段集合序列化为字典。"""
         return {key: getattr(self, key) for key in _IMAGE_PREPARE_FIELDS}
 
     def command_wire(self) -> dict[str, object]:
+        """构造下行控制消息线格式（schema_version=1、type=image_prepare）。"""
         return {"schema_version": 1, "type": "image_prepare", **self.to_dict()}
 
     @classmethod
     def parse_wire(cls, value: object) -> "RuntimeImagePrepareRequest":
+        """解析下行控制消息：校验消息类型后剥离信封字段再解析请求体。
+
+        Raises:
+            ValueError: 消息身份非法。
+        """
         if type(value) is not dict or value.get("schema_version") != 1 or value.get("type") != "image_prepare":
             raise ValueError("image preparation wire identity invalid")
         return cls.parse({k: v for k, v in value.items() if k not in {"schema_version", "type"}})
 
     def result_wire(self, *, state: str, error_code: str | None) -> dict[str, object]:
+        """构造结果消息线格式，并自校验身份与状态合法性。"""
         value = {"schema_version": 1, "type": "image_prepare_result", **self.to_dict(), "state": state, "error_code": error_code}
         self.parse_result(value)
         return value
 
     def parse_result(self, value: object) -> dict[str, object]:
+        """严格解析结果消息：字段集合、身份回填一致、状态枚举与错误码格式。
+
+        Raises:
+            ValueError: 结果身份、状态或错误码非法。
+        """
         if (type(value) is not dict or set(value) != _IMAGE_PREPARE_FIELDS | {"schema_version", "type", "state", "error_code"}
                 or value["schema_version"] != 1 or value["type"] != "image_prepare_result"
                 or any(value[key] != getattr(self, key) for key in _IMAGE_PREPARE_FIELDS)

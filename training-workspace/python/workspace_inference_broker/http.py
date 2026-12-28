@@ -31,8 +31,12 @@ _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 class BrokerDispatcher(Protocol):
     """推理转发器的分发能力协议，涵盖非流式与流式两条路径。"""
 
-    async def dispatch(self, request: BrokerRequest) -> bytes: ...
-    def dispatch_stream(self, request: BrokerRequest) -> AsyncGenerator[bytes, None]: ...
+    async def dispatch(self, request: BrokerRequest) -> bytes:
+        """转发非流式请求并返回完整响应体。"""
+        ...
+    def dispatch_stream(self, request: BrokerRequest) -> AsyncGenerator[bytes, None]:
+        """逐块产出流式响应。"""
+        ...
 
 
 # 准入签发回调类型：按端点、capability、协议、模型、请求摘要与流式标记换取 run_id。

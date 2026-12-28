@@ -1,3 +1,5 @@
+"""工作区停止确认意图：短期令牌签发与核销（缓存承载，TTL 120 秒）。"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -18,8 +20,11 @@ _PURPOSE = 'workspace-stop-confirmation-v1'
 
 
 class WorkspaceStopIntentService:
+    """停止确认意图服务：签发短期令牌并在核销时校验租约权威。"""
+
     def __init__(self, repository: WorkspaceLifecycleRepository, *, cache, resolve_lease, resolve_usage_lease,
                  now=lambda: datetime.now(timezone.utc)) -> None:
+        """保存仓储、缓存与租约解析回调。"""
         self._repository = repository
         self._cache = cache
         self._resolve_lease = resolve_lease
@@ -28,9 +33,11 @@ class WorkspaceStopIntentService:
 
     @staticmethod
     def _key(token_hash: str) -> CacheKey:
+        """按 token 摘要构造缓存键。"""
         return CacheKey({'token_hash': token_hash})
 
     def _active_authority(self, workspace_id: str, lease_id: str, placement_version: int) -> str | None:
+        """核验运行/用量双租约一致时返回停止权威哈希，否则 None。"""
         live = self._resolve_lease(workspace_id)
         if (not isinstance(live, Mapping) or live.get('workspace_id') != workspace_id
                 or live.get('active') is not True or live.get('lease_id') != lease_id
@@ -48,6 +55,7 @@ class WorkspaceStopIntentService:
     def issue(self, *, workspace_id: str, project_id: str, actor_user_id: int,
               allow_project_admin: bool, expected_version: int, channel: str = "manager",
               document_proof: Mapping[str, object] | None = None, allow_unsaved: bool = False) -> dict[str, object] | None:
+        """签发停止确认令牌；权限/租约/文档证明不满足时返回 None。"""
         if channel not in {'manager', 'runtime'} or type(allow_unsaved) is not bool or (allow_unsaved and (channel != 'runtime' or document_proof is not None)):
             raise ValueError('invalid stop confirmation channel')
         if document_proof is not None and (channel != 'runtime' or not document_proof_fresh(document_proof, now=self._now())):
@@ -81,6 +89,7 @@ class WorkspaceStopIntentService:
     def proof(self, *, token: str, workspace_id: str, project_id: str, actor_user_id: int,
               expected_version: int, channel: str = "manager",
               document_proof: Mapping[str, object] | None = None, allow_unsaved: bool = False) -> dict[str, object]:
+        """核销停止确认令牌：校验记录、通道与权威后返回证明。"""
         if channel not in {"manager", "runtime"} or type(token) is not str or not _TOKEN.fullmatch(token) or type(allow_unsaved) is not bool or (allow_unsaved and document_proof is not None):
             raise WorkspaceStopIntentStale()
         digest = sha256(token.encode()).hexdigest()

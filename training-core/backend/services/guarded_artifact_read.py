@@ -92,6 +92,7 @@ def download_path(kind, resource_id):
 
 
 def _verified_stream(storage, artifact):
+    """产出经整包摘要校验的受保护产物分块流（单分块前瞻）。"""
     # 最多保留一个前瞻分块；放行末尾字节前先完成整包摘要校验，
     # 空产物同样处理。各分块均已独立校验。
     source=iter(iter_artifact(storage, artifact.object_key,job=str(artifact.job_id),project=str(artifact.project_id),

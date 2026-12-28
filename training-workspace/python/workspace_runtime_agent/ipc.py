@@ -1,3 +1,5 @@
+"""Workspace Runtime Agent 的 IPC 服务端：Unix socket 控制面、扩展注册、事件转发与 fencing 绑定管理。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -24,21 +26,31 @@ logger = logging.getLogger(__name__)
 
 
 class RuntimeIpcError(RuntimeError):
+    """Workspace IPC 领域错误基类。"""
+
     pass
 
 
 class RuntimeIpcUnavailable(RuntimeIpcError):
+    """Workspace IPC 运行时不可用错误（绑定缺失、超时或连接中断）。"""
+
     pass
 
 
 class RuntimeEventRejected(RuntimeIpcError):
+    """事件处理被业务侧拒绝，携带机器可读错误码。"""
+
     def __init__(self, error_code: str) -> None:
+        """记录拒绝错误码并构造错误消息。"""
         self.error_code = error_code
         super().__init__(f'Runtime event rejected: {error_code}')
 
 
 class _RequestRejected(RuntimeIpcError):
+    """协议层拒绝的错误，携带机器可读错误码。"""
+
     def __init__(self, code: str) -> None:
+        """记录协议拒绝错误码。"""
         super().__init__(code)
         self.code = code
 
@@ -119,6 +131,8 @@ _ACTIVITY_STATUS_FIELDS = frozenset(
 
 @dataclass(frozen=True)
 class RuntimeIpcBinding:
+    """IPC 绑定：工作区、租约、fencing 纪元与宿主 socket 路径的冻结组合。"""
+
     workspace_id: str
     lease_id: str
     fencing_epoch: int
@@ -131,6 +145,8 @@ class RuntimeIpcBinding:
 
 @dataclass(frozen=True)
 class RuntimeIpcMount:
+    """IPC 挂载描述：宿主与容器内的 socket 路径映射（bridge 字段仅测试专用）。"""
+
     host_directory: Path
     host_socket: Path
     container_directory: str = "/run/tenon"
@@ -146,6 +162,8 @@ class RuntimeIpcMount:
 
 @dataclass
 class _RegisteredExtension:
+    """已注册的 code-server 扩展连接：读写流、写锁与会话标识。"""
+
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     write_lock: asyncio.Lock
@@ -156,6 +174,8 @@ class _RegisteredExtension:
 
 @dataclass
 class _RuntimeServer:
+    """单个工作区 fencing 纪元的 IPC 服务端状态：绑定、连接、限流窗口与渲染器生命周期。"""
+
     binding: RuntimeIpcBinding
     owner_user_id: int
     server: asyncio.AbstractServer
@@ -192,6 +212,11 @@ ExtensionAuthorityVerifier = Callable[
 
 
 def _canonical_uuid(value: object) -> str:
+    """校验并返回规范小写连字符 UUID 文本，非法时抛出协议拒绝错误。
+
+    Raises:
+        _RequestRejected: 值不是规范 UUID 文本。
+    """
     if not isinstance(value, str):
         raise _RequestRejected("message_invalid")
     try:
@@ -204,6 +229,11 @@ def _canonical_uuid(value: object) -> str:
 
 
 def _default_peer_uid(writer: asyncio.StreamWriter) -> int:
+    """从 Unix socket 对端凭据（SO_PEERCRED/getpeereid）解析连接方 UID。
+
+    Raises:
+        RuntimeIpcError: 对端 socket 不可用或凭据机制不支持。
+    """
     raw_socket = writer.get_extra_info("socket")
     if raw_socket is None:
         raise RuntimeIpcError("Workspace IPC peer socket is unavailable")
@@ -227,6 +257,8 @@ def _default_peer_uid(writer: asyncio.StreamWriter) -> int:
 
 
 class AgentRuntimeIpcManager:
+    """宿主侧 IPC 管理器：按 fencing 纪元管理各工作区的 Unix socket 服务端。"""
+
     def __init__(
         self,
         *,
@@ -238,6 +270,11 @@ class AgentRuntimeIpcManager:
         server_authority_verifier: ServerAuthorityVerifier | None = None,
         extension_authority_verifier: ExtensionAuthorityVerifier | None = None,
     ) -> None:
+        """校验根目录安全性与回调可调用性，初始化管理器状态。
+
+        Raises:
+            RuntimeIpcError: 根目录不安全或回调非法。
+        """
         if (
             not isinstance(root, Path)
             or not root.is_absolute()
@@ -262,6 +299,11 @@ class AgentRuntimeIpcManager:
         self._lock = asyncio.Lock()
 
     def mark_recovered_epoch(self, workspace_id: str, fencing_epoch: int) -> None:
+        """登记已恢复的 (工作区, fencing 纪元)，用于标记渲染器历史不完整。
+
+        Raises:
+            RuntimeIpcError: 身份非法或该纪元已有活跃服务端。
+        """
         workspace = _canonical_uuid(workspace_id)
         if type(fencing_epoch) is not int or fencing_epoch < 1 or workspace in self._runtimes:
             raise RuntimeIpcError("Workspace recovered IPC identity is invalid")
@@ -270,6 +312,11 @@ class AgentRuntimeIpcManager:
     def set_server_authority_verifier(
         self, verifier: ServerAuthorityVerifier, extension_verifier: ExtensionAuthorityVerifier,
     ) -> None:
+        """在尚无运行时且未设置过校验器时注入渲染器权威校验器。
+
+        Raises:
+            RuntimeIpcError: 已有运行中运行时、已设置过校验器或校验器不可调用。
+        """
         if (self._runtimes or self._server_authority_verifier is not None
                 or self._extension_authority_verifier is not None
                 or not callable(verifier) or not callable(extension_verifier)):
@@ -279,6 +326,7 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _retire_renderer_sessions(runtime: _RuntimeServer) -> None:
+        """退役已断开的渲染器会话并推进注册代次。"""
         disconnected = {session for session, extension in runtime.sessions.items() if extension is None}
         for session in runtime.renderer_lifecycle.retire_disconnected(disconnected):
             runtime.sessions.pop(session)
@@ -287,6 +335,11 @@ class AgentRuntimeIpcManager:
     async def _renderer_server_event(
         self, runtime: _RuntimeServer, writer: asyncio.StreamWriter, payload: Mapping[str, object],
     ) -> None:
+        """处理渲染器权威事件：校验进程身份、记录权威标识并驱动生命周期状态机。
+
+        Raises:
+            _RequestRejected: 权威校验器缺失、身份非法或生命周期事件非法。
+        """
         verifier = self._server_authority_verifier
         if verifier is None:
             raise _RequestRejected("renderer_authority_unavailable")
@@ -321,6 +374,14 @@ class AgentRuntimeIpcManager:
         self._retire_renderer_sessions(runtime)
 
     async def prepare(self, command: RuntimeStartCommand) -> RuntimeIpcMount:
+        """为启动命令准备 IPC 绑定：创建纪元目录、启动 Unix socket 服务端并返回挂载描述。
+
+        同绑定同所有者重复调用幂等返回；已存在其他纪元时拒绝。
+
+        Raises:
+            TypeError: 命令类型错误。
+            RuntimeIpcError: socket 路径超长、根目录不安全或存在冲突纪元。
+        """
         if not isinstance(command, RuntimeStartCommand):
             raise TypeError("command must be RuntimeStartCommand")
         workspace_id = command.spec.workspace_id
@@ -414,6 +475,12 @@ class AgentRuntimeIpcManager:
         fencing_epoch: int,
         timeout_seconds: int,
     ) -> str:
+        """等待平台扩展完成注册，返回已注册扩展的版本号。
+
+        Raises:
+            RuntimeIpcError: 请求参数非法。
+            RuntimeIpcUnavailable: 绑定不可用、注册超时或扩展已断开。
+        """
         workspace = _canonical_uuid(workspace_id)
         lease = _canonical_uuid(lease_id)
         if (
@@ -456,6 +523,14 @@ class AgentRuntimeIpcManager:
         reason: str,
         timeout_seconds: int,
     ) -> Mapping[str, object]:
+        """停止前保存检查：向全部已注册扩展发起 prepare_stop 并聚合保存状态。
+
+        会话覆盖不完整或渲染器历史缺失时拒绝停止，避免丢失未保存内容。
+
+        Raises:
+            RuntimeIpcError: 请求参数非法或已有 prepare_stop 挂起。
+            RuntimeIpcUnavailable: 绑定不可用、会话覆盖不完整或扩展响应不可用。
+        """
         workspace = _canonical_uuid(workspace_id)
         lease = _canonical_uuid(lease_id)
         if (
@@ -517,6 +592,15 @@ class AgentRuntimeIpcManager:
         pending: dict[str, tuple[_RegisteredExtension, asyncio.Future]],
         message_type: str, payload: Mapping[str, object], timeout_seconds: int,
     ) -> list[Mapping[str, object]]:
+        """向多个已注册扩展并发交换请求/响应，统一处理超时、断连与清理。
+
+        Returns:
+            与扩展一一对应的响应字典列表。
+
+        Raises:
+            RuntimeIpcUnavailable: 响应超时、传输失败或扩展断开。
+            RuntimeIpcError: 响应不是映射类型。
+        """
         deadline = self._now() + timeout_seconds * 1000
         requests = []
         for extension in extensions:
@@ -526,6 +610,7 @@ class AgentRuntimeIpcManager:
             requests.append((extension, nonce, future))
 
         async def exchange(extension, nonce, future):
+            """构造单扩展请求消息、写入并等待对应 future 的响应。"""
             request = {
                 "workspace_id": runtime.binding.workspace_id,
                 "lease_id": runtime.binding.lease_id,
@@ -568,6 +653,11 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _aggregate_prepare_stop(results: list[Mapping[str, object]]) -> Mapping[str, object]:
+        """聚合多扩展 prepare_stop 结果：单会话透传原响应，多会话仅输出有界诊断状态。
+
+        Raises:
+            RuntimeIpcError: 脏文档摘要结构非法。
+        """
         # Preserve the single-session response contract. For multiple sessions
         # report only aggregate, bounded diagnostic state, never document paths.
         saved = True
@@ -685,6 +775,11 @@ class AgentRuntimeIpcManager:
         return {"received": all(result.get("received") is True for result in results)}
 
     async def cleanup(self, workspace_id: str, fencing_epoch: int) -> None:
+        """清理指定纪元的 IPC 运行时：关闭服务端、取消挂起 future、断开连接并删除绑定目录。
+
+        Raises:
+            RuntimeIpcError: 纪元非法或目标纪元比当前绑定更新。
+        """
         workspace = _canonical_uuid(workspace_id)
         if (
             isinstance(fencing_epoch, bool)
@@ -737,6 +832,11 @@ class AgentRuntimeIpcManager:
         workspace_id: str,
         maximum_fencing_epoch: int,
     ) -> None:
+        """清理工作区不超过指定纪元的全部 IPC 绑定目录（先清理活跃运行时再扫目录）。
+
+        Raises:
+            RuntimeIpcError: 纪元非法、存在更新纪元或目录结构不安全。
+        """
         workspace = _canonical_uuid(workspace_id)
         if (
             isinstance(maximum_fencing_epoch, bool)
@@ -785,6 +885,7 @@ class AgentRuntimeIpcManager:
                     self._remove_epoch_if_present(workspace, fencing_epoch)
 
     async def close(self) -> None:
+        """关闭管理器：依次清理全部运行中的 IPC 运行时。"""
         runtimes = tuple(
             (runtime.binding.workspace_id, runtime.binding.fencing_epoch)
             for runtime in self._runtimes.values()
@@ -793,6 +894,12 @@ class AgentRuntimeIpcManager:
             await self.cleanup(workspace_id, fencing_epoch)
 
     async def reconcile_orphans(self, valid_epochs: Mapping[str, int]) -> int:
+        """对账孤儿绑定：删除不在有效纪元映射中的目录，返回删除数量。
+
+        Raises:
+            TypeError: 有效纪元不是映射。
+            RuntimeIpcError: 纪元非法、根目录不安全或超出硬上限。
+        """
         if not isinstance(valid_epochs, Mapping):
             raise TypeError("valid IPC epochs must be a mapping")
         normalized: dict[str, int] = {}
@@ -858,6 +965,7 @@ class AgentRuntimeIpcManager:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """接入新连接：校验运行时存在与连接上限，超限时标记注册溢出并拒绝。"""
         runtime = self._runtimes.get(workspace_id)
         if runtime is None:
             writer.close()
@@ -878,6 +986,7 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _consume_client_exception(task: asyncio.Task) -> None:
+        """消费客户端任务的异常，避免未取回异常告警（取消的任务直接忽略）。"""
         if task.cancelled():
             return
         try:
@@ -891,6 +1000,10 @@ class AgentRuntimeIpcManager:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """处理单个客户端连接：UID 校验、注册、消息分派与断连清理。
+
+        注册消息走扩展会话流程；其余消息经限流后交给事件处理器或 Git SSH 代理。
+        """
         extension: _RegisteredExtension | None = None
         disconnect_reason = "peer_eof"
         raw: bytes = b""
@@ -979,11 +1092,13 @@ class AgentRuntimeIpcManager:
                     raise _RequestRejected("git_ssh_broker_unavailable")
 
                 async def event(name: str, value: Mapping[str, object], nonce: str, deadline: int) -> object:
+                    """经事件处理器调用 action API（客户端不得自行申请公钥）。"""
                     # 客户端绝不能经 action API 自己申请公钥；此处仅 Agent 调用。
                     return await self._event_handler(runtime.binding, "action",
                         {"name": name, "input": dict(value)}, nonce, deadline)
 
                 async def ready() -> None:
+                    """向客户端回送 Git SSH 流就绪响应。"""
                     await self._write(writer, self._response(runtime.binding, request, data={"ready": True}))
 
                 task = asyncio.current_task()
@@ -1085,6 +1200,11 @@ class AgentRuntimeIpcManager:
         workspace_id: str,
         fencing_epoch: int,
     ) -> RuntimeIpcBinding:
+        """返回指定纪元的 IPC 绑定，不可用时抛出不可用错误。
+
+        Raises:
+            RuntimeIpcUnavailable: 绑定不存在或纪元不匹配。
+        """
         workspace = _canonical_uuid(workspace_id)
         async with self._lock:
             runtime = self._runtimes.get(workspace)
@@ -1097,6 +1217,11 @@ class AgentRuntimeIpcManager:
         runtime: _RuntimeServer,
         extension: _RegisteredExtension,
     ) -> None:
+        """服务已注册扩展的上行消息：prepare_stop 结果、会话就绪/终态清理与停止预告 ack。
+
+        Raises:
+            _RequestRejected: 消息不在挂起请求中、载荷非法或类型不受支持。
+        """
         while not extension.reader.at_eof():
             raw = await self._read(extension.reader, timeout_seconds=None)
             request = self._parse_message(runtime, raw)
@@ -1140,6 +1265,11 @@ class AgentRuntimeIpcManager:
         *,
         timeout_seconds: float | None = 35,
     ) -> bytes:
+        """读取一行 JSON 消息（可带超时），校验完整性与大小上限后去掉换行返回。
+
+        Raises:
+            RuntimeIpcError: 超出硬限制、消息不完整或超长。
+        """
         try:
             if timeout_seconds is None:
                 value = await reader.readline()
@@ -1157,6 +1287,15 @@ class AgentRuntimeIpcManager:
     def _parse_message(
         self, runtime: _RuntimeServer, raw: bytes
     ) -> dict[str, object]:
+        """解析并校验 IPC 消息：字段集合、绑定一致性、deadline、nonce 防重放与类型白名单。
+
+        Returns:
+            规范化后的请求字典（UUID 字段已回填规范文本）。
+
+        Raises:
+            RuntimeIpcError: JSON 非法、字段集合不符或消息超限。
+            _RequestRejected: 绑定过期、deadline 非法、nonce 重放或类型不受支持。
+        """
         try:
             value = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -1216,6 +1355,11 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _validate_payload(message_type: str, payload: object) -> None:
+        """按消息类型严格校验载荷字段集合与取值。
+
+        Raises:
+            _RequestRejected: 载荷结构、取值非法或消息类型不受支持。
+        """
         if not isinstance(payload, Mapping):
             raise _RequestRejected("payload_invalid")
         value = dict(payload)
@@ -1333,6 +1477,7 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _is_training_read(payload: object) -> bool:
+        """判断 action 载荷是否为受管 training_read 查询（用于独立限流）。"""
         if (not isinstance(payload, Mapping) or set(payload) != {'name', 'input'}
                 or payload.get('name') != 'training_read' or not isinstance(payload.get('input'), Mapping)):
             return False
@@ -1358,6 +1503,11 @@ class AgentRuntimeIpcManager:
         return True
 
     def _enforce_training_read_rate(self, runtime: _RuntimeServer) -> None:
+        """对 training_read 施加工作区/属主/宿主三层滑动窗口限流。
+
+        Raises:
+            _RequestRejected: 任一窗口超限。
+        """
         now = self._now()
         window_start = now - _EVENT_RATE_WINDOW_MILLISECONDS
         history = self._training_read_history
@@ -1380,6 +1530,11 @@ class AgentRuntimeIpcManager:
         message_type: str,
         payload: object,
     ) -> None:
+        """对 action/git_ssh_stream/activity 消息施加滑动窗口限流。
+
+        Raises:
+            _RequestRejected: 窗口超限。
+        """
         if message_type == 'action' and self._is_training_read(payload):
             self._enforce_training_read_rate(runtime)
             return
@@ -1409,6 +1564,7 @@ class AgentRuntimeIpcManager:
         data: object | None = None,
         error_code: str | None = None,
     ) -> dict[str, object]:
+        """构造与请求 nonce 对应的响应字典（成功带 data，失败带 error_code）。"""
         response: dict[str, object] = {
             "workspace_id": binding.workspace_id,
             "lease_id": binding.lease_id,
@@ -1424,6 +1580,11 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     async def _write(writer: asyncio.StreamWriter, value: object) -> None:
+        """将对象序列化为单行 JSON 写入连接，超出硬限制时拒绝。
+
+        Raises:
+            RuntimeIpcError: 响应超过消息大小上限。
+        """
         encoded = json.dumps(
             value,
             ensure_ascii=False,
@@ -1436,6 +1597,11 @@ class AgentRuntimeIpcManager:
         await writer.drain()
 
     def _create_binding_directory(self, binding: RuntimeIpcBinding) -> None:
+        """创建纪元绑定目录树并设置属主；纪元目录已存在时拒绝。
+
+        Raises:
+            RuntimeIpcError: 纪元目录已存在。
+        """
         self._ensure_directory(self._root, mode=0o700)
         workspace = self._root / binding.workspace_id
         self._ensure_directory(workspace, mode=0o700)
@@ -1446,6 +1612,11 @@ class AgentRuntimeIpcManager:
         self._apply_owner(binding.host_directory, binding.uid, binding.gid)
 
     def _recover_orphaned_binding(self, binding: RuntimeIpcBinding) -> bool:
+        """恢复孤儿纪元目录：确认 socket 无活跃属主后删除；返回是否发生恢复。
+
+        Raises:
+            RuntimeIpcError: 目录结构不安全或 socket 归属不可判定/仍活跃。
+        """
         try:
             metadata = binding.host_directory.lstat()
         except FileNotFoundError:
@@ -1480,6 +1651,11 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _ensure_directory(path: Path, *, mode: int) -> None:
+        """确保目录存在且为安全目录，必要时校正权限位。
+
+        Raises:
+            RuntimeIpcError: 已存在路径不是安全目录（符号链接或非目录）。
+        """
         try:
             path.mkdir(mode=mode)
         except FileExistsError:
@@ -1489,6 +1665,7 @@ class AgentRuntimeIpcManager:
             os.chmod(path, mode)
 
     def _remove_epoch_if_present(self, workspace_id: str, fencing_epoch: int) -> None:
+        """按工作区与纪元构造占位绑定并删除对应目录（存在才删）。"""
         binding = RuntimeIpcBinding(
             workspace_id=workspace_id,
             lease_id=str(uuid.UUID(int=0)),
@@ -1502,6 +1679,11 @@ class AgentRuntimeIpcManager:
         self._remove_binding_directory(binding)
 
     def _remove_binding_directory(self, binding: RuntimeIpcBinding) -> None:
+        """安全删除纪元绑定目录：仅允许 control.sock 子项，随后删除空的工作区目录。
+
+        Raises:
+            RuntimeIpcError: 目录或子项结构不安全。
+        """
         directory = binding.host_directory
         try:
             metadata = directory.lstat()
@@ -1523,6 +1705,7 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _mount(binding: RuntimeIpcBinding) -> RuntimeIpcMount:
+        """由绑定构造容器挂载描述（生产恒用 Unix socket）。"""
         return RuntimeIpcMount(
             host_directory=binding.host_directory,
             host_socket=binding.host_socket,
@@ -1530,6 +1713,7 @@ class AgentRuntimeIpcManager:
 
     @staticmethod
     def _prune_nonces(runtime: _RuntimeServer, now: int) -> None:
+        """清理已过期 deadline 的 nonce 重放记录。"""
         runtime.replay_nonces = {
             nonce: deadline
             for nonce, deadline in runtime.replay_nonces.items()
@@ -1537,6 +1721,11 @@ class AgentRuntimeIpcManager:
         }
 
     def _now(self) -> int:
+        """读取注入时钟的毫秒值并校验为正的整数。
+
+        Raises:
+            RuntimeIpcError: 时钟返回值非法。
+        """
         value = self._clock()
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise RuntimeIpcError("Workspace IPC clock is invalid")

@@ -35,6 +35,7 @@ class ProjectAccessRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data):
+        """保存数据客户端。"""
         self.__data = data
 
     def _repository(self, name: str):
@@ -64,6 +65,7 @@ class ProjectAccessRepository:
         return bool(membership.records)
 
     def member_ids(self, project_id: object, user_ids: tuple[int, ...]) -> set[int]:
+        """返回候选用户中属于该项目 owner/member 的子集。"""
         project = _project_id(project_id)
         candidates = tuple(dict.fromkeys(_user_id(uid) for uid in user_ids))
         if not candidates:

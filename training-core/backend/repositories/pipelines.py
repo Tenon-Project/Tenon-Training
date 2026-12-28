@@ -67,6 +67,7 @@ class PipelineRepository:
     __slots__ = ("data",)
 
     def __init__(self, data) -> None:
+        """保存数据客户端。"""
         self.data = data
 
     def get(self, model: str, record_id: str):

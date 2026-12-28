@@ -1,3 +1,5 @@
+"""工作区网关反向代理：会话交换、HTTP/WebSocket 转发、限流准入与流量观测。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -101,16 +103,25 @@ _ALLOWED_HTTP_METHODS = frozenset(
 
 
 class UpstreamResolver(Protocol):
+    """上游解析协议：把服务端路由解析为内部 HTTP 源站。"""
+
     async def resolve(self, route: GatewayRoute) -> ResolvedUpstream:
-        """Resolve a server-owned route to an internal HTTP origin."""
+        """把服务端拥有的路由解析为内部 HTTP 源站。"""
         ...
 
 
 @dataclass(frozen=True)
 class ResolvedUpstream:
+    """解析后的上游：仅允许无凭据、无路径的 HTTP/HTTPS 源站。"""
+
     origin: str
 
     def __post_init__(self) -> None:
+        """校验源站为合法 HTTP origin（scheme/主机/端口，拒绝凭据与路径）。
+
+        Raises:
+            ValueError: origin 类型非法或不符合源站约束。
+        """
         if not isinstance(self.origin, str):
             raise ValueError("upstream origin must be a string")
         parsed = urlsplit(self.origin)
@@ -132,6 +143,8 @@ class ResolvedUpstream:
 
 @dataclass(frozen=True)
 class GatewayProxySnapshot:
+    """网关代理瞬时快照：活跃连接、待写字节、累计流量与背压时长。"""
+
     active_connections: int
     pending_bytes: int
     peak_pending_bytes: int
@@ -142,6 +155,8 @@ class GatewayProxySnapshot:
 
 @dataclass
 class _TrafficObservation:
+    """单连接流量观测窗口：累计字节、限流事件、背压与异常断连计数。"""
+
     workspace_id: str
     lease_id: str
     fencing_epoch: int
@@ -161,6 +176,11 @@ class _TrafficObservation:
     aborted_uploads: int = 0
 
     def add_bytes(self, *, direction: str, size: int) -> None:
+        """按方向累计字节数。
+
+        Raises:
+            ValueError: 方向不是 ingress/egress。
+        """
         if direction == "ingress":
             self.ingress_bytes += size
         elif direction == "egress":
@@ -169,9 +189,11 @@ class _TrafficObservation:
             raise ValueError("traffic direction is invalid")
 
     def add_backpressure(self, seconds: float) -> None:
+        """累计背压等待时长（毫秒，负值忽略）。"""
         self.backpressure_milliseconds += max(0.0, seconds) * 1000
 
     def take_record(self, *, ended_at_ms: int) -> WorkspaceTrafficRecord:
+        """结算当前窗口为流量记录并清零计数，窗口结束时间单调不减。"""
         ended_at_ms = max(self.window_started_at_ms, ended_at_ms)
         record = WorkspaceTrafficRecord(
             usage_id=str(uuid.uuid4()),
@@ -209,6 +231,8 @@ class _TrafficObservation:
 
 
 class _ObservedPendingReservation:
+    """带指标观测的待写预留：释放时幂等归还预留并回写 pending 指标。"""
+
     def __init__(
         self,
         reservation,
@@ -218,6 +242,7 @@ class _ObservedPendingReservation:
         protocol: str,
         size: int,
     ) -> None:
+        """记录预留、指标上下文与大小，初始未释放。"""
         self._reservation = reservation
         self._metrics = metrics
         self._host_id = host_id
@@ -226,6 +251,7 @@ class _ObservedPendingReservation:
         self._released = False
 
     async def release(self) -> None:
+        """幂等释放底层预留，并把 pending 字节指标扣回。"""
         if self._released:
             return
         self._released = True
@@ -247,6 +273,7 @@ def _json_error(
     *,
     retry_after: int | None = None,
 ) -> web.Response:
+    """构造统一 JSON 错误响应，可选携带 Retry-After 头。"""
     headers = {}
     if retry_after is not None:
         headers["Retry-After"] = str(retry_after)
@@ -264,13 +291,14 @@ _LIFECYCLE_CACHE_HEADERS = {
 
 
 def _lifecycle_error(status: int, code: str, message: str) -> web.Response:
-    """Return a session-bound lifecycle error that intermediaries cannot cache."""
+    """返回会话绑定的生命周期错误响应，禁止中间缓存。"""
     response = _json_error(status, code, message)
     response.headers.update(_LIFECYCLE_CACHE_HEADERS)
     return response
 
 
 def _exception_contains(error: BaseException, expected: type[BaseException]) -> bool:
+    """沿 __cause__/__context__ 链（防环）查找是否包含指定异常类型。"""
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
@@ -282,6 +310,7 @@ def _exception_contains(error: BaseException, expected: type[BaseException]) -> 
 
 
 def _connection_tokens(headers: Mapping[str, str]) -> set[str]:
+    """解析 Connection 头为小写 token 集合（用于逐跳头屏蔽）。"""
     raw = headers.get("Connection", "")
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
@@ -292,6 +321,7 @@ def _forward_request_headers(
     public_origin: str,
     websocket: bool,
 ) -> CIMultiDict[str]:
+    """构造转发到上游的请求头：剥离逐跳、敏感与内部头，重写 Cookie 与 X-Forwarded-*。"""
     blocked = set(_HOP_BY_HOP)
     blocked.update(_SENSITIVE_REQUEST_HEADERS)
     blocked.update(_connection_tokens(request.headers))
@@ -341,6 +371,7 @@ def _rewrite_location(
     upstream_origin: str,
     public_origin: str,
 ) -> str:
+    """把指向上游的 Location 头重写为公共 origin（相对路径或同源绝对地址）。"""
     location = urlsplit(value)
     upstream = urlsplit(upstream_origin)
     if not location.scheme and not location.netloc:
@@ -363,7 +394,11 @@ def _rewrite_location(
 
 
 def _panel_workspace_path(value: str) -> str:
-    """Validate the configured Panel route root used by the lifecycle handoff."""
+    """校验生命周期交接使用的 Panel 路由根为安全的绝对路径并规范化。
+
+    Raises:
+        ValueError: 路径不是安全的绝对路径或为源站根。
+    """
     if not isinstance(value, str) or not value:
         raise ValueError("panel_workspace_path must be an absolute path")
     parsed = urlsplit(value)
@@ -408,6 +443,7 @@ def _forward_response_headers(
     upstream_origin: str,
     public_origin: str,
 ) -> CIMultiDict[str]:
+    """构造转发给客户端的响应头：剥离逐跳与敏感头，并重写 Location。"""
     blocked = set(_HOP_BY_HOP)
     blocked.update(_connection_tokens(headers))
     blocked.update(_WS_HANDSHAKE_HEADERS)
@@ -425,6 +461,8 @@ def _forward_response_headers(
 
 
 class GatewayProxy:
+    """工作区网关代理核心：会话校验、准入限流、HTTP/WS 转发与生命周期页面。"""
+
     def __init__(
         self,
         *,
@@ -442,6 +480,11 @@ class GatewayProxy:
         metrics: GatewayMetrics | None = None,
         traffic_reporter: GatewayTrafficReporter | None = None,
     ) -> None:
+        """校验公共 origin 与会话 TTL，初始化会话存储、路由、限流器与执行器。
+
+        Raises:
+            ValueError: 公共 origin 非法、端口不受允许或会话 TTL 超范围。
+        """
         parsed_origin = urlsplit(public_origin)
         is_local_http = (
             parsed_origin.scheme == "http"
@@ -499,11 +542,13 @@ class GatewayProxy:
         self._executor_closed = False
 
     def _workspace_id_from_request(self, request: web.Request) -> str:
+        """从请求 Host 与路径推导工作区 ID。"""
         return self._workspace_endpoint.workspace_id_for_request(
             request.headers.get("Host", ""), request.path
         )
 
     def _project_id_from_request(self, request: web.Request) -> str | None:
+        """从请求推导项目 ID；子域名风格返回 None。"""
         if self._workspace_endpoint.style == "subdomain":
             return None
         return self._workspace_endpoint.project_id_for_request(
@@ -511,10 +556,11 @@ class GatewayProxy:
         )
 
     def _request_origin(self, workspace_id: str) -> str:
+        """返回工作区对外 origin。"""
         return self._workspace_endpoint.origin_for(workspace_id)
 
     async def dispatch(self, request: web.Request) -> web.StreamResponse:
-        """Route both subdomain and base-path session exchanges safely."""
+        """安全路由子域名与基础路径两种风格的会话交换与生命周期端点。"""
         try:
             workspace_id = self._workspace_id_from_request(request)
             project_id = self._project_id_from_request(request)
@@ -543,7 +589,7 @@ class GatewayProxy:
         workspace_id: str,
         project_id: str | None,
     ) -> web.Response:
-        """Return a cache-safe lifecycle response even when control storage fails."""
+        """返回不可缓存的生命周期响应；控制存储失败时降级为 500。"""
         try:
             return await self._lifecycle_status(request, workspace_id, project_id)
         except Exception:
@@ -559,11 +605,10 @@ class GatewayProxy:
         workspace_id: str,
         project_id: str | None,
     ) -> web.Response:
-        """Return an authoritative lifecycle result for the browser handoff.
+        """为浏览器交接返回权威生命周期结果。
 
-        This endpoint is deliberately session-bound and only distinguishes an
-        intentional route revocation from a transient upstream/tunnel failure.
-        It must never turn a temporary disconnect into a terminal IDE page.
+        该端点刻意绑定会话，只区分有意的路由撤销与临时的上游/隧道故障，
+        绝不把临时断连变成终态 IDE 页面。
         """
         if request.method != "GET":
             return _lifecycle_error(405, "method_not_allowed", "GET is required")
@@ -617,7 +662,7 @@ class GatewayProxy:
         workspace_id: str,
         project_id: str | None,
     ) -> web.Response:
-        """Return a cache-safe terminal document or lifecycle failure response."""
+        """返回不可缓存的终态文档或生命周期失败响应。"""
         try:
             return await self._lifecycle_terminal_page(request, workspace_id, project_id)
         except Exception:
@@ -633,12 +678,11 @@ class GatewayProxy:
         workspace_id: str,
         project_id: str | None,
     ) -> web.Response:
-        """Replace a stopped code-server workbench with a static terminal page.
+        """用静态终态页面替换已停止的 code-server 工作台。
 
-        Keeping the user inside the workbench after a confirmed stop leaves
-        VS Code's reconnect implementation alive.  This page is served by the
-        same session-bound lifecycle decision, so it never exposes a terminal
-        state for a transient disconnection or another Workspace's route.
+        确认停止后把用户留在工作台会让 VS Code 的重连实现继续存活。
+        该页面由同一会话绑定的生命周期决策提供，绝不会为临时断连
+        或其他工作区的路由暴露终态。
         """
         lifecycle = await self.lifecycle_status(request, workspace_id, project_id)
         if lifecycle.status != 410:
@@ -672,13 +716,14 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         )
 
     def _panel_workspace_url(self, project_id: str) -> str:
-        """Build a configured same-origin Panel URL from a canonical project ID."""
+        """由规范项目 ID 构造配置的同一源 Panel 工作区 URL。"""
         return (
             f"{self._panel_origin}{self._panel_workspace_path}/"
             f"projects/{project_id}/workspaces"
         )
 
     async def start(self) -> None:
+        """启动代理：创建 aiohttp 客户端会话（幂等）。"""
         if self._client is not None:
             return
         self._client = aiohttp.ClientSession(
@@ -692,6 +737,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         )
 
     async def close(self) -> None:
+        """关闭代理：释放客户端会话并关停控制执行器。"""
         client = self._client
         self._client = None
         if client is not None and not client.closed:
@@ -705,6 +751,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
             )
 
     def snapshot(self) -> GatewayProxySnapshot:
+        """汇总准入、待写与带宽限流状态为代理快照。"""
         bandwidth = self._bandwidth.snapshot()
         pending = self._pending.snapshot()
         return GatewayProxySnapshot(
@@ -717,6 +764,10 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         )
 
     async def exchange_session(self, request: web.Request) -> web.Response:
+        """用一次性票据交换工作区会话 Cookie 并 303 跳转到 IDE 入口。
+
+        校验 Origin、内容类型、票据归属与防重放；被拒时返回统一 JSON 错误。
+        """
         if request.method != "POST":
             return _json_error(405, "method_not_allowed", "POST is required")
         try:
@@ -831,6 +882,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         return response
 
     async def proxy(self, request: web.Request) -> web.StreamResponse:
+        """数据面主入口：校验会话与路由一致性、准入限流后转发 HTTP/WebSocket。"""
         try:
             workspace_id = self._workspace_id_from_request(request)
             project_id = self._project_id_from_request(request)
@@ -1024,6 +1076,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         protocol: str,
         peak_connections: int,
     ) -> _TrafficObservation | None:
+        """为当前路由创建流量观测窗口；未配置上报器时返回 None。"""
         if self._traffic_reporter is None:
             return None
         return _TrafficObservation(
@@ -1037,6 +1090,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         )
 
     async def _submit_traffic(self, traffic: _TrafficObservation) -> None:
+        """结算观测窗口并提交流量记录；失败时仅记录指标不抛出。"""
         reporter = self._traffic_reporter
         if reporter is None:
             return
@@ -1054,11 +1108,17 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         self,
         traffic: _TrafficObservation,
     ) -> None:
+        """每 60 秒周期性结算一次流量观测窗口（连接结束前持续运行）。"""
         while True:
             await asyncio.sleep(60)
             await self._submit_traffic(traffic)
 
     async def _run_control(self, function, *args, **kwargs):
+        """在控制执行器线程池中运行同步控制面函数（阻塞 IO 隔离）。
+
+        Raises:
+            RuntimeError: 执行器已关闭。
+        """
         if self._executor_closed:
             raise RuntimeError("Gateway control executor is closed")
         loop = asyncio.get_running_loop()
@@ -1068,16 +1128,23 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         )
 
     def _resolve_session_route(self, token: str, *, now: int, workspace_id: str):
+        """同步解析会话与当前路由（供控制执行器调用）。"""
         session = self._store.resolve_session(token, now=now)
         route = self._routes.current_route(workspace_id)
         return session, route
 
     def _client_session(self) -> aiohttp.ClientSession:
+        """返回已启动的 aiohttp 客户端会话。
+
+        Raises:
+            RuntimeError: 代理未启动或会话已关闭。
+        """
         if self._client is None or self._client.closed:
             raise RuntimeError("Gateway proxy is not started")
         return self._client
 
     def _upstream_url(self, endpoint: ResolvedUpstream, request: web.Request) -> URL:
+        """由上游源站、剥前缀后的路径与原始查询串构造上游请求 URL。"""
         origin = URL(endpoint.origin)
         upstream_path = self._workspace_endpoint.upstream_path(
             request.path,
@@ -1092,6 +1159,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         identity: ConnectionIdentity,
         traffic: _TrafficObservation | None,
     ) -> AsyncIterator[bytes]:
+        """流式读取请求体：逐块校验大小并施加带宽与待写预留。"""
         total = 0
         async for chunk in request.content.iter_chunked(self._policy.stream_chunk_bytes):
             total += len(chunk)
@@ -1122,6 +1190,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         identity: ConnectionIdentity,
         traffic: _TrafficObservation | None,
     ) -> web.StreamResponse:
+        """HTTP 数据面转发：方法/编码/大小校验、请求与响应头净化、流式回写。"""
         if request.method not in _ALLOWED_HTTP_METHODS:
             return _json_error(405, "method_not_allowed", "HTTP method is not allowed")
         content_encoding = request.headers.get("Content-Encoding", "").strip().lower()
@@ -1213,6 +1282,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         identity: ConnectionIdentity,
         traffic: _TrafficObservation | None,
     ) -> web.WebSocketResponse:
+        """WebSocket 数据面转发：双向桥接、帧大小/待写限流与关闭码观测。"""
         requested_protocols = tuple(
             value.strip()
             for value in request.headers.get("Sec-WebSocket-Protocol", "").split(",")
@@ -1244,6 +1314,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         close_reported = False
 
         def report_close(close_code: str, result: str) -> None:
+            """幂等上报连接关闭指标与流量计数（每个连接只报一次）。"""
             nonlocal close_reported
             if close_reported:
                 return
@@ -1262,6 +1333,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
             close_reported = True
 
         async def client_to_upstream() -> None:
+            """把客户端消息逐条转发到上游；帧超限时以 1009 关闭。"""
             nonlocal close_reported
             async for message in downstream:
                 if message.type == WSMsgType.TEXT:
@@ -1286,6 +1358,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
                     break
 
         async def upstream_to_client() -> None:
+            """把上游消息逐条转发到客户端；帧超限时以 1009 关闭。"""
             nonlocal close_reported
             async for message in upstream:
                 if message.type == WSMsgType.TEXT:
@@ -1352,6 +1425,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         direction: str,
         traffic: _TrafficObservation | None,
     ) -> None:
+        """发送一帧 WebSocket 消息：校验帧大小、获取带宽与待写预留后发送。"""
         size = len(value.encode("utf-8")) if isinstance(value, str) else len(value)
         self._policy.check_websocket_frame_size(size)
         await self._acquire_bandwidth(
@@ -1381,6 +1455,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         direction: str,
         traffic: _TrafficObservation | None,
     ) -> None:
+        """按方向获取带宽配额并记录传输指标与背压耗时。"""
         started_at = time.monotonic()
         await self._bandwidth.acquire(
             identity,
@@ -1414,6 +1489,7 @@ h1 {{ margin: 0 0 12px; font-size: 22px; }} p {{ margin: 8px 0; line-height: 1.6
         protocol: str,
         traffic: _TrafficObservation | None,
     ) -> _ObservedPendingReservation:
+        """获取待写队列预留（带指标观测与背压记录），返回可释放的预留对象。"""
         self._metrics.pending_changed(
             host_id=identity.host_id,
             protocol=protocol,

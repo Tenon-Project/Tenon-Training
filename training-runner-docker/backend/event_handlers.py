@@ -53,6 +53,7 @@ def _build_audit_writer(plugin, actor_context: dict):
         actor_id = 0
 
     def write_audit(action_id: str, module: str, content: str) -> None:
+        """写入 runner.docker.* 审计；失败只记日志，绝不中断容器生命周期。"""
         from src.plugin_sdk.runtime import bind_context as bind_sdk_context
 
         try:
@@ -69,6 +70,7 @@ def _build_audit_writer(plugin, actor_context: dict):
 
 
 def _default_build_lifecycle_deps(plugin, actor_context: dict):
+    """构造默认 LifecycleDeps：绑定宿主 Docker/Node 动作、事件、实时流与审计回调。"""
     from .services.lifecycle import LifecycleDeps
 
     sdk_context = None
@@ -78,10 +80,12 @@ def _default_build_lifecycle_deps(plugin, actor_context: dict):
         pass
 
     def bind_context(callback):
+        """把回调包装为绑定 SDK 上下文后执行的函数；无回调或无上下文时原样返回。"""
         if callback is None or sdk_context is None:
             return callback
 
         def bound(*args, **kwargs):
+            """在 SDK 上下文绑定下执行原回调。"""
             from src.plugin_sdk.runtime import bind_context as bind_sdk_context
 
             with bind_sdk_context(sdk_context):
@@ -136,12 +140,14 @@ _build_lifecycle_deps = _default_build_lifecycle_deps
 
 
 def configure_event_handlers(build_lifecycle_deps=None) -> None:
+    """注入 LifecycleDeps 构造器（测试接缝）；传 None 保持不变。"""
     global _build_lifecycle_deps
     if build_lifecycle_deps is not None:
         _build_lifecycle_deps = build_lifecycle_deps
 
 
 def reset_event_handlers() -> None:
+    """恢复默认 LifecycleDeps 构造器。"""
     global _build_lifecycle_deps
     _build_lifecycle_deps = _default_build_lifecycle_deps
 
@@ -156,6 +162,7 @@ def configure_start_monitor(start_monitor=None) -> None:
 
 
 def reset_start_monitor() -> None:
+    """清除 launch 后回调注入，恢复生产 monitor_tick 行为。"""
     global _on_exec_launched
     _on_exec_launched = None
 
@@ -343,6 +350,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         observed_container_state = None
 
         def inspect_call(node_uuid_arg, container_id_arg, _deps=deps_local, _actor=actor):
+            """派发一次 Docker inspect 并记录观测到的容器状态供超时策略使用。"""
             nonlocal observed_container_state
             from .services.monitor import _parse_inspect_state
             result = _dispatch_and_wait(
@@ -355,6 +363,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
 
         def gang_compatibility_logs_call(node_uuid_arg, container_id_arg, off_out, off_err,
                       _deps=deps_local, _actor=actor):
+            """Gang 兼容路径的日志拉取：按偏移续读原始日志并即时脱敏。"""
             redactor = _LOG_REDACTORS[handle_id]
             start_out, start_err = max(0, off_out - redactor.overlap), max(0, off_err - redactor.overlap)
             result = _dispatch_and_wait(
@@ -375,6 +384,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             }
 
         def logs_call(node_uuid_arg, container_id_arg, off_out, off_err):
+            """正式执行路径的日志状态拉取：只取状态与 ACK 回执，经可靠捕获通道确认终态。"""
             if gang_compatibility:
                 return gang_compatibility_logs_call(node_uuid_arg,container_id_arg,off_out,off_err)
             # Status and ACK receipt only. No node log byte reads.
@@ -432,6 +442,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             )
 
             def flush_buffers(_handle=handle_id):
+                """按 LogBuffer 阈值循环刷出待写日志并保存偏移；刷盘失败即停止。"""
                 results = []
                 for buf in (stdout_buf, stderr_buf):
                     while buf.should_flush():
@@ -447,6 +458,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                 return results
 
             def flush_terminal_buffers(_handle=handle_id):
+                """终态时强制刷出缓冲区残余尾部日志并保存偏移。"""
                 results = []
                 for buf in (stdout_buf, stderr_buf):
                     while buf.pending_bytes:
@@ -458,8 +470,12 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
 
         else:
             stdout_buf=stderr_buf=None
-            def flush_buffers():return []
-            def flush_terminal_buffers():return []
+            def flush_buffers():
+                """非 Gang 兼容路径不维护日志缓冲，恒返回空结果。"""
+                return []
+            def flush_terminal_buffers():
+                """非 Gang 兼容路径无尾部缓冲可刷，恒返回空结果。"""
+                return []
 
         ctx = MonitorContext(
             job_id=job_id, handle_id=handle_id, node_uuid=node_uuid,
@@ -476,6 +492,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                 exec_state, "runtime_kill_requested_ms"),
         )
         def publish_monitored_event(name, data, _handle=handle_id):
+            """发布监控事件：Gang 终态时附带 gang_id、标记待投递并通知成员终态。"""
             gang_id = exec_state.get("gang_id")
             if name == "runner.exec.state_changed" and gang_id:
                 data = {**data, "gang_id": gang_id}
@@ -661,6 +678,7 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
 
 
 def _recover_gang_items(plugin, page_size):
+    """分页拉取 Gang 兼容执行投影；任何异常返回 None 表示本次不可用。"""
     required = {
         "job_id", "project_id", "exec_handle_id", "resource_id", "node_uuid", "gang_id",
         "runner_kind", "runner_plugin_id", "started_at_ms", "actor_context",
@@ -840,6 +858,7 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
 
 
 def _enqueue_late_docker_logs(plugin,handle,attempt):
+    """把迟到的可靠日志投递任务入队：30–300 秒退避、有界重试，超时不删除。"""
     # Bounded seven-day recovery, 30–300 sec backoff, no deletion on timeout.
     if type(attempt) is not int or not 0<=attempt<2016:
         Log.warning(f"[training-runner-docker] encrypted late-log retention requires review handle={handle}")
@@ -851,6 +870,7 @@ def _enqueue_late_docker_logs(plugin,handle,attempt):
 
 
 def _recover_late_docker_logs(plugin,state_cache,handle,attempt):
+    """执行一次迟到日志投递恢复：确认捕获完成并释放节点绑定后清理；未完成则退避重试。"""
     if type(attempt) is not int or not 0<=attempt<2016:
         raise ValueError("invalid late Docker delivery retry")
     execution=state_cache.load_exec_state(handle)
@@ -891,6 +911,7 @@ def _recover_late_docker_logs(plugin,state_cache,handle,attempt):
 
 
 def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
+    """恢复产物清理：从 training-core 拉取待回收项，重建执行缓存并派发清理任务。"""
     if payload:
         raise ValueError("产物清理恢复参数无效")
     from .services import state_cache
@@ -924,6 +945,7 @@ def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
 
 
 def _coerce_payload(event_payload) -> dict:
+    """把事件载荷统一为字典：映射直接用，事件对象取 .data，其余返回空字典。"""
     if isinstance(event_payload, Mapping):
         return dict(event_payload)
     data = event_payload.data
@@ -938,6 +960,7 @@ _LOG_RESUME_PENDING: set[str] = set()
 
 
 def _inject_secret_env_vars(plugin, job_spec_payload: Mapping) -> tuple[dict, tuple[str, ...]]:
+    """解析任务 Secret 引用并把明文值注入 env_vars，返回 (规约, 需脱敏值元组)。"""
     payload = dict(job_spec_payload or {})
     refs = payload.get("secret_refs") or ()
     bindings = payload.get("secret_bindings") or ()
@@ -1101,6 +1124,7 @@ def _resolve_tracking_uri(plugin) -> str:
 
 
 def _register_secret_redactions(handle_id: str, values) -> None:
+    """把脱敏值与日志脱敏器登记到内存注册表；handle 为空时跳过。"""
     needles = tuple(
         str(value).encode("utf-8")
         for value in (values or ())
@@ -1113,12 +1137,14 @@ def _register_secret_redactions(handle_id: str, values) -> None:
 
 
 def _persist_secret_redactions(plugin, handle_id: str, values) -> None:
+    """持久化脱敏上下文并同步登记内存脱敏器。"""
     from .services.log_redaction_context import store
     normalized = store(plugin, handle_id, values)
     _register_secret_redactions(handle_id, normalized)
 
 
 def _restore_secret_redactions(plugin, handle_id: str) -> bool:
+    """恢复 handle 的脱敏上下文；可重试错误向上抛出，其余失败返回 False。"""
     if handle_id in _SECRET_REDACTIONS:
         return True
     from .services.log_redaction_context import restore
@@ -1134,6 +1160,7 @@ def _restore_secret_redactions(plugin, handle_id: str) -> bool:
 
 
 def _delete_secret_redactions(plugin, handle_id: str) -> None:
+    """删除持久化脱敏上下文并清除内存登记；清理不可用时抛 PluginUnavailableError。"""
     from .services.log_redaction_context import delete
     try:
         delete(plugin, handle_id)
@@ -1159,6 +1186,7 @@ def _cleanup_compensated_redactions(plugin, handle_id: str) -> None:
 
 
 def _drop_secret_redactions(handle_id: str) -> None:
+    """从内存注册表移除 handle 的脱敏值、脱敏器与日志恢复标记。"""
     if handle_id:
         _SECRET_REDACTIONS.pop(str(handle_id), None)
         _LOG_REDACTORS.pop(str(handle_id), None)
@@ -1166,10 +1194,12 @@ def _drop_secret_redactions(handle_id: str) -> None:
 
 
 def _redact_for_handle(handle_id: str, data: bytes) -> bytes:
+    """用 handle 登记的脱敏器对字节数据做脱敏。"""
     return _LOG_REDACTORS[str(handle_id)].redact(_as_bytes(data))
 
 
 def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
+    """把任务规约与 GPU 分配原始映射转换为类型化 DTO（含分布式主节点地址校验）。"""
     from src.plugin_sdk.workload import (
         GpuAllocationForRunner,
         JobSpecForRunner,
@@ -1250,6 +1280,7 @@ def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
 
 
 def _publish_failure(plugin, job_id: str, reason: str) -> None:
+    """尽力发布 runner.exec.state_changed 失败事件；发布失败只记日志。"""
     try:
         plugin.publish_event("runner.exec.state_changed", {
             "handle_id": "",
@@ -1267,11 +1298,13 @@ def _publish_failure(plugin, job_id: str, reason: str) -> None:
 
 
 def _now_ms() -> int:
+    """返回当前墙钟毫秒。"""
     import time as _t
     return int(_t.time() * 1000)
 
 
 def _as_bytes(value) -> bytes:
+    """把 None/bytes/str 统一转换为 bytes；其它类型返回空字节。"""
     if value is None:
         return b""
     if isinstance(value, (bytes, bytearray)):
@@ -1282,7 +1315,7 @@ def _as_bytes(value) -> bytes:
 
 
 def _unwrap_docker_data(result) -> dict:
-    """Return the Docker-native data object from Node docker result envelopes."""
+    """从 Node Docker 结果信封中取出原生 data 对象；无信封时返回原映射。"""
     if not isinstance(result, Mapping):
         return {}
     data = result.get("data")
@@ -1455,6 +1488,7 @@ _METRIC_EVENT_TYPES = frozenset({"step", "metric", "metrics", "train_step", "eva
 
 
 def _line_count(data: bytes) -> int:
+    """统计字节流的行数；末行无换行符时也计一行。"""
     payload = bytes(data or b"")
     if not payload:
         return 0
@@ -1462,6 +1496,7 @@ def _line_count(data: bytes) -> int:
 
 
 def _metric_step(record: Mapping) -> int:
+    """按常见键名顺序提取步数（负值归零）；全部缺失时返回 0。"""
     for key in ("step", "global_step", "iteration", "iter", "i", "epoch"):
         try:
             return max(int(record[key]), 0)
@@ -1471,6 +1506,7 @@ def _metric_step(record: Mapping) -> int:
 
 
 def _scalar_metric_value(value):
+    """把值规范化为标量指标；bool 与非有限 float 返回 None。"""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -1481,6 +1517,7 @@ def _scalar_metric_value(value):
 
 
 def _metric_items(record: Mapping):
+    """从日志记录提取指标键值对：支持 metrics 映射、单指标对象或扁平键值（排除保留键）。"""
     metrics = record.get("metrics")
     if isinstance(metrics, Mapping):
         return metrics.items()
@@ -1497,6 +1534,7 @@ def _metric_items(record: Mapping):
 
 
 def _extract_json_metrics(data: bytes) -> list[dict]:
+    """从 stdout 字节流提取 JSON 行指标，输出 {step, name, value} 列表；非法行跳过。"""
     payload = bytes(data or b"")
     if not payload:
         return []

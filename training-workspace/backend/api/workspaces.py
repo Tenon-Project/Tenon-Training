@@ -1,3 +1,5 @@
+"""training-workspace 工作区 HTTP API 视图层：薄视图，校验参数后委派 access_service。"""
+
 from __future__ import annotations
 
 import json
@@ -41,6 +43,7 @@ _POLICY_FIELDS = {
 
 
 def list_projects(request: HttpRequest) -> JsonResponse:
+    """列出当前用户可见项目；查询参数非法时拒绝。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -51,6 +54,7 @@ def list_projects(request: HttpRequest) -> JsonResponse:
 
 
 def list_my_running_workspaces(request: HttpRequest) -> JsonResponse:
+    """列出当前用户运行中的工作区；响应禁用缓存。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -63,6 +67,7 @@ def list_my_running_workspaces(request: HttpRequest) -> JsonResponse:
 
 
 def get_my_workspace_stop(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """读取本人工作区的停止前摘要（脏状态、终端/任务计数、截止与停止意图）。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -80,6 +85,7 @@ def get_my_workspace_stop(request: HttpRequest, project_id, workspace_id) -> Jso
 
 
 def stop_my_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """停止本人工作区（仅所有者，携带停止意图与未保存确认）。"""
     return _operation(request, project_id, workspace_id, "stop", owner_only=True)
 
 
@@ -126,6 +132,7 @@ def get_admin_telemetry_stream_ticket(request: HttpRequest) -> JsonResponse:
 
 
 def list_pools(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目可用的运行时资源池目录。"""
     try:
         actor = H.require_actor(request)
         return H.success(
@@ -136,6 +143,7 @@ def list_pools(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def list_workspaces(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目工作区。"""
     try:
         actor = H.require_actor(request)
         return H.success(
@@ -151,6 +159,7 @@ def list_workspaces(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def get_project_scm_entry(request: HttpRequest, project_id) -> JsonResponse:
+    """返回项目 SCM（代码仓库）入口配置。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -166,6 +175,7 @@ def get_project_scm_entry(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def list_runtime_templates(request: HttpRequest, project_id) -> JsonResponse:
+    """列出项目可用的运行时模板。"""
     try:
         actor = H.require_actor(request)
         return H.success(
@@ -181,6 +191,7 @@ def list_runtime_templates(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def create_workspace(request: HttpRequest, project_id) -> JsonResponse:
+    """按配置创建工作区（名称、运行时池、仓库名，幂等键必填）。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(
@@ -203,6 +214,11 @@ def create_workspace(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def ensure_private_editor(request: HttpRequest, project_id) -> JsonResponse:
+    """确保私有编辑器会话：按请求形态分发为恢复重启、切换停止或打开新会话。
+
+    三种 body 形态互斥：resume（恢复已回收工作区）、stop+expected_version
+    （切换时停止旧会话）、纯 repository_id（打开）。
+    """
     try:
         actor = H.require_actor(request)
         if request.GET:
@@ -263,6 +279,7 @@ def get_private_editor(request: HttpRequest, project_id) -> JsonResponse:
 
 
 def get_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """读取单个工作区详情（含停止意图）；响应禁用缓存。"""
     try:
         actor = H.require_actor(request)
         response = H.success(H.access_service().get_workspace(actor, project_id=str(project_id),
@@ -278,6 +295,7 @@ def list_workspace_operations(
     project_id,
     workspace_id,
 ) -> JsonResponse:
+    """列出工作区操作历史（limit 可选，默认 20）。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET) - {"limit"}:
@@ -307,6 +325,7 @@ def get_workspace_traffic(
     project_id,
     workspace_id,
 ) -> JsonResponse:
+    """读取工作区网络流量汇总。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -327,6 +346,7 @@ def get_workspace_diagnostics(
     project_id,
     workspace_id,
 ) -> JsonResponse:
+    """读取工作区诊断信息。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -343,6 +363,7 @@ def get_workspace_diagnostics(
 
 
 def _operation(request, project_id, workspace_id, kind: str, *, owner_only: bool = False) -> JsonResponse:
+    """生命周期操作统一入口：校验停止意图/版本/幂等键后派发 start/stop/delete。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(
@@ -383,10 +404,12 @@ def _operation(request, project_id, workspace_id, kind: str, *, owner_only: bool
 
 
 def start_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """启动工作区。"""
     return _operation(request, project_id, workspace_id, "start")
 
 
 def resize_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """调整工作区磁盘配额（字节/inode）；非幂等重放时落审计。"""
     try:
         actor = H.require_actor(request)
         body = H.parse_body(request, allowed=_RESIZE_FIELDS, required=_RESIZE_FIELDS)
@@ -420,6 +443,7 @@ def resize_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResp
 
 
 def update_workspace_policy(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """更新工作区策略（空闲/最长运行时长）；非幂等重放时落审计。"""
     try:
         actor = H.require_actor(request)
         if set(request.GET):
@@ -458,6 +482,7 @@ def update_workspace_policy(request: HttpRequest, project_id, workspace_id) -> J
 
 
 def report_activity(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """上报活动心跳，刷新工作区空闲计时。"""
     try:
         actor = H.require_actor(request)
         H.parse_body(request, allowed=set(), required=set())
@@ -474,6 +499,7 @@ def report_activity(request: HttpRequest, project_id, workspace_id) -> JsonRespo
 
 
 def stop_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """停止工作区。"""
     return _operation(request, project_id, workspace_id, "stop")
 
 
@@ -484,6 +510,10 @@ def _issue_ide_ticket_for_workspace(
     project_id: str,
     workspace: object,
 ) -> JsonResponse:
+    """为运行中工作区签发 IDE 接入票据并拼装公网入口地址。
+
+    校验工作区形态、代码访问权限与票据响应协议；响应禁用缓存。
+    """
     if not isinstance(workspace, dict):
         raise WorkspaceProtocolError("private editor workspace result is invalid")
     workspace_id = workspace.get("id")
@@ -538,6 +568,7 @@ def _issue_ide_ticket_for_workspace(
 
 
 def _editor_repository_id(value: object) -> str:
+    """校验编辑器仓库标识为规范 UUID 字符串；非法时抛 WorkspaceValidationError。"""
     try:
         if type(value) is not str or str(UUID(value)) != value:
             raise ValueError
@@ -547,6 +578,7 @@ def _editor_repository_id(value: object) -> str:
 
 
 def issue_private_editor_ticket(request: HttpRequest, project_id) -> JsonResponse:
+    """为调用者当前私有编辑器会话签发 IDE 接入票据。"""
     try:
         actor = H.require_actor(request)
         if request.GET:
@@ -572,6 +604,7 @@ def issue_private_editor_ticket(request: HttpRequest, project_id) -> JsonRespons
 
 
 def delete_workspace(request: HttpRequest, project_id, workspace_id) -> JsonResponse:
+    """删除工作区（含恢复点与持久文件的受控回收）。"""
     return _operation(request, project_id, workspace_id, "delete")
 
 

@@ -1,4 +1,4 @@
-"""SDK V3 log ingestion, storage and history orchestration."""
+"""SDK V3 日志摄取、存储与历史编排：分块入库、指标提取、历史读取与导出。"""
 
 from __future__ import annotations
 
@@ -80,11 +80,13 @@ _MAX_ABS = Decimal("1000000000000")
 
 
 def _stream(value: object) -> str:
+    """归一化日志流名为 stdout/stderr；非法值返回空字符串。"""
     result = str(value or "").strip().lower()
     return result if result in _STREAMS else ""
 
 
 def _history_stream(value: object) -> str:
+    """归一化历史查询流名为 stdout/stderr/all；非法值返回空字符串。"""
     if type(value) is not str:
         return ''
     normalized = value.strip().lower()
@@ -92,6 +94,7 @@ def _history_stream(value: object) -> str:
 
 
 def _non_negative(value: object, *, default: int = 0) -> int:
+    """把值转换为非负整数；bool、非法值或负数回退 default。"""
     if isinstance(value, bool):
         return default
     try:
@@ -102,6 +105,7 @@ def _non_negative(value: object, *, default: int = 0) -> int:
 
 
 def _object_key(value: object) -> str:
+    """归一化对象键并做安全校验（jobs/ 前缀、长度、路径穿越）；非法返回空串。"""
     key = str(value or "").strip()
     if key.startswith(_PREFIX):
         key = key[len(_PREFIX):]
@@ -115,10 +119,12 @@ def _object_key(value: object) -> str:
 
 
 def _line_count(data: bytes) -> int:
+    """统计字节流行数；末行无换行符时也计一行。"""
     return 0 if not data else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
 
 
 def _metric_value(value: object) -> Decimal | None:
+    """把值量化为有限 Decimal（6 位小数）；bool、非有限值或超界返回 None。"""
     if isinstance(value, bool) or isinstance(value, float) and not math.isfinite(value):
         return None
     try:
@@ -129,10 +135,12 @@ def _metric_value(value: object) -> Decimal | None:
 
 
 def _metric_name(value: object) -> str:
+    """归一化指标名：非法字符替换为下划线、截断 100 字符并修剪边界符号。"""
     return _NAME.sub("_", str(value or "").strip())[:100].strip("._-:/")
 
 
 def _metric_step(record: Mapping[str, object]) -> int:
+    """按常见键名顺序提取步数；全部缺失时返回 0。"""
     for key in ("step", "global_step", "iteration", "iter", "i", "epoch"):
         if key in record:
             return _non_negative(record[key])
@@ -140,6 +148,7 @@ def _metric_step(record: Mapping[str, object]) -> int:
 
 
 def _record_metrics(record: Mapping[str, object]) -> tuple[LogMetricDraft, ...]:
+    """从单条 JSON 记录提取指标草稿：支持嵌套 metrics、单指标对象或扁平键值。"""
     step = _metric_step(record)
     nested = record.get("metrics")
     if isinstance(nested, Mapping):
@@ -160,6 +169,7 @@ def _record_metrics(record: Mapping[str, object]) -> tuple[LogMetricDraft, ...]:
 
 
 def _metrics(data: bytes, payload: Mapping[str, object]) -> tuple[LogMetricDraft, ...]:
+    """从 stdout 字节流提取 JSON 行指标；无命中时回退 payload 的指标采样字段。"""
     result = []
     for line in data.decode("utf-8", errors="replace").splitlines():
         if not line.lstrip().startswith("{"):
@@ -184,6 +194,8 @@ def _metrics(data: bytes, payload: Mapping[str, object]) -> tuple[LogMetricDraft
 
 @dataclass(frozen=True, slots=True)
 class LogIngestDependencies:
+    """日志摄取服务的外部依赖集合：对象存储读写删、实时推送、票据签发与可靠日志存储。"""
+
     storage_read: object
     storage_write: object
     storage_delete: object
@@ -198,6 +210,7 @@ class LogIngestDependencies:
     immutable_read_many: object | None = None
 
     def __post_init__(self) -> None:
+        """校验全部必需依赖可调用；可选依赖非 None 时也必须可调用。"""
         if not all(callable(value) for value in (
             self.storage_read, self.storage_write, self.storage_delete, self.enqueue_observability,
             self.push_log, self.issue_ticket,
@@ -210,9 +223,12 @@ class LogIngestDependencies:
 
 
 class LogIngestV3Service:
+    """日志摄取 V3 服务：分块入库、指标提取、历史读取、导出与可靠日志转发。"""
+
     __slots__ = ("__data", "__auth", "__dependencies", "__repository")
 
     def __init__(self, data: DataClient, dependencies: LogIngestDependencies) -> None:
+        """绑定数据客户端、依赖集合并构造仓储与项目访问组件。"""
         if type(data) is not DataClient or type(dependencies) is not LogIngestDependencies:
             raise TypeError("LogIngestV3Service 依赖无效")
         self.__data = data
@@ -221,33 +237,40 @@ class LogIngestV3Service:
         self.__dependencies = dependencies
 
     def store_reliable_frame(self, frame) -> dict[str, object]:
+        """转发可靠日志帧到 ReliableLogStore 存储。"""
         from .reliable_logs import ReliableLogStore
         return ReliableLogStore(self.__data, self.__repository, self.__dependencies).store(frame)
 
     def open_reliable_output(self, scope) -> dict:
+        """打开（或创建）可靠输出采集作用域。"""
         from .reliable_logs import ReliableLogStore
         return ReliableLogStore(self.__data, self.__repository, self.__dependencies).open(scope)
 
     def existing_reliable_output_scope(self,scope,*,actor_user_id,project_id,project_ids) -> dict:
+        """读取已存在的可靠输出作用域并校验调用方归属。"""
         from .reliable_logs import ReliableLogStore
         return ReliableLogStore(self.__data,self.__repository,self.__dependencies).existing_open_scope(scope,
             actor_user_id=actor_user_id,project_id=project_id,project_ids=project_ids)
 
     def reliable_output_scope(self,scope) -> dict:
+        """解析可靠输出作用域的当前状态描述。"""
         from .reliable_logs import ReliableLogStore
         return ReliableLogStore(self.__data,self.__repository,self.__dependencies).output_scope(scope)
 
     def seal_reliable_output(self, scope, final_sequence, capture_incomplete, ack_sequence=None, *, allow_create=False, no_capture=False, late_ack=False) -> dict:
+        """封存可靠输出采集：确认最终序号、捕获完整性与迟到 ACK。"""
         from .reliable_logs import ReliableLogStore
         return ReliableLogStore(self.__data,self.__repository,self.__dependencies).seal(scope,final_sequence,capture_incomplete,ack_sequence,allow_create=False,no_capture=no_capture,late_ack=late_ack)
 
     def push_reliable_receipt(self, receipt_id: str, *, raw_bytes: bytes | None = None) -> None:
+        """把可靠日志回执推送到实时通道；可携带原始字节。"""
         from .reliable_logs import ReliableLogStore
         ReliableLogStore(self.__data, self.__repository, self.__dependencies).push_receipt(
             receipt_id, raw_bytes=raw_bytes,
         )
 
     def _reject_legacy_if_reliable(self,job_id):
+        """任务已使用可靠正式输出后，拒绝任何降级为旧版非保护写入的重试。"""
         # Once a job has used reliable formal output, it cannot silently
         # downgrade any retry to unguarded formal writes. Old committed logs
         # remain readable; known old reliable frames use exact receipt replay.
@@ -260,6 +283,7 @@ class LogIngestV3Service:
             raise Conflict('可靠日志采集已启用，禁止旧版非保护正式日志写入')
 
     def ingest_event(self, event_or_payload: object) -> dict[str, object]:
+        """摄取日志事件：解包载荷、校验字段、读取对象存储分块后持久化。"""
         payload = event_or_payload
         if type(payload) is dict and type(payload.get("data")) is dict:
             payload = payload["data"]
@@ -287,6 +311,7 @@ class LogIngestV3Service:
         *,
         notify_telemetry: bool = True,
     ) -> dict[str, object]:
+        """持久化日志分块：入库、提取 stdout 指标、入队观测并推送遥测 SSE。"""
         byte_size = _non_negative(payload.get("byte_size"), default=len(data)) or len(data)
         lines = _non_negative(payload.get("lines_count"), default=_line_count(data)) or _line_count(data)
         result = self.__repository.ingest(
@@ -308,6 +333,7 @@ class LogIngestV3Service:
         }
 
     def _read_log_chunk(self, row) -> bytes:
+        """读取日志分块字节：受保护键走不可变存储并校验摘要，其余走对象存储。"""
         if is_guarded_key(row.object_key):
             if self.__dependencies.immutable_read is None:
                 raise Conflict('可靠日志保护存储不可用')
@@ -319,7 +345,7 @@ class LogIngestV3Service:
         return bytes(self.__dependencies.storage_read(row.object_key,MAX_LOG_CHUNK_READ_BYTES) or b'')
 
     def _framework_observations(self, job_id: str, exec_handle_id: str, *, min_anchor: int = 0):
-        """Reassemble bounded immutable chunks; never concatenate across gaps or attempts."""
+        """重组有界的不可变日志分块；绝不跨缺口或跨执行拼接。"""
         candidates, _ = self.__repository.history(
             job_id, level="stdout", limit=_FRAMEWORK_HISTORY_CHUNKS, exec_handle_id=exec_handle_id,
         )
@@ -366,7 +392,7 @@ class LogIngestV3Service:
         )
 
     def preview_framework_metrics(self, actor: ActorContext, job_id: str, *, exec_handle_id: str):
-        """Read-only bounded preview of previously retained actual runner logs."""
+        """只读预览已留存真实 runner 日志的有界框架指标。"""
         project_id, _ = self.__repository.job_identity(job_id)
         self._authorize(actor, project_id)
         if type(exec_handle_id) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", exec_handle_id) is None:
@@ -377,7 +403,7 @@ class LogIngestV3Service:
 
     def backfill_framework_metrics(self, actor: ActorContext, job_id: str, *, exec_handle_id: str,
                                    runner_kind: str) -> int:
-        """Explicit maintenance only; never invoked by a read or external runner."""
+        """仅供显式维护回填指标；读取路径与外部 runner 永不调用。"""
         if not (actor.is_superuser or actor._is_service):
             raise IDORError("需要管理员权限回填训练日志指标")
         self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
@@ -386,6 +412,10 @@ class LogIngestV3Service:
 
     def store(self, job_id: str, *, stream: str, offset: int, data_base64: str, exec_handle_id: str, runner_kind: str,
               preparation: bool = False) -> dict[str, object]:
+        """存储 runner 日志分块：校验流/偏移/Base64，写对象存储并持久化索引。
+
+        准备日志走受保护平台日志存储；正式日志写受保护或旧版对象键并派生框架指标。
+        """
         if type(preparation) is not bool:
             raise ValidationError("preparation 必须为布尔值")
         level = _stream(stream)
@@ -461,7 +491,7 @@ class LogIngestV3Service:
 
     def store_collection_result(self, job_id: str, *, exec_handle_id: str, runner_kind: str,
                                 event_id: str, lines: tuple[str, ...], failed: bool) -> dict[str, object]:
-        """Trusted core-only collection outcome; separate offsets from process logs."""
+        """可信的 core 内部产物收集结果写入；偏移与进程日志分离。"""
         _project_id, owner_user_id = self.__repository.runner_identity(job_id, runner_kind=runner_kind, exec_handle_id=exec_handle_id)
         if not event_id or len(event_id) > 200 or len(lines) > 64:
             raise ValidationError("产物收集日志事件非法")
@@ -476,16 +506,23 @@ class LogIngestV3Service:
             stream=level,offset=0,body=data)['ingest']
 
     def push_platform_log(self,intent_id: str) -> None:
+        """按意图 ID 推送受保护平台日志到实时通道。"""
         from .guarded_platform_logs import GuardedPlatformLogStore
         GuardedPlatformLogStore(self.__data,self.__repository,self.__dependencies).push(intent_id)
 
     def _authorize(self, actor: ActorContext, project_id: str) -> None:
+        """校验 actor 是否为项目成员（超管/服务账号放行）。
+
+        Raises:
+            IDORError: 匿名用户或非项目成员。
+        """
         if actor.is_superuser or actor._is_service:
             return
         if actor.is_anonymous or not self.__auth.is_member(project_id, user_id=actor.user_id):
             raise IDORError("无权读取任务日志")
 
     def _read_protected_batches(self, specs: list[tuple[str, str, int]]) -> list[bytes]:
+        """在时间预算内分批批量读取受保护日志对象；失败统一抛 503。"""
         if not specs or self.__dependencies.immutable_read_many is None:
             return []
         import time
@@ -506,6 +543,7 @@ class LogIngestV3Service:
         return batch_payloads
 
     def _receipt_history(self,job_id,project_id,handle,stream,limit,max_bytes):
+        """按执行回执读取可靠日志历史：校验游标归属、分页取回执并批量读对象。"""
         from .reliable_logs import ReliableLogStore, ReliableOutputScope
         if type(handle) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}',handle) is None:
             raise ValidationError('执行句柄非法')
@@ -611,6 +649,7 @@ class LogIngestV3Service:
         exec_handle_id: str = "",
         before_seq: int | None = None, after_seq: int | None = None,
     ) -> dict[str, object]:
+        """读取任务日志历史：校验参数与权限，热正文优先、受保护对象批量读取。"""
         level = _history_stream(stream)
         if not level or type(limit) is not int or not 1 <= limit <= MAX_LOG_HISTORY_CHUNKS:
             raise ValidationError("日志历史参数无效")
@@ -719,6 +758,7 @@ class LogIngestV3Service:
         self, actor: ActorContext, job_id: str, *, stream: str = "all",
         max_bytes: int = MAX_LOG_EXPORT_BYTES,
     ) -> Iterator[bytes]:
+        """导出完整日志流：鉴权与完整性校验全部完成后才返回字节。"""
         from .job_log_export import export_complete_logs
 
         content = export_complete_logs(
@@ -731,6 +771,7 @@ class LogIngestV3Service:
         return iter((content,))
 
     def ticket(self, actor: ActorContext, job_id: str, *, stream: str = 'stdout') -> dict[str, object]:
+        """签发日志直读票据：校验流名与项目权限后由依赖签发。"""
         level = _history_stream(stream)
         if not level:
             raise ValidationError('日志流非法')
@@ -740,6 +781,7 @@ class LogIngestV3Service:
 
 
 def _offset(object_key: str, fallback: int) -> int:
+    """从对象键尾部解析流偏移；非法或负值回退 fallback（下限 0）。"""
     try:
         result = int(object_key.rsplit("/", 1)[-1].split(".", 1)[0])
     except (TypeError, ValueError):

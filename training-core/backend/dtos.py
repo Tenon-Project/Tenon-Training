@@ -1,3 +1,5 @@
+"""training-core 跨层传输对象（DTO）：actor 上下文、项目/数据集/任务投影与服务身份判定。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -12,6 +14,8 @@ from .resource_pool_bindings import ResourcePoolBinding, stored_pool_bindings
 
 @dataclass(frozen=True)
 class ActorContext:
+    """调用方身份上下文：用户 ID、超级用户标记与已授权服务调用方身份。"""
+
     user_id: int
     username: str = ''
     is_superuser: bool = False
@@ -23,15 +27,19 @@ class ActorContext:
 
     @property
     def is_anonymous(self) -> bool:
+        """无用户且无服务调用方身份时为匿名。"""
         return not self.user_id and not self.service_caller_plugin_id
 
     @property
     def is_service_actor(self) -> bool:
+        """是否携带服务调用方插件身份。"""
         return bool(self.service_caller_plugin_id)
 
 
 @dataclass(frozen=True)
 class DatasetUploadFileSpec:
+    """数据集上传文件规格：路径、大小、内容类型与可选 SHA-256。"""
+
     path: str
     size_bytes: int
     content_type: str = 'application/octet-stream'
@@ -40,6 +48,8 @@ class DatasetUploadFileSpec:
 
 @dataclass(frozen=True)
 class ProjectDTO:
+    """项目投影：基本信息、GPU 小时池、归档/超卖状态与资源池绑定。"""
+
     id: str
     name: str
     slug: str
@@ -65,19 +75,24 @@ class ProjectDTO:
 
     @property
     def resource_pool_bindings(self) -> tuple[ResourcePoolBinding, ...]:
+        """资源池绑定元组；未携带时从单池快照字段推导。"""
         return self.default_resource_pools or stored_pool_bindings(None, self.default_resource_pool_slug, self.default_resource_pool_name)
 
     @property
     def resource_pool_slugs(self) -> tuple[str, ...]:
+        """全部绑定资源池的 slug 元组。"""
         return tuple(pool.slug for pool in self.resource_pool_bindings)
 
     @property
     def pool_remaining_gpu_hours(self) -> Decimal:
+        """池剩余 GPU 小时 = 总额 - 已使用 - 已预留。"""
         return self.pool_total_gpu_hours - self.pool_used_gpu_hours - self.pool_reserved_gpu_hours
 
 
 @dataclass(frozen=True)
 class UserPoolDTO:
+    """用户月度资源池投影：额度、用量与预留；额度为 None 表示不限。"""
+
     user_id: int
     total_gpu_hours_per_month: Optional[Decimal]
     last_reset_at: Optional[datetime]
@@ -86,17 +101,21 @@ class UserPoolDTO:
 
     @property
     def remaining_this_cycle(self) -> Optional[Decimal]:
+        """本周期剩余额度；不限额度时返回 None。"""
         if self.total_gpu_hours_per_month is None:
             return None
         return self.total_gpu_hours_per_month - self.used_this_cycle - self.reserved_this_cycle
 
     @property
     def unlimited(self) -> bool:
+        """额度未配置（None）即为不限。"""
         return self.total_gpu_hours_per_month is None
 
 
 @dataclass(frozen=True)
 class ExperimentDTO:
+    """实验投影：项目归属、名称、代码仓库与提交指纹。"""
+
     id: str
     project_id: str
     name: str
@@ -110,6 +129,8 @@ class ExperimentDTO:
 
 @dataclass(frozen=True)
 class EnvPresetVersionDTO:
+    """环境预设版本投影：所属预设/项目、版本号、类型与规格 JSON。"""
+
     id: str
     preset_id: str
     project_id: str
@@ -122,6 +143,8 @@ class EnvPresetVersionDTO:
 
 @dataclass(frozen=True)
 class DatasetVersionDTO:
+    """数据集版本投影：内容哈希、manifest 对象键、大小与分支归属。"""
+
     id: str
     dataset_id: str
     project_id: str
@@ -141,6 +164,8 @@ class DatasetVersionDTO:
 
 @dataclass(frozen=True)
 class DatasetVersionPageDTO:
+    """数据集版本分页结果：记录元组与总数。"""
+
     records: tuple[DatasetVersionDTO, ...]
     total: int
 
@@ -171,6 +196,8 @@ class DatasetListSummaryDTO:
 
 @dataclass(frozen=True)
 class DatasetConsumptionProfileDTO:
+    """数据集消费画像投影：提供方插件、模板、入口命令与环境要求。"""
+
     id: str
     dataset_version_id: str
     provider_plugin_id: str
@@ -200,6 +227,8 @@ _PLUGIN_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$')
 
 @dataclass(frozen=True)
 class ExternalTreeImportStart:
+    """外部树导入启动请求：来源、目标数据集/分支与调用方身份。"""
+
     project_id: str
     dataset_name: str
     version: str
@@ -213,6 +242,7 @@ class ExternalTreeImportStart:
     bootstrap_main: bool = False
 
     def __post_init__(self) -> None:
+        """校验导入启动请求各字段的必填性、长度与格式约束。"""
         if not str(self.project_id or '').strip():
             raise ValueError('project_id 必填')
         if not str(self.dataset_name or '').strip() or len(self.dataset_name) > 200:
@@ -235,6 +265,8 @@ class ExternalTreeImportStart:
 
 @dataclass(frozen=True)
 class ExternalTreeImportEntry:
+    """外部树导入的文件条目：CAS 路径、blob 哈希与对象键。"""
+
     path: str
     blob_hash: str
     size_bytes: int
@@ -242,6 +274,7 @@ class ExternalTreeImportEntry:
     mime_type: str = 'application/octet-stream'
 
     def __post_init__(self) -> None:
+        """校验导入条目路径安全、blob 哈希/大小与对象键归属。"""
         normalized = str(self.path or '').replace('\\', '/')
         path = PurePosixPath(normalized)
         if not normalized or normalized.startswith('/') or path.is_absolute() or '..' in path.parts:
@@ -280,6 +313,8 @@ class DiffResultDTO:
 
 @dataclass(frozen=True)
 class TrainingJobDTO:
+    """训练任务投影：血缘、重试策略、GPU 预算、运行配置与执行状态。"""
+
     id: str
     experiment_id: str
     project_id: str
@@ -338,6 +373,8 @@ class TrainingJobDTO:
 
 @dataclass(frozen=True)
 class BudgetSnapshotDTO:
+    """项目预算快照：池总额/用量/预留/剩余、超卖标记与用户池联动。"""
+
     project_id: str
     pool_total_gpu_hours: Decimal
     pool_used_gpu_hours: Decimal
@@ -350,6 +387,8 @@ class BudgetSnapshotDTO:
 
 @dataclass(frozen=True)
 class BudgetSettleResult:
+    """任务预算结算结果：退/补金额、终态与实际 GPU 小时。"""
+
     job_id: str
     settled: bool
     refund_amount: Decimal
@@ -361,6 +400,8 @@ class BudgetSettleResult:
 
 @dataclass(frozen=True)
 class SubmissionResult:
+    """任务提交结果：作业 ID、状态、预留/预估 GPU 小时与幂等重放标记。"""
+
     job_id: str
     state: str
     reserved_gpu_hours: Decimal
@@ -391,15 +432,19 @@ INTERNAL_SERVICE_IDENTITIES = frozenset(
 
 @dataclass(frozen=True)
 class SchedulerServiceActor(ActorContext):
+    """调度器内进程服务身份：固定 service_caller_plugin_id 且不可被覆盖。"""
+
     is_superuser: bool = field(default=False, init=False)
     service_caller_plugin_id: str = field(default=SCHEDULER_INTERNAL_IDENTITY, init=False)
 
 
 def is_scheduler_caller(caller_plugin_id: str) -> bool:
+    """调用方是否为调度器插件。"""
     return str(caller_plugin_id or '') == SCHEDULER_PLUGIN_ID
 
 
 def is_runner_caller(caller_plugin_id: str) -> bool:
+    """调用方是否为任意 runner 插件（training-runner-* 前缀）。"""
     cid = str(caller_plugin_id or '')
     return cid.startswith(RUNNER_PLUGIN_PREFIX)
 

@@ -144,6 +144,7 @@ class EnvPresetRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """保存数据客户端。"""
         self.__data = data
 
     def get_preset(self, preset_id: str, *, repository=None) -> EnvPresetRecord | None:

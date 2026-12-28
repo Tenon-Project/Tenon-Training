@@ -27,10 +27,14 @@ _STATES = frozenset({"pending", "delivered"})
 
 
 class NotificationDeliveryConflict(RuntimeError):
+    """通知投递声明与持久状态冲突。"""
+
     pass
 
 
 class NotificationDeliveryDispatchError(RuntimeError):
+    """通知派发执行失败。"""
+
     pass
 
 

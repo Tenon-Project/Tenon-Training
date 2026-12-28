@@ -9,6 +9,7 @@ _KNOWN_ARCHES = frozenset({"x86_64", "i386", "i686", "aarch64", "arm", "armv7l",
 
 
 def normalize_cpu_architecture(value: object) -> str:
+    """归一化 CPU 架构别名（如 amd64 → x86_64）。"""
     raw = str(value or "").strip().casefold()
     return _ARCH_ALIASES.get(raw, raw)
 

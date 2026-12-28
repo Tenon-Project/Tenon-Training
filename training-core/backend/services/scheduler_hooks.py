@@ -14,6 +14,7 @@ from .scheduler_observations_v3 import SchedulerObservationV3Service
 
 
 def _extract_aggregate_id(payload: Mapping[str, object]) -> object:
+    """从 hook 载荷提取 aggregate_id；缺失时退化为随机 UUID。"""
     # 优先从 hook payload 提取 job_id 作为 outbox aggregate_id 以保持事件可溯源；
     # 缺失时退化为 random UUID（这种 row 仅用于观察，不会驱动业务决策）。
     if isinstance(payload, Mapping):

@@ -206,15 +206,18 @@ class _Parser:
     """递归下降解析器。"""
 
     def __init__(self, tokens: list[tuple[str, str]]):
+        """保存 token 流并初始化游标。"""
         self._tokens = tokens
         self._pos = 0
 
     def _peek(self) -> tuple[str, str] | None:
+        """查看当前 token；流耗尽时返回 None。"""
         if self._pos < len(self._tokens):
             return self._tokens[self._pos]
         return None
 
     def _next(self) -> tuple[str, str]:
+        """消费并返回当前 token；流耗尽时报错。"""
         if self._pos >= len(self._tokens):
             raise ValidationError('搜索 DSL 意外结束')
         token = self._tokens[self._pos]
@@ -222,6 +225,7 @@ class _Parser:
         return token
 
     def parse(self) -> QueryAST:
+        """解析完整 token 流为 QueryAST；末尾残留 token 时报错。"""
         if not self._tokens:
             return QueryAST(root=None)
         root = self._parse_query()
@@ -230,6 +234,7 @@ class _Parser:
         return QueryAST(root=root)
 
     def _parse_query(self) -> Any:
+        """解析子句序列并按 and/or 左结合组装逻辑节点。"""
         node = self._parse_clause()
         while True:
             peek = self._peek()
@@ -244,6 +249,7 @@ class _Parser:
         return node
 
     def _parse_clause(self) -> Any:
+        """解析单个子句：括号分组或谓词。"""
         peek = self._peek()
         if peek is None:
             raise ValidationError('搜索 DSL 意外结束')
@@ -257,6 +263,7 @@ class _Parser:
         return self._parse_predicate()
 
     def _parse_predicate(self) -> Predicate:
+        """解析「字段 操作符 值」谓词并校验值类型。"""
         field_token = self._next()
         if field_token[0] != 'ident':
             raise ValidationError(f'谓词应以字段名开头，实际: {field_token!r}')
@@ -275,6 +282,7 @@ class _Parser:
                          namespace=namespace, sub_key=sub_key)
 
     def _parse_value(self) -> Any:
+        """解析值：列表、字符串、数字、布尔、null；标识符拒绝。"""
         token = self._next()
         if token[0] == 'bracket_open':
             items: list[Any] = []

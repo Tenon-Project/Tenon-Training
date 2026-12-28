@@ -1359,6 +1359,7 @@ class TrainingRunnerVenvNodePlugin(NodePluginBase):
             ValueError: 数据集目录不可用或路径逃逸其已准备目录时抛出。
         """
         def resolve_path(version_id: str, suffix: str) -> str:
+            """解析数据集相对路径并拒绝逃逸其已准备目录。"""
             root = f"workspace/datasets/{version_id}"
             relative = root + suffix
             if not self.runtime.exists("workload", job_id, root):

@@ -298,6 +298,7 @@ def api_register_managed_repository(
     default_branch: str = 'main',
     web_url: str = '',
 ) -> dict[str, object]:
+    """登记受管代码仓库（仅 training-workspace 可调用）。"""
     from src.plugin_sdk.runtime import get_actor_user_id
     from .scm_membership import ScmMembershipQuery, _membership_snapshot
 

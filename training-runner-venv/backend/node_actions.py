@@ -433,8 +433,10 @@ def handle_output_frame(plugin, payload):
     from .event_handlers import _restore_secret_redactions, _LOG_REDACTORS
     from .services.reliable_log_ingress import on_output_frame
     def redactor(handle):
+        """恢复 handle 的日志脱敏器；不可用时返回 None。"""
         return _LOG_REDACTORS.get(handle) if _restore_secret_redactions(plugin, handle) else None
     def execution(handle,job,node_uuid):
+        """恢复可靠输出执行上下文：优先缓存，否则核验 Core 作用域。"""
         cached=state_cache.load_exec_state(handle)
         if cached and cached.get("reliable_output") is True:
             return cached

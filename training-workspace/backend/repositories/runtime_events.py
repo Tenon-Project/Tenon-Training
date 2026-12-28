@@ -1,3 +1,5 @@
+"""training-workspace Runtime 事件仓储：存储用量、运行上下文与训练提交的事务入口。"""
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -21,12 +23,14 @@ from ..storage import classify_storage_usage
 
 
 def _version(value: RecordDTO, field: str) -> int:
+    """读取并校验记录的乐观版本号（必须为 >=1 的整数）。"""
     if type(value.version) is not int or value.version < 1:
         raise ValueError(f"{field} version 无效")
     return value.version
 
 
 def _one(repository, *filters: DataFilter) -> RecordDTO | None:
+    """按过滤条件取唯一记录；响应不唯一或非法时抛 ValueError。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=(DataSort("id"),), page=1, page_size=1,
     ))
@@ -42,6 +46,7 @@ def _runtime_identity(
     states: frozenset[str] = frozenset({"active"}),
     allow_released_tail: bool = False,
 ) -> None:
+    """校验事件与 Runtime 租约绑定一致（lease/placement/状态匹配）。"""
     if runtime is None:
         raise ValueError("workspace Runtime lease binding differs")
     state = runtime.fields.get("runtime_state")
@@ -75,6 +80,7 @@ def _enqueue_storage_usage_outbox(
     inodes: int,
     measured_at: datetime,
 ) -> None:
+    """在事务内创建存储用量发布 outbox 条目（幂等键防重）。"""
     project_id = workspace.fields.get("project_id")
     owner_user_id = workspace.fields.get("owner_user_id")
     allocation_id = reservation.fields.get("storage_allocation_id")
@@ -117,14 +123,18 @@ def _enqueue_storage_usage_outbox(
 
 
 class WorkspaceRuntimeEventRepository:
+    """Runtime 事件仓储：处理来自 Runtime Agent 的用量、上下文与提交事件。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data: DataClient) -> None:
+        """保存数据客户端；必须是精确的 DataClient 实例。"""
         if type(data) is not DataClient:
             raise TypeError("data 必须是精确 DataClient")
         self.__data = data
 
     def training_status(self, operation_id: str, context: dict) -> dict:
+        """查询训练提交操作的状态与 job id（需与上下文绑定一致）。"""
         row = self.__data.repository("WorkspaceOperation").get(key=RecordKey(operation_id))
         if row is None:
             raise ValueError("training operation unavailable")
@@ -146,6 +156,19 @@ class WorkspaceRuntimeEventRepository:
         generation: int,
         measured_at: datetime,
     ) -> dict[str, object]:
+        """记录工作区卷用量并联动配额治理。
+
+        Args:
+            event: Runtime 事件（含 workspace_id/lease_id/placement_version）。
+            logical_bytes: 逻辑占用字节。
+            physical_bytes: 物理占用字节。
+            inodes: inode 占用。
+            generation: 用量代际（幂等与冲突判定依据）。
+            measured_at: 测量时间。
+
+        Returns:
+            含配额、状态、代际与是否重放/新建治理任务的结果字典。
+        """
         workspace_id = str(event["workspace_id"])
         with self.__data.transaction() as transaction:
             workspaces = transaction.repository("Workspace")
@@ -343,6 +366,7 @@ class WorkspaceRuntimeEventRepository:
             }
 
     def runtime_context(self, *, event: Mapping[str, object]) -> dict[str, object]:
+        """组装 Runtime 事件处理所需上下文（项目、配额、存储状态与 actor）。"""
         workspace_id = str(event["workspace_id"])
         with self.__data.transaction() as transaction:
             workspace = transaction.repository("Workspace").get(key=RecordKey(workspace_id))
@@ -400,7 +424,7 @@ class WorkspaceRuntimeEventRepository:
             }
 
     def native_stop_context(self, *, event: Mapping[str, object]) -> dict[str, object]:
-        """Resolve only this authenticated runtime's own private workspace."""
+        """只解析该已认证 runtime 自己的私有工作区。"""
         workspace_id = str(event['workspace_id'])
         with self.__data.transaction() as transaction:
             workspace = transaction.repository('Workspace').get(key=RecordKey(workspace_id))
@@ -423,6 +447,7 @@ class WorkspaceRuntimeEventRepository:
                         'active_terminal_count', 'active_task_count', 'debug_active', 'runtime_status_at')}}
 
     def native_stop_status(self, *, event: Mapping[str, object], context: Mapping[str, object], operation_id: str) -> dict[str, object]:
+        """查询原生停止操作状态（校验租约权威哈希与操作绑定）。"""
         from .lifecycle import _stop_hash
         row = self.__data.repository('WorkspaceOperation').get(key=RecordKey(operation_id))
         if row is None:
@@ -450,6 +475,7 @@ class WorkspaceRuntimeEventRepository:
         occurred_at: datetime,
         status: Mapping[str, object] | None,
     ) -> str:
+        """记录用户活动：刷新空闲截止，必要时从 idle 转回 running。"""
         workspace_id = str(event["workspace_id"])
         with self.__data.transaction() as transaction:
             workspaces = transaction.repository("Workspace")
@@ -511,6 +537,7 @@ class WorkspaceRuntimeEventRepository:
         submission_identity: str,
         request: Mapping[str, object],
     ) -> tuple[dict[str, object], bool]:
+        """以幂等键创建（或重放）训练提交操作记录。"""
         workspace_id = str(event["workspace_id"])
         idempotency_key = f"runtime-submit:{submission_identity}"
         with self.__data.transaction() as transaction:

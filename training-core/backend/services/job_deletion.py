@@ -867,6 +867,7 @@ def delete_project_assets(data, project_id: str):
     project = DataFilter("project_id", "eq", project_id)
 
     def remove(model, owner, field, size=100):
+        """按归属过滤批量删除模型行并返回删除计数。"""
         repository = data.repository(model)
         rows = _rows(data, model, filters=(owner,), fields=(field,), page_size=size)
         for row in rows:
@@ -1222,6 +1223,7 @@ def _cleanup_intent(
 
 
 def assert_no_unverified_job_owned_legacy(data, job_id, project_id):
+    """断言任务名下不存在无可信销毁证明的历史直链资产。"""
     # 不把泛化的历史行当作可安全销毁的证明。它们包括无栅栏的
     # 历史直链与延迟宿主写入。
     for artifact in _rows(
@@ -1468,6 +1470,7 @@ def _storage_pending(data, job_id, project_id):
 
 
 def _approved_delete(actor, job_id, project_id, approval_id, *, data):
+    """审批通过后的任务永久删除：事务内复核权限并栅栏并发。"""
     # 宿主用户权限/profile 能力被有意禁止在数据事务内调用。进入
     # 事务前先检查当前权限，进入后在事务内复核项目成员身份。
     current_superuser = _authorize(actor, project_id, data=data)

@@ -242,6 +242,7 @@ class WorkspaceRuntimeHostCapabilities:
         self._plugin._require_exact_permission(RUNTIME_EVENT_CONSUME_PERMISSION)
 
         def handle_event(payload: dict[str, object]):
+            """把宿主载荷还原为插件侧身份后交给注册的处理器。"""
             return handler(_workspace_result(payload))
 
         result = self._call(RUNTIME_EVENTS_REGISTER_OPERATION, handle_event)

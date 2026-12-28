@@ -592,6 +592,7 @@ def _sanitize_summary(value: object) -> str:
     text = str(value or "").replace("\r", " ").replace("\n", " ")
 
     def strip_query(match):
+        """去除 URL 的查询串与片段，仅保留协议、主机与路径。"""
         parsed = urlsplit(match.group(0).rstrip(".,;"))
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
 

@@ -43,6 +43,7 @@ def on_node_output_frame(payload):
     plugin = _plugin()
     origin=get_node_action_origin()
     def load_execution(handle):
+        """恢复执行态：优先状态缓存，缺失时校验持久 Core 作用域。"""
         execution=state_cache.load_exec_state(handle)
         if execution is not None:
             return execution
@@ -63,6 +64,7 @@ def on_node_output_frame(payload):
         return {"job_id":scope["job_id"],"node_uuid":scope["node_uuid"],"handle_id":handle,
                 "actor_context":{"user_id":scope["owner_user_id"],"is_superuser":False}}
     def load_redactor(handle):
+        """恢复 handle 的日志脱敏器；不可用时返回 None。"""
         if _restore_secret_redactions(plugin, handle):
             return _LOG_REDACTORS.get(handle)
         return None

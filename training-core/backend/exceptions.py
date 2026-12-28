@@ -22,6 +22,7 @@ class TrainingCoreError(Exception):
     http_status: int = 400
 
     def __init__(self, message: str = '', *, code: str = '', http_status: int = 0):
+        """保存消息，并按需覆盖错误码与 HTTP 状态。"""
         super().__init__(message)
         self.message = message
         if code:
@@ -64,6 +65,7 @@ class ApprovalPending(TrainingCoreError):
     http_status = 202
 
     def __init__(self, approval_id: str):
+        """保存审批单 id；消息为固定文案。"""
         super().__init__('等待审批')
         self.approval_id = approval_id
 
@@ -116,6 +118,7 @@ class UnknownFieldError(ValidationError):
     code = 'training.unknown_fields'
 
     def __init__(self, fields):
+        """保存排序后的未知字段列表并生成消息。"""
         self.fields = sorted(fields)
         super().__init__(f'未知字段: {", ".join(self.fields)}')
 
@@ -126,6 +129,7 @@ class MissingFieldError(ValidationError):
     code = 'training.missing_fields'
 
     def __init__(self, fields):
+        """保存排序后的缺失字段列表并生成消息。"""
         self.fields = sorted(fields)
         super().__init__(f'缺少必填字段: {", ".join(self.fields)}')
 
@@ -136,6 +140,7 @@ class InsufficientProjectQuota(Conflict):
     code = 'training.insufficient_project_quota'
 
     def __init__(self, *, requested: Decimal, remaining: Decimal):
+        """保存请求量与剩余额度并生成消息。"""
         self.requested = Decimal(requested)
         self.remaining = Decimal(remaining)
         super().__init__(f'项目池余额不足：请求 {self.requested}，剩余 {self.remaining}')
@@ -147,6 +152,7 @@ class InsufficientUserQuota(Conflict):
     code = 'training.insufficient_user_quota'
 
     def __init__(self, *, requested: Decimal, remaining: Decimal):
+        """保存请求量与剩余额度并生成消息。"""
         self.requested = Decimal(requested)
         self.remaining = Decimal(remaining)
         super().__init__(f'用户池余额不足：请求 {self.requested}，剩余 {self.remaining}')
@@ -158,6 +164,7 @@ class OverCommittedError(Conflict):
     code = 'training.over_committed'
 
     def __init__(self, project_id: str = ''):
+        """保存项目 id；消息为固定文案。"""
         self.project_id = str(project_id or '')
         super().__init__('项目已超额提交，新任务被拒绝，请等待在飞任务结算')
 
@@ -174,6 +181,7 @@ class OptimisticLockConflict(Conflict):
     code = 'training.version_conflict'
 
     def __init__(self, *, expected: int, actual: int):
+        """保存期望与实际版本号并生成消息。"""
         self.expected = int(expected)
         self.actual = int(actual)
         super().__init__(f'乐观锁冲突：期望 version={expected}，实际 version={actual}')
@@ -185,6 +193,7 @@ class InvalidStateTransition(Conflict):
     code = 'training.invalid_state_transition'
 
     def __init__(self, *, current: str, requested: str):
+        """保存当前与请求状态并生成消息。"""
         self.current = str(current)
         self.requested = str(requested)
         super().__init__(f'非法状态迁移：{current} → {requested}')
@@ -196,6 +205,7 @@ class CrossPluginAuthzError(Forbidden):
     code = 'training.cross_plugin_authz'
 
     def __init__(self, *, caller_plugin_id: str, required: str):
+        """保存调用方插件与所需权限并生成消息。"""
         self.caller_plugin_id = str(caller_plugin_id or '')
         self.required = str(required or '')
         super().__init__(f'插件 {self.caller_plugin_id} 无权调用，需 {self.required}')
@@ -214,6 +224,7 @@ class IDORError(Forbidden):
     code = 'training.idor'
 
     def __init__(self, message: Optional[str] = None):
+        """使用缺省文案或自定义消息构造越权异常。"""
         super().__init__(message or '无权访问该资源')
 
 

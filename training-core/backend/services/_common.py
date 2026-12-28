@@ -1,8 +1,7 @@
-"""Internal helpers shared by training-core services.
+"""training-core 各服务共享的内部辅助函数。
 
-These avoid duplicating model access and DTO conversion in every service. They
-do NOT make any plugin permission checks of their own — every public service
-entry point is the gate.
+这些辅助函数避免在每个服务中重复模型访问与 DTO 转换。它们自身不做任何
+插件权限检查——每个公开服务入口才是权限闸门。
 """
 from __future__ import annotations
 
@@ -28,12 +27,14 @@ from ..dtos import (
 
 
 def to_uuid_str(value) -> str:
+    """将 UUID 或任意值规范为字符串。"""
     if isinstance(value, uuid_mod.UUID):
         return str(value)
     return str(value)
 
 
 def to_decimal(value) -> Decimal:
+    """转换为 Decimal；None 视为 0。"""
     if isinstance(value, Decimal):
         return value
     if value is None:
@@ -42,12 +43,14 @@ def to_decimal(value) -> Decimal:
 
 
 def maybe_decimal(value) -> Optional[Decimal]:
+    """可空转换：None 保持 None，其余转 Decimal。"""
     if value is None:
         return None
     return to_decimal(value)
 
 
 def _display_name(summary: object) -> str:
+    """从用户摘要映射中提取显示名，兼容多种键名。"""
     if not isinstance(summary, dict):
         return ''
     return str(
@@ -93,6 +96,7 @@ def user_display_name(user_id: object) -> str:
 
 
 def project_to_dto(row) -> ProjectDTO:
+    """将项目 ORM 行转换为 ProjectDTO。"""
     from ..resource_pool_bindings import stored_pool_bindings
     slug=read_optional_member(row, lambda member: member.default_resource_pool_slug, '') or ""
     name=read_optional_member(row, lambda member: member.default_resource_pool_name, '') or ""
@@ -120,6 +124,7 @@ def project_to_dto(row) -> ProjectDTO:
 
 
 def user_pool_to_dto(row) -> UserPoolDTO:
+    """将用户资源池 ORM 行转换为 UserPoolDTO。"""
     return UserPoolDTO(
         user_id=int(row.user_id),
         total_gpu_hours_per_month=maybe_decimal(row.total_gpu_hours_per_month),
@@ -130,6 +135,7 @@ def user_pool_to_dto(row) -> UserPoolDTO:
 
 
 def experiment_to_dto(row) -> ExperimentDTO:
+    """将实验 ORM 行转换为 ExperimentDTO。"""
     return ExperimentDTO(
         id=to_uuid_str(row.id),
         project_id=to_uuid_str(row.project_id),
@@ -144,6 +150,7 @@ def experiment_to_dto(row) -> ExperimentDTO:
 
 
 def env_version_to_dto(row) -> EnvPresetVersionDTO:
+    """将环境预设版本 ORM 行转换为 EnvPresetVersionDTO。"""
     return EnvPresetVersionDTO(
         id=to_uuid_str(row.id),
         preset_id=to_uuid_str(row.preset_id),
@@ -157,6 +164,7 @@ def env_version_to_dto(row) -> EnvPresetVersionDTO:
 
 
 def dataset_version_to_dto(row) -> DatasetVersionDTO:
+    """将数据集版本 ORM 行转换为 DatasetVersionDTO。"""
     return DatasetVersionDTO(
         id=to_uuid_str(row.id),
         dataset_id=to_uuid_str(row.dataset_id),
@@ -174,6 +182,7 @@ def dataset_version_to_dto(row) -> DatasetVersionDTO:
 
 
 def _json_value(field_value, default):
+    """解析 JSON 字段：None/空回退默认值，字符串则反序列化。"""
     if field_value is None:
         return default
     if isinstance(field_value, (dict, list)):
@@ -184,6 +193,7 @@ def _json_value(field_value, default):
 
 
 def job_to_dto(row) -> TrainingJobDTO:
+    """将训练任务 ORM 行转换为 TrainingJobDTO（含 JSON 字段解析与归一化）。"""
     dataset_ids = _json_value(row.dataset_version_ids_json, [])
     args = _json_value(row.args_json, [])
     env_vars = _json_value(row.env_vars_json, {})
@@ -272,6 +282,7 @@ def job_to_dto(row) -> TrainingJobDTO:
 
 
 def build_budget_snapshot(project, user_pool=None) -> BudgetSnapshotDTO:
+    """由项目与用户资源池组装预算快照 DTO。"""
     proj_dto = project_to_dto(project)
     user_dto = user_pool_to_dto(user_pool) if user_pool is not None else None
     return BudgetSnapshotDTO(
@@ -287,6 +298,7 @@ def build_budget_snapshot(project, user_pool=None) -> BudgetSnapshotDTO:
 
 
 def user_is_project_member(project_id, user_id: int) -> bool:
+    """判断用户是否为项目所有者或成员；插件不可用时返回 False。"""
     if not user_id:
         return False
     from .. import _get_plugin
@@ -307,6 +319,7 @@ def user_is_project_member(project_id, user_id: int) -> bool:
 
 
 def user_is_project_admin(project_id, user_id: int, *, allow_superuser: bool = False) -> bool:
+    """判断用户是否为项目管理员（所有者或 owner/admin 角色成员）。"""
     if not user_id:
         return False
     from .. import _get_plugin
@@ -326,6 +339,7 @@ def user_is_project_admin(project_id, user_id: int, *, allow_superuser: bool = F
 
 
 def compute_env_digest(env_vars: dict, args: Iterable[str], image_digest: str, dataset_hashes: Iterable[str]) -> str:
+    """计算环境配置规范化摘要（SHA-256），用于环境复用与缓存键。"""
     canonical = json.dumps(
         {
             'env_vars': env_vars or {},
@@ -340,6 +354,7 @@ def compute_env_digest(env_vars: dict, args: Iterable[str], image_digest: str, d
 
 
 def compute_estimated_gpu_hours(gpu_count: int, max_runtime_seconds: int) -> Decimal:
+    """按 GPU 数与最长运行时长估算 GPU·小时（微秒级精度）。"""
     seconds = Decimal(max_runtime_seconds)
     hours = seconds / Decimal(3600)
     return (Decimal(gpu_count) * hours).quantize(Decimal('0.000001'))

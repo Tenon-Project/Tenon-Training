@@ -1,4 +1,4 @@
-"""Declared persistence for code repositories, upload packages, and snapshots."""
+"""代码交付声明式仓储：托管仓库、代码镜像与上传包的持久化访问层。"""
 
 from __future__ import annotations
 
@@ -43,15 +43,17 @@ _GATE_FIELDS = ("scope_key", "touched_at", "version", "idempotency_key")
 
 
 class CodeUploadLimitError(PluginConflictError):
-    """Raised when a stable upload quota, rather than a CAS race, rejects admission."""
+    """稳定上传配额（而非 CAS 竞争）拒绝准入时抛出。"""
 
 
 def _key(prefix: str, *values: object) -> str:
+    """由前缀与取值序列派生稳定的幂等键（SHA-256 摘要拼接）。"""
     digest = hashlib.sha256("\0".join(str(value) for value in values).encode()).hexdigest()
     return f"{prefix}:{digest}"
 
 
 def _time(value):
+    """把 ISO 时间字符串或 datetime 统一转换为 datetime；空值返回 None。"""
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
@@ -60,6 +62,7 @@ def _time(value):
 
 
 def _one(repository, filters, fields, *, ordering=()):
+    """按过滤条件读取单条记录；无命中时返回 None。"""
     page = repository.list(DataQuery(
         filters=tuple(filters), ordering=tuple(ordering), page_size=1, select=fields,
     ))
@@ -67,6 +70,7 @@ def _one(repository, filters, fields, *, ordering=()):
 
 
 def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
+    """分页读取全部记录直至取满或达到 max_rows；超限时抛出 ValueError。"""
     rows = []
     page_no = 1
     while True:
@@ -84,6 +88,8 @@ def _all(repository, *, filters=(), ordering=(), fields=(), max_rows=10_000):
 
 @dataclass(frozen=True, slots=True)
 class CodeRepositoryRecord:
+    """托管仓库记录（代码仓库表行的不可变视图）。"""
+
     id: str
     external_id: str | None
     project_id: str
@@ -100,10 +106,12 @@ class CodeRepositoryRecord:
 
     @property
     def public_id(self) -> str:
+        """对外公开标识：优先外部托管 ID，否则回退内部主键。"""
         return self.external_id or self.id
 
     @classmethod
     def from_dto(cls, value):
+        """由声明式 DTO 构造托管仓库记录。"""
         f = value.fields
         return cls(
             str(value.key.id), None if f["external_id"] in (None, "") else str(f["external_id"]),
@@ -116,6 +124,8 @@ class CodeRepositoryRecord:
 
 @dataclass(frozen=True, slots=True)
 class CodeSnapshotRecord:
+    """代码镜像记录（快照表行的不可变视图）。"""
+
     id: str
     project_id: str
     repository_id: str | None
@@ -141,6 +151,7 @@ class CodeSnapshotRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """由声明式 DTO 构造代码镜像记录。"""
         f = value.fields
         return cls(
             str(value.key.id), str(f["project_id"]),
@@ -157,6 +168,8 @@ class CodeSnapshotRecord:
 
 @dataclass(frozen=True, slots=True)
 class CodeUploadRecord:
+    """代码上传包记录（上传包表行的不可变视图）。"""
+
     id: str
     project_id: str
     upload_id: str
@@ -173,6 +186,7 @@ class CodeUploadRecord:
 
     @classmethod
     def from_dto(cls, value):
+        """由声明式 DTO 构造代码上传包记录。"""
         f = value.fields
         return cls(
             str(value.key.id), str(f["project_id"]), str(f["upload_id"]), str(f["object_key"]),
@@ -183,24 +197,30 @@ class CodeUploadRecord:
 
 
 class CodeDeliveryRepository:
+    """代码交付声明式仓储：托管仓库、代码镜像、上传包与准入配额的持久化入口。"""
+
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """绑定宿主声明式数据网关。"""
         self.__data = data
 
     def project_exists(self, project_id: str) -> bool:
+        """判断项目是否存在。"""
         page = self.__data.repository("Project").list(DataQuery(
             filters=(DataFilter("id", "eq", project_id),), page_size=1, select=("id",),
         ))
         return bool(page.records)
 
     def repository_by_internal(self, repository_id: str) -> CodeRepositoryRecord | None:
+        """按内部主键读取托管仓库记录。"""
         value = self.__data.repository("CodeRepository").get(
             key=RecordKey(repository_id), select=_REPOSITORY_FIELDS,
         )
         return None if value is None else CodeRepositoryRecord.from_dto(value)
 
     def repository(self, public_id: str) -> CodeRepositoryRecord | None:
+        """按公开标识读取托管仓库；未命中时回退内部主键查询。"""
         value = _one(
             self.__data.repository("CodeRepository"),
             (DataFilter("external_id", "eq", public_id),), _REPOSITORY_FIELDS,
@@ -210,6 +230,18 @@ class CodeDeliveryRepository:
         return self.repository_by_internal(public_id)
 
     def editor_candidates(self, project_id: str, public_id: str | None) -> tuple[tuple[CodeRepositoryRecord, ...], int]:
+        """读取编辑器可用的活跃仓库候选并校验候选作用域。
+
+        Args:
+            project_id: 项目 ID。
+            public_id: 限定的公开标识；None 时返回该项目全部候选。
+
+        Returns:
+            候选记录元组与命中总数。
+
+        Raises:
+            ValueError: 分页结构异常或候选越出项目/状态/标识约束。
+        """
         filters = [DataFilter('project_id', 'eq', project_id), DataFilter('status', 'eq', 'active'),
             DataFilter('external_id', 'is_null', False)]
         if public_id is not None:
@@ -224,7 +256,7 @@ class CodeDeliveryRepository:
         return records, page.total
 
     def repair_editor_web_url(self, expected: CodeRepositoryRecord, web_url: str) -> CodeRepositoryRecord:
-        """Fill the missing address of the exact active binding under project fencing."""
+        """在项目删除围栏下补全指定活跃绑定的缺失地址；绑定已变化时抛出 Conflict。"""
         from ..exceptions import Conflict
         from ..services.job_deletion import touch_project_scope
         from ..services.project_deletion_saga import fence_repository_attachment
@@ -253,6 +285,7 @@ class CodeDeliveryRepository:
             return CodeRepositoryRecord.from_dto(updated)
 
     def repositories(self, project_id: str):
+        """读取项目全部托管仓库（按创建时间与主键倒序）。"""
         values = _all(
             self.__data.repository("CodeRepository"),
             filters=(DataFilter("project_id", "eq", project_id),),
@@ -262,6 +295,7 @@ class CodeDeliveryRepository:
         return tuple(CodeRepositoryRecord.from_dto(value) for value in values)
 
     def repository_public_ids(self, repository_ids: tuple[str, ...]) -> dict[str, str]:
+        """批量把内部主键映射为公开标识（每批最多 200 个）。"""
         unique_ids = tuple(dict.fromkeys(repository_ids))
         result = {}
         for offset in range(0, len(unique_ids), 200):
@@ -275,6 +309,7 @@ class CodeDeliveryRepository:
         return result
 
     def upload_public_ids(self, project_id: str, upload_ids: tuple[str, ...]) -> dict[str, str]:
+        """批量把上传包内部主键映射为公开 upload_id（限定项目，每批 200 个）。"""
         unique_ids = tuple(dict.fromkeys(upload_ids))
         result = {}
         for offset in range(0, len(unique_ids), 200):
@@ -287,6 +322,7 @@ class CodeDeliveryRepository:
         return result
 
     def create_repository(self, values: dict, *, external_id: str | None = None):
+        """创建托管仓库：触碰项目范围并施加仓库挂载围栏后落库。"""
         from ..services.job_deletion import touch_project_scope
         from ..services.project_deletion_saga import fence_repository_attachment
         with self.__data.transaction() as tx:
@@ -296,6 +332,7 @@ class CodeDeliveryRepository:
             return CodeDeliveryRepository(tx)._create_repository(values, external_id=external_id)
 
     def _create_repository(self, values: dict, *, external_id: str | None = None):
+        """幂等创建托管仓库：命中既有绑定时校验一致性并复用或更新，否则按幂等键新建。"""
         repositories = self.__data.repository("CodeRepository")
         if external_id:
             current = self.repository(external_id)
@@ -336,6 +373,7 @@ class CodeDeliveryRepository:
         return CodeRepositoryRecord.from_dto(created)
 
     def snapshot(self, snapshot_id: str) -> CodeSnapshotRecord | None:
+        """按内部主键读取代码镜像记录。"""
         value = self.__data.repository("CodeSnapshot").get(
             key=RecordKey(snapshot_id), select=_SNAPSHOT_FIELDS,
         )
@@ -352,6 +390,7 @@ class CodeDeliveryRepository:
         return tuple(CodeSnapshotRecord.from_dto(value) for value in page.records)
 
     def failed_bootstrap_candidates(self, *, now: datetime, limit: int) -> tuple[CodeSnapshotRecord, ...]:
+        """读取首次自动准备失败且到达重试窗口的 Git 快照候选（多页时按分钟轮换选取）。"""
         snapshots = self.__data.repository("CodeSnapshot")
         filters = (
             DataFilter("source_kind", "eq", "git"),
@@ -378,6 +417,7 @@ class CodeDeliveryRepository:
         )
 
     def retry_first_snapshot(self, candidate: CodeSnapshotRecord, *, now: datetime) -> CodeSnapshotRecord | None:
+        """校验仓库/项目/权限与退避窗口后重建首个失败快照；条件不满足返回 None。"""
         if not candidate.repository_id or candidate.credential_ref or candidate.created_by_id < 1:
             return None
         with self.__data.transaction() as transaction:
@@ -447,6 +487,7 @@ class CodeDeliveryRepository:
             return CodeSnapshotRecord.from_dto(updated)
 
     def snapshots(self, project_id: str):
+        """读取项目全部代码镜像（按创建时间与主键倒序）。"""
         values = _all(
             self.__data.repository("CodeSnapshot"),
             filters=(DataFilter("project_id", "eq", project_id),),
@@ -540,6 +581,7 @@ class CodeDeliveryRepository:
         self, repository: CodeRepositoryRecord, *, ref: str, created_by_id: int,
         deduplicate: bool, commit_sha: str = '', branch_name: str = '', commit_id: str | None = None,
     ) -> tuple[CodeSnapshotRecord, bool]:
+        """在既有事务内创建 Git 快照：优先按 commit SHA 去重，否则按 ref 去重，未命中时幂等新建。"""
         snapshots = self.__data.repository("CodeSnapshot")
         if deduplicate:
             current = None
@@ -593,6 +635,7 @@ class CodeDeliveryRepository:
         return CodeSnapshotRecord.from_dto(value), value.created
 
     def mark_snapshot_enqueue_failed(self, snapshot_id: str, *, error: str) -> None:
+        """把快照及其关联上传包标记为失败；已就绪的快照跳过。"""
         with self.__data.transaction() as transaction:
             snapshots = transaction.repository("CodeSnapshot")
             value = snapshots.get(key=RecordKey(snapshot_id), select=_SNAPSHOT_FIELDS)
@@ -623,6 +666,11 @@ class CodeDeliveryRepository:
         masked_value: str, expires_at: datetime, actor_user_id: int,
         claim_token: str, claim_id: str, claim_generation: int,
     ) -> bool:
+        """为待处理 Git 快照登记委托凭据引用（含 Secret 幂等登记与冲突校验）。
+
+        Returns:
+            是否完成了凭据挂载；凭据已一致时返回 False，状态不符时抛出冲突。
+        """
         with self.__data.transaction() as transaction:
             snapshots = transaction.repository("CodeSnapshot")
             value = snapshots.get(key=RecordKey(snapshot_id), select=_SNAPSHOT_FIELDS)
@@ -669,6 +717,7 @@ class CodeDeliveryRepository:
             return True
 
     def _ensure_admission_gate(self, scope_key: str, *, now: datetime) -> None:
+        """确保准入作用域门禁存在（幂等创建，冲突后复查）。"""
         gates = self.__data.repository("CodeUploadAdmissionGate")
         current = _one(gates, (DataFilter("scope_key", "eq", scope_key),), _GATE_FIELDS)
         if current is not None:
@@ -686,6 +735,7 @@ class CodeDeliveryRepository:
         self, values: dict, *, inflight_statuses: tuple[str, ...], user_limit: int,
         project_limit: int, now: datetime, pending_upload_cutoff: datetime,
     ):
+        """为上传准入做有界重试：先确保各作用域门禁，再执行配额校验与落库。"""
         scopes = tuple(sorted((
             f"project:{values['project_id']}", f"user:{values['created_by_id']}",
         )))
@@ -715,6 +765,7 @@ class CodeDeliveryRepository:
         self, values: dict, *, scopes: tuple[str, ...], inflight_statuses: tuple[str, ...],
         user_limit: int, project_limit: int, now: datetime, pending_upload_cutoff: datetime,
     ):
+        """单事务内校验门禁、统计并释放过期预留、核查配额后幂等创建上传包。"""
         with self.__data.transaction() as transaction:
             gates = transaction.repository("CodeUploadAdmissionGate")
             for scope in scopes:
@@ -809,6 +860,7 @@ class CodeDeliveryRepository:
                 claimed_ids.add(upload.id)
 
     def upload(self, upload_id: str) -> CodeUploadRecord | None:
+        """按公开 upload_id 读取上传包；未命中时回退内部主键查询。"""
         value = _one(
             self.__data.repository("CodeUploadPackage"),
             (DataFilter("upload_id", "eq", upload_id),), _UPLOAD_FIELDS,
@@ -820,6 +872,7 @@ class CodeDeliveryRepository:
         return None if value is None else CodeUploadRecord.from_dto(value)
 
     def update_upload(self, upload: CodeUploadRecord, *, status: str) -> CodeUploadRecord:
+        """按期望版本号更新上传包状态并返回新记录。"""
         value = self.__data.repository("CodeUploadPackage").update(
             RecordKey(upload.id), UpdateRecord({"status": status}),
             expected_version=upload.version, select=_UPLOAD_FIELDS,
@@ -827,6 +880,7 @@ class CodeDeliveryRepository:
         return CodeUploadRecord.from_dto(value)
 
     def cleanup_candidates(self, *, upload_cutoff: datetime, abandoned_cutoff: datetime, limit: int):
+        """读取待清理的上传包候选（超时直传、失败与待清理超时），总量受 limit 约束。"""
         uploads = self.__data.repository("CodeUploadPackage")
         rows = []
         queries = (
@@ -846,6 +900,7 @@ class CodeDeliveryRepository:
         return tuple(rows)
 
     def claim_cleanup(self, upload_id: str, *, upload_cutoff: datetime, abandoned_cutoff: datetime):
+        """校验状态与时间窗后原子领取上传包进入待清理状态；不可领取时返回 None。"""
         with self.__data.transaction() as transaction:
             uploads = transaction.repository("CodeUploadPackage")
             value = uploads.get(key=RecordKey(upload_id), select=_UPLOAD_FIELDS)
@@ -865,12 +920,14 @@ class CodeDeliveryRepository:
             return CodeUploadRecord.from_dto(value)
 
     def finish_cleanup(self, upload: CodeUploadRecord, *, status: str) -> None:
+        """把仍处于待清理状态的上传包置为终态；状态已变化时跳过。"""
         current = self.upload(upload.upload_id)
         if current is None or current.status != "cleanup_pending":
             return
         self.update_upload(current, status=status)
 
     def upload_completion_state(self, upload_id: str, snapshot_id: str) -> tuple[CodeUploadRecord | None, CodeSnapshotRecord | None]:
+        """读取上传包与其快照的一致状态（最多 3 次 CAS 重试）。"""
         for _attempt in range(3):
             with self.__data.transaction() as transaction:
                 uploads = transaction.repository("CodeUploadPackage")
@@ -893,6 +950,7 @@ class CodeDeliveryRepository:
         raise PluginConflictError("代码上传状态正在更新，请重试")
 
     def complete_upload(self, upload_id: str, *, created_by_id: int):
+        """完成直传：幂等创建上传快照并把上传包置为校验中；已就绪时直接返回现状。"""
         with self.__data.transaction() as transaction:
             uploads = transaction.repository("CodeUploadPackage")
             value = _one(

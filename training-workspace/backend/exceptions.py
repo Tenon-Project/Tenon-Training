@@ -1,38 +1,54 @@
+"""training-workspace 领域异常族：统一错误码、HTTP 状态与详情载荷契约。"""
+
 from __future__ import annotations
 
 
 class TrainingWorkspaceError(Exception):
+    """工作区领域异常基类：携带稳定错误码与 HTTP 状态。"""
+
     code = "training_workspace.error"
     http_status = 400
 
     def __init__(self, message: str = "") -> None:
+        """保存对外消息；缺省回退为错误码。"""
         super().__init__(message)
         self.message = str(message or self.code)
 
 
 class WorkspaceValidationError(TrainingWorkspaceError):
+    """请求参数校验失败。"""
+
     code = "training_workspace.validation_error"
 
 
 class WorkspaceForbidden(TrainingWorkspaceError):
+    """调用方无权访问该资源。"""
+
     code = "training_workspace.forbidden"
     http_status = 403
 
 
 class WorkspaceNotFound(TrainingWorkspaceError):
+    """资源不存在。"""
+
     code = "training_workspace.not_found"
     http_status = 404
 
 
 class WorkspaceConflictError(TrainingWorkspaceError):
+    """状态冲突或并发更新失败。"""
+
     code = "training_workspace.conflict"
     http_status = 409
 
 
 class WorkspaceRunningLimitReached(WorkspaceConflictError):
+    """运行中工作区数量已达上限。"""
+
     code = 'training_workspace.running_limit_reached'
 
     def __init__(self) -> None:
+        """使用固定文案构造异常。"""
         super().__init__('running workspace limit reached')
 
 
@@ -43,7 +59,7 @@ RUNTIME_START_FAILURE_CODES = frozenset({
 
 
 def runtime_start_failure(value: object) -> dict[str, object]:
-    """Validate the public, aggregate-only host failure contract."""
+    """校验公开的聚合级宿主启动失败契约；非法结构抛 ValueError。"""
     if not isinstance(value, dict) or set(value) != {'code', 'details'} or type(value['code']) is not str or value['code'] not in RUNTIME_START_FAILURE_CODES:
         raise ValueError('runtime start failure code is invalid')
     details = value['details']
@@ -72,7 +88,10 @@ def runtime_start_failure(value: object) -> dict[str, object]:
 
 
 class WorkspaceRuntimeStartUnavailable(WorkspaceConflictError):
+    """运行时池启动失败：携带校验后的聚合失败详情与派生错误码。"""
+
     def __init__(self, failure: object) -> None:
+        """校验失败契约并按失败码派生错误码、详情与用户文案。"""
         self.failure = runtime_start_failure(failure)
         self.code = 'training_workspace.' + self.failure['code']
         self.details = self.failure['details']
@@ -86,18 +105,24 @@ class WorkspaceRuntimeStartUnavailable(WorkspaceConflictError):
 
 
 class WorkspaceStopIntentStale(WorkspaceConflictError):
+    """停止确认已过期，需刷新后重新确认。"""
+
     code = 'training_workspace.stop_intent_stale'
 
     def __init__(self) -> None:
+        """使用固定文案构造异常。"""
         super().__init__('Workspace stop confirmation is stale. Refresh and confirm again.')
 
 
 class WorkspaceStorageQuotaExceeded(WorkspaceConflictError):
+    """工作区存储配额不足；可携带请求量/余量/作用域详情。"""
+
     code = "training_workspace.storage_quota_exceeded"
     message_text = "Workspace storage quota is insufficient"
 
     def __init__(self, *, requested_bytes: int | None = None,
                  remaining_bytes: int | None = None, scope: str | None = None) -> None:
+        """按合法数值选择性填充详情字段（余量仅在 user/project 作用域下携带）。"""
         super().__init__(self.message_text)
         self.details: dict[str, object] = {}
         if type(requested_bytes) is int and 0 < requested_bytes <= 2**53 - 1:
@@ -108,10 +133,14 @@ class WorkspaceStorageQuotaExceeded(WorkspaceConflictError):
 
 
 class WorkspaceStorageQuotaUnavailable(WorkspaceStorageQuotaExceeded):
+    """存储配额服务暂不可用。"""
+
     code = "training_workspace.storage_quota_unavailable"
 
 
 class WorkspaceStorageQuotaUnconfigured(WorkspaceStorageQuotaExceeded):
+    """存储配额尚未配置。"""
+
     code = 'training_workspace.storage_quota_unconfigured'
     message_text = 'Workspace storage quota is not configured'
 
@@ -123,23 +152,33 @@ class WorkspaceCodeAccessPending(WorkspaceConflictError):
 
 
 class WorkspaceRepositoryMismatch(WorkspaceConflictError):
+    """请求的仓库与工作区绑定不一致。"""
+
     code = 'training_workspace.repository_mismatch'
 
 
 class WorkspaceRepositorySelectionRequired(WorkspaceConflictError):
+    """需要先选择仓库才能继续操作。"""
+
     code = 'training_workspace.repository_selection_required'
 
 
 class WorkspaceRepositoryUnavailable(WorkspaceConflictError):
+    """仓库服务暂不可用。"""
+
     code = 'training_workspace.repository_unavailable'
 
 
 class WorkspaceProtocolError(TrainingWorkspaceError):
+    """与 Runtime/上游的协议交互异常（502）。"""
+
     code = "training_workspace.protocol_error"
     http_status = 502
 
 
 class WorkspaceDependencyUnavailable(TrainingWorkspaceError):
+    """依赖服务暂不可用（503）。"""
+
     code = "training_workspace.dependency_unavailable"
     http_status = 503
 

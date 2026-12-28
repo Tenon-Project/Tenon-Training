@@ -1,3 +1,5 @@
+"""Runtime 原生停止通道：IDE 侧停止意图签发、核销与状态查询。"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -26,6 +28,7 @@ _STATUS_FIELDS = ('name','state','version','dirty_state','unsaved_file_count','g
 
 
 def _uuid(value: object) -> str:
+    """校验值为规范 UUID 字符串并返回；非法时抛 WorkspaceValidationError。"""
     try:
         canonical = str(UUID(str(value)))
     except (TypeError, ValueError):
@@ -36,8 +39,11 @@ def _uuid(value: object) -> str:
 
 
 class WorkspaceNativeStopService:
+    """处理来自 Runtime 的原生停止 action（意图/请求/状态）。"""
+
     def __init__(self, repository: WorkspaceRuntimeEventRepository, *, lifecycle: WorkspaceLifecycleService,
                  intents: WorkspaceStopIntentService, require_code_access, now=lambda: datetime.now(timezone.utc)) -> None:
+        """保存仓储、生命周期服务、意图服务与代码访问校验回调。"""
         self._repository = repository
         self._lifecycle = lifecycle
         self._intents = intents
@@ -45,16 +51,17 @@ class WorkspaceNativeStopService:
         self._now = now
 
     def _saved(self, context: Mapping[str, object]) -> bool:
+        """判断运行时状态快照是否表明文档已全部保存。"""
         observed = parse_datetime_value(context.get('runtime_status_at'))
         return (type(context.get('unsaved_file_count')) is int and context['unsaved_file_count'] == 0
                 and context.get('dirty_state') in {'clean','dirty'} and observed is not None
                 and self._now() - timedelta(seconds=45) <= observed <= self._now() + timedelta(seconds=5))
 
     def _document_proof(self, event: Mapping[str, object], context: Mapping[str, object], value: object) -> dict[str, object] | None:
-        """Recognize a fresh, authenticated-runtime document check only when Git alone is unknown.
+        """仅在 Git 状态未知时认可新鲜、来自已认证 runtime 的文档检查证明。
 
-        The IDE cannot confer extra authority: the current IPC event, owner and active lease already
-        establish scope, and the actual Host Agent still performs the final prepare_stop save check.
+        IDE 不能赋予额外权限：当前 IPC 事件、所有者与活跃租约已确立
+        作用域，最终的 prepare_stop 保存检查仍由 Host Agent 执行。
         """
         if (not isinstance(value, Mapping) or set(value) != _DOCUMENT_PROOF_FIELDS
                 or type(value.get('version')) is not int or value['version'] != 1
@@ -80,6 +87,7 @@ class WorkspaceNativeStopService:
         return {'fingerprint': _stop_hash([stable, event['placement_version']]), 'checked_at_ms': int(checked.timestamp() * 1000)}
 
     def handle(self, event: Mapping[str, object], name: str, value: Mapping[str, object]) -> dict[str, object]:
+        """分发原生停止 action：校验字段、核销意图并请求停止。"""
         if (name not in NATIVE_STOP_ACTIONS or not isinstance(value, Mapping)
                 or (set(value) != _INPUT_FIELDS[name] and (name == 'workspace_stop_status'
                     or set(value) not in (_INPUT_FIELDS[name] | {'document_proof'}, _INPUT_FIELDS[name] | {'allow_unsaved'})))):

@@ -1,3 +1,5 @@
+"""code-server 运行环境构建：系统包、venv/npm/扩展安装与版本清单落盘。"""
+
 import json
 import os
 import re
@@ -18,10 +20,12 @@ SETUPTOOLS_BOOTSTRAP = (
 
 
 def command_lines(args):
+    """执行命令并返回按行拆分的标准输出。"""
     return subprocess.check_output(args, text=True, stderr=subprocess.DEVNULL).splitlines()
 
 
 def system_package_manager(os_release=Path("/etc/os-release")):
+    """识别受支持的发行族并返回包管理器（apt/apk）。"""
     # Only operator-admitted runtime families are supported.
     values = {}
     for line in os_release.read_text(encoding="utf-8").splitlines():
@@ -36,6 +40,7 @@ def system_package_manager(os_release=Path("/etc/os-release")):
 
 
 def system_package_inventory():
+    """采集系统包、Git LFS 与 Python 解释器版本清单。"""
     if system_package_manager() == "apt":
         packages = command_lines(["dpkg-query", "-W", "-f=${Package}=${Version}\\n"])
         # Native package metadata alone cannot see the base's separately
@@ -45,6 +50,7 @@ def system_package_inventory():
 
 
 def _validate_ubuntu_package_atom(package):
+    """校验 Ubuntu 包名/版本钉选原子表达式的合法性。"""
     # APT treats trailing + or - as action modifiers. No architecture switch,
     # path, release selector, options, patterns or whitespace are admitted here.
     if not isinstance(package, str):
@@ -59,6 +65,7 @@ def _validate_ubuntu_package_atom(package):
 
 
 def install_system_packages(packages, apt_lists=Path("/var/lib/apt/lists")):
+    """安装系统包（apt/apk），完成后清理 apt 列表缓存。"""
     if not packages:
         return
     if system_package_manager() == "apk":
@@ -80,6 +87,7 @@ def install_system_packages(packages, apt_lists=Path("/var/lib/apt/lists")):
 
 
 def version_inventory(destination, version):
+    """采集已安装的具体版本并写入 package-lock.json 清单。"""
     # Store concrete installed versions rather than mutable requested specs.
     # pip list and npm dependency metadata deliberately omit direct URLs and
     # credentials; extension metadata is read from the immutable built-in tree.
@@ -112,6 +120,7 @@ def version_inventory(destination, version):
 
 
 def run_build_script(script, seconds):
+    """在独立进程组中执行构建脚本；超时整组 SIGKILL。"""
     # Terminate the entire shell process group on timeout, not just its parent.
     with subprocess.Popen(["/bin/sh", "-eu"], text=True, stdin=subprocess.PIPE,
                           start_new_session=True) as child:
@@ -129,6 +138,7 @@ def run_build_script(script, seconds):
 
 
 def install(config, destination):
+    """按配方安装运行环境：系统包、venv、npm、扩展与构建脚本。"""
     groups = {"system": [], "npm": [], "pip": [], "extension": []}
     for item in config["packages"]:
         kind, name, version = item["kind"], item["name"], item["version"]

@@ -1,3 +1,5 @@
+"""training-core 数据集服务：数据集/版本的创建、上传、索引、回收与下发全生命周期。"""
+
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -76,6 +78,7 @@ def _same_uuid_text(left: object, right: object) -> bool:
 
 
 def _data():
+    """返回插件上下文的数据层句柄；插件不可用时抛出 RuntimeError。"""
     from .. import _get_plugin
 
     plugin = _get_plugin()
@@ -85,10 +88,17 @@ def _data():
 
 
 def _repository(source=None) -> DatasetRepository:
+    """构造数据集仓储；未传入数据源时使用插件上下文数据层。"""
     return DatasetRepository(source or _data())
 
 
 def _require_project(actor: ActorContext, project_id: str):
+    """校验调用者是项目成员（或超管/所有者）并返回项目记录。
+
+    Raises:
+        NotFound: 项目不存在。
+        IDORError: 调用者不是项目成员。
+    """
     projects = ProjectManagementRepository(_data())
     project = projects.project(project_id)
     if project is None:
@@ -101,6 +111,12 @@ def _require_project(actor: ActorContext, project_id: str):
 
 
 def _require_project_admin(actor: ActorContext, project_id: str):
+    """校验调用者具备项目管理员权限（所有者/ADMIN/超管）并返回项目记录。
+
+    Raises:
+        NotFound: 项目不存在。
+        IDORError: 调用者不具备项目管理员权限。
+    """
     projects = ProjectManagementRepository(_data())
     project = projects.project(project_id)
     if project is None:
@@ -137,6 +153,7 @@ def _release_external_blob_references(
 
 
 def _enqueue_external_import_gc(blob_hashes) -> None:
+    """为已释放引用的外部导入 blob 入队垃圾回收任务（幂等键按摘要去重）。"""
     hashes = tuple(sorted(set(str(value) for value in (blob_hashes or ()) if value)))
     if not hashes:
         return
@@ -161,6 +178,11 @@ def _cas_object_key(blob_hash: str) -> str:
 
 
 def _normalize_content_hash(value: str) -> str:
+    """校验并规范化 content_hash 为 64 字符小写 hex。
+
+    Raises:
+        ValidationError: 为空或不是 64 字符 lowercase hex。
+    """
     if not value or not isinstance(value, str):
         raise ValidationError('content_hash 必填')
     cleaned = value.strip().lower()
@@ -170,6 +192,11 @@ def _normalize_content_hash(value: str) -> str:
 
 
 def _validate_manifest_reference(project_id: str, key: str) -> str:
+    """校验上传清单对象 key 归属当前项目且不含路径穿越。
+
+    Raises:
+        ValidationError: key 不属于当前项目或含非法路径片段。
+    """
     if not key:
         return ''
     key = _storage_relative_key(key)
@@ -182,7 +209,11 @@ def _validate_manifest_reference(project_id: str, key: str) -> str:
 
 
 def _presigned_put_url_value(result) -> str:
-    """Return the concrete PUT URL from storage-port results."""
+    """从存储端口返回值中提取具体的 PUT URL。
+
+    Raises:
+        ValidationError: 存储端口未返回可用 URL。
+    """
     if isinstance(result, str):
         return result
     url = result.url
@@ -196,6 +227,7 @@ def _presigned_put_url_value(result) -> str:
 
 
 def _metadata_etag_value(metadata) -> str:
+    """从存储元数据（对象或字典）中提取 ETag，缺失时返回空串。"""
     if metadata is None:
         return ''
     if isinstance(metadata, dict):
@@ -204,6 +236,7 @@ def _metadata_etag_value(metadata) -> str:
 
 
 def _metadata_size_value(metadata) -> int:
+    """从存储元数据（对象或字典）中提取字节大小，缺失时返回 0。"""
     if metadata is None:
         return 0
     if isinstance(metadata, dict):
@@ -212,6 +245,11 @@ def _metadata_size_value(metadata) -> int:
 
 
 def _temporary_credentials_value(result) -> dict:
+    """规范化 S3 临时凭据并校验必填字段完整。
+
+    Raises:
+        ValidationError: 凭据缺少 bucket/prefix/access_key/secret_key/session_token。
+    """
     if isinstance(result, dict):
         data = dict(result)
     else:
@@ -244,6 +282,7 @@ def _temporary_credentials_value(result) -> dict:
 
 
 def _metadata_hash_fallback(*, object_key: str, etag: str, size_bytes: int) -> str:
+    """由对象 key 与 ETag 推导确定性 64 位 content_hash（无客户端 hash 时的兜底）。"""
     etag_clean = str(etag or '').strip('"')
     if etag_clean and len(etag_clean) == 32 and all(c in '0123456789abcdefABCDEF' for c in etag_clean):
         suffix = hashlib.sha256((object_key + etag_clean).encode('utf-8')).hexdigest()[:32]
@@ -263,6 +302,28 @@ def create_dataset(
     source_uri: Optional[str] = None,
     branch_id: Optional[str] = None,
 ) -> DatasetVersionDTO:
+    """创建数据集容器及其首个版本，并在存在清单对象时触发索引任务。
+
+    Args:
+        actor: 调用身份。
+        project_id: 数据集归属项目。
+        name: 数据集名称，项目内唯一。
+        version: 首个版本号。
+        content_hash: 64 字符小写 hex 内容摘要。
+        manifest_object_key: 上传清单对象 key，可选。
+        total_size_bytes: 版本总字节数。
+        source_uri: 数据来源 URI，可选。
+        branch_id: 目标分支 ID，可选。
+
+    Returns:
+        新建版本的 DTO。
+
+    Raises:
+        IDORError: 匿名身份。
+        ValidationError: 参数校验失败。
+        Conflict: 同名数据集或版本已存在。
+        NotFound: 项目不存在或调用者不是成员。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     if not name or not name.strip():
@@ -312,6 +373,11 @@ def create_dataset(
 def check_upload_availability(
     actor: ActorContext, *, project_id: str, name: str, version: str, dataset_id: str | None = None,
 ) -> dict:
+    """检查数据集名称与版本号是否可用，供上传前预检。
+
+    Returns:
+        含 ``name_available`` 与 ``version_available`` 的字典。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     _require_project(actor, project_id)
@@ -338,10 +404,10 @@ def reserve_dataset(
     project_id: str,
     name: str,
 ) -> dict:
-    """Create the Dataset container without creating a DatasetVersion.
+    """创建数据集占名容器（不产生 DatasetVersion）。
 
-    Browser uploads need a dataset_id before bytes can be uploaded, but the
-    user-provided version must only be written after upload completion.
+    浏览器上传需要先拿到 dataset_id 才能上传字节，而用户提供的版本号
+    必须等到上传完成后才写入，因此预留阶段只建容器。
     """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
@@ -530,6 +596,31 @@ def create_dataset_version(
     expected_parent_version_id: Optional[str] = None,
     index_already_committed: bool = False,
 ) -> DatasetVersionDTO:
+    """在既有数据集上创建新版本，支持分支头推进与前后置钩子。
+
+    Args:
+        actor: 调用身份。
+        dataset_id: 目标数据集。
+        version: 版本号。
+        content_hash: 64 字符小写 hex 内容摘要。
+        manifest_object_key: 上传清单对象 key，可选。
+        total_size_bytes: 版本总字节数。
+        source_uri: 数据来源 URI，可选。
+        branch_id: 目标分支 ID，可选；提供时校验分支头并推进。
+        before_write: 事务内写版本前的钩子。
+        after_write: 事务内写版本后的钩子。
+        expected_parent_version_id: 期望的分支头版本，用于乐观并发校验。
+        index_already_committed: 索引是否已提交，为真时跳过索引任务入队。
+
+    Returns:
+        新建版本的 DTO。
+
+    Raises:
+        IDORError: 匿名身份。
+        ValidationError: 参数校验失败。
+        NotFound: 数据集或分支不存在。
+        Conflict: 版本冲突、内容重复或分支已锁定。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     if not version or not str(version).strip():
@@ -605,6 +696,7 @@ def create_dataset_version(
 
 
 def list_datasets(actor: ActorContext, project_id: str) -> Iterable:
+    """列出项目内的全部数据集，按名称排序。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     _require_project(actor, project_id)
@@ -651,6 +743,7 @@ def _all_selected_rows(
 
 
 def _summary_status(value: object, *, default: str) -> str:
+    """规范化状态字符串；为空时返回给定默认值。"""
     normalized = str(value or '').strip().lower()
     return normalized or default
 
@@ -830,6 +923,7 @@ def list_dataset_versions(
     *,
     expected_project_id: Optional[str] = None,
 ) -> Iterable[DatasetVersionDTO]:
+    """列出数据集的全部版本（按创建时间倒序），附文件数与样本数。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     ds = _repository().get('Dataset', dataset_id)
@@ -847,6 +941,7 @@ def list_dataset_versions(
 
 
 def list_dataset_version_page(actor: ActorContext, dataset_id: str, *, expected_project_id: str, page: int, page_size: int) -> DatasetVersionPageDTO:
+    """分页列出版本，校验数据集归属项目并返回分页 DTO。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     if page < 1 or page_size < 1 or page_size > 200:
@@ -863,6 +958,7 @@ def list_dataset_version_page(actor: ActorContext, dataset_id: str, *, expected_
 
 
 def _summarize_dataset_versions(repository: DatasetRepository, rows: Iterable[DatasetRecord]) -> tuple[DatasetVersionDTO, ...]:
+    """为版本记录批量补充文件数与样本数后转换为 DTO。"""
     rows = tuple(rows)
     file_counts: dict[str, int] = {}
     sample_counts: dict[str, int] = {}
@@ -1223,6 +1319,12 @@ def prepare_upload(
 
 
 def _require_upload_dataset(actor: ActorContext, *, project_id: str, dataset_id: str):
+    """加载上传目标数据集并校验项目归属与成员权限。
+
+    Raises:
+        IDORError: 匿名身份。
+        NotFound: 数据集不存在或不属于指定项目。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     ds = _repository().get('Dataset', dataset_id)
@@ -1233,6 +1335,11 @@ def _require_upload_dataset(actor: ActorContext, *, project_id: str, dataset_id:
 
 
 def _normalize_dataset_upload_path(path: str) -> str:
+    """规范化目录上传相对路径：拒绝绝对路径、反斜杠、空段与穿越片段。
+
+    Raises:
+        ValidationError: 路径非法或超长。
+    """
     if not isinstance(path, str):
         raise ValidationError('files[].path 必须是字符串')
     if '\x00' in path:
@@ -1257,6 +1364,11 @@ def _normalize_dataset_upload_path(path: str) -> str:
 
 
 def _validate_directory_upload_files(files: Iterable[DatasetUploadFileSpec]) -> List[DatasetUploadFileSpec]:
+    """校验目录上传文件清单：类型、路径、大小、MIME 与 sha256 合法性，并去重。
+
+    Raises:
+        ValidationError: 清单为空或任一条目非法。
+    """
     normalized: List[DatasetUploadFileSpec] = []
     seen = set()
     total_chunks = 0
@@ -1298,6 +1410,7 @@ def _directory_session_id(
     version: str,
     files: Iterable[DatasetUploadFileSpec],
 ) -> str:
+    """按排序后的文件清单计算确定性上传会话 ID（与提交顺序无关）。"""
     payload = {
         'project_id': str(project_id),
         'dataset_id': str(dataset_id),
@@ -1320,26 +1433,32 @@ def _directory_session_id(
 
 
 def _directory_upload_prefix(project_id: str, dataset_id: str, version: str, session_id: str) -> str:
+    """计算目录上传会话在对象存储中的分块前缀。"""
     return f'datasets/{project_id}/{dataset_id}/{version}/.uploads/{session_id}'
 
 
 def _directory_file_id(path: str) -> str:
+    """由文件路径推导稳定的文件 ID（sha256 前 24 位）。"""
     return hashlib.sha256(path.encode('utf-8')).hexdigest()[:24]
 
 
 def _directory_final_object_key(project_id: str, dataset_id: str, version: str, path: str) -> str:
+    """计算目录上传文件物化后的最终对象 key。"""
     return f'datasets/{project_id}/{dataset_id}/{version}/files/{path}'
 
 
 def _directory_chunk_key(prefix: str, path: str, chunk_index: int) -> str:
+    """计算目录上传分块的对象 key。"""
     return f'{prefix}/chunks/{_directory_file_id(path)}/{chunk_index:08d}.part'
 
 
 def _directory_manifest_key(project_id: str, dataset_id: str, version: str) -> str:
+    """计算目录上传版本清单的固定对象 key。"""
     return f'upload-manifests/{project_id}/{dataset_id}/{version}/dataset-manifest.json'
 
 
 def _authorized_cas_hashes(project_id: str, files: Iterable[DatasetUploadFileSpec]) -> frozenset[str]:
+    """筛选当前项目已授权（且大小一致）的 CAS blob 哈希集合。"""
     requested = {item.sha256: item.size_bytes for item in files if item.sha256}
     allowed = set()
     hashes = tuple(requested)
@@ -1361,6 +1480,7 @@ def _authorized_cas_hashes(project_id: str, files: Iterable[DatasetUploadFileSpe
 
 
 def _record_verified_blob(project_id: str, blob_hash: str, size_bytes: int) -> None:
+    """幂等记录已校验 blob 的项目授权（DatasetBlobGrant）。"""
     _data().repository('DatasetBlobGrant').create(CreateRecord({
         'project_id': project_id, 'blob_hash': blob_hash, 'size_bytes': size_bytes,
     }), idempotency_key=stable_key('dataset-blob-grant', project_id, blob_hash, size_bytes),
@@ -1463,6 +1583,7 @@ def _human_bytes(value: int) -> str:
 
 
 def _cas_hit_for_file(plugin, file_spec: DatasetUploadFileSpec, *, authorized_hashes=frozenset()) -> bool:
+    """判断文件是否命中已授权且大小一致的既有 CAS 对象（免上传）。"""
     if not file_spec.sha256 or file_spec.sha256 not in authorized_hashes:
         return False
     try:
@@ -1475,6 +1596,7 @@ def _cas_hit_for_file(plugin, file_spec: DatasetUploadFileSpec, *, authorized_ha
 
 
 def _storage_plugin():
+    """返回运行中的 training-core 插件实例，不可用时抛出 ValidationError。"""
     plugin = _resolve_storage_plugin()
     if plugin is None:
         raise ValidationError('training-core plugin instance not available')
@@ -1482,12 +1604,13 @@ def _storage_plugin():
 
 
 def _resolve_storage_plugin():
-    """Resolve the running training-core plugin instance for this package."""
+    """解析本包所属的运行中 training-core 插件实例。"""
     from .. import _get_plugin
     return _get_plugin()
 
 
 def _storage_relative_key(key: str) -> str:
+    """去除对象 key 的插件命名空间前缀，返回插件相对 key。"""
     prefix = 'plugin/training-core/'
     if isinstance(key, str) and key.startswith(prefix):
         return key[len(prefix):]
@@ -1564,6 +1687,7 @@ def _sdk_file_storage(plugin):
 
 
 def _prepare_entries(plugin, *, project_id, dataset_id, version, files):
+    """为目录上传文件清单计算上传条目：分块数、最终 key、CAS 命中与去重 key。"""
     authorized_hashes = _authorized_cas_hashes(project_id, files)
     file_entries = []
     for item in files:
@@ -1642,10 +1766,11 @@ _PACK_FILE_MAX_BYTES = 64 * 1024
 
 
 def _directory_pack_plan(files):
-    """Stable groups independent of CAS hits and client submission order."""
+    """按路径排序生成稳定的上传文件包分组，与 CAS 命中和提交顺序无关。"""
     groups = []
     group, size = [], 0
     def flush():
+        """将当前分组结算为一个稳定标识的包并重置分组状态。"""
         nonlocal group, size
         if group:
             identity = hashlib.sha256(json.dumps([(item.path, item.size_bytes, item.sha256)
@@ -1665,10 +1790,12 @@ def _directory_pack_plan(files):
 
 
 def _directory_pack_key(prefix, pack_id):
+    """计算上传文件包在对象存储中的 key。"""
     return f'{prefix}/packs/{pack_id}.bin'
 
 
 def _directory_pack_ticket(files, entries):
+    """由分组计划与上传条目生成文件包票据（id、路径、大小、是否需上传）。"""
     hints = {entry['path']: entry for entry in entries}
     return [{'id': identity, 'paths': [item.path for item in group],
         'size_bytes': sum(item.size_bytes for item in group),
@@ -1677,6 +1804,11 @@ def _directory_pack_ticket(files, entries):
 
 
 def _read_directory_pack(plugin, *, prefix, identity, group):
+    """读取已上传的文件包并按 sha256 逐文件校验，返回路径到内容的映射。
+
+    Raises:
+        ValidationError: 包大小不匹配或任一文件摘要校验失败。
+    """
     size = sum(item.size_bytes for item in group)
     storage = _sdk_storage(plugin)
     data = storage.read(_directory_pack_key(prefix, identity), max_bytes=max(1, size))
@@ -1693,6 +1825,7 @@ def _read_directory_pack(plugin, *, prefix, identity, group):
 
 
 def _flush_packed_files(plugin, project_id, pending, *, authorized_hashes=frozenset()):
+    """批量写入待落盘 CAS blob 并补齐项目授权记录（幂等）。"""
     if not pending:
         return
     _sdk_storage(plugin).write_verified_many(tuple(
@@ -1714,6 +1847,11 @@ def _flush_packed_files(plugin, project_id, pending, *, authorized_hashes=frozen
 
 
 def _materialize_packed_file(plugin, item, *, project_id, data=None, cached=False, pending=None):
+    """校验并物化文件包中的单个文件：命中缓存直接返回，否则落 CAS 或入待写队列。
+
+    Raises:
+        ValidationError: 内容长度或 sha256 校验失败。
+    """
     key = _cas_object_key(item.sha256)
     if not cached:
         if data is None or len(data) != item.size_bytes or hashlib.sha256(data).hexdigest() != item.sha256:
@@ -1729,6 +1867,13 @@ def _materialize_packed_file(plugin, item, *, project_id, data=None, cached=Fals
 
 def prepare_directory_files_upload(actor: ActorContext, *, project_id: str, dataset_id: str,
     version: str, session_id: str, files: Iterable[DatasetUploadFileSpec]) -> dict:
+    """为一批目录上传文件签发分块 PUT 凭证，已存在的分块标记跳过。
+
+    Raises:
+        ValidationError: 批量大小、分块数或 session_id 非法。
+        Conflict: 存储空间不足。
+        UpstreamUnavailable: 对象存储暂不可用。
+    """
     items = list(files)
     if not 1 <= len(items) <= _DIRECTORY_PREPARE_MAX_FILES:
         raise ValidationError(f'每批文件数必须在 1 到 {_DIRECTORY_PREPARE_MAX_FILES} 之间')
@@ -1780,6 +1925,7 @@ def prepare_directory_files_upload(actor: ActorContext, *, project_id: str, data
 
 def prepare_directory_file_upload(actor: ActorContext, *, project_id: str, dataset_id: str,
     version: str, session_id: str, path: str, size_bytes: int, content_type: str) -> dict:
+    """单文件入口：复用批量分块凭证逻辑，返回该文件的上传计划。"""
     result = prepare_directory_files_upload(actor, project_id=project_id, dataset_id=dataset_id,
         version=version, session_id=session_id, files=[DatasetUploadFileSpec(path=path,
             size_bytes=size_bytes, content_type=content_type, sha256='')])
@@ -1787,6 +1933,7 @@ def prepare_directory_file_upload(actor: ActorContext, *, project_id: str, datas
 
 
 def _storage_write_blob(plugin, *, object_key: str, data: bytes, content_type: str) -> None:
+    """将字节内容写入对象存储指定 key。"""
     _sdk_storage(plugin).write(object_key, data, content_type=content_type)
 
 
@@ -1798,6 +1945,11 @@ def _compose_uploaded_file(
     chunk_sizes: List[int],
     content_type: str,
 ) -> None:
+    """将上传分块拼接为目标对象；分块列表为空时写入空对象。
+
+    Raises:
+        ValidationError: chunk_keys 与 chunk_sizes 数量不一致。
+    """
     storage = _sdk_storage(plugin)
     if len(chunk_keys) != len(chunk_sizes):
         raise ValidationError('chunk_keys 与 chunk_sizes 数量不一致')
@@ -1816,6 +1968,13 @@ def _compose_uploaded_file(
 
 
 def _materialize_directory_file(plugin, file_spec: DatasetUploadFileSpec, *, project_id: str, dataset_id: str, version: str, prefix: str, cas_verified: bool | None = None) -> dict:
+    """物化单个已上传的目录文件：校验分块、拼接快照、核对 sha256 并落入 CAS。
+
+    返回文件索引条目（path/size/mime/blob_hash/object_key）。
+
+    Raises:
+        ValidationError: 缺少分块、分块大小不匹配或 sha256 校验失败。
+    """
     storage = _sdk_storage(plugin)
     cached = _cas_hit_for_file(plugin, file_spec,
         authorized_hashes=_authorized_cas_hashes(project_id, (file_spec,))) if cas_verified is None else cas_verified
@@ -1886,6 +2045,7 @@ def _materialize_directory_file(plugin, file_spec: DatasetUploadFileSpec, *, pro
 
 
 def _write_directory_manifest(plugin, *, project_id: str, dataset_id: str, version: str, expected_session: str, manifest_files: list[dict]) -> dict:
+    """写入目录上传清单对象并缓存轻量文件索引，返回清单摘要信息。"""
     total_size = sum(item['size_bytes'] for item in manifest_files)
     dataset_hash = hashlib.sha256()
     for item in manifest_files:
@@ -1938,6 +2098,11 @@ def complete_directory_upload(
     files: Iterable[DatasetUploadFileSpec],
     branch_id: Optional[str] = None,
 ) -> dict:
+    """完成目录上传：校验会话一致性、物化全部文件并写入版本清单。
+
+    Raises:
+        ValidationError: session_id 与文件清单不匹配或文件物化失败。
+    """
     _require_upload_dataset(actor, project_id=project_id, dataset_id=dataset_id)
     normalized = _validate_directory_upload_files(files)
     expected_session = _directory_session_id(
@@ -2213,6 +2378,7 @@ def commit_upload(
 
 
 def resolve_version(actor: ActorContext, version_id: str) -> DatasetVersionDTO:
+    """按 ID 解析数据集版本为 DTO，并校验项目成员权限。"""
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     version = _repository().get('DatasetVersion', version_id)
@@ -2223,6 +2389,15 @@ def resolve_version(actor: ActorContext, version_id: str) -> DatasetVersionDTO:
 
 
 def _runner_dataset_rows(version, rows):
+    """校验训练下发的文件索引行：路径合法、摘要完整、大小在限额内且无目录冲突。
+
+    Returns:
+        (路径到 (blob_hash, size) 的映射, 总字节数, 内容摘要)。
+
+    Raises:
+        RunnerDatasetIntegrityError: 索引非法或不可物化。
+        RunnerDatasetLimitError: 单文件或总大小超过下发限额。
+    """
     paths = set()
     entries = []
     total = 0
@@ -2257,6 +2432,14 @@ def _runner_dataset_rows(version, rows):
 
 
 def _verify_native_runner_manifest(storage, version, facts, total):
+    """核验原生目录数据集清单：对象摘要、归属、与版本索引完全一致。
+
+    早期 ZIP/TAR/导入版本没有原生清单，直接跳过。
+
+    Raises:
+        IDORError: 清单归属不匹配。
+        RunnerDatasetIntegrityError: 清单无法完整核验或与索引不一致。
+    """
     key = _storage_relative_key(version.manifest_object_key)
     if not isinstance(key, str) or not key.startswith('upload-manifests/'):
         # Earlier ZIP/TAR/import versions have an indexed immutable archive,
@@ -2560,9 +2743,10 @@ def _read_tar_volume_index(storage, archive_key: str, *, expected=None) -> list[
 
 
 class _TarSegmentWriter:
-    """A bounded tar stream sink with exact temporary compose inputs."""
+    """有界的 tar 流写入器：按固定分段大小落临时对象，供 compose 拼接分卷。"""
 
     def __init__(self, storage, base: str, build_id: str, volume_index: int):
+        """初始化分段写入器：记录存储句柄、构建标识与卷序号。"""
         self.storage = storage
         self.base = base
         self.build_id = build_id
@@ -2573,6 +2757,7 @@ class _TarSegmentWriter:
         self.digest = hashlib.sha256()
 
     def write(self, value):
+        """写入字节流：累计大小与摘要，缓冲区满一个分段即落盘。"""
         self.size += len(value)
         self.digest.update(value)
         offset = 0
@@ -2585,6 +2770,7 @@ class _TarSegmentWriter:
         return len(value)
 
     def flush(self):
+        """将当前缓冲区写为临时分段对象并记录 compose 输入。"""
         if not self.buffer:
             return
         key = f'{self.base}/_build-{self.build_id}-seg-{self.volume_index:05d}-{len(self.parts):05d}'
@@ -2595,6 +2781,7 @@ class _TarSegmentWriter:
         self.buffer.clear()
 
     def cleanup(self):
+        """删除本构建的全部临时分段对象（仅清理自己的 key）。"""
         for part in self.parts:
             try:
                 self.storage.delete(part['key'])
@@ -2603,6 +2790,14 @@ class _TarSegmentWriter:
         self.parts.clear()
 
     def finish(self, file_count: int):
+        """收尾：拼接全部分段为卷对象并做大小与 sha256 完整性校验。
+
+        Returns:
+            卷元数据字典（卷序号、对象 key、大小、摘要、文件数）。
+
+        Raises:
+            RunnerDatasetIntegrityError: 归档为空或完整性校验失败。
+        """
         self.flush()
         index = self.volume_index
         key = f'{self.base}/volume-{index:05d}.tar'
@@ -2621,6 +2816,17 @@ class _TarSegmentWriter:
 
 
 def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest: str) -> list[dict]:
+    """将版本文件索引流式打包为 tar 分卷并写入归档索引。
+
+    每个成员从 CAS 区间读取并校验摘要；卷数或总大小超限时抛出限额错误。
+
+    Returns:
+        卷元数据列表。
+
+    Raises:
+        RunnerDatasetIntegrityError: 原始文件缺失、摘要不匹配或文件数不完整。
+        RunnerDatasetLimitError: 卷数或总大小超过训练下发限额。
+    """
     base = archive_key.rsplit('/index.json', 1)[0]
     volumes = []
     build_id = uuid.uuid4().hex
@@ -2631,6 +2837,7 @@ def _build_tar_volumes(storage, version, rows, archive_key: str, manifest_digest
     delivered = 0
 
     def close_volume():
+        """关闭当前卷：收尾写入并校验累计下发量不超限额。"""
         nonlocal delivered
         tar.close()
         volume = writer.finish(members)
@@ -2714,6 +2921,11 @@ class _BlobStreamReader(io.RawIOBase):
         self._digest = hashlib.sha256()
 
     def verify(self, expected_sha256):
+        """校验流已完整读取且累计摘要与期望值一致。
+
+        Raises:
+            RunnerDatasetIntegrityError: 内容摘要不匹配或存在未消费缓冲。
+        """
         if self._offset != self._size or self._buffer or self._digest.hexdigest() != expected_sha256:
             raise RunnerDatasetIntegrityError('Dataset 原始文件内容摘要不匹配')
 
@@ -2754,6 +2966,14 @@ class _BlobStreamReader(io.RawIOBase):
 
 
 def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, ctx):
+    """向审批门控发起删除审批请求，归一化为决策结果。
+
+    Returns:
+        (结果类型, 载荷) 二元组；结果类型为 unavailable/pending/other/approved。
+
+    Raises:
+        ApprovalRejected: 审批被拒绝。
+    """
     from .approval_gate import request_approval, STATUS_PENDING
     decision = request_approval(
         operation=operation,
@@ -2776,6 +2996,12 @@ def _gate_decision(*, operation, resource_id, requester_user_id, reason, token, 
 
 
 def _delete_dataset_approved(actor: ActorContext, dataset_id: str, approval_id: str) -> dict:
+    """审批通过后物理删除数据集：释放外部 blob 引用、删除全部版本并发出删除事件。
+
+    Raises:
+        NotFound: 数据集不存在。
+        Conflict: 数据集仍被任务引用。
+    """
     with _data().transaction() as transaction_data:
         repository = _repository(transaction_data)
         ds = repository.get('Dataset', dataset_id)
@@ -2809,6 +3035,12 @@ def _delete_dataset_approved(actor: ActorContext, dataset_id: str, approval_id: 
 
 
 def _delete_dataset_version_approved(actor: ActorContext, version_id: str, approval_id: str) -> dict:
+    """审批通过后物理删除数据集版本：释放 blob 引用、发出删除事件并回收派生归档。
+
+    Raises:
+        NotFound: 版本不存在。
+        Conflict: 版本仍被任务引用。
+    """
     with _data().transaction() as transaction_data:
         repository = _repository(transaction_data)
         version = repository.get('DatasetVersion', version_id)
@@ -2843,6 +3075,13 @@ def _delete_dataset_version_approved(actor: ActorContext, version_id: str, appro
 
 
 def delete_dataset(actor: ActorContext, dataset_id: str, *, approval_token: str = '') -> dict:
+    """删除数据集入口：经审批门控，批准后执行物理删除。
+
+    Raises:
+        IDORError: 匿名身份。
+        NotFound: 数据集不存在。
+        IDORError: 调用者不具备项目管理员权限。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     ds = _repository().get('Dataset', dataset_id)
@@ -2869,6 +3108,13 @@ def delete_dataset(actor: ActorContext, dataset_id: str, *, approval_token: str 
 
 
 def delete_dataset_version(actor: ActorContext, version_id: str, *, approval_token: str = '') -> dict:
+    """删除数据集版本入口：经审批门控，批准后执行物理删除。
+
+    Raises:
+        IDORError: 匿名身份。
+        NotFound: 版本不存在。
+        IDORError: 调用者不具备项目管理员权限。
+    """
     if not isinstance(actor, ActorContext) or actor.is_anonymous:
         raise IDORError('未授权')
     version = _repository().get('DatasetVersion', version_id)
@@ -2908,6 +3154,11 @@ def replay_approved_delete(
     tag_id: str = '',
     branch_id: str = '',
 ) -> dict:
+    """重放已批准的删除操作（outbox/worker 路径）：校验归属后执行对应删除。
+
+    Returns:
+        含 ``success`` 与执行结果的字典；资源已删除时幂等返回 already_deleted。
+    """
     actor = ActorContext(user_id=requester_id, is_superuser=actor_is_superuser)
     repository = _repository()
     if operation == 'training.delete.dataset':
@@ -3658,6 +3909,7 @@ def diff_blob(actor: ActorContext, dataset_id: str, *, from_hash: str, to_hash: 
     storage = _sdk_storage(plugin)
 
     def _fetch(h: str) -> Tuple[Optional[bytes], int]:
+        """有界读取 CAS 对象内容：超过单边上限时只返回大小不返回内容。"""
         try:
             head = storage.head(_cas_object_key(h))
             size = int((head or {}).get('size', 0)) if isinstance(head, dict) else 0
@@ -3748,6 +4000,7 @@ def _branch_to_dict(branch) -> dict:
 
 def audit_metadata_change(actor: ActorContext, project_id: str, dataset_id: str,
                           operation: str, resource_id: str) -> None:
+    """为数据集元数据变更写入治理审计事件。"""
     from .dataset_governance import _emit_governance_audit
 
     _emit_governance_audit(
@@ -4203,6 +4456,7 @@ def merge_branch(
 
 
 def _json_object(value: object) -> dict:
+    """将值解析为 JSON 对象：字典直接返回，字符串尝试解析，非法时返回空字典。"""
     if isinstance(value, dict):
         return value
     if isinstance(value, str) and value:
@@ -4215,6 +4469,7 @@ def _json_object(value: object) -> dict:
 
 
 def _validated_sample_count(value: object) -> Optional[int]:
+    """校验样本数：仅接受非负整数（排除 bool），非法时返回 None。"""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value

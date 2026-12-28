@@ -183,6 +183,7 @@ class JobObservabilityRepository:
     __slots__ = ("__data",)
 
     def __init__(self, data) -> None:
+        """保存数据客户端。"""
         self.__data = data
 
     def job(self, job_id: str) -> TimelineJob | None:

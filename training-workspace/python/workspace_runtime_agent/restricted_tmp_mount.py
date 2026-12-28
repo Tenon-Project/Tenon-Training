@@ -1,8 +1,7 @@
-"""Host-owned, quota-backed /tmp alias; no user-provided mount paths.
+"""宿主所有的配额化 /tmp 别名挂载；不接受用户传入的挂载路径。
 
-A detached Linux bind clone is restricted before attachment. The source and
-destination are pinned directory descriptors; a plain Docker bind alone would
-silently drop requested noexec/nosuid/nodev options.
+先分离（detached）再受限挂载 Linux bind 克隆：源与目标都固定为目录描述符。
+普通 Docker bind 会静默丢失请求的 noexec/nosuid/nodev 选项。
 """
 from __future__ import annotations
 
@@ -27,15 +26,18 @@ _ESCAPE = re.compile(r"\\([0-7]{3})")
 
 
 class TmpMountUnsupported(ManagedVolumeBackendError):
-    """Kernel does not implement the restricted detached-mount primitives."""
+    """内核未实现受限分离挂载原语时抛出。"""
 
 
 def _unescape(text: str) -> str:
+    """还原 mountinfo 中的八进制转义序列。"""
     return _ESCAPE.sub(lambda match: chr(int(match.group(1), 8)), text)
 
 
 @dataclass(frozen=True, slots=True)
 class MountEntry:
+    """mountinfo 单行挂载条目：挂载 ID、根路径、目标、选项与文件系统来源。"""
+
     mount_id: int
     root: str
     target: str
@@ -45,6 +47,7 @@ class MountEntry:
 
     @classmethod
     def parse(cls, line: str) -> MountEntry:
+        """解析 mountinfo 单行；字段缺失或非法时抛 ManagedVolumeBackendError。"""
         fields = line.split()
         try:
             separator = fields.index("-")
@@ -58,6 +61,7 @@ class MountEntry:
 
 
 def read_mount(path: Path) -> MountEntry | None:
+    """在 /proc/self/mountinfo 中查找目标的唯一挂载条目；堆叠挂载报错。"""
     try:
         lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
     except OSError as error:
@@ -69,6 +73,7 @@ def read_mount(path: Path) -> MountEntry | None:
 
 
 def fd_mount_id(fd: int) -> int:
+    """从 fdinfo 读取描述符所属挂载的 mnt_id；缺失或非法时报错。"""
     try:
         lines = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
         values = re.findall(r"^mnt_id:\s*([0-9]+)\s*$", lines, re.MULTILINE)
@@ -80,9 +85,11 @@ def fd_mount_id(fd: int) -> int:
 
 
 class LinuxRestrictedMountOps:
-    """Use Linux 5.12+ detached mounts; no weaker bind or privileged container."""
+    """使用 Linux 5.12+ 分离挂载原语；不提供更弱的 bind 或特权容器替代。"""
 
     class _Attr(ctypes.Structure):
+        """move_mount 的属性载荷：挂载到新命名空间并标记 detached。"""
+
         _fields_ = [
             ("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64),
             ("propagation", ctypes.c_uint64), ("userns_fd", ctypes.c_uint64),
@@ -90,6 +97,7 @@ class LinuxRestrictedMountOps:
 
     @staticmethod
     def _call(libc, number: int, *args) -> int:
+        """执行一次裸系统调用；内核不支持时抛 TmpMountUnsupported，其余失败抛后端错误。"""
         result = libc.syscall(number, *args)
         if result < 0:
             error = ctypes.get_errno()
@@ -99,6 +107,7 @@ class LinuxRestrictedMountOps:
         return int(result)
 
     def attach(self, source_fd: int, target_fd: int) -> None:
+        """把源目录克隆为 detached 受限挂载并移动到目标描述符（open_tree→move_mount）。"""
         # These syscall numbers are stable for the supported Linux architectures.
         if sys.platform != "linux" or platform.machine() not in {
             "x86_64", "aarch64", "loongarch64",
@@ -118,6 +127,7 @@ class LinuxRestrictedMountOps:
             os.close(tree)
 
     def detach(self, target: Path) -> None:
+        """卸载目标路径；禁止懒卸载或强制卸载活跃挂载。"""
         libc = ctypes.CDLL(None, use_errno=True)
         libc.umount2.argtypes = (ctypes.c_char_p, ctypes.c_int)
         libc.umount2.restype = ctypes.c_int
@@ -129,6 +139,11 @@ class LinuxRestrictedMountOps:
 
 
 def _private_directory(parent_fd: int, name: str, uid: int, gid: int, *, create: bool) -> int:
+    """在父目录描述符下打开（可选创建）私有目录并校验属主与 0700 权限。
+
+    只对自己新建的目录做 chmod/chown，绝不改动已存在的路径、符号链接或
+    攻击者可写的条目；失败时关闭描述符并抛出。
+    """
     created = False
     if create:
         try:
@@ -152,20 +167,23 @@ def _private_directory(parent_fd: int, name: str, uid: int, gid: int, *, create:
 
 
 class RestrictedWorkspaceTmp:
-    """Only root's control alias is mounted; the actual bytes stay in HOME."""
+    """只挂载 root 的控制别名；真实字节始终留在 HOME。"""
 
     def __init__(self, layout: ManagedVolumeLayout, *, ops=None, mount_reader=read_mount,
                  descriptor_mount_id=fd_mount_id) -> None:
+        """绑定卷布局、挂载操作与原语（挂载读取/描述符挂载 ID 可注入测试替身）。"""
         self.layout = layout
         self.ops = ops or LinuxRestrictedMountOps()
         self.read_mount = mount_reader
         self.fd_mount_id = descriptor_mount_id
 
     def target(self, record: ManagedVolumeRecord) -> Path:
+        """返回工作区在控制根下的别名挂载目标路径。"""
         return self.layout.control_root / "runtime-tmp" / record.workspace_id
 
     @staticmethod
     def matches(entry: MountEntry, dataset: str, target: Path, *, root: str = TMP_ROOT) -> bool:
+        """判断挂载条目是否为该数据集在目标路径上的合格受限别名（文件系统/选项/根路径全匹配）。"""
         return (
             entry.filesystem == "zfs" and entry.source == dataset
             and entry.root == root and entry.target == str(target)
@@ -173,9 +191,11 @@ class RestrictedWorkspaceTmp:
         )
 
     def _receipt_path(self, record: ManagedVolumeRecord) -> Path:
+        """返回挂载回执 JSON 文件路径（目标路径换 .json 后缀）。"""
         return self.target(record).with_suffix(".json")
 
     def _receipt(self, record: ManagedVolumeRecord, dataset: str) -> dict | None:
+        """安全读取挂载回执：O_NOFOLLOW、0600、≤4096 字节并校验字段集合与身份。"""
         path = self._receipt_path(record)
         if not path.exists() and not path.is_symlink():
             return None
@@ -210,6 +230,7 @@ class RestrictedWorkspaceTmp:
         return data
 
     def _record_mount(self, source: int, record: ManagedVolumeRecord, dataset: str, entry: MountEntry) -> None:
+        """写入挂载回执；已有回执且内容不同则视为被篡改并报错。"""
         info = os.fstat(source)
         value = {"schema": 1, "workspace_id": record.workspace_id, "volume_id": record.volume_id,
                  "dataset": dataset, "writer_epoch": record.writer_epoch, "mount_id": entry.mount_id,
@@ -222,6 +243,7 @@ class RestrictedWorkspaceTmp:
 
     def _verify_receipt(self, record: ManagedVolumeRecord, dataset: str, entry: MountEntry,
                         receipt: dict) -> None:
+        """用固定 inode 与内核挂载 ID 复核别名（用户改名 HOME 子树不影响证明）。"""
         target = self.target(record)
         # The user may legitimately rename their HOME subtree after launch.
         # The pinned inode and kernel mount ID, not a user pathname, prove the
@@ -243,6 +265,7 @@ class RestrictedWorkspaceTmp:
             os.close(fd)
 
     def source_fd(self, record: ManagedVolumeRecord, dataset_path: Path, *, create: bool) -> int:
+        """沿数据集 → home → .tenon-tools → tmp 逐级打开目录描述符，校验属主与挂载边界一致。"""
         descriptors = []
         try:
             parent = os.open(dataset_path, _DIR_FLAGS)
@@ -268,6 +291,7 @@ class RestrictedWorkspaceTmp:
                 os.close(fd)
 
     def _control_fd(self, *, create: bool) -> int:
+        """打开 root 控制根下的 runtime-tmp 私有目录；拒绝符号链接父级与异常属主/权限。"""
         # Agent provisions this trusted control root. Refuse symlink parents
         # and unexpected ownership/modes rather than permitting arbitrary paths.
         path = self.layout.control_root
@@ -284,6 +308,7 @@ class RestrictedWorkspaceTmp:
             os.close(fd)
 
     def _verify(self, source: int, record: ManagedVolumeRecord, dataset: str) -> MountEntry:
+        """校验目标别名挂载的条目、源 inode 与挂载 ID 三者一致。"""
         target = self.target(record)
         entry = self.read_mount(target)
         if entry is None or not self.matches(entry, dataset, target):
@@ -300,6 +325,7 @@ class RestrictedWorkspaceTmp:
         return entry
 
     def prepare(self, record: ManagedVolumeRecord, dataset: str, dataset_path: Path) -> Path:
+        """准备工作区别名：校验卷围栏后克隆挂载、复核并写回执；失败路径隔离可疑挂载。"""
         if record.state != "ready" or record.writer_epoch < 1 or record.read_only:
             raise ManagedVolumeBackendError("workspace tmp requires a fenced writable volume")
         source = self.source_fd(record, dataset_path, create=True)
@@ -342,6 +368,7 @@ class RestrictedWorkspaceTmp:
             os.close(source)
 
     def existing(self, record: ManagedVolumeRecord, dataset: str, dataset_path: Path) -> MountEntry | None:
+        """读取已存在的别名：有回执则复核，无回执则回源验证；空挂点与回执一并清理。"""
         target = self.target(record)
         receipt = self._receipt(record, dataset)
         if not target.exists() and not target.is_symlink() and receipt is None:
@@ -380,6 +407,7 @@ class RestrictedWorkspaceTmp:
             os.close(control)
 
     def detach(self, record: ManagedVolumeRecord, dataset: str, dataset_path: Path) -> None:
+        """卸载工作区别名并确认已脱离挂载，随后清理挂点与回执。"""
         entry = self.existing(record, dataset, dataset_path)
         if entry is None:
             return
@@ -391,7 +419,7 @@ class RestrictedWorkspaceTmp:
 
 
 def verify_agent_alias(dataset_path: Path, alias: Path) -> None:
-    """Validate that the restricted kernel mount propagated from host to Agent."""
+    """校验受限内核挂载已从宿主安全传播到 Agent：源/别名挂载、inode 与挂载边界全一致。"""
     root = read_mount(dataset_path)
     mount = read_mount(alias)
     if (

@@ -215,6 +215,7 @@ def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
     prepared_log_handles = []
 
     def persist_log_context(handle):
+        """launch 前持久化脱敏上下文并记录句柄用于失败回滚。"""
         prepared_log_handles.append(handle)
         _persist_secret_redactions(plugin, handle, redaction_values)
 
@@ -335,6 +336,7 @@ def _timeout_seconds(exec_state: Mapping[str, object]) -> int:
 
 
 def _enqueue_terminal_cleanup(plugin, state_cache, handle):
+    """入队终态清理任务并移除活动执行索引。"""
     plugin.host_enqueue_task("plugin-cleanup", CLEANUP_TASK_TYPE,
         {"exec_handle_id": handle, "retain_artifacts": False},
         idempotency_key="venv-cleanup-" + handle)
@@ -444,6 +446,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         )
 
         def probe_call(node_uuid_arg, process_id_arg, _deps=deps_local, _actor=actor):
+            """派发 venv 探针动作并校验资源探测信封。"""
             probe_request_id=str(uuid.uuid4())
             result=_dispatch_and_wait(
                 _deps,
@@ -464,6 +467,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
 
 
         def logs_call(node_uuid_arg, process_id_arg, off_out, off_err):
+            """按偏移窗口读取日志并做脱敏与尾部截断。"""
             del node_uuid_arg, process_id_arg
             redactor = _LOG_REDACTORS[handle_id]
             result = {}
@@ -503,6 +507,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
         )
 
         def flush_buffers(_handle=handle_id):
+            """按阈值刷出 stdout/stderr 缓冲并落盘偏移。"""
             results = []
             for buf in (stdout_buf, stderr_buf):
                 while buf.should_flush():
@@ -518,6 +523,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             return results
 
         def flush_terminal_buffers(_handle=handle_id):
+            """终态强制刷出全部待写日志；写入失败时报错。"""
             results = []
             for buf in (stdout_buf, stderr_buf):
                 while buf.pending_bytes:
@@ -556,6 +562,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                 exec_state, "runtime_kill_requested_ms"),
         )
         def publish_monitored_event(name, data, _handle=handle_id):
+            """发布监控事件；终态前标记日志不完整并挂起投递。"""
             if name == "runner.exec.state_changed" and data.get("state") in TERMINAL_STATES:
                 if exec_state.get("stdout_skipped_bytes") or exec_state.get("stderr_skipped_bytes"):
                     data = {**data, "logs_incomplete": True}
@@ -568,6 +575,7 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
             do_signal(_handle, signal, _deps)
 
         def seal_reliable_output(final_seq,partial,ack,*,terminal_process=None):
+            """向 Core 提交可靠输出终态封章并核验回执。"""
             result=plugin.call_plugin_api("training-core","training.logs.seal_output",job_id,
                 exec_handle_id=handle_id,node_uuid=node_uuid,final_sequence=final_seq,capture_incomplete=partial,ack_sequence=ack,
                 **({"terminal_process":terminal_process} if terminal_process is not None else {}))
@@ -1297,6 +1305,7 @@ def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
 def _build_requirements_presigner(plugin):
     """构造 requirements 预签名回调：已有 URL 直接返回，文本先落对象存储。"""
     def presign(job):
+        """为任务解析 requirements 预签名 URL；文本先物化到对象存储。"""
         env_spec = job.env_preset_version_spec or {}
         existing = str(env_spec.get("requirements_url") or env_spec.get("requirements_presigned_url") or "").strip()
         if existing:

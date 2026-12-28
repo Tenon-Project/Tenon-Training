@@ -1,4 +1,4 @@
-"""Declared-data HPO controller and Trial-to-TrainingJob orchestration."""
+"""声明式数据 HPO 控制器与 Trial→TrainingJob 编排。"""
 
 from __future__ import annotations
 
@@ -32,12 +32,21 @@ CLAIM_TIMEOUT = timedelta(minutes=5)
 
 
 def repository() -> HpoRepository:
+    """构造 HPO 仓储实例。"""
     return HpoRepository(_get_plugin().ctx.data)
 
 
 def controller_tick(
     processor: Callable[[HpoStudyRecord, object, object], dict[str, Any]],
 ) -> dict[str, Any]:
+    """对每个运行中 study 执行一次控制器 tick。
+
+    Args:
+        processor: 处理单个 study 的回调，返回值需含 _snapshot/_study_state。
+
+    Returns:
+        含 processed 数量与逐 study 结果的统计字典。
+    """
     repo = repository()
     results: list[dict[str, Any]] = []
     for candidate in repo.running_studies():
@@ -97,6 +106,15 @@ def controller_tick(
 
 
 def process_study_tick(study: HpoStudyRecord) -> dict[str, Any]:
+    """推进单个 study 的一次完整 tick。
+
+    Args:
+        study: 待推进的 HPO study 记录。
+
+    Returns:
+        含 searcher 状态、动作、预算与并发信息的 tick 结果
+        （_snapshot/_study_state 供 controller_tick 落盘）。
+    """
     repo = repository()
     space = validate_search_space(dict(study.search_space_json))
     rng = random.Random()
@@ -221,6 +239,18 @@ def execute_actions(
     space: dict[str, object],
     rng: random.Random,
 ) -> str | None:
+    """顺序执行 searcher 产出的动作列表。
+
+    Args:
+        study: 所属 HPO study。
+        searcher: 搜索策略对象。
+        actions: 待执行动作（创建/停止/关闭）。
+        space: 搜索空间。
+        rng: 采样随机源。
+
+    Returns:
+        收到 ShutdownAction 时的终态，否则为 None。
+    """
     repo = repository()
     pending_actions = list(actions)
     final_state: str | None = None
@@ -285,6 +315,7 @@ def settle_active_trials(study: HpoStudyRecord) -> None:
 def create_trial_job(
     study: HpoStudyRecord, params: dict[str, Any], trial_no: int,
 ) -> HpoTrialRecord | None:
+    """创建 Trial 记录；未创建成功（已存在）时返回 None。"""
     trial, created = repository().create_trial(study, params, trial_no)
     return trial if created else None
 
@@ -292,6 +323,7 @@ def create_trial_job(
 def create_and_submit_trial_job(
     study: HpoStudyRecord, params: dict[str, object], trial_no: int,
 ) -> HpoTrialRecord | None:
+    """创建 Trial 并提交任务；提交失败时回滚删除 pending trial。"""
     trial = create_trial_job(study, dict(params), trial_no)
     if trial is None:
         return None
@@ -306,7 +338,10 @@ def create_and_submit_trial_job(
 
 
 class TrialPreparationError(ValidationError):
+    """Trial 派发准备失败；携带机器可读失败码。"""
+
     def __init__(self, code: str, message: str):
+        """保存失败码并透传用户消息。"""
         super().__init__(message)
         self.failure_code = code
 
@@ -357,6 +392,14 @@ def _complete_trial_gpu_request(gpu: dict[str, object], study: HpoStudyRecord) -
 
 
 def submit_trial_job(study: HpoStudyRecord, trial: HpoTrialRecord) -> None:
+    """把 pending 状态的 trial 组装为 JobSpec 并提交训练任务。
+
+    Args:
+        study: 所属 HPO study（提供任务模板）。
+        trial: 待提交的 trial 记录。
+
+    失败时（模板缺失、准备异常）将 trial 落为 failed 并写入失败码。
+    """
     repo = repository()
     current = repo.trial(trial.id)
     if current is None or current.study_id != study.id or current.state != "pending":
@@ -419,10 +462,12 @@ def submit_trial_job(study: HpoStudyRecord, trial: HpoTrialRecord) -> None:
 
 
 def check_budget_exceeded(study: HpoStudyRecord) -> bool:
+    """查询 study 是否已超出预算。"""
     return repository().budget_exceeded(study)
 
 
 def classify_trial_failure(job_state: str) -> str:
+    """按 job 终态归类 trial 失败类型（user_code/resource/runner）。"""
     return {
         "failed": "user_code", "error": "user_code", "preempted": "resource",
         "cancelled": "resource", "timeout": "resource", "killed": "resource",
@@ -430,12 +475,14 @@ def classify_trial_failure(job_state: str) -> str:
 
 
 def get_job_state(job_id: str) -> str | None:
+    """查询关联 job 的当前状态；不存在时返回 None。"""
     return repository().job_state(job_id)
 
 
 def get_trial_observation(
     study: HpoStudyRecord, trial: HpoTrialRecord,
 ) -> tuple[Decimal, int] | None:
+    """查询 trial 最新观测指标（值, 步数）；无观测时返回 None。"""
     return repository().latest_observation(study, trial)
 
 
