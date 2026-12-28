@@ -518,6 +518,7 @@ database_models:
       - eq
       project_id:
       - eq
+      - in
       owner_user_id:
       - eq
       state:

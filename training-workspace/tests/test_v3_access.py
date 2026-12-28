@@ -302,34 +302,35 @@ def test_v3_access_admin_workspace_aggregate_deduplicates_projects_and_keeps_cat
     service = WorkspaceAccessService(
         None,
         lifecycle=None,
-        resolve_project_role=lambda _actor, _project: "admin",
+        resolve_project_role=lambda _actor, _project: pytest.fail("per-project role resolver called"),
         list_runtime_pools=lambda _actor: [],
+        list_project_catalog_with_roles=lambda actor: (
+            {"id": project_a, "name": "Project A", "role": "admin"},
+            {"id": project_a, "name": "Duplicate", "role": "admin"},
+            {"id": project_b, "name": "Project B", "role": "member"},
+        ),
         require_code_access=lambda _project, _user: 1,
     )
-
-    def list_templates(actor, *, project_id):
-        calls.append(("templates", actor.user_id, project_id))
-        return ({"id": "template-1", "name": "Runtime", "version": 1},)
-
-    def list_pools(actor, *, project_id):
-        calls.append(("pools", actor.user_id, project_id))
+    class Repo:
+        def list_runtime_templates(self):
+            calls.append(("templates",))
+            return ({"id": "template-1", "name": "Runtime", "version": 1},)
+        def environment(self):
+            calls.append(("environment",))
+            return None
+        def list_workspaces_for_projects(self, *, project_ids, owner_user_id):
+            calls.append(("workspaces", project_ids, owner_user_id))
+            return tuple({"id": f"workspace-{project_id}", "project_id": project_id,
+                          "owner_user_id": owner_user_id or 8, "storage_usage_generation": 0}
+                         for project_id in project_ids)
+    monkeypatch.setattr(service, "_repo", lambda: Repo())
+    def list_pools(actor):
+        calls.append(("pools", actor.user_id))
         return ({"id": "pool-1", "name": "Pool"},)
-
-    def list_workspaces(actor, *, project_id):
-        calls.append(("workspaces", actor.user_id, project_id))
-        return ({"id": f"workspace-{project_id}"},)
-
-    monkeypatch.setattr(service, "list_runtime_templates", list_templates)
-    monkeypatch.setattr(service, "list_pools", list_pools)
-    monkeypatch.setattr(service, "list_workspaces", list_workspaces)
+    monkeypatch.setattr(service, "_pools_for_authorized_actor", list_pools)
 
     result = service.list_admin_workspaces(
-        _actor(9, superuser=True),
-        projects=(
-            {"id": project_a, "name": "Project A"},
-            {"id": project_a, "name": "Duplicate"},
-            {"id": project_b, "name": "Project B"},
-        ),
+        _actor(9),
     )
 
     assert result["projects"] == [
@@ -338,15 +339,16 @@ def test_v3_access_admin_workspace_aggregate_deduplicates_projects_and_keeps_cat
     ]
     assert result["templates"] == ({"id": "template-1", "name": "Runtime", "version": 1},)
     assert result["runtime_pools"] == ({"id": "pool-1", "name": "Pool"},)
-    assert result["items"] == [
-        {"id": f"workspace-{project_a}", "project_id": project_a, "project_name": "Project A"},
-        {"id": f"workspace-{project_b}", "project_id": project_b, "project_name": "Project B"},
+    assert [(row["id"], row["project_id"], row["project_name"], row["can_resize"]) for row in result["items"]] == [
+        (f"workspace-{project_a}", project_a, "Project A", True),
+        (f"workspace-{project_b}", project_b, "Project B", False),
     ]
     assert calls == [
-        ("templates", 9, project_a),
-        ("pools", 9, project_a),
-        ("workspaces", 9, project_a),
-        ("workspaces", 9, project_b),
+        ("templates",),
+        ("environment",),
+        ("workspaces", (project_a,), None),
+        ("workspaces", (project_b,), 9),
+        ("pools", 9),
     ]
 
     with pytest.raises(WorkspaceValidationError, match="projects must be a tuple"):
@@ -369,7 +371,7 @@ def test_v3_access_admin_workspace_aggregate_and_diagnostics_reject_member() -> 
     with pytest.raises(WorkspaceForbidden, match="administration"):
         service.list_admin_workspaces(
             _actor(7),
-            projects=({"id": project_id, "name": "Project"},),
+            projects=({"id": project_id, "name": "Project", "role": "admin"},),
         )
     with pytest.raises(WorkspaceForbidden, match="administration"):
         service.diagnostics(

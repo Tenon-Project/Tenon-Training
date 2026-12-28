@@ -522,9 +522,25 @@ def api_project_access(actor, project_id):
 
 
 @actor_required()
-def api_project_list(actor):
+def api_project_list(actor, *, include_role=False):
     """List projects the actor is a member of."""
-    projects = JobQueryRepository(_data()).projects_for_user(
+    if type(include_role) is not bool:
+        raise ValidationError('include_role 必须是布尔值')
+    repository = JobQueryRepository(_data())
+    if include_role:
+        if actor.is_anonymous or actor.is_service_actor:
+            raise IDORError('未授权')
+        from ..invocation_scope import require_project_scope
+        projects_and_roles = repository.projects_with_roles_for_user(
+            user_id=actor.user_id, is_superuser=actor.is_superuser,
+        )
+        result = []
+        for project, role in projects_and_roles:
+            # Preserve the same delegation check as training.project.access.
+            require_project_scope(project.id)
+            result.append({'id': project.id, 'name': project.name, 'archived': project.archived, 'role': role})
+        return result
+    projects = repository.projects_for_user(
         user_id=actor.user_id, is_superuser=actor.is_superuser,
     )
     return [_to_plain(project) for project in projects]

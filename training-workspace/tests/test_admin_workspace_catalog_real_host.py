@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+
+from src.apps.core.plugin_services.contracts import PluginInvocationIdentity
+from src.apps.plugin.core.manifest_v2 import normalize_api_v2_data_contract
+from src.apps.plugin.core.plugin_data import PluginDataGateway
+from src.plugin_sdk.data import DataClient
+from workspace_test_manifest import load_test_manifest
+
+
+pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
+
+
+class _CountingGateway:
+    def __init__(self):
+        self.calls = []
+        self._gateway = PluginDataGateway(
+            plugin_id="training-workspace",
+            identity=PluginInvocationIdentity(
+                caller_plugin_id="training-workspace", final_user_id=7, project_ids=(),
+                invocation_id=str(uuid4()), source="worker",
+            ),
+            grants=normalize_api_v2_data_contract(load_test_manifest()).plugin_models,
+        )
+
+    def call_data(self, repository, operation, request):
+        self.calls.append((repository, operation))
+        return self._gateway.call(repository, operation, request)
+
+
+def _workspace(Model, project_id, user_id, *, deleted=False):
+    wid = uuid4()
+    return Model(id=wid, project_id=project_id, owner_user_id=user_id,
+                 name=f"workspace-{wid}", runtime_pool_id=uuid4(),
+                 runtime_template_version_id=uuid4(), resource_class="cpu-small",
+                 volume_ref=f"workspace-volume://{wid}",
+                 deleted_at=datetime.now(timezone.utc) if deleted else None)
+
+
+def test_admin_catalog_batches_actual_gateway_calls_without_expanding_scope(workspace_database):
+    from backend.dtos import ActorContext
+    from backend.repositories import WorkspaceAccessRepository
+    from backend.services.access import WorkspaceAccessService
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    actor = ActorContext(user_id=7)
+    roles = {str(uuid4()): "admin" for _ in range(12)}
+    roles[str(uuid4())] = "member"
+    member = next(project for project, role in roles.items() if role == "member")
+    hidden = str(uuid4())
+    workspace = workspace_database["Workspace"]
+    fixtures = [_workspace(workspace, project, 8) for project in roles]
+    fixtures.extend((_workspace(workspace, member, 7), _workspace(workspace, hidden, 7),
+                     _workspace(workspace, next(iter(roles)), 8, deleted=True)))
+    workspace.objects.bulk_create(fixtures)
+    gateway = _CountingGateway()
+    repository = WorkspaceAccessRepository(DataClient(gateway))
+    role_calls, owner_calls, catalog_calls = [], [], []
+
+    def project_role(_actor, project):
+        role_calls.append(project)
+        return roles[project]
+
+    def role_catalog(_actor):
+        catalog_calls.append(_actor.user_id)
+        return [{"id": project, "name": project, "role": role} for project, role in roles.items()]
+
+    def owners(ids):
+        owner_calls.append(ids)
+        return {}
+
+    service = WorkspaceAccessService(
+        repository, lifecycle=None, resolve_project_role=project_role,
+        list_runtime_pools=lambda _: (), list_project_catalog_with_roles=role_catalog,
+        list_user_summaries=owners,
+    )
+    first = next(iter(roles))
+    with CaptureQueriesContext(connection) as previous:
+        # Original endpoint's first role probe, per-catalog checks and per-project list.
+        service._role(actor, first)
+        service.list_runtime_templates(actor, project_id=first)
+        service.list_pools(actor, project_id=first)
+        expected = tuple(row for project in roles for row in service.list_workspaces(actor, project_id=project))
+    previous_calls = len(gateway.calls)
+    previous_roles = len(role_calls)
+    previous_owners = len(owner_calls)
+    gateway.calls.clear()
+    role_calls.clear()
+    owner_calls.clear()
+    with CaptureQueriesContext(connection) as optimized:
+        catalog = service.list_admin_workspaces(actor)
+    observed = [{key: value for key, value in row.items() if key != "project_name"} for row in catalog["items"]]
+    assert observed == list(expected)
+    assert {row["id"] for row in observed} == {str(row.id) for row in fixtures if
+        not row.deleted_at and str(row.project_id) != hidden and
+        (str(row.project_id) != member or row.owner_user_id == 7)}
+    assert previous_roles == len(roles) + 3
+    assert catalog_calls == [7] and not role_calls
+    assert previous_owners == len(roles) and len(owner_calls) == 1
+    assert len(gateway.calls) < previous_calls
+    assert len(optimized) < len(previous)
+    print(f"workspace catalog ({connection.vendor}): role round trips {previous_roles}->1, "
+          f"owner summaries {previous_owners}->1, host data calls {previous_calls}->{len(gateway.calls)}, "
+          f"SQL {len(previous)}->{len(optimized)}")
+
+
+def test_batched_project_scope_paginates_and_never_issues_an_empty_or_invalid_query(workspace_database):
+    from backend.repositories import WorkspaceAccessRepository
+
+    a, b, hidden = (str(uuid4()) for _ in range(3))
+    workspace = workspace_database["Workspace"]
+    rows = [_workspace(workspace, a if index < 260 else b, 7) for index in range(501)]
+    rows += [_workspace(workspace, hidden, 7), _workspace(workspace, a, 8)]
+    workspace.objects.bulk_create(rows)
+    gateway = _CountingGateway()
+    repository = WorkspaceAccessRepository(DataClient(gateway))
+    assert repository.list_workspaces_for_projects(project_ids=(), owner_user_id=None) == ()
+    with pytest.raises(ValueError):
+        repository.list_workspaces_for_projects(project_ids=("not-a-uuid",), owner_user_id=None)
+    with pytest.raises(ValueError):
+        repository.list_workspaces_for_projects(project_ids=(a, a), owner_user_id=None)
+    assert gateway.calls == []
+    observed = repository.list_workspaces_for_projects(project_ids=(a, b), owner_user_id=7)
+    assert len(observed) == 501
+    assert {row["id"] for row in observed} == {str(row.id) for row in rows[:501]}
+    assert gateway.calls.count(("Workspace", "list")) == 2
+
+
+def test_workspace_project_predicate_does_not_add_approval_capability():
+    from copy import deepcopy
+    from src.apps.plugin.permissions import get_manifest_approval_ids
+
+    manifest = load_test_manifest()
+    previous = deepcopy(manifest)
+    workspace = next(model for model in previous["database_models"] if model["name"] == "Workspace")
+    workspace["access"]["filters"]["project_id"].remove("in")
+    assert set(get_manifest_approval_ids(manifest)) == set(get_manifest_approval_ids(previous))

@@ -129,10 +129,10 @@ def test_http_admin_workspace_aggregate_is_strict_and_uses_visible_projects(monk
     calls = []
 
     class Access:
-        def list_admin_workspaces(self, actor, *, projects):
-            calls.append((actor.user_id, projects))
+        def list_admin_workspaces(self, actor):
+            calls.append(actor.user_id)
             return {
-                "projects": list(projects),
+                "projects": H.list_visible_projects(actor, include_role=True),
                 "templates": (),
                 "runtime_pools": (),
                 "items": (),
@@ -141,10 +141,10 @@ def test_http_admin_workspace_aggregate_is_strict_and_uses_visible_projects(monk
     monkeypatch.setattr(
         H,
         "list_visible_projects",
-        lambda actor: [
+        lambda actor, *, include_role: [
             {"id": project_a, "name": "Project A"},
             {"id": project_b, "name": "Project B"},
-        ],
+        ] if include_role else pytest.fail("unscoped catalog"),
     )
     monkeypatch.setattr(H, "access_service", lambda: Access())
 
@@ -155,7 +155,7 @@ def test_http_admin_workspace_aggregate_is_strict_and_uses_visible_projects(monk
         {"id": project_a, "name": "Project A"},
         {"id": project_b, "name": "Project B"},
     ]
-    assert calls == [(9, ({"id": project_a, "name": "Project A"}, {"id": project_b, "name": "Project B"}))]
+    assert calls == [9]
 
     invalid = list_admin_workspaces(
         _request("GET", {"include": "secrets"}, user_id=9),
@@ -177,10 +177,11 @@ def test_workspace_project_identity_is_the_training_core_project_identity(monkey
 
     class Plugin:
         @staticmethod
-        def call_plugin_api(plugin_id, operation, *args):
-            calls.append((plugin_id, operation, args))
+        def call_plugin_api(plugin_id, operation, *args, **kwargs):
+            calls.append((plugin_id, operation, args, kwargs))
             if operation == "training.project.list":
-                return [{"id": project_id, "name": "Workspace Project", "archived": False}]
+                return [{"id": project_id, "name": "Workspace Project", "archived": False,
+                         **({"role": "member"} if kwargs == {"include_role": True} else {})}]
             if operation == "training.project.access":
                 actor_payload, requested_project_id = args
                 assert actor_payload["user_id"] == 101
@@ -192,9 +193,12 @@ def test_workspace_project_identity_is_the_training_core_project_identity(monkey
     actor = ActorContext(user_id=101, username="workspace-user")
 
     assert H.list_visible_projects(actor) == [{"id": project_id, "name": "Workspace Project"}]
+    assert H.list_visible_projects(actor, include_role=True) == [
+        {"id": project_id, "name": "Workspace Project", "role": "member"},
+    ]
     assert H._resolve_project_role(actor, project_id) == "member"
     assert [call[1] for call in calls] == [
-        "training.project.list", "training.project.access",
+        "training.project.list", "training.project.list", "training.project.access",
     ]
 
 

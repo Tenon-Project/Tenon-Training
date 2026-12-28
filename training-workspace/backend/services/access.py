@@ -141,6 +141,7 @@ class WorkspaceAccessService:
         lifecycle: WorkspaceLifecycleService | None,
         resolve_project_role: Callable[[ActorContext, str], str],
         list_runtime_pools: Callable[[ActorContext], object],
+        list_project_catalog_with_roles: Callable[[ActorContext], object] | None = None,
         resolve_project_web_entry: Callable[[ActorContext, str], object] | None = None,
         require_code_access: Callable[[str, int], int] | None = None,
         resolve_editor_repository: Callable[[str, int, str | None], EditorRepository] | None = None,
@@ -158,6 +159,7 @@ class WorkspaceAccessService:
         self._repository = repository
         self._lifecycle = lifecycle
         self._resolve_project_role = resolve_project_role
+        self._list_project_catalog_with_roles = list_project_catalog_with_roles
         self._list_runtime_pools = list_runtime_pools
         self._resolve_project_web_entry = resolve_project_web_entry
         if require_code_access is not None and not callable(require_code_access):
@@ -263,6 +265,11 @@ class WorkspaceAccessService:
         include_unavailable: bool = False,
     ) -> tuple[dict[str, object], ...]:
         self._role(actor, project_id)
+        return self._pools_for_authorized_actor(actor, include_unavailable=include_unavailable)
+
+    def _pools_for_authorized_actor(
+        self, actor: ActorContext, *, include_unavailable: bool = False,
+    ) -> tuple[dict[str, object], ...]:
         raw_pools = self._list_runtime_pools(actor)
         if not isinstance(raw_pools, (tuple, list)):
             raise WorkspaceProtocolError("pool catalog must be a list")
@@ -388,16 +395,27 @@ class WorkspaceAccessService:
         self,
         actor: ActorContext,
         *,
-        projects: tuple[Mapping[str, object], ...],
+        projects: tuple[Mapping[str, object], ...] | None = None,
     ) -> dict[str, object]:
         """返回管理员运行管理页所需的跨项目只读聚合。
 
-        运行池与 Runtime 模板是系统目录，会话仍逐项目读取并经过项目归属校验。
-        聚合在服务端按顺序执行，避免前端对同一插件发起 N×3 并发调用耗尽沙箱执行槽。
+        角色目录由 training-core 基于宿主身份统一校验，单次调用返回当前操作者角色；
+        不信任调用者传入的 role，也不重复进入插件沙箱获取模板/池/工作区的角色。
         """
+        if not isinstance(actor, ActorContext) or actor.is_anonymous:
+            raise WorkspaceForbidden("authentication required")
+        from_catalog = projects is None
+        if from_catalog:
+            if self._list_project_catalog_with_roles is None:
+                raise WorkspaceProtocolError("project catalog is unavailable")
+            catalog = self._list_project_catalog_with_roles(actor)
+            if type(catalog) not in {list, tuple}:
+                raise WorkspaceProtocolError("project catalog response is invalid")
+            projects = tuple(catalog)
         if type(projects) is not tuple:
             raise WorkspaceValidationError("admin workspace projects must be a tuple")
         normalized_projects: list[dict[str, str]] = []
+        roles: dict[str, str] = {}
         seen_project_ids: set[str] = set()
         for project in projects:
             if not isinstance(project, Mapping):
@@ -410,6 +428,11 @@ class WorkspaceAccessService:
                 continue
             seen_project_ids.add(project_id)
             normalized_projects.append({"id": project_id, "name": name.strip()})
+            if from_catalog:
+                role = project.get("role")
+                if type(role) is not str or role not in _PROJECT_ROLES:
+                    raise WorkspaceProtocolError("project catalog role is invalid")
+                roles[project_id] = role
 
         if not normalized_projects:
             return {
@@ -419,33 +442,51 @@ class WorkspaceAccessService:
                 "items": [],
             }
 
-        first_project_id, first_role = self._role(
-            actor,
-            normalized_projects[0]["id"],
-        )
+        first_project_id = normalized_projects[0]["id"]
+        if not from_catalog:
+            roles[first_project_id] = self._role(actor, first_project_id)[1]
+        first_role = roles[first_project_id]
         if first_role not in _ADMIN_ROLES:
             raise WorkspaceForbidden("workspace administration required")
-        templates = self.list_runtime_templates(actor, project_id=first_project_id)
-        runtime_pools = self.list_pools(actor, project_id=first_project_id)
+        if not from_catalog:
+            for project in normalized_projects[1:]:
+                project_id = project["id"]
+                roles[project_id] = self._role(actor, project_id)[1]
+        repository = self._repo()
+        try:
+            templates = repository.list_runtime_templates()
+            managed = repository.environment() is not None
+            groups = {}
+            admin_ids = tuple(project["id"] for project in normalized_projects if roles[project["id"]] in _ADMIN_ROLES)
+            member_ids = tuple(project["id"] for project in normalized_projects if roles[project["id"]] not in _ADMIN_ROLES)
+            for project_ids, owner in ((admin_ids, None), (member_ids, actor.user_id)):
+                for row in repository.list_workspaces_for_projects(project_ids=project_ids, owner_user_id=owner):
+                    project_id = row.get("project_id")
+                    if project_id not in project_ids or (owner is not None and row.get("owner_user_id") != owner):
+                        raise WorkspaceProtocolError("workspace project scope is invalid")
+                    groups.setdefault(project_id, []).append(row)
+        except (PluginError, TypeError, ValueError) as error:
+            raise WorkspaceProtocolError(str(error)) from error
+        runtime_pools = self._pools_for_authorized_actor(actor)
         items: list[dict[str, object]] = []
+        now = self._now()
         for project in normalized_projects:
-            project_workspaces = self.list_workspaces(
-                actor,
-                project_id=project["id"],
-            )
+            project_id = project["id"]
+            can_resize = roles[project_id] in _ADMIN_ROLES and not managed
             items.extend(
                 {
-                    **workspace,
-                    "project_id": project["id"],
+                    **self._storage_view({**workspace, "can_resize": can_resize,
+                        **({"environment_managed": True} if managed else {})}, now=now),
+                    "project_id": project_id,
                     "project_name": project["name"],
                 }
-                for workspace in project_workspaces
+                for workspace in groups.get(project_id, ())
             )
         return {
             "projects": normalized_projects,
             "templates": templates,
             "runtime_pools": runtime_pools,
-            "items": items,
+            "items": list(self._attach_owner_summaries(tuple(items))),
         }
 
     def require_admin_access(
@@ -472,7 +513,7 @@ class WorkspaceAccessService:
         self,
         actor: ActorContext,
         *,
-        projects: tuple[Mapping[str, object], ...],
+        projects: tuple[Mapping[str, object], ...] | None = None,
     ) -> dict[str, object]:
         """返回管理员卡片视图所需的各工作区真实资源遥测快照（存储 + 流量 + 预留配额）。"""
         catalog = self.list_admin_workspaces(actor, projects=projects)

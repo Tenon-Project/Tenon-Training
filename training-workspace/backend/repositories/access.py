@@ -28,6 +28,8 @@ _POLICY_ALLOWED_STATES = frozenset({
     "pending", "provisioning", "stopped", "queued", "starting",
     "running", "idle", "stopping", "dormant", "failed",
 })
+# The host's declared-data gateway accepts at most 200 values per IN filter.
+_FILTER_CHUNK = 200
 
 
 def _record(value: RecordDTO) -> dict[str, object]:
@@ -156,16 +158,79 @@ class WorkspaceAccessRepository:
         workspaces = _records(self.__data.repository("Workspace").list(DataQuery(
             filters=tuple(filters), ordering=(DataSort("id"),), page=1, page_size=500,
         )), maximum=500)
+        return self._workspace_rows(workspaces)
+
+    def list_workspaces_for_projects(
+        self, *, project_ids: tuple[str, ...], owner_user_id: int | None,
+    ) -> tuple[dict[str, object], ...]:
+        """Batch authorized project scope, retaining the 500 rows/project limit."""
+        if (type(project_ids) is not tuple
+                or any(type(value) is not str or str(UUID(value)) != value for value in project_ids)
+                or len(set(project_ids)) != len(project_ids)
+                or (owner_user_id is not None and (type(owner_user_id) is not int or owner_user_id <= 0))):
+            raise ValueError("workspace project scope is invalid")
+        if not project_ids:
+            return ()
+        result: list[dict[str, object]] = []
+        for offset in range(0, len(project_ids), _FILTER_CHUNK):
+            project_chunk = project_ids[offset:offset + _FILTER_CHUNK]
+            filters = [
+                DataFilter("project_id", "in", project_chunk),
+                DataFilter("deleted_at", "is_null", True),
+            ]
+            if owner_user_id is not None:
+                filters.append(DataFilter("owner_user_id", "eq", owner_user_id))
+            page_number = 1
+            counts: dict[str, int] = {}
+            total = None
+            max_rows = 500 * len(project_chunk)
+            workspace_repository = self.__data.repository("Workspace")
+            while True:
+                page = workspace_repository.list(DataQuery(
+                    filters=tuple(filters), ordering=(DataSort("id"),),
+                    page=page_number, page_size=500,
+                ))
+                rows = _records(page, maximum=max_rows)
+                if (page.page != page_number or page.page_size != 500
+                        or (total is not None and page.total != total)
+                        or len(rows) != min(500, max(0, page.total - (page_number - 1) * 500))):
+                    raise ValueError("workspace project catalog changed or incomplete")
+                total = page.total
+                for row in rows:
+                    project_id = row.fields.get("project_id")
+                    if (project_id not in project_chunk
+                            or row.fields.get("deleted_at") is not None
+                            or (owner_user_id is not None and row.fields.get("owner_user_id") != owner_user_id)):
+                        raise ValueError("workspace project scope is invalid")
+                    counts[project_id] = counts.get(project_id, 0) + 1
+                    if counts[project_id] > 500:
+                        raise ValueError("workspace project row limit exceeded")
+                result.extend(self._workspace_rows(rows))
+                if page_number * 500 >= total:
+                    break
+                page_number += 1
+        return tuple(result)
+
+    def _workspace_rows(self, workspaces: tuple[RecordDTO, ...]) -> tuple[dict[str, object], ...]:
         ids = tuple(str(item.key.id) for item in workspaces)
-        reservations: tuple[RecordDTO, ...] = ()
-        if ids:
-            reservations = _records(
+        reservations: list[RecordDTO] = []
+        bindings: list[RecordDTO] = []
+        for offset in range(0, len(ids), _FILTER_CHUNK):
+            chunk = ids[offset:offset + _FILTER_CHUNK]
+            reservations.extend(_records(
                 self.__data.repository("WorkspaceReservation").list(DataQuery(
-                    filters=(DataFilter("workspace_id", "in", ids),),
+                    filters=(DataFilter("workspace_id", "in", chunk),),
                     ordering=(DataSort("id"),), page=1, page_size=500,
                 )),
                 maximum=500,
-            )
+            ))
+            bindings.extend(_records(
+                self.__data.repository("WorkspaceRuntimeBinding").list(DataQuery(
+                    filters=(DataFilter("workspace_id", "in", chunk),),
+                    ordering=(DataSort("id"),), page=1, page_size=500,
+                )),
+                maximum=500,
+            ))
         quota_by_workspace = {
             str(item.fields.get("workspace_id")): (
                 item.fields.get("disk_bytes"),
@@ -173,15 +238,6 @@ class WorkspaceAccessRepository:
             )
             for item in reservations
         }
-        bindings: tuple[RecordDTO, ...] = ()
-        if ids:
-            bindings = _records(
-                self.__data.repository("WorkspaceRuntimeBinding").list(DataQuery(
-                    filters=(DataFilter("workspace_id", "in", ids),),
-                    ordering=(DataSort("id"),), page=1, page_size=500,
-                )),
-                maximum=500,
-            )
         binding_by_workspace = {
             str(item.fields.get("workspace_id")): item.fields
             for item in bindings
@@ -237,15 +293,15 @@ class WorkspaceAccessRepository:
     ) -> dict[str, tuple[int | None, int | None]]:
         if not workspace_ids:
             return {}
-        reservations = _records(
-            self.__data.repository("WorkspaceReservation").list(DataQuery(
-                filters=(DataFilter("workspace_id", "in", workspace_ids),),
-                ordering=(DataSort("id"),),
-                page=1,
-                page_size=500,
-            )),
-            maximum=500,
-        )
+        reservations = []
+        for offset in range(0, len(workspace_ids), _FILTER_CHUNK):
+            reservations.extend(_records(
+                self.__data.repository("WorkspaceReservation").list(DataQuery(
+                    filters=(DataFilter("workspace_id", "in", workspace_ids[offset:offset + _FILTER_CHUNK]),),
+                    ordering=(DataSort("id"),), page=1, page_size=500,
+                )),
+                maximum=500,
+            ))
         limits: dict[str, tuple[int | None, int | None]] = {}
         for item in reservations:
             wid = str(item.fields.get("workspace_id") or "")

@@ -89,12 +89,8 @@ def list_admin_workspaces(request: HttpRequest) -> JsonResponse:
         actor = H.require_actor(request)
         if set(request.GET):
             raise WorkspaceValidationError("admin workspace query fields are invalid")
-        projects = tuple(H.list_visible_projects(actor))
         return H.success(
-            H.access_service().list_admin_workspaces(
-                actor,
-                projects=projects,
-            )
+            H.access_service().list_admin_workspaces(actor)
         )
     except TrainingWorkspaceError as error:
         return H.failure(error)
@@ -106,12 +102,8 @@ def list_admin_workspace_telemetry(request: HttpRequest) -> JsonResponse:
         actor = H.require_actor(request)
         if set(request.GET):
             raise WorkspaceValidationError("admin workspace telemetry query fields are invalid")
-        projects = tuple(H.list_visible_projects(actor))
         return H.success(
-            H.access_service().list_admin_workspace_telemetry(
-                actor,
-                projects=projects,
-            )
+            H.access_service().list_admin_workspace_telemetry(actor)
         )
     except TrainingWorkspaceError as error:
         return H.failure(error)

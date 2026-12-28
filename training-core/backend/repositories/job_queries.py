@@ -268,12 +268,40 @@ class JobQueryRepository:
 
     def projects_for_user(self, *, user_id: int, is_superuser: bool) -> tuple[ProjectDTO, ...]:
         project_ids = () if is_superuser else self.member_project_ids(user_id)
+        return self._projects_for_ids(project_ids, is_superuser=is_superuser)
+
+    def projects_with_roles_for_user(self, *, user_id: int, is_superuser: bool) -> tuple[tuple[ProjectDTO, str], ...]:
+        """Resolve the actor's normalized role from one membership scan."""
+        roles: dict[str, str] = {}
+        if not is_superuser:
+            repository = self.__data.repository("ProjectMember")
+            page = 1
+            while True:
+                result = repository.list(DataQuery(
+                    filters=(DataFilter("user_id", "eq", user_id),), page=page, page_size=500,
+                    select=("project_id", "role"),
+                ))
+                for item in result.records:
+                    project_id = _canonical_record_id(item.fields["project_id"])
+                    roles[project_id] = "admin" if item.fields["role"] in {"admin", "owner"} else "member"
+                if page * result.page_size >= result.total:
+                    break
+                page += 1
+        projects = self._projects_for_ids(tuple(roles), is_superuser=is_superuser)
+        return tuple(
+            (project, "admin" if is_superuser else
+                "owner" if project.owner_user_id == user_id else roles[project.id])
+            for project in projects
+        )
+
+    def _projects_for_ids(self, project_ids: tuple[str, ...], *, is_superuser: bool) -> tuple[ProjectDTO, ...]:
         if not is_superuser and not project_ids:
             return ()
         output: list[ProjectDTO] = []
         repository = self.__data.repository("Project")
+        # The host rejects IN predicates with more than 200 values.
         chunks = ((),) if is_superuser else tuple(
-            project_ids[offset:offset + 500] for offset in range(0, len(project_ids), 500)
+            project_ids[offset:offset + 200] for offset in range(0, len(project_ids), 200)
         )
         for chunk in chunks:
             page = 1

@@ -168,7 +168,7 @@ def _resolve_project_role(actor: ActorContext, project_id: str) -> str:
     return result["role"]
 
 
-def list_visible_projects(actor: ActorContext) -> list[dict[str, object]]:
+def list_visible_projects(actor: ActorContext, *, include_role: bool = False) -> list[dict[str, object]]:
     """列出操作者可见且未归档的项目，供前端选择器使用。
 
     Args:
@@ -186,6 +186,7 @@ def list_visible_projects(actor: ActorContext) -> list[dict[str, object]]:
             "training-core",
             "training.project.list",
             actor.to_plugin_payload(),
+            **({"include_role": True} if include_role else {}),
         )
     except Exception as error:
         raise WorkspaceProtocolError("project catalog is unavailable") from error
@@ -204,7 +205,13 @@ def list_visible_projects(actor: ActorContext) -> list[dict[str, object]]:
         if not isinstance(name, str) or not name.strip() or not isinstance(archived, bool):
             raise WorkspaceProtocolError("project catalog response is invalid")
         if not archived:
-            projects.append({"id": project_id, "name": name.strip()})
+            project = {"id": project_id, "name": name.strip()}
+            if include_role:
+                role = item.get("role")
+                if type(role) is not str or role not in {"member", "admin", "owner", "superuser"}:
+                    raise WorkspaceProtocolError("project catalog role is invalid")
+                project["role"] = role
+            projects.append(project)
     return projects
 
 
@@ -301,6 +308,7 @@ def access_service() -> WorkspaceAccessService:
         WorkspaceAccessRepository(data),
         lifecycle=lifecycle,
         resolve_project_role=_resolve_project_role,
+        list_project_catalog_with_roles=lambda actor: list_visible_projects(actor, include_role=True),
         require_code_access=lambda project, user: require_code_access(plugin, project, user),
         resolve_editor_repository=lambda project, user, repository: resolve_editor_repository(plugin, project, user, repository),
         list_runtime_pools=_list_runtime_pools,
