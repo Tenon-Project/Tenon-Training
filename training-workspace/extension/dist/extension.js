@@ -35,6 +35,7 @@ var __importStar = (this && this.__importStar) || (function () {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.StartupActivityProbe = void 0;
 exports.endWorkspace = endWorkspace;
+exports.notifyWorkspaceGitLag = notifyWorkspaceGitLag;
 exports.scheduleInitialTrainingConsole = scheduleInitialTrainingConsole;
 exports.activate = activate;
 exports.deactivate = deactivate;
@@ -117,6 +118,9 @@ const DEFAULT_ZH_HANS = {
     'Enter a valid experiment UUID': '请输入有效的实验 UUID',
     'Training submission accepted. Operation ID: {0}': '训练提交已受理，操作 ID：{0}',
     'Workspace repository initialization failed': '工作区仓库初始化失败',
+    'The workspace is {0} commits behind the remote branch. Local files and edits have been kept. Review your changes and synchronize in Source Control.': '当前工作区落后远端分支 {0} 个提交。本地文件及修改已保留，请在源代码管理中检查修改后同步。',
+    'The workspace and remote branch have diverged ({0} local, {1} remote commits). Local files and edits have been kept. Review your changes and synchronize in Source Control.': '当前工作区与远端分支已分叉（本地 {0} 个、远端 {1} 个独有提交）。本地文件及修改已保留，请在源代码管理中检查修改后同步。',
+    'Open Source Control': '打开源代码管理',
     'Some Git LFS files are still pointers. Run git lfs pull in the terminal to download their contents.': '部分 Git LFS 文件仍是指针。请在终端执行 git lfs pull 下载实际内容。',
 };
 function localize(message, ...values) {
@@ -1608,6 +1612,37 @@ async function notifyDeferredGitLfs() {
         // A local inspection failure should not interrupt the editor startup.
     }
 }
+// A resumed checkout is intentionally retained, even when origin has advanced.
+// Surface that distinction without refreshing the index or performing any Git
+// write (including fetch/merge/reset); the user decides how to synchronize.
+async function notifyWorkspaceGitLag() {
+    try {
+        const config = workspaceGitBootstrapConfig();
+        if (!config || process.env.SM_WORKSPACE_ENV_PREVIEW === '1')
+            return;
+        const branch = (await runCaptured(GIT_BINARY, ['--no-optional-locks', 'symbolic-ref', '--quiet', 'HEAD'], config.root, 1024)).toString('utf8').trim();
+        if (branch !== `refs/heads/${config.branch}`)
+            return;
+        const remoteRef = `refs/remotes/origin/${config.branch}`;
+        const counts = (await runCaptured(GIT_BINARY, ['--no-optional-locks', 'rev-list', '--left-right', '--count', `HEAD...${remoteRef}`], config.root, 1024)).toString('utf8').trim();
+        const match = /^(\d+)\s+(\d+)$/.exec(counts);
+        if (!match)
+            return;
+        const [, ahead, behind] = match;
+        if (Number(behind) === 0)
+            return;
+        const message = Number(ahead) > 0
+            ? localize('The workspace and remote branch have diverged ({0} local, {1} remote commits). Local files and edits have been kept. Review your changes and synchronize in Source Control.', ahead, behind)
+            : localize('The workspace is {0} commits behind the remote branch. Local files and edits have been kept. Review your changes and synchronize in Source Control.', behind);
+        const open = localize('Open Source Control');
+        if (await vscode.window.showWarningMessage(message, open) === open) {
+            await vscode.commands.executeCommand('workbench.view.scm');
+        }
+    }
+    catch {
+        // Missing refs, detached HEAD, or inspection failures must not disrupt startup.
+    }
+}
 // A first-use default, not a startup command that steals focus on every reload.
 // The persistent workspaceState is scoped to the same folder; explicit user
 // startup preferences and any restored editor/tab always win.
@@ -1688,6 +1723,7 @@ function activate(context) {
     void initializeWorkspaceRepository().then(() => {
         repositoryBootstrapped = true;
         startReadinessProbe();
+        void notifyWorkspaceGitLag();
         return notifyDeferredGitLfs();
     }).catch(() => {
         console.error('[Tenon Workspace Control] GIT_BOOTSTRAP_FAILED');
