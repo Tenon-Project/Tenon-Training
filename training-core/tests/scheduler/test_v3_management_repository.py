@@ -1064,3 +1064,34 @@ def test_v3_management_pool_upsert_serializes_concurrent_node_guard_conflicts(mo
             device_members=(),
             created_by_user_id=7,
         )
+
+
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [('total_memory_bytes', '8192'), ('mig_enabled', 'false')],
+)
+def test_gpu_inventory_single_read_keeps_strict_online_device_validation(field, value, monkeypatch):
+    """The reduced inventory round trips must not skip prior management DTO checks."""
+    from backend.scheduler.repositories import SchedulerDataRepository
+
+    host = _host()
+    repository = SchedulerDataRepository(host.context().data)
+    repository.save_gpu_device(_device())
+    original_call = host.gateway.call_data
+    calls = 0
+
+    def corrupt(repository_name, operation, request):
+        nonlocal calls
+        response = original_call(repository_name, operation, request)
+        if repository_name == 'GpuDevice' and operation == 'list':
+            calls += 1
+            return PageDTO(
+                (_forge_record(response.records[0], field=field, value=value),),
+                response.total, response.page, response.page_size,
+            )
+        return response
+
+    monkeypatch.setattr(host.gateway, 'call_data', corrupt)
+    with pytest.raises(ValueError, match='资源池 GPU 能力快照无效'):
+        repository.list_gpu_devices(strict_online=True)
+    assert calls == 1

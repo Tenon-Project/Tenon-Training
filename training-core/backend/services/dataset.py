@@ -697,7 +697,6 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
         ordering=(DataSort('created_at', 'desc'), DataSort('id', 'desc')),
     )
     version_ids = tuple(str(row.id) for row in versions)
-    files_by_version = _dataset_file_counts(version_ids)
     branches = tuple(
         branch
         for offset in range(0, len(dataset_ids), 200)
@@ -738,6 +737,30 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
     branches_by_dataset: dict[str, list] = {dataset_id: [] for dataset_id in dataset_ids}
     for branch in branches:
         branches_by_dataset.setdefault(str(branch.dataset_id), []).append(branch)
+    # Only the selected main head (or newest fallback) is rendered in the list.
+    # Counting all historical file indexes is expensive, particularly for large
+    # datasets with many versions, and contributes no field to the response.
+    latest_by_dataset = {}
+    main_by_dataset = {}
+    for dataset_id in dataset_ids:
+        dataset_versions = versions_by_dataset.get(dataset_id, [])
+        main_branch = next(
+            (branch for branch in branches_by_dataset.get(dataset_id, []) if branch.name == 'main'),
+            None,
+        )
+        main_by_dataset[dataset_id] = main_branch
+        latest = None
+        if main_branch is not None and main_branch.head_version_id:
+            latest = next(
+                (version for version in dataset_versions if _same_uuid_text(version.id, main_branch.head_version_id)),
+                None,
+            )
+        if latest is None and dataset_versions:
+            latest = dataset_versions[0]
+        if latest is not None:
+            latest_by_dataset[dataset_id] = latest
+    files_by_version = _dataset_file_counts(tuple(str(version.id) for version in latest_by_dataset.values()))
+
     job_ids_by_dataset: dict[str, set[str]] = {dataset_id: set() for dataset_id in dataset_ids}
     for job in jobs:
         for version_id in job.dataset_version_ids:
@@ -758,16 +781,8 @@ def list_dataset_summaries(actor: ActorContext, project_id: str) -> tuple[Datase
     for dataset in datasets:
         dataset_id = str(dataset.id)
         dataset_versions = versions_by_dataset.get(dataset_id, [])
-        dataset_branches = branches_by_dataset.get(dataset_id, [])
-        main_branch = next((branch for branch in dataset_branches if branch.name == 'main'), None)
-        latest = None
-        if main_branch is not None and main_branch.head_version_id:
-            latest = next(
-                (version for version in dataset_versions if _same_uuid_text(version.id, main_branch.head_version_id)),
-                None,
-            )
-        if latest is None and dataset_versions:
-            latest = dataset_versions[0]
+        main_branch = main_by_dataset.get(dataset_id)
+        latest = latest_by_dataset.get(dataset_id)
         latest_id = str(latest.id) if latest is not None else ''
         latest_profile = profile_by_version.get(latest_id)
         result_values = results_by_version.get(latest_id, [])

@@ -1121,23 +1121,33 @@ class SchedulerPluginApiV3:
             visible_ids.add(node_id)
             visible_nodes.append(raw_node)
 
+        if not visible_nodes:
+            # No authorized node can contribute anything to the inventory.
+            return GpuInventoryDTO(
+                nodes=(),
+                summary=GpuInventorySummaryDTO(
+                    node_count=0, gpu_total=0, gpu_idle=0, schedulable_node_count=0,
+                ),
+                last_sync_at=datetime.now(timezone.utc).isoformat(),
+            )
+
         devices_by_node: dict[str, list[GpuDeviceRecord]] = {
             node_id: [] for node_id in visible_ids
         }
-        for device in self._repository.list_gpu_devices():
+        for device in self._repository.list_gpu_devices(strict_online=True):
             if device.mig_enabled and device.mig_parent_id is None:
                 continue
             node_id = _normalize_node_uuid(device.node_uuid)
             if node_id in devices_by_node:
                 devices_by_node[node_id].append(device)
 
-        active_device_ids = {
-            allocation.gpu_device_id
-            for allocation in self._repository.list_active_gpu_allocations()
-        }
+        allocations = self._repository.list_active_gpu_allocations()
+        if len(allocations) > 500:
+            raise ValueError("资源池 GPU 分配快照无效")
+        active_device_ids = {allocation.gpu_device_id for allocation in allocations}
         pool_names_by_node: dict[str, set[str]] = {node_id: set() for node_id in visible_ids}
         pool_names_by_device: dict[tuple[str, str], set[str]] = {}
-        for snapshot in self._repository.list_resource_pool_management_snapshots(
+        for snapshot in self._repository.list_resource_pool_membership_snapshots(
             include_disabled=False,
         ):
             pool_name = snapshot.pool.name.strip() or snapshot.pool.slug.strip()
@@ -1969,9 +1979,6 @@ def _live_service() -> SchedulerPluginApiV3:
             return int(_live_count_nodes(node_ids))
         return int(context.nodes.count(node_ids=tuple(node_ids)).online)
 
-    def get_node_detail(node_id: str) -> NodeDetail:
-        return context.nodes.get_detail(node_id=node_id)
-
     visibility = filter_visible_job_ids
     if _live_filter_visible_job_ids is not None:
         def visibility(actor_context, job_ids):
@@ -1997,7 +2004,9 @@ def _live_service() -> SchedulerPluginApiV3:
         call_runner=call_runner,
         list_visible_nodes=list_visible_nodes,
         count_nodes=count_nodes,
-        get_node_detail=get_node_detail,
+        # The fixed host nodes.detail.read contract currently emits an empty
+        # last_heartbeat. Do not repeat its visibility check and sensitive-read
+        # audit for every node when it cannot add any inventory information.
         filter_visible_job_ids=visibility,
         publish_event=_live_publish_event or (
             lambda event_name, payload: context.events.publish(

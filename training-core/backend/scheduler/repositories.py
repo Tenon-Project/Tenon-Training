@@ -3220,6 +3220,15 @@ class GpuAllocationProjectionPage:
 
 
 @dataclass(frozen=True)
+class ResourcePoolMembershipSnapshot:
+    """资源池及已验证的成员关系，不读取或计算设备能力。"""
+
+    pool: ResourcePoolRecord
+    node_members: tuple[tuple[str, str], ...]
+    device_members: tuple[tuple[str, str, str], ...]
+
+
+@dataclass(frozen=True)
 class ResourcePoolManagementSnapshot:
     """资源池基础记录、成员及能力展示快照。"""
 
@@ -3574,12 +3583,18 @@ class SchedulerDataRepository:
         )
         return tuple(GpuDeviceRecord.from_dto(record) for record in records)
 
-    def list_gpu_devices(self, *, limit: int = 5_000) -> tuple[GpuDeviceRecord, ...]:
+    def list_gpu_devices(
+        self, *, limit: int = 5_000, strict_online: bool = False,
+    ) -> tuple[GpuDeviceRecord, ...]:
         """返回管理页可见的当前 GPU 目录，不按运行状态过滤。
 
         物理资源池管理员需要看到正在排空或离线的设备，才能恢复或调整其
         维护状态；写操作仍由 ``set_gpu_devices_state`` 的原子路径负责。
+        库存管理调用 strict_online 时保留原资源池能力读取对在线设备的
+        类型校验及 500 条上限，不需重复查询一次相同在线设备。
         """
+        if type(strict_online) is not bool:
+            raise ValueError("strict_online 必须是布尔值")
 
         records = self._list_records(
             self._repository("GpuDevice"),
@@ -3587,6 +3602,17 @@ class SchedulerDataRepository:
             ordering=(DataSort("node_uuid"), DataSort("accelerator_id"), DataSort("id")),
             limit=self._bounded_result_limit(limit),
         )
+        if strict_online:
+            online_count = sum(record.fields["state"] == "online" for record in records)
+            if online_count > 500:
+                raise ValueError("资源池 GPU 能力快照无效")
+            return tuple(
+                _strict_management_device_record(
+                    record, expected_created=False, error_message="资源池 GPU 能力快照无效",
+                ) if record.fields["state"] == "online"
+                else GpuDeviceRecord.from_dto(record)
+                for record in records
+            )
         return tuple(GpuDeviceRecord.from_dto(record) for record in records)
 
     def save_gpu_device(self, snapshot: Mapping[str, object]) -> GpuDeviceRecord:
@@ -9592,12 +9618,12 @@ class SchedulerDataRepository:
             raise ValueError("资源池成员关系无效") from exc
         return node_members, device_members
 
-    def list_resource_pool_management_snapshots(
+    def list_resource_pool_membership_snapshots(
         self,
         *,
         include_disabled: bool = False,
-    ) -> tuple[ResourcePoolManagementSnapshot, ...]:
-        """一次展开资源池成员关系，并批量绑定 GPU 能力快照。"""
+    ) -> tuple[ResourcePoolMembershipSnapshot, ...]:
+        """一次展开并严格验证资源池成员关系，不读取 GPU 能力或分配。"""
 
         if type(include_disabled) is not bool:
             raise ValueError("include_disabled 必须是布尔值")
@@ -9614,8 +9640,7 @@ class SchedulerDataRepository:
             maximum_total=500,
             error_message="资源池管理快照无效",
         )
-        devices, busy_device_ids = self._management_devices()
-        snapshots: list[ResourcePoolManagementSnapshot] = []
+        snapshots: list[ResourcePoolMembershipSnapshot] = []
         for record in page.records:
             try:
                 pool = _strict_management_pool_record(
@@ -9627,14 +9652,34 @@ class SchedulerDataRepository:
                 self._validate_pool_members(node_members, device_members)
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError("资源池管理快照无效") from exc
-            snapshots.append(self._build_pool_management_snapshot(
-                pool,
+            snapshots.append(ResourcePoolMembershipSnapshot(
+                pool=pool,
                 node_members=node_members,
                 device_members=device_members,
-                devices=devices,
-                busy_device_ids=busy_device_ids,
             ))
         return tuple(snapshots)
+
+    def list_resource_pool_management_snapshots(
+        self,
+        *,
+        include_disabled: bool = False,
+    ) -> tuple[ResourcePoolManagementSnapshot, ...]:
+        """在已验证的资源池成员关系上批量绑定 GPU 能力快照。"""
+
+        memberships = self.list_resource_pool_membership_snapshots(
+            include_disabled=include_disabled,
+        )
+        devices, busy_device_ids = self._management_devices()
+        return tuple(
+            self._build_pool_management_snapshot(
+                membership.pool,
+                node_members=membership.node_members,
+                device_members=membership.device_members,
+                devices=devices,
+                busy_device_ids=busy_device_ids,
+            )
+            for membership in memberships
+        )
 
     @classmethod
     def _pool_guard_node_id(cls, value: str) -> str:
@@ -10401,6 +10446,7 @@ __all__ = (
     "ResourcePoolNodeMemberRecord",
     "ResourcePoolDeviceMemberRecord",
     "ResourcePoolCapacityRecord",
+    "ResourcePoolMembershipSnapshot",
     "ResourcePoolManagementSnapshot",
     "QueueEntryRecord",
     "QueueEntryAgingBatch",
