@@ -85,7 +85,7 @@ async function start(dirty=false){
  activate(context);const record=await ready;
  await wait(30);
  assert.deepEqual(record.registerMessage.payload,{renderer_id,management_id,generation:1,extension_id,session_id,
-   protocol_version:1,extension_version:'0.2.0'});
+   protocol_version:1,extension_version:'0.2.1'});
  return {context,record,session_id};
 }
 async function run(){

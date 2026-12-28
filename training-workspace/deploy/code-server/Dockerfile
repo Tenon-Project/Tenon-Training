@@ -183,9 +183,9 @@ COPY src/plugins/training/training-workspace/extension /opt/tenon/extension
 
 RUN python3 /opt/tenon/extension/build_vsix.py \
         /opt/tenon/extension \
-        /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix \
-    && sha256sum /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix \
-        > /opt/tenon/extensions/tenon-workspace-control-0.2.0.vsix.sha256 \
+        /opt/tenon/extensions/tenon-workspace-control-0.2.1.vsix \
+    && sha256sum /opt/tenon/extensions/tenon-workspace-control-0.2.1.vsix \
+        > /opt/tenon/extensions/tenon-workspace-control-0.2.1.vsix.sha256 \
     && cd /opt/tenon/extension \
         && sha256sum package.json dist/extension.js dist/trainingConsole.js dist/trainingSubmissionAttempt.js dist/trainingSse.js \
             package.nls.json package.nls.zh-cn.json package.nls.zh-hans.json \
