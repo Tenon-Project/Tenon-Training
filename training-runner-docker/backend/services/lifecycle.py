@@ -89,7 +89,10 @@ class LifecycleDeps:
     open_realtime_stream: Optional[Callable[[str, object], object]] = None
     """host_open_realtime_stream(stream_id_local, owner_actor) — 可选"""
 
+    # host_close_realtime_stream(stream_id_local) — 可选
     close_realtime_stream: Optional[Callable[[str], None]] = None
+
+    # host_dispatch_node_action(actor, node_uuid, action, payload) — 节点签名 action 派发（可选）
     dispatch_node_action: Optional[Callable[[dict, str, str, dict], dict]] = None
 
     # —— 可选的按进程加速器采样控制（节点级，增强能力） ——
@@ -102,9 +105,16 @@ class LifecycleDeps:
     read_gpu_sampling: Optional[Callable[[dict, str], object]] = None
     """host_get_per_process_gpu_config(actor, node_uuid)"""
 
+    # 节点结果 polling 的总超时秒数。
     dispatch_timeout_seconds: int = DEFAULT_DISPATCH_TIMEOUT_SECONDS
+
+    # 节点结果 polling 的间隔秒数。
     dispatch_poll_interval_seconds: float = DEFAULT_DISPATCH_POLL_INTERVAL_SECONDS
+
+    # polling 间隔休眠函数（测试注入用）。
     sleep: Callable[[float], None] = time.sleep
+
+    # 单调时钟函数（测试注入用）。
     clock: Callable[[], float] = time.monotonic
 
     write_audit: Optional[Callable[[str, str, str], None]] = None
@@ -115,6 +125,8 @@ class LifecycleDeps:
     launch/signal/cleanup）、状态转换与日志刷盘经此回调落审计。回调必须
     吞掉自身异常（审计失败不得影响训练容器生命周期），由调用方保证。
     """
+
+    # 经 training-core 存储 prepare/launch 阶段日志（job_id, handle, stream, offset, text）。
     publish_preparation_log: Optional[Callable[[str, str, str, int, str], None]] = None
 
     def audit(self, action_id: str, detail: str) -> None:
@@ -132,6 +144,7 @@ class LifecycleDeps:
 
 def _preparation_log(deps: LifecycleDeps, job_id: str, handle: str,
                      stream: str, offset: int, stage: str) -> None:
+    """尽力发布一条 prepare/launch 阶段日志；回调缺失或失败时静默跳过。"""
     if deps.publish_preparation_log is None:
         return
     try:
@@ -163,7 +176,29 @@ def do_prepare(
     request_digest: str = "",
     attempt_generation: int = 1,
 ) -> "PrepHandleData":
-    """构建 spec + 保存到 Redis；返回 PrepHandle dataclass payload。"""
+    """构建 Docker 运行 spec 并持久化 prepare 状态，返回 prep 句柄。
+
+    先构建 spec（digest 固定镜像时先在节点上验证可拉取），再把 spec
+    与脱敏后的密钥环境变量键写入 Redis prep state；含密钥或输入引用的
+    spec 原文同时暂存到进程内 _RUNTIME_LAUNCH_SPECS，供 launch 阶段取
+    用。V3 派发场景会额外记录 dispatch_id 与请求摘要。
+
+    Args:
+        job: 训练任务对象（job_id/project_id/secret_refs 等）。
+        allocation: 资源分配结果（含节点选择）。
+        deps: 生命周期依赖集合。
+        handle_id: 指定的 prep 句柄 ID；缺省自动生成 UUID。
+        dispatch_id: 正式 V3 派发 ID（非空时走派发校验路径）。
+        request_digest: 派发请求摘要。
+        attempt_generation: 尝试代际（重试时递增）。
+
+    Returns:
+        含 handle_id 与 node_uuid 的 PrepHandleData。
+
+    Raises:
+        Exception: spec 构建、digest 验证、状态保存或事件发布失败时
+            （已写入的状态会按路径尽力回滚）。
+    """
     from .docker_spec import build_docker_run_spec
     from . import state_cache
 
@@ -239,6 +274,8 @@ def _log_prepare_stage_failure(stage: str, exc: Exception) -> None:
 
 @dataclass(frozen=True)
 class PrepHandleData:
+    """prepare 阶段产物句柄：Redis prep state 的键与目标节点。"""
+
     handle_id: str
     node_uuid: str
 
@@ -262,7 +299,29 @@ def do_launch(
     exec_handle_id: str | None = None,
     before_launch: Callable[[str], None] | None = None,
 ) -> ExecHandleData:
-    """从 Redis 读 prep state → 节点 create → 节点 start → 写 exec state。"""
+    """读取 prep state 并在节点上创建、启动容器，返回执行句柄。
+
+    流程：加载 prep state → 校验正式 V3 派发身份 → 节点 create →
+    （单任务正式派发）先持久化 launch_phase=created 的临时身份 →
+    节点 start → 写 exec state 并清理 prep state。exec state 已存在
+    时做确定性校验并直接返回既有句柄（幂等重入）。
+
+    Args:
+        prep_handle_id: prepare 阶段返回的句柄 ID。
+        deps: 生命周期依赖集合。
+        exec_handle_id: 正式 V3 派发要求的执行句柄 ID（形如
+            dispatch-<32 位十六进制>，必须与 prep 中的 dispatch_id
+            一致）。
+        before_launch: create 前的回调（用于记录派发证据）。
+
+    Returns:
+        含容器身份与公开服务端点的 ExecHandleData。
+
+    Raises:
+        DockerDispatchError: prep state 不存在、派发身份非法或创建失败。
+        DockerDispatchUncertainError: 结果不确定（可能已建出容器），
+            调用方不得自动重放。
+    """
     from . import state_cache
 
     prep = state_cache.load_prep_state(prep_handle_id)
@@ -344,8 +403,8 @@ def do_launch(
         if formal_singleton:
             _preparation_log(deps, job_id, chosen_exec_handle_id, "stderr", 18_000_000,
                              "docker_prepare_unconfirmed")
-            # Even a business rejection may follow real workspace preparation;
-            # no post-create cleanup or zero-frame proof has been returned.
+            # 业务拒绝之前可能已发生真实的工作区准备；尚未返回 create 后
+            # 清理成功或零帧证据，不能当作确定性失败。
             raise DockerDispatchUncertainError("Docker formal create and cleanup unconfirmed") from exc
         if exec_handle_id is not None:
             try:
@@ -373,8 +432,8 @@ def do_launch(
     if formal_singleton:
         _preparation_log(deps, job_id, chosen_exec_handle_id, "stdout", 16_000_000,
                          "docker_code_ready" if code_requested else "docker_container_ready")
-        # Write exact provisional identity before issuing start. A node label
-        # remains durable even when the shared cache is temporarily unavailable.
+        # 发起 start 前先写入精确的临时身份：即使共享缓存暂时不可用，
+        # 节点标签仍持久保留该身份。
         provisional = {
             "handle_id":chosen_exec_handle_id,"container_id":container_id,"node_uuid":node_uuid,
             "job_id":job_id,"project_id":project_id,"started_at_ms":0,
@@ -439,10 +498,9 @@ def do_launch(
         # 运行时长上限由 monitor 看门狗执行并跨重启保留。
         "timeout_seconds": _nonnegative_int(spec_payload.get("timeout_seconds")),
         "actor_context": actor,
-        # V3 dispatch returns to the scheduler before Core commits allocating ->
-        # dispatching.  Keep the monitor projection at preparing so its first
-        # poll publishes running only after the synchronous dispatch API has
-        # returned and the scheduler has committed/ACKed the dispatch.
+        # V3 派发在 Core 提交 allocating -> dispatching 之前就返回调度器。
+        # monitor 投影保持 preparing，其首次轮询要在同步派发 API 返回且
+        # 调度器已提交/ACK 派发之后才发布 running。
         "last_known_state": "preparing" if is_v3_dispatch else "running",
         "exit_code": None,
         "spec": _redact_spec_env(spec_payload, secret_env_keys),
@@ -459,8 +517,8 @@ def do_launch(
         state_cache.save_exec_state(exec_handle_id, exec_state)
     except Exception as state_exc:
         if formal_singleton:
-            # Start already happened or returned an uncertain response. Kernel
-            # logs and workspace may contain user data; never delete them.
+            # start 已执行或返回不确定结果；内核日志与工作区可能含用户
+            # 数据，绝不能删除。
             raise DockerDispatchUncertainError("Docker 已启动，最终执行状态持久化未确认") from state_exc
         if not is_v3_dispatch:
             raise
@@ -498,8 +556,8 @@ def do_launch(
                 f"handle={prep_handle_id}: {exc}"
             )
 
-    # The singleton reliable lane adds active execution and starts capture
-    # only after Core execution registration. Existing gang path remains.
+    # 单任务可靠日志通道在 Core 执行注册之后才加入活跃集合并启动采集；
+    # 既有 gang 路径保持不变。
     if prep.get("gang_id"):
         from .monitor import add_active_exec
         try:
@@ -507,7 +565,7 @@ def do_launch(
         except Exception as exc:
             Log.warning(f"[training-runner-docker] add gang exec failed handle={exec_handle_id}: {type(exc).__name__}")
 
-    # realtime streams (optional)
+    # 实时流（可选）
     if deps.open_realtime_stream is not None:
         try:
             deps.open_realtime_stream(f"jobs/{job_id}/stdout", actor)
@@ -556,6 +614,19 @@ def _validate_deterministic_exec_state(
     dispatch_id: str,
     request_digest: str,
 ) -> None:
+    """校验既有 exec state 能证明本次派发的确定性执行身份。
+
+    Args:
+        state: Redis 中已存在的 exec state。
+        exec_handle_id: 期望的执行句柄 ID。
+        job_id: 期望的任务 ID。
+        node_uuid: 期望的节点 UUID。
+        dispatch_id: 期望的派发 ID。
+        request_digest: 期望的请求摘要。
+
+    Raises:
+        DockerDispatchUncertainError: 任一字段缺失或与期望不符时。
+    """
     valid_states = {"preparing", "running", "paused", "completed", "failed", "killed"}
     if (
         type(state) is not dict
@@ -583,6 +654,7 @@ def _validate_deterministic_exec_state(
 
 
 def _secret_env_keys(job) -> tuple[str, ...]:
+    """收集任务引用的全部密钥环境变量名（含 tracking token 兜底）。"""
     keys = [
         str(ref)
         for ref in (job.secret_refs or ())
@@ -598,11 +670,13 @@ def _secret_env_keys(job) -> tuple[str, ...]:
 
 
 def _store_runtime_launch_spec(handle_id: str, spec_payload: dict, secret_env_keys: tuple[str, ...]) -> None:
+    """把含密钥或输入引用的原始 spec 暂存到进程内表，供 launch 阶段取用。"""
     if secret_env_keys or spec_payload.get("input_file_refs"):
         _RUNTIME_LAUNCH_SPECS[str(handle_id)] = dict(spec_payload or {})
 
 
 def _pop_runtime_launch_spec(handle_id: str, secret_env_keys: tuple[str, ...]) -> Optional[dict]:
+    """取出并移除进程内暂存的原始 spec；缺失且含密钥时拒绝启动。"""
     payload = _RUNTIME_LAUNCH_SPECS.pop(str(handle_id), None)
     if payload is None and secret_env_keys:
         raise DockerDispatchError("runtime Secret payload missing; refusing to launch with redacted env")
@@ -610,6 +684,7 @@ def _pop_runtime_launch_spec(handle_id: str, secret_env_keys: tuple[str, ...]) -
 
 
 def _redact_spec_env(spec_payload: dict, secret_env_keys: tuple[str, ...]) -> dict:
+    """生成脱敏 spec 副本：密钥环境变量值与预签名 URL 替换为占位符。"""
     redacted = dict(spec_payload or {})
     key_set = set(secret_env_keys)
     env = []
@@ -641,6 +716,22 @@ def _redact_spec_env(spec_payload: dict, secret_env_keys: tuple[str, ...]) -> di
 
 
 def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
+    """向运行中的容器发送 TERM/KILL/PAUSE/RESUME 信号。
+
+    信号映射：TERM → stop（10s 优雅停止）、KILL → kill、PAUSE → pause、
+    RESUME → unpause。对已停容器与未知 handle 幂等返回；PAUSE 会把 exec
+    state 投影为 paused，TERM/KILL 只是请求，真实终态由 monitor 探针确认。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        signal: 信号名（ALLOWED_SIGNALS 之一）。
+        deps: 生命周期依赖集合。
+
+    Raises:
+        ValueError: signal 不在白名单内时。
+        DockerDispatchError: 节点派发失败时（幂等吸收的容器不存在错误
+            除外）。
+    """
     from src.plugin_sdk.workload import ALLOWED_SIGNALS
 
     from . import state_cache
@@ -685,7 +776,19 @@ def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
 
 
 def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
-    """读 cache → 必要时 inspect → 返回 {state, exit_code, last_heartbeat}."""
+    """探测容器当前状态并把终态写回 exec state。
+
+    先读 Redis 缓存：未知 handle 视为 killed；已处于终态直接返回缓存。
+    运行中则向节点发起 inspect 解析真实状态与退出码，终态时计算完成
+    时间并更新缓存；inspect 失败时保留最后已知状态。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        deps: 生命周期依赖集合。
+
+    Returns:
+        含 state/exit_code/last_heartbeat（终态另含 finished_at）的字典。
+    """
     from .monitor import MonitorContext, _container_finished_at, _parse_inspect_state
 
     from . import state_cache
@@ -757,9 +860,24 @@ def do_collect_logs(
     *,
     stream: str = "stdout",
 ) -> dict:
-    """直接通过节点 inspect logs 拉取（节点端按 since/byte offset）。
+    """按字节偏移从节点拉取容器日志增量。
 
-    返回 {stream, offset, data}.
+    直接经节点 logs 动作读取（节点端按 since/byte offset 语义），返回
+    数据统一转为 bytes；节点不可达或 handle 未知时返回空增量。正式 V3
+    单任务派发的日志只允许来自持久化的 Core 历史，不走此路径。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        since_offset: 起始字节偏移（非负）。
+        deps: 生命周期依赖集合。
+        stream: 日志流，stdout 或 stderr。
+
+    Returns:
+        含 stream/offset/data 的字典，data 为 bytes。
+
+    Raises:
+        ValueError: since_offset 为负或 stream 非法时。
+        DockerDispatchError: 正式单任务日志来源不合法时。
     """
     from . import state_cache
 
@@ -839,6 +957,22 @@ def _release_gpu_sampling_if_available(
 
 
 def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps) -> bool:
+    """清理执行句柄对应的容器、工作目录与缓存状态。
+
+    幂等：exec state 不存在直接成功。正式 V3 单任务派发会先走可靠日志
+    采集关闭/释放确认，再按固定顺序清理——移出活跃集合 → 关实时流 →
+    强制删容器 → 释放 guarded 制品计划 → 删除节点工作目录 → 清缓存；
+    正式任务强制不保留产物，清理错误累积后随事件与审计体现，失败时
+    保留 state 供后续重放。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        retain_artifacts: 是否保留节点工作区产物（正式任务强制 False）。
+        deps: 生命周期依赖集合。
+
+    Returns:
+        全部清理步骤成功返回 True，存在失败返回 False。
+    """
     from . import state_cache
     from .docker_spec import workspace_id
     from .monitor import remove_active_exec
@@ -864,7 +998,7 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
         if deps.dispatch_node_action is None:
             raise DockerDispatchError("signed Docker capture control unavailable")
         from .reliable_log_control import command, capture_state
-        # Never remove Docker history if capture itself has not closed.
+        # 采集本身尚未关闭时绝不能移除 Docker 日志历史。
         if (exec_state.get("reliable_log_capture_released") is not True
                 and exec_state.get("reliable_log_capture_closed") is not True):
             result=command(deps.dispatch_node_action,deps.get_node_operation_result,exec_state,"follow")
@@ -877,8 +1011,8 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
                     raise DockerDispatchError("Docker capture release unconfirmed")
                 state_cache.update_exec_state(exec_handle_id,reliable_log_capture_released=True)
             else:
-                # Drain confirmed; keep encrypted journal and redaction context
-                # independently while normal resource reclamation proceeds.
+                # 排空已确认；加密日志与脱敏上下文独立保留，常规资源
+                # 回收照常进行。
                 retain_late_logs=True
                 state_cache.update_exec_state(exec_handle_id,reliable_log_capture_closed=True,
                     reliable_log_delivery_pending=True)
@@ -927,7 +1061,7 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
             and exec_state.get("artifact_plan_released") is not True and container_removed):
         try:
             from .guarded_artifact_delivery import release_metadata
-            # Only exact authenticated host release, after Docker NotFound.
+            # 仅在 Docker NotFound 之后执行精确的已认证宿主释放。
             release_metadata(deps.dispatch_node_action,exec_state)
             state_cache.update_exec_state(exec_handle_id,artifact_plan_released=True,artifact_plan_release_pending=False)
         except Exception as exc:
@@ -935,9 +1069,8 @@ def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps)
             state_cache.update_exec_state(exec_handle_id,artifact_plan_release_pending=True)
 
     if str(exec_handle_id).startswith("dispatch-") and not exec_state.get("gang_id") and not cleanup_errors and not retain_late_logs:
-        # The first stop verified ACK and wrote the release receipt. After
-        # exact container removal this second idempotent call reclaims only
-        # the binding metadata, including across a Node restart.
+        # 首次 stop 已验证 ACK 并写入释放回执。精确删除容器后的第二次
+        # 幂等调用只回收绑定元数据，节点重启后同样生效。
         try:
             from .reliable_log_control import command
             command(deps.dispatch_node_action, deps.get_node_operation_result, exec_state, "follow_stop")
@@ -1014,24 +1147,23 @@ def do_replay_cleanup(
     if not job_id or not node_uuid:
         raise DockerDispatchError("cleanup replay requires job_id and node_uuid")
 
-    # A manual replay cannot discard the newly retained log delivery identity.
-    # Existing old cleanup events (without new reliable state) retain their
-    # prior approved behavior.
+    # 手动重放不能丢弃新保留的日志投递身份。旧的 cleanup 事件（无新可靠
+    # 状态）沿用此前已批准的行为。
     retained=state_cache.load_exec_state(exec_handle_id) if exec_handle_id else None
     if retained and str(exec_handle_id).startswith("dispatch-") and not retained.get("gang_id"):
         if (retained.get("job_id")!=job_id or retained.get("project_id")!=project_id
                 or retained.get("node_uuid")!=node_uuid or retained.get("container_id")!=container_id):
             raise DockerDispatchError("formal Docker cleanup replay scope mismatch")
-        # Recover the exact existing signed capture/metadata state. Never use
-        # an administrator-provided payload to bypass formal cleanup fencing.
+        # 恢复既有的签名采集/元数据状态；绝不用管理员提供的载荷绕过
+        # 正式清理围栏。
         cleaned=do_cleanup(exec_handle_id,False,deps)
         return {"replayed":cleaned,"event":"runner.cleanup.completed" if cleaned else "runner.cleanup.failed",
                 "errors":[] if cleaned else ["formal cleanup proof pending"]}
     if retained and retained.get("reliable_log_delivery_pending") is True:
         raise DockerDispatchError("reliable Docker log delivery pending; use scoped cleanup recovery")
     if str(exec_handle_id).startswith("dispatch-") and not retained:
-        # An old event alone cannot prove that a V8 formal binding or later
-        # same-job managed workspace is safe to delete. No blind fallback.
+        # 仅凭旧事件无法证明 V8 正式绑定或同任务后续受管工作区可安全
+        # 删除，不做盲目回退。
         raise DockerDispatchError("formal Docker cleanup execution proof unavailable")
 
     if exec_handle_id:
@@ -1128,7 +1260,7 @@ def _payload_bool(payload: Mapping[str, object], key: str) -> bool:
 
 
 def _sanitize_job_id_for_path(job_id: str) -> str:
-    """Sanitize job_id for use in filesystem paths.
+    """清洗 job_id 使其可安全用于文件系统路径。
 
     必须与 docker_spec._build_mounts 的 sanitize 逻辑一致，
     否则 rm 路径与 mount 路径不匹配会导致宿主目录泄漏（C4 修复）。
@@ -1236,7 +1368,31 @@ def _dispatch_and_wait(
     *,
     uncertain_after_dispatch_attempt: bool = False,
 ) -> dict:
-    """调用 host_dispatch_docker_action → polling get_node_operation_result。"""
+    """同步派发节点 Docker 操作并轮询结果直至终态。
+
+    调用 host_dispatch_docker_action 取得 request_id 后，在超时预算内
+    轮询 get_node_operation_result；节点明确业务拒绝抛
+    _DockerDispatchRejectedError，传输级失败（断连/限流/超时）以及派发
+    后无法证明未执行的情况在 uncertain 标志下抛
+    DockerDispatchUncertainError，其余未知结果保守判不确定。
+
+    Args:
+        deps: 生命周期依赖集合。
+        actor: 操作主体上下文。
+        node_uuid: 目标节点 UUID。
+        op: (resource, operation) 二元组。
+        payload: 操作载荷。
+        uncertain_after_dispatch_attempt: 为 True 时，派发后无法证明节点
+            未执行的操作一律判不确定。
+
+    Returns:
+        节点操作结果载荷字典。
+
+    Raises:
+        DockerDispatchUncertainError: 结果不确定时。
+        _DockerDispatchRejectedError: 节点明确拒绝时。
+        DockerDispatchError: 派发失败、超时或状态异常时。
+    """
     resource, operation = op
     try:
         dispatched = deps.dispatch_docker_action(
@@ -1378,6 +1534,7 @@ def _permission_failure_reason(exc: Exception) -> str:
 
 
 def _extract_container_id(create_resp) -> str:
+    """从 create 响应中尽力提取容器 ID（兼容顶层与 data 包装）。"""
     if not isinstance(create_resp, dict):
         return ""
     for key in ("container_id", "id", "Id", "container"):
@@ -1475,7 +1632,7 @@ def _resolve_service_endpoints(
 
 
 def _verify_image_digest_on_node(spec, deps: LifecycleDeps) -> None:
-    """Dispatch docker:image:inspect to confirm the digest is pullable on the target node."""
+    """派发 docker:image:inspect，确认镜像 digest 在目标节点可拉取。"""
     actor = dict(deps.actor_context or {})
     try:
         _dispatch_and_wait(

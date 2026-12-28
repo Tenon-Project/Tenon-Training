@@ -16,6 +16,7 @@ RENEW_INTERVAL_SECONDS = 24 * 3600
 
 
 def _manifest(plugin, handle_id: str) -> dict:
+    """读取并校验脱敏上下文清单分片（handle_id/count/sha256/offset_mode）。"""
     result = plugin.host_resolve_secret(NAMESPACE, handle_id)
     _check_identity(plugin, result, handle_id)
     manifest = json.loads(result.value)
@@ -29,16 +30,35 @@ def _manifest(plugin, handle_id: str) -> dict:
 
 
 def _check_identity(plugin, result, key: str) -> None:
+    """校验 Secret 解析结果的插件、命名空间与键身份。"""
     if (type(result) is not SecretResolveResult or result.plugin_id != plugin.plugin_id
             or result.namespace != NAMESPACE or result.key != key):
         raise ValueError("日志脱敏上下文身份不符")
 
 
 def _part_keys(handle_id: str, count: int) -> tuple[str, ...]:
+    """按序号生成清单分片的 Secret 键名。"""
     return tuple(handle_id + ".part." + str(index) for index in range(count))
 
 
 def store(plugin, handle_id: str, values, *, ttl_days: int = DEFAULT_TTL_DAYS) -> tuple[str, ...]:
+    """把待脱敏值分片加密保存到宿主 Secret 存储并返回归一化值。
+
+    值去重后 base64 编码为 JSON，按 PART_SIZE 切分为多个 Secret 分片，
+    另存一份含分片数与整体 SHA-256 的清单；末批与清单一并提交。
+
+    Args:
+        plugin: 插件服务对象。
+        handle_id: 执行句柄 ID（Secret 命名空间内的键前缀）。
+        values: 待脱敏的字符串值集合。
+        ttl_days: 过期天数。
+
+    Returns:
+        去重后的归一化值元组。
+
+    Raises:
+        ValueError: TTL 非法或分片数超出容量限制时。
+    """
     if type(ttl_days) is not int or ttl_days < 1:
         raise ValueError("日志脱敏上下文 TTL 非法")
     normalized = tuple(dict.fromkeys(value for value in values if type(value) is str and value))
@@ -66,6 +86,21 @@ def renew(plugin, handle_id: str, values, *, ttl_days: int = DEFAULT_TTL_DAYS) -
 
 
 def restore(plugin, handle_id: str) -> tuple[str, ...]:
+    """按清单校验并还原全部脱敏值分片。
+
+    校验清单身份、逐批解析分片、核对整体 SHA-256 与 JSON 结构后解码
+    还原原始值。
+
+    Args:
+        plugin: 插件服务对象。
+        handle_id: 执行句柄 ID。
+
+    Returns:
+        还原后的脱敏值元组。
+
+    Raises:
+        ValueError: 清单、分片或摘要不合法时。
+    """
     manifest = _manifest(plugin, handle_id)
     keys = _part_keys(handle_id, manifest["count"])
     results = ()
@@ -94,4 +129,5 @@ def restore(plugin, handle_id: str) -> tuple[str, ...]:
 
 
 def delete(plugin, handle_id: str) -> None:
+    """删除该句柄的全部分片与清单（含容量上限内的全部候选键）。"""
     plugin.host_delete_secrets(NAMESPACE, handle_id, _part_keys(handle_id, MAX_PARTS) + (handle_id,))

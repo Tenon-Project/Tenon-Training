@@ -32,6 +32,20 @@ class LogBuffer:
         initial_offset: int = 0,
         clock: Callable[[], float] = time.monotonic,
     ):
+        """初始化日志缓冲。
+
+        Args:
+            job_id: 任务 ID。
+            stream: 日志流，stdout 或 stderr。
+            flush_fn: 刷盘回调 (stream, offset, data) -> object_key。
+            flush_bytes_threshold: 字节刷盘阈值（上限为常量阈值）。
+            flush_interval_seconds: 时间刷盘间隔秒数。
+            initial_offset: 起始偏移。
+            clock: 单调时钟函数。
+
+        Raises:
+            ValueError: 参数非法时。
+        """
         if stream not in ("stdout", "stderr"):
             raise ValueError(f"stream 必须是 stdout/stderr: {stream!r}")
         if flush_bytes_threshold <= 0:
@@ -54,17 +68,26 @@ class LogBuffer:
 
     @property
     def offset(self) -> int:
+        """当前已刷盘的累计字节偏移。"""
         return self._offset
 
     @property
     def pending_bytes(self) -> int:
+        """缓冲区中待刷盘的字节数。"""
         return len(self._buffer)
 
     @property
     def closed(self) -> bool:
+        """缓冲是否已关闭。"""
         return self._closed
 
     def append(self, data: bytes) -> None:
+        """追加日志字节到缓冲区；空数据忽略，已关闭时拒绝。
+
+        Raises:
+            TypeError: data 不是 bytes/bytearray 时。
+            RuntimeError: 缓冲已关闭时。
+        """
         if not data:
             return
         if not isinstance(data, (bytes, bytearray)):
@@ -74,6 +97,7 @@ class LogBuffer:
         self._buffer.extend(data)
 
     def should_flush(self) -> bool:
+        """判断是否达到刷盘条件（字节阈值或时间间隔）。"""
         if self._closed or not self._buffer:
             return False
         if len(self._buffer) >= self._flush_bytes_threshold:
@@ -83,6 +107,7 @@ class LogBuffer:
         return False
 
     def maybe_flush(self) -> Optional[dict]:
+        """按阈值与间隔决定是否刷盘；未触发时返回 None。"""
         if self._closed or not self._buffer:
             return None
         if (
@@ -93,11 +118,13 @@ class LogBuffer:
         return self._do_flush()
 
     def force_flush(self) -> Optional[dict]:
+        """强制刷盘全部缓冲；缓冲为空时返回 None。"""
         if not self._buffer:
             return None
         return self._do_flush(force=True)
 
     def close(self) -> Optional[dict]:
+        """关闭缓冲：循环强制刷盘直至清空，返回最后一次刷盘结果。"""
         if self._closed:
             return None
         result = None
@@ -108,6 +135,7 @@ class LogBuffer:
         return result
 
     def _do_flush(self, *, force: bool = False) -> Optional[dict]:
+        """刷盘入口：存在待确认数据时先提交，否则准备新的刷盘切片。"""
         if self._pending_flush is not None:
             data_bytes = self._pending_flush
             cutoff = len(data_bytes)
@@ -116,6 +144,7 @@ class LogBuffer:
         return self._commit_flush(data_bytes, cutoff)
 
     def _prepare_flush(self, *, force: bool) -> Optional[dict]:
+        """按阈值截取刷盘切片；非强制时裁剪到 UTF-8 字符边界。"""
         cutoff = min(len(self._buffer), self._flush_bytes_threshold)
         if cutoff < 4 and self._buffer[0] >= 0xC2:
             width = 2 if self._buffer[0] < 0xE0 else 3 if self._buffer[0] < 0xF0 else 4
@@ -134,6 +163,7 @@ class LogBuffer:
         return self._commit_flush(data_bytes, cutoff)
 
     def _commit_flush(self, data_bytes: bytes, cutoff: int) -> dict:
+        """提交刷盘：调用 flush_fn 落盘后移除已写字节并推进偏移。"""
         write_offset = self._offset
         try:
             object_key = self._flush_fn(self.stream, write_offset, data_bytes)

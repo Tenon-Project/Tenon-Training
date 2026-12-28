@@ -1,3 +1,10 @@
+"""training-cvat 导入任务服务。
+
+承载 CVAT 数据集快照导入的完整生命周期：创建（含幂等与更新绑定）、
+列表/详情查询、取消（含外部租约中止与 CVAT 请求取消）、忽略、
+重试（含进度恢复语义）以及审计快照记录。
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -24,6 +31,18 @@ _SECRET_RE = re.compile(r"(?i)(authorization\s*:\s*[^\s]+(?:\s+[^\s]+)?|token\s*
 
 
 def _uuid(value: object, field: str) -> str:
+    """将字段值归一化为标准 UUID 字符串。
+
+    Args:
+        value: 待归一化的值。
+        field: 字段名，用于错误提示。
+
+    Returns:
+        标准格式的 UUID 字符串。
+
+    Raises:
+        CvatValidationError: 值不是有效 UUID 时。
+    """
     try:
         return str(uuid.UUID(str(value)))
     except (TypeError, ValueError, AttributeError) as exc:
@@ -31,6 +50,7 @@ def _uuid(value: object, field: str) -> str:
 
 
 def _text(value: object, field: str, *, max_length: int) -> str:
+    """校验字段为非空字符串并限长。"""
     if not isinstance(value, str) or not value.strip():
         raise CvatValidationError(f"{field} 不能为空")
     normalized = value.strip()
@@ -40,12 +60,24 @@ def _text(value: object, field: str, *, max_length: int) -> str:
 
 
 def _positive_int(value: object, field: str) -> int:
+    """校验字段值为正整数（拒绝 bool）。"""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise CvatValidationError(f"{field} 必须是正整数")
     return value
 
 
 def _template(template_id: object):
+    """按 ID 解析导入模板。
+
+    Args:
+        template_id: 模板 ID 字符串。
+
+    Returns:
+        匹配的模板规格。
+
+    Raises:
+        CvatValidationError: 模板不存在时。
+    """
     normalized = _text(template_id, "template_id", max_length=100)
     template = next((item for item in TEMPLATES if item.id == normalized), None)
     if template is None:
@@ -61,6 +93,7 @@ def _idempotency_key(
     include_images: bool,
     version: str,
 ) -> str:
+    """由连接、来源、模板与版本派生导入创建幂等键。"""
     material = ":".join((
         connection_id,
         source_kind,
@@ -73,14 +106,17 @@ def _idempotency_key(
 
 
 def _retry_idempotency_key(run: CvatImportRunRecord) -> str:
+    """由原任务 ID 与其幂等键派生重试幂等键。"""
     return hashlib.sha256(f"retry:{run.id}:{run.idempotency_key}".encode("utf-8")).hexdigest()
 
 
 def _worker_payload(import_run_id: object) -> dict[str, str]:
+    """构造 worker 任务负载（仅含规范化的 import_run_id）。"""
     return {"import_run_id": _uuid(import_run_id, "import_run_id")}
 
 
 def _enqueue_export(plugin_service, import_run_id: str) -> None:
+    """入队 CVAT 导出 worker 任务（幂等键防重）。"""
     plugin_service.host_enqueue_task(
         "default",
         "training_cvat.export",
@@ -90,6 +126,15 @@ def _enqueue_export(plugin_service, import_run_id: str) -> None:
 
 
 def _after_create(plugin_service, import_run_id: str) -> None:
+    """创建后的续作调度：按状态分派 poll/import worker 或导出，并发布 queued 事件。
+
+    waiting_cvat 状态走轮询；validating 且已有数据集版本走导入校验；
+    其余状态启动导出。
+
+    Args:
+        plugin_service: 插件服务对象。
+        import_run_id: 新建导入任务 ID。
+    """
     row = _row(import_run_id)
     if row.status == "waiting_cvat" or (row.status == "validating" and row.dataset_version_id):
         task = "training_cvat.import" if row.status == "validating" else "training_cvat.poll"
@@ -102,6 +147,7 @@ def _after_create(plugin_service, import_run_id: str) -> None:
 
 
 def _to_dto(row: CvatImportRunRecord) -> CvatImportRunDTO:
+    """将导入任务领域记录转换为对外 DTO。"""
     if row.created_at is None or row.updated_at is None:
         raise RuntimeError("CVAT 导入记录缺少创建或更新时间")
     return CvatImportRunDTO(
@@ -147,6 +193,19 @@ def _row(
     project_id: str = "",
     repository: CvatDataRepository | None = None,
 ) -> CvatImportRunRecord:
+    """按 ID 读取导入任务记录，可选限定项目归属。
+
+    Args:
+        import_run_id: 导入任务 ID。
+        project_id: 可选，限定项目 ID 时跨项目访问视为不存在。
+        repository: 可选仓储实例（用于事务内复用）。
+
+    Returns:
+        导入任务领域记录。
+
+    Raises:
+        CvatNotFound: 记录不存在或项目不匹配时。
+    """
     row = (repository or CvatDataRepository()).get_import_run(_uuid(import_run_id, "import_run_id"))
     if row is None or (project_id and row.project_id != _uuid(project_id, "project_id")):
         raise CvatNotFound("CVAT 导入记录不存在")
@@ -170,6 +229,7 @@ def _new_run_values(
     source_version_id: str | None = None,
     bootstrap_main: bool = False,
 ) -> dict[str, object]:
+    """构造新导入任务的初始字段字典（queued 状态、进度清零）。"""
     return {
         "project_id": project_id,
         "connection_id": connection_id,
@@ -204,6 +264,29 @@ def _new_run_values(
 
 def create_import_run(actor, command: CreateCvatImportCommand, *, plugin_service, replaces: str | None = None, target_dataset_id: str | None = None,
                       target_branch_id: str | None = None, source_version_id: str | None = None, bootstrap_main: bool = False) -> CvatImportRunDTO:
+    """创建 CVAT 导入任务（幂等、支持更新与替换语义）。
+
+    校验项目成员、连接可用性与命令参数；replaces 指向已失败/取消的
+    旧任务时继承其目标绑定；带 target_dataset_id 时先核验可信导入
+    来源。事务内复验连接版本与幂等冲突，冲突时按状态归一返回。
+
+    Args:
+        actor: 操作主体上下文。
+        command: 创建命令（CreateCvatImportCommand）。
+        plugin_service: 插件服务对象。
+        replaces: 可选，被本任务替换的旧导入任务 ID。
+        target_dataset_id: 可选，更新导入的目标数据集 ID。
+        target_branch_id: 可选，目标分支 ID。
+        source_version_id: 可选，来源数据集版本 ID。
+        bootstrap_main: 是否为主分支引导更新。
+
+    Returns:
+        新建或幂等命中的导入任务 DTO。
+
+    Raises:
+        CvatValidationError: 参数校验失败时。
+        CvatConflict: 连接变化、来源变更、并发冲突或非法修改时。
+    """
     if not isinstance(command, CreateCvatImportCommand):
         raise CvatValidationError("command 必须是 CreateCvatImportCommand")
     project_id = assert_project_member(actor, command.project_id, plugin_service)
@@ -236,7 +319,7 @@ def create_import_run(actor, command: CreateCvatImportCommand, *, plugin_service
             connection.id, source_kind, source_id, template.id, dataset_name, version
         ):
             return retry_import_run(actor, project_id=project_id, import_run_id=old.id, plugin_service=plugin_service)
-        # Preserve canonical source identity unless the only changed field is the target name.
+        # 保持规范来源身份不变，除非唯一变化的字段是目标数据集名称。
         if key == _idempotency_key(old.connection_id, old.source_kind, old.source_id, old.template_id, old.include_images, old.requested_version):
             key = hashlib.sha256(f"modify:{old.id}:{key}:{dataset_name}".encode("utf-8")).hexdigest()
     if target_dataset_id:
@@ -291,10 +374,31 @@ def create_import_run(actor, command: CreateCvatImportCommand, *, plugin_service
 
 
 def _source_uri(row: CvatImportRunRecord) -> str:
+    """构造导入来源的规范 URI（cvat://connection/...）。"""
     return f"cvat://connection/{row.connection_id}/{row.source_kind}/{row.source_id}"
 
 
 def _verified_import_source(actor, project_id, dataset_id, version_id, plugin_service, *, branch_id=None, bootstrap_main=False):
+    """核验数据集版本的可信 CVAT 导入来源。
+
+    查找该版本最早的 completed 导入记录，经 training-core 校验
+    来源与目标分支未变，且内容哈希一致。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        dataset_id: 数据集 ID。
+        version_id: 数据集版本 ID。
+        plugin_service: 插件服务对象。
+        branch_id: 可选，限定目标分支。
+        bootstrap_main: 是否为主分支引导更新。
+
+    Returns:
+        (导入记录, 来源校验结果) 二元组；不可信或无来源时返回 None。
+
+    Raises:
+        CvatConflict: 来源核验调用失败时。
+    """
     project = assert_project_member(actor, project_id, plugin_service)
     dataset = _uuid(dataset_id, "dataset_id")
     version = _uuid(version_id, "version_id")
@@ -321,6 +425,23 @@ def _verified_import_source(actor, project_id, dataset_id, version_id, plugin_se
 
 def get_dataset_import_source(actor, *, project_id, dataset_id, version_id, plugin_service,
                               can_read_connection=False, can_update=False):
+    """查询数据集版本的 CVAT 导入来源详情（含权限过滤的链接与参数）。
+
+    仅当存在可信导入来源时返回；source_url 与连接信息按读权限
+    过滤，can_update 综合连接可用性、来源可达性与归档状态判定。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        dataset_id: 数据集 ID。
+        version_id: 数据集版本 ID。
+        plugin_service: 插件服务对象。
+        can_read_connection: 当前用户是否可读连接信息。
+        can_update: 当前用户是否可发起更新导入。
+
+    Returns:
+        来源详情字典；无来源时返回 None。
+    """
     verified = _verified_import_source(actor, project_id, dataset_id, version_id, plugin_service)
     if verified is None:
         return None
@@ -358,6 +479,26 @@ def get_dataset_import_source(actor, *, project_id, dataset_id, version_id, plug
 
 
 def update_dataset_import(actor, command: CreateCvatImportCommand, *, dataset_id, version_id, branch_id, plugin_service):
+    """为既有数据集版本发起 CVAT 更新导入。
+
+    主分支引导（branch_id 为空串）时派生规范主分支 UUID；核验版本
+    来源可信、不允许切换数据集/来源、版本号必须变化后，委托
+    create_import_run 携带目标绑定创建。
+
+    Args:
+        actor: 操作主体上下文。
+        command: 创建命令（CreateCvatImportCommand）。
+        dataset_id: 目标数据集 ID。
+        version_id: 来源数据集版本 ID。
+        branch_id: 目标分支 ID；空串表示主分支引导。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        新建导入任务 DTO。
+
+    Raises:
+        CvatConflict: 来源不可信、切换数据集或版本号未变化时。
+    """
     bootstrap_main = branch_id == ""
     dataset_id = _uuid(dataset_id, "dataset_id")
     if bootstrap_main:
@@ -380,7 +521,20 @@ def update_dataset_import(actor, command: CreateCvatImportCommand, *, dataset_id
 
 
 def modify_import_run(actor, command: CreateCvatImportCommand, *, import_run_id: str, plugin_service) -> CvatImportRunDTO:
-    """Submit via the original import workflow and associate the replaced terminal record."""
+    """经原导入工作流提交修改，并关联被替换的终态记录。
+
+    创建成功后将旧任务的 superseded_by_id 指向新任务；并发冲突时
+    有限重试（最多 3 次）。
+
+    Args:
+        actor: 操作主体上下文。
+        command: 修改后的创建命令。
+        import_run_id: 被替换的旧导入任务 ID。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        新建导入任务 DTO。
+    """
     result = create_import_run(actor, command, plugin_service=plugin_service, replaces=import_run_id)
     repository = CvatDataRepository()
     for _ in range(3):
@@ -396,16 +550,45 @@ def modify_import_run(actor, command: CreateCvatImportCommand, *, import_run_id:
 
 
 def list_import_runs(actor, *, project_id: object, plugin_service) -> tuple[CvatImportRunDTO, ...]:
+    """列出项目的全部导入任务（按创建时间倒序）。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        导入任务 DTO 元组。
+    """
     normalized_project_id = assert_project_member(actor, project_id, plugin_service)
     return tuple(_to_dto(row) for row in CvatDataRepository().list_import_runs(normalized_project_id))
 
 
 def get_import_run(actor, *, project_id: object, import_run_id: object, plugin_service) -> CvatImportRunDTO:
+    """读取单个导入任务 DTO（需项目成员权限）。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        import_run_id: 导入任务 ID。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        导入任务 DTO。
+    """
     normalized_project_id = assert_project_member(actor, project_id, plugin_service)
     return _to_dto(_row(import_run_id, project_id=normalized_project_id))
 
 
 def _sanitize_summary(value: object) -> str:
+    """脱敏错误摘要：去除 URL 查询串与疑似凭据，压缩空白并限长。
+
+    Args:
+        value: 原始摘要文本。
+
+    Returns:
+        不超过 500 字符的脱敏摘要。
+    """
     text = str(value or "").replace("\r", " ").replace("\n", " ")
 
     def strip_query(match):
@@ -418,6 +601,17 @@ def _sanitize_summary(value: object) -> str:
 
 
 def _best_effort_abort_lease(plugin_service, actor, lease_id: str, created_blob_hashes) -> bool:
+    """尽力中止外部导入租约并上报已创建 blob 哈希；失败不抛出。
+
+    Args:
+        plugin_service: 插件服务对象。
+        actor: 操作主体上下文。
+        lease_id: 外部租约 ID。
+        created_blob_hashes: 已创建的 blob 哈希列表。
+
+    Returns:
+        中止调用成功返回 True，异常时返回 False。
+    """
     try:
         plugin_service.call_plugin_api(
             "training-core",
@@ -431,10 +625,24 @@ def _best_effort_abort_lease(plugin_service, actor, lease_id: str, created_blob_
 
 
 def _now_for(row: CvatImportRunRecord) -> datetime:
+    """返回当前 UTC 时间（预留按记录上下文调整的时间源）。"""
     return datetime.now(timezone.utc)
 
 
 def fail_import_run(import_run_id: object, *, code: object, summary: object = "") -> CvatImportRunDTO:
+    """将导入任务标记为 failed（事务内、幂等、错误码归一化）。
+
+    错误码不符合 [a-z0-9_.-]{1,100} 时归一为 import_failed；
+    已处于终态的任务直接返回现状。
+
+    Args:
+        import_run_id: 导入任务 ID。
+        code: 错误码。
+        summary: 错误摘要，经 _sanitize_summary 脱敏。
+
+    Returns:
+        更新后的导入任务 DTO。
+    """
     normalized_code = str(code or "").strip().lower()
     if not _ERROR_CODE_RE.fullmatch(normalized_code):
         normalized_code = "import_failed"
@@ -454,6 +662,25 @@ def fail_import_run(import_run_id: object, *, code: object, summary: object = ""
 
 
 def cancel_import_run(actor, *, project_id: object, import_run_id: object, plugin_service, client_factory=None) -> CvatImportRunDTO:
+    """取消进行中的导入任务（乐观版本重试、尽力中止外部资源）。
+
+    事务内标记 cancel_requested 并置为 cancelled；成功后尽力中止
+    外部租约与 CVAT 导出请求（失败仅忽略）。failed 任务被取消时
+    置 card_cancelled 供卡片关闭语义使用。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        import_run_id: 导入任务 ID。
+        plugin_service: 插件服务对象。
+        client_factory: 可选 CVAT 客户端工厂，用于测试注入。
+
+    Returns:
+        取消后的导入任务 DTO。
+
+    Raises:
+        CvatConflict: 状态持续变化导致取消无法提交时。
+    """
     normalized_project_id = assert_project_member(actor, project_id, plugin_service)
     data = get_context().data
     cancelled = None
@@ -497,7 +724,23 @@ def cancel_import_run(actor, *, project_id: object, import_run_id: object, plugi
 
 
 def dismiss_import_run(actor, *, project_id: object, import_run_id: object, plugin_service) -> CvatImportRunDTO:
-    """Hide a terminal import card without deleting its persisted record."""
+    """隐藏已取消的导入卡片，不删除持久化记录。
+
+    仅 cancelled 状态或「failed 且卡片已取消」的记录可被忽略；
+    已忽略时幂等返回。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        import_run_id: 导入任务 ID。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        忽略后的导入任务 DTO。
+
+    Raises:
+        CvatConflict: 任务未取消或并发冲突重试耗尽时。
+    """
     normalized_project_id = assert_project_member(actor, project_id, plugin_service)
     repository = CvatDataRepository()
     for _attempt in range(3):
@@ -514,6 +757,24 @@ def dismiss_import_run(actor, *, project_id: object, import_run_id: object, plug
 
 
 def retry_import_run(actor, *, project_id: object, import_run_id: object, plugin_service) -> CvatImportRunDTO:
+    """重试失败或取消的导入任务（幂等键防重、支持进度恢复）。
+
+    原任务进度 >= 45 且已有 CVAT 请求且未被取消时，恢复语义生效：
+    继承 cvat_request_id、外部租约与校验中间态，从 waiting_cvat
+    或 validating 续作；恢复宿主导入仅限原发起用户。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        import_run_id: 原导入任务 ID。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        新建的重试导入任务 DTO；幂等命中已有重试时直接返回。
+
+    Raises:
+        CvatConflict: 状态不允许重试、来源变更、分支被占用或并发冲突时。
+    """
     normalized_project_id = assert_project_member(actor, project_id, plugin_service)
     repository = CvatDataRepository()
     old = _row(import_run_id, project_id=normalized_project_id, repository=repository)
@@ -523,9 +784,9 @@ def retry_import_run(actor, *, project_id: object, import_run_id: object, plugin
         and int(actor.user_id) == old.created_by_user_id
         and (old.external_lease_id or old.dataset_version_id))
     if old.target_dataset_id:
-        # A committed previous attempt advances the branch head itself. Do not
-        # reject its recovery using the old head; inspect the same scoped lease
-        # first. A new _CORE_START still revalidates the old head atomically.
+        # 已提交的上一轮尝试会自行推进分支头；恢复时不要用旧分支头
+        # 拒绝，而应先核验同一限定的租约。新的 _CORE_START 仍会
+        # 原子地复验旧分支头。
         if not recovering_commit:
             verified = _verified_import_source(actor, old.project_id, old.target_dataset_id, old.source_version_id,
                 plugin_service, branch_id=old.target_branch_id, bootstrap_main=old.bootstrap_main)
@@ -570,6 +831,17 @@ def retry_import_run(actor, *, project_id: object, import_run_id: object, plugin
 
 
 def record_audit_snapshot(*, import_run_id: object, resource_revision: str, content_hash: str, validation_summary: dict[str, object]) -> None:
+    """记录导入审计快照（按导入任务与资源修订号幂等）。
+
+    已存在相同 (import_run_id, resource_revision) 快照时直接返回；
+    并发 worker 重放同一不可变快照时，已存在记录即视为成功恢复。
+
+    Args:
+        import_run_id: 导入任务 ID。
+        resource_revision: CVAT 资源修订号。
+        content_hash: 导出数据内容哈希。
+        validation_summary: 校验摘要字典。
+    """
     normalized_run_id = _uuid(import_run_id, "import_run_id")
     normalized_revision = _text(resource_revision, "resource_revision", max_length=200)
     repository = CvatDataRepository()

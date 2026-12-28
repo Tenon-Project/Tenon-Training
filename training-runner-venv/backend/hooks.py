@@ -1,4 +1,4 @@
-"""Hook declarations for the venv training runner."""
+"""venv 训练 Runner 的 Hook 声明。"""
 
 
 from __future__ import annotations
@@ -14,21 +14,41 @@ from src.plugin_sdk.runtime import (
 
 
 def _plugin():
+    """获取本插件服务对象。"""
     return get_plugin("training-runner-venv")
 
 
 @event("training.scheduler.job.dispatched")
 def on_scheduler_job_dispatched(event_payload):
+    """调度器派发事件入口：转发到插件实例。"""
     return _plugin().on_scheduler_job_dispatched(event_payload)
 
 
 @event("training.scheduler.job.cancel_requested")
 def on_scheduler_job_cancel_requested(event_payload):
+    """调度器取消请求事件入口：转发到插件实例。"""
     return _plugin().on_scheduler_job_cancel_requested(event_payload)
 
 
 @plugin_api(name="training.runner.tensorboard.collect", description="读取当前执行的 TensorBoard 事件文件")
 def collect_tensorboard(payload: object) -> dict:
+    """校验并收集当前执行的 TensorBoard 事件文件。
+
+    仅接受 training-core 调用；载荷限定 job_id/node_uuid/handle/files，
+    事件文件路径必须位于 workspace/tb-logs 且不含通配符或路径穿越，
+    执行状态与节点归属核验后经节点 action 收集。
+
+    Args:
+        payload: 收集请求载荷。
+
+    Returns:
+        含节点 receipts 的字典。
+
+    Raises:
+        PermissionError: 调用来源无效或执行与节点不匹配时。
+        ValueError: 载荷或事件文件路径非法时。
+        RuntimeError: 节点未完成收集时。
+    """
     from .services import state_cache
     from .services.lifecycle import NODE_VENV_COLLECT
     from uuid import uuid4
@@ -62,6 +82,7 @@ def collect_tensorboard(payload: object) -> dict:
     description="幂等接收 Scheduler V3 Venv 执行信封并返回冻结回执",
 )
 def dispatch_runner_v3(payload: object) -> dict[str, str]:
+    """幂等接收 Scheduler V3 Venv 执行信封并返回冻结回执。"""
     from .services.dispatch_v3 import dispatch_runner_envelope_v3
 
     return dispatch_runner_envelope_v3(
@@ -99,6 +120,7 @@ def on_node_output(payload: object):
 @node_action(name="output_frame", needs_signature=True, direction="node_to_panel",
              protocol_version=8, channel="command")
 def on_node_output_frame(payload: object):
+    """处理节点日志帧回传：转发到 node_actions 的帧处理。"""
     from .node_actions import handle_output_frame
     return handle_output_frame(_plugin(), payload)
 
@@ -202,6 +224,7 @@ def replay_runner_cleanup(payload: object) -> dict[str, object]:
     description="准备 venv 环境（创建虚拟环境、安装依赖）",
 )
 def audit_runner_venv_prepare():
+    """审计动作占位：准备 venv 环境。"""
     return None
 
 
@@ -211,6 +234,7 @@ def audit_runner_venv_prepare():
     description="启动训练进程",
 )
 def audit_runner_venv_launch():
+    """审计动作占位：启动训练进程。"""
     return None
 
 
@@ -220,6 +244,7 @@ def audit_runner_venv_launch():
     description="向训练进程发送信号 (TERM/KILL/PAUSE/RESUME)",
 )
 def audit_runner_venv_signal():
+    """审计动作占位：发送进程信号。"""
     return None
 
 
@@ -229,6 +254,7 @@ def audit_runner_venv_signal():
     description="清理 venv 环境和临时文件",
 )
 def audit_runner_venv_cleanup():
+    """审计动作占位：清理环境与临时文件。"""
     return None
 
 
@@ -238,6 +264,7 @@ def audit_runner_venv_cleanup():
     description="进程状态转换 (preparing/running/completed/failed/killed)",
 )
 def audit_runner_venv_state_change():
+    """审计动作占位：进程状态转换。"""
     return None
 
 
@@ -247,6 +274,7 @@ def audit_runner_venv_state_change():
     description="训练日志缓冲刷盘到 S3存储",
 )
 def audit_runner_venv_log_flushed():
+    """审计动作占位：日志刷盘。"""
     return None
 
 
@@ -257,6 +285,7 @@ def audit_runner_venv_log_flushed():
     payload={},
 )
 def runner_venv_monitor_tick():
+    """调度任务占位：每秒 monitor tick。"""
     return None
 
 
@@ -268,4 +297,5 @@ def runner_venv_monitor_tick():
     single_instance=True,
 )
 def runner_venv_artifact_recovery():
+    """调度任务占位：每 30 秒制品清理恢复（单实例）。"""
     return None

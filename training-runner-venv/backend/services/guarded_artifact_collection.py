@@ -1,4 +1,4 @@
-"""Venv runner adapter for attempt-bound immutable artifact chunks."""
+"""尝试绑定的不可变受控产物分块收集适配器（venv runner）。"""
 from __future__ import annotations
 
 import base64
@@ -30,74 +30,108 @@ _EXPANSION_DETAILS = frozenset({"输出目录扫描超过4096项","匹配文件�
 
 
 class GuardedArtifactCollectionError(RuntimeError):
-    """Fixed diagnostic class; source bytes and exception details are never retained."""
+    """固定诊断异常族基类；源字节与异常细节绝不保留。"""
 
 
 class GuardedManifestUnavailable(GuardedArtifactCollectionError):
+    """节点产物清单不可用。"""
+
     pass
 
 
 class GuardedNodeChunkUnavailable(GuardedArtifactCollectionError):
+    """节点产物分块不可用。"""
+
     pass
 
 
 class GuardedChunkAuthenticationFailed(GuardedArtifactCollectionError):
+    """受控产物块认证失败。"""
+
     pass
 
 
 class GuardedNodeReceiptInvalid(GuardedArtifactCollectionError):
+    """节点回执无效。"""
+
     pass
 
 
 class GuardedChunkIntegrityFailed(GuardedArtifactCollectionError):
+    """分块完整性校验失败。"""
+
     pass
 
 
 class GuardedCoreChunkRejected(GuardedArtifactCollectionError):
+    """Core 拒绝分块。"""
+
     pass
 
 
 class GuardedCoreReceiptInvalid(GuardedArtifactCollectionError):
+    """Core 回执无效。"""
+
     pass
 
 
 class GuardedArtifactFinishRejected(GuardedArtifactCollectionError):
+    """受控产物最终回执无效。"""
+
     pass
 
 
 class GuardedNodeWorkloadNotStopped(GuardedArtifactCollectionError):
+    """节点工作负载未停止。"""
+
     pass
 
 
 class GuardedNodeWorkloadClosed(GuardedArtifactCollectionError):
+    """节点工作负载已关闭。"""
+
     pass
 
 
 class GuardedNodeOutputRootMismatch(GuardedArtifactCollectionError):
+    """节点输出根不匹配。"""
+
     pass
 
 
 class GuardedNodePlanChanged(GuardedArtifactCollectionError):
+    """节点产物计划已变更。"""
+
     pass
 
 
 class GuardedNodeRangeRejected(GuardedArtifactCollectionError):
+    """节点拒绝读取范围。"""
+
     pass
 
 
 class GuardedNodeSourceChanged(GuardedArtifactCollectionError):
+    """节点产物源已变更。"""
+
     pass
 
 
 class GuardedNodeSourceUnavailable(GuardedArtifactCollectionError):
+    """节点产物源不可用。"""
+
     pass
 
 
 class GuardedNodeOwnerBusy(GuardedArtifactCollectionError):
+    """节点产物 owner 忙。"""
+
     pass
 
 
 class GuardedNodeOwnerRetired(GuardedArtifactCollectionError):
+    """节点产物 owner 已退役。"""
+
     pass
 
 
@@ -115,8 +149,30 @@ _NODE_FAILURE_TYPES = {
 
 
 def _node_result(deps, execution, action, payload):
-    # Host error strings are untrusted. Recognize only the exact fixed
-    # authentication error emitted by HostOpsPortAdapter; do not propagate them.
+    """派发节点受控产物 action 并逐层核验回执，解包内层结果。
+
+    宿主错误字符串不可信：只识别 HostOpsPortAdapter 发出的固定认证
+    错误与已声明的节点失败类型，其余一律映射为固定诊断异常，绝不
+    透传原始文本。
+
+    Args:
+        deps: 生命周期依赖集合。
+        execution: 执行状态字典。
+        action: 节点 action 名。
+        payload: action 载荷。
+
+    Returns:
+        节点回执的内层 result 字典。
+
+    Raises:
+        GuardedNodeReceiptInvalid: 回执结构或身份不合法时。
+        GuardedChunkAuthenticationFailed: 分块认证失败时。
+        GuardedManifestUnavailable / GuardedNodeChunkUnavailable:
+            清单或分块不可用时。
+        _NODE_FAILURE_TYPES 中的对应异常: 节点声明的失败类型时。
+    """
+    # 宿主错误字符串不可信。只识别 HostOpsPortAdapter 发出的精确固定
+    # 认证错误；绝不透传它们。
     missing = GuardedManifestUnavailable if action == _MANIFEST else GuardedNodeChunkUnavailable
     reply = deps.dispatch_node_action(execution["actor_context"], execution["node_uuid"], action, payload)
     if not isinstance(reply, Mapping) or reply.get("request_id") != payload["request_id"]:
@@ -141,15 +197,26 @@ def _node_result(deps, execution, action, payload):
 
 
 def _matches(result, identity):
+    """校验回执为 guarded_chunk_v1 协议且与身份字段完全一致。"""
     return isinstance(result, Mapping) and result.get("protocol") == "guarded_chunk_v1" and all(result.get(k) == v for k, v in identity.items())
 
 
 def _hex(value):
+    """校验值为 64 位小写十六进制字符串。"""
     return type(value) is str and bool(re.fullmatch(r"[a-f0-9]{64}", value))
 
 
 def _try_push_one(plugin, deps, execution, identity, binding, index, offset, length):
-    """Raw scope never raises or returns raw content, even on malformed receipt."""
+    """推送单个分块：全程不抛出、不返回原始内容（含畸形回执场景）。
+
+    依次完成节点取块、回执校验、完整性校验与 Core 提交；任何失败都
+    归一为固定阶段常量字符串，源字节在 finally 中立即丢弃。
+
+    Returns:
+        固定阶段常量：accepted/cancelled/interrupt/exit/
+        authentication_failed/receipt_invalid/integrity_failed/
+        core_rejected/core_receipt_invalid 或节点失败类型码。
+    """
     chunk = raw = receipt = None
     stage = "node_unavailable"
     try:
@@ -190,8 +257,8 @@ def _try_push_one(plugin, deps, execution, identity, binding, index, offset, len
                 return code
         return stage
     except BaseException:
-        # The stage is a fixed constant, never the original exception, its
-        # traceback, an arbitrary error message, a path or any source bytes.
+        # 阶段是固定常量，绝不是原始异常、其 traceback、任意错误消息、
+        # 路径或任何源字节。
         return stage
     finally:
         if type(chunk) is dict:
@@ -200,6 +267,7 @@ def _try_push_one(plugin, deps, execution, identity, binding, index, offset, len
 
 
 def _push_one(plugin, deps, execution, identity, binding, index, offset, length):
+    """推送单个分块并把固定阶段结果映射为诊断异常；取消类原样上抛。"""
     outcome = _try_push_one(plugin,deps,execution,identity,binding,index,offset,length)
     if outcome=="accepted":return
     if outcome=="cancelled":raise CancelledError()
@@ -214,11 +282,16 @@ def _push_one(plugin, deps, execution, identity, binding, index, offset, length)
         "core_receipt_invalid": GuardedCoreReceiptInvalid,
         **_NODE_FAILURE_TYPES,
     }.get(outcome,GuardedArtifactCollectionError)
-    # The raw frame and original exception are gone before constructing this error.
+    # 构造该异常之前，原始帧与原始异常已被丢弃。
     raise failure("受控产物块未确认")
 
 
 def _try_finish_metadata(plugin,binding,transfer,receipts,files):
+    """提交受控产物最终回执并核验；任何失败归一为 None。
+
+    失败路径只引用声明的输出路径，绝不使用任意 API 结果值或异常
+    消息文本。
+    """
     result=None
     try:
         result = plugin.call_plugin_api("training-core", "training.artifacts.finish", **binding, transfer_id=transfer, receipts=receipts)
@@ -233,8 +306,8 @@ def _try_finish_metadata(plugin,binding,transfer,receipts,files):
                 or any(type(path) is not str or path not in declared for path in paths)
                 or any(count>declared[path] for path,count in Counter(paths).items())):
             return None
-        # User-facing failure detail comes from declared output paths, never
-        # arbitrary API result values or exception-message text.
+        # 面向用户的失败详情只来自声明的输出路径，绝不使用任意
+        # API 结果值或异常消息文本。
         return {"finished":True,"failed_required":list(paths),"failed_paths":list(paths)}
     except BaseException:
         return None
@@ -243,12 +316,25 @@ def _try_finish_metadata(plugin,binding,transfer,receipts,files):
 
 
 def finish_guarded_metadata(plugin,binding,transfer,receipts,files):
+    """提交受控产物最终回执；回执无效时抛 GuardedArtifactFinishRejected。"""
     result=_try_finish_metadata(plugin,binding,transfer,receipts,files)
     if result is None:raise GuardedArtifactFinishRejected("受控产物最终回执无效")
     return result
 
 
 def probe_expansion(plugin, deps, actor, node_uuid, request_id):
+    """探测节点是否支持目录压缩/多文件匹配的受控产物展开协议。
+
+    Args:
+        plugin: 插件服务对象。
+        deps: 生命周期依赖集合。
+        actor: 操作主体上下文。
+        node_uuid: 节点 UUID。
+        request_id: 请求 ID。
+
+    Raises:
+        ValueError: 节点不支持或回执非法时（升级为固定文案）。
+    """
     execution = {"actor_context":actor,"node_uuid":node_uuid}
     try:
         reply = _node_result(deps,execution,_MANIFEST,{"request_id":request_id,"expansion_probe":EXPANSION})
@@ -261,6 +347,16 @@ def probe_expansion(plugin, deps, actor, node_uuid, request_id):
 
 
 def _accept_expansion(plugin, binding, transfer, rows, sent, declared):
+    """校验节点展开清单并提交 Core 冻结，返回安全清单与分块偏移索引。
+
+    逐行校验索引、规则归属、路径长度与状态；ready 行要求大小与哈希
+    在声明上限内，目录模式另要求成员数；失败行只允许固定 detail
+    文案。最终经 training.artifacts.accept_manifest 冻结并核验
+    offsets 边界。
+
+    Raises:
+        RuntimeError: 清单结构、冻结回执或偏移非法时。
+    """
     if type(rows) is not list or not len(sent) <= len(rows) <= 128:
         raise RuntimeError("受控产物展开清单数量无效")
     safe = []
@@ -309,7 +405,26 @@ def _accept_expansion(plugin, binding, transfer, rows, sent, declared):
 
 
 def collect_guarded_batch(plugin, deps, execution, binding, plan) -> dict:
-    """Resume from Core durable contiguous offsets, then return manifest receipts."""
+    """从 Core 持久连续偏移续传受控产物分块，返回清单回执。
+
+    校验计划协议、传输身份与派发世代后拉取节点清单；展开协议场景先
+    经 Core 冻结展开清单。逐文件按 next_offset 续传到 size，受批次数
+    与总时长上限约束，超限返回 pending；最后提交最终回执。
+
+    Args:
+        plugin: 插件服务对象。
+        deps: 生命周期依赖集合。
+        execution: 执行状态字典。
+        binding: job/句柄/节点绑定字典。
+        plan: Core 产物计划。
+
+    Returns:
+        含 pending/progressed（完成时另含 finish）的字典。
+
+    Raises:
+        RuntimeError: 计划、身份、清单或回执非法时。
+        GuardedArtifactCollectionError 子类: 节点动作失败时。
+    """
     if plan.get("protocol") != "guarded_chunk_v1" or plan.get("max_chunk_bytes") != _MAX_CHUNK:
         raise RuntimeError("禁止永久训练产物使用直接上传地址")
     transfer, artifact_attempt = plan.get("transfer_id"), plan.get("attempt_id")

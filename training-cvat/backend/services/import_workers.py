@@ -1,3 +1,11 @@
+"""training-cvat 导入流水线 worker。
+
+实现导出（export）、轮询（poll）与导入（import）三个 worker handler：
+经宿主认证通道驱动 CVAT 导出、轮询导出进度、下载归档并委托
+training-core 完成数据集导入与消费画像注册，全程带超时、取消、
+恢复与幂等语义。
+"""
+
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -32,14 +40,29 @@ _MAX_POLL_COUNT = 360
 
 
 def _plugin_service(plugin_service=None):
+    """返回传入的插件服务，缺省按 ID 获取 training-cvat。"""
     return plugin_service if plugin_service is not None else get_plugin("training-cvat")
 
 
 def _worker_payload(import_run_id: str) -> dict[str, str]:
+    """构造 worker 任务负载（仅含 import_run_id）。"""
     return {"import_run_id": str(import_run_id)}
 
 
 def _parse_payload(payload: Mapping[str, object]) -> str:
+    """校验 worker 负载并提取规范化的导入任务 ID。
+
+    负载只允许携带 import_run_id 单个键。
+
+    Args:
+        payload: worker 任务负载。
+
+    Returns:
+        标准格式的 UUID 字符串。
+
+    Raises:
+        CvatValidationError: 负载含多余键或 ID 非法时。
+    """
     if not isinstance(payload, Mapping) or set(payload) != {"import_run_id"}:
         raise CvatValidationError("worker payload 只允许 import_run_id")
     value = payload.get("import_run_id")
@@ -49,12 +72,14 @@ def _parse_payload(payload: Mapping[str, object]) -> str:
 
 
 def _client_for(row: CvatImportRunRecord, plugin_service, client_factory=None):
+    """校验项目成员资格后构造 CVAT 客户端（可选工厂注入）。"""
     call_import_core(plugin_service, row, 'training.project.get', row.project_id)
     config = config_for_project(row.project_id, row.connection_id)
     return client_factory(config) if client_factory is not None else build_client(config, plugin_service)
 
 
 def _enqueue(plugin_service, task_type: str, import_run_id: str, attempt: int = 0, *, delay_seconds: int = 0) -> None:
+    """按任务类型与尝试序号入队 worker 任务（幂等键防重、可延迟）。"""
     plugin_service.host_enqueue_task(
         "default",
         task_type,
@@ -65,33 +90,44 @@ def _enqueue(plugin_service, task_type: str, import_run_id: str, attempt: int = 
 
 
 def _next_delay(poll_count: int) -> int:
+    """按轮询次数返回下一次轮询的退避秒数（5/10/20/40/60/120 递增封顶）。"""
     schedule = (5, 10, 20, 40, 60, 120)
     return schedule[min(max(int(poll_count) - 1, 0), len(schedule) - 1)]
 
 
 def _poll_stale(row: CvatImportRunRecord) -> bool:
+    """判断进度是否停滞超时（以 progress_changed_at 或创建时间为锚点）。"""
     anchor = row.progress_changed_at or row.created_at
     return anchor is not None and datetime.now(timezone.utc) - anchor > _STALE_WAIT
 
 
 def _poll_hard_expired(row: CvatImportRunRecord) -> bool:
+    """判断轮询是否达到绝对上限（次数上限或总时长上限）。"""
     return row.poll_count >= _MAX_POLL_COUNT or (row.created_at is not None
         and datetime.now(timezone.utc) - row.created_at > _MAX_WAIT)
 
 
 def _poll_expired(row: CvatImportRunRecord) -> bool:
+    """判断轮询是否过期（停滞超时或绝对上限任一成立）。"""
     return _poll_stale(row) or _poll_hard_expired(row)
 
 
 def _status_for(row: CvatImportRunRecord) -> dict[str, object]:
+    """构造 worker 返回的状态字典（status/import_run_id/progress）。"""
     return {"status": row.status, "import_run_id": row.id, "progress": row.progress}
 
 
 def _status(import_run_id: str) -> dict[str, object]:
+    """按导入任务 ID 读取并返回当前状态字典。"""
     return _status_for(_row(import_run_id))
 
 
 def _failure_code(exc: Exception, fallback: str) -> str:
+    """从异常提取归一化错误码。
+
+    内容未变化异常归一为 dataset_content_unchanged；TrainingCvatError
+    取 training_cvat.* 码的尾段；其余异常回退到 fallback。
+    """
     if read_optional_member(exc, lambda member: member.code, None) == "training.dataset_content_exists" or "源数据暂无变化，未创建新版本" in str(exc):
         return "dataset_content_unchanged"
     if not isinstance(exc, TrainingCvatError):
@@ -101,6 +137,7 @@ def _failure_code(exc: Exception, fallback: str) -> str:
 
 
 def _publish(plugin_service, event_name: str, row: CvatImportRunRecord) -> None:
+    """发布导入领域事件；终态事件同时写入对应审计。"""
     emit_import_event(plugin_service, event_name, row)
     action = {
         "training.cvat.import.completed": "training.cvat.import.completed",
@@ -111,6 +148,7 @@ def _publish(plugin_service, event_name: str, row: CvatImportRunRecord) -> None:
 
 
 def _best_effort_cancel(client, request_id: str) -> bool:
+    """尽力取消 CVAT 导出请求；失败不抛出。"""
     try:
         client.cancel_request(request_id)
         return True
@@ -119,10 +157,12 @@ def _best_effort_cancel(client, request_id: str) -> bool:
 
 
 def _now_for(row: CvatImportRunRecord) -> datetime:
+    """返回当前 UTC 时间（预留按记录上下文调整的时间源）。"""
     return datetime.now(timezone.utc)
 
 
 def _update_run(import_run_id: str, changes: Mapping[str, object]) -> CvatImportRunRecord:
+    """事务内读取导入记录并应用字段更新（乐观版本）。"""
     data = get_context().data
     with data.transaction() as transaction:
         repository = CvatDataRepository(transaction)
@@ -131,6 +171,20 @@ def _update_run(import_run_id: str, changes: Mapping[str, object]) -> CvatImport
 
 
 def export_worker_handler(payload: Mapping[str, object], *, plugin_service=None, client_factory=None) -> dict[str, object]:
+    """导出 worker：启动 CVAT 数据集导出并进入轮询阶段。
+
+    事务内将任务置为 exporting；随后经 CVAT 客户端启动导出（更新任务
+    要求新建导出），记录 rq_id 并置 waiting_cvat；若期间已被取消则
+    尽力取消 CVAT 请求。失败时按错误码归一置 failed 并发布事件。
+
+    Args:
+        payload: worker 负载，仅含 import_run_id。
+        plugin_service: 可选插件服务对象。
+        client_factory: 可选 CVAT 客户端工厂。
+
+    Returns:
+        含 status/import_run_id/progress 的状态字典。
+    """
     import_run_id = _parse_payload(payload)
     plugin_service = _plugin_service(plugin_service)
     data = get_context().data
@@ -182,6 +236,7 @@ def export_worker_handler(payload: Mapping[str, object], *, plugin_service=None,
 
 
 def _abort_core(plugin_service, row: CvatImportRunRecord, lease_id: str, created_hashes=(), imported=None) -> None:
+    """尽力中止 training-core 外部导入租约并上报已创建 blob；失败静默。"""
     if not lease_id:
         return
     try:
@@ -194,6 +249,7 @@ def _abort_core(plugin_service, row: CvatImportRunRecord, lease_id: str, created
 
 
 def _resolved_template(row: CvatImportRunRecord):
+    """按记录中快照的格式名解析运行期模板（不重新访问 CVAT）。"""
     return resolve_template(
         row.template_id,
         (CvatExportFormat(
@@ -207,6 +263,7 @@ def _resolved_template(row: CvatImportRunRecord):
 
 
 def _complete_import_run(import_run_id: str, plugin_service, consumption_profile_id: str = "") -> dict[str, object]:
+    """事务内将导入任务置为 completed 并发布完成事件与审计。"""
     data = get_context().data
     with data.transaction() as transaction:
         repository = CvatDataRepository(transaction)
@@ -229,6 +286,18 @@ def _complete_import_run(import_run_id: str, plugin_service, consumption_profile
 
 
 def _register_consumption_profile(row: CvatImportRunRecord, plugin_service) -> str:
+    """经委托向 training-core 注册数据集消费画像（YOLO 注入 data 路径）。
+
+    Args:
+        row: 导入任务记录。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        注册成功的画像 ID；无入口点的模板返回空串。
+
+    Raises:
+        CvatProtocolError: training-core 返回缺少画像 ID 时。
+    """
     template = _resolved_template(row)
     if not template.entrypoint:
         return ""
@@ -254,6 +323,7 @@ def _register_consumption_profile(row: CvatImportRunRecord, plugin_service) -> s
 
 
 def _original_tree_entries(imported) -> list[dict[str, object]]:
+    """将已导入条目投影为 training-core 条目字典（路径/哈希/大小/对象键）。"""
     return [
         {
             "path": item.path,
@@ -267,6 +337,19 @@ def _original_tree_entries(imported) -> list[dict[str, object]]:
 
 
 def _finalize_tree_payload(row: CvatImportRunRecord, imported) -> dict[str, object]:
+    """构造 finalize 载荷；task 来源的 YOLO 导出对 data.yaml 与 train.txt 做文本替换归一。
+
+    小写 Train.txt 分支移除 path 行并追加 val 段；大写 Train.txt 分支
+    同时替换 Train: 前缀；train.txt 中的图片前缀按出现次数替换为相对
+    路径；替换后总大小随之重算。
+
+    Args:
+        row: 导入任务记录。
+        imported: 宿主导入结果（含条目与回执）。
+
+    Returns:
+        传给 training-core finalize 的载荷字典。
+    """
     entries = _original_tree_entries(imported)
     payload: dict[str, object] = {
         "lease_id": str(imported.lease_id),
@@ -343,6 +426,18 @@ def _finalize_tree_payload(row: CvatImportRunRecord, imported) -> dict[str, obje
 
 
 def _resume_profile_registration(row: CvatImportRunRecord, plugin_service) -> dict[str, object]:
+    """恢复消费画像注册：成功即完成；失败时按超时判定或退避重试。
+
+    注册异常且任务仍非终态并已达轮询上限时置 failed；否则回到
+    validating 状态并按退避延迟重新入队 import worker。
+
+    Args:
+        row: 导入任务记录。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        状态字典，重试时附带 retry_after_seconds。
+    """
     try:
         return _complete_import_run(row.id, plugin_service, _register_consumption_profile(row, plugin_service))
     except Exception as exc:
@@ -371,6 +466,21 @@ def _resume_profile_registration(row: CvatImportRunRecord, plugin_service) -> di
 
 
 def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_service) -> dict[str, object]:
+    """处理 CVAT 已完成导出的下载与导入主流程。
+
+    依次执行：请求 training-core start 获取下载租约 → 经宿主导入外部
+    归档（带 Token Secret 引用）→ 模板校验 → finalize 提交数据集版本 →
+    记录审计快照 → 恢复消费画像注册。取消请求在任一阶段生效时置
+    cancelled 并尽力中止租约；CAS 竞争失败时按租约归属决定恢复或忽略。
+
+    Args:
+        row: 导入任务记录。
+        result_url: CVAT 导出结果下载地址（已绑定连接 origin）。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        状态字典；异常路径返回含 error_code 的失败状态。
+    """
     lease_id = ""
     imported = None
     created_hashes: tuple[str, ...] = ()
@@ -384,8 +494,8 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
             if current.cancel_requested:
                 cancelled = repository.update_import_run(current, {"status": "cancelled", "completed_at": _now_for(current)})
             elif current.status != "waiting_cvat" or current.external_lease_id:
-                # Another delivery already claimed importing or still owns an
-                # earlier lease. Never issue a second download lease.
+                # 另一路投递已抢占 importing 或仍持有更早的租约。
+                # 绝不再签发第二个下载租约。
                 return _status_for(current)
             else:
                 cancelled = None
@@ -417,8 +527,8 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
             repository = CvatDataRepository(transaction)
             current = _row(row.id, repository=repository)
             if current.status != "importing" or current.cancel_requested or current.external_lease_id:
-                # No download happened. An unbound issued lease is left to
-                # expiry/GC rather than attaching it to a cancelled/other run.
+                # 尚未发生下载。未绑定的已签发租约留给过期/GC 处理，
+                # 而不是挂到已取消或其他任务上。
                 return _status_for(current)
             current = repository.update_import_run(current, {"external_lease_id": lease_id})
 
@@ -494,13 +604,13 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
         })
         return _resume_profile_registration(current, plugin_service)
     except PluginConflictError:
-        # Competing deliveries may lose the row CAS before they obtain a
-        # download lease. Losing that claim must not fail the winner's task.
+        # 竞争投递可能在取得下载租约前输掉行级 CAS。
+        # 失去抢占的一方不得让获胜方的任务失败。
         current = _row(row.id)
         if not lease_id or current.external_lease_id != lease_id:
             return _status_for(current)
-        # The owned lease is still recoverable through the status-poll path;
-        # never abort a potentially committed/finalizing lease on a CAS loss.
+        # 自己持有的租约仍可靠状态轮询路径恢复；
+        # 绝不能因 CAS 失败而中止可能已提交/收尾中的租约。
         _enqueue(plugin_service, "training_cvat.poll", row.id, current.poll_count + 1, delay_seconds=5)
         return _status_for(current)
     except Exception as exc:
@@ -511,12 +621,29 @@ def _import_finished_export(row: CvatImportRunRecord, result_url: str, plugin_se
 
 
 def _fail_stage(row, plugin_service, code, message):
+    """将任务置为 failed 并发布失败事件，返回失败状态字典。"""
     failed = fail_import_run(row.id, code=code, summary=message)
     _publish(plugin_service, "training.cvat.import.failed", _row(row.id))
     return {"status": failed.status, "import_run_id": failed.id, "error_code": failed.error_code}
 
 
 def _recover_committed_lease(row, version, plugin_service):
+    """恢复已提交导入：核验版本标识与目标分支后回填记录并完成收尾。
+
+    校验记录不完整时置 import_finalize_uncertain 并提示人工核对；
+    先持久化原始归档树的幂等审计快照，再替换行内原始哈希。
+
+    Args:
+        row: 导入任务记录。
+        version: training-core inspect 返回的数据集版本信息。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        (原记录, 恢复结果或 None, 是否中断) 三元组。
+
+    Raises:
+        CvatProtocolError: 版本标识缺失或目标分支不一致时。
+    """
     if not isinstance(version, Mapping) or not all(version.get(k) for k in ("id", "dataset_id", "content_hash")):
         raise CvatProtocolError("已提交导入缺少版本标识")
     if not row.data_entry_path or not row.validation_summary_json:
@@ -526,8 +653,8 @@ def _recover_committed_lease(row, version, plugin_service):
             or str(version.get("branch_id") or "") != row.target_branch_id
             or str(version["id"]) == row.source_version_id):
         raise CvatProtocolError("已提交导入的目标分支与原任务不一致")
-    # Audit the original archive tree, not the derived YOLO dataset tree.
-    # Persist the idempotent snapshot before replacing the raw hash in the row.
+    # 审计原始归档树，而不是派生的 YOLO 数据集树；
+    # 在替换行内原始哈希之前先持久化幂等快照。
     if row.content_hash:
         record_audit_snapshot(import_run_id=row.id, resource_revision=row.cvat_request_id,
             content_hash=row.content_hash, validation_summary=dict(row.validation_summary_json))
@@ -544,9 +671,20 @@ def _recover_committed_lease(row, version, plugin_service):
 
 
 def _reconcile_previous_lease(row, plugin_service):
-    """Never start a second download while a previous lease is live or finalizing.
-    The waiting_cvat + lease state is written only by an explicit user retry.
-    Importing/validating redelivery is automatic and never refetches a large archive.
+    """对账先前租约：租约活跃或收尾中时绝不发起第二次下载。
+
+    waiting_cvat + 租约状态只由用户显式重试写入；importing/validating
+    的重复投递是自动行为，绝不重新拉取大归档。
+
+    Args:
+        row: 导入任务记录（含 external_lease_id）。
+        plugin_service: 插件服务对象。
+
+    Returns:
+        (记录, 结果或 None, 是否中断) 三元组：结果非 None 时调用方直接返回。
+
+    Raises:
+        CvatProtocolError: 租约查询结果不一致或状态未知时。
     """
     detail = call_import_core(plugin_service, row, _CORE_INSPECT, {"lease_id": row.external_lease_id})
     if not isinstance(detail, Mapping) or str(detail.get("lease_id") or "") != row.external_lease_id:
@@ -565,8 +703,8 @@ def _reconcile_previous_lease(row, plugin_service):
     if status not in {"expired", "aborted"}:
         raise CvatProtocolError("未知导入 lease 状态")
     if row.status == "waiting_cvat":
-        # Explicit retry, and the previous lease cannot commit. Reacquire the
-        # result URL from the CVAT request; never store or log signed URLs.
+        # 显式重试且上一租约不可能再提交：重新从 CVAT 请求获取
+        # 结果 URL；签名 URL 绝不落库或写日志。
         with get_context().data.transaction() as transaction:
             repository = CvatDataRepository(transaction)
             current = _row(row.id, repository=repository)
@@ -580,6 +718,20 @@ def _reconcile_previous_lease(row, plugin_service):
 
 
 def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, client_factory=None) -> dict[str, object]:
+    """轮询 worker：跟踪 CVAT 导出进度并驱动下载导入或超时判定。
+
+    覆盖取消落库、画像注册恢复、先前租约对账、进度映射（CVAT 0-1 →
+    10-40 等待区间）、停滞/绝对超时判死、导出失败/结果过期/中断等
+    分支；导出完成后转入 _import_finished_export 主流程。
+
+    Args:
+        payload: worker 负载，仅含 import_run_id。
+        plugin_service: 可选插件服务对象。
+        client_factory: 可选 CVAT 客户端工厂。
+
+    Returns:
+        状态字典，调度后续轮询时附带 retry_after_seconds。
+    """
     import_run_id = _parse_payload(payload)
     plugin_service = _plugin_service(plugin_service)
     row = _row(import_run_id)
@@ -596,8 +748,8 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
             if result is not None:
                 return result
         elif row.status in {"importing", "validating"}:
-            # A previous delivery owns the pre-lease interval. A live claim
-            # cannot be re-entered; an abandoned one requires explicit retry.
+            # 前一次投递持有租约前的区间：存活的抢占不可重入，
+            # 被遗弃的抢占需要显式重试。
             if not _poll_expired(row):
                 current = _update_run(row.id, {"poll_count":row.poll_count+1})
                 delay = _next_delay(current.poll_count)
@@ -605,8 +757,8 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
                 return {**_status_for(current), "retry_after_seconds":delay}
             interrupted = True
         hard_expired = _poll_hard_expired(row)
-        # A delayed poll is not evidence that upstream was stalled. Query it
-        # first; a finished export must never be labelled an export timeout.
+        # 轮询延迟本身不构成上游停滞的证据：先查询上游，
+        # 已完成的导出绝不能被标记为导出超时。
         client = _client_for(row, plugin_service, client_factory)
         request = client.get_request(row.cvat_request_id)
         if row.progress >= 45 and request.status in {"queued", "started"}:
@@ -663,6 +815,7 @@ def poll_worker_handler(payload: Mapping[str, object], *, plugin_service=None, c
 
 
 def import_worker_handler(payload: Mapping[str, object], *, plugin_service=None, client_factory=None) -> dict[str, object]:
+    """导入 worker：validating 阶段恢复画像注册，其余转轮询处理。"""
     import_run_id = _parse_payload(payload)
     plugin_service = _plugin_service(plugin_service)
     row = _row(import_run_id)

@@ -172,8 +172,8 @@ def _apply_resource_fields(data: Mapping[str, object], result: dict[str, object]
         result[field] = value if math.isfinite(value) else None
 
 
-# Stable locale-neutral stage records. The viewer renders strictly recognized
-# metadata in the viewer locale; third-party output remains literal.
+# 稳定的、与 locale 无关的阶段记录。查看器按用户 locale 渲染严格识别的
+# 元数据；第三方输出保持字面原样。
 _PREP_STAGES = {
     "code": 1, "datasets": 2, "inputs": 3, "cache_hit": 4, "cache_miss": 5,
     "archive_download": 6, "archive_extract": 7, "venv_create": 8, "venv_verify": 9,
@@ -191,12 +191,28 @@ _PRIVATE_PATH = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z]:[/\\]|\\\\|/|~[/\\]|\.
 
 
 def _prep_record(**fields: object) -> str:
+    """构造 [TENON_PREP_V1] 前缀的准备阶段 JSON 记录行。"""
     return _PREP_MARKER + json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
 
 _PROJECTED_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,112}")
 
 
 def _projected_records(data, stage):
+    """把 pip_install 的包名投影记录切批为有界日志行。
+
+    仅接受 kind + tokens 的固定结构；token 限长且匹配安全字符集，
+    按每批 12 个切分，kind 3-7 归入 stderr，其余归入 stdout。
+
+    Args:
+        data: 节点回传载荷。
+        stage: 当前阶段（仅 pip_install 允许 records）。
+
+    Returns:
+        (流名, 记录文本) 二元组列表。
+
+    Raises:
+        ValueError: 记录结构或 token 非法时。
+    """
     records = data.get("records")
     if not isinstance(records, list) or len(records) > 16 or (records and stage != "pip_install"):
         raise ValueError("invalid preparation records")
@@ -209,7 +225,7 @@ def _projected_records(data, stage):
         if (type(tokens) is not list or len(tokens) > 64
                 or any(type(token) is not str or _PROJECTED_TOKEN.fullmatch(token) is None for token in tokens)):
             raise ValueError("invalid preparation package token")
-        # No caller-provided prefix, message, path, URL or argument is rendered.
+        # 不渲染任何调用方提供的前缀、消息、路径、URL 或参数。
         for start in range(0, max(1, len(tokens)), 12):
             batch = tokens[start:start + 12]
             result.append(("stderr" if 3 <= kind <= 7 else "stdout",
@@ -218,6 +234,7 @@ def _projected_records(data, stage):
 
 
 def _bounded_counter(data: Mapping[str, object], field: str, upper: int) -> int:
+    """读取有界非负整数计数器；越界、非有限数或非整数时拒绝。"""
     value = data.get(field)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("invalid preparation counter")
@@ -227,6 +244,22 @@ def _bounded_counter(data: Mapping[str, object], field: str, upper: int) -> int:
 
 
 def _handle_preparation_output(plugin, data: Mapping[str, object]) -> dict[str, object]:
+    """校验并存储准备阶段（stage/process/installer）的结构化日志。
+
+    核验 request_id 与 prepare/launch 操作绑定、progress_token 与缓存
+    中的令牌摘要、阶段与操作的匹配性，以及各 phase 的固定载荷形状；
+    通过后按固定阶段偏移写入准备日志命名空间。
+
+    Args:
+        plugin: 插件服务对象。
+        data: 节点回传载荷。
+
+    Returns:
+        {"accepted": True/False}；绑定不匹配或超窗时返回 False。
+
+    Raises:
+        ValueError: 身份、请求格式或载荷形状非法时。
+    """
     request_id = data.get("request_id")
     job_id = data.get("job_id")
     proof = data.get("progress_token")
@@ -294,7 +327,7 @@ def _handle_preparation_output(plugin, data: Mapping[str, object]) -> dict[str, 
     else:
         raise ValueError("invalid preparation phase")
     from .event_handlers import _store_preparation_log
-    # Fixed stage offsets and sequences are idempotent, separate from training offsets.
+    # 固定阶段偏移与序号是幂等的，与训练日志偏移相互独立。
     offset = stage_id * 1_000_000 + sequence * 4096
     for index, (record_stream, record_text) in enumerate(records):
         _store_preparation_log(plugin, job_id, handle_id, record_stream, offset + index + 1, record_text)
@@ -303,8 +336,27 @@ def _handle_preparation_output(plugin, data: Mapping[str, object]) -> dict[str, 
 
 
 def _handle_installer_output(plugin, data: Mapping[str, object], job_id: str, handle_id: str, stage: str) -> dict[str, object]:
-    # Distinct signed/bound phase, fixed shape and reserved offset range.
-    # Source bytes are already whole-line security-filtered by the Node host.
+    """校验并存储 pip/uv 安装器的整行安全过滤输出。
+
+    独立的签名/绑定 phase、固定载荷形状与保留偏移区间；源字节已由
+    Node 宿主做过整行安全过滤，这里再做凭据形态与私有路径的纵深
+    校验，未脱敏内容一律拒绝。
+
+    Args:
+        plugin: 插件服务对象。
+        data: 节点回传载荷。
+        job_id: 任务 ID。
+        handle_id: 执行句柄 ID。
+        stage: 当前阶段（仅 pip_install）。
+
+    Returns:
+        {"accepted": True}。
+
+    Raises:
+        ValueError: 载荷形状、编码、边界或脱敏校验失败时。
+    """
+    # 独立的签名/绑定 phase、固定形状与保留偏移区间。
+    # 源字节已由 Node 宿主做过整行安全过滤。
     if (stage != "pip_install" or type(data.get("installer")) is not str or data.get("installer") not in {"pip", "uv"}
             or type(data.get("stream")) is not str or data.get("stream") not in {"stdout", "stderr"}
             or set(data) != {"request_id", "job_id", "progress_token", "stage", "phase", "stream", "seq", "installer", "bytes_b64"}):
@@ -326,8 +378,8 @@ def _handle_installer_output(plugin, data: Mapping[str, object], job_id: str, ha
             raise ValueError("invalid installer output frame")
         if "://" in line or _PRIVATE_PATH.search(line) or re.search(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+", line):
             raise ValueError("unredacted installer output refused")
-        # Defense in depth for credential-shaped lines; Node never ships raw
-        # header values and removes all secret inherited environment values.
+        # 凭据形态行的纵深防御；Node 从不回传原始 header 值，并移除
+        # 全部继承环境中的秘密值。
         credential = _CREDENTIAL.search(line)
         if credential and line[credential.end():].strip() != "[REDACTED]":
             raise ValueError("unredacted installer credential refused")
@@ -359,6 +411,24 @@ def handle_output(plugin, payload: object) -> dict[str, object]:
 
 
 def handle_output_frame(plugin, payload):
+    """处理可靠日志帧入口：恢复脱敏器并交由 reliable_log_ingress 提交。
+
+    执行身份优先取缓存中的可靠输出执行；缓存缺失或非可靠输出时，向
+    training-core 查询可信 Node 来源建立的作用域（当前打开或历史封章
+    执行），核验后构造最小执行上下文。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 节点日志帧载荷。
+
+    Returns:
+        含 ack_global_seq 的回执字典。
+
+    Raises:
+        PermissionError: 来源非法或作用域不匹配时。
+        ValueError: 帧解析失败时。
+        RuntimeError: 脱敏不可用或提交回执非法时。
+    """
     from src.plugin_sdk.runtime import get_node_action_origin
     from .event_handlers import _restore_secret_redactions, _LOG_REDACTORS
     from .services.reliable_log_ingress import on_output_frame
@@ -368,8 +438,8 @@ def handle_output_frame(plugin, payload):
         cached=state_cache.load_exec_state(handle)
         if cached and cached.get("reliable_output") is True:
             return cached
-        # Exact current open or immutable historical sealed execution is
-        # established by Core from trusted Node origin, not mutable Redis.
+        # 当前打开或不可变历史封章执行的精确身份由 Core 依据可信 Node
+        # 来源建立，而非可变的 Redis 缓存。
         scope=plugin.call_plugin_api("training-core","training.logs.output_scope",job,
             exec_handle_id=handle,node_uuid=node_uuid)
         if (not isinstance(scope,Mapping) or scope.get("job_id")!=job or scope.get("exec_handle_id")!=handle

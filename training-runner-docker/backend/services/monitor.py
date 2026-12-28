@@ -1,7 +1,7 @@
 """monitor — 容器状态轮询 + 日志流转（worker tick 模式）。
 
-Architecture
-============
+架构
+====
 
 沙箱禁止 ``threading``，所以无法用后台守护线程；改用 worker tick 模式：
 
@@ -117,6 +117,7 @@ def _request_termination(ctx: MonitorContext, deps: MonitorDeps, signal: str) ->
 
 
 def _runtime_limit_reason(ctx: MonitorContext) -> str:
+    """生成运行时长上限超时的失败原因文案。"""
     return f"任务超过运行时长上限（{ctx.timeout_seconds} 秒），已终止"
 
 
@@ -154,22 +155,27 @@ def _apply_runtime_limit(
 
 
 def add_active_exec(handle_id: str) -> None:
+    """把执行句柄注册到活动执行命名空间。"""
     from . import state_cache
     state_cache.add_active_exec(handle_id)
 
 
 def remove_active_exec(handle_id: str) -> None:
+    """把执行句柄移出活动执行命名空间（幂等）。"""
     from . import state_cache
     state_cache.remove_active_exec(handle_id)
 
 
 def list_active_execs() -> list:
+    """列出活动执行命名空间中的全部句柄。"""
     from . import state_cache
     return state_cache.list_active_execs()
 
 
 @dataclass
 class MonitorDeps:
+    """单次轮询所需的全部外部能力回调（测试用 Mock 替换）。"""
+
     docker_inspect: Callable[[str, str], dict]
     docker_logs: Callable[[str, str, int, int], dict]
     publish_event: Callable[[str, dict], None]
@@ -189,6 +195,8 @@ class MonitorDeps:
 
 @dataclass
 class MonitorContext:
+    """单个执行的可变监控上下文；跨 tick 经执行状态缓存保留关键字段。"""
+
     job_id: str
     handle_id: str
     node_uuid: str
@@ -213,7 +221,21 @@ class MonitorContext:
 
 def poll_once(ctx: MonitorContext, deps: MonitorDeps,
               *, heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS) -> dict:
-    """单次轮询。更新 ctx；返回 {state, exit_code, transitions, log_flush_results, heartbeat_emitted}."""
+    """对单个执行做一轮同步轮询：inspect + 日志增量 + 刷盘 + 事件。
+
+    解析容器状态并执行运行时长看门狗；按本地偏移拉取日志增量并刷盘；
+    终态时携带日志尾部与失败归因提交状态转换事件，日志落盘失败时在
+    宽限内保持活跃重试；运行态按心跳间隔上报心跳与资源快照。
+
+    Args:
+        ctx: 当前执行的监控上下文（就地更新）。
+        deps: 本次轮询的依赖回调集合。
+        heartbeat_interval_seconds: 心跳最小间隔秒数。
+
+    Returns:
+        含 state/exit_code/transitions/log_flush_results/
+        heartbeat_emitted/terminal_committed 的结果字典。
+    """
     outcome = {
         "state": ctx.last_state,
         "exit_code": None,
@@ -280,13 +302,12 @@ def poll_once(ctx: MonitorContext, deps: MonitorDeps,
     if new_state in TERMINAL_STATES and logs.get("has_more") is True:
         if ctx.gang_compatibility or logs.get("capture_closed") is not True or _wait_for_terminal_logs(ctx):
             return outcome
-        # Capture fully drained to encrypted Node journal; ACK wait is bounded.
+        # 采集已完整排空到节点加密日志；等待 ACK 有界。
         outcome["logs_incomplete"] = True
     if new_state not in TERMINAL_STATES and logs.get("logs_incomplete") is True:
         outcome["logs_incomplete"] = True
-        # The authenticated capture has closed with an integrity/rotation
-        # failure. The exact managed container must not continue producing
-        # output indefinitely. Existing scoped runner signal path is used.
+        # 已认证采集因完整性/轮转失败而关闭。受管容器不得无限期继续
+        # 产生输出，走既有的受限 runner 信号路径终止。
         if deps.request_termination is not None:
             try:
                 deps.request_termination("TERM")
@@ -347,6 +368,26 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps,
                         stdout_tail: str = '', stderr_tail: str = '',
                         logs_incomplete: bool = False, failure_type: str = '',
                         failure_reason: str = '') -> bool:
+    """提交状态转换事件并持久化新状态；发布或持久化失败时返回 False。
+
+    终态载荷附带日志尾部、日志不完整标记与失败归因（超时按 timeout
+    类型上报）；成功提交后落审计（只记指纹级信息）。
+
+    Args:
+        ctx: 当前执行的监控上下文。
+        deps: 本次轮询的依赖回调集合。
+        new_state: 目标状态。
+        exit_code: 终态退出码（非终态为 None）。
+        finished_at: 终态完成时间（秒）。
+        stdout_tail: stdout 尾部文本。
+        stderr_tail: stderr 尾部文本。
+        logs_incomplete: 日志是否不完整。
+        failure_type: 失败类型（空表示无归因）。
+        failure_reason: 失败原因文案。
+
+    Returns:
+        事件发布与状态持久化均成功返回 True。
+    """
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
@@ -407,6 +448,7 @@ def _emit_state_changed(ctx: MonitorContext, deps: MonitorDeps,
 
 
 def _container_finished_at(inspect: dict, ctx: MonitorContext) -> int:
+    """从 inspect 输出解析容器完成时间（秒），异常或越界时回退当前时间。"""
     now = int(time.time())
     state = inspect.get('State')
     raw = state.get('FinishedAt') if isinstance(state, dict) else inspect.get('finished_at')
@@ -424,6 +466,7 @@ def _container_finished_at(inspect: dict, ctx: MonitorContext) -> int:
 
 
 def _emit_heartbeat(ctx: MonitorContext, deps: MonitorDeps) -> None:
+    """发布执行心跳事件（可选携带最近资源快照）。"""
     payload = {
         "handle_id": ctx.handle_id,
         "job_id": ctx.job_id,
@@ -471,7 +514,7 @@ def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps, inspect: 
                 memory.get("stats"), dict,
             ) else None
             memory_used_bytes = max(0.0, usage - (cache or 0.0))
-        # Docker reports host memory as stats.limit for an unlimited container.
+        # Docker 对未限内存的容器在 stats.limit 里上报宿主内存。
         if configured_limit is not None and configured_limit > 0 and limit is not None and limit > 0:
             memory_limit_bytes = min(configured_limit, limit)
     resource = {"cpu_usage_pct": cpu_usage_pct, "memory_used_bytes": memory_used_bytes,
@@ -484,7 +527,7 @@ def _sample_container_resource(ctx: MonitorContext, deps: MonitorDeps, inspect: 
                       if isinstance(row, dict) and str(row.get("op", "")).lower() == operation]
             if values and all(value is not None and value >= 0 for value in values):
                 resource[field] = sum(values)
-    # Docker network counters belong to the namespace, which is shared in host/container modes.
+    # Docker 网络计数器属于网络命名空间，host/container 模式下多容器共享。
     mode = str(host_config.get("NetworkMode") or "") if isinstance(host_config, dict) else ""
     networks = stats.get("networks")
     if mode and mode not in {"host", "none"} and not mode.startswith("container:") and isinstance(networks, dict) and networks:
@@ -536,6 +579,7 @@ def _finite_number(value) -> float | None:
 
 
 def _emit_artifact_ready(ctx: MonitorContext, deps: MonitorDeps, flush_meta: dict) -> None:
+    """发布日志刷盘产物就绪事件（kind 为 log/<stream>）。"""
     try:
         deps.publish_event("runner.exec.artifact_ready", {
             "handle_id": ctx.handle_id,
@@ -551,7 +595,7 @@ def _emit_artifact_ready(ctx: MonitorContext, deps: MonitorDeps, flush_meta: dic
 
 
 def _parse_inspect_state(inspect: dict) -> tuple[str, Optional[int]]:
-    """Parse (state, exit_code) from docker inspect output."""
+    """从 docker inspect 输出解析 (状态, 退出码)；兼容平铺与 State 包装。"""
     if not isinstance(inspect, dict):
         return STATE_PREPARING, None
     direct_state = inspect.get("state")
@@ -565,6 +609,11 @@ def _parse_inspect_state(inspect: dict) -> tuple[str, Optional[int]]:
 
 
 def _normalize_state(raw: str, exit_code, oom_killed) -> tuple[str, Optional[int]]:
+    """把 Docker 原始状态字符串归一为内部状态与退出码。
+
+    OOM 击杀归为 killed；exited 按退出码细分（0 为 completed、
+    137/143 为 killed、其余为 failed）；未知状态按 preparing 处理。
+    """
     raw = str(raw or "").lower()
     if raw in ("created", "preparing"):
         return STATE_PREPARING, None
@@ -591,6 +640,7 @@ def _normalize_state(raw: str, exit_code, oom_killed) -> tuple[str, Optional[int
 
 
 def _coerce_int(value, default=0) -> int:
+    """把输入强转为 int；None 或不可转换时返回默认值。"""
     if value is None:
         return default
     if isinstance(value, bool):

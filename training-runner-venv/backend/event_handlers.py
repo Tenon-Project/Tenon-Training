@@ -1,4 +1,4 @@
-"""event_handlers — scheduler event subscribers for the venv runner."""
+"""event_handlers — venv runner 的调度器事件订阅与 worker 处理器。"""
 from __future__ import annotations
 
 from src.plugin_sdk.optional_member import read_optional_member
@@ -20,6 +20,7 @@ CLEANUP_TASK_TYPE = "training_runner_venv.cleanup"
 
 
 def _default_build_lifecycle_deps(plugin, actor_context: dict):
+    """把插件宿主能力绑定为 LifecycleDeps（默认实现，可经 seam 替换）。"""
     from .services.lifecycle import LifecycleDeps
 
     return LifecycleDeps(
@@ -47,6 +48,7 @@ def _default_build_lifecycle_deps(plugin, actor_context: dict):
 
 
 def _seal_cleanup_output(plugin,job,handle,node,proof):
+    """清理阶段向 Core 提交可靠输出的最终封章并核验回执。"""
     no_capture=proof.get("output_no_capture") is True
     result=plugin.call_plugin_api("training-core","training.logs.seal_output",job,
         exec_handle_id=handle,node_uuid=node,final_sequence=proof["output_final_seq"],
@@ -57,6 +59,7 @@ def _seal_cleanup_output(plugin,job,handle,node,proof):
 
 
 def _open_reliable_output(plugin,job,handle,node):
+    """向 Core 登记可靠输出意图并核验 opened 回执（游标非空、序号为 0）。"""
     receipt=plugin.call_plugin_api("training-core","training.logs.open_reliable_output",job,
         exec_handle_id=handle,node_uuid=node)
     if (not isinstance(receipt,Mapping) or receipt.get("opened") is not True
@@ -67,13 +70,21 @@ def _open_reliable_output(plugin,job,handle,node):
 
 
 def _reliable_output_enabled(plugin,job,handle,node):
+    """判断任务是否启用可靠输出：仅接受恰好一个权威节点+句柄的派发。
+
+    Gang/多节点兼容场景沿用既有日志路径，返回 False；派发绑定与
+    Core 投影不一致时报错。
+
+    Raises:
+        RuntimeError: 任务快照不可用或派发绑定不匹配时。
+    """
     snapshot=plugin.call_plugin_api("training-core","training.job.get",
         actor_context={"user_id":0,"service_caller_plugin_id":"training-runner-venv"},job_id=job)
     if type(snapshot) is not dict or str(snapshot.get("id") or "")!=job:
         raise RuntimeError("reliable output dispatch identity unavailable")
     assigned=tuple(str(value) for value in (snapshot.get("assigned_node_uuids") or snapshot.get("assigned_node_uuids_json") or ()))
-    # Gang/multi-node compatibility retains the established legacy log path;
-    # new receipts only accept exactly one authoritative node+handle.
+    # Gang/多节点兼容沿用既有日志路径；新回执只接受恰好一个权威
+    # 节点+句柄。
     if len(assigned)>1:
         return False
     if assigned!=(node,) or snapshot.get("runner_exec_handle")!=handle:
@@ -82,6 +93,24 @@ def _reliable_output_enabled(plugin,job,handle,node):
 
 
 def _check_dispatch_cancellation(plugin, job_id: str, handle_id: str, generation: int, node_uuid: str) -> bool:
+    """核验 Core 的持久取消投影与当前派发绑定是否一致。
+
+    cancel_requested 为真时要求取消尝试的句柄/代际/节点与入参完全
+    一致；否则要求当前执行句柄与节点归属匹配。
+
+    Args:
+        plugin: 插件服务对象。
+        job_id: 任务 ID。
+        handle_id: 执行句柄 ID。
+        generation: 尝试代际。
+        node_uuid: 节点 UUID。
+
+    Returns:
+        取消请求已持久挂起时返回 True，否则 False。
+
+    Raises:
+        RuntimeError: 取消投影不可用、尝试身份不匹配或派发绑定不符时。
+    """
     snapshot = plugin.call_plugin_api(
         "training-core", "training.job.get",
         actor_context={"user_id": 0, "service_caller_plugin_id": "training-runner-venv"},
@@ -118,27 +147,41 @@ _on_exec_launched = None
 
 
 def configure_event_handlers(build_lifecycle_deps=None) -> None:
+    """测试 seam：注入自定义 LifecycleDeps 构建器；None 恢复默认。"""
     global _build_lifecycle_deps
     if build_lifecycle_deps is not None:
         _build_lifecycle_deps = build_lifecycle_deps
 
 
 def reset_event_handlers() -> None:
+    """恢复默认事件处理器构建器（测试收尾用）。"""
     global _build_lifecycle_deps
     _build_lifecycle_deps = _default_build_lifecycle_deps
 
 
 def configure_start_monitor(start_monitor=None) -> None:
+    """测试 seam：注入 launch 后回调（生产使用 active set / monitor tick）。"""
     global _on_exec_launched
     _on_exec_launched = start_monitor
 
 
 def reset_start_monitor() -> None:
+    """清空 launch 后回调（测试收尾用）。"""
     global _on_exec_launched
     _on_exec_launched = None
 
 
 def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
+    """处理调度器派发事件：注入密钥/Tracking 变量后 prepare + launch。
+
+    仅处理 runner_kind=venv 且指向本插件的事件；DTO 校验失败或启动
+    失败时发布 failed 状态事件，确定性失败路径尽力清理脱敏上下文并
+    入队清理任务。
+
+    Args:
+        plugin: 插件服务对象。
+        event_payload: 调度器派发事件载荷。
+    """
     data = _coerce_payload(event_payload)
     runner_kind = str(data.get("runner_kind") or "").strip().lower()
     if runner_kind != "venv":
@@ -201,6 +244,20 @@ def handle_scheduler_job_dispatched(plugin, event_payload: Any) -> None:
 
 
 def handle_scheduler_job_cancel_requested(plugin, event_payload: Any) -> None:
+    """处理调度器取消请求事件。
+
+    携带 queue_entry_version/dispatch_id 的预处理尝试取消走 Core 可信
+    事件 + 持久取消核验路径（cancel_proven_attempt）；其余按 job_id/
+    exec_handle 定位活跃执行并发送 TERM。
+
+    Args:
+        plugin: 插件服务对象。
+        event_payload: 取消请求事件载荷。
+
+    Raises:
+        PermissionError: 预处理尝试取消事件来源不可信时。
+        ValueError: 取消身份缺失或与持久状态不匹配时。
+    """
     data = _coerce_payload(event_payload)
     runner_kind = str(data.get("runner_kind") or "").strip().lower()
     if runner_kind and runner_kind != "venv":
@@ -278,6 +335,21 @@ def _timeout_seconds(exec_state: Mapping[str, object]) -> int:
 
 
 def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> dict:
+    """worker tick：轮询全部活跃执行并推进状态机与日志流转。
+
+    先从 Core 持久投影恢复活动索引，再对每个句柄恢复脱敏上下文与
+    日志偏移，构造 probe/logs/flush 回调后调用 poll_once；终态时强制
+    刷出尾部日志、清理缓冲与脱敏上下文并入队清理任务。运行时长看
+    门狗的终止请求时间点跨 tick 落盘。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: worker 任务载荷（未使用，保留签名兼容）。
+
+    Returns:
+        含 scanned/polled/terminated/errors/recovered/
+        runtime_limit_enforced 统计的字典。
+    """
     from .services import state_cache
     from .services.lifecycle import LifecycleDeps, NODE_VENV_PROBE, _dispatch_and_wait, _pid_value
     from .services.log_buffer_registry import get_or_create as get_buf, close_and_drop as drop_bufs
@@ -516,9 +588,8 @@ def monitor_tick_handler(plugin, payload: Mapping[str, Any] | None = None) -> di
                 state_cache.update_exec_state(
                     handle_id, terminal_log_failed_since_ms=ctx.terminal_log_failed_since_ms)
             if reliable_output:
-                # Track progress across scheduler ticks and process-worker restart.
-                # Do not flip the historical ACK-pending cleanup marker before a
-                # terminal event is committed.
+                # 跨调度 tick 与进程 worker 重启跟踪进度；终态事件提交
+                # 之前不得翻转历史的 ACK-pending 清理标记。
                 fields = {
                     "reliable_terminal_final_seq": ctx.reliable_terminal_final_seq,
                     "reliable_terminal_ack_seq": ctx.reliable_terminal_ack_seq,
@@ -678,6 +749,7 @@ def _recover_active_execs(plugin, state_cache, *, runner_kind: str) -> tuple[int
 
 
 def _coerce_payload(event_payload) -> dict:
+    """把事件载荷归一为字典；兼容 Mapping 与 PluginEvent 包装。"""
     if isinstance(event_payload, Mapping):
         return dict(event_payload)
     data = event_payload.data
@@ -687,6 +759,22 @@ def _coerce_payload(event_payload) -> dict:
 
 
 def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, object]:
+    """cleanup worker 任务：受控产物收集收敛后执行任务清理。
+
+    校验载荷字段后，对声明 collect_artifacts 且已 completed 的执行先
+    走 training-core 产物准备/冻结/收集流程（有界重试与轮次上限），
+    终态确认后再调用 do_cleanup；redactions_only 模式只清理脱敏上下文。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 清理任务载荷。
+
+    Returns:
+        含 cleaned/exec_handle_id 及暂停/过期标记的字典。
+
+    Raises:
+        ValueError: 载荷字段非法或包含未知字段时。
+    """
     data = dict(payload or {})
     if set(data) - {"exec_handle_id", "retain_artifacts", "redactions_only", "collection_attempt",
                     "collection_request_id", "collection_transfer_id", "collection_error", "collection_round", "publication_epoch"}:
@@ -797,8 +885,8 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
                 raise RuntimeError("产物终态尚未确认")
         except Exception as exc:
             Log.warning(f"[training-runner-venv] 产物终态提交失败 error={type(exc).__name__}")
-            # Do not reclaim before terminal outcome is persisted. Recovery job
-            # rehydrates this durable process-terminal attempt if core is unavailable.
+            # 终态结果持久化之前不得回收；Core 不可用时由恢复任务
+            # 重新拉起这个持久的进程终态尝试。
             return {"cleaned": False, "exec_handle_id": handle}
     cleaned = do_cleanup(handle, retain, deps)
     if cleaned and execution and execution.get("collect_artifacts") is True and (
@@ -814,6 +902,21 @@ def cleanup_task_handler(plugin, payload: Mapping[str, object]) -> dict[str, obj
 
 
 def recover_artifact_cleanup(plugin, payload: Mapping[str, object]) -> dict:
+    """周期恢复任务：从 Core 拉取待恢复的产物收集并重入清理队列。
+
+    对进程已终态且活动冷却超过 90 秒（或终态投递挂起）的执行重建
+    exec state 并入队 cleanup 任务；入队失败时回滚刚写入的状态。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 必须为空的对象。
+
+    Returns:
+        含 recovered 计数的字典。
+
+    Raises:
+        ValueError: 载荷非空时。
+    """
     if payload:
         raise ValueError("产物清理恢复参数无效")
     from .services import state_cache
@@ -853,6 +956,21 @@ _LOG_RESUME_PENDING: set[str] = set()
 
 
 def _inject_secret_env_vars(plugin, job_spec_payload: Mapping) -> tuple[dict, tuple[str, ...]]:
+    """向任务规约注入 Secret 解析出的环境变量并返回脱敏值列表。
+
+    经 training-core 按 job 解析 Secret；解析项与已有 env_vars 键冲突
+    时报错，防止覆盖用户显式环境变量。
+
+    Args:
+        plugin: 插件服务对象。
+        job_spec_payload: 任务规约载荷。
+
+    Returns:
+        (注入后的规约, 需脱敏的值元组)。
+
+    Raises:
+        ValueError: 缺 job_id、解析结果格式错误或键冲突时。
+    """
     payload = dict(job_spec_payload or {})
     refs = payload.get("secret_refs") or ()
     bindings = payload.get("secret_bindings") or ()
@@ -895,6 +1013,7 @@ def _inject_secret_env_vars(plugin, job_spec_payload: Mapping) -> tuple[dict, tu
 
 
 def _register_secret_redactions(handle_id: str, values) -> None:
+    """把脱敏值注册为进程内 LogRedactor（handle 维度）。"""
     needles = tuple(
         str(value).encode("utf-8")
         for value in (values or ())
@@ -1004,12 +1123,17 @@ def _resolve_tracking_uri(plugin) -> str:
 
 
 def _persist_secret_redactions(plugin, handle_id: str, values) -> None:
+    """把脱敏值持久化到宿主 Secret 存储并注册进程内脱敏器。"""
     from .services.log_redaction_context import store
     normalized = store(plugin, handle_id, values)
     _register_secret_redactions(handle_id, normalized)
 
 
 def _restore_secret_redactions(plugin, handle_id: str) -> bool:
+    """恢复 handle 的脱敏上下文：内存命中直接返回，否则从宿主存储还原。
+
+    可重试的 PluginError 原样上抛；其余失败记告警并返回 False。
+    """
     if handle_id in _SECRET_REDACTIONS:
         return True
     from .services.log_redaction_context import restore
@@ -1025,6 +1149,7 @@ def _restore_secret_redactions(plugin, handle_id: str) -> bool:
 
 
 def _delete_secret_redactions(plugin, handle_id: str) -> None:
+    """删除宿主存储中的脱敏上下文并清理进程内注册表。"""
     from .services.log_redaction_context import delete
     try:
         delete(plugin, handle_id)
@@ -1053,6 +1178,7 @@ def _cleanup_compensated_redactions(plugin, handle_id: str) -> None:
 
 
 def _drop_secret_redactions(handle_id: str) -> None:
+    """仅清理进程内脱敏注册表（不动宿主存储）。"""
     if handle_id:
         _SECRET_REDACTIONS.pop(str(handle_id), None)
         _LOG_REDACTORS.pop(str(handle_id), None)
@@ -1060,10 +1186,23 @@ def _drop_secret_redactions(handle_id: str) -> None:
 
 
 def _redact_for_handle(handle_id: str, data: bytes) -> bytes:
+    """用 handle 对应的脱敏器脱敏一段字节。"""
     return _LOG_REDACTORS[str(handle_id)].redact(_as_bytes(data))
 
 
 def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
+    """把派发载荷规约为 SDK 类型化的 JobSpecForRunner 与 GpuAllocationForRunner。
+
+    Args:
+        job_spec_payload: 任务规约载荷。
+        alloc_payload: 资源分配载荷。
+
+    Returns:
+        (job_spec, allocation) 二元组。
+
+    Raises:
+        ValueError: 载荷字段类型非法时。
+    """
     from src.plugin_sdk.workload import (
         GpuAllocationForRunner,
         JobSpecForRunner,
@@ -1132,6 +1271,7 @@ def _coerce_dtos(job_spec_payload: Mapping, alloc_payload: Mapping):
 
 
 def _build_requirements_presigner(plugin):
+    """构造 requirements 预签名回调：已有 URL 直接返回，文本先落对象存储。"""
     def presign(job):
         env_spec = job.env_preset_version_spec or {}
         existing = str(env_spec.get("requirements_url") or env_spec.get("requirements_presigned_url") or "").strip()
@@ -1161,6 +1301,7 @@ def _build_requirements_presigner(plugin):
 
 
 def _lookup_exec_handle_by_job_id(job_id: str) -> str:
+    """在活动执行集合中按 job_id 反查执行句柄；未找到返回空串。"""
     if not job_id:
         return ""
     from .services import state_cache
@@ -1173,6 +1314,7 @@ def _lookup_exec_handle_by_job_id(job_id: str) -> str:
 
 
 def _publish_failure(plugin, job_id: str, reason: str) -> None:
+    """发布基础设施类 failed 状态事件；发布失败只记日志。"""
     try:
         plugin.publish_event("runner.exec.state_changed", {
             "handle_id": "",
@@ -1194,6 +1336,7 @@ def _publish_failure(plugin, job_id: str, reason: str) -> None:
 
 def _store_preparation_log(plugin, job_id: str, handle_id: str, stream: str,
                            offset: int, text: str) -> dict:
+    """经 training-core 存储准备阶段日志分块（preparation 标记）。"""
     return plugin.call_plugin_api(
         "training-core", "training.logs.store_chunk", job_id,
         stream=stream, offset=offset,
@@ -1267,6 +1410,7 @@ _METRIC_EVENT_TYPES = frozenset({"step", "metric", "metrics", "train_step", "eva
 
 
 def _line_count(data: bytes) -> int:
+    """统计日志字节的行数（末行无换行符也计一行）。"""
     payload = bytes(data or b"")
     if not payload:
         return 0
@@ -1274,6 +1418,7 @@ def _line_count(data: bytes) -> int:
 
 
 def _metric_step(record: Mapping) -> int:
+    """从指标记录中提取步数（常见键名依次回退）；缺失返回 0。"""
     for key in ("step", "global_step", "iteration", "iter", "i", "epoch"):
         try:
             return max(int(record[key]), 0)
@@ -1283,6 +1428,7 @@ def _metric_step(record: Mapping) -> int:
 
 
 def _scalar_metric_value(value):
+    """把指标值归一为有限标量；bool 与非数值返回 None。"""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -1293,6 +1439,7 @@ def _scalar_metric_value(value):
 
 
 def _metric_items(record: Mapping):
+    """从指标记录中提取 (名称, 值) 迭代器，排除保留键与非指标事件。"""
     metrics = record.get("metrics")
     if isinstance(metrics, Mapping):
         return metrics.items()
@@ -1309,6 +1456,7 @@ def _metric_items(record: Mapping):
 
 
 def _extract_json_metrics(data: bytes) -> list[dict]:
+    """从 stdout 日志中提取 JSON 行指标，归一为 step/name/value 列表。"""
     payload = bytes(data or b"")
     if not payload:
         return []
@@ -1333,6 +1481,7 @@ def _extract_json_metrics(data: bytes) -> list[dict]:
 
 
 def _as_bytes(value) -> bytes:
+    """把任意输入归一为 bytes；None 与不支持类型返回空串。"""
     if value is None:
         return b""
     if isinstance(value, (bytes, bytearray)):
@@ -1343,6 +1492,7 @@ def _as_bytes(value) -> bytes:
 
 
 def _now_ms() -> int:
+    """返回当前墙钟毫秒。"""
     import time as _t
     return int(_t.time() * 1000)
 

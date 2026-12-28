@@ -36,6 +36,15 @@ _CREDENTIAL_PATTERNS = (
 
 
 def _scrub_error_detail(exc: BaseException, redactions: tuple[str, ...] = ()) -> str:
+    """清洗异常文本用于日志：按已知脱敏值与凭据模式替换，去控制字符并限长。
+
+    Args:
+        exc: 待清洗的异常。
+        redactions: 已知敏感值列表（如预签名 URL）。
+
+    Returns:
+        不超过 240 字符的脱敏文本。
+    """
     text = str(exc or "").strip()
     for secret in redactions:
         if isinstance(secret, str) and secret and secret in text:
@@ -69,7 +78,16 @@ _SAFE_DISPATCH_LOG_MESSAGES = frozenset({
 
 
 def _log_dispatch_failure(*, phase: str, dispatch_id: str, exc: Exception, redactions=()) -> None:
-    """Log fixed diagnostics, not provider-supplied exception payloads."""
+    """记录固定格式的诊断日志，不回显 provider 提供的异常载荷。
+
+    仅当异常为单字符串参数且在安全消息白名单内时才附带清洗后的细节。
+
+    Args:
+        phase: 失败阶段名。
+        dispatch_id: 派发 ID。
+        exc: 失败异常。
+        redactions: 已知敏感值列表。
+    """
     code = _DISPATCH_LOG_CODES.get(phase, "dispatch_stage_error")
     detail = (_scrub_error_detail(exc, redactions) if len(exc.args)==1 and type(exc.args[0]) is str
               and exc.args[0] in _SAFE_DISPATCH_LOG_MESSAGES else "")
@@ -81,6 +99,15 @@ def _log_dispatch_failure(*, phase: str, dispatch_id: str, exc: Exception, redac
 
 
 def _abort_staged_inputs(plugin,actor,*,job_id,project_id,node_uuid,handle,generation=1):
+    """中止已暂存的 guarded 输入：经节点准入锁确认后封存未启动的日志捕获。
+
+    逐级核验节点 RPC 回执与中止凭证（plugin/action/request_id/代际/闭合
+    标志）；确认无容器、无工作区并持久化关闭栅栏后，才调用 Core 封存
+    final_sequence=-1 的零帧捕获。
+
+    Raises:
+        RuntimeError: 中止或封存未被确认时。
+    """
     request_id=handle+"-input-abort"
     action="plugin:training-runner-docker:stage_input_abort"
     payload={"request_id":request_id,"job_id":job_id,"project_id":project_id,
@@ -95,8 +122,8 @@ def _abort_staged_inputs(plugin,actor,*,job_id,project_id,node_uuid,handle,gener
             or proof.get("job_id")!=job_id or proof.get("exec_handle_id")!=handle
             or type(proof.get("attempt_generation")) is not int or proof["attempt_generation"]!=generation):
         raise RuntimeError("guarded Docker input abort unconfirmed")
-    # Node admission lock proves no container or workspace and persists a
-    # closed attempt fence. Only now may we seal the never-started capture.
+    # 节点准入锁证明不存在容器与工作区，并已持久化关闭的尝试栅栏。
+    # 此时才可以封存这个从未启动的日志捕获。
     sealed=plugin.call_plugin_api("training-core","training.logs.seal_output",job_id,
         exec_handle_id=handle,node_uuid=node_uuid,final_sequence=-1,capture_incomplete=False,ack_sequence=-1)
     if (not isinstance(sealed,dict) or sealed.get("sealed") is not True
@@ -105,6 +132,24 @@ def _abort_staged_inputs(plugin,actor,*,job_id,project_id,node_uuid,handle,gener
         raise RuntimeError("guarded Docker pre-create capture seal unconfirmed")
 
 def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
+    """默认派发执行器：prepare → launch 两阶段编排 V3 Docker 执行。
+
+    按阶段推进：制品展开探测、Gang 成员身份核验、Secret/Tracking/代码
+    快照注入、DTO 归一、生命周期 prepare、可靠日志游标建立、guarded
+    输入暂存；随后 do_launch 启动容器并返回冻结回执。失败路径按阶段
+    映射为参数错误、补偿错误或不确定错误，并做状态与脱敏清理。
+
+    Args:
+        **kwargs: SDK 传入的 plugin/request/dispatch_id/request_digest 等。
+
+    Returns:
+        RunnerDispatchReceipt 冻结回执。
+
+    Raises:
+        RunnerLaunchArgumentError: 启动参数或构建规格非法时。
+        RunnerDispatchCompensatedError: 已安全补偿的失败。
+        RunnerDispatchUncertainError: 状态不确定、需人工对账时。
+    """
     plugin = kwargs["plugin"]
     try:
         sdk_context = plugin.ctx
@@ -231,8 +276,8 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             )
             if rendezvous is None:
                 prepare_stage = "open_reliable_output"
-                # Core has already durably bound the exact singleton V3 intent
-                # during ensure_dispatch. Establish cursor before container create.
+                # Core 已在 ensure_dispatch 期间持久化绑定了精确的单例 V3 意图。
+                # 容器创建前先建立日志游标。
                 opened=plugin.call_plugin_api("training-core","training.logs.open_reliable_output",
                     job.job_id,exec_handle_id=deterministic_handle,node_uuid=assignment["node_uuid"])
                 if (not isinstance(opened,dict) or opened.get("opened") is not True
@@ -260,8 +305,8 @@ def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
             state_cache.delete_prep_state(deterministic_handle)
         _cleanup_compensated_redactions(plugin, deterministic_handle)
         if prepare_stage == "guarded_artifact_input":
-            # A signed staging request may have succeeded after a transport timeout.
-            # Release only after exact Node tombstone and Core zero-frame seal.
+            # 签名暂存请求可能在传输超时后实际已成功；
+            # 只有拿到精确的节点墓碑与 Core 零帧封存后才可释放。
             try:
                 _abort_staged_inputs(plugin,actor,job_id=job.job_id,project_id=job.project_id,
                     node_uuid=assignment["node_uuid"],handle=deterministic_handle,generation=generation)
@@ -328,11 +373,13 @@ _dispatch_executor: DispatchExecutor = _default_dispatch_executor
 
 
 def configure_dispatch_executor(executor: DispatchExecutor | None) -> None:
+    """替换默认派发执行器（测试注入）；传 None 恢复默认实现。"""
     global _dispatch_executor
     _dispatch_executor = _default_dispatch_executor if executor is None else executor
 
 
 def reset_dispatch_executor() -> None:
+    """恢复默认派发执行器。"""
     configure_dispatch_executor(None)
 
 
@@ -342,6 +389,22 @@ def _recover_receipt_from_exec_state(
     dispatch_id: str,
     request_digest: str,
 ) -> RunnerDispatchReceipt | None:
+    """从确定性执行态恢复派发回执；身份字段不完整或不匹配时拒绝。
+
+    launch_phase 为 created/start_uncertain 时无法证明启动完成，返回
+    None；其余状态严格校验句柄、容器、节点、任务、代际与摘要一致。
+
+    Args:
+        request: V3 派发请求。
+        dispatch_id: 派发 ID。
+        request_digest: 请求摘要。
+
+    Returns:
+        恢复的回执；不可恢复时返回 None。
+
+    Raises:
+        RunnerDispatchUncertainError: 执行态存在但无法证明身份时。
+    """
     exec_handle_id = f"dispatch-{dispatch_id}"
     state = state_cache.load_exec_state(exec_handle_id)
     if state is None or state.get("launch_phase") in {"created","start_uncertain"}:
@@ -380,7 +443,20 @@ def _recover_receipt_from_exec_state(
 
 
 def _recover_formal_launch(plugin,*,request,dispatch_id,request_digest):
-    """Only reconcile an existing exact current singleton start; never start."""
+    """仅对账已存在的精确单例启动并恢复执行态；绝不启动或创建任何执行。
+
+    要求 Core 已持久化打开当前捕获意图，且经节点 launch_probe 凭证
+    证明容器已启动、身份与请求逐项匹配后，重建执行态并返回回执。
+
+    Args:
+        plugin: 插件服务对象。
+        request: V3 派发请求（必须是无 rendezvous 的单节点单例）。
+        dispatch_id: 派发 ID。
+        request_digest: 请求摘要。
+
+    Returns:
+        恢复的回执；任何条件不满足或探测不确定时返回 None。
+    """
     from uuid import uuid4
     from .lifecycle import _nonnegative_int
     allocation=request["allocation"]["assignments"]
@@ -390,8 +466,8 @@ def _recover_formal_launch(plugin,*,request,dispatch_id,request_digest):
     project=request["job_spec"]["project_id"]
     generation=request.get("queue_entry_version")
     if type(generation) is not int or not 1<=generation<=2**53-1:return None
-    # Dedicated recovery is strictly no-create: the original dispatch must
-    # already have opened the exact current durable capture intent.
+    # 专用恢复路径严格禁止创建：原派发必须已经打开
+    # 当前精确的持久捕获意图。
     try:
         opened=plugin.call_plugin_api("training-core","training.logs.existing_output_scope",job,
             exec_handle_id=handle,node_uuid=node,project_id=project)
@@ -433,7 +509,7 @@ def _recover_formal_launch(plugin,*,request,dispatch_id,request_digest):
         repro=request["job_spec"].get("repro_bundle") or {}
         spec=(state or {}).get("spec") or (prep or {}).get("spec") or {
             "managed_workspace":{"writable_directories":["outputs"] if repro.get("artifact_outputs") else []},
-            # A conservative cleanup marker only: never reuse this for launch.
+            # 仅作保守的清理标记：绝不用于启动。
             "guarded_input_refs":[True] if repro.get("artifact_inputs") else []}
         recovered={**(state or {}),"handle_id":handle,"container_id":proof["container_id"],"node_uuid":node,
             "job_id":job,"project_id":project,"started_at_ms":proof["started_at_ms"],
@@ -446,15 +522,28 @@ def _recover_formal_launch(plugin,*,request,dispatch_id,request_digest):
         state_cache.save_exec_state(handle,recovered)
         return _recover_receipt_from_exec_state(request=request,dispatch_id=dispatch_id,request_digest=request_digest)
     except Exception:
-        # No generic replay or cleanup when a probe/metadata write is uncertain.
+        # 探测或元数据写入不确定时，不做任何通用重放或清理。
         return None
 
 
 def _compensate_unregistered_execution(plugin, payload, receipt: RunnerDispatchReceipt) -> bool:
+    """登记失败时的补偿清理：强制移除容器并清除本地状态缓存。
+
+    已确认启动的单例执行持有持久日志/制品意图，Core 登记失败
+    不构成销毁其执行的理由（返回 False）。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 原始派发载荷。
+        receipt: 已签发的派发回执。
+
+    Returns:
+        补偿清理成功返回 True。
+    """
     assignments=(payload.get("allocation") or {}).get("assignments") or []
     if len(assignments)==1 and assignments[0].get("rendezvous") is None:
-        # A confirmed started singleton has durable log/artifact intent. Core
-        # registration failure is never grounds to destroy its execution.
+        # 已确认启动的单例执行持有持久日志/制品意图。
+        # Core 登记失败绝不能成为销毁其执行的理由。
         return False
     from ..event_handlers import _build_lifecycle_deps, _cleanup_compensated_redactions
     from .lifecycle import (
@@ -495,6 +584,16 @@ def _compensate_unregistered_execution(plugin, payload, receipt: RunnerDispatchR
 
 
 def _confirm_registered_execution(plugin, receipt: RunnerDispatchReceipt) -> bool | None:
+    """向 Core 核验执行登记结果。
+
+    Args:
+        plugin: 插件服务对象。
+        receipt: 派发回执。
+
+    Returns:
+        True 已登记且身份匹配；False 明确未登记；None 查询失败或
+        身份不一致（不确定）。
+    """
     try:
         persisted = plugin.call_plugin_api(
             "training-core", "training.runner.execution.get",
@@ -520,6 +619,15 @@ def _confirm_registered_execution(plugin, receipt: RunnerDispatchReceipt) -> boo
 
 
 def _activate_registered_follow(plugin,receipt):
+    """登记确认后激活执行监控与日志跟随（失败仅告警延迟）。
+
+    持久 Core 登记确认后才开启主动恢复与捕获；有界轮换策略在
+    该短窗口内丢失前缀时按 fail-closed 处理。
+
+    Args:
+        plugin: 插件服务对象。
+        receipt: 派发回执。
+    """
     from ..event_handlers import _build_lifecycle_deps
     from .monitor import add_active_exec
     from .reliable_log_control import command
@@ -529,9 +637,8 @@ def _activate_registered_follow(plugin,receipt):
     if (execution.get("container_id")!=receipt.resource_id or execution.get("node_uuid")!=receipt.node_uuid
             or execution.get("job_id")!=receipt.job_id):
         raise RunnerDispatchUncertainError("Docker follow activation identity mismatch")
-    # Durable Core registration is confirmed before enabling active recovery
-    # and capture. The bounded rotation policy fails closed if a prefix was
-    # lost during this short interval.
+    # 持久 Core 登记确认后才激活主动恢复与捕获。
+    # 有界轮换策略在该短窗口内丢失前缀时按 fail-closed 处理。
     try:
         add_active_exec(receipt.exec_handle_id)
         deps=_build_lifecycle_deps(plugin,execution.get("actor_context") or {})
@@ -548,6 +655,26 @@ def dispatch_runner_envelope_v3(
     invocation_actor_user_id: object | None = None,
     reconcile_only: bool = False,
 ) -> RunnerDispatchReceipt:
+    """派发 V3 Docker 执行信封并向 Core 登记执行。
+
+    先经 SDK 的精确信封派发（幂等声明、状态缓存与回执恢复），成功后
+    调用 training.runner.execution.register 登记；登记异常时按核验
+    结果三分：已登记则激活跟随、未登记则补偿清理、不确定则上抛。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: V3 执行信封。
+        trusted_caller_plugin_id: 可信调用方插件 ID，缺省取当前调用链。
+        invocation_actor_user_id: 调用方最终用户 ID，缺省取当前上下文。
+        reconcile_only: 仅对账模式，不启动执行。
+
+    Returns:
+        RunnerDispatchReceipt 冻结回执。
+
+    Raises:
+        RunnerDispatchCompensatedError: 登记失败且补偿清理完成时。
+        RunnerDispatchUncertainError: 登记与补偿状态不确定时。
+    """
     from ..event_handlers import _coerce_dtos
     from src.plugin_sdk.runtime import (
         get_actor_user_id,

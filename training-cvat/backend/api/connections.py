@@ -1,3 +1,9 @@
+"""training-cvat CVAT 连接管理 API 视图。
+
+提供项目级 CVAT 连接的列出、创建、连通性测试、Token 轮换与删除端点，
+所有变更操作均记录审计事件。
+"""
+
 from __future__ import annotations
 
 from src.plugin_sdk.http import HttpRequest, JsonResponse
@@ -26,7 +32,18 @@ def list_connections(request: HttpRequest, project_id: object) -> JsonResponse:
 
 
 def create_connection(request: HttpRequest, project_id: object) -> JsonResponse:
-    """创建项目连接并记录审计。"""
+    """创建项目连接并记录审计。
+
+    请求体仅接受 name/base_url/token/organization_slug/enabled 字段，
+    前三个为必填；创建成功后发布 training.cvat.connection.created 审计事件。
+
+    Args:
+        request: HTTP 请求。
+        project_id: 训练项目 ID。
+
+    Returns:
+        status=201 的统一 JSON 响应；领域异常时返回对应失败响应。
+    """
     try:
         actor = H.require_actor(request)
         H.require_empty_query(request)
@@ -62,13 +79,34 @@ def create_connection(request: HttpRequest, project_id: object) -> JsonResponse:
 
 
 def list_or_create_connections(request: HttpRequest, project_id) -> JsonResponse:
+    """按 HTTP 方法分派：GET 列出连接，其余方法创建连接。
+
+    Args:
+        request: HTTP 请求。
+        project_id: 训练项目 ID。
+
+    Returns:
+        列出或创建对应的统一 JSON 响应。
+    """
     if request.method == 'GET':
         return list_connections(request, project_id)
     return create_connection(request, project_id)
 
 
 def test_connection(request: HttpRequest, project_id: object, connection_id: object) -> JsonResponse:
-    """测试当前配置并保存同版本连接的验证事实。"""
+    """测试当前配置并保存同版本连接的验证事实。
+
+    执行连通性测试与格式列表拉取，解析可用模板集合，并以乐观版本号
+    记录验证结果；连接已被并发修改时返回冲突。
+
+    Args:
+        request: HTTP 请求，必须携带空请求体。
+        project_id: 训练项目 ID。
+        connection_id: CVAT 连接 ID。
+
+    Returns:
+        统一 JSON 响应；失败时记录失败事实并返回对应失败响应。
+    """
     config = None
     try:
         actor = H.require_actor(request)
@@ -138,7 +176,19 @@ def test_connection(request: HttpRequest, project_id: object, connection_id: obj
 
 
 def rotate_token(request: HttpRequest, project_id: object, connection_id: object) -> JsonResponse:
-    """轮换受权连接的Token引用。"""
+    """轮换受权连接的 Token 引用。
+
+    请求体必须且仅允许携带新 token 字段；轮换成功后发布
+    training.cvat.connection.rotated 审计事件。
+
+    Args:
+        request: HTTP 请求。
+        project_id: 训练项目 ID。
+        connection_id: CVAT 连接 ID。
+
+    Returns:
+        统一 JSON 响应；领域异常时返回对应失败响应。
+    """
     try:
         actor = H.require_actor(request)
         H.require_empty_query(request)
@@ -164,7 +214,16 @@ def rotate_token(request: HttpRequest, project_id: object, connection_id: object
 
 
 def delete_connection(request: HttpRequest, project_id: object, connection_id: object) -> JsonResponse:
-    """删除可移除连接并记录审计。"""
+    """删除可移除连接并记录审计。
+
+    Args:
+        request: HTTP 请求，必须携带空请求体。
+        project_id: 训练项目 ID。
+        connection_id: CVAT 连接 ID。
+
+    Returns:
+        统一 JSON 响应；领域异常时返回对应失败响应。
+    """
     try:
         actor = H.require_actor(request)
         H.require_empty_query(request)

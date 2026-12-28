@@ -275,7 +275,22 @@ _DATASET_BOUND_RE = re.compile(
 
 
 def _resolve_dataset_argument(token: str, allowed_ids, resolve_path) -> str:
-    """Resolve a dispatcher-bound dataset reference in a single argv element."""
+    """解析 argv 元素中绑定的数据集引用。
+
+    引用形如 ``{@d:<version_id>}/relative/path``；未绑定（``{dataset``）
+    或版本不在本任务已准备集合内时拒绝。
+
+    Args:
+        token: 单个 argv 元素。
+        allowed_ids: 本任务允许的数据集版本 ID 集合。
+        resolve_path: 按 (version_id, suffix) 解析容器内路径的回调。
+
+    Returns:
+        解析后的路径（可带前缀）。
+
+    Raises:
+        ValueError: 引用未绑定、格式非法、版本未准备或相对路径非法时。
+    """
     if "{dataset" in token:
         raise ValueError("unbound dataset reference")
     if "{@d" not in token:
@@ -331,6 +346,17 @@ def _resolve_process_argv(
     return (executable,), argv
 
 def _resolve_image(job) -> Tuple[str, bool]:
+    """解析任务镜像引用：优先 content-addressable digest，回退标签并告警。
+
+    Args:
+        job: JobSpecForRunner。
+
+    Returns:
+        (镜像引用, 是否按 digest 固定) 二元组。
+
+    Raises:
+        ValueError: digest 或标签格式非法、两者皆缺失时。
+    """
     repro = job.repro_bundle or {}
     digest = str(repro.get("image_digest_at_submit") or "").strip()
     if digest:
@@ -414,6 +440,7 @@ def _internal_system_env_vars(job) -> Tuple[Tuple[str, str], ...]:
 
 
 def _build_labels(job) -> Tuple[Tuple[str, str], ...]:
+    """构造容器标签（job_id/project_id/plugin 三项）。"""
     return (
         (LABEL_JOB_ID, job.job_id),
         (LABEL_PROJECT_ID, job.project_id),
@@ -459,10 +486,12 @@ def sanitize_workspace_id(job_id: str) -> str:
 
 
 def workspace_id(job_id: str, gang_id: str, node_uuid: str) -> str:
+    """计算节点托管工作区标识：Gang 成员用 gang_id+node_uuid，否则用 job_id。"""
     return sanitize_workspace_id(f"{gang_id}-{node_uuid}" if gang_id else job_id)
 
 
 def _coerce_memory(value) -> Optional[int]:
+    """归一化内存限制字节数：非法或非正数返回 None（不限）。"""
     if value is None or value == "":
         return None
     try:
@@ -473,6 +502,7 @@ def _coerce_memory(value) -> Optional[int]:
 
 
 def _coerce_cpu(value) -> Optional[float]:
+    """归一化 CPU 核数限制：非法或非正数返回 None（不限）。"""
     if value is None or value == "":
         return None
     try:

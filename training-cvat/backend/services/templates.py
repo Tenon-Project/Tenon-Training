@@ -1,3 +1,9 @@
+"""training-cvat 导入模板与数据集目录校验。
+
+声明 CVAT 导入模板规格（YOLO/COCO/Raw CVAT），提供模板解析、
+导入文件树的路径安全校验与按模板的目录结构校验。
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,6 +19,8 @@ _IMAGE_EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff',
 
 @dataclass(frozen=True)
 class TemplateSpec:
+    """导入模板规格：ID、显示名、格式前缀、入口与训练参数。"""
+
     id: str
     display_name: str
     format_prefix: str
@@ -24,6 +32,8 @@ class TemplateSpec:
 
 @dataclass(frozen=True)
 class ResolvedTemplate:
+    """解析后的模板：绑定 CVAT 当前可用格式名后的运行期模板。"""
+
     id: str
     display_name: str
     runtime_format_name: str
@@ -35,10 +45,13 @@ class ResolvedTemplate:
 
 @dataclass(frozen=True)
 class ImportedTreeEntry:
+    """导入文件树条目：相对路径与字节大小，构造时执行路径安全校验。"""
+
     path: str
     size_bytes: int
 
     def __post_init__(self) -> None:
+        """校验路径为安全的规范相对路径，大小为非负整数。"""
         path = str(self.path or '').replace('\\', '/')
         parsed = PurePosixPath(path)
         if (
@@ -57,6 +70,8 @@ class ImportedTreeEntry:
 
 @dataclass(frozen=True)
 class TemplateValidation:
+    """模板校验结果：是否通过、错误列表、数据入口与统计摘要。"""
+
     valid: bool
     errors: tuple[str, ...]
     data_entry_path: str
@@ -74,6 +89,18 @@ TEMPLATES = (
 
 
 def resolve_template(template_id: str, formats: Iterable[CvatExportFormat]) -> ResolvedTemplate:
+    """按 ID 解析模板并绑定 CVAT 当前可用的导出格式。
+
+    Args:
+        template_id: 模板 ID。
+        formats: CVAT 可用格式列表。
+
+    Returns:
+        绑定运行期格式名的解析模板。
+
+    Raises:
+        CvatValidationError: 模板未知或 CVAT 未提供对应格式时。
+    """
     spec = next((item for item in TEMPLATES if item.id == str(template_id or '').strip()), None)
     if spec is None:
         raise CvatValidationError('未知 CVAT 模板', code='training_cvat.template_not_found')
@@ -98,6 +125,7 @@ def resolve_template(template_id: str, formats: Iterable[CvatExportFormat]) -> R
 
 
 def _expected_label_path(image_path: str) -> str:
+    """推导图片对应的标签文件路径（images 目录段替换为 labels、后缀换 .txt）。"""
     path = PurePosixPath(image_path)
     parts = list(path.parts)
     if 'images' in parts:
@@ -106,6 +134,15 @@ def _expected_label_path(image_path: str) -> str:
 
 
 def _validate_yolo(paths: set[str], *, allow_background: bool) -> TemplateValidation:
+    """校验 YOLO 目录结构：data.yaml、图片与匹配标签。
+
+    Args:
+        paths: 导入文件树的全部相对路径。
+        allow_background: 是否允许缺少标签的背景图（仅 detect 模板）。
+
+    Returns:
+        校验结果，摘要含图片/标签/背景计数。
+    """
     errors: list[str] = []
     if 'data.yaml' not in paths:
         errors.append('缺少 data.yaml')
@@ -128,6 +165,7 @@ def _validate_yolo(paths: set[str], *, allow_background: bool) -> TemplateValida
 
 
 def _validate_coco(paths: set[str]) -> TemplateValidation:
+    """校验 COCO 目录结构：annotations/*.json 与图片数据文件。"""
     annotations = sorted(
         path for path in paths
         if path.startswith('annotations/') and path.endswith('.json')
@@ -150,6 +188,18 @@ def validate_imported_tree(
     template: ResolvedTemplate,
     entries: Iterable[ImportedTreeEntry],
 ) -> TemplateValidation:
+    """按模板校验导入文件树结构（重复路径直接拒绝）。
+
+    Args:
+        template: 解析后的模板。
+        entries: 导入文件树条目集合。
+
+    Returns:
+        校验结果；raw-cvat 模板要求存在 annotations.xml。
+
+    Raises:
+        CvatValidationError: 路径重复或模板校验器未注册时。
+    """
     normalized = tuple(entries)
     paths = {entry.path for entry in normalized}
     if len(paths) != len(normalized):

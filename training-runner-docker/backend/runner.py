@@ -71,10 +71,12 @@ class TrainingRunnerDocker(PluginService):
         )
 
     def _monitor_tick_shim(self, payload):
+        """延迟加载 monitor tick worker 处理（规避沙箱 dataclass 拦截）。"""
         from .event_handlers import monitor_tick_handler
         return monitor_tick_handler(self, payload)
 
     def _artifact_recovery_shim(self, payload):
+        """延迟加载制品清理恢复 worker 处理。"""
         from .event_handlers import recover_artifact_cleanup
         return recover_artifact_cleanup(self, payload)
 
@@ -93,17 +95,20 @@ class TrainingRunnerDocker(PluginService):
 
     # 事件订阅入口：manifest events 把它们绑到该方法名
     def on_scheduler_job_dispatched(self, event):
+        """处理调度器任务派发事件，委托 event_handlers 执行派发编排。"""
         # 延迟导入：event_handlers 模块导入了 dataclass DTO，必须在
         # sandbox 解除 dataclass 拦截之后才能加载。
         from .event_handlers import handle_scheduler_job_dispatched
         handle_scheduler_job_dispatched(self, event)
 
     def on_scheduler_job_cancel_requested(self, event):
+        """处理调度器任务取消请求事件，委托 event_handlers 执行取消。"""
         from .event_handlers import handle_scheduler_job_cancel_requested
         handle_scheduler_job_cancel_requested(self, event)
 
     # RunnerPort 7 个方法
     def capabilities(self) -> RunnerCapability:
+        """声明 runner 能力集（当前不声明附加能力）。"""
         # 当前不声明任何附加能力；gang 调度与迁移能力尚未接入本运行器
         return RunnerCapability(kind=self.KIND, features=frozenset())
 
@@ -112,14 +117,30 @@ class TrainingRunnerDocker(PluginService):
         job: JobSpecForRunner,
         allocation: GpuAllocationForRunner,
     ) -> PrepHandle:
+        """旧 RunnerPort prepare 入口；Docker 新任务必须走正式 V3 派发。
+
+        Raises:
+            DockerDispatchError: 总是拒绝直接调用。
+        """
         from .services.lifecycle import DockerDispatchError
         raise DockerDispatchError("Docker 新任务必须通过正式 V3 派发")
 
     def launch(self, prep_handle: PrepHandle) -> ExecHandle:
+        """旧 RunnerPort launch 入口；Docker 新任务必须走正式 V3 派发。
+
+        Raises:
+            DockerDispatchError: 总是拒绝直接调用。
+        """
         from .services.lifecycle import DockerDispatchError
         raise DockerDispatchError("Docker 新任务必须通过正式 V3 派发")
 
     def signal(self, exec_handle: ExecHandle, signal: str) -> None:
+        """向训练容器发送信号，委托 lifecycle.do_signal。
+
+        Args:
+            exec_handle: 执行句柄。
+            signal: 信号名（TERM/KILL/PAUSE/RESUME）。
+        """
         from .event_handlers import _build_lifecycle_deps
         from .services.lifecycle import do_signal
 
@@ -127,6 +148,14 @@ class TrainingRunnerDocker(PluginService):
         do_signal(exec_handle.handle_id, signal, deps)
 
     def probe(self, exec_handle: ExecHandle) -> ProbeResult:
+        """探测执行状态并归一为 ProbeResult（终态保证 exit_code 非 None）。
+
+        Args:
+            exec_handle: 执行句柄。
+
+        Returns:
+            含状态、退出码、心跳与完成时间的探测结果。
+        """
         from .event_handlers import _build_lifecycle_deps
         from .services.lifecycle import do_probe
 
@@ -170,6 +199,12 @@ class TrainingRunnerDocker(PluginService):
         exec_handle: ExecHandle | None = None,
         retain_artifacts: bool = False,
     ) -> None:
+        """清理执行资源；无参调用走宿主生命周期清理，有参走任务清理。
+
+        Args:
+            exec_handle: 可选执行句柄；None 表示宿主生命周期清理。
+            retain_artifacts: 是否保留制品。
+        """
         # 无参数时走宿主生命周期清理；有参数时才是 RunnerPort 任务清理。
         if exec_handle is None:
             return super().cleanup()

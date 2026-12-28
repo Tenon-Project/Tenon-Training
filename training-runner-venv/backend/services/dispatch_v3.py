@@ -67,10 +67,12 @@ _CREDENTIAL_PATTERNS = (
 
 
 def _is_validation_error_text(text: str) -> bool:
+    """判断异常文本是否命中已知启动参数/环境准备校验错误标记。"""
     return any(marker in text for marker in _VALIDATION_ERROR_MARKERS)
 
 
 def _safe_error_detail(exc: BaseException, redactions: tuple[str, ...] = ()) -> str:
+    """生成脱敏后的异常摘要：替换已知密钥、凭据形态与查询串并截断。"""
     text = str(exc or "").strip()
     for secret in redactions:
         if isinstance(secret, str) and secret and secret in text:
@@ -87,6 +89,30 @@ def _safe_error_detail(exc: BaseException, redactions: tuple[str, ...] = ()) -> 
 
 
 def _default_dispatch_executor(**kwargs) -> RunnerDispatchReceipt:
+    """Venv 默认派发执行器：prepare → launch → 返回冻结回执。
+
+    按序完成取消检查、制品扩容量探测、密钥与 tracking 环境变量注入、
+    guarded 输入暂存与代码镜像绑定、prepare 状态持久化，随后 launch；
+    各阶段失败按可补偿/不确定/参数错误分类映射为 SDK 派发异常，异常
+    文本一律经 _safe_error_detail 脱敏。
+
+    Args:
+        **kwargs: SDK 派发框架注入的 plugin/request/dispatch_id/
+            request_digest 等关键字参数。
+
+    Returns:
+        含执行身份的 RunnerDispatchReceipt。
+
+    Raises:
+        RunnerDispatchUncertainError: prepare/launch 结果不确定时。
+        RunnerDispatchCompensatedError: 已补偿清理的确定性失败时。
+        RunnerLaunchArgumentError: 启动参数无效时。
+        RunnerEntrypointMissingError: 训练入口缺失时。
+        RunnerDependencyMissingError: 启动依赖缺失时。
+        RunnerQuotaConflictError: 配额卷容量不兼容时。
+        RunnerQuotaUnavailableError: 节点无法执行容量限制时。
+        RunnerIsolationAccountUnavailableError: 隔离账户不可创建时。
+    """
     plugin = kwargs["plugin"]
     request = kwargs["request"]
     dispatch_id = kwargs["dispatch_id"]
@@ -266,11 +292,13 @@ _dispatch_executor: DispatchExecutor = _default_dispatch_executor
 
 
 def configure_dispatch_executor(executor: DispatchExecutor | None) -> None:
+    """测试 seam：注入自定义派发执行器；None 恢复默认执行器。"""
     global _dispatch_executor
     _dispatch_executor = _default_dispatch_executor if executor is None else executor
 
 
 def reset_dispatch_executor() -> None:
+    """恢复默认派发执行器（测试收尾用）。"""
     configure_dispatch_executor(None)
 
 
@@ -280,6 +308,19 @@ def _recover_receipt_from_exec_state(
     dispatch_id: str,
     request_digest: str,
 ) -> RunnerDispatchReceipt | None:
+    """从确定性 exec state 恢复派发回执；身份不完整时判不确定。
+
+    Args:
+        request: 派发请求字典。
+        dispatch_id: 64 位派发 ID。
+        request_digest: 请求摘要。
+
+    Returns:
+        exec state 存在且身份完整时返回回执，否则返回 None。
+
+    Raises:
+        RunnerDispatchUncertainError: state 存在但无法证明执行身份时。
+    """
     exec_handle_id = f"dispatch-{dispatch_id}"
     state = state_cache.load_exec_state(exec_handle_id)
     if state is None:
@@ -318,6 +359,16 @@ def _recover_receipt_from_exec_state(
 
 
 def _compensate_unregistered_execution(plugin, payload, receipt: RunnerDispatchReceipt) -> bool:
+    """补偿清理未登记到 Core 的执行：节点清理 + 缓存与脱敏上下文回收。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 派发请求载荷。
+        receipt: 已派发的回执。
+
+    Returns:
+        节点清理确认且全部本地状态回收成功返回 True，否则 False。
+    """
     from ..event_handlers import _build_lifecycle_deps, _cleanup_compensated_redactions
     from .lifecycle import NODE_VENV_CLEANUP, _attempt_fields, _dispatch_and_wait
 
@@ -347,6 +398,12 @@ def _compensate_unregistered_execution(plugin, payload, receipt: RunnerDispatchR
 
 
 def _confirm_registered_execution(plugin, receipt: RunnerDispatchReceipt) -> bool | None:
+    """向 Core 查询执行登记状态，核验回执与持久记录是否一致。
+
+    Returns:
+        一致返回 True，明确未登记返回 False，查询失败或记录不完整
+        返回 None（无法确认）。
+    """
     try:
         persisted = plugin.call_plugin_api(
             "training-core", "training.runner.execution.get",
@@ -376,6 +433,25 @@ def dispatch_runner_envelope_v3(
     trusted_caller_plugin_id: object | None = None,
     invocation_actor_user_id: object | None = None,
 ) -> RunnerDispatchReceipt:
+    """Scheduler V3 派发入口：幂等信封校验、执行与 Core 登记。
+
+    委托 SDK 的 dispatch_exact_envelope 完成调用方核验、派发状态认领、
+    执行与回执恢复；随后向 training-core 登记执行。登记失败时按
+    「已确认 / 已补偿 / 不确定」三态收敛，登记响应无效同样处理。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 派发信封载荷。
+        trusted_caller_plugin_id: 可信调用方插件 ID；缺省从运行时取。
+        invocation_actor_user_id: 最终用户 ID；缺省从运行时取。
+
+    Returns:
+        冻结的 RunnerDispatchReceipt。
+
+    Raises:
+        RunnerDispatchCompensatedError: 登记失败且进程已补偿清理时。
+        RunnerDispatchUncertainError: 登记与补偿状态不确定时。
+    """
     from ..event_handlers import _coerce_dtos
     from src.plugin_sdk.runtime import (
         get_actor_user_id,

@@ -1,3 +1,10 @@
+"""Gang 分布式训练网络预检与清理。
+
+为 Gang 调度创建（或复用）节点间的内部 Docker 网络，并在每个成员
+节点上启动受限探测容器，做全互连可达性与吞吐采样；探测完成后强制
+清理探测容器，失败路径尽力移除空网络。
+"""
+
 import json
 from time import sleep
 from uuid import UUID
@@ -56,12 +63,14 @@ with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3) as pee
 
 
 def _uuid(value):
+    """校验值为规范 UUID 字符串。"""
     if type(value) is not str or str(UUID(value)) != value:
         raise ValueError("分布式网络标识无效")
     return value
 
 
 def _call(deps, node, resource, operation, payload):
+    """向节点 Docker 资源发起一次同步操作并解包数据。"""
     from ..event_handlers import _unwrap_docker_data
 
     result = _dispatch_and_wait(deps, deps.actor_context, node, (resource, operation), payload)
@@ -69,6 +78,20 @@ def _call(deps, node, resource, operation, payload):
 
 
 def _inspect_network(deps, node, name, gang_id):
+    """检查网络存在且归属当前 Gang（内部网络、标签匹配、驱动合法）。
+
+    Args:
+        deps: 生命周期依赖集合。
+        node: 节点 UUID。
+        name: 网络名。
+        gang_id: Gang ID。
+
+    Returns:
+        网络 inspect 结果。
+
+    Raises:
+        ValueError: 网络不存在或身份不匹配时。
+    """
     result = _call(deps, node, "network", "inspect", {"name": name})
     if (result.get("Name") != name or result.get("Internal") is not True
             or (result.get("Labels") or {}).get(_LABEL) != gang_id
@@ -79,6 +102,16 @@ def _inspect_network(deps, node, name, gang_id):
 
 
 def remove_network_if_empty(deps, node, gang_id) -> bool:
+    """尽力移除空的 Gang 网络（重试有界退避；仅剩系统端点视为空）。
+
+    Args:
+        deps: 生命周期依赖集合。
+        node: 网络所属节点 UUID。
+        gang_id: Gang ID。
+
+    Returns:
+        网络已不存在或成功移除返回 True；仍有业务容器占用返回 False。
+    """
     name = f"sm-training-{_uuid(gang_id)}"
     for delay in (0, 0.25, 0.5, 1, 2):
         if delay:
@@ -111,6 +144,16 @@ def remove_network_if_empty(deps, node, gang_id) -> bool:
 
 
 def _network_owner(deps, nodes, gang_id):
+    """选择网络归属节点：优先可用 Swarm 控制节点的 overlay 网络，否则 bridge。
+
+    Args:
+        deps: 生命周期依赖集合。
+        nodes: 候选节点列表。
+        gang_id: Gang ID。
+
+    Returns:
+        (归属节点, 网络创建选项) 二元组。
+    """
     options = {"driver": "bridge", "internal": True, "labels": {_LABEL: gang_id}}
     for node in nodes:
         info = _call(deps, node, "system", "info", {})
@@ -121,6 +164,7 @@ def _network_owner(deps, nodes, gang_id):
 
 
 def _remove_stale_probe(deps, node, name, gang_id):
+    """清理同名残留探测容器；仅当名称被非探测容器占用时报错。"""
     try:
         container = _call(deps, node, "container", "inspect", {"container": name})
     except DockerDispatchError:
@@ -133,6 +177,26 @@ def _remove_stale_probe(deps, node, name, gang_id):
 
 
 def prepare_network(plugin, payload):
+    """为 Gang 任务准备分布式训练网络并做全互连探测。
+
+    校验调用方为 training-core 且携带可信最终用户；节点集合必须与
+    Core 登记的任务成员完全一致。在归属节点创建/复用内部网络，于每个
+    成员节点启动受限探测容器（nobody、cap_drop ALL、只读根、限资源），
+    做 N×(N-1) 全互连采样（连接耗时与吞吐），最后强制清理探测容器；
+    失败时尽力移除空网络。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 含 job_id/gang_id/nodes/port 的字典。
+
+    Returns:
+        含 ready/links/port/owner_node 的探测结果字典。
+
+    Raises:
+        PermissionError: 调用方不可信或节点超出任务范围时。
+        ValueError: 载荷字段或节点集合非法时。
+        DockerDispatchError: 探测容器清理失败时。
+    """
     user_id = get_actor_user_id(default=None)
     if get_caller_plugin_id() != "training-core" or type(user_id) is not int or user_id <= 0:
         raise PermissionError("分布式网络预检需要可信的调度委托")

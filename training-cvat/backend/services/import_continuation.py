@@ -1,3 +1,9 @@
+"""training-cvat 导入续作跨插件委托服务。
+
+在执行 training-core 插件 API 调用前，校验导入任务身份、参数与
+当前状态一致，签发限时的用户与项目委托租约，再以委托方式完成调用。
+"""
+
 from src.plugin_sdk.time import system_now
 from src.plugin_sdk.service import PluginService
 
@@ -12,7 +18,26 @@ _APIS = frozenset({'training.project.get', 'training.dataset.external_tree_impor
 
 
 def call_import_core(plugin: PluginService, row: CvatImportRunRecord, api: str, *args: object, notification_read: bool = False) -> object:
-    """按持久导入记录执行限时的用户与项目委托。"""
+    """按持久导入记录执行限时的用户与项目委托调用。
+
+    校验当前导入记录与传入记录一致、api 在白名单内、终态任务仅允许
+    abort 或只读通知；再核对参数与记录字段逐项匹配，签发 5 分钟
+    委托租约并复验记录版本未变，最后以委托方式调用 training-core。
+
+    Args:
+        plugin: 插件服务对象。
+        row: 当前持有的导入任务记录。
+        api: 要调用的 training-core 插件 API 名。
+        args: API 调用参数。
+        notification_read: 是否为通知链路（仅允许项目成员资格校验）。
+
+    Returns:
+        training-core 的 API 调用结果。
+
+    Raises:
+        CvatForbidden: 身份不匹配、参数不属于当前任务、任务已变更或
+            通知链路发起非只读调用时。
+    """
     if notification_read and api != 'training.project.get':
         raise CvatForbidden('通知只允许校验项目成员资格')
     current = CvatDataRepository().get_import_run(row.id)

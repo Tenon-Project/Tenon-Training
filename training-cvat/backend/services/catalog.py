@@ -1,3 +1,9 @@
+"""training-cvat 资源目录浏览服务。
+
+封装 CVAT 项目/任务目录的分页读取：参数校验、连接鉴权、
+短 TTL 缓存与结果清洗，向 API 层返回统一的分页字典。
+"""
+
 from __future__ import annotations
 
 from src.plugin_sdk.cache_namespace import CacheKey
@@ -11,6 +17,18 @@ _CACHE_TIMEOUT_SECONDS = 60
 
 
 def _pagination(page: object, page_size: object) -> tuple[int, int]:
+    """校验分页参数。
+
+    Args:
+        page: 页码，必须为正整数。
+        page_size: 每页条数，必须在 1 到 200 之间。
+
+    Returns:
+        (页码, 每页条数) 元组。
+
+    Raises:
+        CvatValidationError: 参数类型或范围非法时。
+    """
     if isinstance(page, bool) or not isinstance(page, int) or page < 1:
         raise CvatValidationError('page 必须是正整数')
     if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 200:
@@ -19,12 +37,25 @@ def _pagination(page: object, page_size: object) -> tuple[int, int]:
 
 
 def _positive_id(value: object, field: str) -> int:
+    """校验字段值为正整数。
+
+    Args:
+        value: 待校验的值，拒绝 bool 与非正整数。
+        field: 字段名，用于错误提示。
+
+    Returns:
+        校验通过的正整数。
+
+    Raises:
+        CvatValidationError: 值不是正整数时。
+    """
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise CvatValidationError(f'{field} 必须是正整数')
     return value
 
 
 def _cache_key(kind: str, project_id: str, connection_id: str, page: int, page_size: int, resource_id: int = 0) -> CacheKey:
+    """构造目录分页缓存键（按种类、项目、连接、资源与分页参数维度）。"""
     return CacheKey({
         'kind': kind,
         'project_id': project_id,
@@ -36,10 +67,22 @@ def _cache_key(kind: str, project_id: str, connection_id: str, page: int, page_s
 
 
 def _catalog_cache():
+    """获取目录分页缓存命名空间。"""
     return get_context().cache.namespace('catalog_page')
 
 
 def _sanitize_page(page_result) -> dict[str, object]:
+    """清洗 CVAT 分页结果为统一字典，并校验 count/next_page 合法性。
+
+    Args:
+        page_result: CVAT 客户端返回的分页结果。
+
+    Returns:
+        包含 items/count/next_page 的字典。
+
+    Raises:
+        CvatProtocolError: count 或 next_page 不符合协议约定时。
+    """
     items = []
     for item in page_result.items:
         items.append({
@@ -58,6 +101,14 @@ def _sanitize_page(page_result) -> dict[str, object]:
 
 
 def _validated_cached_page(value: object) -> dict[str, object] | None:
+    """严格校验缓存的分页字典结构，非法时返回 None 触发回源。
+
+    Args:
+        value: 缓存读取的原始值。
+
+    Returns:
+        结构合法时返回清洗后的分页字典，否则 None。
+    """
     if not isinstance(value, dict) or set(value) != {'items', 'count', 'next_page'}:
         return None
     items = value.get('items')
@@ -89,6 +140,7 @@ def _validated_cached_page(value: object) -> dict[str, object] | None:
 
 
 def _client_for(config, plugin_service, client_factory):
+    """按可选工厂构造 CVAT 客户端，缺省走连接服务默认构造。"""
     if client_factory is not None:
         return client_factory(config)
     return build_client(config, plugin_service)
@@ -104,6 +156,24 @@ def list_projects(
     plugin_service,
     client_factory=None,
 ) -> dict[str, object]:
+    """分页列出连接下的 CVAT 项目目录，优先命中缓存。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        connection_id: CVAT 连接 ID。
+        page: 页码，正整数。
+        page_size: 每页条数，1-200。
+        plugin_service: 插件服务对象。
+        client_factory: 可选客户端工厂，用于测试注入。
+
+    Returns:
+        包含 items/count/next_page 的分页字典。
+
+    Raises:
+        CvatValidationError: 分页参数非法或连接不可用时。
+        CvatProtocolError: CVAT 响应结构非法时。
+    """
     page, page_size = _pagination(page, page_size)
     config = get_connection_config(
         actor,
@@ -134,6 +204,25 @@ def list_project_tasks(
     plugin_service,
     client_factory=None,
 ) -> dict[str, object]:
+    """分页列出指定 CVAT 项目下的任务目录，优先命中缓存。
+
+    Args:
+        actor: 操作主体上下文。
+        project_id: 训练项目 ID。
+        connection_id: CVAT 连接 ID。
+        cvat_project_id: CVAT 侧项目 ID，必须为正整数。
+        page: 页码，正整数。
+        page_size: 每页条数，1-200。
+        plugin_service: 插件服务对象。
+        client_factory: 可选客户端工厂，用于测试注入。
+
+    Returns:
+        包含 items/count/next_page 的分页字典。
+
+    Raises:
+        CvatValidationError: 参数非法或连接不可用时。
+        CvatProtocolError: CVAT 响应结构非法时。
+    """
     page, page_size = _pagination(page, page_size)
     cvat_project_id = _positive_id(cvat_project_id, 'cvat_project_id')
     config = get_connection_config(

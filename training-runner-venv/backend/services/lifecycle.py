@@ -1,4 +1,4 @@
-"""lifecycle — venv prepare/launch/signal/probe/log/cleanup orchestration."""
+"""venv 训练执行的生命周期编排：prepare/launch/signal/probe/日志/清理的节点派发与状态管理。"""
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +15,7 @@ from src.plugin_sdk import Log
 
 
 def _prep_record(**fields: object) -> str:
+    """构造 [TENON_PREP_V1] 前缀的准备阶段日志记录（紧凑 JSON）。"""
     return "[TENON_PREP_V1] " + json.dumps(fields, ensure_ascii=True, separators=(",", ":"))
 
 
@@ -70,14 +71,36 @@ _TRANSPORT_LEVEL_FAILURE_MARKERS = (
 
 @dataclass
 class LifecycleDeps:
+    """venv 生命周期编排所需的全部宿主能力（依赖注入接缝）。
+
+    由 event_handlers 的默认构造函数绑定插件宿主能力，测试可整体替换；
+    字段语义与 training-runner-docker 的对应接缝一致。
+    """
+
+    # 调度器派发事件中的 actor_context（job 提交者）。
     actor_context: dict
+
+    # host_execute_command_on_node：以 shell 命令形式在节点执行动作（旧派发通道）。
     execute_command_on_node: Callable[..., object]
+
+    # host_get_node_operation_result(actor, request_id)：查询节点操作结果。
     get_node_operation_result: Callable[[dict, str], dict]
+
+    # host_publish_event(event_name, payload)：发布域事件。
     publish_event: Callable[[str, dict], None]
+
+    # host_dispatch_node_action(actor, node_uuid, action, payload)：签名节点 action 派发（可选）。
     dispatch_node_action: Optional[Callable[[dict, str, str, dict], dict]] = None
+
+    # requirements 预签名回调：已有 URL 直接返回，文本先落对象存储再取 URL（可选）。
     presign_requirements: Optional[Callable[[object], str]] = None
+
+    # host_open_realtime_stream(stream_id, owner_actor)：打开实时日志流（可选）。
     open_realtime_stream: Optional[Callable[[str, object], object]] = None
+
+    # host_close_realtime_stream(stream_id)：关闭实时日志流（可选）。
     close_realtime_stream: Optional[Callable[[str], None]] = None
+
     # —— 可选的按进程加速器采样控制（节点级，增强能力） ——
     enable_gpu_sampling: Optional[Callable[..., None]] = None
     """host_enable_per_process_gpu(actor, node_uuid, **kwargs)"""
@@ -88,21 +111,39 @@ class LifecycleDeps:
     read_gpu_sampling: Optional[Callable[[dict, str], object]] = None
     """host_get_per_process_gpu_config(actor, node_uuid)"""
 
+    # 经 training-core 存储 prepare/launch 阶段日志（job_id, handle_id, stream, offset, text）（可选）。
     publish_preparation_log: Optional[Callable[[str, str, str, int, str], None]] = None
+
+    # 核验 Core 持久取消投影与当前派发绑定是否一致（job_id, handle_id, generation, node_uuid）（可选）。
     check_cancellation: Optional[Callable[[str, str, int, str], bool]] = None
+
+    # 发布可信取消回执事件（publish_event_strict，event_name, payload）（可选）。
     publish_cancellation_receipt: Optional[Callable[[str, dict], None]] = None
+
+    # 判断任务是否启用可靠输出（job_id, handle_id, node_uuid）（可选）。
     reliable_output_enabled: Optional[Callable[[str, str, str], bool]] = None
+
+    # 向 Core 登记可靠输出意图并核验 opened 回执（job_id, handle_id, node_uuid）（可选）。
     open_reliable_output: Optional[Callable[[str,str,str], None]] = None
+
+    # 清理阶段向 Core 提交可靠输出最终封章（job_id, handle_id, node_uuid, proof）（可选）。
     seal_cleanup_output: Optional[Callable[[str,str,str,dict], None]] = None
 
+    # 节点结果轮询的总超时秒数（具名动作另有独立超时表）。
     dispatch_timeout_seconds: int = DEFAULT_DISPATCH_TIMEOUT_SECONDS
+
+    # 节点结果轮询的间隔秒数。
     dispatch_poll_interval_seconds: float = DEFAULT_DISPATCH_POLL_INTERVAL_SECONDS
+
+    # 轮询间隔休眠函数（测试注入用）。
     sleep: Callable[[float], None] = time.sleep
+
+    # 单调时钟函数（测试注入用）。
     clock: Callable[[], float] = time.monotonic
 
 
 class VenvDispatchError(RuntimeError):
-    """Node venv action dispatch failed or timed out."""
+    """节点 venv action 派发失败或超时。"""
 
 
 class VenvDispatchUncertainError(VenvDispatchError):
@@ -110,6 +151,7 @@ class VenvDispatchUncertainError(VenvDispatchError):
 
 
 def _attempt_fields(handle_id: str, generation: int | None) -> dict[str, object]:
+    """构造 attempt 绑定字段（attempt_id/attempt_generation）；无世代时返回空 dict。"""
     if generation is None:
         return {}
     if type(generation) is not int or not 1 <= generation <= 2**63 - 1 or re.fullmatch(r"dispatch-[0-9a-f]{64}", handle_id) is None:
@@ -133,9 +175,9 @@ def cancel_proven_attempt(deps: LifecycleDeps, *, actor: dict, job_id: str, node
         if cleaned.get("ok") is not True or cleaned.get("cleaned") is not True or any(cleaned.get(k) != v for k, v in expected.items()):
             raise VenvDispatchUncertainError("节点未提供匹配的任务清理回执")
         _apply_cleanup_capture_proof(deps,actor,job_id,node_uuid,handle_id,cleaned)
-        # The Core fence retains exact identity for ACK retry; local monitoring
-        # must not keep probing a positively cleaned workload. Preserve bounded
-        # output/redaction metadata for delayed or reliable final log delivery.
+        # Core 侧凭据保留精确身份用于 ACK 重试；本地监控不得继续探测已确认
+        # 清理完毕的工作负载。为延迟或可靠的最终日志投递保留有界的
+        # 输出/脱敏元数据。
         from . import state_cache
         _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
         _drop_progress_binding(handle_id, "prepare")
@@ -159,6 +201,12 @@ def cancel_proven_attempt(deps: LifecycleDeps, *, actor: dict, job_id: str, node
 
 
 def _apply_cleanup_capture_proof(deps, actor, job_id, node_uuid, handle_id, result):
+    """核验 cleanup 回执中的可靠输出捕获证明并提交封章。
+
+    仅当节点声明 reliable_output 且捕获已关闭时生效；final/ack 序号与
+    不完整标记类型非法时报不确定。ack 落后于 final 时把 exec state 标
+    记为待 ACK，等待后续可靠输出补投。
+    """
     if (deps.seal_cleanup_output is None or result.get("reliable_output") is not True
             or result.get("output_capture_closed") is not True):
         return
@@ -177,6 +225,7 @@ def _apply_cleanup_capture_proof(deps, actor, job_id, node_uuid, handle_id, resu
 
 def _cleanup_bound_attempt(deps: LifecycleDeps, *, actor: dict, job_id: str, node_uuid: str,
                            handle_id: str, generation: int | None) -> None:
+    """对绑定了 attempt 世代的执行发起 cleanup 并核验回执；无世代时跳过。"""
     if generation is None:
         return
     identity = {"job_id": job_id, **_attempt_fields(handle_id, generation)}
@@ -229,12 +278,16 @@ class _VenvDispatchRejectedError(VenvDispatchError):
 
 @dataclass(frozen=True)
 class PrepHandleData:
+    """prepare 阶段成功后的句柄数据：派发句柄与目标节点。"""
+
     handle_id: str
     node_uuid: str
 
 
 @dataclass(frozen=True)
 class ExecHandleData:
+    """launch 阶段成功后的执行句柄数据：进程身份、节点、任务与启动时间。"""
+
     handle_id: str
     process_id: str
     node_uuid: str
@@ -243,6 +296,7 @@ class ExecHandleData:
 
 
 def _progress_token(handle_id: str, job_id: str, operation: str) -> str:
+    """生成进度令牌并登记 SHA-256 哈希绑定；存储失败时返回空串（不阻断主流程）。"""
     from . import state_cache
     token = uuid.uuid4().hex
     try:
@@ -256,23 +310,25 @@ def _progress_token(handle_id: str, job_id: str, operation: str) -> str:
 
 
 def _drop_progress_binding(handle_id: str, operation: str) -> None:
+    """关闭进度令牌绑定：写入 closed_at 作为有界排空窗口。"""
     from . import state_cache
     try:
         key = f"log-{handle_id}-{operation}"
         binding = state_cache.load_prep_state(key)
         if binding:
-            # Gateway asynchronous delivery may arrive just after operation
-            # completion. Keep proof only for a short bounded drain window.
+            # 网关异步投递可能在操作完成后才到达；只保留短期有界的
+            # 排空窗口证明。
             state_cache.save_prep_state(key, {**binding, "closed_at": time.time()})
     except Exception:
-        # The binding is proof-hash-only, expires automatically, and still
-        # requires training-core current-execution authorization.
+        # 绑定只存证明哈希、自动过期，且仍需 training-core 当前执行的
+        # 授权；失败可安全忽略。
         pass
 
 
 def _startup_failure_label(exc: Exception) -> str:
-    # Match known fixed failure categories. Never echo the underlying error,
-    # whose message can contain private command arguments or environment values.
+    """把启动失败归类为已知固定类别；绝不回显底层错误原文（可能含私有参数）。"""
+    # 只匹配已知的固定失败类别；底层错误消息可能包含私有命令参数或
+    # 环境值，绝不外传。
     detail = str(exc).lower()
     if "native account isolation startup failed" in detail or "systemd" in detail:
         return "isolation"
@@ -288,7 +344,7 @@ def _startup_failure_label(exc: Exception) -> str:
 
 
 def _prepare_failure_label(exc: Exception) -> str:
-    """Return a known diagnostic category without including command arguments."""
+    """返回已知的准备失败诊断类别，不包含命令参数。"""
     detail = str(exc).lower()
     known = (
         ("package install failed:", "package_install"),
@@ -317,6 +373,7 @@ def _prepare_failure_label(exc: Exception) -> str:
 
 
 def _preparation_log(deps, job_id, handle_id, stream, offset, text) -> bool:
+    """尽力发布一条 prepare/launch 阶段日志；回调缺失或失败时静默跳过。"""
     if deps.publish_preparation_log is not None:
         try:
             deps.publish_preparation_log(job_id, handle_id, stream, offset, text)
@@ -327,12 +384,13 @@ def _preparation_log(deps, job_id, handle_id, stream, offset, text) -> bool:
 
 
 def _preparation_log_warning(deps, job_id, handle_id) -> bool:
+    """发布 preparation_logs_incomplete 告警记录（stderr 固定偏移 90_500_000）。"""
     return _preparation_log(deps, job_id, handle_id, "stderr", 90_500_000,
                             _prep_record(stage="preparation_logs_incomplete"))
 
 
 def _preparation_logs_incomplete(result: object) -> bool:
-    """Only an explicit signed Node boolean is a preparation-log warning."""
+    """仅节点显式签名的布尔字段才构成 prepare 日志不完整告警。"""
     if not isinstance(result, Mapping) or "preparation_logs_incomplete" not in result:
         return False
     value = result["preparation_logs_incomplete"]
@@ -351,6 +409,29 @@ def do_prepare(
     request_digest: str = "",
     attempt_generation: int | None = None,
 ) -> PrepHandleData:
+    """准备 venv 执行环境：构建 spec、落盘 prep state 并派发节点 prepare 动作。
+
+    派发前写入运行时 launch spec（含 Secret），先发布 preparing 事件再
+    dispatch；失败路径按拒绝/不确定区分清理策略，并在 V3 派发下补齐
+    preparation 日志标记。
+
+    Args:
+        job: 训练任务对象。
+        allocation: 节点分配结果。
+        deps: 生命周期依赖集合。
+        handle_id: 指定派发句柄；缺省生成 uuid。
+        dispatch_id: V3 派发的 dispatch id；空串表示非 V3 路径。
+        request_digest: V3 派发请求摘要，写入 prep state 供幂等复验。
+        attempt_generation: 确定性派发的 attempt 世代号。
+
+    Returns:
+        PrepHandleData（handle_id 与 node_uuid）。
+
+    Raises:
+        VenvDispatchError: 节点派发失败或超时。
+        VenvDispatchUncertainError: 派发结果不确定或取消状态无法确认。
+        ValueError: attempt 绑定字段非法。
+    """
     from .venv_spec import build_venv_run_spec
     from . import state_cache
 
@@ -429,9 +510,8 @@ def do_prepare(
             state_cache.save_prep_state(handle_id, state)
         check_cancel(force=True)
     except VenvDispatchUncertainError:
-        # The node may still be installing dependencies after a transport failure.
-        # Drop raw secrets but retain the deterministic, redacted prep identity;
-        # never advertise compensation or replay another preparation automatically.
+        # 传输级失败后节点可能仍在安装依赖。丢弃原始 Secret，但保留确定
+        # 性的、已脱敏的 prep 身份；绝不宣告补偿或自动重放下一次准备。
         _RUNTIME_LAUNCH_SPECS.pop(handle_id, None)
         raise
     except Exception as prepare_exc:
@@ -475,6 +555,25 @@ def do_launch(
     exec_handle_id: str | None = None,
     before_launch: Callable[[str], None] | None = None,
 ) -> ExecHandleData:
+    """从 prep state 启动训练进程：核验取消状态、派发节点 launch 并落盘 exec state。
+
+    V3 派发（exec_handle_id 非空）时复用既有 exec state 做幂等返回；
+    失败路径按拒绝/不确定区分补偿，process identity 不确定时抛
+    VenvDispatchUncertainError 禁止自动重放。
+
+    Args:
+        prep_handle_id: prepare 阶段句柄。
+        deps: 生命周期依赖集合。
+        exec_handle_id: V3 派发指定的执行句柄；None 表示非 V3 路径。
+        before_launch: 派发前的回调（用于 V3 分配副作用登记）。
+
+    Returns:
+        ExecHandleData（执行句柄、进程身份、节点、任务与启动时间）。
+
+    Raises:
+        VenvDispatchError: prep state 缺失、派发失败或超时。
+        VenvDispatchUncertainError: 派发结果或进程身份不确定。
+    """
     from . import state_cache
     from .monitor import add_active_exec
 
@@ -601,9 +700,9 @@ def do_launch(
         # 运行时长上限由 monitor 看门狗执行并跨重启保留，节点侧的时限只是第一道。
         "timeout_seconds": _nonnegative_int(spec_payload.get("timeout_seconds")),
         "actor_context": actor,
-        # V3 dispatch returns to the scheduler before Core commits allocating ->
-        # dispatching. Keep the monitor projection at preparing so it never
-        # races ahead of Core commit or suppresses a follow-up running signal.
+        # V3 派发在 Core 提交 allocating -> dispatching 之前就返回调度器。
+        # 监控投影保持 preparing，避免抢跑 Core 提交或吞掉后续的 running
+        # 信号。
         "last_known_state": "preparing" if is_v3_dispatch else "running",
         "collect_artifacts": spec_payload.get("collect_artifacts") is True,
         **({"preparation_logs_incomplete": True,
@@ -702,6 +801,7 @@ def _validate_deterministic_exec_state(
     dispatch_id: str,
     request_digest: str,
 ) -> None:
+    """严格校验既有 exec state 的每个字段类型与值，证明其属于当前确定性派发。"""
     valid_states = {"running", "paused", "completed", "failed", "killed"}
     if (
         type(state) is not dict
@@ -728,6 +828,7 @@ def _validate_deterministic_exec_state(
 
 
 def _secret_env_keys(job) -> tuple[str, ...]:
+    """收集需要在 spec 与日志中脱敏的 Secret 环境变量名（含 SM_TRACKING_TOKEN）。"""
     keys = [
         str(ref)
         for ref in (job.secret_refs or ())
@@ -743,11 +844,13 @@ def _secret_env_keys(job) -> tuple[str, ...]:
 
 
 def _store_runtime_launch_spec(handle_id: str, spec_payload: dict, secret_env_keys: tuple[str, ...]) -> None:
+    """暂存含原始 Secret 的运行 spec（仅有 Secret 键时），供 launch 取回。"""
     if secret_env_keys:
         _RUNTIME_LAUNCH_SPECS[str(handle_id)] = dict(spec_payload or {})
 
 
 def _pop_runtime_launch_spec(handle_id: str, secret_env_keys: tuple[str, ...]) -> Optional[dict]:
+    """取出并移除暂存的运行 spec；含 Secret 键但暂存缺失时拒绝以脱敏 env 启动。"""
     payload = _RUNTIME_LAUNCH_SPECS.pop(str(handle_id), None)
     if payload is None and secret_env_keys:
         raise VenvDispatchError("runtime Secret payload missing; refusing to launch with redacted env")
@@ -755,6 +858,7 @@ def _pop_runtime_launch_spec(handle_id: str, secret_env_keys: tuple[str, ...]) -
 
 
 def _redact_spec_env(spec_payload: dict, secret_env_keys: tuple[str, ...]) -> dict:
+    """生成脱敏副本：Secret 环境变量值与预签名 URL 替换为占位符。"""
     redacted = dict(spec_payload or {})
     if "input_file_refs" in redacted:
         redacted["input_file_refs"] = [
@@ -778,6 +882,20 @@ def _redact_spec_env(spec_payload: dict, secret_env_keys: tuple[str, ...]) -> di
 
 
 def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
+    """向运行中的训练进程发送 TERM/KILL/PAUSE/RESUME 信号。
+
+    进程已退出（no such process 等）时幂等吸收；PAUSE/RESUME 会把 exec
+    state 投影为 paused/running，真实终态由 monitor 探针确认。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        signal: 信号名（ALLOWED_SIGNALS 之一）。
+        deps: 生命周期依赖集合。
+
+    Raises:
+        ValueError: signal 不在白名单内时。
+        VenvDispatchError: 节点派发失败时（幂等吸收的进程不存在错误除外）。
+    """
     from src.plugin_sdk.workload import ALLOWED_SIGNALS
     from . import state_cache
 
@@ -811,6 +929,19 @@ def do_signal(exec_handle_id: str, signal: str, deps: LifecycleDeps) -> None:
 
 
 def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
+    """探测训练进程当前状态并把终态写回 exec state。
+
+    未知 handle 视为 killed；已处于终态直接返回缓存。运行中则向节点发
+    起 probe 解析真实状态与退出码，并更新完成时间与心跳；probe 失败时
+    保留最后已知状态。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        deps: 生命周期依赖集合。
+
+    Returns:
+        含 state/exit_code/last_heartbeat（终态另含 finished_at）的字典。
+    """
     from .monitor import _parse_probe_state
     from . import state_cache
 
@@ -872,7 +1003,21 @@ def do_probe(exec_handle_id: str, deps: LifecycleDeps) -> dict:
 
 
 def do_collect_logs(exec_handle_id: str, since_offset: int, deps: LifecycleDeps, *, stream: str = "stdout") -> dict:
-    """从插件自有节点输出缓存读取日志。"""
+    """从插件自有节点输出缓存读取日志。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        since_offset: 起始字节偏移（非负）。
+        deps: 生命周期依赖集合（此路径不直接消费）。
+        stream: 日志流（stdout/stderr）。
+
+    Returns:
+        含 stream/offset/data 的字典；未知 handle 返回空增量。
+
+    Raises:
+        ValueError: since_offset 为负或 stream 非法时。
+        VenvDispatchError: exec state 缺少 job_id 时。
+    """
     from . import state_cache
 
     if since_offset < 0:
@@ -935,6 +1080,19 @@ def _release_gpu_sampling_if_available(
 
 
 def do_cleanup(exec_handle_id: str, retain_artifacts: bool, deps: LifecycleDeps) -> bool:
+    """清理训练执行：移除活跃登记、关闭实时流、派发节点 cleanup 并发布事件。
+
+    节点清理失败时保留 exec state（待补投可靠输出）与错误汇总，并发布
+    runner.cleanup.failed；成功则删除状态与日志偏移。
+
+    Args:
+        exec_handle_id: 执行句柄 ID。
+        retain_artifacts: 是否保留制品（True 时节点侧不删除工作目录）。
+        deps: 生命周期依赖集合。
+
+    Returns:
+        清理是否全部成功（无 cleanup_errors）。
+    """
     from . import state_cache
     from .monitor import remove_active_exec
 
@@ -1194,7 +1352,7 @@ def _extract_failed_reason(result: dict, payload_result: object) -> str:
 
 
 def _exact_cleanup_payload(action: str, request_id: str, result: dict) -> dict:
-    """Decode the authenticated HostOps RPC envelope for exact cleanup proofs."""
+    """解码经认证的 HostOps RPC 信封，提取精确 cleanup 回执。"""
     if action not in {NODE_VENV_CLEANUP, NODE_VENV_CANCEL_PREPARE} or "result" not in result:
         return result
     if (result.get("ok") is not True or result.get("plugin_id") != "training-runner-venv"
@@ -1214,6 +1372,30 @@ def _dispatch_and_wait(
     uncertain_after_dispatch_attempt: bool = False,
     before_poll: Callable[[], None] | None = None,
 ) -> dict:
+    """派发节点 action 并按动作专属超时轮询结果，区分拒绝/不确定/成功。
+
+    优先走 dispatch_node_action 签名通道，缺失时回退 shell 命令通道。
+    立即返回的失败按传输级/业务级区分；轮询路径在超时前持续查询节点
+    操作结果。uncertain_after_dispatch_attempt 下任何无法确认的失败都
+    归为 VenvDispatchUncertainError，禁止调用方自动重放。
+
+    Args:
+        deps: 生命周期依赖集合。
+        actor: 派发 actor 上下文。
+        node_uuid: 目标节点。
+        action: 节点 action 名。
+        payload: 动作载荷。
+        uncertain_after_dispatch_attempt: 派发已发出后失败是否归为不确定。
+        before_poll: 每轮轮询前的回调（如取消检查）。
+
+    Returns:
+        节点动作结果（cleanup 类动作为解包后的精确回执）。
+
+    Raises:
+        VenvDispatchUncertainError: 传输级失败或结果不确定时。
+        _VenvDispatchRejectedError: 节点明确拒绝且确认未创建资源时。
+        VenvDispatchError: 派发失败、状态异常或超时。
+    """
     try:
         if deps.dispatch_node_action is not None:
             dispatched = deps.dispatch_node_action(
@@ -1349,11 +1531,13 @@ def _publish_cleanup_event(
 
 
 def _node_action_command(action: str, payload: dict) -> str:
+    """把节点 action 与载荷序列化为 tenon-node-action shell 命令。"""
     body = json.dumps({"action": action, "payload": payload}, ensure_ascii=False, sort_keys=True)
     return f"tenon-node-action {shlex.quote(body)}"
 
 
 def _prepare_payload(spec_payload: dict) -> dict:
+    """从运行 spec 提取节点 prepare 动作载荷（含 attempt 绑定与输入引用）。"""
     fields = (
         "request_id",
         "job_id",
@@ -1376,6 +1560,7 @@ def _prepare_payload(spec_payload: dict) -> dict:
 
 
 def _launch_payload(spec_payload: dict) -> dict:
+    """从运行 spec 提取节点 launch 动作载荷（含 attempt 绑定与制品收集开关）。"""
     fields = (
         "request_id",
         "job_id",
@@ -1398,6 +1583,7 @@ def _launch_payload(spec_payload: dict) -> dict:
 
 
 def _coerce_mapping(value) -> dict:
+    """把任意映射复制为普通 dict；非映射返回空 dict。"""
     if isinstance(value, dict):
         return dict(value)
     if isinstance(value, Mapping):
@@ -1406,6 +1592,7 @@ def _coerce_mapping(value) -> dict:
 
 
 def _extract_process_id(result) -> str:
+    """从节点动作结果中提取进程标识（pid 字符串，兼容嵌套 result/data）。"""
     if not isinstance(result, dict):
         return ""
     for key in ("process_id", "pid", "process", "id"):
@@ -1458,6 +1645,7 @@ def _extract_v3_process_id(result) -> str:
 
 
 def _pid_value(process_id: str) -> int:
+    """把 ``pid:<decimal>`` 字符串解析为非负整数 pid；非法时返回 0。"""
     value = str(process_id or '').strip()
     if value.startswith('pid:'):
         value = value[4:]
@@ -1469,6 +1657,7 @@ def _pid_value(process_id: str) -> int:
 
 
 def _as_bytes(value) -> bytes:
+    """把任意值安全转为 bytes：None/不可识别类型返回空串，str 按 UTF-8 编码。"""
     if value is None:
         return b""
     if isinstance(value, (bytes, bytearray)):
@@ -1479,6 +1668,7 @@ def _as_bytes(value) -> bytes:
 
 
 def _now_ms() -> int:
+    """返回当前 Unix 时间的毫秒整数。"""
     return int(time.time() * 1000)
 
 

@@ -1,4 +1,4 @@
-"""TrainingRunnerVenv — RunnerPort implementation with deferred services."""
+"""TrainingRunnerVenv — 以延迟导入 services 的方式实现 RunnerPort。"""
 from __future__ import annotations
 
 from src.plugin_sdk import PluginService
@@ -26,7 +26,7 @@ def _current_actor_context() -> dict[str, object]:
 
 
 class TrainingRunnerVenv(PluginService):
-    """Venv runner plugin satisfying RunnerPort at runtime."""
+    """Venv 训练 Runner 插件：运行时满足 RunnerPort 契约。"""
 
     KIND = RUNNER_KIND_VENV
 
@@ -37,6 +37,7 @@ class TrainingRunnerVenv(PluginService):
     description = "Venv 训练任务启动器。"
 
     def on_load(self):
+        """注册 monitor tick、cleanup 与制品恢复三个 worker handler。"""
         self.host_register_worker_handler(
             "training_runner_venv.monitor_tick", self._monitor_tick_shim,
         )
@@ -49,14 +50,17 @@ class TrainingRunnerVenv(PluginService):
         )
 
     def _monitor_tick_shim(self, payload):
+        """worker handler 转发：monitor tick（延迟导入避免加载期环依赖）。"""
         from .event_handlers import monitor_tick_handler
         return monitor_tick_handler(self, payload)
 
     def _artifact_recovery_shim(self, payload):
+        """worker handler 转发：制品清理恢复。"""
         from .event_handlers import recover_artifact_cleanup
         return recover_artifact_cleanup(self, payload)
 
     def _cleanup_task_shim(self, payload):
+        """worker handler 转发：任务清理（独立 cleanup lane）。"""
         from .event_handlers import cleanup_task_handler
         return cleanup_task_handler(self, payload)
 
@@ -69,10 +73,12 @@ class TrainingRunnerVenv(PluginService):
         Log.info(f"[{self.plugin_id}] 已禁用")
 
     def on_scheduler_job_dispatched(self, event):
+        """处理调度器派发事件：转发到事件处理模块。"""
         from .event_handlers import handle_scheduler_job_dispatched
         handle_scheduler_job_dispatched(self, event)
 
     def on_scheduler_job_cancel_requested(self, event):
+        """处理调度器取消请求事件：转发到事件处理模块。"""
         from .event_handlers import handle_scheduler_job_cancel_requested
         handle_scheduler_job_cancel_requested(self, event)
 
@@ -89,6 +95,7 @@ class TrainingRunnerVenv(PluginService):
         return handle_output(self, payload)
 
     def capabilities(self) -> RunnerCapability:
+        """声明 Runner 能力集（无附加特性）。"""
         return RunnerCapability(kind=self.KIND, features=frozenset())
 
     def prepare(
@@ -96,6 +103,7 @@ class TrainingRunnerVenv(PluginService):
         job: JobSpecForRunner,
         allocation: GpuAllocationForRunner,
     ) -> PrepHandle:
+        """构建 venv 任务的 prepare 状态并返回 PrepHandle。"""
         from .event_handlers import _build_lifecycle_deps
         from .services.lifecycle import do_prepare
 
@@ -104,6 +112,7 @@ class TrainingRunnerVenv(PluginService):
         return PrepHandle(handle_id=result.handle_id, runner_kind=self.KIND)
 
     def launch(self, prep_handle: PrepHandle) -> ExecHandle:
+        """从 PrepHandle 启动训练进程并返回 ExecHandle。"""
         from .event_handlers import _build_lifecycle_deps
         from .services.lifecycle import do_launch
 
@@ -117,6 +126,7 @@ class TrainingRunnerVenv(PluginService):
         )
 
     def signal(self, exec_handle: ExecHandle, signal: str) -> None:
+        """向训练进程发送 TERM/KILL/PAUSE/RESUME 信号。"""
         from .event_handlers import _build_lifecycle_deps
         from .services.lifecycle import do_signal
 
@@ -124,6 +134,7 @@ class TrainingRunnerVenv(PluginService):
         do_signal(exec_handle.handle_id, signal, deps)
 
     def probe(self, exec_handle: ExecHandle) -> ProbeResult:
+        """探测训练进程状态并归一为 ProbeResult。"""
         from .event_handlers import _build_lifecycle_deps
         from .services.lifecycle import do_probe
 
@@ -166,6 +177,7 @@ class TrainingRunnerVenv(PluginService):
         exec_handle: ExecHandle | None = None,
         retain_artifacts: bool = False,
     ) -> None:
+        """清理训练任务：无参数走宿主生命周期，有参数走 RunnerPort 任务清理。"""
         # 无参数时走宿主生命周期清理；有参数时才是 RunnerPort 任务清理。
         if exec_handle is None:
             return super().cleanup()

@@ -1,4 +1,9 @@
-"""Controlled Docker output collection: exact signed manifest/chunks and Core receipts."""
+"""受控 Docker 产物收集：精确签名的清单/块传输与 Core 回执。
+
+以 guarded_chunk_v1 协议分块收集训练输出产物：逐块经节点签名 action
+取回并校验 SHA-256，再经 training-core push_chunk 提交；原始数据绝不
+进入调用方帧或外泄异常。
+"""
 from __future__ import annotations
 import base64
 import hashlib
@@ -23,13 +28,14 @@ _HEX64=re.compile(r"[a-f0-9]{64}\Z")
 _HEX32=re.compile(r"[a-f0-9]{32}\Z")
 
 def _uuid(value):
+    """校验产物身份标识为规范 UUID 字符串。"""
     if type(value) is not str or str(UUID(value))!=value:
         raise ValueError("invalid artifact identity")
     return value
 
 def _invoke(dispatch,execution,action,payload):
-    # HostOps recognizes these exact owner actions and decrypts collect_chunk
-    # synchronously with no generic Redis response cache/debug/raw worker IPC.
+    # HostOps 识别这些精确的 owner action，并同步解密 collect_chunk，
+    # 不经过通用 Redis 响应缓存/debug/raw worker IPC。
     full_action=f"plugin:training-runner-docker:{action}"
     result=dispatch(dict(execution.get("actor_context") or {}),execution["node_uuid"],full_action,payload)
     if (not isinstance(result,Mapping) or result.get("status")!="completed"
@@ -43,9 +49,15 @@ def _invoke(dispatch,execution,action,payload):
     return rpc["result"]
 
 def _node(plugin,execution,action,payload):
+    """向节点发起一次签名产物操作并核验双层回执。"""
     return _invoke(plugin.host_dispatch_node_action,execution,action,payload)
 
 def probe_expansion(plugin,actor,node_uuid,request_id):
+    """探测节点是否支持目录压缩/多文件匹配产物扩展协议。
+
+    Raises:
+        ValueError: 节点不支持或版本过低时。
+    """
     try:
         reply=_node(plugin,{"actor_context":actor,"node_uuid":node_uuid},"collect_manifest",
                     {"request_id":request_id,"expansion_probe":EXPANSION})
@@ -57,6 +69,7 @@ def probe_expansion(plugin,actor,node_uuid,request_id):
         raise ValueError(EXPANSION_UPGRADE_REQUIRED)
 
 def _common(execution,action,transfer="",index="-",offset="-"):
+    """构造产物操作的公共请求字段（request_id 由动作与传输维度派生）。"""
     handle=execution["handle_id"]
     if type(handle) is not str or re.fullmatch(r"dispatch-[0-9a-f]{64}",handle) is None:
         raise ValueError("formal Docker artifact capture requires reliable V3 execution")
@@ -68,6 +81,7 @@ def _common(execution,action,transfer="",index="-",offset="-"):
             "handle_id":handle,"project_id":_uuid(execution["project_id"]),"container_id":container}
 
 def _plan(plan):
+    """解析并严格校验 Core 下发的产物传输计划。"""
     if not isinstance(plan,Mapping) or plan.get("protocol")!=PROTOCOL:
         raise RuntimeError("guarded artifact transfer protocol unavailable; no legacy upload fallback")
     transfer,attempt=plan.get("transfer_id"),_uuid(plan.get("attempt_id"))
@@ -93,12 +107,14 @@ def _plan(plan):
     return transfer,attempt,chunk,result
 
 def _scope(response,execution,transfer,attempt):
+    """核验节点回执的任务/句柄/传输/尝试身份与协议一致。"""
     if (response.get("job_id")!=execution["job_id"] or response.get("handle_id")!=execution["handle_id"]
             or response.get("transfer_id")!=transfer or response.get("artifact_attempt_id")!=attempt
             or response.get("protocol")!=PROTOCOL):
         raise PermissionError("signed Docker artifact scope mismatch")
 
 def _body(response,length):
+    """校验块 base64 编码长度与 SHA-256 摘要一致。"""
     body=response.get("body_b64")
     if type(body) is not str or len(body)>4*((length+2)//3):
         raise ValueError("invalid artifact chunk encoding")
@@ -110,10 +126,11 @@ def _body(response,length):
     return body,digest
 
 def _commit_one_chunk(plugin,execution,binding,transfer,attempt,index,offset,length):
-    """Raw data never enters the caller frame or an escaping exception.
+    """提交单个产物块：取块、校验、推送 Core，仅返回布尔结果。
 
-    Generic crash collection inspects normal string locals. Catch within this
-    narrow raw boundary and return only a boolean (never an exception/cause).
+    原始数据绝不进入调用方帧或外泄异常：通用崩溃收集会检查普通字符串
+    局部变量，因此在本窄边界内捕获全部异常并只返回布尔值
+    （绝不携带异常对象或原因）。
     """
     response=None;body=None;stored=None
     try:
@@ -132,8 +149,8 @@ def _commit_one_chunk(plugin,execution,binding,transfer,attempt,index,offset,len
                 and type(stored.get("next_offset")) is int and stored["next_offset"]==offset+length
                 and stored.get("chunk_sha256")==sha)
     except BaseException:
-        # Even unexpected cancellation/error objects may carry raw content in
-        # args/tracebacks. No object from this boundary is rethrown or logged.
+        # 意外的取消/错误对象也可能在 args/traceback 中携带原始内容。
+        # 本边界的任何对象都不重新抛出、不写日志。
         return False
     finally:
         if isinstance(response,dict):
@@ -142,8 +159,8 @@ def _commit_one_chunk(plugin,execution,binding,transfer,attempt,index,offset,len
 
 
 def _finish_metadata(plugin,binding,transfer,receipts):
-    # Only verified metadata crosses this boundary. Never carry an arbitrary
-    # host failure exception into the public crash collector.
+    # 只有经过核验的元数据才能越过此边界；绝不把任意的宿主失败
+    # 异常带入公共崩溃收集器。
     try:
         result=plugin.call_plugin_api("training-core","training.artifacts.finish",**binding,
                                       transfer_id=transfer,receipts=receipts)
@@ -155,6 +172,22 @@ def _finish_metadata(plugin,binding,transfer,receipts):
 
 
 def _accept_expansion(plugin,binding,transfer,rows,sent,declared):
+    """校验节点返回的展开产物清单并请求 Core 冻结偏移。
+
+    Args:
+        plugin: 插件服务对象。
+        binding: Core API 绑定参数。
+        transfer: 传输 ID。
+        rows: 节点返回的展开清单行。
+        sent: 已发送的展开规则。
+        declared: 原始声明清单。
+
+    Returns:
+        (安全清单行, 逐行偏移) 二元组。
+
+    Raises:
+        ValueError: 清单结构、数量、大小、哈希或偏移非法时。
+    """
     if type(rows) is not list or not len(sent)<=len(rows)<=MAX_FILES:
         raise ValueError("invalid expanded artifact manifest count")
     safe=[]
@@ -203,7 +236,23 @@ def _accept_expansion(plugin,binding,transfer,rows,sent,declared):
 
 
 def collect_batch(plugin,execution,plan,*,clock=time.monotonic,limit_seconds=18,max_chunks=64):
-    """One bounded worker batch. Core committed offsets are authoritative."""
+    """执行一个有界的 worker 批次：Core 已提交偏移为权威。
+
+    支持冻结回执直达 finish 的快速路径；否则拉取（展开）清单，按
+    Core 偏移逐块提交，受 max_chunks 与时间窗限制，未完成时返回
+    pending 让调度器续跑。
+
+    Args:
+        plugin: 插件服务对象。
+        execution: 执行态字典。
+        plan: Core 下发的传输计划。
+        clock: 单调时钟函数（测试注入）。
+        limit_seconds: 单批时间窗秒数。
+        max_chunks: 单批最大块数。
+
+    Returns:
+        含 pending/finish/progress 的批次结果字典。
+    """
     transfer,attempt,chunk_limit,files=_plan(plan)
     expanded=plan.get("expansion")==EXPANSION
     frozen=plan.get("finalizing_receipts")
@@ -234,7 +283,7 @@ def collect_batch(plugin,execution,plan,*,clock=time.monotonic,limit_seconds=18,
             raise ValueError("signed artifact manifest index mismatch")
         status=row.get("status")
         if status in ("missing","failed"):
-            # Keep details bounded and generic; no source host path or secret.
+            # 细节保持有界且通用；不携带源主机路径或密钥。
             receipts.append({"index":index,"status":status,"detail":"未找到声明产物" if status=="missing" else "声明产物不可安全读取"})
             continue
         size,digest=row.get("size_bytes"),row.get("sha256")
@@ -247,7 +296,7 @@ def collect_batch(plugin,execution,plan,*,clock=time.monotonic,limit_seconds=18,
                 return {"pending":True,"progress":count>0}
             length=min(chunk_limit,size-offset)
             if not _commit_one_chunk(plugin,execution,binding,transfer,attempt,index,offset,length):
-                # Fixed error is raised outside the raw boundary.
+                # 固定错误消息在原始数据边界之外抛出。
                 raise RuntimeError("受控 Docker 产物块未确认") from None
             offset+=length;count+=1
         receipts.append({"index":index,"status":"ready","size_bytes":size,"sha256":digest})
@@ -257,6 +306,11 @@ def collect_batch(plugin,execution,plan,*,clock=time.monotonic,limit_seconds=18,
     return {"pending":False,"finish":finish,"progress":count>0}
 
 def release_metadata(dispatch,execution):
+    """释放节点的产物计划元数据（按尝试代际核验）。
+
+    Raises:
+        RuntimeError: 释放端口不可用、代际非法或释放未确认时。
+    """
     if not callable(dispatch):raise RuntimeError("signed Docker artifact release port unavailable")
     generation=execution.get("attempt_generation",1)
     if type(generation) is not int or not 1<=generation<=2**53-1:

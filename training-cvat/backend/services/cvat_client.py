@@ -1,3 +1,10 @@
+"""training-cvat CVAT REST 客户端。
+
+封装 CVAT 服务端 API 的调用：连接测试、格式发现、项目/任务目录分页、
+数据集导出、异步请求轮询与取消；所有响应经严格结构校验，
+出网统一走插件宿主认证通道。
+"""
+
 from __future__ import annotations
 
 import json
@@ -27,12 +34,14 @@ _REQUEST_STATUSES = frozenset({'queued', 'started', 'finished', 'failed'})
 
 
 def _positive_int(value: object, field: str) -> int:
+    """校验 CVAT 响应字段为正整数。"""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise CvatProtocolError(f'CVAT {field} 必须是正整数')
     return value
 
 
 def _required_string(value: object, field: str, *, max_length: int = 500) -> str:
+    """校验 CVAT 响应字段为非空字符串并限长。"""
     if not isinstance(value, str) or not value.strip():
         raise CvatProtocolError(f'CVAT {field} 缺失或类型非法')
     normalized = value.strip()
@@ -42,6 +51,17 @@ def _required_string(value: object, field: str, *, max_length: int = 500) -> str
 
 
 def _url_origin(value: str) -> tuple[str, str, int]:
+    """解析 URL 的协议、主机与端口（校验端口合法性）。
+
+    Args:
+        value: 待解析的 URL。
+
+    Returns:
+        (协议, 主机, 端口) 三元组，缺省端口按协议补 443/80。
+
+    Raises:
+        CvatProtocolError: 端口非法时。
+    """
     parsed = urlsplit(value)
     try:
         port = parsed.port
@@ -52,7 +72,19 @@ def _url_origin(value: str) -> tuple[str, str, int]:
 
 
 class CvatClient:
+    """绑定单个连接配置的 CVAT REST 客户端。
+
+    通过宿主持证出网通道调用 CVAT API，Token 以 Secret 引用传递，
+    不落明文。
+    """
+
     def __init__(self, connection, authenticated_port):
+        """初始化客户端。
+
+        Args:
+            connection: 连接配置（CvatConnectionConfig）。
+            authenticated_port: 宿主认证出网通道适配器。
+        """
         self._connection = connection
         self._port = authenticated_port
         self._base_url = self._normalize_base_url(connection.base_url)
@@ -63,6 +95,14 @@ class CvatClient:
         return normalize_base_url(value)
 
     def _organization_header(self) -> tuple[tuple[str, str], ...]:
+        """构造组织标识请求头；未配置组织时返回空元组。
+
+        Returns:
+            X-Organization 请求头元组。
+
+        Raises:
+            CvatValidationError: 组织标识含控制字符或超长时。
+        """
         slug = str(self._connection.organization_slug or '').strip()
         if not slug:
             return ()
@@ -78,6 +118,24 @@ class CvatClient:
         params: Mapping[str, str] | None = None,
         json_body: Mapping[str, object] | None = None,
     ):
+        """经宿主认证出网通道向 CVAT 发起一次 API 请求。
+
+        传输层异常收敛为类型化的上游不可用错误，不把含目标主机与
+        TLS 细节的异常原文外泄；宿主出口策略拒绝保持原语义上抛。
+
+        Args:
+            method: HTTP 方法。
+            path: API 路径。
+            params: 查询参数映射。
+            json_body: JSON 请求体映射。
+
+        Returns:
+            宿主通道返回的响应对象。
+
+        Raises:
+            CvatUpstreamUnavailable: 连接无法建立时。
+            TrainingCvatError: 出口策略或 Secret 归属被拒绝时。
+        """
         url = urljoin(self._base_url + '/', str(path or '').lstrip('/'))
         request = AuthenticatedHttpRequest(
             plugin_id='training-cvat',
@@ -109,6 +167,19 @@ class CvatClient:
 
     @staticmethod
     def _response_json(response, *, expected_statuses: set[int], operation: str):
+        """校验响应状态码与 JSON 结构并返回对象载荷。
+
+        Args:
+            response: 宿主通道返回的响应对象。
+            expected_statuses: 允许的状态码集合。
+            operation: 操作名，用于错误提示。
+
+        Returns:
+            解析后的 JSON 对象（空响应体返回空字典）。
+
+        Raises:
+            CvatProtocolError: 状态码不在允许集合、响应非 JSON 或不是对象时。
+        """
         status_code = int(response.status_code or 0)
         if status_code not in expected_statuses:
             raise CvatProtocolError(
@@ -130,6 +201,14 @@ class CvatClient:
         return payload
 
     def test_connection(self) -> CvatConnectionHealth:
+        """调用 /api/server/about 执行连通性测试。
+
+        Returns:
+            携带 CVAT 名称与版本的健康结果。
+
+        Raises:
+            CvatProtocolError: 响应结构非法时。
+        """
         response = self._request('GET', '/api/server/about')
         payload = self._response_json(response, expected_statuses={200}, operation='连接测试')
         return CvatConnectionHealth(
@@ -139,6 +218,14 @@ class CvatClient:
         )
 
     def list_formats(self) -> tuple[CvatExportFormat, ...]:
+        """拉取并校验 CVAT 数据集导出/导入格式清单。
+
+        Returns:
+            格式描述元组；importable 标记由启用的 importer 名称匹配得出。
+
+        Raises:
+            CvatProtocolError: exporters/importers 结构非法时。
+        """
         response = self._request('GET', '/api/server/annotation/formats')
         payload = self._response_json(response, expected_statuses={200}, operation='格式发现')
         raw_exporters = payload.get('exporters')
@@ -187,6 +274,21 @@ class CvatClient:
         page_size: int,
         extra_params: Mapping[str, str] | None = None,
     ) -> CvatPage:
+        """分页读取 CVAT 资源目录并严格校验响应结构。
+
+        Args:
+            path: API 路径。
+            page: 页码，正整数。
+            page_size: 每页条数，1-200。
+            extra_params: 附加查询参数。
+
+        Returns:
+            资源分页结果。
+
+        Raises:
+            CvatValidationError: 分页参数非法时。
+            CvatProtocolError: 响应结构非法时。
+        """
         if isinstance(page, bool) or not isinstance(page, int) or page < 1:
             raise CvatValidationError('page 必须是正整数')
         if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 200:
@@ -222,9 +324,28 @@ class CvatClient:
         )
 
     def list_projects(self, *, page: int, page_size: int) -> CvatPage:
+        """分页列出 CVAT 项目。
+
+        Args:
+            page: 页码，正整数。
+            page_size: 每页条数，1-200。
+
+        Returns:
+            项目分页结果。
+        """
         return self._list_resources('/api/projects', page=page, page_size=page_size)
 
     def list_project_tasks(self, project_id: int, *, page: int, page_size: int) -> CvatPage:
+        """分页列出指定 CVAT 项目下的任务。
+
+        Args:
+            project_id: CVAT 项目 ID，正整数。
+            page: 页码，正整数。
+            page_size: 每页条数，1-200。
+
+        Returns:
+            任务分页结果。
+        """
         project_id = _positive_int(project_id, 'project_id')
         return self._list_resources(
             '/api/tasks',
@@ -241,6 +362,25 @@ class CvatClient:
         save_images: bool,
         *, require_new: bool = False,
     ) -> str:
+        """启动 CVAT 数据集导出（project 或 task）。
+
+        require_new 为 True 时仅接受 202（要求新建导出），
+        否则同时接受 409（已有同名导出在进行）。
+
+        Args:
+            source_kind: 来源类型，project 或 task。
+            source_id: 来源资源 ID。
+            format_name: 导出格式名。
+            save_images: 是否携带图片。
+            require_new: 是否要求新建导出。
+
+        Returns:
+            CVAT 异步导出请求 ID（rq_id）。
+
+        Raises:
+            CvatValidationError: 参数非法时。
+            CvatProtocolError: 响应缺少有效 rq_id 时。
+        """
         if source_kind not in {'project', 'task'}:
             raise CvatValidationError('source_kind 只能是 project 或 task')
         source_id = _positive_int(source_id, 'source_id')
@@ -263,6 +403,20 @@ class CvatClient:
         return request_id.strip()
 
     def get_request(self, request_id: str) -> CvatAsyncRequest:
+        """查询 CVAT 异步请求（导出任务）状态。
+
+        进度归一为 0-100 整数百分比；result_url 丢弃上游 origin、
+        仅保留路径与查询并绑定到已校验的连接地址，避免 SSRF。
+
+        Args:
+            request_id: CVAT 异步请求 ID。
+
+        Returns:
+            异步请求状态对象。
+
+        Raises:
+            CvatProtocolError: 请求不存在/已过期或响应结构非法时。
+        """
         request_id = _required_string(request_id, 'request_id', max_length=120)
         response = self._request('GET', f'/api/requests/{request_id}')
         if int(response.status_code or 0) in {404, 410}:
@@ -319,6 +473,14 @@ class CvatClient:
         )
 
     def cancel_request(self, request_id: str) -> None:
+        """取消 CVAT 异步请求（导出任务）。
+
+        Args:
+            request_id: CVAT 异步请求 ID。
+
+        Raises:
+            CvatProtocolError: 响应状态码非预期时。
+        """
         request_id = _required_string(request_id, 'request_id', max_length=120)
         response = self._request('POST', f'/api/requests/{request_id}/cancel')
         self._response_json(response, expected_statuses={200, 202, 204}, operation='取消异步请求')

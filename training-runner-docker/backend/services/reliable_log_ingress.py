@@ -1,4 +1,4 @@
-"""Authenticated reliable Docker log ingress; ACK only after Core durable commit."""
+"""已认证的可靠 Docker 日志入口：Core 持久化提交之后才回 ACK。"""
 from __future__ import annotations
 import base64
 import hashlib
@@ -12,9 +12,11 @@ FIELDS = frozenset({"request_id","job_id","phase","seq","stream","stream_offset"
                     "bytes_b64","overlap_b64","raw_digest","overlap_digest"})
 
 def _digest(value):
+    """计算字节的 SHA-256 十六进制摘要。"""
     return hashlib.sha256(value).hexdigest()
 
 def _decode(value, limit):
+    """解码有界 base64 日志分片并核验规范编码与长度上限。"""
     if not isinstance(value,str) or len(value)>4*((limit+2)//3):
         raise ValueError("invalid bounded encoded log frame")
     data=base64.b64decode(value,validate=True)
@@ -23,6 +25,20 @@ def _decode(value, limit):
     return data
 
 def parse_frame(payload):
+    """解析并严格校验节点日志帧，返回七元组身份与字节。
+
+    校验字段集合、launch 阶段、job/dispatch/stream 身份、序号与偏移
+    边界、有界 base64 解码、重叠区长度以及原文与重叠区的摘要一致性。
+
+    Args:
+        payload: 节点 output_frame action 的载荷。
+
+    Returns:
+        (job_id, handle_id, stream, seq, offset, raw, overlap) 七元组。
+
+    Raises:
+        ValueError: 任一身份、位置、长度或摘要校验失败时。
+    """
     if not isinstance(payload,Mapping) or set(payload)!=FIELDS or payload["phase"]!="launch":
         raise ValueError("invalid Docker output frame")
     job,handle,stream=payload["job_id"],payload["request_id"],payload["stream"]
@@ -44,7 +60,7 @@ def parse_frame(payload):
     return job,handle,stream,seq,offset,raw,overlap
 
 def _verified_ack_response(result):
-    """Unwrap synchronous authenticated Node control reply, not UI receipt."""
+    """解包同步认证的节点控制应答（非 UI 回执），提取已确认序号。"""
     for _ in range(4):
         if (not isinstance(result,Mapping) or result.get("status")=="failed"
                 or result.get("ok") is False):
@@ -55,6 +71,29 @@ def _verified_ack_response(result):
     return None
 
 def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
+    """处理节点日志帧：校验来源与作用域，脱敏后持久提交并向节点回 ACK。
+
+    来源必须是本插件签名的 output_frame action；执行句柄的 job/node/
+    handle 三重作用域核验后，用有界确定性脱敏器处理重叠区+原文（要求
+    脱敏不改变字节位置），经 training-core commit_frame 持久化，收到
+    合法持久回执后才向节点回 ACK。终帧场景下补做迟到封章并核验节点
+    实际 ACK 边界。
+
+    Args:
+        plugin: 插件服务对象。
+        payload: 节点日志帧载荷。
+        origin: 派发来源二元组 (node_uuid, action)。
+        load_execution: 执行状态加载回调 (handle_id)。
+        load_redactor: 脱敏器加载回调 (handle_id)。
+
+    Returns:
+        含 ack_global_seq 的回执字典。
+
+    Raises:
+        PermissionError: 来源非法或执行作用域不匹配时。
+        ValueError: 帧解析失败时。
+        RuntimeError: 脱敏不可用、提交回执或封章确认非法时。
+    """
     if not isinstance(origin,tuple) or len(origin)!=2 or origin[1]!="plugin:training-runner-docker:output_frame":
         raise PermissionError("authenticated Docker log action required")
     node_uuid=origin[0]
@@ -77,8 +116,8 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
     if (not isinstance(receipt,Mapping) or type(receipt.get("ack_global_seq")) is not int or
             receipt["ack_global_seq"]<seq):
         raise RuntimeError("invalid durable log commit receipt")
-    # An ACK command may be retried via the duplicate, idempotent frame commit.
-    # Never acknowledge on enqueue or on a failed Core commit.
+    # ACK 命令可经重复的幂等帧提交重试；入队或 Core 提交失败时
+    # 绝不能回 ACK。
     control=plugin.host_dispatch_node_action(dict(execution.get("actor_context") or {}),
         node_uuid,"plugin:training-runner-docker:output_ack",{"request_id":f"{handle}-ack-{seq}","handle_id":handle,"job_id":job,
             "through_seq":seq})
@@ -88,8 +127,8 @@ def on_output_frame(plugin,payload, *, origin, load_execution, load_redactor):
         if (type(final) is not int or type(receipt.get("capture_incomplete")) is not bool
                 or not seq<=actual_ack<=receipt["ack_global_seq"]<=final):
             raise RuntimeError("invalid actual Node ACK boundary")
-        # Late seal cannot establish an unsealed execution, and proves ACK
-        # received at the authenticated Node, not merely sent by the Panel.
+        # 迟到封章不能为未封章的执行盖章，且证明 ACK 已送达已认证的
+        # 节点，而非仅由 Panel 发出。
         sealed=plugin.call_plugin_api("training-core","training.logs.seal_output",job,
             exec_handle_id=handle,node_uuid=node_uuid,final_sequence=final,
             capture_incomplete=receipt["capture_incomplete"],ack_sequence=actual_ack)
